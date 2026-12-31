@@ -127,9 +127,11 @@ matching live offer. The original chat gets the reply. You can still use
 
 Paperclip checks the current offer when you open or copy the prompt. If that
 check fails temporarily, choose **Retry**. Copying puts the prompt on your
-clipboard and keeps the same run and event delivery. Continue to wait if Dot
-is already working. If the offer expires or changes, discard the old prompt.
-**Test event delivery** in Runtime checks the connection.
+clipboard and keeps the same run and event delivery. Once Dot is working, the
+pickup action disappears. If the reply is delayed, check your Dot conversation
+in ChatGPT for any approval request. Use **Stop** in Paperclip to end the run.
+Discard a copied pickup prompt after its offer was accepted, expired, or
+changed. **Test event delivery** in Runtime checks the connection.
 
 ## Troubleshoot plugin OAuth discovery
 

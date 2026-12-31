@@ -5,7 +5,7 @@ import { agentQueueWaitOf } from "@/lib/agent-queue-wait";
 import { WAITING_TO_START_LABEL, useWaitingToStart } from "./useWaitingToStart";
 import { McpAppTurnViews, mcpAppRunRefreshKey } from "@/components/mcp-app/McpAppTurnViews";
 import { ToolCallProgressRunProvider } from "./tool-call-progress";
-import { lazy, Suspense, useLayoutEffect, useRef, type ReactNode } from "react";
+import { lazy, Suspense, useLayoutEffect, useMemo, useRef, type ReactNode } from "react";
 import type { ExecutionProjection, IssueAttachment, RunStartupStage } from "@paperclipai/shared";
 import { RUN_STARTUP_STAGE_LABELS, runStartupStageLabel, useHeldLabel } from "./run-startup-stage";
 import { useSecondTick } from "@/hooks/useSecondTick";
@@ -313,6 +313,60 @@ export function TaskChatRunnerReply({ item, showIdentity = false, streaming = fa
   );
 }
 
+export function useRetainedRunnerFinalResponse({
+  turnId, items: turnItems, allowFallback, awaitingContinuation = false, waitSummary = null,
+}: {
+  turnId?: string;
+  items: readonly TaskChatItem[];
+  allowFallback: boolean;
+  awaitingContinuation?: boolean;
+  waitSummary?: string | null;
+}) {
+  // A reconnect/replay can briefly rebuild the transcript without the final
+  // item (or with an earlier, shorter prefix). Provider-authored final text
+  // always replaces a structured summary fallback, even when it is shorter;
+  // within either class, displayed answer text remains monotonic.
+  const finalRef = useRef<{
+    turnId?: string;
+    item?: TaskChatMessageItem;
+    providerText?: boolean;
+  }>({ turnId });
+  if (finalRef.current.turnId !== turnId) finalRef.current = { turnId };
+  const observation = useMemo(() => {
+    if (turnId === undefined) return null;
+    const yielded = turnItems.some(
+      (item) =>
+        item.kind === "protocol" &&
+        item.surface === "run_result" &&
+        item.disposition === "yielded",
+    );
+    const final = paperclipRunnerFinalResponse(turnItems, awaitingContinuation
+      ? { allowFallback: false, yielded: true, waitSummary }
+      : { allowFallback });
+    const providerText = Boolean(final && turnItems.some(
+      (item) => item.kind === "message" && item.id === final.id && item.channel !== "progress",
+    ));
+    return { final, providerText, yielded };
+  }, [turnId, turnItems, allowFallback, awaitingContinuation, waitSummary]);
+  if (!observation) return undefined;
+  const { final: observedFinal, providerText: observedProviderText, yielded } = observation;
+  // A provider final can arrive before the accepted yielded result. Clear any
+  // replay latch once the control plane establishes that this turn is waiting
+  // for continuation; only an authored (non-wait) final is re-latched below.
+  if (yielded || awaitingContinuation) finalRef.current = { turnId };
+  if (
+    observedFinal &&
+    (!finalRef.current.item ||
+      (observedProviderText && !finalRef.current.providerText) ||
+      (observedProviderText === Boolean(finalRef.current.providerText) &&
+        observedFinal.text.length >= finalRef.current.item.text.length))
+  ) {
+    finalRef.current.item = observedFinal;
+    finalRef.current.providerText = observedProviderText;
+  }
+  return finalRef.current.item;
+}
+
 export function TaskChatRunnerTurn({
   runId,
   agentName,
@@ -330,6 +384,7 @@ export function TaskChatRunnerTurn({
   activityUnavailable = false,
   workHistory,
   allowSummaryFallback = true,
+  finalResponse,
   awaitingContinuation = false,
   waitSummary = null,
   continuedAfterSteering = false,
@@ -358,6 +413,7 @@ export function TaskChatRunnerTurn({
   activityUnavailable?: boolean;
   workHistory?: import("./task-chat-model").TaskChatTurnItem["workHistory"];
   allowSummaryFallback?: boolean;
+  finalResponse?: { item: TaskChatMessageItem | null };
   /**
    * Accepted wait/interaction authority: the turn is waiting, so an early
    * provider final that only restates the wait is not presented as a reply.
@@ -382,49 +438,11 @@ export function TaskChatRunnerTurn({
   const terminal = isTerminalRunStatus(status);
   const waitingToStart = useRunnerWaitingToStart({ runId, status, execution, startedAtMs });
   const waitingLabel = runnerWaitingLabel({ runId, status, execution, preparationLabel, startedAtMs }, waitingToStart);
-  const yielded = turnItems.some(
-    (item) =>
-      item.kind === "protocol" &&
-      item.surface === "run_result" &&
-      item.disposition === "yielded",
-  );
-  const observedFinal = paperclipRunnerFinalResponse(turnItems, awaitingContinuation
-    ? { allowFallback: false, yielded: true, waitSummary }
-    : { allowFallback: terminal && allowSummaryFallback });
-  const observedProviderText = Boolean(
-    observedFinal &&
-    turnItems.some(
-      (item) =>
-        item.kind === "message" &&
-        item.id === observedFinal.id &&
-        item.channel !== "progress",
-    ),
-  );
-  // A reconnect/replay can briefly rebuild the transcript without the final
-  // item (or with an earlier, shorter prefix). Provider-authored final text
-  // always replaces a structured summary fallback, even when it is shorter;
-  // within either class, displayed answer text remains monotonic.
-  const finalRef = useRef<{
-    turnId?: string;
-    item?: TaskChatMessageItem;
-    providerText?: boolean;
-  }>({ turnId });
-  if (finalRef.current.turnId !== turnId) finalRef.current = { turnId };
-  // A provider final can arrive before the accepted yielded result. Clear any
-  // replay latch once the control plane establishes that this turn is waiting
-  // for continuation; only an authored (non-wait) final is re-latched below.
-  if (yielded || awaitingContinuation) finalRef.current = { turnId };
-  if (
-    observedFinal &&
-    (!finalRef.current.item ||
-      (observedProviderText && !finalRef.current.providerText) ||
-      (observedProviderText === Boolean(finalRef.current.providerText) &&
-        observedFinal.text.length >= finalRef.current.item.text.length))
-  ) {
-    finalRef.current.item = observedFinal;
-    finalRef.current.providerText = observedProviderText;
-  }
-  const final = finalRef.current.item;
+  const retainedFinal = useRetainedRunnerFinalResponse({
+    turnId: finalResponse ? undefined : turnId,
+    items: turnItems, allowFallback: terminal && allowSummaryFallback, awaitingContinuation, waitSummary,
+  });
+  const final = finalResponse ? finalResponse.item : retainedFinal;
   const timelineItems = paperclipRunnerTimelineItems(turnItems);
   const currentActivityItems = currentActivityStatusItems(timelineItems);
   const remainingItems = omitProgressRepeatedByResponse(timelineItems, final?.text);

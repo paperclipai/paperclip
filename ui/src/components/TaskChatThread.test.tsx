@@ -2320,6 +2320,78 @@ describe("TaskChatThread runtime transcript selection", () => {
     }
   });
 
+  it.each([false, true])("guides a delayed Dot chat until its reply (fast opening=%s)", async fastOpening => {
+    const run = nativeRunningRun();
+    const agent = { ...grokRunnerAgent(run.agentId), name: "Dot", adapterConfig: { provider: "openai_dot" } };
+    const onCancelRun = vi.fn(async () => {});
+    const question = { ...createLongThreadComments()[0], companyId: agent.companyId, issueId: "dot-chat",
+      authorUserId: "operator", consumedByRunId: run.id, body: "Check the task status." };
+    const opening = { ...question, id: "dot-receipt", authorType: "agent" as const, authorUserId: null, authorAgentId: agent.id,
+      origin: "fast_response" as const, fastResponseSourceCommentId: question.id, body: "I’ll check." };
+    const props = {
+      comments: fastOpening ? [question, opening] : [question], onAdd: async () => {}, onCancelRun, issueStatus: "in_progress", conversationMode: true,
+      companyId: agent.companyId, issueId: "dot-chat", currentUserId: "operator", agentMap: new Map([[agent.id, agent]]),
+    };
+    const approvalLink = () => container.querySelector<HTMLAnchorElement>('a[href="https://chatgpt.com/"]');
+    const pickup = () => container.querySelector('button[aria-label="Copy Dot pickup prompt"]');
+    const stop = () => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]');
+    const status = () => container.querySelector('[data-testid="task-chat-turn-status-header"]')?.textContent;
+    const readBinding = vi.spyOn(dotInvitationsApi, "connection");
+    vi.useFakeTimers();
+    try {
+      const startedAt = new Date(Date.now() - 59_000).toISOString();
+      const execution: ExecutionProjection = {
+        phase: "working", label: "Working", cause: null, canStop: true, lastConfirmedActivityAt: startedAt,
+        retryAt: null, attempt: 1, maxAttempts: 3, recoveryOwner: null,
+        nextAction: null, permittedActions: [], predecessorRunId: null, successorRunId: null,
+      };
+      const activeRun = { ...run, startedAt, createdAt: startedAt, execution };
+      renderThread({ ...props, activeRun });
+      expect(status()).toMatch(/^Working for /);
+      expect(approvalLink()).toBeNull();
+      expect(stop()?.disabled).toBe(false);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_100); });
+      expect(approvalLink()?.parentElement?.textContent).toContain("Check your Dot conversation in ChatGPT for any approval request.");
+      expect(approvalLink()?.rel).toContain("noreferrer");
+      expect(status()).toMatch(/^Working for /);
+      expect(pickup()).toBeNull();
+      expect(readBinding).not.toHaveBeenCalled();
+
+      render(<TaskChatThread key="reopened" {...props} activeRun={activeRun} />);
+      expect(approvalLink()).not.toBeNull();
+      expect(pickup()).toBeNull();
+      expect(stop()?.disabled).toBe(false);
+      if (fastOpening) expect(container.querySelector("#comment-dot-receipt")?.textContent).toContain(opening.body);
+
+      const reply = "The task is done.";
+      nativeTranscriptState.transcriptByRun.set(run.id, [assistantEntry(new Date().toISOString(), reply, "final")]);
+      render(<TaskChatThread key="reopened" {...props} activeRun={activeRun} />);
+      expect(container.textContent?.split(reply)).toHaveLength(2);
+      expect(approvalLink()).toBeNull();
+      expect(pickup()).toBeNull();
+
+      nativeTranscriptState.transcriptByRun.set(run.id, []);
+      render(<TaskChatThread key="reopened" {...props} activeRun={activeRun} />);
+      expect(container.textContent?.split(reply)).toHaveLength(2);
+      expect(approvalLink()).toBeNull();
+      expect(pickup()).toBeNull();
+      expect(stop()?.disabled).toBe(false);
+      await act(async () => { stop()!.click(); });
+      expect(onCancelRun).toHaveBeenCalledExactlyOnceWith();
+      nativeTranscriptState.transcriptByRun.delete(run.id);
+      renderThread({ ...props, activeRun, stoppingRunId: run.id });
+      expect(approvalLink()).toBeNull();
+
+      renderThread({ ...props, activeRun, conversationMode: false });
+      expect(approvalLink()).toBeNull();
+      renderThread({ ...props, activeRun: null });
+      expect(approvalLink()).toBeNull();
+      expect(stop()).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("copies an optional pickup for only the current delayed Dot chat offer", async () => {
     const clipboard = await import("@/lib/clipboard");
     const write = vi.spyOn(clipboard, "copyTextToClipboard").mockResolvedValue(undefined);
@@ -2426,9 +2498,11 @@ describe("TaskChatThread runtime transcript selection", () => {
     session.mockReturnValue({ userId: "operator", current: true, settled: true, failed: false, updatedAt: 0, bootstrap: undefined });
     renderThread({ ...props, activeRun });
     await vi.waitFor(() => expect(copy()).not.toBeNull());
-    renderThread({ ...props, activeRun: { ...run, execution: { ...execution, phase: "working", label: "Working" } } });
+    renderThread({ ...props, activeRun: { ...run, startedAt: new Date(Date.now() - 61_000).toISOString(),
+      execution: { ...execution, phase: "working", label: "Working" } } });
     expect(copy()).toBeNull();
-    expect(approvalLink()).toBeNull();
+    expect(approvalLink()?.parentElement?.textContent).toContain("for any approval request.");
+    expect(approvalLink()?.parentElement?.textContent).not.toContain("pickup prompt");
     expect(write).toHaveBeenCalledTimes(2);
 
     queryClient.setQueryDefaults(["dot-chat-pickup"], { retry: 1, retryDelay: 30_000 });
