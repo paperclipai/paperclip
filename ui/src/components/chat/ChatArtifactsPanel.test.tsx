@@ -790,6 +790,183 @@ describe("ChatArtifactsPanel", () => {
     expect(host.querySelector('[data-testid="chat-artifact-inline-document"]')).toBeNull();
   });
 
+  it("persists and restores unfinished new-document drafts across unmount/remount and clears on cancel", async () => {
+    const convIssue = {
+      id: "conv-draft-1",
+      companyId: "company-1",
+      identifier: "PAP-9010",
+      title: "Draft chat",
+    } as Issue;
+
+    mockList.mockResolvedValue({ artifacts: [], groups: [], nextCursor: null });
+    mockListDocuments.mockResolvedValue([]);
+
+    const setNativeValue = (el: HTMLInputElement | HTMLTextAreaElement, value: string) => {
+      const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, "value")!.set!;
+      setter.call(el, value);
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+
+    // First mount: open New doc and type an unfinished draft
+    const firstMount = renderPanel(
+      <ChatArtifactsPanel companyId="company-1" agentId="agent-1" conversationIssue={convIssue} />,
+    );
+    await vi.waitFor(() => {
+      expect(firstMount.host.querySelector('[data-testid="chat-artifacts-new-doc"]')).toBeTruthy();
+    });
+    await act(async () => {
+      firstMount.host.querySelector<HTMLButtonElement>('[data-testid="chat-artifacts-new-doc"]')!.click();
+    });
+    await act(async () => {
+      setNativeValue(
+        firstMount.host.querySelector<HTMLInputElement>('[data-testid="chat-artifacts-new-doc-title"]')!,
+        "WIP Architecture",
+      );
+      setNativeValue(
+        firstMount.host.querySelector<HTMLTextAreaElement>('[data-testid="chat-artifacts-new-doc-body"]')!,
+        "Unfinished notes to preserve.",
+      );
+    });
+
+    // Unmount (simulates switching right-panel tab or reloading)
+    const mounted = mountedRoots.pop()!;
+    act(() => mounted.root.unmount());
+    mounted.host.remove();
+
+    // Second mount: draft should restore automatically with typed values
+    const secondMount = renderPanel(
+      <ChatArtifactsPanel companyId="company-1" agentId="agent-1" conversationIssue={convIssue} />,
+    );
+    await vi.waitFor(() => {
+      expect(secondMount.host.querySelector('[data-testid="chat-artifacts-new-doc-form"]')).toBeTruthy();
+      expect(
+        secondMount.host.querySelector<HTMLInputElement>('[data-testid="chat-artifacts-new-doc-title"]')?.value,
+      ).toBe("WIP Architecture");
+      expect(
+        secondMount.host.querySelector<HTMLTextAreaElement>('[data-testid="chat-artifacts-new-doc-body"]')?.value,
+      ).toBe("Unfinished notes to preserve.");
+    });
+
+    // Clicking Cancel clears the stored draft
+    const cancelBtn = Array.from(
+      secondMount.host.querySelectorAll<HTMLButtonElement>('[data-testid="chat-artifacts-new-doc-form"] button'),
+    ).find((b) => b.textContent?.trim() === "Cancel")!;
+    await act(async () => {
+      cancelBtn.click();
+    });
+    expect(secondMount.host.querySelector('[data-testid="chat-artifacts-new-doc-form"]')).toBeNull();
+    expect(window.localStorage.getItem("paperclip:new-document-draft:v1:user-1:conv-draft-1:general")).toBeNull();
+  });
+
+  it("includes conversation documents authored by another agent in Tasks view and supports paging inside expanded list rows", async () => {
+    const convIssue = {
+      id: "conv-2",
+      companyId: "company-1",
+      identifier: "PAP-9002",
+      title: "Multi-agent chat",
+    } as Issue;
+    const otherAgentDoc: IssueDocument = {
+      id: "other-agent-doc-1",
+      companyId: "company-1",
+      issueId: "conv-2",
+      key: "peer-review",
+      title: "Peer Review Notes",
+      format: "markdown",
+      body: "Authored by another agent.",
+      latestRevisionId: "rev-1",
+      latestRevisionNumber: 1,
+      createdByAgentId: "agent-other",
+      createdByUserId: null,
+      updatedByAgentId: "agent-other",
+      updatedByUserId: null,
+      lockedAt: null,
+      lockedByAgentId: null,
+      lockedByUserId: null,
+      createdAt: new Date("2026-12-31T12:00:00.000Z"),
+      updatedAt: new Date("2026-12-31T12:00:00.000Z"),
+    };
+
+    const page1Items = [
+      makeArtifact({
+        id: "img-a",
+        source: "attachment",
+        mediaKind: "image",
+        title: "page-1-a.png",
+        issue: { id: "issue-1", identifier: "PAP-16080", title: "Big task" },
+        href: "/issues/PAP-16080#attachment-img-a",
+      }),
+      makeArtifact({
+        id: "img-b",
+        source: "attachment",
+        mediaKind: "image",
+        title: "page-1-b.png",
+        issue: { id: "issue-1", identifier: "PAP-16080", title: "Big task" },
+        href: "/issues/PAP-16080#attachment-img-b",
+      }),
+    ];
+    const page2Items = [
+      makeArtifact({
+        id: "img-c",
+        source: "attachment",
+        mediaKind: "image",
+        title: "page-2-c.png",
+        issue: { id: "issue-1", identifier: "PAP-16080", title: "Big task" },
+        href: "/issues/PAP-16080#attachment-img-c",
+      }),
+    ];
+    const bigGroup: CompanyArtifactGroup = {
+      id: "task:issue-1",
+      groupBy: "task",
+      title: "Big task",
+      issue: { id: "issue-1", identifier: "PAP-16080", title: "Big task" },
+      count: 3,
+      mediaKinds: ["image"],
+      updatedAt: "2026-12-31T12:00:00.000Z",
+      href: "/issues/PAP-16080",
+      previewArtifacts: page1Items,
+    };
+
+    mockListDocuments.mockResolvedValue([otherAgentDoc]);
+    mockList.mockImplementation(async (_companyId: string, params: { groupIssueId?: string; cursor?: string }) => {
+      if (params.groupIssueId === "issue-1") {
+        if (params.cursor === "page-2") {
+          return { artifacts: page2Items, groups: [], nextCursor: null };
+        }
+        return { artifacts: page1Items, groups: [], nextCursor: "page-2" };
+      }
+      return { artifacts: [], groups: [bigGroup], nextCursor: null };
+    });
+
+    const { host } = renderPanel(
+      <ChatArtifactsPanel companyId="company-1" agentId="agent-1" conversationIssue={convIssue} />,
+    );
+
+    // Other-agent conversation doc must appear in Tasks view even though serverGroups excluded it
+    await vi.waitFor(() => {
+      expect(host.textContent).toContain("Peer Review Notes");
+    });
+
+    // Switch to List view, expand Big task, and click "Show more" to load page 2
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="artifact-layout-list"]')!.click();
+    });
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="artifact-v1-list-task-toggle"]')!.click();
+    });
+    await vi.waitFor(() => {
+      expect(host.querySelector('[data-testid="artifact-v1-list-task-load-more"]')).toBeTruthy();
+      expect(host.textContent).toContain("page-1-a.png");
+    });
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="artifact-v1-list-task-load-more"]')!.click();
+    });
+    await vi.waitFor(() => {
+      expect(host.textContent).toContain("page-2-c.png");
+      expect(host.querySelector('[data-testid="artifact-v1-list-task-load-more"]')).toBeNull();
+    });
+  });
+
   it("keeps previous results visible via placeholderData when switching filters on the same scope", async () => {
     let resolveDocs!: (value: { artifacts: CompanyArtifact[]; groups: CompanyArtifactGroup[]; nextCursor: null }) => void;
     const pendingDocs = new Promise<{ artifacts: CompanyArtifact[]; groups: CompanyArtifactGroup[]; nextCursor: null }>((resolve) => {

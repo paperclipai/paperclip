@@ -1,9 +1,10 @@
 import { useMemo, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useInfiniteQuery } from "@tanstack/react-query";
 import type { CompanyArtifact, CompanyArtifactGroup } from "@paperclipai/shared";
 import { artifactsApi, type ArtifactKindFilter } from "@/api/artifacts";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { ArtifactList, ArtifactListRow, ArtifactTaskListRow, subjectFromCompanyArtifact } from "@/components/artifacts/v1";
+import { Button } from "@/components/ui/button";
 import { queryKeys } from "@/lib/queryKeys";
 
 type OpenTarget = (artifact: CompanyArtifact, siblings: CompanyArtifact[]) => { to?: string; onClick?: () => void };
@@ -46,26 +47,37 @@ function TaskGroup({
 }) {
   const [expanded, setExpanded] = useState(false);
   const shouldFetch = expanded && preloadedArtifacts === undefined;
-  const children = useQuery({
+  const children = useInfiniteQuery({
     queryKey: [
       ...queryKeys.artifacts.list(companyId, kind, query, group.groupBy, group.issue.id, projectId, agentId),
       "list-group",
     ],
-    queryFn: () =>
-      artifactsApi.list(companyId, {
-        scope: "library",
-        kind,
-        q: query || undefined,
-        projectId,
-        agentId,
-        groupBy: group.groupBy,
-        groupIssueId: group.issue.id,
-        limit: GROUP_ARTIFACT_LIMIT,
-      }),
+    queryFn: ({ pageParam, signal }) =>
+      artifactsApi.list(
+        companyId,
+        {
+          scope: "library",
+          kind,
+          q: query || undefined,
+          projectId,
+          agentId,
+          groupBy: group.groupBy,
+          groupIssueId: group.issue.id,
+          limit: GROUP_ARTIFACT_LIMIT,
+          cursor: pageParam,
+        },
+        { signal },
+      ),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
     enabled: shouldFetch,
   });
   const view = useQueryView(children);
-  const baseArtifacts = preloadedArtifacts ?? children.data?.artifacts ?? group.previewArtifacts;
+  const fetchedArtifacts = useMemo(
+    () => children.data?.pages.flatMap((page) => page.artifacts),
+    [children.data],
+  );
+  const baseArtifacts = preloadedArtifacts ?? fetchedArtifacts ?? group.previewArtifacts;
   const artifacts = useMemo(
     () => (preloadedArtifacts ? preloadedArtifacts : mergeUniqueArtifacts(baseArtifacts, extraArtifacts)),
     [baseArtifacts, extraArtifacts, preloadedArtifacts],
@@ -82,6 +94,21 @@ function TaskGroup({
       {artifacts.map((artifact) => (
         <ArtifactListRow key={keyOf(artifact)} nested subject={subjectFromCompanyArtifact(artifact)} {...openTarget(artifact, artifacts)} />
       ))}
+      {shouldFetch && children.hasNextPage ? (
+        <li className="py-1.5 pl-18 pr-3">
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            data-testid="artifact-v1-list-task-load-more"
+            disabled={children.isFetchingNextPage}
+            onClick={() => void children.fetchNextPage()}
+            className="text-xs text-muted-foreground hover:text-foreground"
+          >
+            {children.isFetchingNextPage ? "Loading more…" : "Show more"}
+          </Button>
+        </li>
+      ) : null}
       {shouldFetch && view.kind === "error" ? (
         <li className="py-2 pl-18 pr-3">
           <QueryErrorState error={children.error} action="load this task's artifacts" onRetry={view.retry} retrying={view.isFetching} />

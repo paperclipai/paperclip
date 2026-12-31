@@ -56,7 +56,9 @@ import {
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useDraftOwner } from "@/hooks/useDraftOwner";
 import { useIssueDocuments } from "@/hooks/useIssueDocuments";
+import { clearDraft, loadStructuredDraft, saveStructuredDraft } from "@/lib/composer-draft";
 import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
 import { documentDisplayTitle, isGeneralTaskDocumentKey } from "@/lib/issue-artifacts";
 import { createIssueDetailPath } from "@/lib/issueDetailBreadcrumb";
@@ -70,6 +72,54 @@ const LAYOUT_STORAGE_KEY = DEVICE_STORAGE_KEYS.artifactsLayout;
 const LAYOUTS = new Set<ArtifactsLayout>(["grid", "compact", "list"]);
 const SYSTEM_DOC_KEYS: ReadonlySet<string> = new Set(SYSTEM_ISSUE_DOCUMENT_KEYS);
 const DOCUMENT_KEY_PATTERN = /^[a-z0-9][a-z0-9_-]*$/;
+
+type StoredNewDocumentDraft = {
+  isNew: true;
+  key: string;
+  title: string;
+  body: string;
+  baseRevisionId: null;
+};
+
+function newDocumentDraftStorageKey(scope: string): string {
+  return `paperclip:new-document-draft:v1:${scope}`;
+}
+
+function loadStoredNewDocumentDraft(scope: string | null): StoredNewDocumentDraft | null {
+  if (!scope) return null;
+  const stored = loadStructuredDraft<Partial<StoredNewDocumentDraft> | null>(
+    newDocumentDraftStorageKey(scope),
+    null,
+  );
+  if (
+    !stored ||
+    stored.isNew !== true ||
+    typeof stored.key !== "string" ||
+    typeof stored.title !== "string" ||
+    typeof stored.body !== "string"
+  ) {
+    return null;
+  }
+  if (!stored.key.trim() && !stored.title.trim() && !stored.body.trim()) return null;
+  return { isNew: true, key: stored.key, title: stored.title, body: stored.body, baseRevisionId: null };
+}
+
+function clearStoredNewDocumentDraft(
+  scope: string | null,
+  expected?: { key: string; title: string; body: string },
+) {
+  if (!scope) return;
+  if (expected) {
+    const current = loadStoredNewDocumentDraft(scope);
+    if (
+      current &&
+      (current.key !== expected.key || current.title !== expected.title || current.body !== expected.body)
+    ) {
+      return;
+    }
+  }
+  clearDraft(newDocumentDraftStorageKey(scope));
+}
 
 function slugifyDocumentKey(title: string): string {
   return title
@@ -254,6 +304,12 @@ export function ChatArtifactsPanel({
   const [docActionError, setDocActionError] = useState<string | null>(null);
   const loadMoreRef = useRef<HTMLDivElement | null>(null);
   const createFormSessionRef = useRef(0);
+  const restoredDraftScopeRef = useRef<string | null>(null);
+  const draftOwner = useDraftOwner();
+  const newDraftScope =
+    !fixture && draftOwner !== undefined && conversationIssue?.id
+      ? `${draftOwner}:${conversationIssue.id}:general`
+      : null;
 
   const groupBy: ArtifactGroupBy = view === "tasks" ? "task" : "none";
   const kind: ArtifactKindFilter = view === "tasks" ? "all" : view;
@@ -265,12 +321,49 @@ export function ChatArtifactsPanel({
   useEffect(() => {
     if (isFixture) return;
     createFormSessionRef.current += 1;
+    restoredDraftScopeRef.current = null;
     setSelectedGroup(null);
     setSelectedArtifact(null);
     setCreatingDoc(false);
+    setNewDocTitle("");
+    setNewDocKey("");
+    setNewDocKeyEdited(false);
+    setNewDocBody("");
+    setNewDocError(null);
     setConfirmDeleteOpen(false);
     setDocActionError(null);
   }, [agentId, projectId, conversationIssue?.id, isFixture]);
+
+  // Restore any unfinished account-scoped new-document draft for this conversation.
+  useEffect(() => {
+    if (!newDraftScope || restoredDraftScopeRef.current === newDraftScope) return;
+    restoredDraftScopeRef.current = newDraftScope;
+    const stored = loadStoredNewDocumentDraft(newDraftScope);
+    if (!stored) return;
+    setNewDocTitle(stored.title);
+    setNewDocKey(stored.key);
+    setNewDocKeyEdited(Boolean(stored.key && stored.key !== slugifyDocumentKey(stored.title)));
+    setNewDocBody(stored.body);
+    setNewDocError(null);
+    setCreatingDoc(true);
+  }, [newDraftScope]);
+
+  // Persist unfinished new-document draft changes to account-scoped storage.
+  useEffect(() => {
+    if (!newDraftScope || !creatingDoc) return;
+    const hasContent = Boolean(newDocTitle.trim() || newDocKey.trim() || newDocBody.trim());
+    if (hasContent) {
+      saveStructuredDraft(newDocumentDraftStorageKey(newDraftScope), {
+        isNew: true,
+        key: newDocKey,
+        title: newDocTitle,
+        body: newDocBody,
+        baseRevisionId: null,
+      });
+    } else {
+      clearDraft(newDocumentDraftStorageKey(newDraftScope));
+    }
+  }, [creatingDoc, newDocBody, newDocKey, newDocTitle, newDraftScope]);
 
   useEffect(() => {
     setConfirmDeleteOpen(false);
@@ -390,33 +483,40 @@ export function ChatArtifactsPanel({
 
   // General documents on the conversation issue.
   // The server's `scope: "library"` query only includes agent-authored documents
-  // (`createdByAgentId != null || updatedByAgentId != null`), so human-authored
-  // conversation documents are tracked separately to avoid double-counting
-  // agent-authored documents in task stacks while still surfacing human-authored ones.
-  const { conversationExtraDocs, conversationHumanDocs } = useMemo<{
+  // matching the active scope (`projectId` or `agentId`, where agent attribution
+  // is `createdByAgentId ?? updatedByAgentId`). Track documents excluded by that
+  // server scope separately so Tasks view includes human-authored and
+  // other-agent conversation documents without double-counting in-scope docs.
+  const { conversationExtraDocs, conversationUnscopedDocs } = useMemo<{
     conversationExtraDocs: CompanyArtifact[];
-    conversationHumanDocs: CompanyArtifact[];
+    conversationUnscopedDocs: CompanyArtifact[];
   }>(() => {
     if (isFixture || !conversationIssue) {
-      return { conversationExtraDocs: [], conversationHumanDocs: [] };
+      return { conversationExtraDocs: [], conversationUnscopedDocs: [] };
     }
     const generalDocs = (conversationDocsQuery.data ?? []).filter(
       (doc) => !isArtifactReviewDocumentKey(doc.key) && !SYSTEM_DOC_KEYS.has(doc.key),
     );
     if (generalDocs.length === 0) {
-      return { conversationExtraDocs: [], conversationHumanDocs: [] };
+      return { conversationExtraDocs: [], conversationUnscopedDocs: [] };
     }
     const allArtifacts: CompanyArtifact[] = [];
-    const humanArtifacts: CompanyArtifact[] = [];
+    const unscopedArtifacts: CompanyArtifact[] = [];
     for (const doc of generalDocs) {
       const artifact = toConversationDocumentArtifact(conversationIssue, doc);
       allArtifacts.push(artifact);
-      if (!doc.createdByAgentId && !doc.updatedByAgentId) {
-        humanArtifacts.push(artifact);
+      const attributedAgentId = doc.createdByAgentId ?? doc.updatedByAgentId;
+      const includedInServerLibrary = Boolean(attributedAgentId) && (
+        projectId
+          ? conversationIssue.projectId === projectId
+          : attributedAgentId === agentId
+      );
+      if (!includedInServerLibrary) {
+        unscopedArtifacts.push(artifact);
       }
     }
-    return { conversationExtraDocs: allArtifacts, conversationHumanDocs: humanArtifacts };
-  }, [conversationDocsQuery.data, conversationIssue, isFixture]);
+    return { conversationExtraDocs: allArtifacts, conversationUnscopedDocs: unscopedArtifacts };
+  }, [agentId, conversationDocsQuery.data, conversationIssue, isFixture, projectId]);
 
   const serverArtifacts = useMemo(
     () => artifactsQuery.data?.pages.flatMap((page) => page.artifacts) ?? [],
@@ -446,16 +546,16 @@ export function ChatArtifactsPanel({
       if (fixture.groups && !query) return fixture.groups;
       return buildGroupsFromArtifacts(matching);
     }
-    if (conversationHumanDocs.length === 0) return serverGroups;
-    const matchingHumanDocs = filterFixtureArtifacts(conversationHumanDocs, "all", query);
-    if (matchingHumanDocs.length === 0) return serverGroups;
+    if (conversationUnscopedDocs.length === 0) return serverGroups;
+    const matchingUnscopedDocs = filterFixtureArtifacts(conversationUnscopedDocs, "all", query);
+    if (matchingUnscopedDocs.length === 0) return serverGroups;
     const conversationId = conversationIssue?.id;
     if (!conversationId) return serverGroups;
     const existingIndex = serverGroups.findIndex((g) => g.issue.id === conversationId);
     if (existingIndex >= 0) {
       const existing = serverGroups[existingIndex]!;
       const seen = new Set(existing.previewArtifacts.map(artifactIdentityKey));
-      const additions = matchingHumanDocs.filter((doc) => !seen.has(artifactIdentityKey(doc)));
+      const additions = matchingUnscopedDocs.filter((doc) => !seen.has(artifactIdentityKey(doc)));
       if (additions.length === 0) return serverGroups;
       const mergedPreview = sortByUpdatedAtDesc([...additions, ...existing.previewArtifacts]).slice(0, 3);
       const next = [...serverGroups];
@@ -467,9 +567,9 @@ export function ChatArtifactsPanel({
       };
       return next;
     }
-    const conversationGroups = buildGroupsFromArtifacts(matchingHumanDocs);
+    const conversationGroups = buildGroupsFromArtifacts(matchingUnscopedDocs);
     return sortByUpdatedAtDesc([...conversationGroups, ...serverGroups]);
-  }, [conversationHumanDocs, conversationIssue?.id, fixture, query, serverGroups]);
+  }, [conversationUnscopedDocs, conversationIssue?.id, fixture, query, serverGroups]);
 
   const fixtureArtifactsByGroupIssueId = useMemo(() => {
     if (!fixture) return undefined;
@@ -494,9 +594,12 @@ export function ChatArtifactsPanel({
     mutationFn: async (input: {
       issueId: string;
       key: string;
+      rawKey: string;
       title: string | null;
+      rawTitle: string;
       body: string;
       formSession: number;
+      draftScope: string | null;
     }) =>
       issuesApi.upsertDocument(input.issueId, input.key, {
         title: input.title,
@@ -505,6 +608,11 @@ export function ChatArtifactsPanel({
         baseRevisionId: null,
       }),
     onSuccess: async (created, input) => {
+      clearStoredNewDocumentDraft(input.draftScope, {
+        key: input.rawKey,
+        title: input.rawTitle,
+        body: input.body,
+      });
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: queryKeys.issues.documents(input.issueId) }),
         queryClient.invalidateQueries({ queryKey: ["artifacts", companyId] }),
@@ -589,19 +697,32 @@ export function ChatArtifactsPanel({
   const startNewDocument = useCallback(() => {
     createFormSessionRef.current += 1;
     setSelectedArtifact(null);
+    const stored = loadStoredNewDocumentDraft(newDraftScope);
+    if (stored) {
+      setNewDocTitle(stored.title);
+      setNewDocKey(stored.key);
+      setNewDocKeyEdited(Boolean(stored.key && stored.key !== slugifyDocumentKey(stored.title)));
+      setNewDocBody(stored.body);
+    } else {
+      setNewDocTitle("");
+      setNewDocKey("");
+      setNewDocKeyEdited(false);
+      setNewDocBody("");
+    }
+    setNewDocError(null);
+    setCreatingDoc(true);
+  }, [newDraftScope]);
+
+  const cancelNewDocument = useCallback(() => {
+    createFormSessionRef.current += 1;
+    clearStoredNewDocumentDraft(newDraftScope);
     setNewDocTitle("");
     setNewDocKey("");
     setNewDocKeyEdited(false);
     setNewDocBody("");
-    setNewDocError(null);
-    setCreatingDoc(true);
-  }, []);
-
-  const cancelNewDocument = useCallback(() => {
-    createFormSessionRef.current += 1;
     setCreatingDoc(false);
     setNewDocError(null);
-  }, []);
+  }, [newDraftScope]);
 
   const handleCreateDocumentSubmit = useCallback(
     (event: React.FormEvent) => {
@@ -617,12 +738,15 @@ export function ChatArtifactsPanel({
       createDocumentMutation.mutate({
         issueId: conversationIssue.id,
         key: normalizedKey,
+        rawKey: newDocKey,
         title: newDocTitle.trim() || null,
+        rawTitle: newDocTitle,
         body: newDocBody,
         formSession: createFormSessionRef.current,
+        draftScope: newDraftScope,
       });
     },
-    [conversationIssue, createDocumentMutation, newDocBody, newDocKey, newDocTitle],
+    [conversationIssue, createDocumentMutation, newDocBody, newDocKey, newDocTitle, newDraftScope],
   );
 
   const showBreadcrumbs = Boolean(selectedGroup || selectedArtifact || creatingDoc);
