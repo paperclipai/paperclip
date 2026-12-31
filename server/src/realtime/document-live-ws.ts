@@ -17,6 +17,7 @@ import type { DocumentLiveMember, DocumentLiveRoom } from "./document-live-room.
 import { authorizeUpgrade } from "./live-events-ws.js";
 
 const ACCESS_TTL_MS = 10_000;
+const ACCESS_ACTION = /access|archived|member|participant|permission|privacy|role|visibility/;
 const PING_INTERVAL_MS = 30_000;
 const MAX_BUFFERED_BYTES = 16 * 1024 * 1024;
 const MAX_QUEUED_MESSAGES = 500;
@@ -33,7 +34,6 @@ interface Connection {
   checkedAt: number;
   isStale: boolean;
   isAlive: boolean;
-  recheck: () => void;
 }
 
 function readTarget(url: string | undefined): { companyId: string; documentId: string } | null {
@@ -51,6 +51,12 @@ function isAbout(event: LiveEvent, documentId: string, ownerId: string): boolean
   const { entityId, details } = event.payload;
   if (event.type !== "activity.logged") return false;
   return entityId === ownerId || (details as { documentId?: unknown } | null | undefined)?.documentId === documentId;
+}
+
+function canChangeAccess(event: LiveEvent, ownerId: string): boolean {
+  if (event.type !== "activity.logged") return false;
+  const { entityId, action } = event.payload;
+  return entityId === ownerId || ACCESS_ACTION.test(String(action ?? ""));
 }
 
 export function setupDocumentLiveWebSocketServer(
@@ -81,7 +87,7 @@ export function setupDocumentLiveWebSocketServer(
     const { companyId, actor } = context;
     const userId = actor.userId ?? context.actorId;
     const connection: Connection = {
-      socket, access, member: null, checkedAt: Date.now(), isStale: false, isAlive: true, recheck: () => undefined,
+      socket, access, member: null, checkedAt: Date.now(), isStale: false, isAlive: true,
     };
     connections.set(socket, connection);
     startPinging();
@@ -117,16 +123,18 @@ export function setupDocumentLiveWebSocketServer(
     }
 
     const unsubscribe = subscribeCompanyLiveEvents(companyId, (event) => {
-      if (event.type === "activity.logged" && event.payload.entityId === access.owner.id) connection.isStale = true;
+      if (canChangeAccess(event, access.owner.id)) connection.isStale = true;
     });
 
-    let isChecking = false;
-    connection.recheck = () => {
-      if (isChecking || (!connection.isStale && Date.now() - connection.checkedAt < ACCESS_TTL_MS)) return;
-      isChecking = true;
-      connection.isStale = false;
-      void trackIdleWork(accessService.readAccess(companyId, documentId, actor))
-        .then((next) => {
+    let checking: Promise<void> | null = null;
+    let held: string[] = [];
+    let heldLength = 0;
+
+    const check = async () => {
+      try {
+        do {
+          connection.isStale = false;
+          const next = await accessService.readAccess(companyId, documentId, actor);
           connection.checkedAt = Date.now();
           if (!next) {
             socket.close(1008, "access ended");
@@ -134,24 +142,42 @@ export function setupDocumentLiveWebSocketServer(
           }
           connection.access = next;
           if (connection.member) room.setCanWrite(connection.member, next.canWrite);
-        })
-        .catch((error) => {
-          logger.warn({ err: error, documentId }, "could not check access to a live document");
-          socket.close(1011, "access check failed");
-        })
-        .finally(() => {
-          isChecking = false;
-        });
+        } while (connection.isStale);
+      } catch (error) {
+        logger.warn({ err: error, documentId }, "could not check access to a live document");
+        socket.close(1011, "access check failed");
+      } finally {
+        checking = null;
+        const texts = held;
+        held = [];
+        heldLength = 0;
+        for (const text of texts) transmit(text);
+      }
+    };
+
+    const ensureAccess = (): Promise<void> | null => {
+      if (!checking && (connection.isStale || Date.now() - connection.checkedAt >= ACCESS_TTL_MS)) {
+        checking = trackIdleWork(check());
+      }
+      return checking;
+    };
+
+    const transmit = (text: string) => {
+      if (socket.readyState === socket.OPEN) socket.send(text);
     };
 
     const send = (text: string) => {
       if (socket.readyState !== socket.OPEN) return;
-      if (socket.bufferedAmount > MAX_BUFFERED_BYTES) {
+      if (socket.bufferedAmount + heldLength > MAX_BUFFERED_BYTES) {
         socket.close(1013, "too slow");
         return;
       }
-      connection.recheck();
-      socket.send(text);
+      if (ensureAccess()) {
+        held.push(text);
+        heldLength += text.length;
+        return;
+      }
+      transmit(text);
     };
 
     const person = accessService.readPerson(userId);
@@ -231,9 +257,9 @@ export function setupDocumentLiveWebSocketServer(
         socket.close(1013, "too many messages");
         return;
       }
-      connection.recheck();
       queued += 1;
       queue = queue
+        .then(ensureAccess)
         .then(() => (socket.readyState === socket.OPEN ? handle(parsed.data) : undefined))
         .catch((error) => {
           logger.warn({ err: error, documentId }, "live document message failed");

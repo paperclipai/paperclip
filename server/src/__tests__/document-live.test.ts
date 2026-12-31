@@ -214,6 +214,40 @@ describe("the live document socket", () => {
     expect(await ann.closed).toBe(1008);
   });
 
+  it("takes and sends nothing after a permission change until access is checked again", async () => {
+    const id = randomUUID();
+    const [ann, ben] = [connect(id), connect(id)];
+    await ann.join();
+    await ann.waitFor("seed");
+    ann.send({ type: "seed", at: null, lineage: [], doc: { type: "doc" }, steps: [], clientIds: [], revisionId: randomUUID() });
+    await ann.waitFor("state");
+    await ben.join();
+    await ben.waitFor("state");
+
+    const checks: ((next: unknown) => void)[] = [];
+    access.readAccess.mockImplementation(() => new Promise((resolve) => checks.push(resolve)));
+    publishLiveEvent({ companyId, type: "activity.logged", payload: { entityId: randomUUID(), action: "record_database.permissions_updated" } });
+    ben.send({ type: "steps", version: 0, steps: [step], selection: null, isMerge: false });
+    await vi.waitFor(() => expect(checks).toHaveLength(1));
+    checks[0]!({ owner: { kind: "record", id: ownerId }, canWrite: false });
+    await ben.waitFor("rejected");
+    expect(ben.received.at(-1)).toMatchObject({ type: "rejected", reason: "read_only" });
+
+    ann.send({ type: "steps", version: 0, steps: [step], selection: null, isMerge: false });
+    await vi.waitFor(() => expect(checks).toHaveLength(2));
+    checks[1]!({ owner: { kind: "record", id: ownerId }, canWrite: true });
+    await ann.waitFor("ack");
+    publishLiveEvent({ companyId, type: "activity.logged", payload: { entityId: randomUUID(), action: "company_member.archived" } });
+    const before = ben.received.length;
+    ann.send({ type: "steps", version: 1, steps: [step], selection: null, isMerge: false });
+    await vi.waitFor(() => expect(checks).toHaveLength(3));
+    checks[2]!({ owner: { kind: "record", id: ownerId }, canWrite: true });
+    await vi.waitFor(() => expect(checks).toHaveLength(4));
+    checks[3]!(null);
+    expect(await ben.closed).toBe(1008);
+    expect(ben.received).toHaveLength(before);
+  });
+
   it("connects two windows, announces other saves and refuses broken messages", async () => {
     const id = randomUUID();
     const [ann, ben] = [connect(id), connect(id)];

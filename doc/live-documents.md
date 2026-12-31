@@ -9,8 +9,8 @@ memory between two saves.
 
 `/api/companies/:companyId/documents/:documentId/live` is a WebSocket. The
 server checks access to the company and to the task or record that owns the
-document. It checks again when that access can have changed, and at least every
-10 seconds while messages arrive. A person without write access receives the
+document. It checks again after a change of members or permissions, and at least
+every 10 seconds while messages arrive. Messages wait until the check is done. A person without write access receives the
 text but cannot send steps.
 
 Each open document has one room in the server process. The room does not read
