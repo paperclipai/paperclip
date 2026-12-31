@@ -85,7 +85,7 @@ describe("HTTP failure log actor and refusal fields", () => {
     app.use(
       createHttpLogger(pino({ redact: [...HTTP_LOG_REDACT_PATHS] }, stream)),
     );
-    app.post("/api/companies/:companyId/secrets", (req, _res, next) => {
+    app.post("/api/companies/:companyId/voice-sessions", (req, _res, next) => {
       recordVerifiedHttpCaller(req, {
         type: "board",
         source: "session",
@@ -93,20 +93,56 @@ describe("HTTP failure log actor and refusal fields", () => {
         userId: "user-1",
       });
       next(
-        new HttpError(400, `Invalid secret value ${canary}`, {
-          code: "invalid_secret",
+        new HttpError(400, `Invalid voice session ${canary}`, {
+          code: "invalid_voice_session",
         }),
       );
     });
     app.use(errorHandler);
 
     const response = await request(app).post(
-      "/api/companies/company-1/secrets",
+      "/api/companies/company-1/voice-sessions",
     );
 
     expect(response.status).toBe(400);
     expect(chunks.join("")).not.toContain(canary);
     const line = failureLine(chunks);
     expect(line.refusal).toBeUndefined();
+  });
+  it("logs the verified board caller without session details", async () => {
+    const { chunks, stream } = captureLogs();
+    const app = express();
+    app.use(
+      createHttpLogger(pino({ redact: [...HTTP_LOG_REDACT_PATHS] }, stream)),
+    );
+    app.post("/api/companies/:companyId/goals", (req, _res, next) => {
+      (req as any).actor = {
+        type: "board",
+        source: "session",
+        userId: "user-9",
+        sessionId: "session-canary",
+        userEmail: "board-user@example.com",
+        runId: "unverified-run-header",
+      };
+      next(
+        new HttpError(403, "Board user is not a member of this company", {
+          code: "company_membership_required",
+        }),
+      );
+    });
+    app.use(errorHandler);
+    const response = await request(app).post(
+      "/api/companies/company-1/goals",
+    );
+    expect(response.status).toBe(403);
+    const line = failureLine(chunks);
+    expect(line.actor).toEqual({
+      type: "board",
+      source: "session",
+      userId: "user-9",
+    });
+    expect(chunks.join("")).not.toContain("session-canary");
+    expect(chunks.join("")).not.toContain("board-user@example.com");
+    expect(chunks.join("")).not.toContain("unverified-run-header");
   });
 });
