@@ -334,6 +334,10 @@ const support = await getEmbeddedPostgresTestSupport();
       bindingRevision: 3,
       workspace: { id: f.workspaceId },
       pendingSelection: { requestKey: "stale-choice", expectedBindingRevision: 2, intent: { selection: { kind: "task_directory" } } },
+      pendingSelectionStale: {
+        code: "pending_workspace_selection_stale", recoverable: true, action: "select_workspace",
+        expectedBindingRevision: 3, requestKey: "stale-choice",
+      },
     });
     await expect(svc.selectTaskWorkspace(request)).rejects.toMatchObject({
       status: 409, code: "pending_workspace_selection_stale",

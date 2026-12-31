@@ -1576,19 +1576,36 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     deps.getAgent.mockResolvedValue(f.agent);
     const queue = createHeartbeatQueue(db, deps);
 
-    expect(await queue.claimQueuedRun(next)).toBeNull();
+    // Exercise the real dispatch path (claim + startClaimedRun), not just the
+    // claim: a claim-only check cannot prove executeRun stays uncalled.
+    expect(await queue.startNextQueuedRunForAgent(f.agent.id)).toEqual([]);
     expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, next.id)))[0])
       .toMatchObject({ status: "queued", startedAt: null, errorCode: null });
     expect(deps.executeRun).not.toHaveBeenCalled();
     expect((await db.select().from(issues).where(eq(issues.id, f.issue.id)))[0])
       .toMatchObject({ workspaceBindingRevision: 2, workspacePendingSelection: { requestKey, expectedBindingRevision: 1 } });
+    // The held run must say why it is queued and how to confirm, not just "Queued".
+    expect(await executionProjectionForRun(db, f.company.id, next.id)).toMatchObject({
+      phase: "queued",
+      cause: "pending_workspace_selection_stale",
+      label: "Workspace selection needs confirmation",
+      pendingWorkspaceSelectionStale: {
+        code: "pending_workspace_selection_stale", recoverable: true, action: "select_workspace",
+        expectedBindingRevision: 2, requestKey,
+      },
+    });
+    expect((await executionProjectionForRun(db, f.company.id, next.id))?.nextAction)
+      .toContain("select_workspace");
 
     expect(await workspaces.selectTaskWorkspace({
       companyId: f.company.id, issueId: f.issue.id, actor,
       selection: { kind: "task_directory" }, expectedBindingRevision: 2, requestKey,
     })).toMatchObject({ kind: "scheduled", bindingRevision: 3 });
-    expect(await queue.claimQueuedRun(next)).toMatchObject({ id: next.id, status: "running" });
-    expect(await queue.claimQueuedRun(next)).toBeNull();
+    expect(await queue.startNextQueuedRunForAgent(f.agent.id))
+      .toEqual([expect.objectContaining({ id: next.id, status: "running" })]);
+    expect(deps.executeRun).toHaveBeenCalledExactlyOnceWith(next.id);
+    expect(await queue.startNextQueuedRunForAgent(f.agent.id)).toEqual([]);
+    expect(deps.executeRun).toHaveBeenCalledExactlyOnceWith(next.id);
   });
 
   async function reassignedPredecessorFixture(previousStatus = "cancelled") {

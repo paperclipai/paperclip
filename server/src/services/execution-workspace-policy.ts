@@ -1,5 +1,6 @@
 import type {
   ExecutionWorkspaceMode,
+  PendingWorkspaceSelectionStale,
   ExecutionWorkspaceStrategy,
   IssueExecutionWorkspaceSettings,
   ProjectExecutionWorkspaceDefaultMode,
@@ -580,6 +581,21 @@ export class PendingWorkspaceSelectionStaleError extends HttpError {
     this.expectedBindingRevision = options.expectedBindingRevision;
     this.requestKey = options.requestKey ?? null;
   }
+}
+
+/** Stale-selection details for read surfaces, or null when the pending selection can still apply. */
+export function pendingWorkspaceSelectionStaleDetails(
+  pending: { requestKey?: string | null; expectedBindingRevision: number } | null | undefined,
+  workspaceBindingRevision: number,
+): PendingWorkspaceSelectionStale | null {
+  if (!pending || pending.expectedBindingRevision === workspaceBindingRevision) return null;
+  return {
+    code: PENDING_WORKSPACE_SELECTION_STALE_CODE,
+    recoverable: true,
+    action: "select_workspace",
+    expectedBindingRevision: workspaceBindingRevision,
+    requestKey: pending.requestKey ?? null,
+  };
 }
 
 export function findPendingWorkspaceSelectionStaleError(

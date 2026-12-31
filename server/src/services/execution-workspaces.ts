@@ -40,7 +40,7 @@ import { readGitCacheRestoration, restoreGitCacheBase, recoverGitCacheExpiration
 
 export const GIT_RESTORE_POINT_EXPIRED_WARNING = "The saved state of this workspace expired, so it was reopened as a fresh workspace on its branch. Unpushed and uncommitted work from before it was cleaned up is no longer available.";
 import { parseObject } from "../adapters/utils.js";
-import { PendingTaskWorkspaceRecoveryHoldError, PendingWorkspaceSelectionStaleError } from "./execution-workspace-policy.js";
+import { PendingTaskWorkspaceRecoveryHoldError, PendingWorkspaceSelectionStaleError, pendingWorkspaceSelectionStaleDetails } from "./execution-workspace-policy.js";
 import {
   hasPendingTaskWorkspaceRecovery,
   inspectPendingTaskWorkspaceSelectionHold,
@@ -1747,7 +1747,9 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     if (task.executionWorkspaceId && !workspace) throw notFound("Workspace is unavailable or inaccessible");
     if (workspace) await assertExecutionWorkspaceRecordAccess(db, actor, companyId, workspace.id);
     return { issueId: task.id, bindingRevision: task.workspaceBindingRevision, selection: task.workspaceSelection,
-      pendingSelection: task.workspacePendingSelection, workspace: workspace ? toExecutionWorkspace(workspace) : null };
+      pendingSelection: task.workspacePendingSelection,
+      pendingSelectionStale: pendingWorkspaceSelectionStaleDetails(task.workspacePendingSelection, task.workspaceBindingRevision),
+      workspace: workspace ? toExecutionWorkspace(workspace) : null };
   }
 
   async function selectTaskWorkspace(input: { companyId: string; issueId: string; actor: AuthorizationActor;

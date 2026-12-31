@@ -44,6 +44,20 @@ export interface ExecutionAgentQueue {
   queuedCount: number;
 }
 
+/**
+ * A pending workspace selection whose binding revision moved on. Queued runs
+ * stay queued until the same request confirms it via `select_workspace`
+ * against `expectedBindingRevision`; surfaces must show this, not bare Queued.
+ */
+export interface PendingWorkspaceSelectionStale {
+  code: "pending_workspace_selection_stale";
+  recoverable: true;
+  action: "select_workspace";
+  /** Current binding revision to confirm against. */
+  expectedBindingRevision: number;
+  requestKey: string | null;
+}
+
 /** Presentation of existing execution records, not a second task status machine. */
 export interface ExecutionProjection {
   /** The board can Stop this run now: any queued or running run, or a failed native run whose retry is still pending. */
@@ -78,6 +92,8 @@ export interface ExecutionProjection {
   pickupExpiredFor?: "openai_dot" | "grok_bot" | "claude_duet" | "muse";
   /** Set when phase is "queued" because the agent's concurrency limit is full (cause "agent_at_capacity"). */
   agentQueue?: ExecutionAgentQueue | null;
+  /** Set when phase is "queued" behind a stale pending workspace selection. */
+  pendingWorkspaceSelectionStale?: PendingWorkspaceSelectionStale | null;
 }
 
 /** These incidents require an explicit reconciliation, never a generic Retry. */

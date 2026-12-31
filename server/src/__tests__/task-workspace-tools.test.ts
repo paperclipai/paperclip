@@ -49,6 +49,15 @@ describe("task workspace semantic transport", () => {
     expect(fetcher).toHaveBeenCalledTimes(1);
     expect(fetcher.mock.calls[0]).toEqual(["https://paperclip.example/api/issues/task/workspace", expect.objectContaining({ method: "PUT", body: JSON.stringify({ selection: { kind: "task_directory" }, expectedBindingRevision: 3, requestKey: "move-1" }) })]);
   });
+  it("surfaces a stale pending selection and its confirmation action on get_workspace", async () => {
+    const pendingSelectionStale = { code: "pending_workspace_selection_stale", recoverable: true,
+      action: "select_workspace", expectedBindingRevision: 3, requestKey: "stale-choice" };
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ issueId: "task", bindingRevision: 3,
+      selection: null, pendingSelection: { requestKey: "stale-choice" }, pendingSelectionStale,
+      workspace: null, repositories: [], capabilities: {}, fileLocations: {} })));
+    await expect(callTaskWorkspaceTool({ ...base, name: "get_workspace", arguments: {} }))
+      .resolves.toMatchObject({ pendingSelectionStale });
+  });
   it("prepares a repository without creating a project or choosing a host path", async () => {
     const fetcher = vi.fn(async () => Response.json({ kind: "requires_next_admission" }));
     vi.stubGlobal("fetch", fetcher);

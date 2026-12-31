@@ -136,7 +136,8 @@ export async function callTaskWorkspaceTool(input: { name: string; arguments: Re
     const workspace = result.workspace;
     const prefix = workspace ? await pagePrefix : null;
     return { issueId: result.issueId, bindingRevision: result.bindingRevision, selection: result.selection,
-      pendingSelection: result.pendingSelection, cwd: input.workspaceRoot ?? null,
+      pendingSelection: result.pendingSelection, pendingSelectionStale: result.pendingSelectionStale ?? null,
+      cwd: input.workspaceRoot ?? null,
       workspace: workspace ? { id: workspace.id, projectId: workspace.projectId, mode: workspace.mode, status: workspace.status,
         ...workspaceHref(prefix, workspace.id) } : null,
       repositories: (result.repositories ?? []).map(repositoryView),
