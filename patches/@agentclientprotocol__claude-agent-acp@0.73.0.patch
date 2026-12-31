@@ -1,5 +1,5 @@
 diff --git a/dist/acp-agent.js b/dist/acp-agent.js
-index 0214a50..4648e38 100644
+index 0214a509eb5e7b777a69e4e34637941c275d27b1..4ae03cf88dbe51f46a31eb34d861770ed3982b51 100644
 --- a/dist/acp-agent.js
 +++ b/dist/acp-agent.js
 @@ -125,6 +125,10 @@ function parseAsyncTaskStopRequest(value) {
@@ -96,7 +96,7 @@ index 0214a50..4648e38 100644
              }
              return false;
          };
-@@ -2490,11 +2536,87 @@ export class ClaudeAcpAgent {
+@@ -2490,19 +2536,98 @@ export class ClaudeAcpAgent {
                                  break;
                              }
                              case "hook_started":
@@ -186,15 +186,18 @@ index 0214a50..4648e38 100644
                                  await asyncTasks.taskProgress({
                                      task_id: message.task_id,
                                      description: message.description,
-@@ -2503,6 +2625,7 @@ export class ClaudeAcpAgent {
+                                     summary: message.summary,
+                                     last_tool_name: message.last_tool_name,
                                      usage: message.usage,
++                                    // Paperclip: phases and per-agent rows of a background workflow.
++                                    workflow_progress: message.workflow_progress,
                                  });
                                  break;
 +                            }
                              case "task_started":
                                  // For subagent tasks `task_id` is the subagent's agent id (the
                                  // SDK keys its task registry by agent id) and `tool_use_id` is
-@@ -2526,6 +2649,13 @@ export class ClaudeAcpAgent {
+@@ -2526,6 +2651,13 @@ export class ClaudeAcpAgent {
                                      parentToolUseId: message.tool_use_id,
                                      isSubagent: !!message.subagent_type,
                                  });
@@ -208,7 +211,7 @@ index 0214a50..4648e38 100644
                                  await subagents.taskStarted({
                                      taskId: message.task_id,
                                      toolUseId: message.tool_use_id,
-@@ -2550,6 +2680,7 @@ export class ClaudeAcpAgent {
+@@ -2550,6 +2682,7 @@ export class ClaudeAcpAgent {
                              case "task_notification":
                                  // The task settled — no further tool calls can originate
                                  // from it, so its registry entry can be dropped.
@@ -216,7 +219,7 @@ index 0214a50..4648e38 100644
                                  await subagents.finishTask(message.task_id, message.status, sendUpdate, message.tool_use_id);
                                  await asyncTasks.taskNotification({
                                      task_id: message.task_id,
-@@ -2560,6 +2691,7 @@ export class ClaudeAcpAgent {
+@@ -2560,6 +2693,7 @@ export class ClaudeAcpAgent {
                                  if (message.tool_use_id)
                                      subagents.discardPending(message.tool_use_id);
                                  session.liveBackgroundTasks.delete(message.task_id);
@@ -224,7 +227,7 @@ index 0214a50..4648e38 100644
                                  break;
                              case "task_updated":
                                  await asyncTasks.taskUpdated(message.task_id, message.patch);
-@@ -2571,8 +2703,10 @@ export class ClaudeAcpAgent {
+@@ -2571,8 +2705,10 @@ export class ClaudeAcpAgent {
                                  if (message.patch.status === "completed" ||
                                      message.patch.status === "failed" ||
                                      message.patch.status === "killed") {
@@ -235,7 +238,7 @@ index 0214a50..4648e38 100644
                                  }
                                  break;
                              case "worker_shutting_down":
-@@ -2794,7 +2928,9 @@ export class ClaudeAcpAgent {
+@@ -2794,7 +2930,9 @@ export class ClaudeAcpAgent {
                                      session.pendingGoalUpdate = undefined;
                                      const goalCommandFailed = message.is_error ||
                                          message.stop_reason === "refusal" ||
@@ -246,7 +249,7 @@ index 0214a50..4648e38 100644
                                      if (goalCommandFailed) {
                                          await this.publishGoal(params.sessionId, pendingGoalUpdate.previous ?? null);
                                      }
-@@ -2922,9 +3058,19 @@ export class ClaudeAcpAgent {
+@@ -2922,9 +3060,19 @@ export class ClaudeAcpAgent {
                                              amount: message.total_cost_usd,
                                              currency: "USD",
                                          },
@@ -269,7 +272,7 @@ index 0214a50..4648e38 100644
                                      },
                                  });
                              }
-@@ -2953,6 +3099,17 @@ export class ClaudeAcpAgent {
+@@ -2953,6 +3101,17 @@ export class ClaudeAcpAgent {
                              // failActive a live turn (the held one, or the user's next
                              // prompt) whose own result recorded a different outcome.
                              if (isAutonomousResult) {
@@ -287,7 +290,7 @@ index 0214a50..4648e38 100644
                                  settleDeferredIfDrained();
                                  // With no turn in flight OR QUEUED (also after the settle
                                  // above), the stretch holds only autonomous prose — close
-@@ -3081,7 +3238,7 @@ export class ClaudeAcpAgent {
+@@ -3081,7 +3240,7 @@ export class ClaudeAcpAgent {
                              }
                              switch (message.subtype) {
                                  case "success": {
@@ -296,7 +299,7 @@ index 0214a50..4648e38 100644
                                          await failActiveWithSessionFailure("auth_required", RequestError.authRequired(), message.result);
                                          break;
                                      }
-@@ -3327,6 +3484,22 @@ export class ClaudeAcpAgent {
+@@ -3327,6 +3486,22 @@ export class ClaudeAcpAgent {
                          // Done before the `cancelled` guard so a turn enqueued after a cancel
                          // is still promoted — activateTurn() clears the flag. The turn's own
                          // echo is then dropped from the feed (the client already shows it).
@@ -319,7 +322,7 @@ index 0214a50..4648e38 100644
                          if (message.type === "user" && "uuid" in message && message.uuid) {
                              if (session.pendingGoalUpdate?.commandUuid === message.uuid) {
                                  session.pendingGoalUpdate.started = true;
-@@ -3398,7 +3571,9 @@ export class ClaudeAcpAgent {
+@@ -3398,7 +3573,9 @@ export class ClaudeAcpAgent {
                                      // being activated — clearing would forget them and let its
                                      // result re-emit the answer.
                                      activateTurn(queued);
@@ -329,7 +332,7 @@ index 0214a50..4648e38 100644
                                  break;
                              }
                              if ("isReplay" in message && message.isReplay) {
-@@ -3407,7 +3582,8 @@ export class ClaudeAcpAgent {
+@@ -3407,7 +3584,8 @@ export class ClaudeAcpAgent {
                                  // lane tells "the answer is still ahead" from "the turn is over"
                                  // (see Turn.steeredEchoes).
                                  if (isSteering(session.activeTurn)) {
@@ -339,7 +342,7 @@ index 0214a50..4648e38 100644
                                  }
                                  // Unrelated replay (e.g. the echo of an already-settled turn).
                                  break;
-@@ -4506,6 +4682,53 @@ export class ClaudeAcpAgent {
+@@ -4506,6 +4684,53 @@ export class ClaudeAcpAgent {
       *  `$/cancel_request`, and our local abort race settles even if the client
       *  ignores it. A `cancelled` outcome, request rejection, and local abort all
       *  surface the same "Tool use aborted" the callers already expect. */
@@ -393,7 +396,7 @@ index 0214a50..4648e38 100644
      async requestPermissionFromClient(params, toolName, signal, parentToolUseId, ownerSessionId = params.sessionId) {
          if (signal.aborted)
              throw new Error("Tool use aborted");
-@@ -5311,14 +5534,24 @@ export class ClaudeAcpAgent {
+@@ -5311,14 +5536,24 @@ export class ClaudeAcpAgent {
              settingSources: ["user", "project", "local"],
              ...(thinking !== undefined && { thinking }),
              ...userProvidedOptions,
@@ -419,7 +422,7 @@ index 0214a50..4648e38 100644
                  ...mcpServers,
                  ...(fileChangeAuditSupport
                      ? { [FILE_CHANGE_AUDIT_SERVER_NAME]: fileChangeAuditSupport.mcpServer }
-@@ -5329,6 +5562,16 @@ export class ClaudeAcpAgent {
+@@ -5329,6 +5564,16 @@ export class ClaudeAcpAgent {
              allowDangerouslySkipPermissions: ALLOW_BYPASS,
              permissionMode: initialPermissionMode,
              canUseTool: this.canUseTool(sessionId),
@@ -436,8 +439,57 @@ index 0214a50..4648e38 100644
              // Forward MCP elicitation requests onto ACP elicitation. Only attached
              // when the client advertised support, so non-supporting clients keep the
              // SDK's default (auto-decline) behavior. (AskUserQuestion is handled in
+diff --git a/dist/async-tasks.js b/dist/async-tasks.js
+index 284ecf2573ee2590c8ed61cdcc9b3a0ce6284bc4..bfb82aad0c49ce9b6c2510dc2075600bca1bcee5 100644
+--- a/dist/async-tasks.js
++++ b/dist/async-tasks.js
+@@ -128,6 +128,7 @@ export class AsyncTaskRuntime {
+             ...(lastToolName ? { lastToolName } : {}),
+             ...(usage ? { usage } : {}),
+             ...(outputChanged && task.outputFilePath ? { outputFilePath: task.outputFilePath } : {}),
++            ...paperclipWorkflowMeta(task, message.workflow_progress),
+         });
+     }
+     async taskNotification(taskOrId, legacyStatus, legacySummary, legacyOutputFilePath) {
+@@ -431,6 +432,36 @@ export class AsyncTaskRuntime {
+         });
+     }
+ }
++/**
++ * Paperclip patch: the SDK sends a full snapshot of a workflow's phases and
++ * agents on every `task_progress`, in a field its types omit. Forward the
++ * display fields only: prompts and results stay out of the ACP stream.
++ */
++function paperclipWorkflowMeta(task, progress) {
++    if (task.taskType !== "workflow" || !Array.isArray(progress))
++        return {};
++    const pick = (entry, keys) => Object.fromEntries(keys.flatMap((key) => {
++        const value = entry[key];
++        if (typeof value === "string")
++            return [[key, value.slice(0, 400)]];
++        return typeof value === "number" && Number.isFinite(value) ? [[key, value]] : [];
++    }));
++    const entries = progress.filter(isRecord).slice(0, 2048);
++    return {
++        _meta: {
++            paperclipWorkflow: {
++                version: 1,
++                name: task.name.slice(0, 400),
++                ...(task.toolCallId ? { toolCallId: task.toolCallId } : {}),
++                phases: entries.filter((entry) => entry.type === "workflow_phase")
++                    .map((entry) => pick(entry, ["index", "title"])),
++                agents: entries.filter((entry) => entry.type === "workflow_agent")
++                    .map((entry) => pick(entry, ["index", "label", "phaseIndex", "model", "state", "startedAt",
++                    "durationMs", "tokens", "toolCalls", "lastToolName", "lastToolSummary", "error"])),
++            },
++        },
++    };
++}
+ /** Recovers background Bash lifecycle data exposed only on its tool result. */
+ export function backgroundBashTaskFromToolResult(content, toolUseResult, toolUses) {
+     if (!Array.isArray(content))
 diff --git a/dist/settings.js b/dist/settings.js
-index fff1f03..2d98307 100644
+index fff1f038c7233faac01575765b16ca47d52cf3e6..2d98307133ee2b3ac39589a5aabad56a7b99db4f 100644
 --- a/dist/settings.js
 +++ b/dist/settings.js
 @@ -88,6 +88,12 @@ export class SettingsManager {
