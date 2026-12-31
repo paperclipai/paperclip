@@ -255,14 +255,16 @@ export async function tryServeAttachmentThumbnail(options: {
         res.removeHeader("ETag");
       }
       if (!req.headers.range) {
-        const disposition = isInlineAttachmentContentType(err.contentType)
-          ? "inline"
-          : "attachment";
+        const inlineSafe = isInlineAttachmentContentType(err.contentType);
+        const disposition = inlineSafe ? "inline" : "attachment";
         setAttachmentDisposition(res, attachment.originalFilename, disposition);
         res.setHeader("Content-Type", err.contentType);
         res.setHeader("Content-Length", String(err.body.byteLength));
         res.setHeader("Cache-Control", "private, max-age=60");
         res.setHeader("X-Content-Type-Options", "nosniff");
+        if (!inlineSafe) {
+          res.setHeader("Content-Security-Policy", "sandbox; default-src 'none'");
+        }
         if (req.method === "HEAD") {
           res.end();
         } else {

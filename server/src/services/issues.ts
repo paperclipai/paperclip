@@ -16210,6 +16210,17 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
       };
     },
 
+    countPostedComments: async (companyId: string, issueId: string) => {
+      const [row] = await db.select({ count: sql<number>`count(*)::int` })
+        .from(issueComments)
+        .where(and(
+          eq(issueComments.companyId, companyId),
+          eq(issueComments.issueId, issueId),
+          isNull(issueComments.deletedAt),
+        ));
+      return row!.count;
+    },
+
     getCommentCursor: async (issueId: string) => {
       const [latest, countRow] = await Promise.all([
         db

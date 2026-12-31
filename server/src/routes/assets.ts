@@ -37,6 +37,7 @@ import {
   MAX_ATTACHMENT_BYTES,
   MAX_SVG_SANITIZATION_BYTES,
   MAX_THUMBNAIL_SOURCE_BYTES,
+  normalizeUploadAttachmentContentType,
 } from "../attachment-types.js";
 import { HttpError } from "../errors.js";
 import type { RecordUploadSpoolLease } from "../services/record-upload-spool-limiter.js";
@@ -211,7 +212,13 @@ export function assetRoutes(db: Db, storage: StorageService) {
         res.status(400).json({ error: "Invalid profile image namespace; expected 'profiles/<userId>'" });
         return;
       }
-      const contentType = (file.mimetype || "").toLowerCase();
+      const contentType = normalizeUploadAttachmentContentType({
+        contentType: file.mimetype,
+        originalFilename: file.originalname,
+        inferCommonExtensions: true,
+        isAllowedContentType: (candidate) =>
+          candidate === SVG_CONTENT_TYPE || isAllowedContentType(candidate),
+      });
       if (contentType !== SVG_CONTENT_TYPE && !isAllowedContentType(contentType)) {
         res.status(422).json({ error: `Unsupported file type: ${contentType || "unknown"}` });
         return;
