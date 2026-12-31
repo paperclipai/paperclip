@@ -1081,12 +1081,13 @@ export async function recoveryProcessMayBeAlive(input: {
 async function signalVerifiedRecoveryProcess(
   input: { pid: number; startedAt: string },
   signal: NodeJS.Signals,
+  wholeGroup = false,
 ): Promise<boolean> {
   // Signal only the proven same process (start time within the shared
   // precision window), never an ambiguous or reused PID.
   if ((await proveRecoveryProcess(input)).verdict !== "alive") return false;
   try {
-    return process.kill(input.pid, signal);
+    return process.kill(wholeGroup ? -input.pid : input.pid, signal);
   } catch {
     return false;
   }
@@ -7132,12 +7133,19 @@ async function stopRunnerOfRefusedWarmTransition(input: {
 }): Promise<void> {
   const claim = input.restartRecovery;
   if (claim?.kind !== "reattach_existing_runner" || claim.runId !== input.execution.binding.runId
-    || input.runnerExecutionTarget?.kind === "remote"
-    || (await proveRecoveryProcess(claim.process)).verdict !== "alive") return;
+    || input.runnerExecutionTarget?.kind === "remote") return;
   const { pid, processGroupId } = claim.process;
-  const stopped = await terminateLocalService({ pid, processGroupId: processGroupId === pid ? pid : null })
-    .then(() => true, () => false);
-  await input.onLog?.("stderr", `[paperclip-runner] ${stopped ? "Stopped" : "Could not stop"} the runner ${pid}: the server stopped before the runner had moved to this run.\n`);
+  const ownsGroup = process.platform !== "win32" && processGroupId === pid;
+  let stopped = false;
+  for (const signal of ["SIGTERM", "SIGKILL"] as const) {
+    if (!await signalVerifiedRecoveryProcess(claim.process, signal, ownsGroup)) break;
+    const deadline = Date.now() + 2_000;
+    while (!(stopped = !await recoveryProcessMayBeAlive(claim.process)) && Date.now() < deadline) await delay(100);
+    if (stopped) break;
+  }
+  if (!stopped && (await proveRecoveryProcess(claim.process)).verdict !== "alive") return;
+  await input.onLog?.("stderr", `[paperclip-runner] ${stopped ? "Stopped" : "Could not stop"} the runner ${pid}: the server stopped before the runner had moved to this run.\n`)
+    .catch(() => undefined);
 }
 
 /** Forward receipts select a protocol boundary, never a process owner. */
@@ -8799,7 +8807,9 @@ async function migrateRunnerdStateRoot(input: {
       try {
         return await verifyWarmTransitionRestart(input);
       } catch (error) {
-        await stopRunnerOfRefusedWarmTransition(input);
+        if (error instanceof Error && error.message === "native_runner_warm_transition_recovery_unproven") {
+          await stopRunnerOfRefusedWarmTransition(input);
+        }
         throw error;
       }
     }

@@ -1,6 +1,7 @@
 import type { NativeSession } from "../../vendor/paperclip-runner/index.js";
 
 const attachments = new Map<string, Set<Promise<void>>>();
+const listenerAttachments = new Set<Promise<void>>();
 const trackedSessions = new WeakSet<NativeSession>();
 let closedForShutdown = false;
 
@@ -16,15 +17,20 @@ export function trackNativeRunAttachments(session: NativeSession, options: { nee
     const { runId } = input.identity;
     const running = attachments.get(runId) ?? new Set();
     attachments.set(runId, running.add(attachment));
+    if (options.needsServerListener) listenerAttachments.add(attachment);
     try { await attachment; } finally {
       running.delete(attachment);
+      listenerAttachments.delete(attachment);
       if (running.size === 0) attachments.delete(runId);
     }
   };
 }
 
-export async function settleNativeRunAttachments(timeoutMs: number, runId?: string): Promise<boolean> {
-  const pending = () => runId === undefined ? [...attachments.values()].flatMap(running => [...running]) : [...attachments.get(runId) ?? []];
+export function settleNativeRunAttachments(timeoutMs: number, runId: string): Promise<boolean> {
+  return settle(timeoutMs, () => [...attachments.get(runId) ?? []]);
+}
+
+async function settle(timeoutMs: number, pending: () => Promise<void>[]): Promise<boolean> {
   if (pending().length === 0) return true;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let expired = false;
@@ -39,12 +45,13 @@ export async function settleNativeRunAttachments(timeoutMs: number, runId?: stri
 
 export async function closeNativeRunAttachmentsForShutdown(timeoutMs: number): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
-  while (await settleNativeRunAttachments(Math.max(0, deadline - Date.now())) && attachments.size > 0);
+  while (await settle(Math.max(0, deadline - Date.now()), () => [...listenerAttachments]) && listenerAttachments.size > 0);
   closedForShutdown = true;
-  return attachments.size === 0;
+  return listenerAttachments.size === 0;
 }
 
 export function resetNativeRunAttachmentsForTests(): void {
   attachments.clear();
+  listenerAttachments.clear();
   closedForShutdown = false;
 }

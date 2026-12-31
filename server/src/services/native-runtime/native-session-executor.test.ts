@@ -24387,24 +24387,28 @@ describe("runnerd provider runtime wiring", () => {
   });
 
   it.each([
-    ["stops", "the recorded runner", 0],
-    ["leaves alone", "a later process with the runner's PID", -3_600_000],
-  ] as const)("%s %s when the server stopped before the runner had moved to the run", async (outcome, _process, startOffsetMs) => {
-    const current = scopedNativeExecution(`halfway-attachment-${startOffsetMs}`);
+    ["stops", "the recorded runner", 0, ""],
+    ["stops", "a recorded runner that ignores SIGTERM", 0, "process.on('SIGTERM', () => {});"],
+    ["leaves alone", "a later process with the runner's PID", -3_600_000, ""],
+  ] as const)("%s %s when the server stopped before the runner had moved to the run", async (outcome, _process, startOffsetMs, onTerm) => {
+    const current = scopedNativeExecution(`halfway-attachment-${startOffsetMs}-${onTerm.length}`);
     const identity = { runId: "previous-run", normalizedSessionId: current.session.normalizedSessionId!,
       runnerInstanceId: "halfway-runner", environmentLeaseId: "halfway-lease", turnId: "previous-turn", itemId: "previous-item" };
     const root = await initializeScopedRunnerRoot(current, identity.runnerInstanceId);
     await mkdir(join(root, "control-plane"), { recursive: true });
     await writeFile(join(root, "control-plane", "control-plane-state.json"), JSON.stringify({ ...durableControlPlaneState(identity),
       schema: "paperclip.runner.durable.control-plane-state.warm-transition.v1", warmTransition: { receipt: {} } }));
-    const runner = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
+    const runner = spawn(process.execPath, ["-e", `${onTerm} setInterval(() => {}, 1000); console.log("ready")`],
+      { detached: true, stdio: ["ignore", "pipe", "ignore"] });
     const exited = new Promise<void>(resolve => runner.once("exit", () => resolve()));
     try {
+      await new Promise<void>(resolve => runner.stdout!.once("data", () => resolve()));
       const startedAt = new Date((await observedProcessStartedAt(runner.pid!))! + startOffsetMs).toISOString();
       await expect(migrateRunnerdStateRootForExecution({ db: leaseDb(current), execution: current, allowVerifiedBackup: true,
         allowLocalRecovery: true, restartRecovery: { kind: "reattach_existing_runner", runId: current.binding.runId,
           leaseOwner: "controller", controllerGeneration: 2, providerAttempt: 1, restartKind: "hard", recoveryRequestId: null,
           process: { pid: runner.pid!, processGroupId: runner.pid!, startedAt } },
+        onLog: async () => { throw new Error("run log unavailable"); },
       })).rejects.toThrow("native_runner_warm_transition_recovery_unproven");
       if (outcome === "stops") await exited;
       else expect(runner.exitCode ?? runner.signalCode).toBeNull();

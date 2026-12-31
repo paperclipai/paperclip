@@ -568,13 +568,15 @@ that classification finishes.
 - A warm session gives each following run its own turn and item IDs. Reattachment
   reads them from the saved authority of that run, for local and remote runners.
 - A warm local runner reconnects through the HTTP listener when it moves to its
-  next run. Shutdown closes run admission, waits up to 8 seconds for moves in
-  progress, and then closes the listener. The gate for new moves closes in the same
-  step that finds none in progress, so a move cannot start without the listener. A run that has not started its move by
-  then starts it on the next server or continues in a fresh run.
+  next run. Shutdown closes run admission, waits up to 8 seconds for local moves
+  in progress, and then closes the listener. The gate for new local moves closes
+  in the same step that finds none in progress, so a move cannot start without the
+  listener. A run that has not started its move by then starts it on the next
+  server or continues in a fresh run.
 - After a hard kill in the middle of such a move, the next server cannot adopt
   the runner. The run has no turn yet. Paperclip stops that exact runner process,
-  so the fresh run that continues the task does not wait for it to exit.
+  so the fresh run that continues the task does not wait for it to exit. It proves
+  the process identity again before each signal.
 - A verified dead runner starts a replacement from the same durable root and
   resumes the same provider checkpoint. Only the operating-system PID changes.
 - A prepared remote workspace interrupted before the executor's first claim
