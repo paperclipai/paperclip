@@ -832,8 +832,6 @@ it("settles remote close when a slow close runner.drain completes with retainedE
   try {
     await bundle.transport.request("thread/start", { cwd: tmpdir(), dynamicTools: [] });
     await bundle.transport.request("thread/read", {});
-    // Let the runner's idle poll drain the initial startup events so the
-    // session is quiescent when close() runs (matching a warm-recovered session).
     const providerStatePath = join(stateDirectory, "runner", "codex-provider-state.json");
     const settleDeadline = Date.now() + 5_000;
     while (Date.now() < settleDeadline) {
@@ -841,14 +839,9 @@ it("settles remote close when a slow close runner.drain completes with retainedE
         const providerState = JSON.parse(await readFile(providerStatePath, "utf8")) as { pendingEvents?: unknown[] };
         if (Array.isArray(providerState.pendingEvents) && providerState.pendingEvents.length === 0) break;
       } catch {
-        // Wait for initial provider state write.
       }
       await pause(25);
     }
-    // With closeGraceMs=5_000, preparationDeadline is +2_500ms (and drainCapMs is capped
-    // to preparationDeadline - now). Delaying the close runner.drain frame by 2_800ms
-    // pushes its completion past preparationDeadline so drain times out at +2_500ms
-    // and completes right before runner.suspend within the 5_000ms closeDeadline.
     delayCloseDrain = true;
     await expect(bundle.transport.close("recovered warm session requires current process configuration")).resolves.toBeUndefined();
     expect(delayedDrainCommands).toEqual(["runner.drain"]);
@@ -873,7 +866,6 @@ it("only accepts a late close drain proof when the exact close drain returned re
   const drainedResult = { result: { retainedEventsDrained: true, status: "completed" } };
   const undrainedResult = { result: { retainedEventsDrained: false, status: "completed" } };
 
-  // Positive: exact close drain completed with retainedEventsDrained=true before completed suspend (including after a retried suspend).
   expect(runnerdRecoveryInternals.closeDrainCompletedBeforeSuspend({
     commands: [
       { commandId: "close-drain-1", controllerSeq: 10, type: "runner.drain", status: "completed", result: drainedResult },
@@ -884,7 +876,6 @@ it("only accepts a late close drain proof when the exact close drain returned re
     suspendCommandId: "close-suspend-2",
   })).toBe(true);
 
-  // Negative: retainedEventsDrained=false must stay fail-closed.
   expect(runnerdRecoveryInternals.closeDrainCompletedBeforeSuspend({
     commands: [
       { commandId: "close-drain-1", controllerSeq: 10, type: "runner.drain", status: "completed", result: undrainedResult },
@@ -894,7 +885,6 @@ it("only accepts a late close drain proof when the exact close drain returned re
     suspendCommandId: "close-suspend-1",
   })).toBe(false);
 
-  // Negative: pending or failed drain must stay fail-closed.
   expect(runnerdRecoveryInternals.closeDrainCompletedBeforeSuspend({
     commands: [
       { commandId: "close-drain-1", controllerSeq: 10, type: "runner.drain", status: "pending" },
@@ -904,7 +894,6 @@ it("only accepts a late close drain proof when the exact close drain returned re
     suspendCommandId: "close-suspend-1",
   })).toBe(false);
 
-  // Negative: an older historical drain cannot satisfy a close that did not queue its own drain.
   expect(runnerdRecoveryInternals.closeDrainCompletedBeforeSuspend({
     commands: [
       { commandId: "recovery-probe-drain", controllerSeq: 3, type: "runner.drain", status: "completed", result: drainedResult },
@@ -914,7 +903,6 @@ it("only accepts a late close drain proof when the exact close drain returned re
     suspendCommandId: "close-suspend-1",
   })).toBe(false);
 
-  // Negative: any non-suspend command between drain and suspend invalidates the proof.
   expect(runnerdRecoveryInternals.closeDrainCompletedBeforeSuspend({
     commands: [
       { commandId: "close-drain-1", controllerSeq: 10, type: "runner.drain", status: "completed", result: drainedResult },
@@ -925,7 +913,6 @@ it("only accepts a late close drain proof when the exact close drain returned re
     suspendCommandId: "close-suspend-1",
   })).toBe(false);
 
-  // Negative: suspend must be completed and strictly after drain.
   expect(runnerdRecoveryInternals.closeDrainCompletedBeforeSuspend({
     commands: [
       { commandId: "close-drain-1", controllerSeq: 10, type: "runner.drain", status: "completed", result: drainedResult },

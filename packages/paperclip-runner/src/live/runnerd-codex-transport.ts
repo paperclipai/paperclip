@@ -7296,10 +7296,6 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           : suspensionProofRefutation === "identity" ? "wrong_identity"
             : suspensionProofRefutation === "lifecycle" ? "not_suspended_after_settle" : "unreadable_after_window";
       }
-      // A slow close runner.drain can outlast the preparation drain cap and
-      // complete strictly before the queued runner.suspend in FIFO order.
-      // Re-check that exact drain command's receipt so we do not discard a
-      // proven settled suspension as unsettled.
       if (!providerDrained && closeDrainCommandId !== null && this.#core !== null) {
         this.#pumpEventsSafely();
         if (
