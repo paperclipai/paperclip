@@ -299,6 +299,7 @@ export interface RecordDatabase {
   archivedAt: string | null;
   createdAt: string;
   updatedAt: string;
+  lastRecordAt?: string | null;
   columns?: RecordColumn[];
   views?: RecordView[];
   defaultViewId?: string | null;
