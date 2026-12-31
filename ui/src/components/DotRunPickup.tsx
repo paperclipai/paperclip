@@ -63,6 +63,11 @@ export function DotRunPickup({ companyId, issueId, agentId, runId, userId }: {
   };
   return <>
     {retryStatus}
+    <span className="text-xs text-muted-foreground">
+      Check your Dot conversation in{" "}
+      <a href="https://chatgpt.com/" target="_blank" rel="noopener noreferrer" className="underline underline-offset-2 hover:text-foreground">ChatGPT</a>
+      {" "}for an approval request before using the pickup prompt.
+    </span>
     <AgentSetupPrompt key={assignmentId}
       prompt={dotPickupPrompt({ companyId, agentId, runId, userId, bindingId, generation, assignmentId })}
       label="Copy Dot pickup prompt" title="Resume this chat in Dot"
