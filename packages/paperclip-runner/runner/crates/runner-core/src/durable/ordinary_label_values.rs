@@ -167,7 +167,7 @@ pub(super) fn is_ordinary_quoted_title(key: &str, text: &str, quote: char) -> bo
     let Some((title, _)) = inspected_prefix(text).split_once(quote) else {
         return false;
     };
-    !title.trim().is_empty()
+    (title.split_whitespace().nth(1).is_some() || (key == "ticket" && is_reference(title)))
         && title
             .split_whitespace()
             .map(trimmed)
@@ -285,6 +285,15 @@ fn is_amount(key: &str, words: &[&str]) -> bool {
     let first = trimmed(words[0]);
     let next = words.get(1).map(|word| trimmed(word)).unwrap_or_default();
     let next_is_measure = is_listed(next, CURRENCY_WORDS) || is_listed(next, UNIT_WORDS);
+    let resembles_code = |number: &str| {
+        !is_everyday_label(key)
+            && number
+                .split(|value: char| !value.is_ascii_digit())
+                .any(|digits| digits.len() > 3)
+    };
+    if [first, next].into_iter().any(resembles_code) {
+        return false;
+    }
     if is_number(first) {
         return next_is_measure
             || (is_short_count(first) && next.chars().count() > 1 && is_plain_word(next));
