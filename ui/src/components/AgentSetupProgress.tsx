@@ -58,11 +58,18 @@ export function useAgentSetupProgress({
   purpose,
   subjectId,
   enabled = true,
+  keepFinishedResult = false,
   client = agentSetupProgressApiClient,
   accountId: accountOverride,
 }: CreateAgentSetupProgress & {
   companyId: string | null | undefined;
   enabled?: boolean;
+  /**
+   * Retain a completed (`status === "done"`) checklist across step returns and reloads until the
+   * caller saves/consumes its delivered credentials (for example, an unconfigured draft whose
+   * desktop agent finished while the user was on another tab).
+   */
+  keepFinishedResult?: boolean;
   client?: AgentSetupProgressClient;
   /** The signed-in account; stories and tests pass it, the app reads the session. */
   accountId?: string;
@@ -132,23 +139,25 @@ export function useAgentSetupProgress({
     void handoffQuery.refetch();
   };
 
-  // A finished checklist takes no more updates, so it is never handed to another attempt: a reload
-  // stops reusing it, and opening the step again later (such as a reconnect) starts a fresh one.
+  const retainCompletedResult = keepFinishedResult && progress?.status === "done";
+
+  // A finished checklist takes no more updates, so it is never handed to another attempt unless the
+  // page still needs to consume its delivered result on an unconfigured draft.
   useEffect(() => {
-    if (finished) storeAgentSetupHandoff(storageKey, null);
-  }, [finished, storageKey]);
+    if (finished && !retainCompletedResult) storeAgentSetupHandoff(storageKey, null);
+  }, [finished, retainCompletedResult, storageKey]);
   // Only a checklist from an earlier visit is replaced: one this page created that finishes while it is
-  // open stays on screen. "Earlier" means found in storage, or cached before this step opened. It is
-  // decided once per account-specific key, so a session that arrives late is judged on its own key.
+  // open stays on screen, and a completed checklist whose delivered credentials have not yet been saved
+  // is preserved when the person returns.
   const openedAt = useRef(Date.now());
   const checkedKey = useRef<string | null>(null);
   useEffect(() => {
     if (!handoffQuery.data || !query.isFetched || checkedKey.current === storageKey) return;
     checkedKey.current = storageKey;
     const fromEarlier = handoffQuery.data.fromEarlierVisit || handoffQuery.dataUpdatedAt < openedAt.current;
-    if (fromEarlier && finished) renew();
+    if (fromEarlier && finished && !retainCompletedResult) renew();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [handoffQuery.data, handoffQuery.dataUpdatedAt, query.isFetched, storageKey, finished]);
+  }, [handoffQuery.data, handoffQuery.dataUpdatedAt, query.isFetched, storageKey, finished, retainCompletedResult]);
 
   return {
     handoff,

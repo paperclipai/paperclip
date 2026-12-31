@@ -51,7 +51,7 @@ export const DISCORD_BOT_AGENT_SETUP_STEPS: AgentSetupStep[] = [
   },
   {
     key: "create-app",
-    title: "Create Discord application and copy Application ID",
+    title: "Open or create Discord application and verify Application ID",
   },
   {
     key: "configure-bot",
@@ -59,7 +59,7 @@ export const DISCORD_BOT_AGENT_SETUP_STEPS: AgentSetupStep[] = [
   },
   {
     key: "install-bot",
-    title: "Install bot in Discord server with least-privilege permissions",
+    title: "Verify or install bot in Discord server with least-privilege permissions",
   },
   {
     key: "connect-paperclip",
@@ -71,6 +71,8 @@ export interface DiscordBotAgentSetupPromptInput {
   instanceUrl?: string;
   resumeUrl?: string | null;
   agentName: string;
+  repairing?: boolean;
+  boundApplicationId?: string | null;
   applicationId?: string | null;
   guildId?: string | null;
   handoff?: AgentSetupProgressHandoff | null;
@@ -80,14 +82,22 @@ export function buildDiscordBotAgentSetupPrompt({
   instanceUrl = "",
   resumeUrl = null,
   agentName,
+  repairing = false,
+  boundApplicationId = null,
   applicationId = null,
   guildId = null,
   handoff = null,
 }: DiscordBotAgentSetupPromptInput): string {
-  const cleanAppId =
-    applicationId && validateDiscordApplicationId(applicationId).valid
-      ? applicationId.trim()
+  const cleanBoundAppId =
+    boundApplicationId && validateDiscordApplicationId(boundApplicationId).valid
+      ? boundApplicationId.trim()
       : null;
+  const cleanAppId =
+    cleanBoundAppId ??
+    (applicationId && validateDiscordApplicationId(applicationId).valid
+      ? applicationId.trim()
+      : null);
+  const isExistingApp = repairing || Boolean(cleanAppId);
   const cleanGuildId =
     guildId && validateDiscordGuildId(guildId).valid ? guildId.trim() : null;
   const progressInstructions = handoff
@@ -96,24 +106,45 @@ export function buildDiscordBotAgentSetupPrompt({
 
   const installLinkTemplate = `https://discord.com/oauth2/authorize?client_id=${cleanAppId ?? "<APPLICATION_ID>"}&permissions=${DISCORD_BOT_PERMISSIONS}&scope=bot&guild_id=${cleanGuildId ?? "<SERVER_ID>"}&disable_guild_select=true`;
 
+  const connectButtonLabel = repairing ? "Reconnect bot" : "Connect bot";
+
   const deliveryStep = handoff?.urls.discordBot
     ? [
-        "5. Send the Discord Application ID, Server ID, and Bot Token encrypted straight back to Paperclip (never print the Bot Token in chat or in the finish summary):",
-        `   curl -sS -X POST ${handoff.urls.discordBot} -H "Authorization: Bearer ${handoff.token}" -H "Content-Type: application/json" -d '{"applicationId":"<APPLICATION_ID>","guildId":"<SERVER_ID>","botToken":"<BOT_TOKEN>"}'`,
-        "   Then mark connect-paperclip done and call finish with a short non-secret summary (Application name, Application ID, Server ID). If you are signed into the Paperclip setup tab in your browser, click Connect bot; otherwise ask me to click Connect bot.",
+        `5. Send the Discord Application ID${cleanBoundAppId ? ` (must be ${cleanBoundAppId})` : ""}, Server ID, and Bot Token encrypted straight back to Paperclip (never print the Bot Token in chat or in the finish summary):`,
+        `   curl -sS -X POST ${handoff.urls.discordBot} -H "Authorization: Bearer ${handoff.token}" -H "Content-Type: application/json" -d '{"applicationId":"${cleanBoundAppId ?? "<APPLICATION_ID>"}","guildId":"${cleanGuildId ?? "<SERVER_ID>"}","botToken":"<BOT_TOKEN>"}'`,
+        `   Then mark connect-paperclip done and call finish with a short non-secret summary (Application name, Application ID, Server ID). If you are signed into the Paperclip setup tab in your browser, click ${connectButtonLabel}; otherwise ask me to click ${connectButtonLabel}.`,
       ].join("\n")
     : [
-        "5. Return to the Paperclip Discord setup tab, expand 'Advanced — enter bot credentials manually', fill Application ID, Bot token (using safe DOM/clipboard transfer without printing or logging the token, or ask me to paste it directly if safe transfer is unavailable), and Server ID, then click Connect bot.",
+        `5. Return to the Paperclip Discord setup tab, expand 'Advanced — enter bot credentials manually', fill Application ID, Bot token (using safe DOM/clipboard transfer without printing or logging the token, or ask me to paste it directly if safe transfer is unavailable), and Server ID, then click ${connectButtonLabel}.`,
       ].join("\n");
 
+  const appStep = cleanBoundAppId
+    ? `2. Open https://discord.com/developers/applications/${cleanBoundAppId}/information in your browser for existing Application ID ${cleanBoundAppId}. Do NOT click 'New Application' or switch to another Discord application — this Paperclip connection is permanently bound to Application ID ${cleanBoundAppId}, and another Application ID will be rejected.`
+    : cleanAppId
+      ? `2. Open https://discord.com/developers/applications/${cleanAppId}/information in your browser for existing Application ID ${cleanAppId} (do not create a duplicate Discord application unless this ID is wrong and I ask you to create a new one).`
+      : `2. Open https://discord.com/developers/applications in your browser, click 'New Application', name it "${agentName}" (pause for me if Discord prompts for login or CAPTCHA), and copy the numeric Application ID from General Information (not the 64-character Public Key).`;
+
+  const installStep =
+    repairing && cleanGuildId
+      ? `4. If the bot is not yet installed in Discord Server ID ${cleanGuildId} (or needs its permissions restored), open this least-privilege install link in your browser (permissions=${DISCORD_BOT_PERMISSIONS}: View Channels, Send Messages, Create Public Threads, Send Messages in Threads, Embed Links, Attach Files, Read Message History, Add Reactions) and pause if Discord asks me to click Authorize or complete CAPTCHA:\n   ${installLinkTemplate}`
+      : `4. Open this exact least-privilege bot install link in your browser (permissions=${DISCORD_BOT_PERMISSIONS}: View Channels, Send Messages, Create Public Threads, Send Messages in Threads, Embed Links, Attach Files, Read Message History, Add Reactions) and pause if Discord asks me to click Authorize or complete CAPTCHA:\n   ${installLinkTemplate}`;
+
   const instructions = [
-    `Set up a dedicated Discord bot for my Paperclip agent "${agentName}" and connect it to my Discord server.`,
+    isExistingApp
+      ? `Reconnect or finish configuring the existing Discord bot${cleanAppId ? ` (Application ID ${cleanAppId})` : ""} for my Paperclip agent "${agentName}".`
+      : `Set up a dedicated Discord bot for my Paperclip agent "${agentName}" and connect it to my Discord server.`,
     "",
     "Context:",
     `- Assigned Paperclip agent: ${agentName} (permanent 1:1 bot-to-agent binding)`,
     ...(resumeUrl ? [`- Paperclip Discord setup URL: ${resumeUrl}`] : []),
+    ...(cleanBoundAppId
+      ? [
+          `- Bound Discord Application ID: ${cleanBoundAppId} (permanent for this connection — never create or substitute another application)`,
+        ]
+      : cleanAppId
+        ? [`- Existing Discord Application ID: ${cleanAppId}`]
+        : []),
     ...(cleanGuildId ? [`- Target Discord Server ID: ${cleanGuildId}`] : []),
-    ...(cleanAppId ? [`- Existing Discord Application ID: ${cleanAppId}`] : []),
     "",
     "How to work with me:",
     "- Use your browser (built-in browser, OpenBrowser, Playwright, Chrome/CDP, or computer-use) to drive the Discord Developer Portal, Discord Web, and Paperclip directly. Do not ask me to click through the Discord Developer Portal myself unless you have no browser tool available.",
@@ -125,22 +156,30 @@ export function buildDiscordBotAgentSetupPrompt({
     "",
     "Steps:",
     cleanGuildId
-      ? `1. Confirm we are installing into Discord Server ID ${cleanGuildId} (and ask which #channel(s) to enable in Step 4 if I haven't told you yet).`
+      ? `1. Confirm we are using Discord Server ID ${cleanGuildId}${repairing ? "." : " (and ask which #channel(s) to enable in Step 4 if I haven't told you yet)."}`
       : "1. Ask me which Discord server (and which #channel(s)) to connect if I haven't told you yet, then read its 17–20 digit numeric Server ID from the Discord channel URL (https://discord.com/channels/<SERVER_ID>/...) or right-click server icon -> Copy Server ID.",
-    `2. Open https://discord.com/developers/applications in your browser, click 'New Application', name it "${agentName}" (pause for me if Discord prompts for login or CAPTCHA), and copy the numeric Application ID from General Information (not the 64-character Public Key).`,
+    appStep,
     "3. Open the 'Bot' tab in the Discord Developer Portal:",
-    "   - Under Privileged Gateway Intents, turn ON 'Message Content Intent' and click Save Changes (required — Paperclip connects over Discord's Gateway with no public webhook URL needed, and verifies Message Content Intent during setup).",
-    "   - Click 'Reset Token' (pause for 2FA/CAPTCHA if prompted) and capture the Bot Token (three dot-separated segments — not the Public Key or OAuth2 Client Secret) without echoing or logging it.",
-    `4. Open this exact least-privilege bot install link in your browser (permissions=${DISCORD_BOT_PERMISSIONS}: View Channels, Send Messages, Create Public Threads, Send Messages in Threads, Embed Links, Attach Files, Read Message History, Add Reactions) and pause if Discord asks me to click Authorize or complete CAPTCHA:`,
-    `   ${installLinkTemplate}`,
+    "   - Under Privileged Gateway Intents, make sure 'Message Content Intent' is turned ON and click Save Changes (required — Paperclip connects over Discord's Gateway with no public webhook URL needed, and verifies Message Content Intent during setup).",
+    isExistingApp
+      ? "   - If a new Bot Token is needed, confirm with me before rotating an active token, click 'Reset Token' (pause for 2FA/CAPTCHA if prompted), and capture the Bot Token (three dot-separated segments — not the Public Key or OAuth2 Client Secret) without echoing or logging it."
+      : "   - Click 'Reset Token' (pause for 2FA/CAPTCHA if prompted) and capture the Bot Token (three dot-separated segments — not the Public Key or OAuth2 Client Secret) without echoing or logging it.",
+    installStep,
     deliveryStep,
-    "6. Once Connect bot advances Paperclip to Step 3 ('Connect your Discord account'):",
-    "   - Run `/paperclip connect` in the Discord server or DM (or ask me to send `/paperclip connect`), then confirm 'This is my Discord account' in Paperclip only after verifying it matches my Discord identity.",
+    "6. Once Paperclip advances past credentials:",
+    "   - On Step 3 ('Connect your Discord account'), if my Discord account is not linked yet, run `/paperclip connect` in the Discord server or DM (or ask me to send `/paperclip connect`), then confirm 'This is my Discord account' in Paperclip only after verifying it matches my Discord identity.",
     "   - On Step 4 ('Choose allowed channels'), leave unrelated channels disabled and enable only the channel(s) I approved, then click Continue.",
     "   - On Step 5 ('Try it'), send a short `@mention` test (selecting the bot from Discord's autocomplete) if I asked for a live test, or click Done to finish setup.",
   ].join("\n");
 
   return buildSetupPrompt(instanceUrl, instructions);
+}
+
+interface ManualFieldEdits {
+  progressId: string | null;
+  applicationId: boolean;
+  botToken: boolean;
+  guildId: boolean;
 }
 
 export function DiscordCredentialsStep({
@@ -157,6 +196,7 @@ export function DiscordCredentialsStep({
   progressClient,
   progressAccountId,
   onAgentProgressActiveChange,
+  onAgentProgressFinished,
   onApplicationIdChange,
   onBotTokenChange,
   onGuildIdChange,
@@ -177,6 +217,7 @@ export function DiscordCredentialsStep({
   progressClient?: AgentSetupProgressClient;
   progressAccountId?: string;
   onAgentProgressActiveChange?: (active: boolean) => void;
+  onAgentProgressFinished?: () => void;
   onApplicationIdChange: (value: string) => void;
   onBotTokenChange: (value: string) => void;
   onGuildIdChange: (value: string) => void;
@@ -191,13 +232,20 @@ export function DiscordCredentialsStep({
   const [agentCredentialsError, setAgentCredentialsError] = useState<
     string | null
   >(null);
-  const loadedRevision = useRef<string | null>(null);
+
+  const credentialsSaved = Boolean(
+    endpoint.setup?.botTokenConfigured ??
+      (endpoint.botExternalId && endpoint.providerAccountId),
+  );
 
   const agentProgress = useAgentSetupProgress({
     companyId: endpoint.companyId,
     purpose: "discord_bot_connection",
     subjectId: endpoint.id,
     enabled: Boolean(endpoint.companyId),
+    // Keep a completed checklist and its delivered credentials intact when the user returns to an
+    // unconfigured draft; once credentials are saved (or on reconnect), start fresh on later visits.
+    keepFinishedResult: !credentialsSaved && !repairing,
     ...(progressClient ? { client: progressClient } : {}),
     ...(progressAccountId ? { accountId: progressAccountId } : {}),
   });
@@ -209,11 +257,56 @@ export function DiscordCredentialsStep({
   const fetchDiscordBot =
     progressClient?.getDiscordBot ?? agentSetupProgressApi.getDiscordBot;
 
+  const activeProgressIdRef = useRef<string | null>(progressId);
+  const unmountedRef = useRef(false);
+  const lastFetchedRevisionRef = useRef<string | null>(null);
+  const lastDeliveredPayloadRef = useRef<AgentSetupDiscordBotResult | null>(
+    null,
+  );
+  const manualEditsRef = useRef<ManualFieldEdits>({
+    progressId: null,
+    applicationId: false,
+    botToken: false,
+    guildId: false,
+  });
+  const previousStatusRef = useRef(progressStatus);
+
   useEffect(() => {
-    onAgentProgressActiveChange?.(
-      progressStatus === "in_progress" || progressStatus === "done",
-    );
-  }, [progressStatus, onAgentProgressActiveChange]);
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+    };
+  }, []);
+
+  if (manualEditsRef.current.progressId !== progressId) {
+    manualEditsRef.current = {
+      progressId,
+      applicationId: false,
+      botToken: false,
+      guildId: false,
+    };
+    lastFetchedRevisionRef.current = null;
+    lastDeliveredPayloadRef.current = null;
+  }
+  activeProgressIdRef.current = progressId;
+
+  const agentActivelyWorking =
+    progressStatus === "in_progress" && !agentProgress.expired;
+
+  useEffect(() => {
+    onAgentProgressActiveChange?.(agentActivelyWorking);
+    return () => {
+      onAgentProgressActiveChange?.(false);
+    };
+  }, [agentActivelyWorking, onAgentProgressActiveChange]);
+
+  useEffect(() => {
+    const previous = previousStatusRef.current;
+    previousStatusRef.current = progressStatus;
+    if (previous !== "done" && progressStatus === "done") {
+      onAgentProgressFinished?.();
+    }
+  }, [progressStatus, onAgentProgressFinished]);
 
   useEffect(() => {
     if (repairing || setupError) setAdvancedOpen(true);
@@ -222,34 +315,72 @@ export function DiscordCredentialsStep({
   useEffect(() => {
     if (!progressId || !progressHasDiscordBot) return;
     const revisionKey = `${progressId}:${progressUpdatedAt ?? ""}`;
-    if (loadedRevision.current === revisionKey) return;
-    let cancelled = false;
-    void fetchDiscordBot(progressId).then(
+    if (lastFetchedRevisionRef.current === revisionKey) return;
+    const edits = manualEditsRef.current;
+    if (edits.applicationId && edits.guildId && edits.botToken) {
+      lastFetchedRevisionRef.current = revisionKey;
+      return;
+    }
+
+    const targetProgressId = progressId;
+    void fetchDiscordBot(targetProgressId).then(
       (result: AgentSetupDiscordBotResult) => {
-        if (cancelled) return;
-        loadedRevision.current = revisionKey;
+        if (
+          unmountedRef.current ||
+          activeProgressIdRef.current !== targetProgressId
+        ) {
+          return;
+        }
+        lastFetchedRevisionRef.current = revisionKey;
+
+        const boundAppId = endpoint.botExternalId?.trim() || null;
+        if (boundAppId && result.applicationId.trim() !== boundAppId) {
+          setAgentCredentialsReady(false);
+          setAgentCredentialsError(
+            `Your agent sent credentials for Application ID ${result.applicationId.trim()}, but this connection is permanently bound to Application ID ${boundAppId}. Reconnect must use the same Discord application.`,
+          );
+          setAdvancedOpen(true);
+          return;
+        }
+
+        const previous = lastDeliveredPayloadRef.current;
+        const currentEdits = manualEditsRef.current;
         setAgentCredentialsError(null);
         setAgentCredentialsReady(true);
-        onApplicationIdChange(result.applicationId);
-        onGuildIdChange(result.guildId);
-        onBotTokenChange(result.botToken);
+
+        if (
+          !currentEdits.applicationId &&
+          result.applicationId !== previous?.applicationId
+        ) {
+          onApplicationIdChange(result.applicationId);
+        }
+        if (!currentEdits.guildId && result.guildId !== previous?.guildId) {
+          onGuildIdChange(result.guildId);
+        }
+        if (!currentEdits.botToken && result.botToken !== previous?.botToken) {
+          onBotTokenChange(result.botToken);
+        }
+        lastDeliveredPayloadRef.current = result;
       },
       () => {
-        if (cancelled) return;
+        if (
+          unmountedRef.current ||
+          activeProgressIdRef.current !== targetProgressId
+        ) {
+          return;
+        }
         setAgentCredentialsError(
           "Paperclip received your agent's Discord bot credentials, but couldn't load them. Expand Advanced to enter them manually.",
         );
         setAdvancedOpen(true);
       },
     );
-    return () => {
-      cancelled = true;
-    };
   }, [
     progressId,
     progressHasDiscordBot,
     progressUpdatedAt,
     fetchDiscordBot,
+    endpoint.botExternalId,
     onApplicationIdChange,
     onGuildIdChange,
     onBotTokenChange,
@@ -267,6 +398,8 @@ export function DiscordCredentialsStep({
         instanceUrl: resolvedInstanceUrl,
         resumeUrl: resolvedResumeUrl,
         agentName,
+        repairing,
+        boundApplicationId: endpoint.botExternalId ?? null,
         applicationId: applicationId.trim() || endpoint.botExternalId || null,
         guildId: guildId.trim() || endpoint.providerAccountId || null,
         handoff: agentProgress.handoff,
@@ -275,6 +408,7 @@ export function DiscordCredentialsStep({
       resolvedInstanceUrl,
       resolvedResumeUrl,
       agentName,
+      repairing,
       applicationId,
       endpoint.botExternalId,
       guildId,
@@ -287,10 +421,6 @@ export function DiscordCredentialsStep({
     !endpoint.companyId || agentProgress.handoff || agentProgress.error,
   );
 
-  const credentialsSaved = Boolean(
-    endpoint.setup?.botTokenConfigured ??
-      (endpoint.botExternalId && endpoint.providerAccountId),
-  );
   const appIdValidation = validateDiscordApplicationId(applicationId);
   const guildIdValidation = validateDiscordGuildId(guildId);
   const tokenValidation = validateDiscordBotToken(botToken);
@@ -338,14 +468,20 @@ export function DiscordCredentialsStep({
       >
         <div className="space-y-1.5">
           <p className="text-sm font-medium text-foreground">
-            Have your desktop agent set up this Discord bot for you
+            {repairing
+              ? "Have your desktop agent reconnect this Discord bot for you"
+              : "Have your desktop agent set up this Discord bot for you"}
           </p>
           <p className="text-sm text-muted-foreground">
             Copy this prompt into a browser-enabled desktop agent such as Claude
             Code, Codex, OpenCode, or ChatGPT.
-            {agentProgress.handoff
-              ? " It will create the Discord application, turn on Message Content Intent, install the bot into your server, report live progress here, and send the bot credentials straight back to Paperclip."
-              : " It will create the Discord application, turn on Message Content Intent, install the bot into your server, and fill the credentials under Advanced."}
+            {repairing
+              ? agentProgress.handoff
+                ? " It will open this connection's existing Discord application, verify Message Content Intent and server installation, report live progress here, and send any updated token straight back to Paperclip."
+                : " It will open this connection's existing Discord application, verify Message Content Intent, and update the credentials under Advanced."
+              : agentProgress.handoff
+                ? " It will create the Discord application, turn on Message Content Intent, install the bot into your server, report live progress here, and send the bot credentials straight back to Paperclip."
+                : " It will create the Discord application, turn on Message Content Intent, install the bot into your server, and fill the credentials under Advanced."}
           </p>
         </div>
 
@@ -369,11 +505,15 @@ export function DiscordCredentialsStep({
           <SetupPrompt
             prompt={prompt}
             label="Copy prompt"
-            title={`Set up ${agentName} in Discord with your agent`}
+            title={
+              repairing
+                ? `Reconnect ${agentName} in Discord with your agent`
+                : `Set up ${agentName} in Discord with your agent`
+            }
             description={
               agentProgress.handoff
                 ? "Paste this into your desktop agent. It includes a short-lived link that lets your agent report live progress and send the Discord bot credentials straight back to Paperclip, so don’t share it."
-                : "Paste this into your desktop agent to create, install, and connect the Discord bot."
+                : "Paste this into your desktop agent to configure and connect the Discord bot."
             }
             side="bottom"
           />
@@ -400,7 +540,10 @@ export function DiscordCredentialsStep({
             Your agent sent the Discord bot credentials (Application ID{" "}
             <span className="font-mono">{effectiveAppId}</span>, Server ID{" "}
             <span className="font-mono">{effectiveGuildId}</span>). Click{" "}
-            <strong>Connect bot</strong> below to continue.
+            <strong>
+              {repairing || credentialsSaved ? "Reconnect bot" : "Connect bot"}
+            </strong>{" "}
+            below to continue.
           </InlineBanner>
         ) : null}
 
@@ -525,7 +668,10 @@ export function DiscordCredentialsStep({
                     ? "discord-application-id-error"
                     : undefined
                 }
-                onChange={(event) => onApplicationIdChange(event.target.value)}
+                onChange={(event) => {
+                  manualEditsRef.current.applicationId = true;
+                  onApplicationIdChange(event.target.value);
+                }}
               />
               {appIdValidation.error && (
                 <p
@@ -605,7 +751,10 @@ export function DiscordCredentialsStep({
                 aria-describedby={
                   tokenValidation.error ? "discord-bot-token-error" : undefined
                 }
-                onChange={(event) => onBotTokenChange(event.target.value)}
+                onChange={(event) => {
+                  manualEditsRef.current.botToken = true;
+                  onBotTokenChange(event.target.value);
+                }}
               />
               {tokenValidation.error && (
                 <p
@@ -668,7 +817,10 @@ export function DiscordCredentialsStep({
                     ? "discord-server-id-error"
                     : undefined
                 }
-                onChange={(event) => onGuildIdChange(event.target.value)}
+                onChange={(event) => {
+                  manualEditsRef.current.guildId = true;
+                  onGuildIdChange(event.target.value);
+                }}
               />
               {guildIdValidation.error && (
                 <p

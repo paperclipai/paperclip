@@ -396,6 +396,9 @@ export function DiscordSetup() {
           setupError={setupError}
           submitting={setupAction.isPending}
           onAgentProgressActiveChange={setAgentSetupActive}
+          onAgentProgressFinished={() => {
+            if (activeEndpointId) void resumeQuery.refetch();
+          }}
           onApplicationIdChange={setApplicationId}
           onBotTokenChange={setBotToken}
           onGuildIdChange={setGuildId}

@@ -3,10 +3,14 @@ import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { AgentSetupProgress, AgentSetupProgressHandoff } from "@paperclipai/shared";
+import type {
+  AgentSetupProgress,
+  AgentSetupProgressHandoff,
+} from "@paperclipai/shared";
 import type { ChatEndpoint } from "@/api/chatEndpoints";
 import type { AgentSetupProgressClient } from "@/components/AgentSetupProgress";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { queryKeys } from "@/lib/queryKeys";
 import {
   buildDiscordBotAgentSetupPrompt,
   DISCORD_BOT_AGENT_SETUP_STEPS,
@@ -87,6 +91,7 @@ describe("buildDiscordBotAgentSetupPrompt", () => {
       "never print, echo, log, save to disk, or screenshot the Discord Bot Token",
     );
     expect(prompt).toContain("/paperclip connect");
+    expect(prompt).toContain("click 'New Application'");
   });
 
   it("embeds the live /discord-bot encrypted handoff URL and checklist keys when a handoff is provided", () => {
@@ -103,6 +108,27 @@ describe("buildDiscordBotAgentSetupPrompt", () => {
     for (const step of DISCORD_BOT_AGENT_SETUP_STEPS) {
       expect(prompt).toContain(step.key);
     }
+  });
+
+  it("directs reconnect prompts to the bound Discord Application ID instead of creating a new application", () => {
+    const prompt = buildDiscordBotAgentSetupPrompt({
+      instanceUrl: "https://acme.paperclip.app",
+      agentName: "Maya",
+      repairing: true,
+      boundApplicationId: "123456789012345678",
+      guildId: "987654321098765432",
+      handoff: makeHandoff(),
+    });
+
+    expect(prompt).toContain(
+      "Bound Discord Application ID: 123456789012345678",
+    );
+    expect(prompt).toContain(
+      "https://discord.com/developers/applications/123456789012345678/information",
+    );
+    expect(prompt).toContain("Do NOT click 'New Application'");
+    expect(prompt).not.toContain("click 'New Application', name it");
+    expect(prompt).toContain("Reconnect bot");
   });
 });
 
@@ -129,32 +155,52 @@ describe("DiscordCredentialsStep", () => {
     vi.restoreAllMocks();
   });
 
+  function setInputValue(input: HTMLInputElement, value: string) {
+    const setter = Object.getOwnPropertyDescriptor(
+      HTMLInputElement.prototype,
+      "value",
+    )?.set;
+    setter?.call(input, value);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+
   function Harness({
+    endpoint = makeEndpoint(),
     repairing = false,
     setupError = null,
     progressClient,
+    queryClient: externalQueryClient,
+    onAgentProgressActiveChange,
+    onAgentProgressFinished,
     onSubmit = () => {},
   }: {
+    endpoint?: ChatEndpoint;
     repairing?: boolean;
     setupError?: string | null;
     progressClient: AgentSetupProgressClient;
+    queryClient?: QueryClient;
+    onAgentProgressActiveChange?: (active: boolean) => void;
+    onAgentProgressFinished?: () => void;
     onSubmit?: () => void;
   }) {
-    const [applicationId, setApplicationId] = useState("");
+    const [applicationId, setApplicationId] = useState(
+      endpoint.botExternalId ?? "",
+    );
     const [botToken, setBotToken] = useState("");
-    const [guildId, setGuildId] = useState("");
-    const [queryClient] = useState(
+    const [guildId, setGuildId] = useState(endpoint.providerAccountId ?? "");
+    const [internalQueryClient] = useState(
       () =>
         new QueryClient({
           defaultOptions: { queries: { retry: false } },
         }),
     );
+    const client = externalQueryClient ?? internalQueryClient;
 
     return (
-      <QueryClientProvider client={queryClient}>
+      <QueryClientProvider client={client}>
         <TooltipProvider>
           <DiscordCredentialsStep
-            endpoint={makeEndpoint()}
+            endpoint={endpoint}
             agentName="Maya"
             repairing={repairing}
             applicationId={applicationId}
@@ -166,6 +212,8 @@ describe("DiscordCredentialsStep", () => {
             resumeUrl="http://127.0.0.1:3100/DIS/apps/chat/connect?provider=discord&purpose=chat&resume=ep-discord-1"
             progressClient={progressClient}
             progressAccountId="local-board"
+            onAgentProgressActiveChange={onAgentProgressActiveChange}
+            onAgentProgressFinished={onAgentProgressFinished}
             onApplicationIdChange={setApplicationId}
             onBotTokenChange={setBotToken}
             onGuildIdChange={setGuildId}
@@ -217,31 +265,7 @@ describe("DiscordCredentialsStep", () => {
     expect(container.querySelector("#discord-server-id")).not.toBeNull();
   });
 
-  it("auto-opens Advanced on reconnect or connection error", async () => {
-    const handoff = makeHandoff();
-    const client: AgentSetupProgressClient = {
-      create: vi.fn().mockResolvedValue(handoff),
-      get: vi.fn().mockResolvedValue(handoff.progress),
-    };
-
-    await act(async () => {
-      root.render(
-        <Harness
-          repairing
-          setupError="Discord rejected the bot token."
-          progressClient={client}
-        />,
-      );
-    });
-    await act(async () => {
-      await Promise.resolve();
-    });
-
-    expect(container.textContent).toContain("Connection failed");
-    expect(container.querySelector("#discord-bot-token")).not.toBeNull();
-  });
-
-  it("populates credentials automatically and enables Connect bot when the desktop agent submits them", async () => {
+  it("auto-opens Advanced on reconnect or connection error and rejects mismatched Application IDs", async () => {
     const validToken = [
       "syntheticBotTokenPartOne12",
       "part2x",
@@ -252,10 +276,69 @@ describe("DiscordCredentialsStep", () => {
       hasDiscordBot: true,
       updatedAt: "2026-12-30T00:05:00.000Z",
     });
-    const onSubmit = vi.fn();
     const client: AgentSetupProgressClient = {
       create: vi.fn().mockResolvedValue(handoff),
       get: vi.fn().mockResolvedValue(handoff.progress),
+      getDiscordBot: vi.fn().mockResolvedValue({
+        applicationId: "999999999999999999",
+        guildId: "987654321098765432",
+        botToken: validToken,
+      }),
+    };
+
+    await act(async () => {
+      root.render(
+        <Harness
+          endpoint={makeEndpoint({
+            botExternalId: "123456789012345678",
+            providerAccountId: "987654321098765432",
+          })}
+          repairing
+          setupError="Discord rejected the bot token."
+          progressClient={client}
+        />,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain(
+        "permanently bound to Application ID 123456789012345678",
+      );
+    });
+    expect(container.textContent).toContain("Connection failed");
+    const appIdInput = container.querySelector<HTMLInputElement>(
+      "#discord-application-id",
+    );
+    expect(appIdInput?.value).toBe("123456789012345678");
+  });
+
+  it("populates credentials automatically, preserves manual user edits across later checklist updates, and loads credentials when returning to a finished checklist", async () => {
+    const validToken = [
+      "syntheticBotTokenPartOne12",
+      "part2x",
+      "syntheticBotTokenSignature12345",
+    ].join(".");
+    let progressState: AgentSetupProgress = {
+      ...makeHandoff().progress,
+      status: "in_progress",
+      hasDiscordBot: true,
+      updatedAt: "2026-12-30T00:05:00.000Z",
+    };
+    const handoff = makeHandoff(progressState);
+    // Simulate returning from an earlier visit after the agent already finished.
+    sessionStorage.setItem(
+      "paperclip:agent-setup-progress:local-board:co-1:discord_bot_connection:ep-discord-1",
+      JSON.stringify(makeHandoff({ status: "waiting" })),
+    );
+
+    const onSubmit = vi.fn();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const create = vi.fn().mockResolvedValue(handoff);
+    const client: AgentSetupProgressClient = {
+      create,
+      get: vi.fn(async () => progressState),
       getDiscordBot: vi.fn().mockResolvedValue({
         applicationId: "123456789012345678",
         guildId: "987654321098765432",
@@ -263,8 +346,20 @@ describe("DiscordCredentialsStep", () => {
       }),
     };
 
+    progressState = {
+      ...progressState,
+      status: "done",
+      updatedAt: "2026-12-30T00:06:00.000Z",
+    };
+
     await act(async () => {
-      root.render(<Harness progressClient={client} onSubmit={onSubmit} />);
+      root.render(
+        <Harness
+          progressClient={client}
+          queryClient={queryClient}
+          onSubmit={onSubmit}
+        />,
+      );
     });
 
     const readyBanner = await vi.waitFor(() => {
@@ -274,9 +369,41 @@ describe("DiscordCredentialsStep", () => {
       expect(banner).not.toBeNull();
       return banner!;
     });
+    // Returning to an unconfigured draft kept the completed checklist rather than renewing it.
+    expect(create).not.toHaveBeenCalled();
     expect(readyBanner.textContent).toContain("123456789012345678");
     expect(readyBanner.textContent).toContain("987654321098765432");
     expect(container.textContent).not.toContain(validToken);
+
+    // User opens Advanced and corrects Server ID manually.
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="discord-advanced-toggle"]',
+        )!
+        .click();
+    });
+    const serverInput = container.querySelector<HTMLInputElement>(
+      "#discord-server-id",
+    )!;
+    await act(async () => {
+      setInputValue(serverInput, "111111111111111111");
+    });
+    expect(serverInput.value).toBe("111111111111111111");
+
+    // Subsequent checklist query refresh bumps updatedAt; manual correction must NOT be overwritten.
+    progressState = {
+      ...progressState,
+      updatedAt: "2026-12-30T00:07:00.000Z",
+    };
+    await act(async () => {
+      await queryClient.invalidateQueries({
+        queryKey: queryKeys.agentSetupProgress("prog-discord-1"),
+      });
+    });
+    expect(
+      container.querySelector<HTMLInputElement>("#discord-server-id")!.value,
+    ).toBe("111111111111111111");
 
     const connectButton = Array.from(
       container.querySelectorAll("button"),
@@ -288,5 +415,107 @@ describe("DiscordCredentialsStep", () => {
       connectButton!.click();
     });
     expect(onSubmit).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops active polling when the checklist expires, finishes, or unmounts", async () => {
+    let progressState: AgentSetupProgress = {
+      ...makeHandoff().progress,
+      status: "in_progress",
+      items: [
+        {
+          key: "check-discord",
+          title: "Open Discord Developer Portal",
+          status: "in_progress",
+          detail: null,
+        },
+      ],
+    };
+    const handoff = makeHandoff(progressState);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const activeStates: boolean[] = [];
+    const onFinished = vi.fn();
+    const client: AgentSetupProgressClient = {
+      create: vi.fn().mockResolvedValue(handoff),
+      get: vi.fn(async () => progressState),
+    };
+
+    await act(async () => {
+      root.render(
+        <Harness
+          progressClient={client}
+          queryClient={queryClient}
+          onAgentProgressActiveChange={(active) => activeStates.push(active)}
+          onAgentProgressFinished={onFinished}
+        />,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(activeStates.at(-1)).toBe(true);
+    });
+
+    // Expiry while in_progress must stop active polling immediately.
+    progressState = {
+      ...progressState,
+      expiresAt: "2020-01-01T00:00:00.000Z",
+    };
+    await act(async () => {
+      await queryClient.invalidateQueries({
+        queryKey: queryKeys.agentSetupProgress("prog-discord-1"),
+      });
+    });
+    await vi.waitFor(() => {
+      expect(activeStates.at(-1)).toBe(false);
+    });
+
+    // Renewing / resuming non-expired in_progress turns polling back on, then finishing turns it off and triggers one-shot finish callback.
+    progressState = {
+      ...progressState,
+      expiresAt: "2099-01-01T00:00:00.000Z",
+    };
+    await act(async () => {
+      await queryClient.invalidateQueries({
+        queryKey: queryKeys.agentSetupProgress("prog-discord-1"),
+      });
+    });
+    await vi.waitFor(() => {
+      expect(activeStates.at(-1)).toBe(true);
+    });
+
+    progressState = {
+      ...progressState,
+      status: "done",
+    };
+    await act(async () => {
+      await queryClient.invalidateQueries({
+        queryKey: queryKeys.agentSetupProgress("prog-discord-1"),
+      });
+    });
+    await vi.waitFor(() => {
+      expect(activeStates.at(-1)).toBe(false);
+      expect(onFinished).toHaveBeenCalledTimes(1);
+    });
+
+    // Unmounting while active also clears active polling.
+    progressState = {
+      ...progressState,
+      status: "in_progress",
+    };
+    await act(async () => {
+      await queryClient.invalidateQueries({
+        queryKey: queryKeys.agentSetupProgress("prog-discord-1"),
+      });
+    });
+    await vi.waitFor(() => {
+      expect(activeStates.at(-1)).toBe(true);
+    });
+    await act(async () => {
+      root.unmount();
+    });
+    expect(activeStates.at(-1)).toBe(false);
+    // Recreate root for afterEach cleanup.
+    root = createRoot(container);
   });
 });

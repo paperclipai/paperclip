@@ -344,4 +344,48 @@ describe("agent setup progress", () => {
     await act(async () => { state!.renew(); });
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ["auth", "session"] });
   });
+
+  it("preserves a completed checklist across visits when keepFinishedResult is true until credentials are saved", async () => {
+    window.sessionStorage.setItem("paperclip:agent-setup-progress:user-1:company-1:aws_connection:conn-1", JSON.stringify(HANDOFF));
+    const done: AgentSetupProgress = {
+      ...WAITING,
+      status: "done",
+      summary: "Delivered bot credentials",
+      items: [{ key: "connect-paperclip", title: "Send credentials", status: "done", detail: null }],
+    };
+    const create = vi.fn().mockResolvedValue(HANDOFF);
+    const client: AgentSetupProgressClient = { create, get: vi.fn(async () => done) };
+
+    function Kept({ keep }: { keep: boolean }) {
+      const state = useAgentSetupProgress({
+        companyId: "company-1",
+        purpose: "aws_connection",
+        subjectId: "conn-1",
+        keepFinishedResult: keep,
+        client,
+      });
+      return state.handoff ? (
+        <>
+          <span data-testid="token">{state.handoff.token}</span>
+          <AgentSetupProgressPanel progress={state.progress} subject="Discord" />
+        </>
+      ) : null;
+    }
+
+    await act(async () => {
+      root.render(<QueryClientProvider client={queryClient}><Kept keep={true} /></QueryClientProvider>);
+    });
+    await flush();
+    expect(create).not.toHaveBeenCalled();
+    expect(token()).toBe("pcsp_token");
+    await vi.waitFor(() => expect(container.textContent).toContain("Your agent set up Discord"));
+    expect(window.sessionStorage.getItem("paperclip:agent-setup-progress:user-1:company-1:aws_connection:conn-1")).not.toBeNull();
+
+    // Once the caller saves credentials (keepFinishedResult becomes false), storage is cleared so a later reconnect starts fresh.
+    await act(async () => {
+      root.render(<QueryClientProvider client={queryClient}><Kept keep={false} /></QueryClientProvider>);
+    });
+    await flush();
+    expect(window.sessionStorage.getItem("paperclip:agent-setup-progress:user-1:company-1:aws_connection:conn-1")).toBeNull();
+  });
 });
