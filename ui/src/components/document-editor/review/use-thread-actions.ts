@@ -84,10 +84,10 @@ export function useThreadActions({
         await requireSaved();
         const { review: controller, getValue: value } = latest.current;
         const threads = controller!.threads.filter(({ id, suggestion }) => threadIds.includes(id) && suggestion);
-        const { markdown, appliedIndexes } = applyDocumentSuggestions(value(), threads.map(({ suggestion }) => suggestion!));
-        const accepted = appliedIndexes.map((index) => {
+        const { markdown, applied } = applyDocumentSuggestions(value(), threads.map(({ suggestion }) => suggestion!));
+        const accepted = applied.map(({ index, start }) => {
           const { id, suggestion } = threads[index]!;
-          return { id, original: suggestion!.original, replacement: suggestion!.replacement };
+          return { id, original: suggestion!.original, replacement: suggestion!.replacement, start };
         });
         const ids = accepted.map(({ id }) => id);
         if (ids.length === 0) throw new Error("The text this suggestion changes is gone.");

@@ -138,19 +138,19 @@ export function applyDocumentSuggestion(
 export function applyDocumentSuggestions(
   markdown: string,
   inputs: readonly DocumentSuggestionPatchInput[],
-): { markdown: string; appliedIndexes: number[] } {
+): { markdown: string; applied: { index: number; start: number }[] } {
   const located = inputs
     .map((input, index) => ({ index, result: locateDocumentSuggestion(markdown, input) }))
     .flatMap(({ index, result }) => (result.ok ? [{ index, patch: result.patch }] : []))
     .sort((left, right) => left.patch.start - right.patch.start || left.index - right.index);
-  const appliedIndexes: number[] = [];
+  const applied: { index: number; start: number }[] = [];
   let output = "";
   let cursor = 0;
   for (const { index, patch } of located) {
     if (patch.start < cursor) continue;
     output += markdown.slice(cursor, patch.start) + patch.replacement;
     cursor = patch.start + patch.original.length;
-    appliedIndexes.push(index);
+    applied.push({ index, start: patch.start });
   }
-  return { markdown: output + markdown.slice(cursor), appliedIndexes };
+  return { markdown: output + markdown.slice(cursor), applied };
 }

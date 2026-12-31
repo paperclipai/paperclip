@@ -80,9 +80,10 @@ export async function acceptSuggestions(
     ))
     .for("update");
   const unchanged = new Set(current
-    .filter(({ id, suggestion }) =>
-      suggestion?.original === expected.get(id)!.original
-      && suggestion.replacement === expected.get(id)!.replacement)
+    .filter(({ id, suggestion }) => {
+      const { original, replacement, start } = expected.get(id)!;
+      return suggestion?.original === original && suggestion.replacement === replacement && suggestion.start === start;
+    })
     .map(({ id }) => id));
   const staleIds = ids.filter((id) => !unchanged.has(id));
   if (staleIds.length > 0) {

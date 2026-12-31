@@ -4,8 +4,8 @@ import type { Agent, DocumentAnnotationThreadWithComments, IssueDocument } from 
 import { MessageSquare } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
-import { documentAnnotationsApi, type DocumentAnnotationTarget } from "@/api/document-annotations";
-import { queryKeys } from "@/lib/queryKeys";
+import type { DocumentAnnotationTarget } from "@/api/document-annotations";
+import { documentAnnotationsQuery } from "@/lib/document-annotations-query";
 import { parseDocumentAnnotationHash } from "@/lib/document-annotation-hash";
 import {
   initializeSelectionDebug,
@@ -109,16 +109,7 @@ export function IssueDocumentAnnotations({
     return undefined;
   }, []);
 
-  const annotationsQuery = useQuery({
-    queryKey: target?.kind === "routine"
-      ? queryKeys.routines.documentAnnotations(target.routineId, target.documentKey, "all")
-      : queryKeys.issues.documentAnnotations(issueId, doc.key, "all"),
-    queryFn: ({ signal }) => target
-      ? documentAnnotationsApi.listForTarget(target, { status: "all", includeComments: true }, { signal })
-      : documentAnnotationsApi.list(issueId, doc.key, { status: "all", includeComments: true }, { signal }),
-    staleTime: 30_000,
-    refetchOnWindowFocus: false,
-  });
+  const annotationsQuery = useQuery(documentAnnotationsQuery(target ?? { kind: "issue", issueId, documentKey: doc.key }));
   const allThreads = useMemo(() => (annotationsQuery.data ?? []).filter(isPassageThread), [annotationsQuery.data]);
 
   // Resolve deep link `#document-<key>&thread=...&comment=...` once per change.
@@ -404,16 +395,7 @@ export function DocumentAnnotationsCountChip({
   panelOpen,
   onToggle,
 }: DocumentAnnotationsCountChipProps) {
-  const annotationsQuery = useQuery({
-    queryKey: target?.kind === "routine"
-      ? queryKeys.routines.documentAnnotations(target.routineId, target.documentKey, "all")
-      : queryKeys.issues.documentAnnotations(issueId, docKey, "all"),
-    queryFn: ({ signal }) => target
-      ? documentAnnotationsApi.listForTarget(target, { status: "all", includeComments: true }, { signal })
-      : documentAnnotationsApi.list(issueId, docKey, { status: "all", includeComments: true }, { signal }),
-    staleTime: 30_000,
-    refetchOnWindowFocus: false,
-  });
+  const annotationsQuery = useQuery(documentAnnotationsQuery(target ?? { kind: "issue", issueId, documentKey: docKey }));
   const threads = useMemo(() => (annotationsQuery.data ?? []).filter(isPassageThread), [annotationsQuery.data]);
   const openCount = useMemo(
     () => threads.filter((thread) => thread.status === "open" && thread.anchorState !== "orphaned").length,

@@ -2807,6 +2807,7 @@ export const upsertIssueDocumentSchema = z.object({
     id: z.string().guid(),
     original: z.string().max(200_000),
     replacement: z.string().max(200_000),
+    start: z.number().int().nonnegative(),
   }).strict()).max(200).optional(),
 });
 

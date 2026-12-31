@@ -174,6 +174,7 @@ export interface AcceptedDocumentSuggestion {
   id: string;
   original: string;
   replacement: string;
+  start: number;
 }
 
 export interface CreateDocumentAnnotationCommentRequest {

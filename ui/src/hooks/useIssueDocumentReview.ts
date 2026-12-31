@@ -15,6 +15,7 @@ import type { DocumentReviewController } from "@/components/document-editor/revi
 import { useDocumentAnnotationMutations } from "@/hooks/useDocumentAnnotationMutations";
 import { isAgentTaskTarget, type CompanyUserProfile } from "@/lib/company-members";
 import { buildDocumentAnnotationHash } from "@/lib/document-annotation-hash";
+import { documentAnnotationsQuery } from "@/lib/document-annotations-query";
 import { queryKeys } from "@/lib/queryKeys";
 
 const MAX_QUOTE_LENGTH = 600;
@@ -79,13 +80,7 @@ export function useIssueDocumentReview({
     () => queryKeys.issues.documentAnnotations(issueId, documentKey, "all"),
     [documentKey, issueId],
   );
-  const { data: threads } = useQuery({
-    queryKey,
-    queryFn: ({ signal }) =>
-      documentAnnotationsApi.list(issueId, documentKey, { status: "all", includeComments: true }, { signal }),
-    staleTime: 30_000,
-    refetchOnWindowFocus: false,
-  });
+  const { data: threads } = useQuery(documentAnnotationsQuery(target));
   const { addReply, updateStatus, toggleReaction, currentUser } = useDocumentAnnotationMutations({
     target,
     baseRevisionId: null,

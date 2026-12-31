@@ -49,7 +49,7 @@ describe("document suggestion location", () => {
       { original: "gamma", replacement: "delta" },
       { original: "alpha beta", replacement: "first" },
       { original: "beta", replacement: "second" },
-    ])).toEqual({ markdown: "first delta", appliedIndexes: [1, 0] });
+    ])).toEqual({ markdown: "first delta", applied: [{ index: 1, start: 0 }, { index: 0, start: 11 }] });
   });
 
   it.each([

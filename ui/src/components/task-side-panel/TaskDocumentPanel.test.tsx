@@ -42,7 +42,7 @@ vi.mock("@/components/IssueDocumentEditor", () => ({
         <button key={tab.key} type="button" data-testid={`tab-${tab.key}`} onClick={() => chrome.onSelectTab?.(tab.key)}>{tab.title}</button>
       ))}
       {chrome?.onCreateTab ? <button type="button" data-testid="new-tab" onClick={() => void chrome.onCreateTab?.("Launch Notes!")} /> : null}
-      <button type="button" data-testid="accept" onClick={() => void acceptSuggestions?.([{ id: "thread-1", original: "old", replacement: "new" }], "Accepted text")} />
+      <button type="button" data-testid="accept" onClick={() => void acceptSuggestions?.([{ id: "thread-1", original: "old", replacement: "new", start: 0 }], "Accepted text")} />
       <textarea data-testid="doc-editor" readOnly={readOnly} value={value} onChange={(event) => onChange(event.target.value)} />
     </div>
   ),
@@ -423,7 +423,7 @@ describe("TaskDocumentPanel", () => {
       format: "markdown",
       body: "Accepted text",
       baseRevisionId: "rev-2",
-      acceptedSuggestions: [{ id: "thread-1", original: "old", replacement: "new" }],
+      acceptedSuggestions: [{ id: "thread-1", original: "old", replacement: "new", start: 0 }],
     });
     expect(editorValue()).toBe("Accepted text");
   });

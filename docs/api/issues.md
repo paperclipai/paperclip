@@ -677,7 +677,7 @@ Rules:
 - `body` is an optional first comment.
 - The author changes a suggestion with `PATCH .../annotations/{threadId}` and `{ "suggestion": { ... } }`, or takes it back with `{ "suggestionOutcome": "withdrawn" }`.
 - Anyone who can edit the document rejects it with `{ "suggestionOutcome": "rejected" }`.
-- To accept suggestions, save the new body with `PUT /api/issues/{issueId}/documents/{key}` and list them in `acceptedSuggestions` as `{ "id", "original", "replacement" }`. When one of them was changed or decided in the meantime, the call returns `409` and saves nothing.
+- To accept suggestions, save the new body with `PUT /api/issues/{issueId}/documents/{key}` and list them in `acceptedSuggestions` as `{ "id", "original", "replacement", "start" }`, with the values of each `suggestion`. When one of them was changed, moved or decided in the meantime, the call returns `409` and saves nothing.
 - When a later revision no longer has the original text, the thread gets `anchorState: "orphaned"`.
 
 A thread with `"kind": "document"` and a `body` comments on the whole document. It takes no `selector`.

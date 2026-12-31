@@ -311,7 +311,7 @@ describe("document annotation routes", () => {
   });
 
   it("accepts the named suggestions together with the new revision and logs each one", async () => {
-    const accepted = { id: annotationThread.id, original: "selected", replacement: "chosen" };
+    const accepted = { id: annotationThread.id, original: "selected", replacement: "chosen", start: 6 };
     const tx = {};
     mockDocumentService.upsertIssueDocument.mockImplementation(async (input) => {
       await input.beforeRevisionWrite?.(tx, documentPayload.id);

@@ -334,7 +334,7 @@ describeEmbeddedPostgres("documentAnnotationService", () => {
   it("accepts suggestions in the save that applies them and refuses one that changed", async () => {
     const { issueId, document, thread } = await createSuggestion("selected", "chosen");
     const other = await createSuggestion("omega", "end");
-    const stale = { id: thread.id, original: "selected", replacement: "chosen" };
+    const stale = { id: thread.id, original: "selected", replacement: "chosen", start: 6 };
     const current = { ...stale, replacement: "picked" };
     await annotations.updateThread(issueId, "plan", thread.id, {
       suggestion: { original: "selected", replacement: "picked" },
@@ -347,8 +347,8 @@ describeEmbeddedPostgres("documentAnnotationService", () => {
       },
     });
 
-    const foreign = { id: other.thread.id, original: "omega", replacement: "end" };
-    for (const refused of [[stale], [current, foreign]]) {
+    const foreign = { id: other.thread.id, original: "omega", replacement: "end", start: 20 };
+    for (const refused of [[stale], [{ ...current, start: 0 }], [current, foreign]]) {
       await expect(save(refused)).rejects.toMatchObject({ status: 409 });
     }
     expect((await docs.getIssueDocumentByKey(issueId, "plan"))?.body).toBe("Alpha selected text omega");
