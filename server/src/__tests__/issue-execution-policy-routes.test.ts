@@ -557,7 +557,7 @@ describe("issue execution policy routes", () => {
       expect(res.status).toBe(422);
       expect(res.body.error).toContain("its closing comment asks the user to decide or act");
       expect(res.body.error).toContain("A comment alone never reaches the user's inbox");
-      expect(res.body.error).toContain("Create an ask_user_questions or request_confirmation interaction");
+      expect(res.body.error).toContain("Create an ask_user_questions interaction (omit resolverPolicy) or a request_confirmation interaction with resolverPolicy human_only");
       expect(res.body.error).toContain("then move the issue to in_review instead of done");
       expect(res.body.details).toMatchObject({
         code: "invalid_issue_disposition",

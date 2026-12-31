@@ -2250,7 +2250,8 @@ const INVALID_AGENT_IN_REVIEW_DISPOSITION_MESSAGE =
 const UNROUTED_USER_ASK_ON_DONE_MESSAGE =
   "invalid_issue_disposition: This update closes the issue as done, but its closing comment asks the user to decide or act. " +
   "A comment alone never reaches the user's inbox, and a done issue shows nothing waiting on them. " +
-  "Create an ask_user_questions or request_confirmation interaction with resolverPolicy human_only and continuationPolicy wake_assignee, " +
+  "Create an ask_user_questions interaction (omit resolverPolicy) or a request_confirmation interaction with resolverPolicy human_only, " +
+  "each with continuationPolicy wake_assignee, " +
   "then move the issue to in_review instead of done. If the comment needs nothing from the user, reword it so it does not ask.";
 
 function executionPrincipalsEqual(
