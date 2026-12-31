@@ -5,7 +5,7 @@ import { and, asc, desc, eq, gt, inArray, isNull, isNotNull, lte, or, sql } from
 import { z } from "zod";
 import { companies, dotAgentBindings as bindings, dotRunnerAssignments as assignments,
   grokBotRoutines as routines, grokBotDispatches as dispatches, mcpOauthGrants, type Db } from "@paperclipai/db";
-import { authorizeExternalBotBinding, authorizeExternalBotOperator, externalBotEnabled, grokGrantAccessIsCurrent } from "../external-bot-authority.js";
+import { authorizeExternalBotBinding, authorizeExternalBotOperator, grokGrantAccessIsCurrent } from "../external-bot-authority.js";
 import { McpOAuthError, type McpPrincipal } from "../public-mcp/oauth.js";
 import { secretService } from "../secrets.js";
 import { scheduleAgentLifecycle } from "../agent-lifecycle.js";
@@ -43,12 +43,17 @@ export function grokRoutineService(db: Db, deliver: Delivery = deliverGrokRoutin
     const query = database.select().from(bindings).where(and(eq(bindings.id, bindingId), eq(bindings.companyId, companyId),
       eq(bindings.agentId, agentId), eq(bindings.providerKind, "grok_bot"), isNull(bindings.revokedAt)));
     const [binding] = lock ? await query.for("update") : await query;
-    if (!binding?.grantId || !await externalBotEnabled(database, "grok_bot")) throw fail("Connect the Grok agent before configuring assignments.");
-    const [grant] = await database.select().from(mcpOauthGrants).where(and(eq(mcpOauthGrants.id, binding.grantId), isNull(mcpOauthGrants.revokedAt)));
-    const [company] = await database.select().from(companies).where(eq(companies.id, companyId));
-    if (!grant || company?.status !== "active") throw fail("Agent connection authority is unavailable.");
-    await authorizeExternalBotBinding(database, { grant, actor: { type: "agent", companyId, agentId },
-      company: { id: company.id, name: company.name, issuePrefix: company.issuePrefix, status: company.status } },
+    if (!binding?.grantId) throw fail("Connect the Grok agent before configuring assignments.");
+    const [authority] = await database.select({
+      grant: mcpOauthGrants,
+      company: { id: companies.id, name: companies.name, issuePrefix: companies.issuePrefix, status: companies.status },
+    }).from(mcpOauthGrants)
+      .innerJoin(companies, eq(companies.id, mcpOauthGrants.companyId))
+      .where(and(eq(mcpOauthGrants.id, binding.grantId), eq(mcpOauthGrants.companyId, companyId),
+        eq(mcpOauthGrants.agentId, agentId), isNull(mcpOauthGrants.revokedAt), eq(companies.status, "active")));
+    if (!authority) throw fail("Agent connection authority is unavailable.");
+    const { grant, company } = authority;
+    await authorizeExternalBotBinding(database, { grant, company, actor: { type: "agent", companyId, agentId } },
       { provider: "grok_bot", requireReady: false, allowPaused });
     return { binding, grant };
   }
