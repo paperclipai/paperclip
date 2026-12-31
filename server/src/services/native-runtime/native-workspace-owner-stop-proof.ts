@@ -131,8 +131,9 @@ export async function localProcessFamily(pid: number): Promise<LocalProcess[]> {
 
 export async function runningLocalProcessGroup(pgid: number, known: readonly LocalProcess[]): Promise<LocalProcess[]> {
   const running = await runningLocalProcessFamily(known);
-  const sameGroup = running.some(({ pid, startedAt }) => known.some(member => member.pid === pid && member.startedAt === startedAt));
-  return sameGroup ? running.filter(member => member.pgid === pgid) : [];
+  const groupReused = running.some(({ pid, startedAt }) => pid === pgid
+    && !known.some(member => member.pid === pid && member.startedAt === startedAt));
+  return groupReused ? [] : running.filter(member => member.pgid === pgid);
 }
 
 function groupAbsent(pgid: number): boolean {

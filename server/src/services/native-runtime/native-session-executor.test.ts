@@ -24403,6 +24403,10 @@ describe("runnerd provider runtime wiring", () => {
     ["stops", "a recorded runner whose child ignores SIGTERM", 0, `const child = require("node:child_process").spawn(process.execPath,
       ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000); console.log('ready')"], { stdio: ["ignore", "pipe", "ignore"] });
       child.stdout.once("data", () => console.log("child ready"));`],
+    ["stops", "a recorded runner that starts a child while it exits", 0, `process.on("SIGTERM", () => {
+      const child = require("node:child_process").spawn(process.execPath, ["-e",
+        "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000); console.log('ready')"], { stdio: ["ignore", "pipe", "ignore"] });
+      child.stdout.once("data", () => process.exit(0)); }); console.log("child ready");`],
     ["stops", "a recorded runner that ignores SIGTERM", 0, "process.on('SIGTERM', () => {});"],
     ["leaves alone", "a later process with the runner's PID", -3_600_000, ""],
   ] as const)("%s %s when the server stopped before the runner had moved to the run", async (outcome, _process, startOffsetMs, onTerm) => {
