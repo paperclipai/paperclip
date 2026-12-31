@@ -250,6 +250,24 @@ const MINUTE = 60_000;
     }
   });
 
+  it("starts a run held before PAPERCLIP_WAKE_HOLD was turned off", async () => {
+    const f = await seed();
+    await comment(f);
+    const [held] = await runsOf(f.agentId);
+    const holdUntil = async () => (await readUndispatchedQueuedRuns(db, { companyId: f.companyId })).runs
+      .find(run => run.runId === held.id)?.holdUntil;
+    expect(await holdUntil()).toEqual(expect.any(Date));
+    process.env.PAPERCLIP_WAKE_HOLD = "off";
+    try {
+      expect(await holdUntil()).toBeNull();
+      await dispatch(f);
+      expect(await startedRunsOf(f.agentId)).toEqual(expect.arrayContaining([
+        expect.objectContaining({ id: held.id, status: "succeeded" })]));
+    } finally {
+      process.env.PAPERCLIP_WAKE_HOLD = "on";
+    }
+  });
+
   it("does not report a held run as undispatched until its hold has been over for the grace time", async () => {
     const f = await seed();
     await comment(f);

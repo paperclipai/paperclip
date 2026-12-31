@@ -391,7 +391,7 @@ export type WakeAdmissionHeartbeatHelpers = {
   mergeCoalescedContextSnapshot(
     existingRaw: unknown,
     incoming: Record<string, unknown>,
-    options?: { preserveExistingInteractionContinuation?: boolean },
+    options?: { preserveExistingInteractionContinuation?: boolean; endsWakeHold?: boolean },
   ): Record<string, unknown>;
   /** `shouldDeferFollowupWakeForSameIssue` in `heartbeat.ts`. */
   shouldDeferFollowupWakeForSameIssue(input: {

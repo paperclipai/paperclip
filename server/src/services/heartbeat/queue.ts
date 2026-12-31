@@ -6619,8 +6619,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               wakeCommentId,
               forceFreshSession:
                 enrichedContextSnapshot.forceFreshSession === true,
-              contextSnapshot: holdUntil ? enrichedContextSnapshot
-                : { ...enrichedContextSnapshot, [WAKE_HOLD_CONTEXT_KEY]: null },
+              contextSnapshot: enrichedContextSnapshot,
+              endsWakeHold: !holdUntil,
               source,
               triggerDetail,
               payload: preOfferChatFollowUp ? { ...payload,

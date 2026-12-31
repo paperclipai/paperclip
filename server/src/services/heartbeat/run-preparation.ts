@@ -1986,7 +1986,7 @@ export async function resolveAcceptedPlanWakeRoutingDecision(args: {
 export function mergeCoalescedContextSnapshot(
   existingRaw: unknown,
   incoming: Record<string, unknown>,
-  options: { preserveExistingInteractionContinuation?: boolean } = {},
+  options: { preserveExistingInteractionContinuation?: boolean; endsWakeHold?: boolean } = {},
 ) {
   const existing = parseObject(existingRaw);
   const existingSource = readNonEmptyString(existing.source);
@@ -2054,7 +2054,7 @@ export function mergeCoalescedContextSnapshot(
     merged.taskTimer = mergedTimers[mergedTimers.length - 1];
     delete merged[PAPERCLIP_WAKE_PAYLOAD_KEY];
   }
-  if (merged[WAKE_HOLD_CONTEXT_KEY] === null) delete merged[WAKE_HOLD_CONTEXT_KEY];
+  if (options.endsWakeHold) delete merged[WAKE_HOLD_CONTEXT_KEY];
   const mergedCommentIds = mergeWakeCommentIds(existing, incoming);
   if (mergedCommentIds.length > 0) {
     const latestCommentId = mergedCommentIds[mergedCommentIds.length - 1];

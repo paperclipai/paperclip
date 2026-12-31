@@ -58,7 +58,9 @@ export function readWakeHoldUntil(context: unknown): number | null {
   return Number.isNaN(at) ? null : at;
 }
 
-export function isWakeHeld(context: unknown, now = Date.now()): boolean {
+/** `PAPERCLIP_WAKE_HOLD=off` also releases runs whose hold was saved before the switch. */
+export function isWakeHeld(context: unknown, now = Date.now(), env: NodeJS.ProcessEnv = process.env): boolean {
+  if (wakeHoldOffByEnv(env)) return false;
   const until = readWakeHoldUntil(context);
   return until !== null && until > now;
 }

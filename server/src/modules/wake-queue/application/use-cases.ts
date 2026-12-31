@@ -914,6 +914,8 @@ export type AdmitWakeBehindIssueExecutionInput = {
   issueExecutionAgentNameKey: string | null;
   activeExecutionRun: WakeAdmissionActiveExecutionRun;
   allowRunCoalescing?: boolean;
+  /** This wake does not wait, so a held run that it joins starts at once. */
+  endsWakeHold?: boolean;
   durableReceipt?: DurableWakeAdmissionReceipt;
   reason?: string | null;
   /** Tracks which runs are still live in this process, for the zombie-run filter. */
@@ -1023,6 +1025,7 @@ export function createAdmitWakeBehindIssueExecution(deps: {
         {
           preserveExistingInteractionContinuation:
             target.status === "queued" || target.status === "scheduled_retry",
+          endsWakeHold: input.endsWakeHold,
         },
       );
       const run = await deps.writer.coalesceIntoActiveExecutionRun({

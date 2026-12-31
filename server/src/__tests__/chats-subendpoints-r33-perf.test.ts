@@ -502,6 +502,9 @@ describe("Round 33 Chats sub-endpoints performance", () => {
             censorUsernameInLogs: false,
             feedbackDataSharingPreference: "prompt",
             backupRetention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 3 },
+            holdBackgroundWakes: true,
+            holdCommentWakes: true,
+            wakeHoldMinutes: 5,
           }),
         },
       });

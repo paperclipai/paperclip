@@ -102,14 +102,18 @@ describe("readWakeHoldUntil and isWakeHeld", () => {
     "reads no hold end from %j",
     (context) => {
       expect(readWakeHoldUntil(context)).toBeNull();
-      expect(isWakeHeld(context, 0)).toBe(false);
+      expect(isWakeHeld(context, 0, {})).toBe(false);
     },
   );
 
   it("is held only before the hold end", () => {
-    expect(isWakeHeld(held, at - 1)).toBe(true);
-    expect(isWakeHeld(held, at)).toBe(false);
-    expect(isWakeHeld(held, at + 1)).toBe(false);
+    expect(isWakeHeld(held, at - 1, {})).toBe(true);
+    expect(isWakeHeld(held, at, {})).toBe(false);
+    expect(isWakeHeld(held, at + 1, {})).toBe(false);
+  });
+
+  it("is not held when PAPERCLIP_WAKE_HOLD is off", () => {
+    expect(isWakeHeld(held, at - 1, { PAPERCLIP_WAKE_HOLD: "off" })).toBe(false);
   });
 });
 
@@ -137,7 +141,8 @@ describe("normalizeGeneralSettings wake hold fields", () => {
 describe("a wake that joins a held run", () => {
   const held = { issueId: "issue-1", wakeReason: "issue_commented", wakeHoldUntil: "2026-12-15T10:05:00.000Z" };
   it("ends the hold when the joining wake does not wait, and keeps it otherwise", () => {
-    const cleared = mergeCoalescedContextSnapshot(held, { issueId: "issue-1", wakeReason: "approval_approved", wakeHoldUntil: null });
+    const cleared = mergeCoalescedContextSnapshot(held, { issueId: "issue-1", wakeReason: "approval_approved" },
+      { endsWakeHold: true });
     expect(cleared).not.toHaveProperty("wakeHoldUntil");
     expect(mergeCoalescedContextSnapshot(held, { issueId: "issue-1", wakeReason: "issue_monitor_due" }))
       .toMatchObject({ wakeHoldUntil: held.wakeHoldUntil });
