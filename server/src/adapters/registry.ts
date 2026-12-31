@@ -445,7 +445,7 @@ const paperclipRunnerAdapter: ServerAdapterModule = {
         }],
       };
     }
-    if (profile.provider !== "cursor_cloud" && profile.provider !== "azure_foundry" && context.executionTarget?.kind === "remote" && context.executionTarget.transport === "sandbox" && context.executionTarget.runnerTask) {
+    if (profile.provider !== "cursor_cloud" && profile.provider !== "azure_foundry" && profile.backend !== "aws_agentcore_runtime_api" && context.executionTarget?.kind === "remote" && context.executionTarget.transport === "sandbox" && context.executionTarget.runnerTask) {
       if (hasEnvBoundPluginRunnerCredential({ adapterConfig: context.config })) {
         const { probePluginRunnerEnvironment } = await import("../services/native-runtime/plugin-runner-probe.js");
         return probePluginRunnerEnvironment(context);
@@ -595,6 +595,30 @@ const paperclipRunnerAdapter: ServerAdapterModule = {
           code: "claude_managed_retention_notice",
           level: "warn" as const,
           message: "Claude Managed is a stateful beta service and is not eligible for ZDR or HIPAA modes.",
+        }],
+      };
+    }
+    if (profile.provider === "aws_agentcore" && profile.backend === "aws_agentcore_runtime_api") {
+      if (context.executionTarget?.kind === "remote") {
+        return {
+          adapterType: "paperclip_runner",
+          status: "fail" as const,
+          testedAt: new Date().toISOString(),
+          checks: [{
+            code: "aws_agentcore_local_controller_required",
+            level: "error" as const,
+            message: "Select a local Paperclip controller. AWS Bedrock AgentCore hosts the remote agent execution environment.",
+          }],
+        };
+      }
+      return {
+        adapterType: "paperclip_runner",
+        status: "pass" as const,
+        testedAt: new Date().toISOString(),
+        checks: [{
+          code: "aws_agentcore_runtime_profile_selected",
+          level: "info" as const,
+          message: `AWS AgentCore Runtime agent ${profile.agentCoreAgentName} (${profile.agentCoreProtocol}) is configured on connection ${profile.connectionId}. Transient AWS STS credentials and run-scoped Paperclip MCP tokens are minted per turn.`,
         }],
       };
     }

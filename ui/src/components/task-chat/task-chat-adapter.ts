@@ -190,6 +190,7 @@ export function commentsToTaskChatItems(
       agent: effectiveAgentId(comment) ? ctx.agentMap?.get(effectiveAgentId(comment)!) ?? { id: effectiveAgentId(comment)! } : undefined,
       text: comment.body,
       ...(comment.questionReceipt ? { questionReceipt: comment.questionReceipt } : {}),
+      ...(comment.deliveryFailed ? { deliveryFailed: true } : {}),
       origin: comment.origin ?? "comment",
       chatMessage: comment.metadata?.chatMessage,
       sourceChannel: kind === "human" ? comment.metadata?.sourceChannel : undefined,
@@ -241,6 +242,7 @@ export function groupFastReplies(
 ) {
   let grouped: TaskChatItem[] | undefined;
   let tailOpening: string | undefined;
+  let tailOpeningId: string | undefined;
   for (let i = 0; i < items.length; i++) {
     const receipt = items[i];
     if (receipt.kind !== "message" || receipt.origin !== "fast_response" || !receipt.text.trim()) continue;
@@ -266,9 +268,16 @@ export function groupFastReplies(
     let hoistedReportedTasks = receipt.reportedTasks;
     let hoistedReportedTaskIds: Set<string> | undefined;
     let hoistedReplyTo = receipt.replyTo;
-    grouped[receiptIndex] = { ...receipt, hasContinuation: true };
+    grouped[receiptIndex] = {
+      ...receipt,
+      hasContinuation: true,
+      ...(!current ? { isTailOpening: true } : {}),
+    };
     const opening = [receipt.text];
-    if (!current) tailOpening = receipt.text;
+    if (!current) {
+      tailOpening = receipt.text;
+      tailOpeningId = receipt.id;
+    }
     while (current) {
       const { reply, turn } = current;
       if (reply.reportedTasks?.length) {
@@ -309,7 +318,7 @@ export function groupFastReplies(
       };
     }
   }
-  return { items: grouped ?? items, tailOpening };
+  return { items: grouped ?? items, tailOpening, tailOpeningId };
 }
 
 export function replyCopyText(item: TaskChatMessageItem) {

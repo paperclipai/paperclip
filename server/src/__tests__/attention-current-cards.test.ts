@@ -490,12 +490,24 @@ describeEmbeddedPostgres("attention current cards (PAP-749 task 2a)", () => {
       payload: { version: 1, prompt: "Allow the tool?", toolAction: TOOL_ACTION },
       dismissedAt: new Date(),
     });
-    // An ordinary question answered by a later human comment is historical.
+    // An ordinary question or plain confirmation followed by a later human comment is historical.
     const historical = await insertInteraction({
       companyId, issueId: task, workerId, addresseeUserId: SCOTT, kind: "ask_user_questions", ageDays: 1,
       payload: { version: 1, questions: [{ id: "q", prompt: "Which one?", selectionMode: "single", options: [{ id: "a", label: "A" }] }] },
     });
-    await db.insert(issueComments).values({ companyId, issueId: task, authorUserId: SCOTT, body: "Use the first one." });
+    const historicalConfirmation = await insertInteraction({
+      companyId, issueId: task, workerId, addresseeUserId: SCOTT, kind: "request_confirmation", ageDays: 1,
+      payload: { version: 1, prompt: "Proceed with old plan?" },
+    });
+    const replyAt = new Date(Date.now() - 60_000);
+    await db.insert(issueComments).values({
+      companyId,
+      issueId: task,
+      authorUserId: SCOTT,
+      body: "Use the first one.",
+      createdAt: replyAt,
+      updatedAt: replyAt,
+    });
 
     const listed = (await list(companyId, SCOTT))
       .filter((item) => item.sourceKind === "issue_thread_interaction")
@@ -504,6 +516,7 @@ describeEmbeddedPostgres("attention current cards (PAP-749 task 2a)", () => {
     expect(listed).toEqual([current, governed].sort());
     expect(listed).not.toContain(deferred);
     expect(listed).not.toContain(historical);
+    expect(listed).not.toContain(historicalConfirmation);
 
     // Mine (`pendingUserRequestRowCondition`) selects exactly the same cards.
     const mine = await db

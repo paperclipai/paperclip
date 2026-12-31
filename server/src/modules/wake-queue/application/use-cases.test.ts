@@ -1021,6 +1021,58 @@ describe("releaseIssueExecution", () => {
     expect(result.outcome.kind === "blocked" && result.outcome.noticeKind).toBe("immediate_execution_path");
     expect(recovery.escalateStrandedAssignedIssue).toHaveBeenCalledTimes(1);
   });
+
+  it("drains deferred wakes for released secondary issues without running recovery on them", async () => {
+    const secondaryIssue = { ...ISSUE, id: "issue-secondary", identifier: "PAP-2" };
+    const secondaryWake = wakeCandidate({
+      id: "wake-secondary",
+      payload: { issueId: secondaryIssue.id },
+      deferredContextSeed: { issueId: secondaryIssue.id, wakeReason: "issue_assigned" },
+      reason: "issue_assigned",
+      wakeReason: "issue_assigned",
+    });
+    const findNextDeferredWake = vi.fn(async (input: { issueId: string }) => {
+      if (input.issueId === secondaryIssue.id && findNextDeferredWake.mock.calls.filter(([arg]) => arg.issueId === secondaryIssue.id).length === 1) {
+        return secondaryWake;
+      }
+      return null;
+    });
+    const finalizePromotedWake = vi.fn(async (input: PromoteDeferredWakeInput) => runSummary(input.wakeId));
+    const transaction = createFakeTransaction({
+      findNextDeferredWake,
+      finalizePromotedWake,
+      hasExistingExecutionPath: vi.fn(async () => true),
+    });
+    const host = createFakeHost();
+    const issueLock: IssueLockWriter = {
+      withIssueExecutionLock: vi.fn(async (_input, fn) => {
+        const res = await fn(
+          {
+            primaryIssue: ISSUE,
+            run: RUN,
+            secondaryIssues: [secondaryIssue],
+            primaryOutcome: { kind: "released" },
+          },
+          { host, transaction },
+        );
+        return { ...res, run: RUN };
+      }),
+    };
+    const releaseIssueExecution = createReleaseIssueExecution({ issueLock, recovery: createFakeRecovery() });
+
+    const result = await releaseIssueExecution({ companyId: "company-1", runId: "run-1", now: new Date() });
+
+    expect(result.outcome).toEqual({ kind: "released" });
+    expect(finalizePromotedWake).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      wakeId: secondaryWake.id,
+      issue: expect.objectContaining({ id: secondaryIssue.id }),
+    }));
+    expect(result.postCommitEffects).toContainEqual(expect.objectContaining({
+      kind: "run_queued",
+      run: expect.objectContaining({ id: "wake-secondary" }),
+    }));
+    expect(transaction.queueImmediateRecoveryRun).not.toHaveBeenCalled();
+  });
 });
 
 const ACTIVE_EXECUTION_RUN: WakeAdmissionActiveExecutionRun = {
@@ -1522,5 +1574,42 @@ describe("admitWakeBehindIssueExecution", () => {
     expect(writer.coalesceIntoActiveExecutionRun).not.toHaveBeenCalled();
     expect(writer.mergeIntoExistingDeferredWake).not.toHaveBeenCalled();
     expect(writer.insertNewDeferredWake).not.toHaveBeenCalled();
+  });
+
+  it("defers instead of coalescing when the active execution run is scoped to a different issue", async () => {
+    const writer = createFakeAdmissionWriter();
+    const reader = createFakeAdmissionReader();
+    const helpers = createFakeAdmissionHelpers();
+    const admit = createAdmitWakeBehindIssueExecution({ reader, writer, helpers });
+
+    const result = await admit(admissionInput({
+      issueId: "issue-b",
+      activeExecutionRun: {
+        id: "run-issue-a",
+        agentId: "wake-agent",
+        status: "running",
+        issueId: "issue-a",
+        contextSnapshot: {
+          issueId: "issue-a",
+          taskId: "issue-a",
+          wakeCommentId: "comment-on-issue-a",
+        },
+      },
+      contextSnapshot: {
+        issueId: "issue-b",
+        taskId: "issue-b",
+        wakeReason: "issue_assigned",
+        source: "issue.assigned_work_invariant",
+      },
+      payload: { issueId: "issue-b", mutation: "assigned_work_invariant" },
+      wakeCommentId: null,
+    }));
+
+    expect(result).toEqual({ kind: "deferred" });
+    expect(writer.coalesceIntoActiveExecutionRun).not.toHaveBeenCalled();
+    expect(writer.insertNewDeferredWake).toHaveBeenCalledTimes(1);
+    expect(writer.insertNewDeferredWake).toHaveBeenCalledWith(expect.objectContaining({
+      payload: expect.objectContaining({ issueId: "issue-b" }),
+    }));
   });
 });

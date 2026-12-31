@@ -1,6 +1,7 @@
 import { RENDERED_TASK_MARKDOWN_KEYS } from "../../lib/task-markdown-context.js";
 import { assertAgentInteraction } from "../agent-interaction-policy.js";
 import { canActorReadPrivateAgent, filterReadableAgentsForPrivacy } from "../agent-privacy.js";
+import { attentionNeutralRunUpdate } from "../attention-live-invalidation.js";
 import { authorizationDeniedDetails } from "../authorization.js";
 import { loadAuthorizedTaskProjectContext } from "../project-context.js";
 import { budgetServiceInTransaction } from "../budgets.js";
@@ -55,7 +56,7 @@ import { emitSkillUsed } from "../skill-telemetry.js";
 import { assertDuetQuestion, withDuetQuestionGuidance, withExternalExecutionAdmission, withMuseQuestionGuidance, type ExternalAdmissionTransaction } from "../../modules/external-agents/index.js";
 import { apiResultMayHaveWorkspace, callTaskWorkspaceTool, pendingTaskRepositoryContinuation, withWorkspacePageHref } from "../task-workspace-tools.js";
 import { TaskAttachmentReadCache, TASK_ATTACHMENT_DEFINITIONS, TASK_ATTACHMENT_SCHEMAS, listTaskAttachments, readTaskAttachment } from "./runner-task-attachments.js";
-import { RUNNER_BRIDGE_READ_OPERATIONS, RUNNER_BRIDGE_SCHEMAS, runnerBridgeDefinitions, readAssignedSkill, executeWorkspaceTool, readWorkspaceUploadFile, openWorkspaceUploadFile, settleRunnerBridgeRead, assertRunnerWorkspacePathAllowed } from "./runner-bridge-tools.js";
+import { RUNNER_BRIDGE_READ_OPERATIONS, RUNNER_BRIDGE_SCHEMAS, runnerBridgeDefinitions, runnerBridgeSchema, readAssignedSkill, executeWorkspaceTool, readWorkspaceUploadFile, openWorkspaceUploadFile, settleRunnerBridgeRead, assertRunnerWorkspacePathAllowed } from "./runner-bridge-tools.js";
 import type { NativeRuntimeContextSnapshot } from "../../vendor/paperclip-runner/index.js";
 import { assertCanManageIssueMonitor, eligibleIssueMonitorWait, prepareIssueMonitorUpdate, setTaskMonitorSchema, summarizeIssueMonitor } from "../issue-monitors.js";
 import { readTaskQuestionContext, taskHistoryQuestionContext } from "../issue-question-context.js";
@@ -330,7 +331,7 @@ function nativeToolAllowedInMode(operationId: string, workMode: string): boolean
 const RECOVERABLE_READ_ERRORS = new Set([
   "paperclip_runner_document_not_found", "paperclip_runner_agent_not_found",
   "paperclip_runner_approval_not_found", "paperclip_runner_tool_input_invalid",
-  "paperclip_runner_read_result_too_large",
+  "paperclip_runner_read_result_too_large", "paperclip_runner_script_timeout",
 ]);
 // A tool result travels as one durable PRP command. A document read larger than
 // that bound cannot be journaled: it would disconnect the run, and restart
@@ -392,6 +393,7 @@ type Binding = {
   workspaceBridge?: boolean;
   /** Pinned provider identity; configuration edits cannot remove API file guards. */
   dotRuntime?: boolean;
+  dotTaskIdentifiers?: boolean;
   museRuntime?: boolean;
   duetRuntime?: boolean;
   externalAuthorizingUserId?: string;
@@ -504,7 +506,7 @@ const TASK_API_PATHS: Readonly<Record<string, readonly [string, string]>> = {
   set_chat_updates: ["PUT", "/api/issues/{id}/chat-settings"],
 };
 
-export function taskBridgeApiRequest(tool: string, input: Record<string, any>, currentTaskId: string): RunnerApiCall {
+export function taskBridgeApiRequest(tool: string, input: Record<string, any>, currentTaskId: string, includeCommentCount = false): RunnerApiCall {
   const [method, path] = TASK_API_PATHS[tool]!;
   const operation = runnerApiCatalog().find(operation => operation.method === method && operation.path === path);
   if (!operation) throw new Error("runner_task_api_operation_unavailable");
@@ -512,7 +514,10 @@ export function taskBridgeApiRequest(tool: string, input: Record<string, any>, c
     ? { title: input.title, format: "markdown", body: input.body, baseRevisionId: input.baseRevisionId }
     : tool === "react_to_message" ? { emoji: input.emoji, ...(input.commentId ? { commentId: input.commentId } : {}), ...(input.remove === true ? { remove: true } : {}) }
     : tool === "set_chat_updates" ? { updateLevel: input.level, ...(input.note === undefined ? {} : { updateNote: input.note }) } : undefined;
-  return { operationId: operation.operationId, pathParams: { id: input.taskId ?? currentTaskId, ...(input.key ? { key: input.key } : {}) }, ...(body ? { body } : {}) };
+  const query = tool === "read_task_document" ? { includeAnnotationComments: "true" }
+    : tool === "get_task" && includeCommentCount ? { includeCommentCount: "true" } : undefined;
+  return { operationId: operation.operationId, pathParams: { id: input.taskId ?? currentTaskId, ...(input.key ? { key: input.key } : {}) },
+    ...(query ? { query } : {}), ...(body ? { body } : {}) };
 }
 
 function hireAgentApiRequest(input: Record<string, unknown>, binding: Pick<Binding, "companyId" | "agentId" | "issueId">): RunnerApiCall {
@@ -532,6 +537,15 @@ function hireAgentApiRequest(input: Record<string, unknown>, binding: Pick<Bindi
 }
 
 function hireAgentResult(value: unknown, provider: unknown) {
+  const response = record(value);
+  const data = record(response.data);
+  if (provider !== "openai_dot" && response.ok === true && response.status === 201
+    && data.approval === null && record(data.agent).status === "idle") {
+    return {
+      ...apiToolResult(value),
+      hireGuidance: "The idle teammate does not need activation. Do not change its status or start work to verify the hire. If only a hire was requested, report the result now.",
+    };
+  }
   return { ...apiToolResult(value), ...(provider === "openai_dot" ? { setupRequired: "This creates a separate Paperclip Dot agent. Its operator must pair a separate OpenAI Dot before it can run. The existing Dot binding and workspace permission are never inherited." } : {}) };
 }
 
@@ -548,7 +562,30 @@ type ContextAccessSource = {
   run: { responsibleUserId: string | null; contextSnapshot?: unknown };
 };
 
-const REQUEST_WORDING = "The person sees only the card, often in another conversation, and not your progress messages. When work cannot go on, the first sentence says what is missing and that the work waits for it. When you ask which one they mean, offer the ones you found as options.";
+const REQUEST_WORDING = "The person sees only the card, often in another conversation, and not your progress messages. When work cannot go on, the first sentence says what is missing and that the work waits for it. When you ask which one they mean, offer the ones you found as options. When an option or next step happens on another Paperclip page, put a Markdown link to that page in prompt or, for questions, in payload.questionSet.description. Option labels do not show links.";
+const REQUEST_SUMMARY_MAX_LENGTH = 1000;
+
+function joinCardText(first: unknown, second: string): string {
+  const text = typeof first === "string" ? first.trim() : "";
+  if (!text || second.includes(text)) return second;
+  return text.includes(second) ? text : `${text}\n\n${second}`;
+}
+
+function placeQuestionDescription(prompt: string, payload: Record<string, unknown>) {
+  const { description: supplied, ...rest } = payload;
+  const description = typeof supplied === "string" ? supplied.trim() : "";
+  if (!description) return { summary: prompt, payload };
+  const questionSet = record(payload.questionSet);
+  if (Object.keys(questionSet).length > 0) {
+    return { summary: prompt, payload: { ...rest, questionSet: { ...questionSet, description: joinCardText(questionSet.description, description) } } };
+  }
+  const summary = joinCardText(prompt, description);
+  if (summary.length > REQUEST_SUMMARY_MAX_LENGTH) {
+    throw unprocessable("The card cannot show payload.description beside payload.questions at this length. Send payload.questionSet instead and put this text in payload.questionSet.description.");
+  }
+  return { summary, payload: rest };
+}
+
 const MUSE_HISTORY_BATCH_LIMIT = 50;
 
 export class PaperclipRunnerToolAuthority {
@@ -816,7 +853,11 @@ export class PaperclipRunnerToolAuthority {
     definitions.push(READ_CHAT_ATTACHMENT_TOOL_DEFINITION);
     if (this.binding.taskAttachmentRead) definitions.push(...TASK_ATTACHMENT_DEFINITIONS);
     definitions.push(...SKILL_LIBRARY_TOOL_DEFINITIONS);
-    definitions.push(...runnerBridgeDefinitions({ workspace: !this.binding.firstPartyOnly && !!this.binding.workspaceRoot && this.binding.workspaceBridge === true, skills: !!this.binding.runtimeContext, api: runnerApiToolsEnabled(this.binding.companyId, this.binding.apiToolsEnabled), mode: workMode, conversation: this.binding.conversation === true }));
+    definitions.push(...runnerBridgeDefinitions({
+      workspace: !this.binding.firstPartyOnly && !!this.binding.workspaceRoot && this.binding.workspaceBridge === true,
+      skills: !!this.binding.runtimeContext, api: runnerApiToolsEnabled(this.binding.companyId, this.binding.apiToolsEnabled),
+      mode: workMode, conversation: this.binding.conversation === true, dotTaskIdentifiers: this.binding.dotTaskIdentifiers,
+    }));
     // Budget API guidance before selecting optional connector tools.
     const scriptDefinition = this.binding.codeModeEnabled === true
       ? scriptDefinitionWithTools(definitions, false)
@@ -924,9 +965,9 @@ export class PaperclipRunnerToolAuthority {
       let request = call.arguments;
       if (Object.hasOwn(TASK_API_PATHS, call.tool)) {
         if (!this.#hasDefinition(call.tool)) return null;
-        const parsed = RUNNER_BRIDGE_SCHEMAS.get(call.tool)!.safeParse(call.arguments);
-        if (!parsed.success) return null;
-        request = taskBridgeApiRequest(call.tool, parsed.data as Record<string, any>, this.binding.issueId);
+        const parsed = runnerBridgeSchema(call.tool, this.binding.dotTaskIdentifiers)?.safeParse(call.arguments);
+        if (!parsed?.success) return null;
+        request = taskBridgeApiRequest(call.tool, parsed.data as Record<string, any>, this.binding.issueId, this.binding.dotRuntime);
       } else if (call.tool === "hire_agent") request = hireAgentApiRequest(input, this.binding);
       let validated: ReturnType<typeof validateRunnerApiCall>;
       try {
@@ -1123,12 +1164,13 @@ export class PaperclipRunnerToolAuthority {
         assignedSkillKeys,
         authorize: async () => { const current = await this.#boundContext({ tool: call.tool, omitTaskText: true }); return this.#privacyActor(current.run); } });
     }
-    if (RUNNER_BRIDGE_SCHEMAS.has(call.tool)) {
+    const bridgeSchema = runnerBridgeSchema(call.tool, this.binding.dotTaskIdentifiers);
+    if (bridgeSchema) {
       // One bind authorizes this dispatch. Branches below reuse it until they
       // perform I/O of their own; later rechecks still re-bind.
       const bound = await this.#boundContext({ tool: call.tool });
       if (!this.#hasDefinition(call.tool)) throw forbidden("Tool is not available to this run");
-      const parsed = RUNNER_BRIDGE_SCHEMAS.get(call.tool)!.safeParse(call.arguments);
+      const parsed = bridgeSchema.safeParse(call.arguments);
       if (!parsed.success) return { outcome: "failed", code: "runner_bridge_invalid_arguments", message: "Arguments do not match this tool's advertised schema." };
       const input = parsed.data as Record<string, any>;
       if (call.tool.startsWith("workspace_")) {
@@ -1195,7 +1237,7 @@ export class PaperclipRunnerToolAuthority {
         // read-only options; the shared client still enforces GET-only export.
         return apiToolResult(await this.#callApi(call.callId, { ...input, saveResponse: true } as RunnerApiCall, bound));
       }
-      return apiToolResult(await this.#withWorkspacePageHref(await this.#callApi(call.callId, taskBridgeApiRequest(call.tool, input, this.binding.issueId), bound), bound.companyPrefix));
+      return apiToolResult(await this.#withWorkspacePageHref(await this.#callApi(call.callId, taskBridgeApiRequest(call.tool, input, this.binding.issueId, this.binding.dotRuntime), bound), bound.companyPrefix));
     }
     if (this.binding.firstPartyOnly && (call.tool === READ_TOOL_RESULT || this.binding.assignedMcpTools?.has(call.tool) || isConnectorTool(call.tool)
       || RUNTIME_CONNECTION_TOOL_DEFINITIONS.some(tool => tool.name === call.tool))) throw forbidden("This Grok Bot connection exposes first-party Paperclip operations. Use your own provider apps under their existing permissions.");
@@ -1400,7 +1442,7 @@ export class PaperclipRunnerToolAuthority {
       case "file_under_responsibility":
       case "remove_from_responsibility": {
         // Hidden tools stay refused when called by name; the routes also re-check the live setting.
-        if (this.binding.responsibilitiesEnabled !== true) throw responsibilityToolsDisabledError();
+        if (this.binding.responsibilitiesEnabled !== true) throw responsibilityToolsDisabledError(context.companyPrefix);
         const apiUrl = this.binding.apiUrl ?? process.env.PAPERCLIP_API_URL;
         const token = this.#apiToken(context);
         if (!apiUrl || !token) throw new Error("Responsibility tool authentication is unavailable");
@@ -1855,7 +1897,7 @@ export class PaperclipRunnerToolAuthority {
       }
       if (Object.keys(receipts).length >= 1000) throw badRequest("Workspace mutation limit reached");
       receipts[key] = { digest, tool: call.tool, state: "pending" };
-      await tx.update(heartbeatRuns).set({ resultJson: { ...resultJson, bridgeToolReceipts: receipts } }).where(eq(heartbeatRuns.id, this.binding.runId));
+      await tx.update(heartbeatRuns).set(attentionNeutralRunUpdate({ resultJson: { ...resultJson, bridgeToolReceipts: receipts } })).where(eq(heartbeatRuns.id, this.binding.runId));
       return null;
     });
     if (prior) return prior.result;
@@ -1865,7 +1907,7 @@ export class PaperclipRunnerToolAuthority {
       const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, this.binding.runId), eq(heartbeatRuns.companyId, this.binding.companyId))).for("no key update");
       const resultJson = record(run?.resultJson), receipts = record(resultJson.bridgeToolReceipts);
       receipts[key] = { digest, tool: call.tool, state: "completed", result };
-      await tx.update(heartbeatRuns).set({ resultJson: { ...resultJson, bridgeToolReceipts: receipts } }).where(eq(heartbeatRuns.id, this.binding.runId));
+      await tx.update(heartbeatRuns).set(attentionNeutralRunUpdate({ resultJson: { ...resultJson, bridgeToolReceipts: receipts } })).where(eq(heartbeatRuns.id, this.binding.runId));
     });
     await logActivity(this.db, { companyId: this.binding.companyId, actorType: "agent", actorId: this.binding.agentId, runId: this.binding.runId,
       action: "runner.workspace_operation", entityType: "issue", entityId: this.binding.issueId, details: { tool: call.tool, requestFingerprint: digest, outcome: record(result).outcome ?? "completed" } });
@@ -1970,7 +2012,7 @@ export class PaperclipRunnerToolAuthority {
       assertRunnerApiDispatchable(operation, input, record(value));
       if (Object.keys(receipts).length >= 512) throw badRequest("Run API mutation limit reached");
       receipts[key] = { digest, operationId: operation.operationId, state: "pending" };
-      await tx.update(heartbeatRuns).set({ resultJson: { ...resultJson, apiToolReceipts: receipts } }).where(eq(heartbeatRuns.id, this.binding.runId));
+      await tx.update(heartbeatRuns).set(attentionNeutralRunUpdate({ resultJson: { ...resultJson, apiToolReceipts: receipts } })).where(eq(heartbeatRuns.id, this.binding.runId));
       return null;
     });
     if (prior) return prior.result;
@@ -1992,7 +2034,7 @@ export class PaperclipRunnerToolAuthority {
       const resultJson = record(run?.resultJson);
       const receipts = record(resultJson.apiToolReceipts);
       receipts[key] = { digest, operationId: operation.operationId, state: "completed", ...storedResult };
-      await tx.update(heartbeatRuns).set({ resultJson: { ...resultJson, apiToolReceipts: receipts } }).where(eq(heartbeatRuns.id, this.binding.runId));
+      await tx.update(heartbeatRuns).set(attentionNeutralRunUpdate({ resultJson: { ...resultJson, apiToolReceipts: receipts } })).where(eq(heartbeatRuns.id, this.binding.runId));
     });
     return result;
   }
@@ -2079,10 +2121,10 @@ export class PaperclipRunnerToolAuthority {
     receipt: Record<string, unknown>,
     claim = false,
   ) {
-    return this.db.update(heartbeatRuns).set({
+    return this.db.update(heartbeatRuns).set(attentionNeutralRunUpdate({
       resultJson: sql`jsonb_set(coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb), '{proposePullRequestReceipts}',
         coalesce(${heartbeatRuns.resultJson} -> 'proposePullRequestReceipts', '{}'::jsonb) || ${JSON.stringify({ [key]: { digest, ...receipt } })}::jsonb)`,
-    }).where(and(eq(heartbeatRuns.id, this.binding.runId), eq(heartbeatRuns.companyId, this.binding.companyId),
+    })).where(and(eq(heartbeatRuns.id, this.binding.runId), eq(heartbeatRuns.companyId, this.binding.companyId),
       ...(claim ? [sql`not (coalesce(${heartbeatRuns.resultJson} -> 'proposePullRequestReceipts', '{}'::jsonb) ? ${key})`] : [])))
       .returning({ id: heartbeatRuns.id });
   }
@@ -2373,10 +2415,10 @@ export class PaperclipRunnerToolAuthority {
     const apiKey = await connections.credential(connection, 0, { responsibleUserId: current.run.responsibleUserId, actorType: "agent",
       actorId: this.binding.agentId, issueId: this.binding.issueId, heartbeatRunId: this.binding.runId });
     if (!apiKey) throw forbidden("Image generation needs an OpenAI API key");
-    const setReceipt = (receipt: Record<string, unknown>, claim = false) => this.db.update(heartbeatRuns).set({
+    const setReceipt = (receipt: Record<string, unknown>, claim = false) => this.db.update(heartbeatRuns).set(attentionNeutralRunUpdate({
       resultJson: sql`jsonb_set(coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb), '{imageToolReceipts}',
         coalesce(${heartbeatRuns.resultJson} -> 'imageToolReceipts', '{}'::jsonb) || ${JSON.stringify({ [key]: { digest, ...receipt } })}::jsonb)`,
-    }).where(and(eq(heartbeatRuns.id, this.binding.runId), eq(heartbeatRuns.companyId, this.binding.companyId),
+    })).where(and(eq(heartbeatRuns.id, this.binding.runId), eq(heartbeatRuns.companyId, this.binding.companyId),
       ...(claim ? [sql`not (coalesce(${heartbeatRuns.resultJson} -> 'imageToolReceipts', '{}'::jsonb) ? ${key})`] : [])))
       .returning({ id: heartbeatRuns.id });
     // Claim the call before spending; a concurrent duplicate replays the winner.
@@ -2480,10 +2522,10 @@ export class PaperclipRunnerToolAuthority {
     const message = typeof charge.destination === "string"
       ? `An earlier attempt generated the image but did not confirm saving it. Check whether ${charge.destination} exists in the workspace before generating another.`
       : "An earlier image request may have been billed but returned no usable image.";
-    await this.db.update(heartbeatRuns).set({
+    await this.db.update(heartbeatRuns).set(attentionNeutralRunUpdate({
       resultJson: sql`jsonb_set(coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb), '{imageToolReceipts}',
         coalesce(${heartbeatRuns.resultJson} -> 'imageToolReceipts', '{}'::jsonb) || ${JSON.stringify({ [key]: { ...receipt, state: "failed", error: message } })}::jsonb)`,
-    }).where(and(eq(heartbeatRuns.id, this.binding.runId), eq(heartbeatRuns.companyId, this.binding.companyId)));
+    })).where(and(eq(heartbeatRuns.id, this.binding.runId), eq(heartbeatRuns.companyId, this.binding.companyId)));
     throw badRequest(message);
   }
 
@@ -2653,14 +2695,14 @@ export class PaperclipRunnerToolAuthority {
           const resultJson = record(run.resultJson);
           const used = resultJson.apiResponseCaptureBytes;
           if (typeof used !== "number" || !Number.isSafeInteger(used) || used < RUNNER_API_RESPONSE_MAX_BYTES) return;
-          await tx.update(heartbeatRuns).set({ resultJson: { ...resultJson, apiResponseCaptureBytes: used - RUNNER_API_RESPONSE_MAX_BYTES + completedBytes } }).where(eq(heartbeatRuns.id, run.id));
+          await tx.update(heartbeatRuns).set(attentionNeutralRunUpdate({ resultJson: { ...resultJson, apiResponseCaptureBytes: used - RUNNER_API_RESPONSE_MAX_BYTES + completedBytes } })).where(eq(heartbeatRuns.id, run.id));
         }));
       } finally { release(); }
     } };
   }
 
   async #insertApiCaptureReservation(tx: Db, resultJson: Record<string, unknown>, used: number): Promise<string> {
-    await tx.update(heartbeatRuns).set({ resultJson: { ...resultJson, apiResponseCaptureBytes: used + RUNNER_API_RESPONSE_MAX_BYTES } }).where(eq(heartbeatRuns.id, this.binding.runId));
+    await tx.update(heartbeatRuns).set(attentionNeutralRunUpdate({ resultJson: { ...resultJson, apiResponseCaptureBytes: used + RUNNER_API_RESPONSE_MAX_BYTES } })).where(eq(heartbeatRuns.id, this.binding.runId));
     const [reservation] = await tx.insert(runnerApiResponseReservations).values({ companyId: this.binding.companyId, runId: this.binding.runId, reservedBytes: RUNNER_API_RESPONSE_MAX_BYTES }).returning({ id: runnerApiResponseReservations.id });
     return reservation.id;
   }
@@ -4916,7 +4958,7 @@ export class PaperclipRunnerToolAuthority {
         }
         if (Object.keys(attempts).length >= 512) throw badRequest("Run instruction mutation limit reached");
         attempts[key] = { operationId: tool, inputDigest: digest, targetAgentId };
-        await tx.update(heartbeatRuns).set({ resultJson: { ...resultJson, instructionToolAttempts: attempts } })
+        await tx.update(heartbeatRuns).set(attentionNeutralRunUpdate({ resultJson: { ...resultJson, instructionToolAttempts: attempts } }))
           .where(eq(heartbeatRuns.id, this.binding.runId));
         await tx.insert(activityLog).values({
           companyId: this.binding.companyId, actorType: "agent", actorId: this.binding.agentId,
@@ -4961,7 +5003,7 @@ export class PaperclipRunnerToolAuthority {
                 throw new Error("instruction_failure_receipt_conflict");
               }
               attempts[key] = { ...prior, failure };
-              await tx.update(heartbeatRuns).set({ resultJson: { ...resultJson, instructionToolAttempts: attempts } })
+              await tx.update(heartbeatRuns).set(attentionNeutralRunUpdate({ resultJson: { ...resultJson, instructionToolAttempts: attempts } }))
                 .where(eq(heartbeatRuns.id, this.binding.runId));
             });
           } catch (persistenceError) {
@@ -5099,10 +5141,10 @@ export class PaperclipRunnerToolAuthority {
         } satisfies ToolReceipt;
         await tx
           .update(heartbeatRuns)
-          .set({
+          .set(attentionNeutralRunUpdate({
             resultJson: { ...resultJson, semanticToolReceipts: receipts },
             updatedAt: new Date(),
-          })
+          }))
           .where(eq(heartbeatRuns.id, this.binding.runId));
         options.onBeforeCommit?.();
         return result;
@@ -5251,6 +5293,9 @@ export class PaperclipRunnerToolAuthority {
         if (kind === "request_confirmation" && normalizedPayload.secretProposal !== undefined) {
           throw unprocessable("payload.secretProposal is server-owned metadata and cannot be supplied when creating an interaction");
         }
+        const card = kind === "ask_user_questions"
+          ? placeQuestionDescription(prompt, normalizedPayload)
+          : { summary: prompt, payload: normalizedPayload };
         let replayAcceptedInteractionIds: string[] = [];
         try {
           const execution = parseNativeExecutionInput(record(context.run.runnerProfileJson).nativeExecutionInput);
@@ -5269,11 +5314,11 @@ export class PaperclipRunnerToolAuthority {
           idempotencyKey,
           sourceRunId: this.binding.runId,
           title: requiredString(input.title),
-          summary: prompt,
+          summary: card.summary,
           ...(input.resolverPolicy === undefined ? {} : { resolverPolicy: input.resolverPolicy }),
           continuationPolicy: requiredString(input.continuationPolicy),
           payload: {
-            ...normalizedPayload,
+            ...card.payload,
             version: 1,
             prompt,
             ...(kind === "request_confirmation" ? {
@@ -5347,7 +5392,7 @@ export class PaperclipRunnerToolAuthority {
       }
       await tx
         .update(heartbeatRuns)
-        .set({ resultJson: { ...resultJson, scriptToolReceipts: receipts } })
+        .set(attentionNeutralRunUpdate({ resultJson: { ...resultJson, scriptToolReceipts: receipts } }))
         .where(eq(heartbeatRuns.id, this.binding.runId));
     });
   }
@@ -5573,7 +5618,7 @@ export class PaperclipRunnerToolAuthority {
         }
         await tx
           .update(heartbeatRuns)
-          .set({ resultJson: { ...resultJson, scriptToolReceipts: receipts } })
+          .set(attentionNeutralRunUpdate({ resultJson: { ...resultJson, scriptToolReceipts: receipts } }))
           .where(eq(heartbeatRuns.id, this.binding.runId));
         return null;
       });

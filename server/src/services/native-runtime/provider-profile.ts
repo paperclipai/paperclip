@@ -1,5 +1,9 @@
 import { resolveGrokDisableWebSearch } from "../../vendor/paperclip-runner/index.js";
-import { agentHarnessType, normalizeClaudeRunnerOptions } from "@paperclipai/shared";
+import {
+  agentHarnessType,
+  isAwsAgentCoreRuntimeAgentConfig,
+  normalizeClaudeRunnerOptions,
+} from "@paperclipai/shared";
 import {
   optionalString,
   PaperclipRunnerProviderProfileError,
@@ -14,6 +18,12 @@ import {
   type AzureFoundryRunnerNativeProviderInput,
   type AzureFoundryRunnerProviderProfile,
 } from "./azure-foundry-profile.js";
+import {
+  buildAwsAgentCoreRuntimeNativeProviderInput,
+  parseAwsAgentCoreRuntimeProviderProfile,
+  type AwsAgentCoreRuntimeNativeProviderInput,
+  type AwsAgentCoreRuntimeRunnerProviderProfile,
+} from "./aws-agentcore-runtime-profile.js";
 import { resolveClaudeEffort, resolveGrokEffort, resolveQualifiedAcpxProfile } from "../../vendor/paperclip-runner/index.js";
 import {
   isPaperclipRunnerProvider,
@@ -97,6 +107,7 @@ export type PaperclipRunnerProviderProfile =
       model: string | null;
       maxEstimatedSessionCostUsd: number | null;
     }
+  | AwsAgentCoreRuntimeRunnerProviderProfile
   | AzureFoundryRunnerProviderProfile
   | {
       provider: "acpx";
@@ -164,6 +175,7 @@ export type PaperclipRunnerNativeProviderInput =
         timeoutSeconds: number;
       };
     }
+  | AwsAgentCoreRuntimeNativeProviderInput
   | AzureFoundryRunnerNativeProviderInput
   | {
       provider: "acpx";
@@ -560,6 +572,11 @@ export function resolvePaperclipRunnerProviderProfile(
   }
 
   if (candidate === "aws_agentcore") {
+    if (isAwsAgentCoreRuntimeAgentConfig(config)) {
+      return parseAwsAgentCoreRuntimeProviderProfile(config, (code, message) => {
+        throw new PaperclipRunnerProviderProfileError(code, message);
+      });
+    }
     const agentCoreProfileId = optionalString(config.agentCoreProfileId);
     if (!agentCoreProfileId) {
       throw new PaperclipRunnerProviderProfileError(
@@ -733,6 +750,10 @@ export function resolvePaperclipRunnerNativeProviderInput(input: {
     id: string;
     projectEndpoint: string;
   } | null;
+  awsAgentCoreConnection?: {
+    id: string;
+    region: string;
+  } | null;
 }): PaperclipRunnerNativeProviderInput {
   const config = asRecord(input.adapterConfig);
   const profile = resolvePaperclipRunnerProviderProfile(config, { companyId: input.companyId });
@@ -857,6 +878,15 @@ export function resolvePaperclipRunnerNativeProviderInput(input: {
       },
       maxSessionListCostUsd,
     };
+  }
+  if (profile.provider === "aws_agentcore" && profile.backend === "aws_agentcore_runtime_api") {
+    return buildAwsAgentCoreRuntimeNativeProviderInput(
+      profile,
+      input.awsAgentCoreConnection,
+      (code, message) => {
+        throw new PaperclipRunnerProviderProfileError(code, message);
+      },
+    );
   }
   if (profile.provider === "aws_agentcore") {
     const stored = input.agentCoreProfile;

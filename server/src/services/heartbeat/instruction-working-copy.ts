@@ -117,9 +117,13 @@ export function createHeartbeatInstructionWorkingCopy(input: InstructionWorkingC
   };
   const collectStoppedInstructions = async () => {
     if (!instructionCopy) return;
-    const saved = await collectStoppedInstructionCopyWithRetries(() => instructionCopies.collectStopped({
-      companyId: agent.companyId, runId: readRun().id, target: executionTarget,
-    }));
+    const isWarm = instructionCopy.receipt?.warm === true;
+    const saved = await collectStoppedInstructionCopyWithRetries(
+      () => instructionCopies.collectStopped({
+        companyId: agent.companyId, runId: readRun().id, target: executionTarget,
+      }),
+      { throwOnExhaustedBusy: isWarm },
+    );
     if (!saved) return;
     if (saved.state !== "superseded") await recordInstructionSave(saved);
   };

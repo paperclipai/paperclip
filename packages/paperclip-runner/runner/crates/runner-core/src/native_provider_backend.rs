@@ -28,6 +28,9 @@ fn check_initial_catalog(command: &Command) -> Result<(), DurableRunnerError> {
         .pointer("/provider/kind")
         .and_then(Value::as_str)
     {
+        Some("aws_agentcore") if command.payload.pointer("/provider/runtimeArn").is_some() => {
+            crate::aws_agentcore_runtime_provider::MAX_AWS_AGENTCORE_RUNTIME_TOOLS
+        }
         Some("aws_agentcore") => crate::aws_agentcore_provider::MAX_AGENTCORE_TOOLS,
         Some("azure_foundry") => crate::azure_foundry_provider::MAX_AZURE_FOUNDRY_TOOLS,
         Some("claude_managed") => crate::claude_managed_provider::MAX_REMOTE_TOOLS,
@@ -633,6 +636,13 @@ impl CommandExecutor for NativeProviderCommandExecutor {
         self.selected
             .as_ref()
             .is_some_and(CommandExecutor::provider_poll_is_live)
+    }
+
+    fn retained_output_command_seq(&self) -> Option<u64> {
+        match &self.selected {
+            Some(SelectedExecutor::Dot(executor)) => executor.retained_output_command_seq(),
+            _ => None,
+        }
     }
 
     fn maintain_backpressured_provider(&mut self) -> Result<(), DurableRunnerError> {

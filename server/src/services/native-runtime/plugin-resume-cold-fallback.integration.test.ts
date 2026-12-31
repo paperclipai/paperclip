@@ -852,6 +852,265 @@ databaseSuite("plugin resume and bootstrap cold fallback", () => {
     expect(transportOptions).not.toHaveProperty("resumeFrom");
   });
 
+  it("Bug 2: falls back to cold launch when predecessor candidate has identity mismatch, while preserving direct refusal and active-owner safety", async () => {
+    useIsolatedPaperclipHome();
+    const base = await seedBase("bug2-identity-mismatch");
+    const run1Id = randomUUID();
+    const run2Id = randomUUID();
+    const lease1Id = randomUUID();
+    const lease2Id = randomUUID();
+    const runnerInstanceId = randomUUID();
+    const now = new Date();
+    const future = new Date(now.getTime() + 600_000);
+
+    const exec1 = makeExecution({ ...base, runId: run1Id, lifecycleMode: "warm" });
+    const exec2 = makeExecution({ ...base, runId: run2Id, lifecycleMode: "warm" });
+
+    const contractId = exec1.completionContract.id;
+    const controller = await currentNativeControllerIdentity();
+    const resultId = randomUUID();
+    await db.insert(completionContracts).values({
+      id: contractId,
+      companyId: base.companyId,
+      issueId: base.issueId,
+      revision: 1,
+      policyVersion: "paperclip.completion-policy.v1",
+      risk: "medium",
+      completionAuthority: "agent_verified",
+      incompleteCriteriaPolicy: "fail_closed",
+      schemaVersion: "paperclip.run-result.v1",
+      canonicalSha256: exec1.completionContract.sha256,
+      contractJson: { ...exec1.completionContract.contract },
+      createdByActorType: "agent",
+      createdByActorId: base.agentId,
+    });
+    await db.insert(heartbeatRuns).values([
+      {
+        id: run1Id,
+        companyId: base.companyId,
+        agentId: base.agentId,
+        issueId: base.issueId,
+        nativeIssueId: base.issueId,
+        nativeSessionId: base.normalizedSessionId,
+        completionContractId: contractId,
+        invocationSource: "manual",
+        runtimeMode: "native",
+        status: "succeeded",
+        finishedAt: now,
+        runnerInstanceId,
+        runnerProfileJson: { nativeExecutionInput: exec1 },
+      },
+      {
+        id: run2Id,
+        companyId: base.companyId,
+        agentId: base.agentId,
+        issueId: base.issueId,
+        nativeIssueId: base.issueId,
+        nativeSessionId: base.normalizedSessionId,
+        completionContractId: contractId,
+        invocationSource: "manual",
+        runtimeMode: "native",
+        status: "running",
+        runnerInstanceId,
+        runnerProfileJson: { nativeExecutionInput: exec2 },
+      },
+    ]);
+    await db.insert(nativeRunResults).values({
+      id: resultId,
+      companyId: base.companyId,
+      issueId: base.issueId,
+      runId: run1Id,
+      completionContractId: contractId,
+      serverFingerprint: `fp-${run1Id}`,
+      schemaStatus: "valid",
+      resultJson: { reportedWorkDisposition: "done" },
+      canonicalSha256: `sha256:${"b".repeat(64)}`,
+    });
+    await db.insert(nativeRunFinalizations).values({
+      runId: run1Id,
+      companyId: base.companyId,
+      issueId: base.issueId,
+      attempt: 1,
+      phase: "committed",
+      recoveryState: null,
+      resultId,
+      controllerBootId: controller.bootId,
+      controllerPid: controller.pid,
+      controllerHostHash: controller.hostHash,
+      controllerProcessStartedAt: controller.processStartedAt,
+    });
+    await db.insert(environmentLeases).values([
+      {
+        id: lease1Id,
+        companyId: base.companyId,
+        environmentId: base.environmentId,
+        issueId: base.issueId,
+        heartbeatRunId: run1Id,
+        provider: "plugin:fixture:tasks",
+        providerLeaseId: "prior-warm-task",
+        status: "expired",
+        leasePolicy: "reuse_by_environment",
+        releasedAt: now,
+        cleanupStatus: "success",
+        metadata: {
+          driver: "plugin",
+          runnerTaskLease: true,
+          runnerTaskDispatched: true,
+          runnerTaskExecutionStopped: true,
+          runnerTaskSessionRetained: false,
+          remoteExecutionTermination: remoteTerminationReceipt(
+            {
+              id: lease1Id,
+              companyId: base.companyId,
+              provider: "plugin:fixture:tasks",
+              providerLeaseId: "prior-warm-task",
+              heartbeatRunId: run1Id,
+            },
+            { providerLeaseId: "prior-warm-task", state: "stopped" },
+          ),
+          runnerTaskIdentity: {
+            runnerId: `mismatched-${runnerInstanceId}`,
+            leaseId: lease1Id,
+            runId: run1Id,
+            sessionId: base.normalizedSessionId,
+            turnId: `turn-${run1Id}`,
+            itemId: `item-${run1Id}`,
+          },
+        },
+      },
+      {
+        id: lease2Id,
+        companyId: base.companyId,
+        environmentId: base.environmentId,
+        issueId: base.issueId,
+        heartbeatRunId: run2Id,
+        provider: "plugin:fixture:tasks",
+        providerLeaseId: "fresh-cold-task",
+        status: "active",
+        leasePolicy: "reuse_by_environment",
+        expiresAt: future,
+        metadata: {
+          driver: "plugin",
+          runnerTaskLease: true,
+          runnerTaskDispatched: false,
+          runnerTaskExecutionStopped: false,
+          runnerTaskSessionRetained: false,
+        },
+      },
+    ]);
+
+    const priorIdentity = {
+      runnerInstanceId,
+      environmentLeaseId: lease1Id,
+      runId: run1Id,
+      normalizedSessionId: base.normalizedSessionId,
+      turnId: `turn-${run1Id}`,
+      itemId: `item-${run1Id}`,
+    };
+    const root = scopedRunnerdStateRoot(exec2);
+    createdRunRoots.push(root);
+    ensurePrivateRoot(root, ["control-plane", "runner"]);
+    writeFileSync(
+      join(root, "control-plane", "control-plane-state.json"),
+      JSON.stringify({
+        schema: "paperclip.runner.durable.control-plane-state.v2",
+        identity: priorIdentity,
+        commands: [
+          { commandId: "cmd-1", controllerSeq: 1, type: "turn.start", status: "completed" },
+        ],
+        committedEvents: [
+          {
+            sourceSeq: 1,
+            eventType: "run.terminal",
+            envelope: { ...priorIdentity, payload: { reportedWorkDisposition: "done" } },
+          },
+        ],
+        ackedSourceSeq: 1,
+        connectionCount: 1,
+        commandDeliveryCounts: {},
+      }),
+      { mode: 0o600 },
+    );
+    writeFileSync(
+      join(root, "runner", "runner-state.json"),
+      JSON.stringify({
+        schema: "paperclip.runner.durable.state.v1",
+        ...priorIdentity,
+        lifecycle: "suspended",
+        lastControllerCommandSeq: 1,
+        ackedSourceSeq: 1,
+        nextSourceSeq: 2,
+        outbox: [],
+        processedCommands: {
+          "cmd-1": { commandId: "cmd-1", controllerSeq: 1, commandType: "turn.start", status: "completed" },
+        },
+        pendingTerminalDelivery: null,
+        pendingProviderCleanup: null,
+      }),
+      { mode: 0o600 },
+    );
+
+    await expect(
+      resolvePluginTaskResume(db, {
+        companyId: base.companyId,
+        leaseId: lease2Id,
+        priorIdentity,
+        inspectCheckpoint: false,
+      }),
+    ).rejects.toThrow("predecessor_candidate_missing_identity_mismatch");
+
+    const runnerTask = vi.fn(async (rawOp: unknown) => {
+      const op = rawOp as { kind: string };
+      if (op.kind === "describe") {
+        return {
+          kind: "description",
+          taskId: "fresh-cold-task",
+          launchPreparationVersion: 1,
+          projectAuthCheckVersion: 1,
+          warmTaskVersion: 1,
+          runner: { version: "1.0.0", digest: `sha256:${"a".repeat(64)}` },
+        };
+      }
+      throw new Error(`unexpected runnerTask operation: ${op.kind}`);
+    });
+
+    const credHome = join(tmpdir(), `paperclip-cred-${randomUUID()}`);
+    ensurePrivateRoot(credHome, []);
+    createdRunRoots.push(credHome);
+    writeFileSync(join(credHome, "auth.json"), JSON.stringify({ OPENAI_API_KEY: "sk-synthetic-fixture" }), { mode: 0o600 });
+
+    const onPriorOwnerRetired = vi.fn();
+    await createRunnerdBackend({
+      db,
+      execution: exec2,
+      runnerInstanceId,
+      runnerIngressAuthorized: true,
+      managedAiAccountIdentity: "acct-bug2",
+      managedAiCredentialIdentity: "cred-bug2",
+      managedAiCredentialHome: credHome,
+      onPriorOwnerRetired,
+      runnerExecutionTarget: {
+        kind: "remote",
+        transport: "sandbox",
+        remoteCwd: ".",
+        leaseId: lease2Id,
+        runnerTask,
+        sandboxLeaseAcquisition: { outcome: "created", providerLeaseId: "fresh-cold-task" },
+      },
+    });
+
+    expect(onPriorOwnerRetired).toHaveBeenCalledTimes(1);
+    mockState.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
+    const transportOptions = mockState.createTransport.mock.calls.at(-1)![0];
+    expect(transportOptions).toMatchObject({
+      prpIdentity: {
+        runId: run2Id,
+        environmentLeaseId: lease2Id,
+      },
+    });
+    expect(transportOptions).not.toHaveProperty("resumeFrom");
+  });
+
   it("Bug 2 continuation: preserves prior lease identity when reused warm plugin task follow-up continues without resumeFrom", async () => {
     useIsolatedPaperclipHome();
     const base = await seedBase("bug2-reused-continuation");

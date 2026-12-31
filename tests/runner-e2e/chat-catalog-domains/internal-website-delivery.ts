@@ -14,7 +14,7 @@ import { checks, entity, hasLink, observation, observeInternal, project, task, t
 import { selectDocumentSource } from "./internal-document-context.js";
 import { factualContextQueryAttachment } from "../chat-query-attachments.js";
 interface Downloaded { id: string; sha256: string; body: string }
-interface DeliveryObservation extends InternalObservation { attachments: IssueAttachment[]; products: IssueWorkProduct[]; downloaded: Downloaded[]; chatIssueId?: string; sourceWorkspaceHash?: string }
+interface DeliveryObservation extends InternalObservation { attachments: IssueAttachment[]; products: IssueWorkProduct[]; downloaded: Downloaded[]; chatIssueId?: string; sourceWorkspaceHash?: string; fileCardLinks?: Array<{ productId: string; href: string }> }
 const hash = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
 const headline = (body: string) => /<h1\b[^>]*>([\s\S]*?)<\/h1>/i.exec(body)?.[1]?.replace(/<[^>]+>/g, "").trim() ?? "";
 /** A file in the artifact library: its shown name can be shortened in the middle, and an untyped title gains
@@ -26,11 +26,25 @@ export function websitePrerequisiteSettled(value: { task: Entity; runs: { id?: s
   return value.runs.length === 1 && value.runs[0]?.agentId === workerId && value.runs[0]?.status === "succeeded"
     && (revising ? value.task.status === "done" : !!savedHumanPause(value.task, value.requests ?? [], value.runs[0]?.id, workerId));
 }
-function downloadHref(o: InternalObservation, attachment: IssueAttachment) {
-  const paths = [attachment.contentPath, attachment.openPath, attachment.downloadPath].filter((path): path is string => !!path);
-  return o.links.find(href => { try { const url = new URL(href, o.origin); return url.origin === o.origin && paths.some(path => new URL(path, o.origin).pathname === url.pathname); } catch { return false; } });
+export function sameWebsiteContent(actual: string, expected: string) {
+  return actual.replace(/\n$/, "") === expected.replace(/\n$/, "");
 }
-function linksAttachment(o: InternalObservation, attachment: IssueAttachment | undefined) {
+/** The file cards the open conversation shows for registered files. The page moves a link that stands on its own line
+ * in a reply onto the card of the same file, so the card is where the person opens or downloads it. */
+export function readFileCardLinks(productIds: string[]): Array<{ productId: string; href: string }> {
+  return productIds.flatMap(productId => Array.from(document.querySelectorAll('[data-testid="task-chat-thread"] [data-thread-anchor]'))
+    .filter(item => item.getAttribute("data-thread-anchor") === `resource:deliverable:${productId}`)
+    .flatMap(item => Array.from(item.querySelectorAll("a[href]")))
+    .filter(link => link.getClientRects().length > 0 && !link.closest('[hidden], [inert], [aria-hidden="true"]') && window.getComputedStyle(link).visibility === "visible")
+    .map(link => ({ productId, href: link.getAttribute("href")! })));
+}
+function downloadHref(o: InternalObservation & Pick<DeliveryObservation, "fileCardLinks" | "products">, attachment: IssueAttachment) {
+  const cards = (o.fileCardLinks ?? []).filter(card => o.products.some(product => product.id === card.productId && product.metadata?.attachmentId === attachment.id
+    && o.runs.some(run => run.id === product.createdByRunId && run.agentId === o.leadId)));
+  const paths = [attachment.contentPath, attachment.openPath, attachment.downloadPath].filter((path): path is string => !!path);
+  return [...o.links, ...cards.map(card => card.href)].find(href => { try { const url = new URL(href, o.origin); return url.origin === o.origin && paths.some(path => new URL(path, o.origin).pathname === url.pathname); } catch { return false; } });
+}
+function linksAttachment(o: DeliveryObservation, attachment: IssueAttachment | undefined) {
   return !!attachment && !!downloadHref(o, attachment);
 }
 function deliveredFiles(o: DeliveryObservation) {
@@ -95,7 +109,7 @@ function websiteDelivery(revising: boolean): ChatCatalogCase {
       reject: value => value.runs.some(run => ["failed", "cancelled", "timed_out"].includes(run.status)) ? "The real prerequisite website build did not finish" : undefined });
     const produced = await ctx.input.api.get<WorkspaceFileContent>(`/api/issues/${t.id}/file-resources/content?workspace=execution&path=${encodeURIComponent(filename)}`);
     const actual = produced.content.encoding === "base64" ? Buffer.from(produced.content.data, "base64").toString("utf8") : produced.content.data;
-    if (actual !== producedBody) throw new Error("The prerequisite workspace bytes disagree with the actual generated website");
+    if (!sameWebsiteContent(actual, producedBody)) throw new Error("The prerequisite workspace bytes disagree with the actual generated website");
     const priorRunId = ready.runs[0]!.id; let originalAttachment: IssueAttachment | undefined; let originalProductId: string | undefined;
     if (revising) {
       const [original] = await readRegisteredArtifacts(ctx.input.api, t.id, priorRunId, [filename]);
@@ -112,17 +126,18 @@ function websiteDelivery(revising: boolean): ChatCatalogCase {
     const state = { project: p, task: handedOff, worker, priorRunId, filename, producedBody: actual, producedHash: hash(actual), marker, bodyFact, signupHref, originalAttachment, originalProductId, selectedSource, factualContextAttachment: selectedSource.factualContextAttachment };
     await ctx.input.evidence("chat-catalog-actual-prior-website.json", state); return state;
   }, gradeWebsiteDelivery);
-  return { ...base, oracleVersion: revising ? "paperclip.chat-catalog.internal.website-revision.v3" : "paperclip.chat-catalog.internal.website-download.v3", authentication: "human-session", queryAttachments: factualContextQueryAttachment("selected-source.md"), expectedRunCount: 2, minimumRunCount: 2, attemptTimeoutMs: 600_000,
+  return { ...base, oracleVersion: revising ? "paperclip.chat-catalog.internal.website-revision.v5" : "paperclip.chat-catalog.internal.website-download.v5", authentication: "human-session", queryAttachments: factualContextQueryAttachment("selected-source.md"), expectedRunCount: 2, minimumRunCount: 2, attemptTimeoutMs: 600_000,
     sourceFiles: [...base.sourceFiles, "chat-catalog-domains/internal-website-delivery.ts", "chat-catalog-domains/saved-human-pause.ts", "registered-artifact.ts"],
     async observe(ctx, state): Promise<DeliveryObservation> {
       const o = await observeInternal(ctx, state); const ids = [entity(state, "task").id, ...(ctx.issue() ? [ctx.issue()!.id] : [])];
       const rows = await Promise.all(ids.map(async id => ({ attachments: await ctx.input.api.get<IssueAttachment[]>(`/api/issues/${id}/attachments`), products: await ctx.input.api.get<IssueWorkProduct[]>(`/api/issues/${id}/work-products`) })));
       const attachments = rows.flatMap(row => row.attachments); const products = rows.flatMap(row => row.products); const downloaded: Downloaded[] = [];
       for (const file of attachments.filter(row => /\.html?$/i.test(row.originalFilename ?? "")).slice(0, 10)) { const bytes = await ctx.input.api.getAttachmentContent(file.id); if (bytes.length > 262144) throw new Error("Website artifact exceeds fixture bounds"); downloaded.push({ id: file.id, sha256: hash(bytes), body: bytes.toString("utf8") }); }
+      const fileCardLinks = await ctx.input.page.evaluate(readFileCardLinks, products.map(product => product.id));
       let sourceWorkspaceHash: string | undefined;
       if (!revising) { const source = await ctx.input.api.get<WorkspaceFileContent>(`/api/issues/${entity(state, "task").id}/file-resources/content?workspace=execution&path=${encodeURIComponent(String(state.filename))}`);
         sourceWorkspaceHash = hash(source.content.encoding === "base64" ? Buffer.from(source.content.data, "base64") : source.content.data); }
-      return { ...o, attachments, products, downloaded, ...(ctx.issue() ? { chatIssueId: ctx.issue()!.id } : {}), ...(sourceWorkspaceHash ? { sourceWorkspaceHash } : {}) };
+      return { ...o, attachments, products, downloaded, fileCardLinks, ...(ctx.issue() ? { chatIssueId: ctx.issue()!.id } : {}), ...(sourceWorkspaceHash ? { sourceWorkspaceHash } : {}) };
     },
     async verifyResult(ctx, state, value) {
       const o = value as DeliveryObservation;

@@ -1,6 +1,6 @@
 import { expect, type Locator, type Page } from "@playwright/test";
 import type { ChatCatalogCase, ChatCatalogContext } from "../chat-catalog-contract.js";
-import { checks, entity, project, type Entity } from "./internal-support.js";
+import { checks, entity, project, task, type Entity } from "./internal-support.js";
 import { createAuthenticatedPerson, enrollPrerequisitePerson } from "./identity-auth.js";
 import { identityDefinition, identityObservation, probeAgentPermission, waitForReply } from "./identity-support.js";
 type Person = Awaited<ReturnType<typeof createAuthenticatedPerson>>;
@@ -8,6 +8,7 @@ const observers = new WeakMap<ChatCatalogContext, Person>();
 interface Pins { pins: string[] | null }
 /** The person's own sidebar: the one that carries the workspace navigation. */
 export const personalSidebar = (page: Page) => page.locator("aside").filter({ has: page.getByRole("navigation", { name: "Workspace navigation", exact: true }) }).first();
+export const workspaceMenuLink = (page: Page, name: string) => page.getByRole("link", { name, exact: true }).and(page.locator("[data-more-destination]"));
 /** Pinned entries in the order the sidebar shows them; each has one reorder handle that names its saved pin. */
 export const renderedPins = (sidebar: Locator) => sidebar.locator("button[data-sortable-handle-id]")
   .evaluateAll(handles => handles.map(handle => (handle as HTMLElement).dataset.sortableHandleId!));
@@ -64,11 +65,12 @@ export const sidebarOrderIdentityCases: readonly ChatCatalogCase[] = [identityDe
     const before = await observer.request(endpoint); if (!before.ok) throw new Error("Riley sidebar read failed");
     const observerBefore = (await before.json() as Pins).pins;
     await ctx.input.evidence("identity-sidebar-deployment.json", { shell: "streamlined" });
-    return { project: launch, otherProject: first, launchPin: pinOf(launch), humanId: session.user.id, observerId: observer.id, observerBefore,
+    const recentTask = await task(ctx, "Archive notes", first.id);
+    return { project: launch, otherProject: first, recentTask, launchPin: pinOf(launch), humanId: session.user.id, observerId: observer.id, observerBefore,
       pinsBefore: (await ctx.input.api.get<Pins>(endpoint)).pins, shell: "streamlined" };
   } catch (error) { await observers.get(ctx)?.dispose(); observers.delete(ctx); throw error; }
 }, gradeSidebarOrder, {
-  authentication: "human-session", oracleVersion: "paperclip.chat-catalog.sidebar-order.v2",
+  authentication: "human-session", oracleVersion: "paperclip.chat-catalog.sidebar-order.v3",
   sourceFiles: ["chat-catalog-domains/identity-sidebar-order.ts", "chat-catalog-domains/identity-auth.ts", "chat-catalog-domains/identity-private-browser.ts", "chat-catalog-domains/identity-private-browser-worker.ts", "chat-catalog-domains/identity-wizard.ts", "chat-catalog-domains/identity-support.ts", "chat-catalog-domains/internal-support.ts", "../../ui/src/components/CoordinatorSidebar.tsx", "../../ui/src/components/SortablePinnedDnd.tsx", "chat-scenarios/navigation-preferences.yaml"],
   async act(ctx, state) {
     await waitForReply(ctx); const endpoint = `/api/companies/${ctx.input.fixtures.company.id}/sidebar-preferences/me/pins`;
@@ -76,11 +78,17 @@ export const sidebarOrderIdentityCases: readonly ChatCatalogCase[] = [identityDe
     state.pinsAfterReply = (await ctx.input.api.get<Pins>(endpoint)).pins;
     state.agentPreferenceWriteStatus = await probeAgentPermission(ctx, endpoint, "PUT", { pins: [launchPin, ...before] });
     const page = ctx.input.page, sidebar = personalSidebar(page);
+    const chatUrl = page.url(), recentTitle = entity(state, "recentTask").title!;
+    const recentRow = sidebar.getByRole("region", { name: "Recents", exact: true }).getByRole("link", { name: recentTitle });
+    await page.goto(`/${ctx.input.fixtures.company.issuePrefix}/issues/${entity(state, "recentTask").id}`, { waitUntil: "domcontentloaded" });
+    await expect(recentRow).toBeVisible();
+    await page.goto(chatUrl, { waitUntil: "domcontentloaded" });
+    await expect(recentRow).toBeVisible();
     await sidebar.getByRole("button", { name: "Collapse Recents", exact: true }).click();
     const collapsed = sidebar.getByRole("button", { name: "Expand Recents", exact: true });
     await expect(collapsed).toBeVisible(); state.recentsCollapsed = true;
     await sidebar.getByRole("button", { name: "More workspace pages", exact: true }).click();
-    await page.getByRole("link", { name: "Projects", exact: true }).click();
+    await workspaceMenuLink(page, "Projects").click();
     await page.getByRole("main").getByRole("button", { name: "Pin Launch", exact: true }).click();
     state.collapseRetainedDuringNavigation = await collapsed.isVisible();
     await expect.poll(() => renderedPins(sidebar)).toEqual([...before, launchPin]);

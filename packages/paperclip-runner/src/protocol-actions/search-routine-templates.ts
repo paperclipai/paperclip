@@ -11,14 +11,14 @@ export const searchRoutineTemplatesInputSchema = {
     },
     category: {
       type: "string",
-      enum: ["chief-of-staff", "engineering", "quality-ops", "support", "community"],
+      enum: ["management", "coding", "chief-of-staff", "engineering", "quality-ops", "support", "community"],
       description: "Filter by template category.",
     },
     connection: {
       type: "string",
       minLength: 1,
       maxLength: 100,
-      description: "Filter by connection service (github, slack, sentry, discord, plain).",
+      description: "Filter by connection service (for example github or slack).",
     },
     role: {
       type: "string",
@@ -66,7 +66,7 @@ export const searchRoutineTemplatesAction = {
   examples: {
     call: {
       operationId: "search_routine_templates",
-      input: { query: "pull request", category: "engineering", limit: 10 },
+      input: { query: "pull request", category: "coding", limit: 10 },
     },
     scenarioCall: null,
     success: { ok: true, operationId: "search_routine_templates", result: {} },

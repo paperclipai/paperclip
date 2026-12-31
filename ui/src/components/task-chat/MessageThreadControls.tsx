@@ -1,17 +1,21 @@
 import { createContext, useCallback, useContext, useMemo, useRef, useState, useSyncExternalStore, type MouseEvent, type ReactNode, type RefObject } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import type { CommentReaction } from "@paperclipai/shared";
-import { CornerUpLeft, MessageCircle, SmilePlus, X } from "lucide-react";
+import { Check, CornerUpLeft, Link2, MessageCircle, SmilePlus, X } from "lucide-react";
 import { issuesApi } from "@/api/issues";
+import { useProjectChatRecipient } from "@/components/project-chat/project-chat-room";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { useToastActions } from "@/context/ToastContext";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
+import { applyCompanyPrefix, extractCompanyPrefixFromPath } from "@/lib/company-routes";
 import { loadDraftReplyTarget, saveDraftReplyTarget } from "@/lib/composer-draft";
 import { patchCommentReactions, toggleReaction } from "@/lib/message-thread";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link } from "@/lib/router";
+import { useCopyAction } from "@/lib/use-copy-action";
 import { cn } from "@/lib/utils";
+import { highlightDeepLinkedMessage } from "./scroll-navigation";
 import { MessageConnector } from "./TaskLinkRows";
 import { useIsSeenMessage } from "./SeenMessage";
 import type { TaskChatReplyTarget } from "./task-chat-model";
@@ -136,11 +140,71 @@ function focusComposer(composer: MessageThreadControl["composerRef"]) {
 
 export function MessageReplyButton({ target }: { target: TaskChatReplyTarget }) {
   const control = useContext(MessageThreadContext);
+  const recipient = useProjectChatRecipient();
   if (!control) return null;
+  const reply = () => {
+    if (recipient && !recipient.select(recipient.value)) return;
+    control.draft.set(target);
+    focusComposer(control.composerRef);
+  };
   return (
-    <button type="button" className={ACTION_BUTTON} title="Reply" aria-label="Reply" data-testid="task-chat-reply"
-      onClick={() => { control.draft.set(target); focusComposer(control.composerRef); }}>
+    <button type="button" className={ACTION_BUTTON} title="Reply" aria-label="Reply" data-testid="task-chat-reply" onClick={reply}>
       <CornerUpLeft className="h-3.5 w-3.5" />
+    </button>
+  );
+}
+
+export function buildMessageDeepLink(
+  messageId: string,
+  options?: { threadHref?: string; currentHref?: string; projectChatAgentId?: string },
+): string {
+  const hash = `#comment-${encodeURIComponent(messageId)}`;
+  const fallbackHref =
+    options?.currentHref ?? (typeof window !== "undefined" ? window.location.href : "");
+  if (!fallbackHref) {
+    return options?.threadHref ? `${options.threadHref}${hash}` : hash;
+  }
+  const current = new URL(fallbackHref);
+  if (options?.threadHref) {
+    const prefix = extractCompanyPrefixFromPath(current.pathname);
+    const resolvedPath = applyCompanyPrefix(options.threadHref, prefix);
+    const target = new URL(resolvedPath, current.origin);
+    target.hash = hash;
+    return target.toString();
+  }
+  if (options?.projectChatAgentId) {
+    current.searchParams.set("chat", options.projectChatAgentId);
+  }
+  current.hash = hash;
+  return current.toString();
+}
+
+export function MessageCopyLinkButton({ messageId }: { messageId: string }) {
+  const threadHref = useContext(MessageThreadContext)?.threadHref;
+  const projectRecipient = useProjectChatRecipient();
+  const projectChatAgentId = projectRecipient?.value.startsWith("agent:")
+    ? projectRecipient.value.slice("agent:".length)
+    : undefined;
+  const { copied, failed, copy } = useCopyAction(2000);
+  const label = copied ? "Copied link" : failed ? "Couldn’t copy link" : "Copy link";
+  return (
+    <button
+      type="button"
+      className={ACTION_BUTTON}
+      title={label}
+      aria-label={label}
+      data-testid="task-chat-copy-link"
+      onClick={() => {
+        void copy(buildMessageDeepLink(messageId, { threadHref, projectChatAgentId }));
+      }}
+    >
+      {copied ? (
+        <Check className="h-3.5 w-3.5" />
+      ) : failed ? (
+        <X className="h-3.5 w-3.5 text-destructive" />
+      ) : (
+        <Link2 className="h-3.5 w-3.5" />
+      )}
     </button>
   );
 }
@@ -243,6 +307,7 @@ export function MessageReplyLine({ target, side = "left" }: { target: TaskChatRe
       if (!message) return;
       event.preventDefault();
       message.scrollIntoView({ block: "center", behavior: "smooth" });
+      highlightDeepLinkedMessage(message);
     },
   };
   const content = (

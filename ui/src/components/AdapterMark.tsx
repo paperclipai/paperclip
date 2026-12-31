@@ -3,6 +3,7 @@ import { cn } from "@/lib/utils";
 
 const brandMarks: Record<string, { src: string; dark?: string }> = {
   openai_dot: { src: "/brands/adapters/openai-dot.svg" },
+  aws_agentcore: { src: "/brands/apps/bedrock.svg" },
   claude_local: { src: "/brands/claude-color.svg" },
   claude_duet: { src: "/brands/claude-color.svg" },
   codex_local: { src: "/brands/codex-color.svg" },

@@ -1,5 +1,6 @@
 import { applyPendingMigrations } from "@paperclipai/db";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
+import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -1075,7 +1076,16 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
       const prepared = await f.call("paperclip_get_upload_url", args);
       const failure = kind === "oauth_shaped_storage" ? new McpOAuthError("access_denied", "SYNTHETIC_STORAGE_FAILURE_CANARY", 409)
         : new Error("SYNTHETIC_STORAGE_FAILURE_CANARY");
-      const putSpy = vi.spyOn(f.storage, "putFile").mockRejectedValueOnce(failure);
+      let closedBeforeCleanup: string | undefined;
+      const putSpy = vi.spyOn(f.storage, "putFile").mockImplementationOnce(async input => {
+        if ("sourceFile" in input && input.sourceFile) {
+          const { body, sourceFile } = input;
+          body.once("close", () => {
+            if (existsSync(sourceFile)) closedBeforeCleanup = sourceFile;
+          });
+        }
+        throw failure;
+      });
       restoreStorage = () => { putSpy.mockRestore(); };
       const app = express(); app.use(f.transfers.router);
       const url = new URL(prepared.url as string);
@@ -1084,6 +1094,8 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
       expect(response.status).toBe(503);
       expect(response.body).toEqual({ error: "transfer_unavailable", message: "Transfer could not be confirmed. Retry the same upload identity, or request another download link." });
       expect(JSON.stringify(response.body)).not.toContain("SYNTHETIC_STORAGE_FAILURE_CANARY");
+      expect(closedBeforeCleanup).toBeDefined();
+      expect(existsSync(closedBeforeCleanup!)).toBe(false);
       const [upload] = await db.select().from(mcpAttachmentUploads).where(eq(mcpAttachmentUploads.id, prepared.uploadId as string));
       expect(upload!.attachmentId).toBeNull();
       expect((await f.call("paperclip_list_deliverables", { taskId: f.issue.id })).attachments).toHaveLength(0);

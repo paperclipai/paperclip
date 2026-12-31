@@ -38,6 +38,7 @@ export type NativeRuntimeResolution =
           | "opencode_server"
           | "claude_managed_agents_api"
           | "aws_agentcore_harness_api"
+          | "aws_agentcore_runtime_api"
           | "azure_foundry_agent_api"
           | "acpx_runtime"
           | "openai_dot_mcp"
@@ -137,6 +138,7 @@ export function resolveNativeRuntimeMode(input: {
   } else if (runnerProfile.provider === "grok_bot" && (input.grokEnabled !== true || !input.enabled)) {
     throw ineligible("paperclip_runner_grok_disabled", "Enable Grok Bot before assigning new work.");
   } else if (runnerProfile.provider !== "codex" && runnerProfile.provider !== "opencode" && runnerProfile.provider !== "azure_foundry"
+    && runnerProfile.backend !== "aws_agentcore_runtime_api"
     && !(runnerProfile.provider === "acpx"
       && (["claude", "copilot", "pi", "grok", "antigravity"].includes(runnerProfile.acpxAgent ?? "")))
     && !input.enabled) {
@@ -159,6 +161,9 @@ export function resolveNativeRuntimeMode(input: {
   }
   if (runnerProfile.provider === "azure_foundry" && (input.target?.kind ?? "local") !== "local") {
     throw ineligible("paperclip_runner_azure_foundry_local_controller_required", "Microsoft Foundry agents use a local Paperclip controller. Microsoft Foundry hosts the remote agent execution environment.");
+  }
+  if (runnerProfile.backend === "aws_agentcore_runtime_api" && (input.target?.kind ?? "local") !== "local") {
+    throw ineligible("paperclip_runner_aws_agentcore_local_controller_required", "AWS AgentCore Runtime agents use a local Paperclip controller. AWS AgentCore hosts the remote agent execution environment.");
   }
   if (!input.issue) {
     throw ineligible(
@@ -245,6 +250,8 @@ export function resolveHeartbeatNativeRuntimeMode(input: {
           ? "claude_managed_agents_api"
           : driverKind === "aws_agentcore_harness_api"
             ? "aws_agentcore_harness_api"
+          : driverKind === "aws_agentcore_runtime_api"
+            ? "aws_agentcore_runtime_api"
           : driverKind === "azure_foundry_agent_api"
             ? "azure_foundry_agent_api"
         : driverKind === "muse_external" ? "muse_external"

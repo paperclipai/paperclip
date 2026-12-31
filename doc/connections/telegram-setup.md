@@ -14,15 +14,15 @@ Paperclip selects the Telegram update transport automatically from the instance'
 
 On first setup, Paperclip drops stale pre-existing updates (`drop_pending_updates=true`). On reconnect, Paperclip preserves queued updates (`drop_pending_updates=false`) so messages sent during an outage or URL rotation are not lost.
 
-## Setup wizard (5 steps)
+## Setup wizard (4 steps with automatic avatar sync, 5-step manual fallback)
 
 Opening **Apps → Telegram → Connect** launches the dedicated Telegram wizard (`ui/src/pages/apps/chat/telegram/TelegramSetup.tsx`):
 
 1. **Choose agent** — select the Paperclip agent that owns this bot.
-2. **Create bot & connect** — create a bot in `@BotFather` with `/newbot`, paste the HTTP API token (validated locally without echoing secrets), and connect. Paperclip verifies `getMe`, vaults the token, configures webhook or long-polling transport, and registers the bot command menu (`connect`, `task`, `status`, `new`, `close`).
-3. **Bot avatar (optional)** — download the agent's 512×512 PNG avatar and upload it in `@BotFather` via `/setuserpic`.
+2. **Create bot & connect** — create a bot in `@BotFather` with `/newbot`, paste the HTTP API token (validated locally without echoing secrets), and connect. Paperclip verifies `getMe` (including `can_read_all_group_messages`), vaults the token, configures webhook or long-polling transport, registers the 6-command menu (`connect`, `task`, `status`, `stop`, `new`, `close`), and uploads the agent's 512×512 PNG avatar via `setMyProfilePhoto` (best-effort, non-blocking).
+3. **Bot avatar (manual fallback only)** — skipped automatically when `setMyProfilePhoto` succeeds (`avatarSyncedAt` is set). Shown only when automatic avatar upload did not succeed, offering a 512×512 PNG download for `@BotFather` `/setuserpic`. Settings always keeps both **"Sync avatar to Telegram"** and the manual PNG download fallback.
 4. **Connect your Telegram account** — open the deep link `https://t.me/<bot>?start=connect` (or send `/connect` in a DM). The wizard polls for the discovered Telegram account and offers a one-click **"This is my Telegram account"** confirmation.
-5. **Try it (optional)** — open a DM with the bot and send a test message, or click **Finish setup** once your account is linked.
+5. **Try it (optional)** — open a DM with the bot and send a test message, or click **Finish setup** once your account is linked. In **Settings**, you can also click **Send me a test message** to send a one-off DM to your linked Telegram account without starting agent work.
 
 ## Identity linking and team onboarding
 
@@ -32,9 +32,9 @@ Opening **Apps → Telegram → Connect** launches the dedicated Telegram wizard
 
 ## Conversations, groups, and forum topics
 
-- **Direct messages (`telegram:<chatId>`):** message the bot directly; use `/new`, `/status`, and `/close` to manage linear task generations.
-- **Groups and supergroups (`telegram:<chatId>`):** Telegram's default privacy mode stays enabled. Add the bot to the group, enable the group under **Allowed Chats & Groups**, and address the agent with `/task@<bot> <request>` or by replying directly to a bot message.
-- **Forum supergroup topics (`telegram:<chatId>:<topicId>`):** each forum topic binds cleanly to its own Paperclip task thread without cross-topic collisions.
+- **Direct messages (`telegram:<chatId>`):** message the bot directly; use `/status`, `/stop`, `/new`, and `/close` to manage active runs and linear task generations. Deep links open `https://t.me/<botUsername>`.
+- **Groups and supergroups (`telegram:<chatId>`):** add the bot to the group and enable the group under **Allowed Chats & Groups**. Under Telegram's default privacy mode, address the agent with `/task@<bot> <request>` or by replying directly to a bot message. When Group Privacy is disabled in `@BotFather` (`can_read_all_group_messages: true`) or the bot is a group admin, ordinary `@<bot>` mentions are also admitted directly while unaddressed group chatter remains ignored.
+- **Forum supergroup topics (`telegram:<chatId>:<topicId>`):** each forum topic binds cleanly to its own Paperclip task thread without cross-topic collisions, with clickable deep links (`https://t.me/<username>/<topicId>/<messageId>` for public groups, `https://t.me/c/<channel>/<topicId>/<messageId>` or `https://t.me/c/<channel>/<topicId>` for private supergroups).
 
 ## Two-way questions and approvals (Q01–Q11)
 

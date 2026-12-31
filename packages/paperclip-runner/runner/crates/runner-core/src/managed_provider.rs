@@ -65,6 +65,30 @@ pub struct AwsAgentCoreProviderConfig {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AwsAgentCoreRuntimeProviderConfig {
+    pub profile_id: String,
+    pub connection_id: String,
+    pub region: String,
+    pub runtime_arn: String,
+    pub agent_name: String,
+    #[serde(default)]
+    pub qualifier: Option<String>,
+    pub protocol: String,
+    #[serde(default)]
+    pub console_url: Option<String>,
+    #[serde(default)]
+    pub enable_paperclip_mcp: bool,
+    pub max_estimated_session_cost_usd: f64,
+    #[serde(default)]
+    pub company_context_instructions: String,
+    #[serde(default)]
+    pub instructions: String,
+    #[serde(default)]
+    pub runtime_context: Option<Value>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AzureFoundryProviderConfig {
     pub profile_id: String,
     pub connection_id: String,

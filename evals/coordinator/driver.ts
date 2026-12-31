@@ -19,11 +19,16 @@ export const PROVIDERS: Record<Provider, Profile> = {
 };
 const OPENCODE_KEYS: Record<string, string> = { openrouter: "OPENROUTER_API_KEY", anthropic: "ANTHROPIC_API_KEY", openai: "OPENAI_API_KEY", google: "GEMINI_API_KEY", xai: "XAI_API_KEY" };
 
-export async function createFixture(board: Board, provider: Provider, model: string | undefined, label: string, projects: Scenario["projects"] = []) {
+export function providerCredential(provider: Provider, model: string | undefined) {
   const profile = provider === "opencode" && model ? { ...PROVIDERS.opencode, key: OPENCODE_KEYS[model.split("/")[0]!] ?? PROVIDERS.opencode.key } : PROVIDERS[provider];
   if (provider === "opencode" && !model) throw new Error("--agent opencode needs --model, such as openrouter/<vendor>/<model>");
   const value = process.env[profile.key]?.trim();
   if (!value && !profile.loginInstead) throw new Error(`${profile.key} is not set`);
+  return { profile, value };
+}
+
+export async function createFixture(board: Board, provider: Provider, model: string | undefined, label: string, projects: Scenario["projects"] = []) {
+  const { profile, value } = providerCredential(provider, model);
   const letters = Array.from({ length: 3 }, () => String.fromCharCode(65 + Math.floor(Math.random() * 26))).join("");
   const company = await board.post("/companies", { name: `${letters} ${label} ${Date.now().toString(36)}`, description: "A small studio", budgetMonthlyCents: 5_000 });
   await board.post(`/companies/${company.id}/budgets/policies`, { scopeType: "company", scopeId: company.id, amount: 5_000, unpricedUsagePolicy: "allow" });

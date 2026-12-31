@@ -31,6 +31,7 @@ export type SidebarTaskItem = Pick<
 > & {
   createdAt?: string;
   updatedAt?: string;
+  otherProjectName?: string | null;
   displayStatus?: CompactIssue["displayStatus"];
   externalConversationState?: CompactIssue["externalConversationState"];
   blockerAttention?: CompactIssue["blockerAttention"];

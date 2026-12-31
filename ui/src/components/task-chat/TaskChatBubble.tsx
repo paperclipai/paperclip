@@ -101,6 +101,50 @@ function initialsForName(name: string) {
 
 export const SteeringReceiptLabels = createContext<ReadonlyMap<string, string> | null>(null);
 export const TaskTranscriptAgents = createContext<ReadonlyMap<string, Agent> | null>(null);
+export interface TailOpeningHeaderValue {
+  commentId: string;
+  header: ReactNode;
+}
+export const TailOpeningHeaderContext = createContext<TailOpeningHeaderValue | null>(null);
+
+function FastResponseIdentityHeader({
+  item,
+  sourceTask,
+  coordinator,
+}: {
+  item: TaskChatMessageItem;
+  sourceTask?: TaskChatLinkedTask;
+  coordinator: boolean;
+}) {
+  const tailOpeningHeader = useContext(TailOpeningHeaderContext);
+  if (tailOpeningHeader && tailOpeningHeader.commentId === item.id) {
+    return <div className="flex w-full min-w-0 flex-col">{tailOpeningHeader.header}</div>;
+  }
+  if (item.authorName) {
+    return (
+      <div className="flex w-full min-w-0 flex-col">
+        <AgentReplyReference
+          reportedTasks={item.reportedTasks}
+          replyTo={item.replyTo}
+          sourceTask={sourceTask}
+          reserveSpace={coordinator}
+        />
+        <TaskChatAgentIdentity
+          agentName={item.authorName}
+          agentIcon={item.agentIcon}
+          agent={item.agent}
+        />
+      </div>
+    );
+  }
+  return (
+    <AgentReplyReference
+      reportedTasks={item.reportedTasks}
+      replyTo={item.replyTo}
+      sourceTask={sourceTask}
+    />
+  );
+}
 
 export function AgentReplyReference({
   reportedTasks,
@@ -241,7 +285,7 @@ export function TaskChatMessageBody({ item, text = item.text, testId, onImageCli
         <p>Answered questions</p>
         <QuestionResponseSummary onAccent={ownMessage} questionSet={questions} response={response} />
       </div> : <MarkdownBody className={ownMessage ? "paperclip-markdown-on-accent" : undefined}
-        softBreaks linkIssueReferences resolveImageSrc={resolveInlineChatImageSrc} onImageClick={onImageClick}
+        softBreaks linkIssueReferences inlineImageLayout="thread" resolveImageSrc={resolveInlineChatImageSrc} onImageClick={onImageClick}
         replayContent={chatReplayContent({ sourceChannel: item.sourceChannel, partial: replayPartial || item.streaming })}>
         {text}
       </MarkdownBody>}
@@ -343,6 +387,15 @@ function TaskChatBubbleContent({
   const hydrationAttachments = item.referencedAttachments?.length
     ? [...attachments, ...item.referencedAttachments]
     : attachments;
+  const taskAttachmentIds = new Set(attachments.map((attachment) => attachment.id.toLowerCase()));
+  const canOpenInTextPanel = (ref: AttachmentRef) =>
+    Boolean(
+      openText &&
+        ref.id &&
+        taskAttachmentIds.has(ref.id.toLowerCase()) &&
+        !(ref.openPath ?? ref.url).toLowerCase().startsWith("/api/assets/") &&
+        isTextAttachment({ contentType: ref.contentType ?? "", originalFilename: ref.name }),
+    );
   const hydratedLinkedRefs = hydrateAttachmentRefs(linkedRefs, hydrationAttachments);
   const hydratedInlineRefs = hydrateAttachmentRefs(inlineImageRefs, hydrationAttachments);
   const hydratedEmbeddedRefs = hydrateAttachmentRefs(
@@ -389,8 +442,11 @@ function TaskChatBubbleContent({
     ...imageRefs,
     ...attachmentRefs.filter((ref) => isVideoLikeOutput(ref.contentType, ref.name)),
   ]);
+  const matchesLightboxSrc = (ref: AttachmentRef, targetSrc: string) =>
+    stripArtifactThumbnailSize(ref.url) === targetSrc ||
+    (ref.openPath ? stripArtifactThumbnailSize(ref.openPath) === targetSrc : false);
   const galleryItems: GalleryMediaItem[] =
-    lightboxSrc !== null && !mediaRefs.some((ref) => ref.url === lightboxSrc)
+    lightboxSrc !== null && !mediaRefs.some((ref) => matchesLightboxSrc(ref, lightboxSrc))
       ? // A clicked image the extractor missed (e.g. inline HTML) still gets a
         // single-item lightbox rather than nothing.
         [galleryItemForMedia(lightboxSrc)]
@@ -398,7 +454,7 @@ function TaskChatBubbleContent({
   const lightboxIndex =
     lightboxSrc === null
       ? -1
-      : Math.max(0, mediaRefs.findIndex((ref) => ref.url === lightboxSrc));
+      : Math.max(0, mediaRefs.findIndex((ref) => matchesLightboxSrc(ref, lightboxSrc)));
   const startedTasks = item.startedTasks?.length || item.messagedTasks?.length
     ? <StartedTaskRows tasks={item.startedTasks ?? []} messaged={item.messagedTasks} /> : null;
   const overlapsOwnBubble =
@@ -441,7 +497,9 @@ function TaskChatBubbleContent({
       {isHuman && item.replyTo ? (
         <MessageReplyLine target={item.replyTo} side={isOwnMessage ? "right" : "left"} />
       ) : null}
-      {!isHuman && item.authorName && !hideAgentIdentity ? (
+      {!isHuman && !hideAgentIdentity && item.isTailOpening ? (
+        <FastResponseIdentityHeader item={item} sourceTask={sourceTask} coordinator={coordinator} />
+      ) : !isHuman && item.authorName && !hideAgentIdentity ? (
         <div className="flex w-full min-w-0 flex-col">
           <AgentReplyReference
             reportedTasks={item.reportedTasks}
@@ -472,6 +530,11 @@ function TaskChatBubbleContent({
           <StandaloneSchemaBlockList markdown={item.text} schemaBlocks={item.schemaBlocks} />
           <CommentKvLabelsBar kvLabels={item.kvLabels} />
         </div>
+      ) : null}
+      {item.deliveryFailed ? (
+        <p role="status" className="px-1 text-xs text-destructive">
+          This answer was saved but did not reach the agent. Send a message to continue.
+        </p>
       ) : null}
       {!artifactsV1 && imageRefs.length > 0 ? (
         <div
@@ -552,8 +615,8 @@ function TaskChatBubbleContent({
                       <a
                         href={safeNavigableUrl(ref.openPath ?? ref.url) ?? undefined}
                         onClick={(event) => {
-                          if (openText && ref.id && isTextAttachment({ contentType: ref.contentType ?? "", originalFilename: ref.name }) && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
-                            event.preventDefault(); openText(ref.id, ref.name);
+                          if (canOpenInTextPanel(ref) && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
+                            event.preventDefault(); openText?.(ref.id!, ref.name);
                           }
                         }}
                         target="_blank"
@@ -680,7 +743,7 @@ function TaskChatBubbleContent({
             {[...imageRefs, ...attachmentRefs].map((ref) => {
               const subject = subjectFromAttachmentRef(ref);
               const picture = isImageAttachment(ref) || isVideoLikeOutput(ref.contentType, ref.name);
-              const textTab = Boolean(openText && ref.id && isTextAttachment({ contentType: ref.contentType ?? "", originalFilename: ref.name }));
+              const textTab = canOpenInTextPanel(ref);
               if (picture) return <ArtifactRow key={ref.url} subject={subject} onClick={() => openImage(ref.url)} style={inlineRowStyle} />;
               // A text file keeps its link (modifier clicks, copying the address) while a plain click opens the text tab.
               if (textTab) return <ArtifactRow key={ref.url} subject={subject} href={ref.openPath ?? ref.url} external onClick={() => openText?.(ref.id!, ref.name)} style={inlineRowStyle} />;

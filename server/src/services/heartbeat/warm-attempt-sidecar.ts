@@ -10,6 +10,8 @@ import {
   chatActions,
   companies,
   companyMemberships,
+  environmentLeases,
+  environments,
   executionWorkspaces,
   heartbeatRuns,
   issueAttachments,
@@ -19,6 +21,7 @@ import {
   issueRequirementLinks,
   issueTreeHolds,
   issues,
+  projectWorkspaces,
   type Db,
 } from "@paperclipai/db";
 import { retryIdempotentDatabaseOperation } from "../../database-retry.js";
@@ -70,6 +73,21 @@ export interface WarmAttemptWave1SidecarResult {
     userId: string;
     membershipRole: string;
   } | null;
+  effectiveWorkspaceProjectId: string | null;
+  selectedSourceWorkspace: {
+    id: string;
+    companyId: string;
+    projectId: string;
+  } | null;
+  hasIssueLevelAttachments: boolean;
+  preloadedPluginLeaseRows?: import("../environment-runtime.js").PreloadedPluginTaskLeaseCandidates;
+}
+
+function parseSidecarDate(value: unknown): Date | null {
+  if (value == null) return null;
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value;
+  const parsed = new Date(String(value));
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
 }
 
 /**
@@ -89,6 +107,7 @@ export async function loadWarmAttemptWave1Sidecar(
     wakeupRequestId: string | null;
     checkFailedRetry: boolean;
     wakeCommentIds: readonly string[];
+    candidateEnvironmentId?: string | null;
     nowMs: number;
   },
 ): Promise<WarmAttemptWave1SidecarResult> {
@@ -132,6 +151,13 @@ export async function loadWarmAttemptWave1Sidecar(
       company_issue_prefix: string | null;
       verified_resp_user_id: string | null;
       verified_resp_membership_role: string | null;
+      effective_workspace_project_id: string | null;
+      selected_source_workspace_id: string | null;
+      selected_source_project_id: string | null;
+      has_issue_level_attachments: boolean;
+      plugin_lease_env_id: string | null;
+      plugin_lease_driver_key: string | null;
+      plugin_lease_items: unknown;
     }>(sql`
       WITH RECURSIVE wakeup_req AS (
         SELECT
@@ -280,6 +306,85 @@ export async function loadWarmAttemptWave1Sidecar(
          AND cm.status = 'active'
         ORDER BY cm.created_at ASC, cm.id ASC
         LIMIT 1
+      ),
+      ws_scope AS (
+        SELECT
+          coalesce(i.project_id, ew.project_id, pw.project_id)::text AS effective_project_id,
+          pw.id::text AS source_id,
+          pw.project_id::text AS source_project_id,
+          EXISTS (
+            SELECT 1
+            FROM ${issueAttachments} ia_top
+            WHERE ia_top.company_id = ${params.companyId}::uuid
+              AND ia_top.issue_id = i.id
+              AND ia_top.issue_comment_id IS NULL
+          ) AS has_issue_level_attachments
+        FROM ${issues} i
+        LEFT JOIN ${executionWorkspaces} ew
+          ON ew.company_id = i.company_id
+         AND ew.id = i.execution_workspace_id
+        LEFT JOIN ${projectWorkspaces} pw
+          ON pw.company_id = i.company_id
+         AND pw.id = coalesce(ew.project_workspace_id, i.project_workspace_id)
+        WHERE ${
+          params.issueId
+            ? sql`i.id = ${params.issueId}::uuid AND i.company_id = ${params.companyId}::uuid`
+            : sql`false`
+        }
+        LIMIT 1
+      ),
+      plugin_leases AS (
+        SELECT
+          e.id::text AS env_id,
+          (e.config->>'driverKey') AS driver_key,
+          coalesce(
+            jsonb_agg(
+              jsonb_build_object(
+                'id', el.id::text,
+                'companyId', el.company_id::text,
+                'environmentId', el.environment_id::text,
+                'executionWorkspaceId', el.execution_workspace_id::text,
+                'issueId', el.issue_id::text,
+                'heartbeatRunId', el.heartbeat_run_id::text,
+                'status', el.status,
+                'leasePolicy', el.lease_policy,
+                'provider', el.provider,
+                'providerLeaseId', el.provider_lease_id,
+                'acquiredAt', el.acquired_at,
+                'lastUsedAt', el.last_used_at,
+                'expiresAt', el.expires_at,
+                'releasedAt', el.released_at,
+                'failureReason', el.failure_reason,
+                'cleanupStatus', el.cleanup_status,
+                'metadata', el.metadata,
+                'createdAt', el.created_at,
+                'updatedAt', el.updated_at
+              )
+            ) FILTER (WHERE el.id IS NOT NULL),
+            '[]'::jsonb
+          ) AS items
+        FROM ${environments} e
+        LEFT JOIN ${environmentLeases} el
+          ON el.company_id = ${params.companyId}::uuid
+         AND el.environment_id = e.id
+         AND (
+           (el.heartbeat_run_id = ${params.runId}::uuid AND el.status = 'active')
+           OR (
+             el.status IN ('retained', 'pending_cleanup')
+             AND el.issue_id = ${params.issueId}::uuid
+             AND el.metadata->>'agentId' = ${params.agentId}
+             AND el.metadata->>'driverKey' = (e.config->>'driverKey')
+             AND el.metadata->'portableTaskSuccessor' IS NULL
+           )
+         )
+        WHERE ${
+          params.candidateEnvironmentId &&
+          params.issueId &&
+          params.adapterType === "paperclip_runner"
+            ? sql`e.id = ${params.candidateEnvironmentId}::uuid AND e.driver = 'plugin' AND e.status = 'active' AND coalesce(btrim(e.config->>'driverKey'), '') <> ''`
+            : sql`false`
+        }
+        GROUP BY e.id, e.config->>'driverKey'
       )
       SELECT
         EXISTS (SELECT 1 FROM wakeup_req) AS wakeup_found,
@@ -356,16 +461,15 @@ export async function loadWarmAttemptWave1Sidecar(
                 SELECT 1
                 FROM ${issues} i
                 INNER JOIN ${executionWorkspaces} ew
-                  ON ew.id = i.execution_workspace_id
-                 AND ew.company_id = i.company_id
+                  ON ew.company_id = i.company_id
+                 AND (
+                   ew.id = i.execution_workspace_id
+                   OR (i.execution_workspace_id IS NULL AND ew.source_issue_id = i.id)
+                 )
                 WHERE i.id = ${params.issueId}::uuid
                   AND i.company_id = ${params.companyId}::uuid
-                  AND i.project_id IS NULL
-                  AND i.project_workspace_id IS NULL
                   AND i.workspace_pending_selection IS NULL
-                  AND ew.source_issue_id = i.id
-                  AND ew.project_id IS NULL
-                  AND ew.project_workspace_id IS NULL
+                  AND (ew.source_issue_id = i.id OR ew.source_issue_id IS NULL)
                   AND ew.status = 'active'
                   AND (ew.metadata -> 'taskDirectoryRetention') IS NULL
                   AND (ew.metadata -> 'reopenPending') IS NULL
@@ -424,7 +528,14 @@ export async function loadWarmAttemptWave1Sidecar(
         (SELECT items FROM att) AS wake_attachments,
         (SELECT c.issue_prefix FROM ${companies} c WHERE c.id = ${params.companyId}::uuid LIMIT 1) AS company_issue_prefix,
         (SELECT user_id FROM verified_resp_membership) AS verified_resp_user_id,
-        (SELECT membership_role FROM verified_resp_membership) AS verified_resp_membership_role
+        (SELECT membership_role FROM verified_resp_membership) AS verified_resp_membership_role,
+        (SELECT effective_project_id FROM ws_scope) AS effective_workspace_project_id,
+        (SELECT source_id FROM ws_scope) AS selected_source_workspace_id,
+        (SELECT source_project_id FROM ws_scope) AS selected_source_project_id,
+        coalesce((SELECT has_issue_level_attachments FROM ws_scope), false) AS has_issue_level_attachments,
+        (SELECT env_id FROM plugin_leases) AS plugin_lease_env_id,
+        (SELECT driver_key FROM plugin_leases) AS plugin_lease_driver_key,
+        (SELECT items FROM plugin_leases) AS plugin_lease_items
     `);
 
     const row = rows[0];
@@ -486,6 +597,66 @@ export async function loadWarmAttemptWave1Sidecar(
               membershipRole: row.verified_resp_membership_role,
             }
           : null,
+      effectiveWorkspaceProjectId: row?.effective_workspace_project_id ?? null,
+      selectedSourceWorkspace:
+        row?.selected_source_workspace_id && row?.selected_source_project_id
+          ? {
+              id: row.selected_source_workspace_id,
+              companyId: params.companyId,
+              projectId: row.selected_source_project_id,
+            }
+          : null,
+      hasIssueLevelAttachments: Boolean(row?.has_issue_level_attachments),
+      ...(row?.plugin_lease_env_id &&
+      row.plugin_lease_driver_key &&
+      params.issueId &&
+      Array.isArray(row.plugin_lease_items)
+        ? {
+            preloadedPluginLeaseRows: {
+              environmentId: row.plugin_lease_env_id,
+              issueId: params.issueId,
+              agentId: params.agentId,
+              driverKey: row.plugin_lease_driver_key,
+              heartbeatRunId: params.runId,
+              rows: (row.plugin_lease_items as Array<Record<string, unknown>>).map(
+                (item) =>
+                  ({
+                    id: String(item.id),
+                    companyId: String(item.companyId),
+                    environmentId: String(item.environmentId),
+                    executionWorkspaceId:
+                      typeof item.executionWorkspaceId === "string"
+                        ? item.executionWorkspaceId
+                        : null,
+                    issueId: typeof item.issueId === "string" ? item.issueId : null,
+                    heartbeatRunId:
+                      typeof item.heartbeatRunId === "string" ? item.heartbeatRunId : null,
+                    status: String(item.status),
+                    leasePolicy: String(item.leasePolicy),
+                    provider: typeof item.provider === "string" ? item.provider : null,
+                    providerLeaseId:
+                      typeof item.providerLeaseId === "string" ? item.providerLeaseId : null,
+                    acquiredAt: parseSidecarDate(item.acquiredAt) ?? new Date(0),
+                    lastUsedAt: parseSidecarDate(item.lastUsedAt) ?? new Date(0),
+                    expiresAt: parseSidecarDate(item.expiresAt),
+                    releasedAt: parseSidecarDate(item.releasedAt),
+                    failureReason:
+                      typeof item.failureReason === "string" ? item.failureReason : null,
+                    cleanupStatus:
+                      typeof item.cleanupStatus === "string" ? item.cleanupStatus : null,
+                    metadata:
+                      item.metadata &&
+                      typeof item.metadata === "object" &&
+                      !Array.isArray(item.metadata)
+                        ? (item.metadata as Record<string, unknown>)
+                        : null,
+                    createdAt: parseSidecarDate(item.createdAt) ?? new Date(0),
+                    updatedAt: parseSidecarDate(item.updatedAt) ?? new Date(0),
+                  }) as typeof environmentLeases.$inferSelect,
+              ),
+            },
+          }
+        : {}),
     };
   });
 }

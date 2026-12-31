@@ -4,6 +4,7 @@ import { notifyLiveResourceRecovery } from "./live-run-recovery-notifications.js
 import { notifyNativeEnvironmentSettlement, type NativeEnvironmentSettlementScope } from "./native-environment-settlement-notifications.js";
 import type { Db } from "@paperclipai/db";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { clearWarmPreparedLeaseIdentitySynced } from "./plugin-task-ownership.js";
 import { notifyQueuedRunDispatch } from "./run-dispatch-notifications.js";
 import { notifyInstructionCopyStopEvidence } from "./instruction-collection-notifications.js";
 
@@ -42,10 +43,23 @@ export async function notifyEnvironmentCleanup(transaction: object, scope?: Envi
 }
 
 export function writeEnvironmentCleanup<T>(db: Db, write: (tx: Db) => PromiseLike<T>, scope: EnvironmentCleanupWorkScope): Promise<T> {
-  return db.transaction(async tx => {
-    await notifyEnvironmentCleanup(tx, scope);
-    return write(tx as unknown as Db);
-  });
+  const filter = {
+    companyId: scope.companyId,
+    ...(scope.leaseId ? { leaseId: scope.leaseId } : {}),
+    ...(scope.runId ? { runId: scope.runId } : {}),
+  };
+  clearWarmPreparedLeaseIdentitySynced(db, filter);
+  return db
+    .transaction(async tx => {
+      await notifyEnvironmentCleanup(tx, scope);
+      return write(tx as unknown as Db);
+    })
+    .finally(() => {
+      clearWarmPreparedLeaseIdentitySynced(db, filter, {
+        publish: true,
+        reason: "writeEnvironmentCleanup",
+      });
+    });
 }
 
 type Flush = () => Promise<{ recovered: number; pending: number }>;

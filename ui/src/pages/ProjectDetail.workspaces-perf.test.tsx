@@ -262,8 +262,8 @@ describe("ProjectDetail Workspaces tab cache reuse and AbortSignal forwarding", 
     api.listCompactIssues.mockResolvedValue([]);
     api.listLabels.mockResolvedValue([]);
     api.listUserDirectory.mockResolvedValue({ users: [] });
-    api.listExecutionWorkspaces.mockResolvedValue([makeExecutionWorkspace("exec-ws-1")]);
-    api.listExecutionWorkspaceSummaries.mockResolvedValue([]);
+    api.listExecutionWorkspaces.mockResolvedValue([]);
+    api.listExecutionWorkspaceSummaries.mockResolvedValue([makeExecutionWorkspace("exec-ws-1")]);
     api.listAgents.mockImplementation(never);
     api.liveRuns.mockImplementation(never);
     api.budgetsOverview.mockImplementation(never);
@@ -286,7 +286,7 @@ describe("ProjectDetail Workspaces tab cache reuse and AbortSignal forwarding", 
   });
 
   it("reuses the 30s execution-workspaces and project-issues cache across tab switches, disables refetchOnWindowFocus, and forwards AbortSignal", async () => {
-    // 1. Open Workspaces tab -> fetches executionWorkspacesApi.list with AbortSignal.
+    // 1. Open Workspaces tab -> fetches executionWorkspacesApi.listSummaries with runtime services + AbortSignal.
     await act(async () => {
       root.render(
         <QueryClientProvider client={client}>
@@ -298,15 +298,16 @@ describe("ProjectDetail Workspaces tab cache reuse and AbortSignal forwarding", 
       expect(container.querySelector("[data-project-workspaces]")?.textContent).toContain("execution:exec-ws-1");
     });
 
-    expect(api.listExecutionWorkspaces).toHaveBeenCalledTimes(1);
-    expect(api.listExecutionWorkspaces).toHaveBeenCalledWith(
+    expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledTimes(1);
+    expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledWith(
       COMPANY_ID,
-      { projectId: PROJECT_ID },
+      { projectId: PROJECT_ID, excludeArchived: true, includeRuntimeServices: true },
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
+    expect(api.listExecutionWorkspaces).not.toHaveBeenCalled();
 
     const execWsQuery = client.getQueryCache().find({
-      queryKey: queryKeys.executionWorkspaces.list(COMPANY_ID, { projectId: PROJECT_ID }),
+      queryKey: [...queryKeys.executionWorkspaces.list(COMPANY_ID, { projectId: PROJECT_ID }), "summary", "runtime"],
     });
     expect(execWsQuery?.observers[0]?.options.staleTime).toBe(30_000);
     expect(execWsQuery?.observers[0]?.options.refetchOnWindowFocus).toBe(false);
@@ -346,10 +347,12 @@ describe("ProjectDetail Workspaces tab cache reuse and AbortSignal forwarding", 
       );
     });
 
-    expect(api.listExecutionWorkspaces).toHaveBeenCalledTimes(1);
+    expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledTimes(1);
+    expect(api.listExecutionWorkspaces).not.toHaveBeenCalled();
     expect(api.listAllIssues).toHaveBeenCalledTimes(1);
 
-    route.pathname = "/ACME/projects/platform-core/issues";
+    route.params = { companyPrefix: "ACME", projectId: "platform-core", filter: "all" };
+    route.pathname = "/ACME/projects/platform-core/issues/all";
     await act(async () => {
       root.render(
         <QueryClientProvider client={client}>
@@ -374,7 +377,7 @@ describe("ProjectDetail Workspaces tab cache reuse and AbortSignal forwarding", 
 
   it("aborts a pending execution-workspaces request on tab switch away and loads cleanly when returning", async () => {
     let firstSignal: AbortSignal | undefined;
-    api.listExecutionWorkspaces
+    api.listExecutionWorkspaceSummaries
       .mockImplementationOnce(
         (_companyId: string, _filters: unknown, options?: { signal?: AbortSignal }) =>
           new Promise<ExecutionWorkspace[]>((_resolve, reject) => {
@@ -397,13 +400,14 @@ describe("ProjectDetail Workspaces tab cache reuse and AbortSignal forwarding", 
       );
     });
     await vi.waitFor(() => {
-      expect(api.listExecutionWorkspaces).toHaveBeenCalledTimes(1);
+      expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledTimes(1);
     });
     expect(firstSignal).toBeInstanceOf(AbortSignal);
     expect(firstSignal?.aborted).toBe(false);
 
     // 2. Switch away to Tasks tab -> TanStack Query aborts the pending request signal.
-    route.pathname = "/ACME/projects/platform-core/issues";
+    route.params = { companyPrefix: "ACME", projectId: "platform-core", filter: "all" };
+    route.pathname = "/ACME/projects/platform-core/issues/all";
     await act(async () => {
       root.render(
         <QueryClientProvider client={client}>
@@ -416,6 +420,7 @@ describe("ProjectDetail Workspaces tab cache reuse and AbortSignal forwarding", 
     });
 
     // 3. Return to Workspaces tab -> fresh request succeeds with no error state.
+    route.params = { companyPrefix: "ACME", projectId: "platform-core" };
     route.pathname = "/ACME/projects/platform-core/workspaces";
     await act(async () => {
       root.render(
@@ -429,7 +434,8 @@ describe("ProjectDetail Workspaces tab cache reuse and AbortSignal forwarding", 
         "execution:exec-ws-recovered",
       );
     });
-    expect(api.listExecutionWorkspaces).toHaveBeenCalledTimes(2);
+    expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledTimes(2);
+    expect(api.listExecutionWorkspaces).not.toHaveBeenCalled();
     expect(container.textContent).not.toMatch(/failed|could not load/i);
   });
 
@@ -448,7 +454,8 @@ describe("ProjectDetail Workspaces tab cache reuse and AbortSignal forwarding", 
       expect(container.textContent).toMatch(/could not|failed|load workspaces/i);
     });
 
-    route.pathname = "/ACME/projects/platform-core/issues";
+    route.params = { companyPrefix: "ACME", projectId: "platform-core", filter: "all" };
+    route.pathname = "/ACME/projects/platform-core/issues/all";
     await act(async () => {
       root.render(
         <QueryClientProvider client={client}>
@@ -460,6 +467,7 @@ describe("ProjectDetail Workspaces tab cache reuse and AbortSignal forwarding", 
       expect(api.listCompactIssues).toHaveBeenCalledTimes(1);
     });
 
+    route.params = { companyPrefix: "ACME", projectId: "platform-core" };
     route.pathname = "/ACME/projects/platform-core/workspaces";
     await act(async () => {
       root.render(
@@ -503,7 +511,8 @@ describe("ProjectDetail Workspaces tab cache reuse and AbortSignal forwarding", 
       },
     ]);
 
-    route.pathname = "/ACME/projects/platform-core/issues";
+    route.params = { companyPrefix: "ACME", projectId: "platform-core", filter: "all" };
+    route.pathname = "/ACME/projects/platform-core/issues/all";
     await act(async () => {
       root.render(
         <QueryClientProvider client={client}>
@@ -515,6 +524,7 @@ describe("ProjectDetail Workspaces tab cache reuse and AbortSignal forwarding", 
       expect(api.listCompactIssues).toHaveBeenCalledTimes(1);
     });
 
+    route.params = { companyPrefix: "ACME", projectId: "platform-core" };
     route.pathname = "/ACME/projects/platform-core/workspaces";
     await act(async () => {
       root.render(

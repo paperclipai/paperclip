@@ -649,6 +649,77 @@ test("createEtagPaginatedClient uses minute-based backoff for headerless 429 and
   );
 });
 
+test("createEtagPaginatedClient follows canonical /repositories/1170821064/ Link pagination and rejects foreign repositories", async () => {
+  const requestedUrls = [];
+  const paginated = createEtagPaginatedClient({
+    token: "test-token",
+    fetchImpl: async (url) => {
+      requestedUrls.push(url);
+      if (requestedUrls.length === 1) {
+        return new Response(JSON.stringify({ check_runs: [{ id: 1 }] }), {
+          status: 200,
+          headers: {
+            link: '<https://api.github.com/repositories/1170821064/commits/abc/check-runs?per_page=100&page=2>; rel="next", <https://api.github.com/repositories/1170821064/commits/abc/check-runs?per_page=100&page=3>; rel="last"',
+          },
+        });
+      }
+      if (requestedUrls.length === 2) {
+        return new Response(JSON.stringify({ check_runs: [{ id: 2 }] }), {
+          status: 200,
+          headers: {
+            link: '<https://api.github.com/repositories/1170821064/commits/abc/check-runs?per_page=100&page=1>; rel="prev", <https://api.github.com/repos/paperclipai/paperclip/commits/abc/check-runs?per_page=100&page=3>; rel="next"',
+          },
+        });
+      }
+      return new Response(JSON.stringify({ check_runs: [{ id: 3 }] }), { status: 200 });
+    },
+  });
+  assert.deepEqual(
+    await paginated("/repos/paperclipai/paperclip/commits/abc/check-runs?per_page=100", "check_runs"),
+    [{ id: 1 }, { id: 2 }, { id: 3 }],
+  );
+  assert.deepEqual(requestedUrls, [
+    "https://api.github.com/repos/paperclipai/paperclip/commits/abc/check-runs?per_page=100",
+    "https://api.github.com/repositories/1170821064/commits/abc/check-runs?per_page=100&page=2",
+    "https://api.github.com/repos/paperclipai/paperclip/commits/abc/check-runs?per_page=100&page=3",
+  ]);
+
+  for (const untrustedNext of [
+    "https://api.github.com/repositories/999/commits/abc/check-runs?per_page=100&page=2",
+    "https://api.github.com/repositories/11708210649/commits/abc/check-runs?per_page=100&page=2",
+    "https://api.github.com/repositories/1170821064/../999/commits/abc/check-runs?per_page=100&page=2",
+    "https://api.github.com/repos/paperclipai/other-repo/commits/abc/check-runs?per_page=100&page=2",
+  ]) {
+    const client = createEtagPaginatedClient({
+      token: "test-token",
+      fetchImpl: async () => new Response(JSON.stringify({ check_runs: [{ id: 1 }] }), {
+        status: 200,
+        headers: { link: `<${untrustedNext}>; rel="next"` },
+      }),
+    });
+    await assert.rejects(
+      client("/repos/paperclipai/paperclip/commits/abc/check-runs?per_page=100", "check_runs"),
+      /Refusing unexpected pagination URL/,
+      untrustedNext,
+    );
+  }
+
+  const looping = createEtagPaginatedClient({
+    token: "test-token",
+    maxPages: 3,
+    fetchImpl: async () => new Response(JSON.stringify({ check_runs: [{ id: 1 }] }), {
+      status: 200,
+      headers: {
+        link: '<https://api.github.com/repositories/1170821064/commits/abc/check-runs?per_page=100&page=2>; rel="next"',
+      },
+    }),
+  });
+  await assert.rejects(
+    looping("/repos/paperclipai/paperclip/commits/abc/check-runs?per_page=100", "check_runs"),
+    /Refusing excessive pagination/,
+  );
+});
+
 test("ghWithRetry retries transient 5xx gh api failures and fetchAttemptJobs paginates in 30-job pages", () => {
   assert.equal(runJobsPageSize, 30);
   const allJobs = Array.from({ length: 85 }, (_, index) => ({ id: index + 1 }));

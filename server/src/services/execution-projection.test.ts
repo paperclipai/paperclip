@@ -43,6 +43,51 @@ const project = (
 ) => projectExecution(r, c, pending, undefined, now);
 
 describe("execution truth projection", () => {
+  it("tracks Muse detector silence and recovery during the same unaccepted offer", () => {
+    const offeredAt = new Date(now.getTime() - 30_000);
+    const initialContact = new Date(now.getTime() - 90_000);
+    const silence = new Date(now.getTime() + 1);
+    const view = (at: Date, receiverContactAt: Date | null, held = false) =>
+      projectExecution(run(), coordinator(), [], undefined, at, { provider: "muse", offeredAt, receiverContactAt, held });
+    const waiting = {
+      phase: "waiting_for_provider", label: "Waiting for Muse", cause: null, canStop: true,
+      lastConfirmedActivityAt: offeredAt.toISOString(),
+    };
+    expect(view(now, initialContact)).toMatchObject(waiting);
+    expect(view(silence, initialContact)).toMatchObject({
+      ...waiting, label: "No recent Muse detector check", cause: "muse_receiver_wait",
+      nextAction: expect.stringContaining("Runtime"),
+    });
+    expect(view(silence, initialContact, true)).toMatchObject({
+      label: "Muse paused for review", cause: "muse_offer_held", canStop: true,
+    });
+    expect(view(silence, silence)).toMatchObject(waiting);
+    expect(view(silence, null)).toMatchObject(waiting);
+  });
+
+  it("distinguishes a reported Muse review hold from an ordinary wait and preserves Stop", () => {
+    const decision = (held: boolean, r = run()) =>
+      projectExecution(r, undefined, [], undefined, now, { provider: "muse", offeredAt: now, held });
+    expect(decision(false)).toMatchObject({ phase: "waiting_for_provider", label: "Waiting for Muse", cause: null });
+    expect(decision(true)).toMatchObject({
+      phase: "waiting_for_provider", cause: "muse_offer_held", label: "Muse paused for review",
+      canStop: true, nextAction: expect.stringContaining("Stop in Paperclip"),
+    });
+    expect(decision(true, run({ status: "cancelled", finishedAt: now })).phase).not.toBe("waiting_for_provider");
+  });
+
+  it.each([
+    ["worker", "Confirm earlier Muse worker stopped"],
+    ["effects", "Review unresolved Muse effects"],
+  ] as const)("explains a Muse Stop hold for %s without overriding another wait", (wait, label) => {
+    const queued = (errorCode: string | null) => projectExecution(
+      run({ status: "queued", startedAt: null, errorCode }), undefined, [], undefined, now, undefined,
+      false, undefined, false, undefined, undefined, false, null, null, wait,
+    );
+    expect(queued(null)).toMatchObject({ phase: "queued", cause: "muse_stop_wait", label, canStop: true });
+    expect(queued("existing_wait").cause).toBe("existing_wait");
+  });
+
   it.each(["requested", "acknowledged"])("shows a %s operator Stop without calling it a failed attempt", state => {
     const stopped = run({ status: "cancelled", runtimeMode: "legacy", finishedAt: now, errorCode: "cancelled",
       resultJson: { cancellation: { source: "operator", expected: true, initiator: { type: "user", id: "board" },

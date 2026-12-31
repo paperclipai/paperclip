@@ -2,19 +2,21 @@ import { describeError } from "@/api/errors";
 import { Bot } from "lucide-react";
 import { useEffect, useId, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { isMuseDetectorHookScript, museDetectorCleanupAttestationSchema } from "@paperclipai/shared";
+import { isMuseDetectorHookScript, MUSE_TASK_ACCESS_CLIENT_VERSION, museDetectorCleanupAttestationSchema } from "@paperclipai/shared";
 import type { MuseConnection, MusePairing, MuseAttestStopInput, MuseDetectorCleanupAttestationInput } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
 import { useMuseConnection, useMuseConnectionState } from "@/hooks/useMuseConnection";
 import { queryKeys } from "@/lib/queryKeys";
+import { Link } from "@/lib/router";
 import { formatDateTime } from "@/lib/utils";
 import { AgentSetupPrompt } from "./AgentSetupPrompt";
-import { MuseConnectionChecks } from "./new-agent/ExternalAgentInviteContent";
+import { MuseConnectionChecks, MuseSetupScope } from "./new-agent/ExternalAgentInviteContent";
 import { Input } from "./ui/input";
 import { Button } from "./ui/button";
 
 export interface MuseConnectionDetailsProps {
   connection: MuseConnection;
+  agentId?: string;
   pairing?: MusePairing | null;
   busy?: boolean;
   error?: string;
@@ -29,7 +31,7 @@ export interface MuseConnectionDetailsProps {
 }
 
 /** The settings view uses the same connection evidence as the invitation. */
-export function MuseConnectionDetails({ connection, pairing, busy, error, offline = false, onTest, onRepair, onPause, onDisconnect, onRefresh, onAttest, onAttestDetectorCleanup }: MuseConnectionDetailsProps) {
+export function MuseConnectionDetails({ connection, agentId, pairing, busy, error, offline = false, onTest, onRepair, onPause, onDisconnect, onRefresh, onAttest, onAttestDetectorCleanup }: MuseConnectionDetailsProps) {
   const b = connection.binding;
   const [attestation, setAttestation] = useState<MuseAttestStopInput | null>(null);
   const [confirmed, setConfirmed] = useState(false);
@@ -62,6 +64,19 @@ export function MuseConnectionDetails({ connection, pairing, busy, error, offlin
     {!connection.publicOrigin && <p className="text-sm text-muted-foreground">An authenticated instance with a public HTTPS URL is required to connect Muse.</p>}
     {b && <>
       <MuseConnectionChecks state={state} />
+      {state.ready && state.receiverContactStale && connection.agentStatus === "idle" && !b.liveAssignments && (
+        b.clientVersion === MUSE_TASK_ACCESS_CLIENT_VERSION
+          ? <p className="text-sm text-muted-foreground">
+              The company owner who connected Muse can open an eligible queued Todo and choose <strong>Offer task in Muse</strong>.
+              Muse still needs to accept it.
+            </p>
+          : b.clientVersion === "10" && <p className="text-sm text-muted-foreground">
+              The default client v10 waits for detector checks to resume. Offering a queued task requires a verified v11 installation.
+              There’s no in-app upgrade. See the{" "}
+              <a className="underline underline-offset-2" target="_blank" rel="noopener noreferrer"
+                href="https://github.com/paperclipai/paperclip/blob/master/doc/muse-personal-agent.md#testing-the-v11-candidate">v11 test guide</a> for prerequisites.
+            </p>
+      )}
       <dl className="space-y-2 text-xs">
         {[
           ["Last persisted public receiver contact", timestamp(b.lastReceiverContactAt)],
@@ -76,7 +91,10 @@ export function MuseConnectionDetails({ connection, pairing, busy, error, offlin
           ["Usage and cost", "Unavailable"],
         ].map(([label, value]) => <div key={label} className="flex flex-wrap items-baseline justify-between gap-2"><dt className="text-muted-foreground">{label}</dt><dd className="font-mono">{value}</dd></div>)}
       </dl>
-      <p className="text-xs text-muted-foreground">Public receiver checks are unverified and may appear up to {Math.ceil(b.contactPersistenceLagMs / 1000)} seconds late. If an assignment is still waiting, the person who connected Muse can check its main chat for a request or safety notice.</p>
+      <p className="text-xs text-muted-foreground">
+        Public receiver checks are unverified and may appear up to {Math.ceil(b.contactPersistenceLagMs / 1000)} seconds late.
+        {state.ready && !offline && b.liveAssignments > 0 && " If a task shows an open offer, the person who connected Muse can check its main chat for a request or safety notice."}
+      </p>
       {b.status === "revoked" && <p role="status" className="text-sm text-muted-foreground">Disconnected. Paperclip credentials and execution authority were revoked.</p>}
       {(b.cleanup.pending || b.status === "revoked") && <div className="space-y-2 text-sm text-muted-foreground">
         {"detectorRemovalRequested" in b.cleanup && b.cleanup.detectorRemovalRequested === true && !b.cleanup.detectorRemoved && <p>Detector removal requested; completion is not confirmed.</p>}
@@ -91,12 +109,25 @@ export function MuseConnectionDetails({ connection, pairing, busy, error, offlin
         <p>Detector removal, worker stopping, and sandbox cleanup are separate. Paperclip cannot verify every private Muse tool or stop all personal Muse conversations.</p>
       </div>}
       {b.stop.status !== "none" && <div className="space-y-3 text-sm">
-        <p className="text-muted-foreground">{b.stop.status === "operator_attested" ? "You attested that this assignment’s Muse worker stopped."
-          : b.stop.status === "worker_reported" ? "Muse reported that this assignment’s worker is quiescent. Independent private effects remain unconfirmed."
+        <p className="text-muted-foreground">{b.stop.status === "operator_attested" ? "An operator attested that this assignment’s Muse worker stopped."
+          : b.stop.status === "worker_reported" ? "Muse reported that this assignment’s worker stopped."
           : "Paperclip fenced this assignment’s authority. Its external stop cannot be confirmed."}</p>
-        {b.stop.nativeEffectsUnknown && <p role="status" className="text-muted-foreground">Native effect outcomes remain unknown and block replacement work. Worker attestation does not resolve or replay those effects.</p>}
+        {b.stop.boundary && <dl className="space-y-2 text-xs">
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <dt className="text-muted-foreground">Stopped assignment</dt>
+            <dd className="break-all font-mono">{b.stop.boundary.assignmentId}</dd>
+          </div>
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <dt className="text-muted-foreground">Original run</dt>
+            <dd className="break-all font-mono">{agentId
+              ? <Link className="underline underline-offset-4" to={`/agents/${encodeURIComponent(agentId)}/runs/${encodeURIComponent(b.stop.boundary.runId)}`}>{b.stop.boundary.runId}</Link>
+              : b.stop.boundary.runId}</dd>
+          </div>
+        </dl>}
+        {b.stop.status !== "operator_attested" && <p role="status" className="text-muted-foreground">New Muse assignments are blocked until an operator confirms the earlier worker stopped. Verify the assignment and run in Muse before confirming. A cancelled Paperclip run alone cannot confirm this.</p>}
+        {b.stop.nativeEffectsUnknown && <p role="status" className="text-muted-foreground">Review the earlier run and saved task changes to see what was applied. New Muse assignments stay blocked after worker confirmation until the effects are resolved. Use Stop in chat to cancel a queued request.</p>}
         {b.stop.boundary && stopBindingRevision == null && b.stop.status !== "operator_attested" && <p role="status" className="text-muted-foreground">Stop binding revision is unavailable. Refresh to inspect this assignment before attesting.</p>}
-        {b.stop.boundary && b.stop.status !== "operator_attested" && !attestation && <Button type="button" variant="outline" disabled={busy || stopBindingRevision == null} onClick={() => {
+        {b.stop.boundary && b.stop.status !== "operator_attested" && !attestation && <Button type="button" variant="outline" disabled={busy || offline || stopBindingRevision == null} onClick={() => {
           if (!b.stop.boundary || stopBindingRevision == null) return;
           setAttestation({ boundary: { ...b.stop.boundary }, expectedRevision: stopBindingRevision, workerStopped: true }); setConfirmed(false);
         }}>Attest this worker stopped</Button>}
@@ -136,15 +167,16 @@ export function MuseConnectionDetails({ connection, pairing, busy, error, offlin
       <dl className="space-y-2 text-xs">
         {Object.entries(attestation.boundary).map(([key, value]) => <div key={key} className="flex flex-wrap items-baseline justify-between gap-2"><dt className="text-muted-foreground">{key}</dt><dd className="break-all font-mono">{value === null ? "None" : String(value)}</dd></div>)}
       </dl>
-      <label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={confirmed} onChange={event => setConfirmed(event.target.checked)} className="mt-1 accent-primary" /><span>I have stopped this Muse worker for the named assignment and run. This does not certify independent private tools or unknown native effects.</span></label>
+      <label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={confirmed} onChange={event => setConfirmed(event.target.checked)} className="mt-1 accent-primary" /><span>I independently verified that this Muse worker stopped for the assignment and run shown above. This confirmation covers the worker only.</span></label>
       <div className="flex items-center justify-between gap-3">
         <Button type="button" variant="ghost" onClick={() => setAttestation(null)}>Cancel</Button>
-        <Button type="button" disabled={!confirmed || busy} onClick={() => onAttest(attestation)}>Confirm worker stopped</Button>
+        <Button type="button" disabled={!confirmed || busy || offline} onClick={() => onAttest(attestation)}>Confirm worker stopped</Button>
       </div>
     </section>}
     {pairing && !b?.paired && <div className="space-y-2">
-      <AgentSetupPrompt key={pairing.bindingId + pairing.revision} prompt={pairing.setupInstruction} label="Copy setup prompt" title="Connect your Muse" agent={{ name: "Muse", icon: <Bot className="size-5" /> }} description="Paste into your current Muse conversation. Complete Connect Paperclip if Muse asks, then approve the Paperclip hostname." />
-      <p className="text-xs text-muted-foreground">One-use setup expires {formatDateTime(pairing.expiresAt)}. Muse keeps the connection credential in its secure vault. Hostname permission applies to future requests to this Paperclip hostname.</p>
+      <p className="text-sm leading-relaxed text-muted-foreground"><MuseSetupScope /></p>
+      <AgentSetupPrompt key={pairing.bindingId + pairing.revision} prompt={pairing.setupInstruction} label="Copy setup prompt" title="Connect your Muse" agent={{ name: "Muse", icon: <Bot className="size-5" /> }} description="Paste into your current Muse conversation. Choose Connect Paperclip if Muse asks." />
+      <p className="text-xs text-muted-foreground">One-use setup expires {formatDateTime(pairing.expiresAt)}.</p>
     </div>}
     <div className="flex flex-wrap items-center gap-2">
       {live && <Button type="button" variant="outline" disabled={!configure || b.credentialState !== "active" || !b.paired || !b.receiverDetected || busy || testing} onClick={onTest}>{testing ? "Testing background reply…" : "Test background reply"}</Button>}
@@ -169,7 +201,7 @@ export function MuseRunnerConnection({ companyId, agentId }: { companyId?: strin
   const error = muse.state.error ?? muse.pair.error ?? muse.verify.error ?? muse.revoke.error ?? muse.attest.error ?? muse.attestDetector.error ?? pause.error;
   if (muse.identity.failed) return <div className="space-y-3"><p role="alert" className="text-sm text-destructive">Unable to confirm your account. Refresh to inspect this Muse connection.</p><Button type="button" variant="outline" onClick={() => { void cache.invalidateQueries({ queryKey: queryKeys.auth.session }); }}>Refresh</Button></div>;
   if (!muse.state.data) return <div className="space-y-3"><p role="status" className="text-sm text-muted-foreground">{muse.state.error ? "Unable to load the Muse connection." : "Loading Muse connection…"}</p>{error && <p role="alert" className="text-sm text-destructive">{describeError(error).body}</p>}<Button type="button" variant="outline" onClick={() => { void muse.state.refetch(); }}>Refresh</Button></div>;
-  return <MuseConnectionDetails key={muse.identity.userId} connection={muse.state.data} pairing={muse.pairing} offline={muse.state.isError}
+  return <MuseConnectionDetails key={muse.identity.userId} agentId={agentId} connection={muse.state.data} pairing={muse.pairing} offline={muse.state.isError}
     busy={muse.pair.isPending || muse.verify.isPending || muse.revoke.isPending || muse.attest.isPending || muse.attestDetector.isPending || pause.isPending}
     error={error ? describeError(error).body : undefined} onTest={() => { if (muse.binding) muse.verify.mutate(muse.binding); }} onRepair={muse.repair}
     onPause={() => pause.mutate()} onDisconnect={() => { if (muse.binding) muse.revoke.mutate(muse.binding); }}

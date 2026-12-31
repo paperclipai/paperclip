@@ -20,7 +20,10 @@ describe("privileged outcomes require real owned operation or explicitly synthet
       expect(gradeComponentReference(observed(questionReply, { ...question, ...delta })).passed).toBe(false);
   });
   it("ignores only the app shell's own page-view heartbeat when it counts fixture writes", () => {
-    const write = (pathname: string, method = "POST") => isFixtureMutation({ method, url: `http://127.0.0.1:3100${pathname}` }, "owned");
+    const chat = "http://127.0.0.1:3100/COM/chats/ceo";
+    const write = (pathname: string, method = "POST", openPage = "http://127.0.0.1:3100/COM/design-guide") => isFixtureMutation({ method, url: `http://127.0.0.1:3100${pathname}`, openPage }, "owned", chat);
+    expect(write("/api/issues/source/read", "POST", chat)).toBe(false);
+    expect(write("/api/issues/source/read")).toBe(true);
     expect(write("/api/companies/owned/presence")).toBe(false);
     expect(write("/api/issues/source/comments", "GET")).toBe(false);
     for (const pathname of ["/api/issues/source/comments", "/api/issues/source/interactions/card/respond", "/api/companies/other/presence", "/api/companies/owned/issues"])

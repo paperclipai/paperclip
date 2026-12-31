@@ -445,13 +445,20 @@ export function environmentRoutes(
     }
     if (
       environment.config &&
-      Object.prototype.hasOwnProperty.call(
+      (Object.prototype.hasOwnProperty.call(
         environment.config,
         "foundryConnectionBoundByUserId",
-      )
+      ) ||
+        Object.prototype.hasOwnProperty.call(
+          environment.config,
+          "awsConnectionBoundByUserId",
+        ))
     ) {
-      const { foundryConnectionBoundByUserId: _boundBy, ...cleanConfig } =
-        environment.config;
+      const {
+        foundryConnectionBoundByUserId: _foundryBoundBy,
+        awsConnectionBoundByUserId: _awsBoundBy,
+        ...cleanConfig
+      } = environment.config;
       environment = { ...environment, config: cleanConfig };
     }
     if (environment.metadata) {
@@ -940,13 +947,35 @@ export function environmentRoutes(
       assertEnvironmentCompanyAccess(req, companyId);
       pluginLoginTargets = await listPluginLoginTargets(db, companyId, loginDrivers);
     }
-    res.json({ ...capabilities, ...(pluginLoginTargets && { pluginLoginTargets }), loginPtyDrivers: Object.fromEntries(loginDrivers.map(driver => [
-      `${driver.pluginKey}:${driver.driverKey}`, {
-        supportsLoginPty: driver.supportsLoginPty === true,
-        loginAdapters: driver.loginAdapters,
-        ...(driver.supportsAgentlessLogin ? { supportsAgentlessLogin: true } : {}),
-      },
-    ])) });
+    const pluginEnvironmentDrivers = Object.fromEntries(
+      loginDrivers
+        .filter((driver) => !isManagedPluginEnvironmentDeclared(driver.pluginKey))
+        .map((driver) => [
+          `${driver.pluginKey}:${driver.driverKey}`,
+          {
+            pluginKey: driver.pluginKey,
+            pluginId: driver.pluginId,
+            driverKey: driver.driverKey,
+            displayName: driver.displayName || driver.driverKey,
+            description: driver.description,
+            configSchema: driver.configSchema,
+            supportsTasks: driver.supportsTasks === true,
+            supportsLoginPty: driver.supportsLoginPty === true,
+          },
+        ]),
+    );
+    res.json({
+      ...capabilities,
+      ...(pluginLoginTargets && { pluginLoginTargets }),
+      ...(Object.keys(pluginEnvironmentDrivers).length > 0 && { pluginEnvironmentDrivers }),
+      loginPtyDrivers: Object.fromEntries(loginDrivers.map(driver => [
+        `${driver.pluginKey}:${driver.driverKey}`, {
+          supportsLoginPty: driver.supportsLoginPty === true,
+          loginAdapters: driver.loginAdapters,
+          ...(driver.supportsAgentlessLogin ? { supportsAgentlessLogin: true } : {}),
+        },
+      ])),
+    });
   });
 
   router.get("/environments/:environmentId/custom-image-template", async (req, res) => {
@@ -1391,6 +1420,7 @@ export function environmentRoutes(
     const existingConfigObj = parseObject(existing.config);
     const patchBodyConfig = parseObject(req.body.config);
     delete patchBodyConfig.foundryConnectionBoundByUserId;
+    delete patchBodyConfig.awsConnectionBoundByUserId;
     const configSource =
       req.body.config !== undefined
         ? req.body.driver !== undefined && req.body.driver !== existing.driver
@@ -1701,7 +1731,11 @@ export function environmentRoutes(
     async (req, res) => {
       const companyId = req.params.companyId as string;
       assertCanAccessInstanceEnvironments(req);
-      if (req.body.driver === "sandbox" || req.body.driver === "ssh") {
+      if (
+        req.body.driver === "sandbox" ||
+        req.body.driver === "ssh" ||
+        req.body.driver === "plugin"
+      ) {
         await assertCanReadSecretsForDraftProbe(req, companyId);
       }
       const actor = getActorInfo(req);

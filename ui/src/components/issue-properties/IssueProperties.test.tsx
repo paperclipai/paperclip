@@ -156,7 +156,6 @@ beforeEach(() => {
   mockPanelVisible = true;
   vi.clearAllMocks();
   vi.mocked(instanceSettingsApi.getExperimental).mockResolvedValue({
-    enableClassicTaskInterface: false,
     enableManagedSandboxOnly: true,
   } as Awaited<ReturnType<typeof instanceSettingsApi.getExperimental>>);
   vi.mocked(authApi.getSession).mockResolvedValue(null);

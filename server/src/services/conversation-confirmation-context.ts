@@ -1,5 +1,6 @@
 import { and, asc, eq, gt, inArray, isNotNull, sql } from "drizzle-orm";
 import { issueComments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
+import { chatSessionSourceCondition } from "./current-chat-message.js";
 
 /** Supply current card identities even when they were created outside the provider session. */
 export async function getConversationConfirmationContext(input: {
@@ -20,7 +21,7 @@ export async function getConversationConfirmationContext(input: {
     addresseeUserId: string | null;
   }>(sql`
     with matched_issue as materialized (
-      select i.id, i.conversation_boundary_comment_id as boundary_id,
+      select i.id, i.conversation_boundary_comment_id as boundary_id, i.conversation_session_generation,
         case
           when i.conversation_boundary_comment_id is null then true
           else exists (
@@ -61,7 +62,11 @@ export async function getConversationConfirmationContext(input: {
        and iti.status = 'pending'
        and iti.kind in ('request_confirmation', 'request_checkbox_confirmation')
        and not (iti.payload ?| array['toolAction', 'secretProposal', 'connectionAuthorization'])
-       and (mi.boundary_created_at is null or iti.created_at > mi.boundary_created_at)
+       and (mi.boundary_created_at is null or (iti.created_at > mi.boundary_created_at
+         and ${chatSessionSourceCondition({
+           companyId, issueId, agentId, generation: sql<number>`mi.conversation_session_generation`,
+           boundaryAt: sql`mi.boundary_created_at`, runId: sql`iti.source_run_id`,
+         })}))
       where mi.boundary_valid
       order by iti.created_at asc, iti.id asc
       limit ${limit + 1}

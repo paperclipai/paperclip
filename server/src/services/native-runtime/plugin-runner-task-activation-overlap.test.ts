@@ -223,4 +223,144 @@ describe("plugin runner task activation overlap and error precedence", () => {
     reg2.activate();
     await expect(reg2.ready()).rejects.toThrow("previous_close_only_failed");
   });
+
+  it("transfers reconnect status probing to the successor registration on in-place warm socket handoff", async () => {
+    ingress.connect.mockReset();
+    let capturedOnStateChange: ((state: "connecting" | "authenticated" | "reconnecting") => void) | undefined;
+    const closeSpy = vi.fn(async () => undefined);
+    ingress.connect.mockImplementationOnce((opts: { onStateChange?: typeof capturedOnStateChange }) => {
+      capturedOnStateChange = opts.onStateChange;
+      return {
+        ready: Promise.resolve(),
+        failure: new Promise<never>(() => undefined),
+        quiesce: vi.fn(),
+        close: closeSpy,
+      };
+    });
+
+    const run1Identity = makeIdentity("run-1");
+    const run2Identity = makeIdentity("run-2");
+    let statusCallsAfterHandoff = 0;
+    let handoffComplete = false;
+    const owner = createPluginRunnerTaskOwner({
+      task: async (rawOperation) => {
+        const operation = rawOperation as { kind?: string };
+        if (operation.kind === "prepare") {
+          return {
+            kind: "prepared",
+            taskId: "task-1",
+            projectAuthChecked: true,
+            launch: {
+              configurationId: "cfg-1",
+              requirementsDigest: `sha256:${"a".repeat(64)}`,
+              provider: { kind: "codex" },
+            },
+          };
+        }
+        if (operation.kind === "submit") {
+          return { kind: "accepted", taskId: "task-1" };
+        }
+        if (operation.kind === "connection") {
+          return {
+            kind: "connection",
+            taskId: "task-1",
+            endpoint: {
+              kind: "authenticated_websocket",
+              websocketUrl: "wss://runner.example.invalid/connect",
+              secretHeaders: [],
+              generation: "gen-1",
+            },
+          };
+        }
+        if (operation.kind === "status") {
+          if (handoffComplete) {
+            statusCallsAfterHandoff += 1;
+            return {
+              kind: "status",
+              taskId: "task-1",
+              phase: "failed",
+              executionStopped: true,
+              exitCode: 1,
+              sessionStateAvailable: false,
+            };
+          }
+          return {
+            kind: "status",
+            taskId: "task-1",
+            phase: "running",
+            executionStopped: false,
+            sessionStateAvailable: false,
+          };
+        }
+        if (operation.kind === "read_state") {
+          return {
+            kind: "state",
+            taskId: "task-1",
+            state: {
+              schema: "paperclip.runner.durable.state.v1",
+              ...run1Identity,
+              lifecycle: "failed",
+            },
+          };
+        }
+        throw new Error(`unexpected operation: ${operation.kind}`);
+      },
+      taskId: "task-1",
+      projectIds: ["00000000-0000-4000-8000-000000000001"],
+      harness: "codex",
+      warmTaskVersion: 1,
+      projectAuthCheckVersion: 1,
+      accountIdentity: "acct-1",
+    });
+
+    await owner.driver.prepareLaunch!({
+      schema: "paperclip.runner.launch-requirements.v1",
+      identity: run1Identity,
+      provider: "codex",
+      model: "fixture",
+      instructions: "Core policy",
+      runtimeContext: null,
+      settings: {},
+      approvalPolicy: "never",
+      readOnly: false,
+      preparedConversation: false,
+      includeCollaborationModeInstructions: false,
+    });
+    const authority = {
+      supportsInPlaceWarmRotation: () => true,
+    } as unknown as DurablePrpControlPlane;
+    const reg1 = await owner.registration(authority, run1Identity.runId, undefined, run1Identity);
+    const launched = owner.driver.runnerProcessLauncher!({
+      command: "paperclip-runner",
+      args: [],
+      cwd: "/tmp",
+      environment: {},
+      nativeRunner: {
+        identity: run1Identity,
+        ticket: "ticket-1",
+        diagnosticsDirectory: "/tmp/diag",
+        stateDirectory: "/tmp/state",
+        runnerVersion: "0.3.0",
+        runnerDigest: `sha256:${"a".repeat(64)}`,
+        maxOutboxBytes: 262144,
+        p0ReserveBytes: 65536,
+        lifecyclePolicy: { mode: "warm", idleTimeoutMs: 60_000 },
+      },
+    } as never);
+    reg1.activate();
+    await reg1.ready();
+    capturedOnStateChange?.("authenticated");
+
+    const reg2 = await owner.registration(authority, run2Identity.runId, undefined, run2Identity);
+    reg2.activate();
+    await reg2.ready();
+    await reg1.release();
+    expect(ingress.connect).toHaveBeenCalledTimes(1);
+    expect(closeSpy).not.toHaveBeenCalled();
+
+    handoffComplete = true;
+    capturedOnStateChange?.("reconnecting");
+    await vi.waitFor(() => expect(statusCallsAfterHandoff).toBe(1));
+    await expect(launched.completion).resolves.toMatchObject({ code: 1 });
+  });
 });

@@ -175,7 +175,7 @@ export function RoutineTemplateStarterShelf({
         onOpenChange={(open) => !open && handleSelectSlug(null)}
       >
         <DialogContent
-          className="flex max-h-(--sz-calc-18) flex-col gap-0 overflow-hidden p-0 sm:max-w-2xl"
+          className="flex max-h-(--sz-calc-18) flex-col gap-0 overflow-hidden p-0 sm:max-w-4xl lg:max-w-5xl"
           aria-describedby={undefined}
           onOpenAutoFocus={(event) => event.preventDefault()}
         >

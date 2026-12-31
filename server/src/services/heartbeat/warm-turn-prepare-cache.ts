@@ -269,6 +269,7 @@ export interface WarmTurnEarlyFingerprintPrefetch {
   readonly entryVersion: number;
   readonly scope: "issue" | "agent";
   readonly startedAtMs: number;
+  readonly peekedResolvedConfig?: Record<string, unknown>;
   readonly validationPromise: Promise<WarmTurnFingerprintReadResult>;
   readonly availablePromise: Promise<boolean[]>;
   readonly drain: () => Promise<void>;
@@ -498,6 +499,7 @@ export class WarmTurnPrepareCache {
     const availablePromise = Promise.all(
       candidate.snapshot.runtimeSkillEntries.map(preparedSkillAvailable),
     ).catch(() => [] as boolean[]);
+    const peekedResolvedConfig = structuredClone(candidate.snapshot.resolvedConfig);
     return {
       key: { ...params.key },
       selectedEnvironmentId,
@@ -505,6 +507,7 @@ export class WarmTurnPrepareCache {
       entryVersion: candidate.entryVersion,
       scope,
       startedAtMs,
+      peekedResolvedConfig,
       validationPromise,
       availablePromise,
       drain: async () => {

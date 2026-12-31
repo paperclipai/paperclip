@@ -147,8 +147,12 @@ export interface BuildNativeExecutionInput {
   maxSessionListCostUsd?: number;
   agentCoreProfile?: Extract<
     NativeExecutionInputV5["provider"],
-    { kind: "aws_agentcore" }
+    { kind: "aws_agentcore"; agentCoreProfile: unknown }
   >["agentCoreProfile"];
+  awsAgentCoreRuntimeProfile?: Extract<
+    NativeExecutionInputV5["provider"],
+    { kind: "aws_agentcore"; awsAgentCoreRuntimeProfile: unknown }
+  >["awsAgentCoreRuntimeProfile"];
   azureFoundryProfile?: Extract<
     NativeExecutionInputV5["provider"],
     { kind: "azure_foundry" }
@@ -156,7 +160,7 @@ export interface BuildNativeExecutionInput {
   maxEstimatedSessionCostUsd?: number;
   invocationLimits?: Extract<
     NativeExecutionInputV5["provider"],
-    { kind: "aws_agentcore" }
+    { kind: "aws_agentcore"; invocationLimits: unknown }
   >["invocationLimits"];
   lifecyclePolicy?: NativeExecutionInputV5["session"]["lifecyclePolicy"];
   executionMode?: "default" | "plan";
@@ -259,7 +263,9 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
     boundContinuationForRunnerTurn: {
       maxBytes: Math.max(RUNNER_TURN_HISTORY_MIN_BYTES,
         RUNNER_TURN_PROMPT_MAX_BYTES - Buffer.byteLength(assignmentPrompt, "utf8") - RUNNER_TURN_WAKE_RESERVE_BYTES
-          - (input.provider === "azure_foundry" ? AZURE_FOUNDRY_TURN_INPUT_TOTAL_RESERVE_BYTES : 0)
+          - (input.provider === "azure_foundry" || (input.provider === "aws_agentcore" && Boolean(input.awsAgentCoreRuntimeProfile))
+              ? AZURE_FOUNDRY_TURN_INPUT_TOTAL_RESERVE_BYTES
+              : 0)
           - runnerCommandBytes(interactionResponses)),
       onBound: (continuation: ExecutionContinuationEnvelope) => { renderedContinuation = continuation; },
     },
@@ -375,7 +381,9 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
         : input.provider === "claude_managed"
           ? "claude_managed_agents_api"
           : input.provider === "aws_agentcore"
-            ? "aws_agentcore_harness_api"
+            ? input.awsAgentCoreRuntimeProfile
+              ? "aws_agentcore_runtime_api"
+              : "aws_agentcore_harness_api"
           : input.provider === "azure_foundry"
             ? "azure_foundry_agent_api"
         : input.provider === "acpx"
@@ -391,6 +399,13 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
           managedProfile: input.managedProfile,
           maxSessionListCostUsd: input.maxSessionListCostUsd,
         }
+      : input.provider === "aws_agentcore" && input.awsAgentCoreRuntimeProfile
+        ? {
+            kind: "aws_agentcore",
+            model: input.model ?? null,
+            awsAgentCoreRuntimeProfile: input.awsAgentCoreRuntimeProfile,
+            maxEstimatedSessionCostUsd: input.maxEstimatedSessionCostUsd,
+          }
       : input.provider === "aws_agentcore"
         ? {
             kind: "aws_agentcore",
@@ -456,7 +471,7 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
       criteria: completionSources,
     } } : {}),
     ...(directReply ? { directReply: true as const } : {}),
-    ...(input.provider === "azure_foundry" ? (() => {
+    ...((input.provider === "azure_foundry" || (input.provider === "aws_agentcore" && Boolean(input.awsAgentCoreRuntimeProfile))) ? (() => {
       const guidance = [input.initialCommunicationGuidance, input.freshSessionHandoff].filter(Boolean).join("\n\n");
       const envelopePrompt = guidance ? `${guidance}\n\n${taskPrompt}` : taskPrompt;
       const baseEnvelopeBytes = runnerCommandBytes({

@@ -1,0 +1,50 @@
+diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
+index 9de0ea89..44286789 100644
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -392,7 +392,7 @@ importers:
+         version: 1.1.1
+       ws:
+         specifier: 8.23.1
+-        version: 8.23.4
++        version: 8.23.1
+     devDependencies:
+       '@types/node':
+         specifier: ^24.0.0
+@@ -1167,7 +1167,7 @@ importers:
+         version: 4.23.15
+       ws:
+         specifier: 8.23.1
+-        version: 8.23.4
++        version: 8.23.1
+       zod:
+         specifier: ^4.6.6
+         version: 4.6.7
+@@ -9230,18 +9230,6 @@ packages:
+       utf-8-validate:
+         optional: true
+ 
+-  ws@8.23.4:
+-    resolution: {integrity: sha512-fCvBW950sCPQdxt9hnxMvBNfEuoVX+yoX47AfFV1lrNkH2UVa51ek9M44MbNYqJ8yL6akB3JNdzSYGjeDv3DMw==}
+-    engines: {node: '>=10.0.0'}
+-    peerDependencies:
+-      bufferutil: ^4.0.1
+-      utf-8-validate: '>=5.0.2'
+-    peerDependenciesMeta:
+-      bufferutil:
+-        optional: true
+-      utf-8-validate:
+-        optional: true
+-
+   wsl-utils@1.0.0:
+     resolution: {integrity: sha512-Hl0ZOAs672vg+06kfujwRhoS6/jehvULrlFkuF2dRu6pHgA8U06h3xqNIqNNU1LTXPcedxByAR4GS6pwQK0mgA==}
+     engines: {node: '>=20'}
+@@ -17511,8 +17499,6 @@ snapshots:
+ 
+   ws@8.23.1: {}
+ 
+-  ws@8.23.4: {}
+-
+   wsl-utils@1.0.0:
+     dependencies:
+       is-wsl: 3.1.1

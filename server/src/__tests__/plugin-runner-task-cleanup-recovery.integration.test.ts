@@ -12,6 +12,7 @@ import {
   heartbeatRuns,
   plugins,
 } from "@paperclipai/db";
+import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import { currentControllerProcessStamp } from "../services/controller-process-identity.js";
 import { environmentRunOrchestrator } from "../services/environment-run-orchestrator.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
@@ -404,5 +405,208 @@ databaseSuite("Core plugin Runner pending_cleanup recovery", () => {
       leaseId: leafLeaseId,
       operation: { kind: "read_state", identity: { ...run1Identity, runId: randomUUID() } },
     })).rejects.toThrow("Plugin Runner state identity mismatch");
+  });
+
+  it("marks native_plugin_recovery_termination_unconfirmed as retryableCleanupPending only when all unsettled leases failed retryably", async () => {
+    const retryableFixture = await seedRecoveryFixture("Retryable stop failure", "R");
+    await db.insert(environmentLeases).values({
+      id: retryableFixture.oldLeaseId,
+      companyId: retryableFixture.companyId,
+      environmentId: retryableFixture.environmentId,
+      heartbeatRunId: retryableFixture.runId,
+      status: "active",
+      provider: retryableFixture.provider,
+      providerLeaseId: "old-task-retryable",
+      metadata: {
+        driver: "plugin",
+        pluginId: retryableFixture.pluginId,
+        pluginKey: retryableFixture.pluginId,
+        driverKey: "tasks",
+        agentId: retryableFixture.agentId,
+        runnerTaskLease: true,
+        runnerTaskDispatched: true,
+      },
+    });
+    const retryableWorkers = {
+      isRunning: () => true,
+      getWorker: () => ({ supportedMethods: ["environmentTask", "environmentReleaseLease", "environmentAcquireLease"] }),
+      call: async (_id: string, method: string) => {
+        if (method === "environmentTask" || method === "environmentReleaseLease") {
+          throw Object.assign(new Error("worker exception on stop"), {
+            code: "WORKER_ERROR",
+            rpcErrorCode: "worker_error",
+          });
+        }
+        throw new Error(`Unexpected method ${method}`);
+      },
+    } as unknown as PluginWorkerManager;
+    const retryableRuntime = environmentRuntimeService(db, { pluginWorkerManager: retryableWorkers });
+    await expect(environmentRunOrchestrator(db, { environmentRuntime: retryableRuntime }).acquireForRun({
+      companyId: retryableFixture.companyId,
+      selectedEnvironmentId: retryableFixture.environmentId,
+      localEnvironmentId: randomUUID(),
+      adapterType: "paperclip_runner",
+      agentId: retryableFixture.agentId,
+      issueId: null,
+      heartbeatRunId: retryableFixture.runId,
+      persistedExecutionWorkspace: null,
+      executionWorkspaceSettings: null,
+      recoverPluginTask: true,
+    })).rejects.toMatchObject({
+      code: "native_plugin_recovery_termination_unconfirmed",
+      retryableCleanupPending: true,
+    });
+
+    const nonRetryableFixture = await seedRecoveryFixture("Unbound receipt failure", "U");
+    await db.insert(environmentLeases).values({
+      id: nonRetryableFixture.oldLeaseId,
+      companyId: nonRetryableFixture.companyId,
+      environmentId: nonRetryableFixture.environmentId,
+      heartbeatRunId: nonRetryableFixture.runId,
+      status: "pending_cleanup",
+      cleanupStatus: "failed",
+      releasedAt: new Date(),
+      provider: null,
+      providerLeaseId: "old-task-unbound",
+      metadata: {
+        driver: "plugin",
+        pluginId: nonRetryableFixture.pluginId,
+        pluginKey: nonRetryableFixture.pluginId,
+        driverKey: "tasks",
+        agentId: nonRetryableFixture.agentId,
+        runnerTaskLease: true,
+        runnerTaskDispatched: false,
+      },
+    });
+    const unboundWorkers = {
+      isRunning: () => true,
+      getWorker: () => ({ supportedMethods: ["environmentTask", "environmentReleaseLease", "environmentAcquireLease"] }),
+      call: async (_id: string, method: string) => {
+        if (method === "environmentReleaseLease") return undefined;
+        throw new Error(`Unexpected method ${method}`);
+      },
+    } as unknown as PluginWorkerManager;
+    const unboundRuntime = environmentRuntimeService(db, { pluginWorkerManager: unboundWorkers });
+    await expect(environmentRunOrchestrator(db, { environmentRuntime: unboundRuntime }).acquireForRun({
+      companyId: nonRetryableFixture.companyId,
+      selectedEnvironmentId: nonRetryableFixture.environmentId,
+      localEnvironmentId: randomUUID(),
+      adapterType: "paperclip_runner",
+      agentId: nonRetryableFixture.agentId,
+      issueId: null,
+      heartbeatRunId: nonRetryableFixture.runId,
+      persistedExecutionWorkspace: null,
+      executionWorkspaceSettings: null,
+      recoverPluginTask: true,
+    })).rejects.toMatchObject({
+      code: "native_plugin_recovery_termination_unconfirmed",
+      retryableCleanupPending: false,
+    });
+  });
+
+  it("classifies raw JsonRpcCallError failures from environmentReleaseLease after stop succeeds", async () => {
+    const retryableReleaseFixture = await seedRecoveryFixture("Retryable release-only failure", "T");
+    await db.insert(environmentLeases).values({
+      id: retryableReleaseFixture.oldLeaseId,
+      companyId: retryableReleaseFixture.companyId,
+      environmentId: retryableReleaseFixture.environmentId,
+      heartbeatRunId: retryableReleaseFixture.runId,
+      status: "active",
+      provider: retryableReleaseFixture.provider,
+      providerLeaseId: "old-task-release-retryable",
+      metadata: {
+        driver: "plugin",
+        pluginId: retryableReleaseFixture.pluginId,
+        pluginKey: retryableReleaseFixture.pluginId,
+        driverKey: "tasks",
+        agentId: retryableReleaseFixture.agentId,
+        runnerTaskLease: true,
+        runnerTaskDispatched: true,
+      },
+    });
+    const retryableReleaseWorkers = {
+      isRunning: () => true,
+      getWorker: () => ({ supportedMethods: ["environmentTask", "environmentReleaseLease", "environmentAcquireLease"] }),
+      call: async (_id: string, method: string, params: any) => {
+        if (method === "environmentTask") {
+          if (params.operation.kind === "status") {
+            return { kind: "status", taskId: params.taskId, phase: "cancelled", executionStopped: true, sessionStateAvailable: true };
+          }
+          return { kind: "accepted", taskId: params.taskId };
+        }
+        if (method === "environmentReleaseLease") {
+          throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "HTTP 503 service unavailable" });
+        }
+        throw new Error(`Unexpected method ${method}`);
+      },
+    } as unknown as PluginWorkerManager;
+    const retryableReleaseRuntime = environmentRuntimeService(db, { pluginWorkerManager: retryableReleaseWorkers });
+    await expect(environmentRunOrchestrator(db, { environmentRuntime: retryableReleaseRuntime }).acquireForRun({
+      companyId: retryableReleaseFixture.companyId,
+      selectedEnvironmentId: retryableReleaseFixture.environmentId,
+      localEnvironmentId: randomUUID(),
+      adapterType: "paperclip_runner",
+      agentId: retryableReleaseFixture.agentId,
+      issueId: null,
+      heartbeatRunId: retryableReleaseFixture.runId,
+      persistedExecutionWorkspace: null,
+      executionWorkspaceSettings: null,
+      recoverPluginTask: true,
+    })).rejects.toMatchObject({
+      code: "native_plugin_recovery_termination_unconfirmed",
+      retryableCleanupPending: true,
+    });
+
+    const nonRetryableReleaseFixture = await seedRecoveryFixture("Non-retryable release-only failure", "N");
+    await db.insert(environmentLeases).values({
+      id: nonRetryableReleaseFixture.oldLeaseId,
+      companyId: nonRetryableReleaseFixture.companyId,
+      environmentId: nonRetryableReleaseFixture.environmentId,
+      heartbeatRunId: nonRetryableReleaseFixture.runId,
+      status: "active",
+      provider: nonRetryableReleaseFixture.provider,
+      providerLeaseId: "old-task-release-non-retryable",
+      metadata: {
+        driver: "plugin",
+        pluginId: nonRetryableReleaseFixture.pluginId,
+        pluginKey: nonRetryableReleaseFixture.pluginId,
+        driverKey: "tasks",
+        agentId: nonRetryableReleaseFixture.agentId,
+        runnerTaskLease: true,
+        runnerTaskDispatched: true,
+      },
+    });
+    const nonRetryableReleaseWorkers = {
+      isRunning: () => true,
+      getWorker: () => ({ supportedMethods: ["environmentTask", "environmentReleaseLease", "environmentAcquireLease"] }),
+      call: async (_id: string, method: string, params: any) => {
+        if (method === "environmentTask") {
+          if (params.operation.kind === "status") {
+            return { kind: "status", taskId: params.taskId, phase: "cancelled", executionStopped: true, sessionStateAvailable: true };
+          }
+          return { kind: "accepted", taskId: params.taskId };
+        }
+        if (method === "environmentReleaseLease") {
+          throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.CAPABILITY_DENIED, message: "capability denied" });
+        }
+        throw new Error(`Unexpected method ${method}`);
+      },
+    } as unknown as PluginWorkerManager;
+    const nonRetryableReleaseRuntime = environmentRuntimeService(db, { pluginWorkerManager: nonRetryableReleaseWorkers });
+    await expect(environmentRunOrchestrator(db, { environmentRuntime: nonRetryableReleaseRuntime }).acquireForRun({
+      companyId: nonRetryableReleaseFixture.companyId,
+      selectedEnvironmentId: nonRetryableReleaseFixture.environmentId,
+      localEnvironmentId: randomUUID(),
+      adapterType: "paperclip_runner",
+      agentId: nonRetryableReleaseFixture.agentId,
+      issueId: null,
+      heartbeatRunId: nonRetryableReleaseFixture.runId,
+      persistedExecutionWorkspace: null,
+      executionWorkspaceSettings: null,
+      recoverPluginTask: true,
+    })).rejects.toMatchObject({
+      code: "native_plugin_recovery_termination_unconfirmed",
+      retryableCleanupPending: false,
+    });
   });
 });

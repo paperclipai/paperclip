@@ -595,6 +595,13 @@ export async function prepareProjectRepositoryWorkspaces(input: {
   return results;
 }
 
+export async function namesLocatableFolder(folder: string): Promise<boolean> {
+  return path.isAbsolute(folder) || await fs.stat(folder).then(
+    (entry) => entry.isDirectory(),
+    (error: NodeJS.ErrnoException) => error.code !== "ENOENT" && error.code !== "ENOTDIR",
+  );
+}
+
 /**
  * Resolve one project workspace row to a usable cwd. The anchor path and each additional
  * referenced project share this step: use the configured cwd when present, otherwise clone or
@@ -611,7 +618,8 @@ async function resolveConfiguredOrManagedProjectCwd(input: {
 }): Promise<{ cwd: string; warning: string | null; unusedFolder?: string; unusedRepository?: true }> {
   const repoUrl = readNonEmptyString(input.repoUrl);
   const savedCwd = readNonEmptyString(input.cwd) === REPO_ONLY_CWD_SENTINEL ? null : readNonEmptyString(input.cwd);
-  const configuredCwd = await permittedHostFolder(savedCwd, { companyId: input.companyId });
+  const locatedCwd = savedCwd && await namesLocatableFolder(savedCwd) ? savedCwd : null;
+  const configuredCwd = await permittedHostFolder(locatedCwd, { companyId: input.companyId });
   if (configuredCwd) {
     await retainCurrentWorkspaceSource(configuredCwd);
     await prepareTaskRepository({ ...input, cwd: configuredCwd, repoUrl });

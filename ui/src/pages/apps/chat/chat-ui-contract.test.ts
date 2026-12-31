@@ -149,6 +149,12 @@ describe("chat connector UI contract", () => {
   it("uses only executable provider credential flows", () => {
     const setup = [
       source("./ChatEndpointSetup.tsx"),
+      source("./discord/DiscordSetup.tsx"),
+      source("./discord/DiscordCredentialsStep.tsx"),
+      source("./discord/DiscordIdentityStep.tsx"),
+      source("./discord/DiscordChannelsStep.tsx"),
+      source("./discord/DiscordTryStep.tsx"),
+      source("./discord/setup-state.ts"),
       source("./microsoft-teams/MicrosoftTeamsSetup.tsx"),
       source("./microsoft-teams/MicrosoftTeamsCredentialsStep.tsx"),
       source("./microsoft-teams/MicrosoftTeamsPackageStep.tsx"),
@@ -179,6 +185,9 @@ describe("chat connector UI contract", () => {
     expect(setup).toContain("enable Message Content Intent");
     expect(setup).toMatch(/Create\s+Public Threads/);
     expect(setup).toContain("permissions=309237763136&scope=bot");
+    expect(setup).toContain("/paperclip connect");
+    expect(setup).toContain("This is my Discord account");
+    expect(setup).toContain("Choose allowed channels");
     expect(setup).not.toContain("applications.commands");
     expect(setup).toContain("Generate webhook secret");
     expect(setup).toContain("will not show it again");

@@ -8,6 +8,8 @@ import {
   featureCatalogArtifactSchema,
   renderFeatureCatalogArtifact,
 } from "./feature-catalog.js";
+import { getConnectableAppDefinition } from "./app-definitions.js";
+import { isConnectorFeatureEnabled } from "./connector-availability.js";
 import { instanceExperimentalSettingsSchema } from "./validators/instance.js";
 
 function schemaBooleanFlagKeys(): string[] {
@@ -57,7 +59,7 @@ describe("INSTANCE_FEATURE_CATALOG", () => {
       tier: "managed", cloudDefault: true, selfHostedDefault: false,
     });
   });
-  it("keeps Microsoft Teams Bot a managed rollout disabled by default on Cloud and self-hosted instances", async () => {
+  it("keeps Microsoft Teams Bot a managed rollout disabled by default on Cloud and self-hosted instances", () => {
     expect(INSTANCE_FEATURE_CATALOG.enableMicrosoftTeamsBot).toMatchObject({
       tier: "managed",
       cloudDefault: false,
@@ -66,8 +68,6 @@ describe("INSTANCE_FEATURE_CATALOG", () => {
     expect(buildFeatureCatalogArtifact("2026.1020.0").features.enableMicrosoftTeamsBot).toEqual({
       tier: "managed",
     });
-    const { getConnectableAppDefinition } = await import("./app-definitions.js");
-    const { isConnectorFeatureEnabled } = await import("./connector-availability.js");
     const teamsBot = getConnectableAppDefinition("microsoft-teams-bot");
     expect(teamsBot?.experimentalFeatureKey).toBe("enableMicrosoftTeamsBot");
     expect(isConnectorFeatureEnabled(teamsBot, instanceExperimentalSettingsSchema.parse({}))).toBe(false);
@@ -84,7 +84,7 @@ describe("INSTANCE_FEATURE_CATALOG", () => {
       tier: "managed",
     });
   });
-  it("keeps Azure Foundry a managed rollout disabled by default on Cloud and self-hosted instances", async () => {
+  it("keeps Azure Foundry a managed rollout disabled by default on Cloud and self-hosted instances", () => {
     expect(INSTANCE_FEATURE_CATALOG.enableAzureFoundry).toMatchObject({
       tier: "managed",
       cloudDefault: false,
@@ -93,12 +93,24 @@ describe("INSTANCE_FEATURE_CATALOG", () => {
     expect(buildFeatureCatalogArtifact("2026.1020.0").features.enableAzureFoundry).toEqual({
       tier: "managed",
     });
-    const { getConnectableAppDefinition } = await import("./app-definitions.js");
-    const { isConnectorFeatureEnabled } = await import("./connector-availability.js");
     const foundryApp = getConnectableAppDefinition("microsoft-foundry");
     expect(foundryApp?.experimentalFeatureKey).toBe("enableAzureFoundry");
     expect(isConnectorFeatureEnabled(foundryApp, instanceExperimentalSettingsSchema.parse({}))).toBe(false);
     expect(isConnectorFeatureEnabled(foundryApp, { enableAzureFoundry: true })).toBe(true);
+  });
+  it("keeps AWS Bedrock & AgentCore a managed rollout disabled by default on Cloud and self-hosted instances", () => {
+    expect(INSTANCE_FEATURE_CATALOG.enableAwsAgentcore).toMatchObject({
+      tier: "managed",
+      cloudDefault: false,
+      selfHostedDefault: false,
+    });
+    expect(buildFeatureCatalogArtifact("2026.1020.0").features.enableAwsAgentcore).toEqual({
+      tier: "managed",
+    });
+    const awsApp = getConnectableAppDefinition("aws-agentcore");
+    expect(awsApp?.experimentalFeatureKey).toBe("enableAwsAgentcore");
+    expect(isConnectorFeatureEnabled(awsApp, instanceExperimentalSettingsSchema.parse({}))).toBe(false);
+    expect(isConnectorFeatureEnabled(awsApp, { enableAwsAgentcore: true })).toBe(true);
   });
   it("covers exactly the boolean flag keys of the experimental settings schema", () => {
     expect([...INSTANCE_FEATURE_KEYS]).toEqual(schemaBooleanFlagKeys());

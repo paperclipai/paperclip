@@ -1,6 +1,7 @@
 import { expect } from "@playwright/test";
 import type { ChatCatalogCase, ChatCatalogContext } from "../chat-catalog-contract.js";
 import type { ChatRun } from "../chat-flow.js";
+import { chatRequestsAnswered } from "../chat-catalog-run-policy.js";
 import { observeInternal, type Entity, type InternalObservation } from "./internal-support.js";
 
 export interface IdentityObservation extends InternalObservation {
@@ -60,7 +61,7 @@ export async function waitForReply(ctx: ChatCatalogContext, observationDeadlineA
   const { pollUntil } = await import("../api.js");
   await pollUntil({ label: "initial identity response", deadlineAt: observationDeadlineAt ?? Date.now() + 150_000, intervalMs: 500,
     load: async () => { await ctx.refreshIssue(); return { issue: ctx.issue(), runs: await ctx.allRuns() }; },
-    accept: ({ issue, runs }) => (observationDeadlineAt === undefined || Date.now() < observationDeadlineAt) && issue?.conversationState === "waiting" && runs.length === 1 && runs.every(run => run.status === "succeeded"),
+    accept: ({ issue, runs }) => (observationDeadlineAt === undefined || Date.now() < observationDeadlineAt) && issue?.conversationState === "waiting" && chatRequestsAnswered(runs, 1),
     reject: ({ runs }) => runs.some(run => ["failed", "cancelled", "timed_out"].includes(run.status)) ? "Initial response failed" : undefined });
 }
 /** The fixture default allows the lead three turns a day; a case that declares more must save its own allowance. */

@@ -8,6 +8,7 @@ import { beforeAll, expect, it, vi } from "vitest";
 import { assets, authUsers, chatActions, chatDeliveries, chatEndpointResources, chatEndpoints, chatExternalPrincipals, chatPublications, chatSdkState, companyMemberships, heartbeatRuns, issueComments, issueAttachments, issueWorkProducts, issueQuestionResponseDeliveries, issueThreadInteractions, issues, toolConnections } from "@paperclipai/db";
 import type { Attachment, Message, Thread } from "chat";
 import type { InternalSetupState } from "../../services/chat-channels/runtime-types.js";
+import { MAX_BUFFERED_ATTACHMENT_BYTES } from "../../attachment-types.js";
 import { createChatSdkEndpointRuntime } from "../../services/chat-sdk-runtime.js";
 // Opt-in private physical candidate; normal CI uses the staged pinned package.
 vi.mock("@chat-adapter/telegram", async (importOriginal) => {
@@ -29,7 +30,7 @@ describeEmbeddedPostgres("chat channels: discord modals and publications", () =>
   const h = createChatChannelHarness();
   let db!: TestDb;
   beforeAll(() => { db = h.db; });
-  const { seedCompany, readChatConversationsByEndpointId, readChatEndpointsById, readChatDeliveriesByEndpointId, readChatDeliveriesById, readHeartbeatRunsById, readChatPublicationsById, readToolConnectionsById, readChatPublicationsByCommentId, readChatActionsByProviderActionId, readChatPublicationsByIdempotencyKey, createService, createStorageService, retirePublicationFixture, chatWakeContext, addSelectedChatFinal, qualifySetupRoundTrip, configuredDiscordEndpoint, deliverMessage } = h;
+  const { seedCompany, readChatConversationsByEndpointId, readChatEndpointsById, readChatDeliveriesByEndpointId, readChatDeliveriesById, readHeartbeatRunsById, readChatPublicationsById, readToolConnectionsById, readChatPublicationsByCommentId, readChatActionsByProviderActionId, readChatPublicationsByIdempotencyKey, createService, createStorageService, retirePublicationFixture, chatWakeContext, addSelectedChatFinal, qualifySetupRoundTrip, configuredDiscordEndpoint, deliverMessage, linkLifecycleFixtureActor } = h;
 
   it("imports every Discord upload when text files include MIME parameters", async () => {
     const fixture = await seedCompany();
@@ -43,8 +44,8 @@ describeEmbeddedPostgres("chat channels: discord modals and publications", () =>
     const rejectedFetch = vi.fn(async () => Buffer.from("not imported"));
     const rootMessageId = "555555555555555596";
     const channel = makeThread({
-      channelId: "333333333333333329",
-      id: `discord:1457808928258658549:333333333333333329:${rootMessageId}`,
+      channelId: "333333333333333333",
+      id: `discord:1457808928258658549:333333333333333333:${rootMessageId}`,
       name: "discord-multi-upload",
     });
 
@@ -73,9 +74,9 @@ describeEmbeddedPostgres("chat channels: discord modals and publications", () =>
           } as Attachment,
           {
             type: "file",
-            name: "unsupported.exe",
-            mimeType: "application/x-msdownload",
-            size: 12,
+            name: "too-large.bin",
+            mimeType: "application/octet-stream",
+            size: MAX_BUFFERED_ATTACHMENT_BYTES + 1,
             fetchData: rejectedFetch,
           } as Attachment,
         ],
@@ -93,14 +94,14 @@ describeEmbeddedPostgres("chat channels: discord modals and publications", () =>
     const [delivery] = await readChatDeliveriesByEndpointId(endpoint.id);
     expect(delivery).toMatchObject({
       state: "processed",
-      redactedError: "1 external attachment was omitted (unsupported type: 1)",
+      redactedError: "1 external attachment was omitted (declared too large: 1)",
     });
     expect(wakeup).toHaveBeenCalledTimes(1);
     expect(wakeup.mock.calls[0]?.[1]?.contextSnapshot).toMatchObject({
       externalAttachmentOmissions: [
         {
           commentId: expect.any(String),
-          reasons: { unsupported_type: 1 },
+          reasons: { declared_too_large: 1 },
         },
       ],
     });
@@ -134,8 +135,8 @@ describeEmbeddedPostgres("chat channels: discord modals and publications", () =>
       await configuredDiscordEndpoint(fixture);
     const rootMessageId = "555555555555555597";
     const channel = makeThread({
-      channelId: "333333333333333330",
-      id: `discord:1457808928258658549:333333333333333330:${rootMessageId}`,
+      channelId: "333333333333333333",
+      id: `discord:1457808928258658549:333333333333333333:${rootMessageId}`,
       name: "discord-reaction-cycles",
     });
     const original = makeMessage({
@@ -183,7 +184,7 @@ describeEmbeddedPostgres("chat channels: discord modals and publications", () =>
         message: original,
         messageId: original.id,
         raw: {
-          channel_id: "333333333333333330",
+          channel_id: "333333333333333333",
           emoji: { id: null, name: "👍" },
           gateway_dispatch: {
             eventType: added
@@ -2311,8 +2312,8 @@ describeEmbeddedPostgres("chat channels: discord modals and publications", () =>
       });
     const rootMessageId = "555555555555555710";
     const channel = makeThread({
-      channelId: "333333333333333710",
-      id: `discord:1457808928258658549:333333333333333710:${rootMessageId}`,
+      channelId: "333333333333333333",
+      id: `discord:1457808928258658549:333333333333333333:${rootMessageId}`,
       name: "agent-image",
     });
     await deliverMessage({
@@ -2761,8 +2762,8 @@ describeEmbeddedPostgres("chat channels: discord modals and publications", () =>
     );
     const rootMessageId = "555555555555555711";
     const channel = makeThread({
-      channelId: "333333333333333711",
-      id: `discord:1457808928258658549:333333333333333711:${rootMessageId}`,
+      channelId: "333333333333333333",
+      id: `discord:1457808928258658549:333333333333333333:${rootMessageId}`,
       name: "agent-file-cap",
     });
     await deliverMessage({
@@ -3495,7 +3496,7 @@ describeEmbeddedPostgres("chat channels: discord modals and publications", () =>
     const { callbacks, endpoint, runtime, service, wakeup } =
       await configuredDiscordEndpoint(fixture);
     const guildId = "1457808928258658549";
-    const channelId = "333333333333333391";
+    const channelId = "333333333333333333";
     const rootMessageId = "555555555555555691";
     const channel = makeThread({
       channelId,
@@ -3522,6 +3523,11 @@ describeEmbeddedPostgres("chat channels: discord modals and publications", () =>
       rootMessage.author.userId,
     );
     await service.test(endpoint.id);
+    await linkLifecycleFixtureActor({
+      companyId: fixture.companyId,
+      endpointId: endpoint.id,
+      externalId: rootMessage.author.userId,
+    });
     if (!callbacks.onReaction)
       throw new Error("Discord reaction callback was not registered");
     const [conversation] = await service.listConversations(endpoint.id);

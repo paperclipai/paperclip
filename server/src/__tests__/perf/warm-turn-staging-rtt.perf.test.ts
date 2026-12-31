@@ -973,7 +973,13 @@ describeBench("staging-RTT warm-turn E2E benchmark (POST comment -> heartbeat ->
                 }),
               };
               preparations.set(launch.configurationId, { operation, launch });
-              return { kind: "prepared", taskId, launch };
+              return {
+                kind: "prepared",
+                taskId,
+                launch,
+                projectAuthCheckAtSubmit: true,
+                ...(operation.priorIdentity ? { projectAuthChecked: true as const } : {}),
+              };
             }
             if (operation.kind === "check_project_auth") {
               return {

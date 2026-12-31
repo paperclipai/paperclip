@@ -28,7 +28,13 @@ it("keeps idle task and managed intake guidance in connection setup", () => {
     expect(accessPrompt).toContain(`paperclip_grok_${tool}`);
     expect(routinePrompt).not.toContain(`paperclip_grok_${tool}`);
   }
-  expect(accessPrompt).toMatch(/paperclip_grok_request_turn.*already assigned.*paperclip_grok_request_work.*same request ID and arguments/);
+  expect(accessPrompt).toMatch(/paperclip_grok_request_turn.*stable UUID.*already assigned.*paperclip_grok_request_work/);
+  expect(accessPrompt).toMatch(/retryAfterMs before each check.*pickupCall unchanged.*receiptOnly: true.*original task and request IDs/);
+  expect(accessPrompt).toContain("Do not send the intake prompt again.");
+  expect(accessPrompt).toMatch(/schema lacks receiptOnly.*paperclip_grok_inbox only for an assignment whose runId exactly matches the receipt's runId/);
+  expect(accessPrompt).toContain("If this fallback is needed and the receipt has no runId, share taskUrl and stop.");
+  expect(accessPrompt).toMatch(/Stop checking when an offer or terminal admission receipt arrives.*Count pickup and inbox checks together.*five checks.*forbid status checks.*share taskUrl.*stop/);
+  expect(accessPrompt).toMatch(/returned offer.*assignment\.id.*Accept only if it is still offered.*this conversation.*without waiting for a routine wake/);
   expect(routinePrompt).not.toContain("paperclip_grok_request_turn");
   expect(routinePrompt).not.toContain("paperclip_grok_request_work");
 });

@@ -211,7 +211,7 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
         <DropdownMenuTrigger asChild>
           <button
             type="button"
-            data-experimental-dec-chat-actions="true"
+            data-chat-top-nav-actions="true"
             aria-label={`More actions for ${activeAgent.name}`}
             title={`More actions for ${activeAgent.name}`}
             className="flex size-8 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring data-[state=open]:text-foreground"
@@ -238,7 +238,7 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
   }
   if (topNavSwitcher) {
     return (
-      <div className="flex min-w-0 items-center gap-1" data-experimental-dec-chat-nav="true">
+      <div className="flex min-w-0 items-center gap-1" data-chat-top-nav="true">
         {picker}
         {historyError && onRetryHistory ? (
           <Button variant="outline" size="sm" onClick={onRetryHistory} className="shrink-0">
@@ -249,9 +249,27 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
     );
   }
   if (mobileSwitcher) {
+    const activeRouteRef = activeAgent
+      ? encodeURIComponent(activeAgent.status === "terminated" ? activeAgent.id : agentRouteRef(activeAgent))
+      : null;
+    const configureHref = activeRouteRef ? agentDetailHref(activeRouteRef, "runtime") : null;
     return (
       <div className="flex flex-col gap-1.5 border-b border-border bg-background px-3 py-1.5">
-        {picker}
+        <div className="flex items-center gap-1">
+          <div className="min-w-0 flex-1">{picker}</div>
+          {activeAgent && configureHref ? (
+            <Link
+              to={configureHref}
+              onClick={() => onConfigureAgent?.(activeAgent)}
+              data-mobile-chat-configure="true"
+              aria-label={`Configure ${activeAgent.name}`}
+              title={`Configure ${activeAgent.name}`}
+              className="flex size-9 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <Settings2 aria-hidden="true" className="size-4" />
+            </Link>
+          ) : null}
+        </div>
         {historyError ? (
           <div role="alert" className="flex flex-wrap items-center justify-between gap-2 px-2 py-1">
             <p className="text-xs text-muted-foreground">Some chat history couldn’t load.</p>

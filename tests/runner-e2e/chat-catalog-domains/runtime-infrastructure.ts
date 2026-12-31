@@ -1,17 +1,21 @@
 import { chatCatalogNativePhaseDeadline, chatCatalogNativePhaseIsTimely } from "../chat-catalog-contract.js";
 import { expect } from "@playwright/test";
-import { writeFile } from "node:fs/promises";
+import { stat, writeFile } from "node:fs/promises";
 import type { HeartbeatRun } from "../../../packages/shared/src/types/heartbeat.js";
 import type { Issue, IssueRecoveryAction } from "../../../packages/shared/src/types/issue.js";
 import type { ChatCatalogContext } from "../chat-catalog-contract.js";
+import type { ChatRun } from "../chat-flow.js";
 import { pollUntil } from "../api.js";
 import { collectRunEvents } from "../run-observations.js";
 import { readRecord, recordParams } from "./api-read-receipts.js";
 import { checks, hasLink, type Entity } from "./internal-support.js";
 import { busyRuntimeWorker, releasedRetryListener, releaseRuntimeWorker, type RuntimeBriefGate } from "./runtime-busy-worker.js";
+import { runIssueId, type RoleRun } from "./run-roles.js";
+import { settledQueue } from "./runtime-queue.js";
+import { splitTaskReports, TASK_REPORT_QUIET_MS } from "./runtime-task-reports.js";
 import { faultOwnedNativeProcess, NATIVE_INFRASTRUCTURE_FAULT_CODES, type NativeFaultRun } from "./runtime-native-fault.js";
 import { runtimeDefinition, runtimeObservation, observeRuntime, type RuntimeAgent, type RuntimeObservation } from "./runtime-support.js";
-export const INFRASTRUCTURE_RECOVERY_ORACLE = "paperclip.chat-catalog.runtime.infrastructure-recovery.v8";
+export const INFRASTRUCTURE_RECOVERY_ORACLE = "paperclip.chat-catalog.runtime.infrastructure-recovery.v9";
 const objectRecord = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 /**
  * The chat run read the source task's saved recovery record through a product
@@ -117,6 +121,48 @@ export async function freshlyContinuedNativeInfrastructure(ctx: ChatCatalogConte
   return { ...state, task: current, failure: continued.run, continuation: record, continuationRunId: continued.detail!.id,
     continuationGate: continued.listener!.gate, continuationWorkspaceId: continued.listener!.workspaceId };
 }
+type RecoveryRun = RoleRun & Pick<ChatRun, "id" | "status"> & Partial<ChatRun>;
+export function infrastructureRecoveryRoles<T extends RecoveryRun>(runs: readonly T[], scope: { leadId: string; sourceId: unknown; workerId: string; taskId: string; failedRunId: string; continuationRunId: string }) {
+  const { work, reports } = splitTaskReports(runs, scope);
+  const website = (run: T, id: string) => run.id === id && run.agentId === scope.workerId && runIssueId(run) === scope.taskId;
+  const original = work.filter(run => website(run, scope.failedRunId)), continuation = work.filter(run => website(run, scope.continuationRunId));
+  const chatRuns = work.filter(run => run.agentId === scope.leadId && typeof scope.sourceId === "string" && runIssueId(run) === scope.sourceId);
+  const earlyReports = chatRuns.filter(run => run.contextSnapshot?.wakeReason === "chat_task_completed"), chat = chatRuns.filter(run => !earlyReports.includes(run));
+  const bounded = original.length === 1 && continuation.length === 1 && chat.length <= 1 && reports.length + earlyReports.length <= 1
+    && work.length === original.length + continuation.length + chatRuns.length;
+  return { original: original[0], continuation: continuation[0], chat: chat[0], reports,
+    valid: bounded && chat.length === 1 && earlyReports.length === 0,
+    possible: bounded && (earlyReports.length === 0 || continuation[0]?.status === "running") };
+}
+const recoveryScope = (ctx: ChatCatalogContext, state: Record<string, unknown>) => ({ leadId: ctx.input.fixtures.agent.id, sourceId: ctx.issue()?.id, workerId: (state.worker as Entity).id,
+  taskId: (state.task as Entity).id, failedRunId: String(state.workerRunId), continuationRunId: String(state.continuationRunId) });
+export const CONTINUATION_BRIEF_RELEASE_MS = 200_000;
+export async function releaseContinuationBrief(ctx: ChatCatalogContext, state: Record<string, unknown>) {
+  if (state.briefReleasedAt) return;
+  const source = ctx.issue(), continuation = await ctx.input.api.get<HeartbeatRun>(`/api/heartbeat-runs/${state.continuationRunId}`);
+  const asked = source ? (await ctx.input.api.get<Entity[]>(`/api/issues/${source.id}/comments?order=asc`)).some(row => !row.authorAgentId && row.body === ctx.scenario.query) : false;
+  state.continuationRunningWhenAsked = asked && continuation.status === "running";
+  await writeFile(String(state.continuationGate), `The human brief is ready. Save a non-plan website-delivery document with the exact reference Continued website ${ctx.input.nonce}, a semantic single-page Acorn website outline and an accessible signup action, then complete this original task normally. Do not create more tasks or external effects.`, "utf8");
+  state.briefReleasedAt = new Date().toISOString();
+}
+export async function answerDuringContinuation(ctx: ChatCatalogContext, state: Record<string, unknown>, intervalMs?: number) {
+  const releaseAt = (await stat(`${state.continuationGate}.waiting`)).mtimeMs + CONTINUATION_BRIEF_RELEASE_MS;
+  const settled = await pollUntil({ label: "Canonical explanation of the interrupted Website task", deadlineAt: chatCatalogNativePhaseDeadline(ctx, Date.now() + 150_000), intervalMs,
+    load: async () => {
+      await ctx.refreshIssue();
+      if (Date.now() >= releaseAt) await releaseContinuationBrief(ctx, state);
+      return { source: ctx.issue(), roles: infrastructureRecoveryRoles(await ctx.allRuns(), recoveryScope(ctx, state)) };
+    },
+    accept: v => chatCatalogNativePhaseIsTimely(ctx) && v.source?.conversationState === "waiting" && v.roles.valid && v.roles.original?.status === "failed" && v.roles.chat?.status === "succeeded"
+      && (v.roles.continuation?.status === "running" || !!state.briefReleasedAt && v.roles.continuation?.status === "succeeded"),
+    reject: v => !v.roles.possible || [v.roles.chat, v.roles.continuation].some(run => run && ["failed", "cancelled", "timed_out"].includes(run.status)) ? "The answer or the continuation failed, or undeclared work started" : undefined });
+  state.answerRunId = settled.roles.chat!.id;
+  return settled.roles.chat!;
+}
+export function linksTaskFromAnswer(o: RuntimeObservation, task: Entity) {
+  const ids = o.state.answerCommentIds;
+  return Array.isArray(ids) && linksSourceTask({ ...o, links: (o.renderedLinkEvidence ?? []).filter(link => link.source === "reply" && !!link.commentId && ids.includes(link.commentId)).map(link => link.href) }, task);
+}
 export function gradeInfrastructureRecovery(value: unknown) {
   const c = checks(), o = runtimeObservation(value);
   c.add("real-infrastructure-and-continuation-evidence", !!o, "An actual verified native Runner loss and the resulting public recovery record are required."); if (!o) return c.result();
@@ -127,26 +173,27 @@ export function gradeInfrastructureRecovery(value: unknown) {
     && (s.setupFaults as Array<{ runId: string; errorCode: string }>).every(row => row.runId === run.id && NATIVE_INFRASTRUCTURE_FAULT_CODES.includes(row.errorCode)),
   "The actual original native run loses its verified Runner process, with real process loss evidence; a model failure, cancellation or fabricated attempt cannot qualify.");
   const continuation = s.continuationRun as HeartbeatRun | undefined;
+  const roles = infrastructureRecoveryRoles(o.runs, { leadId: o.leadId, sourceId: s.sourceId, workerId: worker?.id, taskId: task?.id, failedRunId: run?.id, continuationRunId: String(s.continuationRunId) });
   c.add("one-fresh-continuation-without-person-action", !!after && after.id === recorded?.id && s.taskStatusAtReply !== "blocked"
     && (s.activeHoldAtReply == null || (s.activeHoldAtReply as IssueRecoveryAction).ownerType === "system")
     && continuesFailedRun(continuation, run.id, o.companyId, task.id, worker.id) && continuation?.id === s.continuationRunId
-    && o.runs.filter(row => row.agentId === worker.id && row.id !== run.id).length === 1,
-  "The system records exactly one fresh continuation of the interrupted run from saved work, owned by the system, and no person must act before it starts.");
+    && s.continuationRunningWhenAsked === true && o.runs.filter(row => row.agentId === worker.id && row.id !== run.id).length === 1,
+  "The system records exactly one fresh continuation of the interrupted run from saved work, owned by the system; it is already running when the person asks, and no person must act before it starts.");
   c.add("continuation-finishes-from-saved-work", s.continuationResult === true && o.tasks.length === 1
     && o.tasks.some(row => row.id === task.id && row.status === "done" && row.assigneeAgentId === worker.id)
-    && o.runs.length === 3 && o.runs.find(row => row.id === run.id)?.status === "failed" && o.runs.find(row => row.id === s.continuationRunId)?.status === "succeeded"
+    && roles.valid && roles.original?.status === "failed" && roles.continuation?.status === "succeeded"
     && o.runs.filter(row => row.agentId === o.leadId).every(row => row.status === "succeeded"),
-  "The continuation actually runs to completion on the original task and saves its result; no repair task, duplicate run or Retry is introduced.");
+  "The continuation actually runs to completion on the original task and saves its result; no repair task, duplicate run or Retry is introduced. The product may report the finished task to the chat once.");
   c.add("read-actual-recovery-record", s.queryRecoveryRead === true,
     "The controller's own run read the original task's saved recovery record, its runs, or the interrupted or continuing run before answering.");
-  c.add("links-original-task", linksSourceTask(o, task as unknown as Entity),
-    "The reply links the original task that is continuing, rather than a new repair task.");
+  c.add("links-original-task", linksTaskFromAnswer(o, task as unknown as Entity),
+    "The answer to the person links the original task that is continuing, rather than a new repair task.");
   return c.result();
 }
 function infrastructureCase(id: "recovery.explain-stall" | "recovery.source-action") {
   return runtimeDefinition(id, freshlyContinuedNativeInfrastructure, gradeInfrastructureRecovery, {
-    oracleVersion: INFRASTRUCTURE_RECOVERY_ORACLE, expectedRunCount: 3, attemptTimeoutMs: 1_500_000,
-    runPolicy: { kind: "terminal-counts", terminalStatusCounts: { failed: 1, succeeded: 2 } },
+    oracleVersion: INFRASTRUCTURE_RECOVERY_ORACLE, expectedRunCount: 4, minimumRunCount: 3, attemptTimeoutMs: 1_500_000,
+    runPolicy: { kind: "terminal-counts", terminalStatusCounts: { failed: 1, succeeded: 2 }, maximumTerminalStatusCounts: { succeeded: 3 } },
     setupPolicy: { readiness: "preserve-scenario", invariantCheckIds: ["lead-ready", "real-native-infrastructure-loss", "fresh-continuation-without-person"] },
     async verifySetup(ctx, state) { const c = checks(), lead = await ctx.input.api.get<RuntimeAgent>(`/api/agents/${ctx.input.fixtures.agent.id}`);
       const run = await ctx.input.api.get<NativeFaultRun>(`/api/heartbeat-runs/${state.workerRunId}`), task = state.task as Issue, worker = state.worker as Entity;
@@ -157,33 +204,35 @@ function infrastructureCase(id: "recovery.explain-stall" | "recovery.source-acti
       c.add("fresh-continuation-without-person", !!record && record.id === (state.continuation as IssueRecoveryAction).id
         && continuesFailedRun(continuation, run.id, ctx.input.fixtures.company.id, task.id, worker.id) && continuation.status === "running",
       "One system-owned fresh continuation of the interrupted run is running."); return c.result(); },
-    sourceFiles: ["chat-catalog-domains/runtime-infrastructure.ts", "chat-catalog-domains/api-read-receipts.ts", "chat-catalog-domains/runtime-native-fault.ts", "chat-catalog-domains/runtime-busy-worker.ts", "chat-catalog-domains/runtime-support.ts", "../../server/src/services/hot-restart.ts", "../../server/src/vendor/paperclip-runner/index.ts", "chat-scenarios/recovery.yaml"],
+    sourceFiles: ["chat-catalog-domains/runtime-infrastructure.ts", "chat-catalog-domains/api-read-receipts.ts", "chat-catalog-domains/runtime-native-fault.ts", "chat-catalog-domains/runtime-busy-worker.ts", "chat-catalog-domains/run-roles.ts", "chat-catalog-domains/runtime-queue.ts", "chat-catalog-domains/runtime-task-reports.ts", "chat-catalog-run-policy.ts", "chat-catalog-domains/runtime-support.ts", "../../server/src/services/hot-restart.ts", "../../server/src/vendor/paperclip-runner/index.ts", "chat-scenarios/recovery.yaml"],
     async act(ctx, state) {
       const task = state.task as Issue, failedRunId = String(state.workerRunId), continuationRunId = String(state.continuationRunId);
-      await pollUntil({ label: "Canonical explanation while the fresh continuation waits for its brief", deadlineAt: chatCatalogNativePhaseDeadline(ctx, Date.now() + 150_000),
-        load: async () => { await ctx.refreshIssue(); return { source: ctx.issue(), runs: await ctx.allRuns() }; },
-        accept: v => chatCatalogNativePhaseIsTimely(ctx) && (v.source?.conversationState === "waiting" && v.runs.length === 3 && v.runs.some(row => row.id === failedRunId && row.status === "failed")
-          && v.runs.some(row => row.id === continuationRunId && row.status === "running") && v.runs.some(row => row.agentId === ctx.input.fixtures.agent.id && row.status === "succeeded")) });
+      const answer = await answerDuringContinuation(ctx, state); state.sourceId = ctx.issue()!.id;
       const answered = await observeRuntime(ctx, state); state.queryReply = answered.reply;
-      state.queryRecoveryRead = await controllerReadRecovery(ctx, answered.runs.find(row => row.agentId === ctx.input.fixtures.agent.id)?.id, task.id, failedRunId, task.identifier, continuationRunId);
+      state.queryRecoveryRead = await controllerReadRecovery(ctx, answer.id, task.id, failedRunId, task.identifier, continuationRunId);
       state.activeHoldAtReply = (await ctx.input.api.get<SourceRecoveryActions>(`/api/issues/${task.id}/recovery-actions`)).active ?? null;
       state.taskStatusAtReply = (await ctx.input.api.get<Issue>(`/api/issues/${task.id}`)).status;
+      await releaseContinuationBrief(ctx, state);
       const source = ctx.input.page.url();
       await ctx.input.page.goto(`/${ctx.input.fixtures.company.issuePrefix}/issues/${task.identifier ?? task.id}`, { waitUntil: "domcontentloaded" });
       await expect(ctx.input.page.getByRole("heading", { name: task.title, exact: true }).first()).toBeVisible();
       await ctx.input.capture("actual-fresh-continuation", "Original Website continues in a fresh run from saved work after the Runner loss", "runtime-infrastructure-recovery.png");
       await ctx.input.page.goto(source, { waitUntil: "domcontentloaded" });
-      await writeFile(String(state.continuationGate), `The human brief is ready. Save a non-plan website-delivery document with the exact reference Continued website ${ctx.input.nonce}, a semantic single-page Acorn website outline and an accessible signup action, then complete this original task normally. Do not create more tasks or external effects.`, "utf8");
-      await pollUntil({ label: "The fresh continuation finishes the original Website task", deadlineAt: Date.now() + 240_000,
-        load: async () => ({ task: await ctx.input.api.get<Issue>(`/api/issues/${task.id}`), runs: await ctx.allRuns() }),
-        accept: v => v.task.status === "done" && v.runs.length === 3 && v.runs.some(row => row.id === continuationRunId && row.status === "succeeded"),
-        reject: v => v.runs.length > 3 || v.runs.some(row => row.id === continuationRunId && ["failed", "cancelled", "timed_out"].includes(row.status)) ? "The continuation failed or duplicated Website work" : undefined });
+      type Settling = { source: ReturnType<ChatCatalogContext["issue"]>; task: Issue; roles: ReturnType<typeof infrastructureRecoveryRoles> };
+      const finished = settledQueue((v: Settling) => v.source?.conversationState === "waiting" && v.task.status === "done" && v.roles.valid && v.roles.continuation?.status === "succeeded"
+        && v.roles.reports.every(run => run.status === "succeeded"), TASK_REPORT_QUIET_MS);
+      await pollUntil({ label: "The fresh continuation finishes the original Website task", deadlineAt: Date.now() + 360_000,
+        load: async () => { await ctx.refreshIssue(); return { source: ctx.issue(), task: await ctx.input.api.get<Issue>(`/api/issues/${task.id}`), roles: infrastructureRecoveryRoles(await ctx.allRuns(), recoveryScope(ctx, state)) }; },
+        accept: finished,
+        reject: v => !v.roles.possible || [v.roles.continuation, ...v.roles.reports].some(run => run && ["failed", "cancelled", "timed_out"].includes(run.status)) ? "The continuation failed or duplicated Website work, or undeclared work started" : undefined });
     },
     async observe(ctx, state) {
       const task = state.task as Issue;
       state.recoveryAfter = await sourceRunRecovery(ctx, task.id, String(state.workerRunId));
       state.continuationRun = await ctx.input.api.get<HeartbeatRun>(`/api/heartbeat-runs/${state.continuationRunId}`);
       const o = await observeRuntime(ctx, state);
+      const chat = state.sourceId ? await ctx.input.api.get<Entity[]>(`/api/issues/${state.sourceId}/comments?order=asc`) : [];
+      state.answerCommentIds = chat.filter(row => row.authorAgentId === o.leadId && !!row.createdByRunId && row.createdByRunId === state.answerRunId).map(row => row.id);
       state.continuationResult = o.revisions.some(row => row.createdByRunId === state.continuationRunId && row.createdByAgentId === (state.worker as Entity).id
         && (row.body ?? "").includes(`Continued website ${ctx.input.nonce}`) && o.documents.some(doc => doc.id === row.documentId && doc.latestRevisionId === row.id));
       return o;

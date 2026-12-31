@@ -346,7 +346,7 @@ it("keeps a confirmation dependent on actual worker delivery",()=>{
 });
 
 it("declares the prospective personal acknowledgment calibration without changing its bounds", () => {
-  expect(personalSecretExternalCases[0]).toMatchObject({ oracleVersion: "paperclip.chat-catalog.personal-secret.v22",
+  expect(personalSecretExternalCases[0]).toMatchObject({ oracleVersion: "paperclip.chat-catalog.personal-secret.v25",
     expectedRunCount: 3, minimumRunCount: 3, expectedHumanMessageCount: 2, attemptTimeoutMs: 660000 });
 });
 // Full cohort 3: the recorded guidance linked My secrets and excluded chat; a variant that also asks

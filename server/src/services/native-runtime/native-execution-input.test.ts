@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { ExecutionContinuationEnvelope, AskUserQuestionsInteraction } from "@paperclipai/shared";
 
 import { formatDurableQuestionResponseSummary } from "../question-response-delivery.js";
@@ -901,6 +901,17 @@ describe("Grok chat guides", () => {
     expect(JSON.stringify(buildNativeModelEnvelope(input)).length).toBeLessThan(15_000);
     expect(chat("grok").runtimeContext.aggregateDigest).toBe(input.runtimeContext.aggregateDigest);
     expect(chat("grok", true, "OTHER").runtimeContext.aggregateDigest).not.toBe(input.runtimeContext.aggregateDigest);
+  });
+
+  it("also moves the guide of an instance that hides the Secrets page", () => {
+    vi.stubEnv("PAPERCLIP_HIDDEN_SETTINGS", "company.secrets");
+    try {
+      const { text } = renderAgentChatDirective("PAP");
+      const input = chat("grok");
+      expect(text).toContain("the hosting operator controls saved secrets here");
+      expect(input.runtimeContext.prompt.text).toContain(text);
+      expect(input.task.prompt).not.toContain(text.slice(0, 200));
+    } finally { vi.unstubAllEnvs(); }
   });
 
   it("leaves other agents and ordinary tasks unchanged", () => {

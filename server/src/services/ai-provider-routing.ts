@@ -61,7 +61,8 @@ export function managedProviderRouting(
     if (
       route.kind === "boundless" ||
       route.kind === "youcom-inference" ||
-      route.kind === "microsoft-foundry"
+      route.kind === "microsoft-foundry" ||
+      route.kind === "aws-agentcore"
     ) {
       env.CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT = "1";
     }
@@ -75,7 +76,10 @@ export function managedProviderRouting(
   } else if (harness === "pi_local" && route.kind === "openrouter") {
     env.OPENROUTER_API_KEY = credential;
     config.model = aiRoutingModel(route, harness, model);
-  } else if (harness === "pi_local" && route.kind === "microsoft-foundry") {
+  } else if (
+    harness === "pi_local" &&
+    (route.kind === "microsoft-foundry" || route.kind === "aws-agentcore")
+  ) {
     const provider = "paperclip";
     const id = model.startsWith(`${provider}/`)
       ? model.slice(provider.length + 1)

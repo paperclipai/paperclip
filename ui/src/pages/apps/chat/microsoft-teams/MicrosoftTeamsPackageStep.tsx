@@ -257,11 +257,13 @@ export function MicrosoftTeamsPackageCard({
         {downloadedFilename ? (
           <p
             role="status"
-            className="flex items-center gap-2 text-xs text-(--status-task-done)"
+            className="flex items-start gap-2 text-xs text-(--status-task-done)"
           >
-            <CheckCircle2 className="size-4 shrink-0" />
-            Downloaded <code className="font-mono">{downloadedFilename}</code>.
-            Upload this <code className="font-mono">.zip</code> file in Microsoft Teams below.
+            <CheckCircle2 className="mt-0.5 size-4 shrink-0" />
+            <span>
+              Downloaded <code className="font-mono">{downloadedFilename}</code>.
+              Upload this <code className="font-mono">.zip</code> file in Microsoft Teams below.
+            </span>
           </p>
         ) : null}
 

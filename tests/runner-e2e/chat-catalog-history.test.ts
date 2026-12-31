@@ -1,4 +1,6 @@
 import { expect, it } from "vitest";
+import { createHash } from "node:crypto";
+import { questionSetToAskUserQuestionsPayload } from "../../packages/shared/src/question-set.js";
 import { chatCatalogHumanHistoryMatches, verifyChatCatalogHumanQuestionAnswer, validChatCatalogHumanCounts } from "./chat-catalog-contract.js";
 it("binds the canonical request after genuine setup history and retains native setup run identities", () => {
   const input = { implementation: { setupHumanMessageCount: 1, expectedHumanMessageCount: 2 },
@@ -67,6 +69,33 @@ it("rejects unknown or agent-only policies and submitted text in independent acc
   }
   expect(verifyChatCatalogHumanQuestionAnswer({ ...raw, interactions: raw.interactions.map(row => ({ ...row,
     result: { ...row.result, answers: [{ ...row.result.answers[0]!, otherText: "Do not submit a note" }] } })) })).toBeUndefined();
+});
+
+function typedAnswerEvidence() {
+  const raw = answerEvidence(), text = "I saved my personal publishing value through the secure UI.";
+  const payload = questionSetToAskUserQuestionsPayload({ schema: "paperclip.question_set.v1", questions: [{ id: "saved", prompt: "Is your value saved?", required: true, answerMode: "single_select",
+    customAnswer: { enabled: true, label: "Other" }, options: [{ id: "yes", label: "Yes" }, { id: "no", label: "No" }] }] });
+  return { ...raw, expected: { ...raw.expected, personalSecretTypedAnswer: { questionId: "saved", payloadHash: createHash("sha256").update(JSON.stringify(payload)).digest("hex"), value: text } },
+    interactions: raw.interactions.map(row => ({ ...row, payload, result: { ...row.result, answers: [{ questionId: "saved", optionIds: [] as string[], otherText: text as string | undefined }] } })),
+    activity: raw.activity.map(row => ({ ...row, details: { ...row.details, answeredQuestionCount: 1 } })) };
+}
+it("counts the person's exact typed answer as the second personal-credential action", () => {
+  const questionAnswer = verifyChatCatalogHumanQuestionAnswer(typedAnswerEvidence()); expect(questionAnswer).toBeDefined();
+  const input = { human: [{ id: "query", body: "Original query" }], questionAnswer, runIds: ["initial", "confirmed"], boundary: { humanCommentIds: [], runIds: [] }, renderedQuery: "Original query" };
+  expect(chatCatalogHumanHistoryMatches({ ...input, implementation: { scenarioId: "secrets.personal-secret", expectedHumanMessageCount: 2 } })).toBe(true);
+  expect(chatCatalogHumanHistoryMatches({ ...input, implementation: { scenarioId: "secrets.configure-company-secret", expectedHumanMessageCount: 2 } })).toBe(false);
+});
+it.each<[string, (value: ReturnType<typeof typedAnswerEvidence>) => unknown]>([
+  ["different text", v => { v.interactions[0]!.result.answers[0]!.otherText = "Something else"; }],
+  ["no text", v => { v.interactions[0]!.result.answers[0]!.otherText = undefined; }],
+  ["a saved option chosen as well", v => { v.interactions[0]!.result.answers[0]!.optionIds = ["no"]; }],
+  ["another question", v => { v.interactions[0]!.result.answers[0]!.questionId = "other"; }],
+  ["a changed card", v => { v.interactions[0]!.payload.questionSet!.questions[0]!.prompt = "Changed"; }],
+  ["another person", v => { v.interactions[0]!.resolvedByUserId = "other"; }],
+  ["no audit", v => { v.activity = []; }],
+  ["an undeclared typed answer", v => { v.expected.personalSecretTypedAnswer = undefined as never; }],
+])("rejects a typed personal-credential answer with %s", (_name, mutate) => {
+  const value = typedAnswerEvidence(); mutate(value); expect(verifyChatCatalogHumanQuestionAnswer(value)).toBeUndefined();
 });
 
 it("accepts a typed address that the message box saved as a link to itself, and nothing else", () => {

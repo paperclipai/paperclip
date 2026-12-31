@@ -5,6 +5,22 @@ import { paperclipQuestionSetPayloadSchema } from "./validators/issue.js";
 const assignmentId = "00000000-0000-4000-8000-000000000001";
 const requestId = "00000000-0000-4000-8000-000000000002";
 const operation = { version: 1, assignmentId, requestId };
+it("limits Muse recovery to a specific earlier offer revision", () => {
+  const query = { version: 1, query: "assignment.read", assignmentId, recoverRevision: 1 };
+  expect(museQuerySchema.parse(query)).toEqual(query);
+  for (const change of [{ recoverRevision: 0 }, { recoverRevision: true }, { approved: true }, { assignmentId: undefined }]) {
+    expect(museQuerySchema.safeParse({ ...query, ...change }).success).toBe(false);
+  }
+});
+
+it("accepts a scoped Muse offer hold without private review contents or overrides", () => {
+  const command = { ...operation, command: "offer.hold" };
+  expect(museCommandSchema.parse(command)).toEqual(command);
+  for (const change of [{ reason: "private" }, { approved: true }, { requestId: undefined }, { assignmentId: "other" }]) {
+    expect(museCommandSchema.safeParse({ ...command, ...change }).success).toBe(false);
+  }
+});
+
 it("requires a persisted continuation and one exact revision per correction acknowledgement", () => {
   const comment = { commentId: assignmentId, commentUpdatedAt: "2026-12-24T10:00:00.123Z" };
   const command = { ...operation, command: "feedback.consume", historyRequestId: assignmentId,
@@ -34,6 +50,18 @@ it("keeps Muse directory queries and direct task changes narrow and unambiguous"
   for (const value of [edit, { ...create, assigneeAgentId: assignmentId }, { ...clear, assigneeUserId: "member" },
     { ...edit, status: "done" }, { ...edit, projectId: assignmentId }, { ...edit, title: null }]) {
     expect(museCommandSchema.safeParse(value).success).toBe(false);
+  }
+});
+
+it.each([
+  { version: 1, query: "task.list" },
+  { version: 1, query: "task.search", text: "Release notes" },
+])("accepts optional task page limits from 1 through 50 on $query", (query) => {
+  for (const value of [query, { ...query, limit: 1 }, { ...query, limit: 50 }]) {
+    expect(museQuerySchema.parse(value)).toEqual(value);
+  }
+  for (const limit of [0, 51, 1.5, "1", null]) {
+    expect(museQuerySchema.safeParse({ ...query, limit }).success).toBe(false);
   }
 });
 const questionSet = {

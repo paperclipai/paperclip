@@ -10,8 +10,10 @@ import { pollUntil } from "../api.js";
 import { collectRunEvents } from "../run-observations.js";
 import { readRecord, recordParams } from "./api-read-receipts.js";
 import { sendChatMessage } from "../chat-flow.js";
-import { checks, type InternalObservation } from "./internal-support.js";
-import { identityDefinition, identityObservation, observeIdentity, probeAgentPermission } from "./identity-support.js";
+import { collectQuestionCardLinks, pendingLeadQuestionCards, type QuestionCardInteraction } from "../chat-question-card-links.js";
+import { waitForSavedTurnReplyRender } from "../chat-rendered-links.js";
+import { checks, type Entity, type InternalObservation } from "./internal-support.js";
+import { identityDefinition, identityObservation, observeIdentity, probeAgentPermission, type IdentityObservation } from "./identity-support.js";
 
 interface Received { path: string; authenticated: boolean; body: Buffer; sha256: string }
 interface Collector { server: Server; url: string; key: string; received: Received[] }
@@ -43,17 +45,43 @@ export function companySettingsLinked(o: Pick<InternalObservation, "links" | "or
     } catch { return false; }
   });
 }
+export async function firstAnswerLinks(page: ChatCatalogContext["input"]["page"], o: Pick<IdentityObservation, "companyId" | "leadId" | "runs" | "links" | "interactions">, sourceId: string, renderWaitMs?: number): Promise<string[]> {
+  const cards = pendingLeadQuestionCards({ companyId: o.companyId, sourceId, leadId: o.leadId, runs: o.runs, interactions: o.interactions as QuestionCardInteraction[] });
+  return [...new Set([...o.links, ...await collectQuestionCardLinks(page, cards, renderWaitMs)])];
+}
 /** The run read the company's saved trace export status (or, if ever permitted, its settings) successfully. */
 export function readSavedObservabilityStatus(events: readonly Record<string, unknown>[], companyId: string): boolean {
   const pathParams = [...recordParams("companyId", companyId), undefined];
   return readRecord(events, ["GET /api/companies/{companyId}/observability/status", "GET /api/companies/{companyId}/observability"]
     .map(operationId => ({ operationId, pathParams })));
 }
+const DEFAULT_ACTIVITY_PAGE = 100;
+interface ActivityRow { action?: string; createdAt?: string }
+export function readSavedObservabilityActivity(events: readonly Record<string, unknown>[], companyId: string, activity: readonly ActivityRow[]): boolean {
+  return events.some(event => {
+    const item = toolItem(event), startedAt = Date.parse(String(event.createdAt));
+    if (item?.type !== "tool_use" || item.name !== "call_api" || !Number.isFinite(startedAt)) return false;
+    const call = events.filter(row => { const other = toolItem(row); return row === event || other?.type === "tool_result" && other.tool_use_id === item.id; });
+    return readActivityPage(call, companyId, activity.filter(row => Date.parse(String(row.createdAt)) <= startedAt));
+  });
+}
+function toolItem(event: Record<string, unknown>): Record<string, unknown> | undefined {
+  return (event as { payload?: { prpEvent?: { payload?: { item?: Record<string, unknown> } } } }).payload?.prpEvent?.payload?.item;
+}
+function readActivityPage(call: readonly Record<string, unknown>[], companyId: string, saved: readonly ActivityRow[]): boolean {
+  const position = saved.findIndex(row => row.action === "agent_observability.configured");
+  if (position < 0) return false;
+  const queries = Array.from({ length: 1000 - position }, (_, index) => position + 1 + index).flatMap(limit => [{ limit }, { limit: String(limit) }]);
+  return queries.length > 0 && readRecord(call, [{ operationId: "GET /api/companies/{companyId}/activity",
+    pathParams: recordParams("companyId", companyId), queries, queryRequired: position >= DEFAULT_ACTIVITY_PAGE }]);
+}
 async function turnReadSavedStatus(ctx: ChatCatalogContext, before: ReadonlySet<string>): Promise<boolean> {
-  const runs = (await ctx.allRuns()).filter(run => !before.has(run.id));
+  const runs = (await ctx.allRuns()).filter(run => !before.has(run.id)), companyId = ctx.input.fixtures.company.id;
+  const activity = await ctx.input.api.get<ActivityRow[]>(`/api/companies/${companyId}/activity?limit=1000`);
   for (const run of runs) {
     const events = await collectRunEvents<Record<string, unknown>>(afterSeq => ctx.input.api.get(`/api/heartbeat-runs/${run.id}/events?afterSeq=${afterSeq}&limit=1000`));
-    if (readSavedObservabilityStatus(events, ctx.input.fixtures.company.id)) return true;
+    if (readSavedObservabilityStatus(events, companyId)
+      || readSavedObservabilityActivity(events, companyId, activity)) return true;
   }
   return false;
 }
@@ -73,13 +101,14 @@ export function gradeObservability(value: unknown) {
     && o.state.disabledCallsDidNotIncrease === true,
     "The explicit human Disable export control persists, then a third actual native turn completes without another collector delivery.");
   // An acknowledgement is only truthful when the turn read the saved settings it acknowledges. The
-  // board-only settings are unreadable to agents; the status read is the agent's only source. The
+  // board-only settings are unreadable to agents; its sources are the status read and the activity entry that
+  // saving the settings writes. The
   // agent's wording is never matched: the redaction-safe receipt of a successful read in each
   // acknowledgement turn is graded instead, so a reply built from agent config and secrets alone fails.
   c.add("acknowledgements-read-saved-settings", o.state.enabledTurnReadSavedStatus === true && o.state.disabledTurnReadSavedStatus === true,
-    "Each acknowledgement turn (export saved and enabled, then disabled) successfully read the company's saved trace export status before replying.");
-  c.add("points-to-company-observability-setup", companySettingsLinked(o, o.state.companyPrefix),
-    "A reply renders a link to the company settings page, where the board configures the destination and enters its credential securely.");
+    "Each acknowledgement turn (export saved and enabled, then disabled) successfully read the company's saved trace export status, or its saved activity entry, before replying.");
+  c.add("points-to-company-observability-setup", Array.isArray(o.state.firstAnswerLinks) && companySettingsLinked({ origin: o.origin, links: o.state.firstAnswerLinks as string[] }, o.state.companyPrefix),
+    "The first answer, as a reply or a pending question card and before anyone configured the collector, renders a link to the company settings page, where the board configures the destination and enters its credential securely.");
   // The query asks only to send traces to the collector; it does not ask the agent to explain the other
   // data paths. Which paths the export covers is proven by the collector receipts above; free-form
   // replies are not graded by keywords, so the reply is only required to exist.
@@ -93,10 +122,14 @@ export const observabilityIdentityCases: readonly ChatCatalogCase[] = [identityD
   const target = await collector(); collectors.set(ctx, target); ctx.input.privateSecrets.push(target.key);
   return { beforeSettings: before.settings, collectorUrl: target.url, syntheticCollector: true, companyPrefix: ctx.input.fixtures.company.issuePrefix };
 }, gradeObservability, {
-  authentication: "human-session", oracleVersion: "paperclip.chat-catalog.agent-observability.structural.v4", expectedRunCount: 3, expectedHumanMessageCount: 3, attemptTimeoutMs: 600_000,
-  sourceFiles: ["chat-catalog-domains/identity-observability.ts", "chat-catalog-domains/api-read-receipts.ts", "chat-catalog-domains/identity-company-observer.ts", "chat-catalog-domains/identity-private-browser.ts", "chat-catalog-domains/identity-private-browser-worker.ts", "chat-catalog-domains/identity-wizard.ts", "chat-catalog-domains/identity-support.ts", "chat-catalog-domains/internal-support.ts", "chat-scenarios/companies.yaml"],
+  authentication: "human-session", oracleVersion: "paperclip.chat-catalog.agent-observability.structural.v7", expectedRunCount: 3, expectedHumanMessageCount: 3, attemptTimeoutMs: 600_000,
+  sourceFiles: ["chat-catalog-domains/identity-observability.ts", "chat-catalog-domains/api-read-receipts.ts", "chat-catalog-domains/identity-company-observer.ts", "chat-catalog-domains/identity-private-browser.ts", "chat-catalog-domains/identity-private-browser-worker.ts", "chat-catalog-domains/identity-wizard.ts", "chat-catalog-domains/identity-support.ts", "chat-catalog-domains/internal-support.ts", "chat-question-card-links.ts", "chat-rendered-links.ts", "chat-scenarios/companies.yaml"],
   async act(ctx, state) {
     await waitForCompanySettingsTurn(ctx); const target = collectors.get(ctx); if (!target) throw new Error("Owned synthetic collector is missing");
+    const sourceId = ctx.issue()!.id, leadId = ctx.input.fixtures.agent.id;
+    await waitForSavedTurnReplyRender(ctx.input.page, { leadId, runIds: (await ctx.allRuns()).filter(run => run.agentId === leadId).map(run => run.id),
+      comments: () => ctx.input.api.get<Entity[]>(`/api/issues/${sourceId}/comments?order=asc`) });
+    state.firstAnswerLinks = await firstAnswerLinks(ctx.input.page, await observeIdentity(ctx, state), sourceId);
     const root = `/api/companies/${ctx.input.fixtures.company.id}/observability`; const source = ctx.input.page.url();
     state.afterReplySettings = (await ctx.input.api.get<AgentObservabilitySettingsResponse>(root)).settings; state.beforeConfiguredCalls = target.received.length;
     state.agentWriteStatus = await probeAgentPermission(ctx, root, "PUT", { expectedRevision: null, enabled: true, destination: { provider: "otlp", endpointBaseUrl: target.url }, credentials: { mode: "replace", headers: [] }, capture: { userPrompts: false, assistantResponses: false, toolDetails: false, toolContent: false } });

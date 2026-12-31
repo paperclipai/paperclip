@@ -107,6 +107,7 @@ describe("native runtime context files", () => {
     for (const description of [PRP_COMPLETION_TOOL_DESCRIPTION, PRP_BLOCK_TOOL_DESCRIPTION]) {
       expect(description).toContain("If rejected, correct the report and retry.");
       expect(description).toContain("After acceptance, read the returned outcome");
+      expect(description).toContain("If the outcome tells you to withdraw an outdated request, do that first");
       expect(description).toContain("end the turn without further tool calls");
     }
     expect(PRP_COMPLETION_TOOL_DESCRIPTION).toContain("do not claim completion while gated");

@@ -31,6 +31,7 @@ const planQuestionSet: PaperclipQuestionSet = {
   questions: [
     {
       id: "empty-state",
+      header: "Empty state",
       prompt: "Should the side panel launcher show Tasks when a task has 0 related tasks?",
       answerMode: "single_select",
       required: true,
@@ -57,6 +58,7 @@ const planQuestionSet: PaperclipQuestionSet = {
     },
     {
       id: "grouping",
+      header: "Relationships",
       prompt: "Which task relationships should appear in the Tasks panel?",
       helpText: "Select all groups that should be visible in the panel.",
       answerMode: "multi_select",
@@ -317,16 +319,18 @@ const compactDecisionFixture: DecisionOutcome = {
   executions: [],
 };
 
-function TaskFooterLink({ identifier, title }: { identifier: string; title: string }) {
+function TaskFooterLink({ identifier, title, compact = false }: { identifier: string; title: string; compact?: boolean }) {
   return (
     <a
       href={`#task-${identifier}`}
       onClick={(event) => event.preventDefault()}
-      className="flex max-w-full items-center gap-2 text-sm text-muted-foreground hover:text-foreground"
+      className={compact
+        ? "flex max-w-full items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground"
+        : "flex max-w-full items-center gap-2 text-sm text-muted-foreground hover:text-foreground"}
     >
-      <span className="shrink-0">{identifier}</span>
+      <span className={compact ? "shrink-0 font-medium" : "shrink-0"}>{identifier}</span>
       <span className="truncate">{title}</span>
-      <ArrowUpRight className="size-4 shrink-0" />
+      <ArrowUpRight className={compact ? "size-3.5 shrink-0" : "size-4 shrink-0"} />
     </a>
   );
 }
@@ -339,20 +343,38 @@ function SubtaskQuestionInChatView() {
           Mayer needs your input on{" "}
           <span className={ANALYTICS_WORK_CONTENT_CLASS}>Fix task list semantics on task page</span>.
         </p>
-        <article className="coordinator-decision-card space-y-4 rounded-xl border border-border bg-card p-6">
+        <article data-decision-card className="rounded-xl border border-border bg-card p-(--sz-18px) shadow-sm">
           <IssueThreadInteractionCard
             interaction={planQuestionInteraction}
-            presentationVariant="coordinator-decision"
-            primaryActionOnRight
+            presentationVariant="task-question"
             questionView="inbox"
             agentMap={storybookAgentMap}
             currentUserId={issueThreadInteractionFixtureMeta.currentUserId}
-            footerSlot={<TaskFooterLink identifier="TASK-104" title="Fix task list semantics on task page" />}
+            footerSlot={<TaskFooterLink compact identifier="TASK-104" title="Fix task list semantics on task page" />}
             onSubmitInteractionAnswers={async () => undefined}
             onCancelInteraction={async () => undefined}
           />
         </article>
       </section>
+    </div>
+  );
+}
+
+function TaskViewVsCoordinatorChatParityView() {
+  return (
+    <div className="mx-auto grid max-w-6xl grid-cols-1 gap-8 p-6 lg:grid-cols-2">
+      <div className="space-y-3">
+        <h2 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+          Task view (above composer)
+        </h2>
+        <DockedComposerQuestionView />
+      </div>
+      <div className="space-y-3">
+        <h2 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+          Coordinator chat (promoted question)
+        </h2>
+        <SubtaskQuestionInChatView />
+      </div>
     </div>
   );
 }
@@ -673,4 +695,14 @@ export const ClassicTaskDetailQuestions: Story = {
 
 export const RadioAndCheckboxAlignment: Story = {
   render: () => <RadioAndCheckboxAlignmentView />,
+};
+
+export const TaskViewVsCoordinatorChatParity: Story = {
+  render: () => <TaskViewVsCoordinatorChatParityView />,
+  globals: { theme: "light" },
+};
+
+export const TaskViewVsCoordinatorChatParityDark: Story = {
+  render: () => <TaskViewVsCoordinatorChatParityView />,
+  globals: { theme: "dark" },
 };

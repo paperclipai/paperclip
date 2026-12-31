@@ -11,6 +11,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
+import { useProjectChatRecipient } from "@/components/project-chat/project-chat-room";
 import { Button } from "@/components/ui/button";
 import { messageToDraft, restoreToComposer } from "@/lib/composer-restore";
 import { queryKeys } from "@/lib/queryKeys";
@@ -53,6 +54,7 @@ export function UndoMessageProvider({
   onRemoveMessage: (commentId: string) => Promise<void> | void;
 }) {
   const queryClient = useQueryClient();
+  const projectRecipient = useProjectChatRecipient();
   const [open, setOpen] = useState(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -63,6 +65,10 @@ export function UndoMessageProvider({
 
   async function confirm() {
     if (!messageId || pending) return;
+    if (projectRecipient && !projectRecipient.select(projectRecipient.value)) {
+      setOpen(false);
+      return;
+    }
     setPending(true);
     setError(null);
     const sent = {

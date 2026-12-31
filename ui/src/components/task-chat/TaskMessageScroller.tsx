@@ -4,7 +4,7 @@ import { cn } from "@/lib/utils";
 import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
 import { ArrowDown } from "lucide-react";
 import { parseCssTimeMs } from "./motion-tokens";
-import { taskChatHashAnchor, useTaskChatScrollNavigation } from "./scroll-navigation";
+import { findElementByIdWithin, highlightDeepLinkedMessage, taskChatHashAnchor, useTaskChatScrollNavigation } from "./scroll-navigation";
 import { useTranscriptEntryFocus } from "./TranscriptEntryFocus";
 
 const PIN_THRESHOLD_PX = 48;
@@ -86,6 +86,7 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
   const clientWidthRef = useRef<number | null>(null);
   const scrollbarIdleTimerRef = useRef<number | null>(null);
   const scrollbarIdleDelayRef = useRef<number | null>(null);
+  const clearHighlightRef = useRef<(() => void) | null>(null);
   const [pillPhase, setPillPhase] = useState<PillPhase>("hidden");
   const previousScrollTop = useRef(0);
   const previousScrollHeight = useRef(0);
@@ -304,10 +305,40 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
     };
   }, [showPill]);
 
+  const requestEarlierHistoryRef = useRef(requestEarlierHistory);
+  requestEarlierHistoryRef.current = requestEarlierHistory;
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const listeners = new AbortController();
+    const options = { passive: true, signal: listeners.signal };
+    const forgetHashTarget = () => { pendingHashTarget.current = null; };
+    el.addEventListener("pointerdown", forgetHashTarget, options);
+    el.addEventListener("wheel", (event) => {
+      forgetHashTarget();
+      upwardIntent.current = event.deltaY < 0;
+      if (event.deltaY < 0 && isNearHistoryStart(el)) requestEarlierHistoryRef.current();
+    }, options);
+    el.addEventListener("touchstart", (event) => {
+      forgetHashTarget();
+      touchStartY.current = event.touches.length === 1 ? event.touches[0]!.clientY : null;
+    }, options);
+    el.addEventListener("touchmove", (event) => {
+      const start = touchStartY.current;
+      if (start !== null && event.touches.length === 1 && event.touches[0]!.clientY > start + 16 && isNearHistoryStart(el)) {
+        touchStartY.current = null;
+        requestEarlierHistoryRef.current();
+      }
+    }, options);
+    el.addEventListener("touchend", () => { touchStartY.current = null; }, options);
+    return () => listeners.abort();
+  }, []);
+
   useEffect(() => () => {
     if (scrollbarIdleTimerRef.current !== null) {
       window.clearTimeout(scrollbarIdleTimerRef.current);
     }
+    clearHighlightRef.current?.();
   }, []);
 
   useLayoutEffect(() => {
@@ -323,7 +354,7 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
     observer.observe(el);
     // The viewport itself does not resize when an image or historical row
     // grows. Observe the content box too, before the browser paints it.
-    for (const child of el.children) observer.observe(child);
+    for (const child of el.children) observer.observe(child, { box: "border-box" });
     return () => observer.disconnect();
   }, [followViewportResize, hidePill, reconcileContent]);
 
@@ -335,16 +366,28 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
       initialPositionApplied.current = false;
       pendingHashTarget.current = taskChatHashAnchor(navigation.hash ?? "");
     }
-    const target = pendingHashTarget.current ? document.getElementById(pendingHashTarget.current) : null;
+    const target = pendingHashTarget.current ? findElementByIdWithin(el, pendingHashTarget.current) : null;
     if (el && el.clientHeight > 0 && navigation.ready &&
       (!initialPositionApplied.current || (target && el.contains(target)))) {
       const top = navigation.initialPosition(el, el.getBoundingClientRect().top, el.scrollTop, { restore: !initialPositionApplied.current });
       if (top !== null) {
+        const hashTargetId = pendingHashTarget.current;
+        const scrolledToComment = Boolean(
+          hashTargetId &&
+          hashTargetId.startsWith("comment-") &&
+          target &&
+          el.contains(target) &&
+          (!navigation.hasSavedPosition || initialPositionApplied.current),
+        );
         el.scrollTop = top;
         pinnedRef.current = isPinned();
         if (navigation.startAtTitle && !pinnedRef.current) showPill();
         rememberAnchor();
         pendingHashTarget.current = null;
+        if (scrolledToComment && target) {
+          clearHighlightRef.current?.();
+          clearHighlightRef.current = highlightDeepLinkedMessage(target);
+        }
       }
       initialPositionApplied.current = true;
     }
@@ -363,7 +406,6 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
       <div
         ref={ref}
         onScroll={handleScroll}
-        onPointerDown={() => { pendingHashTarget.current = null; }}
         tabIndex={keyboardTranscript || scrollingHistory ? 0 : undefined}
         role={keyboardTranscript || scrollingHistory ? "region" : undefined}
         aria-label={transcriptKind === "task" ? "Task conversation messages" : keyboardTranscript || scrollingHistory ? "Conversation messages" : undefined}
@@ -384,21 +426,6 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
           if (keyboardTranscript && (event.defaultPrevented || event.target !== event.currentTarget)) return;
           if (SCROLL_KEYS.has(event.key)) pendingHashTarget.current = null;
           if (EARLIER_HISTORY_KEYS.has(event.key) && ref.current && isNearHistoryStart(ref.current)) requestEarlierHistory();
-        }}
-        onTouchStart={event => { pendingHashTarget.current = null; touchStartY.current = event.touches.length === 1 ? event.touches[0]!.clientY : null; }}
-        onTouchMove={event => {
-          const start = touchStartY.current;
-          if (start !== null && event.touches.length === 1 && event.touches[0]!.clientY > start + 16
-            && ref.current && isNearHistoryStart(ref.current)) {
-            touchStartY.current = null;
-            requestEarlierHistory();
-          }
-        }}
-        onTouchEnd={() => { touchStartY.current = null; }}
-        onWheel={event => {
-          pendingHashTarget.current = null;
-          upwardIntent.current = event.deltaY < 0;
-          if (event.deltaY < 0 && ref.current && isNearHistoryStart(ref.current)) requestEarlierHistory();
         }}
         // Keep the viewport tied to the flex-sized wrapper vertically —
         // percentage heights don't reliably resolve against flex-determined

@@ -256,6 +256,7 @@ export interface ReadyPluginEnvironmentDriver {
   templateConfigBinding?: PluginEnvironmentDriverDeclaration["templateConfigBinding"];
   supportsTemplateDelete?: PluginEnvironmentDriverDeclaration["supportsTemplateDelete"];
   supportsLoginPty?: PluginEnvironmentDriverDeclaration["supportsLoginPty"];
+  supportsTasks?: boolean;
 }
 
 export function pluginDriverProviderKey(config: Pick<PluginEnvironmentConfig, "pluginKey" | "driverKey">): string {
@@ -568,6 +569,9 @@ export async function listReadyPluginEnvironmentDrivers(input: {
           templateConfigBinding: driver.templateConfigBinding,
           supportsTemplateDelete: driver.supportsTemplateDelete,
           supportsLoginPty: driver.kind === "environment_driver" ? pluginSupportsLoginPty(driver, [...workerMethods]) : sandboxProviderSupportsLoginPty(driver),
+          supportsTasks: driver.kind === "environment_driver"
+            ? driver.supportsTasks === true && TASK_WORKER_METHODS.every((method) => workerMethods.has(method))
+            : false,
           ...(driver.supportsAgentlessLogin ? { supportsAgentlessLogin: true } : {}),
           ...(plugin.manifestJson.loginDriverPreference ? { loginDriverPreference: plugin.manifestJson.loginDriverPreference } : {}),
           ...supportedAdapterFields(plugin.pluginKey, driver, [...workerMethods]),

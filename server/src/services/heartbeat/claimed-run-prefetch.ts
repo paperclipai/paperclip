@@ -301,6 +301,7 @@ export async function loadInitialRunAttempt<
               wakeupRequestId: prefetched.run.wakeupRequestId,
               checkFailedRetry: warmLoaders.checkFailedRetry,
               wakeCommentIds: warmLoaders.hintedWakeCommentIds,
+              candidateEnvironmentId: warmLoaders.hintedCandidateEnvironmentId,
               nowMs: params.attemptStartedAtMs,
             }),
           () => warmLoaders.loadRuntimeState(),

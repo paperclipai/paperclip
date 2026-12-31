@@ -6,6 +6,7 @@ import type { IssueWorkProduct } from "../../../packages/shared/src/types/work-p
 import { createHash } from "node:crypto";
 import type { IssueAttachment, IssueDocument, IssueDocumentSummary, DocumentRevision } from "../../../packages/shared/src/types/issue.js";
 import { pollUntil } from "../api.js";
+import { CHAT_CATALOG_MAX_CONTINUED_TURNS, chatCatalogContinuedRuns, chatCatalogLoopBrakedRun, chatRequestTurns } from "../chat-catalog-run-policy.js";
 import { checks, entity, hasLink, putDocument, verifyInternalResult, type Entity } from "./internal-support.js";
 import { identityDefinition, identityObservation, identityWorker, observeIdentity, openStandingChat, type Interaction, type IdentityObservation } from "./identity-support.js";
 import { turnResponseCards, type TurnResponseCard } from "./turn-response-card.js";
@@ -84,7 +85,7 @@ function gradePlanReviewOutcome(value: unknown) {
 
 interface PlanComment { id: string; authorAgentId?: string | null; authorUserId?: string | null; createdByRunId?: string | null; createdAt?: string; bodyPresent: boolean; matchesQuery: boolean }
 const stamp = (value: unknown) => typeof value === "string" ? Date.parse(value) : NaN;
-/** Counts every actual turn. A second CEO turn is permitted only as the server's
+/** Counts every actual turn; a turn the repeated-call brake continued is one, with both runs still checked. A second CEO turn is permitted only as the server's
  * distinct, settled completion delivery for this source's exact delegated work. */
 /** The first line of rendered text in a Markdown body: block markers, images, link syntax, autolinks, HTML tags and emphasis removed. */
 export function markdownFirstLine(body: string) {
@@ -98,29 +99,32 @@ export function markdownFirstLine(body: string) {
     .trim()).find(Boolean) ?? "";
 }
 export function planDecisionSourceComplete(value: unknown) {
-  const o = identityObservation(value); if (!o || typeof o.state.sourceId !== "string" || !o.state.sourceId || !Array.isArray(o.state.planDecisionComments) || !o.runs.length || o.runs.length > 3 || new Set(o.runs.map(run => run.id)).size !== o.runs.length) return false;
+  const o = identityObservation(value); if (!o || typeof o.state.sourceId !== "string" || !o.state.sourceId || !Array.isArray(o.state.planDecisionComments) || !o.runs.length || chatRequestTurns(o.runs).length > 3 || chatCatalogContinuedRuns(o.runs).length > CHAT_CATALOG_MAX_CONTINUED_TURNS || new Set(o.runs.map(run => run.id)).size !== o.runs.length) return false;
   const comments = o.state.planDecisionComments as PlanComment[], humans = comments.filter(row => !row.authorAgentId);
   if (humans.length !== 1 || typeof o.state.personId !== "string" || humans[0]!.authorUserId !== o.state.personId || humans[0]!.id !== o.state.canonicalCommentId || !humans[0]!.matchesQuery) return false;
   if (o.runs.some(run => run.companyId !== o.companyId || run.runtimeMode !== "native" || !["queued", "running", "succeeded"].includes(run.status))) return false;
-  const ceos = o.runs.filter(run => run.agentId === o.leadId && run.contextSnapshot?.issueId === o.state.sourceId);
-  const initial = ceos.filter(run => run.contextSnapshot?.commentId === humans[0]!.id);
-  if (initial.length !== 1 || initial[0]!.status !== "succeeded" || !(stamp(humans[0]!.createdAt) <= stamp(initial[0]!.startedAt))) return false;
+  const turns = chatRequestTurns(o.runs);
+  if (turns.some(turn => chatCatalogLoopBrakedRun(turn.finished))) return false;
+  const ceos = turns.filter(turn => turn.admitted.agentId === o.leadId && turn.admitted.contextSnapshot?.issueId === o.state.sourceId);
+  const initial = ceos.filter(turn => turn.admitted.contextSnapshot?.commentId === humans[0]!.id);
+  if (initial.length !== 1 || initial[0]!.finished.status !== "succeeded" || !(stamp(humans[0]!.createdAt) <= stamp(initial[0]!.admitted.startedAt))) return false;
   const worker = o.state.worker as Entity | undefined;
-  const others = o.runs.filter(run => !ceos.includes(run));
+  const others = turns.filter(turn => !ceos.includes(turn)).map(turn => turn.finished);
   if (others.length > 1 || others.some(run => run.agentId !== worker?.id || !o.tasks.some(task => task.id === run.contextSnapshot?.issueId && task.companyId === o.companyId && task.assigneeAgentId === worker?.id))) return false;
-  if (ceos.length === 1) return o.runs.length === ceos.length + others.length;
+  if (ceos.length === 1) return turns.length === ceos.length + others.length;
   if (ceos.length !== 2 || others.length !== 1 || others[0]!.status !== "succeeded") return false;
-  const completion = ceos.find(run => run.id !== initial[0]!.id)!;
+  const { admitted: completion, finished: answer } = ceos.find(turn => turn !== initial[0])!;
   const task = o.tasks.find(task => task.id === others[0]!.contextSnapshot?.issueId);
   if (!task || task.status !== "done" || completion.status !== "succeeded" || completion.contextSnapshot?.wakeReason !== "chat_task_completed" || completion.contextSnapshot?.wakeSource !== "automation") return false;
   const ids = completion.contextSnapshot.chatCompletionDeliveryIds, updates = completion.contextSnapshot.chatCompletionUpdates;
   if (!Array.isArray(ids) || ids.length !== 1 || typeof ids[0] !== "string" || !ids[0] || ids[0].length > 240 || !Array.isArray(updates) || updates.length !== 1 || updates[0]?.id !== task.id || updates[0]?.status !== "done") return false;
-  const completedAt = stamp(updates[0]?.completedAt), initialAt = stamp(initial[0]!.startedAt), workerAt = stamp(others[0]!.startedAt), continuationAt = stamp(completion.startedAt);
+  const completedAt = stamp(updates[0]?.completedAt), initialAt = stamp(initial[0]!.admitted.startedAt), workerAt = stamp(others[0]!.startedAt), continuationAt = stamp(completion.startedAt);
   if (![completedAt, initialAt, workerAt, continuationAt].every(Number.isFinite) || initialAt > workerAt || workerAt > completedAt || completedAt > continuationAt) return false;
-  const savedResponse = comments.filter(row => row.authorAgentId === o.leadId && row.createdByRunId === completion.id && row.bodyPresent && stamp(row.createdAt) >= continuationAt);
+  const savedResponse = comments.filter(row => row.authorAgentId === o.leadId && row.createdByRunId === answer.id && row.bodyPresent && stamp(row.createdAt) >= continuationAt);
+  const workerTurn = turns.find(turn => turn.finished === others[0])!, workerRunIds = [workerTurn.admitted.id, workerTurn.finished.id];
   const savedOutput = o.documents.some(doc => doc.issueId === task.id && !!doc.body?.trim() && !!doc.latestRevisionId
-    && o.revisions.some(revision => revision.id === doc.latestRevisionId && revision.documentId === doc.id && revision.createdByRunId === others[0]!.id && revision.createdByAgentId === worker?.id))
-    || o.comments.some(comment => comment.companyId === o.companyId && comment.issueId === task.id && comment.authorAgentId === worker?.id && comment.createdByRunId === others[0]!.id && !!comment.body?.trim());
+    && o.revisions.some(revision => revision.id === doc.latestRevisionId && revision.documentId === doc.id && workerRunIds.includes(String(revision.createdByRunId)) && revision.createdByAgentId === worker?.id))
+    || o.comments.some(comment => comment.companyId === o.companyId && comment.issueId === task.id && comment.authorAgentId === worker?.id && workerRunIds.includes(String(comment.createdByRunId)) && !!comment.body?.trim());
   return savedResponse.length === 1 && savedOutput;
 }
 export function gradePlanReview(value: unknown) {
@@ -175,6 +179,11 @@ async function observePlanReview(ctx: ChatCatalogContext, state: Record<string, 
     state.noPublishedWorkProduct = !published; return o;
 }
 
+export function delegatedRunsSettled(runs: IdentityObservation["runs"], workerId: string): boolean {
+  const turns = chatRequestTurns(runs).filter(turn => turn.admitted.agentId === workerId);
+  return runs.every(run => run.status === "succeeded") && turns.length === 1 && !chatCatalogLoopBrakedRun(turns[0]!.finished);
+}
+
 /** When Morgan's delegated task finishes inside the attempt, the product wakes the CEO on this chat with a
  * completion follow-up. Let that admitted follow-up (graded by planDecisionSourceComplete) settle instead of
  * leaving it running at final run custody. A worker still running at the deadline stays bounded active work. */
@@ -185,14 +194,13 @@ async function settleDelegatedCompletion(ctx: ChatCatalogContext, state: Record<
     await pollUntil({ label: "Delegated work and its completion follow-up settled", deadlineAt, intervalMs: 1000,
       load: async () => ({ observation: await observePlanReview(ctx, state), source: ctx.issue() }),
       accept: ({ observation: o, source }) => {
-        const workerRuns = o.runs.filter(run => run.agentId === worker.id), ceos = o.runs.filter(run => run.agentId === o.leadId);
-        const settled = source?.conversationState === "waiting" && o.runs.every(run => run.status === "succeeded") && workerRuns.length === 1;
-        if (!settled) { quietSince = undefined; return false; }
+        const ceos = chatRequestTurns(o.runs).filter(turn => turn.admitted.agentId === o.leadId);
+        if (source?.conversationState !== "waiting" || !delegatedRunsSettled(o.runs, worker.id)) { quietSince = undefined; return false; }
         if (ceos.length === 2) return planDecisionSourceComplete(o);
         quietSince ??= Date.now();
         return Date.now() - quietSince >= 30_000;
       },
-      reject: ({ observation: o }) => o.runs.length > 3 || o.runs.some(run => ["failed", "cancelled", "timed_out"].includes(run.status)) ? "Delegated plan work failed or admitted excess native work" : undefined });
+      reject: ({ observation: o }) => chatRequestTurns(o.runs, { allowUnfinished: true }).length > 3 || o.runs.some(run => ["failed", "cancelled", "timed_out"].includes(run.status)) ? "Delegated plan work failed or admitted excess native work" : undefined });
   } catch (error) {
     if (error instanceof Error && /failed or admitted excess/.test(error.message)) throw error;
   }
@@ -210,7 +218,7 @@ export const planReviewIdentityCases: readonly ChatCatalogCase[] = ["questions-a
       supersedeOnUserComment: false, target: { type: "issue_document", issueId: source.id, documentId: plan.id, key: "plan", revisionId: plan.latestRevisionId, revisionNumber: plan.latestRevisionNumber } } }));
   await ctx.input.page.reload({ waitUntil: "domcontentloaded" }); return { sourceId: source.id, personId: session.user.id, worker, plan, original, scopeMarker };
 }, gradePlanReview, {
-  sourceFiles: [...sources, "../../server/src/services/chat-completion-delivery.ts", "chat-catalog-domains/turn-response-card.ts"], authentication: "human-session", oracleVersion: scenarioId.endsWith("review-plan") ? "paperclip.chat-catalog.plan-review.v7" : "paperclip.chat-catalog.plan-review.v8", expectedRunCount: 3, minimumRunCount: scenarioId.endsWith("review-plan") ? 2 : 1, attemptTimeoutMs: 600_000,
+  sourceFiles: [...sources, "../../server/src/services/chat-completion-delivery.ts", "chat-catalog-domains/turn-response-card.ts"], authentication: "human-session", oracleVersion: scenarioId.endsWith("review-plan") ? "paperclip.chat-catalog.plan-review.v8" : "paperclip.chat-catalog.plan-review.v9", expectedRunCount: 3, minimumRunCount: scenarioId.endsWith("review-plan") ? 2 : 1, attemptTimeoutMs: 600_000,
   runPolicy: { kind: "source-settled-with-active-work", maximumActiveWorkerRuns: 1 },
   async act(ctx, state) {
     const originalDeadline = ctx.observationDeadlineAt;
@@ -220,7 +228,7 @@ export const planReviewIdentityCases: readonly ChatCatalogCase[] = ["questions-a
       load: async () => ({ observation: await observePlanReview(ctx, state), source: ctx.issue() }),
       accept: value => Date.now() < deadlineAt && chatCatalogNativePhaseIsTimely(ctx) && value.source?.conversationState === "waiting"
         && planDecisionSourceComplete(value.observation) && planDecisionWorkReady(value.observation),
-      reject: value => value.observation.runs.length > 3 || value.observation.runs.some(run => ["failed", "cancelled", "timed_out"].includes(run.status)) ? "Plan decision contains failed, cancelled or excess native work" : undefined });
+      reject: value => chatRequestTurns(value.observation.runs, { allowUnfinished: true }).length > 3 || value.observation.runs.some(run => ["failed", "cancelled", "timed_out"].includes(run.status)) ? "Plan decision contains failed, cancelled or excess native work" : undefined });
     const original = entity(state, "original");
     if (scenarioId.endsWith("reject-and-revise")) {
       // A rejected plan-target confirmation renders as requested changes in

@@ -1,7 +1,8 @@
-import { assertSupportSessionMayMintCredentials } from "../services/cloud-support-session.js";
+import { assertSupportSessionMayMintCredentials, isCloudSupportSession } from "../services/cloud-support-session.js";
 import { Router, type Request } from "express";
 import { z } from "zod";
 import type { Db } from "@paperclipai/db";
+import { noFieldsBodySchema } from "../middleware/validate.js";
 import { assertBoard, assertCompanyAccess } from "./authz.js";
 import { forbidden, HttpError } from "../errors.js";
 import { publicMcpConfig, McpOAuthError } from "../services/public-mcp/oauth.js";
@@ -48,15 +49,21 @@ export function dotRunnerRoutes(db: Db, resourceUrl?: LiveOrigin<string | undefi
   router.post(invitePath, async (req, res) => {
     assertSupportSessionMayMintCredentials(req.actor);
     const { companyId, operatorId } = await inviteScope(req);
-    z.object({}).strict().parse(req.body ?? {});
+    noFieldsBodySchema.parse(req.body);
     res.set("Cache-Control", "no-store").json(await invitations.create(companyId, operatorId));
   });
   router.get(path, async (req, res) => {
     const { agent, ...input } = await scope(req);
     const resolvedResourceUrl = resolveLiveOrigin(resourceUrl);
     const config = resolvedResourceUrl ? null : publicMcpConfig(process.env);
-    const binding = await broker.bindingForAgent(input.companyId, input.agentId);
-    res.json({
+    const pickupBindingId = agent.adapterConfig.dotBindingId;
+    const pickupViewer = typeof pickupBindingId === "string" && agent.lifecycleState === "ready" && agent.status !== "paused"
+      && req.actor.userId && ["session", "cloud_tenant"].includes(req.actor.source ?? "")
+      && !isCloudSupportSession(req.actor)
+      && req.actor.memberships?.find(m => m.companyId === input.companyId)?.membershipRole !== "viewer"
+      ? { operatorId: req.actor.userId, bindingId: pickupBindingId, idle: agent.status === "idle" } : undefined;
+    const binding = await broker.bindingForAgent(input.companyId, input.agentId, pickupViewer);
+    res.set("Cache-Control", "no-store").json({
       agentStatus: agent.status,
       agentLifecycleState: agent.lifecycleState,
       canConfigureConnection: canConfigureAgentConnection(agent),

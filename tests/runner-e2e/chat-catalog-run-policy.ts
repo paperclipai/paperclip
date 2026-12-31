@@ -1,6 +1,6 @@
 import type { ChatCatalogCase, ChatCatalogGrade } from "./chat-catalog-contract.js";
 import type { ChatIssue, ChatRun } from "./chat-flow.js";
-import { isAssigneeChangedUnstartedRun } from "./non-execution-wake.js";
+import { chatCompletionReportSkipped, isAssigneeChangedUnstartedRun, isHeldAnswerUnstartedRun } from "./non-execution-wake.js";
 type CancellationCase = Pick<ChatCatalogCase, "runPolicy"> & Partial<Pick<ChatCatalogCase, "scenarioId" | "expectedCancelledWorkerRun">>;
 export function assertExpectedWorkerCancellation(implementation: CancellationCase) {
   const flag = implementation.runPolicy?.kind === "source-settled-with-active-work"
@@ -69,10 +69,74 @@ export function chatCatalogSupersededQueuedRuns(runs: ChatRun[], source?: ChatIs
       && !chatCatalogReassignedQueuedRun(other, source) && Date.parse(other.createdAt ?? "") >= created);
   });
 }
+export const CHAT_CATALOG_MAX_HELD_ANSWER_RUNS = 1;
+export function chatCatalogHeldAnswerRuns(runs: ChatRun[], source?: ChatIssue): ChatRun[] {
+  return runs.filter(run => {
+    const wake = record(run.contextSnapshot), issueId = taskId(run);
+    return isHeldAnswerUnstartedRun(run) && typeof issueId === "string" && issueId.length > 0 && issueId !== source?.id
+      && runs.some(other => {
+        const waiting = record(record(other.resultJson).nativeResult), continuation = record(waiting.continuation);
+        return other.id !== run.id && other.status === "succeeded" && other.agentId === run.agentId && other.companyId === run.companyId && taskId(other) === issueId
+          && waiting.reportedWorkDisposition === "yielded" && continuation.kind === "response_wake" && continuation.idempotencyKey === `interaction-response:${wake.interactionId}`;
+      });
+  });
+}
+function heldAnswerWorkContinued(held: ChatRun, runs: ChatRun[]): boolean {
+  const created = Date.parse(held.createdAt ?? "");
+  return Number.isFinite(created) && runs.some(run => run.agentId !== held.agentId && run.companyId === held.companyId && taskId(run) === taskId(held) && Date.parse(run.createdAt ?? "") >= created);
+}
 /** The raw ledger without superseded queued runs: the runs that count as provider work. */
 export function chatCatalogProviderRuns(runs: ChatRun[], source?: ChatIssue): ChatRun[] {
-  const superseded = new Set(chatCatalogSupersededQueuedRuns(runs, source).map(run => run.id));
+  const superseded = new Set([...chatCatalogSupersededQueuedRuns(runs, source), ...chatCatalogSkippedReportRuns(runs, source), ...chatCatalogHeldAnswerRuns(runs, source)].map(run => run.id));
   return runs.filter(run => !superseded.has(run.id));
+}
+export function chatCatalogSkippedReportRuns(runs: ChatRun[], source?: ChatIssue): ChatRun[] {
+  if (!source) return [];
+  const finished = runs.filter(run => typeof taskId(run) === "string" && taskId(run) !== source.id && run.status === "succeeded").length;
+  const used = new Set<string>(), skipped: ChatRun[] = [];
+  for (const run of runs) {
+    const reported = record(run.contextSnapshot).chatCompletionAlreadyReported;
+    if (skipped.length >= finished || !chatCompletionReportSkipped(run) || taskId(run) !== source.id || !Array.isArray(reported) || reported.some(id => used.has(id))
+      || !runs.some(other => other.id !== run.id && other.agentId === run.agentId && other.companyId === run.companyId && taskId(other) === source.id
+        && other.status === "succeeded" && !chatCompletionReportSkipped(other))) continue;
+    reported.forEach(id => used.add(id)); skipped.push(run);
+  }
+  return skipped;
+}
+const AGENT_TOOL_CALL_LOOP = "agent_tool_call_loop";
+export const CHAT_CATALOG_MAX_CONTINUED_TURNS = 1;
+export function chatCatalogLoopBrakedRun(run: ChatRun): boolean {
+  const result = record(run.resultJson), terminal = record(result.nativeTerminal);
+  return run.status === "succeeded" && record(record(result.nativeResult).continuation).idempotencyKey === `${AGENT_TOOL_CALL_LOOP}:${run.id}`
+    && terminal.runTerminalState === "succeeded" && terminal.turnTerminalState === "completed" && terminal.reportedWorkDisposition === "yielded";
+}
+function continuesBrakedRun(run: ChatRun, braked: ChatRun): boolean {
+  const snapshot = record(run.contextSnapshot), task = taskId(braked);
+  return run.id !== braked.id && run.companyId === braked.companyId && run.agentId === braked.agentId
+    && typeof task === "string" && task.length > 0 && taskId(run) === task
+    && snapshot.livenessContinuationReason === AGENT_TOOL_CALL_LOOP && snapshot.livenessContinuationSourceRunId === braked.id;
+}
+export interface ChatRequestTurn { admitted: ChatRun; finished: ChatRun }
+export function chatRequestTurns(runs: ChatRun[], options: { allowUnfinished?: true } = {}): ChatRequestTurn[] {
+  const allowed = options.allowUnfinished ? ["queued", "running", "succeeded"] : ["succeeded"];
+  const successors = new Map<string, ChatRun>();
+  for (const braked of runs.filter(chatCatalogLoopBrakedRun)) {
+    const next = runs.filter(run => continuesBrakedRun(run, braked));
+    if (next.length === 1 && allowed.includes(next[0]!.status) && !chatCatalogLoopBrakedRun(next[0]!)) successors.set(braked.id, next[0]!);
+  }
+  const continuing = new Set([...successors.values()].map(run => run.id));
+  return runs.filter(run => !continuing.has(run.id)).map(run => ({ admitted: run, finished: successors.get(run.id) ?? run }));
+}
+export function chatRequestsAnswered(runs: ChatRun[], count: number): boolean {
+  const turns = chatRequestTurns(runs);
+  return turns.length === count && turns.filter(turn => turn.admitted !== turn.finished).length <= CHAT_CATALOG_MAX_CONTINUED_TURNS
+    && turns.every(turn => turn.finished.status === "succeeded" && !chatCatalogLoopBrakedRun(turn.finished));
+}
+export function chatCatalogContinuedRuns(runs: ChatRun[], options: { allowUnfinished?: true } = {}): ChatRun[] {
+  return chatRequestTurns(runs, options).filter(turn => turn.admitted !== turn.finished).map(turn => turn.admitted);
+}
+export function chatCatalogCountedRuns(runs: ChatRun[], source?: ChatIssue, options: { allowUnfinished?: true } = {}): ChatRun[] {
+  return chatRequestTurns(chatCatalogProviderRuns(runs, source), options).map(turn => turn.finished);
 }
 /**
  * The product's automatic CEO follow-up on the source chat after a delegated
@@ -107,13 +171,19 @@ export function gradeChatCatalogRuns(input: {
   const { implementation: c, source } = input;
   const superseded = chatCatalogSupersededQueuedRuns(input.runs, source);
   const runs = chatCatalogProviderRuns(input.runs, source);
+  const counted = chatCatalogCountedRuns(input.runs, source), continued = chatCatalogContinuedRuns(input.runs);
   const checks = [
-    { id: "catalog-bounded-native-runs", passed: runs.length >= (c.minimumRunCount ?? c.expectedRunCount) && runs.length <= c.expectedRunCount
+    { id: "catalog-bounded-native-runs", passed: counted.length >= (c.minimumRunCount ?? c.expectedRunCount) && counted.length <= c.expectedRunCount
       && runs.every(run => run.companyId === input.companyId && run.runtimeMode === "native" && chatCatalogAllowedRunStatuses(c).includes(run.status)),
       detail: "Observed provider runs satisfy declared count, company, native runtime and allowed outcome bounds." },
   ];
   if (superseded.length) checks.push({ id: "catalog-superseded-queued-runs", passed: superseded.length <= CHAT_CATALOG_MAX_SUPERSEDED_QUEUED_RUNS,
     detail: "A queued run retired before it started because its task changed assignee is lifecycle, not provider work, only when the new assignee ran on that task; at most one per case." });
+  const heldAnswers = chatCatalogHeldAnswerRuns(input.runs, source);
+  if (heldAnswers.length) checks.push({ id: "catalog-held-task-answers", passed: heldAnswers.length <= CHAT_CATALOG_MAX_HELD_ANSWER_RUNS && heldAnswers.every(run => heldAnswerWorkContinued(run, runs)),
+    detail: "The answer to a card its agent was waiting on may stay unstarted only when someone else held the task and another agent then worked on it; at most one per case." });
+  if (continued.length) checks.push({ id: "catalog-continued-turns", passed: continued.length <= CHAT_CATALOG_MAX_CONTINUED_TURNS,
+    detail: "A run the repeated-call brake ended counts with the one successor that finished its turn; at most one such turn per case." });
   if (c.expectedCancelledWorkerRun !== undefined || c.runPolicy?.kind === "source-settled-with-active-work" && c.runPolicy.expectedWorkerCancellation !== undefined) {
     let valid = true; try { assertExpectedWorkerCancellation(c); } catch { valid = false; }
     checks.push({ id: "catalog-worker-cancellation-declaration", passed: valid,
@@ -122,7 +192,7 @@ export function gradeChatCatalogRuns(input: {
   if (c.runPolicy?.kind === "terminal-counts") {
     const policy = c.runPolicy, maximum = policy.maximumTerminalStatusCounts ?? {};
     checks.push({ id: "catalog-exact-run-outcomes", passed: Object.entries(policy.terminalStatusCounts).every(([status, count]) => {
-      const actual = runs.filter(run => run.status === status).length, upper = maximum[status as keyof typeof maximum] ?? count;
+      const actual = counted.filter(run => run.status === status).length, upper = maximum[status as keyof typeof maximum] ?? count;
       return actual >= count! && actual <= Math.max(count!, upper);
     }) && Object.keys(maximum).every(status => status in policy.terminalStatusCounts),
       detail: "The independently observed ledger matches every declared successful/cancelled/failed terminal outcome count (or its declared role-bound range)." });

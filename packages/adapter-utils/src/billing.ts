@@ -33,6 +33,12 @@ export function inferOpenAiCompatibleBiller(
       ) {
         return "microsoft-foundry";
       }
+      if (
+        url.protocol === "https:" &&
+        /^bedrock-runtime\.[a-z0-9-]+\.amazonaws\.com$/i.test(url.hostname)
+      ) {
+        return "aws-agentcore";
+      }
       // An OpenAI-compatible endpoint does not imply OpenAI prices. Do not
       // assign direct-provider estimates to a proxy or an unknown endpoint.
       if (url.protocol !== "https:" || url.hostname !== "api.openai.com") return "unknown";
@@ -58,7 +64,9 @@ export function resolveManagedOpenAiBilling(routing: unknown) {
           ? "boundless"
           : kind === "microsoft-foundry"
             ? "microsoft-foundry"
-            : "unknown",
+            : kind === "aws-agentcore"
+              ? "aws-agentcore"
+              : "unknown",
     billingType: "api" as const,
   };
 }

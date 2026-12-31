@@ -39,10 +39,13 @@ import { registerBrowserUseCleanup } from "./services/browser-use-work.js";
 import { browserUseService } from "./services/browser-use.js";
 import { slackToolRoutes } from "./routes/slack-tools.js";
 import { microsoftTeamsToolRoutes } from "./routes/microsoft-teams-tools.js";
+import { discordToolRoutes } from "./routes/discord-tools.js";
+import { telegramToolRoutes } from "./routes/telegram-tools.js";
 import { createPublicMcpOAuth, livePublicMcpConfig, publicMcpConfig } from "./services/public-mcp/oauth.js";
 import { createDotPrincipalHttp } from "./modules/external-agents/index.js";
 import { createDotRunnerMcpTools, dotRunnerBroker } from "./services/dot-runner-broker.js";
 import { agentProfileAvatarRoutes } from "./routes/agent-profile-avatar.js";
+import { createMuseFreshSetup, type MuseFreshSetupConfig } from "./services/muse-fresh-setup.js";
 import { museTransportRoutes, museBoardRoutes } from "./routes/muse.js";
 import { museQualificationRoutes } from "./routes/muse-qualification.js";
 import { startMuseMaintenance } from "./services/muse-maintenance.js";
@@ -59,6 +62,7 @@ import { decisionModelRoutes } from "./routes/decision-models.js";
 import { agentObservabilityRoutes } from "./routes/agent-observability.js";
 import { toolTimingRoutes } from "./routes/tool-timings.js";
 import { aiConnectionRoutes } from "./routes/ai-connections.js";
+import { awsAgentCoreRoutes } from "./routes/aws-agentcore.js";
 import { microsoftFoundryRoutes } from "./routes/microsoft-foundry.js";
 import { taskWorkspaceRoutes } from "./routes/task-workspaces.js";
 import { projectToolRoutes } from "./routes/project-tools.js";
@@ -524,6 +528,7 @@ export function createManagedBundledPluginWorkerRecovery(input: {
 export async function createApp(
   db: Db,
   opts: {
+    museFreshSetup?: MuseFreshSetupConfig;
     cloudWarmStandby?: CloudWarmStandby;
     uiMode: UiMode;
     serverPort: number;
@@ -707,7 +712,8 @@ export async function createApp(
     pluginWorkerManager: workerManager,
   }));
   const liveAuthPublicBaseUrl = () => runtimeCanonicalOrigin() ?? opts.authPublicBaseUrl;
-  app.use(museTransportRoutes(db, liveAuthPublicBaseUrl));
+  const freshSetup = opts.museFreshSetup && createMuseFreshSetup(opts.museFreshSetup);
+  app.use(museTransportRoutes(db, liveAuthPublicBaseUrl, { freshSetup }));
   app.use(publicMcpIngress);
   // Outside clouds fetch these anonymously to verify connection identity tokens.
   setWorkloadIdentityConfiguredPublicOrigin(opts.authPublicBaseUrl);
@@ -1138,6 +1144,8 @@ export async function createApp(
   }), { scopeMiddlewareToRoutes: true });
   apiDispatch.use(slackToolRoutes(db, opts.authPublicBaseUrl));
   apiDispatch.use(microsoftTeamsToolRoutes(db, opts.authPublicBaseUrl));
+  apiDispatch.use(discordToolRoutes(db, opts.authPublicBaseUrl));
+  apiDispatch.use(telegramToolRoutes(db));
   app.locals.toolGateway = toolGateway;
   registerAssignedMcpGateway(db, toolGateway);
   app.locals.toolActionDeliveries = toolActionDeliveries;
@@ -1150,6 +1158,7 @@ export async function createApp(
   apiDispatch.use(promptInjectionPreventionRoutes(db));
   apiDispatch.use(aiConnectionRoutes(db, { deploymentMode: opts.deploymentMode, deploymentExposure: opts.deploymentExposure, trustedLocalStdioRuntimeHost, pluginWorkerManager: workerManager }));
   apiDispatch.use(microsoftFoundryRoutes(db));
+  apiDispatch.use(awsAgentCoreRoutes(db));
   apiDispatch.use(
     toolAccessRoutes(db, {
       deploymentMode: opts.deploymentMode,
@@ -1288,7 +1297,7 @@ export async function createApp(
     apiDispatch.use(claudeDuetRoutes(db, () => dotOAuth.config.resource));
   }
 
-  apiDispatch.use(museBoardRoutes(db, liveAuthPublicBaseUrl));
+  apiDispatch.use(museBoardRoutes(db, liveAuthPublicBaseUrl, { freshSetup }));
   apiDispatch.use(museQualificationRoutes(db));
   api.use(apiDispatch);
   if (serverMetrics) app.use("/api", serverMetricsAgentPreHandler(serverMetrics));

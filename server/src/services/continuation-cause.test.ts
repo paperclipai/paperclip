@@ -14,6 +14,8 @@ import { STRANDED_KIND, strandedHoldContinuesAutomatically, strandedRunCauseIsTe
 import { RUNNER_REVISION_MISMATCH_CODE, RUNNER_REVISION_WAIT_RETRY_REASON } from "./runner-revision-mismatch.js";
 import {
   WORKSPACE_RUNTIME_UNAVAILABLE_CODE,
+  WORKSPACE_RUNTIME_CAPACITY_CODE,
+  WORKSPACE_RUNTIME_CAPACITY_RETRY,
   WORKSPACE_RUNTIME_UPDATING_CODE,
   WORKSPACE_RUNTIME_UPDATING_RETRY,
   WORKSPACE_STORAGE_INCOMPLETE_CODE,
@@ -38,6 +40,7 @@ describe("continuation-cause dedicated wait-retry classification", () => {
   it.each([
     { code: RUNNER_REVISION_MISMATCH_CODE, retryReason: RUNNER_REVISION_WAIT_RETRY_REASON, wakeReason: "runner_revision_retry", attempt: 10 },
     { code: WORKSPACE_RUNTIME_UPDATING_CODE, retryReason: WORKSPACE_RUNTIME_UPDATING_RETRY.retryReason, wakeReason: "runtime_update_retry", attempt: 30 },
+    { code: WORKSPACE_RUNTIME_CAPACITY_CODE, retryReason: WORKSPACE_RUNTIME_CAPACITY_RETRY.retryReason, wakeReason: "runtime_capacity_retry", attempt: 120 },
     { code: STORAGE_UNAVAILABLE_CODE, retryReason: STORAGE_UNAVAILABLE_WAIT_RETRY_REASON, wakeReason: "storage_unavailable_retry", attempt: 10 },
     { code: WORKSPACE_STORAGE_PENDING_CODE, retryReason: "transient_failure", wakeReason: "transient_failure_retry", attempt: 2 },
     { code: WORKSPACE_STORAGE_INCOMPLETE_CODE, retryReason: "transient_failure", wakeReason: "transient_failure_retry", attempt: 2 },

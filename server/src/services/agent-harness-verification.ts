@@ -66,7 +66,7 @@ export function harnessVerificationDigest(input: {
 export function assertHarnessTestPassed(result: AdapterEnvironmentTestResult) {
   const verified = result.checks.some(check => check.level === "info" &&
     (/hello_probe_(passed|succeeded)$/.test(check.code) || check.code === "ai_connection_api_key_reverified" || check.code === "copilot_metadata_verified"
-      || (result.adapterType === "paperclip_runner" && (check.code === "cursor_cloud_account_ready" || check.code === "azure_foundry_profile_selected"))));
+      || (result.adapterType === "paperclip_runner" && (check.code === "cursor_cloud_account_ready" || check.code === "azure_foundry_profile_selected" || check.code === "aws_agentcore_runtime_profile_selected"))));
   const authenticationFailed = result.checks.some(check =>
     check.code === ADAPTER_AUTH_MISSING_CHECK_CODE || check.code === "COPILOT_AUTH_REQUIRED" || /_hello_probe_auth_required$/.test(check.code));
   const incomplete = !verified && (result.status === "warn" || result.checks.some(check => check.code.includes("hello_probe")));
