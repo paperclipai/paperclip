@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "packageName": "@paperclipai/routines-catalog",
   "packageVersion": "0.1.0",
-  "generatedAt": "2026-12-30T19:36:34.243Z",
+  "generatedAt": "2026-12-31T14:10:29.600Z",
   "templates": [
     {
       "id": "paperclipai:routines:morning-open-loops",
@@ -38,7 +38,7 @@
       "optionalConnections": [],
       "recommendedSkills": [],
       "setupFields": [],
-      "estimatedReadMinutes": 1,
+      "estimatedReadMinutes": 2,
       "path": "catalog/bundled/morning-open-loops",
       "entrypoint": "ROUTINE.md",
       "sampleOutputPath": "sample-output.md",
@@ -47,17 +47,17 @@
         {
           "path": "ROUTINE.md",
           "kind": "routine",
-          "sizeBytes": 2006,
-          "sha256": "1c85d4237169065941f75b60c304d4c8e92efded17a27f0bcc2338836705d945"
+          "sizeBytes": 3401,
+          "sha256": "787c05a2f6ab6a260fe5808a918ab062fb57e1cf07ed816f9ebb92ee3e0b35dc"
         },
         {
           "path": "sample-output.md",
           "kind": "sample-output",
-          "sizeBytes": 669,
-          "sha256": "ac2c0442ade857917c5f4b1d97e077c2a81a3e79cdd70084e72dfc5bc75c0454"
+          "sizeBytes": 915,
+          "sha256": "df3892528dc0b3cf3fd2b44bb88303824c8229d4099c2df3ecf4b113ca6fda31"
         }
       ],
-      "contentHash": "sha256:b3502585821751197a7f0675dbc8840fe73ede0ddceb61934673635c7f414290"
+      "contentHash": "sha256:8810259f1dd629233da2fd7510ada1178db25c9cf8cbee15b1aa3792d765656c"
     },
     {
       "id": "paperclipai:routines:hourly-pr-followup",
