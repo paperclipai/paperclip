@@ -1,18 +1,21 @@
 import { useCallback, useMemo, useRef, useState } from "react";
 import { PROJECT_COLORS, PROJECT_ICON_NAMES, type ProjectIconName } from "@paperclipai/shared";
-import { Ban, Search } from "lucide-react";
+import { Ban, Search, X } from "lucide-react";
 import { ProjectTile, type ProjectTileSize } from "./ProjectTile";
 import { ColorSwatch } from "./ui/color-swatch";
 import { Button } from "./ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "./ui/popover";
-import { PROJECT_ICONS } from "@/lib/project-icons";
+import { PROJECT_ICON_KEYWORDS, PROJECT_ICONS } from "@/lib/project-icons";
 import { uiStyle } from "@/lib/ui-refresh";
 import { cn } from "@/lib/utils";
 
 const DEFAULT_PROJECT_ICON: ProjectIconName = "folder";
-const PROJECT_ICON_ENTRIES = PROJECT_ICON_NAMES.map(
-  (name) => [name, PROJECT_ICONS[name], name.toLowerCase()] as const,
-);
+const PROJECT_ICON_ENTRIES = PROJECT_ICON_NAMES.map((name) => {
+  const spacedName = name.includes("-") ? name.replaceAll("-", " ") : "";
+  const keywords = PROJECT_ICON_KEYWORDS[name] ?? "";
+  const searchText = [name, spacedName, keywords].filter(Boolean).join(" ").toLowerCase();
+  return [name, PROJECT_ICONS[name], searchText] as const;
+});
 
 /**
  * Allows native trackpad / wheel / touch scrolling inside a portaled popover
@@ -66,7 +69,7 @@ export function ProjectIconColorPicker({
   const filteredIcons = useMemo(() => {
     const query = search.trim().toLowerCase();
     if (!query) return PROJECT_ICON_ENTRIES;
-    return PROJECT_ICON_ENTRIES.filter(([, , lowerName]) => lowerName.includes(query));
+    return PROJECT_ICON_ENTRIES.filter(([, , searchText]) => searchText.includes(query));
   }, [search]);
 
   const activeIcon = (icon as ProjectIconName | null) ?? DEFAULT_PROJECT_ICON;
@@ -103,17 +106,33 @@ export function ProjectIconColorPicker({
               aria-label="Search icons"
               value={search}
               onChange={(event) => setSearch(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Escape" && search) {
+                  event.stopPropagation();
+                  setSearch("");
+                }
+              }}
               placeholder="Search icons"
               autoFocus
               className="h-8 w-full min-w-0 bg-transparent text-sm outline-none placeholder:text-muted-foreground"
             />
+            {search && (
+              <button
+                type="button"
+                onClick={() => setSearch("")}
+                aria-label="Clear icon search"
+                className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-sm text-muted-foreground hover:text-foreground"
+              >
+                <X className="size-3.5" aria-hidden="true" />
+              </button>
+            )}
           </div>
 
           <div
             ref={scrollRef}
             role="group"
             aria-label="Project icons"
-            className="grid max-h-44 grid-cols-7 gap-1 overflow-y-auto overscroll-contain touch-pan-y p-0.5 pointer-coarse:grid-cols-5"
+            className="grid max-h-56 grid-cols-7 gap-1 overflow-y-auto overscroll-contain touch-pan-y p-0.5 pointer-coarse:grid-cols-5"
           >
             {filteredIcons.map(([name, Icon]) => {
               const selected = activeIcon === name;

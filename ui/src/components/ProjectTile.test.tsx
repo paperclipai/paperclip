@@ -86,4 +86,58 @@ describe("ProjectIconColorPicker", () => {
       container.remove();
     }
   });
+
+  it("filters icons by name, space-separated words, and domain keywords, and supports clearing search", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const onSelectIcon = vi.fn();
+    try {
+      await act(async () => {
+        root.render(
+          <ProjectIconColorPicker
+            icon="folder"
+            color="#6366f1"
+            onSelectIcon={onSelectIcon}
+            onSelectColor={vi.fn()}
+            defaultOpen
+          />,
+        );
+      });
+      const searchInput = document.querySelector<HTMLInputElement>('input[aria-label="Search icons"]')!;
+      expect(searchInput).not.toBeNull();
+
+      const setSearchValue = async (value: string) => {
+        await act(async () => {
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(searchInput, value);
+          searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+        });
+      };
+
+      // Keyword synonym search ("marketing" matches megaphone)
+      await setSearchValue("marketing");
+      expect(document.querySelector('button[aria-label="Select megaphone icon"]')).not.toBeNull();
+
+      // Space-separated hyphenated name search ("piggy bank" matches piggy-bank)
+      await setSearchValue("piggy bank");
+      const piggyButton = document.querySelector<HTMLButtonElement>('button[aria-label="Select piggy-bank icon"]')!;
+      expect(piggyButton).not.toBeNull();
+      await act(async () => piggyButton.click());
+      expect(onSelectIcon).toHaveBeenCalledWith("piggy-bank");
+
+      // Clear search button resets filter
+      const clearButton = document.querySelector<HTMLButtonElement>('button[aria-label="Clear icon search"]')!;
+      expect(clearButton).not.toBeNull();
+      await act(async () => clearButton.click());
+      expect(searchInput.value).toBe("");
+      expect(document.querySelector('button[aria-label="Select folder icon"]')).not.toBeNull();
+
+      // Non-matching query shows empty state
+      await setSearchValue("zzzz-no-such-icon");
+      expect(document.body.textContent).toContain("No matching icons");
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+    }
+  });
 });
