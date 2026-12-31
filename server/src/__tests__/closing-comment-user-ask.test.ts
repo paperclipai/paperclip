@@ -34,6 +34,7 @@ describe("findUserAskInClosingComment", () => {
     "Which option from the list above do you want?",
     "Is 3 > 2? Should I merge?",
     "Should`x`I merge?",
+    "Fixed the `` typo. Should I merge?",
     "Before the release you must\n   approve the migration.",
     "Should I merge the\nrelease?",
     "Do you want me to open\nthe upstream PR?",
@@ -63,12 +64,24 @@ describe("findUserAskInClosingComment", () => {
     "Should I merge the release.\n\nIt is merged?",
     "- Should I merge the release\n- It is merged?",
     "  > Should I raise it?",
+    "Verified the parser accepts ``Should I merge?``. No action remains.",
+    "Verified it accepts ``a ` b. Should I merge?``. No action remains.",
     "Done. Thanks for **your input** earlier.",
     null,
     undefined,
     "",
   ])("ignores a comment with no ask for the user: %s", (body) => {
     expect(findUserAskInClosingComment(body)).toBeNull();
+  });
+
+  it("finds an ask after a code block that closes in the omitted middle of a long comment", () => {
+    const text = `Report\n\`\`\`\n${"log line\n".repeat(1_500)}\`\`\`\n${"Report line.\n".repeat(1_500)}Should I merge?`;
+    expect(findUserAskInClosingComment(text)).toBe("Should I merge?");
+  });
+
+  it("ignores an ask inside a code block that starts in the omitted middle of a long comment", () => {
+    const text = `${"Report line.\n".repeat(1_000)}\`\`\`\n${"log line\n".repeat(2_000)}Should I merge?\n\`\`\`\nDone.`;
+    expect(findUserAskInClosingComment(text)).toBeNull();
   });
 
   it("reads a long comment quickly and still finds an ask at its end", () => {

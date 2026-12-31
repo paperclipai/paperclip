@@ -17,11 +17,29 @@ const SENTENCE_ASKS: RegExp[] = [
   /\b(?:you need to|you have to|you must|needs you to)\s{1,20}(?:run|apply|approve|merge|choose|decide|confirm|reply)\b/i,
 ];
 
-// Fenced code blocks (``` or ~~~, closed by a fence of the same kind and at
-// least the same length, or by the end of the comment), inline code, and
-// quoted lines.
-const QUOTED_TEXT =
-  /^[ \t]{0,3}(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:^[ \t]{0,3}\1[`~]*[ \t]*$|(?![\s\S]))|`[^`\n]*`|^[ \t]*>.*$/gm;
+// Inline code (closed by a backtick run of the same length) and quoted lines.
+const QUOTED_TEXT = /(?<!`)(`+)(?!`)[^\n]*?(?<!`)\1(?!`)|^[ \t]*>.*$/gm;
+
+const FENCE_LINE = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/;
+
+// A fence (``` or ~~~) closes with a fence of the same kind and at least the
+// same length, or at the end of the comment.
+function withoutFencedCode(text: string): string {
+  const kept: string[] = [];
+  let open: string | null = null;
+  for (const line of text.split("\n")) {
+    const [, fence, rest] = line.match(FENCE_LINE) ?? [];
+    if (open) {
+      if (fence?.startsWith(open) && !rest.trim()) open = null;
+    } else if (fence && !(fence[0] === "`" && rest.includes("`"))) {
+      open = fence;
+      kept.push("");
+    } else {
+      kept.push(line);
+    }
+  }
+  return kept.join("\n");
+}
 
 // A closing ask sits near the start (a heading) or the end (the last
 // sentence) of a report. Longer comments keep their head and tail only.
@@ -35,7 +53,8 @@ function scannedPart(text: string): string {
 
 export function findUserAskInClosingComment(text: string | null | undefined): string | null {
   if (!text) return null;
-  const body = scannedPart(text).replace(QUOTED_TEXT, " ");
+  // Fences go first, so the cut cannot separate an opening fence from its close.
+  const body = scannedPart(withoutFencedCode(text)).replace(QUOTED_TEXT, " ");
   for (const pattern of [HEADING_ASK, ...SENTENCE_ASKS]) {
     const match = body.match(pattern);
     if (match) return match[0].replace(/[#*]/g, "").replace(/\s+/g, " ").trim();
