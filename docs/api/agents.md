@@ -184,6 +184,16 @@ DELETE /api/agents/{agentId}/access-members/{memberId}
 
 Removes an access member. Returns `422` when attempting to remove the privacy owner, or when `visibility` is `"private"` and attempting to remove the target agent itself, the calling user or agent, or any responsible user of the calling agent.
 
+## Disconnect a Dot Agent
+
+```
+DELETE /api/companies/{companyId}/agents/{agentId}/dot-binding?expectedBindingId={bindingId}
+```
+
+Requires a signed-in company operator. Pass the optional `expectedBindingId` UUID from the binding returned by `GET /api/companies/{companyId}/agents/{agentId}/dot-binding`. If that binding has changed or been removed, the request returns `409` and preserves the current connection. Fetch the current binding before trying again.
+
+Omit `expectedBindingId` to disconnect the agent's current Dot binding. The route returns `204` on success. Paperclip fences active assignments. External stop remains unconfirmed.
+
 ## Update Agent Permissions
 
 ```
