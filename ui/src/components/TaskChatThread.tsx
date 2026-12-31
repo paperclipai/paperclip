@@ -2814,7 +2814,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
               ? paperclipRunnerTimelineItems(unclassifiedTextAsProgress(parsed))
               : parsed,
           );
-          const children = settledRunChildren(runHealth.rest);
+          const children = settledRunChildren(runHealth.rest, Boolean(liveRun));
           const finalResponse = isNativePaperclipRunnerRun(splitRun)
             ? paperclipRunnerFinalResponse(parsed, { runId: splitRun.id, agentName: splitRun.agentName, allowFallback: false })
             : undefined;

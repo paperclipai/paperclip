@@ -288,6 +288,22 @@
               "runId": { "type": "string" },
               "turnId": { "type": ["string", "null"] },
               "payload": { "$ref": "#/$defs/richEvent" }
+            },
+            "if": { "properties": { "turnId": { "type": "null" } } },
+            "then": {
+              "properties": {
+                "payload": {
+                  "type": "object",
+                  "properties": {
+                    "eventType": { "enum": ["delegation.started", "delegation.updated", "delegation.completed"] },
+                    "payload": {
+                      "type": "object",
+                      "required": ["workflow"],
+                      "properties": { "workflow": { "type": "object" } }
+                    }
+                  }
+                }
+              }
             }
           }
         },

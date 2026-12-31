@@ -114,7 +114,7 @@ export function splitTranscriptAtAnchors(
       },
     ];
   }
-  return [startMs, ...anchors].map((segmentStartMs, index) => {
+  const segments = [startMs, ...anchors].map((segmentStartMs, index) => {
     const segmentEndMs = anchors[index] ?? Number.POSITIVE_INFINITY;
     return {
       startMs: segmentStartMs,
@@ -126,6 +126,26 @@ export function splitTranscriptAtAnchors(
       }),
     };
   });
+  // A background workflow can outlast a segment. Each report is a full
+  // snapshot, so only the latest segment that has one keeps the card.
+  const claimed = new Set<string>();
+  for (const segment of [...segments].reverse()) {
+    const own = new Set<string>();
+    segment.entries = segment.entries.filter((entry) => {
+      const id = workflowEntryId(entry);
+      if (!id) return true;
+      own.add(id);
+      return !claimed.has(id);
+    });
+    own.forEach((id) => claimed.add(id));
+  }
+  return segments;
+}
+
+function workflowEntryId(entry: TranscriptEntry): string | undefined {
+  return entry.kind === "provider_activity" && entry.family === "delegation" && entry.payload.workflow !== undefined
+    ? stringValue(entry.payload.delegationId)
+    : undefined;
 }
 
 /**
@@ -1392,7 +1412,9 @@ export function transcriptToTaskChatItems(
       } else if (
         item.kind === "protocol" &&
         item.surface === "provider_activity" &&
-        item.status === "running"
+        item.status === "running" &&
+        // A workflow can outlast this part of the turn; workflowRow settles it.
+        !item.workflow
       ) {
         item.status = "interrupted";
         item.summary = item.summary
@@ -1436,10 +1458,11 @@ export function transcriptToTaskChatItems(
  */
 export function settledRunChildren(
   parsed: readonly TaskChatItem[],
+  runLive = false,
 ): TaskChatTurnChildItem[] {
   // A finished run's compactions render as thread dividers (see
   // settledCompactionMarkers), not inside its collapsed turn.
-  return buildTurnTimelineRows(parsed, false).filter((item) => !isCompactionDivider(item));
+  return buildTurnTimelineRows(parsed, false, runLive).filter((item) => !isCompactionDivider(item));
 }
 
 /**
@@ -2319,6 +2342,8 @@ function subagentsFromDelegation(
 export function buildTurnTimelineRows(
   parsed: readonly TaskChatItem[],
   running: boolean,
+  /** A background workflow outlives the reply, so its state follows the run. */
+  runLive = running,
 ): TaskChatTurnChildItem[] {
   const rows: TaskChatTurnChildItem[] = [];
   let current: TaskChatActivityPhaseItem | null = null;
@@ -2368,7 +2393,7 @@ export function buildTurnTimelineRows(
   for (const item of parsed) {
     const delegation = delegationItem(item);
     if (delegation?.workflow) {
-      rows.push(workflowRow(delegation, delegation.workflow, running));
+      rows.push(workflowRow(delegation, delegation.workflow, runLive));
       current = null;
       continue;
     }

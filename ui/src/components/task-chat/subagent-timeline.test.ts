@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { HeartbeatRunEvent } from "@paperclipai/shared";
 import { nativeRunEventsToTranscript } from "../transcript/native-run-events";
 import type { TranscriptEntry } from "@/adapters";
-import { buildTurnTimelineRows, paperclipRunnerTimelineItems, transcriptToTaskChatItems } from "./transcript-adapter";
+import { buildTurnTimelineRows, paperclipRunnerTimelineItems, settledRunChildren, splitTranscriptAtAnchors, transcriptToTaskChatItems } from "./transcript-adapter";
 import type { TaskChatSubagentGroupItem, TaskChatWorkflowItem } from "./task-chat-model";
 
 const RUN_ID = "10000000-0000-4000-8000-000000000001";
@@ -240,5 +240,16 @@ describe("workflow timeline rows", () => {
   it("draws a card for a workflow that never reported an agent", () => {
     const [card] = cards([workflow(1, "completed", [])], false);
     expect(card).toMatchObject({ status: "completed", agents: [] });
+  });
+
+  it("keeps one card, in the latest part of a steered turn that reported it", () => {
+    const at = (ts: number, status: string) => ({ kind: "provider_activity", ts: new Date(ts).toISOString(), family: "delegation",
+      eventType: "delegation.updated", status, title: "Workflow", summary: "", payload: { delegationId: "toolu_wf", status, children: [],
+        workflow: { name: "review-changes", phases: [], agents: {} } } }) as TranscriptEntry;
+    const parts = (entries: TranscriptEntry[], live: boolean) => splitTranscriptAtAnchors(entries, 1_000, [5_000]).map((segment) =>
+      settledRunChildren(transcriptToTaskChatItems(segment.entries, { runId: RUN_ID, running: false }), live)
+        .flatMap((row) => row.kind === "workflow" ? [row.status] : []));
+    expect(parts([at(2_000, "running")], true)).toEqual([["running"], []]);
+    expect(parts([at(2_000, "running"), at(6_000, "completed")], false)).toEqual([[], ["completed"]]);
   });
 });

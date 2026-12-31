@@ -430,6 +430,7 @@ export function TaskChatRunnerTurn({
   const timelineRows = buildTurnTimelineRows(
     terminal && !final ? unclassifiedTextAsProgress(remainingItems) : remainingItems,
     !terminal && !final,
+    !terminal,
   );
 
   const appendToFastReply = Boolean(fastReplyText && final);
