@@ -14,7 +14,7 @@ import {
 } from "@paperclipai/db";
 import { EXECUTION_RECONCILIATION_CAUSES } from "@paperclipai/shared";
 import { LEGACY_CLAUDE_CLI_VERSION_ERROR_MARKER } from "@paperclipai/adapter-claude-local";
-import { isAiAuthenticationFailure } from "./ai-auth-failure.js";
+import { isAiAuthenticationFailure, isAiAuthenticationFailureSql } from "./ai-auth-failure.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { authorizationService } from "./authorization.js";
 import { ENVIRONMENT_PROVIDER_WAIT_KEY, ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON } from "./environment-provider-wait.js";
@@ -181,8 +181,9 @@ export async function loadLatestInterruptionRuns(
 
   const predHasDisclosure = sql`((${predNeedsProvider} and "pred_rj"."providerFailure" is not null) or (${predNeedsSetup} and "pred_rj"."setupCommandFailure" is not null))`;
   const needsAiConnectionContext = sql`(${heartbeatRuns.status} = 'failed' and (${rjCol("providerFailure")} is not null
-    or ${heartbeatRuns.errorCode} in ('configuration_incomplete', 'adapter_auth_missing', 'provider_invalid_credentials', 'authentication_required', 'auth_required', 'refresh_token_reused', 'refresh_token_expired', 'refresh_token_invalidated')
-    or ${heartbeatRuns.errorCode} ~* '^(acpx|claude|codex|grok|opencode|gemini|kimi|pi|cursor|copilot)_auth_required$'))`;
+    or ${rjCol("aiProviderBudgetExhausted")} is not null
+    or ${heartbeatRuns.errorCode} in ('configuration_incomplete', 'ai_provider_budget_exhausted')
+    or ${isAiAuthenticationFailureSql(sql`${heartbeatRuns.errorCode}`)}))`;
   const needsDisclosureRedactionContext = sql`(${heartbeatRuns.status} in ('failed', 'scheduled_retry') and (${rjCol("providerFailure")} is not null
     or ${rjCol("setupCommandFailure")} is not null or ${predHasDisclosure}
     or ${heartbeatRuns.errorCode} in ('workspace_validation_failed', 'setup_failed')
@@ -316,6 +317,7 @@ export async function loadLatestInterruptionRuns(
         else null end`,
       resultJson: sql<Record<string, unknown>>`case when ${needsResultJson} then ${runStopPresentationFieldsJson(rjCol("cancellation"), rjCol("executionCancellation"))} || jsonb_build_object(
         'configurationIncomplete', ${rjCol("configurationIncomplete")},
+        'aiProviderBudgetExhausted', ${rjCol("aiProviderBudgetExhausted")},
         'claudeCodeEngine', ${boundedJsonString(rjCol("claudeCodeEngine"), 3)},
         'requiredClaudeCodeVersion', ${boundedJsonString(rjCol("requiredClaudeCodeVersion"), 32)},
         'detectedClaudeCodeVersion', ${boundedJsonString(rjCol("detectedClaudeCodeVersion"), 32)},
@@ -465,6 +467,25 @@ function dedupeIssueRunPairs(
   return { issueIds, runIds };
 }
 
+function buildPairProbeBranchSql(
+  companyId: string,
+  pairs: ReadonlyArray<{ issueId: string; runId: string }>,
+  evidenceMatchSql: SQL,
+): SQL | null {
+  const deduped = dedupeIssueRunPairs(pairs);
+  if (!deduped.issueIds.length) return null;
+  return sql`select ira.id as id
+    from unnest(${sql.param(deduped.issueIds)}::uuid[], ${sql.param(deduped.runIds)}::text[]) as p(issue_id, run_id)
+    cross join lateral (
+      select ${issueRecoveryActions.id} as id
+      from ${issueRecoveryActions}
+      where ${issueRecoveryActions.companyId} = ${companyId}
+        and ${issueRecoveryActions.sourceIssueId} = p.issue_id
+        and ${evidenceMatchSql}
+      offset 0
+    ) ira`;
+}
+
 export async function loadBatchedRecoveryActions(
   db: Db,
   companyId: string,
@@ -475,42 +496,23 @@ export async function loadBatchedRecoveryActions(
     queuedContinuationPairs: ReadonlyArray<{ issueId: string; runId: string }>;
   },
 ): Promise<BatchedRecoveryActionRow[]> {
-  const branchSqls: SQL[] = [];
-
-  const dedupedRunPairs = dedupeIssueRunPairs(params.runPairs);
-  if (dedupedRunPairs.issueIds.length) {
-    branchSqls.push(sql`select ira.id as id
-      from unnest(${sql.param(dedupedRunPairs.issueIds)}::uuid[], ${sql.param(dedupedRunPairs.runIds)}::text[]) as p(issue_id, run_id)
-      cross join lateral (select ${issueRecoveryActions.id} as id from ${issueRecoveryActions}
-        where ${issueRecoveryActions.companyId} = ${companyId} and ${issueRecoveryActions.sourceIssueId} = p.issue_id
-          and (${issueRecoveryActions.evidence}->>'runId') = p.run_id offset 0) ira`);
-  }
-
   const restoreHoldUuidIds = [...new Set(params.restoreHoldIssueIds.filter((id) => INTERRUPTION_UUID_RE.test(id)))];
-  if (restoreHoldUuidIds.length) {
-    branchSqls.push(sql`select ${issueRecoveryActions.id} as id from ${issueRecoveryActions} where ${issueRecoveryActions.companyId} = ${companyId} and ${inArray(issueRecoveryActions.sourceIssueId, restoreHoldUuidIds)} and ${restoreHoldCandidateSql()}`);
-  }
-
-  const dedupedUnfinishedPairs = dedupeIssueRunPairs(params.unfinishedPairs);
-  if (dedupedUnfinishedPairs.issueIds.length) {
-    branchSqls.push(sql`select ira.id as id
-      from unnest(${sql.param(dedupedUnfinishedPairs.issueIds)}::uuid[], ${sql.param(dedupedUnfinishedPairs.runIds)}::text[]) as p(issue_id, run_id)
-      cross join lateral (select ${issueRecoveryActions.id} as id from ${issueRecoveryActions}
-        where ${issueRecoveryActions.companyId} = ${companyId} and ${issueRecoveryActions.sourceIssueId} = p.issue_id
-          and (${issueRecoveryActions.evidence}->>'runId') is null
-          and ${issueRecoveryActions.evidence}->>'sourceRunId' = p.run_id offset 0) ira`);
-  }
-
-  const dedupedQueuedPairs = dedupeIssueRunPairs(params.queuedContinuationPairs);
-  if (dedupedQueuedPairs.issueIds.length) {
-    branchSqls.push(sql`select ira.id as id
-      from unnest(${sql.param(dedupedQueuedPairs.issueIds)}::uuid[], ${sql.param(dedupedQueuedPairs.runIds)}::text[]) as p(issue_id, run_id)
-      cross join lateral (select ${issueRecoveryActions.id} as id from ${issueRecoveryActions}
-        where ${issueRecoveryActions.companyId} = ${companyId} and ${issueRecoveryActions.sourceIssueId} = p.issue_id
-          and ${issueRecoveryActions.evidence} ? 'freshContinuation'
-          and ${issueRecoveryActions.evidence}->>'continuationDelivery' = 'delivered'
-          and ${issueRecoveryActions.evidence}->>'continuationRunId' = p.run_id offset 0) ira`);
-  }
+  const branchSqls = [
+    buildPairProbeBranchSql(companyId, params.runPairs, sql`(${issueRecoveryActions.evidence}->>'runId') = p.run_id`),
+    restoreHoldUuidIds.length
+      ? sql`select ${issueRecoveryActions.id} as id from ${issueRecoveryActions} where ${issueRecoveryActions.companyId} = ${companyId} and ${inArray(issueRecoveryActions.sourceIssueId, restoreHoldUuidIds)} and ${restoreHoldCandidateSql()}`
+      : null,
+    buildPairProbeBranchSql(
+      companyId,
+      params.unfinishedPairs,
+      sql`(${issueRecoveryActions.evidence}->>'runId') is null and ${issueRecoveryActions.evidence}->>'sourceRunId' = p.run_id`,
+    ),
+    buildPairProbeBranchSql(
+      companyId,
+      params.queuedContinuationPairs,
+      sql`${issueRecoveryActions.evidence} ? 'freshContinuation' and ${issueRecoveryActions.evidence}->>'continuationDelivery' = 'delivered' and ${issueRecoveryActions.evidence}->>'continuationRunId' = p.run_id`,
+    ),
+  ].filter((branch): branch is SQL => branch !== null);
 
   if (!branchSqls.length) return [];
 

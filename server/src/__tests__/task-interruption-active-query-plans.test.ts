@@ -389,14 +389,34 @@ describe.skipIf(!support.supported)("active task interruption query plans", () =
       .returning();
     const nonDisclosureRunIds = insertedNonDisclosure.map(() => randomUUID());
 
-    const [supersededAuthIssue] = await db
+    const [supersededAuthIssue, supersededBudgetCtxIssue, supersededBudgetResultIssue, activeBudgetIssue] = await db
       .insert(issues)
-      .values({
-        companyId,
-        title: "Superseded AI connection failure",
-        status: "blocked",
-        assigneeAgentId: replacedAgentId,
-      })
+      .values([
+        {
+          companyId,
+          title: "Superseded AI connection failure",
+          status: "blocked",
+          assigneeAgentId: replacedAgentId,
+        },
+        {
+          companyId,
+          title: "Superseded AI provider budget via contextSnapshot",
+          status: "blocked",
+          assigneeAgentId: replacedAgentId,
+        },
+        {
+          companyId,
+          title: "Superseded AI provider budget via resultJson",
+          status: "blocked",
+          assigneeAgentId: replacedAgentId,
+        },
+        {
+          companyId,
+          title: "Active AI provider budget on current connection",
+          status: "blocked",
+          assigneeAgentId: replacedAgentId,
+        },
+      ])
       .returning();
 
     await db.insert(heartbeatRuns).values([
@@ -435,6 +455,64 @@ describe.skipIf(!support.supported)("active task interruption query plans", () =
         contextSnapshot: {
           issueId: supersededAuthIssue!.id,
           aiConnection: { connectionId: "conn-old" },
+          largePrompt,
+        },
+        resultJson: {},
+      },
+      {
+        id: randomUUID(),
+        companyId,
+        agentId: replacedAgentId,
+        nativeIssueId: supersededBudgetCtxIssue!.id,
+        issueId: supersededBudgetCtxIssue!.id,
+        scopeKind: "issue" as const,
+        runtimeMode: "native" as const,
+        status: "failed",
+        errorCode: "ai_provider_budget_exhausted",
+        createdAt: new Date(Date.now() - 14_000),
+        finishedAt: new Date(Date.now() - 9_000),
+        contextSnapshot: {
+          issueId: supersededBudgetCtxIssue!.id,
+          aiConnection: { connectionId: "conn-old" },
+          largePrompt,
+        },
+        resultJson: {},
+      },
+      {
+        id: randomUUID(),
+        companyId,
+        agentId: replacedAgentId,
+        nativeIssueId: supersededBudgetResultIssue!.id,
+        issueId: supersededBudgetResultIssue!.id,
+        scopeKind: "issue" as const,
+        runtimeMode: "native" as const,
+        status: "failed",
+        errorCode: "ai_provider_budget_exhausted",
+        createdAt: new Date(Date.now() - 13_000),
+        finishedAt: new Date(Date.now() - 8_000),
+        contextSnapshot: {
+          issueId: supersededBudgetResultIssue!.id,
+          largePrompt,
+        },
+        resultJson: {
+          aiProviderBudgetExhausted: { connectionId: "conn-old" },
+        },
+      },
+      {
+        id: randomUUID(),
+        companyId,
+        agentId: replacedAgentId,
+        nativeIssueId: activeBudgetIssue!.id,
+        issueId: activeBudgetIssue!.id,
+        scopeKind: "issue" as const,
+        runtimeMode: "native" as const,
+        status: "failed",
+        errorCode: "ai_provider_budget_exhausted",
+        createdAt: new Date(Date.now() - 12_000),
+        finishedAt: new Date(Date.now() - 7_000),
+        contextSnapshot: {
+          issueId: activeBudgetIssue!.id,
+          aiConnection: { connectionId: "conn-new" },
           largePrompt,
         },
         resultJson: {},
@@ -519,14 +597,38 @@ describe.skipIf(!support.supported)("active task interruption query plans", () =
     try {
       const readToastBlocks = async (tableName: string) => {
         await planDb.$client`select pg_stat_force_next_flush()`;
-        const [row] = await planDb.$client<{ blocks: number }[]>`
-          select coalesce(sum(t.heap_blks_hit + t.heap_blks_read), 0)::int as blocks
+        const [row] = await planDb.$client<{ blocks: number | null }[]>`
+          select (t.heap_blks_hit + t.heap_blks_read)::int as blocks
           from pg_class c
           join pg_statio_all_tables t on t.relid = c.reltoastrelid
           where c.relname = ${tableName}
         `;
-        return row?.blocks ?? 0;
+        if (!row || typeof row.blocks !== "number") {
+          throw new Error(`Missing pg_statio_all_tables TOAST counter row for ${tableName}`);
+        }
+        return row.blocks;
       };
+
+      // Positive control (rules/test-budget.mdc): prove both TOAST tables store the
+      // 64 KB payloads out of line and increment pg_statio_all_tables on a single read.
+      const runsControlBefore = await readToastBlocks("heartbeat_runs");
+      const [runSnapLen] = await planDb.$client<{ bytes: number }[]>`
+        select octet_length(context_snapshot::text)::int as bytes
+        from heartbeat_runs
+        where id = ${nonDisclosureRunIds[0]!}
+      `;
+      expect(runSnapLen?.bytes).toBeGreaterThan(60_000);
+      expect((await readToastBlocks("heartbeat_runs")) - runsControlBefore).toBeGreaterThanOrEqual(8);
+
+      const wakesControlBefore = await readToastBlocks("agent_wakeup_requests");
+      const [wakePayloadLen] = await planDb.$client<{ bytes: number }[]>`
+        select octet_length(payload::text)::int as bytes
+        from agent_wakeup_requests
+        where company_id = ${companyId} and status = 'deferred_issue_execution'
+        limit 1
+      `;
+      expect(wakePayloadLen?.bytes).toBeGreaterThan(60_000);
+      expect((await readToastBlocks("agent_wakeup_requests")) - wakesControlBefore).toBeGreaterThanOrEqual(8);
 
       const runsToastBefore = await readToastBlocks("heartbeat_runs");
       const wakesToastBefore = await readToastBlocks("agent_wakeup_requests");
@@ -544,6 +646,7 @@ describe.skipIf(!support.supported)("active task interruption query plans", () =
 
       // 24 matched deferred wakes (64 KB each, ~9 TOAST blocks per detoast) should
       // detoast each payload once (~216 blocks), well below multi-field detoasting (>800 blocks).
+      expect(wakesToastDelta).toBeGreaterThanOrEqual(180);
       expect(wakesToastDelta).toBeLessThan(320);
 
       for (const issue of deferredWakeIssues) {
@@ -564,11 +667,25 @@ describe.skipIf(!support.supported)("active task interruption query plans", () =
         Number(recoveryPlan["Shared Read Blocks"] ?? 0);
       expect(totalBuffers).toBeLessThan(400);
 
-      // Superseded AI connection on an auth-failed run must still be detected so it does not ask to reconnect.
-      const supersededPresentation = (
-        await taskInterruptionPresentations(planDb, companyId, [supersededAuthIssue!])
-      ).get(supersededAuthIssue!.id);
-      expect(supersededPresentation?.userAction).not.toBe("reconnect");
+      // Superseded AI connection on auth-failed and provider-budget-exhausted runs must be detected
+      // (whether recorded in contextSnapshot or resultJson.aiProviderBudgetExhausted), while a failure
+      // on the current connection still reports ai_provider_budget_exhausted.
+      const connectionSwitchPresentations = await taskInterruptionPresentations(planDb, companyId, [
+        supersededAuthIssue!,
+        supersededBudgetCtxIssue!,
+        supersededBudgetResultIssue!,
+        activeBudgetIssue!,
+      ]);
+      expect(connectionSwitchPresentations.get(supersededAuthIssue!.id)?.userAction).not.toBe("reconnect");
+      expect(connectionSwitchPresentations.get(supersededBudgetCtxIssue!.id)?.retryWait?.reason).not.toBe(
+        "ai_provider_budget_exhausted",
+      );
+      expect(connectionSwitchPresentations.get(supersededBudgetResultIssue!.id)?.retryWait?.reason).not.toBe(
+        "ai_provider_budget_exhausted",
+      );
+      expect(connectionSwitchPresentations.get(activeBudgetIssue!.id)?.retryWait?.reason).toBe(
+        "ai_provider_budget_exhausted",
+      );
     } finally {
       await planDb.$client.end({ timeout: 1 });
     }
