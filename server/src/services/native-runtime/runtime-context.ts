@@ -415,6 +415,14 @@ export async function publishSkillVersion(db: Db, version: StoredSkillVersion): 
 }
 
 async function materializeInstructionBundle(db: Db, agent: RuntimeAgent, workingCopy?: { kind?: "agent_files" }) {
+  const owner = { companyId: agent.companyId, agentId: agent.id };
+  async function finishBundle(entryPath: string, bundle: NativeRuntimeAssetReference, files: readonly AssetFile[]) {
+    await persistDurableInstructionBundle(db, owner, bundle, files, {
+      maxEncodedBytes: MAX_DURABLE_INSTRUCTION_BUNDLE_ENCODED_BYTES,
+    }).catch(() => undefined);
+    return { entryPath, bundle };
+  }
+
   const agentFiles = workingCopy?.kind === "agent_files";
   const cacheKey = `${resolvePaperclipInstanceRoot()}:${agent.companyId}:${agent.id}:${agentFiles ? "agent_files" : "export"}`;
   const bundleMode = agentInstructionsBundleMode(agent);
@@ -431,10 +439,7 @@ async function materializeInstructionBundle(db: Db, agent: RuntimeAgent, working
     if (dbCached && dbCached.configKey === configKey) {
       const verified = await verifyCachedPublishedAsset(dbCached.bundle.digest, dbCached.bundle.manifestDigest);
       if (verified) {
-        await persistDurableInstructionBundle(db, { companyId: agent.companyId, agentId: agent.id }, verified.bundle, dbCached.files, {
-          maxEncodedBytes: MAX_DURABLE_INSTRUCTION_BUNDLE_ENCODED_BYTES,
-        }).catch(() => undefined);
-        return { entryPath: dbCached.entryPath, bundle: verified.bundle };
+        return finishBundle(dbCached.entryPath, verified.bundle, dbCached.files);
       }
       managedAgentInstructionBundleMap(db).delete(cacheKey);
     }
@@ -443,7 +448,7 @@ async function materializeInstructionBundle(db: Db, agent: RuntimeAgent, working
     ? readManagedAgentInstructionCacheGeneration(db)
     : 0;
   if (agentFiles) {
-    const current = await agentInstructionRevisionService(db).readCommittedForRuntime({ companyId: agent.companyId, agentId: agent.id });
+    const current = await agentInstructionRevisionService(db).readCommittedForRuntime(owner);
     if (!current) throw new Error("Configured instruction entry is missing");
     const entryPath = safeRelativePath(current.revision.entryFile, "instruction entry path");
     const contentBuffer = Buffer.from(current.content, "utf8");
@@ -456,10 +461,7 @@ async function materializeInstructionBundle(db: Db, agent: RuntimeAgent, working
         if (canUseDbManagedCache) {
           rememberManagedAgentInstructionBundle(db, cacheKey, { configKey, entryPath, bundle: verified.bundle, files }, instructionCacheGeneration);
         }
-        await persistDurableInstructionBundle(db, { companyId: agent.companyId, agentId: agent.id }, verified.bundle, files, {
-          maxEncodedBytes: MAX_DURABLE_INSTRUCTION_BUNDLE_ENCODED_BYTES,
-        }).catch(() => undefined);
-        return { entryPath, bundle: verified.bundle };
+        return finishBundle(entryPath, verified.bundle, files);
       }
       deleteCachedInstructionBundle(cacheKey);
     }
@@ -468,10 +470,7 @@ async function materializeInstructionBundle(db: Db, agent: RuntimeAgent, working
     if (canUseDbManagedCache) {
       rememberManagedAgentInstructionBundle(db, cacheKey, { configKey, entryPath, bundle, files }, instructionCacheGeneration);
     }
-    await persistDurableInstructionBundle(db, { companyId: agent.companyId, agentId: agent.id }, bundle, files, {
-      maxEncodedBytes: MAX_DURABLE_INSTRUCTION_BUNDLE_ENCODED_BYTES,
-    }).catch(() => undefined);
-    return { entryPath, bundle };
+    return finishBundle(entryPath, bundle, files);
   }
   const isManaged = bundleMode === "managed";
   const instructions = agentInstructionsService(db);
@@ -481,7 +480,7 @@ async function materializeInstructionBundle(db: Db, agent: RuntimeAgent, working
   const [exported, current] = singleFile ? [singleFile, null] as const : await Promise.all([
     instructions.exportFiles(agent, { rejectSymlinks: true }),
     isManaged
-      ? agentInstructionRevisionService(db).readCommittedForRuntime({ companyId: agent.companyId, agentId: agent.id })
+      ? agentInstructionRevisionService(db).readCommittedForRuntime(owner)
       : Promise.resolve(null),
   ]);
   if (current) {
@@ -502,10 +501,7 @@ async function materializeInstructionBundle(db: Db, agent: RuntimeAgent, working
       if (canUseDbManagedCache) {
         rememberManagedAgentInstructionBundle(db, cacheKey, { configKey, entryPath, bundle: verified.bundle, files }, instructionCacheGeneration);
       }
-      await persistDurableInstructionBundle(db, { companyId: agent.companyId, agentId: agent.id }, verified.bundle, files, {
-        maxEncodedBytes: MAX_DURABLE_INSTRUCTION_BUNDLE_ENCODED_BYTES,
-      }).catch(() => undefined);
-      return { entryPath, bundle: verified.bundle };
+      return finishBundle(entryPath, verified.bundle, files);
     }
     deleteCachedInstructionBundle(cacheKey);
   }
@@ -514,10 +510,7 @@ async function materializeInstructionBundle(db: Db, agent: RuntimeAgent, working
   if (canUseDbManagedCache) {
     rememberManagedAgentInstructionBundle(db, cacheKey, { configKey, entryPath, bundle, files }, instructionCacheGeneration);
   }
-  await persistDurableInstructionBundle(db, { companyId: agent.companyId, agentId: agent.id }, bundle, files, {
-    maxEncodedBytes: MAX_DURABLE_INSTRUCTION_BUNDLE_ENCODED_BYTES,
-  }).catch(() => undefined);
-  return { entryPath, bundle };
+  return finishBundle(entryPath, bundle, files);
 }
 
 export async function materializeSkillAsset(source: string) {
