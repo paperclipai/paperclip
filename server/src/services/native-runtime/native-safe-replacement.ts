@@ -21,7 +21,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
-import { completedTaskRetry } from "./native-superseded-retry.js";
+import { nativeTaskRetryProgress } from "./native-superseded-retry.js";
 import { decideNativeReplacement, type NativeReplacementDecision } from "./native-replacement-evidence.js";
 import { freshSessionRetryContext } from "./fresh-session-retry-context.js";
 import { issueService } from "../issues.js";
@@ -268,11 +268,12 @@ const ownershipProofWaiting = () => and(
 // Called with the issue and coordinator locked. A retry can finish between
 // discovery and either decision. Record its lineage once so a later sweep
 // cannot add a new hold or schedule a second replacement.
-async function recordCompletedRetry(db: ReplacementDb, run: typeof heartbeatRuns.$inferSelect,
+async function deferToTaskRetry(db: ReplacementDb, run: typeof heartbeatRuns.$inferSelect,
   current: typeof nativeRunFinalizations.$inferSelect, now: Date) {
   if (current.companyId !== run.companyId || current.leaseOwner || current.resultId) return false;
-  const successor = await completedTaskRetry(db, run, current.issueId);
+  const successor = await nativeTaskRetryProgress(db, run, current.issueId);
   if (!successor) return false;
+  if (!successor.projected) return true;
   await notifyExecutionRunWork(db, { companyId: run.companyId, runId: run.id });
   await db.update(nativeRunFinalizations).set({
     failureDetail: { ...current.failureDetail, reason: "completed_explicit_retry", successorRunId: successor.id },
@@ -701,7 +702,7 @@ export async function reconcileSafeNativeReplacements(
             (ownershipBound && !await ownershipProofExpired(tx, run))
           )
             return;
-          if (await recordCompletedRetry(tx, run, current, now)) return;
+          if (await deferToTaskRetry(tx, run, current, now)) return;
           await notifyExecutionRunWork(tx, { companyId: run.companyId, runId: run.id });
           await tx
             .update(nativeRunFinalizations)
@@ -775,7 +776,7 @@ export async function reconcileSafeNativeReplacements(
           current.attempt >= 3
         )
           return false;
-        if (await recordCompletedRetry(tx, run, current, now)) return false;
+        if (await deferToTaskRetry(tx, run, current, now)) return false;
         let historicalRun: typeof heartbeatRuns.$inferSelect | undefined;
         if (historicalListener || preClaim) {
           const [currentRun] = await tx.select().from(heartbeatRuns).where(and(
