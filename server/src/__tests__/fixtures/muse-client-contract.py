@@ -1,6 +1,6 @@
 """Exercise the shipped client with synthetic responses; never contacts a provider."""
 import copy
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
 from email.message import Message
 import hashlib
 import importlib.util
@@ -1849,6 +1849,63 @@ class TaskAccessClient(unittest.TestCase):
             client_module.main()
         return json.loads(stdout.getvalue())
 
+    def assert_pickup_recovery(self, pages):
+        self.client.close()
+        path = self.client.directory / "mailbox.json"
+        assignment = pages["first"]["offer"]["assignmentId"]
+        revision = pages["first"]["offer"]["revision"]
+        mailbox = {"query": "mailbox", "after": 0, "includeOffer": True}
+
+        def read(value, response):
+            def transport(url, body, credential):
+                self.assertEqual(url, ORIGIN + "/api/muse/v1/queries")
+                self.assertEqual(credential, CREDENTIAL_NAME)
+                self.assertEqual(body, {"version": 1, **value})
+                if isinstance(response, Exception):
+                    raise response
+                return response
+            args = ["pickup", "--brief"] if value == mailbox else ["query"]
+            observed = Mock(side_effect=transport)
+            result = self.cli(args, value, observed)
+            observed.assert_called_once()
+            return result
+
+        with self.assertRaisesRegex(RuntimeError, "lost response"):
+            read(mailbox, RuntimeError("lost response"))
+        self.assertFalse(path.exists())
+        duplicate = read(mailbox, pages["duplicate"])
+        self.assertNotIn("offer", duplicate)
+        self.assertNotIn("directReply", duplicate)
+        self.assertIn("recoverRevision", duplicate["instructions"])
+        request = {"query": "assignment.read", "assignmentId": duplicate["assignmentId"],
+                   "recoverRevision": duplicate["revision"]}
+        self.assertEqual((request["assignmentId"], request["recoverRevision"]), (assignment, revision))
+        for name in ("duplicate", "mixed", "empty"):
+            read(mailbox, pages["first"])
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            with closing(client_module.Client(BINDING)) as client:
+                self.assertEqual(client.saved_offer(assignment), pages["first"]["offer"])
+            self.assertEqual(read(mailbox, pages[name]), pages[name])
+            before = path.read_bytes()
+            self.assertEqual(json.loads(before)["ackedThrough"], 0)
+            self.assertEqual(json.loads(before)["batch"], pages[name])
+            result = read(request, pages["recovered"])
+            self.assertEqual(result["original"]["assignmentId"], assignment)
+            self.assertEqual(result["original"]["revision"], revision)
+            self.assertNotIn("offer", result)
+            self.assertNotIn("directReply", result)
+            self.assertEqual(path.read_bytes(), before)
+            with closing(client_module.Client(BINDING)) as client:
+                with self.assertRaisesRegex(RuntimeError, "No matching offer"):
+                    client.saved_offer(assignment)
+        for name in ("held", "stopped"):
+            page = read(mailbox, pages[name])
+            self.assertNotIn("recoverRevision", page.get("instructions", ""))
+            self.assertNotIn("offer", page)
+            self.assertNotIn("directReply", page)
+        self.assertFalse(self.client.journal_path("accept:" + assignment).exists())
+        self.assertEqual(json.loads(path.read_bytes())["ackedThrough"], 0)
+
     def test_installed_cli_queries_live_data_without_admission(self):
         self.client.close()
         operations = {
@@ -2220,6 +2277,14 @@ class TaskAccessClient(unittest.TestCase):
             self.assertFalse((self.client.directory / "receiver.json").exists())
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--pickup-recovery"]:
+        sequence = json.load(sys.stdin)
+        BINDING, SCOPE = sequence["first"]["bindingId"], sequence["scope"]
+        CREDENTIAL_NAME = "custom.paperclip-muse-" + BINDING
+        fixture = TaskAccessClient()
+        case = unittest.FunctionTestCase(lambda: fixture.assert_pickup_recovery(sequence),
+                                         setUp=fixture.setUp, tearDown=fixture.tearDown)
+        sys.exit(0 if unittest.TextTestRunner().run(case).wasSuccessful() else 1)
     if sys.argv[1:] == ["--legacy-late-correction"]:
         proof = json.load(sys.stdin)
         fixture = WorkerRoundTrips()
