@@ -31,11 +31,16 @@ export async function expectResults(page: Page, tasks: readonly SearchTask[], ex
   return observed;
 }
 
-async function openFilters(page: Page) {
-  await page.getByRole("button", { name: /^(Filter|Filters: \d+)$/ })
-    .or(page.getByTitle(/^(Filter|Filters: \d+)$/)).click();
+export async function openFilters(page: Page) {
+  const trigger = page.getByRole("button", { name: /^(Filter|Filters: \d+)$/ })
+    .or(page.getByTitle(/^(Filter|Filters: \d+)$/)).filter({ visible: true });
   const filters = page.getByRole("dialog", { name: "Filters", exact: true });
-  await expect(filters).toBeVisible();
+  // A view change can replace the toolbar during the click. Recheck before
+  // clicking again so a late dialog is never deliberately toggled closed.
+  await expect.poll(async () => {
+    if (!(await filters.isVisible())) await trigger.click({ timeout: 3000 });
+    return filters.isVisible();
+  }, { intervals: [500, 1000], timeout: 30_000 }).toEqual(true);
   return filters;
 }
 
