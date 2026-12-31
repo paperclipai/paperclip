@@ -1997,7 +1997,12 @@ describeEmbeddedPostgres(
       const fixture = await seedLowTrustFixture(db);
       await db
         .update(agents)
-        .set({ runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } })
+        .set({
+          runtimeConfig: {
+            ...fixture.agents.lowTrust.runtimeConfig,
+            heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 },
+          },
+        })
         .where(eq(agents.id, fixture.agents.lowTrust.id));
       const routinesSvc = routineService(db);
 
