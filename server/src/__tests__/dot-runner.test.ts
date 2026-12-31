@@ -28,6 +28,7 @@ import express from "express";
 import request from "supertest";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { assets, authUsers, budgetPolicies, costEvents, grokBotRoutines, grokBotDispatches, agents, companies, companyMemberships, principalPermissionGrants, createDb, dotAgentBindings, dotMailboxItems, dotRunnerAssignments, dotRunnerOperations, heartbeatRuns, mcpOauthGrants, mcpOauthTokens, issueAttachments, activityLog, agentWakeupRequests, issueComments, issueRecoveryActions, issueTreeHolds, issues, nativeRunResults, nativeRunFinalizations, completionContracts, mcpEventDeliveries, mcpEventSubscriptions, workAssessments, statusDecisions, issueThreadInteractions } from "@paperclipai/db";
+import { ISSUE_REFERENCE_IDENTIFIER_RE } from "@paperclipai/shared";
 import { createPublicMcpOAuth, DEVICE_GRANT } from "../services/public-mcp/oauth.js";
 import { createPublicMcpEvents } from "../services/public-mcp/events.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
@@ -608,7 +609,7 @@ describe("durable Dot Runner integration", () => {
     const deferred = ["paperclip_block", "paperclip_finish", "report_progress", "call_api", "save_api_response"];
     const tools = [...immediate, ...deferred.map(operationId => ({ operationId, inputSchema: { type: "object" } }))];
     const projection = { tools, text: JSON.stringify({ task: { prompt: message!.body } }) };
-    const setProjection = (value: typeof projection) => db.update(dotRunnerAssignments).set({ projection: value })
+    const setProjection = (value: (typeof dotRunnerAssignments.$inferInsert)["projection"]) => db.update(dotRunnerAssignments).set({ projection: value })
       .where(eq(dotRunnerAssignments.id, assignment.id));
     await setProjection(projection);
     await db.insert(nativeRunFinalizations).values({
@@ -637,14 +638,42 @@ describe("durable Dot Runner integration", () => {
         const withoutSchema = await read();
         expect(withoutSchema).toMatchObject({ tools: immediate, deferredToolIds: [...deferred, "search_tasks"] });
         expect(withoutSchema.toolUsageInstructions).not.toContain("search_tasks");
-        await db.update(dotRunnerAssignments).set({ projection: { ...projection, tools: [...tools,
-          { operationId: "search_tasks", inputSchema: { properties: { query: { type: "string" } } } },
-          { operationId: "get_task", inputSchema: { properties: { taskId: { type: "string", format: "uuid" } } } },
-          { operationId: "read_task_document", inputSchema: { properties: { taskId: { anyOf: [{ type: "string" }] }, key: { type: "string" } } } },
-        ] } }).where(eq(dotRunnerAssignments.id, assignment.id));
+        const search = { operationId: "search_tasks", inputSchema: { properties: { query: { type: "string" } } } };
+        const uuidOnly = { type: "string", format: "uuid" };
+        const uuidGetTask = { operationId: "get_task", inputSchema: { properties: { taskId: uuidOnly } } };
+        const documentKey = { type: "string" };
+        const legacyReadDocument = { operationId: "read_task_document", inputSchema: {
+          properties: { taskId: uuidOnly, key: documentKey },
+        } };
+        await setProjection({ ...projection, tools: [...tools, search, uuidGetTask, legacyReadDocument] });
         const olderCatalog = await read();
-        expect(olderCatalog.toolUsageInstructions).toContain("Use search_tasks when the identifier is unknown or a read needs a UUID");
-        expect(olderCatalog.toolUsageInstructions).not.toContain("directly as taskId");
+        expect(olderCatalog.toolUsageInstructions).toContain("Use search_tasks when the task identifier is unknown.");
+        expect(olderCatalog.toolUsageInstructions).toContain("If a lookup tool requires a task UUID you do not have, use search_tasks with the exact identifier as query.");
+        expect(olderCatalog.toolUsageInstructions).toContain("pass only that match's UUID to that tool");
+        expect(olderCatalog.toolUsageInstructions).not.toContain("without searching");
+
+        const exactId = { anyOf: [uuidOnly, { type: "string", pattern: ISSUE_REFERENCE_IDENTIFIER_RE.source }] };
+        const exactGetTask = { operationId: "get_task", inputSchema: { properties: { taskId: exactId } } };
+        const exactReadDocument = { operationId: "read_task_document", inputSchema: {
+          properties: { taskId: exactId, key: documentKey },
+        } };
+        const exactTools = [...tools, search, exactGetTask, exactReadDocument];
+        await setProjection({ ...projection, tools: exactTools });
+        const exact = await read();
+        expect(exact.tools).toEqual([search, exactGetTask, exactReadDocument, ...immediate]);
+        expect(exact.toolUsageInstructions).toContain("pass it directly as taskId to get_task without searching");
+        expect(exact.toolUsageInstructions).toContain("pass them directly as taskId and key to read_task_document without searching");
+        expect(exact.toolUsageInstructions).toContain("Use search_tasks when the task identifier is unknown.");
+        expect(exact.toolUsageInstructions).not.toContain("requires a task UUID");
+        expect(await read()).toEqual(exact);
+
+        const unknownReadDocument = { ...exactReadDocument, inputSchema: {
+          properties: { taskId: { anyOf: [{ type: "string" }] }, key: documentKey },
+        } };
+        await setProjection({ ...projection, tools: [...tools, exactGetTask, unknownReadDocument] });
+        const withoutCapabilities = await read();
+        expect(withoutCapabilities.toolUsageInstructions).toContain("pass it directly as taskId to get_task without searching");
+        expect(withoutCapabilities.toolUsageInstructions).not.toMatch(/search_tasks|read_task_document|list_task_documents/);
         const redactedText = JSON.stringify({ task: { prompt: "[REDACTED]" } });
         await setProjection({ ...projection, text: redactedText });
         const redacted = await read();
@@ -652,12 +681,16 @@ describe("durable Dot Runner integration", () => {
         expect(redacted).not.toHaveProperty("deferredToolIds");
         expect(redacted).not.toHaveProperty("currentMessage");
         expect(JSON.stringify(redacted)).not.toContain(message!.body);
-        await setProjection(projection);
+        await setProjection({ ...projection, tools: exactTools });
         for (const extra of [{ fallbackFetchNeeded: true }, { recovery: { attemptCount: 1 } }, { commentIds: [randomUUID()] }]) {
           await db.update(heartbeatRuns).set({ contextSnapshot: { ...context, paperclipWake: { ...context.paperclipWake, ...extra } } })
             .where(eq(heartbeatRuns.id, run.id));
-          expect((await read()).tools).toEqual(tools);
+          const fallback = await read();
+          expect(fallback.tools).toEqual(exactTools);
+          expect(fallback).not.toHaveProperty("toolUsageInstructions");
+          expect(fallback).not.toHaveProperty("currentMessage");
         }
+        await setProjection(projection);
         await db.update(heartbeatRuns).set({ contextSnapshot: context }).where(eq(heartbeatRuns.id, run.id));
         await db.update(issues).set({ reviewPolicy: "human_only" }).where(eq(issues.id, chat!.id));
         expect((await read()).tools).toEqual(tools);
@@ -3158,10 +3191,10 @@ describe("durable Dot Runner integration", () => {
             await f.db.update(dotRunnerAssignments).set({ projection: assignment.projection }).where(eq(dotRunnerAssignments.id, assignmentId));
           }
           expect(work.deferredToolIds).not.toContain("search_tasks");
-          expect(work.toolUsageInstructions).toContain("search_tasks");
-          expect(work.toolUsageInstructions).toContain("exact identifier");
-          expect(work.toolUsageInstructions).toContain("directly as taskId to get_task");
-          expect(work.toolUsageInstructions).toContain("directly as taskId to read_task_document");
+          expect(work.toolUsageInstructions).toContain("pass it directly as taskId to get_task without searching");
+          expect(work.toolUsageInstructions).toContain("pass them directly as taskId and key to read_task_document without searching");
+          expect(work.toolUsageInstructions).toContain("Use search_tasks when the task identifier is unknown.");
+          expect(work.toolUsageInstructions).toContain("If a lookup tool requires a task UUID you do not have");
           expect(work.toolUsageInstructions).toContain("read_task_document");
           expect(work.toolUsageInstructions).toContain("list_task_documents");
           expect(work.deferredToolIds).toEqual(expect.arrayContaining(["write_document", "list_agents"]));
@@ -3254,6 +3287,7 @@ describe("durable Dot Runner integration", () => {
           expect(read.structuredContent.result.tools).toEqual(catalog);
           expect(read.structuredContent.result).not.toHaveProperty("deferredToolIds");
           expect(read.structuredContent.result).not.toHaveProperty("currentMessage");
+          expect(read.structuredContent.result).not.toHaveProperty("toolUsageInstructions");
           const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
           expect(bytes(work.tools)).toBeLessThan(bytes(catalog) * 0.25);
           expect(bytes(work)).toBeLessThan(bytes(read.structuredContent.result) * 0.65);
