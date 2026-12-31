@@ -92,6 +92,7 @@ import { setIssueTitleSchema } from "@paperclipai/shared";
 import { resolveConfirmationFromComment } from "../services/confirmation-comment-resolution.js";
 import { createIssueReadTiming } from "../services/issue-read-timing.js";
 import {
+  createIssueCountTiming,
   createIssueListTiming,
   createIssueSummariesTiming,
   type IssueListHandoffSubphase,
@@ -10502,8 +10503,18 @@ export function issueRoutes(
       return;
     }
 
+    const countTiming = createIssueCountTiming({
+      hasSearch: Boolean((req.query.q as string | undefined)?.trim()),
+    });
+    const [readCondition, canReadCompanyScope] = await countTiming.time("access", () =>
+      Promise.all([
+        issueReadSqlCondition(db, req.actor),
+        actorCanReadCompanyScope(req, companyId),
+      ]),
+    );
+
     const blockedCountFilters = {
-      readCondition: await issueReadSqlCondition(db, req.actor),
+      readCondition,
       attention: "blocked",
       status: req.query.status as string | string[] | undefined,
       displayStatus: req.query.displayStatus as string | string[] | undefined,
@@ -10536,26 +10547,33 @@ export function issueRoutes(
       q: req.query.q as string | undefined,
     } as const;
 
-    if (!(await actorCanReadCompanyScope(req, companyId))) {
+    if (!canReadCompanyScope) {
       const trustResolution =
         req.actor.type === "agent"
-          ? await resolveAgentTrustForIssue(
-              {
-                agentId: req.actor.agentId,
-                runId: req.actor.runId,
-              },
-              companyId,
-              null,
+          ? await countTiming.time("access", () =>
+              resolveAgentTrustForIssue(
+                {
+                  agentId: req.actor.agentId,
+                  runId: req.actor.runId,
+                },
+                companyId,
+                null,
+              ),
             )
           : null;
       if (trustResolution?.kind === "denied") {
         throw forbidden(trustResolution.detail);
       }
       if (trustResolution?.kind === "low_trust_review") {
-        const count = await svc.count(companyId, {
-          ...blockedCountFilters,
-          lowTrustBoundary: trustResolution.boundary,
-        });
+        const count = await svc.count(
+          companyId,
+          {
+            ...blockedCountFilters,
+            lowTrustBoundary: trustResolution.boundary,
+          },
+          { timePhase: countTiming.time },
+        );
+        res.setHeader("Server-Timing", countTiming.header());
         res.json({ count });
         return;
       }
@@ -10563,20 +10581,28 @@ export function issueRoutes(
       let offset = 0;
       let visibleCount = 0;
       while (true) {
-        const rows = await svc.list(companyId, {
-          ...blockedCountFilters,
-          limit: ISSUE_LIST_MAX_LIMIT,
-          offset,
-        });
-        visibleCount += (await filterIssuesForActor(req, rows)).length;
+        const rows = await countTiming.time("liveness", () =>
+          svc.list(companyId, {
+            ...blockedCountFilters,
+            limit: ISSUE_LIST_MAX_LIMIT,
+            offset,
+          }),
+        );
+        visibleCount += (
+          await countTiming.time("filter", () => filterIssuesForActor(req, rows))
+        ).length;
         if (rows.length < ISSUE_LIST_MAX_LIMIT) break;
         offset += rows.length;
       }
+      res.setHeader("Server-Timing", countTiming.header());
       res.json({ count: visibleCount });
       return;
     }
 
-    const count = await svc.count(companyId, blockedCountFilters);
+    const count = await svc.count(companyId, blockedCountFilters, {
+      timePhase: countTiming.time,
+    });
+    res.setHeader("Server-Timing", countTiming.header());
     res.json({ count });
   });
 

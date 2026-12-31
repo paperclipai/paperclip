@@ -1,12 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { drizzle } from "drizzle-orm/postgres-js";
+import { sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   activityLog,
+  agentWakeupRequests,
   agents,
   companies,
   createDb,
   applyPendingMigrations,
+  heartbeatRuns,
   issueComments,
   issueLabels,
   issueReadStates,
@@ -44,6 +47,8 @@ describeEmbeddedPostgres("blocked inbox query scope and parity", () => {
   }, 20_000);
 
   afterEach(async () => {
+    await db.delete(agentWakeupRequests);
+    await db.delete(heartbeatRuns);
     await db.delete(issueReadStates);
     await db.delete(issueLabels);
     await db.delete(labels);
@@ -256,6 +261,7 @@ describeEmbeddedPostgres("blocked inbox query scope and parity", () => {
     const enrichmentQueries = queries.filter(
       (entry) =>
         !entry.query.includes('from "issues"') &&
+        !entry.query.includes("issue.successful_run_handoff_required") &&
         !JSON.stringify(entry.params).includes("issue.successful_run_handoff_required") &&
         (entry.query.includes('from "issue_labels"') ||
           entry.query.includes('from "issue_read_states"') ||
@@ -405,6 +411,346 @@ describeEmbeddedPostgres("blocked inbox query scope and parity", () => {
     expect(batchSizes.at(-1)).toBe(1);
     for (const row of blockedRows) {
       expect(attention.get(row.id)?.state).toBe("covered");
+    }
+  });
+
+  it("eliminates TOAST reads, N+1 handoff/blocker loops, and O(N) bind parameters in count({ attention: 'blocked' }) across spread-out 36KB wakes and large JSONB rows", async () => {
+    const { companyId, agentId } = await seedCompany();
+    const toastBlob36k = Array.from(
+      { length: 4_500 },
+      (_, i) => ((i * 2654435761) >>> 0).toString(16).padStart(8, "0"),
+    ).join("");
+    const toastDesc8k = toastBlob36k.slice(0, 8_192);
+    const toastState12k = toastBlob36k.slice(0, 12_288);
+
+    // 1,600 blocked tasks (with 8KB description + 12KB execution_state), 400 todo tasks, and 800 cancelled tasks.
+    await db.execute(sql`
+      INSERT INTO ${issues} (id, company_id, issue_number, identifier, title, description, status, priority, assignee_agent_id, execution_state)
+      SELECT
+        gen_random_uuid(),
+        ${companyId}::uuid,
+        g,
+        'BIP-BLK-' || g,
+        'Blocked task ' || g,
+        CASE
+          WHEN g = 1 THEN 'external owner: Vendor Ops\nexternal action: Approve quota SecretVendorToken\n' || ${toastDesc8k}::text
+          ELSE ${toastDesc8k}::text || g::text
+        END,
+        'blocked',
+        'medium',
+        ${agentId}::uuid,
+        jsonb_build_object('blob', ${toastState12k}::text, 'seq', g)
+      FROM generate_series(1, 1600) AS g
+    `);
+    await db.execute(sql`
+      INSERT INTO ${issues} (id, company_id, issue_number, identifier, title, description, status, priority, assignee_agent_id, execution_state)
+      SELECT
+        gen_random_uuid(),
+        ${companyId}::uuid,
+        2000 + g,
+        'BIP-TODO-' || g,
+        'Todo task ' || g,
+        ${toastDesc8k}::text,
+        'todo',
+        'medium',
+        ${agentId}::uuid,
+        jsonb_build_object('blob', ${toastState12k}::text, 'seq', g)
+      FROM generate_series(1, 400) AS g
+    `);
+    await db.execute(sql`
+      INSERT INTO ${issues} (id, company_id, issue_number, identifier, title, description, status, priority, execution_state)
+      SELECT
+        gen_random_uuid(),
+        ${companyId}::uuid,
+        3000 + g,
+        'BIP-CAN-' || g,
+        'Cancelled task ' || g,
+        ${toastDesc8k}::text,
+        'cancelled',
+        'low',
+        jsonb_build_object('blob', ${toastState12k}::text, 'seq', g)
+      FROM generate_series(1, 800) AS g
+    `);
+
+    // Explicit unassigned blocker -> blocked parent relation so graph-bearing blocked roots are also exercised.
+    const unassignedBlockerId = randomUUID();
+    const chainedBlockedId = randomUUID();
+    await db.insert(issues).values([
+      {
+        id: unassignedBlockerId,
+        companyId,
+        issueNumber: 9001,
+        identifier: "BIP-9001",
+        title: "Unassigned leaf blocker",
+        status: "todo",
+        priority: "high",
+        assigneeAgentId: null,
+      },
+      {
+        id: chainedBlockedId,
+        companyId,
+        issueNumber: 9002,
+        identifier: "BIP-9002",
+        title: "Blocked on unassigned leaf",
+        status: "blocked",
+        priority: "high",
+        assigneeAgentId: agentId,
+      },
+    ]);
+    await db.insert(issueRelations).values({
+      companyId,
+      issueId: unassignedBlockerId,
+      relatedIssueId: chainedBlockedId,
+      type: "blocks",
+    });
+
+    const sortedBlockedRows = await db.execute<{ id: string }>(sql`
+      SELECT id::text AS id
+      FROM ${issues}
+      WHERE company_id = ${companyId}::uuid
+        AND status = 'blocked'
+        AND issue_number BETWEEN 2 AND 1600
+      ORDER BY id::text ASC
+    `);
+    const sortedBlockedIds = Array.from(sortedBlockedRows).map((r) => r.id);
+    // Spread 180 active wakes evenly across the entire sorted array, including both endpoints.
+    const wakeCoveredIds = Array.from(
+      { length: 180 },
+      (_, idx) => sortedBlockedIds[Math.round((idx * (sortedBlockedIds.length - 1)) / 179)]!,
+    );
+    expect(new Set(wakeCoveredIds).size).toBe(180);
+    expect(wakeCoveredIds[0]).toBe(sortedBlockedIds[0]);
+    expect(wakeCoveredIds[179]).toBe(sortedBlockedIds[sortedBlockedIds.length - 1]);
+
+    // Also attach an active wake to the `external_wait` blocked row (`issue_number = 1`)
+    // to prove deferred external-wait description lookup still classifies wake-covered
+    // external-wait tasks identically to `svc.list({ attention: "blocked" })`.
+    const externalBlockedRows = await db.execute<{ id: string }>(sql`
+      SELECT id::text AS id FROM ${issues}
+      WHERE company_id = ${companyId}::uuid AND issue_number = 1
+    `);
+    const externalBlockedId = Array.from(externalBlockedRows)[0]!.id;
+
+    await db.execute(sql`
+      INSERT INTO ${agentWakeupRequests} (id, company_id, agent_id, source, status, payload)
+      SELECT
+        gen_random_uuid(),
+        ${companyId}::uuid,
+        ${agentId}::uuid,
+        'assignment',
+        'deferred_issue_execution',
+        jsonb_build_object('issueId', u.issue_id, 'blob', ${toastBlob36k}::text)
+      FROM unnest(${sql.param([...wakeCoveredIds, externalBlockedId])}::text[]) AS u(issue_id)
+    `);
+    await db.execute(sql`
+      INSERT INTO ${agentWakeupRequests} (id, company_id, agent_id, source, status, payload)
+      SELECT
+        gen_random_uuid(),
+        ${companyId}::uuid,
+        ${agentId}::uuid,
+        'assignment',
+        CASE WHEN g <= 120 THEN 'deferred_issue_execution' ELSE 'completed' END,
+        jsonb_build_object('issueId', gen_random_uuid()::text, 'blob', ${toastBlob36k}::text)
+      FROM generate_series(1, 500) AS g
+    `);
+
+    const liveRunId = randomUUID();
+    const liveRunCoveredTodoRows = await db.execute<{ id: string }>(sql`
+      SELECT id::text AS id FROM ${issues}
+      WHERE company_id = ${companyId}::uuid AND status = 'todo' AND assignee_agent_id IS NOT NULL
+      ORDER BY issue_number ASC LIMIT 3
+    `);
+    const todoIds = Array.from(liveRunCoveredTodoRows).map((r) => r.id);
+    await db.insert(heartbeatRuns).values({
+      id: liveRunId,
+      companyId,
+      agentId,
+      scopeKind: "issue",
+      nativeIssueId: todoIds[0]!,
+      status: "running",
+      contextSnapshot: { blob: toastBlob36k },
+    });
+
+    // Seed handoff rows: todoIds[0] required BUT covered by liveRunId; todoIds[1] required (missing_disposition);
+    // todoIds[2] required then resolved (not blocked). Plus 1,500 non-handoff activity rows with 12KB details.
+    const tEarly = new Date("2026-06-01T10:00:00.000Z");
+    const tLate = new Date("2026-06-01T10:05:00.000Z");
+    await db.insert(activityLog).values([
+      {
+        id: randomUUID(),
+        companyId,
+        actorType: "agent",
+        actorId: agentId,
+        action: "issue.successful_run_handoff_required",
+        entityType: "issue",
+        entityId: todoIds[0]!,
+        details: { blob: toastState12k },
+        createdAt: tEarly,
+      },
+      {
+        id: randomUUID(),
+        companyId,
+        actorType: "agent",
+        actorId: agentId,
+        action: "issue.successful_run_handoff_required",
+        entityType: "issue",
+        entityId: todoIds[1]!,
+        details: { blob: toastState12k },
+        createdAt: tEarly,
+      },
+      {
+        id: randomUUID(),
+        companyId,
+        actorType: "agent",
+        actorId: agentId,
+        action: "issue.successful_run_handoff_required",
+        entityType: "issue",
+        entityId: todoIds[2]!,
+        details: { blob: toastState12k },
+        createdAt: tEarly,
+      },
+      {
+        id: randomUUID(),
+        companyId,
+        actorType: "agent",
+        actorId: agentId,
+        action: "issue.successful_run_handoff_resolved",
+        entityType: "issue",
+        entityId: todoIds[2]!,
+        details: { blob: toastState12k },
+        createdAt: tLate,
+      },
+    ]);
+    await db.execute(sql`
+      INSERT INTO ${activityLog} (id, company_id, actor_type, actor_id, action, entity_type, entity_id, details)
+      SELECT
+        gen_random_uuid(),
+        ${companyId}::uuid,
+        'agent',
+        ${agentId}::text,
+        'issue.updated',
+        'issue',
+        ${todoIds[1]!}::text,
+        jsonb_build_object('blob', ${toastState12k}::text, 'seq', g)
+      FROM generate_series(1, 1500) AS g
+    `);
+
+    // Dedicated single-connection client so every measured query and `pg_stat_force_next_flush()`
+    // execute on the exact same backend connection (without VACUUM, matching live dirty pages).
+    const singleConnDb = createDb(externalUrl ?? tempDb!.connectionString, { maxConnections: 1 });
+    try {
+      await singleConnDb.$client.unsafe("ANALYZE issues, issue_relations, agent_wakeup_requests, heartbeat_runs, activity_log");
+      const queries: RecordedQuery[] = [];
+      const recordedSingleDb = drizzle(singleConnDb.$client, {
+        schema: singleConnDb._.fullSchema,
+        logger: {
+          logQuery: (query, params) => {
+            queries.push({ query, params });
+          },
+        },
+      }) as unknown as Db;
+      const singleSvc = issueService(recordedSingleDb);
+
+      const readToastBlocks = async (relname: string) => {
+        await singleConnDb.$client.unsafe("SELECT pg_stat_force_next_flush()");
+        await singleConnDb.$client.unsafe("SELECT pg_stat_clear_snapshot()");
+        const rows = (await singleConnDb.$client.unsafe(
+          `SELECT coalesce(sum(toast_blks_read + toast_blks_hit), 0)::int AS blocks
+           FROM pg_statio_user_tables WHERE relname = $1`,
+          [relname],
+        )) as Array<{ blocks: number }>;
+        return rows[0]?.blocks ?? 0;
+      };
+
+      const issuesToastBefore = await readToastBlocks("issues");
+      const wakeToastBefore = await readToastBlocks("agent_wakeup_requests");
+      const runsToastBefore = await readToastBlocks("heartbeat_runs");
+      const activityToastBefore = await readToastBlocks("activity_log");
+      const recordedPhases: string[] = [];
+
+      const blockedCount = await singleSvc.count(
+        companyId,
+        {
+          attention: "blocked",
+          includeBlockedBy: true,
+          includeBlockedInboxAttention: true,
+        },
+        {
+          timePhase: async (phase, read) => {
+            recordedPhases.push(phase);
+            return read();
+          },
+        },
+      );
+
+      const issuesToastDelta = (await readToastBlocks("issues")) - issuesToastBefore;
+      const wakeToastDelta = (await readToastBlocks("agent_wakeup_requests")) - wakeToastBefore;
+      const runsToastDelta = (await readToastBlocks("heartbeat_runs")) - runsToastBefore;
+      const activityToastDelta = (await readToastBlocks("activity_log")) - activityToastBefore;
+
+      // Expected blocked count:
+      // - 1,600 seeded blocked tasks minus 180 covered by spread-out active wakes = 1,420
+      //   (including external_wait g=1 EVEN though g=1 also has an active wake!)
+      // - + 1 chainedBlockedId (blocked_by_unassigned_issue)
+      // - + 1 todoIds[1] (missing_disposition; todoIds[0] is covered by liveRunId, todoIds[2] is resolved)
+      // Total = 1,422, matching full `svc.list({ attention: "blocked" })`!
+      expect(blockedCount).toBe(1_422);
+      expect(recordedPhases).toEqual(["candidates", "liveness", "blocker_attention"]);
+      // Only the 181 wake-covered unmonitored blocked rows inspect `description` for `'external'`
+      // (~362 TOAST blocks vs > 8,400 TOAST blocks when scanning all 2,800 issues' descriptions & execution_state).
+      expect(issuesToastDelta).toBeLessThan(500);
+      expect(wakeToastDelta).toBe(0);
+      expect(runsToastDelta).toBe(0);
+      expect(activityToastDelta).toBe(0);
+      expect(queries.length).toBeLessThanOrEqual(16);
+
+      const maxBindParams = Math.max(0, ...queries.map((q) => q.params.length));
+      expect(maxBindParams).toBeLessThanOrEqual(10);
+
+      // Verify `activity_log_company_issue_handoff_idx` and `agent_wakeup_requests_company_active_issue_idx`
+      // are selected under both `auto` and `SET LOCAL plan_cache_mode = force_generic_plan`.
+      const handoffQuery = queries.find((q) => q.query.includes("issue.successful_run_handoff_required"));
+      const wakeQuery = queries.find((q) => q.query.includes("_blocked_inbox_active_wakes"));
+      expect(handoffQuery).toBeDefined();
+      expect(wakeQuery).toBeDefined();
+
+      for (const mode of ["auto", "force_generic_plan"] as const) {
+        const handoffPlanJson = await singleConnDb.$client.begin(async (tx) => {
+          await tx.unsafe(`SET LOCAL plan_cache_mode = ${mode}`);
+          if (mode === "force_generic_plan") {
+            for (let i = 0; i < 6; i++) {
+              await tx.unsafe(`EXPLAIN ${handoffQuery!.query}`, handoffQuery!.params as never[]);
+            }
+          }
+          const rows = (await tx.unsafe(
+            `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${handoffQuery!.query}`,
+            handoffQuery!.params as never[],
+          )) as Array<{ "QUERY PLAN": unknown }>;
+          return JSON.stringify(rows[0]?.["QUERY PLAN"]);
+        });
+        expect(handoffPlanJson).toContain("activity_log_company_issue_handoff_idx");
+
+        const wakePlanRows = await singleConnDb.$client.begin(async (tx) => {
+          await tx.unsafe(`SET LOCAL plan_cache_mode = ${mode}`);
+          return (await tx.unsafe(
+            `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${wakeQuery!.query}`,
+            wakeQuery!.params as never[],
+          )) as Array<{ "QUERY PLAN": Array<{ Plan?: Record<string, unknown> }> }>;
+        });
+        const wakePlan = wakePlanRows[0]?.["QUERY PLAN"]?.[0]?.Plan ?? {};
+        const wakeBuffers =
+          Number(wakePlan["Shared Hit Blocks"] ?? 0) + Number(wakePlan["Shared Read Blocks"] ?? 0);
+        expect(JSON.stringify(wakePlan)).toContain("agent_wakeup_requests_company_active_issue_idx");
+        expect(wakeBuffers).toBeLessThan(600);
+      }
+
+      // Verify full parity with `list({ attention: "blocked" })` and redacted external-wait search (`q`).
+      const fullList = await singleSvc.list(companyId, { attention: "blocked" });
+      expect(fullList).toHaveLength(blockedCount);
+      expect(await singleSvc.count(companyId, { attention: "blocked", q: "SecretVendorToken" })).toBe(0);
+      expect(await singleSvc.count(companyId, { attention: "blocked", q: "BIP-9001" })).toBe(1);
+    } finally {
+      await singleConnDb.$client.end({ timeout: 1 });
     }
   });
 });
