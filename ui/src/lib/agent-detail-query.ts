@@ -557,8 +557,8 @@ export function fetchAgentDetailWithAliases(
   ): Promise<AgentDetail> => {
     let tracked!: Promise<AgentDetail>;
     const request = baseRequest.then((data) => {
-      const isLatest = inFlightMap.get(key) === tracked;
-      if (!isLatest || !isQueryOwnerCurrent(queryClient, owner)) {
+      const superseded = matchedPending && pendingSlugInvalidationGen.get(queryClient)?.get(agentRef) !== matchedPending;
+      if (superseded || inFlightMap.get(key) !== tracked || !isQueryOwnerCurrent(queryClient, owner)) {
         return data;
       }
       registerAgentSlugAlias(queryClient, data, companyId);
