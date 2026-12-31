@@ -2653,6 +2653,46 @@ describe("TaskChatThread runtime transcript selection", () => {
     expect(onCancelRun).toHaveBeenCalledOnce();
   });
 
+  it.each([
+    { runtimeMode: "native" as const, adapterType: "paperclip_runner" },
+    { runtimeMode: "legacy" as const, adapterType: "" },
+  ])("removes Muse pickup advice when the $runtimeMode offer closes and keeps Stop available", async ({ runtimeMode, adapterType }) => {
+    const run = { ...nativeRunningRun(), runtimeMode, adapterType };
+    const muse = museRunnerAgent(run.agentId);
+    const onCancelRun = vi.fn(async () => {});
+    const show = (cause: string | null, label: string) => renderThread({
+      comments: [], onAdd: async () => {}, onCancelRun, conversationMode: true, issueStatus: "in_progress",
+      agentMap: new Map([[muse.id, muse]]), activeRun: { ...run, execution: {
+        phase: "waiting_for_provider", label, cause, canStop: true,
+        lastConfirmedActivityAt: run.startedAt, retryAt: null, attempt: 1, maxAttempts: 3, recoveryOwner: null,
+        nextAction: null, permittedActions: [], predecessorRunId: null, successorRunId: null,
+      } },
+    });
+    const advice = () => container.querySelectorAll('a[href="https://muse.ai"], a[href="/agents/my-muse/runtime"]');
+    vi.useFakeTimers();
+    try {
+      const start = Date.parse(run.startedAt);
+      vi.setSystemTime(start + 341_000);
+      show(null, "Waiting for Muse");
+      expect(container.textContent).toContain("Waiting for Muse");
+      expect(advice()).toHaveLength(2);
+      vi.setSystemTime(start + 599_999);
+      show("muse_receiver_wait", "No recent Muse detector check");
+      expect(container.textContent).toContain("No recent Muse detector check");
+      for (const ms of [600_000, 686_000]) {
+        vi.setSystemTime(start + ms);
+        show("muse_offer_expiring", "Waiting for Runner to confirm Muse offer expiry");
+        expect(container.textContent).toContain("Waiting for Runner to confirm Muse offer expiry");
+        expect(container.textContent).not.toMatch(/Working|detector check|request or safety notice/);
+        expect(advice()).toHaveLength(0);
+      }
+      const stop = container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]');
+      expect(stop?.disabled).toBe(false);
+      await act(async () => { stop!.click(); });
+      expect(onCancelRun).toHaveBeenCalledOnce();
+    } finally { vi.useRealTimers(); }
+  });
+
   it("offers Muse connection links for queued personal chats and delayed pickup", async () => {
     const run = nativeRunningRun();
     const muse = museRunnerAgent(run.agentId);

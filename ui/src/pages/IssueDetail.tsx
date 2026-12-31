@@ -3,6 +3,7 @@ import { MessageThreadProvider, useMessageThreadControl } from "@/components/tas
 import { questionAnswerRunIds, runInputCommentIds } from "@/lib/run-input-comments";
 import { isRunUndone, undoableMessageId } from "@/lib/undo-message";
 import { bindTaskViewport } from "@/hooks/task-viewport";
+import { useMobileVisualViewportElement } from "@/hooks/useMobileVisualViewport";
 import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { createUuid } from "@/lib/uuid";
 import { invalidateInteractionRecordViews } from "@/lib/attention-record-views";
@@ -3113,6 +3114,8 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
   const [moreOpen, setMoreOpen] = useState(false);
   const [copied, setCopied] = useState(false);
   const [mobilePropsOpen, setMobilePropsOpen] = useState(false);
+  const [mobileSidePanelElement, setMobileSidePanelElement] = useState<HTMLDivElement | null>(null);
+  useMobileVisualViewportElement(mobileSidePanelElement, isMobile && mobilePropsOpen);
   const [artifactsOpenRequest, setArtifactsOpenRequest] = useState<{
     issueId: string;
     requestId: number;
@@ -9318,8 +9321,10 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
           {/* Mobile properties drawer */}
           {!isEmbeddedPanel ? <Sheet open={mobilePropsOpen} onOpenChange={setMobilePropsOpen}>
             <SheetContent
+              ref={setMobileSidePanelElement}
               side="bottom"
               showCloseButton={false}
+              data-mobile={isMobile ? "true" : undefined}
               onCloseAutoFocus={(event) => {
                 if (pendingFocusDecisionOnSheetCloseRef.current) {
                   pendingFocusDecisionOnSheetCloseRef.current = false;
@@ -9327,7 +9332,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
                   executionStageDecisionNoteRef.current?.focus();
                 }
               }}
-              className="mobile-task-side-panel inset-0 h-dvh max-h-dvh w-full max-w-none gap-0 border-0 p-0 pt-(--sz-safe-top) pb-(--sz-safe-bottom)"
+              className="mobile-task-side-panel inset-x-0 top-0 bottom-auto h-(--mobile-chat-viewport-height) max-h-(--mobile-chat-viewport-height) w-full max-w-none gap-0 border-0 p-0 pt-(--sz-safe-top) pb-(--sz-safe-bottom)"
               data-testid="mobile-task-side-panel"
             >
               <SheetHeader className="sr-only">

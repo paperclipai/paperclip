@@ -499,6 +499,7 @@ describe("durable Dot Runner integration", () => {
         expect(direct.assignmentInstructions).not.toMatch(/read_current_wake_comments|get_task_history/);
         expect(direct).toMatchObject({ tools: core, deferredToolIds: ["call_api", "save_api_response"] });
         expect(direct.toolUsageInstructions).not.toContain("search_tasks");
+        expect(direct.toolUsageInstructions).not.toMatch(/read_task_document|list_task_documents/);
         await db.update(dotRunnerAssignments).set({ projection: { tools: [...tools, { operationId: "search_tasks" }] } })
           .where(eq(dotRunnerAssignments.id, assignment.id));
         const withoutSchema = await read();
@@ -2591,6 +2592,13 @@ describe("durable Dot Runner integration", () => {
           for (const wire of [offered.body.result.content[0].text, JSON.stringify(offered.body.result.structuredContent)]) {
             const instructions = JSON.stringify(work.toolUsageInstructions);
             const current = wire.indexOf('"currentMessage":');
+            const origin = wire.indexOf('"requestOrigin":"paperclip"');
+            const verified = wire.indexOf('"directChatReply":');
+            const authority = wire.indexOf('"assignmentInstructions":');
+            for (const field of [origin, verified, authority]) {
+              expect(field).toBeGreaterThan(0);
+              expect(field).toBeLessThan(current);
+            }
             const completion = wire.indexOf('"completionInstructions":');
             const catalog = wire.indexOf('"tools":');
             const context = wire.indexOf(JSON.stringify(work.text));
@@ -2611,6 +2619,7 @@ describe("durable Dot Runner integration", () => {
           }
           expect(work.toolUsageInstructions).toContain("paperclip_dot_accept");
           expect(work.toolUsageInstructions).toContain("completionInstructions");
+          expect(work.directChatReply).toEqual({ sender: "pairing_operator", destination: "same_paperclip_chat" });
           expect(work.text).not.toContain(taskId);
           await f.db.update(dotRunnerAssignments)
             .set({ projection: { ...assignment.projection, text: work.text.replaceAll(currentQuestion, "[REDACTED]") } })
@@ -2625,6 +2634,8 @@ describe("durable Dot Runner integration", () => {
           expect(work.deferredToolIds).not.toContain("search_tasks");
           expect(work.toolUsageInstructions).toContain("search_tasks");
           expect(work.toolUsageInstructions).toContain("exact identifier");
+          expect(work.toolUsageInstructions).toContain("read_task_document");
+          expect(work.toolUsageInstructions).toContain("list_task_documents");
           expect(work.deferredToolIds).toEqual(expect.arrayContaining(["write_document", "list_agents"]));
           expect(work.toolUsageInstructions).toContain("paperclip_dot_read");
           expect(work.toolUsageInstructions).toContain("same assignmentId");
