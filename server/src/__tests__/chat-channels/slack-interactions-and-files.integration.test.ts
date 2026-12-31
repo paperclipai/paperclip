@@ -4541,7 +4541,7 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
       if (!attachmentRow) throw new Error("Expected attachment metadata");
       await db
         .update(assets)
-        .set({ contentType: "application/x-executable" })
+        .set({ contentType: "not-a-valid-mime" })
         .where(eq(assets.id, attachmentRow.assetId));
       await db
         .update(chatPublications)

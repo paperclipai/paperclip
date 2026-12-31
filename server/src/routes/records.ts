@@ -773,7 +773,9 @@ export function recordRoutes(db: Db, storage?: StorageService) {
       const contentType = normalizeUploadAttachmentContentType({
         contentType: file.mimetype,
         originalFilename: file.originalname,
-        isAllowedContentType,
+        inferCommonExtensions: true,
+        isAllowedContentType: (candidate) =>
+          candidate === SVG_CONTENT_TYPE || isAllowedContentType(candidate),
       });
       if (contentType !== SVG_CONTENT_TYPE && !isAllowedContentType(contentType)) {
         throw unprocessable(`Unsupported file type: ${contentType || "unknown"}`, {
