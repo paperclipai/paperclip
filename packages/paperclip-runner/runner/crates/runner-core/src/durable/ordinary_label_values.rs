@@ -109,7 +109,7 @@ pub(super) fn is_ordinary_list_item(key: &str, key_is_compound: bool, text: &str
     if key == "authorization" || words.next().is_none() {
         return is_ordinary_labelled_value(key, key_is_compound, text);
     }
-    is_plain_link(first) || !looks_generated(first)
+    is_plain_list_word(key, first)
 }
 
 pub(super) fn is_ordinary_quoted_list_item(key: &str, text: &str, quote: char) -> bool {
@@ -120,7 +120,7 @@ pub(super) fn is_ordinary_quoted_list_item(key: &str, text: &str, quote: char) -
                 !item.trim().is_empty()
                     && item
                         .split_whitespace()
-                        .all(|word| !looks_generated(trimmed(word)))
+                        .all(|word| is_plain_list_word(key, trimmed(word)))
             })
 }
 
@@ -256,6 +256,10 @@ fn is_plain_word(word: &str) -> bool {
             .chars()
             .all(|value| value.is_alphabetic() || matches!(value, '\'' | '’'))
         && has_plain_case(word)
+}
+
+fn is_plain_list_word(key: &str, word: &str) -> bool {
+    is_plain_link(word) || is_ordinary_adjacent_value(key, word) || !looks_generated(word)
 }
 
 fn looks_generated(word: &str) -> bool {

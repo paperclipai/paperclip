@@ -42,6 +42,7 @@ fn redaction_keeps_everyday_labels_readable() {
         "How to create an API key:\n1. Open the settings\n2. Click Create",
         "Get your token:\n- Open the settings",
         "Get your token:\n- \"Settings\" page\n- don't share it",
+        "Token:\n- rate-limiting applies per user\n- input/output counts differ",
         "Authorization:\n- required for every guest",
         "Token — input/output counts, and token input/output limits.",
         "Plan token rate-limiting for the API.",
