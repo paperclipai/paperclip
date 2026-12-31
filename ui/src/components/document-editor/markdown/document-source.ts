@@ -97,6 +97,7 @@ export class DocumentSource {
     const page = doc.attrs.page as PageSettings | null;
     if (samePage(page, this.page)) {
       if (this.blocks.length > 0 || first) output += this.markdown.slice(this.contentEnd);
+      else if (this.markdown.trim()) output += `\n\n${this.markdown.trimStart()}`;
     } else {
       const comment = formatPageComment(page);
       const ending = this.markdown.endsWith("\n") ? "\n" : "";

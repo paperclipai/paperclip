@@ -428,6 +428,26 @@ describe("TaskDocumentPanel", () => {
     expect(editorValue()).toBe("Accepted text");
   });
 
+  it("keeps an accepted change when someone types on the same line during the save", async () => {
+    let finish = (_saved: IssueDocument) => {};
+    mockIssuesApi.upsertDocument.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    renderPanel();
+    await flushTicks();
+    await click("accept");
+    await type("Typed during the save");
+    serverDoc = { ...remoteDoc, body: "Accepted text" };
+    await act(async () => finish(serverDoc));
+    await flushTicks();
+    const hasBanner = () => container.querySelector('[data-testid="document-edit-conflict-banner"]') !== null;
+    expect(hasBanner()).toBe(true);
+
+    mockIssuesApi.upsertDocument.mockRejectedValueOnce(new ApiError("Document changed", 409, null));
+    await save();
+    expect(mockIssuesApi.upsertDocument).toHaveBeenLastCalledWith(...savedCall("Typed during the save", "rev-2"));
+    expect(hasBanner()).toBe(true);
+    expect(editorValue()).toBe("Typed during the save");
+  });
+
   it("never applies accepted suggestions over a newer revision", async () => {
     mockIssuesApi.upsertDocument.mockRejectedValueOnce(new ApiError("Document changed", 409, null));
     renderPanel();

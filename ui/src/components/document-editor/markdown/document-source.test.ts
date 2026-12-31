@@ -121,6 +121,14 @@ describe("DocumentSource", () => {
     expect(source.serialize(next)).toBe("a\n\nhello");
   });
 
+  it("keeps page settings when someone writes the first text", () => {
+    const page = "<!-- page: width=wide -->\n";
+    const source = new DocumentSource(schema, page);
+    expect(source.serialize(source.doc)).toBe(page);
+    const next = source.doc.copy(Fragment.from(schema.nodes.paragraph!.create(null, schema.text("hello"))));
+    expect(source.serialize(next)).toBe(`hello\n\n${page}`);
+  });
+
   it("writes page settings at the end and removes them again", () => {
     const source = new DocumentSource(schema, "# A\n\ntext\n");
     const wide = source.doc.type.create({ page: { headingFont: "serif", bodyFont: "sans", wide: true } }, source.doc.content);

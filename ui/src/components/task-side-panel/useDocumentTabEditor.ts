@@ -240,13 +240,19 @@ export function useDocumentTabEditor({
       );
     }
     if (local && isMountedRef.current) {
-      const body = local.body === sentFrom ? saved.body : mergeRemoteMarkdown(sentFrom, local.body, saved.body) ?? local.body;
-      const next = { body, baseBody: saved.body, baseRevisionId: saved.latestRevisionId };
-      setDraft(next);
-      if (body !== saved.body) storeDraft(next);
-      setSaveStatus(body === saved.body ? "saved" : "idle");
+      const body = local.body === sentFrom ? saved.body : mergeRemoteMarkdown(sentFrom, local.body, saved.body);
       setSaveError(null);
-      setConflictDoc(null);
+      if (body === null) {
+        storeDraft(local);
+        setSaveStatus("error");
+        setConflictDoc(saved);
+      } else {
+        const next = { body, baseBody: saved.body, baseRevisionId: saved.latestRevisionId };
+        setDraft(next);
+        if (body !== saved.body) storeDraft(next);
+        setSaveStatus(body === saved.body ? "saved" : "idle");
+        setConflictDoc(null);
+      }
     }
     currentDocRef.current = saved;
     queryClient.setQueryData<IssueDocument | null>(documentQueryKey, saved);
