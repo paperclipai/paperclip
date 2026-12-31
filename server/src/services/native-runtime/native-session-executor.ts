@@ -18886,24 +18886,49 @@ async function executePaperclipNativeSessionAttempt(
             ) {
               throw resumeError;
             }
-            const retirement = await retireFinishedPerTurnRunnerdOwner({
-              db: input.db,
-              execution: input.execution,
-              root: scopedRunnerdStateRoot(input.execution),
-              identity: priorIdentity,
-              runnerExecutionTarget: reuseRemoteTarget,
-              currentPluginTaskId: nextDescription.taskId,
-              pluginCheckpointUnavailableConfirmed: true,
-              onLog: input.onLog,
-            });
-            if (!retirement.retired) {
-              throw new Error(`runner_state_identity_mismatch: ${retirement.refused}`);
+            let readStateUnavailable = !resumeError.message.includes(
+              "(reason: predecessor_candidate_missing_session_not_retained)",
+            );
+            if (!readStateUnavailable) {
+              try {
+                await resolvePluginTaskResume(input.db, {
+                  companyId: input.execution.binding.companyId,
+                  leaseId: reuseRemoteTarget.leaseId,
+                  priorIdentity,
+                  inspectCheckpoint: true,
+                  ...(allowSameProviderTask ? { allowSameProviderTask: true } : {}),
+                });
+                readStateUnavailable = true;
+              } catch (inspectError) {
+                if (
+                  inspectError instanceof Error &&
+                  inspectError.message.includes("predecessor_candidate_missing")
+                ) {
+                  readStateUnavailable = true;
+                } else {
+                  throw inspectError;
+                }
+              }
             }
-            priorOwnerRetired = true;
-            retainedTransition = undefined;
-            durableRunnerBinding = null;
-            effectiveRunnerInstanceId = input.runnerInstanceId;
-            await input.db
+            if (readStateUnavailable) {
+              const retirement = await retireFinishedPerTurnRunnerdOwner({
+                db: input.db,
+                execution: input.execution,
+                root: scopedRunnerdStateRoot(input.execution),
+                identity: priorIdentity,
+                runnerExecutionTarget: reuseRemoteTarget,
+                currentPluginTaskId: nextDescription.taskId,
+                pluginCheckpointUnavailableConfirmed: true,
+                onLog: input.onLog,
+              });
+              if (!retirement.retired) {
+                throw new Error(`runner_state_identity_mismatch: ${retirement.refused}`);
+              }
+              priorOwnerRetired = true;
+              retainedTransition = undefined;
+              durableRunnerBinding = null;
+              effectiveRunnerInstanceId = input.runnerInstanceId;
+              await input.db
                 .update(heartbeatRuns)
                 .set({
                   runnerInstanceId: effectiveRunnerInstanceId,
@@ -18916,6 +18941,7 @@ async function executePaperclipNativeSessionAttempt(
                     eq(heartbeatRuns.agentId, input.execution.binding.agentId),
                   ),
                 );
+            }
           }
         }
         runnerdBackend = await createRunnerdBackend({
