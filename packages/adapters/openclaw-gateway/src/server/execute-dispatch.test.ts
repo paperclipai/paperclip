@@ -7,6 +7,7 @@ const websocketState = vi.hoisted(() => ({
   failConnectAttempts: 0,
   failAgentRequests: 0,
   holdAgentRequests: false,
+  waitPayload: null as Record<string, unknown> | null,
   sockets: [] as unknown[],
   events: [] as string[],
   messages: [] as string[],
@@ -52,9 +53,14 @@ vi.mock("ws", async () => {
         return;
       }
       if (request.method === "agent" && websocketState.holdAgentRequests) return;
+      const done = { status: "ok", runId: "remote-run-1", summary: "done" };
       const responsePayload = request.method === "connect"
         ? { protocol: 3 }
-        : { status: "ok", runId: "remote-run-1", summary: "done" };
+        : request.method === "agent.wait"
+          ? websocketState.waitPayload ?? done
+          : websocketState.waitPayload
+            ? { status: "accepted", runId: "remote-run-1" }
+            : done;
       queueMicrotask(() => {
         if (request.method === "agent") {
           for (const data of websocketState.assistantChunks) {
@@ -122,6 +128,7 @@ describe("openclaw_gateway execute dispatch boundary", () => {
     websocketState.failConnectAttempts = 0;
     websocketState.failAgentRequests = 0;
     websocketState.holdAgentRequests = false;
+    websocketState.waitPayload = null;
     websocketState.sockets = [];
     websocketState.events = [];
     websocketState.messages = [];
@@ -269,6 +276,29 @@ describe("openclaw_gateway execute dispatch boundary", () => {
       status: "ok",
     });
     expect(typeof (result.resultJson?.gatewayExecution as Record<string, unknown> | undefined)?.settledAt).toBe("string");
+  });
+
+  it.each([
+    { status: "ok", exitCode: 0, receiptStatus: "ok" },
+    { status: "error", exitCode: 1, receiptStatus: "failed" },
+    { status: "timeout", exitCode: 1, receiptStatus: undefined },
+    { status: undefined, exitCode: 0, receiptStatus: undefined },
+  ])("only attests terminal agent.wait statuses (status=$status)", async ({ status, exitCode, receiptStatus }) => {
+    websocketState.waitPayload = {
+      ...(status === undefined ? {} : { status }),
+      summary: "wait response",
+      gatewayExecution: "reserved result field",
+    };
+
+    const result = await execute(createContext());
+    expect(websocketState.events).toContain("send:agent.wait");
+    expect(result.exitCode).toBe(exitCode);
+    expect(result.resultJson?.summary).toBe("wait response");
+    if (receiptStatus === undefined) {
+      expect(result.resultJson?.gatewayExecution).toBeUndefined();
+    } else {
+      expect(result.resultJson?.gatewayExecution).toMatchObject({ boundary: "settled", status: receiptStatus });
+    }
   });
 
   it("stamps a pre-dispatch receipt when every connection attempt fails before dispatch", async () => {
