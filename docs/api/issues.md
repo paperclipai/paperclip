@@ -128,6 +128,11 @@ GET /api/issues/{issueId}
 
 Returns the issue with `project`, `goal`, and `ancestors` (parent chain with their projects and goals).
 
+Set `includeCommentCount=true` to get `commentCount` on a full issue read or
+with `view=core`. This total includes all posted comments on the issue and
+excludes deleted comments. It is zero when no posted comments remain. The
+response omits `commentCount` by default.
+
 The response also includes:
 
 - `planDocument`: the full text of the issue document with key `plan`, when present
