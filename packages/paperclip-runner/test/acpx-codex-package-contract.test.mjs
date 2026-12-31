@@ -166,6 +166,19 @@ test("the Codex patch keeps MCP tool approvals on the governed permission channe
   );
 });
 
+test("the Codex patch reports a prompt's accumulated usage (codex-acp 2.18.0 backport)", () => {
+  for (const token of [
+    "var PromptTokenUsage = class",
+    "sessionState.promptTokenUsage = new PromptTokenUsage();",
+    "usage: this.buildPromptUsage(sessionState.promptTokenUsage?.usage() ?? null)",
+  ]) {
+    assert.match(
+      codexPatch,
+      new RegExp(token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")),
+    );
+  }
+});
+
 test("the Claude patch removes ambient project and local configuration", () => {
   for (const token of [
     "PAPERCLIP_ACPX_ISOLATED_CONTEXT",
