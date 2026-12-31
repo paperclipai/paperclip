@@ -165,10 +165,10 @@ fn is_ordinary_list_item(key: &str, key_is_compound: bool, text: &str) -> bool {
 }
 
 fn is_ordinary_quoted_list_item(key: &str, key_is_compound: bool, text: &str, quote: char) -> bool {
-    let (line, _) = inspected_line(text);
-    let Some((item, rest)) = line.split_once(quote) else {
+    let Some((item, rest)) = split_closed_quote(text, quote) else {
         return false;
     };
+    let (rest, _) = inspected_line(rest);
     key != "authorization"
         && !is_password(key)
         && !key_is_compound
@@ -223,7 +223,7 @@ fn is_ordinary_quoted_title(key: &str, text: &str, quote: char) -> bool {
     if !is_everyday_label(key) {
         return false;
     }
-    let Some((title, _)) = inspected_prefix(text).split_once(quote) else {
+    let Some((title, _)) = split_closed_quote(text, quote) else {
         return false;
     };
     (title.split_whitespace().nth(1).is_some() || (key == "ticket" && is_reference(title)))
@@ -231,6 +231,16 @@ fn is_ordinary_quoted_title(key: &str, text: &str, quote: char) -> bool {
             .split_whitespace()
             .map(trimmed)
             .all(|word| word.is_empty() || is_short_count(word) || is_everyday_value(key, word))
+}
+
+fn split_closed_quote(text: &str, quote: char) -> Option<(&str, &str)> {
+    let (quoted, rest) = inspected_prefix(text).split_once(quote)?;
+    let quote_closes = rest.chars().next().is_none_or(|next| {
+        next.is_whitespace() || matches!(next, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}')
+    });
+    let later_quotes_are_paired = rest.matches(quote).count() % 2 == 0;
+    (quote_closes && later_quotes_are_paired && !quoted.contains(['\n', '\r']))
+        .then_some((quoted, rest))
 }
 
 fn closing_emphasis_length(text: &str) -> usize {

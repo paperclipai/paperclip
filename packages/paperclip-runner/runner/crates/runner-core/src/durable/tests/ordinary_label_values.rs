@@ -17,6 +17,7 @@ fn redaction_keeps_everyday_labels_readable() {
         "Ticket: https://github.com/paperclipai/paperclip/issues/28374",
         "See ticket https://tracker.example/browse/ENG-12 first.",
         "The ticket \"Fix login page\" is done.",
+        "The ticket \"Fix login page\" and the ticket \"Fix logout page\" are done.",
         "A ticket round-trip costs more.",
         "E-ticket: 25 euros",
         "Cookie: chocolate chip",
@@ -168,6 +169,26 @@ fn redaction_still_hides_credentials_behind_everyday_labels() {
             "set-cookie \"[REDACTED]\" failed",
         ),
         ("token 1234-5678", "token [REDACTED]"),
+        (
+            "ticket \"fix login\"abc123def456\" failed",
+            "ticket \"[REDACTED]\" failed",
+        ),
+        (
+            "ticket \"fix login\" abc123def456\" failed",
+            "ticket \"[REDACTED]\" failed",
+        ),
+        (
+            "ticket \"fix login\"\nabc123def456\" failed",
+            "ticket \"[REDACTED]\" failed",
+        ),
+        (
+            "Ticket:\n- \"Fix login\"abc123def456\" failed",
+            "Ticket:\n- \"[REDACTED]\" failed",
+        ),
+        (
+            "Token:\n- \"Fix\" abc123def456\" failed",
+            "Token:\n- \"[REDACTED]\" failed",
+        ),
     ] {
         let redacted = redact_text(text);
         assert_eq!(redacted, expected, "{text}");
