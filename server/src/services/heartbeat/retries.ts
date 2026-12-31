@@ -1067,7 +1067,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         ...(transientRetryNotBefore
           ? { transientRetryNotBefore: transientRetryNotBefore.toISOString() }
           : {}),
-        ...(transientRecovery?.errorFamily === "provider_quota"
+        ...(transientRecovery?.errorFamily === "provider_quota" && limitRetryAt !== undefined
           ? {
               providerQuotaRetryAttempt: nextQuotaAttempt,
               ...(transientRetryNotBefore
@@ -1459,7 +1459,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
                         transientRetryNotBefore.toISOString(),
                     }
                   : {}),
-                ...(transientRecovery?.errorFamily === "provider_quota"
+                ...(transientRecovery?.errorFamily === "provider_quota" && limitRetryAt !== undefined
                   ? {
                       providerQuotaRetryAttempt: nextQuotaAttempt,
                       ...(transientRetryNotBefore
@@ -1718,7 +1718,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         ...(transientRetryNotBefore
           ? { transientRetryNotBefore: transientRetryNotBefore.toISOString() }
           : {}),
-        ...(transientRecovery?.errorFamily === "provider_quota"
+        ...(transientRecovery?.errorFamily === "provider_quota" && limitRetryAt !== undefined
           ? {
               providerQuotaRetryAttempt: nextQuotaAttempt,
               ...(transientRetryNotBefore
