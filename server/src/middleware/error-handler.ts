@@ -238,7 +238,10 @@ export function errorHandler(
       !Array.isArray(responseDetailsValue)
         ? (responseDetailsValue as Record<string, unknown>)
         : null;
+    recordResponsibleUserDenialFromHttpError(req, responseDetails);
     const responseMessage = sanitizeSecretSensitiveResponse(req, err.message);
+    const refusalMessage =
+      typeof responseMessage === "string" ? responseMessage : err.message;
     // Secret-sensitive routes never log the refusal message: it can echo
     // submitted secret material even after response sanitization.
     if (
@@ -252,7 +255,7 @@ export function errorHandler(
           typeof responseDetails?.code === "string"
             ? responseDetails.code
             : undefined,
-        message: responseMessage,
+        message: refusalMessage,
       });
     }
     if (err.status >= 500) {
