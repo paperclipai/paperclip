@@ -107,7 +107,7 @@ pub(super) fn is_ordinary_labelled_value(
     }
     let first = trimmed(first);
     let guidance = has_more && is_listed(first, GUIDANCE_WORDS);
-    let status = is_listed(first, STATUS_WORDS);
+    let status = is_listed(first, STATUS_WORDS) && (has_more || !is_password(key));
     if key == "authorization" {
         return line_is_complete
             && (guidance || status)
@@ -119,7 +119,9 @@ pub(super) fn is_ordinary_labelled_value(
     guidance
         || status
         || is_amount(key, &words)
-        || (!key_is_compound && is_everyday_value(key, first))
+        || (!key_is_compound
+            && is_everyday_value(key, first)
+            && (key == "ticket" || (has_more && is_plain_word(trimmed(words[1])))))
 }
 
 pub(super) fn is_ordinary_adjacent_value(key: &str, value: &str) -> bool {
