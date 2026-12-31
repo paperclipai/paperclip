@@ -122,6 +122,25 @@
       "liveProof": "protocol-verified: Probed RFC 9728 protected-resource metadata at https://adobe-creativity.adobe.io/.well-known/oauth-protected-resource/mcp (200; mcp_protocol_version=2025-06-18, authorization_servers=https://ims-na1.adobelogin.com), RFC 8414 & OIDC metadata at https://ims-na1.adobelogin.com/.well-known/oauth-authorization-server (200; S256 PKCE, PAR, DCR), and live DCR POST https://ims-na1.adobelogin.com/ims/register with loopback redirect (201 Created, token_endpoint_auth_method=none). Unauthenticated POST/GET to /mcp returns 403, so discoveryUrl is explicitly pinned to the RFC 9728 PRM URL. Interactive Adobe ID browser OAuth sign-in not run in headless automation."
     },
     {
+      "app": "adplug",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "provider-default",
+      "providerDefaultReason": "AdPlug's protected-resource metadata publishes scopes_supported: []. Its authorization server lists only identity scopes and offline_access, and none of them limits ad account access. Access follows the signed-in user's AdPlug team permissions and connected ad accounts.",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Read performance, search terms, keywords, audiences, and settings for connected Google Ads, LinkedIn Ads, Meta Ads, Microsoft Ads, and Reddit Ads accounts (39 read tools). Preview changes without applying them (6 tools, listed as read). Apply changes to campaigns, ads, budgets, and targeting, upload bulk edits, and send conversion events (8 destructive tools).",
+      "evidence": [
+        "https://api.adplug.app/mcp",
+        "https://api.adplug.app/.well-known/oauth-protected-resource/mcp",
+        "https://api.adplug.app/.well-known/oauth-authorization-server",
+        "https://adplug.app/integrations"
+      ],
+      "reviewedAt": "2026-12-29",
+      "liveProof": "not-run",
+      "evidenceLimit": "Public metadata was read on 2026-12-29: the endpoint returned 401 with an RFC 9728 challenge, and both metadata documents returned 200 with a registration endpoint and S256 PKCE. Tool names and risk hints come from AdPlug's server source. Client registration, browser sign-in, tool discovery, tool calls, token refresh, and revocation were not run."
+    },
+    {
       "app": "adspirer",
       "method": "mcp-oauth",
       "auth": "oauth",
