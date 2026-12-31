@@ -77,7 +77,7 @@ const executionProjectionRunsStatement = preparedStatement((db: Db) =>
     .from(heartbeatRuns)
     .where(
       and(
-        eq(heartbeatRuns.companyId, sql.placeholder("companyId")),
+        sql`coalesce(${heartbeatRuns.companyId}, ${heartbeatRuns.companyId}) = ${sql.placeholder("companyId")}::uuid`,
         sql`${heartbeatRuns.id} = any(${sql.placeholder("runIds")}::uuid[])`,
       ),
     )
@@ -90,7 +90,7 @@ const executionProjectionCoordinatorsStatement = preparedStatement((db: Db) =>
     .from(nativeRunFinalizations)
     .where(
       and(
-        eq(nativeRunFinalizations.companyId, sql.placeholder("companyId")),
+        sql`coalesce(${nativeRunFinalizations.companyId}, ${nativeRunFinalizations.companyId}) = ${sql.placeholder("companyId")}::uuid`,
         sql`${nativeRunFinalizations.runId} = any(${sql.placeholder("runIds")}::uuid[])`,
       ),
     )
@@ -173,7 +173,7 @@ export async function executionProjectionsForRuns(
             .from(heartbeatRuns)
             .where(
               and(
-                eq(heartbeatRuns.companyId, companyId),
+                sql`coalesce(${heartbeatRuns.companyId}, ${heartbeatRuns.companyId}) = ${companyId}::uuid`,
                 inUuidArray(heartbeatRuns.id, uniqueRunIds),
               ),
             ));
@@ -261,7 +261,7 @@ export async function executionProjectionsForRuns(
               .from(nativeRunFinalizations)
               .where(
                 and(
-                  eq(nativeRunFinalizations.companyId, companyId),
+                  sql`coalesce(${nativeRunFinalizations.companyId}, ${nativeRunFinalizations.companyId}) = ${companyId}::uuid`,
                   inUuidArray(nativeRunFinalizations.runId, coordinatorTargetRunIds),
                 ),
               ))

@@ -20,7 +20,15 @@ import { contextCompactionService } from "../services/context-compaction.js";
 import { canActorReadHeartbeatRun } from "../services/heartbeat-run-privacy.js";
 import { withoutGoogleActivityDetailsForSupportSession, withoutGoogleRunContentForSupportSession } from "../services/cloud-support-session.js";
 import { issueReadSqlCondition } from "../services/authorization.js";
+import { createIssueRunsTiming, type IssueRunsView } from "../services/issue-runs-timing.js";
 import { skillAccessService } from "../services/skill-access.js";
+
+function appendServerTimingHeader(res: import("express").Response, entry: string) {
+  if (res.headersSent) return;
+  const existing = res.getHeader("Server-Timing");
+  const values = existing === undefined ? [] : Array.isArray(existing) ? existing : [String(existing)];
+  res.setHeader("Server-Timing", [...values, entry].join(", "));
+}
 
 /** Max rows a single CSV export will stream (guards against runaway exports). */
 const AUDIT_CSV_EXPORT_MAX_ROWS = 10_000;
@@ -451,30 +459,81 @@ export function activityRoutes(db: Db) {
 
   router.get("/issues/:id/runs", async (req, res) => {
     const rawId = req.params.id as string;
-    const issue = await getAccessibleResource(req, res, resolveIssueReadAccessContextByRef(rawId), "Issue not found");
-    if (!issue) return;
-    if (!(await assertIssueReadAllowed(req, res, issue))) return;
-    const viewerUserId = req.actor.type === "board" ? getActorInfo(req).actorId : null;
-    if (req.query.runIds !== undefined) {
-      const parsed = z.array(z.string().uuid()).min(1).max(100).safeParse(
-        typeof req.query.runIds === "string" ? req.query.runIds.split(",") : null,
-      );
-      if (!parsed.success) throw badRequest("runIds must contain 1 to 100 UUIDs");
-      const selected = await svc.runsForIssue(
+    const view: IssueRunsView =
+      req.query.runIds !== undefined
+        ? "selected"
+        : req.query.view === "recent"
+          ? "recent"
+          : "all";
+    const timing = createIssueRunsTiming({ "issue_runs.view": view });
+
+    await timing.run(async () => {
+      const issue = await timing.time("access", async () => {
+        const found = await getAccessibleResource(req, res, resolveIssueReadAccessContextByRef(rawId), "Issue not found");
+        if (!found) return null;
+        if (!(await assertIssueReadAllowed(req, res, found))) return null;
+        return found;
+      });
+      if (!issue) return;
+
+      const hasConversationField = "conversationAgentId" in issue;
+      const isConversation = hasConversationField
+        ? Boolean((issue as { conversationAgentId?: string | null }).conversationAgentId)
+        : undefined;
+      if (isConversation !== undefined) {
+        timing.setAttributes({ "issue_runs.is_conversation": isConversation });
+      }
+      const conversationIssueIds = hasConversationField
+        ? new Set(isConversation ? [issue.id] : [])
+        : undefined;
+      const viewerUserId = req.actor.type === "board" ? getActorInfo(req).actorId : null;
+
+      if (view === "selected") {
+        const parsed = z.array(z.string().uuid()).min(1).max(100).safeParse(
+          typeof req.query.runIds === "string" ? req.query.runIds.split(",") : null,
+        );
+        if (!parsed.success) throw badRequest("runIds must contain 1 to 100 UUIDs");
+        const selected = await svc.runsForIssue(
+          issue.companyId,
+          issue.id,
+          viewerUserId,
+          undefined,
+          parsed.data,
+          { skipLivenessBackfill: true, conversationIssueIds, timing },
+        );
+        const redacted = await timing.time("redact", () =>
+          withoutGoogleRunContentForSupportSession(db, req.actor, issue.companyId, selected, (run) => run.runId),
+        );
+        timing.setAttributes({ "issue_runs.count": redacted.length });
+        appendServerTimingHeader(res, timing.header());
+        res.json(redacted);
+        return;
+      }
+
+      const result = await svc.runsForIssue(
         issue.companyId,
         issue.id,
         viewerUserId,
+        view === "recent" ? 2 : undefined,
         undefined,
-        parsed.data,
-        { skipLivenessBackfill: true },
+        {
+          skipLivenessBackfill: true,
+          conversationIssueIds,
+          timing,
+        },
       );
-      res.json(await withoutGoogleRunContentForSupportSession(db, req.actor, issue.companyId, selected, run => run.runId));
-      return;
-    }
-    const result = await (req.query.view === "recent"
-      ? svc.runsForIssue(issue.companyId, issue.id, viewerUserId, 2, undefined, { skipLivenessBackfill: true })
-      : svc.runsForIssue(issue.companyId, issue.id, viewerUserId));
-    res.json(await withoutGoogleRunContentForSupportSession(db, req.actor, issue.companyId, result, run => run.runId));
+      const redacted = await timing.time("redact", () =>
+        withoutGoogleRunContentForSupportSession(db, req.actor, issue.companyId, result, (run) => run.runId),
+      );
+      timing.setAttributes({ "issue_runs.count": redacted.length });
+      if (view === "all") {
+        res.once("finish", () => {
+          svc.scheduleRunLivenessBackfill(issue.companyId, issue.id);
+        });
+      }
+      appendServerTimingHeader(res, timing.header());
+      res.json(redacted);
+    });
   });
 
   router.get("/issues/:id/context-usage", async (req, res) => {
