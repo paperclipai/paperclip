@@ -1255,23 +1255,27 @@ class OpenCodeHarnessSession implements HarnessSession {
       ? { code: "opencode_empty_response_correction", message: "Requesting one final response after an empty OpenCode completion." }
       : { code: "opencode_empty_response_text_correction", message: "Requesting a plain-text final answer after the correction also came back empty." }, { turnId });
     this.#armEmptyResponseAckTimer(turnId, "OpenCode did not start its requested final response.");
-    const opening = this.#discardedToolDebate
+    // A textual call after a successful write can be a missing follow-up
+    // (such as requesting review). Neither correction should skip that step.
+    const missingCall = this.#lastToolCallMarkupSourceSeq > Math.max(this.#turnStartSourceSeq, this.#lastNonTerminalToolSourceSeq);
+    const opening = missingCall
+      ? "Your previous response wrote a tool call as plain text, so the tool did not run. Before answering, check actual tool results. If a required action is still missing, use the tool-calling interface for it now and wait for its result. Never write calls as text or claim an unconfirmed action succeeded."
+      : this.#discardedToolDebate
       ? "Keep tool-call deliberation private. State the confirmed result or explain the blocker in plain language."
       : this.#turnHitOutputLimit(turnId)
       ? "Your previous response reached the output limit and was discarded as incomplete."
-      : this.#lastToolCallMarkupSourceSeq > this.#turnStartSourceSeq
-        ? "Your previous response wrote a tool call as plain text, so the tool did not run. Call tools only through the tool-calling interface, never as text."
         : this.#lastControlTokenReplySourceSeq > this.#turnStartSourceSeq
           ? "Your previous response contained raw model control tokens instead of an answer, so it was discarded."
           : "Your response ended without a user-visible final answer or an accepted completion report.";
     // Never ask for a completion call that this session does not offer.
     const [call, blockedCall] = this.#completionTools;
     const submit = `submit ${call}${blockedCall ? ` (or ${blockedCall} when blocked)` : ""} with the current completion contract`;
+    const retryContext = missingCall ? `${opening} If no further work is needed:` : "Your last response was empty again.";
     const prompt = !call
       ? `${opening} Answer this same request again in plain text only. Do not repeat completed actions.`
       : attempt === 1
       ? `${opening} Continue this same request from the work already done. Give the user a concise final answer and ${submit}. Do not repeat completed actions.`
-      : `Your last response was empty again. Start this response with a short plain-text final answer for the user that says what you did and what, if anything, is left. After that text, ${submit}. Do not repeat completed actions.`;
+      : `${retryContext} Start this response with a short plain-text final answer for the user that says what you did and what, if anything, is left. After that text, ${submit}. Do not repeat completed actions.`;
     void this.#submitPrompt(prompt, "disabled")
       .catch(() => this.#failEmptyResponse(turnId, "OpenCode could not request a final response after an empty completion."));
   }

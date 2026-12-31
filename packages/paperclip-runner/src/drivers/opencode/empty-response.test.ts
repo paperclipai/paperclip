@@ -5,7 +5,7 @@ import { expect, it, vi } from "vitest";
 import { OpenCodeServerDriver } from "./opencode-server-driver.js";
 import type { PrpEvent } from "../../protocol/replay-contract.js";
 
-it.each(["reply", "reply-no-completion-tools", "reply-no-finish", "reply-tool-finish", "two-turn-idle", "slow-native-tool", "idle-stall", "tool-idle-stall", "empty-again", "request-fails", "normal", "foreign-idle", "queued-tool", "reasoning-echo", "reasoning-echo-text-first", "reasoning-echo-reasoning-after", "reasoning-echo-correction-matches", "tool-call-markup", "closing-markup", "control-token-reply", "control-token-trailing", "tool-work-text", "tool-work-empty", "tool-work-text-finish-markup", "tool-work-text-finish-markup-control", "tool-work-text-work-markup", "tool-work-text-mixed-markup", "tool-work-first-correction-finish-markup", "single-correction-finish-markup", "single-correction-work-markup", "finish-markup-first-reply", "stale-tool-work"] as const)("handles an empty OpenCode response: %s", async mode => {
+it.each(["reply", "reply-no-completion-tools", "reply-no-finish", "reply-tool-finish", "two-turn-idle", "slow-native-tool", "idle-stall", "tool-idle-stall", "empty-again", "request-fails", "normal", "foreign-idle", "queued-tool", "reasoning-echo", "reasoning-echo-text-first", "reasoning-echo-reasoning-after", "reasoning-echo-correction-matches", "tool-call-markup", "closing-markup", "control-token-reply", "control-token-trailing", "tool-work-text", "tool-work-empty", "tool-work-text-finish-markup", "tool-work-text-finish-markup-control", "tool-work-text-review-markup", "tool-work-text-work-markup", "tool-work-text-mixed-markup", "tool-work-first-correction-finish-markup", "single-correction-finish-markup", "single-correction-work-markup", "finish-markup-first-reply", "stale-tool-work"] as const)("handles an empty OpenCode response: %s", async mode => {
   const root = await mkdtemp(join(tmpdir(), "opencode-empty-response-"));
   const command = join(root, "fake-opencode.mjs");
   await copyFile(resolve("test/fixtures/fake-opencode-server.mjs"), command);
@@ -30,8 +30,9 @@ it.each(["reply", "reply-no-completion-tools", "reply-no-finish", "reply-tool-fi
   // A work call in DeepSeek's call-token form names no tool the runner can
   // read, so a readable completion call after it cannot vouch for the reply.
   const unreadableWorkThenFinish = `\n\n<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>bash\n${recordedMarkup.trimStart()}`;
-  const textFirstMarkup = mode === "tool-work-text-work-markup" || mode === "single-correction-work-markup" ? recordedWorkMarkup : mode === "tool-work-text-mixed-markup" ? unreadableWorkThenFinish : recordedMarkup;
-  const leakedText = mode === "closing-markup" ? recordedClosingMarkup : mode === "control-token-reply" ? recordedControlTokenReply : recordedMarkup;
+  const reviewMarkup = recordedMarkup.replace("paperclip_paperclip_finish", "paperclip_request_human_input");
+  const textFirstMarkup = mode === "tool-work-text-review-markup" ? reviewMarkup : mode === "tool-work-text-work-markup" || mode === "single-correction-work-markup" ? recordedWorkMarkup : mode === "tool-work-text-mixed-markup" ? unreadableWorkThenFinish : recordedMarkup;
+  const leakedText = mode === "tool-work-text-review-markup" ? reviewMarkup : mode === "closing-markup" ? recordedClosingMarkup : mode === "control-token-reply" ? recordedControlTokenReply : recordedMarkup;
   let toolTimer: ReturnType<typeof setTimeout> | undefined;
   let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
   let streamOpened!: () => void;
@@ -120,7 +121,7 @@ it.each(["reply", "reply-no-completion-tools", "reply-no-finish", "reply-tool-fi
             emit({ type: "session.status", properties: { sessionID, status: { type: "idle" } } });
             return;
           }
-          if (["tool-call-markup", "closing-markup", "control-token-reply", "single-correction-finish-markup"].includes(mode) && number === 1) {
+          if ((mode === "tool-work-text-review-markup" && number <= 2) || ["tool-call-markup", "closing-markup", "control-token-reply", "single-correction-finish-markup"].includes(mode) && number === 1) {
             const leaked = { id: "part-1-text", messageID, sessionID, type: "text", text: "", time: { start: 1 } };
             emit({ type: "message.part.updated", properties: { sessionID, part: leaked } });
             for (const delta of [leakedText.slice(0, 4), leakedText.slice(4, 9), leakedText.slice(9)])
@@ -182,6 +183,13 @@ it.each(["reply", "reply-no-completion-tools", "reply-no-finish", "reply-tool-fi
     if (prompts.length > 1) expect(JSON.stringify(prompts[1]!.parts).includes("paperclip_finish")).toBe(mode !== "reply-no-completion-tools");
     if (prompts.length === 3) {
       expect(prompts[2]).toMatchObject({ providerID: prompts[0]!.providerID, modelID: prompts[0]!.modelID, system: prompts[0]!.system, variant: "paperclip-no-reasoning" });
+      if (mode === "tool-work-text-review-markup") {
+        for (const prompt of prompts.slice(1)) {
+          expect(JSON.stringify(prompt.parts)).toContain("the tool did not run");
+          expect(JSON.stringify(prompt.parts)).toContain("Before answering");
+          expect(JSON.stringify(prompt.parts)).toContain("wait for its result");
+        }
+      }
       // Text first, so a chat reply survives a dropped call; then the
       // completion call that an execution task needs to settle.
       expect(JSON.stringify(prompts[2]!.parts)).toContain("Start this response with a short plain-text final answer");
@@ -202,7 +210,7 @@ it.each(["reply", "reply-no-completion-tools", "reply-no-finish", "reply-tool-fi
       const discarded = events.some(event => event.eventType === "harness.diagnostic" && event.payload.code === "opencode_tool_call_markup_discarded");
       expect(discarded).toBe(!keepsAnswer || mode === "single-correction-finish-markup");
     }
-    if (["tool-work-empty", "tool-work-text-work-markup", "tool-work-text-mixed-markup"].includes(mode)) expect(events.at(-1)?.payload).toMatchObject({ error: { code: "opencode_empty_response",
+    if (["tool-work-empty", "tool-work-text-review-markup", "tool-work-text-work-markup", "tool-work-text-mixed-markup"].includes(mode)) expect(events.at(-1)?.payload).toMatchObject({ error: { code: "opencode_empty_response",
       message: "OpenCode ended without a final answer or accepted completion report after two corrections." } });
     if (mode === "single-correction-work-markup") expect(events.at(-1)?.payload).toMatchObject({ error: { code: "opencode_empty_response",
       message: "OpenCode ended without a final answer or accepted completion report after one correction." } });
