@@ -120,6 +120,13 @@ belongs to one binding generation and only authorizes dispatch. Runner still
 enforces checkout, approval, budget, tool and completion rules. A queued
 message, an offered assignment and a saved reply are distinct states.
 
+During a controller restart, **Reconnecting** means Paperclip is checking
+the original assignment. Dot, Claude Duet and Grok can receive `pending`
+with phase `reconnecting` on a read or operation status check. Wait five
+seconds and repeat only that check with the same IDs. Never accept again
+or repeat a write in response to this signal. Stop, loss of access or an
+expired assignment ends the retry.
+
 When a decision blocks a task, Duet can save a question or human review
 using `request_human_input` with `continuationPolicy: wake_assignee`.
 Omit `resolverPolicy` for questions and set it to `human_only` for reviews.
