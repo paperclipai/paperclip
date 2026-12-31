@@ -124,7 +124,16 @@ describe("company routes", () => {
     expect(toCompanyRelativePath("/PAP/audit")).toBe("/audit");
   });
 
-  it("treats /records and nested slash-path database routes as board routes that need a company prefix", () => {
+  it("treats /databases and legacy /records nested slash-path database routes as board routes that need a company prefix", () => {
+    expect(isBoardPathWithoutPrefix("/databases")).toBe(true);
+    expect(isBoardPathWithoutPrefix("/databases/aeo/competitors")).toBe(true);
+    expect(isBoardPathWithoutPrefix("/databases/item/rec-1")).toBe(true);
+    expect(extractCompanyPrefixFromPath("/databases/aeo/competitors")).toBeNull();
+    expect(applyCompanyPrefix("/databases", "PAP")).toBe("/PAP/databases");
+    expect(applyCompanyPrefix("/databases/aeo/competitors", "PAP")).toBe("/PAP/databases/aeo/competitors");
+    expect(applyCompanyPrefix("/databases/item/rec-1", "PAP")).toBe("/PAP/databases/item/rec-1");
+    expect(toCompanyRelativePath("/PAP/databases/aeo/competitors")).toBe("/databases/aeo/competitors");
+
     expect(isBoardPathWithoutPrefix("/records")).toBe(true);
     expect(isBoardPathWithoutPrefix("/records/aeo/competitors")).toBe(true);
     expect(isBoardPathWithoutPrefix("/records/item/rec-1")).toBe(true);

@@ -2353,7 +2353,7 @@ function buildInitialStore(options: RecordsFixtureSeedOptions) {
 
 /**
  * Shared route host rendering the real production Record Databases pages
- * across both company-prefixed (`/PAP/records/*`) and unprefixed (`/records/*`) routes.
+ * across both company-prefixed (`/PAP/databases/*`) and unprefixed (`/databases/*`) routes.
  */
 export function RecordsStorybookHost() {
   const databasesEl = createElement(RecordDatabases);
@@ -2369,10 +2369,16 @@ export function RecordsStorybookHost() {
       createElement(
         Route,
         { path: "/:companyPrefix" },
+        createElement(Route, { path: "databases", element: databasesEl }),
+        createElement(Route, { path: "databases/item/:recordId", element: detailEl }),
+        createElement(Route, { path: "databases/*", element: pathRouteEl }),
         createElement(Route, { path: "records", element: databasesEl }),
         createElement(Route, { path: "records/item/:recordId", element: detailEl }),
         createElement(Route, { path: "records/*", element: pathRouteEl }),
       ),
+      createElement(Route, { path: "/databases", element: databasesEl }),
+      createElement(Route, { path: "/databases/item/:recordId", element: detailEl }),
+      createElement(Route, { path: "/databases/*", element: pathRouteEl }),
       createElement(Route, { path: "/records", element: databasesEl }),
       createElement(Route, { path: "/records/item/:recordId", element: detailEl }),
       createElement(Route, { path: "/records/*", element: pathRouteEl }),

@@ -742,6 +742,8 @@ describe("useRecentTaskOpenWarmup", () => {
       "/company/settings",
       "/ACME/company/settings/connections",
       "/settings",
+      "/databases/marketing/campaigns",
+      "/ACME/databases/marketing/deliverables",
       "/records/marketing/campaigns",
       "/ACME/records/marketing/deliverables",
       "/activity/runs",

@@ -396,7 +396,7 @@ describe("Record Databases Web UI", () => {
     });
   };
 
-  const renderWithProviders = async (node: ReactNode, initialEntry = "/records") => {
+  const renderWithProviders = async (node: ReactNode, initialEntry = "/databases") => {
     await act(async () => {
       root.render(
         <QueryClientProvider client={queryClient}>
@@ -436,7 +436,7 @@ describe("Record Databases Web UI", () => {
     };
     mockRecordsApi.listDatabases.mockResolvedValue(response);
 
-    await renderWithProviders(<RecordDatabases />, "/records");
+    await renderWithProviders(<RecordDatabases />, "/databases");
 
     const rowNames = () =>
       Array.from(container.querySelectorAll("tbody tr td:first-child a")).map((a) =>
@@ -498,7 +498,7 @@ describe("Record Databases Web UI", () => {
     const dateParseSpy = vi.spyOn(Date, "parse");
 
     try {
-      await renderWithProviders(<RecordDatabases />, "/records");
+      await renderWithProviders(<RecordDatabases />, "/databases");
 
       const rowNames = () =>
         Array.from(container.querySelectorAll("tbody tr td:first-child a")).map((a) =>
@@ -597,11 +597,11 @@ describe("Record Databases Web UI", () => {
 
     await renderWithProviders(
       <Routes>
-        <Route path="/records" element={<RecordDatabases />} />
-        <Route path="/records/aeo" element={<RecordDatabases folderPrefix="aeo" />} />
-        <Route path="/records/growth" element={<RecordDatabases folderPrefix="growth" />} />
+        <Route path="/databases" element={<RecordDatabases />} />
+        <Route path="/databases/aeo" element={<RecordDatabases folderPrefix="aeo" />} />
+        <Route path="/databases/growth" element={<RecordDatabases folderPrefix="growth" />} />
       </Routes>,
-      "/records/aeo",
+      "/databases/aeo",
     );
 
     // Folder rail shows All databases plus derived folders aeo and hiring without a "Folders" heading or counts
@@ -758,7 +758,7 @@ describe("Record Databases Web UI", () => {
     };
     mockRecordsApi.listDatabases.mockResolvedValue(response);
 
-    await renderWithProviders(<RecordDatabases />, "/records");
+    await renderWithProviders(<RecordDatabases />, "/databases");
 
     const groupRows = () =>
       Array.from(container.querySelectorAll('tbody tr[data-row-kind="folder-group"]'));
@@ -934,7 +934,7 @@ describe("Record Databases Web UI", () => {
     });
 
     try {
-      await renderWithProviders(<RecordDatabases />, "/records");
+      await renderWithProviders(<RecordDatabases />, "/databases");
 
       const groupPaths = () =>
         Array.from(
@@ -1021,7 +1021,7 @@ describe("Record Databases Web UI", () => {
       folders: [],
     } satisfies ListRecordDatabasesResponse);
 
-    await renderWithProviders(<RecordDatabases folderPrefix="aeo" />, "/records/aeo");
+    await renderWithProviders(<RecordDatabases folderPrefix="aeo" />, "/databases/aeo");
 
     const groupRows = Array.from(
       container.querySelectorAll('tbody tr[data-row-kind="folder-group"]'),
@@ -1599,20 +1599,20 @@ describe("Record Databases Web UI", () => {
       <>
         <NavHarness />
         <Routes>
-          <Route path="/records" element={<RecordDatabases />} />
-          <Route path="/records/*" element={<RecordPathRoute />} />
+          <Route path="/databases" element={<RecordDatabases />} />
+          <Route path="/databases/*" element={<RecordPathRoute />} />
         </Routes>
       </>,
-      "/records",
+      "/databases",
     );
 
     expect(container.textContent).toContain("Competitors");
     expect(mockRecordsApi.listDatabases).toHaveBeenCalledTimes(1);
     expect(mockRecordsApi.listDatabases.mock.calls[0]?.[1]?.signal).toBeInstanceOf(AbortSignal);
 
-    // Navigate from /records -> /records/aeo so RecordPathRoute mounts.
+    // Navigate from /databases -> /databases/aeo so RecordPathRoute mounts.
     await act(async () => {
-      navigateTo!("/records/aeo");
+      navigateTo!("/databases/aeo");
     });
     await flushAsync();
 
@@ -1637,7 +1637,7 @@ describe("Record Databases Web UI", () => {
       },
     );
 
-    await renderWithProviders(<RecordDatabases />, "/records");
+    await renderWithProviders(<RecordDatabases />, "/databases");
     expect(listSignal).toBeInstanceOf(AbortSignal);
     expect(listSignal?.aborted).toBe(false);
 
@@ -1672,9 +1672,9 @@ describe("Record Databases Web UI", () => {
 
     await renderWithProviders(
       <Routes>
-        <Route path="/records/item/:recordId" element={<RecordDetail />} />
+        <Route path="/databases/item/:recordId" element={<RecordDetail />} />
       </Routes>,
-      "/records/item/rec-1",
+      "/databases/item/rec-1",
     );
 
     expect(recordSignal).toBeInstanceOf(AbortSignal);
@@ -1737,7 +1737,7 @@ describe("DatabaseShareDialog & database permission UI states", () => {
     await act(async () => {
       root.render(
         <QueryClientProvider client={queryClient}>
-          <MemoryRouter initialEntries={["/records/hiring/candidates"]}>
+          <MemoryRouter initialEntries={["/databases/hiring/candidates"]}>
             {ui}
           </MemoryRouter>
         </QueryClientProvider>,
@@ -2020,7 +2020,7 @@ describe("DatabaseShareDialog & database permission UI states", () => {
     expect(cellBtn.disabled).toBe(true);
 
     expect(container.textContent).toContain("Private record");
-    expect(container.querySelector('a[href*="/records/item/rec-secret-1"]')).toBeNull();
+    expect(container.querySelector('a[href*="/databases/item/rec-secret-1"]')).toBeNull();
 
     expect(container.textContent).toContain("Private database");
     expect(container.querySelector('button[aria-label="Record actions"]')).toBeNull();
@@ -2339,7 +2339,7 @@ describe("Record UI safeguards (share loading guard, document draft preservation
     await act(async () => {
       root.render(
         <QueryClientProvider client={queryClient}>
-          <MemoryRouter initialEntries={["/records/hiring/candidates"]}>
+          <MemoryRouter initialEntries={["/databases/hiring/candidates"]}>
             <DatabaseShareDialog
               companyId="company-1"
               database={privateDb}

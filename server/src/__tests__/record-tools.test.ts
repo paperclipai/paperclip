@@ -149,15 +149,15 @@ describe("record tools", () => {
       { ...base, name: "list_record_databases", arguments: { prefix: "marketing", search: "camp" } },
       api.fetcher,
     )) as Record<string, any>;
-    expect(listed.href).toBe("/ACME/records");
-    expect(listed.databases[0].href).toBe("/ACME/records/marketing/campaigns");
+    expect(listed.href).toBe("/ACME/databases");
+    expect(listed.databases[0].href).toBe("/ACME/databases/marketing/campaigns");
     expect(api.calls[0]?.runId).toBe(RUN_ID);
 
     const compact = (await callRecordTool(
       { ...base, name: "get_record_database", arguments: { database: "marketing/campaigns" } },
       api.fetcher,
     )) as Record<string, any>;
-    expect(compact.href).toBe("/ACME/records/marketing/campaigns");
+    expect(compact.href).toBe("/ACME/databases/marketing/campaigns");
     expect(compact).not.toHaveProperty("derivedJsonSchema");
 
     const withSchema = (await callRecordTool(
@@ -208,7 +208,7 @@ describe("record tools", () => {
       ],
     });
     expect(created.accessMode).toBe("restricted");
-    expect(created.href).toBe("/ACME/records/hiring/candidates");
+    expect(created.href).toBe("/ACME/databases/hiring/candidates");
 
     await expect(
       callRecordTool(
@@ -519,14 +519,14 @@ describe("record tools", () => {
       },
       api.fetcher,
     )) as Record<string, any>;
-    expect(queried.records[0].href).toBe(`/ACME/records/item/${RECORD_ID}`);
+    expect(queried.records[0].href).toBe(`/ACME/databases/item/${RECORD_ID}`);
 
     const forTask = (await callRecordTool(
       { ...base, name: "query_records", arguments: {} },
       api.fetcher,
     )) as Record<string, any>;
     expect(forTask.taskId).toBe(ISSUE_ID);
-    expect(forTask.records[0].href).toBe(`/ACME/records/item/${RECORD_ID}`);
+    expect(forTask.records[0].href).toBe(`/ACME/databases/item/${RECORD_ID}`);
   });
 
   it("upserts records and threads expectedGeneration across update_record relations, task unlink, and removeAttachments", async () => {
@@ -567,7 +567,7 @@ describe("record tools", () => {
       api.fetcher,
     )) as Record<string, any>;
     expect(upserted.created).toBe(true);
-    expect(upserted.record.href).toBe(`/ACME/records/item/${RECORD_ID}`);
+    expect(upserted.record.href).toBe(`/ACME/databases/item/${RECORD_ID}`);
 
     const updated = (await callRecordTool(
       {

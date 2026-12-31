@@ -78,7 +78,7 @@ export function issueRecordsApiPath(issueRef: string): string {
 }
 
 export function recordsIndexHref(prefix: string | null | undefined): string | null {
-  return prefix ? `/${encodeURIComponent(prefix)}/records` : null;
+  return prefix ? `/${encodeURIComponent(prefix)}/databases` : null;
 }
 
 export function databaseHref(
@@ -91,11 +91,11 @@ export function databaseHref(
     .filter(Boolean)
     .map((segment) => encodeURIComponent(segment))
     .join("/");
-  return `/${encodeURIComponent(prefix)}/records/${encodedSegments}`;
+  return `/${encodeURIComponent(prefix)}/databases/${encodedSegments}`;
 }
 
 export function recordHref(prefix: string | null | undefined, recordId: string): string | null {
-  return prefix ? `/${encodeURIComponent(prefix)}/records/item/${encodeURIComponent(recordId)}` : null;
+  return prefix ? `/${encodeURIComponent(prefix)}/databases/item/${encodeURIComponent(recordId)}` : null;
 }
 
 export function humanizePathLeaf(rawPath: string): string {
