@@ -22,8 +22,10 @@ import {
   putRecordDatabasePermissionsSchema,
   putRecordDocumentBodySchema,
   queryCompanyRecordsSchema,
+  recordAttachmentMetadataSchema,
   renameRecordDatabaseFolderSchema,
   updateCompanyRecordSchema,
+  updateRecordAttachmentMetadataSchema,
   updateRecordColumnSchema,
   updateRecordDatabaseSchema,
   updateRecordViewSchema,
@@ -808,6 +810,27 @@ export function recordRoutes(db: Db, storage?: StorageService) {
         typeof rawBody.column === "string" && rawBody.column.trim().length > 0
           ? rawBody.column.trim()
           : null;
+      let attachmentMetadata: Record<string, string | number | boolean | null> | undefined;
+      if (rawBody.metadata !== undefined && rawBody.metadata !== "") {
+        let decodedMetadata: unknown = rawBody.metadata;
+        if (typeof rawBody.metadata === "string") {
+          try {
+            decodedMetadata = JSON.parse(rawBody.metadata);
+          } catch {
+            throw badRequest("metadata must be valid JSON", {
+              code: "invalid_attachment_metadata",
+            });
+          }
+        }
+        const parsedMetadata = recordAttachmentMetadataSchema.safeParse(decodedMetadata);
+        if (!parsedMetadata.success) {
+          throw badRequest(
+            parsedMetadata.error.issues[0]?.message ?? "Invalid attachment metadata",
+            { code: "invalid_attachment_metadata" },
+          );
+        }
+        attachmentMetadata = parsedMetadata.data;
+      }
       let expectedGeneration: number | undefined;
       if (rawBody.expectedGeneration !== undefined && rawBody.expectedGeneration !== "") {
         const parsed = Number(rawBody.expectedGeneration);
@@ -868,6 +891,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
           recordId,
           assetRow,
           columnRef,
+          metadata: attachmentMetadata,
           expectedGeneration,
           actor,
         });
@@ -894,6 +918,49 @@ export function recordRoutes(db: Db, storage?: StorageService) {
       spoolLease.release();
     }
   });
+
+  router.patch(
+    "/companies/:companyId/records/:recordId/attachments/:attachmentId",
+    async (req, res) => {
+      const companyId = req.params.companyId as string;
+      const recordId = req.params.recordId as string;
+      const attachmentId = req.params.attachmentId as string;
+      assertCompanyAccess(req, companyId);
+
+      const body = updateRecordAttachmentMetadataSchema.parse(req.body);
+      const actor = await resolveRecordActor(req, companyId);
+      try {
+        const result = await service.updateAttachmentMetadata({
+          companyId,
+          recordId,
+          attachmentRef: attachmentId,
+          columnRef: body.column ?? null,
+          metadata: body.metadata,
+          merge: body.merge ?? false,
+          expectedGeneration: body.expectedGeneration,
+          actor,
+        });
+        await logMutation(
+          req,
+          companyId,
+          "record.attachment_metadata_updated",
+          "record",
+          result.record.id,
+          {
+            databaseId: result.record.databaseId,
+            databasePath: result.record.databasePath,
+            attachmentId: result.attachment.id,
+            assetId: result.attachment.assetId,
+            columnId: result.attachment.columnId,
+          },
+        );
+        res.json(result);
+      } catch (err) {
+        if (respondDomainError(res, err)) return;
+        throw err;
+      }
+    },
+  );
 
   router.delete(
     "/companies/:companyId/records/:recordId/attachments/:assetId",
