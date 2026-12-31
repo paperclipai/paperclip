@@ -16,7 +16,7 @@ export function DuetRunPickup({ activeRun, liveRuns = [], agentMap }: {
   agentMap?: ReadonlyMap<string, Agent>;
 }) {
   const runs = liveRuns.filter(run => run.id !== activeRun?.id);
-  if (activeRun) runs.push(activeRun);
+  if (activeRun) runs.unshift(activeRun); // Stable sort keeps the Stop target first on ties.
   const waiting = runs.filter(run => (run.execution?.manualPickup === "claude_duet" || run.execution?.cause === "duet_task_access") &&
     ((run.status === "queued" && !run.startedAt && run.execution.phase === "queued") ||
       (run.status === "running" && run.execution.phase === "waiting_for_provider")));
