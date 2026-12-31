@@ -149,8 +149,9 @@ const DOT_CHAT_OFFER_TOOLS = new Set([
   "get_task", "list_task_documents", "read_task_document",
 ]);
 const DOT_CHAT_OFFER_WITH_SEARCH = new Set([...DOT_CHAT_OFFER_TOOLS, "search_tasks"]);
-const DOT_SEARCH_INSTRUCTIONS =
-  " Use search_tasks when the identifier is unknown or a read needs a UUID. When searching for an exact identifier, pass it as query and follow nextCursor until an exact match or the end. Use only that match's id as taskId.";
+const DOT_SEARCH_INSTRUCTIONS = " Use search_tasks when the task identifier is unknown.";
+const DOT_UUID_LOOKUP_INSTRUCTIONS =
+  " If a lookup tool requires a task UUID you do not have, use search_tasks with the exact identifier as query. Follow nextCursor until an exact match or the end, and pass only that match's UUID to that tool.";
 const DOT_DOCUMENT_INSTRUCTIONS =
   " For an explicitly requested document lookup, use read_task_document with taskId and key. If the key is unclear, check list_task_documents with the task UUID first. Answer from the saved document.";
 const DOT_DEFERRED_TOOL_INSTRUCTIONS =
@@ -188,18 +189,22 @@ function previewDotChatTools(tools: unknown, wake: Record<string, unknown> | und
   const immediate = catalog.tools;
   const getTaskId = immediate.find(tool => tool.operationId === "get_task")?.inputSchema?.properties?.taskId;
   const documentFields = immediate.find(tool => tool.operationId === "read_task_document")?.inputSchema?.properties;
-  const documentByIdentifier = acceptsTaskIdentifier(documentFields?.taskId) && documentFields?.key?.type === "string";
-  const canReadDocument = (documentByIdentifier || documentFields?.taskId?.type === "string") && documentFields?.key?.type === "string"
-    && immediate.some(tool => tool.operationId === "list_task_documents" && tool.inputSchema?.properties?.taskId?.type === "string");
+  const readDocumentTaskId = documentFields?.key?.type === "string" ? documentFields.taskId : undefined;
+  const listDocumentsTaskId = immediate.find(tool => tool.operationId === "list_task_documents")?.inputSchema?.properties?.taskId;
+  const documentByIdentifier = acceptsTaskIdentifier(readDocumentTaskId);
+  const canFindDocumentKey = (documentByIdentifier || readDocumentTaskId?.type === "string")
+    && listDocumentsTaskId?.type === "string";
+  const lookupRequiresUuid = [getTaskId, readDocumentTaskId, listDocumentsTaskId].some(field => field?.format === "uuid");
   const isLookup = (tool: { operationId: string }) => DOT_CHAT_LOOKUP_TOOLS.has(tool.operationId);
   return {
     currentMessage,
     catalog: { ...catalog, tools: [...immediate.filter(isLookup), ...immediate.filter(tool => !isLookup(tool))] },
     instructions: DOT_DEFERRED_TOOL_INSTRUCTIONS
-      + (acceptsTaskIdentifier(getTaskId) ? " Pass an exact task identifier directly as taskId to get_task." : "")
-      + (documentByIdentifier ? " With a known document key, pass the exact task identifier directly as taskId to read_task_document." : "")
+      + (acceptsTaskIdentifier(getTaskId) ? " For a task lookup with a supplied exact identifier, pass it directly as taskId to get_task without searching." : "")
+      + (documentByIdentifier ? " For a document lookup with a supplied exact task identifier and known document key, pass them directly as taskId and key to read_task_document without searching." : "")
       + (canSearch ? DOT_SEARCH_INSTRUCTIONS : "")
-      + (canReadDocument ? DOT_DOCUMENT_INSTRUCTIONS : ""),
+      + (canSearch && lookupRequiresUuid ? DOT_UUID_LOOKUP_INSTRUCTIONS : "")
+      + (canFindDocumentKey ? DOT_DOCUMENT_INSTRUCTIONS : ""),
   };
 }
 

@@ -214,6 +214,12 @@ If admission is still pending, retry `paperclip_dot_request_turn` with the same
 ID and exact prompt to inspect the same intake; no second task or human nudge
 is required. Events also notify work queued behind another active assignment.
 
+After accepting an eligible short-chat offer, pass a supplied exact task
+identifier directly to `get_task` when the advertised schema accepts it. For a
+document lookup with a known key, do the same with `read_task_document`. Use
+`search_tasks` to discover an unknown identifier or resolve the task UUID for a
+lookup tool that requires one.
+
 Follow `completionInstructions` from the current `paperclip_dot_read` response.
 For an eligible short text reply in the pairing operator's Paperclip chat,
 Dot can call `paperclip_dot_finish` once after explicit acceptance if the
