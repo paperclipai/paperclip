@@ -1670,6 +1670,18 @@ export function routineService(
               and own_issue.origin_kind = 'routine_execution'
               and own_issue.origin_id = ${routine.id}
           )`,
+          sql`not exists (
+            select 1
+            from ${routineRuns} own_routine_run
+            where own_routine_run.company_id = ${routine.companyId}
+              and own_routine_run.routine_id = ${routine.id}
+              and (
+                (${activityLog.entityType} = 'issue'
+                  and own_routine_run.linked_issue_id::text = ${activityLog.entityId})
+                or (${activityLog.actorType} = 'system'
+                  and own_routine_run.linked_issue_id::text = ${activityLog.details} ->> 'sourceIssueId')
+              )
+          )`,
           sql`not (
             ${activityLog.actorType} = 'system'
             and exists (
