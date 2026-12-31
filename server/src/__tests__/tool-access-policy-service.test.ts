@@ -3081,5 +3081,149 @@ describeEmbeddedPostgres("tool access policy service", () => {
       decision: "deny",
       reasonCode: "deny_connection_not_installed",
     });
+
+    const notebookCreatePageTool = await createTool(db, company.id, { toolName: "notebook_create_page", riskLevel: "write" });
+    const notebookTrustRuleTool = await createTool(db, company.id, { toolName: "notebook_update_page", riskLevel: "write" });
+    const broadPolicyTool = await createTool(db, company.id, { toolName: "notebook_delete_page", riskLevel: "write" });
+    const agentAuthoredPolicyTool = await createTool(db, company.id, { toolName: "notebook_publish_page", riskLevel: "write" });
+    for (const tool of [notebookCreatePageTool, notebookTrustRuleTool, broadPolicyTool, agentAuthoredPolicyTool]) {
+      await accessSvc.finishGalleryAppConnection(company.id, tool.connection.id, {
+        enabledCatalogEntryIds: [tool.catalogEntry.id],
+        askFirstCatalogEntryIds: [],
+        access: { agentIds: [lowTrustAgent.id] },
+      });
+    }
+
+    await db.insert(toolPolicies).values([
+      {
+        companyId: company.id,
+        name: "Human agent-tool allow",
+        policyType: "allow",
+        enabled: true,
+        priority: 40,
+        createdByUserId: "human-owner-1",
+        selectors: {
+          agentId: lowTrustAgent.id,
+          connectionId: notebookCreatePageTool.connection.id,
+          catalogEntryId: notebookCreatePageTool.catalogEntry.id,
+        },
+      },
+      {
+        companyId: company.id,
+        name: "Human agent-tool trust rule",
+        policyType: "trust_rule",
+        enabled: true,
+        priority: 40,
+        createdByUserId: "human-owner-1",
+        selectors: {
+          agentId: lowTrustAgent.id,
+          connectionId: notebookTrustRuleTool.connection.id,
+          catalogEntryId: notebookTrustRuleTool.catalogEntry.id,
+        },
+        config: {
+          trustRule: {
+            catalogVersionHash: notebookTrustRuleTool.catalogEntry.versionHash,
+            schemaHash: notebookTrustRuleTool.catalogEntry.schemaHash,
+          },
+        },
+      },
+      {
+        companyId: company.id,
+        name: "Human connection-wide allow without tool pin",
+        policyType: "allow",
+        enabled: true,
+        priority: 40,
+        createdByUserId: "human-owner-1",
+        selectors: {
+          agentId: lowTrustAgent.id,
+          connectionId: broadPolicyTool.connection.id,
+        },
+      },
+      {
+        companyId: company.id,
+        name: "Agent-authored allow",
+        policyType: "allow",
+        enabled: true,
+        priority: 40,
+        createdByAgentId: lowTrustAgent.id,
+        selectors: {
+          agentId: lowTrustAgent.id,
+          connectionId: agentAuthoredPolicyTool.connection.id,
+          catalogEntryId: agentAuthoredPolicyTool.catalogEntry.id,
+        },
+      },
+    ]);
+
+    expect(await policySvc.decide({
+      companyId: company.id,
+      actor: { actorType: "agent", actorId: lowTrustAgent.id, agentId: lowTrustAgent.id },
+      request: {
+        connectionId: notebookCreatePageTool.connection.id,
+        catalogEntryId: notebookCreatePageTool.catalogEntry.id,
+        toolName: "notebook_create_page",
+        upstreamToolName: "notebook_create_page",
+        providerType: "mcp_remote_http",
+        riskLevel: "write",
+        sideEffecting: true,
+      },
+    })).toMatchObject({
+      allowed: true,
+      decision: "allow",
+      reasonCode: "allow_policy",
+    });
+
+    expect(await policySvc.decide({
+      companyId: company.id,
+      actor: { actorType: "agent", actorId: lowTrustAgent.id, agentId: lowTrustAgent.id },
+      request: {
+        connectionId: notebookTrustRuleTool.connection.id,
+        catalogEntryId: notebookTrustRuleTool.catalogEntry.id,
+        toolName: "notebook_update_page",
+        upstreamToolName: "notebook_update_page",
+        providerType: "mcp_remote_http",
+        riskLevel: "write",
+        sideEffecting: true,
+      },
+    })).toMatchObject({
+      allowed: true,
+      decision: "allow",
+      reasonCode: "allow_trust_rule",
+    });
+
+    expect(await policySvc.decide({
+      companyId: company.id,
+      actor: { actorType: "agent", actorId: lowTrustAgent.id, agentId: lowTrustAgent.id },
+      request: {
+        connectionId: broadPolicyTool.connection.id,
+        catalogEntryId: broadPolicyTool.catalogEntry.id,
+        toolName: "notebook_delete_page",
+        upstreamToolName: "notebook_delete_page",
+        providerType: "mcp_remote_http",
+        riskLevel: "write",
+        sideEffecting: true,
+      },
+    })).toMatchObject({
+      allowed: false,
+      decision: "require_approval",
+      reasonCode: "requires_approval_policy",
+    });
+
+    expect(await policySvc.decide({
+      companyId: company.id,
+      actor: { actorType: "agent", actorId: lowTrustAgent.id, agentId: lowTrustAgent.id },
+      request: {
+        connectionId: agentAuthoredPolicyTool.connection.id,
+        catalogEntryId: agentAuthoredPolicyTool.catalogEntry.id,
+        toolName: "notebook_publish_page",
+        upstreamToolName: "notebook_publish_page",
+        providerType: "mcp_remote_http",
+        riskLevel: "write",
+        sideEffecting: true,
+      },
+    })).toMatchObject({
+      allowed: false,
+      decision: "require_approval",
+      reasonCode: "requires_approval_policy",
+    });
   });
 });
