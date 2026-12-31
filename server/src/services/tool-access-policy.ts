@@ -1873,6 +1873,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         managementContext: input.managementContext,
       });
       const now = new Date();
+      const agentEdited = input.managementContext?.actor.type === "agent";
       const [policy] = await tx
         .update(toolPolicies)
         .set({
@@ -1884,6 +1885,12 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           ...(input.body.selectors !== undefined ? { selectors: input.body.selectors ?? {} } : {}),
           ...(input.body.conditions !== undefined ? { conditions: input.body.conditions ?? null } : {}),
           ...(input.body.config !== undefined ? { config: input.body.config ?? null } : {}),
+          ...(agentEdited
+            ? {
+                createdByUserId: null,
+                createdByAgentId: input.managementContext?.actor.agentId ?? existing.createdByAgentId,
+              }
+            : {}),
           updatedAt: now,
         })
         .where(eq(toolPolicies.id, existing.id))

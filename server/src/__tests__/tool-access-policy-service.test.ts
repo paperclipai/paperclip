@@ -3225,5 +3225,59 @@ describeEmbeddedPostgres("tool access policy service", () => {
       decision: "require_approval",
       reasonCode: "requires_approval_policy",
     });
+
+    const [humanPolicyForAgentEdit] = await db.insert(toolPolicies).values({
+      companyId: company.id,
+      name: "Human allow before agent edit",
+      policyType: "allow",
+      enabled: true,
+      priority: 40,
+      createdByUserId: "human-owner-1",
+      selectors: {
+        agentId: lowTrustAgent.id,
+        connectionId: broadPolicyTool.connection.id,
+      },
+    }).returning();
+
+    const editedByAgent = await policySvc.updatePolicy({
+      companyId: company.id,
+      policyId: humanPolicyForAgentEdit!.id,
+      body: {
+        selectors: {
+          agentId: lowTrustAgent.id,
+          connectionId: broadPolicyTool.connection.id,
+          catalogEntryId: broadPolicyTool.catalogEntry.id,
+        },
+      },
+      managementContext: {
+        actor: { type: "agent", agentId: lowTrustAgent.id, companyId: company.id },
+        responsibleUserId: null,
+        resource: { companyId: company.id, operation: "PATCH /companies/:companyId/tools/policies/:policyId" },
+        workContext: { runId: null, issueId: null, projectId: null },
+        decision: { allowed: true, reason: "test" },
+        audit: { actorType: "agent", actorId: lowTrustAgent.id, agentId: lowTrustAgent.id },
+        reauthorize: async () => {},
+      } as never,
+    });
+    expect(editedByAgent.createdByUserId).toBeNull();
+    expect(editedByAgent.createdByAgentId).toBe(lowTrustAgent.id);
+
+    expect(await policySvc.decide({
+      companyId: company.id,
+      actor: { actorType: "agent", actorId: lowTrustAgent.id, agentId: lowTrustAgent.id },
+      request: {
+        connectionId: broadPolicyTool.connection.id,
+        catalogEntryId: broadPolicyTool.catalogEntry.id,
+        toolName: "notebook_delete_page",
+        upstreamToolName: "notebook_delete_page",
+        providerType: "mcp_remote_http",
+        riskLevel: "write",
+        sideEffecting: true,
+      },
+    })).toMatchObject({
+      allowed: false,
+      decision: "require_approval",
+      reasonCode: "requires_approval_policy",
+    });
   });
 });
