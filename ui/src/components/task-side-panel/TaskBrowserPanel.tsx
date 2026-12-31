@@ -78,6 +78,7 @@ export function TaskBrowserPanel({
       const wasGuarded = iframeFocusGuardedRef.current;
       iframeFocusGuardedRef.current = false;
       setIframeInertImmediate(false);
+      viewportContainerRef.current?.removeAttribute("tabindex");
       if (wasGuarded) {
         setIframeFocusGuarded(false);
       }
@@ -162,9 +163,6 @@ export function TaskBrowserPanel({
   }, [active, url, refresh, viewerLoad]);
   useEffect(() => {
     if (!active || !viewable || !url) return;
-    // When focus moves outside the live browser viewport (such as into the
-    // task composer), mark the cross-origin iframe inert synchronously so the
-    // remote viewer cannot steal focus back while in user-control mode.
     if (hasExternalFocus(viewportContainerRef.current)) {
       guardIframeFocus();
     }
@@ -288,6 +286,7 @@ export function TaskBrowserPanel({
             ) {
               return;
             }
+            event.preventDefault();
             releaseIframeFocusGuard(true);
           }}
           onFocus={(event) => {

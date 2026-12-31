@@ -131,14 +131,11 @@ describe("TaskBrowserPanel focus guard", () => {
     const { frame, composer } = await renderSplitPane();
     expect(isInert(frame)).toBe(false);
 
-    // User is interacting with the embedded browser viewport.
     act(() => {
       frame.focus();
     });
     expect(document.activeElement).toBe(frame);
 
-    // User clicks into the composer on the left. Before the browser shifts focus
-    // and notifies the iframe of blur, pointerdown must already guard the iframe.
     act(() => {
       composer.dispatchEvent(new Event("pointerdown", { bubbles: true }));
     });
@@ -167,21 +164,46 @@ describe("TaskBrowserPanel focus guard", () => {
   it("releases the focus guard and focuses the iframe when the user clicks back into the browser viewport", async () => {
     const { frame, viewport, composer } = await renderSplitPane();
 
-    // Move focus to the composer first.
     act(() => {
       composer.dispatchEvent(new Event("pointerdown", { bubbles: true }));
       composer.focus();
     });
     expect(isInert(frame)).toBe(true);
 
-    // Clicking back into the browser viewport re-enables and focuses the iframe.
+    const focusSpy = vi.spyOn(frame, "focus");
+    const pointerDownEvent = new Event("pointerdown", {
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => {
+      viewport.dispatchEvent(pointerDownEvent);
+    });
+
+    expect(pointerDownEvent.defaultPrevented).toBe(true);
+    expect(viewport.hasAttribute("tabindex")).toBe(false);
+    expect(isInert(frame)).toBe(false);
+    expect(frame.className).not.toContain("pointer-events-none");
+    expect(focusSpy).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(frame);
+  });
+
+  it("releases the focus guard and focuses the iframe when tabbing into the browser viewport", async () => {
+    const { frame, viewport, composer } = await renderSplitPane();
+
+    act(() => {
+      composer.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+      composer.focus();
+    });
+    expect(isInert(frame)).toBe(true);
+    expect(viewport.getAttribute("tabindex")).toBe("0");
+
     const focusSpy = vi.spyOn(frame, "focus");
     act(() => {
-      viewport.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+      viewport.focus();
     });
 
     expect(isInert(frame)).toBe(false);
-    expect(frame.className).not.toContain("pointer-events-none");
+    expect(viewport.hasAttribute("tabindex")).toBe(false);
     expect(focusSpy).toHaveBeenCalledTimes(1);
     expect(document.activeElement).toBe(frame);
   });
