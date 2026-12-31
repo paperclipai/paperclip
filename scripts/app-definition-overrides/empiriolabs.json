@@ -1,0 +1,213 @@
+{
+  "schemaVersion": 1,
+  "slug": "empiriolabs",
+  "name": "EmpirioLabs AI",
+  "description": "Every EmpirioLabs model and platform feature as tools: chat, media, search, jobs, GPU Cloud, agents.",
+  "categories": [
+    "ai",
+    "developer"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/empiriolabs.png"
+  },
+  "urlPatterns": [
+    "https://mcp.empiriolabs.ai/*"
+  ],
+  "docsUrl": "https://docs.empiriolabs.ai/mcp",
+  "redirectConstraints": "https-or-loopback-http",
+  "agentInstructions": {
+    "id": "empiriolabs-default-v1",
+    "version": 1,
+    "text": "When using EmpirioLabs AI, choose a model with `list_models` and read its final price and parameters with `get_model` before a call that uses credits. Media, transcription, 3D, Compose and agent tools can return a `job_id`: wait for it with `get_job` instead of starting the generation again. Output URLs are signed and expire, so download anything you want to keep. Confirm with the user before you deploy a GPU, order a cluster, create a volume or hosted agent, or delete anything, and use `list_gpu_instances` and `list_hosted_agents` to report what is still running."
+  },
+  "methods": [
+    {
+      "key": "mcp-oauth",
+      "label": "Sign in with EmpirioLabs AI",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "whenToUse": "Use browser sign-in for EmpirioLabs AI's hosted MCP server.",
+      "defaults": {
+        "serverUrl": "https://mcp.empiriolabs.ai/mcp",
+        "scopesHint": [
+          "models",
+          "text",
+          "search",
+          "media",
+          "jobs",
+          "agents",
+          "account",
+          "batch",
+          "gpu",
+          "hosted_agents"
+        ]
+      },
+      "guidanceMd": "Sign in to EmpirioLabs AI and approve access. The connection acts as the account that signs in and uses that account's credits. New connections start write and destructive actions on Ask first; read actions are usable right away.",
+      "warnings": [
+        "An EmpirioLabs account (free to create at platform.empiriolabs.ai). Browsing the catalog, jobs and usage needs no credits; tools that run models or searches use the prepaid credits on that account.",
+        "GPU instances, clusters, volumes and hosted agents are billable. A GPU instance is charged by the hour until you destroy it, and a hosted agent's subscription is cancelled under Subscriptions in the dashboard. New connections start write and destructive actions on Ask first."
+      ],
+      "consoleLinks": {
+        "docs": "https://docs.empiriolabs.ai/mcp"
+      },
+      "riskTier": "S4",
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Read and write",
+        "description": "Read the model catalog, prices, jobs and usage, run models, generate media, search the web, and manage batches, GPU Cloud and hosted agents. Actions that use credits or change resources start on Ask first."
+      }
+    },
+    {
+      "key": "mcp-api-key",
+      "label": "Use an API key",
+      "transport": "mcp_remote",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Use an EmpirioLabs AI API key when browser sign-in is not suitable.",
+      "defaults": {
+        "serverUrl": "https://mcp.empiriolabs.ai/mcp"
+      },
+      "guidanceMd": "Open the [API keys page](https://platform.empiriolabs.ai/dashboard/api-keys), create a key for Paperclip, and paste it below. New connections start write and destructive actions on Ask first; read actions are usable right away.",
+      "warnings": [
+        "An EmpirioLabs account (free to create at platform.empiriolabs.ai). Browsing the catalog, jobs and usage needs no credits; tools that run models or searches use the prepaid credits on that account.",
+        "GPU instances, clusters, volumes and hosted agents are billable. A GPU instance is charged by the hour until you destroy it, and a hosted agent's subscription is cancelled under Subscriptions in the dashboard. New connections start write and destructive actions on Ask first."
+      ],
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "EmpirioLabs AI API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "sk-empiriolabs-...",
+          "secret": true,
+          "helperMd": "Create a separate key for Paperclip on the API keys page so you can delete it on its own. A key reaches every tool on the account. You can set a spending limit on the key for model requests; GPU Cloud and hosted agents draw from the account balance separately."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://platform.empiriolabs.ai/dashboard/api-keys",
+        "docs": "https://docs.empiriolabs.ai/mcp"
+      },
+      "riskTier": "S4",
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Read and write",
+        "description": "Read the model catalog, prices, jobs and usage, run models, generate media, search the web, and manage batches, GPU Cloud and hosted agents. Actions that use credits or change resources start on Ask first."
+      }
+    }
+  ],
+  "reviewedTools": {
+    "reviewedAt": "2026-12-30",
+    "sourceUrl": "https://docs.empiriolabs.ai/mcp",
+    "read": [
+      "fetch",
+      "get_account_usage",
+      "get_agent_task",
+      "get_agent_task_messages",
+      "get_batch",
+      "get_batch_file",
+      "get_batch_file_content",
+      "get_generation_template",
+      "get_gpu_instance",
+      "get_gpu_type",
+      "get_gpu_volume",
+      "get_hosted_agent",
+      "get_hosted_agent_plans",
+      "get_hosted_agent_stats",
+      "get_hosted_agents_health",
+      "get_job",
+      "get_model",
+      "get_platform_status",
+      "gpu_workload_get",
+      "list_batch_files",
+      "list_batches",
+      "list_compose_recipes",
+      "list_generation_templates",
+      "list_gpu_clusters",
+      "list_gpu_instances",
+      "list_gpu_ssh_keys",
+      "list_gpu_types",
+      "list_gpu_volumes",
+      "list_hosted_agent_integrations",
+      "list_hosted_agent_mcp_connectors",
+      "list_hosted_agent_skills",
+      "list_hosted_agents",
+      "list_jobs",
+      "list_models",
+      "list_verified_portraits",
+      "list_voices",
+      "search"
+    ],
+    "write": [
+      "add_gpu_ssh_key",
+      "add_hosted_agent_mcp_connector",
+      "add_hosted_agent_skill",
+      "analyze_image",
+      "chat",
+      "compose_video",
+      "create_batch",
+      "create_gpu_ssh_key",
+      "decide",
+      "detect_ai_text",
+      "edit_image",
+      "embeddings",
+      "generate_3d",
+      "generate_audio",
+      "generate_image",
+      "generate_video",
+      "read_document",
+      "rerank",
+      "run_agent_task",
+      "text_to_speech",
+      "transcribe_audio",
+      "upload_batch_file",
+      "web_answer",
+      "web_research",
+      "web_search"
+    ],
+    "destructive": [
+      "cancel_batch",
+      "cancel_job",
+      "create_gpu_volume",
+      "create_hosted_agent",
+      "delete_batch_file",
+      "delete_gpu_ssh_key",
+      "delete_gpu_volume",
+      "delete_hosted_agent",
+      "delete_voice",
+      "deploy_gpu_instance",
+      "destroy_gpu_instance",
+      "disconnect_hosted_agent_integration",
+      "gpu_instance_action",
+      "gpu_workload_send",
+      "hosted_agent_action",
+      "message_hosted_agent",
+      "order_gpu_cluster",
+      "remove_face_data",
+      "remove_hosted_agent_mcp_connector",
+      "remove_hosted_agent_skill",
+      "remove_verified_portrait",
+      "rename_hosted_agent",
+      "run_gpu_command",
+      "save_hosted_agent_integration",
+      "set_gpu_instance_max_runtime",
+      "set_gpu_instance_ssh_keys",
+      "set_hosted_agent_access",
+      "set_hosted_agent_channel_behavior",
+      "set_hosted_agent_model",
+      "stop_agent_task"
+    ],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  }
+}

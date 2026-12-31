@@ -658,6 +658,15 @@
       "localAsset": "/brands/apps/embat.svg"
     },
     {
+      "slug": "empiriolabs",
+      "provider": "EmpirioLabs AI",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/empiriolabs.png",
+      "aliases": [
+        "EmpirioLabs"
+      ]
+    },
+    {
       "slug": "enterpret",
       "provider": "Enterpret",
       "catalogVisible": true,
