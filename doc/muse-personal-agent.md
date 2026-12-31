@@ -163,6 +163,14 @@ have a failed `wakeAdmission`. Tell the user which change was saved and
 that the agent did not start. If admission is uncertain, reconcile that request before doing
 anything else. Never use a new turn to repeat a denied or uncertain change.
 
+For a lost assignment response, use `receipt --key` with the original key.
+During a verified Runner handoff, the receipt API can return HTTP 409 with
+`muse_controller_reconnecting`. Wait for reconnection and inspect the same
+receipt again. The v10 and v11 clients show only the HTTP 409 message and
+keep the saved request unchanged. A generic 409 does not prove a handoff
+or authorize a resend. Stop on a 403. Never repeat a command to recover
+its receipt during a handoff.
+
 For corrections, use the assignment's `get_task_history` with the pending
 `commentIds`. Save the returned text in the current continuation before
 reporting. With v11, send `feedback.consume` with the history request ID
