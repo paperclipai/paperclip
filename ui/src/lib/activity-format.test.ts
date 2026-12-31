@@ -20,6 +20,12 @@ describe("activity formatting", () => {
       : "acknowledged the end of Paperclip access to an assignment for";
     expect(formatActivityVerb(action, details)).toBe(expected);
     expect(formatIssueActivityAction(action, details)).toBe(expected);
+    for (const event of ["pairing_created", "paired", "intake_created", "assignment_fenced", "binding_revoked"]) {
+      const verb = formatActivityVerb(`${key}.${event}`, details);
+      expect(formatIssueActivityAction(`${key}.${event}`, details)).toBe(verb);
+      if (name) expect(verb).toContain(name);
+      else expect(verb).not.toMatch(/dot|grok|duet/i);
+    }
   });
 
   const agentMap = new Map<string, Agent>([

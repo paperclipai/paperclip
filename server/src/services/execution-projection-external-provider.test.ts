@@ -110,26 +110,33 @@ const now = new Date("2026-10-13T18:36:00Z");
     expect(await projectAt(2)).toMatchObject({ phase: "failed", label: "Cancelled", canStop: false });
   });
 
-  it.each(["queued", "collected", "offered", "accepted", "fenced"] as const)("hides %s Duet pickup after a recorded Stop before settlement", async state => {
+  it.each(["queued", "collected", "offered", "accepted", "fenced", "revoked", "preparing", "finishing", "queued revoked"] as const)(
+    "hides %s Duet pickup after a recorded Stop before settlement", async state => {
     await instanceSettingsService(db).updateExperimental({ enableClaudeDuet: true });
     const offer = await readyDuet();
     const { companyId, agentId, assignmentId } = offer;
-    const queued = state === "queued" || state === "collected";
+    const queued = state === "queued" || state === "collected" || state === "queued revoked";
     const runId = queued ? randomUUID() : offer.runId;
     if (queued) {
       const issueId = randomUUID();
       await db.insert(issues).values({ id: issueId, companyId, title: "Waiting for Duet", assigneeAgentId: agentId });
       await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId, status: "queued", contextSnapshot: { issueId } });
-    } else if (state === "accepted") {
+    } else if (state === "accepted" || state === "revoked" || state === "finishing") {
       await db.update(dotRunnerAssignments).set({ status: "accepted", acceptedAt: now }).where(eq(dotRunnerAssignments.id, assignmentId));
+    } else if (state === "preparing") {
+      await db.delete(dotRunnerAssignments).where(eq(dotRunnerAssignments.id, assignmentId));
     }
     const read = async () => (await executionProjectionsForRuns(db, companyId, [runId], now)).get(runId);
-    expect(await read()).toMatchObject(state === "accepted" ? { phase: "working" } : { manualPickup: "claude_duet" });
+    expect(await read()).toMatchObject(["accepted", "revoked", "preparing", "finishing"].includes(state) ? { phase: "working" } : { manualPickup: "claude_duet" });
     if (state === "collected") await db.insert(dotMailboxItems).values({
       bindingId: offer.bindingId, bindingGeneration: 1, companyId, kind: "pickup",
       sourceEventId: `duet-pickup:${runId}`, references: { runId },
     });
-    if (state === "fenced") await db.update(dotRunnerAssignments).set({ status: "fenced" }).where(eq(dotRunnerAssignments.id, assignmentId));
+    if (state === "finishing") await db.update(heartbeatRuns).set({ executionControlDeadlineAt: new Date(now.getTime() + 10_000) })
+      .where(eq(heartbeatRuns.id, runId));
+    if (state === "revoked" || state === "queued revoked") await db.update(dotAgentBindings).set({ generation: 2, revokedAt: now, status: "revoked" })
+      .where(eq(dotAgentBindings.id, offer.bindingId));
+    if (state === "fenced" || state === "revoked") await db.update(dotRunnerAssignments).set({ status: "fenced" }).where(eq(dotRunnerAssignments.id, assignmentId));
     const cancellation = requestedRunCancellation({ cancelledByUserId: offer.userId }, "Stop");
     await db.update(heartbeatRuns).set({ resultJson: { cancellation: { ...cancellation, recordedAt: now.toISOString() } } })
       .where(eq(heartbeatRuns.id, runId));
@@ -138,7 +145,7 @@ const now = new Date("2026-10-13T18:36:00Z");
     expect(stopped?.manualPickupExpiresAt).toBeUndefined();
     expect(stopped).toMatchObject({ phase: "finishing", cause: "duet_stopping", label: "Stopping in Paperclip", canStop: false,
       nextAction: expect.stringContaining("Check Claude Duet") });
-    if (queued) expect((await offer.project()).get(offer.runId)?.manualPickup).toBe("claude_duet");
+    if (queued && state !== "queued revoked") expect((await offer.project()).get(offer.runId)?.manualPickup).toBe("claude_duet");
   });
 
   it("keeps accepted Duet work running after its acceptance deadline", async () => {

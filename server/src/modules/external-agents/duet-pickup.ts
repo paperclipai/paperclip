@@ -89,14 +89,15 @@ export async function duetPickupStatesForRuns(db: Db, companyId: string, input: 
   const pending: string[] = [];
   const queued: string[] = [];
   for (const run of duetRuns) {
+    const offered = input.offeredBindings.has(run.id);
+    if (!offered) queued.push(run.id);
     const binding = available.get(run.agentId);
     if (!binding || bindingByRun.get(run.id) !== binding.bindingId) {
       states.set(run.id, "unavailable");
       continue;
     }
     operators.set(run.agentId, binding.operatorId);
-    if (input.offeredBindings.has(run.id)) pending.push(run.id);
-    else queued.push(run.id);
+    if (offered) pending.push(run.id);
   }
   if (queued.length) {
     const queue = await db.select({
@@ -105,7 +106,7 @@ export async function duetPickupStatesForRuns(db: Db, companyId: string, input: 
     }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), inUuidArray(heartbeatRuns.id, queued)));
     for (const row of queue) {
       if (assignmentStopRequested(row.stopFields)) states.set(row.id, "stopping");
-      else if (row.uncollected) pending.push(row.id);
+      else if (row.uncollected && !states.has(row.id)) pending.push(row.id);
     }
   }
   // Only advertise pickup where the inbox can return the run. A task can

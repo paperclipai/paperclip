@@ -1242,6 +1242,11 @@ describe("durable Dot Runner integration", () => {
         : "Events also notify queued work");
       const intake = await db.select().from(issues).where(eq(issues.id, requests[0]!.issueId));
       expect(intake).toHaveLength(1);
+      expect(await db.select({ action: activityLog.action, details: activityLog.details }).from(activityLog).where(and(
+        eq(activityLog.companyId, f.company.id), eq(activityLog.entityId, requests[0]!.issueId),
+        inArray(activityLog.action, ["dot.intake_created", "grok.intake_created"]),
+      ))).toEqual([{ action: provider === "grok_bot" ? "grok.intake_created" : "dot.intake_created",
+        details: { provider, bindingId: f.snapshot.bindingId, requestId } }]);
       expect(intake[0]).toMatchObject({ assigneeAgentId: f.agent.id, createdByAgentId: f.agent.id, responsibleUserId: f.userId, description: prompt });
       expect(await f.broker.capabilities(f.principal)).toMatchObject({ agentId: f.agent.id, responsibleUser: { id: f.userId }, idle: { start: provider === "grok_bot" ? "paperclip_grok_request_turn" : "paperclip_dot_request_turn" } });
       await expect(f.broker.requestTurn(f.principal, "Different request", requestId)).rejects.toThrow("reused");
@@ -1973,21 +1978,12 @@ describe("durable Dot Runner integration", () => {
     const f = await fixture({ provider });
     try {
       const { run, assignment } = await offeredWork(f);
-      const [issue] = await db.insert(issues).values({ companyId: f.company.id, title: "Fenced work", assigneeAgentId: f.agent.id }).returning();
-      await db.update(heartbeatRuns).set({ nativeIssueId: issue!.id }).where(eq(heartbeatRuns.id, run.id));
-      await db.insert(nativeRunFinalizations).values({ runId: run.id, companyId: f.company.id, issueId: issue!.id, phase: "observed" });
-      const port = f.broker.port({
-        binding: { companyId: f.company.id, agentId: f.agent.id, runId: run.id },
-        provider: { kind: provider, binding: f.snapshot },
-      });
       const tools = createDotRunnerMcpTools(db);
       const input = { assignmentId: assignment.id, requestId: randomUUID() };
       const acknowledge = (args = input) => tools.callTool(f.principal, `${prefix}_control_ack`, args);
       await expect(acknowledge()).rejects.toThrow("fenced assignment");
-      await port.dispatch({ sourceEventId: randomUUID(), payload: { kind: "authority_revoked", binding: {
-        ...f.snapshot, runId: run.id, normalizedSessionId: assignment.normalizedSessionId,
-        turnId: assignment.turnId, assignmentRevision: assignment.revision,
-      } } });
+      await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, run.id));
+      await f.broker.reconcileTerminalAssignments(f.company.id, f.agent.id, f.snapshot.bindingId);
       const receipt = await acknowledge();
       if (provider !== "openai_dot") expect(JSON.stringify(receipt)).not.toContain("Dot");
       expect(receipt).toMatchObject({ result: {
@@ -1995,13 +1991,20 @@ describe("durable Dot Runner integration", () => {
       } });
       expect(await acknowledge()).toEqual(receipt);
       expect(await acknowledge({ ...input, requestId: randomUUID() })).toEqual(receipt);
+      await expect(tools.callTool(f.principal, `${prefix}_accept`, { ...input, requestId: randomUUID() })).rejects.toThrow();
+      await f.broker.revoke(f.company.id, f.agent.id, f.userId);
       const events = await db.select({ action: activityLog.action, details: activityLog.details }).from(activityLog).where(and(
         eq(activityLog.companyId, f.company.id), eq(activityLog.entityId, f.agent.id),
-        inArray(activityLog.action, ["dot.authority_fence_acknowledged", "duet.authority_fence_acknowledged", "grok.authority_fence_acknowledged"]),
+        sql`${activityLog.action} ~ '^(dot|duet|grok)[.](pairing_created|paired|assignment_fenced|authority_fence_acknowledged|binding_revoked)$'`,
       ));
-      expect(events).toEqual([{ action: `${prefix.slice("paperclip_".length)}.authority_fence_acknowledged`,
-        details: { provider, assignmentId: assignment.id, externalStopConfirmed: false } }]);
-      await expect(tools.callTool(f.principal, `${prefix}_accept`, { ...input, requestId: randomUUID() })).rejects.toThrow();
+      const key = prefix.slice("paperclip_".length);
+      expect(events.map(event => event.action).sort()).toEqual([
+        `${key}.assignment_fenced`, `${key}.authority_fence_acknowledged`, `${key}.binding_revoked`, `${key}.paired`, `${key}.pairing_created`,
+      ]);
+      for (const event of events) expect(event.details).toMatchObject({ provider });
+      expect(events.find(event => event.action === `${key}.authority_fence_acknowledged`)?.details).toEqual({
+        provider, assignmentId: assignment.id, externalStopConfirmed: false,
+      });
     } finally { await f.events.stop(); }
   }, 30_000);
 
@@ -3158,6 +3161,10 @@ describe("durable Dot Runner integration", () => {
     const { f, heartbeat, issueId, assignment, assignmentId, call, work, close, status, recordTiming } =
       await startExternalChatAssignment("claude_duet", "Save 17 + 25 = 42 as a task document.", origin, undefined, false, true, 25_000);
     try {
+      if (origin === "duet") expect(await db.select().from(activityLog).where(and(
+        eq(activityLog.companyId, f.company.id), eq(activityLog.entityId, issueId),
+        inArray(activityLog.action, ["dot.intake_created", "duet.intake_created"]),
+      ))).toMatchObject([{ action: "duet.intake_created", details: { provider: "claude_duet", bindingId: f.snapshot.bindingId } }]);
       expect(work.accounting).toEqual({ usage: null, cost: null });
       expect(f.received).toEqual([]);
       expect(work.tools.map((tool: { operationId: string }) => tool.operationId)).not.toContain("call_api");

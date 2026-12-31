@@ -5,6 +5,7 @@ import { logActivity } from "../../services/activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../services/delivery-work-notifications.js";
 import { nativeRunHasStopRequest } from "../../services/native-runtime/native-tool-receipt-limit.js";
 import type { ExternalAdmissionTransaction } from "./admission.js";
+import { connectionActivity } from "./connection-activity.js";
 
 // The run can still be running while a remote controller is processing Stop.
 export function assignmentStopRequested(result: typeof heartbeatRuns.$inferSelect.resultJson) {
@@ -56,8 +57,8 @@ export async function fenceTerminalDotAssignments(tx: ExternalAdmissionTransacti
       assignmentId: assignment.id, kind: "authority_revoked", sourceEventId: randomUUID(),
       references: { assignmentId: assignment.id, runId: assignment.runId, externalStopConfirmed: false } });
     await logActivity(tx as unknown as Db, { companyId, actorType: "system", actorId: "dot-runner",
-      action: "dot.assignment_fenced", entityType: "agent", entityId: agentId,
-      details: { assignmentId: assignment.id, runId: assignment.runId, reason: "run_terminal", externalStopConfirmed: false } });
+      entityType: "agent", entityId: agentId, ...connectionActivity(binding.providerKind, "assignment_fenced",
+        { assignmentId: assignment.id, runId: assignment.runId, reason: "run_terminal", externalStopConfirmed: false }) });
   }
   return fenced;
 }
