@@ -56,3 +56,49 @@ reconcile changes before retrying; preserve the skill's bounded-write retry rule
 If a write's status or receipt is unclear, GET the document to check the saved
 content and revision before retrying. If delivery cannot be confirmed, report
 that limitation instead of claiming the requested document was saved.
+
+## Comments and suggestions
+
+People comment on documents and suggest edits in the document editor. Read open
+threads with `GET /api/issues/{issueId}/documents/{key}/annotations?includeComments=true`.
+A thread with `kind: "suggestion"` proposes replacing `suggestion.original` with
+`suggestion.replacement`.
+
+When a comment asks for a change, update the document, then answer in the same
+thread with `POST .../annotations/{threadId}/comments` and `{ "body": "..." }`.
+Say what changed. Resolve the thread with `PATCH .../annotations/{threadId}` and
+`{ "status": "resolved" }` only when nothing is left to discuss.
+
+When the requester wants to review edits first, propose them instead of saving
+them. Create one suggestion for each separate change:
+
+```json
+{
+  "kind": "suggestion",
+  "baseRevisionId": "<latestRevisionId>",
+  "baseRevisionNumber": 4,
+  "suggestion": { "original": "Ship on Monday", "replacement": "Ship on Tuesday" },
+  "body": "Optional reason."
+}
+```
+
+`POST` it to `/api/issues/{issueId}/documents/{key}/annotations`. `original` must be
+exact Markdown from the current revision and appear once; otherwise add `prefix`
+or `suffix`. To insert, send an empty `original` and the preceding text as `prefix`.
+
+## Document formatting
+
+Documents stay Markdown. Besides GitHub Flavored Markdown, the editor reads and
+writes the forms below. Keep them when you rewrite a document.
+
+| Feature | Markdown |
+| --- | --- |
+| Callout | `> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`, `> [!WARNING]`, `> [!CAUTION]` |
+| Toggle | `<details>`, `<summary>Title</summary>`, a blank line, content, a blank line, `</details>` |
+| Footnote | `[^1]` in the text and `[^1]: Note` at the end |
+| Table of contents | `<!-- toc -->` |
+| Date | `<time datetime="2030-01-15">Jan 15, 2030</time>` |
+| Dropdown | `<span data-dropdown="Draft|In review|Done">Draft</span>` |
+| Underline, highlight, colour | `<u>text</u>`, `<mark data-color="yellow">text</mark>`, `<span data-color="red">text</span>` |
+| Alignment and spacing of the next block | `<!-- doc: align=center -->` |
+| Diagram, formula, data grid | fenced code blocks with `mermaid`, `latex` or `csv` |

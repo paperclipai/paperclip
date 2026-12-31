@@ -6,13 +6,11 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DocumentAnnotationsCountChip, IssueDocumentAnnotations } from "./IssueDocumentAnnotations";
 
-const listMock = vi.hoisted(() => vi.fn());
 const listForTargetMock = vi.hoisted(() => vi.fn());
 const panelPropsSpy = vi.hoisted(() => vi.fn());
 
 vi.mock("@/api/document-annotations", () => ({
   documentAnnotationsApi: {
-    list: listMock,
     listForTarget: listForTargetMock,
   },
 }));
@@ -38,9 +36,7 @@ describe("IssueDocumentAnnotations query AbortSignal & options", () => {
   let container: HTMLDivElement;
 
   beforeEach(() => {
-    listMock.mockReset();
     listForTargetMock.mockReset();
-    listMock.mockResolvedValue([]);
     listForTargetMock.mockResolvedValue([]);
     container = document.createElement("div");
     document.body.appendChild(container);
@@ -50,7 +46,7 @@ describe("IssueDocumentAnnotations query AbortSignal & options", () => {
     container.remove();
   });
 
-  it("forwards AbortSignal to documentAnnotationsApi.list and disables window focus refetch", async () => {
+  it("forwards AbortSignal for an issue target and disables window focus refetch", async () => {
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
@@ -76,10 +72,9 @@ describe("IssueDocumentAnnotations query AbortSignal & options", () => {
       );
     });
 
-    expect(listMock).toHaveBeenCalledTimes(1);
-    const [issueId, key, filterOptions, requestOptions] = listMock.mock.calls[0]!;
-    expect(issueId).toBe("issue-1");
-    expect(key).toBe("plan");
+    expect(listForTargetMock).toHaveBeenCalledTimes(1);
+    const [calledTarget, filterOptions, requestOptions] = listForTargetMock.mock.calls[0]!;
+    expect(calledTarget).toEqual({ kind: "issue", issueId: "issue-1", documentKey: "plan" });
     expect(filterOptions).toEqual({ status: "all", includeComments: true });
     expect(requestOptions?.signal).toBeInstanceOf(AbortSignal);
 

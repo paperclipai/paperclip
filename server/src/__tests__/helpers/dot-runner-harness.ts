@@ -567,14 +567,20 @@ export function startExternalChatAssignment(
     shutdown.signal.throwIfAborted();
     if (assignment instanceof Error) throw assignment;
     if (!assignment) throw new Error(`${providerName} chat offer unavailable`);
+    let inlineOffer;
     if (provider === "openai_dot") {
       await fixtureState.tickDotEvents();
       expect(fixtureState.received.some(event => event.data?.kind === "assignment")).toBe(true);
       expect(JSON.stringify(fixtureState.received)).not.toContain(prompt);
-      expect((await call("paperclip_dot_inbox", { after: 0 })).items).toContainEqual(expect.objectContaining({ kind: "assignment", assignmentId: assignment.id }));
+      const inbox = await call("paperclip_dot_inbox", { after: 0, ...(includeAssignment ? { includeAssignment: true } : {}) });
+      if (includeAssignment) {
+        inlineOffer = inbox.pendingOffer?.assignment;
+        expect(inlineOffer).toMatchObject({ assignmentId: assignment.id, status: "offered", revision: assignment.revision });
+      }
+      expect(inbox.items).toContainEqual(expect.objectContaining({ kind: "assignment", assignmentId: assignment.id }));
     }
     const work = origin === "grok" || provider !== "grok_bot"
-      ? await call(`${prefix}_read`, { assignmentId: assignment.id })
+      ? inlineOffer ?? await call(`${prefix}_read`, { assignmentId: assignment.id })
       : (await receiveGrokOffer(fixtureState, assignment.id, call, includeAssignment)).work;
     expect(work).toMatchObject({
       text: expect.stringContaining(prompt),

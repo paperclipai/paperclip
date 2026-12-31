@@ -2,7 +2,7 @@ import { describeError } from "@/api/errors";
 import { Bot } from "lucide-react";
 import { useEffect, useId, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { isMuseDetectorHookScript, museDetectorCleanupAttestationSchema } from "@paperclipai/shared";
+import { isMuseDetectorHookScript, MUSE_TASK_ACCESS_CLIENT_VERSION, museDetectorCleanupAttestationSchema } from "@paperclipai/shared";
 import type { MuseConnection, MusePairing, MuseAttestStopInput, MuseDetectorCleanupAttestationInput } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
 import { useMuseConnection, useMuseConnectionState } from "@/hooks/useMuseConnection";
@@ -64,6 +64,19 @@ export function MuseConnectionDetails({ connection, agentId, pairing, busy, erro
     {!connection.publicOrigin && <p className="text-sm text-muted-foreground">An authenticated instance with a public HTTPS URL is required to connect Muse.</p>}
     {b && <>
       <MuseConnectionChecks state={state} />
+      {state.ready && state.receiverContactStale && connection.agentStatus === "idle" && !b.liveAssignments && (
+        b.clientVersion === MUSE_TASK_ACCESS_CLIENT_VERSION
+          ? <p className="text-sm text-muted-foreground">
+              The company owner who connected Muse can open an eligible queued Todo and choose <strong>Offer task in Muse</strong>.
+              Muse still needs to accept it.
+            </p>
+          : b.clientVersion === "10" && <p className="text-sm text-muted-foreground">
+              The default client v10 waits for detector checks to resume. Offering a queued task requires a verified v11 installation.
+              There’s no in-app upgrade. See the{" "}
+              <a className="underline underline-offset-2" target="_blank" rel="noopener noreferrer"
+                href="https://github.com/paperclipai/paperclip/blob/master/doc/muse-personal-agent.md#testing-the-v11-candidate">v11 test guide</a> for prerequisites.
+            </p>
+      )}
       <dl className="space-y-2 text-xs">
         {[
           ["Last persisted public receiver contact", timestamp(b.lastReceiverContactAt)],

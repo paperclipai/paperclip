@@ -746,6 +746,12 @@ export async function readIdleSleepSafety(
         found = rows[0].blocked;
       }
       found ||= deadlineProof?.blocked ?? false;
+      if (!deadlines && incomingProof?.mcp) {
+        const { blocked } = incomingProof.mcp.schedule;
+        diagnostic?.expect(["mcp.schedule"]);
+        diagnostic?.record("mcp.schedule", blocked ? "present" : "none");
+        found ||= blocked;
+      }
       if (found && !diagnostic) return true;
       if (scheduledRoutines && !deadlines) {
         if (!owned()) return undefined;

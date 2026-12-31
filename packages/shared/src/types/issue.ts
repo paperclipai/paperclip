@@ -1381,6 +1381,7 @@ export interface MinichatPageContextPayload {
   entityTitle: string;
   entityId?: string;
   pageUrl: string;
+  documentCommentId?: string;
   params: MinichatContextParam[];
 }
 
