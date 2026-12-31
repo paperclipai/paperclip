@@ -754,6 +754,7 @@ describe("connection management with production default agents", () => {
         expect(effective.body.allowedTools.some((tool: { id: string }) => tool.id === seeded.catalogId)).toBe(true);
       }
     }
+    expect(await f.request("GET", `/companies/${f.companyId}/tools/profiles/effective/agents/${f.agentId}?view=bogus`)).toMatchObject({ status: 400 });
     expect(await f.request("PATCH", `/tool-profiles/${seeded.profileId}`, { name: "Not allowed" })).toMatchObject({ status: 403 });
     expect(await f.request("GET", `/companies/${f.companyId}/tools/profiles`)).toMatchObject({ status: 403 });
     expect(await f.request("POST", `/companies/${f.companyId}/tools/profiles/${seeded.profileId}/bind`, {

@@ -19,8 +19,8 @@ import { composioAppSetupSchema, composioAppsRefreshSchema, composioAppsSyncSche
 import { aggregatorAppsSyncSchema, aggregatorAppsRefreshSchema, arcadeDiscoverySetupSchema } from "@paperclipai/shared/aggregator-apps";
 import { Router, type NextFunction, type Request, type RequestHandler, type Response } from "express";
 import type { Db } from "@paperclipai/db";
-import { agents, companies, connectionGrants, issues, issueThreadInteractions, toolConnectionInstalls, toolConnections, toolMcpAppViews } from "@paperclipai/db";
-import { and, eq, inArray, or, sql } from "drizzle-orm";
+import { agents, companies, connectionGrants, issues, issueThreadInteractions, toolConnectionInstalls, toolMcpAppViews } from "@paperclipai/db";
+import { and, eq, or } from "drizzle-orm";
 import {
   APP_STORE_DEFINITIONS,
   isConnectorFeatureEnabled,
@@ -104,6 +104,7 @@ import { authorizationDeniedDetails, authorizationService } from "../services/au
 import { canActorReadPrivateAgent } from "../services/agent-privacy.js";
 import { mcpAppViewsService } from "../services/mcp-app-views.js";
 import { createConnectionContentDeletion } from "../services/tool-access/connections/content-deletion.js";
+import { projectEffectiveConnectionMetadata } from "../services/tool-access/profiles/projection.js";
 import { logger } from "../middleware/logger.js";
 import { getRunLogStore } from "../services/run-log-store.js";
 import { listCompanyProviderToolIcons } from "../services/tool-access/catalog/icons.js";
@@ -698,27 +699,6 @@ export function toolAccessRoutes(
       scope: { targetAgentId: agentId },
     });
     if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
-  }
-
-  async function effectiveConnectionMetadata(companyId: string, connections: ToolConnection[]) {
-    if (connections.length === 0) return [];
-    const rows = await db.select({
-      id: toolConnections.id,
-      connector: sql<string | null>`coalesce(${toolConnections.config} ->> 'sourceTemplateKey', ${toolConnections.transportConfig} ->> 'sourceTemplateKey')`,
-      method: sql<string | null>`coalesce(${toolConnections.config} ->> 'connectionMethodKey', ${toolConnections.transportConfig} ->> 'connectionMethodKey')`,
-    }).from(toolConnections).where(and(
-      eq(toolConnections.companyId, companyId),
-      inArray(toolConnections.id, connections.map(connection => connection.id)),
-    ));
-    const byId = new Map(rows.map(row => [row.id, row]));
-    return connections.map(connection => ({
-      id: connection.id,
-      name: connection.name,
-      connector: byId.get(connection.id)?.connector ?? null,
-      method: byId.get(connection.id)?.method ?? null,
-      status: connection.status ?? "draft",
-      enabled: connection.enabled,
-    }));
   }
 
   async function assertBoardToolPermission(req: Request, companyId: string, permissionKey: PermissionKey) {
@@ -3257,11 +3237,15 @@ export function toolAccessRoutes(
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     const agentId = req.params.agentId as string;
-    const view = req.query.view === "connections" ? "connections" : req.query.view === "summary" ? "summary" : "full";
+    const rawView = req.query.view;
+    if (rawView !== undefined && rawView !== "full" && rawView !== "summary" && rawView !== "connections") {
+      throw badRequest("view must be full, summary, or connections");
+    }
+    const view = rawView === "connections" ? "connections" : rawView === "summary" ? "summary" : "full";
     if (req.actor.type === "agent") {
       await assertCanReadAgentEffectiveProfile(req, companyId, agentId);
       const effective = await svc.getEffectiveProfilesForAgent(companyId, agentId, { view });
-      res.json({ ...effective, installedConnections: await effectiveConnectionMetadata(companyId, effective.installedConnections) });
+      res.json({ ...effective, installedConnections: effective.installedConnections.map(projectEffectiveConnectionMetadata) });
       return;
     }
     const effective = await svc.getEffectiveProfilesForAgent(companyId, agentId, { view });
