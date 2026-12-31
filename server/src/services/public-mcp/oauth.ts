@@ -4,7 +4,7 @@ import { assertDotDeviceProfileAck,requiresMcpDeviceBroker } from "./device-cuto
 import { resolveMcpBrokerInstanceId } from "../mcp-broker-plugin.js";
 import { prepareMcpClientMutation, recordMcpClientChange } from "./client-mirror-mutations.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
-import { authorizeExternalBotBinding, authorizeExternalBotOperator, externalBotEnabled, requireGrokRefreshScope } from "../external-bot-authority.js";
+import { authorizeExternalBotBinding, authorizeExternalBotOperator, externalBotEnabled, externalBotEnabledIn, requireGrokRefreshScope } from "../external-bot-authority.js";
 import { updateAgentConfigurationInTransaction } from "../agent-configuration-transaction.js";
 import { canActorReadPrivateAgent } from "../agent-privacy.js";
 import { authorizationService, type AuthorizationActor } from "../authorization.js";
@@ -17,7 +17,7 @@ import type { Request } from "express";
 import {
   type Db, activityLog, agents, authUsers, companies, companyLogos, companyMemberships, dotAgentBindings, museAgentBindings, mcpOauthClients, mcpOauthGrants, mcpOauthRequests, mcpOauthTokens, mcpOauthDeviceRequests, mcpOauthMetadataAdmissions,
 } from "@paperclipai/db";
-import { DOT_RUNNER_MCP_PATH, DOT_RUNNER_MCP_SCOPES, PUBLIC_MCP_PATH, PUBLIC_MCP_SCOPES, MUSE_RESOURCE_PATH, MUSE_OAUTH_PATH, MUSE_OAUTH_SCOPES, type McpConnectionRequest, type McpDotPairingPreview } from "@paperclipai/shared";
+import { DOT_RUNNER_MCP_PATH, DOT_RUNNER_MCP_SCOPES, PUBLIC_MCP_PATH, PUBLIC_MCP_SCOPES, MUSE_RESOURCE_PATH, MUSE_OAUTH_PATH, MUSE_OAUTH_SCOPES, type InstanceExperimentalSettings, type McpConnectionRequest, type McpDotPairingPreview } from "@paperclipai/shared";
 import { HttpError } from "../../errors.js";
 import { connectionActivity, withExternalAdmissionGuard } from "../../modules/external-agents/index.js";
 import type { MuseAuthorizationCodes } from "../muse-oauth.js";
@@ -126,11 +126,12 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
   const authorizationOrigin = () => config.authorizationOrigin ?? config.origin;
   const resolveMetadata = createClientMetadataResolver(options.metadataFetch);
   const settings = instanceSettingsService(db);
+  const runnerEnabled = (flags: InstanceExperimentalSettings) => flags.enableOpenAiDot || flags.enableGrokBot || flags.enableClaudeDuet;
   const isEnabled = async (queryDb: Db = db) => {
     // Personal assistant connections are always on; only agent connections keep experimental gates.
     if (!agentConnection) return true;
     const experimental = await (queryDb === db ? settings : instanceSettingsService(queryDb)).getExperimental();
-    return museAgentConnection ? experimental.enableMuse : experimental.enableOpenAiDot || experimental.enableGrokBot || experimental.enableClaudeDuet;
+    return museAgentConnection ? experimental.enableMuse : runnerEnabled(experimental);
   };
   async function assertEnabled(queryDb: Db = db) {
     if (!await isEnabled(queryDb)) throw new PublicMcpDisabledError();
@@ -149,7 +150,7 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
     await dotRunnerBroker(db).revoke(grant.companyId, grant.agentId, grant.userId, grant.id);
   }
 
-  async function actorForGrant(grant: typeof mcpOauthGrants.$inferSelect, queryDb: Db = db): Promise<Request["actor"]> {
+  async function actorForGrant(grant: typeof mcpOauthGrants.$inferSelect, queryDb: Db = db, runnerSettings?: InstanceExperimentalSettings): Promise<Request["actor"]> {
     if (grant.revokedAt || grant.resource !== config.resource) throw invalidGrant();
     if (dotAgentConnection) {
       if (grant.purpose !== "agent" || !grant.scopes.includes("paperclip:agent")) throw invalidGrant();
@@ -160,6 +161,7 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
         agent: { id: agents.id, status: agents.status },
         agentProvider: sql<string | null>`${agents.adapterConfig}->>'provider'`,
         bindingProvider: dotAgentBindings.providerKind,
+        bindingAgentId: dotAgentBindings.agentId,
       }).from(companyMemberships)
         .innerJoin(authUsers, eq(authUsers.id, companyMemberships.principalId))
         .innerJoin(companies, eq(companies.id, companyMemberships.companyId))
@@ -176,13 +178,18 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
         ? readConnection()
         : retryIdempotentDatabaseOperation(readConnection));
       if (!connection || connection.company.status === "archived" || connection.membershipRole === "viewer") throw invalidGrant();
-      if (connection.bindingProvider === "claude_duet" && !agentId) throw invalidGrant();
-      if (!agentId) return { type: "none", source: "mcp_oauth", companyId: grant.companyId };
+      const provider = connection.bindingProvider;
+      if (provider !== null && !externalBotEnabledIn(runnerSettings ?? await settings.getExperimentalReadOnly(queryDb), provider)) throw invalidGrant();
+      if (!agentId) {
+        if (provider === "claude_duet") throw invalidGrant();
+        return { type: "none", source: "mcp_oauth", companyId: grant.companyId };
+      }
+      if (connection.bindingAgentId !== agentId || provider !== connection.agentProvider) throw invalidGrant();
       // Paused Dot connections retain only the broker's fence inbox and ack
       // authority. Each task/tool method independently rejects paused agents.
       if (!connection.agent || ["terminated", "pending_approval"].includes(connection.agent.status)) throw invalidGrant();
       const actor: Request["actor"] = { type: "agent", source: "mcp_oauth", agentId: connection.agent.id, companyId: grant.companyId };
-      if (connection.bindingProvider === "claude_duet" || connection.agentProvider === "claude_duet") {
+      if (provider === "claude_duet") {
         // The shared issuer can still be active after Duet is disabled. Check
         // the original operator and binding at exchange, refresh and discovery.
         try {
@@ -497,15 +504,22 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
   }
 
   async function authenticateToken(token: string, museStopControl = false): Promise<McpPrincipal & { accessTokenId: string }> {
-      if(!museAgentConnection||!museStopControl)await assertEnabled();
+      const runnerSettings = dotAgentConnection ? await settings.getExperimentalReadOnly() : undefined;
+      if (runnerSettings) {
+        if (!runnerEnabled(runnerSettings)) throw new PublicMcpDisabledError();
+      } else if (!museAgentConnection || !museStopControl) await assertEnabled();
       const [row] = await db.select({ token: mcpOauthTokens, grant: mcpOauthGrants, company: { id: companies.id, name: companies.name, issuePrefix: companies.issuePrefix, status: companies.status } })
         .from(mcpOauthTokens).innerJoin(mcpOauthGrants, eq(mcpOauthTokens.grantId, mcpOauthGrants.id))
         .innerJoin(companies, eq(companies.id, mcpOauthGrants.companyId))
         .where(and(eq(mcpOauthTokens.tokenHash, hashMcpSecret(token)), eq(mcpOauthTokens.kind, "access"),
           gt(mcpOauthTokens.expiresAt, new Date()), isNull(mcpOauthGrants.revokedAt)));
       if (!row) throw new McpOAuthError("invalid_token", "Connect Paperclip again.", 401);
-      try { return { grant: row.grant, company: row.company, actor: await actorForGrant(row.grant), accessTokenId: row.token.id }; }
-      catch (error) { if (museAgentConnection && !(error instanceof McpOAuthError) && !(error instanceof HttpError && [401,403,404,410].includes(error.status))) throw error; throw new McpOAuthError("invalid_token", "Paperclip access is no longer available.", 401); }
+      try { return { grant: row.grant, company: row.company, actor: await actorForGrant(row.grant, db, runnerSettings), accessTokenId: row.token.id }; }
+      catch (error) {
+        if (agentConnection && !(error instanceof McpOAuthError)
+          && !(error instanceof HttpError && [401, 403, 404, 410].includes(error.status))) throw error;
+        throw new McpOAuthError("invalid_token", "Paperclip access is no longer available.", 401);
+      }
   }
 
   const authenticateAccess=(token:string)=>authenticateToken(token);

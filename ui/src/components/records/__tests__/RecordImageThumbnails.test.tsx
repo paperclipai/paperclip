@@ -14,6 +14,10 @@ import { RecordDocumentSection } from "@/components/records/RecordDocumentSectio
 import { RecordMediaPreviewDialog } from "@/components/records/RecordMediaPreviewDialog";
 import { RecordFilesCell } from "@/components/records/RecordTableView";
 
+vi.mock("@/hooks/useDocumentLinks", () => ({
+  useDocumentLinks: () => ({ openHref: vi.fn(), resolveHref: (href: string) => href }),
+}));
+
 vi.mock("@/components/MarkdownEditor", () => ({
   MarkdownEditor: ({ value }: { value: string }) => <div>{value}</div>,
 }));

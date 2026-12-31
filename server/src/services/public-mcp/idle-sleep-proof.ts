@@ -4,6 +4,7 @@ import { readIdleMcpDeviceCutover } from "./idle-device-cutover.js";
 import { readIdleMcpClientMirror } from "./idle-client-mirror.js";
 import { createHash } from "node:crypto";
 import type { Db } from "@paperclipai/db";
+import { readIdleGrokBindings } from "../external-bot-authority.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import type { PublicMcpConfig } from "./oauth.js";
 import type { PublicMcpEvents } from "./events.js";
@@ -48,6 +49,7 @@ function reportFrontDoorHold(frontDoor: IdleDeadlineSnapshot) {
 export async function readIdleMcpSleepProof(tx: Pick<Db, "select">, owner: object, context: {
   stackId: string; ownerId: string; capabilityGeneration: string; challenge: string; now: number; budget: IdleMcpInspectionBudget;
   brokerIdentitySnapshot?: IdleMcpBrokerIdentitySnapshot;
+  grokWake?: boolean;
 }) : Promise<IdleMcpSleepProof> {
   const services = owners.get(owner);
   await context.budget.beforeRead();
@@ -55,10 +57,21 @@ export async function readIdleMcpSleepProof(tx: Pick<Db, "select">, owner: objec
   const clientMirrorInstanceId = typeof services?.clientMirrorInstanceId === "function"
     ? services.clientMirrorInstanceId()
     : services?.clientMirrorInstanceId;
-  const unsupportedProfiles = feature.enableGrokBot || feature.enableClaudeDuet;
-  const frontDoor = await readIdleMcpClientMirror(tx,{budget:context.budget,enabled:true,origin:services?.config?.origin,instanceId:clientMirrorInstanceId,managedStackId:getCloudRuntimeIdentity()?.stackId,authorizationOrigin:services?.config?.authorizationOrigin,dotEnabled:feature.enableOpenAiDot,unsupportedProfiles});
+  const managedStackId = getCloudRuntimeIdentity()?.stackId;
+  const grok = context.grokWake && feature.enableGrokBot && feature.enableOpenAiDot && managedStackId === context.stackId;
+  const unsupportedProfiles = (feature.enableGrokBot && !grok) || feature.enableClaudeDuet;
+  const frontDoor = await readIdleMcpClientMirror(tx, {
+    budget: context.budget, enabled: true, origin: services?.config?.origin, instanceId: clientMirrorInstanceId,
+    managedStackId, authorizationOrigin: services?.config?.authorizationOrigin, dotEnabled: feature.enableOpenAiDot, unsupportedProfiles,
+  });
   reportFrontDoorHold(frontDoor);
-  const ingress = await readIdleMcpWakeProof(tx, { ...context,
+  let grokBindings: Awaited<ReturnType<typeof readIdleGrokBindings>> | undefined;
+  if (grok && !frontDoor.blocked) {
+    await context.budget.beforeRead();
+    grokBindings = await readIdleGrokBindings(tx, () => context.budget.check());
+    context.budget.check();
+  }
+  const ingress = await readIdleMcpWakeProof(tx, { ...context, grokBindings,
     brokerOwner: owner,
     clientMirror:frontDoor.receipt,
     personalResource: services?.config?.resource ?? "", dotResource: services?.config ? services.config.origin + "/mcp/runner" : "",
@@ -76,7 +89,12 @@ export async function readIdleMcpSleepProof(tx: Pick<Db, "select">, owner: objec
   const legacyDevices=await readIdleMcpDeviceCutover(tx,{...context,brokerOwner:owner,instanceId:clientMirrorInstanceId});
   const transfers = await readIdleMcpTransferSchedule(tx, context);
   const handoffs = await readIdleMcpAuthorizationHandoffs(tx, context);
-  const schedule = { blocked: frontDoor.blocked || deviceStatus.blocked || legacyDevices.blocked || retries.blocked || transfers.blocked || handoffs.blocked, state: [frontDoor.state,deviceStatus.state,legacyDevices.state,retries.state,transfers.state,handoffs.state], deadlines: [...legacyDevices.deadlines,...retries.deadlines,...transfers.deadlines,...handoffs.deadlines] };
+  const schedule = {
+    blocked: frontDoor.blocked || deviceStatus.blocked || legacyDevices.blocked || retries.blocked || transfers.blocked || handoffs.blocked,
+    state: [frontDoor.state, deviceStatus.state, legacyDevices.state, retries.state, transfers.state, handoffs.state,
+      ...(grokBindings ? [ingress.generation] : [])],
+    deadlines: [...legacyDevices.deadlines, ...retries.deadlines, ...transfers.deadlines, ...handoffs.deadlines],
+  };
   context.budget.check();
   return { ingress, subscriptions, retries, frontDoor, deviceStatus,legacyDevices, transfers, handoffs, schedule,
     generation: createHash("sha256").update(JSON.stringify([ingress.generation, subscriptions.generation, schedule])).digest("hex") };

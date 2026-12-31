@@ -607,6 +607,7 @@ export const ISSUE_COMMENT_METADATA_ROW_TYPES = [
 export type IssueCommentMetadataRowType = (typeof ISSUE_COMMENT_METADATA_ROW_TYPES)[number];
 
 export const MINICHAT_CONTEXT_KINDS = [
+  "document",
   "record",
   "database",
   "agent_config",
@@ -899,8 +900,25 @@ export type IssueReferenceSourceKind = (typeof ISSUE_REFERENCE_SOURCE_KINDS)[num
 export const DOCUMENT_ANNOTATION_THREAD_STATUSES = ["open", "resolved"] as const;
 export type DocumentAnnotationThreadStatus = (typeof DOCUMENT_ANNOTATION_THREAD_STATUSES)[number];
 
-export const DOCUMENT_ANNOTATION_COMMENT_REACTIONS = ["done", "check", "thumbs_up", "question"] as const;
+export const DOCUMENT_ANNOTATION_COMMENT_REACTIONS = [
+  "done",
+  "check",
+  "thumbs_up",
+  "question",
+  "plus",
+  "heart",
+  "tada",
+  "eyes",
+  "smile",
+  "rocket",
+] as const;
 export type DocumentAnnotationCommentReactionName = (typeof DOCUMENT_ANNOTATION_COMMENT_REACTIONS)[number];
+
+export const DOCUMENT_ANNOTATION_THREAD_KINDS = ["comment", "document", "suggestion"] as const;
+export type DocumentAnnotationThreadKind = (typeof DOCUMENT_ANNOTATION_THREAD_KINDS)[number];
+
+export const DOCUMENT_SUGGESTION_OUTCOMES = ["accepted", "rejected", "withdrawn"] as const;
+export type DocumentSuggestionOutcome = (typeof DOCUMENT_SUGGESTION_OUTCOMES)[number];
 
 export const DOCUMENT_ANNOTATION_ANCHOR_STATES = ["active", "stale", "orphaned"] as const;
 export type DocumentAnnotationAnchorState = (typeof DOCUMENT_ANNOTATION_ANCHOR_STATES)[number];

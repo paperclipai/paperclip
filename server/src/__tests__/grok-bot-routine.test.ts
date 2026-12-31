@@ -18,6 +18,7 @@ import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database
 import { dotRunnerBroker } from "../services/dot-runner-broker.js";
 import { createGrokRoutineDispatcher } from "../services/grok-bot/dispatcher.js";
 import { grokRoutineService } from "../services/grok-bot/routine.js";
+import { grokWorkspaceRecoveryPending } from "../services/grok-bot/eligibility.js";
 import * as secretModule from "../services/secrets.js";
 import * as externalAuthority from "../services/external-bot-authority.js";
 import { type GrokRoutineWake } from "../services/grok-bot/webhook.js";
@@ -1019,6 +1020,9 @@ describe("Grok inspection of historical workspace-less Stop", () => {
 
   it("offers inspection for an old task hold and admits only new explicit input after inspection and Runner cleanup", async () => {
     const f = await historicalHold();
+    const pending = () => db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.id, f.run.id), grokWorkspaceRecoveryPending()));
+    expect(await pending()).toEqual([{ id: f.run.id }]);
     f.delivery.mockClear();
     expect(await f.service.recoveryNeeded(f.company.id, f.agent.id)).toBe(true);
     expect(await f.continueWork()).toBeNull();
@@ -1028,6 +1032,7 @@ describe("Grok inspection of historical workspace-less Stop", () => {
     expect(await f.service.state(f.company.id, f.agent.id, f.pairing.bindingId)).toMatchObject({ verified: false, recoveryNeeded: false });
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.run.id));
     expect(hasRequiredWorkspaceRecovery(run!.resultJson)).toBe(false);
+    expect(await pending()).toEqual([]);
     expect(run).toMatchObject({ status: "cancelled", resultJson: { externalWorkspaceInspection: {
       inspectedBy: f.principal.grant.userId, remoteTerminationConfirmed: false,
       previousWorkspaceRestoreFailure: "restore_failed", runnerLeaseIds: [f.lease.id],

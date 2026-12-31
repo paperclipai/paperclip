@@ -1,13 +1,17 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import type { IssueDocument } from "@paperclipai/shared";
+import type { AcceptedDocumentSuggestion, DocumentAnnotationThreadWithComments, IssueDocument } from "@paperclipai/shared";
 import { ApiError } from "@/api/client";
 import { describeError } from "@/api/errors";
 import { issuesApi } from "@/api/issues";
-import type { DocumentTabMode } from "@/components/DocumentModePicker";
+import { mergeRemoteMarkdown } from "@/components/document-editor/review/suggestion-patches";
+import type { DocumentEditorMode } from "@/components/document-editor/review/types";
 import { queryKeys } from "@/lib/queryKeys";
 
 const AUTOSAVE_DEBOUNCE_MS = 1200;
+const MAX_SAVE_ATTEMPTS = 3;
+const RETRY_DELAYS_MS = [2_000, 5_000, 10_000, 30_000];
+const LOCKED_MESSAGE = "Document is locked. Unlock it before editing.";
 
 let nextEditorInstanceSeq = 1;
 function createEditorInstanceId(): string {
@@ -19,6 +23,7 @@ function createEditorInstanceId(): string {
 type StoredDocumentTabDraft = {
   body: string;
   baseRevisionId: string | null;
+  baseBody?: string;
   ownerId?: string;
 };
 
@@ -35,6 +40,7 @@ export function loadStoredTabDraft(issueId: string, documentKey: string): Stored
     return {
       body: parsed.body,
       baseRevisionId: typeof parsed.baseRevisionId === "string" ? parsed.baseRevisionId : null,
+      baseBody: typeof parsed.baseBody === "string" ? parsed.baseBody : undefined,
       ownerId: typeof parsed.ownerId === "string" ? parsed.ownerId : undefined,
     };
   } catch {
@@ -81,33 +87,27 @@ function isLockedDocumentApiError(error: unknown): boolean {
   );
 }
 
-function findScrollContainer(element: HTMLElement | null): HTMLElement | null {
-  if (!element) return null;
-  const sidePanelViewport = element.closest<HTMLElement>('[data-side-panel-content-viewport="true"]');
-  if (sidePanelViewport) return sidePanelViewport;
-  let current = element.parentElement;
-  while (current) {
-    const style = window.getComputedStyle(current);
-    if (
-      (style.overflowY === "auto" || style.overflowY === "scroll")
-      && current.scrollHeight > current.clientHeight
-    ) {
-      return current;
-    }
-    current = current.parentElement;
-  }
-  return null;
-}
-
 export interface UseDocumentTabEditorOptions {
   companyId?: string;
   issueId: string;
   documentKey: string;
   documentIssueId?: string;
-  revisionId?: string;
-  revisionNumber?: number;
   currentDoc: IssueDocument | null;
   isHistoricalPreview: boolean;
+  defaultMode?: DocumentEditorMode;
+}
+
+interface DocumentDraft {
+  body: string;
+  baseBody: string;
+  baseRevisionId: string | null;
+}
+
+interface SaveOptions {
+  overrideBaseRevisionId?: string | null;
+  acceptedSuggestions?: AcceptedDocumentSuggestion[];
+  body?: string;
+  title?: string;
 }
 
 export function useDocumentTabEditor({
@@ -115,535 +115,374 @@ export function useDocumentTabEditor({
   issueId,
   documentKey,
   documentIssueId,
-  revisionId,
-  revisionNumber,
   currentDoc,
   isHistoricalPreview,
+  defaultMode = "editing",
 }: UseDocumentTabEditorOptions) {
   const queryClient = useQueryClient();
-  const [mode, setMode] = useState<DocumentTabMode>("viewing");
-  const [draftBody, setDraftBody] = useState("");
-  const [draftBaseRevisionId, setDraftBaseRevisionId] = useState<string | null>(null);
+  const [chosenMode, setChosenMode] = useState<DocumentEditorMode | null>(null);
+  const [draft, setDraftState] = useState<DocumentDraft | null>(null);
   const [saveStatus, setSaveStatus] = useState<"idle" | "saving" | "saved" | "error">("idle");
   const [saveError, setSaveError] = useState<string | null>(null);
-  const [conflictDoc, setConflictDoc] = useState<IssueDocument | null>(null);
-  const [preservedBodyMinHeight, setPreservedBodyMinHeight] = useState<number | null>(null);
+  const [failedSaves, setFailedSaves] = useState(0);
+  const [conflictDoc, setConflictDocState] = useState<IssueDocument | null>(null);
 
-  const articleRef = useRef<HTMLElement>(null);
-  const bodyContainerRef = useRef<HTMLDivElement>(null);
-  const savedScrollRef = useRef<{ container: HTMLElement; top: number; left: number } | null>(null);
-  const lastSyncedServerBodyRef = useRef<string | null>(null);
-  const modeRef = useRef(mode);
-  modeRef.current = mode;
-  const draftBodyRef = useRef(draftBody);
-  draftBodyRef.current = draftBody;
-  const draftBaseRevisionIdRef = useRef(draftBaseRevisionId);
-  draftBaseRevisionIdRef.current = draftBaseRevisionId;
+  const [instanceId] = useState(createEditorInstanceId);
+  const draftRef = useRef(draft);
   const conflictDocRef = useRef(conflictDoc);
-  conflictDocRef.current = conflictDoc;
   const saveErrorRef = useRef(saveError);
   saveErrorRef.current = saveError;
-  const savePendingRef = useRef(false);
-  const currentDocRef = useRef<IssueDocument | null>(null);
-  currentDocRef.current = currentDoc;
-  const autosaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const activeTargetRef = useRef({ issueId, documentKey, companyId, documentIssueId });
-  activeTargetRef.current = { issueId, documentKey, companyId, documentIssueId };
-  const instanceIdRef = useRef<string | null>(null);
-  if (instanceIdRef.current === null) {
-    instanceIdRef.current = createEditorInstanceId();
-  }
-  const instanceId = instanceIdRef.current;
+  const currentDocRef = useRef(currentDoc);
+  const savingRef = useRef<Promise<boolean> | null>(null);
   const isMountedRef = useRef(true);
+  const documentQueryKey = useMemo(
+    () => [
+      ...queryKeys.issues.documents(issueId),
+      documentKey,
+      ...(documentIssueId && companyId ? ["company", companyId] : []),
+    ],
+    [companyId, documentIssueId, documentKey, issueId],
+  );
 
-  const clearAutosaveTimer = useCallback(() => {
-    if (autosaveTimerRef.current) {
-      clearTimeout(autosaveTimerRef.current);
-      autosaveTimerRef.current = null;
-    }
+  const olderBaseRevisionIdRef = useRef<string | null>(null);
+  const setDraft = useCallback((next: DocumentDraft | null) => {
+    const previous = draftRef.current;
+    if (previous && previous.baseRevisionId !== next?.baseRevisionId) olderBaseRevisionIdRef.current = previous.baseRevisionId;
+    draftRef.current = next;
+    setDraftState(next);
+  }, []);
+  const setConflictDoc = useCallback((next: IssueDocument | null) => {
+    conflictDocRef.current = next;
+    setConflictDocState(next);
   }, []);
 
-  useEffect(() => {
-    clearAutosaveTimer();
-    setMode("viewing");
-    setDraftBody("");
-    setDraftBaseRevisionId(null);
-    setSaveStatus("idle");
-    setSaveError(null);
-    setConflictDoc(null);
-    setPreservedBodyMinHeight(null);
-    lastSyncedServerBodyRef.current = null;
-  }, [clearAutosaveTimer, issueId, documentKey, revisionId, revisionNumber]);
+  const storeDraft = useCallback((next: DocumentDraft) => {
+    if (next.body === next.baseBody) {
+      clearStoredTabDraftIfMatches(issueId, documentKey, { ownerId: instanceId });
+      return;
+    }
+    saveStoredTabDraft(issueId, documentKey, { ...next, ownerId: instanceId });
+  }, [documentKey, instanceId, issueId]);
 
-  // Persist and best-effort flush any pending dirty draft when the tab unmounts.
-  useEffect(() => {
-    isMountedRef.current = true;
-    return () => {
-      isMountedRef.current = false;
-      clearAutosaveTimer();
-      const doc = currentDocRef.current;
-      const target = activeTargetRef.current;
-      if (modeRef.current !== "editing" || !doc) return;
-      const bodyToPersist = draftBodyRef.current;
-      if (bodyToPersist === doc.body) return;
-      const baseRev = draftBaseRevisionIdRef.current ?? doc.latestRevisionId;
-      const existingStored = loadStoredTabDraft(target.issueId, target.documentKey);
-      if (isStoredDraftOwnedBy(existingStored, instanceId)) {
-        saveStoredTabDraft(target.issueId, target.documentKey, {
-          body: bodyToPersist,
-          baseRevisionId: baseRev,
-          ownerId: instanceId,
-        });
-      }
-      if (conflictDocRef.current || saveErrorRef.current || savePendingRef.current || doc.lockedAt) {
-        return;
-      }
-      void issuesApi
-        .upsertDocument(target.issueId, target.documentKey, {
-          title: doc.title ?? null,
-          format: doc.format || "markdown",
-          body: bodyToPersist,
-          baseRevisionId: baseRev,
-        })
-        .then((saved) => {
-          clearStoredTabDraftIfMatches(target.issueId, target.documentKey, {
-            ownerId: instanceId,
-            expectedBody: bodyToPersist,
-          });
-          queryClient.setQueryData<IssueDocument | null>(
-            [
-              ...queryKeys.issues.documents(target.issueId),
-              target.documentKey,
-              ...(target.documentIssueId && target.companyId ? ["company", target.companyId] : []),
-            ],
-            saved,
-          );
-          void queryClient.invalidateQueries({ queryKey: queryKeys.issues.documents(target.issueId) });
-          void queryClient.invalidateQueries({ queryKey: queryKeys.issues.detail(target.issueId) });
-          void queryClient.invalidateQueries({
-            queryKey: queryKeys.issues.documentRevisions(target.issueId, target.documentKey),
-          });
-        })
-        .catch(() => {
-          // Local draft remains saved in localStorage for recovery when the tab reopens.
-        });
+  const adoptRemote = useCallback((remote: IssueDocument): boolean => {
+    const local = draftRef.current;
+    if (!local) return true;
+    if (local.baseRevisionId === remote.latestRevisionId) return true;
+    const merged = mergeRemoteMarkdown(local.baseBody, local.body, remote.body);
+    if (merged === null) {
+      setConflictDoc(remote);
+      setSaveStatus("error");
+      return false;
+    }
+    const next = { body: merged, baseBody: remote.body, baseRevisionId: remote.latestRevisionId };
+    setDraft(next);
+    if (local.body !== local.baseBody) storeDraft(next);
+    if (conflictDocRef.current) {
+      setConflictDoc(null);
+      setSaveStatus("idle");
+    }
+    return true;
+  }, [setConflictDoc, setDraft, storeDraft]);
+
+  useLayoutEffect(() => {
+    const previous = currentDocRef.current;
+    currentDocRef.current = currentDoc;
+    if (!currentDoc) return;
+    if (draftRef.current) {
+      const isOlder = previous !== null && currentDoc.latestRevisionNumber < previous.latestRevisionNumber;
+      if (!savingRef.current && !conflictDocRef.current && !isOlder) adoptRemote(currentDoc);
+      return;
+    }
+    const stored = loadStoredTabDraft(issueId, documentKey);
+    if (!stored || stored.body === currentDoc.body) {
+      setDraft({ body: currentDoc.body, baseBody: currentDoc.body, baseRevisionId: currentDoc.latestRevisionId });
+      return;
+    }
+    const isCurrentBase = !stored.baseRevisionId || stored.baseRevisionId === currentDoc.latestRevisionId;
+    const next = {
+      body: stored.body,
+      baseBody: isCurrentBase ? currentDoc.body : stored.baseBody ?? "",
+      baseRevisionId: stored.baseRevisionId ?? currentDoc.latestRevisionId,
     };
-  }, [clearAutosaveTimer, instanceId, queryClient]);
+    saveStoredTabDraft(issueId, documentKey, { ...next, ownerId: instanceId });
+    setDraft(next);
+    if (isCurrentBase) return;
+    if (stored.baseBody === undefined) {
+      setConflictDoc(currentDoc);
+      setSaveStatus("error");
+    } else {
+      adoptRemote(currentDoc);
+    }
+  }, [adoptRemote, currentDoc, documentKey, instanceId, issueId, setConflictDoc, setDraft]);
 
   const saveMutation = useMutation({
-    mutationFn: (vars: {
-      targetIssueId: string;
-      targetDocumentKey: string;
-      targetCompanyId?: string;
-      targetDocumentIssueId?: string;
+    mutationFn: ({ title, format, body, baseRevisionId, acceptedSuggestions }: {
       title: string | null;
       format: IssueDocument["format"];
       body: string;
       baseRevisionId: string | null;
+      acceptedSuggestions?: AcceptedDocumentSuggestion[];
     }) =>
-      issuesApi.upsertDocument(vars.targetIssueId, vars.targetDocumentKey, {
-        title: vars.title,
-        format: vars.format,
-        body: vars.body,
-        baseRevisionId: vars.baseRevisionId,
+      issuesApi.upsertDocument(issueId, documentKey, {
+        title,
+        format,
+        body,
+        baseRevisionId,
+        ...(acceptedSuggestions?.length ? { acceptedSuggestions } : {}),
       }),
-    onSuccess: (saved, vars) => {
-      queryClient.setQueryData<IssueDocument | null>(
-        [
-          ...queryKeys.issues.documents(vars.targetIssueId),
-          vars.targetDocumentKey,
-          ...(vars.targetDocumentIssueId && vars.targetCompanyId ? ["company", vars.targetCompanyId] : []),
-        ],
-        saved,
-      );
-      void queryClient.invalidateQueries({ queryKey: queryKeys.issues.documents(vars.targetIssueId) });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.issues.detail(vars.targetIssueId) });
-      void queryClient.invalidateQueries({
-        queryKey: queryKeys.issues.documentRevisions(vars.targetIssueId, vars.targetDocumentKey),
-      });
-      const isActiveInstance =
-        isMountedRef.current &&
-        activeTargetRef.current.issueId === vars.targetIssueId &&
-        activeTargetRef.current.documentKey === vars.targetDocumentKey;
-      if (isActiveInstance) {
-        setDraftBaseRevisionId(saved.latestRevisionId);
-        lastSyncedServerBodyRef.current = saved.body;
-        if (draftBodyRef.current === vars.body) {
-          clearStoredTabDraftIfMatches(vars.targetIssueId, vars.targetDocumentKey, {
-            ownerId: instanceId,
-            expectedBody: vars.body,
-          });
-          setDraftBody(saved.body);
-          setSaveStatus("saved");
-        } else {
-          const stored = loadStoredTabDraft(vars.targetIssueId, vars.targetDocumentKey);
-          if (isStoredDraftOwnedBy(stored, instanceId)) {
-            saveStoredTabDraft(vars.targetIssueId, vars.targetDocumentKey, {
-              body: draftBodyRef.current,
-              baseRevisionId: saved.latestRevisionId,
-              ownerId: instanceId,
-            });
-          }
-          setSaveStatus("idle");
-        }
-        setSaveError(null);
-        setConflictDoc(null);
-      } else {
-        clearStoredTabDraftIfMatches(vars.targetIssueId, vars.targetDocumentKey, {
-          ownerId: instanceId,
-          expectedBody: vars.body,
-        });
-      }
-    },
   });
+  const { mutateAsync: save } = saveMutation;
 
-  savePendingRef.current = saveMutation.isPending;
-
-  const isDirty = mode === "editing" && currentDoc !== null && draftBody !== currentDoc.body;
-
-  // Keep a clean editing draft synced if the server document updates remotely.
-  useEffect(() => {
-    if (mode !== "editing" || !currentDoc) return;
-    if (
-      lastSyncedServerBodyRef.current !== null &&
-      draftBodyRef.current === lastSyncedServerBodyRef.current &&
-      currentDoc.body !== lastSyncedServerBodyRef.current
-    ) {
-      setDraftBody(currentDoc.body);
-      setDraftBaseRevisionId(currentDoc.latestRevisionId);
-      lastSyncedServerBodyRef.current = currentDoc.body;
+  const finishSave = useCallback((saved: IssueDocument, sentFrom: string, acceptedSuggestionIds: string[] = []) => {
+    const local = draftRef.current;
+    clearStoredTabDraftIfMatches(issueId, documentKey, { ownerId: instanceId, expectedBody: sentFrom });
+    if (acceptedSuggestionIds.length > 0) {
+      const accepted = new Set(acceptedSuggestionIds);
+      queryClient.setQueryData<DocumentAnnotationThreadWithComments[]>(
+        queryKeys.issues.documentAnnotations(issueId, documentKey, "all"),
+        (current) => current?.map((thread) =>
+          accepted.has(thread.id) ? { ...thread, status: "resolved", suggestionOutcome: "accepted" } : thread),
+      );
     }
-  }, [currentDoc, mode]);
-
-  // If the document becomes locked or switches to historical preview, leave Editing mode
-  // unless there are unsaved local edits that must be preserved for the user.
-  useEffect(() => {
-    if (mode !== "editing") return;
-    if (isHistoricalPreview) {
-      clearAutosaveTimer();
-      setMode("viewing");
-      return;
-    }
-    if (currentDoc?.lockedAt) {
-      clearAutosaveTimer();
-      if (!isDirty) {
-        setMode("viewing");
-      } else {
-        setConflictDoc(null);
+    if (local && isMountedRef.current) {
+      const body = local.body === sentFrom ? saved.body : mergeRemoteMarkdown(sentFrom, local.body, saved.body);
+      setSaveError(null);
+      setFailedSaves(0);
+      if (body === null) {
+        storeDraft(local);
         setSaveStatus("error");
-        setSaveError("Document is locked. Unlock it before editing.");
-      }
-    }
-  }, [clearAutosaveTimer, currentDoc?.lockedAt, isDirty, isHistoricalPreview, mode]);
-
-  const captureScrollPosition = useCallback((preserveHeight: boolean) => {
-    const container = findScrollContainer(articleRef.current);
-    if (preserveHeight) {
-      const currentHeight = bodyContainerRef.current?.offsetHeight ?? 0;
-      setPreservedBodyMinHeight(currentHeight > 0 ? currentHeight : null);
-    } else {
-      setPreservedBodyMinHeight(null);
-    }
-    if (!container) {
-      savedScrollRef.current = null;
-      return;
-    }
-    savedScrollRef.current = {
-      container,
-      top: container.scrollTop,
-      left: container.scrollLeft,
-    };
-  }, []);
-
-  useLayoutEffect(() => {
-    const saved = savedScrollRef.current;
-    const restore = () => {
-      if (!saved) return;
-      saved.container.scrollTop = saved.top;
-      saved.container.scrollLeft = saved.left;
-    };
-    restore();
-
-    if (mode === "editing") {
-      const bodyEl = bodyContainerRef.current;
-      if (bodyEl?.querySelector('[contenteditable="true"]')) {
-        setPreservedBodyMinHeight(null);
-        const rafId = window.requestAnimationFrame(() => {
-          restore();
-          savedScrollRef.current = null;
-        });
-        return () => window.cancelAnimationFrame(rafId);
-      }
-      if (bodyEl && typeof MutationObserver !== "undefined") {
-        let rafId: number | null = null;
-        const observer = new MutationObserver(() => {
-          if (!bodyEl.querySelector('[contenteditable="true"]')) return;
-          observer.disconnect();
-          setPreservedBodyMinHeight(null);
-          restore();
-          rafId = window.requestAnimationFrame(() => {
-            restore();
-            savedScrollRef.current = null;
-          });
-        });
-        observer.observe(bodyEl, { childList: true, subtree: true });
-        return () => {
-          observer.disconnect();
-          if (rafId !== null) window.cancelAnimationFrame(rafId);
-        };
-      }
-      return;
-    }
-
-    setPreservedBodyMinHeight(null);
-    if (!saved) return;
-    const rafId = window.requestAnimationFrame(() => {
-      restore();
-      savedScrollRef.current = null;
-    });
-    return () => window.cancelAnimationFrame(rafId);
-  }, [mode]);
-
-  const saveDraft = useCallback(
-    async (options?: { overrideBaseRevisionId?: string | null }): Promise<boolean> => {
-      if (!currentDoc || saveMutation.isPending) return false;
-      clearAutosaveTimer();
-      const bodyToSave = draftBodyRef.current;
-      if (bodyToSave === currentDoc.body && !options?.overrideBaseRevisionId) {
-        clearStoredTabDraftIfMatches(issueId, documentKey, {
-          ownerId: instanceId,
-          expectedBody: bodyToSave,
-        });
-        setSaveError(null);
+        setConflictDoc(saved);
+      } else {
+        const next = { body, baseBody: saved.body, baseRevisionId: saved.latestRevisionId };
+        setDraft(next);
+        if (body !== saved.body) storeDraft(next);
+        setSaveStatus(body === saved.body ? "saved" : "idle");
         setConflictDoc(null);
+      }
+    }
+    currentDocRef.current = saved;
+    queryClient.setQueryData<IssueDocument | null>(documentQueryKey, saved);
+    void queryClient.invalidateQueries({ queryKey: queryKeys.issues.documents(issueId) });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.issues.detail(issueId) });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.issues.documentRevisions(issueId, documentKey) });
+    if (acceptedSuggestionIds.length > 0) {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.issues.documentAnnotations(issueId, documentKey, "all") });
+    }
+  }, [documentKey, documentQueryKey, instanceId, issueId, queryClient, setConflictDoc, setDraft, storeDraft]);
+
+  const runSave = useCallback(async (options: SaveOptions): Promise<boolean> => {
+    for (let attempt = 0; attempt < MAX_SAVE_ATTEMPTS; attempt += 1) {
+      const local = draftRef.current;
+      const document = currentDocRef.current;
+      if (!local || !document) return false;
+      const isAccepting = options.body !== undefined;
+      if (!isAccepting && local.body === local.baseBody && !options.overrideBaseRevisionId && options.title === undefined) {
+        clearStoredTabDraftIfMatches(issueId, documentKey, { ownerId: instanceId, expectedBody: local.body });
+        setSaveError(null);
         return true;
       }
       setSaveStatus("saving");
-      setSaveError(null);
       try {
-        await saveMutation.mutateAsync({
-          targetIssueId: issueId,
-          targetDocumentKey: documentKey,
-          targetCompanyId: companyId,
-          targetDocumentIssueId: documentIssueId,
-          title: currentDoc.title ?? null,
-          format: currentDoc.format || "markdown",
-          body: bodyToSave,
-          baseRevisionId: options?.overrideBaseRevisionId ?? draftBaseRevisionIdRef.current ?? currentDoc.latestRevisionId,
+        const saved = await save({
+          title: options.title ?? document.title ?? null,
+          format: document.format || "markdown",
+          body: options.body ?? local.body,
+          baseRevisionId: options.overrideBaseRevisionId ?? local.baseRevisionId,
+          acceptedSuggestions: options.acceptedSuggestions,
         });
+        finishSave(saved, local.body, options.acceptedSuggestions?.map(({ id }) => id));
         return true;
       } catch (error) {
-        if (
-          !isMountedRef.current ||
-          activeTargetRef.current.issueId !== issueId ||
-          activeTargetRef.current.documentKey !== documentKey
-        ) {
-          return false;
-        }
+        if (!isMountedRef.current) return false;
         if (isLockedDocumentApiError(error)) {
           setConflictDoc(null);
           setSaveStatus("error");
-          setSaveError("Document is locked. Unlock it before editing.");
+          setSaveError(LOCKED_MESSAGE);
           void queryClient.invalidateQueries({ queryKey: queryKeys.issues.documents(issueId) });
           return false;
         }
-        if (error instanceof ApiError && error.status === 409) {
-          try {
-            const latest = await issuesApi.getDocument(issueId, documentKey);
-            if (
-              !isMountedRef.current ||
-              activeTargetRef.current.issueId !== issueId ||
-              activeTargetRef.current.documentKey !== documentKey
-            ) {
-              return false;
-            }
-            if (latest.lockedAt) {
-              queryClient.setQueryData<IssueDocument | null>(
-                [
-                  ...queryKeys.issues.documents(issueId),
-                  documentKey,
-                  ...(documentIssueId && companyId ? ["company", companyId] : []),
-                ],
-                latest,
-              );
-              setConflictDoc(null);
-              setSaveStatus("error");
-              setSaveError("Document is locked. Unlock it before editing.");
-              return false;
-            }
-            if (latest.body === bodyToSave) {
-              clearStoredTabDraftIfMatches(issueId, documentKey, {
-                ownerId: instanceId,
-                expectedBody: bodyToSave,
-              });
-              queryClient.setQueryData<IssueDocument | null>(
-                [
-                  ...queryKeys.issues.documents(issueId),
-                  documentKey,
-                  ...(documentIssueId && companyId ? ["company", companyId] : []),
-                ],
-                latest,
-              );
-              setDraftBaseRevisionId(latest.latestRevisionId);
-              lastSyncedServerBodyRef.current = latest.body;
-              setSaveStatus(draftBodyRef.current === bodyToSave ? "saved" : "idle");
-              setSaveError(null);
-              setConflictDoc(null);
-              return true;
-            }
-            setConflictDoc(latest);
-            setSaveStatus("error");
-            setSaveError(null);
-            return false;
-          } catch {
-            if (!isMountedRef.current) return false;
-            setSaveStatus("error");
-            setSaveError("Document changed elsewhere and the latest version could not be loaded.");
-            return false;
-          }
-        }
-        setSaveStatus("error");
-        setSaveError(describeError(error, { action: "save the document" }).body);
-        return false;
-      }
-    },
-    [clearAutosaveTimer, companyId, currentDoc, documentIssueId, documentKey, instanceId, issueId, queryClient, saveMutation],
-  );
-
-  // Debounced autosave while editing. Pauses on error or conflict until the user edits or retries.
-  useEffect(() => {
-    if (
-      mode !== "editing" ||
-      !isDirty ||
-      conflictDoc ||
-      saveStatus === "error" ||
-      Boolean(saveError) ||
-      saveMutation.isPending
-    ) {
-      return;
-    }
-    clearAutosaveTimer();
-    autosaveTimerRef.current = setTimeout(() => {
-      autosaveTimerRef.current = null;
-      void saveDraft();
-    }, AUTOSAVE_DEBOUNCE_MS);
-    return clearAutosaveTimer;
-  }, [clearAutosaveTimer, conflictDoc, draftBody, isDirty, mode, saveDraft, saveError, saveMutation.isPending, saveStatus]);
-
-  const exitEditingMode = useCallback(
-    async (onExited?: () => void): Promise<boolean> => {
-      if (mode !== "editing") {
-        onExited?.();
-        return true;
-      }
-      if (conflictDoc) {
-        return false;
-      }
-      clearAutosaveTimer();
-      if (currentDoc && draftBodyRef.current !== currentDoc.body) {
-        const saved = await saveDraft();
-        if (!saved) return false;
-        // If newer edits arrived while the flush save was in flight, keep the user in Editing.
-        if (lastSyncedServerBodyRef.current !== null && draftBodyRef.current !== lastSyncedServerBodyRef.current) {
+        if (!(error instanceof ApiError) || error.status !== 409) {
+          setSaveStatus("error");
+          setSaveError(describeError(error, { action: "save the document" }).body);
+          if (!(error instanceof ApiError) || error.status >= 500 || error.status === 429) setFailedSaves((count) => count + 1);
           return false;
         }
-      }
-      captureScrollPosition(false);
-      setSaveStatus("idle");
-      setSaveError(null);
-      setConflictDoc(null);
-      setMode("viewing");
-      onExited?.();
-      return true;
-    },
-    [captureScrollPosition, clearAutosaveTimer, conflictDoc, currentDoc, mode, saveDraft],
-  );
-
-  const handleModeChange = useCallback(
-    async (nextMode: DocumentTabMode) => {
-      if (nextMode === mode || !currentDoc) return;
-      if (nextMode === "editing") {
-        if (isHistoricalPreview || currentDoc.lockedAt) return;
-        captureScrollPosition(true);
-        const storedDraft = loadStoredTabDraft(issueId, documentKey);
-        const hasStoredLocalDraft = storedDraft && storedDraft.body !== currentDoc.body;
-        const nextBaseRevisionId = hasStoredLocalDraft
-          ? (storedDraft.baseRevisionId ?? currentDoc.latestRevisionId)
-          : currentDoc.latestRevisionId;
-        if (hasStoredLocalDraft) {
-          saveStoredTabDraft(issueId, documentKey, {
-            body: storedDraft.body,
-            baseRevisionId: nextBaseRevisionId,
-            ownerId: instanceId,
-          });
+        let remote: IssueDocument;
+        try {
+          remote = await issuesApi.getDocument(issueId, documentKey);
+        } catch {
+          if (!isMountedRef.current) return false;
+          setSaveStatus("error");
+          setSaveError("Document changed elsewhere and the latest version could not be loaded.");
+          setFailedSaves((count) => count + 1);
+          return false;
         }
-        setDraftBody(hasStoredLocalDraft ? storedDraft.body : currentDoc.body);
-        setDraftBaseRevisionId(nextBaseRevisionId);
-        lastSyncedServerBodyRef.current = currentDoc.body;
-        setSaveStatus("idle");
-        setSaveError(null);
-        setConflictDoc(null);
-        setMode("editing");
-        return;
+        if (!isMountedRef.current) return false;
+        const hasMerged = adoptRemote(remote);
+        currentDocRef.current = remote;
+        queryClient.setQueryData<IssueDocument | null>(documentQueryKey, remote);
+        if (remote.lockedAt) {
+          setConflictDoc(null);
+          setSaveStatus("error");
+          setSaveError(LOCKED_MESSAGE);
+          return false;
+        }
+        if (!hasMerged) return false;
+        if (isAccepting) {
+          void queryClient.invalidateQueries({ queryKey: queryKeys.issues.documentAnnotations(issueId, documentKey, "all") });
+          setSaveStatus("idle");
+          return false;
+        }
+        if (options.title === undefined && draftRef.current?.body === draftRef.current?.baseBody) {
+          setSaveStatus("saved");
+          return true;
+        }
       }
-      await exitEditingMode();
-    },
-    [captureScrollPosition, currentDoc, documentKey, exitEditingMode, instanceId, isHistoricalPreview, issueId, mode],
+    }
+    setSaveStatus("error");
+    setSaveError("Document keeps changing elsewhere. Trying again.");
+    setFailedSaves((count) => count + 1);
+    return false;
+  }, [adoptRemote, documentKey, documentQueryKey, finishSave, instanceId, issueId, queryClient, save, setConflictDoc]);
+
+  const saveDraft = useCallback(async (options: SaveOptions = {}): Promise<boolean> => {
+    while (savingRef.current) await savingRef.current;
+    const running = runSave(options);
+    savingRef.current = running;
+    try {
+      return await running;
+    } finally {
+      savingRef.current = null;
+    }
+  }, [runSave]);
+
+  const flush = useCallback(async (): Promise<boolean> => {
+    if (conflictDocRef.current) return false;
+    if (!(await saveDraft())) return false;
+    const local = draftRef.current;
+    return local === null || local.body === local.baseBody ? true : saveDraft();
+  }, [saveDraft]);
+
+  const acceptSuggestions = useCallback(
+    (acceptedSuggestions: AcceptedDocumentSuggestion[], body: string) => saveDraft({ acceptedSuggestions, body }),
+    [saveDraft],
   );
 
-  const updateDraftBody = useCallback(
-    (next: string) => {
-      setDraftBody(next);
-      if (currentDoc && next !== currentDoc.body) {
-        saveStoredTabDraft(issueId, documentKey, {
-          body: next,
-          baseRevisionId: draftBaseRevisionIdRef.current ?? currentDoc.latestRevisionId,
-          ownerId: instanceId,
-        });
-      } else {
-        clearStoredTabDraftIfMatches(issueId, documentKey, { ownerId: instanceId });
-      }
-      if (saveStatus === "saved" || saveStatus === "error") {
-        setSaveStatus("idle");
-      }
-      if (saveError) setSaveError(null);
-    },
-    [currentDoc, documentKey, instanceId, issueId, saveError, saveStatus],
-  );
+  const renameDocument = useCallback((title: string) => saveDraft({ title }), [saveDraft]);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      const local = draftRef.current;
+      const document = currentDocRef.current;
+      if (!local || !document || local.body === local.baseBody) return;
+      if (isStoredDraftOwnedBy(loadStoredTabDraft(issueId, documentKey), instanceId)) storeDraft(local);
+      if (conflictDocRef.current || saveErrorRef.current || savingRef.current || document.lockedAt) return;
+      void issuesApi
+        .upsertDocument(issueId, documentKey, {
+          title: document.title ?? null,
+          format: document.format || "markdown",
+          body: local.body,
+          baseRevisionId: local.baseRevisionId,
+        })
+        .then((saved) => finishSave(saved, local.body))
+        .catch(() => undefined);
+    };
+  }, [documentKey, finishSave, instanceId, issueId, storeDraft]);
+
+  const isDirty = draft !== null && draft.body !== draft.baseBody;
+  const isLocked = Boolean(currentDoc?.lockedAt);
+  const isSaving = saveMutation.isPending;
+
+  useEffect(() => {
+    if (!isLocked) return;
+    return () => {
+      setSaveStatus((status) => (status === "error" ? "idle" : status));
+      setSaveError((error) => (error === LOCKED_MESSAGE ? null : error));
+    };
+  }, [isLocked]);
+
+  useEffect(() => {
+    if (!isLocked || !isDirty) return;
+    setConflictDoc(null);
+    setSaveStatus("error");
+    setSaveError(LOCKED_MESSAGE);
+  }, [isDirty, isLocked, setConflictDoc]);
+
+  useEffect(() => {
+    if (!isDirty || isLocked || conflictDoc || saveStatus === "error" || isSaving) return;
+    const timer = setTimeout(() => void saveDraft(), AUTOSAVE_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [conflictDoc, draft?.body, isDirty, isLocked, isSaving, saveDraft, saveStatus]);
+
+  useEffect(() => {
+    if (failedSaves === 0 || !isDirty || isLocked || conflictDoc || saveStatus !== "error") return;
+    const retry = () => void saveDraft();
+    const timer = setTimeout(retry, RETRY_DELAYS_MS[Math.min(failedSaves, RETRY_DELAYS_MS.length) - 1]);
+    window.addEventListener("online", retry);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener("online", retry);
+    };
+  }, [conflictDoc, failedSaves, isDirty, isLocked, saveDraft, saveStatus]);
+
+  const updateDraftBody = useCallback((edited: string, previous?: string) => {
+    const local = draftRef.current;
+    if (!local) return;
+    const merged = previous === undefined || previous === local.body
+      ? edited
+      : mergeRemoteMarkdown(previous, edited, local.body);
+    const next = merged === null
+      ? { body: edited, baseBody: previous!, baseRevisionId: olderBaseRevisionIdRef.current ?? local.baseRevisionId }
+      : { ...local, body: merged };
+    setDraft(next);
+    storeDraft(next);
+    if (merged === null && !conflictDocRef.current) {
+      setConflictDoc(currentDocRef.current);
+      setSaveStatus("error");
+    }
+    if (conflictDocRef.current) return;
+    setSaveStatus((status) => (status === "saving" ? status : "idle"));
+    setSaveError(null);
+  }, [setConflictDoc, setDraft, storeDraft]);
 
   const reloadLatestFromConflict = useCallback(() => {
-    if (!conflictDoc) return;
+    const remote = conflictDocRef.current;
+    if (!remote) return;
     clearStoredTabDraftIfMatches(issueId, documentKey, { ownerId: instanceId });
-    queryClient.setQueryData<IssueDocument | null>(
-      [
-        ...queryKeys.issues.documents(issueId),
-        documentKey,
-        ...(documentIssueId && companyId ? ["company", companyId] : []),
-      ],
-      conflictDoc,
-    );
-    setDraftBody(conflictDoc.body);
-    setDraftBaseRevisionId(conflictDoc.latestRevisionId);
-    lastSyncedServerBodyRef.current = conflictDoc.body;
+    setDraft({ body: remote.body, baseBody: remote.body, baseRevisionId: remote.latestRevisionId });
+    currentDocRef.current = remote;
+    queryClient.setQueryData<IssueDocument | null>(documentQueryKey, remote);
     setConflictDoc(null);
     setSaveError(null);
     setSaveStatus("idle");
-  }, [companyId, conflictDoc, documentIssueId, documentKey, instanceId, issueId, queryClient]);
+  }, [documentKey, documentQueryKey, instanceId, issueId, queryClient, setConflictDoc, setDraft]);
+
+  const changeMode = useCallback(async (next: DocumentEditorMode): Promise<boolean> => {
+    if (next !== "editing" && !(await flush())) return false;
+    setChosenMode(next);
+    return true;
+  }, [flush]);
+
+  const canEdit = !isLocked && !isHistoricalPreview;
+  const mode: DocumentEditorMode = canEdit || isDirty ? chosenMode ?? defaultMode : "viewing";
 
   return {
     mode,
-    draftBody,
+    canEdit,
+    draftBody: draft?.body ?? currentDoc?.body ?? "",
     isDirty,
     saveStatus,
     saveError,
     conflictDoc,
-    isSaving: saveMutation.isPending,
-    articleRef,
-    bodyContainerRef,
-    preservedBodyMinHeight,
+    isSaving,
+    getDocument: useCallback(() => currentDocRef.current!, []),
     saveDraft,
-    exitEditingMode,
-    handleModeChange,
+    flush,
+    acceptSuggestions,
+    renameDocument,
+    changeMode,
     updateDraftBody,
     reloadLatestFromConflict,
   };

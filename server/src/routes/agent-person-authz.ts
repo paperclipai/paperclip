@@ -1,10 +1,14 @@
 import type { Request } from "express";
 import { and, eq, inArray } from "drizzle-orm";
-import { agents, heartbeatRuns, issueComments, projects, type Db } from "@paperclipai/db";
+import { heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { forbidden } from "../errors.js";
 import { loadRunBoundIssue } from "../services/issue-creation-source.js";
-import { resolveCoreTrustPreset, type TrustPresetResolution } from "../services/trust-preset-resolver.js";
+import {
+  isRoutineWithinLowTrustBoundary,
+  resolveAgentTrustForCompany,
+  type TrustPresetResolution,
+} from "../services/trust-preset-resolver.js";
 
 const directedRuns = new WeakMap<Request, Promise<boolean>>();
 const requestTrustCache = new WeakMap<Request, Map<string, Promise<TrustPresetResolution>>>();
@@ -83,57 +87,13 @@ async function computeAgentRequestTrust(
   companyId: string,
 ): Promise<TrustPresetResolution> {
   const actor = req.actor;
-  if (actor.type !== "agent" || !actor.agentId || !isUuidLike(actor.agentId)) {
+  if (actor.type !== "agent") {
     return STANDARD_TRUST_RESOLUTION;
   }
-  const hasValidRunId = Boolean(actor.runId && isUuidLike(actor.runId));
-  const [[agent], [run]] = await Promise.all([
-    db
-      .select({
-        companyId: agents.companyId,
-        permissions: agents.permissions,
-      })
-      .from(agents)
-      .where(eq(agents.id, actor.agentId))
-      .limit(1),
-    hasValidRunId
-      ? db
-          .select({
-            companyId: heartbeatRuns.companyId,
-            agentId: heartbeatRuns.agentId,
-            issueId: heartbeatRuns.issueId,
-            nativeIssueId: heartbeatRuns.nativeIssueId,
-            contextSnapshot: heartbeatRuns.contextSnapshot,
-          })
-          .from(heartbeatRuns)
-          .where(and(
-            eq(heartbeatRuns.id, actor.runId!),
-            eq(heartbeatRuns.companyId, companyId),
-            eq(heartbeatRuns.agentId, actor.agentId),
-          ))
-          .limit(1)
-      : Promise.resolve([]),
-  ]);
-  const issue = run ? await loadRunBoundIssue(db, run) : null;
-  const project = issue?.projectId
-    ? (
-        await db
-          .select({
-            companyId: projects.companyId,
-            executionWorkspacePolicy: projects.executionWorkspacePolicy,
-          })
-          .from(projects)
-          .where(and(eq(projects.id, issue.projectId), eq(projects.companyId, companyId)))
-          .limit(1)
-      )[0] ?? null
-    : null;
-  const runPolicy = run ? asRecord(run.contextSnapshot).executionPolicy : undefined;
-  return resolveCoreTrustPreset({
+  return resolveAgentTrustForCompany(db, {
     companyId,
-    agent: agent ?? null,
-    project,
-    issue: issue ? { companyId: issue.companyId, executionPolicy: issue.executionPolicy } : null,
-    run: run ? { companyId: run.companyId, executionPolicy: runPolicy } : null,
+    agentId: actor.agentId,
+    runId: actor.runId,
   });
 }
 
@@ -170,11 +130,7 @@ export function isRoutineReadableForTrust(
   actorAgentId: string | null | undefined,
   routine: { assigneeAgentId: string | null; projectId: string | null },
 ): boolean {
-  if (trust.kind === "standard") return true;
-  if (trust.kind !== "low_trust_review" || !actorAgentId) return false;
-  if (routine.assigneeAgentId !== actorAgentId) return false;
-  if (!routine.projectId) return false;
-  return Boolean(trust.boundary.projectIds?.includes(routine.projectId));
+  return isRoutineWithinLowTrustBoundary(trust, actorAgentId, routine);
 }
 
 export async function isRoutineReadableByRequest(
@@ -215,9 +171,10 @@ export async function assertStandardTrustAgent(
 }
 
 /**
- * Low-trust agents cannot create, modify, restore, or trigger routines (even
+ * Low-trust agents cannot create, modify, delete, or restore routines (even
  * their own), preventing persistent instruction injection and cross-agent
- * privilege escalation.
+ * privilege escalation. Triggering an already-assigned routine within the
+ * agent's allowed project access is governed separately.
  */
 export async function assertAgentCanMutateRoutines(
   db: Db,
@@ -228,7 +185,7 @@ export async function assertAgentCanMutateRoutines(
     db,
     req,
     companyId,
-    "Low-trust agents cannot create, modify, or trigger routines",
+    "Low-trust agents cannot create, modify, or delete routines",
   );
 }
 

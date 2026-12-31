@@ -28,6 +28,7 @@ import { cn, relativeTime } from "@/lib/utils";
 import type { DocumentAnnotationTarget } from "@/api/document-annotations";
 import { useCopyToast } from "@/lib/use-copy-action";
 import { deriveInitials } from "./Identity";
+import { REACTION_DISPLAY } from "@/components/document-editor/review/reactions";
 import { MarkdownBody } from "./MarkdownBody";
 import type { PendingAnchor } from "./DocumentAnnotationLayer";
 import type { Agent } from "@paperclipai/shared";
@@ -520,12 +521,7 @@ function CommentRow({
   );
 }
 
-const REACTION_DISPLAY: Record<DocumentAnnotationCommentReactionName, { emoji: string; label: string }> = {
-  done: { emoji: "✅", label: "Done" },
-  check: { emoji: "✔️", label: "Check" },
-  thumbs_up: { emoji: "👍", label: "Thumbs up" },
-  question: { emoji: "❓", label: "Question" },
-};
+const ONE_TAP_REACTIONS: ReadonlySet<DocumentAnnotationCommentReactionName> = new Set(["done", "check", "thumbs_up", "question"]);
 
 function CommentReactions({
   comment,
@@ -547,7 +543,7 @@ function CommentReactions({
       className="mt-1 flex flex-wrap items-center gap-1"
       onClick={(event) => event.stopPropagation()}
     >
-      {DOCUMENT_ANNOTATION_COMMENT_REACTIONS.map((reaction) => {
+      {DOCUMENT_ANNOTATION_COMMENT_REACTIONS.filter((reaction) => ONE_TAP_REACTIONS.has(reaction) || byName.has(reaction)).map((reaction) => {
         const summary = byName.get(reaction);
         const display = REACTION_DISPLAY[reaction];
         const reacted = summary?.reactedByMe === true;
