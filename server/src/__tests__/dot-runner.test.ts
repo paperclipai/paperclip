@@ -40,6 +40,7 @@ import { pickUpDuetRun } from "../modules/external-agents/duet-pickup.js";
 import { resolveLocalRuntimeApiUrl } from "../runtime-api.js";
 import { explicitlyRequestsFileOutput } from "../services/native-runtime/native-deliverable-feedback.js";
 import { deliverConversationComments } from "../services/agent-conversations.js";
+import { executionRecoveryWait } from "../services/deferred-execution-wait.js";
 import { resolveHeartbeatNativeRuntimeMode, resolveNativeRuntimeMode } from "../services/native-runtime/runtime-mode.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { requestedRunCancellation } from "../services/run-cancellation.js";
@@ -3097,8 +3098,10 @@ describe("durable Dot Runner integration", () => {
     }, 30_000,
   );
 
+  const rejectedWaits = ["an unpromoted wait", "a promoted recovery action", "a different wait", "a wait for another chat"] as const;
+  const promotedWaits = ["a promoted recovery wait", "a promoted recovery wait with saved fields"] as const;
   it.each(["edit", "Stop", "inherited pause", "wrong owner", "old binding", "old boundary", "unstamped", "prior turn stopped",
-    "an unpromoted wait", "a promoted recovery action", "a different wait",
+    ...rejectedWaits, ...promotedWaits,
     "an earlier user Stop settles", "an earlier user Stop fails", "a later user Stop fails", "an unrelated failure"] as const)(
     "rechecks a waiting Duet board reset before claim after %s", async change => {
       const f = await fixture({ provider: "claude_duet" });
@@ -3111,7 +3114,9 @@ describe("durable Dot Runner integration", () => {
       }).returning();
       const earlierStop = change === "an earlier user Stop settles" || change === "an earlier user Stop fails";
       const failed = change === "an earlier user Stop fails" || change === "a later user Stop fails" || change === "an unrelated failure";
-      const shouldApply = earlierStop || change === "an unrelated failure";
+      const promotedWait = promotedWaits.some(value => value === change);
+      const rejectWait = rejectedWaits.some(value => value === change);
+      const shouldApply = earlierStop || change === "an unrelated failure" || promotedWait;
       try {
         const parent = await service.create(companyId, { title: "Parent", createdByUserId: f.userId });
         const chat = await service.create(companyId, {
@@ -3132,11 +3137,13 @@ describe("durable Dot Runner integration", () => {
           await heartbeat.cancelRun(run!.id, "Stop", { suppressImmediateRecovery: true });
         } else if (change === "inherited pause") {
           await db.insert(issueTreeHolds).values({ companyId, rootIssueId: parent.id, mode: "pause" });
-        } else if (change === "an unpromoted wait" || change === "a promoted recovery action" || change === "a different wait") {
+        } else if (promotedWait || rejectWait) {
           const wait = {
-            reason: change === "a different wait" ? "agent_paused" : "execution_recovery",
-            message: "Waiting for execution recovery. Your message is saved.",
+            ...executionRecoveryWait(),
+            ...(change === "a different wait" ? { reason: "agent_paused" } : {}),
             ...(change === "a promoted recovery action" ? { recoveryActionId: randomUUID() } : {}),
+            ...(change === "a promoted recovery wait with saved fields" ? { recoveryActionId: null, issueId: chat.id, trigger: "pause_lifted" } : {}),
+            ...(change === "a wait for another chat" ? { issueId: randomUUID() } : {}),
           };
           await db.update(agentWakeupRequests).set({
             reason: change === "an unpromoted wait" ? "issue_commented" : "issue_execution_promoted",
@@ -3166,8 +3173,8 @@ describe("durable Dot Runner integration", () => {
         } else {
           await db.update(issueComments).set({ metadata: null }).where(eq(issueComments.id, command.body.id));
         }
-        const superseded = ["old binding", "old boundary", "wrong owner", "prior turn stopped", "unstamped", "a later user Stop fails",
-          "an unpromoted wait", "a promoted recovery action", "a different wait"].includes(change);
+        const superseded = rejectWait ||
+          ["old binding", "old boundary", "wrong owner", "prior turn stopped", "unstamped", "a later user Stop fails"].includes(change);
         expect(await db.transaction(tx => lockDuetReset(tx as unknown as typeof db, run!, command.body.id, f.snapshot.bindingId)))
           .toBe(shouldApply ? "apply" : superseded ? "discard" : "retry");
         if (superseded) {
@@ -3249,6 +3256,10 @@ describe("durable Dot Runner integration", () => {
         expect(offer.text).not.toContain("What is eight plus one?");
         await call("paperclip_duet_accept", { assignmentId: newOffer.id, requestId: randomUUID() });
         await finish(runId, newOffer.id, offer, "Seven.");
+        const [wake] = await db.select({ reason: agentWakeupRequests.reason, payload: agentWakeupRequests.payload })
+          .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.company.id),
+            eq(agentWakeupRequests.agentId, f.agent.id), eq(agentWakeupRequests.idempotencyKey, "conversation-comment:" + secondReset.body.id)));
+        expect(wake).toMatchObject({ reason: "issue_execution_promoted", payload: { executionWait: executionRecoveryWait() } });
         expect(await service.getById(issueId)).toMatchObject({
           conversationSessionGeneration: 2, conversationBoundaryCommentId: secondReset.body.id,
         });

@@ -7,6 +7,7 @@ import { isUuidLike } from "@paperclipai/shared";
 import { inUuidArray, textAsUuid } from "../../database-id-filter.js";
 import { currentChatResetCondition, JS_TRIM_WHITESPACE_CHARS } from "../../services/current-chat-message.js";
 import { availableDuetOperators } from "../../services/external-bot-authority.js";
+import { executionRecoveryWait } from "../../services/deferred-execution-wait.js";
 import { issueTreeControlService } from "../../services/issue-tree-control.js";
 import { recordedUserStop, userStopBoundaryAt } from "../../services/run-cancellation.js";
 import { duetCanReadRun } from "./duet-authority.js";
@@ -95,6 +96,7 @@ export async function lockDuetReset(tx: Db, run: typeof runs.$inferSelect, comme
   const projectId = run.contextSnapshot.projectId;
   if (run.contextSnapshot.duetResetBindingId !== binding.id || run.responsibleUserId !== binding.operatorId) return "discard";
   if (projectId != null && (typeof projectId !== "string" || projectId !== projectId.trim() || !isUuidLike(projectId))) return "discard";
+  const wait = sql`(${wakes.payload}->'executionWait')`;
   const current = await tx.select({
     createdAt: comments.createdAt, status: runs.status, finishedAt: runs.finishedAt,
     resultJson: sql<Record<string, unknown>>`jsonb_build_object('cancellation', ${runs.resultJson}->'cancellation')`,
@@ -115,8 +117,10 @@ export async function lockDuetReset(tx: Db, run: typeof runs.$inferSelect, comme
       typeof projectId === "string" ? eq(issues.projectId, projectId) : isNull(issues.projectId),
       sql`(${issues.executionRunId} is null or ${issues.executionRunId} = ${run.id}) and ${issues.checkoutRunId} is null
         and (not (${wakes.payload} ? 'executionWait') or (
-          ${wakes.reason} = 'issue_execution_promoted' and ${wakes.payload}->'executionWait' = jsonb_build_object(
-            'reason', 'execution_recovery', 'message', 'Waiting for execution recovery. Your message is saved.')))
+          ${wakes.reason} = 'issue_execution_promoted'
+          and ${wait} @> ${JSON.stringify(executionRecoveryWait())}::jsonb
+          and ${wait}->>'recoveryActionId' is null
+          and (not (${wait} ? 'issueId') or ${wait}->>'issueId' = ${issues.id}::text)))
         and ${wakes.payload} - '_paperclipWakeContext' - 'grokChatFollowUpRunId' - 'executionWait' = jsonb_build_object(
           'issueId', ${issues.id}, 'commentId', ${comments.id},
           'interactionOrigin', jsonb_build_object('actorType', 'user', 'actorId', ${issues.conversationUserId}))
