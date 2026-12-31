@@ -280,7 +280,8 @@ const GROK_FEEDBACK_REQUIRED =
 const GROK_INLINE_FEEDBACK_REQUIRED =
   "Revise your reply to incorporate these comments. Retry this same call with the same IDs and echo feedbackReceipt in arguments. Skip history and operation status for this feedback response.";
 const GROK_INLINE_FEEDBACK_MAX_COMMENTS = 8;
-class RunnerReconnecting extends McpOAuthError {}
+const GROK_RUNNER_RECONNECTING = "grok_runner_reconnecting";
+const RUNNER_RECONNECTING = "runner_reconnecting";
 
 class GrokLateCorrectionPending extends Error {}
 const GROK_PAGED_FEEDBACK_MAX_BYTES = 128 * 1024;
@@ -478,11 +479,11 @@ function createBroker(db: Db) {
       throw fail("The run no longer owns this task or its execution authority.");
     }
     // Only read and operation_status interpret this signal. Preserve each provider's write denial.
-    if (reconnecting) {
-      if (binding.providerKind === "grok_bot") throw new RunnerReconnecting("temporarily_unavailable",
-        "Paperclip is reconnecting this assignment. Wait for the original operation before continuing.", 409, "grok_runner_reconnecting");
-      throw new RunnerReconnecting("access_denied", "The run no longer owns this task or its execution authority.", 409);
+    if (reconnecting && binding.providerKind !== "grok_bot") {
+      throw new McpOAuthError("access_denied", "The run no longer owns this task or its execution authority.", 409, RUNNER_RECONNECTING);
     }
+    if (reconnecting) throw new McpOAuthError("temporarily_unavailable",
+      "Paperclip is reconnecting this assignment. Wait for the original operation before continuing.", 409, GROK_RUNNER_RECONNECTING);
     recordAuthorizedAgentMcpRun(run.id);
     return { binding, assignment: a, issue, run };
   }
@@ -2014,7 +2015,8 @@ export function createDotRunnerMcpTools(
             : await broker.operationStatus(principal, assignmentId, String(input.requestId));
           return { outcome: "completed", result };
         } catch (error) {
-          if (!(error instanceof RunnerReconnecting)) throw error;
+          if (!(error instanceof McpOAuthError) ||
+              (error.reason !== GROK_RUNNER_RECONNECTING && error.reason !== RUNNER_RECONNECTING)) throw error;
           return { outcome: "completed", result: {
             status: "pending", phase: "reconnecting", retryAfterMs: 5000,
             message: "Paperclip is reconnecting this assignment. Wait 5 seconds and repeat this same call with the same IDs. " +
