@@ -4222,6 +4222,13 @@
       "when": 1798653520019,
       "tag": "0604_giant_namorita",
       "breakpoints": true
+    },
+    {
+      "idx": 605,
+      "version": "7",
+      "when": 1798730177905,
+      "tag": "0605_bouncy_spiral",
+      "breakpoints": true
     }
   ]
 }

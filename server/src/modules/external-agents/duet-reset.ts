@@ -2,12 +2,13 @@ import {
   agents, agentWakeupRequests as wakes, dotAgentBindings as bindings, heartbeatRuns as runs, issueAttachments,
   issueComments as comments, issues, type Db,
 } from "@paperclipai/db";
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, isNull, sql } from "drizzle-orm";
 import { isUuidLike } from "@paperclipai/shared";
 import { inUuidArray, textAsUuid } from "../../database-id-filter.js";
 import { currentChatResetCondition, JS_TRIM_WHITESPACE_CHARS } from "../../services/current-chat-message.js";
 import { availableDuetOperators } from "../../services/external-bot-authority.js";
 import { issueTreeControlService } from "../../services/issue-tree-control.js";
+import { recordedUserStop, userStopBoundaryAt } from "../../services/run-cancellation.js";
 import { duetCanReadRun } from "./duet-authority.js";
 import { duetDirectReadySql } from "./duet.js";
 
@@ -94,9 +95,17 @@ export async function lockDuetReset(tx: Db, run: typeof runs.$inferSelect, comme
   const projectId = run.contextSnapshot.projectId;
   if (run.contextSnapshot.duetResetBindingId !== binding.id || run.responsibleUserId !== binding.operatorId) return "discard";
   if (projectId != null && (typeof projectId !== "string" || projectId !== projectId.trim() || !isUuidLike(projectId))) return "discard";
-  const [current] = await tx.select({ id: comments.id }).from(comments)
+  const current = await tx.select({
+    createdAt: comments.createdAt, status: runs.status, finishedAt: runs.finishedAt,
+    resultJson: sql<Record<string, unknown>>`jsonb_build_object('cancellation', ${runs.resultJson}->'cancellation')`,
+  }).from(comments)
     .innerJoin(issues, and(eq(issues.id, comments.issueId), eq(issues.companyId, comments.companyId)))
     .innerJoin(wakes, and(eq(wakes.companyId, issues.companyId), eq(wakes.agentId, agentId), eq(wakes.runId, run.id)))
+    .leftJoin(runs, and(
+      eq(runs.companyId, issues.companyId), eq(runs.agentId, agentId), eq(runs.issueId, issues.id),
+      inArray(runs.status, ["cancelled", "failed"]), gte(runs.finishedAt, comments.createdAt),
+      sql`${runs.errorCode} is distinct from 'conversation_reset_superseded'`,
+    ))
     .where(and(
       eq(comments.companyId, companyId), eq(comments.issueId, issueId), eq(comments.id, commentId),
       eq(issues.conversationAgentId, agentId), eq(issues.assigneeAgentId, agentId),
@@ -105,10 +114,6 @@ export async function lockDuetReset(tx: Db, run: typeof runs.$inferSelect, comme
       currentChatResetCondition(issues.conversationSessionGeneration),
       typeof projectId === "string" ? eq(issues.projectId, projectId) : isNull(issues.projectId),
       sql`(${issues.executionRunId} is null or ${issues.executionRunId} = ${run.id}) and ${issues.checkoutRunId} is null
-        and not exists (select 1 from ${runs} stopped where stopped.company_id = ${issues.companyId}
-          and stopped.agent_id = ${issues.conversationAgentId} and stopped.issue_id = ${issues.id}
-          and stopped.status = 'cancelled' and stopped.finished_at >= ${comments.createdAt}
-          and stopped.error_code is distinct from 'conversation_reset_superseded')
         and ${wakes.payload} - '_paperclipWakeContext' - 'grokChatFollowUpRunId' = jsonb_build_object(
           'issueId', ${issues.id}, 'commentId', ${comments.id},
           'interactionOrigin', jsonb_build_object('actorType', 'user', 'actorId', ${issues.conversationUserId}))
@@ -120,5 +125,11 @@ export async function lockDuetReset(tx: Db, run: typeof runs.$inferSelect, comme
         and not exists (select 1 from ${issueAttachments} where ${issueAttachments.companyId} = ${issues.companyId}
           and ${issueAttachments.issueCommentId} = ${comments.id})`,
     ));
-  return current ? "apply" : "discard";
+  if (!current.length) return "discard";
+  for (const { createdAt, status, finishedAt, resultJson } of current) {
+    if (!status || !finishedAt || (status === "failed" && !recordedUserStop({ status, resultJson }))) continue;
+    const boundary = userStopBoundaryAt({ status, finishedAt, resultJson });
+    if (!boundary || boundary >= createdAt) return "discard";
+  }
+  return "apply";
 }

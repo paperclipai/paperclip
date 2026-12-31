@@ -237,6 +237,13 @@ call returns pending, check the original request ID with
 `paperclip_grok_operation_status` before starting work. Never send a second
 accept request with a new ID.
 
+If `paperclip_grok_ack_wake` explicitly reports a reconnect and asks for a
+retry, wait five seconds and repeat that call with exactly the same arguments.
+Retry at most twice for that wake. Paperclip checks the current authority
+again even if it already saved the acknowledgment. While waiting, keep the
+inbox closed and start no work. Stop on `offerAvailable: false`, loss of
+authority, or exhaustion of the retries. Never trigger another wake.
+
 During a server restart, an assignment read or operation status check can
 return `pending` with `phase: "reconnecting"`. Wait for `retryAfterMs` and
 repeat that same read with the original IDs. Paperclip keeps the assignment
@@ -248,8 +255,15 @@ A compact direct chat offer includes the conversation context, agent
 instructions, a reply report, and the context and history schemas. When the
 offer advertises `paperclip_grok_accept_and_reply`, Grok can accept and
 answer a self-contained text request from the pairing operator in one
-`paperclip_grok_tool` call. Acceptance, report and finish each keep a
-distinct stable request ID. The wake acknowledgment alone never accepts work.
+`paperclip_grok_tool` call. The call checks for corrections before reporting.
+Follow its feedback instructions instead of making a separate inbox check.
+Acceptance, report and finish each keep a distinct stable request ID.
+The wake acknowledgment alone never accepts work.
+
+For a complete direct wake, the fresh conversation history can show an
+earlier saved answer once. If the same run produced identical full text
+in a final reply or summary, the saved message carries those sources and
+their status under `also`. Distinct messages and corrections stay separate.
 
 For this shortcut, Paperclip replaces its standard task setup and separate
 finish instructions with the combined reply steps. It keeps the agent's own
@@ -265,12 +279,22 @@ claims the objective and every criterion for that revision are satisfied,
 with no remaining work, evidence or verification. Use this only when true.
 The supplied request ID is for finish. Paperclip derives stable acceptance
 and report IDs and checks the claim against the current offer. Clients can
-still send the full report and three IDs. After a lost response, check the
-finish ID first. If no finish exists, repeat the identical call. A repeat of the
-short form without a feedback receipt or cursor can also recover the recorded
-finish after settlement when all three operations match. After a
-definitive report rejection, use the separately accepted report flow with
-a new report ID. Never switch IDs for an uncertain outcome.
+still send the full report and three IDs.
+
+If the combined call returns `pending`, use `paperclip_grok_operation_status`
+with the assignment ID and the `requestId` from that receipt. Acceptance
+and report can each be pending before a finish exists. After acceptance
+succeeds or Paperclip accepts the report, repeat the identical combined
+call to continue. Stop when the finish succeeds. If an operation returns
+`unknown`, stop and reconcile that operation using its returned `requestId`.
+Do not replay an unknown operation.
+
+After a lost response, check the finish ID first. If no finish exists,
+repeat the identical call. A repeat of the short form without a feedback
+receipt or cursor can also recover the recorded finish after settlement
+when all three operations match. After a definitive report rejection,
+use the separately accepted report flow with a new report ID. Never
+switch IDs for an uncertain outcome.
 
 Use `declineCall` only if the user explicitly declines the proposed reply
 in Grok after acceptance. Copy it unchanged into `paperclip_grok_tool`.
@@ -378,6 +402,9 @@ to response headers. The later `paperclip_grok_ack_wake` call records Bot
 contact. For combined replies, the time until Runner acceptance also includes
 Grok preparing the answer. The `mcp.agent.call` span separates offer loading,
 acceptance and short or full reply handling without recording message text.
+For a failed authenticated wake acknowledgment, `paperclip.mcp.outcome`
+distinguishes `reconnecting`, `rejected` and `failed`. The classification
+excludes request arguments and exception text.
 
 During managed work, use the task UUID from authorized results to read
 another task's posted comments. When the assignment offers `search_api` and

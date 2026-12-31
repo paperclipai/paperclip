@@ -90,7 +90,7 @@ vi.mock("@/lib/router", async () => {
   const React = await import("react");
   return {
     useLocation: () => ({
-      pathname: "/records/items",
+      pathname: "/databases/items",
       search: currentSearchParams.toString()
         ? `?${currentSearchParams.toString()}`
         : "",

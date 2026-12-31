@@ -357,6 +357,7 @@ it("exposes the live Dot chat pickup offer only to its authenticated pairing ope
   const read = async (actor = "operator") => (await request(app)
     .get(`/companies/${companyId}/agents/${agent.id}/dot-binding`).set("x-test-actor", actor).expect(200)).body.binding;
   const live = await read();
+  expect(live.chatOperatorId).toBeUndefined();
   expect(live.pickupOffer).toMatchObject({ assignmentId: assignment.id, runId: run.id, operatorId: userId });
   expect(live.pickupOffer.expiresInMs).toBeGreaterThan(0);
   expect(live.pickupOffer.expiresInMs).toBeLessThanOrEqual(60_000);
@@ -372,6 +373,14 @@ it("exposes the live Dot chat pickup offer only to its authenticated pairing ope
   expect((await read()).pickupOffer?.assignmentId).toBe(assignment.id);
   await db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, run.id));
   expect((await read()).pickupOffer).toBeUndefined();
+
+  await db.update(dotRunnerAssignments).set({ status: "fenced" }).where(eq(dotRunnerAssignments.id, assignment.id));
+  expect((await read()).chatOperatorId).toBeUndefined();
+  await db.update(agents).set({ status: "idle" }).where(eq(agents.id, agent.id));
+  expect((await read()).chatOperatorId).toBe(userId);
+  for (const actor of ["other", "viewer", "local", "support"]) expect((await read(actor)).chatOperatorId).toBeUndefined();
+  await db.update(mcpOauthGrants).set({ revokedAt: new Date() }).where(eq(mcpOauthGrants.id, grant.id));
+  expect((await read()).chatOperatorId).toBeUndefined();
 });
 
 it("keeps Duet opt-in, resumes one named invitation and fences stale and cross-provider disconnects", async () => {

@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import type {
   CompanyRecord,
+  RecordAttachmentMetadata,
   RecordColumn,
   RecordHydratedRelationItem,
 } from "@paperclipai/shared";
@@ -121,7 +122,7 @@ export function RecordRelationPicker({
             </span>
           ) : (
             <Link
-              to={`/records/item/${item.id}`}
+              to={`/databases/item/${item.id}`}
               className="inline-flex min-w-0 items-center gap-1 font-medium text-foreground underline decoration-border underline-offset-4 transition-colors hover:decoration-foreground"
             >
               <FileText className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
@@ -285,6 +286,13 @@ export interface RecordPropertyCellProps {
     columnKey: string,
     assetId: string,
   ) => void | Promise<void>;
+  onUpdateAttachmentMetadata?: (
+    record: CompanyRecord,
+    columnKey: string,
+    attachmentId: string,
+    metadata: RecordAttachmentMetadata,
+    expectedGeneration?: number,
+  ) => void | Promise<void>;
 }
 
 function formatDateValueForInput(raw: unknown, includeTime: boolean): string {
@@ -332,6 +340,7 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
   onUnlinkRelation,
   onUploadFiles,
   onRemoveAttachment,
+  onUpdateAttachmentMetadata,
 }: RecordPropertyCellProps) {
   const rawValue = getRecordScalarValue(record, column);
   const [editing, setEditing] = useState(false);
@@ -506,6 +515,7 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
         uploading={uploading}
         onUploadFiles={onUploadFiles}
         onRemoveAttachment={onRemoveAttachment}
+        onUpdateAttachmentMetadata={onUpdateAttachmentMetadata}
       />
     );
   }
@@ -551,7 +561,7 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
           ) : (
             <Link
               key={item.id}
-              to={`/records/item/${item.id}`}
+              to={`/databases/item/${item.id}`}
               className="inline-flex max-w-48 items-center gap-1 truncate text-xs font-medium text-foreground underline decoration-border underline-offset-4 transition-colors hover:decoration-foreground"
             >
               <FileText className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />

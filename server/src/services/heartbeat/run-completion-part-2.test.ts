@@ -616,6 +616,44 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
   });
 
+  it("classifies environment_inactive EnvironmentRunError as configuration_incomplete", async () => {
+    const f = await fixture();
+    const envErr = new EnvironmentRunError("environment_inactive", 'Environment "Paperclip Sandbox" is not active (status: archived).', {
+      environmentId: "env-archived-123",
+    });
+    await f.completion.failRunSetup(f.setup(envErr));
+    const failed = await read(f.run.id);
+    expect(failed).toMatchObject({
+      status: "failed",
+      errorCode: "configuration_incomplete",
+      resultJson: {
+        configurationIncomplete: {
+          reason: "environment_inactive",
+          environmentId: "env-archived-123",
+        },
+      },
+    });
+  });
+
+  it("classifies environment_not_found EnvironmentRunError as configuration_incomplete", async () => {
+    const f = await fixture();
+    const envErr = new EnvironmentRunError("environment_not_found", 'Environment "env-missing-123" not found.', {
+      environmentId: "env-missing-123",
+    });
+    await f.completion.failRunSetup(f.setup(envErr));
+    const failed = await read(f.run.id);
+    expect(failed).toMatchObject({
+      status: "failed",
+      errorCode: "configuration_incomplete",
+      resultJson: {
+        configurationIncomplete: {
+          reason: "environment_not_found",
+          environmentId: "env-missing-123",
+        },
+      },
+    });
+  });
+
   it.each(["legacy", "native"] as const)("classifies upstream HTTP 502 JsonRpcCallError in failRunSetup (%s) as environment_provider_unavailable", async (runtimeMode) => {
     const f = await fixture({ runtimeMode });
     f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({ outcome: "not_scheduled", reason: "Fixture scheduler boundary", issueId: null });
@@ -697,7 +735,16 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     const f = await fixture();
     await f.completion.failRunSetup(f.setup(new EnvironmentRunError("environment_inactive",
       'Environment "Team sandbox" is not active (status: archived).', { environmentId: "env-user", driver: "sandbox" })));
-    expect(await read(f.run.id)).toMatchObject({ status: "failed", errorCode: "setup_failed" });
+    expect(await read(f.run.id)).toMatchObject({
+      status: "failed",
+      errorCode: "configuration_incomplete",
+      resultJson: {
+        configurationIncomplete: {
+          reason: "environment_inactive",
+          environmentId: "env-user",
+        },
+      },
+    });
     expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
   });
 

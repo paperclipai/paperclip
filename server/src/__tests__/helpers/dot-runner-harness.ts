@@ -237,6 +237,8 @@ export function boardChat(f: Awaited<ReturnType<typeof fixture>>, issueId: strin
   app.use(errorHandler);
   const path = `/api/issues/${issueId}`;
   return {
+    respond: (interactionId: string, answers: { questionId: string; optionIds: string[] }[]) =>
+      request(app).post(`${path}/interactions/${interactionId}/respond`).send({ answers }).expect(200),
     send: (body: string, clientRequestId = randomUUID(), extra: Record<string, unknown> = {}) =>
       request(app).post(`${path}/comments`).send({ body, clientRequestId, ...extra }).expect(201),
     async edit(commentId: string, body: string) {
@@ -300,14 +302,15 @@ export function grokTestClient(f: Awaited<ReturnType<typeof fixture>>, app = exp
   return Object.assign(call, { send });
 }
 
-export function holdGrokOperation(requestId: string) {
+export function holdGrokOperation(requestId: string | (() => string)) {
+  const target = () => typeof requestId === "string" ? requestId : requestId();
   let disconnected = false;
   const forwarded = Promise.withResolvers<boolean>();
   const release = Promise.withResolvers<void>();
   const wrapPort = (port: ReturnType<DotBroker["port"]>): ReturnType<DotBroker["port"]> => ({
     ...port,
     attach: async (send, revoke, checkpoint, isRunnerConnected) => port.attach(async operation => {
-      if (operation.requestId === requestId) {
+      if (operation.requestId === target()) {
         forwarded.resolve(true);
         await release.promise;
       }
@@ -331,7 +334,7 @@ export function holdGrokOperation(requestId: string) {
       const timer = new AbortController();
       try {
         const reached = await Promise.race([forwarded.promise, delay(timeout, false, { signal: timer.signal })]);
-        expect(reached, `Runner did not reach operation ${requestId}`).toBe(true);
+        expect(reached, `Runner did not reach operation ${target()}`).toBe(true);
       } finally {
         timer.abort();
       }
@@ -564,14 +567,20 @@ export function startExternalChatAssignment(
     shutdown.signal.throwIfAborted();
     if (assignment instanceof Error) throw assignment;
     if (!assignment) throw new Error(`${providerName} chat offer unavailable`);
+    let inlineOffer;
     if (provider === "openai_dot") {
       await fixtureState.tickDotEvents();
       expect(fixtureState.received.some(event => event.data?.kind === "assignment")).toBe(true);
       expect(JSON.stringify(fixtureState.received)).not.toContain(prompt);
-      expect((await call("paperclip_dot_inbox", { after: 0 })).items).toContainEqual(expect.objectContaining({ kind: "assignment", assignmentId: assignment.id }));
+      const inbox = await call("paperclip_dot_inbox", { after: 0, ...(includeAssignment ? { includeAssignment: true } : {}) });
+      if (includeAssignment) {
+        inlineOffer = inbox.pendingOffer?.assignment;
+        expect(inlineOffer).toMatchObject({ assignmentId: assignment.id, status: "offered", revision: assignment.revision });
+      }
+      expect(inbox.items).toContainEqual(expect.objectContaining({ kind: "assignment", assignmentId: assignment.id }));
     }
     const work = origin === "grok" || provider !== "grok_bot"
-      ? await call(`${prefix}_read`, { assignmentId: assignment.id })
+      ? inlineOffer ?? await call(`${prefix}_read`, { assignmentId: assignment.id })
       : (await receiveGrokOffer(fixtureState, assignment.id, call, includeAssignment)).work;
     expect(work).toMatchObject({
       text: expect.stringContaining(prompt),

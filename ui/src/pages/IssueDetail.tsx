@@ -149,7 +149,7 @@ import {
   startIssueChatBootstrap,
 } from "../lib/issue-chat-bootstrap";
 import { hasFreshIssueChatFirstFrame, ISSUE_CHAT_BOOTSTRAP_FRESH_MS } from "../lib/issueChatBootstrapCache";
-import { recordTaskOpen } from "../lib/persisted-query-cache";
+import { isRestoredSavedRead, recordTaskOpen } from "../lib/persisted-query-cache";
 import {
   heartbeatsApi,
   type ActiveRunForIssue,
@@ -419,6 +419,7 @@ import {
   buildIssueThreadInteractionSummary,
 } from "../lib/issue-thread-interactions";
 import { chatSidebarDocumentHash, resolveIssueDocumentDeepLink, sameIssueDocumentHash } from "../lib/issue-document-deep-link";
+import { readChatPanelTabFromSearch } from "../lib/chat-tab-url";
 import {
   buildIssueSiblingNavigation,
   shouldRenderRichSubIssuesSection,
@@ -1183,6 +1184,7 @@ type IssueDetailChatTabProps = {
   companyId: string;
   projectId: string | null;
   issueStatus: Issue["status"];
+  issueUpdatedAt?: Date | string;
   issueReviewPolicy?: Issue["reviewPolicy"];
   /** Marks cross-issue agent comments in the thread (the open cross-task write design (attribution)). */
   issueAssigneeAgentId: Issue["assigneeAgentId"];
@@ -1381,6 +1383,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   projectId,
   issueWorkMode,
   issueStatus,
+  issueUpdatedAt,
   issueReviewPolicy,
   issueAssigneeAgentId,
   executionRunId,
@@ -1546,7 +1549,15 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     refetch: refetchLiveRuns,
   } = useQuery({
     queryKey: queryKeys.issues.liveRuns(issueQueryRef),
-    queryFn: () => readFromIssueChatBootstrap(queryClient, queryKeys.issues.liveRuns(issueQueryRef), issueQueryRef, (item) => item.liveRuns, () => heartbeatsApi.liveRunsForIssue(issueQueryRef)),
+    queryFn: ({ signal }) =>
+      readFromIssueChatBootstrap(
+        queryClient,
+        queryKeys.issues.liveRuns(issueQueryRef),
+        issueQueryRef,
+        (item) => item.liveRuns,
+        (readOptions) => heartbeatsApi.liveRunsForIssue(issueQueryRef, readOptions),
+        { signal },
+      ),
     enabled: !!issueId,
     staleTime: ISSUE_CHAT_BOOTSTRAP_FRESH_MS,
     refetchInterval: (query) => liveRunRefetchInterval(hasLiveConnection, query.state, 1000),
@@ -1563,7 +1574,15 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     refetch: refetchActiveRun,
   } = useQuery({
     queryKey: queryKeys.issues.activeRun(issueQueryRef),
-    queryFn: () => readFromIssueChatBootstrap(queryClient, queryKeys.issues.activeRun(issueQueryRef), issueQueryRef, (item) => item.activeRun, () => heartbeatsApi.activeRunForIssue(issueQueryRef)),
+    queryFn: ({ signal }) =>
+      readFromIssueChatBootstrap(
+        queryClient,
+        queryKeys.issues.activeRun(issueQueryRef),
+        issueQueryRef,
+        (item) => item.activeRun,
+        (readOptions) => heartbeatsApi.activeRunForIssue(issueQueryRef, readOptions),
+        { signal },
+      ),
     enabled: activeRunQueryEnabled,
     staleTime: ISSUE_CHAT_BOOTSTRAP_FRESH_MS,
     refetchInterval: (query) => liveRunCount > 0 ? false : liveRunRefetchInterval(hasLiveConnection, query.state, 1000),
@@ -2943,6 +2962,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             companyId={companyId}
             projectId={projectId}
             issueStatus={issueStatus}
+            issueUpdatedAt={issueUpdatedAt}
             issueAssigneeAgentId={issueAssigneeAgentId}
             agentMap={agentMap}
             currentUserId={currentUserId}
@@ -3601,7 +3621,15 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
       queryKey: queryKeys.issues.liveRuns(issueId!),
       // Shares the chat's read: whichever observer mounts first must not send
       // its own request while the page's bootstrap is loading.
-      queryFn: () => readFromIssueChatBootstrap(queryClient, queryKeys.issues.liveRuns(issueId!), issueId!, (item) => item.liveRuns, () => heartbeatsApi.liveRunsForIssue(issueId!)),
+      queryFn: ({ signal }) =>
+        readFromIssueChatBootstrap(
+          queryClient,
+          queryKeys.issues.liveRuns(issueId!),
+          issueId!,
+          (item) => item.liveRuns,
+          (readOptions) => heartbeatsApi.liveRunsForIssue(issueId!, readOptions),
+          { signal },
+        ),
       enabled: !!issueId,
       staleTime: ISSUE_CHAT_BOOTSTRAP_FRESH_MS,
       refetchInterval: (query) => liveRunRefetchInterval(hasLiveConnection, query.state, 3000),
@@ -3619,13 +3647,14 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
     LiveRunSummary
   >({
     queryKey: queryKeys.issues.activeRun(issueId!),
-    queryFn: () =>
+    queryFn: ({ signal }) =>
       readFromIssueChatBootstrap(
         queryClient,
         queryKeys.issues.activeRun(issueId!),
         issueId!,
         (item) => item.activeRun,
-        () => heartbeatsApi.activeRunForIssue(issueId!),
+        (readOptions) => heartbeatsApi.activeRunForIssue(issueId!, readOptions),
+        { signal },
       ),
     enabled:
       !!issueId && (!!issue?.executionRunId || issue?.status === "in_progress"),
@@ -4117,6 +4146,31 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
     }
     setPanelVisible(true);
   }, [issue?.id, setPanelVisible, suppressPanelUntilPlan, takePage]);
+  const chatTabUrlSyncEnabled = Boolean(conversation) && !isEmbeddedPanel && !behindPage;
+  const chatTabDeepLink = useMemo(
+    () => (chatTabUrlSyncEnabled ? readChatPanelTabFromSearch(location.search) : null),
+    [chatTabUrlSyncEnabled, location.search],
+  );
+  const handledChatTabSearchRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!chatTabUrlSyncEnabled || !chatTabDeepLink) {
+      handledChatTabSearchRef.current = null;
+      return;
+    }
+    const key = `${issue?.id ?? conversation?.agent.id ?? ""}:${location.search}`;
+    if (handledChatTabSearchRef.current === key) return;
+    handledChatTabSearchRef.current = key;
+    if (isMobile) setMobilePropsOpen(true);
+    else openTaskSidePanel();
+  }, [
+    chatTabUrlSyncEnabled,
+    chatTabDeepLink,
+    issue?.id,
+    conversation?.agent.id,
+    location.search,
+    isMobile,
+    openTaskSidePanel,
+  ]);
   const handleAttachmentOpened = useCallback(() => setOpenAttachment(null), []);
   const handleRecordOpened = useCallback(() => setOpenRecord(null), []);
   const handleOpenRecordInPanel = useCallback((id: string, title?: string) => {
@@ -5580,6 +5634,17 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
         resolveMutationActivityTarget(interaction.issueId, context?.targetIssue),
       );
       refreshAfterInteractionResponse();
+      if (interaction.continuationPolicy === "wake_assignee") {
+        const runKeys = issueCacheRefs.map(ref => queryKeys.issues.liveRuns(ref));
+        for (const queryKey of runKeys) void queryClient.cancelQueries({ queryKey, exact: true });
+        for (const queryKey of runKeys) {
+          const state = queryClient.getQueryState(queryKey);
+          if (state && (state.data === undefined || isRestoredSavedRead(queryClient, queryKey))) {
+            queryClient.setQueryData<LiveRunForIssue[]>(queryKey, runs => runs ?? []);
+          }
+          void queryClient.invalidateQueries({ queryKey, exact: true });
+        }
+      }
       invalidateIssueCollections();
       pushToast({
         title: "Answers submitted",
@@ -6559,12 +6624,14 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
   }), [feedbackVotes, feedbackDataSharingPreference, mentionOptions, externalObjectsState.isEnabled,
     externalObjectsState.markdownReferences, uploadAttachment.mutateAsync, feedbackVoteMutation.mutateAsync, agentMap, userProfileMap]);
 
-  const [desktopPanelActivated, setDesktopPanelActivated] = useState(panelVisible);
+  const [desktopPanelActivated, setDesktopPanelActivated] = useState(
+    () => panelVisible || Boolean(chatTabDeepLink),
+  );
   useEffect(() => {
-    if (panelVisible && !desktopPanelActivated) {
+    if ((panelVisible || chatTabDeepLink) && !desktopPanelActivated) {
       setDesktopPanelActivated(true);
     }
-  }, [panelVisible, desktopPanelActivated]);
+  }, [panelVisible, chatTabDeepLink, desktopPanelActivated]);
 
   const { data: embeddedPlanDocument } = useIssuePlanDocument(isEmbeddedPanel ? panelIssue?.id : null);
   const onSubPanelContextChange = embeddedPanel?.onSubPanelContextChange;
@@ -6751,6 +6818,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
           key={panelIssue.id}
           {...sharedProps}
           showDocumentSourceTask={persistedAgentChat}
+          syncTabToUrl={chatTabUrlSyncEnabled}
           onArtifactVisibilityChange={persistedAgentChat ? setPanelShowsArtifact : undefined}
           accountScope={taskPanelAccountScope}
           fileTabsEnabled={fileViewerEnabled}
@@ -6799,6 +6867,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
     panelChildIssues,
     panelIssue,
     persistedAgentChat,
+    chatTabUrlSyncEnabled,
     setPanelShowsArtifact,
     suppressPanelUntilPlan,
     relationIssueLinkState,
@@ -9023,6 +9092,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
                   companyId={issue.companyId}
                   projectId={issue.projectId ?? null}
                   issueStatus={issue.status}
+                  issueUpdatedAt={issue.updatedAt}
                   issueReviewPolicy={issue.reviewPolicy ?? null}
                   issueAssigneeAgentId={issue.assigneeAgentId}
                   assigneeAdapterOverrides={issue.assigneeAdapterOverrides}
@@ -9374,6 +9444,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
                 key={`${issue.id}:mobile`}
                 issue={issue}
                 showDocumentSourceTask={persistedAgentChat}
+                syncTabToUrl={chatTabUrlSyncEnabled}
                 accountScope={taskPanelAccountScope}
                 childIssues={childIssues}
                 issueLinkState={

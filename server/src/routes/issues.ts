@@ -11230,11 +11230,16 @@ export function issueRoutes(
       return false;
     });
     if (!issueReadAllowed) return;
+    const commentCountFields = req.query.includeCommentCount === "true"
+      ? timing.time("comment_count", async () => ({
+          commentCount: await svc.countPostedComments(issue.companyId, issue.id),
+        }))
+      : null;
     if (req.query.view === "core") {
-      const core = await readIssueCore(req, issue, timing.time);
+      const [core, counts] = await Promise.all([readIssueCore(req, issue, timing.time), commentCountFields]);
       await recordAgentChildTaskRead(db, req, issue);
       res.setHeader("Server-Timing", timing.header());
-      res.json(core);
+      res.json(counts ? { ...core, ...counts } : core);
       return;
     }
     const inboxArchiveFieldsPromise =
@@ -11259,6 +11264,7 @@ export function issueRoutes(
       workProducts,
       createdFrom,
       rawStalledDependencies,
+      counts,
     ] = await Promise.all([
       timing.time("project_goal", async () =>
         typeof svc.getIssueProjectAndGoal === "function"
@@ -11299,6 +11305,7 @@ export function issueRoutes(
           ? svc.listIssueStalledDependencies(issue.companyId, issue.id)
           : listStalledDependencies(db, { companyId: issue.companyId, issueId: issue.id }),
       ),
+      commentCountFields,
     ]);
     const revalidatePromise = activeRecoveryAction
       ? timing.time("revalidate_recovery", () => revalidateActiveSourceRecoveryForRead({
@@ -11477,6 +11484,7 @@ export function issueRoutes(
         }));
     res.json({
       ...stripIssueClaimTokenHash(issue),
+      ...counts,
       ...inboxArchiveFields,
       goalId: standardTrust ? (visibleGoal?.id ?? issue.goalId) : null,
       ancestors: visibleAncestors,

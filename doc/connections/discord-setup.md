@@ -34,17 +34,29 @@ application over Discord's Gateway. No public HTTPS webhook URL is required.
 1. **Choose agent:** Select the active Paperclip agent for this Discord bot.
    This binding is permanent for the connection.
 2. **Create & install bot:**
-   - Open the [Discord Developer Portal](https://discord.com/developers/applications)
-     and create an application named after your agent.
-   - Copy **Application ID** from **General Information** (17–20 digit numeric
-     snowflake, not the 64-character Public Key).
-   - Open **Bot**, turn on **Message Content Intent**, click **Reset Token**,
-     and paste the **Bot Token** (three dot-separated segments, not the Public
-     Key or OAuth2 Client Secret).
-   - Enable **Developer Mode** in Discord (**User Settings → Advanced**),
-     right-click your server icon, choose **Copy Server ID**, and paste it.
-   - Click **Install bot in this server** and authorize the bot, then click
-     **Connect bot**.
+   - **Default — Copy prompt (desktop-agent setup):** Click **Copy prompt** and
+     paste it into a browser-enabled desktop agent (such as Claude Code, Codex,
+     OpenCode, or ChatGPT). Your desktop agent opens the Discord Developer
+     Portal, creates a dedicated application named after your Paperclip agent,
+     turns on **Message Content Intent**, installs the bot into your server with
+     the exact `309237763136` permission integer, reports live checklist
+     progress on the setup page, and delivers the encrypted credentials back to
+     Paperclip (pausing only for Discord login, 2FA, CAPTCHA, or server-admin
+     consent). Click **Connect bot** once credentials arrive.
+   - **Advanced — enter bot credentials manually:** Expand **Advanced — enter
+     bot credentials manually** (auto-opened on reconnect or connection error)
+     if you prefer to configure the Developer Portal yourself:
+     - Open the [Discord Developer Portal](https://discord.com/developers/applications)
+       and create an application named after your agent.
+     - Copy **Application ID** from **General Information** (17–20 digit numeric
+       snowflake, not the 64-character Public Key).
+     - Open **Bot**, turn on **Message Content Intent**, click **Reset Token**,
+       and paste the **Bot Token** (three dot-separated segments, not the Public
+       Key or OAuth2 Client Secret).
+     - Enable **Developer Mode** in Discord (**User Settings → Advanced**),
+       right-click your server icon, choose **Copy Server ID**, and paste it.
+     - Click **Install bot in this server** and authorize the bot, then click
+       **Connect bot**.
 3. **Connect account:** Run `/paperclip connect` in any channel in your server
    or in a DM with the bot. Confirm `"This is my Discord account"` in Paperclip
    (or open the bot's private ephemeral confirmation link).

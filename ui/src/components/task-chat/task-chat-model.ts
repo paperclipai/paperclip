@@ -457,6 +457,8 @@ export interface TaskChatProtocolChild {
   progress?: string;
   prompt?: string;
   result?: string;
+  /** Present when the child is an agent of a background workflow. */
+  workflowAgent?: Pick<TaskChatWorkflowAgent, "phase" | "startedAtMs" | "durationMs" | "totalTokens" | "toolCalls">;
 }
 
 export interface TaskChatProviderActivityItem {
@@ -472,6 +474,8 @@ export interface TaskChatProviderActivityItem {
   steps: TaskChatProtocolStep[];
   links: TaskChatProtocolLink[];
   children: TaskChatProtocolChild[];
+  /** Present when the delegation is a background workflow; `children` are its agents. */
+  workflow?: Pick<TaskChatWorkflowItem, "name" | "description" | "startedAtMs" | "phases" | "counts" | "totalTokens">;
   output?: string;
   outputTruncated?: boolean;
   /** Index of the latest provider event coalesced into this activity. */
@@ -522,6 +526,41 @@ export interface TaskChatSubagentGroupItem {
   id: string;
   kind: "subagent_group";
   subagents: TaskChatSubagent[];
+}
+
+export interface TaskChatWorkflowAgent {
+  id: string;
+  label: string;
+  /** `queued`: the script asked for this agent and it has not started yet. */
+  status: TaskChatSubagentStatus | "queued";
+  /** Index of its phase; null when the script gave it none. */
+  phase: number | null;
+  model?: string;
+  /** What it is doing now, or why it failed. */
+  activity?: string;
+  startedAtMs: number | null;
+  durationMs: number | null;
+  totalTokens?: number;
+  toolCalls: number | null;
+}
+
+/**
+ * A background workflow: a script that runs many agents in phases and can
+ * outlive the turn that launched it. `agents` holds at most 64 rows; `counts`
+ * and the phase totals cover every agent.
+ */
+export interface TaskChatWorkflowItem {
+  id: string;
+  kind: "workflow";
+  name: string;
+  description?: string;
+  status: TaskChatSubagentStatus;
+  startedAtMs: number | null;
+  finishedAtMs: number | null;
+  phases: Array<{ index: number; title: string; total: number; done: number }>;
+  counts: { total: number; running: number; completed: number; failed: number };
+  totalTokens: number;
+  agents: TaskChatWorkflowAgent[];
 }
 
 export interface TaskChatWorkspaceChangeItem {
@@ -645,6 +684,7 @@ export type TaskChatProtocolItem =
 /** Items a turn can group — everything except another turn. */
 export type TaskChatTurnChildItem =
   | TaskChatSubagentGroupItem
+  | TaskChatWorkflowItem
   | TaskChatMessageItem
   | TaskChatThinkingItem
   | TaskChatToolItem
@@ -779,6 +819,7 @@ export type TaskChatItem =
   | TaskChatTurnItem
   | TaskChatBriefItem
   | TaskChatSubagentGroupItem
+  | TaskChatWorkflowItem
   | TaskChatProtocolItem;
 
 /** Latest lifecycle state wins for each request; terminal entries suppress stale pending cards. */

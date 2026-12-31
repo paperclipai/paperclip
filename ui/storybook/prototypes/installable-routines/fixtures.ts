@@ -121,7 +121,8 @@ export const ROUTINE_TEMPLATES: RoutineTemplateDetail[] = [
     name: "Morning open-loops briefing",
     tagline:
       "Scans your inbox, pending approvals, blocked work, and failed routines into a 45-second morning briefing.",
-    category: "chief-of-staff",
+    category: "management",
+    featured: true,
     icon: "sunrise",
     tags: ["briefing", "inbox", "chief-of-staff"],
     recommendedRole: "general",
@@ -170,7 +171,8 @@ export const ROUTINE_TEMPLATES: RoutineTemplateDetail[] = [
     name: "Hourly PR follow-up",
     tagline:
       "Keeps your open GitHub PRs moving — fixes failing CI, addresses review feedback, and merges when green.",
-    category: "engineering",
+    category: "coding",
+    featured: true,
     icon: "git-pull-request",
     tags: ["github", "pr", "ci"],
     recommendedRole: "engineer",

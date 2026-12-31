@@ -792,13 +792,140 @@ describeEmbeddedPostgres("blocked inbox query scope and parity", () => {
       }
 
       // Verify full parity with `list({ attention: "blocked" })` and redacted external-wait search (`q`).
+      const wakeCoveredIdSet = new Set(wakeCoveredIds);
+      const uncoveredBlockedIdsAsc = sortedBlockedIds.filter((id) => !wakeCoveredIdSet.has(id));
+      const promotedTailBlockedId = uncoveredBlockedIdsAsc[0]!;
+      await db.insert(issueComments).values({
+        id: randomUUID(),
+        companyId,
+        issueId: promotedTailBlockedId,
+        body: "Cross-page tie-breaker promotion",
+        authorAgentId: agentId,
+        createdAt: new Date(Date.now() + 60_000),
+      });
+      const expectedOrderedTieIds = [
+        promotedTailBlockedId,
+        ...uncoveredBlockedIdsAsc.slice(1).reverse(),
+      ];
+      const expectedPage1Ids = [chainedBlockedId, todoIds[1]!, ...expectedOrderedTieIds.slice(0, 48)];
+      const expectedPage2Ids = expectedOrderedTieIds.slice(48, 98);
+
       const fullList = await singleSvc.list(companyId, { attention: "blocked" });
       expect(fullList).toHaveLength(blockedCount);
       expect(await singleSvc.count(companyId, { attention: "blocked", q: "SecretVendorToken" })).toBe(0);
       expect(await singleSvc.count(companyId, { attention: "blocked", q: "BIP-9001" })).toBe(1);
+
+      const listPhases: string[] = [];
+      let onPageRowsCount = 0;
+      let onPageRowsLength = 0;
+      const listWakeToast0 = await readToastBlocks("agent_wakeup_requests");
+      const listRunsToast0 = await readToastBlocks("heartbeat_runs");
+      const listActivityToast0 = await readToastBlocks("activity_log");
+      queries.length = 0;
+      const listMeter0 = meter.read();
+
+      const page1 = await singleSvc.list(
+        companyId,
+        {
+          attention: "blocked",
+          limit: 50,
+          offset: 0,
+          includeLiveDescendantSummary: true,
+          readStateForUserId: "user-blocked-perf",
+        },
+        {
+          omitDisplayStatus: true,
+          timePhase: async (phase, read) => {
+            listPhases.push(phase);
+            return read();
+          },
+          onPageRows: (rows) => {
+            onPageRowsCount += 1;
+            onPageRowsLength = rows.length;
+          },
+        },
+      );
+      const listMeter1 = meter.read();
+      const listStatements = listMeter1.statements - listMeter0.statements;
+      const listWaits = listMeter1.waits - listMeter0.waits;
+      const listWakeToastDelta = (await readToastBlocks("agent_wakeup_requests")) - listWakeToast0;
+      const listRunsToastDelta = (await readToastBlocks("heartbeat_runs")) - listRunsToast0;
+      const listActivityToastDelta = (await readToastBlocks("activity_log")) - listActivityToast0;
+
+      expect(page1).toHaveLength(50);
+      expect(page1.map((row) => row.id)).toEqual(expectedPage1Ids);
+      expect(page1.map((row) => row.id)).toEqual(fullList.slice(0, 50).map((row) => row.id));
+      expect(
+        page1.map((row) => (row as { blockedInboxAttention?: unknown }).blockedInboxAttention),
+      ).toEqual(
+        fullList
+          .slice(0, 50)
+          .map((row) => (row as { blockedInboxAttention?: unknown }).blockedInboxAttention),
+      );
+      expect(onPageRowsCount).toBe(1);
+      expect(onPageRowsLength).toBe(50);
+      expect(listPhases).toContain("candidates");
+      expect(listPhases).toContain("blocked_inbox_attention");
+      expect(listPhases).toContain("query");
+      expect(listWakeToastDelta).toBe(0);
+      expect(listRunsToastDelta).toBe(0);
+      expect(listActivityToastDelta).toBe(0);
+      expect(listStatements).toBeLessThanOrEqual(27);
+      expect(listWaits).toBeLessThanOrEqual(14);
+      const maxListBindParams = Math.max(0, ...queries.map((q) => q.params.length));
+      expect(maxListBindParams).toBeLessThanOrEqual(150);
+
+      const previewDescQuery = queries.find((q) => q.query.includes("substring(\"issues\".\"description\" from 1 for"));
+      const pageHydrateQuery = queries.find(
+        (q) =>
+          q.query.includes('from "issues"') &&
+          q.query.includes("= any(") &&
+          q.query.includes('"kv_labels"'),
+      );
+      expect(previewDescQuery).toBeDefined();
+      expect(pageHydrateQuery).toBeDefined();
+
+      for (const mode of ["auto", "force_generic_plan"] as const) {
+        const hydratePlanJson = await singleConnDb.$client.begin(async (tx) => {
+          await tx.unsafe(`SET LOCAL plan_cache_mode = ${mode}`);
+          const rows = (await tx.unsafe(
+            `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${pageHydrateQuery!.query}`,
+            pageHydrateQuery!.params as never[],
+          )) as Array<{ "QUERY PLAN": unknown }>;
+          return JSON.stringify(rows[0]?.["QUERY PLAN"]);
+        });
+        expect(hydratePlanJson).toMatch(/issues_company_id_uq|issues_pkey/);
+        const previewPlanJson = await singleConnDb.$client.begin(async (tx) => {
+          await tx.unsafe(`SET LOCAL plan_cache_mode = ${mode}`);
+          const rows = (await tx.unsafe(
+            `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${previewDescQuery!.query}`,
+            previewDescQuery!.params as never[],
+          )) as Array<{ "QUERY PLAN": unknown }>;
+          return JSON.stringify(rows[0]?.["QUERY PLAN"]);
+        });
+        expect(previewPlanJson).toMatch(
+          /issues_company_id_uq|issues_pkey|issues_company_scope_status_idx|issues_company_status_idx/,
+        );
+      }
+
+      const page2 = await singleSvc.list(companyId, {
+        attention: "blocked",
+        limit: 50,
+        offset: 50,
+      });
+      expect(page2).toHaveLength(50);
+      expect(page2.map((row) => row.id)).toEqual(expectedPage2Ids);
+      expect(page2).toEqual(fullList.slice(50, 100));
+
+      const externalRowInList = fullList.find((row) => row.id === externalBlockedId);
+      expect(
+        (externalRowInList as { blockedInboxAttention?: { state?: string } } | undefined)
+          ?.blockedInboxAttention?.state,
+      ).toBe("external_wait");
+      expect(externalRowInList?.description).not.toContain("SecretVendorToken");
     } finally {
       meter.uninstall();
       await singleConnDb.$client.end({ timeout: 1 });
     }
-  });
+  }, 60_000);
 });

@@ -485,6 +485,7 @@ describe("AgentChat desktop side panel toggle", () => {
       reload?: boolean;
       projectId?: string | null;
       pageContext?: MinichatPageContextPayload | null;
+      initialEntry?: string;
     },
   ) {
     const targetAgent = options?.agent ?? AGENT;
@@ -497,7 +498,7 @@ describe("AgentChat desktop side panel toggle", () => {
     }
     await act(async () => {
       root.render(
-        <Harness initialEntry={`/PAP/chats/${targetAgent.urlKey}`}>
+        <Harness initialEntry={options?.initialEntry ?? `/PAP/chats/${targetAgent.urlKey}`}>
           <BreadcrumbBar showPropertiesToggle />
           <TaskDetailSurface
             key={`${targetAgent.id}:${targetUserId ?? ""}`}
@@ -584,6 +585,23 @@ describe("AgentChat desktop side panel toggle", () => {
     expect(testState.verifiedStopIds).toContain(first.id);
     expect(container.textContent).not.toContain("Collect Duet turn 1.");
     expect(container.textContent).toContain("Collect Duet turn 2.");
+  });
+
+  it.each([["queued", "both"], ["running", "both"], ["queued", "active"], ["queued", "live"]])(
+    "shows a recorded Duet Stop on reload while the run is still %s (%s)", async (status, source) => {
+    const { agent, first } = duetQueue();
+    testState.issue = { ...CHAT_ISSUE, executionRunId: first.id };
+    testState.activeRun = { ...first, status, startedAt: status === "running" ? first.createdAt : null, execution: {
+      phase: "finishing", label: "Stopping in Paperclip", canStop: false, cause: "duet_stopping",
+      nextAction: "Paperclip is stopping this run. Check Claude Duet for work that may still be running.",
+    } };
+    testState.liveRuns = [source === "active" ? first : testState.activeRun];
+    if (source === "live") testState.activeRun = first;
+    await renderChat(testState.issue, { agent });
+    await vi.waitFor(() => expect(container.textContent).toContain("Stopping in Paperclip"));
+    expect(container.querySelector('button[aria-label="Copy pickup prompt"]')).toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-composer-stop"]')).toBeNull();
+    expect(container.textContent).not.toContain("Working");
   });
 
   it("hides only the stopping Duet pickup and its open preview during native stop verification", async ({ onTestFinished }) => {
@@ -1030,5 +1048,26 @@ describe("AgentChat desktop side panel toggle", () => {
         pageContext: projectContext,
       }),
     );
+  });
+
+  it("opens the chat side panel automatically when navigating directly to a ?tab= deep link even if saved closed", async () => {
+    testState.coordinator = true;
+    testState.issue = CHAT_ISSUE;
+    testState.isMobile = false;
+
+    // First verify the panel starts closed by default in coordinator chat.
+    await renderChat(CHAT_ISSUE, { agent: AGENT, userId: "user-1" });
+    expect(container.querySelector("aside")?.getAttribute("aria-hidden")).toBe("true");
+
+    // Direct navigation to ?tab=artifacts opens the side panel with Artifacts active.
+    await renderChat(CHAT_ISSUE, {
+      agent: AGENT,
+      userId: "user-1",
+      reload: true,
+      initialEntry: `/PAP/chats/${AGENT.urlKey}?tab=artifacts`,
+    });
+    expect(container.querySelector("aside")?.getAttribute("aria-hidden")).not.toBe("true");
+    const activeTab = container.querySelector('[role="tab"][aria-selected="true"]');
+    expect(activeTab?.textContent).toBe("Artifacts");
   });
 });

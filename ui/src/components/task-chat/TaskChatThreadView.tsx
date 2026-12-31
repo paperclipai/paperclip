@@ -41,6 +41,7 @@ import { TaskChatStatusPill } from "./TaskChatStatusPill";
 import { TaskChatToolCard } from "./TaskChatToolCard";
 import { TaskChatUsageReadout } from "./TaskChatUsageReadout";
 import { TaskChatSubagentTree } from "./TaskChatSubagentCard";
+import { TaskChatWorkflowCard } from "./TaskChatWorkflowCard";
 import { TaskChatRunnerActivityGroup } from "./TaskChatRunnerActivityGroup";
 import { TaskChatActivityPhase } from "./TaskChatActivityPhase";
 import { TaskChatThinking } from "./TaskChatThinking";
@@ -491,6 +492,8 @@ function renderItem(
       return renderBrief ? renderBrief() : null;
     case "subagent_group":
       return <TaskChatSubagentTree subagents={item.subagents} />;
+    case "workflow":
+      return <TaskChatWorkflowCard workflow={item} />;
     case "turn": {
       const pluginEmbeds = pluginEmbedRunId
         ? <Suspense fallback={null}><LazyPluginChatTurnEmbeds runId={pluginEmbedRunId} /></Suspense>

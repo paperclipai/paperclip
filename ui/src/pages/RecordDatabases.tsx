@@ -5,18 +5,12 @@ import {
   ArrowUpDown,
   Check,
   Database,
-  Download,
-  Globe,
   Lock,
-  MoreHorizontal,
-  Pencil,
-  Trash2,
   Users,
 } from "lucide-react";
 import {
   deriveRecordDatabaseFolders,
   flattenRecordDatabaseFolders,
-  matchesRecordDatabasePrefix,
   type RecordDatabase,
   type RecordDatabaseAccessMode,
   type RecordDatabaseFolderNode,
@@ -33,7 +27,6 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
-  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
@@ -49,7 +42,7 @@ import {
 import { queryKeys } from "@/lib/queryKeys";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { Link, Navigate, useNavigate, useParams } from "@/lib/router";
-import { cn, formatNumber, relativeTime } from "@/lib/utils";
+import { cn } from "@/lib/utils";
 import {
   DatabaseShareDialog,
   OpenDatabaseConfirmDialog,
@@ -59,9 +52,13 @@ import { NamespaceShareDialog } from "@/components/records/NamespaceShareDialog"
 import { ExportDatabaseDialog } from "@/components/records/ExportDatabaseDialog";
 import { EditDatabaseDialog, RenameFolderDialog } from "@/components/records/RecordDatabaseDialogs";
 import {
-  RecordFolderTreeRail,
-  RecordHorizontalScrollArea,
-} from "@/components/records/RecordPrimitives";
+  buildRecordDatabaseTableGroups,
+  RECORD_DATABASE_LIST_SORT_OPTIONS,
+  RecordDatabasesTable,
+  type RecordDatabaseListSort,
+  type RecordDatabaseTableGroup,
+} from "@/components/records/RecordDatabasesTable";
+import { RecordFolderTreeRail } from "@/components/records/RecordPrimitives";
 import { buildRecordBreadcrumbs } from "@/components/records/record-utils";
 import { RecordDatabaseDetail } from "./RecordDatabaseDetail";
 import {
@@ -72,20 +69,11 @@ import {
   recordsDatabasesQueryOptions,
 } from "./records/records-queries";
 
+export { buildRecordDatabaseTableGroups, type RecordDatabaseTableGroup };
+
 export interface RecordDatabasesProps {
   folderPrefix?: string | null;
 }
-
-type RecordDatabaseListSort = "name" | "updated" | "created";
-
-const RECORD_DATABASE_LIST_SORT_OPTIONS: readonly {
-  value: RecordDatabaseListSort;
-  label: string;
-}[] = [
-  { value: "name", label: "Name (A–Z)" },
-  { value: "updated", label: "Recently updated" },
-  { value: "created", label: "Recently created" },
-];
 
 export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
   const { selectedCompanyId } = useCompany();
@@ -96,6 +84,7 @@ export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
 
   const [search, setSearch] = useState("");
   const [sortBy, setSortBy] = useState<RecordDatabaseListSort>("name");
+  const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(() => new Set());
   const [renamingFolder, setRenamingFolder] = useState<string | null>(null);
   const [sharingFolder, setSharingFolder] = useState<{
     prefix: string;
@@ -158,41 +147,26 @@ export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
     [allDatabases],
   );
 
-  const filteredDatabases = useMemo(() => {
-    const query = search.trim().toLowerCase();
-    const subtreeFilter = normalizedFolder ? `${normalizedFolder}/` : null;
+  const groupedDatabases = useMemo(
+    () =>
+      buildRecordDatabaseTableGroups({
+        databases: allDatabases,
+        flatFolders,
+        normalizedFolder,
+        search,
+        sortBy,
+      }),
+    [allDatabases, flatFolders, normalizedFolder, search, sortBy],
+  );
 
-    const matched = allDatabases.filter((db) => {
-      if (subtreeFilter && !matchesRecordDatabasePrefix(db.path, subtreeFilter)) {
-        return false;
-      }
-      if (!query) return true;
-      return (
-        db.name.toLowerCase().includes(query) ||
-        db.path.toLowerCase().includes(query) ||
-        (db.description?.toLowerCase().includes(query) ?? false)
-      );
+  const toggleGroupCollapsed = (groupKey: string) => {
+    setCollapsedGroups((prev) => {
+      const next = new Set(prev);
+      if (next.has(groupKey)) next.delete(groupKey);
+      else next.add(groupKey);
+      return next;
     });
-
-    if (sortBy === "updated" || sortBy === "created") {
-      const decorated = matched.map((db) => ({
-        db,
-        timestamp: Date.parse(sortBy === "updated" ? db.updatedAt : db.createdAt),
-      }));
-      decorated.sort((a, b) => {
-        const diff = b.timestamp - a.timestamp;
-        if (Number.isFinite(diff) && diff !== 0) return diff;
-        return a.db.path.localeCompare(b.db.path);
-      });
-      return decorated.map((entry) => entry.db);
-    }
-
-    return matched.slice().sort((a, b) => {
-      const nameDiff = a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
-      if (nameDiff !== 0) return nameDiff;
-      return a.path.localeCompare(b.path);
-    });
-  }, [allDatabases, normalizedFolder, search, sortBy]);
+  };
 
   const invalidateAllRecords = async () => {
     if (!selectedCompanyId) return;
@@ -210,10 +184,10 @@ export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
       await invalidateAllRecords();
       if (normalizedFolder) {
         if (normalizedFolder === result.fromPrefix) {
-          navigate(`/records/${result.toPrefix}`);
+          navigate(`/databases/${result.toPrefix}`);
         } else if (normalizedFolder.startsWith(`${result.fromPrefix}/`)) {
           const suffix = normalizedFolder.slice(result.fromPrefix.length);
-          navigate(`/records/${result.toPrefix}${suffix}`);
+          navigate(`/databases/${result.toPrefix}${suffix}`);
         }
       }
     },
@@ -450,7 +424,7 @@ export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
                 message="Databases appear here when agents create them."
               />
             </div>
-          ) : filteredDatabases.length === 0 ? (
+          ) : groupedDatabases.length === 0 ? (
             <div className="rounded-lg border border-border bg-card py-8">
               <EmptyState
                 icon={Database}
@@ -466,161 +440,48 @@ export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
                   if (search.trim()) {
                     setSearch("");
                   } else {
-                    navigate("/records");
+                    navigate("/databases");
                   }
                 }}
               />
             </div>
           ) : (
-            <RecordHorizontalScrollArea className="rounded-lg border border-border bg-card">
-              <table className="w-full border-collapse text-left text-sm">
-                <thead>
-                  <tr className="border-b border-border bg-muted/40 text-xs text-muted-foreground">
-                    <th className="px-3.5 py-2.5 font-medium">Database</th>
-                    <th className="px-3.5 py-2.5 text-right font-medium">Records</th>
-                    <th className="hidden px-3.5 py-2.5 text-right font-medium sm:table-cell">Updated</th>
-                    <th className="w-10 px-2 py-2.5 text-right font-medium">
-                      <span className="sr-only">Actions</span>
-                    </th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-border">
-                  {filteredDatabases.map((db) => {
-                    const recCount = db.recordCount ?? 0;
-                    const isPrivate = db.accessMode === "restricted";
-                    const canManage = db.effectivePermissions?.manage_schema !== false;
-                    const canArchive = canManage;
-                    return (
-                      <tr
-                        key={db.id}
-                        className="group transition-colors hover:bg-muted/40"
-                      >
-                        <td className="px-3.5 py-2.5 align-middle">
-                          <div className="inline-flex items-center gap-1.5">
-                            <Link
-                              to={`/records/${db.path}`}
-                              className="font-medium text-foreground hover:underline"
-                            >
-                              {db.name}
-                            </Link>
-                            {isPrivate ? (
-                              <span
-                                role="img"
-                                aria-label="Private database"
-                                className="inline-flex items-center text-muted-foreground"
-                              >
-                                <Lock className="size-3.5 shrink-0" aria-hidden="true" />
-                              </span>
-                            ) : null}
-                          </div>
-                          {db.description ? (
-                            <p className="mt-0.5 line-clamp-1 text-xs text-muted-foreground">
-                              {db.description}
-                            </p>
-                          ) : null}
-                        </td>
-                        <td className="px-3.5 py-2.5 text-right align-middle font-mono text-xs text-foreground">
-                          {formatNumber(recCount)}
-                        </td>
-                        <td className="hidden px-3.5 py-2.5 text-right align-middle font-mono text-xs text-muted-foreground whitespace-nowrap sm:table-cell">
-                          {relativeTime(db.updatedAt)}
-                        </td>
-                        <td className="px-2 py-2 text-right align-middle">
-                          <DropdownMenu>
-                            <DropdownMenuTrigger asChild>
-                              <Button
-                                type="button"
-                                variant="ghost"
-                                size="icon-xs"
-                                aria-label={`Actions for ${db.name}`}
-                                className="opacity-100 transition-opacity sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 data-[state=open]:opacity-100"
-                              >
-                                <MoreHorizontal className="size-4" />
-                              </Button>
-                            </DropdownMenuTrigger>
-                            <DropdownMenuContent align="end" className={ANALYTICS_WORK_CONTENT_CLASS}>
-                              <DropdownMenuItem
-                                onClick={() => {
-                                  setMutationError(null);
-                                  setExportingDatabase(db);
-                                }}
-                              >
-                                <Download className="size-3.5" />
-                                Export…
-                              </DropdownMenuItem>
-                              <DropdownMenuItem
-                                onClick={() => {
-                                  setMutationError(null);
-                                  setSharingDatabase(db);
-                                }}
-                              >
-                                <Users className="size-3.5" />
-                                {canManage ? "Share…" : "View access"}
-                              </DropdownMenuItem>
-                              {canManage ? (
-                                isPrivate ? (
-                                  <DropdownMenuItem
-                                    onClick={() => {
-                                      setMutationError(null);
-                                      setConfirmOpenDatabase(db);
-                                    }}
-                                  >
-                                    <Globe className="size-3.5" />
-                                    Open to company…
-                                  </DropdownMenuItem>
-                                ) : (
-                                  <DropdownMenuItem
-                                    onClick={() => {
-                                      setMutationError(null);
-                                      changeAccessModeMutation.mutate({
-                                        db,
-                                        accessMode: "restricted",
-                                      });
-                                    }}
-                                  >
-                                    <Lock className="size-3.5" />
-                                    Make private
-                                  </DropdownMenuItem>
-                                )
-                              ) : null}
-                              {canManage ? (
-                                <DropdownMenuItem
-                                  onClick={() => {
-                                    setMutationError(null);
-                                    setEditingDatabase(db);
-                                  }}
-                                >
-                                  <Pencil className="size-3.5" />
-                                  Edit database
-                                </DropdownMenuItem>
-                              ) : null}
-                              {canArchive ? (
-                                <>
-                                  <DropdownMenuSeparator />
-                                  <DropdownMenuItem
-                                    variant="destructive"
-                                    onClick={() => {
-                                      setMutationError(null);
-                                      updateDatabaseMutation.mutate({
-                                        dbRef: db.id,
-                                        dto: { archived: true },
-                                      });
-                                    }}
-                                  >
-                                    <Trash2 className="size-3.5" />
-                                    Archive database
-                                  </DropdownMenuItem>
-                                </>
-                              ) : null}
-                            </DropdownMenuContent>
-                          </DropdownMenu>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </RecordHorizontalScrollArea>
+            <RecordDatabasesTable
+              groups={groupedDatabases}
+              collapsedGroups={collapsedGroups}
+              searchActive={search.trim().length > 0}
+              onToggleGroup={toggleGroupCollapsed}
+              onExportDatabase={(db) => {
+                setMutationError(null);
+                setExportingDatabase(db);
+              }}
+              onShareDatabase={(db) => {
+                setMutationError(null);
+                setSharingDatabase(db);
+              }}
+              onRequestOpenDatabase={(db) => {
+                setMutationError(null);
+                setConfirmOpenDatabase(db);
+              }}
+              onMakeDatabasePrivate={(db) => {
+                setMutationError(null);
+                changeAccessModeMutation.mutate({
+                  db,
+                  accessMode: "restricted",
+                });
+              }}
+              onEditDatabase={(db) => {
+                setMutationError(null);
+                setEditingDatabase(db);
+              }}
+              onArchiveDatabase={(db) => {
+                setMutationError(null);
+                updateDatabaseMutation.mutate({
+                  dbRef: db.id,
+                  dto: { archived: true },
+                });
+              }}
+            />
           )}
         </div>
       </div>
@@ -845,6 +706,9 @@ export function RecordDetail() {
         onRemovePropertyAttachment={(_rec, colKey, assetId) =>
           mutations.removePropertyAttachment(colKey, assetId)
         }
+        onUpdatePropertyAttachmentMetadata={(_rec, colKey, attachmentId, metadata, expectedGeneration) =>
+          mutations.updatePropertyAttachmentMetadata(colKey, attachmentId, metadata, expectedGeneration)
+        }
         onUploadInlineAttachment={mutations.uploadInlineAttachment}
         onRemoveInlineAttachment={mutations.removeInlineAttachment}
         onLinkRelation={mutations.linkRelation}
@@ -916,14 +780,14 @@ export function RecordPathRoute() {
   useEffect(() => {
     if (resolution?.kind === "not_found") {
       setBreadcrumbs([
-        { label: "Databases", href: "/records" },
+        { label: "Databases", href: "/databases" },
         { label: normalizedSplat },
       ]);
     }
   }, [normalizedSplat, resolution?.kind, setBreadcrumbs]);
 
   if (!normalizedSplat) {
-    return <Navigate to="/records" replace />;
+    return <Navigate to="/databases" replace />;
   }
 
   if (databasesQuery.isLoading || queryView.kind === "reconnecting") {
@@ -965,7 +829,7 @@ export function RecordPathRoute() {
       />
       <div className="flex justify-center">
         <Button asChild variant="outline">
-          <Link to="/records">
+          <Link to="/databases">
             <ArrowLeft className="size-4" />
             Back to Databases
           </Link>

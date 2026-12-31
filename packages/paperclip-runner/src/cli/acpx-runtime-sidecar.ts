@@ -46,7 +46,7 @@ import type {
 
 import { acpxProfileClientCapabilities, bindAcpxExtensionTurn, validateAcpxRichEvent, createAcpxProfileExtensionAdapter, type AcpxExtensionInput } from "../drivers/acpx/profile-extensions.js";
 import type { PaperclipQuestionSet } from "../contracts/question-set.js";
-import { acpxToolDetailFromRuntimeEvent, acpxToolInputPath, boundedAcpMeta, canonicalProviderEventsFromAcpxRuntimeEvent, claudePlanProposalEvent, type AcpRuntimeEventShape, createAcpxToolBoundaryMessageNormalizer, createAcpxToolEventNormalizer, createGrokMessageNormalizer } from "../provider-events.js";
+import { acpxToolDetailFromRuntimeEvent, acpxToolInputPath, boundedAcpMeta, canonicalProviderEventsFromAcpxRuntimeEvent, claudePlanProposalEvent, type AcpRuntimeEventShape, type CanonicalProviderEvent, createAcpxToolBoundaryMessageNormalizer, createAcpxToolEventNormalizer, createGrokMessageNormalizer } from "../provider-events.js";
 import { acpxOpaqueToolItemId, createClaudeSubagentLineageTracker } from "../claude-subagent-lineage.js";
 import { createAntigravitySubagentLineageTracker } from "../drivers/acpx/antigravity-subagent-lineage.js";
 import { createGrokSubagentLineageTracker } from "../grok-subagent-lineage.js";
@@ -446,6 +446,7 @@ async function dispatch(
     if (params.agent === "claude") {
       const cycles = openedHost.providerCycles?.() ?? null;
       providerCycles = cycles;
+      cycles?.onWorkflow?.((event) => publishWorkflow(openedHost, event));
       if (cycles) void consumeProviderCycles(openedHost, cycles);
     }
     callIdNamespace = params.expectedIdentity === undefined
@@ -1210,6 +1211,22 @@ async function adoptProviderCycle(activeHost: AcpxRuntimeHost, cycles: AcpxProvi
   }
   emit("runtime.turn_started", { origin: GENERATED_ACPX_PROVIDER_TURN_ORIGIN }, currentTurnId);
   return true;
+}
+
+/**
+ * A workflow keeps running after its turn. Between turns runnerd admits its
+ * updates only while it waits for Claude's own next turn, so send nothing when
+ * no such wait is offered or armed.
+ */
+function publishWorkflow(activeHost: AcpxRuntimeHost, event: CanonicalProviderEvent): void {
+  if (host !== activeHost || runId === null || closing) return;
+  if (turnId === null && !providerTurnArmed && providerTurnOffer === null) return;
+  try {
+    validateAcpxRichEvent(event);
+    emit("runtime.rich_event", { ...event }, turnId);
+  } catch {
+    // Display-only progress must never fail the provider turn.
+  }
 }
 
 function providerTurnsLost(activeHost: AcpxRuntimeHost): void {

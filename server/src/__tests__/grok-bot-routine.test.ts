@@ -255,6 +255,10 @@ describe("durable Grok routine qualification", () => {
     expect(list.status).toBe(200);
     const names = list.body.result.tools.map((tool: {name: string}) => tool.name);
     expect(names).toContain("paperclip_grok_ack_wake");
+    const bridge = list.body.result.tools.find((tool: { name: string }) => tool.name === "paperclip_grok_tool");
+    expect(bridge.description).toContain("paperclip_grok_accept_and_reply");
+    expect(bridge.description).not.toContain("Invoke paperclip_finish or paperclip_block before ending the turn");
+    expect(bridge.description).toContain("completionInstructions");
     const inboxTool = list.body.result.tools.find((tool: { name: string }) => tool.name === "paperclip_grok_inbox");
     expect(inboxTool.description).toContain("Continue paging only when a page contains 50 items and nextCursor advances.");
     expect(inboxTool.description).not.toMatch(/drain after every (?:event|routine wake)/i);
@@ -279,6 +283,20 @@ describe("durable Grok routine qualification", () => {
       assignmentId: work.id, kind: "mailbox_updated", sourceEventId: randomUUID() });
     await f.service.send(f.company.id, f.agent.id, wake.id);
     const ack = { correlationId: wake.id, bindingId: wake.bindingId, bindingGeneration: wake.bindingGeneration };
+    const controller = and(eq(nativeRunFinalizations.companyId, f.company.id), eq(nativeRunFinalizations.runId, work.runId));
+    await db.update(nativeRunFinalizations).set({
+      recoveryState: "awaiting_runner_reattach", leaseExpiresAt: new Date(Date.now() - 100),
+      recoveryHistory: [{ disposition: "restart_suspended", at: new Date().toISOString() }],
+    }).where(controller);
+    const retry = await invoke("tools/call", { name: "paperclip_grok_ack_wake", arguments: ack });
+    expect(retry.body.result.isError).toBe(true);
+    expect(retry.body.result).not.toHaveProperty("structuredContent");
+    expect(retry.body.result.content[0].text).toMatch(/retry paperclip_grok_ack_wake.*same arguments/i);
+    const [pending] = await db.select().from(grokBotDispatches).where(eq(grokBotDispatches.id, wake.id));
+    expect(pending).toMatchObject({ status: "accepted", acknowledgedAt: null });
+    await db.update(nativeRunFinalizations).set({
+      recoveryState: null, leaseExpiresAt: new Date(Date.now() + 60_000),
+    }).where(controller);
     const offered = await invoke("tools/call", { name: "paperclip_grok_ack_wake", arguments: ack });
     expect(offered.status).toBe(200);
     expect(offered.body.result.structuredContent).toMatchObject({ outcome: "completed", result: { status: "acknowledged", assignmentId: work.id } });
@@ -290,7 +308,8 @@ describe("durable Grok routine qualification", () => {
     const read = await invoke("tools/call", { name: "paperclip_grok_read", arguments: { assignmentId: work.id } });
     const assignment = read.body.result.structuredContent.result;
     expect(assignment).toMatchObject({ status: "offered", assignmentId: work.id });
-    expect(assignment.toolUsageInstructions).toContain("For a short self-contained reply, check paperclip_grok_inbox once just before reporting.");
+    expect(assignment.toolUsageInstructions).toMatch(/replyCall.*paperclip_grok_inbox/);
+    expect(assignment.toolUsageInstructions).toContain("check paperclip_grok_inbox once just before reporting");
     expect(assignment.toolUsageInstructions).toContain("Follow the current assignment instructions if an older routine gives different inbox or completion steps.");
     expect(assignment.completionInstructions).toContain("Use one paperclip_grok_finish call");
     const firstPickup = await pickup();

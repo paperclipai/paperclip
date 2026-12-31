@@ -332,9 +332,14 @@ describe("direct paired agent MCP through the task routes", () => {
       companyId: paired.companyId, title: "Confirm shipping address", identifier: `${paired.issuePrefix}-42`,
       status: "todo", assigneeAgentId: paired.agentId,
     }).returning();
-    await db.insert(issueComments).values({ companyId: paired.companyId, issueId: task!.id, authorUserId: paired.userId, body: "Use the address on the revised invoice." });
-    expect(await direct(app, paired.token, `${prefix}_get_task`, { taskId: task!.identifier })).toMatchObject({
-      task: { id: task!.id, status: "todo", assigneeName: provider },
+    const comment = { companyId: paired.companyId, issueId: task!.id, authorUserId: paired.userId };
+    await db.insert(issueComments).values([
+      ...Array.from({ length: 11 }, (_, i) => ({ ...comment, body: `Earlier comment ${i}`, createdAt: new Date(1_000 + i) })),
+      { ...comment, body: "Deleted comment", createdAt: new Date(2_000), deletedAt: new Date(3_000) },
+      { ...comment, body: "Use the address on the revised invoice." },
+    ]);
+    expect(await direct(app, paired.token, `${prefix}_get_task`, { taskId: task!.identifier, commentLimit: 1 })).toMatchObject({
+      task: { id: task!.id, status: "todo", assigneeName: provider, commentCount: 12 },
       url: `${origin}/${paired.issuePrefix}/issues/${task!.identifier}`,
       comments: [{ body: "Use the address on the revised invoice." }],
     });

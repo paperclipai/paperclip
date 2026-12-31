@@ -41,6 +41,8 @@ const KIND_BY_EXTENSION: Record<string, FileKind> = {
   doc: { icon: FileText, label: "Doc" },
   docx: { icon: FileText, label: "Doc" },
   txt: { icon: FileText, label: "Text" },
+  vtt: { icon: FileText, label: "VTT" },
+  srt: { icon: FileText, label: "SRT" },
   md: { icon: FileText, label: "Markdown" },
   rtf: { icon: FileText, label: "Text" },
   csv: { icon: FileSpreadsheet, label: "CSV" },

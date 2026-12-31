@@ -13,7 +13,7 @@ const meta = {
   component: RecordsStorybookHost,
   parameters: {
     layout: "fullscreen",
-    initialEntries: ["/PAP/records/aeo/blog-posts"],
+    initialEntries: ["/PAP/databases/aeo/blog-posts"],
     recordsFixture: {} satisfies RecordsFixtureSeedOptions,
     paperclip: {
       capabilities: ["records/files-and-media"],
@@ -104,7 +104,7 @@ export const TableFilesAndMediaPreview: Story = {
 
 export const BoardCardMediaCoverPreview: Story = {
   parameters: {
-    initialEntries: ["/PAP/records/aeo/blog-posts"],
+    initialEntries: ["/PAP/databases/aeo/blog-posts"],
     recordsFixture: {
       defaultViewByDatabase: {
         "aeo/blog-posts": "board",
@@ -146,7 +146,7 @@ export const BoardCardMediaCoverPreview: Story = {
 
 export const DefaultBoardImageCoverPreview: Story = {
   parameters: {
-    initialEntries: ["/PAP/records/aeo/blog-posts"],
+    initialEntries: ["/PAP/databases/aeo/blog-posts"],
     recordsFixture: {
       defaultViewByDatabase: {
         "aeo/blog-posts": "board",
@@ -191,7 +191,7 @@ export const DefaultBoardImageCoverPreview: Story = {
 
 export const UploadAndRemoveFilesOnRecordProperty: Story = {
   parameters: {
-    initialEntries: [`/PAP/records/item/${AUTONOMOUS_COMPANY_POST_RECORD_ID}`],
+    initialEntries: [`/PAP/databases/item/${AUTONOMOUS_COMPANY_POST_RECORD_ID}`],
   },
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
@@ -239,7 +239,7 @@ export const UploadAndRemoveFilesOnRecordProperty: Story = {
 
 export const MarkdownDocumentInlineMediaAndUpload: Story = {
   parameters: {
-    initialEntries: [`/PAP/records/item/${AUTONOMOUS_COMPANY_POST_RECORD_ID}`],
+    initialEntries: [`/PAP/databases/item/${AUTONOMOUS_COMPANY_POST_RECORD_ID}`],
     recordsFixture: {
       seedInlineMediaOnAutonomousPost: true,
     } satisfies RecordsFixtureSeedOptions,

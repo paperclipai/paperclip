@@ -45,6 +45,7 @@ import { createPublicMcpOAuth, livePublicMcpConfig, publicMcpConfig } from "./se
 import { createDotPrincipalHttp } from "./modules/external-agents/index.js";
 import { createDotRunnerMcpTools, dotRunnerBroker } from "./services/dot-runner-broker.js";
 import { agentProfileAvatarRoutes } from "./routes/agent-profile-avatar.js";
+import { createMuseFreshSetup, type MuseFreshSetupConfig } from "./services/muse-fresh-setup.js";
 import { museTransportRoutes, museBoardRoutes } from "./routes/muse.js";
 import { museQualificationRoutes } from "./routes/muse-qualification.js";
 import { startMuseMaintenance } from "./services/muse-maintenance.js";
@@ -527,6 +528,7 @@ export function createManagedBundledPluginWorkerRecovery(input: {
 export async function createApp(
   db: Db,
   opts: {
+    museFreshSetup?: MuseFreshSetupConfig;
     cloudWarmStandby?: CloudWarmStandby;
     uiMode: UiMode;
     serverPort: number;
@@ -710,7 +712,8 @@ export async function createApp(
     pluginWorkerManager: workerManager,
   }));
   const liveAuthPublicBaseUrl = () => runtimeCanonicalOrigin() ?? opts.authPublicBaseUrl;
-  app.use(museTransportRoutes(db, liveAuthPublicBaseUrl));
+  const freshSetup = opts.museFreshSetup && createMuseFreshSetup(opts.museFreshSetup);
+  app.use(museTransportRoutes(db, liveAuthPublicBaseUrl, { freshSetup }));
   app.use(publicMcpIngress);
   // Outside clouds fetch these anonymously to verify connection identity tokens.
   setWorkloadIdentityConfiguredPublicOrigin(opts.authPublicBaseUrl);
@@ -1294,7 +1297,7 @@ export async function createApp(
     apiDispatch.use(claudeDuetRoutes(db, () => dotOAuth.config.resource));
   }
 
-  apiDispatch.use(museBoardRoutes(db, liveAuthPublicBaseUrl));
+  apiDispatch.use(museBoardRoutes(db, liveAuthPublicBaseUrl, { freshSetup }));
   apiDispatch.use(museQualificationRoutes(db));
   api.use(apiDispatch);
   if (serverMetrics) app.use("/api", serverMetricsAgentPreHandler(serverMetrics));

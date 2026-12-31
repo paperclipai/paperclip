@@ -34,6 +34,9 @@ const BOARD_ROUTE_ROOTS = new Set([
   "settings",
   "timeline",
   "status",
+  "databases",
+  // Temporary alias while /records redirects to /databases; remove if /records
+  // is ever repurposed or the redirect is retired.
   "records",
   "requirements",
 ]);

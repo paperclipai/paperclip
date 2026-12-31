@@ -4,7 +4,7 @@ import { recordMuseHandoff } from "../../services/muse-handoff-timing.js";
 import { publishLiveEvent } from "../../services/live-events.js";
 import { museDetectorCheckOverdue, museStopHold, notifyWaitingMuseRuns } from "./muse-dispatch.js";
 import { fitsMuseOfferResponse, heldMuseOffer, oversizedMuseOffer, previousMuseOffer, repeatedMuseRead } from "./muse-offer-delivery.js";
-import { pendingMuseTerminalAssignmentCondition, releaseCommittedMuseResult } from "./muse-terminal-settlement.js";
+import { pendingMuseTerminalAssignmentCondition, releaseCommittedMuseResult, releaseSettledMuseWorker } from "./muse-terminal-settlement.js";
 import { DIRECT_CHAT_INSTRUCTIONS, isDirectOperatorChatMessage } from "./direct-chat.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../services/delivery-work-notifications.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
@@ -16,7 +16,7 @@ import { agents, companies, activityLog, heartbeatRuns, issues, issueComments, i
   museAgentBindings as bindings, museCredentials as credentials, museRunnerAssignments as assignments, museRunnerOperations as operations,
   museMailboxItems as mailbox, museInputDeliveries as inputs, externalAgentHolds as holds,
   museReceiverContactBuckets, mcpOauthGrants, mcpOauthTokens, type Db } from "@paperclipai/db";
-import { MUSE_TICKET_TTL_MS, MUSE_CLEANUP_TTL_MS, MUSE_RESOURCE_PATH, MUSE_SUPPORTED_CLIENT_VERSIONS, MUSE_IDLE_OPERATIONS, MUSE_TASK_ACCESS_OPERATIONS, MUSE_TASK_ACCESS_CLIENT_VERSION, museStopBoundarySchema, MUSE_ASSET_VERSION, type AgentConnectionSubject, type MuseBinding, type MuseCommand,
+import { type MuseFreshSetupReview, MUSE_TASK_ACCESS_ASSET_VERSION, MUSE_TICKET_TTL_MS, MUSE_CLEANUP_TTL_MS, MUSE_RESOURCE_PATH, MUSE_SUPPORTED_CLIENT_VERSIONS, MUSE_IDLE_OPERATIONS, MUSE_TASK_ACCESS_OPERATIONS, MUSE_TASK_ACCESS_CLIENT_VERSION, museStopBoundarySchema, MUSE_ASSET_VERSION, type AgentConnectionSubject, type MuseBinding, type MuseCommand,
   type MuseQuery, type MusePairing, type MuseStopBoundary, type MuseQualificationEvidence, type MuseQualificationBeginResult, isMuseDetectorHookScript, museDetectorCleanupAttestationSchema, type MuseDetectorCleanupEvidence, type MuseDetectorCleanupAttestationInput } from "@paperclipai/shared";
 import { externalOperationDigest, parsePaperclipQuestionSet, type MuseBindingSnapshot, type ExternalProviderPort, type ExternalProviderOperation } from "../../vendor/paperclip-runner/index.js";
 import { conflict, forbidden, HttpError, notFound, unprocessable } from "../../errors.js";
@@ -31,8 +31,10 @@ import { assertMuseDirectRead, musePauseRecovery, requireTaskClient } from "./mu
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "../../services/native-runtime/native-review-participant.js";
 import { withExternalAdmissionGuard, type ExternalAdmissionTransaction } from "./admission.js";
 import { createNativeExternalBroker } from "./native-broker.js";
+import { isMuseReceiptHandoff } from "./muse-receipt-handoff.js";
 import type { heartbeatService } from "../../services/heartbeat.js";
-import { buildMuseSetupInstruction, musePublicOrigin } from "../../services/muse-setup.js";
+import { freshMuseMarker, freshMuseTicket, type MuseFreshSetup } from "../../services/muse-fresh-setup.js";
+import { buildFreshMuseSetupInstruction, buildMuseSetupInstruction, musePublicOrigin } from "../../services/muse-setup.js";
 import type { LiveOrigin } from "../../services/live-origin.js";
 import { preparedStatement } from "../../services/prepared-statements.js";
 
@@ -139,6 +141,7 @@ async function hasCommittedCompletionProposal(db: Pick<Db, "select">, prior: typ
 }
 
 type Heartbeat = Pick<ReturnType<typeof heartbeatService>,"wakeup"|"cancelRun">;
+class MuseReceiptControllerUnavailable extends HttpError {}
 type Execution = {binding:{companyId:string;agentId:string;runId:string;issueId?:string};provider:{binding:MuseBindingSnapshot}};
 const iso=(value:Date|null)=>value?.toISOString()??null;
 const instances=new WeakMap<Db,ReturnType<typeof createMuseBroker>>();
@@ -250,9 +253,11 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
     const reviewContext=readNativeReviewAssignmentContext(run?.contextSnapshot);
     const review=run&&issue&&reviewContext?await getNativeReviewAssignment(db,{companyId:a.companyId,issueId:issue.id,agentId:a.agentId,contextSnapshot:run.contextSnapshot,actingRunId:run.id,allowResolvedByRunId:run.id}):null;
     const owns=run&&issue&&(reviewContext?!!review&&(review.interaction.status!=="pending"||issue.executionRunId===run.id):issue.assigneeAgentId===a.agentId&&[issue.checkoutRunId,issue.executionRunId].includes(run.id));
-    if(!run||run.status!=="running"||run.runtimeMode!=="native"||run.nativeSessionId!==a.normalizedSessionId||!owns||!owner||owner.controllerGeneration!==a.controllerGeneration||!owner.leaseExpiresAt||owner.leaseExpiresAt<=new Date()
+    const ownsController = owner && owner.controllerGeneration === a.controllerGeneration && owner.leaseExpiresAt && owner.leaseExpiresAt > new Date();
+    if(!run||run.status!=="running"||run.runtimeMode!=="native"||run.nativeSessionId!==a.normalizedSessionId||!owns||(!ownsController && access!=="receipt")
       ||["terminal_failure","turn_stopping","turn_stopped"].includes(run.nativePhase??"")||current.companyStatus!=="active"||["paused","terminated","pending_approval"].includes(current.agentStatus)
       ||await budgetServiceInTransaction(db).getInvocationBlock(a.companyId,a.agentId,{issueId:run.nativeIssueId})) throw forbidden("Native run no longer owns execution authority.");
+    if (!ownsController) throw new MuseReceiptControllerUnavailable(403, "Native run no longer owns execution authority.");
     return {b,a,run,issue,projection,companyPrefix: current.companyPrefix};
   }
   async function assignmentProjection({a, b: binding, issue, run, projection: saved, companyPrefix}: Awaited<ReturnType<typeof authorizeAssignment>>,
@@ -384,19 +389,45 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
   }
   const broker={
     enabled:identity.enabled,
-    async createPairing(input:{companyId:string;agentId:string;operatorId:string;replaceBindingId?:string;expectedRevision?:number}):Promise<MusePairing> {
+    async createPairing(input: {
+      companyId: string; agentId: string; operatorId: string; replaceBindingId?: string; expectedRevision?: number;
+      fresh?: { service: MuseFreshSetup; selected: MuseFreshSetupReview; source: "session" | "cloud_tenant"; origin: string };
+    }): Promise<MusePairing> {
       if(!await identity.enabled())throw forbidden("Enable Muse before connecting.");
-      const ticket=randomBytes(32).toString("base64url"),bindingId=randomUUID();
+      const { fresh } = input;
+      const nonce = randomBytes(32).toString("base64url");
+      const ticket = fresh ? freshMuseTicket(fresh.selected, fresh.source, nonce) : nonce;
+      const bindingId = fresh?.selected.pendingBindingId ?? randomUUID();
       // Validate the public assets before changing any existing invitation.
       const [scopeAgent]=await db.select({id:agents.id,name:agents.name}).from(agents).where(and(eq(agents.id,input.agentId),eq(agents.companyId,input.companyId)));
       const [scopeCompany]=await db.select({id:companies.id,name:companies.name}).from(companies).where(eq(companies.id,input.companyId));
       if(!scopeAgent||!scopeCompany)throw notFound("Muse pairing scope not found.");
-      const setupInstruction=await buildMuseSetupInstruction(publicOrigin,ticket,bindingId,{companyId:scopeCompany.id,companyName:scopeCompany.name,agentId:scopeAgent.id,agentName:scopeAgent.name});
+      const scope = { companyId: scopeCompany.id, companyName: scopeCompany.name, agentId: scopeAgent.id, agentName: scopeAgent.name };
+      const setupInstruction = fresh
+        ? await buildFreshMuseSetupInstruction(fresh.origin, ticket, bindingId, scope, 1)
+        : await buildMuseSetupInstruction(publicOrigin, ticket, bindingId, scope);
+      const ticketHash = fresh ? freshMuseMarker(ticket, museCredentialHash(ticket)) : museCredentialHash(ticket);
       const {binding:b,replacedRuns}=await db.transaction(tx=>withExternalAdmissionGuard(tx,input.companyId,input.agentId,async()=>{
         const [agent]=await tx.select().from(agents).where(and(eq(agents.id,input.agentId),eq(agents.companyId,input.companyId))).for("update");
         if(!agent||agent.adapterType!=="paperclip_runner"||agent.adapterConfig.provider!=="muse"||!canConfigureAgentConnection(agent))throw conflict("Choose an approved Muse Runner agent.");
         const [old]=await tx.select().from(bindings).where(and(eq(bindings.companyId,input.companyId),eq(bindings.agentId,input.agentId),isNull(bindings.revokedAt))).for("update");
         let replacedRuns:string[]=[];
+        const ticketExpiresAt = fresh ? new Date(fresh.selected.expiresAt) : new Date(Date.now() + MUSE_TICKET_TTL_MS);
+        if (fresh) {
+          await fresh.service.checkReview(tx as unknown as Db, { ...input, source: fresh.source }, fresh.origin, fresh.selected);
+          if (scope.companyName !== fresh.selected.companyName || scope.agentName !== fresh.selected.agentName ||
+              (old?.id ?? null) !== fresh.selected.pendingBindingId || old && old.generation !== 1) throw conflict("Refresh the invitation.");
+          if (old) {
+            const [renewed] = await tx.update(bindings).set({
+              ticketHash, ticketExpiresAt, revision: old.revision + 1, updatedAt: new Date(),
+            }).where(and(eq(bindings.companyId, input.companyId), eq(bindings.id, old.id), eq(bindings.revision, old.revision))).returning();
+            if (!renewed) throw conflict("Refresh the invitation.");
+            await logActivity(tx as unknown as Db, { companyId: input.companyId, actorType: "user", actorId: input.operatorId,
+              action: "muse.pairing_created", entityType: "agent", entityId: input.agentId,
+              details: { bindingId, generation: renewed.generation, revision: renewed.revision, assetVersion: MUSE_TASK_ACCESS_ASSET_VERSION } });
+            return { binding: renewed, replacedRuns };
+          }
+        }
         if(old) {
           if(old.id!==input.replaceBindingId||old.revision!==input.expectedRevision||old.operatorId!==input.operatorId)throw conflict("Invitation changed. Refresh before replacing its ticket.");
           replacedRuns=await fence(tx,old,"reconnect");
@@ -407,13 +438,13 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
         } else if(input.replaceBindingId)throw conflict("Invitation changed. Refresh before replacing its ticket.");
         const [latest]=await tx.select({generation:bindings.generation}).from(bindings).where(and(eq(bindings.companyId,input.companyId),eq(bindings.agentId,input.agentId))).orderBy(desc(bindings.generation)).limit(1);
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.museMaintenance, "*");
-        const [created]=await tx.insert(bindings).values({id:bindingId,companyId:input.companyId,agentId:input.agentId,operatorId:input.operatorId,generation:(latest?.generation??0)+1,ticketHash:museCredentialHash(ticket),ticketExpiresAt:new Date(Date.now()+MUSE_TICKET_TTL_MS)}).returning();
-        await logActivity(tx as unknown as Db,{companyId:input.companyId,actorType:"user",actorId:input.operatorId,action:"muse.pairing_created",entityType:"agent",entityId:input.agentId,details:{bindingId:created!.id,generation:created!.generation}});
+        const [created]=await tx.insert(bindings).values({id:bindingId,companyId:input.companyId,agentId:input.agentId,operatorId:input.operatorId,generation:(latest?.generation??0)+1,ticketHash,ticketExpiresAt}).returning();
+        await logActivity(tx as unknown as Db,{companyId:input.companyId,actorType:"user",actorId:input.operatorId,action:"muse.pairing_created",entityType:"agent",entityId:input.agentId,details:{bindingId:created!.id,generation:created!.generation,...(fresh ? {assetVersion:MUSE_TASK_ACCESS_ASSET_VERSION} : {})}});
         await updateAgentConfigurationInTransaction(tx as unknown as Db,agent.id,{adapterConfig:{...agent.adapterConfig,museBindingId:created!.id}},{recordRevision:{createdByUserId:input.operatorId,source:"muse-pairing"}});
         return {binding:created!,replacedRuns};
       }));
       await Promise.all(replacedRuns.map(async runId=>{await nativeBroker.revokeRun(runId);await(await heartbeat()).cancelRun(runId,"Muse connection replaced");}));
-      return {bindingId:b.id,generation:b.generation,revision:b.revision,ticket,expiresAt:b.ticketExpiresAt!.toISOString(),assetVersion:MUSE_ASSET_VERSION,setupInstruction};
+      return {bindingId:b.id,generation:b.generation,revision:b.revision,ticket,expiresAt:b.ticketExpiresAt!.toISOString(),assetVersion:fresh ? MUSE_TASK_ACCESS_ASSET_VERSION : MUSE_ASSET_VERSION,setupInstruction};
     },
     async bindingForAgent(companyId:string,agentId:string):Promise<MuseBinding|null> {
       const [b]=await museLatestBindingStatement(db).execute({companyId,agentId});
@@ -535,7 +566,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
               await tx.update(assignments).set({finalizedAt:run.finishedAt}).where(eq(assignments.id,a.id));
             const [unknown]=await tx.select({id:operations.id}).from(operations).where(and(eq(operations.assignmentId,a.id),inArray(operations.status,["unknown","dispatched","pending"]))).limit(1);
             if(run.status!=="succeeded"||unknown) {await fence(tx,b,"run_terminal_after_result",a.id);continue;}
-            if(!unknown&&run.status==="succeeded")await tx.update(holds).set({workerUnknown:false,releasedAt:new Date(),updatedAt:new Date()}).where(and(eq(holds.provider,"muse"),eq(holds.assignmentId,a.id),eq(holds.nativeEffectsUnknown,false),isNull(holds.releasedAt)));
+            await releaseSettledMuseWorker(tx, b, a);
           } else if(["offered","claimed","accepted"].includes(a.status)) await fence(tx,b,"run_terminal",a.id);
         }
       }));
@@ -701,6 +732,8 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
             if (delivery === "offer_too_large") return oversizedMuseOffer;
             if (delivery === "held") return { ...heldMuseOffer, assignmentId: current.a.id, revision: current.a.revision };
             if (delivery !== "presented") return repeatedMuseRead(current.a);
+          } else if (!current.a.claimedAt && !current.a.nativeAcceptedAt && !(current.a.acceptBy.getTime() > Date.now())) {
+            throw conflict("Muse offer expired.");
           }
           recordMuseHandoff("read", current.a.runId, current.a.offeredAt);
         }
@@ -788,7 +821,15 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
         if (prior && !await hasCommittedCompletionProposal(db, prior, s.agentId)) return page;
         return await pickupOffer(s, item, page) ?? page;
       }
-      if(q.query==="operation.receipt") return nativeBroker.operationStatus(s,q.assignmentId,q.requestId);
+      if (q.query === "operation.receipt") {
+        try {
+          return await nativeBroker.operationStatus(s, q.assignmentId, q.requestId);
+        } catch (error) {
+          if (!(error instanceof MuseReceiptControllerUnavailable) || !await isMuseReceiptHandoff(db, s, q)) throw error;
+          throw conflict("Paperclip is reconnecting this assignment. Wait and inspect the same receipt without resending the command.",
+            { code: "muse_controller_reconnecting" });
+        }
+      }
       if(q.query==="input.pending") {const {a}=await authorizeAssignment(s,q.assignmentId);const [delivery]=await db.select().from(inputs).where(and(eq(inputs.assignmentId,a.id),eq(inputs.requestId,q.nativeRequestId),eq(inputs.turnId,a.turnId)));return delivery?{assignmentId:a.id,bindingId:b.id,generation:b.generation,requestId:delivery.requestId,turnId:delivery.turnId,inputDigest:delivery.inputDigest,response:delivery.response,consumed:!!delivery.consumedAt}:{status:"pending"};}
       const directory = q.query === "agent.list" || q.query === "person.list" || q.query === "project.list";
       if (directory) requireTaskClient(b);

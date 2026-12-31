@@ -87,7 +87,9 @@ export function breadcrumbWorkContentClass(
   crumb: { href?: string; identifier?: string },
   options?: { isTask?: boolean },
 ): string | undefined {
-  const isRecordsSubCrumb = breadcrumbs[0]?.href === "/records" && crumb.href !== "/records";
+  const rootHref = breadcrumbs[0]?.href;
+  const isRecordsSubCrumb =
+    (rootHref === "/databases" || rootHref === "/records") && crumb.href !== rootHref;
   return options?.isTask || Boolean(crumb.identifier) || isRecordsSubCrumb
     ? ANALYTICS_WORK_CONTENT_CLASS
     : undefined;

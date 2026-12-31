@@ -72,10 +72,29 @@ describe("SSH authentication before account routing", () => {
     { agentDefaultEnvironmentId: "agent", lowTrustIssueEnvironmentId: null, executionMode: "kubernetes", expectedId: null, expected: null },
   ] as const)("honors environment precedence and forced execution policy: %j", async value => {
     const get = vi.fn(async () => ({ defaultEnvironmentId: "instance", general: { executionMode: value.executionMode } }));
-    const getById = vi.fn(async (id: string) => ({ id, driver: id === "sandbox" ? "sandbox" : "ssh", config: {} } as Environment));
+    const getById = vi.fn(async (id: string) => ({ id, status: "active", driver: id === "sandbox" ? "sandbox" : "ssh", config: {} } as Environment));
     expect(await resolveSshAuthenticationBeforeRouting({ ...value, instanceSettings: { get }, environmentsSvc: { getById } })).toBe(value.expected);
-    if (value.expectedId) expect(getById).toHaveBeenCalledExactlyOnceWith(value.expectedId);
+    if (value.expectedId) expect(getById).toHaveBeenCalledWith(value.expectedId);
     else expect(getById).not.toHaveBeenCalled();
+  });
+
+  it("skips archived environments when resolving SSH authentication before routing", async () => {
+    const get = vi.fn(async () => ({ defaultEnvironmentId: "instance-active", general: { executionMode: "any" as const } }));
+    const getById = vi.fn(async (id: string) => {
+      if (id === "agent-archived") {
+        return { id, status: "archived", driver: "ssh", config: {} } as unknown as Environment;
+      }
+      return { id, status: "active", driver: "ssh", config: { useHostAuth: false } } as unknown as Environment;
+    });
+    const result = await resolveSshAuthenticationBeforeRouting({
+      agentDefaultEnvironmentId: "agent-archived",
+      lowTrustIssueEnvironmentId: null,
+      environmentsSvc: { getById },
+      instanceSettings: { get },
+    });
+    expect(result).toBe("managed");
+    expect(getById).toHaveBeenCalledWith("agent-archived");
+    expect(getById).toHaveBeenCalledWith("instance-active");
   });
 });
 
@@ -1131,6 +1150,75 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     expect(prepared.prepared).toBe(true);
     if (!prepared.prepared) throw new Error("Configuration was not prepared");
     expect(prepared.mergedConfig.workspaceStrategy).toEqual({ type: "project_primary" });
+  });
+
+  it("falls back to active default environment when instance default environment is archived", async () => {
+    const f = await seed();
+    const settings = instanceSettingsService(db);
+    const [archived] = await db
+      .insert(environments)
+      .values({
+        name: "Archived Sandbox",
+        description: "Old sandbox",
+        driver: "sandbox",
+        status: "archived",
+        config: {},
+        metadata: {},
+      })
+      .returning();
+    const previous = await settings.get();
+    await settings.update({ defaultEnvironmentId: archived.id });
+    try {
+      const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
+      const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+      const [run] = await db.insert(heartbeatRuns).values({
+        companyId: f.companyId,
+        agentId: f.agentId,
+        issueId: f.issueId,
+        scopeKind: "issue",
+        status: "running",
+        runtimeMode: "native",
+        responsibleUserId: f.userId,
+        contextSnapshot: {},
+      }).returning();
+      const localEnv = await environmentService(db).ensureLocalEnvironment(f.companyId);
+      const selectionInput: HeartbeatEnvironmentSelectionInput = {
+        run,
+        agent,
+        task: {
+          issueRef: { ...issue, executionWorkspaceId: null },
+          issueContext: issue,
+          issueId: issue.id,
+          executionProjectId: issue.projectId,
+          workspaceProjectContext: { hasWorkspace: false },
+          boundSourceWorkspace: null,
+          hasSelectedWorkspaceSource: false,
+          taskWorkspaceIntent: null,
+          responsibleUserId: f.userId,
+          context: {},
+          freshWorkspace: null,
+        },
+        policy: {
+          trustPreset: { kind: "standard", preset: "standard", boundary: null, sourcePresets: {} },
+          requestedExecutionWorkspaceMode: "shared_workspace",
+          isolatedWorkspacesEnabled: true,
+          projectExecutionWorkspacePolicy: null,
+          issueExecutionWorkspaceSettings: null,
+        },
+        config: { config: {}, sourceWorkspaceConfig: {}, issueAssigneeOverrides: null },
+        services: {
+          environmentsSvc: environmentService(db),
+          executionWorkspacesSvc: executionWorkspaceService(db),
+          instanceSettings: settings,
+          findSharedWorkspaceHolder: vi.fn(async () => null),
+          findExecutionWorkspaceHolder: vi.fn(async () => null),
+        },
+      };
+      const selected = await selectHeartbeatEnvironment(db, selectionInput);
+      expect(selected.selectedEnvironmentId).toBe(localEnv.id);
+    } finally {
+      await settings.update({ defaultEnvironmentId: previous.defaultEnvironmentId ?? null });
+    }
   });
 
   it.each(["fresh", "saved empty", "selected"])("prepares a %s native skill selection while another run holds the company cache lock", async kind => {

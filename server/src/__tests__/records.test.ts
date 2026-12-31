@@ -4815,4 +4815,231 @@ describeEmbeddedPostgres("Record file, image, and video attachments & private as
       manage_schema: false,
     });
   });
+
+  it("stores, preserves, updates, and audits per-file metadata on Record Database files columns", async () => {
+    const app = createAttachmentTestApp();
+    const dbRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        path: "marketing/video-assets",
+        name: "Video Assets",
+        columns: [
+          { key: "source_files", name: "Source Files", kind: "files", config: { multiple: true } },
+        ],
+      })
+      .expect(201);
+    const dbId = dbRes.body.id as string;
+    const sourceColId = (dbRes.body.columns as Array<{ id: string; key: string }>).find(
+      (c) => c.key === "source_files",
+    )!.id;
+
+    const recRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${dbId}/records`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ title: "Unified Agent Workflows Launch Video" })
+      .expect(201);
+    const recId = recRes.body.id as string;
+
+    // 1. Upload first file with per-file metadata
+    const wavUpload = await request(app)
+      .post(`/api/companies/${companyId}/records/${recId}/attachments`)
+      .set("x-test-user-id", ownerUserId)
+      .field("column", "source_files")
+      .field(
+        "metadata",
+        JSON.stringify({
+          role: "voiceover",
+          label: "Main Narration",
+          notes: "16:9 launch cut voiceover",
+          sampleRateHz: 48000,
+        }),
+      )
+      .attach("file", Buffer.from("RIFF0000WAVEfmt "), {
+        filename: "launch-vo.wav",
+        contentType: "audio/wav",
+      })
+      .expect(201);
+
+    expect(wavUpload.body.attachment.metadata).toEqual({
+      role: "voiceover",
+      label: "Main Narration",
+      notes: "16:9 launch cut voiceover",
+      sampleRateHz: 48000,
+    });
+    const wavAttachmentId = wavUpload.body.attachment.id as string;
+    const wavAssetId = wavUpload.body.attachment.assetId as string;
+
+    // 2. Upload second file to same column — must preserve first file's metadata
+    const vttUpload = await request(app)
+      .post(`/api/companies/${companyId}/records/${recId}/attachments`)
+      .set("x-test-user-id", ownerUserId)
+      .field("column", "source_files")
+      .field(
+        "metadata",
+        JSON.stringify({
+          role: "captions",
+          label: "Timed Captions (EN)",
+        }),
+      )
+      .attach("file", Buffer.from("WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nHello\n"), {
+        filename: "launch-captions.vtt.txt",
+        contentType: "text/plain",
+      })
+      .expect(201);
+
+    const hydratedAfterSecond = vttUpload.body.record.attachmentsByColumnId[sourceColId] as Array<{
+      id: string;
+      assetId: string;
+      filename: string;
+      metadata: Record<string, unknown>;
+    }>;
+    expect(hydratedAfterSecond).toHaveLength(2);
+    expect(hydratedAfterSecond.find((a) => a.assetId === wavAssetId)?.metadata).toEqual({
+      role: "voiceover",
+      label: "Main Narration",
+      notes: "16:9 launch cut voiceover",
+      sampleRateHz: 48000,
+    });
+    expect(hydratedAfterSecond.find((a) => a.filename === "launch-captions.vtt.txt")?.metadata).toEqual({
+      role: "captions",
+      label: "Timed Captions (EN)",
+    });
+
+    // 3. Reject invalid metadata JSON on upload
+    await request(app)
+      .post(`/api/companies/${companyId}/records/${recId}/attachments`)
+      .set("x-test-user-id", ownerUserId)
+      .field("column", "source_files")
+      .field("metadata", "{not-json")
+      .attach("file", Buffer.from("test"), {
+        filename: "bad.txt",
+        contentType: "text/plain",
+      })
+      .expect(400);
+
+    // 4. PATCH metadata in place with merge=true and expectedGeneration CAS
+    const currentGen = vttUpload.body.record.generation as number;
+    await request(app)
+      .patch(`/api/companies/${companyId}/records/${recId}/attachments/${wavAssetId}`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        metadata: { notes: "Updated VO notes" },
+        merge: true,
+        expectedGeneration: currentGen - 1,
+      })
+      .expect(409);
+
+    const mergedPatch = await request(app)
+      .patch(`/api/companies/${companyId}/records/${recId}/attachments/${wavAssetId}`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        metadata: { notes: "Final mastered VO", sampleRateHz: null, durationSec: 94 },
+        merge: true,
+        column: "source_files",
+        expectedGeneration: currentGen,
+      })
+      .expect(200);
+
+    expect(mergedPatch.body.attachment.metadata).toEqual({
+      role: "voiceover",
+      label: "Main Narration",
+      notes: "Final mastered VO",
+      durationSec: 94,
+    });
+    expect(mergedPatch.body.record.generation).toBe(currentGen + 1);
+    expect(mergedPatch.body.record.properties.source_files).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          assetId: wavAssetId,
+          metadata: {
+            role: "voiceover",
+            label: "Main Narration",
+            notes: "Final mastered VO",
+            durationSec: 94,
+          },
+        }),
+      ]),
+    );
+
+    // 5. Full replace PATCH by attachment row ID
+    const replacedPatch = await request(app)
+      .patch(`/api/companies/${companyId}/records/${recId}/attachments/${mergedPatch.body.attachment.id}`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        metadata: { role: "voiceover", notes: "Clean replace" },
+        expectedGeneration: mergedPatch.body.record.generation,
+      })
+      .expect(200);
+
+    expect(replacedPatch.body.attachment.metadata).toEqual({
+      role: "voiceover",
+      notes: "Clean replace",
+    });
+
+    // 6. Verify revision history captured attachments_changed with updated metadata diff
+    const historyRes = await request(app)
+      .get(`/api/companies/${companyId}/records/${recId}/history?kind=attachments_changed`)
+      .set("x-test-user-id", ownerUserId)
+      .expect(200);
+    const updatedHistoryEntry = (
+      historyRes.body.entries as Array<{
+        changes: Array<{
+          field?: string;
+          updated?: Array<{ assetId: string; toMetadata?: Record<string, unknown> }>;
+        }>;
+      }>
+    ).find((entry) =>
+      entry.changes.some(
+        (c) =>
+          c.field === "attachments" &&
+          c.updated?.some(
+            (u) => u.assetId === wavAssetId && u.toMetadata?.notes === "Clean replace",
+          ),
+      ),
+    );
+    expect(updatedHistoryEntry).toBeDefined();
+    expect(wavAttachmentId).toBeTruthy();
+
+    // 7. Reordering files via PATCH /records/:id preserves retained attachment IDs & metadata
+    const reorderedRes = await request(app)
+      .patch(`/api/companies/${companyId}/records/${recId}`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        properties: {
+          source_files: [vttUpload.body.attachment.assetId, wavAssetId],
+        },
+        expectedGeneration: replacedPatch.body.record.generation,
+      })
+      .expect(200);
+
+    const retainedAfterReorder = (
+      reorderedRes.body.properties.source_files as Array<{
+        id: string;
+        assetId: string;
+        metadata?: Record<string, unknown>;
+      }>
+    ).find((a) => a.assetId === wavAssetId);
+    expect(retainedAfterReorder?.id).toBe(wavAttachmentId);
+    expect(retainedAfterReorder?.metadata).toEqual({
+      role: "voiceover",
+      notes: "Clean replace",
+    });
+
+    // Updating metadata by the original attachment row ID still succeeds after files property sync
+    const postReorderPatch = await request(app)
+      .patch(`/api/companies/${companyId}/records/${recId}/attachments/${wavAttachmentId}`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        metadata: { notes: "Updated after reorder" },
+        merge: true,
+        expectedGeneration: reorderedRes.body.generation,
+      })
+      .expect(200);
+    expect(postReorderPatch.body.attachment.id).toBe(wavAttachmentId);
+    expect(postReorderPatch.body.attachment.metadata).toEqual({
+      role: "voiceover",
+      notes: "Updated after reorder",
+    });
+  });
 });
