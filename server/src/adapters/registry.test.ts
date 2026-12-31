@@ -344,6 +344,42 @@ describe("native ACPX environment checks", () => {
     },
   };
 
+  describe("remote Claude sign-in without a managed connection", () => {
+    const gateway = { ANTHROPIC_BASE_URL: "http://127.0.0.1:9999", ANTHROPIC_AUTH_TOKEN: "fixture-token" };
+    const test = (config: Record<string, unknown>, probe: "passed" | "auth_required") => {
+      const hello = vi.spyOn(requireServerAdapter("claude_local"), "testEnvironment").mockResolvedValue({
+        adapterType: "claude_local", status: probe === "passed" ? "pass" : "warn", testedAt: new Date().toISOString(),
+        checks: [{ code: `claude_hello_probe_${probe}`, level: probe === "passed" ? "info" : "warn", message: "fixture" }],
+      });
+      const result = requireServerAdapter("paperclip_runner").testEnvironment!({ ...context,
+        config: { provider: "acpx", acpxAgent: "claude", model: "vendor/model:free", ...config },
+        executionTarget: { kind: "remote", transport: "sandbox", remoteCwd: "/workspace", providerKey: "test",
+          runner: { execute: vi.fn().mockResolvedValue({ exitCode: 0, timedOut: false, stdout: "Linux\nx86_64\n" }) } },
+      });
+      return { hello, result };
+    };
+
+    it.each([["a gateway token", { env: gateway }], ["the account's own login", { homeMode: "preconfigured" }]])("verifies %s with a hello", async (_name, config) => {
+      const { hello, result } = test(config, "passed");
+      const checked = await result;
+      expect(() => assertHarnessTestPassed(checked)).not.toThrow();
+      expect(hello).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ adapterType: "claude_local",
+        config: expect.objectContaining({ ...config, engine: "cli", model: "vendor/model:free" }) }));
+    });
+
+    it("reports a refused sign-in", async () => {
+      const checked = await test({ env: gateway }, "auth_required").result;
+      expect(() => assertHarnessTestPassed(checked)).toThrow(expect.objectContaining({ code: "harness_auth_failed" }));
+    });
+
+    it("does not let the remote account's login vouch for an isolated home", async () => {
+      const { hello, result } = test({}, "passed");
+      const checked = await result;
+      expect(hello).not.toHaveBeenCalled();
+      expect(() => assertHarnessTestPassed(checked)).toThrow("The harness test failed");
+    });
+  });
+
   it.each([
     ["Linux\nx86_64\n", "warn"],
     ["Darwin\nx86_64\n", "warn"],
