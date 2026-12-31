@@ -659,3 +659,53 @@ Authorization and error responses:
 - Agents cannot set relaxed `sourcePolicy` flags (`allowExternalSources`, `allowUnpinnedOptionalSources`, `allowLocalPathSources`) on `preview` or `install` (`403`).
 - When a company enables `requireBoardApprovalForNewAgents` and the install would create or update agents, `POST .../install` returns `403` (`code: "board_hire_approval_required"`).
 - Every catalog, external, or bundled package skill written by the install (including inline package skills imported alongside agents when `include.skills` is `false`) is evaluated against the company skill policy (`403`, `code: "skill_policy_denied"`).
+
+
+## Approved audit-reader binding administration
+
+An operator can install an `AuditReaderDelegation` through the server’s
+`createApp` option `auditReaderDelegations`.
+The default list is empty. A policy binds an existing Board approval ID and its
+exact proposal SHA-256 to one installer agent, one reader agent, at most two
+foreign target companies, `audit:view_agent_actions`, and null scope. The reader
+and installer must belong to the approval company. No API request or approval
+payload can install or modify this policy. Review the policy against the visible
+approved proposal before installation. This is an explicit installer operation;
+approving a decision does not execute it.
+
+```http
+GET /api/approvals/:approvalId/audit-reader-grants/:companyId
+PATCH /api/approvals/:approvalId/audit-reader-grants/:companyId
+Content-Type: application/json
+
+{ "enabled": true }
+```
+
+Only the named installer with a standard agent credential can use these routes.
+The existing decision must remain approved and its proposal must match the
+installed hash. The installer must retain active home membership and
+`users:manage_permissions` in its home company. Current responsible-user
+permission checks still apply in both the home and target companies. There is
+no new general cross-company permission or change to the company guard.
+
+The server selects the reader, permission and null scope from the installed
+policy. The caller can select only an approved target and a boolean enabled
+state. Other fields and query parameters are rejected. Enabling requires an
+eligible reader with active home membership. Existing scoped rows are refused.
+No membership or unrelated grant is created or modified. Reapplying an existing
+null-scope binding preserves its row and original attribution.
+
+Both routes return `{ approvalId, agentId, companyId, permissionKey, enabled,
+scope: null }`. Inspection and mutation record the actual installer and run,
+approval and exact before/after state in the target company's activity log.
+Idempotent requests record an unchanged event with no changed fields.
+Audit failure rolls back the operation. A successful mutation invalidates the
+native permission cache after commit.
+
+For an initially absent binding, the inverse is the same PATCH with
+`{ "enabled": false }`, followed by GET showing `enabled: false`. Save the
+initial state before applying. Revoke before removing the installed policy or
+rolling back its code. Do not treat a code rollback as grant revocation. If the
+initial binding was already enabled, leave it enabled to restore that initial
+state. Revocation changes subsequent admission decisions; test the reader's
+own next request separately.
