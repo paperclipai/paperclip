@@ -4643,6 +4643,23 @@ describe("personal Muse control plane",()=>{
     expect(pairing.setupInstruction).toMatch(/0700.*hooks\.list\(\{include_disabled: true\}\).*hooks\.add script_path.*inline script.*trailing newline/s);
     expect(pairing.setupInstruction).toMatch(/hooks\.add script_path.*hooks\.list\(\{include_disabled: true\}\).*no arguments.*exactly five seconds/s);
     expect(pairing.setupInstruction).toMatch(/managed copy.*same SHA-256.*hook ID.*suffix.*cleanup/s);
+    const [consent, installation] = pairing.setupInstruction.split("\n\nAfter consent, download the immutable asset10 ");
+    expect(installation).toBeTruthy();
+    expect(consent.split("\n\n")).toHaveLength(3);
+    const fresh = execFileSync(process.execPath, [
+      fileURLToPath(new URL("../../../scripts/muse-fresh-install.mjs", import.meta.url)),
+      oauthOrigin, pairing.bindingId, String(pairing.generation), f.company.id, f.agent.id,
+    ], { encoding: "utf8", timeout: 5000 });
+    expect(fresh).not.toContain(pairing.ticket);
+    const candidate = consent + "\n\n" + fresh;
+    expect(candidate.match(/pairing_ticket=/g)).toHaveLength(1);
+    expect(candidate).toContain("native accepted lease before any task effect");
+    expect(candidate).toContain("complete Connect once");
+    expect(candidate).not.toContain("/assets/10/");
+    expect(candidate).toContain(`${oauthOrigin}/api/muse/v1/assets/11/`);
+    expect(fresh).toContain(`company ${f.company.id}, agent ${f.agent.id} and binding ${pairing.bindingId}`);
+    expect(fresh).toContain(`generation ${pairing.generation}`);
+    expect(fresh).toMatch(/steps 3–5.*configure --origin.*preflight.*status through.*task.update.*0700.*hooks\.add.*lost response.*separate detector wake/s);
   });
 
   it("redeems Muse PKCE ticket into its exact agent/operator grant and keeps pre-token polling pending",async()=>{
@@ -4952,6 +4969,10 @@ describe("personal Muse control plane",()=>{
   it("reports installed client version only after a currently authenticated identify declaration",async()=>{
     const f=await oauthFixture();expect(f.binding.clientVersion).toBeNull();const tokens=await f.oauth.token(f.tokenInput()),app=transport();
     const identify=(clientVersion?:string)=>request(app).post("/api/muse/v1/queries").set("Authorization","Bearer "+tokens.access_token).send({version:1,query:"identify",...(clientVersion?{clientVersion}:{})});
+    const capability = await identify();
+    expect(capability.body.supportedClientVersions).toContain("11");
+    expect(capability.body.idleOperations).not.toContain("task.update");
+    expect((await db.select().from(bindings).where(eq(bindings.id,f.binding.id)))[0].clientVersion).toBeNull();
     expect((await identify("3")).status).toBe(200);expect((await db.select().from(bindings).where(eq(bindings.id,f.binding.id)))[0].clientVersion).toBe("3");
     expect((await identify()).status).toBe(200);expect((await db.select().from(bindings).where(eq(bindings.id,f.binding.id)))[0].clientVersion).toBe("3");
     expect((await identify("4")).status).toBe(200);expect((await db.select().from(bindings).where(eq(bindings.id,f.binding.id)))[0].clientVersion).toBe("4");

@@ -1841,9 +1841,9 @@ class TaskAccessClient(unittest.TestCase):
         self.assertTrue(sent[1]["continuationPersisted"])
         self.assertNotEqual(sent[1]["requestId"], sent[0]["requestId"])
 
-    def cli(self, args, body, transport):
+    def cli(self, args, body, transport, *, binding=None):
         stdout = io.StringIO()
-        with (patch.object(sys, "argv", ["client.py", "--binding", BINDING, *args]),
+        with (patch.object(sys, "argv", ["client.py", "--binding", binding or BINDING, *args]),
               patch.object(sys, "stdin", io.StringIO(json.dumps(body))),
               patch.object(client_module, "http", side_effect=transport), redirect_stdout(stdout)):
             client_module.main()
@@ -2252,6 +2252,58 @@ class TaskAccessClient(unittest.TestCase):
         self.assertEqual(wrapper.read_bytes(), original_wrapper)
         self.assertEqual(outside.read_bytes(), original_wrapper)
         self.assertEqual(journal.read_bytes(), original)
+
+    def test_fresh_candidate_uses_release_pins_and_an_isolated_journal(self):
+        previous, command, journal = self.configure_real_v10()
+        old_hook = client_module.HOOK_ROOT / ("paperclip-muse-" + BINDING + ".sh")
+        preserved = {p: p.read_bytes() for p in (journal, previous / "mailbox.json", old_hook, self.client.skill_path())}
+        binding = "50000000-0000-4000-8000-000000000001"
+        directory = client_module.ROOT / binding
+        wrapper = client_module.HOOK_ROOT / ("paperclip-muse-" + binding + ".sh")
+        script = Path(__file__).resolve().parents[4] / "scripts/muse-fresh-install.mjs"
+        args = ["node", str(script), ORIGIN, binding, "3", SCOPE["companyId"], SCOPE["agentId"]]
+        setup = ["configure", "--origin", ORIGIN, "--company-id", SCOPE["companyId"], "--company-name", SCOPE["companyName"],
+                 "--agent-id", SCOPE["agentId"], "--agent-name", SCOPE["agentName"]]
+        offline = Mock()
+        self.assertEqual(self.cli(setup, {}, offline, binding=binding)["version"], "11")
+        offline.assert_not_called()
+        self.assertFalse(wrapper.exists())
+        current = {**identity(), "generation": 3, "bindingId": binding, "idleOperations": ["task.update"]}
+        transport = Mock(return_value=current)
+        status = self.cli(["status"], {}, transport, binding=binding)
+        transport.assert_called_once_with(ORIGIN + "/api/muse/v1/queries", {"version": 1, "query": "identify", "clientVersion": "11"},
+                                          "custom.paperclip-muse-" + binding)
+        self.assertEqual((status["statePath"], status["localClientVersion"], status["localPendingCommands"]), (str(directory), "11", 0))
+        self.assertIn("task.update", status["idleOperations"])
+        self.assertEqual(json.loads((directory / "receiver.json").read_text())["bindingId"], binding)
+        self.assertIn('"generation": 3', Path(status["skillPath"]).read_text())
+        self.assertEqual(stat.S_IMODE(wrapper.stat().st_mode), 0o700)
+        self.assertEqual(wrapper.read_text(), f'#!/usr/bin/env bash\nexec bash "$HOME/.config/paperclip-muse/v11/detector.sh" "{binding}"\n')
+        sent = Mock(return_value={"status": "created", "issueId": ASSIGNMENT})
+        self.cli(["command", "--key", "create:original"], command, sent, binding=binding)
+        sent.assert_called_once()
+        fresh = json.loads((directory / "journal" / journal.name).read_text())
+        self.assertNotEqual(fresh["command"]["requestId"], json.loads(journal.read_text())["command"]["requestId"])
+        self.assertEqual({p: p.read_bytes() for p in preserved}, preserved)
+        self.assertFalse((previous.parent / binding).exists())
+
+        plan = subprocess.check_output(args, text=True, timeout=5)
+        self.assertIn(ORIGIN + "/api/muse/v1/assets/11/", plan)
+        self.assertIn(hashlib.sha256(wrapper.read_bytes()).hexdigest(), plan)
+        manifest = {"version": 1, "assetVersion": 11, "clientVersion": "11", "assets": {}}
+        for asset in client_module.REQUIRED_ASSETS:
+            digest = hashlib.sha256((client_module.ROOT / asset).read_bytes()).hexdigest()
+            self.assertIn(digest, plan)
+            manifest["assets"][asset] = {"sha256": digest}
+        raw = json.dumps(manifest, separators=(",", ":")).encode()
+        self.assertIn(hashlib.sha256(raw).hexdigest(), plan)
+        self.assertNotIn("pairing_ticket", plan)
+        self.assertNotIn("hooks.update", plan)
+        self.assertNotIn(hashlib.sha256(wrapper.read_bytes().rstrip(b"\n") + b" v10\n").hexdigest(), plan)
+        for index, invalid in ((2, ORIGIN + "/?code=private"), (3, binding + "-2"), (4, "0"), (5, "x\ny"), (6, "")):
+            rejected = subprocess.run([*args[:index], invalid, *args[index + 1:]], capture_output=True, timeout=5)
+            self.assertEqual((rejected.returncode, rejected.stdout), (2, b""))
+            self.assertNotIn(b"private", rejected.stderr)
 
     def test_fresh_configuration_waits_for_authorized_version_before_publishing(self):
         self.client.close()
