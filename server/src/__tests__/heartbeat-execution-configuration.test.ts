@@ -72,10 +72,29 @@ describe("SSH authentication before account routing", () => {
     { agentDefaultEnvironmentId: "agent", lowTrustIssueEnvironmentId: null, executionMode: "kubernetes", expectedId: null, expected: null },
   ] as const)("honors environment precedence and forced execution policy: %j", async value => {
     const get = vi.fn(async () => ({ defaultEnvironmentId: "instance", general: { executionMode: value.executionMode } }));
-    const getById = vi.fn(async (id: string) => ({ id, driver: id === "sandbox" ? "sandbox" : "ssh", config: {} } as Environment));
+    const getById = vi.fn(async (id: string) => ({ id, status: "active", driver: id === "sandbox" ? "sandbox" : "ssh", config: {} } as Environment));
     expect(await resolveSshAuthenticationBeforeRouting({ ...value, instanceSettings: { get }, environmentsSvc: { getById } })).toBe(value.expected);
-    if (value.expectedId) expect(getById).toHaveBeenCalledExactlyOnceWith(value.expectedId);
+    if (value.expectedId) expect(getById).toHaveBeenCalledWith(value.expectedId);
     else expect(getById).not.toHaveBeenCalled();
+  });
+
+  it("skips archived environments when resolving SSH authentication before routing", async () => {
+    const get = vi.fn(async () => ({ defaultEnvironmentId: "instance-active", general: { executionMode: "any" as const } }));
+    const getById = vi.fn(async (id: string) => {
+      if (id === "agent-archived") {
+        return { id, status: "archived", driver: "ssh", config: {} } as unknown as Environment;
+      }
+      return { id, status: "active", driver: "ssh", config: { useHostAuth: false } } as unknown as Environment;
+    });
+    const result = await resolveSshAuthenticationBeforeRouting({
+      agentDefaultEnvironmentId: "agent-archived",
+      lowTrustIssueEnvironmentId: null,
+      environmentsSvc: { getById },
+      instanceSettings: { get },
+    });
+    expect(result).toBe("managed");
+    expect(getById).toHaveBeenCalledWith("agent-archived");
+    expect(getById).toHaveBeenCalledWith("instance-active");
   });
 });
 

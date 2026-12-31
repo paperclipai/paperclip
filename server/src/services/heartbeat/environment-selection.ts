@@ -13,6 +13,7 @@ import { parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.j
 import { isExecutionForcedToKubernetes } from "../execution-allowlist.js";
 import { parseExecutionPolicyBootstrapEnv } from "../execution-policy-bootstrap.js";
 import {
+  ManagedSandboxUnavailableError,
   lowTrustIssueEnvironmentIdForResolution,
   parseIssueExecutionWorkspaceSettings,
   resolveEffectiveWorkspaceStrategyType,
@@ -106,10 +107,23 @@ export async function resolveSshAuthenticationBeforeRouting(input: {
 }): Promise<"host" | "managed" | null> {
   const settings = await input.instanceSettings.get();
   if (isExecutionForcedToKubernetes({ executionMode: settings.general.executionMode })) return null;
-  const id = input.lowTrustIssueEnvironmentId ?? input.agentDefaultEnvironmentId ?? settings.defaultEnvironmentId;
-  if (!id) return null;
-  const environment = await input.environmentsSvc.getById(id);
-  return environment?.driver === "ssh" ? environment.config.useHostAuth === false ? "managed" : "host" : null;
+  const candidateIds = [
+    input.lowTrustIssueEnvironmentId,
+    input.agentDefaultEnvironmentId,
+    settings.defaultEnvironmentId,
+  ].filter((id): id is string => typeof id === "string" && id.length > 0);
+
+  for (const id of candidateIds) {
+    const environment = await input.environmentsSvc.getById(id);
+    if (environment && environment.status === "active") {
+      return environment.driver === "ssh"
+        ? environment.config.useHostAuth === false
+          ? "managed"
+          : "host"
+        : null;
+    }
+  }
+  return null;
 }
 
 /** Selects policy and reuse inputs; lease acquisition and cleanup belong to the executor. */
@@ -460,18 +474,31 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
     }
   }
   if (environmentResolution.source === "instance" && (!selectedEnvironmentForConfig || selectedEnvironmentForConfig.status !== "active")) {
+    let fallbackEnvironment: Environment | null = null;
+    if (managedSandboxOnly && !providerApiPlacement && !startsNoHostProcess) {
+      fallbackEnvironment =
+        managedSandboxEnvironment ??
+        (typeof environmentsSvc.findManagedExecutionEnvironment === "function"
+          ? await environmentsSvc.findManagedExecutionEnvironment(agent.companyId)
+          : await environmentsSvc.findManagedSandboxEnvironment(agent.companyId));
+      if (!fallbackEnvironment) {
+        throw new ManagedSandboxUnavailableError();
+      }
+    } else {
+      fallbackEnvironment = localEnvironment;
+    }
     logger.warn(
       {
         runId: run.id,
         agentId: agent.id,
         companyId: agent.companyId,
         instanceDefaultEnvironmentId: selectedEnvironmentId,
-        fallbackEnvironmentId: localEnvironment.id,
+        fallbackEnvironmentId: fallbackEnvironment.id,
       },
       "Instance default environment is not active or not found; falling back to default active environment",
     );
-    selectedEnvironmentId = needsManagedSandboxRedirect && managedSandboxEnvironment ? managedSandboxEnvironment.id : localEnvironment.id;
-    selectedEnvironmentForConfig = needsManagedSandboxRedirect && managedSandboxEnvironment ? managedSandboxEnvironment : localEnvironment;
+    selectedEnvironmentId = fallbackEnvironment.id;
+    selectedEnvironmentForConfig = fallbackEnvironment;
   }
   const isNativeCompletionReview =
     !controllerOnly && readNativeReviewAssignmentContext(context) !== null;
