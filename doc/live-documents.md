@@ -1,0 +1,51 @@
+# Live documents
+
+People who open the same document share its text and see each other's cursors.
+This applies to task documents, artifact documents and record notes. The saved
+Markdown revision stays the source of truth. The live text is a shared draft in
+memory between two saves.
+
+## Room
+
+`/api/companies/:companyId/documents/:documentId/live` is a WebSocket. The
+server checks access to the company and to the task or record that owns the
+document. It checks again when that access can have changed, and at least every
+10 seconds while messages arrive. A person without write access receives the
+text but cannot send steps.
+
+Each open document has one room in the server process. The room does not read
+the document. It puts ProseMirror steps in one order and keeps a log for windows
+that are behind. A window that sends steps for an older version gets a
+rejection, applies the steps that it missed, and sends its own steps again. A
+window that was too late has the next turn for a short time, so many writers do
+not block each other.
+
+The room closes after its last window leaves. An open socket does not prevent
+idle sleep.
+
+## Saving
+
+One window saves for all. The room selects the window of a person who types.
+A save names the room and the version of the text. The server uses this to store
+the people who typed in `document_revisions.contributor_user_ids`. The feed,
+the revision list and the record history show the revisions of one editing
+session as one entry.
+
+When an agent or another client saves the document, the window that saves merges
+that revision into the live text.
+
+## Reconnect and restart
+
+A window that loses its connection keeps its text and its unsent steps. After it
+connects again, it takes the steps that it missed.
+
+After a server restart the room is empty. The window with the newest version
+gives its text and its recent steps to the new room. The other windows continue
+from there. If a window cannot continue from the steps, it merges its text.
+A merge keeps all words. In rare cases a word can then show twice.
+
+## Limits
+
+- Rooms are not shared between server processes. Windows on different processes
+  do not see each other's typing. They still save and merge through revisions.
+- Suggesting mode is not live. A suggestion shows to others after it is saved.
