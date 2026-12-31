@@ -126,6 +126,13 @@ const dotActiveAssignmentStatement = preparedStatement((db) =>
     .prepare("dot_active_assignment_for_binding"),
 );
 
+const DOT_PAIRING_INSTRUCTIONS = [
+  "Connect the private Paperclip Dot plugin at /mcp/runner. Enter the one-use code on Paperclip's OAuth authorization page. Verify the company and agent before approving access. Approval completes pairing. Do not use the code again.",
+  "Use paperclip_dot_pair only with an unpaired dedicated agent grant and an unused code.",
+  'After either path, call paperclip_dot_inbox with {"after":0}. Subscribe to paperclip.dot.mailbox_updated with companyId and the bindingId from the inbox. Verify the callback, then read the automatic test challenge from the inbox and confirm it with paperclip_dot_confirm_event.',
+  DOT_AGENT_TOOL_GUIDANCE,
+].join("\n\n");
+
 const DOT_FOLLOW_UP_INSTRUCTIONS =
   "For a short direct chat reply, use the corrections returned by the reply tool. For other follow_up items, read get_task_history through paperclip_dot_tool and incorporate new comments at a safe boundary. A mailbox reference alone does not deliver a comment.";
 
@@ -582,7 +589,7 @@ function createBroker(db: Db) {
         return created!;
       }));
       return { bindingId: binding.id, pairingCode: code, expiresAt: binding.pairingExpiresAt,
-        instructions: provider === "claude_duet" ? "Enter the one-use code on the Paperclip consent page, then call paperclip_duet_connect in Claude Duet." : provider === "grok_bot" ? "Connect the Grok custom remote MCP plugin at /mcp/runner and enter this one-use code only on the Paperclip authorization page. Configure the webhook-only routine and verify its authenticated challenge before assignments." + "\n\n" + GROK_BOT_AGENT_TOOL_GUIDANCE : "Connect the private Paperclip Dot plugin at /mcp/runner, approve agent access, then call paperclip_dot_pair with this code. Subscribe to paperclip.dot.mailbox_updated for the returned binding. Paperclip sends the event test automatically before work can be assigned." + "\n\n" + DOT_AGENT_TOOL_GUIDANCE };
+        instructions: provider === "claude_duet" ? "Enter the one-use code on the Paperclip consent page, then call paperclip_duet_connect in Claude Duet." : provider === "grok_bot" ? "Connect the Grok custom remote MCP plugin at /mcp/runner and enter this one-use code only on the Paperclip authorization page. Configure the webhook-only routine and verify its authenticated challenge before assignments." + "\n\n" + GROK_BOT_AGENT_TOOL_GUIDANCE : DOT_PAIRING_INSTRUCTIONS };
     },
     async pair(principal: McpPrincipal, code: string) {
       if (principal.grant.purpose !== "agent" || !principal.grant.scopes.includes("paperclip:agent")) throw fail("A dedicated Dot agent grant is required.");
@@ -920,7 +927,6 @@ function createBroker(db: Db) {
       return { assignmentId, revision: assignment.revision, status: assignment.status,
         expiresAt: assignment.expiresAt,
         ...(dotPreview ? {
-          // Keep the verified sender and reply boundary ahead of the message, tool schemas and history.
           ...requestContext,
           toolUsageInstructions: dotPreview.instructions,
           ...(dotPreview.currentMessage ? { currentMessage: dotPreview.currentMessage } : {}),
