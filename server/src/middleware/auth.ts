@@ -733,6 +733,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         type: "agent",
         source: "agent_key",
         agentId: key.agentId,
+        keyId: key.id,
         companyId: key.companyId,
         userId: responsibleUserId,
       });
