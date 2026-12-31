@@ -6,6 +6,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { activityLog, agents, authUsers, companies, companyMemberships, createDb,
   principalPermissionGrants, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
 import { agentPermissionGrantRoutes } from "../routes/agent-permission-grants.js";
+import { builtInAgentService } from "../services/built-in-agents.js";
 import { agentCommentaryRoutes } from "../routes/agent-commentary.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -20,12 +21,12 @@ describe("Board agent permission grants", () => {
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
   afterAll(async () => { await db?.$client.end(); await database?.cleanup(); });
 
-  async function seed() {
+  async function seed(role = "general") {
     const companyId = randomUUID(), agentId = randomUUID(), userId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Permission grants", issuePrefix: `G${companyId.slice(0, 6)}` });
     await db.insert(authUsers).values({ id: userId, name: "Owner", email: `${userId}@example.com`,
       createdAt: new Date(), updatedAt: new Date() });
-    await db.insert(agents).values({ id: agentId, companyId, name: "Reader", adapterType: "process", status: "idle" });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Reader", role, adapterType: "process", status: "idle" });
     await db.insert(companyMemberships).values([
       { companyId, principalType: "user", principalId: userId, membershipRole: "owner", status: "active" },
       { companyId, principalType: "agent", principalId: agentId, membershipRole: "member", status: "active" },
@@ -78,6 +79,27 @@ describe("Board agent permission grants", () => {
     expect(audit).toHaveLength(2);
     expect(audit.map(row => row.details)).toEqual(expect.arrayContaining([grant, { ...grant, enabled: false }]));
     expect(audit.every(row => row.actorId === f.userId && row.companyId === f.companyId)).toBe(true);
+  });
+
+  it("keeps board-revoked root CEO default grants revoked across startup reconcile", async () => {
+    const f = await seed("ceo"), api = owner(f);
+    await db.insert(principalPermissionGrants).values(["agents:configure", "skills:create"].map(permissionKey => ({
+      companyId: f.companyId, principalType: "agent", principalId: f.agentId, permissionKey,
+    })));
+    const keys = async () => (await grants(f)).map(row => row.permissionKey).sort();
+    expect((await request(api).patch(path(f)).send({ permissionKey: "agents:configure", enabled: false })).status).toBe(200);
+    await builtInAgentService(db).ensureCompanyDefaultAgentGrants(f.companyId);
+    expect(await keys()).toEqual(["skills:create"]);
+    expect((await request(api).patch(path(f)).send({ permissionKey: "skills:create", enabled: false })).status).toBe(200);
+    await builtInAgentService(db).ensureCompanyDefaultAgentGrants(f.companyId);
+    expect(await keys()).toEqual([]);
+    expect((await request(api).patch(path(f)).send({ permissionKey: "agents:configure", enabled: true })).status).toBe(200);
+    await db.delete(principalPermissionGrants).where(and(
+      eq(principalPermissionGrants.principalId, f.agentId),
+      eq(principalPermissionGrants.permissionKey, "agents:configure"),
+    ));
+    await builtInAgentService(db).ensureCompanyDefaultAgentGrants(f.companyId);
+    expect(await keys()).toEqual(["agents:configure"]);
   });
 
   it("denies agent self-grants, foreign-company owners, and users without permission-management authority", async () => {
