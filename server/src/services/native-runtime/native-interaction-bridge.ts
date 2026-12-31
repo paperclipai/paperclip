@@ -188,6 +188,7 @@ export async function materializeNativeInteractionResponses(input: {
   ]);
   if (!issue) throw new NativeInteractionBridgeError("native_interaction_binding_mismatch", "Issue binding not found");
   const responses: NativeInteractionResponseEnvelope[] = [];
+  const handledInteractionIds = new Set<string>();
 
   for (const interaction of interactions) {
     if (!requestedIds.has(interaction.id)) continue;
@@ -197,6 +198,7 @@ export async function materializeNativeInteractionResponses(input: {
         `Interaction ${interaction.id} is not bound to the native company and issue`,
       );
     }
+    handledInteractionIds.add(interaction.id);
     if (interaction.kind === "request_confirmation" && interaction.payload.toolAction) {
       const action = interaction.payload.toolAction;
       if (["accepted", "rejected"].includes(interaction.status) && (interaction.resolvedByAgentId || interaction.resolvedByRunId === input.runId)) {
@@ -462,7 +464,7 @@ export async function materializeNativeInteractionResponses(input: {
     );
   }
 
-  const missing = [...requestedIds].filter((id) => !responses.some((response) => response.interactionId === id));
+  const missing = [...requestedIds].filter((id) => !handledInteractionIds.has(id));
   if (missing.length > 0) {
     throw new NativeInteractionBridgeError(
       "native_interaction_missing",
