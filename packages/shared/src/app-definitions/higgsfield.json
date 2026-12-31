@@ -12,7 +12,6 @@
     "logoUrl": "/brands/apps/higgsfield.png"
   },
   "urlPatterns": [
-    "https://mcp.higgsfield.ai/mcp",
     "https://mcp.higgsfield.ai/*",
     "https://higgsfield.ai/*"
   ],
