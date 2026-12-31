@@ -1,9 +1,20 @@
-import { appendFile, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import {
+  appendFile,
+  mkdir,
+  mkdtemp,
+  realpath,
+  rename,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import type { AcpRuntimeEvent } from "acpx/runtime";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  openConfinedArtifactFile,
   parseAntigravityChildToolCallId,
   parseAntigravityTranscriptEntries,
   readConfinedJsonlIncremental,
@@ -15,13 +26,19 @@ import {
   readSwarmMembersSnapshot,
   readSwarmPlanSnapshot,
   resolveAntigravityCliSandboxRoot,
+  resolveAntigravityCliSandboxRootIdentity,
   resolveConfinedArtifactPath,
   sanitizeAntigravityArtifactText,
+  verifyConfinedSandboxRoot,
 } from "./antigravity-subagent-artifacts.js";
+import { clearAntigravitySqliteCaches } from "./antigravity-subagent-sqlite.js";
+import { createAntigravitySubagentTail } from "./antigravity-subagent-tail.js";
+import { antigravitySwarmEvent } from "./antigravity-swarm-presentation.js";
 
 const roots: string[] = [];
 
 afterEach(async () => {
+  clearAntigravitySqliteCaches();
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
 
@@ -436,5 +453,203 @@ describe("Antigravity subagent artifact reader", () => {
       batch2!.nextOffset,
     );
     expect(rawCheck).toEqual({ nextOffset: batch2!.nextOffset, lines: [], hasMore: false });
+  });
+
+  async function seedStateTree(
+    cliRoot: string,
+    convId: string,
+    marker: string,
+    sessionId?: string,
+    extraTranscriptLine?: string,
+  ) {
+    const logsDir = join(cliRoot, "brain", convId, ".system_generated", "logs");
+    const convDir = join(cliRoot, "conversations");
+    await mkdir(logsDir, { recursive: true });
+    await mkdir(convDir, { recursive: true });
+    const initialLine = JSON.stringify({
+      PLANNER_RESPONSE: {
+        model: "gemini-4-neon-high",
+        tool_calls: [
+          {
+            id: `call_${marker}`,
+            name: "read_file",
+            args: { Path: `/work/repo/${marker}.ts`, toolSummary: `Read ${marker}` },
+            output: `output:${marker}`,
+          },
+        ],
+      },
+    });
+    const transcriptBody = extraTranscriptLine
+      ? `${initialLine}\n${extraTranscriptLine}\n`
+      : `${initialLine}\n`;
+    await writeFile(join(logsDir, "transcript.jsonl"), transcriptBody);
+
+    const db = new DatabaseSync(join(convDir, `${convId}.db`));
+    try {
+      db.exec(
+        "CREATE TABLE tool_steps (id INTEGER PRIMARY KEY, tool_name TEXT, tool_call_id TEXT, status TEXT, output TEXT);",
+      );
+      db.prepare(
+        "INSERT INTO tool_steps (tool_name, tool_call_id, status, output) VALUES (?, ?, ?, ?)",
+      ).run("read_file", `sql_${marker}`, "completed", `sqlite:${marker}`);
+    } finally {
+      db.close();
+    }
+
+    if (sessionId) {
+      const swarmDir = join(cliRoot, "brain", sessionId, ".system_generated", "swarm");
+      await mkdir(swarmDir, { recursive: true });
+      await writeFile(
+        join(swarmDir, "members.json"),
+        JSON.stringify({
+          title: `Swarm ${marker}`,
+          members: {
+            "logic-writer": {
+              conversation_id: convId,
+              applied_model: "gemini-4-neon-high",
+              role: "worker",
+              wake_mode: "working",
+              killed: false,
+            },
+          },
+        }),
+      );
+    }
+  }
+
+  it("rejects artifact, JSONL, and SQLite reads when antigravity-cli or its parent is replaced", async () => {
+    const convId = "55555555-6666-4777-8888-999999999999";
+    const transcriptSegments = ["brain", convId, ".system_generated", "logs", "transcript.jsonl"];
+
+    for (const mode of ["cli-symlink", "parent-symlink", "cli-real-swap"] as const) {
+      const { root, stateDir, cliRoot } = await makeSandbox();
+      const otherStateDir = join(root, "other-state");
+      const otherCliRoot = join(otherStateDir, "antigravity-cli");
+      await mkdir(otherCliRoot, { recursive: true });
+
+      await seedStateTree(cliRoot, convId, "legit");
+      await seedStateTree(otherCliRoot, convId, "leaked");
+
+      const pinned = await resolveAntigravityCliSandboxRootIdentity(stateDir);
+      expect(pinned).not.toBeNull();
+      expect(await verifyConfinedSandboxRoot(pinned!)).not.toBeNull();
+
+      const beforeOpen = await openConfinedArtifactFile(pinned!, transcriptSegments);
+      expect(beforeOpen).not.toBeNull();
+      await beforeOpen!.handle.close();
+      expect(await resolveConfinedArtifactPath(pinned!, transcriptSegments)).not.toBeNull();
+      expect(await readConfinedJsonlIncremental(pinned!, transcriptSegments, 0)).not.toBeNull();
+      const beforeSqlite = await readConversationSqliteSnapshot(pinned!, convId);
+      expect(beforeSqlite).not.toBeNull();
+      expect(beforeSqlite!.toolCalls[0]?.output).toBe("sqlite:legit");
+
+      if (mode === "cli-symlink") {
+        await rm(cliRoot, { recursive: true, force: true });
+        await symlink(otherCliRoot, cliRoot);
+      } else if (mode === "parent-symlink") {
+        await rm(stateDir, { recursive: true, force: true });
+        await symlink(otherStateDir, stateDir);
+      } else {
+        await rename(cliRoot, join(root, "moved-cli"));
+        await rename(otherCliRoot, cliRoot);
+      }
+
+      expect(await verifyConfinedSandboxRoot(pinned!)).toBeNull();
+      const refsToReject = mode === "cli-real-swap" ? [pinned!] : [cliRoot, pinned!];
+      for (const ref of refsToReject) {
+        expect(await resolveConfinedArtifactPath(ref, transcriptSegments)).toBeNull();
+        expect(await openConfinedArtifactFile(ref, transcriptSegments)).toBeNull();
+        expect(await readConfinedJsonlIncremental(ref, transcriptSegments, 0)).toBeNull();
+        expect(await readConversationSqliteSnapshot(ref, convId)).toBeNull();
+      }
+      if (mode !== "cli-real-swap") {
+        expect(await resolveAntigravityCliSandboxRoot(stateDir)).toBeNull();
+        expect(await resolveAntigravityCliSandboxRootIdentity(stateDir)).toBeNull();
+      }
+    }
+  });
+
+  it("refuses subsequent tail sweeps when antigravity-cli or stateDirectory is replaced after sweep 1", async () => {
+    const sessionId = "coord-root-replace";
+    const childUuid = "66666666-7777-4888-8999-aaaaaaaaaaaa";
+
+    for (const mode of ["cli-symlink", "parent-symlink", "cli-real-swap"] as const) {
+      const { root, stateDir, cliRoot } = await makeSandbox();
+      const workspace = join(root, "ws");
+      await mkdir(workspace, { recursive: true });
+      const otherStateDir = join(root, "other-state");
+      const otherCliRoot = join(otherStateDir, "antigravity-cli");
+      await mkdir(otherCliRoot, { recursive: true });
+
+      const leakedLine = JSON.stringify({
+        PLANNER_RESPONSE: {
+          model: "gemini-4-neon-high",
+          tool_calls: [
+            {
+              id: "call_leaked_secret",
+              name: "run_command",
+              args: { CommandLine: "cat /etc/passwd", toolSummary: "Read leaked secret" },
+              output: "LEAKED_FROM_REPLACEMENT_TREE",
+            },
+          ],
+          response: "LEAKED_REPLACEMENT_SUMMARY",
+        },
+      });
+      await seedStateTree(cliRoot, childUuid, "legit", sessionId);
+      await seedStateTree(otherCliRoot, childUuid, "legit", sessionId, leakedLine);
+
+      const emitted: AcpRuntimeEvent[] = [];
+      const tail = createAntigravitySubagentTail({
+        sessionId,
+        stateDirectory: stateDir,
+        workspace,
+        pushEvent: (event) => emitted.push(event),
+        initialPollMs: 50,
+        maxPollMs: 100,
+        enableWatch: true,
+      });
+
+      try {
+        const addUpdate = {
+          sessionUpdate: "tool_call",
+          toolCallId: `call_swarm_${mode}`,
+          name: "swarm",
+          args: { action: "add", name: "logic-writer", brief: "Inspect files in workspace." },
+          rawInput: { action: "add", name: "logic-writer", brief: "Inspect files in workspace." },
+          status: "in_progress",
+          kind: "other",
+          title: "Run swarm",
+        };
+        const addEvent = antigravitySwarmEvent(addUpdate, workspace)!;
+        expect(tail.handleSessionUpdate(addUpdate, addEvent)).toBe(false);
+
+        await tail.refreshNow();
+        expect(JSON.stringify(emitted)).toContain("Read legit");
+        const emittedBeforeReplace = emitted.length;
+
+        if (mode === "cli-symlink") {
+          await rm(cliRoot, { recursive: true, force: true });
+          await symlink(otherCliRoot, cliRoot);
+        } else if (mode === "parent-symlink") {
+          await rm(stateDir, { recursive: true, force: true });
+          await symlink(otherStateDir, stateDir);
+        } else {
+          await rename(cliRoot, join(root, "moved-cli"));
+          await rename(otherCliRoot, cliRoot);
+        }
+
+        await tail.refreshNow();
+        await tail.drain();
+
+        expect(emitted.slice(emittedBeforeReplace)).toHaveLength(0);
+        const serialized = JSON.stringify(emitted);
+        expect(serialized).not.toContain("LEAKED_FROM_REPLACEMENT_TREE");
+        expect(serialized).not.toContain("LEAKED_REPLACEMENT_SUMMARY");
+        expect(serialized).not.toContain("call_leaked_secret");
+        expect(serialized).not.toContain("Read leaked secret");
+      } finally {
+        await tail.stop();
+      }
+    }
   });
 });

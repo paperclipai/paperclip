@@ -7,6 +7,7 @@ import {
   type AntigravitySqliteConversationSnapshot,
   type AntigravityTranscriptToolCall,
   type ConfinedArtifactFile,
+  type ConfinedSandboxRootRef,
   extractTerminalStatusFromEntry,
   isSafeAntigravitySegment,
   isToolRow,
@@ -269,7 +270,7 @@ function buildProjectedSelectColumns(
 }
 
 async function readConfinedSqliteWithCache<T>(options: {
-  sandboxRoot: string;
+  sandboxRoot: ConfinedSandboxRootRef;
   dbSegments: readonly string[];
   workspaceVariants: readonly string[];
   signal?: AbortSignal;
@@ -531,7 +532,7 @@ function inspectSqliteRows(
 }
 
 export async function readConversationSqliteSnapshot(
-  sandboxRoot: string,
+  sandboxRoot: ConfinedSandboxRootRef,
   conversationId: string,
   workspaceVariants: readonly string[] = [],
   signal?: AbortSignal,
@@ -559,7 +560,7 @@ export async function readConversationSqliteSnapshot(
 }
 
 export async function readConversationSummaryIndex(
-  sandboxRoot: string,
+  sandboxRoot: ConfinedSandboxRootRef,
   workspaceVariants: readonly string[] = [],
   signal?: AbortSignal,
 ): Promise<Map<string, AntigravityConversationSummaryRecord>> {

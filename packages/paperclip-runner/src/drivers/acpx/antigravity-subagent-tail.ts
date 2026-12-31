@@ -10,10 +10,12 @@ import {
   readSwarmBoardIncremental,
   readSwarmMembersSnapshot,
   readSwarmPlanSnapshot,
-  resolveAntigravityCliSandboxRoot,
+  resolveAntigravityCliSandboxRootIdentity,
   resolveConfinedArtifactPath,
   sanitizeAntigravityArtifactText,
+  verifyConfinedSandboxRoot,
   type AntigravityTranscriptToolCall,
+  type ConfinedSandboxRootIdentity,
 } from "./antigravity-subagent-artifacts.js";
 import type { AntigravitySwarmDelegationMeta } from "./antigravity-subagent-lineage.js";
 import {
@@ -85,8 +87,8 @@ export function createAntigravitySubagentTail(
   const stopController = new AbortController();
   let parentTranscriptOffset = 0;
   let boardOffset = 0;
-  let sandboxRootPromise: Promise<string | null> | null = null;
-  let sandboxRootResolved: string | null = null;
+  let sandboxRootPromise: Promise<ConfinedSandboxRootIdentity | null> | null = null;
+  let pinnedSandboxRoot: ConfinedSandboxRootIdentity | null = null;
   let stopped = false;
   let draining = false;
   let activeSweepPromise: Promise<void> | null = null;
@@ -240,24 +242,36 @@ export function createAntigravitySubagentTail(
     observedChildConvs.add(normalized);
   };
 
-  const resolveSandboxRoot = async (): Promise<string | null> => {
+  const resolveSandboxRoot = async (): Promise<ConfinedSandboxRootIdentity | null> => {
     if (isCancelled()) return null;
-    if (sandboxRootResolved) return sandboxRootResolved;
+    if (pinnedSandboxRoot) {
+      const verified = await verifyConfinedSandboxRoot(pinnedSandboxRoot);
+      if (!verified) {
+        closeWatchers();
+        return null;
+      }
+      return verified;
+    }
     if (!options.stateDirectory) return null;
     if (!sandboxRootPromise) {
-      sandboxRootPromise = resolveAntigravityCliSandboxRoot(options.stateDirectory).then((root) => {
-        if (root) {
-          sandboxRootResolved = root;
-        } else {
-          sandboxRootPromise = null;
-        }
-        return root;
-      });
+      sandboxRootPromise = resolveAntigravityCliSandboxRootIdentity(options.stateDirectory).then(
+        (root) => {
+          if (root) {
+            pinnedSandboxRoot = root;
+          } else {
+            sandboxRootPromise = null;
+          }
+          return root;
+        },
+      );
     }
     return sandboxRootPromise;
   };
 
-  const ensureWatcher = async (sandboxRoot: string, segments: readonly string[]): Promise<void> => {
+  const ensureWatcher = async (
+    sandboxRoot: ConfinedSandboxRootIdentity,
+    segments: readonly string[],
+  ): Promise<void> => {
     if (!enableWatch || isCancelled()) return;
     const key = segments.join("/");
     if (watchers.has(key)) return;

@@ -1,6 +1,6 @@
 import { type BigIntStats, constants as fsConstants } from "node:fs";
 import { type FileHandle, lstat, open, readdir, realpath } from "node:fs/promises";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 const MAX_JSON_BYTES = 256 * 1024;
 const MAX_JSONL_CHUNK_BYTES = 128 * 1024;
@@ -147,24 +147,122 @@ export function isSafeAntigravitySegment(segment: string): boolean {
   return SAFE_SEGMENT.test(segment) && segment !== "." && segment !== "..";
 }
 
-export async function resolveAntigravityCliSandboxRoot(
-  stateDirectory: string | undefined,
-): Promise<string | null> {
-  if (!stateDirectory || !isAbsolute(stateDirectory)) return null;
+export interface ConfinedSandboxRootIdentity {
+  path: string;
+  dev: bigint;
+  ino: bigint;
+  parentPath: string;
+  parentDev: bigint;
+  parentIno: bigint;
+  stateDirectory?: string;
+}
+
+export type ConfinedSandboxRootRef = string | ConfinedSandboxRootIdentity;
+
+function sameInode(left: BigIntStats, right: { dev: bigint; ino: bigint }): boolean {
+  return left.dev === right.dev && left.ino === right.ino;
+}
+
+async function lstatDirectory(path: string): Promise<BigIntStats | null> {
+  const stat = await lstat(path, { bigint: true });
+  return stat.isSymbolicLink() || !stat.isDirectory() ? null : stat;
+}
+
+export async function verifyConfinedSandboxRoot(
+  sandboxRoot: ConfinedSandboxRootRef,
+): Promise<ConfinedSandboxRootIdentity | null> {
+  const expected = typeof sandboxRoot === "string" ? null : sandboxRoot;
+  const rawRoot = typeof sandboxRoot === "string" ? sandboxRoot : sandboxRoot.path;
+  if (!rawRoot || !isAbsolute(rawRoot)) return null;
+  const normalizedRoot = resolve(rawRoot);
+  const rawParent = dirname(normalizedRoot);
+  const leafName = basename(normalizedRoot);
+  if (!leafName || rawParent === normalizedRoot) return null;
+
   try {
-    const stateStat = await lstat(stateDirectory);
-    if (stateStat.isSymbolicLink() || !stateStat.isDirectory()) return null;
-    const realState = await realpath(stateDirectory);
-    const cliRoot = join(realState, "antigravity-cli");
-    const cliStat = await lstat(cliRoot);
-    if (cliStat.isSymbolicLink() || !cliStat.isDirectory()) return null;
-    const realCliRoot = await realpath(cliRoot);
-    const rel = relative(realState, realCliRoot);
-    if (!rel || rel.startsWith("..") || isAbsolute(rel)) return null;
-    return realCliRoot;
+    let normalizedState: string | undefined;
+    if (expected?.stateDirectory !== undefined) {
+      if (!expected.stateDirectory || !isAbsolute(expected.stateDirectory)) return null;
+      normalizedState = resolve(expected.stateDirectory);
+      const stateStat = await lstatDirectory(normalizedState);
+      if (
+        !stateStat ||
+        stateStat.dev !== expected.parentDev ||
+        stateStat.ino !== expected.parentIno ||
+        (await realpath(normalizedState)) !== expected.parentPath
+      ) {
+        return null;
+      }
+    }
+
+    const rawParentStat = await lstatDirectory(rawParent);
+    if (!rawParentStat) return null;
+    const parentReal = await realpath(rawParent);
+    const parentStat = await lstatDirectory(parentReal);
+    if (!parentStat || !sameInode(parentStat, rawParentStat)) return null;
+
+    const canonicalRoot = join(parentReal, leafName);
+    const [canonicalRootStat, rawRootStat] = await Promise.all([
+      lstatDirectory(canonicalRoot),
+      lstatDirectory(normalizedRoot),
+    ]);
+    if (!canonicalRootStat || !rawRootStat || !sameInode(canonicalRootStat, rawRootStat)) {
+      return null;
+    }
+
+    const rootReal = await realpath(canonicalRoot);
+    if (rootReal !== canonicalRoot || !isWithinSandboxRoot(parentReal, rootReal)) return null;
+
+    if (
+      expected &&
+      (rootReal !== expected.path ||
+        canonicalRootStat.dev !== expected.dev ||
+        canonicalRootStat.ino !== expected.ino ||
+        parentReal !== expected.parentPath ||
+        parentStat.dev !== expected.parentDev ||
+        parentStat.ino !== expected.parentIno)
+    ) {
+      return null;
+    }
+
+    return {
+      path: rootReal,
+      dev: canonicalRootStat.dev,
+      ino: canonicalRootStat.ino,
+      parentPath: parentReal,
+      parentDev: parentStat.dev,
+      parentIno: parentStat.ino,
+      ...(normalizedState !== undefined ? { stateDirectory: normalizedState } : {}),
+    };
   } catch {
     return null;
   }
+}
+
+async function reverifyConfinedSandboxRoot(
+  sandboxRoot: ConfinedSandboxRootRef,
+  verifiedRoot: ConfinedSandboxRootIdentity,
+): Promise<boolean> {
+  const ref: ConfinedSandboxRootIdentity =
+    typeof sandboxRoot === "string"
+      ? { ...verifiedRoot, stateDirectory: dirname(resolve(sandboxRoot)) }
+      : sandboxRoot;
+  return (await verifyConfinedSandboxRoot(ref)) !== null;
+}
+
+export async function resolveAntigravityCliSandboxRootIdentity(
+  stateDirectory: string | undefined,
+): Promise<ConfinedSandboxRootIdentity | null> {
+  if (!stateDirectory || !isAbsolute(stateDirectory)) return null;
+  const normalizedState = resolve(stateDirectory);
+  const verified = await verifyConfinedSandboxRoot(join(normalizedState, "antigravity-cli"));
+  return verified ? { ...verified, stateDirectory: normalizedState } : null;
+}
+
+export async function resolveAntigravityCliSandboxRoot(
+  stateDirectory: string | undefined,
+): Promise<string | null> {
+  return (await resolveAntigravityCliSandboxRootIdentity(stateDirectory))?.path ?? null;
 }
 
 export interface ConfinedArtifactFile {
@@ -215,24 +313,20 @@ async function walkConfinedSegments(
 }
 
 export async function resolveConfinedArtifactPath(
-  sandboxRoot: string,
+  sandboxRoot: ConfinedSandboxRootRef,
   segments: readonly string[],
   expectDirectory = false,
 ): Promise<string | null> {
-  if (!sandboxRoot || !isAbsolute(sandboxRoot) || segments.length === 0) return null;
-  let sandboxRootReal: string;
-  try {
-    sandboxRootReal = await realpath(sandboxRoot);
-    const rootStat = await lstat(sandboxRootReal, { bigint: true });
-    if (!rootStat.isDirectory()) return null;
-  } catch {
-    return null;
-  }
+  if (segments.length === 0) return null;
+  const verifiedRoot = await verifyConfinedSandboxRoot(sandboxRoot);
+  if (!verifiedRoot) return null;
+  const sandboxRootReal = verifiedRoot.path;
   const walked = await walkConfinedSegments(sandboxRootReal, segments, expectDirectory);
   if (!walked) return null;
   try {
     const resolved = await realpath(walked.targetPath);
     if (!isWithinSandboxRoot(sandboxRootReal, resolved)) return null;
+    if (!(await reverifyConfinedSandboxRoot(sandboxRoot, verifiedRoot))) return null;
     return resolved;
   } catch {
     return null;
@@ -240,22 +334,17 @@ export async function resolveConfinedArtifactPath(
 }
 
 export async function openConfinedArtifactFile(
-  sandboxRoot: string,
+  sandboxRoot: ConfinedSandboxRootRef,
   segments: readonly string[],
   maxBytes?: number,
   signal?: AbortSignal,
 ): Promise<ConfinedArtifactFile | null> {
   if (signal?.aborted) return null;
-  if (!sandboxRoot || !isAbsolute(sandboxRoot) || segments.length === 0) return null;
+  if (segments.length === 0) return null;
   if (maxBytes !== undefined && (!Number.isSafeInteger(maxBytes) || maxBytes < 0)) return null;
-  let sandboxRootReal: string;
-  try {
-    sandboxRootReal = await realpath(sandboxRoot);
-    const rootStat = await lstat(sandboxRootReal, { bigint: true });
-    if (!rootStat.isDirectory()) return null;
-  } catch {
-    return null;
-  }
+  const verifiedRoot = await verifyConfinedSandboxRoot(sandboxRoot);
+  if (!verifiedRoot) return null;
+  const sandboxRootReal = verifiedRoot.path;
   const walked = await walkConfinedSegments(sandboxRootReal, segments, false);
   if (!walked || signal?.aborted) return null;
   const preStat = walked.targetStat;
@@ -308,8 +397,7 @@ export async function openConfinedArtifactFile(
         return null;
       }
     }
-    const rootAfter = await realpath(sandboxRoot);
-    if (rootAfter !== sandboxRootReal) {
+    if (!(await reverifyConfinedSandboxRoot(sandboxRoot, verifiedRoot))) {
       await handle.close().catch(() => undefined);
       return null;
     }
@@ -386,7 +474,7 @@ export async function readConfinedHandleBytes(
 }
 
 async function readConfinedJson(
-  sandboxRoot: string,
+  sandboxRoot: ConfinedSandboxRootRef,
   segments: readonly string[],
   signal?: AbortSignal,
 ): Promise<Record<string, unknown> | null> {
@@ -405,7 +493,7 @@ async function readConfinedJson(
 }
 
 export async function readConfinedJsonlIncremental(
-  sandboxRoot: string,
+  sandboxRoot: ConfinedSandboxRootRef,
   segments: readonly string[],
   offset: number,
   signal?: AbortSignal,
@@ -493,7 +581,7 @@ export async function readConfinedJsonlIncremental(
 }
 
 export async function readSwarmMembersSnapshot(
-  sandboxRoot: string,
+  sandboxRoot: ConfinedSandboxRootRef,
   coordinatorSessionId: string,
   signal?: AbortSignal,
 ): Promise<AntigravitySwarmMembersSnapshot | null> {
@@ -537,7 +625,7 @@ export async function readSwarmMembersSnapshot(
 }
 
 export async function readSwarmPlanSnapshot(
-  sandboxRoot: string,
+  sandboxRoot: ConfinedSandboxRootRef,
   coordinatorSessionId: string,
   signal?: AbortSignal,
 ): Promise<AntigravitySwarmPlanSnapshot | null> {
@@ -564,7 +652,7 @@ export async function readSwarmPlanSnapshot(
 }
 
 export async function readSwarmBoardIncremental(
-  sandboxRoot: string,
+  sandboxRoot: ConfinedSandboxRootRef,
   coordinatorSessionId: string,
   offset: number,
   workspaceVariants: readonly string[] = [],
@@ -595,7 +683,7 @@ export async function readSwarmBoardIncremental(
 }
 
 export async function readSubagentMetadataRecords(
-  sandboxRoot: string,
+  sandboxRoot: ConfinedSandboxRootRef,
   coordinatorSessionId: string,
   workspaceVariants: readonly string[] = [],
   signal?: AbortSignal,
@@ -877,7 +965,7 @@ export function parseAntigravityTranscriptEntries(
 }
 
 export async function readConversationTranscriptIncremental(
-  sandboxRoot: string,
+  sandboxRoot: ConfinedSandboxRootRef,
   conversationId: string,
   offset: number,
   workspaceVariants: readonly string[] = [],
