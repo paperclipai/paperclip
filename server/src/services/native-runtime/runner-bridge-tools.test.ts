@@ -5,7 +5,7 @@ import { taskBridgeApiRequest } from "./paperclip-runner-tool-authority.js";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { executeWorkspaceTool, readAssignedSkill, readWorkspaceUploadFile, runnerBridgeDefinitions, workspaceCommandSandboxAvailable, settleRunnerBridgeRead } from "./runner-bridge-tools.js";
+import { executeWorkspaceTool, readAssignedSkill, readWorkspaceUploadFile, runnerBridgeDefinitions, runnerBridgeSchema, workspaceCommandSandboxAvailable, settleRunnerBridgeRead } from "./runner-bridge-tools.js";
 const roots: string[] = [];
 afterEach(async () => { await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true }))); });
 const root = async () => { const directory = await mkdtemp(join(tmpdir(), "dot-bridge-")); roots.push(directory); return directory; };
@@ -105,6 +105,22 @@ describe("Runner workspace bridge", () => {
       .toEqual({ body: "Set the headline to Launch sooner.", resume: true });
     expect(taskBridgeApiRequest("comment_on_task", { taskId, body: "FYI only." }, taskId).body).toEqual({ body: "FYI only." });
     expect(taskBridgeApiRequest("comment_on_task", { taskId, body: "FYI only.", resume: false }, taskId).body).toEqual({ body: "FYI only." });
+  });
+
+  it("advertises and validates exact identifiers only for the two Dot task reads", () => {
+    const options = { workspace: false, skills: false, api: true, mode: "standard" };
+    const regular = runnerBridgeDefinitions(options);
+    const dot = runnerBridgeDefinitions({ ...options, dotTaskIdentifiers: true });
+    expect(dot.filter((tool, index) => JSON.stringify(tool) !== JSON.stringify(regular[index])).map(tool => tool.name))
+      .toEqual(["get_task", "read_task_document"]);
+    for (const [tool, args] of [
+      ["get_task", { taskId: "ACME-42" }],
+      ["read_task_document", { taskId: "ACME-42", key: "report" }],
+    ] as const) {
+      expect(runnerBridgeSchema(tool)?.safeParse(args).success).toBe(false);
+      expect(runnerBridgeSchema(tool, true)?.safeParse(args).success).toBe(true);
+      expect(runnerBridgeSchema(tool, true)?.safeParse({ ...args, taskId: "ACME-42/documents" }).success).toBe(false);
+    }
   });
 
   it.skipIf(process.platform === "linux")("does not expose or execute commands without descendant containment", async () => {

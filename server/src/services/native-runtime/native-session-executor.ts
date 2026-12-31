@@ -24431,6 +24431,7 @@ async function createRunnerdBackendWithinSessionClaim(
     workspaceBridge: input.execution.provider.kind === "openai_dot" && !!input.dotWorkspaceRoot,
     taskAttachmentRead: dotAttachmentActor?.config.dotAttachmentAccess === true,
     dotRuntime: input.execution.schema === "paperclip.native-execution-input.v6",
+    dotTaskIdentifiers: input.execution.provider.kind === "openai_dot",
     firstPartyOnly,
     museRuntime,
     duetRuntime: input.execution.provider.kind === "claude_duet",
