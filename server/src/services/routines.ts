@@ -1,3 +1,4 @@
+import { parseInstallSuitePolicy, supersedeUnstartedInstallSuites } from "./post-install-supersession.js";
 import { assertSupportSessionMayMintCredentials, type SupportSessionActor } from "./cloud-support-session.js";
 import { collectIssueWorkspaceCommandPaths } from "../routes/workspace-command-authz.js";
 import { persistRoutineRevision } from "./routine-revision-writes.js";
@@ -2363,6 +2364,7 @@ export function routineService(
           status: "issue_created",
           linkedIssueId: createdIssue.id,
         }, txDb);
+        if (updated) await supersedeUnstartedInstallSuites(txDb, updated, parseInstallSuitePolicy(runtimeEnv.PAPERCLIP_POST_INSTALL_SUITE_POLICY));
         await updateRoutineTouchedState({
           routineId: input.routine.id,
           triggerId: input.trigger?.id ?? null,
