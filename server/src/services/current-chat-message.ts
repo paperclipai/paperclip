@@ -13,21 +13,28 @@ export function currentChatMessageCondition(generation: number | typeof issues.c
   )`;
 }
 
-export function chatHistoryConditions(input: {
-  companyId: string; issueId: string; agentId: string | null; generation: number; boundaryAt?: SQL;
+export function chatSessionSourceCondition(input: {
+  companyId: string; issueId: string; agentId: string; generation: number | SQL<number>; boundaryAt: SQLWrapper; runId: SQLWrapper;
 }) {
-  const { companyId, issueId, agentId, generation, boundaryAt } = input;
-  if (!agentId || !boundaryAt) return undefined;
-  const source = (runId: SQLWrapper) => sql<boolean>`not exists (
+  const { companyId, issueId, agentId, generation, boundaryAt, runId } = input;
+  return sql<boolean>`not exists (
     select 1 from ${heartbeatRuns}
     where ${heartbeatRuns.id} = ${runId} and ${heartbeatRuns.companyId} = ${companyId}
       and ${heartbeatRuns.agentId} = ${agentId}
       and case when coalesce(${heartbeatRuns.nativeIssueId}, ${heartbeatRuns.issueId}) is not null
         then coalesce(${heartbeatRuns.nativeIssueId}, ${heartbeatRuns.issueId}) = ${issueId}::uuid
         else coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId') = ${issueId} end
-      and coalesce(${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' <> ${String(generation)},
+      and coalesce(${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' <> ${generation}::text,
         ${heartbeatRuns.createdAt} <= ${boundaryAt})
   )`;
+}
+
+export function chatHistoryConditions(input: {
+  companyId: string; issueId: string; agentId: string | null; generation: number; boundaryAt?: SQL;
+}) {
+  const { agentId, generation, boundaryAt } = input;
+  if (!agentId || !boundaryAt) return undefined;
+  const source = (runId: SQLWrapper) => chatSessionSourceCondition({ ...input, agentId, boundaryAt, runId });
   const comment = sql<boolean>`(${issueComments.conversationSessionGeneration} is null
     or ${issueComments.conversationSessionGeneration} = ${generation})
     and ${source(sql`coalesce(${issueComments.createdByRunId}, ${issueComments.derivedCreatedByRunId})`)}`;

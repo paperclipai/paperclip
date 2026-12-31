@@ -129,6 +129,31 @@ const support = await getEmbeddedPostgresTestSupport();
       createdAt: new Date(boundaryAt.getTime() + 1000) }).returning();
     expect(await getConversationConfirmationContext({ db, ...f })).toMatchObject({ cards: [{ id: current.id, resolverPolicy: "human_only" }] });
   });
+  it.each(["prior", "current", "unstamped prior"])("checks the source of a late confirmation after a reset (%s)", async source => {
+    const f = await seed(false, true);
+    const boundaryAt = new Date(new Date(f.card.createdAt).getTime() - 1000);
+    const [boundary] = await db.insert(issueComments).values({
+      companyId: f.companyId, issueId: f.issueId, authorType: "user", authorUserId: "operator",
+      body: "/new", createdAt: boundaryAt, conversationSessionGeneration: 1,
+    }).returning();
+    await db.update(issues).set({ conversationBoundaryCommentId: boundary.id }).where(eq(issues.id, f.issueId));
+    const [origin] = await db.insert(heartbeatRuns).values({
+      companyId: f.companyId, agentId: f.agentId, nativeIssueId: f.issueId, status: "succeeded",
+      createdAt: new Date(boundaryAt.getTime() - 1000),
+      contextSnapshot: source === "unstamped prior" ? {} : { conversationSessionGeneration: source === "prior" ? 0 : 1 },
+    }).returning();
+    await db.update(issueThreadInteractions).set({ sourceRunId: origin.id }).where(eq(issueThreadInteractions.id, f.card.id));
+    const snapshot = await getConversationConfirmationContext({ db, ...f });
+    if (source === "current") {
+      expect(snapshot?.cards.map(card => card.id)).toEqual([f.card.id]);
+      await expect(resolveConfirmationFromComment(db, f.args)).resolves.toMatchObject({ interaction: { status: "accepted" } });
+    } else {
+      expect.soft(snapshot?.cards).toEqual([]);
+      await expect(resolveConfirmationFromComment(db, f.args)).rejects.toThrow(/previous session/);
+      expect((await readCard(f.card.id)).status).toBe("pending");
+      expect(await audit(f.issueId)).toEqual([]);
+    }
+  });
   it("bounds card and proposal data and declares truncation instead of hiding it", async () => {
     const f = await seed(false, true);
     await db.update(issueThreadInteractions).set({ payload: { version: 1, prompt: "x".repeat(2500) } }).where(eq(issueThreadInteractions.id, f.card.id));
