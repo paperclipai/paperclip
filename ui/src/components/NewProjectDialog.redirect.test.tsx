@@ -107,7 +107,16 @@ function LocationProbe() {
 }
 
 function renderDialog(options: { initialPath?: string; seedList?: Project[] } = {}) {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const client = new QueryClient({
+    defaultOptions: {
+      queries: {
+        staleTime: 30_000,
+        gcTime: 5 * 60_000,
+        refetchOnWindowFocus: true,
+        retry: false,
+      },
+    },
+  });
   if (options.seedList) {
     client.setQueryData(queryKeys.projects.list(COMPANY_ID, { includeArchived: true }), options.seedList);
   }
@@ -222,7 +231,6 @@ describe("NewProjectDialog client-side redirect after creation", () => {
       expect(harness.currentPath()).toBe("/PAP/projects/launch-pad");
       expect(mockDialog.closeNewProject).toHaveBeenCalledOnce();
 
-      // Detail cache is immediately seeded for both slug and id lookups
       expect(
         harness.client.getQueryData([...queryKeys.projects.detail("launch-pad"), COMPANY_ID]),
       ).toEqual(createdProject);
@@ -230,7 +238,6 @@ describe("NewProjectDialog client-side redirect after creation", () => {
         harness.client.getQueryData([...queryKeys.projects.detail("proj-new"), COMPANY_ID]),
       ).toEqual(createdProject);
 
-      // Cached company projects list immediately includes the created project without duplicates
       const cachedList = harness.client.getQueryData<Project[]>(
         queryKeys.projects.list(COMPANY_ID, { includeArchived: true }),
       );
@@ -278,7 +285,6 @@ describe("NewProjectDialog client-side redirect after creation", () => {
   it("seeds detail cache and navigates even when the company projects list cache is not populated yet", async () => {
     const createdProject = makeProject({ id: "proj-cold", name: "Cold Start", urlKey: "cold-start" });
     vi.mocked(projectsApi.create).mockResolvedValue(createdProject);
-    // Keep list fetch pending so the list cache starts empty
     vi.mocked(projectsApi.list).mockReturnValue(new Promise(() => {}));
 
     const harness = renderDialog({
