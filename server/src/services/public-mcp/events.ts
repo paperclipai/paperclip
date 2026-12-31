@@ -294,13 +294,13 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
   async function enqueue(s: Subscription) {
     if (s.bindingId) {
       if (!options.enableDotRunner) return;
-      const [binding] = await db.select().from(dotAgentBindings).where(and(eq(dotAgentBindings.id, s.bindingId), eq(dotAgentBindings.companyId, s.companyId), isNull(dotAgentBindings.revokedAt)));
-      if (!binding) return;
-      // SQL idempotency makes this safe across restarts, replicas and callback
-      // renewals. Reload before filtering delivery against the newly issued test.
-      await dotRunnerBroker(db).challenge(binding.companyId, binding.agentId, { automatic: true, bindingId: binding.id });
-      const [b] = await db.select().from(dotAgentBindings).where(and(eq(dotAgentBindings.id, binding.id), isNull(dotAgentBindings.revokedAt)));
+      const [b] = await db.select().from(dotAgentBindings).where(and(eq(dotAgentBindings.id, s.bindingId), eq(dotAgentBindings.companyId, s.companyId), isNull(dotAgentBindings.revokedAt)));
       if (!b) return;
+      // A ready binding needs no automatic test. The broker rechecks under
+      // lock before issuing a challenge during initial setup.
+      if (!b.readyAt && !b.challengeHash) {
+        await dotRunnerBroker(db).challenge(b.companyId, b.agentId, { automatic: true, bindingId: b.id });
+      }
       // Materialize only references to newly recorded task input. This does not steer
       // an external provider or create execution authority; the current run reads its history.
       await db.transaction(async tx => {
@@ -317,14 +317,20 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
         for (const input of incoming) await tx.insert(dotMailboxItems).values({ companyId: b.companyId, bindingId: b.id, bindingGeneration: b.generation,
           assignmentId: input.assignmentId, kind: "follow_up", sourceEventId: `dot-follow-up:${input.assignmentId}:${input.commentId}`, references: { assignmentId: input.assignmentId, commentId: input.commentId } }).onConflictDoNothing();
       });
-      const rows = await db.select({ item: dotMailboxItems, assignment: dotRunnerAssignments })
-        .from(dotMailboxItems).leftJoin(dotRunnerAssignments, eq(dotRunnerAssignments.id, dotMailboxItems.assignmentId))
+      // Read the test and mailbox together. A manual test can commit during
+      // the scan and a filtered delivery is never reconsidered.
+      const rows = await db.select({ item: dotMailboxItems, assignment: dotRunnerAssignments,
+        challengeHash: dotAgentBindings.challengeHash, challengeExpiresAt: dotAgentBindings.challengeExpiresAt })
+        .from(dotMailboxItems)
+        .innerJoin(dotAgentBindings, and(eq(dotAgentBindings.id, dotMailboxItems.bindingId), eq(dotAgentBindings.companyId, s.companyId),
+          eq(dotAgentBindings.generation, dotMailboxItems.bindingGeneration), eq(dotAgentBindings.grantId, s.grantId), isNull(dotAgentBindings.revokedAt)))
+        .leftJoin(dotRunnerAssignments, eq(dotRunnerAssignments.id, dotMailboxItems.assignmentId))
         .leftJoin(deliveries, and(eq(deliveries.subscriptionId, s.id), eq(deliveries.mailboxItemId, dotMailboxItems.id)))
-        .where(and(eq(dotMailboxItems.bindingId, b.id), eq(dotMailboxItems.bindingGeneration, b.generation), isNull(deliveries.id)))
+        .where(and(eq(dotMailboxItems.companyId, s.companyId), eq(dotMailboxItems.bindingId, b.id), eq(dotMailboxItems.bindingGeneration, b.generation), isNull(deliveries.id)))
         .orderBy(asc(dotMailboxItems.id)).limit(100);
       if (rows.length === 100) moreSources = true;
-      for (const { item, assignment } of rows) {
-        const wanted = item.kind === "readiness_challenge" ? !!b.challengeHash && !!b.challengeExpiresAt && b.challengeExpiresAt > new Date(now())
+      for (const { item, assignment, challengeHash, challengeExpiresAt } of rows) {
+        const wanted = item.kind === "readiness_challenge" ? dotRunnerBroker(db).isCurrentChallenge(item.references.challenge, challengeHash, challengeExpiresAt, now())
           : item.kind === "authority_revoked" || (item.kind !== "follow_up" || item.references.consumed !== true)
             && !!assignment && ["offered", "accepted"].includes(assignment.status) && assignment.expiresAt > new Date(now());
         await db.insert(deliveries).values({ subscriptionId: s.id, mailboxItemId: item.id, nextAttemptAt: new Date(now()),
@@ -513,6 +519,9 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
     let scan: (Scan & { generation: number }) | null = null;
     return coordinator.register(queue, {
       retryMs: 2_000,
+      // Dot offers have an acceptance deadline. Keep one serialized worker
+      // available even while unrelated delivery queues occupy every shared slot.
+      bypassConcurrencyLimit: options.enableDotRunner === true,
       pausePassiveMaintenance: true,
       onStop: invalidate,
       onSettled: hints => {

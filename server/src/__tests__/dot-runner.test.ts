@@ -24,6 +24,7 @@ import { connect } from "node:net";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { and, eq, inArray, sql } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/postgres-js";
 import express from "express";
 import request from "supertest";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
@@ -236,6 +237,60 @@ describe("durable Dot Runner integration", () => {
     await f.broker.revoke(f.company.id, f.agent.id, f.userId);
     await expect(f.events.subscribe(f.principal, f.subscription)).rejects.toThrow();
   }, 30000);
+
+  it("delivers a ready Dot offer and a concurrent manual event test without rechecking setup", async () => {
+    const f = await fixture();
+    await offeredWork(f);
+    const queries: string[] = [];
+    const measured = drizzle(db.$client, { schema: db._.fullSchema, logger: { logQuery: sql => queries.push(sql) } }) as typeof db;
+    // An operator starts an event test after the follow-up scan, before the
+    // worker reads the mailbox. Both writes use real, committed transactions.
+    const transaction = measured.transaction.bind(measured);
+    let requested = false;
+    vi.spyOn(measured, "transaction").mockImplementation(async (work, config) => {
+      const start = queries.length;
+      const result = await transaction(work, config);
+      if (!requested && queries.slice(start).some(q => q.includes('join "issue_comments"'))) {
+        requested = true;
+        await f.broker.challenge(f.company.id, f.agent.id);
+      }
+      return result;
+    });
+    const calls: string[] = [];
+    const worker = createPublicMcpEvents(measured, f.oauth, async () => { throw new Error("Unexpected direct dispatch"); }, {
+      enableDotRunner: true,
+      fetch: async (_url, init) => {
+        const { data } = JSON.parse(String(init.body));
+        if (data.bindingId === f.snapshot.bindingId) calls.push(data.kind);
+        return new Response(null, { status: 204 });
+      },
+    });
+    try {
+      await worker.tick({ after: null, ids: [`binding:${f.snapshot.bindingId}`] });
+      expect(requested).toBe(true);
+      expect(calls.toSorted()).toEqual(["assignment", "readiness_challenge"]);
+      const locks = queries.filter(query => /from "dot_agent_bindings".*for update/i.test(query));
+      expect(locks).toHaveLength(1);
+      await worker.tick({ after: null, ids: [`binding:${f.snapshot.bindingId}`] });
+      expect(calls.toSorted()).toEqual(["assignment", "readiness_challenge"]);
+      const item = (await f.broker.mailbox(f.principal)).items.findLast(row => row.kind === "readiness_challenge");
+      await expect(f.broker.confirmChallenge(f.principal, String(item?.references.challenge))).resolves.toMatchObject({ status: "ready" });
+    } finally {
+      await worker.stop();
+    }
+  });
+
+  it("sends only the current event test when an older challenge expired before delivery", async () => {
+    const f = await fixture();
+    const bindingId = f.snapshot.bindingId;
+    await f.broker.challenge(f.company.id, f.agent.id);
+    await db.update(dotAgentBindings).set({ challengeExpiresAt: new Date(0) }).where(eq(dotAgentBindings.id, bindingId));
+    await f.broker.challenge(f.company.id, f.agent.id);
+    const latest = (await f.broker.mailbox(f.principal)).items.findLast(row => row.kind === "readiness_challenge");
+    const before = f.received.length;
+    await f.tickDotEvents();
+    expect(f.received.slice(before).map(event => event.data.mailboxItemId)).toEqual([latest!.id]);
+  });
 
   it("delivers a Dot readiness challenge past the first page of other subscriptions", async () => {
     const other = await fixture();

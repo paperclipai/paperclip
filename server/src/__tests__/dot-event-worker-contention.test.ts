@@ -2,7 +2,8 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { createDb, dotMailboxItems, dotRunnerAssignments, heartbeatRuns, issues, mcpEventDeliveries, nativeRunFinalizations } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
-import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
+import { createDeliveryWorkCoordinator, DEFAULT_DELIVERY_WORK_MAX_CONCURRENT_RUNS } from "../services/delivery-work-coordinator.js";
+import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { createPublicMcpEvents } from "../services/public-mcp/events.js";
 import { fixture, setDotRunnerDb } from "./helpers/dot-runner-harness.js";
@@ -129,6 +130,7 @@ it.each(["already due", "with a later retry"] as const)(
       now += 100;
       await newerOffer.publish();
       expect(await newerOffer.deliveries()).toEqual([]);
+      expect(calls).toEqual(retryingBindingId ? [retryingBindingId, olderBindingId] : [olderBindingId]);
       finishFirst();
       await vi.waitFor(() => expect(olderCallbacks).toHaveLength(2), { interval: 10, timeout: 3000 });
       const materializedDuringSecond = await newerOffer.deliveries();
@@ -159,3 +161,99 @@ it.each(["already due", "with a later retry"] as const)(
   },
   15000,
 );
+
+it("delivers a committed Dot offer while every shared delivery slot is occupied", async () => {
+  const f = await fixture({}, db);
+  const assignment = await offer(f);
+  const onError = vi.fn();
+  const coordinator = createDeliveryWorkCoordinator({
+    owner: db,
+    canRun: () => true,
+    maxConcurrentRuns: DEFAULT_DELIVERY_WORK_MAX_CONCURRENT_RUNS,
+    onError,
+  });
+  const fetch = vi.fn().mockResolvedValue(new Response(null, { status: 204 }));
+  const events = createPublicMcpEvents(db, f.oauth, async () => { throw new Error("Unexpected personal dispatch"); }, {
+    enableDotRunner: true,
+    fetch,
+  });
+  const personal = createPublicMcpEvents(db, f.oauth, async () => { throw new Error("Unexpected personal dispatch"); }, {});
+  const sharedQueues = [DELIVERY_QUEUES.mcpClientMirror, DELIVERY_QUEUES.mcpIngressHandoffs,
+    DELIVERY_QUEUES.mcpRevocationIndex, DELIVERY_QUEUES.agentLifecycle];
+  const shared = sharedQueues.map(queue => ({
+    queue,
+    started: Promise.withResolvers<void>(),
+    release: Promise.withResolvers<void>(),
+  }));
+
+  try {
+    await events.start(coordinator).ready;
+    expect(coordinator.nextWakeAt()).toBeNull();
+    for (const slot of shared) {
+      coordinator.register(slot.queue, {
+        retryMs: 1_000,
+        async run() {
+          slot.started.resolve();
+          await slot.release.promise;
+        },
+        hasPending: async () => false,
+      });
+    }
+    await Promise.all(shared.map(slot => slot.started.promise));
+    const personalWorker = personal.start(coordinator);
+
+    await assignment.publish();
+    await vi.waitFor(async () => {
+      expect(await assignment.deliveries()).toEqual([{ attempts: 1, outcome: "delivered_waiting_for_pickup" }]);
+    }, { interval: 10, timeout: 2_000 });
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(personal.reconciliationSnapshot().reconciled).toBe(false);
+
+    shared[0]!.release.resolve();
+    await personalWorker.ready;
+    expect(personal.reconciliationSnapshot().reconciled).toBe(true);
+    expect(onError).not.toHaveBeenCalled();
+  } finally {
+    for (const slot of shared) slot.release.resolve();
+    await coordinator.stop();
+    await Promise.all([events.stop(), personal.stop()]);
+  }
+}, 15_000);
+
+it.each(["standby", "drain", "worker disabled"] as const)("holds committed Dot offers during %s", async phase => {
+  const f = await fixture({}, db);
+  const assignment = await offer(f);
+  await assignment.publish();
+  let open = false;
+  const onError = vi.fn();
+  const coordinator = createDeliveryWorkCoordinator({
+    owner: db,
+    canRun: () => open || phase === "worker disabled",
+    canReconcile: () => open || phase === "drain",
+    maxConcurrentRuns: DEFAULT_DELIVERY_WORK_MAX_CONCURRENT_RUNS,
+    onError,
+  });
+  const fetch = vi.fn().mockResolvedValue(new Response(null, { status: 204 }));
+  const events = createPublicMcpEvents(db, f.oauth, async () => { throw new Error("Unexpected personal dispatch"); }, {
+    enableDotRunner: true,
+    isBackgroundWorkEnabled: () => open,
+    fetch,
+  });
+
+  try {
+    const worker = events.start(coordinator);
+    await worker.ready;
+    expect(await assignment.deliveries()).toEqual([]);
+    expect(fetch).not.toHaveBeenCalled();
+    open = true;
+    worker.wake();
+    await vi.waitFor(async () => {
+      expect(await assignment.deliveries()).toEqual([{ attempts: 1, outcome: "delivered_waiting_for_pickup" }]);
+    }, { interval: 10, timeout: 2_000 });
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(onError).not.toHaveBeenCalled();
+  } finally {
+    await coordinator.stop();
+    await events.stop();
+  }
+}, 15_000);

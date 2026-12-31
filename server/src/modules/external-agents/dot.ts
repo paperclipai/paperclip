@@ -1644,6 +1644,9 @@ function createBroker(db: Db) {
         return outcome;
       });
     },
+    isCurrentChallenge(nonce: unknown, challengeHash: string | null, expiresAt: Date | null, now: number) {
+      return typeof nonce === "string" && expiresAt !== null && expiresAt.getTime() > now && hash(nonce) === challengeHash;
+    },
     async challenge(companyId: string, agentId: string, options: { automatic?: boolean; bindingId?: string } = {}) {
       const state = await this.bindingForAgent(companyId, agentId);
       if (!await enabled() || !state || !state.subscriptionVerified || (options.bindingId && options.bindingId !== state.id)) {
