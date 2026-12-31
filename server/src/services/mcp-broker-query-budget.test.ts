@@ -525,7 +525,7 @@ describeDb("MCP broker O(1) query budget and held-worker idle sleep proof (Postg
       activeRuns: 0,
       pendingWakes: 0,
     });
-    const inspect = (collectDiagnostics = false) => readIdleSleepSafety(
+    const inspect = (collectDiagnostics?: true) => readIdleSleepSafety(
       db, hold, () => now, OWNER_ID, async () => "none", undefined, undefined, scheduled, scheduled,
       { incomingWake: capabilities, deadlineCapability: catalog ? capabilities : undefined, collectDiagnostics },
     );
