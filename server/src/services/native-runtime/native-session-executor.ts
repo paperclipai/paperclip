@@ -7895,7 +7895,7 @@ async function inspectFinishedPerTurnRunnerdOwner(input: {
     return refuse("prior_lease_active");
   }
   const parkedGovernedWait = remoteRunnerGone && await priorRunParkedOnGovernedWait(input.db, {
-    companyId: binding.companyId, issueId: binding.issueId, runId: identity.runId });
+    companyId: binding.companyId, runId: identity.runId });
   const projectionOptions = { localRunner, controlBytes: input.projectedControlBytes, remoteRunnerGone, parkedGovernedWait, confirmedGonePluginTask };
   const projection = readSettledRunnerdProjection(input.root, identity, projectionOptions);
   if (projection.refused !== undefined) {
@@ -7917,8 +7917,7 @@ async function inspectFinishedPerTurnRunnerdOwner(input: {
       .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id),
         eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId)))
       .where(and(eq(heartbeatRuns.id, identity.runId), eq(heartbeatRuns.companyId, binding.companyId),
-        eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.nativeIssueId, binding.issueId),
-        eq(nativeRunFinalizations.issueId, binding.issueId)))
+        eq(heartbeatRuns.agentId, binding.agentId)))
       .limit(1);
   } catch {
     return refuse("owner_unavailable");
@@ -8026,12 +8025,12 @@ export function quarantinedBootstrapOfOwnerHeldNoProviderWork(root: string, iden
 }
 
 /** The prior run committed a governed-wait park: its accepted result waits on a durable task interaction. */
-async function priorRunParkedOnGovernedWait(db: Db, input: { companyId: string; issueId: string; runId: string }): Promise<boolean> {
+async function priorRunParkedOnGovernedWait(db: Db, input: { companyId: string; issueId?: string; runId: string }): Promise<boolean> {
   try {
     const [row] = await db.select({ result: nativeRunResults.resultJson }).from(nativeRunFinalizations)
       .innerJoin(nativeRunResults, and(eq(nativeRunResults.id, nativeRunFinalizations.resultId),
         eq(nativeRunResults.companyId, nativeRunFinalizations.companyId), eq(nativeRunResults.runId, nativeRunFinalizations.runId)))
-      .where(and(eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.issueId, input.issueId),
+      .where(and(eq(nativeRunFinalizations.companyId, input.companyId),
         eq(nativeRunFinalizations.runId, input.runId), eq(nativeRunFinalizations.phase, "committed")))
       .limit(1);
     const result = record(row?.result);
@@ -18887,63 +18886,24 @@ async function executePaperclipNativeSessionAttempt(
             ) {
               throw resumeError;
             }
-            let inspectResumeFrom: string | undefined;
-            let readStateUnavailable = !resumeError.message.includes(
-              "(reason: predecessor_candidate_missing_session_not_retained)",
-            );
-            if (!readStateUnavailable) {
-              try {
-                inspectResumeFrom = await resolvePluginTaskResume(input.db, {
-                  companyId: input.execution.binding.companyId,
-                  leaseId: reuseRemoteTarget.leaseId,
-                  priorIdentity,
-                  inspectCheckpoint: true,
-                  ...(allowSameProviderTask ? { allowSameProviderTask: true } : {}),
-                });
-              } catch (inspectError) {
-                if (
-                  inspectError instanceof Error &&
-                  inspectError.message.includes("predecessor_candidate_missing")
-                ) {
-                  readStateUnavailable = true;
-                } else {
-                  throw inspectError;
-                }
-              }
-              if (!readStateUnavailable && inspectResumeFrom !== undefined) {
-                try {
-                  environmentTaskResultSchema.parse(
-                    await reuseRemoteTarget.runnerTask({
-                      kind: "read_state",
-                      identity: priorIdentity,
-                      ...(inspectResumeFrom ? { resumeFrom: inspectResumeFrom } : {}),
-                    }),
-                  );
-                } catch (readError) {
-                  if (!isConfirmedStoppedUnavailablePluginCheckpoint(readError)) throw readError;
-                  readStateUnavailable = true;
-                }
-              }
+            const retirement = await retireFinishedPerTurnRunnerdOwner({
+              db: input.db,
+              execution: input.execution,
+              root: scopedRunnerdStateRoot(input.execution),
+              identity: priorIdentity,
+              runnerExecutionTarget: reuseRemoteTarget,
+              currentPluginTaskId: nextDescription.taskId,
+              pluginCheckpointUnavailableConfirmed: true,
+              onLog: input.onLog,
+            });
+            if (!retirement.retired) {
+              throw new Error(`runner_state_identity_mismatch: ${retirement.refused}`);
             }
-            if (readStateUnavailable) {
-              const retirement = await retireFinishedPerTurnRunnerdOwner({
-                db: input.db,
-                execution: input.execution,
-                root: scopedRunnerdStateRoot(input.execution),
-                identity: priorIdentity,
-                runnerExecutionTarget: reuseRemoteTarget,
-                currentPluginTaskId: nextDescription.taskId,
-                pluginCheckpointUnavailableConfirmed: true,
-                onLog: input.onLog,
-              });
-              if (!retirement.retired) {
-                throw new Error(`runner_state_identity_mismatch: ${retirement.refused}`);
-              }
-              priorOwnerRetired = true;
-              retainedTransition = undefined;
-              durableRunnerBinding = null;
-              effectiveRunnerInstanceId = input.runnerInstanceId;
-              await input.db
+            priorOwnerRetired = true;
+            retainedTransition = undefined;
+            durableRunnerBinding = null;
+            effectiveRunnerInstanceId = input.runnerInstanceId;
+            await input.db
                 .update(heartbeatRuns)
                 .set({
                   runnerInstanceId: effectiveRunnerInstanceId,
@@ -18956,7 +18916,6 @@ async function executePaperclipNativeSessionAttempt(
                     eq(heartbeatRuns.agentId, input.execution.binding.agentId),
                   ),
                 );
-            }
           }
         }
         runnerdBackend = await createRunnerdBackend({
@@ -24798,6 +24757,7 @@ async function createRunnerdBackendWithinSessionClaim(
             identity: durableIdentity,
             execution: input.execution,
             runnerExecutionTarget: remoteTarget,
+            currentPluginTaskId: description.taskId,
             pluginCheckpointUnavailableConfirmed: true,
             onLog: input.onLog,
           });
