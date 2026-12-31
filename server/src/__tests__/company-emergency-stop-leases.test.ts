@@ -11,6 +11,7 @@ import {
   heartbeatRuns,
 } from "@paperclipai/db";
 import {
+  emergencyResumeCompany,
   emergencyStopCompany,
   getCompanyStopStatus,
 } from "../services/company-emergency-stop.js";
@@ -246,5 +247,72 @@ describeEmbeddedPostgres("company emergency stop lease settlement and cleanup sc
 
     await failingHeartbeat.sweepPendingCleanupLeases({ backoffMs: ENVIRONMENT_CLEANUP_RETRY_MS });
     expect(failingTeardown).toHaveBeenCalledOnce();
+  });
+
+  it("does not release a new lease created after Emergency Resume while an earlier stop cancelRun is still finishing", async () => {
+    const seeded = await seedActiveRemoteRun("ssh", "ssh://dev@dev.example:22/home/dev/before-resume");
+    const resumedRunId = randomUUID();
+    const resumedLeaseId = randomUUID();
+
+    await emergencyStopCompany(
+      db,
+      seeded.companyId,
+      {
+        reason: "Stop before concurrent resume",
+        actor: { actorType: "user", actorId: "owner-1" },
+      },
+      {
+        cancelRun: async (runId, reason) => {
+          await db
+            .update(heartbeatRuns)
+            .set({
+              status: "cancelled",
+              error: reason ?? "Cancelled",
+              errorCode: "company_emergency_stop",
+              finishedAt: new Date(),
+              updatedAt: new Date(),
+            })
+            .where(eq(heartbeatRuns.id, runId));
+          const receipt = remoteTerminationReceipt(seeded.lease, {
+            providerLeaseId: seeded.lease.providerLeaseId,
+            state: "stopped",
+          });
+          await environmentService(db).releaseLease(seeded.leaseId, "released", {
+            cleanupStatus: "success",
+            remoteExecutionTermination: receipt,
+          });
+          await emergencyResumeCompany(db, seeded.companyId, {
+            reason: "Concurrent operator resume",
+            actor: { actorType: "user", actorId: "owner-2" },
+          });
+          await db.insert(heartbeatRuns).values({
+            id: resumedRunId,
+            companyId: seeded.companyId,
+            agentId: seeded.agentId,
+            status: "running",
+            invocationSource: "on_demand",
+            startedAt: new Date(),
+          });
+          await db.insert(environmentLeases).values({
+            id: resumedLeaseId,
+            companyId: seeded.companyId,
+            environmentId: seeded.environmentId,
+            heartbeatRunId: resumedRunId,
+            status: "active",
+            leasePolicy: "ephemeral",
+            provider: "ssh",
+            providerLeaseId: "ssh://dev@dev.example:22/home/dev/after-resume",
+          });
+        },
+      },
+    );
+
+    const originalLease = await readLease(seeded.leaseId);
+    expect(originalLease.status).toBe("released");
+    expect(hasRemoteTerminationReceipt(originalLease)).toBe(true);
+
+    const postResumeLease = await readLease(resumedLeaseId);
+    expect(postResumeLease.status).toBe("active");
+    expect(postResumeLease.cleanupStatus).toBeNull();
   });
 });

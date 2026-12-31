@@ -11,6 +11,7 @@ import {
 } from "@paperclipai/db";
 import type { CompanyStatus, CompanyStopStatus, PauseReason } from "@paperclipai/shared";
 import { conflict, notFound, unprocessable } from "../errors.js";
+import { inUuidArray } from "../database-id-filter.js";
 import { finishRunTrace } from "../task-run-trace.js";
 import { logger } from "../middleware/logger.js";
 import { fenceActiveCompanyAgentStopsInTransaction } from "./agent-lifecycle.js";
@@ -432,13 +433,23 @@ export async function emergencyStopCompany(
   }
 
   const leasesToRelease = deps.cancelRun && captured.runsToCancel.length > 0
-    ? await db
-        .select({
-          id: environmentLeases.id,
-          providerLeaseId: environmentLeases.providerLeaseId,
-        })
-        .from(environmentLeases)
-        .where(releasableEmergencyStopLeaseWhere(companyId))
+    ? captured.activeLeases.length > 0
+      ? await db
+          .select({
+            id: environmentLeases.id,
+            providerLeaseId: environmentLeases.providerLeaseId,
+          })
+          .from(environmentLeases)
+          .where(
+            and(
+              inUuidArray(
+                environmentLeases.id,
+                captured.activeLeases.map((lease) => lease.id),
+              ),
+              releasableEmergencyStopLeaseWhere(companyId),
+            ),
+          )
+      : []
     : captured.activeLeases;
 
   const releaseLease = deps.releaseLease ?? environmentService(db).releaseLease;
