@@ -4679,7 +4679,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
                                   </TaskChatShimmerScope>
                                 </div>
                               ) : null}
-                              {liveRun && <DuetRunPickup activeRun={liveRun} liveRuns={liveRuns} agentMap={agentMap} />}
+                              {liveRun && <DuetRunPickup activeRun={liveRun} liveRuns={liveRuns} agentMap={agentMap} stoppingRunId={props.stoppingRunId} />}
                               {tailStartedTasks.length || tailMessagedTasks.length
                                 ? <StartedTaskRows tasks={tailStartedTasks} messaged={tailMessagedTasks} /> : null}
                               {tailTaskCreationItems.map(item => item.kind === "interaction" ? (

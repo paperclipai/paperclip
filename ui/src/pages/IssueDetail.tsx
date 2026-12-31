@@ -1299,7 +1299,7 @@ type IssueDetailChatTabProps = {
   onPauseWorkRun?: (runId: string, feedback?: "composer") => Promise<void>;
   onStopResponse?: (runId: string) => Promise<void>;
   onStopStartingResponse?: () => Promise<void>;
-  stopResponsePending?: boolean;
+  stoppingResponseRunId?: string;
   pauseWorkPending?: boolean;
   pauseWorkScope?: "leaf" | "subtree";
   runFinalizationActions?: readonly IssueChatRunFinalizationAction[];
@@ -1462,7 +1462,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   onPauseWorkRun,
   onStopResponse,
   onStopStartingResponse,
-  stopResponsePending,
+  stoppingResponseRunId,
   pauseWorkPending,
   pauseWorkScope,
   runFinalizationActions,
@@ -2974,9 +2974,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             onCancelQueued={onCancelQueued}
             interruptingQueuedRunId={interruptingQueuedRunId}
             stoppingRunId={
-              stopGrokWork.isPending ? stopGrokWork.variables.id : pauseWorkPending
-                ? (pausingWorkRunId ?? interruptibleIssueRun?.id ?? null)
-                : pausingWorkRunId
+              stoppingResponseRunId ??
+              (stopGrokWork.isPending ? stopGrokWork.variables.id : pausingWorkRunId) ??
+              (pauseWorkPending ? interruptibleIssueRun?.id : null)
             }
             onStopRun={
               grokWork || onPauseWorkRun
@@ -3011,7 +3011,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             onUndoDeclineRoutineTemplateOffer={onUndoDeclineRoutineTemplateOffer}
             issueWorkMode={issueWorkMode}
             onWorkModeChange={onWorkModeChange}
-            stopPending={grokWork ? stopGrokWork.isPending : stopResponsePending}
+            stopPending={grokWork ? stopGrokWork.isPending : Boolean(stoppingResponseRunId)}
             onCancelRun={
               grokWork && interruptibleIssueRun
                 ? () => stopGrokWork.mutateAsync(interruptibleIssueRun).then(() => undefined)
@@ -5006,14 +5006,22 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
       const stoppedRun = await heartbeatsApi.cancel(runId);
       await waitForStoppedRuns([runId], { initialRuns: [stoppedRun] });
     },
-    onSettled: () => Promise.all(
-      issueCacheRefs.flatMap((ref) => [
+    onSettled: async (_result, error, runId) => {
+      await Promise.all(issueCacheRefs.flatMap((ref) => [
         queryClient.invalidateQueries({ queryKey: queryKeys.issues.detail(ref) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.issues.runs(ref) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.issues.liveRuns(ref) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.issues.activeRun(ref) }),
-      ]),
-    ),
+      ]));
+      if (error) return;
+      // A lagging live read must not retarget Stop or restore pickup after a confirmed stop.
+      for (const ref of issueCacheRefs) {
+        queryClient.setQueryData<ActiveRunForIssue | null>(queryKeys.issues.activeRun(ref), active =>
+          active?.id === runId ? null : undefined);
+        queryClient.setQueryData<LiveRunForIssue[]>(queryKeys.issues.liveRuns(ref), live =>
+          live?.some(run => run.id === runId) ? live.filter(run => run.id !== runId) : undefined);
+      }
+    },
   });
   const pendingCommentSubmissionRef = useRef<Promise<unknown> | null>(null);
   const pendingCommentIssueIdRef = useRef<string | null>(null);
@@ -9200,7 +9208,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
                   onStopStartingResponse={canManageTreeControl
                     ? stopStartingResponse
                     : undefined}
-                  stopResponsePending={stopResponse.isPending}
+                  stoppingResponseRunId={stopResponse.isPending ? stopResponse.variables : undefined}
                   pauseWorkPending={
                     executeTreeControl.isPending &&
                     executeTreeControl.variables?.mode === "pause"

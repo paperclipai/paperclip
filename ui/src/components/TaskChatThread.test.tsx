@@ -2543,6 +2543,10 @@ describe("TaskChatThread runtime transcript selection", () => {
     expect(container.textContent).toContain("2 of 2 in line");
     for (const button of buttons()) await act(async () => { button.click(); });
     expect(write.mock.calls.map(([prompt]) => prompt.match(/Only work on run ([\w-]+)/)?.[1])).toEqual(["queued-1", "queued-2"]);
+    render(<Thread key="reload" {...props} stoppingRunId="queued-2" />);
+    expect(buttons()).toHaveLength(1);
+    expect(container.textContent).toContain("1 of 2 in line");
+    expect(container.textContent).not.toContain("2 of 2 in line");
     render(<Thread key="reload" {...props} liveRuns={[queued(2)]} activeRun={queued(2)} />);
     expect(buttons()).toHaveLength(1);
     const blocked = queued(1);

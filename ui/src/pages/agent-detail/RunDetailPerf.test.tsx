@@ -22,6 +22,7 @@ const mockAgentsApi = vi.hoisted(() => ({
 
 const mockHeartbeatsApi = vi.hoisted(() => ({
   get: vi.fn(),
+  cancel: vi.fn(),
   events: vi.fn(),
   log: vi.fn(),
   workspaceOperations: vi.fn(),
@@ -350,6 +351,37 @@ describe("RunDetail and LogViewer dedup & terminal run caching", () => {
   }
 
   const action = (label: string) => [...container.querySelectorAll("button")].find(button => button.textContent === label);
+
+  it("hides the Duet pickup through cancellation and restores it after a failed stop and fresh live read", async () => {
+    const run = makeRun({
+      driverKind: "claude_duet_mcp", status: "queued", startedAt: null, finishedAt: null,
+      execution: {
+        phase: "queued", label: "Waiting for Claude Duet pickup", cause: "manual_pickup", manualPickup: "claude_duet",
+        lastConfirmedActivityAt: null, retryAt: null, attempt: 1, maxAttempts: 3, recoveryOwner: null,
+        nextAction: null, permittedActions: [], predecessorRunId: null, successorRunId: null,
+      },
+    });
+    let rejectCancel!: (error: Error) => void;
+    mockHeartbeatsApi.cancel.mockImplementationOnce(() => new Promise((_, reject) => { rejectCancel = reject; }));
+    mockHeartbeatsApi.get.mockResolvedValue(run);
+    await renderTree(<RunDetail run={run} agentRouteId="run-agent" adapterType="paperclip_runner" adapterConfig={{ provider: "claude_duet" }} />);
+    await flushReact();
+    const pickup = () => container.querySelector('button[aria-label="Copy pickup prompt"]');
+    expect(pickup()).not.toBeNull();
+    await act(async () => action("Cancel")!.click());
+    await flushReact();
+    expect(mockHeartbeatsApi.cancel).toHaveBeenCalledWith(run.id);
+    expect(pickup()).toBeNull();
+    let refresh!: (value: HeartbeatRun) => void;
+    mockHeartbeatsApi.get.mockImplementationOnce(() => new Promise<HeartbeatRun>(resolve => { refresh = resolve; }));
+    await act(async () => rejectCancel(new Error("Stop declined")));
+    await flushReact();
+    expect(pickup()).toBeNull();
+    await act(async () => refresh(run));
+    await flushReact();
+    expect(container.textContent).toContain("Stop declined");
+    expect(pickup()).not.toBeNull();
+  });
 
   it.each([
     ["openai_dot_mcp", "reconnecting", "openai_dot"],

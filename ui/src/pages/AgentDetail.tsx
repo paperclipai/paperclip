@@ -3750,8 +3750,9 @@ export function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterC
       return stopFailedNativeRun(initialRun.id, initialRun.companyId);
     },
     onSettled: () => {
-      queryClient.invalidateQueries({ queryKey: queryKeys.runDetail(run.id) });
+      const refreshedRun = queryClient.invalidateQueries({ queryKey: queryKeys.runDetail(run.id) });
       queryClient.invalidateQueries({ queryKey: queryKeys.heartbeats(run.companyId, run.agentId) });
+      return refreshedRun;
     },
   });
   const canResumeLostRun = run.errorCode === "process_lost" && run.status === "failed";
@@ -3911,7 +3912,7 @@ export function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterC
         </InlineBanner>
       )}
       <AiConnectionPoolRunDetails context={run.contextSnapshot} />
-      <DuetRunPickup activeRun={run} />
+      {(cancelRun.isIdle || (cancelRun.isError && !detailError)) && <DuetRunPickup activeRun={run} />}
       {grokWork && <p className="text-sm text-muted-foreground">Runs in Grok Bot. Usage not reported. Stopping this session revokes Paperclip authority; remote execution may continue. This view contains Paperclip-reported activity. {isRunning ? GROK_BOT_APPROVAL_GUIDANCE : "Open the Grok Bot desktop app to inspect it."}</p>}
       {run.driverKind === "claude_duet_mcp" && <p className="text-sm text-muted-foreground">Claude Duet doesn’t report usage or cost. Stop ends this run’s Paperclip access. Check <a className="underline" href="https://claude.ai/duet" target="_blank" rel="noopener noreferrer">Claude Duet</a> for active work or pending approvals.</p>}
       {/* Run summary card */}
