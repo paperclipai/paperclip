@@ -357,8 +357,39 @@ export function recordHttpRefusal(req: object, refusal: HttpLogRefusal): void {
   });
 }
 
+const BOARD_HTTP_LOG_SOURCES = new Set([
+  "session",
+  "board_key",
+  "local_implicit",
+  "cloud_tenant",
+  "cloud_tenant_auth",
+]);
+
+function boardHttpLogActor(req: object): HttpLogActor | undefined {
+  const actor = (req as { actor?: Record<string, unknown> }).actor;
+  if (
+    !actor ||
+    actor.type !== "board" ||
+    typeof actor.source !== "string" ||
+    !BOARD_HTTP_LOG_SOURCES.has(actor.source)
+  ) {
+    return undefined;
+  }
+  // Whitelist only: req.actor also carries sessionId, userEmail and an
+  // unverified run-id header, none of which may reach the log line.
+  const projected = projectHttpLogActor({
+    type: "board",
+    source: actor.source,
+    userId: typeof actor.userId === "string" ? actor.userId : undefined,
+    keyId: typeof actor.keyId === "string" ? actor.keyId : undefined,
+    companyId:
+      typeof actor.keyCompanyId === "string" ? actor.keyCompanyId : undefined,
+  });
+  return Object.keys(projected).length > 0 ? projected : undefined;
+}
+
 function httpLogProps(req: object): { actor?: HttpLogActor; refusal?: HttpLogRefusal } {
-  const actor = httpLogActors.get(req);
+  const actor = httpLogActors.get(req) ?? boardHttpLogActor(req);
   const refusal = httpLogRefusals.get(req);
   return {
     ...(actor ? { actor } : {}),
