@@ -4200,9 +4200,12 @@ beforeEach(() => {
       expect(toggle().getAttribute("aria-expanded")).toBe("true");
 
       // Desktop leaves the question card expanded when focusing the composer.
+      flushSync(() => editable().blur());
       renderComposer({ onAdd: vi.fn(), workMode: "standard", mobile: false, takeover: { ...takeover, id: "focus-collapse-desktop" } });
       const desktopBody = () => container.querySelector<HTMLElement>('[data-testid="task-chat-composer-takeover-body"]')!;
+      expect(document.activeElement).not.toBe(editable());
       flushSync(() => editable().focus());
+      expect(document.activeElement).toBe(editable());
       expect(desktopBody().classList.contains("hidden")).toBe(false);
     });
 
