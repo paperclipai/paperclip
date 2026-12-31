@@ -194,7 +194,9 @@ export function usePinnedNavigation(
   // dropping keys from a potentially stale client cache.
   const lastReconciledSignatureRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!enabled || !activeAgentIds || query.data === undefined || query.isFetching) return;
+    if (!enabled || !activeAgentIds || query.data === undefined || query.isFetching || mutation.isPending) return;
+    const pendingSaves = queryClient.getMutationCache().findAll({ mutationKey: queryKey, status: "pending" }).length;
+    if (pendingSaves > 0) return;
     const missingAgentKeys: string[] = [];
     for (const pin of pins) {
       const parsed = parseAgentChatPinKey(pin);
@@ -210,7 +212,7 @@ export function usePinnedNavigation(
     if (lastReconciledSignatureRef.current === signature) return;
     lastReconciledSignatureRef.current = signature;
     void queryClient.invalidateQueries({ queryKey });
-  }, [activeAgentIds, enabled, pins, query.data, query.isFetching, queryClient, queryKey, scopeId]);
+  }, [activeAgentIds, enabled, mutation.isPending, pins, query.data, query.isFetching, queryClient, queryKey, scopeId]);
 
   const save = useCallback((next: string[]) => {
     // A read already in flight would replace this change with the old list.

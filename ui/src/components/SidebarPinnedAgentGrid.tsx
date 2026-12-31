@@ -1178,7 +1178,7 @@ export function SidebarPinnedAgentGrid({
       className="group/agent-grid mx-2 mb-2 flex flex-col"
     >
       <div
-        className={isExpandedOverflow ? "max-h-[40vh] overflow-y-auto scrollbar-while-scrolling" : undefined}
+        className={isExpandedOverflow ? "max-h-(--sidebar-pinned-agent-grid-overflow-max-height) overflow-y-auto scrollbar-while-scrolling" : undefined}
         onScroll={isExpandedOverflow ? handleScroll : undefined}
       >
         <DndContext

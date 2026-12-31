@@ -463,4 +463,57 @@ describe("usePinnedNavigation", () => {
       await view.unmount();
     }
   });
+
+  it("defers missing-agent reconciliation while a pin save is pending so in-flight changes are not overwritten", async () => {
+    const activePin = `agent-chat:${COMPANY}:agent-0`;
+    const missingPin = `agent-chat:${COMPANY}:deleted-agent`;
+    client.setQueryData(queryKeys.sidebarPreferences.pinnedNavigation(COMPANY, USER), {
+      pins: [activePin],
+      updatedAt: new Date(1_000),
+    });
+    let resolveSave!: (value: { pins: string[]; updatedAt: Date }) => void;
+    api.updatePinnedNavigation.mockImplementation(
+      () => new Promise((resolve) => { resolveSave = resolve; }),
+    );
+    api.getPinnedNavigation.mockResolvedValue({
+      pins: [activePin, "/skills"],
+      updatedAt: new Date(2_000),
+    });
+
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    const ref: { current: ReturnType<typeof usePinnedNavigation> | null } = { current: null };
+    let currentActiveIds = new Set(["agent-0", "deleted-agent"]);
+    function Harness() {
+      ref.current = usePinnedNavigation(COMPANY, USER, { activeAgentIds: currentActiveIds });
+      return null;
+    }
+
+    try {
+      await act(async () => root.render(<QueryClientProvider client={client}><Harness /></QueryClientProvider>));
+      await flush();
+
+      // Start an in-flight save adding /skills while deleted-agent is also in pins.
+      client.setQueryData(queryKeys.sidebarPreferences.pinnedNavigation(COMPANY, USER), {
+        pins: [activePin, missingPin],
+        updatedAt: new Date(1_000),
+      });
+      await act(async () => ref.current!.toggle("/skills"));
+
+      // Roster drops deleted-agent while the save is still pending: no refetch should fire yet.
+      currentActiveIds = new Set(["agent-0"]);
+      await act(async () => root.render(<QueryClientProvider client={client}><Harness /></QueryClientProvider>));
+      await flush();
+      expect(api.getPinnedNavigation).not.toHaveBeenCalled();
+
+      // Once the save settles, onSettled triggers the authoritative server refresh.
+      await act(async () => resolveSave({ pins: [activePin, "/skills"], updatedAt: new Date(2_000) }));
+      await flush();
+      expect(api.getPinnedNavigation).toHaveBeenCalledTimes(1);
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
 });
