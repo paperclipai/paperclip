@@ -1333,6 +1333,7 @@ export const minichatPageContextSchema = z
 export const issueCommentMetadataSchema = z
   .object({
     version: z.literal(1),
+    duetReset: z.object({ bindingId: z.uuid(), generation: z.number().int().nonnegative(), operatorId: z.string().min(1) }).strict().optional(),
     chatMessage: z.object({
       sourceTaskId: z.uuid(),
       sourceTaskIdentifier: z.string().min(1).max(80),
@@ -1366,6 +1367,7 @@ export const issueCommentMetadataSchema = z
   .refine(
     metadata =>
       metadata.onboardingWelcomeAgentId !== undefined ||
+      metadata.duetReset !== undefined ||
       metadata.pageContext !== undefined ||
       metadata.sections.length > 0,
     {
@@ -1393,7 +1395,7 @@ export const addIssueCommentSchema = z.object({
   onBehalfOfUserId: z.string().trim().min(1).optional().nullable(),
   authorType: issueCommentAuthorTypeSchema.optional(),
   presentation: issueCommentPresentationSchema.nullable().optional(),
-  metadata: issueCommentMetadataSchema.nullable().optional(),
+  metadata: issueCommentMetadataSchema.refine(metadata => !metadata.duetReset, "Reset provenance is server-owned").nullable().optional(),
   pageContext: minichatPageContextSchema.nullable().optional(),
   reopen: z.boolean().optional(),
   resume: z.boolean().optional(),

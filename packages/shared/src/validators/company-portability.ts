@@ -7,6 +7,7 @@ import {
   issueCommentPresentationSchema,
 } from "./issue.js";
 import { routineVariableSchema } from "./routine.js";
+import type { IssueCommentMetadata } from "../types/issue.js";
 
 export const portabilityIncludeSchema = z
   .object({
@@ -156,13 +157,19 @@ export const portabilityIssueRoutineManifestEntrySchema = z.object({
   triggers: z.array(portabilityIssueRoutineTriggerManifestEntrySchema).default([]),
 });
 
+export function portableCommentMetadata(metadata: IssueCommentMetadata | null) {
+  if (!metadata?.duetReset) return metadata;
+  const { duetReset: _, ...portable } = metadata;
+  return portable.pageContext || portable.onboardingWelcomeAgentId || portable.sections.length ? portable : null;
+}
+
 export const portabilityIssueCommentManifestEntrySchema = z.object({
   body: z.string().min(1),
   authorType: issueCommentAuthorTypeSchema,
   authorAgentSlug: z.string().min(1).nullable(),
   authorUserId: z.string().nullable(),
   presentation: issueCommentPresentationSchema.nullable(),
-  metadata: issueCommentMetadataSchema.nullable(),
+  metadata: issueCommentMetadataSchema.nullable().transform(portableCommentMetadata),
   createdAt: z.string().datetime().nullable(),
 });
 

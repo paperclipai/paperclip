@@ -83,6 +83,13 @@ can call the direct tools immediately after setup. For delegated work, use
 `paperclip_duet_request_work` on an eligible assigned task or
 `paperclip_duet_request_turn` with a stable request ID for a new intake.
 
+To start a new session, send `/new` by itself in your paired Paperclip chat.
+Paperclip processes the command locally when it reaches the front of the
+queue. If a turn is active, the reset waits for it to finish. Send your next
+message in Paperclip and copy the pickup prompt for that message. If you
+replace the connection while a reset is waiting, Paperclip cancels that
+reset. Send a fresh `/new` to start a session on the new connection.
+
 For a Paperclip message or assignment, select **Copy pickup prompt** below
 the current turn in the chat or task. If several turns are waiting, check
 the queue position and **View run** link first. If copying fails, select and

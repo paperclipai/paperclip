@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import { MAX_ISSUE_REQUEST_DEPTH } from "../index.js";
+import { portabilityIssueCommentManifestEntrySchema } from "./company-portability.js";
 import {
   addIssueCommentSchema,
   addIssueSwarmCommentSchema,
@@ -1006,6 +1007,19 @@ describe("structured parity fields on canonical issue and comment validators", (
     expect(updateIssueSchema.safeParse({ summary: "" }).success).toBe(false);
     expect(updateIssueSchema.safeParse({ output: ["not", "an", "object"] }).success).toBe(false);
     expect(updateIssueSchema.safeParse({ output: null }).success).toBe(false);
+  });
+
+  it("keeps Duet reset evidence out of user requests and portable comments", () => {
+    const duetReset = { bindingId: "43215834-e791-4b59-844b-bcccc9074752", operatorId: "operator", generation: 1 };
+    const metadata = { version: 1, sections: [], duetReset };
+    const pageContext = { kind: "record", kindLabel: "Record", entityTitle: "Example", pageUrl: "/PAP/records", params: [] };
+    const comment = { body: "/new", authorType: "user", authorAgentSlug: null, authorUserId: null, presentation: null, createdAt: null };
+    expect(issueCommentMetadataSchema.parse(metadata)).toEqual(metadata);
+    expect(addIssueCommentSchema.safeParse({ body: "/new", metadata }).success).toBe(false);
+    expect(addIssueCommentSchema.safeParse({ body: "/new", metadata: { ...metadata, pageContext } }).success).toBe(false);
+    expect(portabilityIssueCommentManifestEntrySchema.parse({ ...comment, metadata }).metadata).toBeNull();
+    expect(portabilityIssueCommentManifestEntrySchema.parse({ ...comment, metadata: { ...metadata, pageContext } }).metadata)
+      .toEqual({ version: 1, sections: [], pageContext });
   });
 
   it("validates optional Minichat pageContext on addIssueCommentSchema and issueCommentMetadataSchema", () => {

@@ -27,12 +27,13 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
-import { assets, authUsers, budgetPolicies, costEvents, grokBotRoutines, grokBotDispatches, agents, companies, companyMemberships, principalPermissionGrants, createDb, dotAgentBindings, dotMailboxItems, dotRunnerAssignments, dotRunnerOperations, heartbeatRuns, mcpOauthGrants, mcpOauthTokens, issueAttachments, activityLog, agentWakeupRequests, issueComments, issueRecoveryActions, issues, nativeRunResults, nativeRunFinalizations, completionContracts, mcpEventDeliveries, mcpEventSubscriptions, workAssessments, statusDecisions, issueThreadInteractions } from "@paperclipai/db";
+import { assets, authUsers, budgetPolicies, costEvents, grokBotRoutines, grokBotDispatches, agents, companies, companyMemberships, principalPermissionGrants, createDb, dotAgentBindings, dotMailboxItems, dotRunnerAssignments, dotRunnerOperations, heartbeatRuns, mcpOauthGrants, mcpOauthTokens, issueAttachments, activityLog, agentWakeupRequests, issueComments, issueRecoveryActions, issueTreeHolds, issues, nativeRunResults, nativeRunFinalizations, completionContracts, mcpEventDeliveries, mcpEventSubscriptions, workAssessments, statusDecisions, issueThreadInteractions } from "@paperclipai/db";
 import { createPublicMcpOAuth, DEVICE_GRANT } from "../services/public-mcp/oauth.js";
 import { createPublicMcpEvents } from "../services/public-mcp/events.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { createDotRunnerMcpTools, dotRunnerBroker } from "../services/dot-runner-broker.js";
 import { grokIntakeOfferSignals } from "../modules/external-agents/grok-intake-offer-wait.js";
+import { lockDuetReset, queuedDuetResets } from "../modules/external-agents/duet-reset.js";
 import { pickUpDuetRun } from "../modules/external-agents/duet-pickup.js";
 import { resolveLocalRuntimeApiUrl } from "../runtime-api.js";
 import { explicitlyRequestsFileOutput } from "../services/native-runtime/native-deliverable-feedback.js";
@@ -46,7 +47,7 @@ import { classifyAdapterFailureForRecovery, classifyContinuationFailure } from "
 import { continuesAutomatically } from "../services/continuation-cause.js";
 import { assignedWorkSweep } from "../services/recovery/assigned-work-sweep.js";
 import { meterDatabaseStatements, type MeteredStatement } from "./helpers/database-statement-meter.js";
-import { db, externalUrl, fixture, gateway, grokTestClient, holdGrokOperation as holdDotRunnerOperation, offeredWork, root, startExternalChatAssignment, startRunnerTestServer, temporary, uploadGrantUrl, useDotRunnerHarness } from "./helpers/dot-runner-harness.js";
+import { boardChat, db, externalUrl, fixture, gateway, grokTestClient, holdGrokOperation as holdDotRunnerOperation, offeredWork, root, startExternalChatAssignment, startRunnerTestServer, temporary, uploadGrantUrl, useDotRunnerHarness } from "./helpers/dot-runner-harness.js";
 
 describe("durable Dot Runner integration", () => {
   useDotRunnerHarness();
@@ -2506,6 +2507,292 @@ describe("durable Dot Runner integration", () => {
       expect(operations.some(row => (row.command.input as { name?: string }).name === "get_task_history")).toBe(false);
     } finally { await close(); }
   }, 70_000);
+
+  it("resets a Duet board chat once without pickup and keeps the next message queued", async () => {
+    const f = await fixture({ provider: "claude_duet" });
+    const heartbeat = heartbeatService(f.db);
+    const service = issueService(f.db);
+    try {
+      const chat = await service.create(f.company.id, {
+        title: "Personal chat", assigneeAgentId: f.agent.id, conversationAgentId: f.agent.id,
+        conversationUserId: f.userId, createdByUserId: f.userId, conversationState: "waiting", status: "in_review",
+      });
+      const { send } = boardChat(f, chat.id);
+      const key = randomUUID();
+      const command = await send("/new", key);
+      expect(await service.getById(chat.id)).toMatchObject({
+        conversationSessionGeneration: 1, conversationBoundaryCommentId: command.body.id,
+      });
+      const next = await send("What is ten plus one?", randomUUID(), {
+        duetResetBindingId: f.snapshot.bindingId, conversationReset: true,
+      });
+      expect((await send("/new", key)).body.id).toBe(command.body.id);
+      await heartbeat.drainActiveRunExecutions();
+      const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, f.agent.id));
+      expect(await service.getById(chat.id)).toMatchObject({
+        conversationSessionGeneration: 1, conversationBoundaryCommentId: command.body.id,
+      });
+      expect(runs).toHaveLength(2);
+      expect(await db.select({ id: activityLog.id }).from(activityLog).where(and(
+        eq(activityLog.entityId, chat.id), eq(activityLog.action, "issue.conversation_session_started"),
+      ))).toHaveLength(1);
+      expect(runs.find(run => run.contextSnapshot?.wakeCommentId === command.body.id)).toMatchObject({
+        status: "succeeded", resultJson: { conversationReset: true },
+      });
+      const work = runs.find(run => run.contextSnapshot?.wakeCommentId === next.body.id);
+      expect(work).toMatchObject({ status: "queued", startedAt: null });
+      const inbox = await grokTestClient(f)("paperclip_duet_inbox", {});
+      expect(inbox.pendingPickup).toMatchObject({ runId: work!.id });
+      expect(inbox.items).toEqual([]);
+      expect(await db.select().from(dotRunnerAssignments).where(eq(dotRunnerAssignments.agentId, f.agent.id))).toEqual([]);
+    } finally {
+      await f.events.stop();
+    }
+  }, 30_000);
+
+  it.each(["mcp_oauth", "board_key"] as const)("does not authorize a local Duet reset from %s", async source => {
+    const f = await fixture({ provider: "claude_duet" });
+    const service = issueService(f.db);
+    try {
+      const chat = await service.create(f.company.id, {
+        title: "Personal chat", assigneeAgentId: f.agent.id, conversationAgentId: f.agent.id,
+        conversationUserId: f.userId, createdByUserId: f.userId, conversationState: "waiting", status: "in_review",
+      });
+      const command = await boardChat(f, chat.id, source).send("/new");
+      expect(command.body.metadata?.duetReset).toBeUndefined();
+      expect((await service.getById(chat.id))?.conversationSessionGeneration).toBe(0);
+    } finally { await f.events.stop(); }
+  }, 30_000);
+
+  it("does not reset a Duet chat when a collected question is edited into /new", async () => {
+    const f = await fixture({ provider: "claude_duet" });
+    const service = issueService(db);
+    const heartbeat = heartbeatService(db);
+    const companyId = f.company.id;
+    const agentId = f.agent.id;
+    try {
+      const chat = await service.create(companyId, {
+        title: "Personal chat", assigneeAgentId: agentId, conversationAgentId: agentId,
+        conversationUserId: f.userId, createdByUserId: f.userId, conversationState: "waiting", status: "in_review",
+      });
+      const [busy] = await db.insert(heartbeatRuns).values({
+        companyId, agentId, invocationSource: "assignment", status: "running", startedAt: new Date(),
+      }).returning();
+      const { send, edit } = boardChat(f, chat.id);
+      const question = await send("What is six plus two?");
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, chat.id));
+      expect(await pickUpDuetRun(db, f.principal, run!.id)).toMatchObject({ newlyCollected: true });
+      await edit(question.body.id, "/new");
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, busy!.id));
+      await heartbeat.resumeQueuedRunsForAgent(companyId, agentId);
+      await heartbeat.drainActiveRunExecutions();
+      expect((await service.getById(chat.id))?.conversationSessionGeneration).toBe(0);
+      expect(await heartbeat.getRun(run!.id)).toMatchObject({ status: "cancelled", startedAt: null });
+    } finally { await f.events.stop(); }
+  }, 30_000);
+
+  it.each(["idle", "busy"] as const)(
+    "denies stale Duet reset pickup on a new binding and keeps the next message collectible while %s", async state => {
+      const f = await fixture({ provider: "claude_duet" });
+      const { broker, oauth, client, userId } = f;
+      const service = issueService(db);
+      const companyId = f.company.id;
+      const agentId = f.agent.id;
+      try {
+        const chat = await service.create(companyId, {
+          title: "Personal chat", assigneeAgentId: agentId, conversationAgentId: agentId,
+          conversationUserId: userId, createdByUserId: userId, conversationState: "waiting", status: "in_review",
+        });
+        const { send } = boardChat(f, chat.id);
+        await db.update(agents).set({ status: "paused" }).where(eq(agents.id, agentId));
+        const command = await send("/new");
+        expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId))).toEqual([]);
+        await broker.revoke(companyId, agentId, userId, undefined, f.snapshot.bindingId, "claude_duet");
+        await db.update(agents).set({ status: "idle" }).where(eq(agents.id, agentId));
+        const pairing = await broker.createPairing({ companyId, agentId, operatorId: userId, provider: "claude_duet" });
+        const verifier = randomBytes(32).toString("base64url");
+        const grant = { client_id: client.client_id, redirect_uri: "https://claude.ai/api/mcp/auth_callback", resource: oauth.config.resource };
+        const requestId = (await oauth.authorize({ ...grant, response_type: "code", scope: "paperclip:agent offline_access",
+          code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256" })).split("/").at(-1)!;
+        const consent = await oauth.consentDotPairing(requestId, pairing.pairingCode);
+        const tokens = await oauth.token({ ...grant, grant_type: "authorization_code",
+          code: new URL(consent.redirectUrl).searchParams.get("code"), code_verifier: verifier });
+        const principal = await oauth.authenticate(tokens.access_token);
+        await createDotRunnerMcpTools(db).callTool(principal, "paperclip_duet_connect", { companyId, agentId });
+        await broker.snapshot(companyId, agentId, pairing.bindingId, "claude_duet");
+        const heartbeat = heartbeatService(db);
+        const [busy] = state === "busy" ? await db.insert(heartbeatRuns).values({
+          companyId, agentId, invocationSource: "assignment", status: "running", startedAt: new Date(),
+        }).returning() : [];
+        await deliverConversationComments(db, chat, heartbeat.wakeup);
+        const [reset] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, chat.id));
+        expect(reset).toMatchObject({
+          status: busy ? "queued" : "cancelled", startedAt: null, contextSnapshot: { wakeCommentId: command.body.id },
+        });
+        const inbox = () => broker.mailbox(principal, 0);
+        expect(await inbox()).toMatchObject({ pendingPickup: null });
+        await expect(broker.collectDuetWork(principal, reset!.id)).rejects.toThrow("Check the current Claude Duet inbox");
+        const next = await send("What is six plus two?");
+        if (busy) {
+          await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, busy.id));
+          await heartbeat.resumeQueuedRunsForAgent(companyId, agentId);
+        }
+        await heartbeat.drainActiveRunExecutions();
+        expect((await service.getById(chat.id))?.conversationSessionGeneration).toBe(0);
+        expect(await heartbeat.getRun(reset!.id)).toMatchObject({ status: "cancelled", startedAt: null });
+        const work = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, chat.id));
+        const message = work.find(row => row.contextSnapshot?.wakeCommentId === next.body.id);
+        expect(message).toMatchObject({ status: "queued", startedAt: null });
+        expect(await inbox()).toMatchObject({ pendingPickup: { runId: message!.id } });
+        expect(await pickUpDuetRun(db, principal, message!.id)).toMatchObject({ newlyCollected: true });
+      } finally { await f.events.stop(); }
+    }, 30_000,
+  );
+
+  it.each(["current", "replaced", "paused later"] as const)(
+    "recovers an undelivered Duet board reset with Minichat page context and a %s connection", async change => {
+      const f = await fixture({ provider: "claude_duet" });
+      const service = issueService(f.db);
+      const heartbeat = heartbeatService(f.db);
+      try {
+        const chat = await service.create(f.company.id, {
+          title: "Personal chat", assigneeAgentId: f.agent.id, conversationAgentId: f.agent.id,
+          conversationUserId: f.userId, createdByUserId: f.userId, conversationState: "waiting", status: "in_review",
+        });
+        const pause = () => db.insert(issueTreeHolds).values({ companyId: f.company.id, rootIssueId: chat.id, mode: "pause" });
+        if (change !== "paused later") await pause();
+        await db.update(agents).set({ status: "paused" }).where(eq(agents.id, f.agent.id));
+        const command = await boardChat(f, chat.id).send("/new", randomUUID(), {
+          pageContext: { kind: "record", kindLabel: "Record", entityTitle: "Sample", pageUrl: "/PAP/records", params: [] },
+        });
+        expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, f.agent.id))).toEqual([]);
+        if (change === "replaced") await db.update(dotAgentBindings).set({ generation: f.snapshot.bindingGeneration + 1 })
+          .where(eq(dotAgentBindings.id, f.snapshot.bindingId));
+        if (change === "paused later") await pause();
+        await db.update(agents).set({ status: "idle" }).where(eq(agents.id, f.agent.id));
+        await deliverConversationComments(f.db, chat, heartbeat.wakeup);
+        const [hold] = await db.select().from(issueTreeHolds).where(eq(issueTreeHolds.rootIssueId, chat.id));
+        if (change !== "current") {
+          expect(hold?.status).toBe("active");
+          expect((await service.getById(chat.id))?.conversationSessionGeneration).toBe(0);
+          return;
+        }
+        expect(hold?.status).toBe("released");
+        expect(await service.getById(chat.id)).toMatchObject({
+          conversationSessionGeneration: 1, conversationBoundaryCommentId: command.body.id, conversationState: "waiting",
+        });
+        expect(await db.select().from(dotMailboxItems).where(eq(dotMailboxItems.bindingId, f.snapshot.bindingId))).toEqual([]);
+        const second = await boardChat(f, chat.id).send("/new");
+        expect(await service.getById(chat.id)).toMatchObject({
+          conversationSessionGeneration: 2, conversationBoundaryCommentId: second.body.id, conversationState: "waiting",
+        });
+      } finally { await f.events.stop(); }
+    }, 30_000,
+  );
+
+  it.each(["edit", "Stop", "inherited pause", "wrong owner", "old binding", "old boundary", "unstamped", "prior turn stopped"] as const)(
+    "rechecks a waiting Duet board reset before claim after %s", async change => {
+      const f = await fixture({ provider: "claude_duet" });
+      const service = issueService(f.db);
+      const heartbeat = heartbeatService(f.db);
+      const companyId = f.company.id;
+      const agentId = f.agent.id;
+      const [busy] = await db.insert(heartbeatRuns).values({
+        companyId, agentId, invocationSource: "assignment", status: "running", startedAt: new Date(),
+      }).returning();
+      try {
+        const parent = await service.create(companyId, { title: "Parent", createdByUserId: f.userId });
+        const chat = await service.create(companyId, {
+          title: "Personal chat", assigneeAgentId: agentId, conversationAgentId: agentId, parentId: parent.id,
+          conversationUserId: f.userId, createdByUserId: f.userId, conversationState: "waiting", status: "in_review",
+        });
+        const { send, edit } = boardChat(f, chat.id);
+        const command = await send("/new");
+        const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, chat.id));
+        expect(run).toMatchObject({ status: "queued", startedAt: null });
+        const candidates = () => queuedDuetResets(db, companyId, agentId, [run!.id]);
+        expect(await candidates()).toContain(run!.id);
+        expect((await executionProjectionsForRuns(db, companyId, [run!.id])).get(run!.id)?.manualPickup).toBeUndefined();
+        await expect(pickUpDuetRun(db, f.principal, run!.id)).rejects.toThrow();
+        if (change === "edit") {
+          await edit(command.body.id, "Please do real work.");
+        } else if (change === "Stop") {
+          await heartbeat.cancelRun(run!.id, "Stop", { suppressImmediateRecovery: true });
+        } else if (change === "inherited pause") {
+          await db.insert(issueTreeHolds).values({ companyId, rootIssueId: parent.id, mode: "pause" });
+        } else if (change === "wrong owner") {
+          await db.update(agentWakeupRequests).set({ requestedByActorId: randomUUID() }).where(eq(agentWakeupRequests.runId, run!.id));
+        } else if (change === "old binding") {
+          await db.update(dotAgentBindings).set({ generation: f.snapshot.bindingGeneration + 1 })
+            .where(eq(dotAgentBindings.id, f.snapshot.bindingId));
+        } else if (change === "old boundary") {
+          const boundary = await service.addComment(chat.id, "/new", { userId: f.userId }, { clientRequestId: randomUUID() });
+          await db.update(issueComments).set({ conversationSessionGeneration: 1 }).where(eq(issueComments.id, boundary.id));
+          await db.update(issues).set({ conversationSessionGeneration: 1, conversationBoundaryCommentId: boundary.id })
+            .where(eq(issues.id, chat.id));
+        } else if (change === "prior turn stopped") {
+          await db.insert(heartbeatRuns).values({
+            companyId, agentId, issueId: chat.id, scopeKind: "issue", invocationSource: "on_demand", status: "cancelled",
+            startedAt: busy!.startedAt, finishedAt: new Date(), resultJson: { executionCancellation: { state: "acknowledged" } },
+          });
+        } else {
+          await db.update(issueComments).set({ metadata: null }).where(eq(issueComments.id, command.body.id));
+        }
+        const superseded = ["old binding", "old boundary", "wrong owner", "prior turn stopped", "unstamped"].includes(change);
+        expect(await db.transaction(tx => lockDuetReset(tx as unknown as typeof db, run!, command.body.id, f.snapshot.bindingId)))
+          .toBe(superseded ? "discard" : "retry");
+        if (superseded) {
+          expect(await f.broker.mailbox(f.principal, 0)).toMatchObject({ pendingPickup: null });
+          await expect(pickUpDuetRun(db, f.principal, run!.id)).rejects.toThrow();
+        }
+        await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, busy!.id));
+        await heartbeat.resumeQueuedRunsForAgent(companyId, agentId);
+        expect((await service.getById(chat.id))?.conversationSessionGeneration).toBe(change === "old boundary" ? 1 : 0);
+        expect(await heartbeat.getRun(run!.id)).toMatchObject({ startedAt: null,
+          status: change === "Stop" || superseded ? "cancelled" : "queued" });
+        expect(await db.select().from(dotRunnerAssignments).where(eq(dotRunnerAssignments.agentId, agentId))).toEqual([]);
+        if (change === "edit") {
+          expect((await grokTestClient(f)("paperclip_duet_inbox", {})).pendingPickup).toEqual({ runId: run!.id });
+          expect(await pickUpDuetRun(db, f.principal, run!.id)).toMatchObject({ newlyCollected: true });
+        }
+      } finally { await f.events.stop(); }
+    }, 30_000,
+  );
+
+  it("orders a Duet board reset behind accepted work and before the next manual pickup", async () => {
+    const { f, heartbeat, issueId, assignment, assignmentId, call, work, close } =
+      await startExternalChatAssignment("claude_duet", "What is two plus two?");
+    const { send } = boardChat(f, issueId);
+    const service = issueService(f.db);
+    try {
+      const command = await send("/new");
+      const next = await send("What is six plus one?");
+      expect(await service.getById(issueId)).toMatchObject({
+        executionRunId: assignment.runId, conversationSessionGeneration: 0, conversationBoundaryCommentId: null,
+      });
+      const report = await call("paperclip_duet_tool", {
+        assignmentId, requestId: randomUUID(), name: "paperclip_finish",
+        arguments: {
+          reportedWorkDisposition: "completed", summary: "Four.",
+          completionClaim: { contractRevision: work.completionContract.revision, objectiveSatisfied: true,
+            criteria: work.completionContract.criterionIds.map((criterionId: string) => ({ criterionId, status: "passed", evidenceRefs: [] })),
+            remainingWork: [] }, evidence: [], verification: [],
+        },
+      });
+      expect(report.status).toBe("completed");
+      await call("paperclip_duet_finish", { assignmentId, requestId: randomUUID(), result: report.result.completionReport });
+      await heartbeat.waitForRunExecutionDrain(assignment.runId, { timeoutMs: 8_000 });
+      await heartbeat.drainActiveRunExecutions();
+      expect(await service.getById(issueId)).toMatchObject({
+        conversationSessionGeneration: 1, conversationBoundaryCommentId: command.body.id,
+      });
+      const inbox = await call("paperclip_duet_inbox", {});
+      expect(await heartbeat.getRun(inbox.pendingPickup.runId)).toMatchObject({
+        status: "queued", startedAt: null, contextSnapshot: { wakeCommentId: next.body.id },
+      });
+      expect(await db.select().from(dotRunnerAssignments).where(eq(dotRunnerAssignments.agentId, f.agent.id))).toHaveLength(1);
+    } finally { await close(); }
+  }, 60_000);
 
   it("keeps a queued Duet message dormant across dispatch and cancels it on revoke", async () => {
     const f = await fixture({ provider: "claude_duet" });
