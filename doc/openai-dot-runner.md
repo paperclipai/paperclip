@@ -300,7 +300,8 @@ Resubscribing verifies the Dot callback again and publishes a fresh mailbox
 reference for its existing outstanding assignment. It does not create another
 assignment or replay tool effects. OAuth revocation and refresh-token replay
 also revoke the matching binding, fence its assignments, and cancel waiting
-Paperclip runs. Revoking an old grant cannot revoke a replacement binding.
+Paperclip runs. Disconnecting Dot removes the matching event subscriptions and
+their delivery records. Revoking an old grant cannot revoke a replacement binding.
 Reopening an agent form restores the binding reference from the server so a
 previously completed pairing remains visible. Completing pairing also saves the exact binding reference and a configuration revision atomically; revocation clears only that matching reference. A separate form save is unnecessary.
 

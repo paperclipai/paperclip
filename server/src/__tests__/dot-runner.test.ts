@@ -32,6 +32,8 @@ import { assets, authUsers, budgetPolicies, costEvents, grokBotRoutines, grokBot
 import { ISSUE_REFERENCE_IDENTIFIER_RE } from "@paperclipai/shared";
 import { createPublicMcpOAuth, DEVICE_GRANT } from "../services/public-mcp/oauth.js";
 import { createPublicMcpEvents } from "../services/public-mcp/events.js";
+import { idleMcpHistoryChecks } from "../services/public-mcp/idle-history-proof.js";
+import { readIdleMcpEventSchedule } from "../services/public-mcp/idle-event-schedule.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { createDotRunnerMcpTools, dotRunnerBroker } from "../services/dot-runner-broker.js";
 import { grokIntakeOfferSignals } from "../modules/external-agents/grok-intake-offer-wait.js";
@@ -320,6 +322,95 @@ describe("durable Dot Runner integration", () => {
     expect(target.received).toHaveLength(1);
     expect(target.received[0]?.data).toMatchObject({ kind: "readiness_challenge", bindingId: target.snapshot.bindingId });
   }, 30_000);
+
+  it("retires only the disconnected Dot subscription and its deliveries from idle history", async () => {
+    const f = await fixture();
+    const other = await fixture({ company: f.company });
+    const subscriptions = () => db.select({ id: mcpEventSubscriptions.id, bindingId: mcpEventSubscriptions.bindingId })
+      .from(mcpEventSubscriptions).where(eq(mcpEventSubscriptions.companyId, f.company.id));
+    const before = await subscriptions();
+    const id = before.find(row => row.bindingId === f.snapshot.bindingId)!.id;
+    const sibling = before.find(row => row.bindingId === other.snapshot.bindingId)!;
+    const deliveries = () => db.select().from(mcpEventDeliveries).where(eq(mcpEventDeliveries.subscriptionId, id));
+    const [delivery] = await deliveries();
+    await db.update(mcpEventDeliveries).set({ finishedAt: null }).where(eq(mcpEventDeliveries.id, delivery!.id));
+    const subscriptionCheck = idleMcpHistoryChecks.find(row => row.reason === "mcp_event_subscriptions")!;
+    const deliveryCheck = idleMcpHistoryChecks.find(row => row.reason === "mcp_event_deliveries")!;
+    const subscriptionBlockers = () => db.execute(sql`${sql.raw(subscriptionCheck.query)} AND s.id = ${id}`);
+    const deliveryBlockers = () => db.execute(sql`${sql.raw(deliveryCheck.query)} AND d.id = ${delivery!.id}`);
+    const schedule = () => readIdleMcpEventSchedule(db, {
+      now: Date.now(), coveredGrantIds: [other.principal.grant.id],
+      personal: { reconciled: true, revision: "personal" }, dot: { reconciled: true, revision: "dot" },
+    });
+    expect(await subscriptionBlockers()).toHaveLength(1);
+    expect(await deliveryBlockers()).toHaveLength(1);
+    expect(await schedule()).toMatchObject({ blocked: true });
+
+    await f.broker.revoke(f.company.id, f.agent.id, f.userId);
+    expect(await subscriptions()).toEqual([sibling]);
+    expect(await deliveries()).toEqual([]);
+    expect(await subscriptionBlockers()).toHaveLength(0);
+    expect(await deliveryBlockers()).toHaveLength(0);
+    expect(await schedule()).toMatchObject({ blocked: false, deadlines: [] });
+    await expect(f.oauth.authenticate(f.tokens.access_token)).rejects.toThrow();
+    await expect(f.events.subscribe(f.principal, f.subscription)).rejects.toThrow();
+    await expect(other.events.subscribe(other.principal, other.subscription)).resolves.toMatchObject({ id: sibling.id });
+    expect(await subscriptions()).toEqual([sibling]);
+  });
+
+  it("cannot restore a disconnected Dot subscription after an in-flight callback verification", async () => {
+    const f = await fixture();
+    const verifying = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const worker = createPublicMcpEvents(db, f.oauth, async () => { throw new Error("Unexpected personal dispatch"); }, {
+      enableDotRunner: true,
+      fetch: async (_url, init) => {
+        verifying.resolve();
+        await release.promise;
+        return Response.json({ challenge: JSON.parse(String(init.body)).challenge });
+      },
+    });
+    const renewed = worker.subscribe(f.principal, f.subscription).then(result => ({ result }), error => ({ error }));
+    try {
+      await verifying.promise;
+      await f.broker.revoke(f.company.id, f.agent.id, f.userId);
+      release.resolve();
+      expect(await renewed).toHaveProperty("error");
+      expect(await db.select().from(mcpEventSubscriptions).where(eq(mcpEventSubscriptions.bindingId, f.snapshot.bindingId))).toEqual([]);
+    } finally {
+      release.resolve();
+      await renewed;
+      await worker.stop();
+    }
+  });
+
+  it("locks the Dot binding before updating the event subscription during a concurrent disconnect", async () => {
+    const f = await fixture();
+    const bindingId = f.snapshot.bindingId;
+    const { renewed, disconnected } = await db.transaction(async tx => {
+      await tx.select({ id: dotAgentBindings.id }).from(dotAgentBindings).where(eq(dotAgentBindings.id, bindingId)).for("update");
+      const [holder] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+      const waiting = async (directOnly = false) => {
+        const [state] = await db.execute<{ waiting: number }>(sql`select count(*)::integer as waiting
+          from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'
+            and query ilike '%dot_agent_bindings%'
+            and (${!directOnly} or ${holder!.pid} = any(pg_blocking_pids(pid)))`);
+        return state?.waiting;
+      };
+      const renewed = f.events.subscribe(f.principal, f.subscription).then(result => ({ result }), error => ({ error }));
+      await vi.waitFor(async () => expect(await waiting(true)).toBe(1), { timeout: 5000, interval: 20 });
+      await db.transaction(async probe => {
+        expect(await probe.select({ id: mcpEventSubscriptions.id }).from(mcpEventSubscriptions)
+          .where(eq(mcpEventSubscriptions.bindingId, bindingId)).for("update", { noWait: true })).toHaveLength(1);
+      });
+      const disconnected = f.broker.revoke(f.company.id, f.agent.id, f.userId).then(() => ({ done: true }), error => ({ error }));
+      await vi.waitFor(async () => expect(await waiting()).toBe(2), { timeout: 5000, interval: 20 });
+      return { renewed, disconnected };
+    });
+    expect(await renewed).toHaveProperty("result");
+    expect(await disconnected).toEqual({ done: true });
+    expect(await db.select().from(mcpEventSubscriptions).where(eq(mcpEventSubscriptions.bindingId, bindingId))).toEqual([]);
+  });
 
   it("anchors Grok assignment inbox checks at the first correction without advancing the binding-wide cursor", async () => {
     const f = await fixture({ provider: "grok_bot" });

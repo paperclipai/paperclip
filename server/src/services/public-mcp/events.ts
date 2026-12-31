@@ -206,13 +206,14 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
         const value = { companyId: principal.grant.companyId, grantId: principal.grant.id, name: input.name, taskId: input.arguments.taskId ?? null, bindingId: input.arguments.bindingId ?? null,
           arguments: input.arguments, deliveryMaterial: material, expiresAt, stoppedAt: null,
           verifiedAt: verify ? new Date(now()) : existing!.verifiedAt, startsAt: existing?.startsAt ?? requestedAt, scannedAt: new Date(now()) };
-        await notifyDeliveryWork(tx, queue, input.arguments.bindingId ? `binding:${input.arguments.bindingId}` : id);
+        const bindingId = input.arguments.bindingId;
+        const [binding] = bindingId ? await tx.select().from(dotAgentBindings).where(and(
+          eq(dotAgentBindings.id, bindingId), eq(dotAgentBindings.companyId, principal.grant.companyId),
+          eq(dotAgentBindings.grantId, principal.grant.id), isNull(dotAgentBindings.revokedAt))).for("update") : [];
+        if (bindingId && !binding) throw new McpEventError(-32602, "The Dot binding was revoked. Reconnect the agent.");
+        await notifyDeliveryWork(tx, queue, bindingId ? `binding:${bindingId}` : id);
         await tx.insert(subscriptions).values({ id, ...value }).onConflictDoUpdate({ target: subscriptions.id, set: value });
-        if (input.arguments.bindingId && lease) {
-          const [binding] = await tx.select().from(dotAgentBindings).where(and(
-            eq(dotAgentBindings.id, input.arguments.bindingId), eq(dotAgentBindings.companyId, principal.grant.companyId),
-            eq(dotAgentBindings.grantId, principal.grant.id), isNull(dotAgentBindings.revokedAt))).for("update");
-          if (!binding) throw new McpEventError(-32602, "The Dot binding was revoked. Reconnect the agent.");
+        if (binding && lease) {
           const outstanding = await tx.select().from(dotRunnerAssignments).where(and(
             eq(dotRunnerAssignments.bindingId, binding.id), eq(dotRunnerAssignments.bindingGeneration, binding.generation),
             gt(dotRunnerAssignments.expiresAt, new Date(now())),
