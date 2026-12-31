@@ -614,6 +614,7 @@ type IssueDetailComment = (IssueComment | OptimisticIssueComment) & {
   queueTargetRunId?: string | null;
   queueReason?: "hold" | "active_run" | "other";
   consumedByRunId?: string | null;
+  deliveryFailed?: boolean;
   consumedQueueIds?: string[];
   steeredIntoRunId?: string | null;
   steeringAcknowledged?: boolean;
@@ -2174,13 +2175,19 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       string,
       { targetRunId: string; deliveryMode: string | null }
     >();
+    const failedQuestionDeliveryIds = new Set<string>();
     for (const event of resolvedActivity) {
-      if (event.action !== "issue.question_response_delivered") continue;
+      const failed = event.action === "issue.question_response_delivery_failed";
+      if (!failed && event.action !== "issue.question_response_delivered") continue;
       const details = event.details ?? {};
       const interactionId =
         typeof details["interactionId"] === "string"
           ? details["interactionId"]
           : null;
+      if (failed) {
+        if (interactionId) failedQuestionDeliveryIds.add(interactionId);
+        continue;
+      }
       const targetRunId =
         typeof details["targetRunId"] === "string"
           ? details["targetRunId"]
@@ -2250,6 +2257,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               createdAt: resolvedAt,
               updatedAt: resolvedAt,
               consumedByRunId: delivery?.targetRunId ?? null,
+              ...(answeredQuestions && !delivery && failedQuestionDeliveryIds.has(interaction.id)
+                ? { deliveryFailed: true }
+                : {}),
               ...(delivery?.deliveryMode === "steered"
                 ? { steeredIntoRunId: delivery.targetRunId }
                 : {}),

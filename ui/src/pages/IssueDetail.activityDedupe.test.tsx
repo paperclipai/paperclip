@@ -181,6 +181,8 @@ const uiMode = vi.hoisted(() => ({
 const chat = vi.hoisted(() => ({
   comments: [] as Array<Record<string, unknown>>,
   liveRuns: [] as Array<Record<string, unknown>>,
+  interactions: [] as Array<Record<string, unknown>>,
+  activity: [] as Array<Record<string, unknown>>,
 }));
 
 vi.mock("../hooks/useStreamlinedUiEnabled", () => ({
@@ -255,6 +257,8 @@ describe("IssueDetail activity deduplication and sub-issue caching", () => {
     uiMode.streamlined = true;
     chat.comments = [];
     chat.liveRuns = [];
+    chat.interactions = [];
+    chat.activity = [];
     resetIssueChatBootstrapsForTest();
     window.localStorage.clear();
     window.sessionStorage.clear();
@@ -307,9 +311,9 @@ describe("IssueDetail activity deduplication and sub-issue caching", () => {
               ref: url.searchParams.get("ids") ?? ISSUE_KEY,
               issue: BASE_ISSUE,
               recentComments: { comments: chat.comments, totalCount: chat.comments.length, hasEarlier: false, nextCursor: null },
-              recentActivity: ACTIVITY_EVENTS,
+              recentActivity: [...chat.activity, ...ACTIVITY_EVENTS],
               recentRuns: [],
-              interactions: [],
+              interactions: chat.interactions,
               attachments: [],
               liveRuns: chat.liveRuns,
               activeRun: chat.liveRuns[0] ?? null,
@@ -322,7 +326,7 @@ describe("IssueDetail activity deduplication and sub-issue caching", () => {
         return json(BASE_ISSUE);
       }
       if (pathname === `/api/issues/${ISSUE_KEY}/activity` || pathname === `/api/issues/${ISSUE_UUID}/activity`) {
-        return json(ACTIVITY_EVENTS);
+        return json([...chat.activity, ...ACTIVITY_EVENTS]);
       }
       if (pathname === `/api/companies/${COMPANY_ID}/agents`) {
         return json([AGENT]);
@@ -343,6 +347,7 @@ describe("IssueDetail activity deduplication and sub-issue caching", () => {
       if (pathname.endsWith("/comments")) {
         return json(chat.comments);
       }
+      if (pathname.endsWith("/interactions")) return json(chat.interactions);
       if (pathname.endsWith("/log")) return json({ runId: "run-2", store: "local_file", logRef: "log", content: "" });
       if (pathname.endsWith("/live-runs")) return json(chat.liveRuns);
       if (pathname.endsWith("/active-run")) return json(chat.liveRuns[0] ?? null);
@@ -352,7 +357,7 @@ describe("IssueDetail activity deduplication and sub-issue caching", () => {
       if (pathname.includes("/documents/")) {
         return json({ error: "Not found" }, 404);
       }
-      if (pathname.endsWith("/runs") || pathname.endsWith("/live-runs") || pathname.endsWith("/approvals") || pathname.endsWith("/attachments") || pathname.endsWith("/documents") || pathname.endsWith("/interactions") || pathname.endsWith("/work-products")) {
+      if (pathname.endsWith("/runs") || pathname.endsWith("/live-runs") || pathname.endsWith("/approvals") || pathname.endsWith("/attachments") || pathname.endsWith("/documents") || pathname.endsWith("/work-products")) {
         return json([]);
       }
       if (pathname.endsWith("/active-run")) {
@@ -572,4 +577,37 @@ describe("IssueDetail activity deduplication and sub-issue caching", () => {
     expect(text).toContain("Original request");
     expect(["Original request", "Agent reply"].sort((a, b) => text.indexOf(a) - text.indexOf(b))).toEqual(order);
   });
+
+  it.each([
+    { action: "issue.question_response_delivery_failed", targetRunId: null, failed: true },
+    { action: "issue.question_response_delivered", targetRunId: "run-2", failed: false },
+  ])("reports on the answer receipt whether $action", async ({ action, targetRunId, failed }) => {
+    // The page holds its first reveal for this lazy chunk, which is slow to transform.
+    await import("@/components/task-chat/TaskChatInteractionCard");
+    chat.interactions = [{
+      id: "question-1", companyId: COMPANY_ID, issueId: ISSUE_UUID, kind: "ask_user_questions", status: "answered",
+      continuationPolicy: "wake_assignee", createdByAgentId: AGENT.id, resolvedByUserId: "user-1",
+      createdAt: "2026-08-01T10:02:00.000Z", updatedAt: "2026-08-01T10:03:00.000Z", resolvedAt: "2026-08-01T10:03:00.000Z",
+      payload: { version: 1, questions: [{ id: "q1", prompt: "Ship it?", selectionMode: "single", options: [{ id: "yes", label: "Yes, ship" }] }] },
+      result: { version: 1, answers: [{ questionId: "q1", optionIds: ["yes"] }], summaryMarkdown: null },
+    }];
+    chat.activity = [{
+      id: "act-2", companyId: COMPANY_ID, actorType: "system", actorId: "question-response-delivery", action,
+      entityType: "issue", entityId: ISSUE_UUID, agentId: null, runId: targetRunId,
+      details: { interactionId: "question-1", targetRunId, deliveryMode: targetRunId ? "wake_fallback" : null },
+      createdAt: "2026-08-01T10:04:00.000Z",
+    }];
+    await act(async () => {
+      root.render(
+        <Providers client={client} initialEntry={`/ACME/issues/${ISSUE_KEY}`}>
+          <Routes><Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} /></Routes>
+        </Providers>,
+      );
+    });
+    await vi.waitFor(async () => {
+      await flushUi(1);
+      expect(container.querySelector('[data-testid="question-answer-receipt"]')).not.toBeNull();
+    }, { timeout: 10_000 });
+    expect(container.textContent?.includes("did not reach the agent")).toBe(failed);
+  }, 30_000);
 });

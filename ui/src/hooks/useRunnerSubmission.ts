@@ -70,7 +70,7 @@ export function useRunnerSubmission({
         new Date(run.createdAt).getTime() >= acknowledgedAt)
     )) : [];
   const settled = Boolean(submission && (
-    runId || startupBlocked ||
+    runId || startupBlocked || savedComment?.deliveryFailed ||
     (isTerminalIssueStatus(issueStatus) && submission.reopeningStatus !== issueStatus) ||
     (submission.agentId !== agentId && submission.previousAgentId !== agentId) ||
     (submission.issueId && submission.issueId !== issueId) ||

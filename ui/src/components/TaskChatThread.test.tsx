@@ -5826,6 +5826,28 @@ describe.each([true, false])("Unanswered question history (conversationMode=%s)"
     expect(container.textContent).not.toContain("Getting ready");
   });
 
+  it("ends the agent's row and says so when the saved answer never reaches the agent", async () => {
+    const question = { ...newer, continuationPolicy: "wake_assignee" } as IssueThreadInteraction;
+    const answered = { ...question, status: "answered", resolvedAt: new Date("2026-08-15T12:06:00Z"),
+      result: { version: 1, answers: [{ questionId: "new-question", optionIds: ["yes"] }], summaryMarkdown: null } } as IssueThreadInteraction;
+    const receipt = { id: "interaction-response:new", companyId: "company-1", issueId: "issue-1", authorType: "user" as const, authorAgentId: null,
+      authorUserId: "user-board", body: "Yes", presentation: null, metadata: null, consumedByRunId: null,
+      createdAt: new Date("2026-08-15T12:06:00Z"), updatedAt: new Date("2026-08-15T12:06:00Z") };
+    const show = (interaction: IssueThreadInteraction, comments: import("@/lib/issue-chat-messages").IssueChatComment[]) => render(<TaskChatThread {...props}
+      comments={comments} interactions={[interaction]} onSubmitInteractionAnswers={async () => {}}
+      issueAssigneeAgentId="agent-1" issueStatus="in_progress" />);
+    const row = () => container.querySelector('[data-testid="task-chat-live-transcript"]') !== null;
+    show(question, []);
+    await click("Yes");
+    await click("Submit answers");
+    show(answered, [receipt]);
+    expect(row()).toBe(true);
+    expect(container.textContent).not.toContain("did not reach the agent");
+    show(answered, [{ ...receipt, deliveryFailed: true }]);
+    expect(row()).toBe(false);
+    expect(container.textContent).toContain("did not reach the agent");
+  });
+
   it("does not show the agent's row when the answer could not be saved", async () => {
     render(<TaskChatThread {...props} comments={[]} interactions={[newer]} issueAssigneeAgentId="agent-1" issueStatus="in_progress"
       onSubmitInteractionAnswers={async () => { throw new Error("offline"); }} />);
