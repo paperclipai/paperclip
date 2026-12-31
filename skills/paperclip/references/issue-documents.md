@@ -86,7 +86,7 @@ them. Create one suggestion for each separate change:
 exact Markdown from the current revision and appear once; otherwise add `prefix`
 or `suffix`. To insert, send an empty `original` and the preceding text as `prefix`.
 
-## Formatting the editor understands
+## Document formatting
 
 Documents stay Markdown. Besides GitHub Flavored Markdown, the editor reads and
 writes the forms below. Keep them when you rewrite a document.
