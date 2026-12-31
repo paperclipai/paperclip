@@ -82,6 +82,19 @@ describe("shouldAutoCheckoutIssueForWake", () => {
     },
   );
 
+  it.each(["chat:slack", "chat:slack:recovery"])(
+    "leaves a review issue in review for a %s wake, so its reviewed chat binding is still checked",
+    source => {
+      expect(shouldAutoCheckoutIssueForWake({
+        contextSnapshot: { wakeReason: "issue_commented", source },
+        issueStatus: "in_review",
+        issueAssigneeAgentId: "agent-1",
+        isDependencyReady: true,
+        agentId: "agent-1",
+      })).toBe(false);
+    },
+  );
+
   it("leaves an idle review issue in review without an actionable wake", () => {
     expect(shouldAutoCheckoutIssueForWake({
       contextSnapshot: {},

@@ -834,6 +834,12 @@ export function filterZombieCoalesceTarget<
   return target && isZombieRun(target, tracked) ? null : target;
 }
 
+function isExternalChatWakeSource(source: unknown): boolean {
+  return CHAT_PROVIDERS.some(
+    (provider) => source === `chat:${provider}` || source === `chat:${provider}:recovery`,
+  );
+}
+
 export function shouldAutoCheckoutIssueForWake(input: {
   contextSnapshot: Record<string, unknown> | null | undefined;
   issueStatus: string | null;
@@ -853,7 +859,10 @@ export function shouldAutoCheckoutIssueForWake(input: {
   if (!wakeReason) return false;
 
   const issueStatus = readNonEmptyString(input.issueStatus);
+  // An external chat wake keeps the task in review: the run must first prove its
+  // reviewed chat binding, and that check only applies while in review.
   const startsWorkFromReview = issueStatus === "in_review" &&
+    !isExternalChatWakeSource(input.contextSnapshot?.source) &&
     (wakeReason === "issue_commented" || wakeReason === "issue_assigned") &&
     input.contextSnapshot?.reviewPathLost !== true;
   if (
@@ -3065,11 +3074,7 @@ export function heartbeatService(
       if (
         issueId &&
         ((issueContext?.status === "in_review" &&
-          CHAT_PROVIDERS.some(
-            (provider) =>
-              context.source === `chat:${provider}` ||
-              context.source === `chat:${provider}:recovery`,
-          )) ||
+          isExternalChatWakeSource(context.source)) ||
           (context.source === "issue.interaction.respond" &&
             context.externalChatContinuation === true &&
             context.interactionKind === "ask_user_questions" &&
