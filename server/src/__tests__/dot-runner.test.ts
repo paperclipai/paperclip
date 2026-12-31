@@ -3098,6 +3098,7 @@ describe("durable Dot Runner integration", () => {
   );
 
   it.each(["edit", "Stop", "inherited pause", "wrong owner", "old binding", "old boundary", "unstamped", "prior turn stopped",
+    "an unpromoted wait", "a promoted recovery action", "a different wait",
     "an earlier user Stop settles", "an earlier user Stop fails", "a later user Stop fails", "an unrelated failure"] as const)(
     "rechecks a waiting Duet board reset before claim after %s", async change => {
       const f = await fixture({ provider: "claude_duet" });
@@ -3131,6 +3132,16 @@ describe("durable Dot Runner integration", () => {
           await heartbeat.cancelRun(run!.id, "Stop", { suppressImmediateRecovery: true });
         } else if (change === "inherited pause") {
           await db.insert(issueTreeHolds).values({ companyId, rootIssueId: parent.id, mode: "pause" });
+        } else if (change === "an unpromoted wait" || change === "a promoted recovery action" || change === "a different wait") {
+          const wait = {
+            reason: change === "a different wait" ? "agent_paused" : "execution_recovery",
+            message: "Waiting for execution recovery. Your message is saved.",
+            ...(change === "a promoted recovery action" ? { recoveryActionId: randomUUID() } : {}),
+          };
+          await db.update(agentWakeupRequests).set({
+            reason: change === "an unpromoted wait" ? "issue_commented" : "issue_execution_promoted",
+            payload: sql`jsonb_set(${agentWakeupRequests.payload}, '{executionWait}', ${JSON.stringify(wait)}::jsonb)`,
+          }).where(eq(agentWakeupRequests.runId, run!.id));
         } else if (change === "wrong owner") {
           await db.update(agentWakeupRequests).set({ requestedByActorId: randomUUID() }).where(eq(agentWakeupRequests.runId, run!.id));
         } else if (change === "old binding") {
@@ -3155,7 +3166,8 @@ describe("durable Dot Runner integration", () => {
         } else {
           await db.update(issueComments).set({ metadata: null }).where(eq(issueComments.id, command.body.id));
         }
-        const superseded = ["old binding", "old boundary", "wrong owner", "prior turn stopped", "unstamped", "a later user Stop fails"].includes(change);
+        const superseded = ["old binding", "old boundary", "wrong owner", "prior turn stopped", "unstamped", "a later user Stop fails",
+          "an unpromoted wait", "a promoted recovery action", "a different wait"].includes(change);
         expect(await db.transaction(tx => lockDuetReset(tx as unknown as typeof db, run!, command.body.id, f.snapshot.bindingId)))
           .toBe(shouldApply ? "apply" : superseded ? "discard" : "retry");
         if (superseded) {
@@ -3191,22 +3203,27 @@ describe("durable Dot Runner integration", () => {
     try {
       const command = await send("/new");
       const queued = timing === "before" ? await send("What is six plus one?") : null;
+      const secondReset = queued ? await send("/new") : null;
+      const last = queued ? await send("What is eight plus one?") : null;
       expect(await service.getById(issueId)).toMatchObject({
         executionRunId: assignment.runId, conversationSessionGeneration: 0, conversationBoundaryCommentId: null,
       });
-      const report = await call("paperclip_duet_tool", {
-        assignmentId, requestId: randomUUID(), name: "paperclip_finish",
-        arguments: {
-          reportedWorkDisposition: "completed", summary: "Four.",
-          completionClaim: { contractRevision: work.completionContract.revision, objectiveSatisfied: true,
-            criteria: work.completionContract.criterionIds.map((criterionId: string) => ({ criterionId, status: "passed", evidenceRefs: [] })),
-            remainingWork: [] }, evidence: [], verification: [],
-        },
-      });
-      expect(report.status).toBe("completed");
-      await call("paperclip_duet_finish", { assignmentId, requestId: randomUUID(), result: report.result.completionReport });
-      await heartbeat.waitForRunExecutionDrain(assignment.runId, { timeoutMs: 8_000 });
-      await heartbeat.drainActiveRunExecutions();
+      const finish = async (runId: string, assignmentId: string, input: typeof work, summary: string) => {
+        const report = await call("paperclip_duet_tool", {
+          assignmentId, requestId: randomUUID(), name: "paperclip_finish",
+          arguments: {
+            reportedWorkDisposition: "completed", summary,
+            completionClaim: { contractRevision: input.completionContract.revision, objectiveSatisfied: true,
+              criteria: input.completionContract.criterionIds.map((criterionId: string) => ({ criterionId, status: "passed", evidenceRefs: [] })),
+              remainingWork: [] }, evidence: [], verification: [],
+          },
+        });
+        expect(report.status).toBe("completed");
+        await call("paperclip_duet_finish", { assignmentId, requestId: randomUUID(), result: report.result.completionReport });
+        await heartbeat.waitForRunExecutionDrain(runId, { timeoutMs: 8_000 });
+        await heartbeat.drainActiveRunExecutions();
+      };
+      await finish(assignment.runId, assignmentId, work, "Four.");
       expect(await service.getById(issueId)).toMatchObject({
         conversationSessionGeneration: 1, conversationBoundaryCommentId: command.body.id,
       });
@@ -3228,6 +3245,19 @@ describe("durable Dot Runner integration", () => {
       expect(offer.text).toContain("What is six plus one?");
       expect(offer.text).not.toContain("What is two plus two?");
       expect(offer.text).not.toContain("Four.");
+      if (secondReset && last) {
+        expect(offer.text).not.toContain("What is eight plus one?");
+        await call("paperclip_duet_accept", { assignmentId: newOffer.id, requestId: randomUUID() });
+        await finish(runId, newOffer.id, offer, "Seven.");
+        expect(await service.getById(issueId)).toMatchObject({
+          conversationSessionGeneration: 2, conversationBoundaryCommentId: secondReset.body.id,
+        });
+        const pending = await call("paperclip_duet_inbox", {});
+        expect(await heartbeat.getRun(pending.pendingPickup.runId)).toMatchObject({
+          status: "queued", startedAt: null, contextSnapshot: { wakeCommentId: last.body.id },
+        });
+        expect(await db.select().from(dotRunnerAssignments).where(eq(dotRunnerAssignments.agentId, f.agent.id))).toHaveLength(2);
+      }
     } finally { await close(); }
   }, 60_000);
 

@@ -114,7 +114,10 @@ export async function lockDuetReset(tx: Db, run: typeof runs.$inferSelect, comme
       currentChatResetCondition(issues.conversationSessionGeneration),
       typeof projectId === "string" ? eq(issues.projectId, projectId) : isNull(issues.projectId),
       sql`(${issues.executionRunId} is null or ${issues.executionRunId} = ${run.id}) and ${issues.checkoutRunId} is null
-        and ${wakes.payload} - '_paperclipWakeContext' - 'grokChatFollowUpRunId' = jsonb_build_object(
+        and (not (${wakes.payload} ? 'executionWait') or (
+          ${wakes.reason} = 'issue_execution_promoted' and ${wakes.payload}->'executionWait' = jsonb_build_object(
+            'reason', 'execution_recovery', 'message', 'Waiting for execution recovery. Your message is saved.')))
+        and ${wakes.payload} - '_paperclipWakeContext' - 'grokChatFollowUpRunId' - 'executionWait' = jsonb_build_object(
           'issueId', ${issues.id}, 'commentId', ${comments.id},
           'interactionOrigin', jsonb_build_object('actorType', 'user', 'actorId', ${issues.conversationUserId}))
         and ${comments.clientRequestId} is not null and ${comments.replyToCommentId} is null and ${comments.presentation} is null
