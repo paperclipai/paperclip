@@ -12,11 +12,11 @@ const GROUP_ARTIFACT_LIMIT = 100;
 
 const keyOf = (artifact: CompanyArtifact) => `${artifact.source}:${artifact.id}`;
 
-function TaskGroup({ companyId, group, kind, query, openTarget }: { companyId: string; group: CompanyArtifactGroup; kind: ArtifactKindFilter; query: string; openTarget: OpenTarget }) {
+function TaskGroup({ companyId, group, kind, query, projectId, agentId, openTarget }: { companyId: string; group: CompanyArtifactGroup; kind: ArtifactKindFilter; query: string; projectId?: string; agentId?: string; openTarget: OpenTarget }) {
   const [expanded, setExpanded] = useState(false);
   const children = useQuery({
-    queryKey: [...queryKeys.artifacts.list(companyId, kind, query, group.groupBy, group.issue.id), "list-group"],
-    queryFn: () => artifactsApi.list(companyId, { scope: "library", kind, q: query || undefined, groupBy: group.groupBy, groupIssueId: group.issue.id, limit: GROUP_ARTIFACT_LIMIT }),
+    queryKey: [...queryKeys.artifacts.list(companyId, kind, query, group.groupBy, group.issue.id, projectId, agentId), "list-group"],
+    queryFn: () => artifactsApi.list(companyId, { scope: "library", kind, q: query || undefined, projectId, agentId, groupBy: group.groupBy, groupIssueId: group.issue.id, limit: GROUP_ARTIFACT_LIMIT }),
     enabled: expanded,
   });
   const view = useQueryView(children);
@@ -50,6 +50,8 @@ export function ArtifactsListView({
   artifacts,
   kind,
   query,
+  projectId,
+  agentId,
   openTarget,
 }: {
   companyId: string;
@@ -57,6 +59,8 @@ export function ArtifactsListView({
   artifacts: CompanyArtifact[];
   kind: ArtifactKindFilter;
   query: string;
+  projectId?: string;
+  agentId?: string;
   openTarget: OpenTarget;
 }) {
   if (groups) {
@@ -66,7 +70,7 @@ export function ArtifactsListView({
         {groups.map((group) => {
           const only = group.count === 1 ? group.previewArtifacts[0] : undefined;
           if (only) return <ArtifactListRow key={group.id} subject={subjectFromCompanyArtifact(only)} {...openTarget(only, singles)} />;
-          return <TaskGroup key={group.id} companyId={companyId} group={group} kind={kind} query={query} openTarget={openTarget} />;
+          return <TaskGroup key={group.id} companyId={companyId} group={group} kind={kind} query={query} projectId={projectId} agentId={agentId} openTarget={openTarget} />;
         })}
       </ArtifactList>
     );

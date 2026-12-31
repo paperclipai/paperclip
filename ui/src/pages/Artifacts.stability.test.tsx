@@ -386,4 +386,73 @@ describe("Artifacts infinite query stability", () => {
     await flushReact();
     expect(setSearchParamsCalls.length).toBe(callsBeforeRepeat);
   });
+
+  it("lazily loads filter options on popover open and filters artifacts by project and agent", async () => {
+    v1Enabled = true;
+    const getSpy = vi.spyOn(api, "get").mockImplementation((path: string) => {
+      if (path === "/companies/company-1/projects") {
+        return Promise.resolve([{ id: "proj-1", name: "Alpha Project" }]);
+      }
+      if (path === "/companies/company-1/agents") {
+        return Promise.resolve([
+          { id: "agent-1", name: "Builder", status: "idle" },
+          { id: "agent-old", name: "Retired", status: "terminated" },
+        ]);
+      }
+      return Promise.resolve({
+        artifacts: [sampleArtifact("filtered-1")],
+        nextCursor: null,
+      });
+    });
+
+    await renderArtifacts();
+    // Cold load must not eagerly fetch projects or agents before the filter popover opens.
+    expect(getSpy).toHaveBeenCalledTimes(1);
+    expect(getSpy.mock.calls[0]![0]).toBe("/companies/company-1/artifacts?scope=library&limit=30");
+
+    const filterTrigger = container.querySelector<HTMLButtonElement>("[data-artifacts-filter]");
+    expect(filterTrigger).not.toBeNull();
+    await act(async () => {
+      filterTrigger!.click();
+    });
+    await flushReact();
+
+    expect(getSpy.mock.calls.map((call) => call[0])).toContain("/companies/company-1/projects");
+    expect(getSpy.mock.calls.map((call) => call[0])).toContain("/companies/company-1/agents");
+    expect(document.body.querySelector('button[role="checkbox"][aria-label="Retired"]')).toBeNull();
+
+    const projectCheckbox = document.body.querySelector<HTMLButtonElement>('button[role="checkbox"][aria-label="Alpha Project"]');
+    expect(projectCheckbox).not.toBeNull();
+    await act(async () => {
+      projectCheckbox!.click();
+    });
+    await flushReact();
+
+    expect(getSpy.mock.calls.at(-1)![0]).toBe(
+      "/companies/company-1/artifacts?scope=library&projectId=proj-1&limit=30",
+    );
+
+    const agentCheckbox = document.body.querySelector<HTMLButtonElement>('button[role="checkbox"][aria-label="Builder"]');
+    expect(agentCheckbox).not.toBeNull();
+    await act(async () => {
+      agentCheckbox!.click();
+    });
+    await flushReact();
+
+    expect(getSpy.mock.calls.at(-1)![0]).toBe(
+      "/companies/company-1/artifacts?scope=library&projectId=proj-1&agentId=agent-1&limit=30",
+    );
+    expect(filterTrigger!.getAttribute("aria-label")).toBe("Filter artifacts (2)");
+
+    const clearButton = Array.from(document.body.querySelectorAll<HTMLButtonElement>("button")).find(
+      (button) => button.textContent?.trim() === "Clear",
+    );
+    expect(clearButton).toBeTruthy();
+    await act(async () => {
+      clearButton!.click();
+    });
+    await flushReact();
+
+    expect(filterTrigger!.dataset.active).toBe("false");
+  });
 });

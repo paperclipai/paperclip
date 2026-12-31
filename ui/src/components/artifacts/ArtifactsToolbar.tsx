@@ -1,6 +1,7 @@
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { Check, Grid3x3, Layers, LayoutGrid, List, type LucideIcon } from "lucide-react";
 import type { ArtifactGroupBy, ArtifactKindFilter } from "@/api/artifacts";
+import { FilterGroup, FilterRow, ToolbarFilterPopover } from "@/components/CollectionFilterOptions";
 import { TabFilters, type TabSize } from "@/components/TabBar";
 import { Button } from "@/components/ui/button";
 import { ToolbarSearch } from "@/components/ToolbarSearch";
@@ -54,6 +55,23 @@ export function ArtifactLayoutToggle({ layout, onLayoutChange }: { layout: Artif
   );
 }
 
+export interface ArtifactsFilterOption {
+  id: string;
+  name: string;
+}
+
+export interface ArtifactsFilterConfig {
+  projectId?: string;
+  onProjectIdChange: (value: string | undefined) => void;
+  agentId?: string;
+  onAgentIdChange: (value: string | undefined) => void;
+  projects: ArtifactsFilterOption[];
+  agents: ArtifactsFilterOption[];
+  loadingOptions?: boolean;
+  onClear: () => void;
+  onOpenChange?: (open: boolean) => void;
+}
+
 export interface ArtifactsToolbarProps {
   query: string;
   onQueryChange: (value: string) => void;
@@ -64,15 +82,90 @@ export interface ArtifactsToolbarProps {
   /** Replaces the kind filter row (Artifacts V1 shows its own view tabs). */
   filters?: ReactNode;
   viewControls?: ReactNode;
+  filterPopover?: ArtifactsFilterConfig;
+}
+
+function ArtifactsFilterPopover({
+  projectId,
+  onProjectIdChange,
+  agentId,
+  onAgentIdChange,
+  projects,
+  agents,
+  loadingOptions,
+  onClear,
+  onOpenChange,
+}: ArtifactsFilterConfig) {
+  const [projectQuery, setProjectQuery] = useState("");
+  const [agentQuery, setAgentQuery] = useState("");
+  const activeCount = (projectId ? 1 : 0) + (agentId ? 1 : 0);
+  const visibleProjects = projects.filter((option) => option.name.toLowerCase().includes(projectQuery.toLowerCase()));
+  const visibleAgents = agents.filter((option) => option.name.toLowerCase().includes(agentQuery.toLowerCase()));
+
+  return (
+    <ToolbarFilterPopover
+      activeCount={activeCount}
+      onClear={onClear}
+      onOpenChange={onOpenChange}
+      label="Filter artifacts"
+      contentLabel="Filter artifacts"
+      contentClassName="task-filters-popover artifacts-filters-popover"
+      triggerDataAttr="data-artifacts-filter"
+    >
+      <div className="task-filters-grid">
+        <FilterGroup
+          title="Project"
+          optionsKey="projects"
+          searchLabel={projects.length > 6 ? "projects" : undefined}
+          query={projectQuery}
+          onQueryChange={setProjectQuery}
+        >
+          {visibleProjects.map((project) => (
+            <FilterRow
+              key={project.id}
+              label={project.name}
+              checked={projectId === project.id}
+              onToggle={() => onProjectIdChange(projectId === project.id ? undefined : project.id)}
+            />
+          ))}
+          {!visibleProjects.length ? (
+            <p className="text-xs text-muted-foreground">{loadingOptions ? "Loading projects…" : "No projects"}</p>
+          ) : null}
+        </FilterGroup>
+        <FilterGroup
+          title="Agent"
+          optionsKey="agents"
+          searchLabel={agents.length > 6 ? "agents" : undefined}
+          query={agentQuery}
+          onQueryChange={setAgentQuery}
+        >
+          {visibleAgents.map((agent) => (
+            <FilterRow
+              key={agent.id}
+              label={agent.name}
+              checked={agentId === agent.id}
+              onToggle={() => onAgentIdChange(agentId === agent.id ? undefined : agent.id)}
+            />
+          ))}
+          {!visibleAgents.length ? (
+            <p className="text-xs text-muted-foreground">{loadingOptions ? "Loading agents…" : "No agents"}</p>
+          ) : null}
+        </FilterGroup>
+      </div>
+    </ToolbarFilterPopover>
+  );
 }
 
 /** Shared shipped Artifacts controls. Canonical proposal: Components / Toolbars / Artifacts. */
-export function ArtifactsToolbar({ query: draftQuery, onQueryChange: setDraftQuery, groupBy, onGroupByChange: selectGroupBy, kind, onKindChange: selectKind, filters, viewControls }: ArtifactsToolbarProps) {
+export function ArtifactsToolbar({ query: draftQuery, onQueryChange: setDraftQuery, groupBy, onGroupByChange: selectGroupBy, kind, onKindChange: selectKind, filters, viewControls, filterPopover }: ArtifactsToolbarProps) {
   const grouping = groupBy !== "none";
   return (
-    <div data-canonical-toolbar="artifacts" role="toolbar" aria-label="Library controls" className="flex flex-col items-start gap-4">
-      <div className="design-toolbar-controls flex w-full flex-wrap items-center gap-4">
+    <div data-canonical-toolbar="artifacts" role="toolbar" aria-label="Library controls">
+      {filters ?? <ArtifactKindFilters kind={kind} onKindChange={selectKind} size="standard" />}
+      <div className="design-toolbar-controls">
         <ToolbarSearch expandable query={draftQuery} onQueryChange={setDraftQuery} label="Search library" placeholder="Search library…" clearLabel="Clear library search" />
+
+        {filterPopover ? <ArtifactsFilterPopover {...filterPopover} /> : null}
 
         {viewControls ?? <DropdownMenu>
           <DropdownMenuTrigger asChild>
@@ -107,7 +200,6 @@ export function ArtifactsToolbar({ query: draftQuery, onQueryChange: setDraftQue
           </DropdownMenuContent>
         </DropdownMenu>}
       </div>
-      {filters ?? <ArtifactKindFilters kind={kind} onKindChange={selectKind} size="standard" />}
     </div>
   );
 }
