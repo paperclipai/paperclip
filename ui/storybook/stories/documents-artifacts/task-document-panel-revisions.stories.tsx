@@ -113,6 +113,7 @@ const meta = {
     return prepareFixtureApi([
       {
         path: `/api/issues/${issue.id}/documents/${doc.key}`,
+        method: "GET",
         read: () => doc,
       },
       {

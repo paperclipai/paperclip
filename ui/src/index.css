@@ -268,6 +268,7 @@
   --muted-foreground: oklch(0.556 0 0);
   --accent: oklch(0.97 0 0);
   --accent-foreground: oklch(0.205 0 0);
+  --inline-code-bg: color-mix(in oklab, var(--accent) 60%, transparent);
   --destructive: oklch(0.577 0.245 27.325);
   --destructive-foreground: oklch(0.985 0 0);
   --border: oklch(0.922 0 0);
@@ -911,6 +912,7 @@
   --muted-foreground: oklch(0.708 0 0);
   --accent: oklch(0.269 0 0);
   --accent-foreground: oklch(0.985 0 0);
+  --inline-code-bg: #ffffff0f;
   --destructive: oklch(0.637 0.237 25.331); /* Gallery feedback round 1: user preferred master's original dark destructive red over the preset's softer 0.704 0.191 22.216. */
   --destructive-foreground: oklch(0.985 0 0);
   --border: oklch(1 0 0 / 10%);
@@ -3620,7 +3622,7 @@ a.paperclip-mention-chip[data-mention-kind="skill"]::before {
 }
 
 .paperclip-document-editor-content :not(pre) > code {
-  background-color: color-mix(in oklab, var(--accent) 60%, transparent);
+  background-color: var(--inline-code-bg);
   padding: 0.15em 0.35em;
   border-radius: 3px;
   font-weight: var(--font-weight-medium);
@@ -3630,10 +3632,6 @@ a.paperclip-mention-chip[data-mention-kind="skill"]::before {
   background: none;
   padding: 0;
   font-size: inherit;
-}
-
-.dark .paperclip-document-editor-content :not(pre) > code {
-  background-color: #ffffff0f;
 }
 
 .paperclip-document-editor-content > :first-child {
@@ -3817,14 +3815,10 @@ a.paperclip-mention-chip[data-mention-kind="skill"]::before {
 
 /* Inline code background (not inside a code block) */
 .prose :not(pre) > code {
-  background-color: color-mix(in oklab, var(--accent) 60%, transparent);
+  background-color: var(--inline-code-bg);
   padding: 0.15em 0.35em;
   border-radius: 3px;
   font-weight: var(--font-weight-medium);
-}
-
-.dark .prose :not(pre) > code {
-  background-color: #ffffff0f;
 }
 
 .paperclip-markdown.paperclip-markdown-on-accent :not(pre) > code {

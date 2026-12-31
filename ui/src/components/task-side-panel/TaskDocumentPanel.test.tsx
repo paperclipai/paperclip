@@ -133,6 +133,7 @@ describe("TaskDocumentPanel", () => {
 
   beforeEach(() => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    window.localStorage.clear();
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
@@ -521,5 +522,145 @@ describe("TaskDocumentPanel", () => {
     await flushTicks();
 
     expect(viewport.scrollTop).toBe(140);
+  });
+
+  it("persists dirty edits on unmount and restores them if the background save failed", async () => {
+    mockIssuesApi.upsertDocument.mockRejectedValueOnce(new Error("Offline"));
+    renderPanel();
+    await flushTicks();
+
+    await openModeMenu();
+    const editingOption = document.body.querySelector('[data-testid="document-mode-option-editing"]') as HTMLElement;
+    await act(async () => {
+      editingOption.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await flushTicks();
+
+    const editor = container.querySelector('[data-testid="doc-editor"]') as HTMLTextAreaElement;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+      setter?.call(editor, "Draft before tab switch");
+      editor.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flushTicks();
+
+    // Unmount immediately (simulating switching away from the document tab before 1.2s debounce)
+    await act(async () => {
+      root.unmount();
+    });
+    await flushTicks();
+
+    expect(mockIssuesApi.upsertDocument).toHaveBeenCalledWith("issue-1", "teams-design-v1", {
+      title: rev2.title,
+      format: "markdown",
+      body: "Draft before tab switch",
+      baseRevisionId: "rev-2",
+    });
+
+    // Remount and enter Editing: draft is recovered from localStorage
+    root = createRoot(container);
+    renderPanel();
+    await flushTicks();
+
+    await openModeMenu();
+    const editingAgain = document.body.querySelector('[data-testid="document-mode-option-editing"]') as HTMLElement;
+    await act(async () => {
+      editingAgain.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await flushTicks();
+
+    const recoveredEditor = container.querySelector('[data-testid="doc-editor"]') as HTMLTextAreaElement;
+    expect(recoveredEditor.value).toBe("Draft before tab switch");
+  });
+
+  it("keeps the user in Editing mode when switching to Viewing with an unresolved conflict", async () => {
+    const remoteDoc: IssueDocument = {
+      ...currentDoc,
+      body: "Remote v3 content",
+      latestRevisionId: "rev-remote-3",
+      latestRevisionNumber: 3,
+    };
+    mockIssuesApi.upsertDocument.mockRejectedValueOnce(new ApiError("Document changed", 409, null));
+    mockIssuesApi.getDocument.mockResolvedValueOnce(currentDoc).mockResolvedValueOnce(remoteDoc);
+
+    renderPanel();
+    await flushTicks();
+
+    await openModeMenu();
+    await act(async () => {
+      (document.body.querySelector('[data-testid="document-mode-option-editing"]') as HTMLElement).dispatchEvent(
+        new MouseEvent("click", { bubbles: true }),
+      );
+    });
+    await flushTicks();
+
+    const editor = container.querySelector('[data-testid="doc-editor"]') as HTMLTextAreaElement;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+      setter?.call(editor, "Conflicted draft");
+      editor.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flushTicks();
+
+    await act(async () => {
+      (container.querySelector('[data-testid="document-save-button"]') as HTMLButtonElement).click();
+    });
+    await flushTicks();
+
+    expect(container.querySelector('[data-testid="document-edit-conflict-banner"]')).toBeTruthy();
+
+    // Attempting to switch to Viewing must not discard the conflicted draft
+    await openModeMenu();
+    await act(async () => {
+      (document.body.querySelector('[data-testid="document-mode-option-viewing"]') as HTMLElement).dispatchEvent(
+        new MouseEvent("click", { bubbles: true }),
+      );
+    });
+    await flushTicks();
+
+    expect(container.querySelector('[data-testid="document-mode-trigger"]')?.getAttribute("data-mode")).toBe("editing");
+    expect((container.querySelector('[data-testid="doc-editor"]') as HTMLTextAreaElement)?.value).toBe("Conflicted draft");
+    expect(container.querySelector('[data-testid="document-edit-conflict-banner"]')).toBeTruthy();
+  });
+
+  it("shows lock error without offering Overwrite when a 409 save encounters a locked document", async () => {
+    const lockedDoc: IssueDocument = {
+      ...currentDoc,
+      lockedAt: new Date("2026-12-23T17:10:00.000Z"),
+    };
+    mockIssuesApi.upsertDocument.mockRejectedValueOnce(new ApiError("Document is locked", 409, null));
+    mockIssuesApi.getDocument.mockResolvedValueOnce(currentDoc).mockResolvedValueOnce(lockedDoc);
+
+    renderPanel();
+    await flushTicks();
+
+    await openModeMenu();
+    await act(async () => {
+      (document.body.querySelector('[data-testid="document-mode-option-editing"]') as HTMLElement).dispatchEvent(
+        new MouseEvent("click", { bubbles: true }),
+      );
+    });
+    await flushTicks();
+
+    const editor = container.querySelector('[data-testid="doc-editor"]') as HTMLTextAreaElement;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+      setter?.call(editor, "Draft while locked");
+      editor.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flushTicks();
+
+    await act(async () => {
+      (container.querySelector('[data-testid="document-save-button"]') as HTMLButtonElement).click();
+    });
+    await flushTicks();
+
+    expect(container.querySelector('[data-testid="document-edit-conflict-banner"]')).toBeNull();
+    expect(container.querySelector('[data-testid="document-edit-error-banner"]')?.textContent).toContain(
+      "Document is locked",
+    );
+    expect((container.querySelector('[data-testid="doc-editor"]') as HTMLTextAreaElement)?.value).toBe(
+      "Draft while locked",
+    );
   });
 });

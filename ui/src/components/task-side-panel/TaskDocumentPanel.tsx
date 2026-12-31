@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { DocumentRevision, ExactDocumentRevision, IssueDocument } from "@paperclipai/shared";
 import { ArrowUpRight, FileQuestion, Loader2 } from "lucide-react";
@@ -7,7 +7,7 @@ import { ApiError } from "@/api/client";
 import { describeError } from "@/api/errors";
 import { issuesApi } from "@/api/issues";
 import { DocumentDiffModal } from "@/components/DocumentDiffModal";
-import { DocumentModePicker, type DocumentTabMode } from "@/components/DocumentModePicker";
+import { DocumentModePicker } from "@/components/DocumentModePicker";
 import {
   DocumentHistoricalPreviewBanner,
   DocumentRevisionPicker,
@@ -15,10 +15,7 @@ import {
 } from "@/components/DocumentRevisionControls";
 import { DocumentAnnotationsCountChip, IssueDocumentAnnotations } from "@/components/IssueDocumentAnnotations";
 import { DocumentMarkdownBody } from "@/components/DocumentMarkdownBody";
-import {
-  LazyMarkdownEditor,
-  loadMarkdownEditor,
-} from "@/components/LazyMarkdownEditor";
+import { LazyMarkdownEditor, loadMarkdownEditor } from "@/components/LazyMarkdownEditor";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
 import { TaskPanelPeekContext } from "@/context/TaskPanelPeekContext";
@@ -28,26 +25,7 @@ import { createIssueDetailPath } from "@/lib/issueDetailBreadcrumb";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link, useLocation } from "@/lib/router";
 import { uiStyle } from "@/lib/ui-refresh";
-
-const AUTOSAVE_DEBOUNCE_MS = 1200;
-
-function findScrollContainer(element: HTMLElement | null): HTMLElement | null {
-  if (!element) return null;
-  const sidePanelViewport = element.closest<HTMLElement>('[data-side-panel-content-viewport="true"]');
-  if (sidePanelViewport) return sidePanelViewport;
-  let current = element.parentElement;
-  while (current) {
-    const style = window.getComputedStyle(current);
-    if (
-      (style.overflowY === "auto" || style.overflowY === "scroll")
-      && current.scrollHeight > current.clientHeight
-    ) {
-      return current;
-    }
-    current = current.parentElement;
-  }
-  return null;
-}
+import { useDocumentTabEditor } from "./useDocumentTabEditor";
 
 type HeadingNode = { type: string; value?: string; children?: HeadingNode[] };
 
@@ -136,44 +114,13 @@ export function TaskDocumentPanel({
   const [diffModalOpen, setDiffModalOpen] = useState(false);
   const [restoreError, setRestoreError] = useState<string | null>(null);
   const [selection, setSelection] = useState<RevisionSelection>({ mode: "initial" });
-  const [mode, setMode] = useState<DocumentTabMode>("viewing");
-  const [draftBody, setDraftBody] = useState("");
-  const [draftBaseRevisionId, setDraftBaseRevisionId] = useState<string | null>(null);
-  const [saveStatus, setSaveStatus] = useState<"idle" | "saving" | "saved" | "error">("idle");
-  const [saveError, setSaveError] = useState<string | null>(null);
-  const [conflictDoc, setConflictDoc] = useState<IssueDocument | null>(null);
-  const articleRef = useRef<HTMLElement>(null);
-  const savedScrollRef = useRef<{ container: HTMLElement; top: number; left: number } | null>(null);
-  const lastSyncedServerBodyRef = useRef<string | null>(null);
-  const draftBodyRef = useRef(draftBody);
-  draftBodyRef.current = draftBody;
-  const draftBaseRevisionIdRef = useRef(draftBaseRevisionId);
-  draftBaseRevisionIdRef.current = draftBaseRevisionId;
-  const autosaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const activeTargetRef = useRef({ issueId, documentKey });
   activeTargetRef.current = { issueId, documentKey };
 
-  const clearAutosaveTimer = useCallback(() => {
-    if (autosaveTimerRef.current) {
-      clearTimeout(autosaveTimerRef.current);
-      autosaveTimerRef.current = null;
-    }
-  }, []);
-
   useEffect(() => {
-    clearAutosaveTimer();
     setSelection({ mode: "initial" });
     setRestoreError(null);
-    setMode("viewing");
-    setDraftBody("");
-    setDraftBaseRevisionId(null);
-    setSaveStatus("idle");
-    setSaveError(null);
-    setConflictDoc(null);
-    lastSyncedServerBodyRef.current = null;
-  }, [clearAutosaveTimer, issueId, documentKey, revisionId, revisionNumber]);
-
-  useEffect(() => clearAutosaveTimer, [clearAutosaveTimer]);
+  }, [issueId, documentKey, revisionId, revisionNumber]);
 
   const currentDocQuery = useQuery<IssueDocument | null>({
     queryKey: [
@@ -267,55 +214,6 @@ export function TaskDocumentPanel({
     },
   });
 
-  const saveMutation = useMutation({
-    mutationFn: (vars: {
-      targetIssueId: string;
-      targetDocumentKey: string;
-      targetCompanyId?: string;
-      targetDocumentIssueId?: string;
-      title: string | null;
-      format: IssueDocument["format"];
-      body: string;
-      baseRevisionId: string | null;
-    }) =>
-      issuesApi.upsertDocument(vars.targetIssueId, vars.targetDocumentKey, {
-        title: vars.title,
-        format: vars.format,
-        body: vars.body,
-        baseRevisionId: vars.baseRevisionId,
-      }),
-    onSuccess: (saved, vars) => {
-      queryClient.setQueryData<IssueDocument | null>(
-        [
-          ...queryKeys.issues.documents(vars.targetIssueId),
-          vars.targetDocumentKey,
-          ...(vars.targetDocumentIssueId && vars.targetCompanyId ? ["company", vars.targetCompanyId] : []),
-        ],
-        saved,
-      );
-      void queryClient.invalidateQueries({ queryKey: queryKeys.issues.documents(vars.targetIssueId) });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.issues.detail(vars.targetIssueId) });
-      void queryClient.invalidateQueries({
-        queryKey: queryKeys.issues.documentRevisions(vars.targetIssueId, vars.targetDocumentKey),
-      });
-      if (
-        activeTargetRef.current.issueId === vars.targetIssueId &&
-        activeTargetRef.current.documentKey === vars.targetDocumentKey
-      ) {
-        setDraftBaseRevisionId(saved.latestRevisionId);
-        lastSyncedServerBodyRef.current = saved.body;
-        if (draftBodyRef.current === vars.body) {
-          setDraftBody(saved.body);
-          setSaveStatus("saved");
-        } else {
-          setSaveStatus("idle");
-        }
-        setSaveError(null);
-        setConflictDoc(null);
-      }
-    },
-  });
-
   const currentView = useQueryView(currentDocQuery);
   const pinnedView = useQueryView(pinnedRevisionQuery);
   const revisionsView = useQueryView(revisionsQuery);
@@ -360,172 +258,17 @@ export function TaskDocumentPanel({
   }, [currentDoc, revisionState, selectedHistoricalRevision]);
 
   const isHistoricalPreview = Boolean(selectedHistoricalRevision);
-  const isDirty = mode === "editing" && currentDoc !== null && draftBody !== currentDoc.body;
+  const editor = useDocumentTabEditor({
+    companyId,
+    issueId,
+    documentKey,
+    documentIssueId,
+    revisionId,
+    revisionNumber,
+    currentDoc,
+    isHistoricalPreview,
+  });
 
-  // Keep a clean editing draft synced if the server document updates remotely.
-  useEffect(() => {
-    if (mode !== "editing" || !currentDoc) return;
-    if (
-      lastSyncedServerBodyRef.current !== null &&
-      draftBodyRef.current === lastSyncedServerBodyRef.current &&
-      currentDoc.body !== lastSyncedServerBodyRef.current
-    ) {
-      setDraftBody(currentDoc.body);
-      setDraftBaseRevisionId(currentDoc.latestRevisionId);
-      lastSyncedServerBodyRef.current = currentDoc.body;
-    }
-  }, [currentDoc, mode]);
-
-  // If the document becomes locked or switches to historical preview, leave Editing mode.
-  useEffect(() => {
-    if (mode === "editing" && (isHistoricalPreview || Boolean(currentDoc?.lockedAt))) {
-      clearAutosaveTimer();
-      setMode("viewing");
-    }
-  }, [clearAutosaveTimer, currentDoc?.lockedAt, isHistoricalPreview, mode]);
-
-  const captureScrollPosition = useCallback(() => {
-    const container = findScrollContainer(articleRef.current);
-    if (!container) {
-      savedScrollRef.current = null;
-      return;
-    }
-    savedScrollRef.current = {
-      container,
-      top: container.scrollTop,
-      left: container.scrollLeft,
-    };
-  }, []);
-
-  useLayoutEffect(() => {
-    const saved = savedScrollRef.current;
-    if (!saved) return;
-    saved.container.scrollTop = saved.top;
-    saved.container.scrollLeft = saved.left;
-    const rafId = window.requestAnimationFrame(() => {
-      saved.container.scrollTop = saved.top;
-      saved.container.scrollLeft = saved.left;
-      savedScrollRef.current = null;
-    });
-    return () => window.cancelAnimationFrame(rafId);
-  }, [mode]);
-
-  const saveDraft = useCallback(
-    async (options?: { overrideBaseRevisionId?: string | null }): Promise<boolean> => {
-      if (!currentDoc || saveMutation.isPending) return false;
-      clearAutosaveTimer();
-      const bodyToSave = draftBodyRef.current;
-      if (bodyToSave === currentDoc.body && !options?.overrideBaseRevisionId) {
-        setSaveError(null);
-        setConflictDoc(null);
-        return true;
-      }
-      setSaveStatus("saving");
-      setSaveError(null);
-      try {
-        await saveMutation.mutateAsync({
-          targetIssueId: issueId,
-          targetDocumentKey: documentKey,
-          targetCompanyId: companyId,
-          targetDocumentIssueId: documentIssueId,
-          title: currentDoc.title ?? null,
-          format: currentDoc.format || "markdown",
-          body: bodyToSave,
-          baseRevisionId: options?.overrideBaseRevisionId ?? draftBaseRevisionIdRef.current ?? currentDoc.latestRevisionId,
-        });
-        return true;
-      } catch (error) {
-        if (
-          activeTargetRef.current.issueId !== issueId ||
-          activeTargetRef.current.documentKey !== documentKey
-        ) {
-          return false;
-        }
-        if (error instanceof ApiError && error.status === 423) {
-          setSaveStatus("error");
-          setSaveError("Document is locked. Unlock it before editing.");
-          void queryClient.invalidateQueries({ queryKey: queryKeys.issues.documents(issueId) });
-          return false;
-        }
-        if (error instanceof ApiError && error.status === 409) {
-          try {
-            const latest = await issuesApi.getDocument(issueId, documentKey);
-            if (latest.body === bodyToSave) {
-              queryClient.setQueryData<IssueDocument | null>(
-                [
-                  ...queryKeys.issues.documents(issueId),
-                  documentKey,
-                  ...(documentIssueId && companyId ? ["company", companyId] : []),
-                ],
-                latest,
-              );
-              setDraftBaseRevisionId(latest.latestRevisionId);
-              lastSyncedServerBodyRef.current = latest.body;
-              setSaveStatus("saved");
-              setSaveError(null);
-              setConflictDoc(null);
-              return true;
-            }
-            setConflictDoc(latest);
-            setSaveStatus("error");
-            setSaveError(null);
-            return false;
-          } catch {
-            setSaveStatus("error");
-            setSaveError("Document changed elsewhere and the latest version could not be loaded.");
-            return false;
-          }
-        }
-        setSaveStatus("error");
-        setSaveError(describeError(error, { action: "save the document" }).body);
-        return false;
-      }
-    },
-    [clearAutosaveTimer, companyId, currentDoc, documentIssueId, documentKey, issueId, queryClient, saveMutation],
-  );
-
-  // Debounced autosave while editing.
-  useEffect(() => {
-    if (mode !== "editing" || !isDirty || conflictDoc || saveMutation.isPending) {
-      return;
-    }
-    clearAutosaveTimer();
-    autosaveTimerRef.current = setTimeout(() => {
-      autosaveTimerRef.current = null;
-      void saveDraft();
-    }, AUTOSAVE_DEBOUNCE_MS);
-    return clearAutosaveTimer;
-  }, [clearAutosaveTimer, conflictDoc, draftBody, isDirty, mode, saveDraft, saveMutation.isPending]);
-
-  const handleModeChange = useCallback(
-    async (nextMode: DocumentTabMode) => {
-      if (nextMode === mode || !currentDoc) return;
-      if (nextMode === "editing") {
-        if (isHistoricalPreview || currentDoc.lockedAt) return;
-        captureScrollPosition();
-        setDraftBody(currentDoc.body);
-        setDraftBaseRevisionId(currentDoc.latestRevisionId);
-        lastSyncedServerBodyRef.current = currentDoc.body;
-        setSaveStatus("idle");
-        setSaveError(null);
-        setConflictDoc(null);
-        setMode("editing");
-        return;
-      }
-      // Switching to Viewing: flush any unsaved edits first.
-      clearAutosaveTimer();
-      if (isDirty && !conflictDoc) {
-        const saved = await saveDraft();
-        if (!saved) return;
-      }
-      captureScrollPosition();
-      setSaveStatus("idle");
-      setSaveError(null);
-      setConflictDoc(null);
-      setMode("viewing");
-    },
-    [captureScrollPosition, clearAutosaveTimer, conflictDoc, currentDoc, isDirty, isHistoricalPreview, mode, saveDraft],
-  );
   const effectiveRevisionId = selectedHistoricalRevision?.id
     ?? (selection.mode === "initial" && revisionId && pinnedRevisionQuery.data ? pinnedRevisionQuery.data.id : undefined);
   const title = displayedDocument ? documentDisplayTitle(displayedDocument) : "";
@@ -636,13 +379,13 @@ export function TaskDocumentPanel({
 
   return (
     <article
-      ref={articleRef}
+      ref={editor.articleRef}
       className="space-y-4"
-      data-document-mode={mode}
+      data-document-mode={editor.mode}
       onKeyDown={(event) => {
-        if (mode === "editing" && (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
+        if (editor.mode === "editing" && (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
           event.preventDefault();
-          void saveDraft();
+          void editor.saveDraft();
         }
       }}
     >
@@ -665,9 +408,9 @@ export function TaskDocumentPanel({
               if (isCurrentRevision) {
                 setSelection({ mode: "latest" });
               } else {
-                clearAutosaveTimer();
-                setMode("viewing");
-                setSelection({ mode: "revision", revisionId: revision.id });
+                void editor.exitEditingMode(() => {
+                  setSelection({ mode: "revision", revisionId: revision.id });
+                });
               }
             }}
             onOpenDiff={() => setDiffModalOpen(true)}
@@ -687,47 +430,47 @@ export function TaskDocumentPanel({
             <span>· Earlier revision</span>
           ) : null}
           <div className="ml-auto flex items-center gap-1.5">
-            {mode === "editing" ? (
-              saveStatus === "saving" ? (
+            {editor.mode === "editing" ? (
+              editor.saveStatus === "saving" ? (
                 <span data-testid="document-save-status" className="text-xs text-muted-foreground">
                   Saving…
                 </span>
-              ) : conflictDoc ? (
+              ) : editor.conflictDoc ? (
                 <span
                   data-testid="document-save-status"
                   className={uiStyle("text-xs text-amber-700 dark:text-amber-300", "text-xs text-warning")}
                 >
                   Conflict
                 </span>
-              ) : isDirty ? (
+              ) : editor.isDirty ? (
                 <Button
                   type="button"
                   size="sm"
                   variant="outline"
                   data-testid="document-save-button"
                   className="h-6 px-2 py-0 text-xs"
-                  onClick={() => void saveDraft()}
+                  onClick={() => void editor.saveDraft()}
                 >
                   Save
                 </Button>
-              ) : saveStatus === "saved" ? (
+              ) : editor.saveStatus === "saved" ? (
                 <span data-testid="document-save-status" className="text-xs text-muted-foreground">
                   Saved
                 </span>
               ) : null
             ) : null}
             <DocumentModePicker
-              mode={mode}
-              onModeChange={(nextMode) => void handleModeChange(nextMode)}
+              mode={editor.mode}
+              onModeChange={(nextMode) => void editor.handleModeChange(nextMode)}
               canEdit={canEdit}
               editDisabledReason={editDisabledReason}
-              disabled={saveMutation.isPending}
+              disabled={editor.isSaving}
               onPreloadEditor={() => void loadMarkdownEditor()}
             />
           </div>
         </div>
       </header>
-      {conflictDoc && mode === "editing" ? (
+      {editor.conflictDoc && editor.mode === "editing" ? (
         <div
           data-testid="document-edit-conflict-banner"
           className={`rounded-md border px-3 py-3 ${uiStyle(
@@ -741,7 +484,7 @@ export function TaskDocumentPanel({
                 Document changed elsewhere
               </p>
               <p className="text-xs text-muted-foreground">
-                {`Revision ${conflictDoc.latestRevisionNumber} was saved while you were editing. Autosave is paused.`}
+                {`Revision ${editor.conflictDoc.latestRevisionNumber} was saved while you were editing. Autosave is paused.`}
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -749,51 +492,36 @@ export function TaskDocumentPanel({
                 type="button"
                 variant="outline"
                 size="sm"
-                onClick={() => {
-                  queryClient.setQueryData<IssueDocument | null>(
-                    [
-                      ...queryKeys.issues.documents(issueId),
-                      documentKey,
-                      ...(documentIssueId && companyId ? ["company", companyId] : []),
-                    ],
-                    conflictDoc,
-                  );
-                  setDraftBody(conflictDoc.body);
-                  setDraftBaseRevisionId(conflictDoc.latestRevisionId);
-                  lastSyncedServerBodyRef.current = conflictDoc.body;
-                  setConflictDoc(null);
-                  setSaveError(null);
-                  setSaveStatus("idle");
-                }}
+                onClick={editor.reloadLatestFromConflict}
               >
                 Reload latest
               </Button>
               <Button
                 type="button"
                 size="sm"
-                disabled={saveMutation.isPending}
-                onClick={() => void saveDraft({ overrideBaseRevisionId: conflictDoc.latestRevisionId })}
+                disabled={editor.isSaving}
+                onClick={() => void editor.saveDraft({ overrideBaseRevisionId: editor.conflictDoc?.latestRevisionId })}
               >
-                {saveMutation.isPending ? "Saving…" : "Overwrite"}
+                {editor.isSaving ? "Saving…" : "Overwrite"}
               </Button>
             </div>
           </div>
         </div>
       ) : null}
-      {saveError && mode === "editing" ? (
+      {editor.saveError && editor.mode === "editing" ? (
         <div
           data-testid="document-edit-error-banner"
           role="alert"
           className="flex items-center justify-between gap-2 rounded-md border border-destructive/30 bg-danger-surface px-3 py-2 text-xs text-destructive"
         >
-          <span>{saveError}</span>
+          <span>{editor.saveError}</span>
           <Button
             type="button"
             variant="outline"
             size="sm"
             className="h-6 px-2 text-xs"
-            disabled={saveMutation.isPending}
-            onClick={() => void saveDraft()}
+            disabled={editor.isSaving}
+            onClick={() => void editor.saveDraft()}
           >
             Retry
           </Button>
@@ -820,64 +548,63 @@ export function TaskDocumentPanel({
           restoreError={restoreError}
         />
       ) : null}
-      {mode === "editing" && !isHistoricalPreview ? (
-        <IssueDocumentAnnotations
-          issueId={issueId}
-          doc={displayedDocument}
-          bodyMarkdown={draftBody}
-          draftDirty={isDirty || saveStatus === "saving"}
-          draftConflicted={Boolean(conflictDoc)}
-          historicalPreview={false}
-          locationHash={locationHashOverride ?? (isolateUrl ? "" : location.hash)}
-          annotationLinkPathname={annotationLinkPathname}
-          panelOpen={annotationPanelOpen}
-          onPanelOpenChange={setAnnotationPanelOpen}
-          panelPlacement="popover"
-        >
-          <LazyMarkdownEditor
-            value={draftBody}
-            onChange={(next) => {
-              setDraftBody(next);
-              if (saveStatus === "saved" || saveStatus === "error") {
-                setSaveStatus("idle");
-              }
-              if (saveError) setSaveError(null);
-            }}
-            ariaLabel={`Edit ${title}`}
-            placeholder="Write document markdown…"
-            bordered={false}
-            className="paperclip-document-editor bg-transparent"
-            contentClassName="paperclip-document-editor-content"
-            onSubmit={() => void saveDraft()}
-          />
-        </IssueDocumentAnnotations>
-      ) : displayedDocument.body.trim() ? (
-        <IssueDocumentAnnotations
-          issueId={issueId}
-          doc={displayedDocument}
-          bodyMarkdown={displayedDocument.body}
-          draftDirty={false}
-          draftConflicted={false}
-          historicalPreview={isHistoricalPreview}
-          locationHash={locationHashOverride ?? (isolateUrl ? "" : location.hash)}
-          annotationLinkPathname={annotationLinkPathname}
-          panelOpen={annotationPanelOpen}
-          onPanelOpenChange={setAnnotationPanelOpen}
-          panelPlacement="popover"
-        >
-          <DocumentMarkdownBody
-            documentKey={displayedDocument.key}
-            revisionId={effectiveRevisionId}
-            documentIssueId={documentIssueId}
-            currentIssueId={currentIssueId}
-            isolateUrl={isolateUrl}
+      <div
+        ref={editor.bodyContainerRef}
+        style={editor.preservedBodyMinHeight ? { minHeight: editor.preservedBodyMinHeight } : undefined}
+      >
+        {editor.mode === "editing" && !isHistoricalPreview ? (
+          <IssueDocumentAnnotations
+            issueId={issueId}
+            doc={displayedDocument}
+            bodyMarkdown={editor.draftBody}
+            draftDirty={editor.isDirty || editor.saveStatus === "saving"}
+            draftConflicted={Boolean(editor.conflictDoc)}
+            historicalPreview={false}
+            locationHash={locationHashOverride ?? (isolateUrl ? "" : location.hash)}
+            annotationLinkPathname={annotationLinkPathname}
+            panelOpen={annotationPanelOpen}
+            onPanelOpenChange={setAnnotationPanelOpen}
+            panelPlacement="popover"
           >
-            {displayedDocument.body}
-          </DocumentMarkdownBody>
-        </IssueDocumentAnnotations>
-      ) : (
-        <p className="text-sm text-muted-foreground">Document is empty.</p>
-      )}
+            <LazyMarkdownEditor
+              value={editor.draftBody}
+              onChange={editor.updateDraftBody}
+              ariaLabel={`Edit ${title}`}
+              placeholder="Write document markdown…"
+              bordered={false}
+              className="paperclip-document-editor bg-transparent"
+              contentClassName="paperclip-document-editor-content"
+              onSubmit={() => void editor.saveDraft()}
+            />
+          </IssueDocumentAnnotations>
+        ) : displayedDocument.body.trim() ? (
+          <IssueDocumentAnnotations
+            issueId={issueId}
+            doc={displayedDocument}
+            bodyMarkdown={displayedDocument.body}
+            draftDirty={false}
+            draftConflicted={false}
+            historicalPreview={isHistoricalPreview}
+            locationHash={locationHashOverride ?? (isolateUrl ? "" : location.hash)}
+            annotationLinkPathname={annotationLinkPathname}
+            panelOpen={annotationPanelOpen}
+            onPanelOpenChange={setAnnotationPanelOpen}
+            panelPlacement="popover"
+          >
+            <DocumentMarkdownBody
+              documentKey={displayedDocument.key}
+              revisionId={effectiveRevisionId}
+              documentIssueId={documentIssueId}
+              currentIssueId={currentIssueId}
+              isolateUrl={isolateUrl}
+            >
+              {displayedDocument.body}
+            </DocumentMarkdownBody>
+          </IssueDocumentAnnotations>
+        ) : (
+          <p className="text-sm text-muted-foreground">Document is empty.</p>
+        )}
+      </div>
       <DocumentDiffModal
         issueId={issueId}
         documentKey={currentDoc.key}
