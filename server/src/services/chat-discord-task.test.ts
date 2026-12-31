@@ -9,6 +9,7 @@ import {errorHandler} from "../middleware/index.js";
 import {createDotRunnerMcpTools,dotRunnerBroker} from "./dot-runner-broker.js";
 import {authUsers,dotAgentBindings,dotRunnerAssignments,dotRunnerOperations,
       mcpOauthClients,mcpOauthGrants,nativeRunFinalizations} from "@paperclipai/db";
+import { initializeRunIdentity } from "./run-identity.js";
 import {resolveNativeRuntimeMcpSnapshot} from "./native-runtime/runtime-context.js";
 import {buildPaperclipRuntimeMcpServers} from "./heartbeat/run-preparation.js";
 import {createAssignedMcpTools} from "./native-runtime/assigned-mcp-tools.js";
@@ -20,7 +21,7 @@ import {
   toolPolicies, toolActionRequests, issueThreadInteractions, toolCatalogEntries, toolConnectionInstalls, toolProfiles,
   agents, companies, chatEndpoints, chatEndpointResources, chatEndpointLeases,
   chatExternalPrincipals, chatIdentityLinks, companyMemberships, heartbeatRuns,
-  issues, issueComments, runIdentityContexts, toolApplications, toolConnections,
+  issues, issueComments, toolApplications, toolConnections,
   createDb, startEmbeddedPostgresTestDatabase, chatActions,
 } from "@paperclipai/db";
 import {chatCredentialMutationLease} from "./chat-credential-mutation-lease.js";
@@ -31,10 +32,9 @@ it("reads joined Discord threads through the assigned gateway and refuses stale 
   const db = createDb(temp.connectionString);
   try {
     const companyId=randomUUID(), agentId=randomUUID(), endpointId=randomUUID();
-    const issueId=randomUUID(), runId=randomUUID(), identityContextId=randomUUID();
+    const issueId=randomUUID(), runId=randomUUID();
     const applicationId=randomUUID(), connectionId=randomUUID(), principalId=randomUUID();
     const messageId=randomUUID(), responsibleUserId=randomUUID();
-    const binding={companyId,agentId,endpointId,issueId,runId,identityContextId};
     const guildId="100000000000000001", botId="100000000000000002", requester="100000000000000003";
     const channelId="100000000000000004", threadId="100000000000000005", reply="100000000000000006";
     await db.insert(companies).values({id:companyId,name:"test",issuePrefix:"DSC"});
@@ -57,10 +57,11 @@ it("reads joined Discord threads through the assigned gateway and refuses stale 
     await db.insert(issueComments).values({id:messageId,companyId,issueId,authorType:"user",
       authorUserId:responsibleUserId,body:"read thread"});
     await db.insert(heartbeatRuns).values({id:runId,companyId,agentId,issueId,scopeKind:"issue",status:"running",responsibleUserId});
-    await db.insert(runIdentityContexts).values({id:identityContextId,companyId,runId,revision:1,
-      responsibleUserId,messageId,cause:"user_message",correlationId:randomUUID(),acceptedAt:new Date()});
-    await db.update(heartbeatRuns).set({activeIdentityContextId:identityContextId}).where(eq(heartbeatRuns.id,runId));
     await db.update(issues).set({executionRunId:runId}).where(eq(issues.id,issueId));
+    const current=await initializeRunIdentity(db,{companyId,runId,issueId,responsibleUserId,
+      messageIds:[messageId],cause:"issue_commented"});
+    expect(current.parentContextId).toBeTruthy();
+    const binding={companyId,agentId,endpointId,issueId,runId,identityContextId:current.id};
 
     const bot={id:botId,bot:true}, root={id:threadId,channel_id:channelId,author:bot};
     const guild="/guilds/"+guildId, parent="/channels/"+channelId, child="/channels/"+threadId;
@@ -92,6 +93,10 @@ it("reads joined Discord threads through the assigned gateway and refuses stale 
     expect(Object.keys(service)).toEqual(["readDiscordThread"]);
     await expect(service.readDiscordThread(binding,{channelId,threadId,botId})).resolves.toEqual({status:"invalid_arguments"});
     await expect(service.readDiscordThread({...binding,agentId:randomUUID()},{channelId,threadId})).resolves.toEqual({status:"unavailable"});
+    // A dispatch alone cannot authorize a read, even for the same linked user.
+    await db.update(heartbeatRuns).set({activeIdentityContextId:current.parentContextId}).where(eq(heartbeatRuns.id,runId));
+    expect(await service.readDiscordThread({...binding,identityContextId:current.parentContextId!},{channelId,threadId})).toEqual({status:"unavailable"});
+    await db.update(heartbeatRuns).set({activeIdentityContextId:current.id}).where(eq(heartbeatRuns.id,runId));
     expect(resolve).not.toHaveBeenCalled(); expect(fetch).not.toHaveBeenCalled();
     loseLease=true;
     expect(await history()).toEqual({status:"unavailable"});

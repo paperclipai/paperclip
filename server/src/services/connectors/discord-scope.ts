@@ -67,7 +67,10 @@ function discordScopeRows(db: Db, b: Omit<Binding,"endpointId">,
       eq(run.activeIdentityContextId,b.identityContextId)))
     .innerJoin(ctx,and(eq(ctx.id,run.activeIdentityContextId),eq(ctx.runId,run.id),
       eq(ctx.companyId,e.companyId),eq(ctx.status,"accepted"),
-      eq(ctx.responsibleUserId,run.responsibleUserId),isNull(ctx.parentContextId)))
+      eq(ctx.responsibleUserId,run.responsibleUserId),
+      // Direct instructions are children of dispatch. Require the current
+      // message itself and never look up an instruction from an ancestor.
+      eq(ctx.cause,"instruction"),eq(ctx.correlationId,sql`'message:' || ${ctx.messageId}::text`)))
     .innerJoin(c,and(eq(c.id,ctx.messageId),eq(c.issueId,issues.id),
       eq(c.companyId,e.companyId),isNull(c.deletedAt),eq(c.authorType,"user"),
       eq(c.authorUserId,run.responsibleUserId)))
