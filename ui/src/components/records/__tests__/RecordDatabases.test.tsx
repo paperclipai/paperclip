@@ -807,7 +807,7 @@ describe("Record Databases Web UI", () => {
       "Company Glossary",
     ]);
 
-    // Searching auto-expands collapsed groups and hides non-matching groups
+    // Searching auto-expands collapsed groups, hides non-matching groups, and disables collapse controls
     const searchInput = container.querySelector(
       'input[aria-label="Search databases"]',
     ) as HTMLInputElement;
@@ -817,7 +817,20 @@ describe("Record Databases Web UI", () => {
     expect(groupRows().map((row) => row.textContent?.trim())).toEqual(["aeo"]);
     expect(dbNames()).toEqual(["Competitors"]);
 
-    // Clearing search restores collapsed state for aeo
+    const searchCollapseBtn = container.querySelector(
+      'button[aria-label="Collapse aeo group"]',
+    ) as HTMLButtonElement | null;
+    expect(searchCollapseBtn?.disabled).toBe(true);
+    const searchAeoGroupRow = container.querySelector(
+      'tr[data-folder-path="aeo"]',
+    ) as HTMLTableRowElement | null;
+    await act(async () => {
+      searchCollapseBtn?.click();
+      searchAeoGroupRow?.click();
+    });
+    expect(dbNames()).toEqual(["Competitors"]);
+
+    // Clearing search restores pre-search collapsed state for aeo (not mutated by clicks during search)
     await act(async () => {
       setNativeInputValue(searchInput, "");
     });
@@ -862,6 +875,133 @@ describe("Record Databases Web UI", () => {
       "Backlink Targets",
       "Company Glossary",
     ]);
+  });
+
+  it("groups and sorts 250 databases across many folders for all sort modes with fail-fast bounded work", async () => {
+    const folderCount = 25;
+    const perFolder = 10;
+    const count = folderCount * perFolder;
+    const baseMs = Date.parse("2026-01-01T00:00:00Z");
+    const databases: RecordDatabase[] = Array.from({ length: count }, (_, idx) => {
+      const folderIdx = idx % folderCount;
+      const itemIdx = Math.floor(idx / folderCount);
+      const folderPath =
+        folderIdx % 5 === 0
+          ? `group-${String(folderIdx).padStart(2, "0")}/nested`
+          : `group-${String(folderIdx).padStart(2, "0")}`;
+      const revName = String(perFolder - 1 - itemIdx).padStart(2, "0");
+      return makeDatabase({
+        id: `grouped-db-${idx}`,
+        path: `${folderPath}/db-${String(idx).padStart(3, "0")}`,
+        name: `Table ${revName}-${String(folderIdx).padStart(2, "0")}`,
+        createdAt: new Date(baseMs + idx * 60_000).toISOString(),
+        updatedAt: new Date(baseMs + ((idx * 37) % count) * 60_000).toISOString(),
+      });
+    });
+
+    mockRecordsApi.listDatabases.mockResolvedValue({
+      databases,
+      folders: [],
+    } satisfies ListRecordDatabasesResponse);
+
+    const maxComparisonsPerPhase = count * Math.ceil(Math.log2(count)) * 4;
+    const maxDateParsesPerPhase = count * 2;
+    let compareCalls = 0;
+    let dateParseCalls = 0;
+
+    const origLocaleCompare = String.prototype.localeCompare;
+    const origDateParse = Date.parse;
+
+    const localeCompareSpy = vi
+      .spyOn(String.prototype, "localeCompare")
+      .mockImplementation(function (this: string, ...args) {
+        compareCalls += 1;
+        if (compareCalls > maxComparisonsPerPhase) {
+          throw new Error(
+            `localeCompare exceeded budget (${compareCalls} > ${maxComparisonsPerPhase})`,
+          );
+        }
+        return origLocaleCompare.apply(this, args);
+      });
+    const dateParseSpy = vi.spyOn(Date, "parse").mockImplementation((value) => {
+      dateParseCalls += 1;
+      if (dateParseCalls > maxDateParsesPerPhase) {
+        throw new Error(
+          `Date.parse exceeded budget (${dateParseCalls} > ${maxDateParsesPerPhase})`,
+        );
+      }
+      return origDateParse(value);
+    });
+
+    try {
+      await renderWithProviders(<RecordDatabases />, "/records");
+
+      const groupPaths = () =>
+        Array.from(
+          container.querySelectorAll('tbody tr[data-row-kind="folder-group"]'),
+        ).map((row) => row.getAttribute("data-folder-path"));
+      const dbRows = () =>
+        Array.from(container.querySelectorAll('tbody tr[data-row-kind="database"]'));
+
+      // 1. Name (A-Z)
+      expect(groupPaths()).toHaveLength(folderCount);
+      expect(groupPaths()[0]).toBe("group-00/nested");
+      expect(groupPaths()[folderCount - 1]).toBe(
+        `group-${String(folderCount - 1).padStart(2, "0")}`,
+      );
+      expect(dbRows()).toHaveLength(count);
+      expect(compareCalls).toBeGreaterThan(0);
+
+      const selectSortMode = async (label: string) => {
+        compareCalls = 0;
+        dateParseCalls = 0;
+        const sortBtn = container.querySelector(
+          'button[aria-label="Sort databases"]',
+        ) as HTMLButtonElement;
+        await act(async () => {
+          sortBtn.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+          sortBtn.click();
+        });
+        const item = Array.from(document.body.querySelectorAll('[role="menuitem"]')).find((el) =>
+          el.textContent?.includes(label),
+        ) as HTMLElement;
+        await act(async () => {
+          item.click();
+        });
+      };
+
+      // 2. Recently updated
+      await selectSortMode("Recently updated");
+      expect(dateParseCalls).toBeGreaterThanOrEqual(count);
+      expect(dateParseCalls).toBeLessThanOrEqual(maxDateParsesPerPhase);
+      const newestUpdatedDb = databases
+        .slice()
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0]!;
+      const newestUpdatedFolder = newestUpdatedDb.path.slice(
+        0,
+        newestUpdatedDb.path.lastIndexOf("/"),
+      );
+      expect(groupPaths()[0]).toBe(newestUpdatedFolder);
+      expect(dbRows()).toHaveLength(count);
+
+      // 3. Recently created
+      await selectSortMode("Recently created");
+      expect(dateParseCalls).toBeGreaterThanOrEqual(count);
+      expect(dateParseCalls).toBeLessThanOrEqual(maxDateParsesPerPhase);
+      const newestCreatedDb = databases[count - 1]!;
+      const newestCreatedFolder = newestCreatedDb.path.slice(
+        0,
+        newestCreatedDb.path.lastIndexOf("/"),
+      );
+      expect(groupPaths()[0]).toBe(newestCreatedFolder);
+      expect(
+        dbRows()[0]?.querySelector("td:first-child a")?.textContent?.trim(),
+      ).toBe(newestCreatedDb.name);
+      expect(dbRows()).toHaveLength(count);
+    } finally {
+      localeCompareSpy.mockRestore();
+      dateParseSpy.mockRestore();
+    }
   });
 
   it("shows direct databases unindented and subfolders as collapsible groups in a scoped folder view", async () => {
