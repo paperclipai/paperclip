@@ -1555,6 +1555,42 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     expect(await queue.claimQueuedRun(next)).toMatchObject({ id: next.id, status: "running" });
   });
 
+  it("holds a queued retry while its pending workspace selection is stale, then admits once after same-key confirmation", async () => {
+    const f = await fixture("failed");
+    await db.update(issues).set({ executionRunId: null, executionAgentNameKey: null, executionLockedAt: null })
+      .where(eq(issues.id, f.issue.id));
+    const actor = { type: "board" as const, userId: "queue-test-user", companyIds: [f.company.id], source: "local_implicit" as const };
+    const requestKey = `stale-pending-${randomUUID()}`;
+    const workspaces = executionWorkspaceService(db);
+    expect(await workspaces.selectTaskWorkspace({
+      companyId: f.company.id, issueId: f.issue.id, actor,
+      selection: { kind: "task_directory" }, expectedBindingRevision: 0, requestKey,
+    })).toMatchObject({ kind: "scheduled", bindingRevision: 1 });
+    await db.update(issues).set({ workspaceBindingRevision: 2 }).where(eq(issues.id, f.issue.id));
+    const [next] = await db.insert(heartbeatRuns).values({
+      companyId: f.company.id, agentId: f.agent.id, status: "queued", invocationSource: "assignment",
+      responsibleUserId: "queue-test-user",
+      contextSnapshot: { issueId: f.issue.id, wakeReason: "issue_assigned" },
+    }).returning();
+    const deps = callbacks(db);
+    deps.getAgent.mockResolvedValue(f.agent);
+    const queue = createHeartbeatQueue(db, deps);
+
+    expect(await queue.claimQueuedRun(next)).toBeNull();
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, next.id)))[0])
+      .toMatchObject({ status: "queued", startedAt: null, errorCode: null });
+    expect(deps.executeRun).not.toHaveBeenCalled();
+    expect((await db.select().from(issues).where(eq(issues.id, f.issue.id)))[0])
+      .toMatchObject({ workspaceBindingRevision: 2, workspacePendingSelection: { requestKey, expectedBindingRevision: 1 } });
+
+    expect(await workspaces.selectTaskWorkspace({
+      companyId: f.company.id, issueId: f.issue.id, actor,
+      selection: { kind: "task_directory" }, expectedBindingRevision: 2, requestKey,
+    })).toMatchObject({ kind: "scheduled", bindingRevision: 3 });
+    expect(await queue.claimQueuedRun(next)).toMatchObject({ id: next.id, status: "running" });
+    expect(await queue.claimQueuedRun(next)).toBeNull();
+  });
+
   async function reassignedPredecessorFixture(previousStatus = "cancelled") {
     const f = await fixture("queued");
     await db.update(issues).set({ executionRunId: null, executionAgentNameKey: null, executionLockedAt: null })

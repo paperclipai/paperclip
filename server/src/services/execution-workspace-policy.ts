@@ -559,6 +559,42 @@ export class PendingTaskWorkspaceRecoveryHoldError extends HttpError {
   }
 }
 
+export const PENDING_WORKSPACE_SELECTION_STALE_CODE = "pending_workspace_selection_stale";
+
+export class PendingWorkspaceSelectionStaleError extends HttpError {
+  readonly code = PENDING_WORKSPACE_SELECTION_STALE_CODE;
+  readonly recoverable = true;
+  readonly action = "select_workspace" as const;
+  readonly expectedBindingRevision: number;
+  readonly requestKey: string | null;
+
+  constructor(options: { expectedBindingRevision: number; requestKey?: string | null }) {
+    super(409, "Pending workspace selection is stale; confirm it with select_workspace against the current binding revision", {
+      code: PENDING_WORKSPACE_SELECTION_STALE_CODE,
+      recoverable: true,
+      action: "select_workspace",
+      expectedBindingRevision: options.expectedBindingRevision,
+      ...(options.requestKey ? { requestKey: options.requestKey } : {}),
+    });
+    this.name = "PendingWorkspaceSelectionStaleError";
+    this.expectedBindingRevision = options.expectedBindingRevision;
+    this.requestKey = options.requestKey ?? null;
+  }
+}
+
+export function findPendingWorkspaceSelectionStaleError(
+  error: unknown,
+): PendingWorkspaceSelectionStaleError | null {
+  const pending: unknown[] = [error];
+  for (let seen = 0; pending.length > 0 && seen < 16; seen += 1) {
+    const current = pending.shift();
+    if (current instanceof PendingWorkspaceSelectionStaleError) return current;
+    if (current instanceof AggregateError) pending.push(...current.errors);
+    if (current instanceof Error && current.cause !== undefined) pending.push(current.cause);
+  }
+  return null;
+}
+
 export function findPendingTaskWorkspaceRecoveryHoldError(
   error: unknown,
 ): PendingTaskWorkspaceRecoveryHoldError | null {

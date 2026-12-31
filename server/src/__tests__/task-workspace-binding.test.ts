@@ -310,6 +310,50 @@ const support = await getEmbeddedPostgresTestSupport();
     await expect(svc.selectTaskWorkspace({ ...request, requestKey: "stale" })).rejects.toThrow("binding changed");
   });
 
+  it("keeps a stale pending selection as a recoverable conflict until the same request confirms the current revision", async () => {
+    const f = await fixture(), svc = executionWorkspaceService(db);
+    await svc.bindTaskWorkspace(f.companyId, f.issueId, f.workspaceId);
+    const request = { ...f, selection: { kind: "task_directory" as const }, expectedBindingRevision: 1, requestKey: "stale-choice" };
+    expect(await svc.selectTaskWorkspace(request)).toMatchObject({ kind: "scheduled", bindingRevision: 2 });
+    await db.update(issues).set({ workspaceBindingRevision: 3 }).where(eq(issues.id, f.issueId));
+    const staleErr = await svc.applyPendingTaskWorkspaceSelection({ ...f, runId: randomUUID() })
+      .then(() => null, (err: unknown) => err);
+    expect(staleErr).toMatchObject({
+      status: 409,
+      code: "pending_workspace_selection_stale",
+      recoverable: true,
+      details: {
+        code: "pending_workspace_selection_stale",
+        recoverable: true,
+        action: "select_workspace",
+        expectedBindingRevision: 3,
+        requestKey: "stale-choice",
+      },
+    });
+    expect(await svc.inspectTaskWorkspace(f.companyId, f.issueId, f.actor)).toMatchObject({
+      bindingRevision: 3,
+      workspace: { id: f.workspaceId },
+      pendingSelection: { requestKey: "stale-choice", expectedBindingRevision: 2, intent: { selection: { kind: "task_directory" } } },
+    });
+    await expect(svc.selectTaskWorkspace(request)).rejects.toMatchObject({
+      status: 409, code: "pending_workspace_selection_stale",
+      details: { action: "select_workspace", expectedBindingRevision: 3, requestKey: "stale-choice" },
+    });
+    await expect(svc.selectTaskWorkspace({ ...request, expectedBindingRevision: 3, selection: { kind: "existing", workspaceId: f.workspaceId } }))
+      .rejects.toThrow("different intent");
+    expect(await svc.selectTaskWorkspace({ ...request, expectedBindingRevision: 3 }))
+      .toMatchObject({ kind: "scheduled", applies: "next_normal_admission", bindingRevision: 4 });
+    expect(await svc.selectTaskWorkspace({ ...request, expectedBindingRevision: 3 }))
+      .toMatchObject({ kind: "scheduled", bindingRevision: 4 });
+    expect(await svc.applyPendingTaskWorkspaceSelection({ ...f, runId: randomUUID() })).toBe(true);
+    expect(await svc.inspectTaskWorkspace(f.companyId, f.issueId, f.actor)).toMatchObject({
+      bindingRevision: 5, workspace: null, pendingSelection: null,
+      selection: { request: { key: "stale-choice", expectedBindingRevision: 3 }, selection: { kind: "task_directory" } },
+    });
+    expect(await svc.selectTaskWorkspace({ ...request, expectedBindingRevision: 3 }))
+      .toMatchObject({ kind: "applied", bindingRevision: 5 });
+  });
+
   it.each(["before admission", "after admission"] as const)("rejects a superseded selection retry %s without replacing the newer choice", async phase => {
     const f = await fixture(), svc = executionWorkspaceService(db);
     await svc.bindTaskWorkspace(f.companyId, f.issueId, f.workspaceId);
