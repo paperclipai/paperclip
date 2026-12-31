@@ -328,6 +328,67 @@ describe("selectHeartbeatEnvironment", () => {
     ).rejects.toBeInstanceOf(ManagedSandboxUnavailableError);
   });
 
+  it("falls back to managed sandbox when instance default environment is archived under managed-sandbox-only", async () => {
+    const db = makeFakeDb();
+    const localEnv = makeEnvironment({ id: "env-local", driver: "local" });
+    const managedSandbox = makeEnvironment({ id: "env-managed-sandbox", driver: "sandbox" });
+    const archivedDefault = makeEnvironment({ id: "env-archived-ssh", driver: "ssh", status: "archived" });
+    const settings = makeInstanceSettings({ enableManagedSandboxOnly: true, defaultEnvironmentId: archivedDefault.id });
+
+    const getById = vi.fn(async (id: string) => (id === archivedDefault.id ? archivedDefault : null));
+    const findManagedSandboxEnvironment = vi.fn(async () => managedSandbox);
+
+    const result = await selectHeartbeatEnvironment(
+      db,
+      makeBaseInput({
+        agent: { defaultEnvironmentId: null },
+        task: { issueRef: { id: "issue-1", projectWorkspaceId: null, executionWorkspaceId: null, executionWorkspacePreference: null } },
+        services: {
+          environmentsSvc: {
+            ensureLocalEnvironment: vi.fn(async () => localEnv),
+            findManagedSandboxEnvironment,
+            findKubernetesEnvironment: vi.fn(async () => null),
+            ensureKubernetesEnvironment: vi.fn(async () => managedSandbox),
+            getById,
+            getLeaseById: vi.fn(async () => null),
+          },
+          instanceSettings: {
+            get: vi.fn(async () => settings),
+            getExperimental: vi.fn(async () => settings.experimental as never),
+          },
+        },
+      }),
+    );
+
+    expect(result.selectedEnvironmentId).toBe(managedSandbox.id);
+    expect(result.selectedEnvironmentForConfig).toBe(managedSandbox);
+    expect(findManagedSandboxEnvironment).toHaveBeenCalledTimes(1);
+
+    await expect(
+      selectHeartbeatEnvironment(
+        db,
+        makeBaseInput({
+          agent: { defaultEnvironmentId: null },
+          task: { issueRef: { id: "issue-1", projectWorkspaceId: null, executionWorkspaceId: null, executionWorkspacePreference: null } },
+          services: {
+            environmentsSvc: {
+              ensureLocalEnvironment: vi.fn(async () => localEnv),
+              findManagedSandboxEnvironment: vi.fn(async () => null),
+              findKubernetesEnvironment: vi.fn(async () => null),
+              ensureKubernetesEnvironment: vi.fn(async () => managedSandbox),
+              getById,
+              getLeaseById: vi.fn(async () => null),
+            },
+            instanceSettings: {
+              get: vi.fn(async () => settings),
+              getExperimental: vi.fn(async () => settings.experimental as never),
+            },
+          },
+        }),
+      ),
+    ).rejects.toBeInstanceOf(ManagedSandboxUnavailableError);
+  });
+
   it("keeps outbound-only adapters on local under managed-sandbox-only with no sandbox available, while a process adapter is refused", async () => {
     const db = makeFakeDb();
     const localEnv = makeEnvironment({ id: "env-local", driver: "local" });

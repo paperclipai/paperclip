@@ -86,6 +86,7 @@ import {
   type ManagedPluginEnvironmentInput,
   type ManagedPluginEnvironmentReconcileAction,
 } from "./managed-plugin-environments.js";
+import { MANAGED_ENVIRONMENT_ARCHIVE_TOKEN_METADATA_KEY } from "./managed-environment-archive.js";
 
 /** Lease policies whose sandbox outlives its run: a reusable warm sandbox, and a
  * retain-on-failure sandbox kept stopped as a workspace-restore source. The
@@ -489,7 +490,6 @@ const MANAGED_ENVIRONMENT_BUNDLE_KEY = "managed-sandbox-environment";
 const MANAGED_ENVIRONMENT_RESOURCE_KIND = "environment";
 const MANAGED_ENVIRONMENT_RESOURCE_KEY = "managed-sandbox";
 const MANAGED_ENVIRONMENT_STOCK_VERSION = "managed-environment-v1";
-const MANAGED_ENVIRONMENT_ARCHIVE_TOKEN_METADATA_KEY = "_paperclipManagedArchiveToken";
 const MANAGED_ENVIRONMENT_ARCHIVE_TOKEN_DEFAULTS_KEY = "_paperclipManagedArchiveToken";
 
 function managedEnvironmentBaselineDefaults(

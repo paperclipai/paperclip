@@ -1,5 +1,6 @@
 import { collectedDuetRuns } from "./duet-pickup.js";
-import { duetCanReadRun, duetStopRequested } from "./duet-authority.js";
+import { duetCanReadRun } from "./duet-authority.js";
+import { assignmentStopFieldsSql, assignmentStopRequested } from "./dot-assignment-fencing.js";
 import { observeDuetReceipt } from "./duet-receipt-access.js";
 import { publishLiveEvent } from "../../services/live-events.js";
 import { createReceiptSignals } from "./receipt-signals.js";
@@ -21,7 +22,7 @@ import { conflict, forbidden } from "../../errors.js";
 import { externalOperationDigest, digestPaperclipSemanticContent, parsePaperclipQuestionSet, type ExternalProviderOperation, type ExternalProviderPort, type DotBindingSnapshot } from "../../vendor/paperclip-runner/index.js";
 import { consumeDotHistoryReceipt } from "../../services/dot-assignment-follow-up.js";
 import { grokRoutineService, isGrokProactiveRequest, lockGrokRoutineAcceptance } from "../../services/grok-bot/routine.js";
-import { authorizeExternalBotOperator } from "../../services/external-bot-authority.js";
+import { authorizeExternalBotOperator, authorizeGrokExecution } from "../../services/external-bot-authority.js";
 import { inspectMuseConnectionCredential } from "../../services/muse-identity.js";
 import { acknowledgeMuseFeedback, consumeMuseHistoryReceipt, MUSE_FEEDBACK_REQUIRED, publishDeferredMuseChatFeedback, unreadMuseFeedback } from "../../services/muse-assignment-follow-up.js";
 import { MUSE_TASK_ACCESS_CLIENT_VERSION, type MuseCommand } from "@paperclipai/shared";
@@ -87,6 +88,11 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
     if(allowFence)return;
     const actualProvider=provider==="muse"?"muse":b.providerKind;
     if(!actualProvider||!["openai_dot","grok_bot","claude_duet","muse"].includes(actualProvider)||!await identity.enabled(database,actualProvider==="muse"?undefined:actualProvider)||b.status!=="ready"||b.revokedAt)throw forbidden("External binding is unavailable for new effects.");
+    if (actualProvider === "grok_bot") await authorizeGrokExecution(database as Db, b);
+    else await assertOtherProviderAuthority(database, b, actualProvider);
+    if(await budgetServiceInTransaction(database as Db).getInvocationBlock(b.companyId,b.agentId))throw forbidden("External execution budget is exhausted.");
+  }
+  async function assertOtherProviderAuthority(database: Database, b: Binding, actualProvider: "muse" | "openai_dot" | "claude_duet") {
     const [agent] = await database.select({
       status: agents.status,
       adapterType: agents.adapterType,
@@ -116,11 +122,10 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
     if(provider==="openai_dot") {
       const [grant]=b.grantId?await database.select().from(mcpOauthGrants).where(and(eq(mcpOauthGrants.id,b.grantId),isNull(mcpOauthGrants.revokedAt))):[];
       if(!grant||grant.companyId!==b.companyId||grant.agentId!==b.agentId||grant.userId!==b.operatorId)throw forbidden("External agent grant authority is unavailable.");
-      if (actualProvider === "grok_bot" || actualProvider === "claude_duet") {
-        await authorizeExternalBotOperator(database as Db, b.companyId, b.operatorId, actualProvider === "claude_duet" ? b.agentId : undefined);
+      if (actualProvider === "claude_duet") {
+        await authorizeExternalBotOperator(database as Db, b.companyId, b.operatorId, b.agentId);
       }
     }
-    if(await budgetServiceInTransaction(database as Db).getInvocationBlock(b.companyId,b.agentId))throw forbidden("External execution budget is exhausted.");
   }
   async function authorizeController(database: Database, a: Assignment, generation: number, binding: Binding) {
     const validLease = and(
@@ -162,6 +167,7 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
       }
 
       const [snapshot] = await database.select({
+        stopFields: assignmentStopFieldsSql,
         run: { id: heartbeatRuns.id, nativeSessionId: heartbeatRuns.nativeSessionId,
           nativePhase: heartbeatRuns.nativePhase, contextSnapshot: heartbeatRuns.contextSnapshot },
         issue: { id: issues.id, assigneeAgentId: issues.assigneeAgentId,
@@ -171,6 +177,7 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
           eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId), validLease))
         .leftJoin(issues, and(eq(issues.id, heartbeatRuns.nativeIssueId), eq(issues.companyId, heartbeatRuns.companyId)))
         .where(activeRun);
+      if (assignmentStopRequested(snapshot?.stopFields ?? null)) throw forbidden("Native controller no longer owns this exact assignment.");
       return { run: requireCurrentRun(snapshot?.run), issue: snapshot?.issue };
     };
     const { run, issue } = await readControllerTask();
@@ -469,7 +476,7 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
             }
           }));
         } catch(error) {if(ports.get(runId)?.token===token)ports.delete(runId);throw error;}
-        if (execution.provider.kind === "grok_bot" && existing?.bindingId === ref.bindingId &&
+        if (provider === "openai_dot" && existing?.bindingId === ref.bindingId &&
             existing.bindingGeneration === ref.bindingGeneration && existing.controllerGeneration < owner.controllerGeneration &&
             (existing.status === "offered" || existing.status === "accepted")) publishAssignmentProgress();
         let timer:NodeJS.Timeout|undefined;
@@ -595,7 +602,7 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
           if (provider === "openai_dot") await notifyDeliveryWork(tx, DELIVERY_QUEUES.dotEvents, `binding:${a.bindingId}`);
           await tx.execute(sql`update ${operationTable} set status=${provider==="muse"&&outcome.status==="rejected"?"rejected":store.completed},outcome=${JSON.stringify(outcome)}::jsonb,source_event_id=${event.sourceEventId},updated_at=now() where id=${op.id}::uuid`);
           if (binding.providerKind === "claude_duet" && (binding.generation !== a.bindingGeneration || binding.revokedAt
-              || duetRun?.status !== "running" || duetStopRequested(duetRun.resultJson))) {
+              || duetRun?.status !== "running" || assignmentStopRequested(duetRun.resultJson))) {
             if (a.status === "offered" || a.status === "accepted") {
               await tx.execute(sql`update ${assignmentTable} set status='fenced' where id=${a.id}::uuid`);
             }

@@ -49,11 +49,12 @@ function isValidRecordId(value: string): boolean {
 
 /**
  * Recognizes internal Paperclip Record URLs (both app-relative paths and
- * same-origin HTTP(S) URLs):
- * - `/records/item/:recordId`
- * - `/:companyPrefix/records/item/:recordId`
- * - `/records/:databasePath?record=:recordId`
- * - `/:companyPrefix/records/:databasePath?record=:recordId`
+ * same-origin HTTP(S) URLs), including both canonical `/databases/*` paths and
+ * legacy `/records/*` paths (which redirect to `/databases/*`):
+ * - `/databases/item/:recordId` (or `/records/item/:recordId`)
+ * - `/:companyPrefix/databases/item/:recordId` (or `/:companyPrefix/records/item/:recordId`)
+ * - `/databases/:databasePath?record=:recordId` (or `/records/:databasePath?record=:recordId`)
+ * - `/:companyPrefix/databases/:databasePath?record=:recordId` (or `/:companyPrefix/records/:databasePath?record=:recordId`)
  *
  * Third-party origins always return `null`.
  */
@@ -105,12 +106,13 @@ export function parseRecordLinkHref(
 
   const companyPrefix = extractCompanyPrefixFromPath(pathname);
   const startIndex = companyPrefix ? 1 : 0;
-  if (segments[startIndex]?.toLowerCase() !== "records") return null;
+  const rootSegment = segments[startIndex]?.toLowerCase();
+  if (rootSegment !== "databases" && rootSegment !== "records") return null;
 
   const rest = segments.slice(startIndex + 1);
   const appRelativeHref = `${pathname}${search}${hash}`;
 
-  // Pattern 1: /(:prefix/)?records/item/:recordId
+  // Pattern 1: /(:prefix/)?(databases|records)/item/:recordId
   if (rest[0]?.toLowerCase() === "item" && rest.length === 2) {
     const decoded = safeDecodeSegment(rest[1]!);
     if (!decoded || !isValidRecordId(decoded)) return null;
@@ -122,7 +124,7 @@ export function parseRecordLinkHref(
     };
   }
 
-  // Pattern 2: /(:prefix/)?records/:databasePath?record=:recordId
+  // Pattern 2: /(:prefix/)?(databases|records)/:databasePath?record=:recordId
   if (rest.length >= 1 && search) {
     const params = new URLSearchParams(search);
     const queryRecordId = params.get("record");

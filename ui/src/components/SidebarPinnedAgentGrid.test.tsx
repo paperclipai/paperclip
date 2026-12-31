@@ -9,6 +9,7 @@ import { AlertDialog, AlertDialogContent, AlertDialogTitle } from "@/components/
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { SIDEBAR_SHORTCUT_HINT_DELAY_MS } from "@/hooks/useSidebarNumberShortcuts";
+import { motionMilliseconds } from "@/lib/onboarding-motion-tokens";
 import * as AgentChatPinModule from "./AgentChatPin";
 import { SidebarNumberShortcuts } from "./SidebarNumberShortcuts";
 import { agentChatPinKey } from "./AgentChatPin";
@@ -1476,6 +1477,7 @@ describe("SidebarPinnedAgentGrid", () => {
 
 describe("SidebarPinnedAgentGrid Cmd+number shortcuts", () => {
   const originalPlatform = Object.getOwnPropertyDescriptor(navigator, "platform");
+  const originalTouchPoints = Object.getOwnPropertyDescriptor(navigator, "maxTouchPoints");
   let container: HTMLDivElement;
   let root: Root;
   let pathname = "";
@@ -1485,6 +1487,11 @@ describe("SidebarPinnedAgentGrid Cmd+number shortcuts", () => {
 
   function setPlatform(value: string) {
     Object.defineProperty(navigator, "platform", { value, configurable: true });
+  }
+
+  function setIPad({ homeScreenApp = false } = {}) {
+    Object.defineProperty(navigator, "maxTouchPoints", { value: 5, configurable: true });
+    Object.defineProperty(navigator, "standalone", { value: homeScreenApp, configurable: true });
   }
 
   function Harness({ initialPins, roster }: { initialPins: string[]; roster: Agent[] }) {
@@ -1561,6 +1568,9 @@ describe("SidebarPinnedAgentGrid Cmd+number shortcuts", () => {
     vi.useRealTimers();
     if (originalPlatform) Object.defineProperty(navigator, "platform", originalPlatform);
     else Reflect.deleteProperty(navigator, "platform");
+    if (originalTouchPoints) Object.defineProperty(navigator, "maxTouchPoints", originalTouchPoints);
+    else Reflect.deleteProperty(navigator, "maxTouchPoints");
+    Reflect.deleteProperty(navigator, "standalone");
   });
 
   it("opens the agent at that position at once, also from a text field that stops key events", () => {
@@ -1580,15 +1590,15 @@ describe("SidebarPinnedAgentGrid Cmd+number shortcuts", () => {
   it("numbers follow the tile order after a reorder, a pin and an unpin", () => {
     mount(["agent-codie", "agent-mayer", "agent-speko"]);
     holdCommand();
-    expect(hints()).toEqual([["agent-codie", "1"], ["agent-mayer", "2"], ["agent-speko", "3"]]);
+    expect(hints()).toEqual([["agent-codie", "⌘1"], ["agent-mayer", "⌘2"], ["agent-speko", "⌘3"]]);
 
     act(() => setPins(["agent-speko", "agent-codie", "agent-mayer"].map(pin)));
-    expect(hints()).toEqual([["agent-speko", "1"], ["agent-codie", "2"], ["agent-mayer", "3"]]);
+    expect(hints()).toEqual([["agent-speko", "⌘1"], ["agent-codie", "⌘2"], ["agent-mayer", "⌘3"]]);
     pressNumber(1);
     expect(pathname).toBe("/PAP/chats/agent-speko");
 
     act(() => setPins(["agent-nova", "agent-speko", "agent-mayer"].map(pin)));
-    expect(hints()).toEqual([["agent-nova", "1"], ["agent-speko", "2"], ["agent-mayer", "3"]]);
+    expect(hints()).toEqual([["agent-nova", "⌘1"], ["agent-speko", "⌘2"], ["agent-mayer", "⌘3"]]);
     pressNumber(3);
     expect(pathname).toBe("/PAP/chats/agent-mayer");
   });
@@ -1597,7 +1607,7 @@ describe("SidebarPinnedAgentGrid Cmd+number shortcuts", () => {
     const roster = Array.from({ length: 10 }, (_, index) => makeAgent(`agent-${index + 1}`, `Agent ${index + 1}`));
     mount(roster.map((agent) => agent.id), roster);
     holdCommand();
-    expect(hints().map(([, label]) => label)).toEqual(["1", "2", "3", "4", "5", "6", "7", "8", "9"]);
+    expect(hints().map(([, label]) => label)).toEqual(["⌘1", "⌘2", "⌘3", "⌘4", "⌘5", "⌘6", "⌘7", "⌘8", "⌘9"]);
     pressNumber(9);
     expect(pathname).toBe("/PAP/chats/agent-9");
   });
@@ -1611,6 +1621,98 @@ describe("SidebarPinnedAgentGrid Cmd+number shortcuts", () => {
     expect(hints()).toHaveLength(2);
     key("keyup", { key: "Meta" });
     expect(hints()).toEqual([]);
+  });
+
+  /** Agents whose character is reacting to being picked. */
+  const pickedAgents = () =>
+    Array.from(container.querySelectorAll<HTMLElement>(".pinned-agent-picked-hop")).map(
+      (character) => character.closest<HTMLElement>('[data-slot="pinned-agent-tile-wrapper"]')?.dataset.agentId,
+    );
+
+  it("puts the hint in the tile's top-right corner and hides the actions button under it", () => {
+    mount(["agent-codie"]);
+    const menuButton = container.querySelector('[data-slot="pinned-agent-tile-menu-trigger"]')!;
+    holdCommand();
+    const hint = container.querySelector('[data-slot="sidebar-shortcut-hint"]')!;
+    expect(hint.className).toMatch(/\bright-0\.5\b.*\btop-0\.5\b/);
+    expect(hint.className).not.toMatch(/\bleft-/);
+    // `peer` only reaches later siblings.
+    expect(hint.classList.contains("peer")).toBe(true);
+    expect(hint.compareDocumentPosition(menuButton) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(hint.parentElement).toBe(menuButton.parentElement);
+    // Not just see-through: a click on the hint must reach the agent link, and Tab must skip the button.
+    expect(menuButton.classList.contains("peer-data-[slot=sidebar-shortcut-hint]:invisible")).toBe(true);
+  });
+
+  it("makes the picked agent hop, moves the hop to the next pick, then settles", () => {
+    mount(["agent-codie", "agent-mayer"]);
+    expect(pickedAgents()).toEqual([]);
+
+    // Codie is working, Mayer is idle; both light up.
+    const face = (id: string) => container.querySelector(`a[data-agent-id="${id}"] img`)?.getAttribute("src");
+    pressNumber(1);
+    expect(pickedAgents()).toEqual(["agent-codie"]);
+    expect(face("agent-codie")).toContain("/success.png");
+    expect(face("agent-mayer")).toContain("/rest.png?size=48");
+    pressNumber(2);
+    expect(pickedAgents()).toEqual(["agent-mayer"]);
+    expect(face("agent-codie")).toContain("/working.png");
+    expect(face("agent-mayer")).toContain("/success.png?size=48");
+    // Holding the key down must not keep it going.
+    wait(motionMilliseconds("--motion-sidebar-agent-picked") - 1);
+    pressNumber(2, { repeat: true });
+    expect(pickedAgents()).toEqual(["agent-mayer"]);
+    wait(1);
+    expect(pickedAgents()).toEqual([]);
+    expect(face("agent-mayer")).toContain("/rest.png?size=48");
+
+    pressNumber(2);
+    expect(pickedAgents()).toEqual(["agent-mayer"]);
+  });
+
+  it("hops again and stays happy for the full time when the same agent is picked twice", () => {
+    mount(["agent-codie", "agent-mayer"]);
+    const pickedMs = motionMilliseconds("--motion-sidebar-agent-picked");
+    const restarted = () => container.querySelector(".pinned-agent-picked-hop")!.classList.contains("pinned-agent-picked-hop-again");
+    pressNumber(2);
+    const first = restarted();
+    wait(pickedMs - 1);
+    // A held key is not a new pick.
+    pressNumber(2, { repeat: true });
+    expect(restarted()).toBe(first);
+    pressNumber(2);
+    // CSS restarts an animation only when its name changes.
+    expect(restarted()).toBe(!first);
+    wait(pickedMs - 1);
+    expect(pickedAgents()).toEqual(["agent-mayer"]);
+    pressNumber(2);
+    expect(restarted()).toBe(first);
+    wait(pickedMs);
+    expect(pickedAgents()).toEqual([]);
+  });
+
+  it("does not hop for a mouse click", () => {
+    mount(["agent-codie", "agent-mayer"]);
+    act(() => container.querySelector<HTMLElement>('a[data-agent-id="agent-mayer"]')!.click());
+    expect(pathname).toBe("/PAP/chats/agent-mayer");
+    expect(pickedAgents()).toEqual([]);
+  });
+
+  it("does not hop when the person prefers reduced motion", () => {
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query.includes("reduced-motion"),
+      media: query,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }));
+    try {
+      mount(["agent-codie"]);
+      pressNumber(1);
+      expect(pathname).toBe("/PAP/chats/agent-codie");
+      expect(pickedAgents()).toEqual([]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("never shows the hints for Cmd+C, even when Cmd stays down", () => {
@@ -1691,5 +1793,88 @@ describe("SidebarPinnedAgentGrid Cmd+number shortcuts", () => {
     expect(pressNumber(1, { metaKey: false, ctrlKey: true }).defaultPrevented).toBe(false);
     expect(pathname).toBe("/PAP/issues");
     expect(container.querySelector("[aria-keyshortcuts]")).toBeNull();
+  });
+
+  it("clears the hints on a tap without the modifier, because iPadOS can drop the release", () => {
+    setIPad();
+    mount(["agent-codie"]);
+    key("keydown", { key: "Control", ctrlKey: true });
+    wait(SIDEBAR_SHORTCUT_HINT_DELAY_MS);
+    const tap = (init: MouseEventInit) =>
+      act(() => void document.body.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, ...init })));
+    tap({ ctrlKey: true });
+    expect(hints()).toHaveLength(1);
+    tap({});
+    expect(hints()).toEqual([]);
+  });
+
+  it("opens agents with Ctrl+number on an iPad, where Safari keeps Cmd+number for its tabs", () => {
+    setIPad();
+    mount(["agent-codie", "agent-mayer"]);
+    const control = { metaKey: false, ctrlKey: true };
+
+    expect(pressNumber(2, control, container.querySelector("textarea")!).defaultPrevented).toBe(true);
+    expect(pathname).toBe("/PAP/chats/agent-mayer");
+    expect(pressNumber(1, { ...control, metaKey: true }).defaultPrevented).toBe(false);
+    expect(pressNumber(1, { ...control, altKey: true }).defaultPrevented).toBe(false);
+    expect(pressNumber(1).defaultPrevented).toBe(true);
+    expect(pathname).toBe("/PAP/chats/agent-codie");
+  });
+
+  it.each([
+    ["Ctrl in a Safari tab", false, "⌃", "Control+1 Meta+1"],
+    ["Cmd in a Home Screen app", true, "⌘", "Meta+1 Control+1"],
+  ])("tells iPad users to press %s, whichever of the two they hold", (_case, homeScreenApp, symbol, keyshortcuts) => {
+    setIPad({ homeScreenApp });
+    mount(["agent-codie"]);
+    expect(container.querySelector("[aria-keyshortcuts]")!.getAttribute("aria-keyshortcuts")).toBe(keyshortcuts);
+
+    for (const [name, modifier] of [["Control", "ctrlKey"], ["Meta", "metaKey"]] as const) {
+      key("keydown", { key: name, [modifier]: true });
+      wait(SIDEBAR_SHORTCUT_HINT_DELAY_MS);
+      act(() => void window.dispatchEvent(new MouseEvent("pointermove", { [modifier]: true })));
+      expect(hints()).toEqual([["agent-codie", `${symbol}1`]]);
+      key("keyup", { key: name });
+      expect(hints()).toEqual([]);
+    }
+  });
+
+  it("keeps the hints while one of the two iPad modifiers is still down", () => {
+    setIPad();
+    mount(["agent-codie"]);
+    const shown = [["agent-codie", "⌃1"]];
+    key("keydown", { key: "Meta", metaKey: true });
+    wait(SIDEBAR_SHORTCUT_HINT_DELAY_MS);
+    key("keydown", { key: "Control", metaKey: true, ctrlKey: true });
+    key("keyup", { key: "Meta", ctrlKey: true });
+    expect(hints()).toEqual(shown);
+
+    key("keydown", { key: "Meta", metaKey: true, ctrlKey: true });
+    key("keyup", { key: "Control", metaKey: true });
+    expect(hints()).toEqual(shown);
+    key("keyup", { key: "Meta" });
+    expect(hints()).toEqual([]);
+  });
+
+  it.each([
+    ["Ctrl", { metaKey: false, ctrlKey: true }],
+    ["Cmd", {}],
+  ])("leaves %s+number to an input method that is composing text", (_name, modifier) => {
+    setIPad();
+    mount(["agent-codie"]);
+    const textarea = container.querySelector("textarea")!;
+    expect(pressNumber(1, { ...modifier, isComposing: true }, textarea).defaultPrevented).toBe(false);
+    expect(pathname).toBe("/PAP/issues");
+    expect(pressNumber(1, modifier, textarea).defaultPrevented).toBe(true);
+    expect(pathname).toBe("/PAP/chats/agent-codie");
+  });
+
+  it("leaves Ctrl+number alone on a Mac", () => {
+    mount(["agent-codie"]);
+    key("keydown", { key: "Control", ctrlKey: true });
+    wait(SIDEBAR_SHORTCUT_HINT_DELAY_MS);
+    expect(hints()).toEqual([]);
+    expect(pressNumber(1, { metaKey: false, ctrlKey: true }).defaultPrevented).toBe(false);
+    expect(pathname).toBe("/PAP/issues");
   });
 });

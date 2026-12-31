@@ -4074,6 +4074,34 @@ describe("PaperclipRunnerToolAuthority", () => {
       expect(await db.select().from(issues).where(eq(issues.parentId, scriptIssueId))).toHaveLength(1);
       await db.update(issues).set({ workMode: "standard" }).where(eq(issues.id, scriptIssueId));
 
+      const recoveredTimeout = await authority.recover({
+        tool: "run_paperclip_script",
+        callId: "script-ro-timeout-recover",
+        arguments: { readOnly: true, timeoutMs: 250, code: "while (true) {}" },
+      });
+      expect(recoveredTimeout).toMatchObject({
+        isError: true,
+        result: {
+          success: false,
+          contentItems: [{ type: "inputText", text: expect.stringMatching(/^paperclip_runner_script_timeout:/) }],
+        },
+      });
+      let bridgeChecks = 0;
+      const revokedAfterTimeoutAuthority = new PaperclipRunnerToolAuthority(db, {
+        ...baseBinding,
+        assertBridgeAuthority: async () => {
+          bridgeChecks += 1;
+          if (bridgeChecks >= 2) throw new Error("bridge_authority_revoked");
+        },
+      });
+      await expect(
+        revokedAfterTimeoutAuthority.recover({
+          tool: "run_paperclip_script",
+          callId: "script-ro-timeout-revoked-recover",
+          arguments: { readOnly: true, timeoutMs: 250, code: "while (true) {}" },
+        }),
+      ).rejects.toThrow("bridge_authority_revoked");
+
       // authority.close() immediately kills an active while (true) {} child without waiting for timeout.
       const closeAuthority = new PaperclipRunnerToolAuthority(db, baseBinding);
       const closeStart = Date.now();
@@ -4086,6 +4114,16 @@ describe("PaperclipRunnerToolAuthority", () => {
         }),
       ).rejects.toThrow("paperclip_runner_script_run_stopped");
       expect(Date.now() - closeStart).toBeLessThan(2_500);
+
+      const closeRecoverAuthority = new PaperclipRunnerToolAuthority(db, baseBinding);
+      setTimeout(() => closeRecoverAuthority.close(), 120);
+      await expect(
+        closeRecoverAuthority.recover({
+          tool: "run_paperclip_script",
+          callId: "script-close-recover-abort",
+          arguments: { readOnly: true, code: "while (true) {}", timeoutMs: 30_000 },
+        }),
+      ).rejects.toThrow("paperclip_runner_script_run_stopped");
 
       // Stop signal halts script before inner dispatch (both upfront and mid-script).
       const [beforeStopRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scriptRunId));

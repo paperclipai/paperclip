@@ -276,10 +276,6 @@ export function RightTaskPanel({
     setStack((previous) => popRightTaskStackTo(previous, index));
   }, []);
 
-  const popOne = useCallback(() => {
-    setStack((previous) => popRightTaskStackOne(previous));
-  }, []);
-
   const handleTaskHidden = useCallback(
     (hiddenTaskRef: string) => {
       const current = stackRef.current;
@@ -734,7 +730,6 @@ export function RightTaskPanel({
         parentCrumb={parentCrumb}
         activeTaskCtx={activeTaskCtx}
         openTaskPathId={openTaskPathId}
-        onPopOne={popOne}
         onPopTo={popTo}
         onOpenQuickSubView={openQuickSubView}
       />
