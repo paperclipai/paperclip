@@ -274,8 +274,6 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
     const requestedPrefix = companyPrefix.toUpperCase();
     return companies.find((company) => company.issuePrefix.toUpperCase() === requestedPrefix) ?? null;
   }, [companies, companyPrefix]);
-  // Without a selection no page can load. With one, the open page keeps working
-  // and may hold a draft, so it stays mounted while the list is retried.
   const companyRequiredButUnavailable = companyListUnavailable && !selectedCompanyId;
   useCompanyListRecovery({ enabled: !companyRequiredButUnavailable });
   const hasUnknownCompanyPrefix =

@@ -424,12 +424,6 @@ function OnboardingWizardInner({
 
   // Support opening the wizard from a route (e.g. /onboarding or an existing
   // company's "add agent" entry point) in addition to the dialog context.
-  //
-  // Only an answered company list may open the wizard: read as "no companies",
-  // a pending, failed or refused one would offer to create a duplicate. A run
-  // that is already open keeps the options it opened with, so a refused refresh
-  // neither closes it nor turns it into a create run. While loading, a held
-  // company may belong to the previous account, so that one is dropped.
   const answeredRouteOptionsRef = useRef<ReturnType<typeof resolveRouteOnboardingOptions>>(null);
   if (!isOnboardingPath(location.pathname)) {
     answeredRouteOptionsRef.current = null;

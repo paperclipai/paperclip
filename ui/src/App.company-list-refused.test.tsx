@@ -11,8 +11,7 @@ import { CompanyProvider } from "./context/CompanyContext";
 import { DialogProvider } from "./context/DialogContext";
 import { queryKeys } from "./lib/queryKeys";
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const api = vi.hoisted(() => ({
   listCompanies: vi.fn(),
@@ -93,7 +92,6 @@ describe("App when the company list request is refused", () => {
 
   const location = () => container.querySelector('[data-testid="location"]')?.textContent;
   const retryButton = () => [...container.querySelectorAll("button")].find((button) => button.textContent === "Retry");
-  // Each poll gets its own `act`, so React commits between attempts.
   const waitFor = (check: () => void) => vi.waitFor(async () => {
     await act(async () => { await Promise.resolve(); });
     check();
@@ -131,7 +129,6 @@ describe("App when the company list request is refused", () => {
 
   it("recovers by itself once the server answers again", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
-    // The same refusal reaches the session read, which reports it as signed out.
     api.getSession.mockResolvedValue(null);
     api.listCompanies.mockRejectedValue(new ApiError("User access required", 403, null));
     await openAt("/");

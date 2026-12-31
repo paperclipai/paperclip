@@ -533,7 +533,6 @@ describe("CompanyProvider", () => {
       expect(localStorage.getItem("paperclip.selectedCompanyId")).toBe("company-2");
     });
 
-    // A 401/403 is folded into a successful empty result, so it carries no error.
     it.each([401, 403])("reports a list refused with %s as unavailable and keeps the stored company", async (status) => {
       const seen: Array<string | null> = [];
       await bootWithFirstAccount(seen);

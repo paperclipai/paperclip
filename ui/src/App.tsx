@@ -525,8 +525,6 @@ export function OnboardingRoutePage() {
           companies,
           cloudManaged: companyCreationLocalDisabled,
         });
-  // The wizard waits for the company list before it opens on this route, so
-  // that an unread list is not taken for an account without organizations.
   if (!onboardingOpen && companyListUnavailable) return <CompanyListUnavailable />;
   if (!onboardingOpen && companiesLoading && !companyPrefix) return <PaperclipLoading />;
   // The OnboardingWizard auto-opens on this route when routeOnboardingOptions
@@ -614,8 +612,6 @@ function CompanyRootRedirect() {
   const { companies, selectedCompany, loading, companyListUnavailable } = useCompany();
   const home = useCompanyHomePath();
 
-  // First: the server that refused the list likely refused the settings too,
-  // and only the list retries by itself.
   if (companyListUnavailable) return <CompanylessRoute />;
   if (!loading && home.error) {
     return <QueryErrorState error={home.error} size="page" action="load your settings" onRetry={home.retry} />;
@@ -667,11 +663,9 @@ function UnprefixedBoardRedirect() {
   );
 }
 
-/** What a route that needs a company shows when there is none to open. */
 function CompanylessRoute() {
   const location = useLocation();
   const { companyListUnavailable } = useCompany();
-  // Only an answered, empty list means the account has no company.
   if (companyListUnavailable) return <CompanyListUnavailable />;
   if (
     shouldRedirectCompanylessRouteToOnboarding({
