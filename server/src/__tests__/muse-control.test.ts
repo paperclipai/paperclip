@@ -3571,6 +3571,99 @@ describe("personal Muse control plane",()=>{
       expect((await db.select().from(assignments).where(eq(assignments.id,f.assignment.id)))[0].claimedAt).toBeNull();
     } finally {unlock();await reassignment;await claim.catch(()=>{});await f.detach();}
   });
+  it.each([MUSE_CLIENT_VERSION, MUSE_TASK_ACCESS_CLIENT_VERSION] as const)("distinguishes a proven handoff only on the original v%s Muse receipt", async clientVersion => {
+    const setup = await oauthFixture(true);
+    await setup.broker.inspect(setup.subject, { version: 1, query: "identify", clientVersion });
+    const f = await active(setup);
+    const app = transport();
+    const assignmentId = f.assignment.id, requestId = randomUUID();
+    const command = { version: 1, command: "accept", assignmentId, requestId } as const;
+    const lookup = (id: string = requestId) => request(app).post("/api/muse/v1/queries")
+      .set("Authorization", "Bearer " + setup.tokens!.access_token)
+      .send({ version: 1, query: "operation.receipt", assignmentId, requestId: id });
+    const owner = eq(nativeRunFinalizations.runId, f.runId);
+    const run = eq(heartbeatRuns.id, f.runId);
+    const hold = eq(externalAgentHolds.assignmentId, assignmentId);
+    const accepted = await f.broker.act(f.subject, command);
+    expect(accepted).toMatchObject({ status: "accepted" });
+    await f.detach();
+    const at = new Date().toISOString();
+    await db.update(nativeRunFinalizations).set({ phase: "observed", recoveryState: "awaiting_runner_reattach",
+      leaseExpiresAt: new Date(), recoveryHistory: [{ at, disposition: "restart_suspended" }] }).where(owner);
+    const reconnecting = { code: "muse_controller_reconnecting" };
+    expect((await lookup().expect(409)).body).toMatchObject(reconnecting);
+    await db.update(heartbeatRuns).set({ nativePhase: "observed" }).where(run);
+    const event = { at, disposition: "reattach_remote_runner", controllerGeneration: 2, providerAttempt: 1 };
+    await db.update(nativeRunFinalizations).set({ controllerGeneration: 2, attempt: 1, leaseOwner: randomUUID(),
+      leaseExpiresAt: new Date(Date.now() + 60_000), recoveryHistory: [event] }).where(owner);
+    expect((await lookup().expect(409)).body).toMatchObject(reconnecting);
+    await lookup(randomUUID()).expect(403);
+    await expect(f.broker.act(f.subject, command)).rejects.toMatchObject({ status: 403 });
+    for (const recoveryHistory of [[], [{ ...event, controllerGeneration: 1 }],
+      [{ ...event, at: new Date(Date.now() - 420_000).toISOString() }],
+      [{ ...event, at: new Date(Date.now() + 60_000).toISOString() }]]) {
+      await db.update(nativeRunFinalizations).set({ recoveryHistory }).where(owner);
+      await lookup().expect(403);
+    }
+    await db.update(nativeRunFinalizations).set({ recoveryHistory: [event] }).where(owner);
+    await db.update(nativeRunFinalizations).set({ failureCode: "runner_lost" }).where(owner);
+    await lookup().expect(403);
+    await db.update(nativeRunFinalizations).set({ failureCode: null }).where(owner);
+    for (const resultJson of [
+      { operatorInterrupted: true }, { queuedCommentInterruptQueueId: randomUUID() }, { issueMutationStopId: randomUUID() },
+      { cancelledByActorType: "user" }, { cancelledByUserId: f.operatorId }, { cancelledByAgentId: f.agent.id },
+      { interruptedByActorType: "board" }, { interruptedByActorId: f.operatorId }, { pauseStop: true },
+      { nativeCancellation: { dispatchState: "pending" } }, { executionCancellation: {} },
+      { startupCancellation: {} }, { cancellation: {} }, { reassignmentStopRequested: true },
+    ]) {
+      await db.update(heartbeatRuns).set({ resultJson }).where(run);
+      expect((await lookup()).status, Object.keys(resultJson)[0]).toBe(403);
+    }
+    await db.update(heartbeatRuns).set({ resultJson: { operatorInterrupted: false } }).where(run);
+    expect((await lookup().expect(409)).body).toMatchObject(reconnecting);
+    await db.update(heartbeatRuns).set({ resultJson: null, nativeSessionId: randomUUID() }).where(run);
+    await lookup().expect(403);
+    await db.update(heartbeatRuns).set({ nativeSessionId: f.ref.normalizedSessionId }).where(run);
+    await db.update(externalAgentHolds).set({ bindingGeneration: f.binding.generation + 1 }).where(hold);
+    await lookup().expect(403);
+    await db.update(externalAgentHolds).set({ bindingGeneration: f.binding.generation, nativeEffectsUnknown: true }).where(hold);
+    await lookup().expect(403);
+    await db.update(externalAgentHolds).set({ nativeEffectsUnknown: false }).where(hold);
+    const [other] = await db.insert(operations).values({ companyId: f.company.id, assignmentId, requestId: randomUUID(),
+      command: { action: "tool" }, digest: "test", status: "reserved" }).returning();
+    expect((await lookup(other.requestId).expect(409)).body).toMatchObject(reconnecting);
+    for (const status of ["pending", "dispatched", "unknown"] as const) {
+      await db.update(operations).set({ status }).where(eq(operations.id, other.id));
+      await lookup().expect(403);
+      await lookup(other.requestId).expect(403);
+    }
+    await db.delete(operations).where(eq(operations.id, other.id));
+    await db.update(assignments).set({ expiresAt: new Date() }).where(eq(assignments.id, assignmentId));
+    await lookup().expect(403);
+    await db.update(assignments).set({ expiresAt: f.assignment.expiresAt }).where(eq(assignments.id, assignmentId));
+    await db.update(issues).set({ assigneeAgentId: null }).where(eq(issues.id, f.issue.id));
+    await lookup().expect(403);
+    await db.update(issues).set({ assigneeAgentId: f.agent.id }).where(eq(issues.id, f.issue.id));
+    const [budget] = await db.insert(budgetPolicies).values({ companyId: f.company.id, scopeType: "agent",
+      scopeId: f.agent.id, windowKind: "lifetime", amount: 1 }).returning();
+    await db.insert(costEvents).values({ companyId: f.company.id, agentId: f.agent.id, issueId: f.issue.id,
+      provider: "test", model: "test", costCents: 5, occurredAt: new Date() });
+    await lookup().expect(403);
+    await db.delete(budgetPolicies).where(eq(budgetPolicies.id, budget.id));
+    expect((await lookup().expect(409)).body).toMatchObject(reconnecting);
+    const detach = await f.port.attach(async op => { f.sent.push(op); }, undefined, true);
+    try {
+      expect((await lookup().expect(200)).body).toEqual(accepted);
+      expect(f.sent.map(op => op.requestId)).toEqual([requestId]);
+      await f.port.dispatch({ sourceEventId: randomUUID(), payload: { kind: "authority_revoked", binding: f.ref } });
+      await lookup().expect(403);
+      await setup.oauth.revokeConnection(f.binding.grantId!, f.operatorId);
+      await lookup().expect(401);
+    } finally {
+      await detach();
+    }
+  });
+
   it("reconciles pending sends to an independent unknown barrier on controller recovery",async()=>{
     const f=await active();await f.broker.act(f.subject,{version:1,command:"accept",assignmentId:f.assignment.id,requestId:randomUUID()});await f.detach();
     const requestId=randomUUID(),input={name:"write_document",arguments:{}},command={requestId,bindingId:f.binding.id,bindingGeneration:1,runId:f.runId,normalizedSessionId:f.assignment.normalizedSessionId,turnId:f.assignment.turnId,assignmentRevision:1,action:"tool",input,digest:externalOperationDigest("tool",input)};

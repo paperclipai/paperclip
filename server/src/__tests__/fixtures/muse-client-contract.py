@@ -1280,6 +1280,33 @@ class WorkerRoundTrips(unittest.TestCase):
     report = {"schema": "paperclip.run_result.v1", "summary": "Exact reply ✅", "reportedWorkDisposition": "done"}
     empty = {"bindingId": BINDING, "generation": 1, "items": [], "nextCursor": 12}
 
+    def test_receipt_handoff_preserves_the_journal_and_never_resends(self):
+        key = "accept:handoff"
+        command = {"command": "accept", "assignmentId": ASSIGNMENT}
+        with patch.object(client_module, "http", side_effect=TimeoutError()):
+            with self.assertRaises(TimeoutError):
+                self.client.command(key, command)
+        path = self.client.journal_path(key)
+        saved = path.read_bytes()
+        request_id = json.loads(saved)["command"]["requestId"]
+        self.reopen()
+        url = ORIGIN + "/api/muse/v1/queries"
+        headers = Message()
+        headers["Content-Type"] = "application/json"
+        interruption = urllib.error.HTTPError(url, 409, "Conflict", headers, io.BytesIO(b'{"code":"muse_controller_reconnecting"}'))
+        with patch.object(client_module.HTTP, "open", side_effect=interruption) as transport:
+            with self.assertRaisesRegex(RuntimeError, "Paperclip HTTP 409"):
+                self.client.run_step(key, command)
+            transport.assert_called_once()
+            lookup = json.loads(transport.call_args.args[0].data)
+            self.assertEqual(lookup, {"version": 1, "query": "operation.receipt", "assignmentId": ASSIGNMENT, "requestId": request_id})
+        self.assertEqual(path.read_bytes(), saved)
+        self.reopen()
+        with patch.object(client_module, "http", return_value={"status": "accepted"}) as transport:
+            self.assertEqual(self.client.run_step(key, command), {"status": "accepted"})
+            transport.assert_called_once()
+            self.assertEqual(transport.call_args.args[1], lookup)
+
     def test_missing_admission_receipt_replays_exact_original_command_once(self):
         command = {"command": "accept", "assignmentId": ASSIGNMENT}
         with patch.object(client_module, "http", side_effect=RuntimeError("Synthetic command never reached admission")):

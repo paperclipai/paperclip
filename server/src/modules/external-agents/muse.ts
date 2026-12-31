@@ -31,6 +31,7 @@ import { assertMuseDirectRead, musePauseRecovery, requireTaskClient } from "./mu
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "../../services/native-runtime/native-review-participant.js";
 import { withExternalAdmissionGuard, type ExternalAdmissionTransaction } from "./admission.js";
 import { createNativeExternalBroker } from "./native-broker.js";
+import { isMuseReceiptHandoff } from "./muse-receipt-handoff.js";
 import type { heartbeatService } from "../../services/heartbeat.js";
 import { buildMuseSetupInstruction, musePublicOrigin } from "../../services/muse-setup.js";
 import type { LiveOrigin } from "../../services/live-origin.js";
@@ -139,6 +140,7 @@ async function hasCommittedCompletionProposal(db: Pick<Db, "select">, prior: typ
 }
 
 type Heartbeat = Pick<ReturnType<typeof heartbeatService>,"wakeup"|"cancelRun">;
+class MuseReceiptControllerUnavailable extends HttpError {}
 type Execution = {binding:{companyId:string;agentId:string;runId:string;issueId?:string};provider:{binding:MuseBindingSnapshot}};
 const iso=(value:Date|null)=>value?.toISOString()??null;
 const instances=new WeakMap<Db,ReturnType<typeof createMuseBroker>>();
@@ -250,9 +252,11 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
     const reviewContext=readNativeReviewAssignmentContext(run?.contextSnapshot);
     const review=run&&issue&&reviewContext?await getNativeReviewAssignment(db,{companyId:a.companyId,issueId:issue.id,agentId:a.agentId,contextSnapshot:run.contextSnapshot,actingRunId:run.id,allowResolvedByRunId:run.id}):null;
     const owns=run&&issue&&(reviewContext?!!review&&(review.interaction.status!=="pending"||issue.executionRunId===run.id):issue.assigneeAgentId===a.agentId&&[issue.checkoutRunId,issue.executionRunId].includes(run.id));
-    if(!run||run.status!=="running"||run.runtimeMode!=="native"||run.nativeSessionId!==a.normalizedSessionId||!owns||!owner||owner.controllerGeneration!==a.controllerGeneration||!owner.leaseExpiresAt||owner.leaseExpiresAt<=new Date()
+    const ownsController = owner && owner.controllerGeneration === a.controllerGeneration && owner.leaseExpiresAt && owner.leaseExpiresAt > new Date();
+    if(!run||run.status!=="running"||run.runtimeMode!=="native"||run.nativeSessionId!==a.normalizedSessionId||!owns||(!ownsController && access!=="receipt")
       ||["terminal_failure","turn_stopping","turn_stopped"].includes(run.nativePhase??"")||current.companyStatus!=="active"||["paused","terminated","pending_approval"].includes(current.agentStatus)
       ||await budgetServiceInTransaction(db).getInvocationBlock(a.companyId,a.agentId,{issueId:run.nativeIssueId})) throw forbidden("Native run no longer owns execution authority.");
+    if (!ownsController) throw new MuseReceiptControllerUnavailable(403, "Native run no longer owns execution authority.");
     return {b,a,run,issue,projection,companyPrefix: current.companyPrefix};
   }
   async function assignmentProjection({a, b: binding, issue, run, projection: saved, companyPrefix}: Awaited<ReturnType<typeof authorizeAssignment>>,
@@ -788,7 +792,15 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
         if (prior && !await hasCommittedCompletionProposal(db, prior, s.agentId)) return page;
         return await pickupOffer(s, item, page) ?? page;
       }
-      if(q.query==="operation.receipt") return nativeBroker.operationStatus(s,q.assignmentId,q.requestId);
+      if (q.query === "operation.receipt") {
+        try {
+          return await nativeBroker.operationStatus(s, q.assignmentId, q.requestId);
+        } catch (error) {
+          if (!(error instanceof MuseReceiptControllerUnavailable) || !await isMuseReceiptHandoff(db, s, q)) throw error;
+          throw conflict("Paperclip is reconnecting this assignment. Wait and inspect the same receipt without resending the command.",
+            { code: "muse_controller_reconnecting" });
+        }
+      }
       if(q.query==="input.pending") {const {a}=await authorizeAssignment(s,q.assignmentId);const [delivery]=await db.select().from(inputs).where(and(eq(inputs.assignmentId,a.id),eq(inputs.requestId,q.nativeRequestId),eq(inputs.turnId,a.turnId)));return delivery?{assignmentId:a.id,bindingId:b.id,generation:b.generation,requestId:delivery.requestId,turnId:delivery.turnId,inputDigest:delivery.inputDigest,response:delivery.response,consumed:!!delivery.consumedAt}:{status:"pending"};}
       const directory = q.query === "agent.list" || q.query === "person.list" || q.query === "project.list";
       if (directory) requireTaskClient(b);
