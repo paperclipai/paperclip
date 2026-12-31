@@ -5,7 +5,7 @@ import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-ho
 import { AlwaysOffSampler, InMemorySpanExporter, ParentBasedSampler, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { McpCapabilityError } from "./contracts.js";
-import { recordAuthorizedAgentMcpRun, timeGrokPhase, withAgentMcpSpan } from "./agent-mcp-timing.js";
+import { recordAuthorizedAgentMcpRun, recordDotInboxOptIn, timeGrokPhase, withAgentMcpSpan } from "./agent-mcp-timing.js";
 
 function requestParent(traceFlags: TraceFlags) {
   return { traceId: "1".repeat(32), spanId: "2".repeat(16), traceFlags, isRemote: true };
@@ -246,11 +246,45 @@ it("uses the ordinary trace once when no ingress identity was propagated", async
 const hash = (value: string) => createHash("sha256").update(value).digest("hex").slice(0, 12);
 const agentHash = hash("private-agent");
 
+it.each([TraceFlags.NONE, TraceFlags.SAMPLED])("records only successful Dot inbox opt-in and offer shape with ingress flags %i", async flags => {
+  const exporter = setupTracing();
+  const reference = { assignmentId: "private-id" };
+  const inline = { ...reference, assignment: { text: "private message" } };
+  const cases = [
+    { optIn: false, result: { pendingOffer: reference }, outcome: "completed", shape: "reference" },
+    { optIn: true, result: { pendingOffer: reference }, outcome: "completed", shape: "reference" },
+    { optIn: true, result: { items: [], pendingOffer: inline }, outcome: "completed", shape: "inline" },
+    { optIn: true, result: { items: [reference] }, outcome: "completed", shape: "none" },
+    { optIn: true, result: { status: "pending", pendingOffer: inline }, outcome: "pending" },
+    { optIn: true, result: { isError: true, pendingOffer: inline }, outcome: "failed" },
+  ] as const;
+  await context.with(trace.setSpanContext(ROOT_CONTEXT, requestParent(flags)), async () => {
+    for (const { optIn, result } of cases) {
+      const value = { outcome: "completed", result };
+      expect(await withAgentMcpSpan("call", async () => {
+        recordDotInboxOptIn(optIn);
+        return value;
+      }, "private-agent", "paperclip_dot_inbox")).toBe(value);
+    }
+  });
+  const spans = exporter.getFinishedSpans();
+  expect(spans.map(span => span.attributes)).toEqual(cases.map(test => ({
+    "paperclip.mcp.tool": "paperclip_dot_inbox",
+    "paperclip.mcp.agent_hash": agentHash,
+    "paperclip.mcp.outcome": test.outcome,
+    ...("shape" in test ? { "paperclip.mcp.include_assignment": test.optIn, "paperclip.mcp.inbox_offer": test.shape } : {}),
+  })));
+  expect(spans.every(span => !span.events.length)).toBe(true);
+});
+
 it.each([TraceFlags.NONE, TraceFlags.SAMPLED])("correlates authorized assignments and classifies returned outcomes with ingress flags %i", async flags => {
   const exporter = setupTracing();
   const runId = "private-authorized-run";
   const cases = [
-    { tool: "read", result: { status: "offered", text: "private input" }, outcome: "completed", error: false },
+    { tool: "read", result: { status: "offered", text: "private input" }, outcome: "completed", error: false, readStatus: "offered" },
+    { tool: "read", result: { status: "accepted", tools: ["private"] }, outcome: "completed", error: false, readStatus: "accepted" },
+    { tool: "read", result: { status: "pending", phase: "reconnecting" }, outcome: "pending", error: false },
+    { tool: "read", result: { status: "private status" }, outcome: "completed", error: false },
     { tool: "accept", result: { status: "accepted" }, outcome: "completed", error: false },
     { tool: "accept", result: { status: "rejected", code: "private rejection" }, outcome: "rejected", error: true },
     { tool: "accept", result: { status: "pending" }, outcome: "pending", error: false },
@@ -278,6 +312,7 @@ it.each([TraceFlags.NONE, TraceFlags.SAMPLED])("correlates authorized assignment
       "paperclip.mcp.agent_hash": agentHash,
       "paperclip.task.run.run_id": hash(runId),
       "paperclip.mcp.outcome": test.outcome,
+      ...("readStatus" in test ? { "paperclip.mcp.read_status": test.readStatus } : {}),
     });
     expect(span.status.code).toBe(test.error ? 2 : 0);
     expect(span.events).toEqual([]);

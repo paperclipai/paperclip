@@ -89,6 +89,11 @@ describe("durable Dot Runner integration", () => {
       const unboundId = randomUUID();
       const denied = await client.send("paperclip_dot_accept", { assignmentId: unboundId, requestId: randomUUID() });
       expect(denied.body.result).toMatchObject({ isError: true });
+      const page = await client("paperclip_dot_inbox", { after: 0 });
+      expect(page.pendingOffer).toMatchObject({ assignmentId });
+      expect(page.pendingOffer).not.toHaveProperty("assignment");
+      const retry = await client("paperclip_dot_inbox", { after: page.nextCursor, includeAssignment: true });
+      expect(retry).toMatchObject({ items: [], pendingOffer: { assignment: { assignmentId, status: "offered" } } });
       expect(await client("paperclip_dot_read", { assignmentId })).toMatchObject({ status: "offered" });
 
       const observe = async (requestId: string, state: Record<string, unknown>) => vi.waitFor(async () => {
@@ -99,6 +104,7 @@ describe("durable Dot Runner integration", () => {
       const acceptId = randomUUID();
       const accepted = await client("paperclip_dot_accept", { assignmentId, requestId: acceptId });
       if (accepted.status !== "accepted") await observe(acceptId, { status: "accepted" });
+      expect(await client("paperclip_dot_read", { assignmentId })).toMatchObject({ status: "accepted" });
       const reading = client("paperclip_dot_tool", { assignmentId, requestId: readId, name: "get_task", arguments: { taskId } });
       try {
         await heldRead.waitForForward();
@@ -116,12 +122,13 @@ describe("durable Dot Runner integration", () => {
 
       const spans = exporter.getFinishedSpans().filter(span => span.name === "mcp.agent.call");
       const entries = (tool: string) => spans.filter(span => span.attributes["paperclip.mcp.tool"] === `paperclip_dot_${tool}`);
-      expect(entries("read").map(span => span.attributes)).toEqual([{
+      expect(entries("read").map(span => span.attributes)).toEqual(["offered", "accepted"].map(status => ({
         "paperclip.mcp.tool": "paperclip_dot_read",
         "paperclip.mcp.agent_hash": agentHash,
         "paperclip.task.run.run_id": runHash,
         "paperclip.mcp.outcome": "completed",
-      }]);
+        "paperclip.mcp.read_status": status,
+      })));
       expect(entries("accept")).toMatchObject([
         { attributes: {
           "paperclip.mcp.tool": "paperclip_dot_accept", "paperclip.mcp.agent_hash": agentHash, "paperclip.mcp.outcome": "rejected",
@@ -142,7 +149,12 @@ describe("durable Dot Runner integration", () => {
         }),
         status: { code: 0 },
       })]));
-      expect(entries("inbox")[0]?.attributes["paperclip.task.run.run_id"]).toBeUndefined();
+      const inbox = { "paperclip.mcp.tool": "paperclip_dot_inbox", "paperclip.mcp.agent_hash": agentHash, "paperclip.mcp.outcome": "completed" };
+      expect(entries("inbox").map(span => span.attributes)).toEqual([
+        { ...inbox, "paperclip.task.run.run_id": runHash, "paperclip.mcp.include_assignment": false, "paperclip.mcp.inbox_offer": "reference" },
+        { ...inbox, "paperclip.task.run.run_id": runHash, "paperclip.mcp.include_assignment": true, "paperclip.mcp.inbox_offer": "inline" },
+        { ...inbox, "paperclip.mcp.include_assignment": false, "paperclip.mcp.inbox_offer": "none" },
+      ]);
       expect(spans.every(span => !span.parentSpanContext && !span.events.length)).toBe(true);
       expect(JSON.stringify(spans.map(span => span.attributes))).not.toContain(unboundId);
 
