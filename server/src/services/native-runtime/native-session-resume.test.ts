@@ -723,21 +723,23 @@ describe("a source whose provider session ended with a failed terminal", () => {
   // to that owner's state root and fail every later message the same way.
   it("continues the task in a fresh provider session with the same workspace", () => {
     const current = execution(currentRunId);
-    const source = { ...previousRun(), errorCode: "native_provider_terminal_failed" };
-    expect(rebindNativeSessionCheckpoint({ previousRun: source, currentExecution: current })).toBeNull();
-    const buildExecution = vi.fn(({ normalizedSessionId: sessionId, resumedSession }) => {
-      const built = execution(currentRunId);
-      built.session.normalizedSessionId = sessionId;
-      built.task.prompt = resumedSession ? "wake delta" : "original goal and complete handoff";
-      return built;
-    });
-    const result = buildNativeExecutionWithCheckpoint({ previousRun: source, normalizedSessionId, buildExecution });
-    expect(result.checkpoint).toBeNull();
-    expect(result.normalizedSessionId).not.toBe(normalizedSessionId);
-    expect(result.execution.session.normalizedSessionId).toBe(result.normalizedSessionId);
-    expect(result.execution.task.prompt).toContain("complete handoff");
-    expect(result.execution.binding.executionWorkspaceId).toBe(current.binding.executionWorkspaceId);
-    expect(result.execution.workspace).toEqual(current.workspace);
+    for (const errorCode of ["native_provider_terminal_failed", "acpx_stalled_tool"]) {
+      const source = { ...previousRun(), errorCode };
+      expect(rebindNativeSessionCheckpoint({ previousRun: source, currentExecution: current }), errorCode).toBeNull();
+      const buildExecution = vi.fn(({ normalizedSessionId: sessionId, resumedSession }) => {
+        const built = execution(currentRunId);
+        built.session.normalizedSessionId = sessionId;
+        built.task.prompt = resumedSession ? "wake delta" : "original goal and complete handoff";
+        return built;
+      });
+      const result = buildNativeExecutionWithCheckpoint({ previousRun: source, normalizedSessionId, buildExecution });
+      expect(result.checkpoint).toBeNull();
+      expect(result.normalizedSessionId).not.toBe(normalizedSessionId);
+      expect(result.execution.session.normalizedSessionId).toBe(result.normalizedSessionId);
+      expect(result.execution.task.prompt).toContain("complete handoff");
+      expect(result.execution.binding.executionWorkspaceId).toBe(current.binding.executionWorkspaceId);
+      expect(result.execution.workspace).toEqual(current.workspace);
+    }
   });
 
   it("still resumes a source whose provider terminal is not a failed session", () => {

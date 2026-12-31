@@ -1,0 +1,1 @@
+ALTER TABLE "chat_task_follows" ADD COLUMN "origin" text DEFAULT 'followed' NOT NULL;

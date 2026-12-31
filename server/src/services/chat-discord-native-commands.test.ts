@@ -159,6 +159,47 @@ describe("Discord native command service authority parser", () => {
     });
   });
 
+  it("parses /paperclip connect in guild channels and DMs", () => {
+    const guildConnect = callback({
+      data: {
+        id: commandId,
+        type: 1,
+        name: "paperclip",
+        options: [{ type: 1, name: "connect" }],
+      },
+    });
+    guildConnect.event.command = "/paperclip connect";
+    expect(parseDiscordNativeCommand(guildConnect, scope)).toMatchObject({
+      command: "connect",
+      actorExternalId: userId,
+      sourceKind: "native_thread",
+      guildId: scope.guildId,
+    });
+
+    const dmConnect = callback({
+      channel: { id: parentId, type: 1 },
+      channel_id: parentId,
+      guild_id: "@me",
+      context: 1,
+      authorizing_integration_owners: { "0": "0" },
+      data: {
+        id: commandId,
+        type: 1,
+        name: "paperclip",
+        options: [{ type: 1, name: "connect" }],
+      },
+    });
+    dmConnect.event.command = "/paperclip connect";
+    dmConnect.event.channelId = `discord:@me:${parentId}`;
+    Object.assign(dmConnect.event.channel, { id: dmConnect.event.channelId });
+    expect(parseDiscordNativeCommand(dmConnect, scope)).toMatchObject({
+      command: "connect",
+      actorExternalId: userId,
+      sourceKind: "direct_message",
+      guildId: null,
+    });
+  });
+
   it.each([
     ["token-bearing raw", { token: "never-persist-this" }],
     ["foreign application", { application_id: "123456789012345679" }],
@@ -404,5 +445,63 @@ describe("Discord native command service authority parser", () => {
       expect(
         parseDiscordNativeCommandReceipt(changed, invocation, scope),
       ).toBeNull();
+  });
+
+  it("parses /paperclip stop and requires null publicationId on its receipt", () => {
+    const c = callback({
+      data: {
+        id: commandId,
+        type: 1,
+        name: "paperclip",
+        options: [{ type: 1, name: "stop" }],
+      },
+    });
+    c.event.command = "/paperclip stop";
+    const invocation = parseDiscordNativeCommand(c, scope)!;
+    expect(invocation).toMatchObject({
+      command: "stop",
+      interactionId,
+      sourceKind: "native_thread",
+    });
+    const target = {
+      conversationId: scope.endpointId,
+      issueId: scope.companyId,
+      sessionGeneration: 1,
+    };
+    const row = {
+      ...scope,
+      principalId: scope.companyId,
+      conversationId: target.conversationId,
+      kind: "discord_native_command",
+      providerActionId: `discord-native-command:${interactionId}`,
+      status: "processed",
+      payload: {
+        version: 1,
+        invocation,
+        runtimeFence: { generation: 7, credentialFingerprint: "a".repeat(64) },
+        target,
+      },
+      result: {
+        kind: "discord_native_command_recorded",
+        content: "Stopped active work on ENG-1.",
+        publicationId: null,
+      },
+    };
+    expect(parseDiscordNativeCommandReceipt(row, invocation, scope)).toEqual({
+      principalId: scope.companyId,
+      runtimeFence: row.payload.runtimeFence,
+      target,
+      result: row.result,
+    });
+    expect(
+      parseDiscordNativeCommandReceipt(
+        {
+          ...row,
+          result: { ...row.result, publicationId: scope.endpointId },
+        },
+        invocation,
+        scope,
+      ),
+    ).toBeNull();
   });
 });

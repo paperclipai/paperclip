@@ -10,6 +10,23 @@ const run = { id: "run", agentId: "agent", status: "failed", scheduledRetryAt: n
   resultJson: { projectAccessDenied: { projectId: "22222222-2222-4222-8222-222222222222" } } };
 const agent = { status: "idle", pauseReason: null };
 
+it("rechecks a failed run after the remaining provider recovery window", () => {
+  const at = Date.parse("2026-12-01T10:00:00Z");
+  const failure = { ...run, runtimeMode: "native", errorCode: "native_provider_terminal_failed",
+    resultJson: null, finishedAt: new Date(at), providerRecoveryAt: new Date(at - 1_000) };
+  const state = { run: failure, action: { updatedAt: new Date(at + 2_000), evidence: {} }, agent, paused: false, approval: false };
+  expect(projectTaskInterruption(issue, state, at + 120_000)).toMatchObject({
+    state: "working", observedRunStatus: "failed", canRetry: false, recheckAfterMs: 2_000,
+  });
+  const expired = projectTaskInterruption(issue, state, at + 122_000);
+  expect(expired?.state).toBe("failed");
+  expect(expired).not.toHaveProperty("recheckAfterMs");
+  expect(projectTaskInterruption(issue, { ...state, automaticDispositionAt: at + 4_000 }, at + 122_000))
+    .toMatchObject({ state: "working", recheckAfterMs: 2_000 });
+  expect(projectTaskInterruption(issue, { ...state, run: { ...failure, status: "running" } }, at))
+    .not.toHaveProperty("recheckAfterMs");
+});
+
 describe("pending question presentation", () => {
   const failed = { ...run, errorCode: "native_session_interrupted", resultJson: null };
   const input = { run: failed, agent, paused: false, approval: false, question: true };
@@ -661,6 +678,50 @@ describe("task project-access interruption", () => {
     })).not.toHaveProperty("retryWait");
   });
 
+  it("explains github_auth_required and github_repo_not_accessible failures instead of showing a generic retry banner", () => {
+    const githubAuthRun = {
+      ...run,
+      errorCode: "github_auth_required",
+      error: "remote_workspace_operation_failed: operation=prepare exit=1; remote_workspace_prepare_failed: stage=clone git=auth_failed exit=128 program=git",
+      resultJson: {
+        executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+        connectionFailure: {
+          schemaVersion: 1,
+          provider: "git",
+          operation: "clone",
+          reason: "authentication_failed",
+        },
+      },
+    };
+    expect(projectTaskInterruption(issue, { run: githubAuthRun, agent, paused: false, approval: false }))
+      .toMatchObject({
+        state: "failed",
+        canRetry: true,
+        retryWait: {
+          reason: "github_auth_required",
+          message: expect.stringContaining("GitHub"),
+        },
+      });
+    const repoNotAccessibleRun = { ...githubAuthRun, errorCode: "github_repo_not_accessible" };
+    expect(projectTaskInterruption(issue, { run: repoNotAccessibleRun, agent, paused: false, approval: false }))
+      .toMatchObject({
+        state: "failed",
+        canRetry: true,
+        retryWait: {
+          reason: "github_repo_not_accessible",
+          message: expect.stringContaining("GitHub"),
+        },
+      });
+    // Old assignee failures do not blame the current assignee.
+    expect(projectTaskInterruption(issue, { run: { ...githubAuthRun, agentId: "previous-agent" }, agent, paused: false, approval: false }))
+      .not.toHaveProperty("retryWait");
+    // Higher-priority user gates still win over the failed run banner.
+    expect(projectTaskInterruption(issue, { run: githubAuthRun, agent, paused: false, approval: true }))
+      .toMatchObject({ userAction: "approval" });
+    expect(projectTaskInterruption(issue, { run: githubAuthRun, agent, paused: true, approval: false }))
+      .toMatchObject({ userAction: "resume" });
+  });
+
   it("keeps approval, pause, running and completed states authoritative", () => {
     expect(projectTaskInterruption(issue, { run, agent, paused: false, approval: true })).toMatchObject({ userAction: "approval" });
     expect(projectTaskInterruption(issue, { run, agent, paused: true, approval: false })).toMatchObject({ userAction: "resume" });
@@ -892,7 +953,7 @@ describe("hand-off of a run that failed before any provider work", () => {
 
   it("shows the task as working while its fresh-sandbox continuation is being queued", () => {
     expect(projectTaskInterruption(inProgress, { run: failedWithErrorCode, agent, paused: false, approval: false }, now))
-      .toMatchObject({ state: "working", canRetry: false });
+      .toMatchObject({ state: "working", canRetry: false, recheckAfterMs: 27_000 });
     for (const failureCause of ["native_predecessor_retirement_unproven", "native_failed_before_provider_turn"]) {
       expect(projectTaskInterruption(inProgress, { run: { ...failed, resultJson: { ...failed.resultJson, failureCause } },
         agent, paused: false, approval: false }, now)).toMatchObject({ state: "working", canRetry: false });

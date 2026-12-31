@@ -73,9 +73,9 @@ export function isTaskRunning(task: { group?: TaskGroup; groupReason?: string })
 
 export function deriveTaskGroup(task: TaskGroupFacts, subtasks: TaskGroupState[] = []): TaskGroupState {
   const is = (group: TaskGroup, reason: string): TaskGroupState => ({ group, reason });
+  if (task.request) return is("waiting_on_you", task.request === "question" ? "Has a question for you" : "Needs your decision");
   if (task.status === "done") return is("resolved", "Done");
   if (task.status === "cancelled") return is("resolved", "Cancelled");
-  if (task.request) return is("waiting_on_you", task.request === "question" ? "Has a question for you" : "Needs your decision");
   if (!task.run && !task.retrying) {
     if (task.stopped) return is("waiting_on_you", "Stopped and needs your help");
     const cancelled = task.openBlockers.find(blocker => blocker.cancelled);

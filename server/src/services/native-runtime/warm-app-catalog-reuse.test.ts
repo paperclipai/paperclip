@@ -291,6 +291,54 @@ describe("warm_app_catalog single-run reuse and tool_authority overlap", () => {
     taken.close?.();
   });
 
+  it("reuses a warm app catalog when only the reserved attach bytes change, unless fewer tools fit", async () => {
+    const connectionId = randomUUID();
+    const entries = [randomUUID(), randomUUID()];
+    vi.spyOn(directCandidates, "readDirectToolCandidates").mockResolvedValue(
+      entries.map((catalogEntryId, index) => ({ connectionId, catalogEntryId, toolName: `app__action_${index + 1}` })),
+    );
+    const gateway = {
+      createSession: vi.fn(async () => ({ id: "sess", token: "tok", expiresAt: new Date(Date.now() + 60_000) })),
+      revokeSession: vi.fn(async () => undefined),
+      resolveRunTools: vi.fn(async () => entries.map((id, index) => makeAction(index + 1, connectionId, id))),
+    } as unknown as ToolGatewayService;
+    const execution = (criterionId: string) => buildNativeExecutionInput({
+      companyId: "company", agentId: "agent", runId: "run", normalizedSessionId: "session", provider: "codex",
+      issue: { id: "issue", identifier: "ANS-1", title: "Answer", description: null, workMode: "standard" },
+      taskPrompt: "Answer",
+      workspace: { id: "run", cwd: tmpdir(), repoUrl: null, repoRef: null, branchName: null },
+      completionContract: {
+        id: "contract", sha256: `sha256:${"a".repeat(64)}`, schemaVersion: "paperclip.run-result.v1",
+        contract: { revision: "1", objective: "Answer", criteria: [{ id: criterionId, requirement: "Done" }] },
+      },
+      runtimeContext: nativeRuntimeContextFixture(),
+    });
+    const makeTools = (reservedRunAttachBytes: number) => createLiveAssignedMcpTools({
+      db: {} as Db,
+      binding: { companyId: "company", agentId: "agent", issueId: "issue", runId: randomUUID() },
+      gateway,
+      budget: { toolCatalog: { maxOperations: 200 }, reservedRunAttachBytes },
+    });
+    const reserved = [{ name: "paperclip_finish", description: "Finish", inputSchema: { type: "object" } }];
+    const askingBytes = runner.nativeRunAttachReservedBytes(execution("objective"));
+    const answeredBytes = runner.nativeRunAttachReservedBytes(execution("human_response"));
+    expect(answeredBytes).toBeGreaterThan(askingBytes);
+
+    const asking = makeTools(askingBytes);
+    await asking.prepareDirectTools!(reserved);
+    expect(asking.directToolNames).toHaveLength(2);
+
+    using holder = warmAppCatalog();
+    const answered = makeTools(answeredBytes);
+    expect(await holder.matches(asking, answered)).toBe(true);
+    expect(answered.directToolNames).toEqual(asking.directToolNames);
+
+    const crowded = makeTools(Number.MAX_SAFE_INTEGER);
+    expect(await holder.matches(asking, crowded)).toBe(false);
+    expect(crowded.directToolNames).toEqual([]);
+    asking.close?.();
+  });
+
   it("overlaps tool_authority prepareDirectTools with prepareRunnerEnvironment (github_access) and cleans up on env failure", async () => {
     const root = await mkdtemp(join(tmpdir(), "paperclip-overlap-tool-auth-"));
     tempDirs.push(root);

@@ -1,5 +1,5 @@
 import type { Request, Response, NextFunction } from "express";
-import { ZodError, type ZodIssue, type ZodSchema } from "zod";
+import { z, ZodError, type ZodIssue, type ZodSchema } from "zod";
 import { unauthorized, unprocessable } from "../errors.js";
 
 export interface ValidateOptions {
@@ -9,6 +9,8 @@ export interface ValidateOptions {
    */
   allowUnauthenticated?: boolean;
 }
+
+export const noFieldsBodySchema = z.object({}).strict().default({});
 
 export function validate(schema: ZodSchema, options?: ValidateOptions) {
   return (req: Request, _res: Response, next: NextFunction) => {

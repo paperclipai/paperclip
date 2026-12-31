@@ -1,11 +1,15 @@
 // ClipLab runtime adapted for Paperclip; geometry/animation model remain upstream.
 // See PROVENANCE.md and LICENSE.
-import { CharacterRenderer } from './renderer.js'
+import { CharacterRenderer, RIGHT_FACING_CHARACTER_ROTATION } from './renderer.js'
+export { RIGHT_FACING_CHARACTER_ROTATION }
 import { sampleDefinition, animationDuration, faceLayers, mixFaceLayers, mixPose, type Sample, type Definition } from './model.js'
 import { centeredGaze, easeGaze, pointerGaze } from './gaze.js'
 export interface CharacterOptions {
-  animation?: string; followCursor?: boolean; followRotation?: boolean;
-  trackingRegion?: HTMLElement; trackingScope?: 'region' | 'page'; displaySize?: number; onComplete?: () => void; onError?: () => void;
+  animation?: string; initialTime?: number; followCursor?: boolean; followRotation?: boolean;
+  rotation?: { x: number; y: number; z: number };
+  trackingRegion?: HTMLElement; trackingScope?: 'region' | 'page'; displaySize?: number;
+  sampleModifier?: (sample: Sample, elapsed: number) => Sample;
+  onComplete?: () => void; onError?: () => void;
 }
 
 /** One renderer; no frame callbacks or pointer listeners while hidden. */
@@ -15,23 +19,25 @@ export function createCharacter(target: HTMLElement, definition: Definition, opt
   canvas.setAttribute('aria-hidden', 'true')
   const renderer = new CharacterRenderer(canvas, { width: target.clientWidth || 256, height: target.clientHeight || 256, displaySize: options.displaySize, framing: 'character' })
   target.appendChild(canvas)
-  let animation = options.animation ?? 'idle', elapsed = 0, last = 0, raf = 0
+  let animation = options.animation ?? 'idle', elapsed = Math.max(0, options.initialTime ?? 0), last = 0, raf = 0
   let visible = false, destroyed = false, playing = true, tracking = false
   let gaze = centeredGaze(), goal = centeredGaze()
   const region = options.trackingScope === 'page' ? target.ownerDocument.documentElement : options.trackingRegion ?? target
   const reduced = window.matchMedia('(prefers-reduced-motion: reduce)')
   const coarse = window.matchMedia('(pointer: coarse)')
   const canRun = () => !destroyed && visible && !document.hidden && !reduced.matches
-  let transition: { from: Sample; seconds: number } | undefined
-  function currentSample(): Sample {
+  let transition: { from: Sample; seconds: number; startedAt: number } | undefined
+  let sampleModifier = options.sampleModifier
+  function baseSample(): Sample {
     const next = sampleDefinition(definition, animation, elapsed)
     if (!transition) return next
-    if (elapsed >= transition.seconds || reduced.matches) {
+    const transitionElapsed = elapsed - transition.startedAt
+    if (transitionElapsed >= transition.seconds || reduced.matches) {
       transition = undefined
       return next
     }
     const { from, seconds } = transition
-    const progress = elapsed / seconds
+    const progress = Math.max(0, transitionElapsed) / seconds
     const t = progress * progress * (3 - 2 * progress)
     return {
       ...next,
@@ -42,7 +48,11 @@ export function createCharacter(target: HTMLElement, definition: Definition, opt
       breathe: from.breathe + (next.breathe - from.breathe) * t,
     }
   }
-  const render = () => renderer.render({ ...definition.character, followCursor: options.followCursor !== false, followRotation: options.followRotation !== false }, currentSample(), { cursor: gaze, reducedMotion: reduced.matches }, gaze)
+  function currentSample(): Sample {
+    const resolved = baseSample()
+    return sampleModifier && !reduced.matches ? sampleModifier(resolved, elapsed) : resolved
+  }
+  const render = () => renderer.render({ ...definition.character, followCursor: options.followCursor !== false, followRotation: options.followRotation !== false }, currentSample(), { cursor: gaze, reducedMotion: reduced.matches, ...(options.rotation ? { rotation: options.rotation } : {}) }, gaze)
   const pointer = (event: PointerEvent) => { if (event.pointerType !== 'touch') goal = pointerGaze(event, target.getBoundingClientRect()) }
   const leave = () => { goal = centeredGaze() }
   function track(enabled: boolean) {
@@ -95,14 +105,16 @@ export function createCharacter(target: HTMLElement, definition: Definition, opt
   } catch (error) { destroy(); throw error }
 
   return {
-    setAnimation(id: string, transitionSeconds = 0) {
+    setAnimation(id: string, transitionSeconds = 0, startTime = 0) {
       if (animation === id) return
+      const nextElapsed = Math.max(0, startTime)
       transition = transitionSeconds > 0 && playing && canRun()
-        ? { from: currentSample(), seconds: transitionSeconds }
+        ? { from: baseSample(), seconds: transitionSeconds, startedAt: nextElapsed }
         : undefined
-      animation = id; elapsed = 0; renderSafely()
+      animation = id; elapsed = nextElapsed; renderSafely()
     },
     setDefinition(value: Definition) { definition = value; renderSafely() },
+    setSampleModifier(modifier?: (sample: Sample, elapsed: number) => Sample) { sampleModifier = modifier; renderSafely() },
     seek(seconds: number) { elapsed = Math.max(0, seconds); renderSafely() },
     pause() { playing = false; sync() },
     play() { playing = true; sync() },

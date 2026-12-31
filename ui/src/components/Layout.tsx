@@ -30,7 +30,6 @@ import { StandaloneBrowserControls } from "./StandaloneBrowserControls";
 import { RouteErrorBoundary } from "./RouteErrorBoundary";
 import { AgentConversationsSidebar } from "./AgentConversationsSidebar";
 import { useAgentChatEnabled } from "../hooks/useAgentChatEnabled";
-import { useExperimentalDecChatLayout } from "@/lib/experimental-dec-chat-layout";
 import { SidebarShell } from "./SidebarShell";
 import { SecondarySidebar } from "./SecondarySidebar";
 import { OverlayVisibilityProvider } from "./ui/overlay-visibility";
@@ -63,10 +62,12 @@ import { pinDocumentScrollToZero } from "../lib/pin-document-scroll";
 import {
   classifyShellRoute,
   getCompanyPathSegments,
+  isProjectChatShellRoute,
   rememberContextualSidebarOrigin,
   type ContextualSidebarSurface,
 } from "../lib/shell-navigation";
 import { cn } from "../lib/utils";
+import { COMPOSER_DROP_PANE_ATTRIBUTE } from "../lib/file-drop-target";
 import { NotFoundPage } from "../pages/NotFound";
 import { PluginSlotMount, resolveRouteSidebarSlot, usePluginSlots } from "../plugins/slots";
 import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
@@ -183,7 +184,11 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
     isMobile,
   } = useSidebar();
   const { openNewIssue, openOnboarding } = useDialogActions();
-  const { panelContent, panelVisible, panelShowsArtifact, togglePanelVisible, setPanelVisible } = usePanel();
+  const {
+    togglePanelVisible,
+    setPanelVisible,
+    resetCoordinatorPanel,
+  } = usePanel();
   // Optional: Layout also renders in harnesses without a ToastProvider.
   const pushToast = useOptionalToastActions()?.pushToast ?? null;
   const {
@@ -221,36 +226,21 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
     shellRoute.builtInContextualSurface === "project-settings"
       ? (projectId ?? companyPathSegments[1] ?? null)
       : null;
-  useLayoutEffect(() => {
-    if (coordinatorWorkspaceEnabled) setPanelVisible(false);
-  }, [coordinatorWorkspaceEnabled, location.pathname, setPanelVisible]);
   const { enabled: agentChatEnabled } = useAgentChatEnabled();
-  const experimentalDecChatLayout = useExperimentalDecChatLayout();
   const isAgentChatRoute = agentChatEnabled && companyPathSegments[0]?.toLowerCase() === "chats";
-  const desktopAgentChat = !isMobile && isAgentChatRoute;
-  const useDecChatTopNav = desktopAgentChat && experimentalDecChatLayout;
-  const showDesktopAgentChatSidebar = desktopAgentChat && !experimentalDecChatLayout;
-  const measureChatSpace = showDesktopAgentChatSidebar && panelVisible && panelContent != null && panelShowsArtifact;
-  const chatAreaRef = useRef<HTMLDivElement>(null);
-  const [chatListTooWide, setChatListTooWide] = useState(false);
-  const chatListCollapsed = measureChatSpace && chatListTooWide;
-
+  const isProjectChatRoute =
+    agentChatEnabled &&
+    isProjectChatShellRoute(companyPathSegments, location.search);
   useLayoutEffect(() => {
-    const area = chatAreaRef.current;
-    if (!measureChatSpace || !area) return;
-    const tokens = getComputedStyle(document.documentElement);
-    const listWidth = Number.parseFloat(tokens.getPropertyValue("--sz-280px"));
-    const conversationMinWidth = Number.parseFloat(tokens.getPropertyValue("--sz-420px"));
-    const measure = () => setChatListTooWide(area.clientWidth < listWidth + conversationMinWidth);
-    measure();
-    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
-    observer?.observe(area);
-    return () => observer?.disconnect();
-  }, [measureChatSpace]);
+    if (!coordinatorWorkspaceEnabled) return;
+    if (resetCoordinatorPanel) resetCoordinatorPanel();
+    else if (!isAgentChatRoute && !isProjectChatRoute) setPanelVisible(false);
+  }, [coordinatorWorkspaceEnabled, isAgentChatRoute, isProjectChatRoute, location.pathname, resetCoordinatorPanel, setPanelVisible]);
+  const desktopAgentChat = !isMobile && isAgentChatRoute;
 
-  // Desktop task detail and agent chat both keep their header inside the left
-  // column so the right-pane tab strip aligns at the very top of the viewport.
-  const useStreamlinedTaskDetailShell = streamlinedUiEnabled && (isTaskDetailRoute || isAgentChatRoute);
+  // Desktop task detail, agent chat, and project chat keep their header inside
+  // the left column so the right-pane tab strip aligns at the very top of the viewport.
+  const useStreamlinedTaskDetailShell = streamlinedUiEnabled && (isTaskDetailRoute || isAgentChatRoute || isProjectChatRoute);
   const useInsetTaskDetailHeader = !isMobile && useStreamlinedTaskDetailShell;
   const isToolsRoute = companyPathSegments[0]?.toLowerCase() === "tools";
   const isAppsRoute = companyPathSegments[0]?.toLowerCase() === "apps";
@@ -347,7 +337,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
       />
     )
   ) : null;
-  const secondarySidebar = isAgentChatRoute && !useDecChatTopNav ? <AgentConversationsSidebar /> : shellRoute.builtInContextualSurface === "agent" && agentId ? (
+  const secondarySidebar = isAgentChatRoute && !desktopAgentChat ? <AgentConversationsSidebar /> : shellRoute.builtInContextualSurface === "agent" && agentId ? (
     <Suspense fallback={null}>
       <AgentContextualSidebar agentRef={agentId} />
     </Suspense>
@@ -564,6 +554,11 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
     let tracking = false;
 
     const onTouchStart = (e: TouchEvent) => {
+      const target = e.target instanceof Element ? e.target : null;
+      if (target?.closest('[data-sortable-handle-id], [data-sidebar-edit="true"], [data-dragging="true"]')) {
+        tracking = false;
+        return;
+      }
       const t = e.touches[0];
       if (!t) return;
       startX = t.clientX;
@@ -752,15 +747,9 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
             >
               <StandaloneBrowserControls mobile={isMobile} />
               <BreadcrumbBar
-                showPropertiesToggle={isAgentChatRoute}
-                titleAddon={useDecChatTopNav ? <AgentConversationsSidebar topNavSwitcher /> : undefined}
-                toolbarAction={
-                  useDecChatTopNav ? (
-                    <AgentConversationsSidebar topNavActions />
-                  ) : chatListCollapsed ? (
-                    <AgentConversationsSidebar compact />
-                  ) : undefined
-                }
+                showPropertiesToggle={isAgentChatRoute || isProjectChatRoute}
+                titleAddon={desktopAgentChat ? <AgentConversationsSidebar topNavSwitcher /> : undefined}
+                toolbarAction={desktopAgentChat ? <AgentConversationsSidebar topNavActions /> : undefined}
               />
               {mobileContextualNav}
             </div>
@@ -788,81 +777,75 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
                 <div className="app-breadcrumb shrink-0">
                   <StandaloneBrowserControls mobile={false} />
                   <BreadcrumbBar
-                    taskDetailLayout={isTaskDetailRoute && !isAgentChatRoute}
+                    taskDetailLayout={isTaskDetailRoute && !isAgentChatRoute && !isProjectChatRoute}
                     showPropertiesToggle
-                    titleAddon={useDecChatTopNav ? <AgentConversationsSidebar topNavSwitcher /> : undefined}
-                    toolbarAction={
-                      useDecChatTopNav ? (
-                        <AgentConversationsSidebar topNavActions />
-                      ) : chatListCollapsed ? (
-                        <AgentConversationsSidebar compact />
-                      ) : undefined
-                    }
+                    titleAddon={desktopAgentChat ? <AgentConversationsSidebar topNavSwitcher /> : undefined}
+                    toolbarAction={desktopAgentChat ? <AgentConversationsSidebar topNavActions /> : undefined}
                   />
                 </div>
               ) : null}
               <div
-                ref={desktopAgentChat ? chatAreaRef : undefined}
                 className={cn(desktopAgentChat ? "flex min-h-0 min-w-0 flex-1" : "contents")}
               >
-                {showDesktopAgentChatSidebar ? (
-                  <SecondarySidebar className={cn("w-(--sz-280px) shrink-0 bg-background", chatListCollapsed && "hidden")}>
-                    {secondarySidebar}
-                  </SecondarySidebar>
-                ) : null}
-                <main
-              id="main-content"
-              ref={mainContentRef}
-              data-mobile-nav={isMobile ? (mobileNavVisible ? "visible" : "hidden") : undefined}
-              tabIndex={-1}
-              // Publish the pinned-composer bottom offset to descendants
-              // (PAP-495): while the auto-hiding mobile nav is on screen, raise
-              // it to the nav height so a sticky composer clears the nav; drop
-              // it back to the safe-area dock when the nav hides. Desktop leaves
-              // the token at its :root default.
-              style={
-                isMobile
-                  ? ({
-                      "--tc-composer-bottom": mobileNavVisible
-                        ? "var(--tc-composer-visible-nav-offset)"
-                        : "var(--tc-composer-hidden-nav-offset)",
-                      "--mobile-nav-motion-duration": mobileNavVisible
-                        ? "var(--motion-mobile-nav-enter)"
-                        : "var(--motion-mobile-nav-exit)",
-                      "--mobile-nav-motion-ease": mobileNavVisible
-                        ? "var(--motion-ease-out-expo)"
-                        : "var(--motion-ease-standard)",
-                    } as CSSProperties)
-                  : undefined
-              }
-              className={cn(
-                "flex-1 p-(--main-content-gutter) outline-none",
-                desktopAgentChat && "min-w-0",
-                // The task thread owns its scrollable top spacing. Leaving the
-                // page shell's top padding in place creates a stationary dark
-                // strip below the breadcrumb while messages scroll behind it.
-                !isMobile && useStreamlinedTaskDetailShell && "pt-0 md:pt-0",
-                // Reserve the scrollbar gutter on desktop so pages whose height
-                // changes (e.g. switching skill-detail tabs) don't widen/shift
-                // when the vertical scrollbar appears or disappears (PAP-10907).
-                isMobile
-                  ? isTaskDetailRoute
-                    ? "overflow-visible pb-(--tc-composer-visible-nav-offset)"
-                    : "overflow-visible pb-(--sz-calc-14)"
-                  : "overflow-auto [scrollbar-gutter:stable]",
-              )}
-            >
-              {hasUnknownCompanyPrefix ? (
-                <NotFoundPage
-                  scope="invalid_company_prefix"
-                  requestedPrefix={companyPrefix ?? selectedCompany?.issuePrefix}
-                />
-              ) : (
-                <RouteErrorBoundary>
-                  <Outlet />
-                </RouteErrorBoundary>
-              )}
-                </main>
+                <div
+                  {...(!isMobile ? { [COMPOSER_DROP_PANE_ATTRIBUTE]: "" } : {})}
+                  className={cn(isMobile ? "contents" : "relative flex min-h-0 min-w-0 flex-1 flex-col")}
+                >
+                  <main
+                id="main-content"
+                ref={mainContentRef}
+                data-mobile-nav={isMobile ? (mobileNavVisible ? "visible" : "hidden") : undefined}
+                tabIndex={-1}
+                // Publish the pinned-composer bottom offset to descendants
+                // (PAP-495): while the auto-hiding mobile nav is on screen, raise
+                // it to the nav height so a sticky composer clears the nav; drop
+                // it back to the safe-area dock when the nav hides. Desktop leaves
+                // the token at its :root default.
+                style={
+                  isMobile
+                    ? ({
+                        "--tc-composer-bottom": mobileNavVisible
+                          ? "var(--tc-composer-visible-nav-offset)"
+                          : "var(--tc-composer-hidden-nav-offset)",
+                        "--mobile-nav-motion-duration": mobileNavVisible
+                          ? "var(--motion-mobile-nav-enter)"
+                          : "var(--motion-mobile-nav-exit)",
+                        "--mobile-nav-motion-ease": mobileNavVisible
+                          ? "var(--motion-ease-out-expo)"
+                          : "var(--motion-ease-standard)",
+                      } as CSSProperties)
+                    : undefined
+                }
+                className={cn(
+                  "flex-1 p-(--main-content-gutter) outline-none",
+                  !isMobile && "min-h-0",
+                  desktopAgentChat && "min-w-0",
+                  // The task thread owns its scrollable top spacing. Leaving the
+                  // page shell's top padding in place creates a stationary dark
+                  // strip below the breadcrumb while messages scroll behind it.
+                  !isMobile && useStreamlinedTaskDetailShell && "pt-0 md:pt-0",
+                  // Reserve the scrollbar gutter on desktop so pages whose height
+                  // changes (e.g. switching skill-detail tabs) don't widen/shift
+                  // when the vertical scrollbar appears or disappears (PAP-10907).
+                  isMobile
+                    ? isTaskDetailRoute
+                      ? "overflow-visible pb-(--tc-composer-visible-nav-offset)"
+                      : "overflow-visible pb-(--sz-calc-14)"
+                    : "overflow-auto [scrollbar-gutter:stable]",
+                )}
+              >
+                {hasUnknownCompanyPrefix ? (
+                  <NotFoundPage
+                    scope="invalid_company_prefix"
+                    requestedPrefix={companyPrefix ?? selectedCompany?.issuePrefix}
+                  />
+                ) : (
+                  <RouteErrorBoundary>
+                    <Outlet />
+                  </RouteErrorBoundary>
+                )}
+                  </main>
+                </div>
               </div>
             </div>
             <PropertiesPanel taskDetailLayout={!isMobile && (useStreamlinedTaskDetailShell || (coordinatorWorkspaceEnabled && companyPathSegments[0]?.toLowerCase() === "decisions"))} />

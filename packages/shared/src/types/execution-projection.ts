@@ -71,6 +71,9 @@ export interface ExecutionProjection {
   permittedActions: Array<"inspect_run" | "inspect_recovery">;
   predecessorRunId: string | null;
   successorRunId: string | null;
+  /** The operator must ask the provider to collect this specific queued run or open offer. */
+  manualPickup?: "claude_duet";
+  manualPickupExpiresAt?: string;
   /** Set when phase is "queued" because the agent's concurrency limit is full (cause "agent_at_capacity"). */
   agentQueue?: ExecutionAgentQueue | null;
 }
@@ -88,6 +91,7 @@ export const EXECUTION_RECONCILIATION_CAUSES = [
   "provider_failure_meaning_unverified",
   "provider_ownership_unverified",
   "native_provider_terminal_failed",
+  "acpx_stalled_tool",
   "native_governed_wait_settlement_pending",
   "native_event_replay_conflict",
   "native_session_cleanup_quarantined",
@@ -175,6 +179,7 @@ export interface TaskInterruptionPresentation {
   responsibility: "system" | "user";
   state: "working" | "retry_scheduled" | "failed" | "waiting_for_user" | "resolved";
   nextRetryAt: string | null;
+  recheckAfterMs?: number;
   canRetry: boolean;
   retryAction?: "move_forward";
   userAction: "approval" | "question" | "reconnect" | "provider_billing" | "assign_agent" | "choose_model" | "resume" | "budget" | "project_access"

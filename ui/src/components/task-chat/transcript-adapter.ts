@@ -33,6 +33,7 @@ import type {
 import {
   humanizeToolName,
   isGenericToolName,
+  meaningfulProviderToolSummary,
   toolActivityPresentation,
   toolTaxonomy,
 } from "./tool-taxonomy";
@@ -632,12 +633,6 @@ function providerItemDetail(
   return item.details.find((detail) => detail.label === label)?.value;
 }
 
-function meaningfulProviderToolSummary(value: string | undefined): boolean {
-  return Boolean(
-    value && !isGenericToolName(value) && !/^tool(?:\s+|_)call\b/i.test(value),
-  );
-}
-
 /**
  * Provider lifecycle records are deltas. A terminal update owns status and
  * output, while earlier identity/progress fields survive when later frames
@@ -788,12 +783,12 @@ export function reconcileSegmentRuntimeRequests(
     const state = context.get(item.id);
     if (!state || (state.item.status === "pending" ? !carryPending : !owned.has(state.origin))) return [];
     retained.add(item.id);
-    return [state.item];
+    return [owned.has(state.origin) ? state.item : { ...state.item, carried: true }];
   });
   const carried: TaskChatItem[] = [];
   if (carryPending) {
     for (const { item } of context.values()) {
-      if (item.status === "pending" && !retained.has(item.id)) carried.push(item);
+      if (item.status === "pending" && !retained.has(item.id)) carried.push({ ...item, carried: true });
     }
   }
   // A carried request predates this section. Keep newer requests last so the

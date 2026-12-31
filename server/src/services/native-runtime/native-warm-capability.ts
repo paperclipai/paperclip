@@ -1,4 +1,4 @@
-import { agentHarnessName } from "@paperclipai/shared";
+import { agentHarnessName, isAwsAgentCoreRuntimeAgentConfig } from "@paperclipai/shared";
 import { resolvePaperclipRunnerProviderProfile, type PaperclipRunnerProviderProfile } from "./provider-profile.js";
 
 type WarmProviderSelection = { backend: PaperclipRunnerProviderProfile["backend"]; acpxAgent?: unknown };
@@ -26,14 +26,17 @@ export function supportsNativeWarmFiles(profile: WarmProviderSelection): boolean
 const PER_TURN_ONLY_BACKENDS: ReadonlySet<PaperclipRunnerProviderProfile["backend"]> = new Set([
   "openai_dot_mcp",
   "grok_bot_mcp",
+  "claude_duet_mcp",
   "muse_external",
   "cursor_cloud_api",
   "azure_foundry_agent_api",
+  "aws_agentcore_runtime_api",
 ]);
 
 const DECLARED_PROVIDER_BACKENDS: ReadonlyMap<string, PaperclipRunnerProviderProfile["backend"]> = new Map([
   ["openai_dot", "openai_dot_mcp"],
   ["grok_bot", "grok_bot_mcp"],
+  ["claude_duet", "claude_duet_mcp"],
   ["muse", "muse_external"],
   ["cursor_cloud", "cursor_cloud_api"],
   ["azure_foundry", "azure_foundry_agent_api"],
@@ -45,6 +48,9 @@ function resolveDeclaredWarmProviderSelection(adapterConfig: unknown): WarmProvi
   if (config.provider === "acpx") {
     return { backend: "acpx_runtime", acpxAgent: config.acpxAgent ?? "claude" };
   }
+  if (config.provider === "aws_agentcore" && isAwsAgentCoreRuntimeAgentConfig(config)) {
+    return { backend: "aws_agentcore_runtime_api" };
+  }
   const backend = typeof config.provider === "string" ? DECLARED_PROVIDER_BACKENDS.get(config.provider) : undefined;
   return backend ? { backend } : null;
 }
@@ -53,7 +59,7 @@ function resolveDeclaredWarmProviderSelection(adapterConfig: unknown): WarmProvi
  * Harnesses whose native sessions must always run per-turn (never warm), shared
  * by both the heartbeat native session policy and the run-scoped environment
  * lifecycle view (plugin task and sandbox lease retention):
- * - `openai_dot_mcp`, `grok_bot_mcp`, `muse_external`, and `cursor_cloud_api`:
+ * - `openai_dot_mcp`, `grok_bot_mcp`, `claude_duet_mcp`, `muse_external`, and `cursor_cloud_api`:
  *   external/cloud-hosted backends whose configuration validators accept only a
  *   per-turn lifecycle.
  */

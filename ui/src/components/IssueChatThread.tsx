@@ -8,6 +8,7 @@ import { WorkspaceBaseRefRecoveryNotice } from "./WorkspaceBaseRefRecoveryNotice
 import { DispositionRecoveryNotice, useDispositionRecoverySnapshot } from "./DispositionRecoveryNotice";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { TaskChatRunnerTurn } from "./task-chat/TaskChatRunnerTurn";
+import { DuetRunPickup } from "./DuetRunPickup";
 import { useRunnerSubmission } from "@/hooks/useRunnerSubmission";
 import type { ComposerRunSettings } from "./task-chat/composer-run-settings";
 import { ComposerRunSettingsPicker } from "./task-chat/ComposerRunSettingsPicker";
@@ -614,10 +615,9 @@ interface IssueChatThreadProps {
   linkedRuns?: IssueChatLinkedRun[];
   timelineEvents?: IssueTimelineEvent[];
   /**
-   * Work-mode switch history from the activity feed. Only the chat-style
-   * TaskChatThread consumes this to tag each agent reply with the mode its
-   * request ran under; this thread — the classic task view behind
-   * enableClassicTaskInterface — ignores it.
+   * Work-mode switch history from the activity feed. Only TaskChatThread
+   * consumes this to tag each agent reply with the mode its request ran under;
+   * IssueChatThread ignores it.
    */
   workModeChanges?: IssueWorkModeChange[];
   liveRuns?: LiveRunForIssue[];
@@ -970,6 +970,7 @@ function IssueChatFallbackThread({
                     lines.map((line, index) => (
                       <MarkdownBody
                         key={`${message.id}:fallback:${index}`}
+                        inlineImageLayout="thread"
                         externalReferences={externalReferences}
                       >
                         {line}
@@ -1122,6 +1123,7 @@ const IssueChatTextPart = memo(function IssueChatTextPart({
       )}
       style={recessed ? { opacity: 0.55 } : undefined}
       softBreaks
+      inlineImageLayout="thread"
       onImageClick={onImageClick}
       externalReferences={externalReferences}
     >
@@ -1162,6 +1164,7 @@ export function SuccessfulRunHandoffCommentCallout({
         <MarkdownBody
           className="min-w-0 text-sm leading-6"
           softBreaks
+          inlineImageLayout="thread"
           onImageClick={onImageClick}
         >
           {text}
@@ -3038,6 +3041,7 @@ function ExpiredRequestConfirmationActivity({
     agentMap,
     currentUserId,
     userLabelMap,
+    userProfileMap,
     onAcceptInteraction,
     onRejectInteraction,
     onCancelInteraction,
@@ -3140,6 +3144,7 @@ function ExpiredRequestConfirmationActivity({
             agentMap={agentMap}
             currentUserId={currentUserId}
             userLabelMap={userLabelMap}
+            userProfileMap={userProfileMap}
             onAcceptInteraction={onAcceptInteraction}
             onRejectInteraction={onRejectInteraction}
             onCancelInteraction={onCancelInteraction}
@@ -3595,6 +3600,7 @@ function SystemNoticeCommentContent({
       <MarkdownBody
         className="text-sm leading-6"
         softBreaks
+        inlineImageLayout="thread"
         onImageClick={onImageClick}
       >
         {bodyText}
@@ -3764,6 +3770,7 @@ function IssueChatSystemMessage({ message }: { message: ThreadMessage }) {
     agentMap,
     currentUserId,
     userLabelMap,
+    userProfileMap,
     onAcceptInteraction,
     onRejectInteraction,
     onSubmitInteractionAnswers,
@@ -3836,6 +3843,7 @@ function IssueChatSystemMessage({ message }: { message: ThreadMessage }) {
             agentMap={agentMap}
             currentUserId={currentUserId}
             userLabelMap={userLabelMap}
+            userProfileMap={userProfileMap}
             onAcceptInteraction={onAcceptInteraction}
             onRejectInteraction={onRejectInteraction}
             onSubmitInteractionAnswers={onSubmitInteractionAnswers}
@@ -5988,6 +5996,7 @@ export function IssueChatThread({
     if (activeRun && isLiveIssueRun(activeRun, issueStatus)) {
       deduped.set(activeRun.id, {
         id: activeRun.id,
+        execution: activeRun.execution,
         status: activeRun.status,
         invocationSource: activeRun.invocationSource,
         triggerDetail: activeRun.triggerDetail,
@@ -6780,6 +6789,7 @@ export function IssueChatThread({
                     />
                   ))
                 )}
+                {isRunning && <DuetRunPickup liveRuns={displayLiveRuns} agentMap={agentMap} />}
                 {!isRunning && !startupBlocked && issueAssigneeAgentId && (runnerPreparing || retryPreparing) ? (
                   <TaskChatRunnerTurn items={[]} status="queued" startedAtMs={null}
                     agent={agentMap?.get(issueAssigneeAgentId)}

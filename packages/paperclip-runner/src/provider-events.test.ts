@@ -902,6 +902,20 @@ describe("provider-neutral events", () => {
     expect(reads).toBeLessThanOrEqual(64);
   });
 
+  it.each([
+    [null, ""],
+    [undefined, ""],
+    ["null", "null"],
+    [false, "false"],
+    [0, "0"],
+  ] as const)("distinguishes missing ACPX output from actual output %j", (rawOutput, expected) => {
+    const events = canonicalProviderEventsFromAcpxRuntimeEvent(
+      { type: "tool_call", tag: "tool_call_update", status: "completed", rawOutput },
+      "tool-1",
+    );
+    expect(events[0]?.payload).toMatchObject({ output: expected, outputBytes: Buffer.byteLength(expected) });
+  });
+
   it("preserves ACPX identity across title-less progress and completion updates", () => {
     const normalize = createAcpxToolEventNormalizer();
     const started = normalize({

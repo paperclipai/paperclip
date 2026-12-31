@@ -1,9 +1,11 @@
+import { createHash } from "node:crypto";
 import { setImmediate } from "node:timers/promises";
 import { context, ROOT_CONTEXT, trace, TraceFlags } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
 import { AlwaysOffSampler, InMemorySpanExporter, ParentBasedSampler, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { timeGrokPhase, withAgentMcpSpan } from "./agent-mcp-timing.js";
+import { McpCapabilityError } from "./contracts.js";
+import { recordAuthorizedAgentMcpRun, timeGrokPhase, withAgentMcpSpan } from "./agent-mcp-timing.js";
 
 function requestParent(traceFlags: TraceFlags) {
   return { traceId: "1".repeat(32), spanId: "2".repeat(16), traceFlags, isRemote: true };
@@ -75,12 +77,12 @@ it.each([TraceFlags.NONE, TraceFlags.SAMPLED])("exports one Grok tool span with 
   }
 });
 
-it("still honors the configured root sampler when ingress was unsampled", async () => {
+it.each(["paperclip_grok_read", "paperclip_dot_accept"])("honors the configured root sampler for %s", async (tool) => {
   const root = new AlwaysOffSampler();
   const shouldSample = vi.spyOn(root, "shouldSample");
   const exporter = setupTracing(new ParentBasedSampler({ root }));
   await context.with(trace.setSpanContext(ROOT_CONTEXT, requestParent(TraceFlags.NONE)), async () => {
-    await expect(withAgentMcpSpan("call", async () => true, "agent", "paperclip_grok_read")).resolves.toBe(true);
+    await expect(withAgentMcpSpan("call", async () => true, "agent", tool)).resolves.toBe(true);
   });
   expect(shouldSample).toHaveBeenCalledOnce();
   expect(exporter.getFinishedSpans()).toEqual([]);
@@ -103,6 +105,72 @@ it("exports an unsampled Grok call failure without attaching error details", asy
       "paperclip.mcp.tool": "paperclip_grok_update_task",
       "paperclip.mcp.recheck_ms": expect.any(Number),
     },
+    status: { code: 2 },
+    events: [],
+  }]);
+  expect(exporter.getFinishedSpans()[0]?.parentSpanContext).toBeUndefined();
+});
+
+it.each([
+  "paperclip_dot_inbox",
+  "paperclip_dot_read",
+  "paperclip_dot_accept",
+  "paperclip_dot_tool",
+  "paperclip_dot_finish",
+  "paperclip_dot_get_task",
+  "paperclip_dot_search_tasks",
+  "paperclip_dot_read_document",
+  "paperclip_dot_renew",
+  "paperclip_dot_read_feedback",
+  "paperclip_dot_tasks",
+])(
+  "retains the start and duration of %s after unsampled ingress",
+  async (tool) => {
+    const exporter = setupTracing();
+    const parent = requestParent(TraceFlags.NONE);
+    const result = { outcome: "completed", text: "private result" };
+    const work = vi.fn(async () => {
+      const child = trace.getTracer("tool-operations").startSpan("database.select");
+      expect(child.isRecording()).toBe(false);
+      child.end();
+      await setImmediate();
+      return result;
+    });
+
+    await context.with(trace.setSpanContext(ROOT_CONTEXT, parent), async () => {
+      expect(await withAgentMcpSpan("call", work, "private-agent", tool)).toBe(result);
+      expect(trace.getActiveSpan()?.spanContext()).toEqual(parent);
+    });
+
+    expect(work).toHaveBeenCalledOnce();
+    const spans = exporter.getFinishedSpans();
+    expect(spans).toHaveLength(1);
+    expect(spans[0]).toMatchObject({ name: "mcp.agent.call", events: [], links: [] });
+    expect(spans[0]?.attributes).toEqual({
+      "paperclip.mcp.tool": tool,
+      "paperclip.mcp.agent_hash": agentHash,
+      "paperclip.mcp.outcome": "completed",
+    });
+    expect(spans[0]?.parentSpanContext).toBeUndefined();
+    expect(spans[0]!.duration[0] * 1e9 + spans[0]!.duration[1]).toBeGreaterThan(0);
+  },
+);
+
+it("exports an unsampled Dot call failure without attaching error details", async () => {
+  const exporter = setupTracing();
+  const parent = requestParent(TraceFlags.NONE);
+  const denial = new Error("private dot error details");
+  const work = vi.fn(async () => { throw denial; });
+
+  await context.with(trace.setSpanContext(ROOT_CONTEXT, parent), async () => {
+    await expect(withAgentMcpSpan("call", work, "private-agent", "paperclip_dot_tool")).rejects.toBe(denial);
+    expect(trace.getActiveSpan()?.spanContext()).toEqual(parent);
+  });
+
+  expect(work).toHaveBeenCalledOnce();
+  expect(exporter.getFinishedSpans()).toMatchObject([{
+    name: "mcp.agent.call",
+    attributes: { "paperclip.mcp.tool": "paperclip_dot_tool", "paperclip.mcp.outcome": "failed" },
     status: { code: 2 },
     events: [],
   }]);
@@ -135,7 +203,9 @@ it("leaves unknown tools, missing agent identity and other protocols under ingre
     await withAgentMcpSpan("authenticate", async () => true);
     await withAgentMcpSpan("resolve", async () => true, "agent");
     await withAgentMcpSpan("call", async () => true, "agent", "paperclip_grok_unknown");
-    await withAgentMcpSpan("call", async () => true, "agent", "paperclip_dot_finish");
+    await withAgentMcpSpan("call", async () => true, "agent", "paperclip_dot_unknown");
+    await withAgentMcpSpan("call", async () => true, "agent", "paperclip_duet_read");
+    await withAgentMcpSpan("call", async () => true, null, "paperclip_dot_accept");
     await withAgentMcpSpan("call", async () => true, null, "paperclip_grok_finish");
   });
   expect(exporter.getFinishedSpans()).toEqual([]);
@@ -148,4 +218,92 @@ it("uses the ordinary trace once when no ingress identity was propagated", async
     name: "mcp.agent.call", attributes: { "paperclip.mcp.tool": "paperclip_grok_finish" },
   }]);
   expect(exporter.getFinishedSpans()[0]?.parentSpanContext).toBeUndefined();
+});
+
+const hash = (value: string) => createHash("sha256").update(value).digest("hex").slice(0, 12);
+const agentHash = hash("private-agent");
+
+it.each([TraceFlags.NONE, TraceFlags.SAMPLED])("correlates authorized assignments and classifies returned outcomes with ingress flags %i", async flags => {
+  const exporter = setupTracing();
+  const runId = "private-authorized-run";
+  const cases = [
+    { tool: "read", result: { status: "offered", text: "private input" }, outcome: "completed", error: false },
+    { tool: "accept", result: { status: "accepted" }, outcome: "completed", error: false },
+    { tool: "accept", result: { status: "rejected", code: "private rejection" }, outcome: "rejected", error: true },
+    { tool: "accept", result: { status: "pending" }, outcome: "pending", error: false },
+    { tool: "operation_status", result: { status: "reserved", requestId: "private-request" }, outcome: "pending", error: false },
+    { tool: "operation_status", result: { status: "admitted", requestId: "private-request" }, outcome: "pending", error: false },
+    { tool: "operation_status", result: { status: "unknown" }, outcome: "unknown", error: true },
+    { tool: "tool", result: { status: "completed", isError: true, result: { message: "private error" } }, outcome: "failed", error: true },
+    { tool: "tool", result: { status: "completed", isError: false, result: { ok: false, status: 404 } }, outcome: "failed", error: true },
+  ] as const;
+  for (const { tool, result } of cases) {
+    const value = { outcome: "completed", result };
+    await context.with(trace.setSpanContext(ROOT_CONTEXT, requestParent(flags)), async () => {
+      expect(await withAgentMcpSpan("call", async () => {
+        recordAuthorizedAgentMcpRun(runId);
+        return value;
+      }, "private-agent", `paperclip_dot_${tool}`)).toBe(value);
+    });
+  }
+  const spans = exporter.getFinishedSpans();
+  expect(spans).toHaveLength(cases.length);
+  spans.forEach((span, index) => {
+    const test = cases[index]!;
+    expect(span.attributes).toEqual({
+      "paperclip.mcp.tool": `paperclip_dot_${test.tool}`,
+      "paperclip.mcp.agent_hash": agentHash,
+      "paperclip.task.run.run_id": hash(runId),
+      "paperclip.mcp.outcome": test.outcome,
+    });
+    expect(span.status.code).toBe(test.error ? 2 : 0);
+    expect(span.events).toEqual([]);
+  });
+});
+
+it("separates denied and concurrent Dot calls without attributing mailbox reads to a run", async () => {
+  const exporter = setupTracing();
+  const runId = "authorized-run";
+  const denial = Object.assign(new Error("private error details"), { status: 409 });
+  const invoke = (tool: string, work: () => Promise<unknown>) => context.with(
+    trace.setSpanContext(ROOT_CONTEXT, requestParent(TraceFlags.NONE)),
+    () => withAgentMcpSpan("call", work, "private-agent", `paperclip_dot_${tool}`),
+  );
+  await Promise.all([
+    expect(invoke("accept", async () => { await setImmediate(); throw denial; })).rejects.toBe(denial),
+    invoke("read", async () => {
+      recordAuthorizedAgentMcpRun(runId);
+      await setImmediate();
+      return { outcome: "completed" };
+    }),
+    invoke("inbox", async () => {
+      recordAuthorizedAgentMcpRun(runId);
+      return { outcome: "completed" };
+    }),
+  ]);
+
+  const observed = (tool: string) => exporter.getFinishedSpans().find(span => span.attributes["paperclip.mcp.tool"] === tool);
+  expect(observed("paperclip_dot_read")?.attributes["paperclip.task.run.run_id"]).toBe(hash(runId));
+  expect(observed("paperclip_dot_inbox")?.attributes["paperclip.task.run.run_id"]).toBeUndefined();
+  expect(observed("paperclip_dot_accept")).toMatchObject({
+    attributes: { "paperclip.mcp.agent_hash": agentHash, "paperclip.mcp.outcome": "rejected" },
+    events: [], status: { code: 2 },
+  });
+  expect(observed("paperclip_dot_accept")?.attributes["paperclip.task.run.run_id"]).toBeUndefined();
+});
+
+it.each([TraceFlags.NONE, TraceFlags.SAMPLED])("classifies a Dot capability refusal with ingress flags %i", async flags => {
+  const exporter = setupTracing();
+  const refusal = new McpCapabilityError("private budget details");
+  await context.with(trace.setSpanContext(ROOT_CONTEXT, requestParent(flags)), async () => {
+    const write = withAgentMcpSpan("call", async () => { throw refusal; }, "private-agent", "paperclip_dot_update_task");
+    await expect(write).rejects.toBe(refusal);
+  });
+  expect(exporter.getFinishedSpans()).toMatchObject([{
+    name: "mcp.agent.call",
+    attributes: { "paperclip.mcp.tool": "paperclip_dot_update_task", "paperclip.mcp.agent_hash": agentHash, "paperclip.mcp.outcome": "rejected" },
+    status: { code: 2 },
+    events: [],
+  }]);
+  expect(exporter.getFinishedSpans()[0]?.attributes["paperclip.task.run.run_id"]).toBeUndefined();
 });

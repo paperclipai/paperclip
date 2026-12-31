@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import E2eTimingReporter, { e2eTimingPrefix } from "./e2e-timing-reporter.mjs";
 import { ghApi, resetGhApiForTests } from "./gh-api.mjs";
 import OversizedSpecReporter from "./oversized-test-files-playwright.mjs";
 import OversizedTestFileReporter, { oversizedAnnotation, oversizedThresholdMs } from "./oversized-test-files.mjs";
 import { assertManifestSource, attributeSpec, collectMergedPrSamples, completeShardSet, e2eShardJob, parseE2eLog, parseRunnerLog,
-  runnerInventory, runnerPackageJob, validatePrRun, validatePull } from "./pr-run-durations.mjs";
-import { generalServerJob, generalServerShardCount, oversizedFiles, oversizedPlaceholder, parseArgs, parseTimings, renderPrBody, serverLane,
+  runJobsPageSize, runnerInventory, runnerPackageJob, validatePrRun, validatePull } from "./pr-run-durations.mjs";
+import { fetchRunJobs, generalServerJob, generalServerShardCount, oversizedFiles, oversizedPlaceholder, parseArgs, parseTimings, renderPrBody, serverLane,
   updatedDurations } from "./refresh-test-durations.mjs";
 import { timingPrefix } from "./test-timing-reporter.mjs";
 
@@ -152,6 +153,56 @@ test("e2e weights are gaps between Playwright results, attributed to the running
     /not in this shard/);
 });
 
+test("e2e structured timing reporter supports parallel multi-worker Playwright shards", () => {
+  const emitted = [];
+  const reporter = new E2eTimingReporter({ write: line => emitted.push(line), root: "/repo" });
+  assert.equal(reporter.printsToStdio(), false);
+  const directSpec = file => ({ location: { file: `/repo/${file}` } });
+  const sharedHelperSpec = file => ({
+    location: { file: "/repo/tests/e2e/smoke-lab.shared.ts" },
+    parent: { type: "describe", location: { file: "/repo/tests/e2e/smoke-lab.shared.ts" },
+      parent: { type: "file", location: { file: `/repo/${file}` }, parent: { type: "project" } } },
+  });
+  reporter.onTestEnd(directSpec("tests/e2e/alpha.spec.ts"), { status: "passed", duration: 12_340.2 });
+  reporter.onTestEnd(directSpec("tests/e2e/alpha.spec.ts"), { status: "passed", duration: 4_100 });
+  reporter.onTestEnd(directSpec("tests/e2e/alpha.spec.ts"), { status: "skipped", duration: 99_999 });
+  reporter.onTestEnd(sharedHelperSpec("tests/e2e/smoke-lab-p5-p7.spec.ts"), { status: "passed", duration: 19_500 });
+  reporter.onEnd();
+
+  assert.equal(emitted.length, 2);
+  assert.ok(emitted.every(line => line.startsWith(e2eTimingPrefix)));
+
+  const parallelShardLog = logLines([
+    [0, "shard 3/16 specs: tests/e2e/alpha.spec.ts tests/e2e/smoke-lab-p5-p7.spec.ts tests/e2e/gone.spec.ts"],
+    [5, "Running 6 tests using 4 workers"],
+    [12, "  ✓  1 [chromium] › tests/e2e/alpha.spec.ts:9:1 › first (12.3s)"],
+    [14, "  ✓  2 [chromium] › tests/e2e/smoke-lab.shared.ts:88:3 › Smoke Lab (P5-P7) (19.5s)"],
+    [16, `  ${esc}[2m${emitted[0]}${esc}[22m`],
+    [16, emitted[1]],
+    [16, `${e2eTimingPrefix}${JSON.stringify({ version: 1, file: "tests/e2e/gone.spec.ts", durationMs: 3200 })}`],
+    [17, "  3 passed (16.5s)"],
+  ]);
+  const inventory = new Set(["tests/e2e/alpha.spec.ts", "tests/e2e/smoke-lab-p5-p7.spec.ts"]);
+  const parsed = parseE2eLog(parallelShardLog, inventory);
+  assert.deepEqual(Object.fromEntries(parsed), {
+    "tests/e2e/alpha.spec.ts": { ms: 16_441, complete: true },
+    "tests/e2e/smoke-lab-p5-p7.spec.ts": { ms: 19_500, complete: true },
+  });
+
+  // Reject path traversal and files outside the shard's declared spec list.
+  assert.throws(() => parseE2eLog(
+    logLines([[0, "Running 1 test using 4 workers"],
+      [1, `${e2eTimingPrefix}${JSON.stringify({ version: 1, file: "tests/e2e/../outside.spec.ts", durationMs: 500 })}`]]),
+    inventory,
+  ));
+  assert.throws(() => parseE2eLog(
+    logLines([[0, "shard 1/16 specs: tests/e2e/alpha.spec.ts"],
+      [1, "Running 1 test using 4 workers"],
+      [2, `${e2eTimingPrefix}${JSON.stringify({ version: 1, file: "tests/e2e/smoke-lab-p5-p7.spec.ts", durationMs: 500 })}`]]),
+    inventory,
+  ), /not in this shard/);
+});
+
 test("shared-file tests map to exactly one shard spec", () => {
   const specs = ["tests/e2e/smoke-lab-p1-p4.spec.ts", "tests/e2e/smoke-lab-p5-p7.spec.ts", "tests/e2e/agent-chat-projects.spec.ts"];
   assert.equal(attributeSpec("tests/e2e/smoke-lab.shared.ts", "Smoke Lab (P1-P4) › records", specs), specs[0]);
@@ -245,8 +296,8 @@ test("collection skips unmerged, absent, stale-head and incomplete runs, and sam
     [`${api}/actions/workflows/pr.yml/runs?head_sha=${sha("1")}&event=pull_request&status=success&per_page=20`]: { workflow_runs: [prRun(11, sha("9"))] },
     [`${api}/actions/workflows/pr.yml/runs?head_sha=${sha("2")}&event=pull_request&status=success&per_page=20`]: { workflow_runs: [prRun(20, sha("2")), prRun(21, sha("2"))] },
     [`${api}/actions/workflows/pr.yml/runs?head_sha=${sha("5")}&event=pull_request&status=success&per_page=20`]: { workflow_runs: [prRun(50, sha("5"))] },
-    [`${api}/actions/runs/21/jobs?filter=latest&per_page=100&page=1`]: { jobs: e2eJobs.map(job => ({ ...job, run_id: 21, conclusion: "success" })) },
-    [`${api}/actions/runs/50/jobs?filter=latest&per_page=100&page=1`]: { jobs: [{ id: 501, name: "ci / e2e shard (1/1)", run_id: 50, conclusion: "success" }] },
+    [`${api}/actions/runs/21/jobs?filter=latest&per_page=30&page=1`]: { jobs: e2eJobs.map(job => ({ ...job, run_id: 21, conclusion: "success" })) },
+    [`${api}/actions/runs/50/jobs?filter=latest&per_page=30&page=1`]: { jobs: [{ id: 501, name: "ci / e2e shard (1/1)", run_id: 50, conclusion: "success" }] },
     [`${api}/actions/jobs/101/logs`]: e2eLog,
     [`${api}/actions/jobs/102/logs`]: runnerLog,
     [`${api}/actions/jobs/501/logs`]: e2eLog.replace("Running 4 tests", "Running 9 tests"),
@@ -279,10 +330,10 @@ test("collection skips unmerged, absent, stale-head and incomplete runs, and sam
 });
 
 test("general server weights come from complete full-width PR shard sets that cover the lane", async () => {
-  assert.equal(generalServerShardCount(), 20);
-  assert.deepEqual(generalServerJob("ci / General tests (server (3/20))", 20), { index: 3, count: 20 });
+  assert.equal(generalServerShardCount(), 28);
+  assert.deepEqual(generalServerJob("ci / General tests (server (3/28))", 28), { index: 3, count: 28 });
   for (const name of ["ci / General tests (server (1/3))", "ci / General tests (chat (1/5))", "ci / Serialized tests (1/9)"]) {
-    assert.equal(generalServerJob(name, 20), null);
+    assert.equal(generalServerJob(name, 28), null);
   }
   const api = "/repos/paperclipai/paperclip";
   const timing = (file, ms) => `2026-11-13T00:00:00.0000000Z ${timingPrefix}${JSON.stringify({ version: 1, file, durationMs: ms })}`;
@@ -295,10 +346,10 @@ test("general server weights come from complete full-width PR shard sets that co
     ...Object.fromEntries([1, 2, 3, 4].map(n => [
       `${api}/actions/workflows/pr.yml/runs?head_sha=${sha(String(n))}&event=pull_request&status=success&per_page=20`,
       { workflow_runs: [prRun(n * 10, sha(String(n)))] }])),
-    [`${api}/actions/runs/10/jobs?filter=latest&per_page=100&page=1`]: jobs(10, [101, 102]),
-    [`${api}/actions/runs/20/jobs?filter=latest&per_page=100&page=1`]: jobs(20, [201]),
-    [`${api}/actions/runs/30/jobs?filter=latest&per_page=100&page=1`]: jobs(30, [301, 302]),
-    [`${api}/actions/runs/40/jobs?filter=latest&per_page=100&page=1`]: jobs(40, [401, 402]),
+    [`${api}/actions/runs/10/jobs?filter=latest&per_page=30&page=1`]: jobs(10, [101, 102]),
+    [`${api}/actions/runs/20/jobs?filter=latest&per_page=30&page=1`]: jobs(20, [201]),
+    [`${api}/actions/runs/30/jobs?filter=latest&per_page=30&page=1`]: jobs(30, [301, 302]),
+    [`${api}/actions/runs/40/jobs?filter=latest&per_page=30&page=1`]: jobs(40, [401, 402]),
     [`${api}/actions/jobs/101/logs`]: timing(files[0], 1000),
     [`${api}/actions/jobs/102/logs`]: timing(files[1], 3000),
     [`${api}/actions/jobs/301/logs`]: timing(files[0], 2000),
@@ -319,6 +370,43 @@ test("general server weights come from complete full-width PR shard sets that co
   assert.deepEqual(result.general.samples.map(sample => Object.fromEntries([...sample].map(([file, value]) => [file, value.ms]))),
     [{ [files[0]]: 4000, [files[1]]: 5000 }, { [files[0]]: 1000, [files[1]]: 3000 }]);
   assert.ok(!requested.some(endpoint => endpoint.includes("/jobs/201/")), "a narrower selected run is never downloaded");
+});
+
+test("merged-PR and master job collection paginate in 30-job pages across 85-job runs", async () => {
+  assert.equal(runJobsPageSize, 30);
+  const api = "/repos/paperclipai/paperclip";
+  const allJobs = Array.from({ length: 85 }, (_, index) => ({
+    id: 1000 + index,
+    run_id: 77,
+    conclusion: "success",
+    name: index === 84 ? "ci / e2e shard (1/1)" : `ci / filler (${index + 1})`,
+  }));
+  const responses = {
+    [`${api}/pulls?state=closed&base=master&sort=updated&direction=desc&per_page=40`]: [pull(7, sha("7"), sha("f"))],
+    [`${api}/actions/workflows/pr.yml/runs?head_sha=${sha("7")}&event=pull_request&status=success&per_page=20`]: {
+      workflow_runs: [prRun(77, sha("7"))],
+    },
+    [`${api}/actions/runs/77/jobs?filter=latest&per_page=30&page=1`]: { jobs: allJobs.slice(0, 30) },
+    [`${api}/actions/runs/77/jobs?filter=latest&per_page=30&page=2`]: { jobs: allJobs.slice(30, 60) },
+    [`${api}/actions/runs/77/jobs?filter=latest&per_page=30&page=3`]: { jobs: allJobs.slice(60, 85) },
+    [`${api}/actions/jobs/1084/logs`]: e2eLog,
+    [`${api}/actions/runs/88/attempts/2/jobs?per_page=30&page=1`]: { jobs: allJobs.slice(0, 30) },
+    [`${api}/actions/runs/88/attempts/2/jobs?per_page=30&page=2`]: { jobs: allJobs.slice(30, 60) },
+    [`${api}/actions/runs/88/attempts/2/jobs?per_page=30&page=3`]: { jobs: allJobs.slice(60, 85) },
+  };
+  const requested = [];
+  const gh = async endpoint => {
+    requested.push(endpoint);
+    assert.ok(!endpoint.includes("per_page=100") && !endpoint.includes("per_page=50"), `must use 30-job pages: ${endpoint}`);
+    assert.ok(endpoint in responses, `unexpected request ${endpoint}`);
+    return responses[endpoint];
+  };
+  const lane = { name: "e2e", classify: e2eShardJob, parse: parseE2eLog, inventory: new Set(["tests/e2e/alpha.spec.ts"]) };
+  const collected = await collectMergedPrSamples({ gh, lanes: [lane], isMerged: () => true, log: () => {} });
+  assert.deepEqual(collected.e2e.sources.map(source => source.run), [77]);
+  const masterJobs = await fetchRunJobs(gh, { id: 88, run_attempt: 2 });
+  assert.equal(masterJobs.length, 85);
+  assert.ok(!requested.some(endpoint => endpoint.includes("&page=4")));
 });
 
 test("merged-PR manifests use the shared schema and only reorder placement", () => {
@@ -437,4 +525,5 @@ test("CI test configs wire the oversized-file reporters for GitHub Actions", () 
   assert.match(readFileSync("vitest.config.ts", "utf8"), /GITHUB_ACTIONS === "true"[\s\S]{0,120}oversized-test-files\.mjs/);
   assert.match(readFileSync("packages/paperclip-runner/vitest.config.ts", "utf8"), /GITHUB_ACTIONS === "true"[^\n]*oversized-test-files\.mjs/);
   assert.match(readFileSync("tests/e2e/playwright.config.ts", "utf8"), /GITHUB_ACTIONS === "true"[\s\S]{0,120}oversized-test-files-playwright\.mjs/);
+  assert.match(readFileSync("tests/e2e/playwright.config.ts", "utf8"), /GITHUB_ACTIONS === "true"[\s\S]{0,260}e2e-timing-reporter\.mjs/);
 });

@@ -176,6 +176,9 @@ export function createAttentionServiceHarness() {
     get db() {
       return db;
     },
+    get connectionString() {
+      return externalUrl ?? tempDb!.connectionString;
+    },
     seedCompany,
     insertIssue,
     pendingUserExecutionState,

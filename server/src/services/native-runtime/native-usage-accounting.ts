@@ -48,6 +48,7 @@ function nativeUsageMeasurement(usage: Record<string, unknown>) {
 export function nativeUsageBiller(provider: NativeExecutionInput["provider"]): string {
   if (provider.kind === "cursor_cloud") return "cursor";
   if (provider.kind === "azure_foundry") return "microsoft_foundry";
+  if (provider.kind === "aws_agentcore") return "aws_agentcore";
   if (provider.kind === "acpx") {
     if (provider.agent === "cursor") return "cursor";
     if (provider.agent === "copilot") return "github";

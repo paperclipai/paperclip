@@ -2024,7 +2024,7 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
         offset: 8,
       }),
     );
-    expect(midStatusQueries.some((q) => q.query.includes("recent_company_comments AS MATERIALIZED"))).toBe(true);
+    expect(midStatusQueries.some((q) => q.query.includes("remaining_comments_agg AS MATERIALIZED"))).toBe(true);
     expect(midStatusQueries.some((q) => q.query.includes("matched_recent AS MATERIALIZED"))).toBe(false);
     expect(JSON.parse(JSON.stringify(midStatusPage))).toEqual(
       JSON.parse(JSON.stringify(midStatusReference.slice(8, 20))),

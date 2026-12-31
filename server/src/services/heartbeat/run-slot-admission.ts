@@ -93,3 +93,58 @@ export async function assertNoExternalOverlapAndRunSlotFree(
   const limit = Number(row.agentLimit);
   if (count >= limit) throw new AgentRunSlotsFull(run.agentId, count, limit);
 }
+
+/**
+ * Acquires the external-admission transaction advisory lock and reads the
+ * agent's active slot count + external overlap flags in a single pipelined wire
+ * round-trip (two FIFO statements on `tx`, so PostgreSQL acquires the advisory
+ * lock before taking the READ COMMITTED snapshot for the slot count query).
+ */
+export async function pipelineExternalAdmissionGuardAndRunSlotCheck(
+  tx: ExternalAdmissionTransaction,
+  run: ClaimingRun,
+): Promise<{ slotAvailable: boolean; runningCount: number; agentLimit: number | null }> {
+  const lockKey = `paperclip:external-admission:${run.companyId}:${run.agentId}`;
+  const lockPromise = tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`);
+  const slotQueryPromise = tx.execute<{
+    hasDirectWrite: boolean;
+    hasHold: boolean;
+    hasMuse: boolean;
+    dotBindingId: string | null;
+    hasClaimed: boolean;
+    runningCount: number;
+    agentLimit: number | null;
+  }>(sql`
+      SELECT
+        ${externalOverlapSubqueriesSql(run.companyId, run.agentId)},
+        (
+          SELECT count(*)::int FROM ${heartbeatRuns}
+          WHERE ${runningCountWhereSql(run)}
+        ) AS "runningCount",
+        (
+          SELECT ${maxConcurrentRunsSql()} FROM ${agents}
+          WHERE ${agents.id} = ${run.agentId} AND ${agents.companyId} = ${run.companyId}
+        ) AS "agentLimit"
+    `);
+  const [, rows] = await Promise.all([lockPromise, slotQueryPromise]);
+  const row = extractSingleSqlRow<{
+    hasDirectWrite: boolean;
+    hasHold: boolean;
+    hasMuse: boolean;
+    dotBindingId: string | null;
+    hasClaimed: boolean;
+    runningCount: number;
+    agentLimit: number | null;
+  }>(rows, "pipelineExternalAdmissionGuardAndRunSlotCheck");
+  await resolveExternalOverlapCheck(tx, run.companyId, run.agentId, {
+    hasDirectWrite: Boolean(row.hasDirectWrite),
+    hasHold: Boolean(row.hasHold),
+    hasMuse: Boolean(row.hasMuse),
+    dotBindingId: row.dotBindingId ?? null,
+    hasClaimed: Boolean(row.hasClaimed),
+  });
+  const runningCount = Number(row.runningCount ?? 0);
+  const agentLimit = row.agentLimit == null ? null : Number(row.agentLimit);
+  const slotAvailable = agentLimit == null || runningCount < agentLimit;
+  return { slotAvailable, runningCount, agentLimit };
+}

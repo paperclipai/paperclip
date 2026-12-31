@@ -185,4 +185,64 @@ describe("TaskChatBubble inline images between text", () => {
     expect(bubble!.querySelector('img[data-markdown-image="true"]')).toBeNull();
     expect(container.querySelector('[data-testid="task-chat-bubble-artifacts-v1"]')).not.toBeNull();
   });
+
+  it("caps inline image height and groups consecutive images into responsive rows while preserving gallery clicks", async () => {
+    const body = [
+      "Before screenshots:",
+      "",
+      "![before-1.png](/api/attachments/att-1/content) ![before-2.png](/api/attachments/att-2/content)",
+      "",
+      "After screenshots:",
+      "",
+      "![after-1.png](/api/attachments/att-3/content)",
+      "",
+      "![after-2.png](/api/attachments/att-4/content)",
+      "![after-3.png](/api/attachments/att-5/content)",
+      "",
+      "All checks pass.",
+    ].join("\n");
+
+    await act(async () => {
+      root!.render(
+        <QueryClientProvider client={new QueryClient()}>
+          <ThemeProvider>
+            <TaskChatBubble
+              item={{
+                kind: "message",
+                id: "msg-inline-rows",
+                author: "agent",
+                authorName: "Claude",
+                text: body,
+                timestamp: "12:03 PM",
+              }}
+            />
+          </ThemeProvider>
+        </QueryClientProvider>,
+      );
+    });
+
+    const bubble = container.querySelector('[data-testid="task-chat-agent-bubble"]');
+    expect(bubble).not.toBeNull();
+    expect(bubble!.querySelector(".paperclip-markdown-thread-images")).not.toBeNull();
+
+    const rows = Array.from(bubble!.querySelectorAll<HTMLElement>('[data-markdown-image-row="true"]'));
+    expect(rows).toHaveLength(2);
+    expect(rows[0]?.getAttribute("data-image-count")).toBe("2");
+    expect(rows[1]?.getAttribute("data-image-count")).toBe("3");
+
+    const row1Imgs = Array.from(rows[0]!.querySelectorAll<HTMLImageElement>('img[data-markdown-image="true"]'));
+    const row2Imgs = Array.from(rows[1]!.querySelectorAll<HTMLImageElement>('img[data-markdown-image="true"]'));
+    expect(row1Imgs.map((img) => img.getAttribute("alt"))).toEqual(["before-1.png", "before-2.png"]);
+    expect(row2Imgs.map((img) => img.getAttribute("alt"))).toEqual(["after-1.png", "after-2.png", "after-3.png"]);
+    expect(rows[1]!.querySelector("br")).toBeNull();
+
+    // Clicking an image inside the second row opens the lightbox at that image.
+    await act(async () => {
+      row2Imgs[1]!.click();
+    });
+    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"]');
+    expect(dialog).not.toBeNull();
+    const lightboxImg = dialog!.querySelector<HTMLImageElement>('img[alt="after-2.png"]');
+    expect(lightboxImg?.getAttribute("src")).toBe("/api/attachments/att-4/content?size=1600");
+  });
 });

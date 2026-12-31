@@ -27,6 +27,16 @@ export function getCompanyPathSegments(pathname: string, companyPrefix: string |
   return segments.slice(1);
 }
 
+export function isProjectChatShellRoute(companySegments: readonly string[], search = ""): boolean {
+  const root = companySegments[0]?.toLowerCase();
+  const projectRef = companySegments[1];
+  if (root !== "projects" || !projectRef) return false;
+  if (companySegments.length === 2) {
+    return !isProjectPluginTab(new URLSearchParams(search).get("tab"));
+  }
+  return companySegments.length === 3 && companySegments[2]?.toLowerCase() === "issues";
+}
+
 export function classifyShellRoute(
   pathname: string,
   companyPrefix: string | undefined,
