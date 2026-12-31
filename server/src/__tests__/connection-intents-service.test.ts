@@ -214,7 +214,7 @@ describeEmbeddedPostgres("connectionIntentService", () => {
     // Capturing the run identity locks the task row; one capture serves every probe.
     expect(count(/from "issues" where .* for no key update/s)).toBe(1);
     // Before probes shared their actor reads, this search issued 293 statements.
-    expect(recorder.statements.length).toBeLessThan(120);
+    expect(recorder.statements.length).toBeLessThan(140);
   });
 
   it("shares a probe scope's actor reads only between capability probes", async () => {

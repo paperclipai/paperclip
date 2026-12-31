@@ -1,0 +1,76 @@
+{
+  "schemaVersion": 1,
+  "slug": "adplug-google-analytics",
+  "name": "Google Analytics by AdPlug",
+  "description": "See what moved in Google Analytics (GA4), check whether your tracking works, find where visitors drop out, and manage your GA4 setup.",
+  "categories": [
+    "analytics"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/adplug.png"
+  },
+  "urlPatterns": [
+    "https://api.adplug.app/mcp/google-analytics"
+  ],
+  "docsUrl": "https://adplug.app/integrations/google-analytics",
+  "redirectConstraints": "https-or-loopback-http",
+  "agentInstructions": {
+    "id": "adplug-google-analytics-default-v1",
+    "version": 1,
+    "text": "When using Google Analytics by AdPlug, call adplug_get_status first to check that Google Analytics is connected. If it is not connected, give the user the steps and link from that reply and do not call the other tools until they have done it. If it is connected but one of the user's Google accounts needs reconnecting, tell them and carry on with the properties the other accounts reach. If the reply says Google Analytics is view only for this user, do not attempt changes. Use google_analytics_list_properties when you are not sure which property the user means. When you report numbers, name the property and the date range, and give the currency with every amount of money. Google Analytics keeps processing data for 24 to 48 hours, so do not present today or yesterday as final. Before a change, call google_analytics_preview_mutation, show the user the result, and call google_analytics_execute_mutation with its preview_id only after they approve. Never send Measurement Protocol events the user did not ask for: they become real GA4 data."
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-29",
+    "sourceUrl": "https://api.adplug.app/.well-known/oauth-protected-resource/mcp/google-analytics",
+    "read": [
+      "adplug_get_status",
+      "google_analytics_audit",
+      "google_analytics_funnel",
+      "google_analytics_insights",
+      "google_analytics_list_properties",
+      "google_analytics_metadata",
+      "google_analytics_preview_mutation",
+      "google_analytics_report",
+      "google_analytics_settings"
+    ],
+    "write": [],
+    "destructive": [
+      "google_analytics_execute_mutation"
+    ],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "methods": [
+    {
+      "key": "mcp-oauth",
+      "label": "Sign in with AdPlug",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "grantKinds": [
+        "user"
+      ],
+      "whenToUse": "Sign in to AdPlug in your browser to use the GA4 properties you've connected there.",
+      "defaults": {
+        "serverUrl": "https://api.adplug.app/mcp/google-analytics",
+        "discoveryUrl": "https://api.adplug.app/.well-known/oauth-protected-resource/mcp/google-analytics"
+      },
+      "guidanceMd": "Connect Google Analytics in AdPlug first, at [adplug.app/dashboard/connections](https://adplug.app/dashboard/connections). Then sign in to AdPlug from here and approve access. There are no keys to copy or paste.",
+      "warnings": [
+        "Changes reach your live GA4 property and can affect the data it collects and reports, so keep them on Ask first. Every change is previewed before it runs."
+      ],
+      "consoleLinks": {
+        "docs": "https://adplug.app/integrations/google-analytics"
+      },
+      "riskTier": "S4",
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Read and write",
+        "description": "Read reports, funnels, tracking checks and settings for your GA4 properties, and create, change or remove key events, custom dimensions, audiences, channel groups, links and other settings."
+      }
+    }
+  ]
+}

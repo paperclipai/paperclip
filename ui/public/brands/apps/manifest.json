@@ -49,6 +49,24 @@
       ]
     },
     {
+      "slug": "adplug-google-search-console",
+      "provider": "Google Search Console by AdPlug",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/adplug.png"
+    },
+    {
+      "slug": "adplug-google-analytics",
+      "provider": "Google Analytics by AdPlug",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/adplug.png"
+    },
+    {
+      "slug": "adplug-google-merchant-center",
+      "provider": "Google Merchant Center by AdPlug",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/adplug.png"
+    },
+    {
       "slug": "adspirer",
       "provider": "Adspirer",
       "catalogVisible": true,

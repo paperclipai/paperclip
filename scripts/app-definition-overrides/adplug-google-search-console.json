@@ -1,0 +1,74 @@
+{
+  "schemaVersion": 1,
+  "slug": "adplug-google-search-console",
+  "name": "Google Search Console by AdPlug",
+  "description": "See why organic traffic dropped, find pages close to the top results, check why a page isn't indexed, and manage your sitemaps.",
+  "categories": [
+    "analytics"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/adplug.png"
+  },
+  "urlPatterns": [
+    "https://api.adplug.app/mcp/google-search-console"
+  ],
+  "docsUrl": "https://adplug.app/integrations/google-search-console",
+  "redirectConstraints": "https-or-loopback-http",
+  "agentInstructions": {
+    "id": "adplug-google-search-console-default-v1",
+    "version": 1,
+    "text": "When using Google Search Console by AdPlug, call adplug_get_status first to check that Google Search Console is connected. If it is not connected, give the user the steps and link from that reply and do not call the other tools until they have done it. If it is connected but one of the user's Google accounts needs reconnecting, tell them and carry on with the properties the other accounts reach. If the reply says Search Console is view only for this user, do not attempt changes. Use google_search_console_list_sites when you are not sure which property the user means. When you report numbers, name the property and the date range. Before a change, call google_search_console_preview_mutation, show the user the result, and call google_search_console_execute_mutation with its preview_id only after they approve. The only changes are submitting or deleting a sitemap and adding or removing a property. These tools cannot ask Google to index a page, so do not offer to."
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-29",
+    "sourceUrl": "https://api.adplug.app/.well-known/oauth-protected-resource/mcp/google-search-console",
+    "read": [
+      "adplug_get_status",
+      "google_search_console_insights",
+      "google_search_console_inspect_url",
+      "google_search_console_list_sites",
+      "google_search_console_performance",
+      "google_search_console_preview_mutation",
+      "google_search_console_sitemaps"
+    ],
+    "write": [],
+    "destructive": [
+      "google_search_console_execute_mutation"
+    ],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "methods": [
+    {
+      "key": "mcp-oauth",
+      "label": "Sign in with AdPlug",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "grantKinds": [
+        "user"
+      ],
+      "whenToUse": "Sign in to AdPlug in your browser to use the Search Console properties you've connected there.",
+      "defaults": {
+        "serverUrl": "https://api.adplug.app/mcp/google-search-console",
+        "discoveryUrl": "https://api.adplug.app/.well-known/oauth-protected-resource/mcp/google-search-console"
+      },
+      "guidanceMd": "Connect Google Search Console in AdPlug first, at [adplug.app/dashboard/connections](https://adplug.app/dashboard/connections). Then sign in to AdPlug from here and approve access. There are no keys to copy or paste.",
+      "warnings": [
+        "Changes reach your live Search Console account, so keep them on Ask first. Every change is previewed before it runs."
+      ],
+      "consoleLinks": {
+        "docs": "https://adplug.app/integrations/google-search-console"
+      },
+      "riskTier": "S4",
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Read and write",
+        "description": "Read clicks, impressions, rankings, indexing status and sitemaps for your Search Console properties, submit or remove sitemaps, and add or remove properties."
+      }
+    }
+  ]
+}
