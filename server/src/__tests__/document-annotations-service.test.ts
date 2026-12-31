@@ -410,7 +410,27 @@ describeEmbeddedPostgres("documentAnnotationService", () => {
     await expect(annotations.getThreadForIssueDocument(issueId, "plan", thread.id))
       .resolves.toMatchObject({ anchorState: "active", suggestion: { start: 14, original: "selected" } });
 
-    await remap("Intro.", second);
+    let release = () => {};
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    let locked = () => {};
+    const isLocked = new Promise<void>((resolve) => { locked = resolve; });
+    const edit = db.transaction(async (tx) => {
+      const [row] = await tx.select().from(documentAnnotationThreads).where(eq(documentAnnotationThreads.id, thread.id)).for("update");
+      locked();
+      await held;
+      await tx.update(documentAnnotationThreads).set({ suggestion: { ...row!.suggestion!, replacement: "picked" } })
+        .where(eq(documentAnnotationThreads.id, thread.id));
+    });
+    await isLocked;
+    const moving = remap("Intro.\n\nMore.\n\nAlpha selected text omega", second);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    release();
+    await edit;
+    const third = await moving;
+    await expect(annotations.getThreadForIssueDocument(issueId, "plan", thread.id))
+      .resolves.toMatchObject({ suggestion: { start: 21, replacement: "picked" } });
+
+    await remap("Intro.", third);
     await expect(annotations.getThreadForIssueDocument(issueId, "plan", thread.id))
       .resolves.toMatchObject({ anchorState: "orphaned", status: "open", suggestion: { original: "selected" } });
     await expect(annotations.getThreadForIssueDocument(issueId, "plan", comment.id))

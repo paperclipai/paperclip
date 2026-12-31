@@ -751,7 +751,7 @@ export function documentAnnotationService(db: Db) {
       await assertAgentInteraction(tx, { companyId: thread.companyId, actorAgentId: actor.agentId,
         operation: "edit", issueId, texts: input.suggestion ? [input.suggestion.replacement] : [], lock: true });
       if (input.suggestion || input.suggestionOutcome) {
-        return changeSuggestion(tx, thread, doc.latestBody, input, actor);
+        return changeSuggestion(tx, thread, input, actor);
       }
       if (!input.status || input.status === thread.status) return thread;
 
@@ -796,7 +796,7 @@ export function documentAnnotationService(db: Db) {
           operation: "mention", texts: [input.suggestion.replacement], lock: true });
       }
       if (input.suggestion || input.suggestionOutcome) {
-        return changeSuggestion(tx, thread, doc.latestBody, input, actor);
+        return changeSuggestion(tx, thread, input, actor);
       }
       if (!input.status || input.status === thread.status) return thread;
 
@@ -842,7 +842,9 @@ export function documentAnnotationService(db: Db) {
           eq(documentAnnotationThreads.issueId, input.issueId),
           eq(documentAnnotationThreads.documentId, input.documentId),
           eq(documentAnnotationThreads.status, "open"),
-        ));
+        ))
+        .orderBy(asc(documentAnnotationThreads.id))
+        .for("update");
       const changed = [];
       const now = new Date();
 
@@ -903,7 +905,9 @@ export function documentAnnotationService(db: Db) {
           eq(documentAnnotationThreads.routineId, input.routineId),
           eq(documentAnnotationThreads.documentId, input.documentId),
           eq(documentAnnotationThreads.status, "open"),
-        ));
+        ))
+        .orderBy(asc(documentAnnotationThreads.id))
+        .for("update");
       const changed = [];
       const now = new Date();
 

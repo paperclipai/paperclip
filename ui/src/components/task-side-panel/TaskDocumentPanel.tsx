@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { queryOptions, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { DocumentRevision, ExactDocumentRevision, IssueDocument } from "@paperclipai/shared";
 import { ArrowUpRight, FileQuestion, Loader2 } from "lucide-react";
 import { fromMarkdown } from "mdast-util-from-markdown";
@@ -21,6 +21,7 @@ import { useCopyToast } from "@/lib/use-copy-action";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
 import { TaskPanelPeekContext } from "@/context/TaskPanelPeekContext";
+import { issuePlanDocumentQueryOptions } from "@/hooks/useIssuePlanDocument";
 import { deriveDocumentRevisionState } from "@/lib/document-revisions";
 import { buildDocumentAnnotationHash, parseDocumentAnnotationHash } from "@/lib/document-annotation-hash";
 import { documentDisplayTitle, isGeneralTaskDocumentKey } from "@/lib/issue-artifacts";
@@ -138,25 +139,29 @@ export function TaskDocumentPanel({
     setRestoreError(null);
   }, [issueId, documentKey, revisionId, revisionNumber]);
 
-  const currentDocQuery = useQuery<IssueDocument | null>({
-    queryKey: [
-      ...queryKeys.issues.documents(issueId),
-      documentKey,
-      ...(documentIssueId && companyId ? ["company", companyId] : []),
-    ],
-    queryFn: async () => {
-      try {
-        const current = await issuesApi.getDocument(issueId, documentKey);
-        if (companyId && current.companyId !== companyId) return null;
-        return current;
-      } catch (error) {
-        if (error instanceof ApiError && error.status === 404) return null;
-        throw error;
-      }
-    },
+  const currentDocQuery = useQuery({
+    ...(documentKey === "plan" && !documentIssueId
+      ? issuePlanDocumentQueryOptions(queryClient, issueId)
+      : queryOptions<IssueDocument | null>({
+        queryKey: [
+          ...queryKeys.issues.documents(issueId),
+          documentKey,
+          ...(documentIssueId && companyId ? ["company", companyId] : []),
+        ],
+        queryFn: async () => {
+          try {
+            return await issuesApi.getDocument(issueId, documentKey);
+          } catch (error) {
+            if (error instanceof ApiError && error.status === 404) return null;
+            throw error;
+          }
+        },
+      })),
     initialData: initialDocument,
     refetchOnMount: revisionId || revisionNumber ? "always" : true,
   });
+  const isOtherCompany = Boolean(companyId && currentDocQuery.data && currentDocQuery.data.companyId !== companyId);
+  const currentDoc = isOtherCompany ? null : currentDocQuery.data ?? null;
 
   const needsPinnedRevision = selection.mode === "initial" && Boolean(revisionId);
   const pinnedRevisionQuery = useQuery<ExactDocumentRevision | null>({
@@ -176,7 +181,7 @@ export function TaskDocumentPanel({
         throw error;
       }
     },
-    enabled: needsPinnedRevision && Boolean(currentDocQuery.data),
+    enabled: needsPinnedRevision && currentDoc !== null,
   });
 
   const needsRevisionList =
@@ -187,7 +192,7 @@ export function TaskDocumentPanel({
   const revisionsQuery = useQuery<DocumentRevision[]>({
     queryKey: queryKeys.issues.documentRevisions(issueId, documentKey),
     queryFn: () => issuesApi.listDocumentRevisions(issueId, documentKey),
-    enabled: needsRevisionList && Boolean(currentDocQuery.data),
+    enabled: needsRevisionList && currentDoc !== null,
   });
 
   const restoreMutation = useMutation({
@@ -243,7 +248,6 @@ export function TaskDocumentPanel({
   const currentView = useQueryView(currentDocQuery);
   const pinnedView = useQueryView(pinnedRevisionQuery);
   const revisionsView = useQueryView(revisionsQuery);
-  const currentDoc = currentDocQuery.data ?? null;
 
   const revisionState = useMemo(
     () => (currentDoc ? deriveDocumentRevisionState(currentDoc, revisionsQuery.data ?? []) : null),

@@ -6,6 +6,9 @@ import { Table, TableCell, TableHeader, TableRow } from "@tiptap/extension-table
 import { Code } from "@tiptap/extension-code";
 import { CodeBlock } from "@tiptap/extension-code-block";
 import { Document } from "@tiptap/extension-document";
+import { Fragment, type Node as ProseMirrorNode } from "@tiptap/pm/model";
+import { EditorState } from "@tiptap/pm/state";
+import { CellSelection, mergeCells } from "@tiptap/pm/tables";
 import StarterKit from "@tiptap/starter-kit";
 import { BlockFormat } from "./block-format";
 import {
@@ -93,6 +96,36 @@ const DocumentTaskList = TaskList.extend({
   },
 });
 
+const DocumentTable = Table.extend({
+  addCommands() {
+    const commands = this.parent?.();
+    return {
+      ...commands,
+      mergeCells: () => ({ state, tr, dispatch }) => {
+        if (!mergeCells(state)) return false;
+        if (!dispatch || !(tr.selection instanceof CellSelection)) return true;
+        const cells: { cell: ProseMirrorNode; position: number }[] = [];
+        tr.selection.forEachCell((cell, position) => cells.push({ cell, position }));
+        cells.sort((left, right) => left.position - right.position);
+        const { hardBreak, paragraph } = state.schema.nodes;
+        const lines = cells.map(({ cell }) => cell.firstChild!.content).filter(({ size }) => size > 0);
+        const merged = lines.reduce(
+          (text, line) => (text.size > 0 ? text.append(Fragment.from(hardBreak!.create())).append(line) : line),
+          Fragment.empty,
+        );
+        for (const [index, { cell, position }] of [...cells.entries()].reverse()) {
+          const content = index === 0 ? merged : Fragment.empty;
+          tr.replaceWith(position + 1, position + 1 + cell.content.size, paragraph!.create(cell.firstChild!.attrs, content));
+        }
+        return mergeCells(EditorState.create({ doc: tr.doc, selection: tr.selection }), (merge) => {
+          for (const step of merge.steps) tr.step(step);
+          tr.setSelection(CellSelection.create(tr.doc, merge.selection.from - 1));
+        });
+      },
+    };
+  },
+});
+
 const DocumentTableCell = TableCell.extend({
   content: "paragraph",
   addAttributes() {
@@ -139,7 +172,7 @@ export function documentSchemaExtensions({ replacements = [] }: DocumentSchemaEx
     ListKeymap,
     DocumentTaskList,
     TaskItem.configure({ nested: true }),
-    Table.configure({ resizable: true, cellMinWidth: 48, lastColumnResizable: true }),
+    DocumentTable.configure({ resizable: true, cellMinWidth: 48, lastColumnResizable: true }),
     TableRow,
     DocumentTableCell,
     DocumentTableHeader,

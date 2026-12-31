@@ -1,8 +1,8 @@
 import { and, eq } from "drizzle-orm";
-import { documentAnnotationThreads } from "@paperclipai/db";
+import { documentAnnotationThreads, documents } from "@paperclipai/db";
 import type { AcceptedDocumentSuggestion, DocumentAnnotationThread, UpdateDocumentAnnotationThread } from "@paperclipai/shared";
 import { inUuidArray } from "../database-id-filter.js";
-import { conflict, forbidden, unprocessable } from "../errors.js";
+import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { placeSuggestion } from "./document-annotation-anchors.js";
 import { threadSelect } from "./document-annotations-read.js";
 
@@ -20,7 +20,6 @@ function wroteSuggestion(thread: DocumentAnnotationThread, actor: SuggestionActo
 export async function changeSuggestion(
   tx: any,
   thread: DocumentAnnotationThread,
-  markdown: string,
   input: UpdateDocumentAnnotationThread,
   actor: SuggestionActor,
 ): Promise<DocumentAnnotationThread> {
@@ -33,11 +32,17 @@ export async function changeSuggestion(
     throw forbidden("Only the author can change or withdraw a suggestion");
   }
   const now = new Date();
+  const [document] = await tx
+    .select({ body: documents.latestBody })
+    .from(documents)
+    .where(eq(documents.id, thread.documentId))
+    .for("share");
+  if (!document) throw notFound("Document not found");
   const [updated] = await tx
     .update(documentAnnotationThreads)
     .set(input.suggestion
       ? {
-        ...placeSuggestion(markdown, input.suggestion),
+        ...placeSuggestion(document.body, input.suggestion),
         anchorState: "active",
         anchorConfidence: "exact",
         updatedAt: now,

@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from "vitest";
 import { Fragment, type Node as ProseMirrorNode } from "@tiptap/pm/model";
-import { documentSchema as schema } from "../schema/document-schema";
+import { CellSelection } from "@tiptap/pm/tables";
+import { Editor } from "@tiptap/core";
+import { documentSchema as schema, documentSchemaExtensions } from "../schema/document-schema";
 import { DocumentSource } from "./document-source";
 import { serializeBlock } from "./serialize-markdown";
 
@@ -214,6 +216,24 @@ describe("DocumentSource", () => {
     const source = new DocumentSource(schema, "See [the site][s].\n\n[s]: https://example.com\n");
     const next = source.doc.copy(Fragment.from(source.doc.firstChild!));
     expect(source.serialize(next).trim()).toBe("See [the site](https://example.com).");
+  });
+
+  it("keeps the text of every cell when cells are merged", () => {
+    const editor = new Editor({
+      extensions: documentSchemaExtensions(),
+      content: new DocumentSource(schema, "| A | B | C |\n| --- | --- | --- |\n| Alpha | **Beta** |  |\n").doc.toJSON(),
+    });
+    const cells: number[] = [];
+    editor.state.doc.descendants((node, position) => {
+      if (node.type.name === "tableCell") cells.push(position);
+    });
+    editor.view.dispatch(editor.state.tr.setSelection(CellSelection.create(editor.state.doc, cells[2]!, cells[0]!)));
+    expect(editor.commands.mergeCells()).toBe(true);
+    editor.state.doc.check();
+    const markdown = freshMarkdown(serializeBlock(editor.state.doc.firstChild!));
+    expect(markdown).toContain('colspan="3"');
+    expect(markdown).toMatch(/Alpha<br\s*\/?><strong>Beta<\/strong>/);
+    editor.destroy();
   });
 
   it("writes a table with merged or shaded cells as HTML and reads it back", () => {
