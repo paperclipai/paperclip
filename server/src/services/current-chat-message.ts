@@ -1,5 +1,5 @@
 import { heartbeatRuns, issueComments, issues } from "@paperclipai/db";
-import { sql, type SQL } from "drizzle-orm";
+import { sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import { textAsUuid } from "../database-id-filter.js";
 import { directHumanCommentCondition } from "./issue-participation.js";
 
@@ -11,6 +11,34 @@ export function currentChatMessageCondition(generation: number | typeof issues.c
     btrim(${issueComments.body}, ${JS_TRIM_WHITESPACE_CHARS}) <> '/new'
     and ${inCurrentChatSession(generation)}
   )`;
+}
+
+export function chatSessionSourceCondition(input: {
+  companyId: string; issueId: string; agentId: string; generation: number | SQL<number>; boundaryAt: SQLWrapper; runId: SQLWrapper;
+}) {
+  const { companyId, issueId, agentId, generation, boundaryAt, runId } = input;
+  return sql<boolean>`not exists (
+    select 1 from ${heartbeatRuns}
+    where ${heartbeatRuns.id} = ${runId} and ${heartbeatRuns.companyId} = ${companyId}
+      and ${heartbeatRuns.agentId} = ${agentId}
+      and case when coalesce(${heartbeatRuns.nativeIssueId}, ${heartbeatRuns.issueId}) is not null
+        then coalesce(${heartbeatRuns.nativeIssueId}, ${heartbeatRuns.issueId}) = ${issueId}::uuid
+        else coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId') = ${issueId} end
+      and coalesce(${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' <> ${generation}::text,
+        ${heartbeatRuns.createdAt} <= ${boundaryAt})
+  )`;
+}
+
+export function chatHistoryConditions(input: {
+  companyId: string; issueId: string; agentId: string | null; generation: number; boundaryAt?: SQL;
+}) {
+  const { agentId, generation, boundaryAt } = input;
+  if (!agentId || !boundaryAt) return undefined;
+  const source = (runId: SQLWrapper) => chatSessionSourceCondition({ ...input, agentId, boundaryAt, runId });
+  const comment = sql<boolean>`(${issueComments.conversationSessionGeneration} is null
+    or ${issueComments.conversationSessionGeneration} = ${generation})
+    and ${source(sql`coalesce(${issueComments.createdByRunId}, ${issueComments.derivedCreatedByRunId})`)}`;
+  return { comment, source };
 }
 
 export function currentChatResetCondition(generation: number | typeof issues.conversationSessionGeneration) {

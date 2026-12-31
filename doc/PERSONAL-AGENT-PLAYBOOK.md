@@ -85,8 +85,13 @@ can call the direct tools immediately after setup. For delegated work, use
 
 To start a new session, send `/new` by itself in your paired Paperclip chat.
 Paperclip processes the command locally when it reaches the front of the
-queue. If a turn is active, the reset waits for it to finish. Send your next
-message in Paperclip and copy the pickup prompt for that message. If you
+queue. If a turn is active, the reset waits for it to finish. Its reply
+stays in the transcript even if it arrives after the command. Paperclip
+excludes that turn's replies, decisions and document revisions from the
+history it sends automatically for the new session. You can still open
+the saved work. The command does not clear Claude Duet's own conversation.
+
+Send your next message in Paperclip and copy the pickup prompt for it. If you
 replace the connection while a reset is waiting, Paperclip cancels that
 reset. Send a fresh `/new` to start a session on the new connection.
 

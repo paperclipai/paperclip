@@ -1,6 +1,7 @@
 import { alias } from "drizzle-orm/pg-core";
 import { and, asc, desc, eq, isNull, lte, or, sql, type SQL } from "drizzle-orm";
-import { documents, heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
+import { documentRevisions, documents, heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
+import { chatHistoryConditions } from "../current-chat-message.js";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 import { getIssueContinuationSummaryDocument, ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY } from "../issue-continuation-summary.js";
 import { undoneRunContentCondition } from "../message-undo.js";
@@ -81,6 +82,7 @@ export async function buildNativeSessionHandoff(input: {
   const before = input.before instanceof Date ? input.before : issue.runTime ? sql`${issue.runTime}::timestamptz` : null;
   if (!before) return null;
   const boundaryAt = issue.boundaryTime ? sql`${issue.boundaryTime}::timestamptz` : undefined;
+  const history = chatHistoryConditions({ companyId, issueId, agentId: issue.conversationAgentId, generation: issue.generation, boundaryAt });
   const cutoffAt = issue.cutoffTime ? sql`${issue.cutoffTime}::timestamptz` : undefined;
   const afterBoundary = (date: typeof issueComments.createdAt | typeof issueThreadInteractions.createdAt | typeof heartbeatRuns.createdAt | typeof issueDocuments.createdAt) =>
     boundaryAt ? sql`${date} > ${boundaryAt}` : undefined;
@@ -93,6 +95,7 @@ export async function buildNativeSessionHandoff(input: {
     createdAt: issueComments.createdAt, origin: issueComments.origin,
   };
   const commentScope = and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), isNull(issueComments.deletedAt),
+    history?.comment,
     lte(issueComments.createdAt, before),
     boundaryAt ? sql`(${issueComments.createdAt}, ${issueComments.id}) > (${boundaryAt}, ${issue.boundaryId}::uuid)` : undefined,
     cutoffAt ? sql`(${issueComments.createdAt}, ${issueComments.id}) <= (${cutoffAt}, ${input.throughCommentId}::uuid)` : undefined);
@@ -115,6 +118,7 @@ export async function buildNativeSessionHandoff(input: {
       sql`${issueThreadInteractions.kind} in ('ask_user_questions', 'request_confirmation', 'request_checkbox_confirmation', 'connection_intent')`,
       sql`not (${issueThreadInteractions.payload} ?| array['toolAction', 'secretProposal', 'connectionAuthorization'])`,
       lte(issueThreadInteractions.resolvedAt, before), afterBoundary(issueThreadInteractions.createdAt),
+      history?.source(issueThreadInteractions.sourceRunId),
       sql`not exists (select 1 from ${heartbeatRuns} where ${heartbeatRuns.id} = ${issueThreadInteractions.sourceRunId}
         and ${undoneRunContentCondition(issueThreadInteractions.createdAt)})`,
       cutoffAt ? and(lte(issueThreadInteractions.createdAt, cutoffAt), lte(issueThreadInteractions.resolvedAt, cutoffAt)) : undefined,
@@ -142,6 +146,9 @@ export async function buildNativeSessionHandoff(input: {
         else length(${documents.latestBody}) > ${ENTRY_MAX_CHARS} end`,
     }).from(issueDocuments).innerJoin(documents, and(eq(documents.id, issueDocuments.documentId), eq(documents.companyId, companyId)))
       .where(and(eq(issueDocuments.companyId, companyId), eq(issueDocuments.issueId, issueId), lte(documents.updatedAt, before), afterBoundary(issueDocuments.createdAt),
+        history?.source(sql`(select ${documentRevisions.createdByRunId} from ${documentRevisions}
+          where ${documentRevisions.id} = ${documents.latestRevisionId} and ${documentRevisions.companyId} = ${companyId}
+            and ${documentRevisions.documentId} = ${documents.id})`),
         cutoffAt ? lte(documents.updatedAt, cutoffAt) : undefined))
       .orderBy(sql`case when ${issueDocuments.key} = 'plan' then 0 else 1 end`, desc(documents.updatedAt)).limit(4),
     db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status,

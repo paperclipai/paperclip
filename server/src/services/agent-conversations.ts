@@ -1,5 +1,5 @@
 import { isContextCompactionRun } from "./context-compaction.js";
-import { currentChatResetCondition } from "./current-chat-message.js";
+import { chatHistoryConditions, currentChatResetCondition } from "./current-chat-message.js";
 import { canResumeDuetReset } from "../modules/external-agents/index.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
@@ -611,11 +611,17 @@ export async function conversationReplay(
   if (!isConversation(issue)) return "";
   const [boundary] = issue.conversationBoundaryCommentId
     ? await db
-        .select()
+        .select({ id: issueComments.id, time: sql<string>`${issueComments.createdAt}::text` })
         .from(issueComments)
-        .where(eq(issueComments.id, issue.conversationBoundaryCommentId))
+        .where(and(eq(issueComments.id, issue.conversationBoundaryCommentId),
+          eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId)))
     : [];
+  if (issue.conversationBoundaryCommentId && !boundary) return "";
   const replayCutoffId = throughCommentId ?? wakeCommentId;
+  const boundaryAt = boundary ? sql`${boundary.time}::timestamptz` : undefined;
+  const history = chatHistoryConditions({
+    companyId, issueId, agentId: issue.conversationAgentId, generation: issue.conversationSessionGeneration, boundaryAt,
+  });
   const [wake] = replayCutoffId
     ? await db
         .select()
@@ -635,8 +641,9 @@ export async function conversationReplay(
         eq(issueComments.companyId, companyId),
         eq(issueComments.issueId, issueId),
         isNull(issueComments.deletedAt),
-        boundary
-          ? sql`(${issueComments.createdAt}, ${issueComments.id}) > (select cursor.created_at, cursor.id from issue_comments cursor where cursor.id = ${boundary.id}::uuid)`
+        history?.comment,
+        boundary && boundaryAt
+          ? sql`(${issueComments.createdAt}, ${issueComments.id}) > (${boundaryAt}, ${boundary.id}::uuid)`
           : undefined,
         wake
           ? throughCommentId
