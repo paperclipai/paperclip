@@ -63,6 +63,7 @@ import {
   persistLastRecordDatabaseView,
   readLastRecordDatabaseView,
   recordFilterClauseKey,
+  resolveDefaultBoardCardPreview,
   resolveRecordDatabaseView,
   resolveVisibleColumnsForView,
   serializeRecordFilterClause,
@@ -369,12 +370,11 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
   const boardGroupColOverride =
     activeOverrides?.boardGroupColOverride ?? (activeSavedView?.groupByColumnId ?? "");
 
-  const effectiveViewSettings = useMemo(
-    () =>
-      normalizeRecordViewSettings({
-        ...(activeSavedView?.settings ?? {}),
-        ...(activeOverrides?.settings ?? {}),
-      }),
+  const rawViewSettings = useMemo<RecordViewSettings>(
+    () => ({
+      ...(activeSavedView?.settings ?? {}),
+      ...(activeOverrides?.settings ?? {}),
+    }),
     [activeOverrides?.settings, activeSavedView?.settings],
   );
 
@@ -418,7 +418,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
   );
 
   const includeBodyForPreview =
-    currentLayout === "board" && effectiveViewSettings.cardPreview === "document";
+    currentLayout === "board" && rawViewSettings.cardPreview === "document";
 
   const queryPayload = useMemo(
     () => ({
@@ -477,6 +477,20 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
     }
     return out;
   }, [recordsQuery.data?.pages]);
+
+  const effectiveViewSettings = useMemo(
+    () =>
+      normalizeRecordViewSettings(rawViewSettings, {
+        defaultCardPreview:
+          currentLayout === "board" && rawViewSettings.cardPreview === undefined
+            ? resolveDefaultBoardCardPreview({
+                columns: activeColumns,
+                records: combinedRecords,
+              })
+            : "none",
+      }),
+    [activeColumns, combinedRecords, currentLayout, rawViewSettings],
+  );
 
   const recordLabels = useMemo(() => {
     const map = new Map<string, string>();
@@ -592,7 +606,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
   const handleOpenRecord = useCallback(
     (recordId: string) => {
       if (effectiveViewSettings.openMode === "full_page") {
-        navigate(`/records/item/${recordId}`);
+        navigate(`/databases/item/${recordId}`);
         return;
       }
       const next = new URLSearchParams(searchParams);
@@ -617,7 +631,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
       await invalidateDatabaseAndRecords();
       if (updated.path !== databasePath) {
         const qs = searchParams.toString();
-        navigate(`/records/${updated.path}${qs ? `?${qs}` : ""}`);
+        navigate(`/databases/${updated.path}${qs ? `?${qs}` : ""}`);
       }
     },
     onError: (err) => setMutationError(describeError(err).body),

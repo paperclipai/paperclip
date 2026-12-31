@@ -290,45 +290,25 @@ describeEmbeddedPostgres("routine templates routes and service", () => {
     expect(queryRes.status).toBe(200);
     expect(queryRes.body.map((t: { slug: string }) => t.slug)).toEqual(["daily-discord-briefing"]);
 
-    // Detail endpoint works with both URL-encoded key and slug and resolves autoFillValue
+    // Detail endpoint works with both URL-encoded key and slug and has no setupFields/placeholders
     const encodedKey = encodeURIComponent("paperclipai/routines/hourly-pr-followup");
     const detailRes = await request(app).get(`/api/companies/${company.id}/routine-templates/${encodedKey}`);
     expect(detailRes.status).toBe(200);
     expect(detailRes.body.key).toBe("paperclipai/routines/hourly-pr-followup");
-    expect(detailRes.body.instructions).toContain("{{github_author}}");
+    expect(detailRes.body.instructions).toContain("connected GitHub account");
+    expect(detailRes.body.instructions).not.toContain("{{");
     expect(detailRes.body.sampleOutput).toBeTruthy();
-    const authorField = detailRes.body.setupFields.find((f: { key: string }) => f.key === "github_author");
-    expect(authorField?.autoFillValue).toBe("octocat");
+    expect(detailRes.body.setupFields).toEqual([]);
 
     const missingRes = await request(app).get(`/api/companies/${company.id}/routine-templates/does-not-exist`);
     expect(missingRes.status).toBe(404);
-  });
-
-  it("leaves the author blank when GitHub supplies only a display name", async () => {
-    const { company, githubConnectionId } = await seedCompany({ withGitHubConnection: true });
-    await db.update(connectionGrants)
-      .set({ providerTenant: { name: "Engineering" } })
-      .where(eq(connectionGrants.connectionId, githubConnectionId!));
-
-    const detail = await request(createApp(boardActor()))
-      .get(`/api/companies/${company.id}/routine-templates/hourly-pr-followup`)
-      .expect(200);
-    const author = detail.body.setupFields.find((field: { key: string }) => field.key === "github_author");
-    expect(author).toBeDefined();
-    expect(author.autoFillValue).toBeUndefined();
   });
 
   it("installs editable routines with catalog_template origin, schedule triggers, startPaused, and alreadyInstalled detection", async () => {
     const { company, engineerAgent, project } = await seedCompany({ withGitHubConnection: true });
     const app = createApp(boardActor());
 
-    // Template with required setup field without auto-fill fails with 422
-    const missingFieldRes = await request(app)
-      .post(`/api/companies/${company.id}/routine-templates/daily-staging-qa-smoke/install`)
-      .send({});
-    expect(missingFieldRes.status).toBe(422);
-
-    // Providing required setup value succeeds and renders instructions
+    // Bundled templates install cleanly without setupValues
     const installRes = await request(app)
       .post(`/api/companies/${company.id}/routine-templates/daily-staging-qa-smoke/install`)
       .send({
@@ -336,7 +316,6 @@ describeEmbeddedPostgres("routine templates routes and service", () => {
         assigneeAgentId: engineerAgent!.id,
         projectId: project.id,
         timezone: "America/Los_Angeles",
-        setupValues: { staging_url: "https://staging.paperclip.test" },
       });
     expect(installRes.status).toBe(201);
     expect(installRes.body).toMatchObject({
@@ -357,8 +336,8 @@ describeEmbeddedPostgres("routine templates routes and service", () => {
       .from(routines)
       .where(eq(routines.id, installRes.body.routine.id));
     expect(createdRoutine).toBeDefined();
-    expect(createdRoutine!.description).toContain("https://staging.paperclip.test");
-    expect(createdRoutine!.description).not.toContain("{{staging_url}}");
+    expect(createdRoutine!.description).toContain("selected project's staging environment");
+    expect(createdRoutine!.description).not.toContain("{{");
     expect(createdRoutine!.originKind).toBe(ROUTINE_ORIGIN_KIND_CATALOG_TEMPLATE);
     expect(createdRoutine!.originId).toBe("paperclipai/routines/daily-staging-qa-smoke");
     expect(createdRoutine!.priority).toBe("high");
@@ -395,8 +374,8 @@ describeEmbeddedPostgres("routine templates routes and service", () => {
     expect(pausedRes.status).toBe(201);
     expect(pausedRes.body.routine.status).toBe("paused");
     const [pausedRoutine] = await db.select().from(routines).where(eq(routines.id, pausedRes.body.routine.id));
-    expect(pausedRoutine!.description).toContain("by `octocat` in `Selected project`");
-    expect(pausedRoutine!.description).toContain("Merge mode is `auto_merge`");
+    expect(pausedRoutine!.description).toContain("connected GitHub account");
+    expect(pausedRoutine!.description).not.toContain("{{");
     expect(pausedRes.body.startPaused).toBe(true);
     expect(pausedRes.body.cadenceLabel).toBe("Every 2 hours at :15");
 
@@ -594,7 +573,7 @@ describeEmbeddedPostgres("routine templates routes and service", () => {
       },
     });
 
-    // OWNER sees their own personal grant for readiness and autofill
+    // OWNER sees their own personal grant for readiness
     const ownerDetail = await request(
       createApp(boardActor({ userId: OWNER, source: "session", isInstanceAdmin: false, companyIds: [company.id] })),
     ).get(`/api/companies/${company.id}/routine-templates/hourly-pr-followup`);
@@ -606,12 +585,7 @@ describeEmbeddedPostgres("routine templates routes and service", () => {
         accountLabel: "owner-private-gh",
       }),
     );
-    expect(ownerDetail.body.setupFields).toContainEqual(
-      expect.objectContaining({
-        key: "github_author",
-        autoFillValue: "owner-private-gh",
-      }),
-    );
+    expect(ownerDetail.body.setupFields).toEqual([]);
 
     // Another company member MUST NOT see OWNER's personal grant or GitHub login
     const otherMemberDetail = await request(

@@ -1,12 +1,25 @@
 import type { Db } from "@paperclipai/db";
-import { isUuidLike, telegramToolCallSchema } from "@paperclipai/shared";
+import {
+  isChatProviderEnabled,
+  isUuidLike,
+  telegramToolCallSchema,
+} from "@paperclipai/shared";
 import { Router } from "express";
 import { badRequest, forbidden } from "../errors.js";
 import { executeConnectorTool } from "../services/connector-runtime.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
 import { assertCompanyAccess } from "./authz.js";
 
 export function telegramToolRoutes(db: Db) {
   const router = Router();
+
+  router.use("/companies/:companyId/telegram", async (_req, _res, next) => {
+    const experimental = await instanceSettingsService(db).getExperimental();
+    if (!isChatProviderEnabled("telegram", experimental)) {
+      throw forbidden("Telegram bot connector is disabled");
+    }
+    next();
+  });
 
   router.param("companyId", (_req, _res, next, id) => {
     if (!isUuidLike(id)) throw badRequest("Invalid company");

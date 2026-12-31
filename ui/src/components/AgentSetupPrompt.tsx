@@ -22,6 +22,8 @@ export interface AgentSetupPromptProps {
   className?: string;
   /** Carry over the clipboard result when generating a prompt already copied it. */
   initialCopyStatus?: "idle" | "copied" | "failed";
+  validatePrompt?: () => Promise<boolean>;
+  promptPending?: boolean;
   onCopied?: () => void;
   /** Brand a handoff for one recipient; omit for the general agent logo stack. */
   agent?: { name: string; className?: string } & ({ src: string; icon?: never } | { icon: ReactNode; src?: never });
@@ -75,6 +77,8 @@ export function AgentSetupPrompt({
   align = "start",
   className,
   initialCopyStatus = "idle",
+  validatePrompt,
+  promptPending = false,
   onCopied,
   agent,
 }: AgentSetupPromptProps) {
@@ -93,6 +97,7 @@ export function AgentSetupPrompt({
   const hasUserCopyAttempt = useRef(false);
   const copying = useRef(false);
   const copyButton = useRef<HTMLButtonElement>(null);
+  const checkingPrompt = promptPending || (Boolean(validatePrompt) && status === "copying");
 
   useEffect(() => {
     setStatus("idle");
@@ -163,12 +168,22 @@ export function AgentSetupPrompt({
   }
 
   async function copyPrompt() {
-    if (copying.current || !prompt.trim()) return;
+    if (copying.current || promptPending || !prompt.trim()) return;
     hasUserCopyAttempt.current = true;
     copying.current = true;
     const attempt = ++copyAttempt.current;
     setStatus("copying");
     try {
+      if (validatePrompt) {
+        const current = await Promise.resolve().then(validatePrompt).catch(() => false);
+        if (attempt !== copyAttempt.current) return;
+        if (!current) {
+          changeOpen(false);
+          setStatus("idle");
+          return;
+        }
+        if (!open) changeOpen(true);
+      }
       await copyTextToClipboard(prompt);
       if (attempt === copyAttempt.current) {
         setStatus("copied");
@@ -189,12 +204,13 @@ export function AgentSetupPrompt({
             type="button"
             variant={variant}
             aria-label={label}
+            aria-disabled={checkingPrompt || undefined}
             data-copied={status === "copied"}
             onClick={(event) => {
               // The trigger remains a copy action while open. Dismiss with
               // Close, Escape, or outside interaction without writing again.
-              if (open) event.preventDefault();
-              else activationOrigins.current = readLogoPositions(flyingLogos.current ?? triggerLogos.current);
+              if (open || validatePrompt) event.preventDefault();
+              if (!open) activationOrigins.current = readLogoPositions(flyingLogos.current ?? triggerLogos.current);
               void copyPrompt();
             }}
             className={cn("agent-setup-trigger h-auto min-h-10 max-w-full gap-3 whitespace-normal text-left", variant === "ghost" && "w-full justify-start", className)}
@@ -236,7 +252,9 @@ export function AgentSetupPrompt({
 
           <div className="agent-setup-preview-wrap relative pt-2">
             <div className="agent-setup-preview-logos absolute right-3 top-0 z-10"><AgentLogos agents={agents} ref={previewLogos} hidden={Boolean(flight)} /></div>
-            {status === "failed" ? (
+            {checkingPrompt ? (
+              <p role="status" className="text-sm text-muted-foreground">Checking prompt availability…</p>
+            ) : status === "failed" ? (
               <Textarea
                 aria-label="Setup prompt"
                 readOnly
@@ -250,7 +268,7 @@ export function AgentSetupPrompt({
           </div>
 
           <div className="flex flex-col gap-2">
-            {status === "failed" && (
+            {status === "failed" && !checkingPrompt && (
               <p role="alert" className="text-xs text-destructive">Could not copy automatically. Select and copy the prompt above, or try again.</p>
             )}
             <Button
@@ -259,11 +277,11 @@ export function AgentSetupPrompt({
               variant="cta"
               className="agent-setup-copy w-full"
               data-copied={status === "copied"}
-              aria-disabled={status === "copying" || !prompt.trim()}
+              aria-disabled={checkingPrompt || status === "copying" || !prompt.trim()}
               onClick={() => { if (prompt.trim()) void copyPrompt(); }}
             >
               {status === "copied" ? <Check className="agent-setup-check size-4" /> : <Copy className="size-4" />}
-              {status === "copied" ? "Copied to clipboard" : status === "copying" ? "Copying…" : status === "failed" ? "Try copying again" : "Copy prompt"}
+              {checkingPrompt ? "Checking…" : status === "copied" ? "Copied to clipboard" : status === "copying" ? "Copying…" : status === "failed" ? "Try copying again" : "Copy prompt"}
             </Button>
             <p className="text-center text-xs text-muted-foreground">
               {status === "copied" ? `Ready to paste into ${recipient}.` : agent ? `Give this prompt to ${recipient}.` : "Works with Codex, ChatGPT, Claude, and more."}

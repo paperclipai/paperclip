@@ -499,6 +499,7 @@
   --motion-interaction-celebrate-check: 420ms;
   --motion-interaction-celebrate-burst: 580ms;
   --motion-interaction-celebrate-pulse: 540ms;
+  --motion-interaction-celebrate-settle: 320ms;
   --motion-interaction-celebrate-spark-distance-near: 0.875rem;
   --motion-interaction-celebrate-spark-distance-mid: 1.0625rem;
   --motion-interaction-celebrate-spark-distance-far: 1.125rem;
@@ -1660,10 +1661,17 @@ html[data-fixed-task-viewport] #root {
   );
 }
 
-:where([data-ui-refresh]) .paperclip-app-shell[data-mobile="true"] [data-takeover-scroll-scrub="true"] [data-testid="task-chat-composer-takeover"] {
+:where([data-ui-refresh]) :is(.paperclip-app-shell, .mobile-task-side-panel)[data-mobile="true"] [data-takeover-scroll-scrub="true"] [data-testid="task-chat-composer-takeover"] {
   max-height: min(
     var(--tc-mobile-interaction-card-max-h),
     max(calc(var(--spacing) * 36), calc(var(--tc-takeover-room, 100dvh) - var(--spacing) * 22))
+  );
+}
+
+:where([data-ui-refresh]) :is(.paperclip-app-shell, .mobile-task-side-panel)[data-mobile="true"][data-keyboard-open="true"] [data-takeover-scroll-scrub="true"] [data-testid="task-chat-composer-takeover"] {
+  max-height: min(
+    var(--tc-mobile-interaction-card-max-h),
+    var(--tc-takeover-room, var(--tc-mobile-interaction-card-max-h))
   );
 }
 
@@ -2198,6 +2206,19 @@ html[data-fixed-task-viewport] #root {
 .interaction-celebrate-icon-slot {
   isolation: isolate;
 }
+/* The green badge fades to the quiet receipt check; the check itself stays. */
+.interaction-success-badge {
+  transition: background-color var(--motion-interaction-celebrate-settle) var(--motion-ease-standard);
+}
+.interaction-success-check {
+  transition-property: color, width, height, stroke-width;
+  transition-duration: var(--motion-interaction-celebrate-settle);
+  transition-timing-function: var(--motion-ease-standard);
+}
+@media (prefers-reduced-motion: reduce) {
+  .interaction-success-badge,
+  .interaction-success-check { transition: none; }
+}
 .interaction-celebrate-badge {
   animation: interaction-celebrate-badge-pop var(--motion-interaction-celebrate-check) var(--motion-ease-spring-pop) both;
 }
@@ -2393,7 +2414,15 @@ html[data-fixed-task-viewport] #root {
 .tc-enter-marker { animation: tc-fade-in var(--motion-marker-enter) var(--motion-ease-out) both; }
 .tc-enter-tool { animation: tc-fade-rise var(--motion-tool-enter) var(--motion-ease-out-expo) both; }
 .tc-enter-status { animation: tc-status-in var(--motion-status-enter) var(--motion-ease-out-expo) both; }
-.mobile-task-side-panel { animation-duration: var(--motion-duration-fast); }
+.mobile-task-side-panel {
+  --tc-mobile-interaction-card-max-h: calc(var(--mobile-chat-viewport-height) * 0.5);
+  animation-duration: var(--motion-duration-fast);
+  height: var(--mobile-chat-viewport-height);
+  max-height: var(--mobile-chat-viewport-height);
+}
+.mobile-task-side-panel[data-keyboard-open="true"] {
+  padding-bottom: 0;
+}
 .tc-enter-cot-line { animation: tc-fade-rise var(--motion-duration-fast) var(--motion-ease-standard) both; }
 .tc-notice-chevron { transition-duration: var(--motion-duration-fast); }
 .tc-reveal-diff { animation: tc-fade-in var(--motion-diff-reveal) var(--motion-ease-standard) both; }
@@ -9154,10 +9183,36 @@ html[data-design-proposal] .agent-markdown-name-field [data-slot="input"],
   animation: pinned-agent-tile-settle var(--motion-duration-slow) var(--motion-ease-out-expo) var(--motion-duration-instant) both;
 }
 
-/* Opaque, so the hover-only Pin button in the same corner does not show through. */
 .sidebar-shortcut-hint {
   border-color: color-mix(in oklab, var(--foreground) 28%, var(--sidebar));
   background: color-mix(in oklab, var(--foreground) 14%, var(--sidebar));
+}
+
+@keyframes pinned-agent-picked-hop {
+  0%, 100% { transform: none; }
+  16% { transform: scale(1.07, 0.9); }
+  42% { transform: translateY(calc(var(--spacing) * -1.5)) scale(0.96, 1.06); }
+  66% { transform: scale(1.05, 0.94); }
+  82% { transform: translateY(calc(var(--spacing) * -0.5)); }
+}
+
+/* The same hop under a second name: a new name is what restarts it when the
+   same agent is picked again. */
+@keyframes pinned-agent-picked-hop-again {
+  0%, 100% { transform: none; }
+  16% { transform: scale(1.07, 0.9); }
+  42% { transform: translateY(calc(var(--spacing) * -1.5)) scale(0.96, 1.06); }
+  66% { transform: scale(1.05, 0.94); }
+  82% { transform: translateY(calc(var(--spacing) * -0.5)); }
+}
+
+.pinned-agent-picked-hop {
+  transform-origin: bottom;
+  animation: pinned-agent-picked-hop var(--motion-sidebar-agent-hop) var(--motion-ease-standard);
+}
+
+.pinned-agent-picked-hop-again {
+  animation-name: pinned-agent-picked-hop-again;
 }
 
 @keyframes pinned-agent-working-glow-pulse {
@@ -9171,7 +9226,8 @@ html[data-design-proposal] .agent-markdown-name-field [data-slot="input"],
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .pinned-agent-tile-settle {
+  .pinned-agent-tile-settle,
+  .pinned-agent-picked-hop {
     animation: none;
   }
 

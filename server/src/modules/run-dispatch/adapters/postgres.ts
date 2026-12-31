@@ -107,7 +107,9 @@ import {
   allowsIssueInteractionWake,
   deriveCommentId,
   isNonAssigneeWorkspaceBusyRetry,
+  isPreparationWaitRetryReason,
   isResolvedInteractionContinuationWakeContext,
+  wasAdmittedAsNonAssignee,
 } from "../domain/wake-context.js";
 import type {
   CancelStaleQueuedRunInput,
@@ -691,7 +693,10 @@ export function createPostgresRunDispatchAdapter(
         agentId: run.agentId,
         conversationContinuation: run.runtimeMode === "legacy" && hasConversationContinuationPolicy(run.resultJson),
         responsibleUserId: run.responsibleUserId,
-        contextSnapshot: parseObject(run.contextSnapshot),
+        // The successor of this wait keeps the authority its run was admitted with (`preparationWaitDeferredWhileAssignee`).
+        contextSnapshot: { ...parseObject(run.contextSnapshot),
+          ...(isPreparationWaitRetryReason(input.retryReasonOverride) && wasAdmittedAsNonAssignee(run)
+            ? { preparationWaitDeferredWhileAssignee: false } : {}) },
         scheduledRetryReason: run.scheduledRetryReason,
         retryReasonOverride: input.retryReasonOverride,
         wakeupRequestId: run.wakeupRequestId,

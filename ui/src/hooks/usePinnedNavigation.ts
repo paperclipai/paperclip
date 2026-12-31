@@ -89,9 +89,44 @@ async function loadPinnedNavigation(
   });
 }
 
+const LEGACY_PIN_ROUTE_ALIASES: Record<string, string> = {
+  // Temporary alias while /records redirects to /databases; remove if /records
+  // is ever repurposed or the redirect is retired.
+  "/records": "/databases",
+};
+
+const normalizedPinListCache = new WeakMap<readonly string[], readonly string[]>();
+
+function normalizePinList(rawPins: readonly string[]): readonly string[] {
+  const cached = normalizedPinListCache.get(rawPins);
+  if (cached) return cached;
+  let hasLegacy = false;
+  for (const pin of rawPins) {
+    if (pin in LEGACY_PIN_ROUTE_ALIASES) {
+      hasLegacy = true;
+      break;
+    }
+  }
+  if (!hasLegacy) {
+    normalizedPinListCache.set(rawPins, rawPins);
+    return rawPins;
+  }
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const pin of rawPins) {
+    const mapped = LEGACY_PIN_ROUTE_ALIASES[pin] ?? pin;
+    if (!seen.has(mapped)) {
+      seen.add(mapped);
+      normalized.push(mapped);
+    }
+  }
+  normalizedPinListCache.set(rawPins, normalized);
+  return normalized;
+}
+
 function pinsOf(preference: SidebarPinnedNavigationPreference | undefined): readonly string[] {
   if (!preference) return NO_PINS;
-  return preference.pins ?? DEFAULT_PINNED_NAVIGATION;
+  return normalizePinList(preference.pins ?? DEFAULT_PINNED_NAVIGATION);
 }
 
 /**

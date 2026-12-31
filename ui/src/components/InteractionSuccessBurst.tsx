@@ -22,11 +22,15 @@ const CELEBRATION_SPARKS: readonly CelebrationSpark[] = [
 /**
  * Celebratory checkmark with spring-pop badge, expanding ring, and crisp
  * staggered radial micro-particles (no shimmer/sheen).
- * Renders a plain icon at rest or under `prefers-reduced-motion`.
+ *
+ * The badge variant is a receipt icon. It keeps one slot size and ends on the
+ * same check in the resting colour, so the text beside it does not move and the
+ * check does not blink out. An `icon` other than the check (a declined request,
+ * say) rests in the same slot.
  */
 export function InteractionSuccessIcon({
   celebrating,
-  icon: FallbackIcon = Check,
+  icon: RestingIcon = Check,
   variant = "badge",
   className = "size-4 shrink-0 text-muted-foreground",
   celebratingClassName = "size-4 shrink-0 text-success",
@@ -37,8 +41,9 @@ export function InteractionSuccessIcon({
   className?: string;
   celebratingClassName?: string;
 }) {
-  if (!celebrating) {
-    return <FallbackIcon aria-hidden="true" className={className} />;
+  const badge = variant === "badge";
+  if (!celebrating && !badge) {
+    return <RestingIcon aria-hidden="true" className={className} />;
   }
 
   const checkSvg = (
@@ -46,27 +51,31 @@ export function InteractionSuccessIcon({
       viewBox="0 0 24 24"
       fill="none"
       stroke="currentColor"
-      strokeWidth={variant === "badge" ? "2.8" : "2.4"}
+      strokeWidth={!celebrating ? "2" : badge ? "2.8" : "2.4"}
       strokeLinecap="round"
       strokeLinejoin="round"
       className={cn(
-        "interaction-celebrate-check",
-        variant === "badge" ? "size-3 shrink-0 text-background" : celebratingClassName,
+        celebrating && "interaction-celebrate-check",
+        badge && "interaction-success-check",
+        !badge ? celebratingClassName : celebrating ? "size-3 shrink-0 text-background" : className,
       )}
     >
-      <path className="interaction-celebrate-check-path" d="M20 6 9 17l-5-5" />
+      <path className={celebrating ? "interaction-celebrate-check-path" : undefined} d="M20 6 9 17l-5-5" />
     </svg>
   );
 
   return (
     <span
-      className="interaction-celebrate-icon-slot relative inline-flex shrink-0 items-center justify-center"
-      data-interaction-celebration-burst="true"
+      className={cn(
+        "interaction-celebrate-icon-slot relative inline-flex shrink-0 items-center justify-center",
+        badge && "size-5",
+      )}
+      data-interaction-celebration-burst={celebrating ? "true" : undefined}
       data-celebration-variant={variant}
       aria-hidden="true"
     >
-      <span className="interaction-celebrate-ring" />
-      {CELEBRATION_SPARKS.map((spark) => (
+      {celebrating ? <span className="interaction-celebrate-ring" /> : null}
+      {celebrating ? CELEBRATION_SPARKS.map((spark) => (
         <span
           key={spark.index}
           className="interaction-celebrate-spark"
@@ -74,10 +83,16 @@ export function InteractionSuccessIcon({
           data-spark-shape={spark.shape}
           data-spark-tone={spark.tone}
         />
-      ))}
-      {variant === "badge" ? (
-        <span className="interaction-celebrate-badge inline-flex size-5 items-center justify-center rounded-full bg-success text-background">
-          {checkSvg}
+      )) : null}
+      {badge ? (
+        <span
+          key="badge"
+          className={cn(
+            "interaction-success-badge inline-flex size-5 items-center justify-center rounded-full",
+            celebrating && "interaction-celebrate-badge bg-success",
+          )}
+        >
+          {celebrating || RestingIcon === Check ? checkSvg : <RestingIcon aria-hidden="true" className={className} />}
         </span>
       ) : (
         checkSvg

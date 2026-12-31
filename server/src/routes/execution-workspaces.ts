@@ -156,10 +156,27 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
     return readConditionResult.value;
   }
 
+  function appendExecutionWorkspacesServerTiming(
+    res: Response,
+    phases: { totalMs: number; authMs: number; queryMs: number },
+  ) {
+    const entries = [
+      `paperclip_exec_workspaces;dur=${phases.totalMs.toFixed(1)}`,
+      `ew_auth;dur=${phases.authMs.toFixed(1)}`,
+      `ew_query;dur=${phases.queryMs.toFixed(1)}`,
+    ];
+    const existing = res.getHeader("Server-Timing");
+    const values = existing === undefined ? [] : Array.isArray(existing) ? existing : [String(existing)];
+    res.setHeader("Server-Timing", [...values, ...entries].join(", "));
+  }
+
   router.get("/companies/:companyId/execution-workspaces", async (req, res) => {
+    const routeStart = performance.now();
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
+    const authStart = performance.now();
     const readCondition = await resolveExecutionWorkspaceReadCondition(req, res, companyId);
+    const authMs = performance.now() - authStart;
     if (!readCondition) return;
     let ids: string[] | undefined;
     if (req.query.ids !== undefined) {
@@ -177,6 +194,8 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
       projectWorkspaceId: req.query.projectWorkspaceId as string | undefined,
       issueId: req.query.issueId as string | undefined,
       status: req.query.status as string | undefined,
+      excludeArchived: req.query.excludeArchived === "true",
+      includeRuntimeServices: req.query.includeRuntimeServices === "true",
       reuseEligible: req.query.reuseEligible === "true",
       selectableForTask: req.query.selectableForTask === "true",
     };
@@ -186,12 +205,19 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
         res.status(422).json({ error: "Invalid workspace summary pagination", details: pagination.error.flatten() });
         return;
       }
-      res.json(await svc.listSummaries(companyId, filters, pagination.data));
+      const queryStart = performance.now();
+      const page = await svc.listSummaries(companyId, filters, pagination.data);
+      const queryMs = performance.now() - queryStart;
+      appendExecutionWorkspacesServerTiming(res, { totalMs: performance.now() - routeStart, authMs, queryMs });
+      res.json(page);
       return;
     }
+    const queryStart = performance.now();
     const workspaces = req.query.summary === "true"
       ? await svc.listSummaries(companyId, filters)
       : await svc.list(companyId, filters);
+    const queryMs = performance.now() - queryStart;
+    appendExecutionWorkspacesServerTiming(res, { totalMs: performance.now() - routeStart, authMs, queryMs });
     res.json(workspaces);
   });
 

@@ -354,9 +354,14 @@ export async function readWarmTurnPrepareRevisionFingerprintDetailed(
         ),
         bound_profile_entries AS MATERIALIZED (
           SELECT tpe.connection_id, tpe.application_id, tpe.catalog_entry_id, tpe.updated_at
-          FROM tool_profile_entries tpe
-          INNER JOIN bound_profiles bp ON bp.profile_id = tpe.profile_id
-          WHERE tpe.company_id = ${params.companyId}::uuid
+          FROM bound_profiles bp
+          CROSS JOIN LATERAL (
+            SELECT tpe.connection_id, tpe.application_id, tpe.catalog_entry_id, tpe.updated_at
+            FROM tool_profile_entries tpe
+            WHERE tpe.company_id = ${params.companyId}::uuid
+              AND tpe.profile_id = bp.profile_id
+            OFFSET 0
+          ) tpe
         ),
         company_chat_endpoints AS MATERIALIZED (
           SELECT id, connection_id, provider, status, assigned_agent_id, sponsor_user_id, publication_mode, external_execution_policy, communication_instructions, execution_defaults
@@ -465,7 +470,7 @@ export async function readWarmTurnPrepareRevisionFingerprintDetailed(
           WHEN ${priorToolPoliciesWm}::text IS NOT NULL AND ${priorToolPoliciesDigest}::text IS NOT NULL AND (SELECT wm FROM tool_policies_wm) = ${priorToolPoliciesWm}::text
             THEN ${priorToolPoliciesDigest}::text
           ELSE (SELECT ${heavy.toolPoliciesDigestExpr} FROM tool_policies WHERE company_id = ${params.companyId}::uuid)
-        END || '|' || (SELECT coalesce(md5(string_agg(tp.id::text || ':' || tp.status || ':' || tp.default_action || ':' || coalesce(tp.profile_key, '') || ':' || coalesce(tp.metadata::text, ''), ',' ORDER BY tp.id)), '') || ':' || count(*)::text FROM tool_profiles tp INNER JOIN bound_profiles bp ON bp.profile_id = tp.id WHERE tp.company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(md5(string_agg(tp.id::text || ':' || tp.status || ':' || coalesce(tp.profile_key, '') || ':' || coalesce(tp.metadata::text, '') || ':' || (mb.profile_id IS NOT NULL)::text, ',' ORDER BY tp.id)), '') FROM tool_profiles tp LEFT JOIN any_bound_profiles mb ON mb.profile_id = tp.id WHERE tp.company_id = ${params.companyId}::uuid AND tp.profile_key NOT LIKE 'native:%' AND (tp.profile_key LIKE 'app:%' OR tp.metadata->>'source' = 'connection_intent')) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM bound_profile_entries) || '|' || (SELECT coalesce(md5(string_agg(connection_id::text || ':' || target_type || ':' || target_id, ',' ORDER BY id)), '') || ':' || count(*)::text FROM agent_connection_installs) || '|' || CASE
+        END || '|' || (SELECT coalesce(md5(string_agg(tp.id::text || ':' || tp.status || ':' || tp.default_action || ':' || coalesce(tp.profile_key, '') || ':' || coalesce(tp.metadata::text, ''), ',' ORDER BY tp.id)), '') || ':' || count(*)::text FROM bound_profiles bp CROSS JOIN LATERAL (SELECT tp.id, tp.status, tp.default_action, tp.profile_key, tp.metadata FROM tool_profiles tp WHERE tp.company_id = ${params.companyId}::uuid AND tp.id = bp.profile_id OFFSET 0) tp) || '|' || (SELECT coalesce(md5(string_agg(tp.id::text || ':' || tp.status || ':' || coalesce(tp.profile_key, '') || ':' || coalesce(tp.metadata::text, '') || ':' || (mb.profile_id IS NOT NULL)::text, ',' ORDER BY tp.id)), '') FROM tool_profiles tp LEFT JOIN any_bound_profiles mb ON mb.profile_id = tp.id WHERE tp.company_id = ${params.companyId}::uuid AND tp.profile_key NOT LIKE 'native:%' AND (tp.profile_key LIKE 'app:%' OR tp.metadata->>'source' = 'connection_intent')) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM bound_profile_entries) || '|' || (SELECT coalesce(md5(string_agg(connection_id::text || ':' || target_type || ':' || target_id, ',' ORDER BY id)), '') || ':' || count(*)::text FROM agent_connection_installs) || '|' || CASE
           WHEN ${priorToolCatalogEntriesWm}::text IS NOT NULL AND ${priorToolCatalogEntriesDigest}::text IS NOT NULL AND (SELECT wm FROM tool_catalog_entries_wm) = ${priorToolCatalogEntriesWm}::text
             THEN ${priorToolCatalogEntriesDigest}::text
           ELSE (SELECT ${heavy.toolCatalogEntriesDigestExpr} FROM tool_catalog_entries tce WHERE tce.company_id = ${params.companyId}::uuid AND tce.connection_id IN (SELECT id FROM relevant_tool_connections))
