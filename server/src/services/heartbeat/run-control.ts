@@ -777,7 +777,7 @@ export type CancelRunOptions = {
 function runCancellationFenceSql(input: {
   cancellation: ReturnType<typeof requestedRunCancellation>;
   errorCode: string;
-  attribution?: Pick<Record<string, unknown>, "cancelledByActorType" | "cancelledByUserId">;
+  attribution?: Pick<Record<string, unknown>, "cancelledByActorType" | "cancelledByUserId" | "cancelledByAgentId" | "agentStopRequested">;
   reassignmentStopRequested?: boolean;
   preserveCancellation?: boolean;
   budgetEnforcement?: BudgetEnforcementScope;
@@ -1935,14 +1935,18 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     if (options.expectedStatus && run.status !== options.expectedStatus) return null;
 
 
+    // A conditional native cancellation (for example Grok's decline) also cancels as an agent, but it is not a Stop.
+    const agentStopRequested = options.resultJson?.cancelledByActorType === "agent" && !options.beforeNativeCancellationFence;
+    if (agentStopRequested) options = { ...options, resultJson: { ...options.resultJson, agentStopRequested: true } };
     const attribution = {
       cancelledByActorType: options.resultJson?.cancelledByActorType,
       cancelledByUserId: options.resultJson?.cancelledByUserId,
+      cancelledByAgentId: options.resultJson?.cancelledByAgentId,
+      agentStopRequested: agentStopRequested || undefined,
     };
     const stopIssueId = run.nativeIssueId ?? run.issueId ?? (typeof run.contextSnapshot?.issueId === "string" ? run.contextSnapshot.issueId : null);
-    // A conditional native cancellation (for example Grok's decline) also cancels as an agent, but it is not a Stop.
     const revokesTaskRunWrites = options.resultJson?.cancelledByActorType === "user"
-      || (options.resultJson?.cancelledByActorType === "agent" && !options.beforeNativeCancellationFence)
+      || agentStopRequested
       || options.errorCode === "issue_reassigned";
     if (options.beforeNativeCancellationFence && (run.runtimeMode !== "native" || options.expectedStatus !== "running" ||
       revokesTaskRunWrites || options.cancellationRequestId || options.budgetEnforcement || committedBudgetCancellation || options.nativeStopRecovery)) {

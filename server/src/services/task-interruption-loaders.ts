@@ -162,6 +162,8 @@ export async function loadLatestInterruptionRuns(
     "projectAccessDenied" jsonb,
     "cancelledByActorType" jsonb,
     "cancelledByUserId" jsonb,
+    "cancelledByAgentId" jsonb,
+    "agentStopRequested" jsonb,
     "queuedCommentInterruptQueueId" jsonb,
     "nativeCancellation" jsonb,
     "providerFailure" jsonb,
@@ -315,6 +317,8 @@ export async function loadLatestInterruptionRuns(
         'projectAccessDenied', ${rjCol("projectAccessDenied")},
         'cancelledByActorType', ${boundedJsonString(rjCol("cancelledByActorType"), 32)},
         'cancelledByUserId', ${boundedJsonString(rjCol("cancelledByUserId"), 160)},
+        'cancelledByAgentId', ${boundedJsonString(rjCol("cancelledByAgentId"), 160)},
+        'agentStopRequested', coalesce(${rjCol("agentStopRequested")} = 'true'::jsonb, false),
         'queuedCommentInterruptQueueId', ${boundedJsonString(rjCol("queuedCommentInterruptQueueId"), 160)},
         'nativeCancellation', jsonb_build_object(
           'schema', ${boundedJsonString(sql`${rjCol("nativeCancellation")}->'schema'`, 64)},

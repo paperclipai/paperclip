@@ -245,7 +245,20 @@ describeEmbeddedPostgres("heartbeat terminalizeRunOnLeaseRelease", () => {
     }
   });
 
-  it("still reports interruption when only an agent requested the stop", async () => {
+  it("ends a run cancelled when an authorized agent's Stop lands after teardown read the run", async () => {
+    const { companyId, issueId, runId, run: staleRun } = await seed({ issueStatus: "in_progress", runStatus: "running" });
+    await db.update(heartbeatRuns).set({
+      nativeIssueId: issueId,
+      resultJson: { ...personCancelRequest({ companyId, issueId, runId }), cancelledByActorType: "agent",
+        cancelledByUserId: undefined, cancelledByAgentId: randomUUID(), agentStopRequested: true },
+    }).where(eq(heartbeatRuns.id, runId));
+
+    const terminal = await heartbeatService(db).terminalizeRunOnLeaseRelease(staleRun);
+
+    expect(terminal).toMatchObject({ status: "cancelled", errorCode: null });
+  });
+
+  it("still reports interruption after a conditional agent cancellation that is not a Stop", async () => {
     const { companyId, issueId, runId } = await seed({ issueStatus: "in_progress", runStatus: "running" });
     const request = personCancelRequest({ companyId, issueId, runId });
     const [run] = await db.update(heartbeatRuns).set({

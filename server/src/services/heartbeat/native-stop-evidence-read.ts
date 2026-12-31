@@ -13,7 +13,8 @@ export async function readNativeStopExecutionEvidence(db: Db, companyId: string,
       when jsonb_typeof(${heartbeatRuns.resultJson}) = 'object' then (
         select coalesce(jsonb_object_agg(key, value), '{}'::jsonb)
         from jsonb_each(${heartbeatRuns.resultJson})
-        where key = any(array['nativeCancellation', 'cancelledByActorType', 'cancelledByUserId'])
+        where key = any(array['nativeCancellation', 'cancelledByActorType', 'cancelledByUserId',
+          'cancelledByAgentId', 'agentStopRequested'])
       ) else null end`,
   }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId))).limit(1);
   return run ?? null;

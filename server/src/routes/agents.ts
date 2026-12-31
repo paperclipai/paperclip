@@ -8736,6 +8736,16 @@ function inlineAgentFileMimeType(filename: string): string | null {
           await returnStoppedWaitingTaskToTodo(db, run, { agentId: actingAgent.id });
         }
       }
+      // The right to stop a run does not include the right to read its output.
+      const telemetryRead = await access.decide({
+        actor: req.actor,
+        action: "company_scope:read",
+        resource: { type: "company", companyId: existing.companyId },
+      });
+      if (run && !telemetryRead.allowed) {
+        res.json({ id: run.id, companyId: run.companyId, agentId: run.agentId, status: run.status });
+        return;
+      }
       res.json(run ? await runRedactions.redactForRun(run.companyId, run.id, run,
         getActorInfo(req).actorId) : null);
       return;

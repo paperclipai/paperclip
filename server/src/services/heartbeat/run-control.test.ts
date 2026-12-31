@@ -251,6 +251,19 @@ describe.skipIf(!runControlPostgresSupport.supported)("heartbeat run-control dat
     }
   });
 
+  it.each([
+    ["agent", { cancelledByActorType: "agent", cancelledByAgentId: "manager" }, true],
+    ["user", { cancelledByActorType: "user", cancelledByUserId: "operator" }, undefined],
+  ] as const)("records whether an authorized agent stopped the run (%s)", async (_actor, resultJson, marked) => {
+    const { company, agent } = await fixture();
+    const run = await liveRun(company.id, agent.id);
+    const deps = callbacks(db);
+    await createHeartbeatRunControl(db, deps).cancelRunInternal(run.id, "Stop", { resultJson });
+    const stopped = await deps.getRun(run.id);
+    expect(stopped).toMatchObject({ status: "cancelled", resultJson });
+    expect(stopped?.resultJson?.agentStopRequested).toBe(marked);
+  });
+
   it("finishes operator Stop after a concurrent run writer causes a transaction deadlock", async () => {
     const { company, agent } = await fixture();
     const run = await liveRun(company.id, agent.id);

@@ -696,7 +696,8 @@ function preserveNativeExecutionObligationsSql(incoming: Record<string, unknown>
       select coalesce(jsonb_object_agg(stop_field.key, stop_field.value), '{}'::jsonb)
       from jsonb_each(${heartbeatRuns.resultJson}) as stop_field(key, value)
       where stop_field.key in ('nativeCancellation', 'executionCancellation', 'startupCancellation',
-        'cancellation', 'cancelledByActorType', 'cancelledByUserId', 'reassignmentStopRequested')
+        'cancellation', 'cancelledByActorType', 'cancelledByUserId', 'cancelledByAgentId',
+        'agentStopRequested', 'reassignmentStopRequested')
     ) else ${result} end`;
 }
 

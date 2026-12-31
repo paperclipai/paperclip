@@ -2906,6 +2906,19 @@ describe("agent permission routes", () => {
       }));
     });
 
+    it("answers an agent that may not read run telemetry with the run's status only", async () => {
+      mockHeartbeatService.cancelRun.mockResolvedValue({ ...targetRun, status: "cancelled",
+        resultJson: { output: "private" }, stdoutExcerpt: "private" });
+      mockAccessService.decide.mockImplementation(async (input: { action?: string }) => ({
+        allowed: input.action !== "company_scope:read", reason: "test", explanation: "test",
+      }));
+      const app = await createApp(agentActor);
+      const res = await requestApp(app, (baseUrl) => request(baseUrl).post(`/api/heartbeat-runs/${targetRunId}/cancel`).send({}));
+      expect(res.status).toBe(200);
+      expect(mockHeartbeatService.cancelRun).toHaveBeenCalledTimes(1);
+      expect(res.body).toEqual({ id: targetRunId, companyId, agentId: otherAgentId, status: "cancelled" });
+    });
+
     it("denies an agent without the grant", async () => {
       mockAccessService.decide.mockImplementation(async (input: { action?: string }) => ({
         allowed: input.action !== "tasks:manage_active_checkouts",

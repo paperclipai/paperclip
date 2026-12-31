@@ -3,7 +3,7 @@ import { heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { createFullDatabaseResponseCapture, installDatabaseResponseCapture } from "../../__tests__/helpers/full-database-response-capture.js";
 import { eq, sql } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
-import { isAcknowledgedNativeStop } from "../acknowledged-native-stop.js";
+import { hasRecordedUserStopRequest, isAcknowledgedNativeStop, recordedUserStopRequestSql } from "../acknowledged-native-stop.js";
 import { callbacks, runControlPostgresSupport, setupRunControlDatabase } from "./__tests__/run-control-fixtures.js";
 import { readNativeStopExecutionEvidence } from "./native-stop-evidence-read.js";
 import { createHeartbeatRunControl } from "./run-control.js";
@@ -48,6 +48,37 @@ describe.skipIf(!runControlPostgresSupport.supported)("native Stop evidence read
     expect(isAcknowledgedNativeStop((await readNativeStopExecutionEvidence(db, company.id, id))!)).toBe(false);
     expect(await readNativeStopExecutionEvidence(db, randomUUID(), id)).toBeNull();
     expect(await readNativeStopExecutionEvidence(db, company.id, randomUUID())).toBeNull();
+  });
+
+  it("reads a Stop by an authorized agent as an acknowledged Stop", async () => {
+    const { company, agent } = await fixture();
+    const [issue] = await db.insert(issues).values({ companyId: company.id, title: "Agent Stop fixture" }).returning();
+    const id = randomUUID();
+    const result = { cancelledByActorType: "agent", cancelledByAgentId: agent.id, agentStopRequested: true, nativeCancellation: {
+      schema: "paperclip.native-cancellation.v1", runId: id, companyId: company.id, issueId: issue.id,
+      scope: "run", reasonCode: "cancellation_run_only", dispatchState: "acknowledged", dispatched: true,
+      intentAuditId: randomUUID(), acknowledgementAuditId: randomUUID() } };
+    await db.insert(heartbeatRuns).values({ id, companyId: company.id, agentId: agent.id, nativeIssueId: issue.id,
+      runtimeMode: "native", status: "cancelled", resultJson: result });
+    expect(isAcknowledgedNativeStop((await readNativeStopExecutionEvidence(db, company.id, id))!)).toBe(true);
+    await db.update(heartbeatRuns).set({ resultJson: { ...result, agentStopRequested: undefined } }).where(eq(heartbeatRuns.id, id));
+    expect(isAcknowledgedNativeStop((await readNativeStopExecutionEvidence(db, company.id, id))!)).toBe(false);
+  });
+
+  it("matches recorded Stop requests in SQL as in memory", async () => {
+    const { company, agent } = await fixture();
+    const requested = { executionCancellation: { state: "requested" } };
+    const agentStop = { cancelledByActorType: "agent", cancelledByAgentId: agent.id, agentStopRequested: true };
+    for (const resultJson of [
+      { ...agentStop, ...requested }, { ...agentStop, startupCancellation: {} }, agentStop,
+      { ...agentStop, ...requested, agentStopRequested: undefined }, { ...agentStop, ...requested, agentStopRequested: "true" },
+      { ...agentStop, ...requested, cancelledByAgentId: undefined }, { cancelledByActorType: "user", cancelledByUserId: "board", ...requested },
+      { cancelledByActorType: "user", ...requested }, null,
+    ]) {
+      const [run] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent.id, status: "running", resultJson }).returning();
+      const [row] = await db.select({ stop: sql<boolean>`${recordedUserStopRequestSql()}` }).from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+      expect(row.stop, JSON.stringify(resultJson)).toBe(hasRecordedUserStopRequest(run));
+    }
   });
 
   it.each([null, [], false, 42, "not a receipt", { nativeCancellation: null }, { nativeCancellation: { dispatched: "true" } }])(
