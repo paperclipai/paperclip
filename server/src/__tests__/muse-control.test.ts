@@ -5360,10 +5360,15 @@ describe("personal Muse control plane",()=>{
         digest: "history-receipt", command: { action: "tool", input: { name: "get_task_history" } },
         status: "settled", outcome: { status: "completed", result: { comments } } });
       const consume = { version: 1, command: "feedback.consume", assignmentId: f.assignment.id, requestId: randomUUID(),
-        historyRequestId, comments: comments.map(c => ({ commentId: c.id, commentUpdatedAt: c.updatedAt })) } as const;
-      const receipt = await f.broker.act(f.subject, consume);
-      expect(receipt).toEqual({ status: "consumed", comments: [consume.comments[0]], superseded: [] });
-      expect(await f.broker.act(f.subject, consume)).toEqual(receipt);
+        historyRequestId, continuationPersisted: true,
+        comments: comments.map(c => ({ commentId: c.id, commentUpdatedAt: c.updatedAt })) } as const;
+      const app = transport();
+      const acknowledge = () => request(app).post("/api/muse/v1/commands").set("Authorization", "Bearer " + setup.tokens!.access_token);
+      await acknowledge().send({ ...consume, continuationPersisted: undefined }).expect(400);
+      expect(await unreadMuseFeedback(db, f.assignment)).toEqual([consume.comments[0]]);
+      const receipt = await acknowledge().send(consume).expect(200);
+      expect(receipt.body).toEqual({ status: "consumed", comments: [consume.comments[0]], superseded: [] });
+      expect(await f.broker.act(f.subject, consume)).toEqual(receipt.body);
       expect(await publish(current.id)).toMatchObject({ consumed: true });
       const items = await db.select().from(mailbox).where(and(eq(mailbox.assignmentId, f.assignment.id), eq(mailbox.kind, "follow_up")));
       expect(items.map(item => item.references.commentId)).toEqual([current.id]);
