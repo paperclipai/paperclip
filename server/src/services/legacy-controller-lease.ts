@@ -425,13 +425,14 @@ export function watchLegacyControllerLease(
         renewalFailed = false;
         armDeadline(Math.max(0, LEGACY_CONTROLLER_LEASE_MS - (Date.now() - issuedAt)));
       })
-      .catch(() => {
+      .catch((error: unknown) => {
         if (settled) return;
         settled = true;
         clearTimeout(bound);
         deadlineRenewing = false;
-        renewalFailed = true;
-        lost("renewal_error", true);
+        const timedOut = isStatementTimeout(error);
+        if (!timedOut) renewalFailed = true;
+        lost(timedOut ? "renewal_deadline" : "renewal_error", true);
       });
   };
   const armDeadline = (delayMs: number) => {
