@@ -193,6 +193,7 @@ export function ConfigureBuiltInAgentModal({
               required
               groupByProvider={false}
               preserveOrder={adapterCuratesModelOrder(adapterType)}
+              adapterType={adapterType}
               creatable
             />
           )}

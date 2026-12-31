@@ -39,3 +39,19 @@ const CURATED_MODEL_ORDER_ADAPTERS: ReadonlySet<string> = new Set([
 export function adapterCuratesModelOrder(adapterType: string): boolean {
   return CURATED_MODEL_ORDER_ADAPTERS.has(adapterType);
 }
+
+/**
+ * OpenCode model ids use the provider/model form. The server rejects a manual
+ * model with no slash at save time, so the form must say so while the user
+ * types. Other adapters accept bare model ids and get no error here.
+ */
+export function manualModelValidationError(adapterType: string | undefined, modelId: string): string | null {
+  if (adapterType !== "opencode_local") return null;
+  const trimmed = modelId.trim();
+  if (!trimmed) return null;
+  const slash = trimmed.indexOf("/");
+  if (slash <= 0 || slash === trimmed.length - 1) {
+    return "OpenCode needs a provider/model id, for example cx/gpt-5.6-sol-medium. A bare model name cannot be saved.";
+  }
+  return null;
+}

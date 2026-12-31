@@ -74,6 +74,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { NativeSelect, SelectPopover } from "@/components/ui/select";
 import { AdapterMark } from "./AdapterMark";
+import { AwsAgentCoreHiredAgentPanel } from "./aws-agentcore/AwsAgentCoreHiredAgentPanel";
 import { FoundryHiredAgentPanel } from "./foundry/FoundryHiredAgentPanel";
 import { FolderOpen, Heart, X, Copy, Check, ExternalLink, Loader2, TriangleAlert, Bug } from "lucide-react";
 import { asBoolean, asFiniteNumber, asObject, cn } from "../lib/utils";
@@ -91,7 +92,7 @@ import {
   resolveManagedSandboxEnvironmentId,
 } from "../lib/adapter-test-environment";
 import { environmentDisplayLabel } from "../lib/managed-sandbox-environment";
-import { adapterCuratesModelOrder, extractModelName, extractProviderId } from "../lib/model-utils";
+import { adapterCuratesModelOrder, extractModelName, extractProviderId, manualModelValidationError } from "../lib/model-utils";
 import { queryKeys } from "../lib/queryKeys";
 import { useCompany } from "../context/CompanyContext";
 import {
@@ -132,7 +133,7 @@ import { useDeploymentHealthStatus } from "@/hooks/useDeploymentHealth";
 import { useHarnessPolicy } from "@/hooks/useHarnessPolicy";
 import { getAdapterDisplay, getAdapterLabel } from "../adapters/adapter-display-registry";
 import { useDisabledAdaptersSync } from "../adapters/use-disabled-adapters";
-import { buildAgentUpdatePatch, buildEffectiveAdapterConfig, omitUndefinedEntries, type AgentConfigOverlay } from "../lib/agent-config-patch";
+import { buildAgentUpdatePatch, buildEffectiveAdapterConfig, omitUndefinedEntries, personalRunnerFormValues, type AgentConfigOverlay } from "../lib/agent-config-patch";
 import { useAdapterCapabilities } from "../adapters/use-adapter-capabilities";
 import { resolveForcedKubernetesEnvironment } from "../lib/forced-kubernetes-environment";
 import { codexReasoningEffortOptions } from "../lib/codex-reasoning-effort";
@@ -579,9 +580,12 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
       ) {
         const persisted = backgroundSaveOverlayRef.current;
         backgroundSaveOverlayRef.current = null;
-        setOverlay((prev) =>
-          persisted ? subtractPersistedOverlay(prev, persisted) : { ...emptyOverlay },
-        );
+        const values = personalRunnerFormValues(props.agent);
+        if (props.isSaving || persisted || !values || !overlayValuesEqual(values, personalRunnerFormValues(agentRef.current))) {
+          setOverlay((prev) =>
+            persisted ? subtractPersistedOverlay(prev, persisted) : { ...emptyOverlay },
+          );
+        }
       }
       agentRef.current = props.agent;
     }
@@ -832,9 +836,22 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     : undefined;
   const isDotRunner = runnerProvider === "openai_dot";
   const isGrokBotRunner = runnerProvider === "grok_bot";
+  const isDuetRunner = runnerProvider === "claude_duet";
   const isMuseRunner = runnerProvider === "muse";
   const isAzureFoundryRunner = runnerProvider === "azure_foundry";
-  const isProviderApiRunner = isCursorCloudRunner || isProviderApiRunnerProvider(runnerProvider);
+  const isAwsAgentCoreRuntimeRunner =
+    runnerProvider === "aws_agentcore" &&
+    (effectiveConfig.agentCoreMode === "runtime" ||
+      (typeof effectiveConfig.runtimeArn === "string" &&
+        effectiveConfig.runtimeArn.trim().length > 0 &&
+        !(
+          typeof effectiveConfig.agentCoreProfileId === "string" &&
+          effectiveConfig.agentCoreProfileId.trim().length > 0
+        )));
+  const isProviderApiRunner =
+    isCursorCloudRunner ||
+    isAwsAgentCoreRuntimeRunner ||
+    (runnerProvider !== "aws_agentcore" && isProviderApiRunnerProvider(runnerProvider));
   useEffect(() => {
     if (props.mode !== "create" || !isProviderApiRunner || !props.values.defaultEnvironmentId) return;
     props.onChange({ defaultEnvironmentId: "" });
@@ -844,8 +861,8 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   const isAntigravityRunner = adapterType === "paperclip_runner" && productHarnessName === "antigravity_runtime";
   const isCopilotRunner = adapterType === "paperclip_runner" && productHarnessName === "copilot_runtime";
   const isDedicatedAcpxRunner = isAntigravityRunner || isCopilotRunner;
-  const isExternalRunner = isDotRunner || isGrokBotRunner || isMuseRunner || isAzureFoundryRunner;
-  const showAdapterTestEnvironmentButton = !isGrokBotRunner && !isAzureFoundryRunner && (props.showAdapterTestEnvironmentButton ?? true);
+  const isExternalRunner = isDotRunner || isGrokBotRunner || isDuetRunner || isMuseRunner || isAzureFoundryRunner || isAwsAgentCoreRuntimeRunner;
+  const showAdapterTestEnvironmentButton = !isGrokBotRunner && !isDuetRunner && !isAzureFoundryRunner && !isAwsAgentCoreRuntimeRunner && (props.showAdapterTestEnvironmentButton ?? true);
   const showInlineAdapterTestEnvironmentButton =
     showAdapterTestEnvironmentButton && !props.onTestActionChange && !props.compactTestFeedback;
   const isLocal = !isExternalRunner && (adapterCaps.supportsInstructionsBundle || adapterCaps.supportsSkills || adapterCaps.supportsLocalAgentJwt);
@@ -2179,7 +2196,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
       )}
 
       {/* ---- Execution ---- */}
-      {isProviderApiRunner ? null : forcedKubernetes ? (
+      {isProviderApiRunner || isDuetRunner ? null : forcedKubernetes ? (
         // Instance execution policy forces the managed Kubernetes sandbox
         // (executionMode=kubernetes): never offer local / non-Kubernetes targets.
         // Render the environment read-only instead of the selectable picker.
@@ -2298,16 +2315,54 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
               />
             );
           })()}
-          {showAdapterTypeField && isGrokBotRunner && (
+          {isAwsAgentCoreRuntimeRunner && !isCreate && (() => {
+            void eff("adapterConfig", "enablePaperclipMcp", config.enablePaperclipMcp);
+            return (
+              <AwsAgentCoreHiredAgentPanel
+                agentCoreAgentName={String(eff("adapterConfig", "agentCoreAgentName", config.agentCoreAgentName) ?? props.agent.name)}
+                runtimeArn={String(eff("adapterConfig", "runtimeArn", config.runtimeArn) ?? "")}
+                agentCoreQualifier={
+                  typeof eff("adapterConfig", "agentCoreQualifier", config.agentCoreQualifier) === "string"
+                    ? String(eff("adapterConfig", "agentCoreQualifier", config.agentCoreQualifier))
+                    : null
+                }
+                agentCoreProtocol={
+                  eff("adapterConfig", "agentCoreProtocol", config.agentCoreProtocol) === "a2a"
+                    ? "a2a"
+                    : "invocations"
+                }
+                maxEstimatedSessionCostUsd={
+                  Number(eff("adapterConfig", "maxEstimatedSessionCostUsd", config.maxEstimatedSessionCostUsd ?? 5)) || 5
+                }
+                companyContextInstructions={String(
+                  eff("adapterConfig", "companyContextInstructions", config.companyContextInstructions ?? "") ?? "",
+                )}
+                agentCoreConsoleUrl={
+                  typeof eff("adapterConfig", "agentCoreConsoleUrl", config.agentCoreConsoleUrl) === "string"
+                    ? String(eff("adapterConfig", "agentCoreConsoleUrl", config.agentCoreConsoleUrl))
+                    : null
+                }
+                onChangeProtocol={(next) => {
+                  mark("adapterConfig", "agentCoreProtocol", next);
+                  mark("adapterConfig", "enablePaperclipMcp", next === "invocations");
+                }}
+                onChangeMaxSessionCostUsd={(next) => mark("adapterConfig", "maxEstimatedSessionCostUsd", next)}
+                onChangeCompanyContextInstructions={(next) =>
+                  mark("adapterConfig", "companyContextInstructions", next || undefined)
+                }
+              />
+            );
+          })()}
+          {showAdapterTypeField && (isGrokBotRunner || isDuetRunner) && (
             <Field label="Harness" hint={help.adapterType}>
               <div className="inline-flex items-center gap-1.5">
-                <AdapterMark type="grok_bot" className="size-4" />
-                <span>Grok Bot</span>
+                <AdapterMark type={runnerProvider} className="size-4" />
+                <span>{isDuetRunner ? "Claude Duet" : "Grok Bot"}</span>
                 <ExperimentalBadge />
               </div>
             </Field>
           )}
-          {showAdapterTypeField && !isGrokBotRunner && !isAzureFoundryRunner && (() => {
+          {showAdapterTypeField && !isGrokBotRunner && !isDuetRunner && !isAzureFoundryRunner && !isAwsAgentCoreRuntimeRunner && (() => {
             const currentHarnessChoice = activeManagedHarness
               ? activeManagedHarness.choiceId
               : isDotRunner
@@ -2570,7 +2625,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
             </Field>
           )}
 
-          {!isAzureFoundryRunner && renderAdapterFields("adapter")}
+          {!isAzureFoundryRunner && !isAwsAgentCoreRuntimeRunner && renderAdapterFields("adapter")}
           {isLocal && cloudHarnessAllowed && !hideModelForManagedHarness && (<>
               <ModelDropdown
                 models={models}
@@ -2601,6 +2656,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                 groupByProvider={!connectionModels && (adapterType === "opencode_local" || adapterType === "pi_local")}
                 preserveOrder={Boolean(connectionModels) || adapterCuratesModelOrder(adapterType) || runnerAcpxAgent === "antigravity"}
                 groupModel={runnerAcpxAgent === "antigravity" && !connectionModels ? antigravityPickerGroup : undefined}
+                adapterType={isRunnerHarness ? harnessType : adapterType}
                 creatable
                 detectedModel={connectionModels ? undefined : detectedModel}
                 detectedModelCandidates={[]}
@@ -2705,7 +2761,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
       </div>
 
       {/* ---- Configuration ---- */}
-      {(!isAzureFoundryRunner || (!isCreate && typeof config.bootstrapPromptTemplate === "string" && Boolean(config.bootstrapPromptTemplate)) || hasConfigurationAdvancedFields) && (
+      {((!isAzureFoundryRunner && !isAwsAgentCoreRuntimeRunner) || (!isCreate && typeof config.bootstrapPromptTemplate === "string" && Boolean(config.bootstrapPromptTemplate)) || hasConfigurationAdvancedFields) && (
         <div data-config-section="configuration" className={cn(!cards && "border-b border-border")}>
           {cards
             ? (untitled("configuration") ? null : <h3 className="text-sm font-medium mb-3">Configuration</h3>)
@@ -4981,6 +5037,7 @@ export function ModelDropdown({
   required,
   groupByProvider,
   preserveOrder,
+  adapterType,
   creatable,
   detectedModel,
   detectedModelCandidates,
@@ -5004,6 +5061,8 @@ export function ModelDropdown({
   groupByProvider: boolean;
   /** Keep the adapter's list order (curated lists) instead of sorting ungrouped entries by id. */
   preserveOrder?: boolean;
+  /** Adapter that owns the model field. OpenCode manual models need provider/model form. */
+  adapterType?: string;
   creatable?: boolean;
   detectedModel?: string | null;
   detectedModelCandidates?: string[];
@@ -5024,11 +5083,14 @@ export function ModelDropdown({
   const [detectingModel, setDetectingModel] = useState(false);
   const selected = models.find((m) => m.id === value);
   const manualModel = modelSearch.trim();
+  const manualModelError = creatable ? manualModelValidationError(adapterType, manualModel) : null;
   const canCreateManualModel = Boolean(
     creatable &&
       manualModel &&
+      !manualModelError &&
       !models.some((m) => m.id.toLowerCase() === manualModel.toLowerCase()),
   );
+  const customModelError = creatable ? manualModelValidationError(adapterType, value) : null;
   // Model IDs already shown as detected/candidate badges — exclude from regular list
   const promotedModelIds = useMemo(() => {
     const set = new Set<string>();
@@ -5130,7 +5192,8 @@ export function ModelDropdown({
           <label className="mt-3 block space-y-1 text-xs text-muted-foreground">
             Model ID
             <Input aria-label="Model ID" value={value} onChange={event => onChange(event.target.value)}
-              placeholder="Enter model ID or alias" autoFocus required={required} />
+              placeholder="Enter model ID or alias" autoFocus required={required} aria-invalid={Boolean(customModelError)} />
+            {customModelError && <span role="alert" className="block text-destructive">{customModelError}</span>}
           </label>
         )}
         {loadingModels && <p role="status" className="mt-2 text-xs text-muted-foreground">Loading models…</p>}
@@ -5289,6 +5352,9 @@ export function ModelDropdown({
               >
                 Default
               </button>
+            )}
+            {manualModelError && (
+              <p role="alert" className="px-2 py-1.5 text-xs text-destructive">{manualModelError}</p>
             )}
             {canCreateManualModel && (
               <button
