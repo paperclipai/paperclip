@@ -5198,7 +5198,13 @@ registry.registerPath({
   path: "/api/issues/{id}",
   tags: ["issues"],
   summary: "Get an issue",
-  request: { params: z.object({ id: z.string() }), query: z.object({ view: z.literal("core").optional().describe("Task fields with saved document and work-product cards, without recovery or related-task enrichment and without provider refresh.") }) },
+  request: {
+    params: z.object({ id: z.string() }),
+    query: z.object({
+      view: z.literal("core").optional().describe("Task fields with saved document and work-product cards, without recovery or related-task enrichment and without provider refresh."),
+      includeCommentCount: z.enum(["true", "false"]).optional().describe("Set to true to include commentCount, the total number of posted task comments excluding deleted comments."),
+    }),
+  },
   responses: { 200: r.ok(), 401: r.unauthorized, 404: r.notFound },
 });
 

@@ -3229,6 +3229,10 @@ describe("durable Dot Runner integration", () => {
               privacyRootIssueId: privateTaskId, createdByUserId: privateOwnerId, responsibleUserId: privateOwnerId },
             { id: foreignTaskId, companyId: foreignCompanyId, identifier: `${foreignPrefix}-42`, title: "Foreign arithmetic" },
           ]);
+          await db.insert(issueComments).values([
+            ...Array.from({ length: 12 }, (_, i) => ({ companyId: company.id, issueId: taskId, authorUserId: userId, body: `Reply ${i}` })),
+            { companyId: company.id, issueId: taskId, authorUserId: userId, body: "", deletedAt: new Date() },
+          ]);
           for (const [reportTaskId, body, createdByUserId] of [
             [taskId, "Eleven.", userId], [privateTaskId, "Private report.", privateOwnerId], [foreignTaskId, "Foreign report.", null],
           ] as const) {
@@ -3397,7 +3401,7 @@ describe("durable Dot Runner integration", () => {
           const documentBefore = await sourceDocument();
           const lookupId = randomUUID();
           const lookup = await invoke("get_task", { taskId: identifier }, lookupId);
-          expect(lookup).toMatchObject({ ok: true, data: { id: taskId, identifier, status: "done" } });
+          expect(lookup).toMatchObject({ ok: true, data: { id: taskId, identifier, status: "done", commentCount: 12 } });
           expect(await invoke("read_task_document", { taskId: identifier, key: "report" }))
             .toMatchObject({ ok: true, data: { key: "report", body: "Eleven.", latestRevisionId: documentBefore?.latestRevisionId } });
           expect(await invoke("get_task", { taskId: identifier }, lookupId)).toEqual(lookup);
@@ -3413,7 +3417,7 @@ describe("durable Dot Runner integration", () => {
           expect(await invoke("get_task", { taskId })).toEqual(lookup);
           expect(await sourceTask()).toEqual(taskBefore);
           expect(await sourceDocument()).toEqual(documentBefore);
-          expect(await db.select().from(issueComments).where(eq(issueComments.issueId, taskId))).toHaveLength(0);
+          expect(await db.select().from(issueComments).where(eq(issueComments.issueId, taskId))).toHaveLength(13);
           expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.nativeIssueId, taskId))).toHaveLength(0);
           const full = await call.send("paperclip_dot_read", { assignmentId });
           const read = full.body.result;

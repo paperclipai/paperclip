@@ -684,6 +684,21 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
     expect(bootstrapB.body.activeRun).toEqual(activeB.body);
   });
 
+  it("returns the non-deleted comment count only on requested core and full reads", async () => {
+    const f = await seedCompanyWithBoardAccess(ctx.db, "CommentCount");
+    const task = await seedTask(f.companyId, { userId: f.userId });
+    const server = app(f.actor);
+    const path = `/api/issues/${task.identifier}`;
+    const read = async (query: Record<string, string>) => (await request(server).get(path).query(query).expect(200)).body;
+    const views: Record<string, string>[] = [{}, { view: "core" }];
+    for (const query of views) {
+      expect(await read(query)).not.toHaveProperty("commentCount");
+      expect((await read({ ...query, includeCommentCount: "true" })).commentCount).toBe(task.commentIds.length);
+    }
+    await ctx.db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.issueId, task.issueId));
+    expect((await read({ includeCommentCount: "true" })).commentCount).toBe(0);
+  });
+
   it("names the answered question as the input of a live answer run on every live-run read", async () => {
     const f = await seedCompanyWithBoardAccess(ctx.db, "AnswerRun");
     const task = await seedTask(f.companyId, { userId: f.userId });
