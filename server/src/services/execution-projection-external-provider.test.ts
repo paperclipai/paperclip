@@ -320,7 +320,10 @@ const now = new Date("2026-10-13T18:36:00Z");
       lastConfirmedActivityAt: now.toISOString(), canStop: true };
     expect(await read(now)).toMatchObject(waiting);
     const next = new Date(now.getTime() + 15_000);
-    expect(await read(next)).toMatchObject({ ...waiting, cause: "muse_receiver_wait", label: "No recent Muse detector check" });
+    expect(await read(next)).toMatchObject({
+      ...waiting, cause: "muse_receiver_wait", label: "No recent Muse detector check",
+      nextAction: expect.stringContaining("detector in Muse"),
+    });
     await persist(next);
     expect(await read(new Date(next.getTime() + 15_000))).toMatchObject(waiting);
     const accepted = new Date(now.getTime() + 45_000);
@@ -435,6 +438,20 @@ const now = new Date("2026-10-13T18:36:00Z");
       await db.update(heartbeatRuns).set({ errorCode: "test_existing_wait" }).where(eq(heartbeatRuns.id, staleRun));
       expect((await executionProjectionsForRuns(reader, companyId, [staleRun], now)).get(staleRun))
         .toMatchObject({ phase: "queued", cause: "test_existing_wait", canStop: true });
+
+      const [waiting] = await db.update(heartbeatRuns).set({ errorCode: null }).where(eq(heartbeatRuns.id, staleRun))
+        .returning({ agentId: heartbeatRuns.agentId });
+      await db.insert(heartbeatRuns).values({ companyId, agentId: waiting.agentId, status: "running", startedAt: now });
+      const projectBusy = async () => (await executionProjectionsForRuns(reader, companyId, [staleRun], now)).get(staleRun);
+      const blocked = await projectBusy();
+      expect(blocked).toMatchObject({ phase: "queued", cause: "muse_receiver_wait", canStop: true });
+      expect(blocked?.agentQueue).toBeUndefined();
+      expect(blocked?.nextAction).toContain("detector");
+
+      await db.update(museAgentBindings).set({ receiverContactAt: now }).where(eq(museAgentBindings.id, stale));
+      expect(await projectBusy()).toMatchObject({
+        phase: "queued", cause: "agent_at_capacity", agentQueue: { runningCount: 1, position: 1 }, canStop: true,
+      });
     } finally {
       meter.uninstall();
       await reader.$client.end({ timeout: 1 });

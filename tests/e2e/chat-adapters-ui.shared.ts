@@ -1058,9 +1058,11 @@ export async function fillProviderSetup(page: Page, provider: ProviderCase) {
       .getByLabel("Client secret value")
       .fill("teams-client-secret");
   } else if (provider.provider === "discord") {
-    await page
-      .getByLabel("Application ID", { exact: true })
-      .fill("1457808928258658549");
+    const appIdField = page.getByLabel("Application ID", { exact: true });
+    if ((await appIdField.count()) === 0) {
+      await page.getByTestId("discord-advanced-toggle").click();
+    }
+    await appIdField.fill("1457808928258658549");
     await page
       .getByLabel("Server ID", { exact: true })
       .fill("1457808928258658549");
@@ -1209,6 +1211,13 @@ export async function expectMinimumProviderSetup(page: Page, provider: ProviderC
   }
 
   if (provider.provider === "discord") {
+    await expect(
+      page.getByRole("button", { name: "Copy prompt" }),
+    ).toBeVisible();
+    await expect(
+      page.getByLabel("Bot token", { exact: true }),
+    ).toHaveCount(0);
+    await page.getByTestId("discord-advanced-toggle").click();
     await expect(
       page.getByText("Enable Message Content Intent in the Bot tab", {
         exact: true,

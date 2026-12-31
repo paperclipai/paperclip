@@ -776,6 +776,46 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
     [removeTableAttachmentMutation],
   );
 
+  const updateTableAttachmentMetadataMutation = useMutation({
+    mutationFn: ({
+      record,
+      columnKey,
+      attachmentId,
+      metadata,
+      expectedGeneration,
+    }: {
+      record: CompanyRecord;
+      columnKey: string;
+      attachmentId: string;
+      metadata: import("@paperclipai/shared").RecordAttachmentMetadata;
+      expectedGeneration?: number;
+    }) =>
+      recordsApi.updateAttachmentMetadata(selectedCompanyId!, record.id, attachmentId, {
+        metadata,
+        column: columnKey,
+        expectedGeneration: expectedGeneration ?? record.generation,
+      }),
+    onSuccess: async () => {
+      setMutationError(null);
+      await invalidateDatabaseAndRecords();
+    },
+    onError: (err) => setMutationError(describeError(err).body),
+  });
+
+  const handleUpdateTableAttachmentMetadata = useCallback(
+    (
+      record: CompanyRecord,
+      columnKey: string,
+      attachmentId: string,
+      metadata: import("@paperclipai/shared").RecordAttachmentMetadata,
+      expectedGeneration?: number,
+    ) =>
+      updateTableAttachmentMetadataMutation
+        .mutateAsync({ record, columnKey, attachmentId, metadata, expectedGeneration })
+        .then(() => undefined),
+    [updateTableAttachmentMetadataMutation],
+  );
+
   const modifyTableRelationMutation = useMutation({
     mutationFn: ({
       mode,
@@ -1331,6 +1371,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
           uploadingFiles={uploadTableFilesMutation.isPending}
           onUploadFiles={handleUploadTableFiles}
           onRemoveAttachment={handleRemoveTableAttachment}
+          onUpdateAttachmentMetadata={handleUpdateTableAttachmentMetadata}
         />
       )}
 

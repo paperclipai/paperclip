@@ -12,7 +12,8 @@ A provider can offer both a tool connection and a chat channel (e.g., Slack user
 
 - Reuse company-scoped endpoints, verified identity links, task/conversation bindings, durable interactions, publication queues, and response-delivery receipts.
 - Keep provider payloads, UI limits, and callback protocols in their platform module; follow [chat-channel-platform-boundaries.mdc](../../../rules/chat-channel-platform-boundaries.mdc).
-- For Slack bot task tools, see [SLACK-TASK-TOOLS.md](../SLACK-TASK-TOOLS.md). For automatic Slack app setup, see [SLACK-AUTOMATIC-SETUP.md](../SLACK-AUTOMATIC-SETUP.md).
+- **Default complicated bot setups to a "Copy prompt" desktop-agent handoff:** Whenever connecting a chat bot requires multi-screen developer-portal setup and copying/pasting keys, IDs, or manifests rather than 1-click managed OAuth (for example, Discord bots, Microsoft Teams Entra/Azure bots, customer-owned GitHub Apps, or manual Slack own-app fallback), lead the credential step by default with `AgentSetupPrompt` (`Copy prompt`) + `useAgentSetupProgress` (`AgentSetupProgressPanel` + encrypted credential delivery) and tuck manual step-by-step fields under an **Advanced** disclosure (auto-opened on reconnect or error). See [CONNECTOR-PLAYBOOK.md](../CONNECTOR-PLAYBOOK.md#setup--ongoing-ux-contract) and [CHAT-CONNECTOR-UX.md §5](../CHAT-CONNECTOR-UX.md#5-minimize-provider-side-work-and-make-handoffs-legible).
+- For Slack bot task tools, see [SLACK-TASK-TOOLS.md](../SLACK-TASK-TOOLS.md). For Discord bot task tools, see [DISCORD-TASK-TOOLS.md](../DISCORD-TASK-TOOLS.md). For automatic Slack app setup, see [SLACK-AUTOMATIC-SETUP.md](../SLACK-AUTOMATIC-SETUP.md).
 
 ## Cover Every User-Question Form
 

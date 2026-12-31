@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import type {
   CompanyRecord,
+  RecordAttachmentMetadata,
   RecordColumn,
   RecordHydratedRelationItem,
 } from "@paperclipai/shared";
@@ -285,6 +286,13 @@ export interface RecordPropertyCellProps {
     columnKey: string,
     assetId: string,
   ) => void | Promise<void>;
+  onUpdateAttachmentMetadata?: (
+    record: CompanyRecord,
+    columnKey: string,
+    attachmentId: string,
+    metadata: RecordAttachmentMetadata,
+    expectedGeneration?: number,
+  ) => void | Promise<void>;
 }
 
 function formatDateValueForInput(raw: unknown, includeTime: boolean): string {
@@ -332,6 +340,7 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
   onUnlinkRelation,
   onUploadFiles,
   onRemoveAttachment,
+  onUpdateAttachmentMetadata,
 }: RecordPropertyCellProps) {
   const rawValue = getRecordScalarValue(record, column);
   const [editing, setEditing] = useState(false);
@@ -506,6 +515,7 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
         uploading={uploading}
         onUploadFiles={onUploadFiles}
         onRemoveAttachment={onRemoveAttachment}
+        onUpdateAttachmentMetadata={onUpdateAttachmentMetadata}
       />
     );
   }

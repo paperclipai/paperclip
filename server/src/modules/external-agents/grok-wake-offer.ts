@@ -209,8 +209,9 @@ export function compactGrokChatOffer<T extends { operationId: string }>(input: {
     completionInstructions: "For text with no other actions, send replyCall (paperclip_grok_accept_and_reply) to paperclip_grok_tool. Fill only arguments.summary with the exact answer. " +
       "It checks for corrections. Skip separate accept, inbox, post, report and finish calls. " +
       "Use satisfiedContract only if the objective and ALL criteria are met with no remaining work, evidence or verification. " +
-      "On feedback_required, page nextCursor via arguments.feedbackCursor. Apply all corrections, remove feedbackCursor, add arguments.feedbackReceipt and retry with the revised answer. Read history only on request. " +
-      "Only for pending or lost calls, check paperclip_grok_operation_status with replyCall.requestId. Repeat unchanged only if no finish exists. Keep IDs. Stop on completion.",
+      "On feedback_required, follow its message. Page any nextCursor via arguments.feedbackCursor. Apply all corrections, remove feedbackCursor and echo arguments.feedbackReceipt if supplied. Read history only on request. " +
+      "If pending, check paperclip_grok_operation_status with the returned requestId. Repeat the identical reply call after acceptance succeeds or the report is accepted. " +
+      "If the response was lost, check replyCall.requestId first and retry unchanged only if no finish exists. For unknown outcomes, stop and reconcile the returned requestId. Keep IDs. Stop on completion.",
     toolUsageInstructions: GROK_DECLINE_INSTRUCTIONS +
       " For skills, tools, approvals, handoffs or other actions, use paperclip_grok_accept then paperclip_grok_read once for full instructions before acting. Honor permissions and approvals. Reuse IDs on retry.",
     replyReport: grokReplyReportTemplate(revision, criterionIds),

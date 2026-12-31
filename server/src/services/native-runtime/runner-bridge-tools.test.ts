@@ -100,6 +100,18 @@ describe("Runner workspace bridge", () => {
     expect(comment?.description).toContain("not as already applied");
     expect((comment?.inputSchema as { properties?: Record<string, unknown> }).properties?.resume).toEqual({ type: "boolean" });
   });
+  it("requests posted comment counts only on opted-in task reads", () => {
+    const taskId = randomUUID();
+    expect(taskBridgeApiRequest("get_task", { taskId }, taskId)).not.toHaveProperty("query");
+    for (const ref of [taskId, "ACME-42"]) {
+      expect(taskBridgeApiRequest("get_task", { taskId: ref }, taskId, true)).toMatchObject({
+        pathParams: { id: ref }, query: { includeCommentCount: "true" },
+      });
+    }
+    expect(taskBridgeApiRequest("read_task_document", { taskId, key: "plan" }, taskId, true).query)
+      .toEqual({ includeAnnotationComments: "true" });
+  });
+
   it("forwards a comment's explicit resume intent to the comment API and omits it otherwise", () => {
     const taskId = "8ba8b5a2-066a-4bb2-b591-e396942ecdf5";
     expect(taskBridgeApiRequest("comment_on_task", { taskId, body: "Set the headline to Launch sooner.", resume: true }, taskId).body)

@@ -99,6 +99,7 @@ import {
   assertCanUploadToRecord,
   attachUploadedAssetToRecord,
   removeAttachmentFromRecord,
+  updateAttachmentMetadata,
 } from "./records/records-attachments.js";
 import {
   appendRecordChangeInTx,
@@ -595,9 +596,21 @@ export function recordsService(db: Db) {
       recordId: string;
       assetRow: Parameters<typeof attachUploadedAssetToRecord>[0]["assetRow"];
       columnRef?: string | null;
+      metadata?: Parameters<typeof attachUploadedAssetToRecord>[0]["metadata"];
       expectedGeneration?: number;
       actor?: RecordServiceActor;
     }) => attachUploadedAssetToRecord({ db, ...params }),
+
+    updateAttachmentMetadata: (params: {
+      companyId: string;
+      recordId: string;
+      attachmentRef: string;
+      columnRef?: string | null;
+      metadata: Parameters<typeof updateAttachmentMetadata>[0]["metadata"];
+      merge?: boolean;
+      expectedGeneration?: number;
+      actor?: RecordServiceActor;
+    }) => updateAttachmentMetadata({ db, ...params }),
 
     removeAttachmentFromRecord: (params: {
       companyId: string;

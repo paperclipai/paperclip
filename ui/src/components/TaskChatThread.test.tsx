@@ -2614,9 +2614,11 @@ describe("TaskChatThread runtime transcript selection", () => {
   it.each([
     { conversationMode: false, runtimeMode: "legacy" as const, adapterType: "", cause: "muse_receiver_wait", label: "Waiting for Muse connection" },
     { conversationMode: true, runtimeMode: "native" as const, adapterType: "paperclip_runner", cause: "muse_receiver_wait", label: "Waiting for Muse connection" },
+    { conversationMode: false, runtimeMode: "legacy" as const, adapterType: "", cause: "muse_receiver_wait", label: "No recent Muse detector check" },
+    { conversationMode: true, runtimeMode: "native" as const, adapterType: "paperclip_runner", cause: "muse_receiver_wait", label: "No recent Muse detector check" },
     { conversationMode: false, runtimeMode: "legacy" as const, adapterType: "", cause: "muse_stop_wait", label: "Confirm earlier Muse worker stopped" },
     { conversationMode: true, runtimeMode: "native" as const, adapterType: "paperclip_runner", cause: "muse_stop_wait", label: "Review unresolved Muse effects" },
-  ])("offers Muse connection links and Stop before pickup for $cause (chat=$conversationMode)", async ({ conversationMode, runtimeMode, adapterType, cause, label }) => {
+  ])("offers Muse connection links and Stop before pickup for $label (chat=$conversationMode)", async ({ conversationMode, runtimeMode, adapterType, cause, label }) => {
     const run = nativeRunningRun();
     const muse = museRunnerAgent(run.agentId);
     const onCancelRun = vi.fn(async () => {});
@@ -2632,6 +2634,7 @@ describe("TaskChatThread runtime transcript selection", () => {
     expect(container.textContent).toContain(execution.label);
     expect(container.querySelector('a[href="/agents/my-muse/runtime"]')?.textContent).toBe("View Muse connection");
     expect(container.querySelector('a[href="https://muse.ai"]')).toBeNull();
+    expect(container.textContent?.includes("Paperclip hasn’t offered this request to Muse")).toBe(cause === "muse_receiver_wait");
     expect(container.textContent).not.toMatch(/accepted|resend/i);
     const stop = container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]');
     expect(stop?.disabled).toBe(false);
@@ -2690,6 +2693,8 @@ describe("TaskChatThread runtime transcript selection", () => {
       vi.setSystemTime(start + 599_999);
       show("muse_receiver_wait", "No recent Muse detector check");
       expect(container.textContent).toContain("No recent Muse detector check");
+      expect(container.textContent).not.toContain("hasn’t offered");
+      expect(container.textContent).toContain("request or safety notice");
       for (const ms of [600_000, 686_000]) {
         vi.setSystemTime(start + ms);
         show("muse_offer_expiring", "Waiting for Runner to confirm Muse offer expiry");

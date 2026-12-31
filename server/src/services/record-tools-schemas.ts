@@ -3,6 +3,7 @@ import {
   RECORD_DATABASE_ACCESS_MODES,
   RECORD_ISSUE_LINK_RELATIONSHIPS,
   RECORD_VIEW_LAYOUTS,
+  recordAttachmentMetadataSchema,
   recordExternalRefSchema,
   recordFilterClauseSchema,
   recordSortClauseSchema,
@@ -394,6 +395,19 @@ const removeAttachmentSchema = z
   })
   .strict();
 
+const updateAttachmentMetadataItemSchema = z
+  .object({
+    attachmentId: z.string().trim().min(1).max(64).optional(),
+    assetId: z.string().trim().min(1).max(64).optional(),
+    column: z.string().trim().min(1).max(120).optional(),
+    metadata: recordAttachmentMetadataSchema,
+    merge: z.boolean().optional(),
+  })
+  .strict()
+  .refine((value) => Boolean(value.attachmentId || value.assetId), {
+    message: "Specify attachmentId or assetId when updating attachment metadata",
+  });
+
 export const updateRecordToolInput = z
   .object({
     record: z.string().trim().min(1).max(200),
@@ -406,6 +420,7 @@ export const updateRecordToolInput = z
     archived: z.boolean().optional(),
     relations: z.array(relationDeltaSchema).max(40).optional(),
     tasks: z.array(taskLinkInputSchema).max(50).optional(),
+    updateAttachments: z.array(updateAttachmentMetadataItemSchema).max(40).optional(),
     removeAttachments: z.array(removeAttachmentSchema).max(40).optional(),
     expectedGeneration: z.number().int().min(1).optional(),
   })
@@ -419,6 +434,7 @@ export const attachRecordFileToolInput = z
     artifactId: z.string().trim().min(1).max(64).optional(),
     column: z.string().trim().min(1).max(120).optional(),
     contentType: z.string().trim().min(1).max(120).optional(),
+    metadata: recordAttachmentMetadataSchema.optional(),
     expectedGeneration: z.number().int().min(1).optional(),
   })
   .strict();

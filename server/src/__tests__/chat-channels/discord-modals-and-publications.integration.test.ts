@@ -8,6 +8,7 @@ import { beforeAll, expect, it, vi } from "vitest";
 import { assets, authUsers, chatActions, chatDeliveries, chatEndpointResources, chatEndpoints, chatExternalPrincipals, chatPublications, chatSdkState, companyMemberships, heartbeatRuns, issueComments, issueAttachments, issueWorkProducts, issueQuestionResponseDeliveries, issueThreadInteractions, issues, toolConnections } from "@paperclipai/db";
 import type { Attachment, Message, Thread } from "chat";
 import type { InternalSetupState } from "../../services/chat-channels/runtime-types.js";
+import { MAX_BUFFERED_ATTACHMENT_BYTES } from "../../attachment-types.js";
 import { createChatSdkEndpointRuntime } from "../../services/chat-sdk-runtime.js";
 // Opt-in private physical candidate; normal CI uses the staged pinned package.
 vi.mock("@chat-adapter/telegram", async (importOriginal) => {
@@ -73,9 +74,9 @@ describeEmbeddedPostgres("chat channels: discord modals and publications", () =>
           } as Attachment,
           {
             type: "file",
-            name: "unsupported.exe",
-            mimeType: "application/x-msdownload",
-            size: 12,
+            name: "too-large.bin",
+            mimeType: "application/octet-stream",
+            size: MAX_BUFFERED_ATTACHMENT_BYTES + 1,
             fetchData: rejectedFetch,
           } as Attachment,
         ],
@@ -93,14 +94,14 @@ describeEmbeddedPostgres("chat channels: discord modals and publications", () =>
     const [delivery] = await readChatDeliveriesByEndpointId(endpoint.id);
     expect(delivery).toMatchObject({
       state: "processed",
-      redactedError: "1 external attachment was omitted (unsupported type: 1)",
+      redactedError: "1 external attachment was omitted (declared too large: 1)",
     });
     expect(wakeup).toHaveBeenCalledTimes(1);
     expect(wakeup.mock.calls[0]?.[1]?.contextSnapshot).toMatchObject({
       externalAttachmentOmissions: [
         {
           commentId: expect.any(String),
-          reasons: { unsupported_type: 1 },
+          reasons: { declared_too_large: 1 },
         },
       ],
     });
