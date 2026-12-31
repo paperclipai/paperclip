@@ -1,7 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { NativeProviderTerminalFailure } from "../../vendor/paperclip-runner/index.js";
+import { continuesAutomatically } from "../continuation-cause.js";
+import { isSpawnLikeFailureMessage } from "../heartbeat/retries.js";
 import { nativeSessionFailureDisposition, nativeSessionFailureSourceCode } from "./native-session-executor.js";
-import { describeNativeRunConfigurationLimit, NATIVE_RUN_PAYLOAD_TOO_LARGE } from "./native-run-payload-too-large.js";
+import {
+  describeNativeRunConfigurationLimit,
+  isNativeRunPayloadTooLarge,
+  NATIVE_RUN_PAYLOAD_TOO_LARGE,
+} from "./native-run-payload-too-large.js";
 
 describe("a native run whose setup is too large for the runner", () => {
   it("distinguishes catalog overflow from an oversized schema without advising disconnection", () => {
@@ -44,6 +50,9 @@ describe("a native run whose setup is too large for the runner", () => {
     "Cursor Cloud rendered instruction/skill payload exceeds 1 MiB",
     "The encoded Cursor Cloud request exceeds the client limit. Reduce the task or instructions before retrying; no provider request was sent.",
     "runner_skill_file_size_limit: skill exceeds 16 MiB",
+    "spawn claude E2BIG",
+    'Failed to start command "claude" in "/workspace": spawn claude E2BIG',
+    "E2BIG: argument list too long, spawn",
   ])("stops on the first attempt with 0 retries for %s instead of retrying the same setup", message => {
     const code = nativeSessionFailureSourceCode(new Error(message));
     expect(code).toBe(NATIVE_RUN_PAYLOAD_TOO_LARGE);
@@ -80,5 +89,30 @@ describe("a native run whose setup is too large for the runner", () => {
 
   it("keeps naming the oversized setup when the sandbox disk is also full", () => {
     expect(nativeSessionFailureSourceCode(new Error("durable_prp_canonical_json_too_large"), true)).toBe(NATIVE_RUN_PAYLOAD_TOO_LARGE);
+  });
+
+  it("classifies errno E2BIG errors as non-retryable payload limit and excludes them from transient spawn retries", () => {
+    const errnoError = Object.assign(new Error("spawn codex"), { code: "E2BIG" });
+    expect(isNativeRunPayloadTooLarge(errnoError)).toBe(true);
+    expect(nativeSessionFailureSourceCode(errnoError)).toBe(NATIVE_RUN_PAYLOAD_TOO_LARGE);
+    expect(describeNativeRunConfigurationLimit(errnoError)).toMatchObject({
+      manageSkills: true,
+      message: expect.stringContaining("E2BIG"),
+    });
+
+    expect(isSpawnLikeFailureMessage('Failed to start command "claude" in "/work": spawn claude E2BIG')).toBe(false);
+    expect(isSpawnLikeFailureMessage("spawn claude E2BIG")).toBe(false);
+    expect(isSpawnLikeFailureMessage("sh: 1: claude: Argument list too long")).toBe(false);
+    expect(isSpawnLikeFailureMessage("spawn claude ENOENT")).toBe(true);
+
+    expect(
+      continuesAutomatically({
+        status: "failed",
+        errorCode: NATIVE_RUN_PAYLOAD_TOO_LARGE,
+        retryOfRunId: "prev-run",
+        scheduledRetryReason: null,
+        contextSnapshot: { wakeReason: "issue_continuation_needed" },
+      }),
+    ).toBe(false);
   });
 });

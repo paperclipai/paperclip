@@ -19,10 +19,15 @@ export const NATIVE_RUN_CONFIGURATION_LIMIT_SQL_PATTERN =
   + "|runner_skill_"
   + "|durable_prp_canonical_json_too_large"
   + "|command_payload_too_large"
+  + "|(spawn|Failed to start command)[^\\n]*E2BIG"
+  + "|E2BIG: argument list too long"
   + "|native_run_payload_too_large)";
 
 export const NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION =
   "This agent's setup is too large to start. Shorten its instructions or unpin unused skills, then press Retry.";
+
+export const OS_LAUNCH_PAYLOAD_TOO_LARGE_ACTION =
+  "This agent's launch arguments or environment exceed the operating system limit (E2BIG). Shorten its instructions or unpin unused skills, then press Retry.";
 
 const CONFIGURATION_LIMIT_PATTERNS: ReadonlyArray<{
   pattern: RegExp;
@@ -94,6 +99,11 @@ const CONFIGURATION_LIMIT_PATTERNS: ReadonlyArray<{
     manageSkills: true,
   },
   {
+    pattern: /(?:spawn|Failed to start command)\b[^\n]*\bE2BIG\b|\bE2BIG:\s*argument list too long/i,
+    message: OS_LAUNCH_PAYLOAD_TOO_LARGE_ACTION,
+    manageSkills: true,
+  },
+  {
     pattern: /durable_prp_canonical_json_too_large|command_payload_too_large|\bnative_run_payload_too_large\b/,
     message: NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION,
     manageSkills: true,
@@ -108,7 +118,10 @@ function matchConfigurationLimitPattern(error: unknown, depth = 0): { message: s
     return null;
   }
   if (!error || typeof error !== "object" || depth > 5) return null;
-  const value = error as { cause?: unknown; errors?: unknown; message?: unknown };
+  const value = error as { cause?: unknown; code?: unknown; errno?: unknown; errors?: unknown; message?: unknown };
+  if (value.code === "E2BIG" || value.errno === "E2BIG") {
+    return { message: OS_LAUNCH_PAYLOAD_TOO_LARGE_ACTION, manageSkills: true };
+  }
   if (typeof value.message === "string") {
     const matched = matchConfigurationLimitPattern(value.message, depth + 1);
     if (matched) return matched;

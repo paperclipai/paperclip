@@ -57,6 +57,12 @@ describe("configuration and skill limit failure presentation", () => {
       manageSkills: false,
     },
     {
+      name: "OS launch E2BIG",
+      error: 'Failed to start command "claude" in "/Users/alice/private": spawn claude E2BIG',
+      expectedSubstring: "E2BIG",
+      manageSkills: true,
+    },
+    {
       name: "generic payload too large with no raw detail",
       error: null,
       expectedSubstring: "too large to start",
@@ -94,6 +100,9 @@ describe("configuration and skill limit failure presentation", () => {
       "Cursor Cloud asset is binary or exceeds its inline bound",
       "runtime context bundle exceeds its bound",
       "runner_skill_file_size_limit",
+      "spawn claude E2BIG",
+      'Failed to start command "codex" in "/work": spawn codex E2BIG',
+      "E2BIG: argument list too long, spawn",
     ]) {
       expect(isNativeRunPayloadTooLarge(sample)).toBe(true);
       expect(sqlRegex.test(sample)).toBe(true);

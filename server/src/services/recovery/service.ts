@@ -27,6 +27,7 @@ import { REPOSITORY_BUSY_CODE, REPOSITORY_NOT_WRITABLE_CODE } from "../repositor
 import { MANAGED_PROJECT_AUTH_CHECK_UNAVAILABLE_CODE } from "../managed-project-auth-check-unavailable-error.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
 import { NATIVE_SANDBOX_DISK_FULL } from "../native-runtime/native-sandbox-disk-full.js";
+import { NATIVE_RUN_PAYLOAD_TOO_LARGE } from "../native-runtime/native-run-payload-too-large.js";
 import {
   PAPERCLIP_RUNNER_ATTACHMENT_STAGING_COUNT_DENIED,
   PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED,
@@ -924,6 +925,7 @@ const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
   "native_provider_model_rejected",
   "provider_tool_definition_invalid",
   NATIVE_SANDBOX_DISK_FULL,
+  NATIVE_RUN_PAYLOAD_TOO_LARGE,
   "adapter_engine_unavailable",
   CLAUDE_CODE_VERSION_FAILURE,
   "dot_remote_workspace_access_unavailable",

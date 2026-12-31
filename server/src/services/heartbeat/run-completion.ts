@@ -28,6 +28,7 @@ import {
   NATIVE_PLUGIN_RECOVERY_TERMINATION_UNCONFIRMED,
 } from "../continuation-cause.js";
 import { isSandboxProviderDiskFullError, NATIVE_SANDBOX_DISK_FULL } from "../native-runtime/native-sandbox-disk-full.js";
+import { isNativeRunPayloadTooLarge, NATIVE_RUN_PAYLOAD_TOO_LARGE } from "../native-runtime/native-run-payload-too-large.js";
 import {
   classifyNativeAttachmentStagingRefusal,
   hasDeterministicStagedAttachmentRefusal,
@@ -788,8 +789,16 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       normalizeResponsibleUserDenialCode(latestRun?.errorCode);
     const providerInputRejected = outcome === "failed" &&
       isProviderInputLimitError(adapterResult.errorCode, adapterResult.errorMessage);
+    const launchPayloadTooLarge =
+      outcome === "failed" &&
+      !adapterResult.nativeFinalization &&
+      (!adapterResult.errorCode || adapterResult.errorCode === "adapter_failed") &&
+      (isNativeRunPayloadTooLarge(adapterResult.errorMessage) ||
+        ((adapterResult.exitCode === 126 || adapterResult.exitCode === 127) &&
+          (rawUsage == null || (rawUsage.inputTokens === 0 && rawUsage.outputTokens === 0)) &&
+          /\bargument list too long\b/i.test(`${adapterResult.errorMessage ?? ""}\n${output.stderrExcerpt ?? ""}`)));
     const exhaustedAiProviderPluginKey =
-      outcome === "failed" && !providerInputRejected && shouldCheckAiProviderBudgetExhaustion(adapterResult.errorCode)
+      outcome === "failed" && !providerInputRejected && !launchPayloadTooLarge && shouldCheckAiProviderBudgetExhaustion(adapterResult.errorCode)
         ? await findExhaustedBoundAiProviderPluginKey(
             db,
             pluginWorkerManager,
@@ -805,6 +814,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           : outcome === "failed"
             ? (providerInputRejected
                 ? PROVIDER_INPUT_LIMIT_ERROR_CODE
+                : launchPayloadTooLarge
+                ? NATIVE_RUN_PAYLOAD_TOO_LARGE
                 : exhaustedAiProviderPluginKey
                 ? AI_PROVIDER_BUDGET_EXHAUSTED_ERROR_CODE
                 : (adapterResult.errorCode ??
@@ -2552,6 +2563,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ? findPendingTaskWorkspaceRecoveryHoldError(outerErr)
       : null;
     const attachmentStagingRefusal = !providerDispatchStarted ? classifyNativeAttachmentStagingRefusal(outerErr) : null;
+    const launchPayloadTooLarge = !providerDispatchStarted && isNativeRunPayloadTooLarge(outerErr);
     const sandboxDiskFull = !storageUnavailable
       && (isSandboxProviderDiskFullError(outerErr) || isRemoteWorkspaceSandboxDiskFullError(outerErr));
     // A lease lost while AI selection rejected the account does not make the
@@ -2589,6 +2601,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         : null) ??
       recordedResponsibleUserDenialCode ??
       (sandboxDiskFull ? NATIVE_SANDBOX_DISK_FULL : null) ??
+      (launchPayloadTooLarge ? NATIVE_RUN_PAYLOAD_TOO_LARGE : null) ??
       (remoteWorkspaceGitNetworkFailure ? "provider_transport_failed" : null) ??
       (pluginWorkspaceLifecycleChanged ? PLUGIN_WORKSPACE_LIFECYCLE_CHANGED_CODE : null) ??
       (remoteWorkspaceAuthorityChanged ? REMOTE_WORKSPACE_AUTHORITY_CHANGED_CODE : null) ??
