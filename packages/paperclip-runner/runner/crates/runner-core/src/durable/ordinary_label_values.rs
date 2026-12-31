@@ -239,7 +239,10 @@ fn split_closed_quote(text: &str, quote: char) -> Option<(&str, &str)> {
         .then_some((quoted, rest))
 }
 
+const MARKDOWN_MARKS: [char; 4] = ['*', '_', '~', '`'];
+
 fn closes_quote(after: &str) -> bool {
+    let after = after.trim_start_matches(MARKDOWN_MARKS);
     after.chars().next().is_none_or(|next| {
         next.is_whitespace() || matches!(next, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}')
     })
@@ -247,6 +250,7 @@ fn closes_quote(after: &str) -> bool {
 
 fn opens_quote(before: &str) -> bool {
     before
+        .trim_end_matches(MARKDOWN_MARKS)
         .chars()
         .next_back()
         .is_some_and(|last| last.is_whitespace() || matches!(last, '(' | '[' | '{' | ','))
@@ -272,20 +276,27 @@ fn later_quotes_are_paired(rest: &str, quote: char) -> bool {
 }
 
 fn is_contraction_apostrophe(text: &str, index: usize) -> bool {
+    let is_punctuation = |value: char| {
+        MARKDOWN_MARKS.contains(&value)
+            || matches!(
+                value,
+                '"' | '(' | ')' | '[' | ']' | '{' | '}' | '.' | ',' | ';' | ':' | '!' | '?'
+            )
+    };
     let before = text[..index]
         .rsplit(char::is_whitespace)
         .next()
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .trim_start_matches(is_punctuation);
     let after = text[index + 1..]
         .split(char::is_whitespace)
         .next()
-        .unwrap_or_default();
-    let is_word = !before.is_empty() && before.chars().all(char::is_alphabetic);
-    is_word
-        && matches!(
-            after.trim_end_matches(['.', ',', ';', ':', '!', '?']),
-            "d" | "ll" | "m" | "re" | "s" | "t" | "ve"
-        )
+        .unwrap_or_default()
+        .trim_end_matches(is_punctuation)
+        .to_lowercase();
+    !before.is_empty()
+        && before.chars().all(char::is_alphabetic)
+        && matches!(after.as_str(), "d" | "ll" | "m" | "re" | "s" | "t" | "ve")
 }
 
 fn closing_emphasis_length(text: &str) -> usize {
