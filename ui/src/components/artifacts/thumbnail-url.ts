@@ -52,3 +52,20 @@ export function stripArtifactThumbnailSize(url: string): string {
   const remaining = parsed.params.toString();
   return `${parsed.pathname}${remaining ? `?${remaining}` : ""}${parsed.hash}`;
 }
+
+/**
+ * Append `#t=<seconds>` to a video URL when no hash fragment is already
+ * present so browsers decode and paint an early video frame under
+ * `preload="metadata"` without downloading the full file. `data:` URLs and
+ * URLs that already carry a fragment are returned unchanged.
+ */
+export function withVideoThumbnailFragment(
+  url: string | null | undefined,
+  seconds = 0.1,
+): string | undefined {
+  if (!url) return undefined;
+  const trimmed = url.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.includes("#") || /^data:/i.test(trimmed)) return trimmed;
+  return `${trimmed}#t=${seconds}`;
+}

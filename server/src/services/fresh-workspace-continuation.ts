@@ -382,6 +382,7 @@ export async function readFreshWorkspaceReadiness(db: Db, run: Pick<typeof heart
   if (!action) {
     const carried = await readCarriedRetryReadiness(db, run, issueId);
     if (carried) return carried;
+    if (typeof run.contextSnapshot?.taskRetryRequestId !== "string") return null;
     const [wake] = await db.select().from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
       eq(agentWakeupRequests.runId, run.id), eq(agentWakeupRequests.reason, "task_retry"),

@@ -52,6 +52,8 @@ import { isDatabaseTransaction } from "./membership-read-cache.js";
 import type { AuthorizationActor } from "./authorization.js";
 import { reconcileAgentsBudgetHolds, reconcileProjectsBudgetHolds } from "./budgets.js";
 import { teamService } from "./teams.js";
+import { createConcurrencyLimiter } from "./attention-summary-enrichment.js";
+import type { ProjectReadHydrateSubphase, ProjectReadSubphaseRunner } from "./project-read-timing.js";
 import {
   loadArchivedProjectListData,
   loadProjectBudgetRows,
@@ -72,7 +74,14 @@ export async function lockProjectRootMutation(tx: ProjectTransaction, projectId:
   return tx.select().from(projects).where(eq(projects.id, projectId)).for("update").then(rows => rows[0] ?? null);
 }
 
-type ProjectRow = typeof projects.$inferSelect;
+export type ProjectRow = typeof projects.$inferSelect;
+
+const MAX_CONCURRENT_PROJECT_HYDRATE_READS = 2;
+
+export type ProjectHydrateOptions = {
+  workspaceProvider?: boolean;
+  observeSubphase?: ProjectReadSubphaseRunner;
+};
 
 function legacyProjectEnvironmentId(policy: Record<string, unknown> | null | undefined) {
   const id = policy?.environmentId;
@@ -217,12 +226,6 @@ function buildProjectsWithGoals(
       executionWorkspacePolicy: parseProjectExecutionWorkspacePolicy(r.executionWorkspacePolicy),
     } as ProjectWithGoals;
   });
-}
-
-async function attachGoals(db: Db, rows: ProjectRow[]): Promise<ProjectWithGoals[]> {
-  if (rows.length === 0) return [];
-  const links = await loadProjectGoalLinks(db, rows[0]!.companyId, rows.map((r) => r.id));
-  return buildProjectsWithGoals(rows, links);
 }
 
 function toRuntimeService(row: WorkspaceRuntimeServiceRow): WorkspaceRuntimeService {
@@ -423,55 +426,65 @@ function assembleProjectWorkspaceAttachments(
   });
 }
 
-/** Batch-load workspace refs for a set of projects without requiring goals first. */
-async function loadProjectWorkspaceAttachments(
+/** Hydrate project rows with goals and workspace attachments under a bounded DB concurrency cap. */
+async function hydrateProjects(
   db: Db,
-  rows: ReadonlyArray<{
-    id: string;
-    companyId: string;
-    executionWorkspacePolicy: ProjectExecutionWorkspacePolicy | null;
-  }>,
-  options: { workspaceProvider?: boolean } = {},
-): Promise<ProjectWorkspaceAttachment[]> {
+  rows: ProjectRow[],
+  options: ProjectHydrateOptions = {},
+): Promise<ProjectWithGoals[]> {
   if (rows.length === 0) return [];
 
   const companyId = rows[0]!.companyId;
   const projectIds = rows.map((r) => r.id);
-  const [providerCatalog, workspaceBundle, managedRows] = await Promise.all([
+  const limit = createConcurrencyLimiter(MAX_CONCURRENT_PROJECT_HYDRATE_READS);
+  let aborted = false;
+
+  const run = <T>(
+    subphase: ProjectReadHydrateSubphase,
+    fallback: T,
+    task: () => Promise<T>,
+  ): Promise<T> =>
+    limit(async () => {
+      if (aborted) return fallback;
+      try {
+        return options.observeSubphase
+          ? await options.observeSubphase(subphase, task)
+          : await task();
+      } catch (error) {
+        aborted = true;
+        throw error;
+      }
+    });
+
+  // Schedule goals and workspaces first so they run in parallel within the cap
+  // without stampeding small Cloud web connection pools.
+  const [goalLinks, workspaceBundle, providerCatalog, managedRows] = await Promise.all([
+    run("goals", [] as ProjectGoalLinkRow[], () => loadProjectGoalLinks(db, companyId, projectIds)),
+    run(
+      "workspaces",
+      { workspaceRows: [], runtimeServicesByWorkspaceId: new Map() } as ProjectWorkspaceBundle,
+      () => loadProjectWorkspaceBundle(db, companyId, projectIds),
+    ),
     options.workspaceProvider === false
       ? Promise.resolve(null)
-      : listProjectWorkspaceProviders(db, companyId),
-    loadProjectWorkspaceBundle(db, companyId, projectIds),
-    loadProjectManagedRows(db, companyId, projectIds),
+      : run("providers", [] as Awaited<ReturnType<typeof listProjectWorkspaceProviders>>, () =>
+          listProjectWorkspaceProviders(db, companyId),
+        ),
+    run("managed", [] as ProjectManagedPluginRow[], () => loadProjectManagedRows(db, companyId, projectIds)),
   ]);
-  return assembleProjectWorkspaceAttachments(
-    rows,
+
+  const withGoals = buildProjectsWithGoals(rows, goalLinks);
+  const workspaceAttachments = assembleProjectWorkspaceAttachments(
+    withGoals.map((row) => ({
+      id: row.id,
+      companyId: row.companyId,
+      executionWorkspacePolicy: row.executionWorkspacePolicy,
+    })),
     providerCatalog,
     workspaceBundle.workspaceRows,
     workspaceBundle.runtimeServicesByWorkspaceId,
     managedRows,
   );
-}
-
-/** Hydrate project rows with goals and workspace attachments in parallel. */
-async function hydrateProjects(
-  db: Db,
-  rows: ProjectRow[],
-  options: { workspaceProvider?: boolean } = {},
-): Promise<ProjectWithGoals[]> {
-  if (rows.length === 0) return [];
-  const [withGoals, workspaceAttachments] = await Promise.all([
-    attachGoals(db, rows),
-    loadProjectWorkspaceAttachments(
-      db,
-      rows.map((row) => ({
-        id: row.id,
-        companyId: row.companyId,
-        executionWorkspacePolicy: parseProjectExecutionWorkspacePolicy(row.executionWorkspacePolicy),
-      })),
-      options,
-    ),
-  ]);
   return withGoals.map((project, index) => ({
     ...project,
     ...workspaceAttachments[index]!,
@@ -764,28 +777,39 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
     });
   };
 
-  const getProjectById = async (
-    id: string,
-    options: { workspaceProvider?: boolean } = {},
-  ): Promise<ProjectWithGoals | null> => {
+  const getProjectRowById = async (id: string): Promise<ProjectRow | null> => {
     if (!isUuidLike(id)) return null;
-    const row = await db
+    return db
       .select()
       .from(projects)
       .where(eq(projects.id, id))
       .then((rows) => rows[0] ?? null);
-    if (!row) return null;
+  };
+
+  const hydrateProjectRow = async (
+    row: ProjectRow,
+    options: ProjectHydrateOptions = {},
+  ): Promise<ProjectWithGoals> => {
     const [hydrated] = await hydrateProjects(db, [row], options);
-    return hydrated ?? null;
+    return hydrated!;
+  };
+
+  const getProjectById = async (
+    id: string,
+    options: ProjectHydrateOptions = {},
+  ): Promise<ProjectWithGoals | null> => {
+    const row = await getProjectRowById(id);
+    if (!row) return null;
+    return hydrateProjectRow(row, options);
   };
 
   return {
     listUrlKeyCandidates: async (
       companyId: string,
       urlKey: string,
-    ): Promise<Array<{ id: string; companyId: string; name: string }>> => {
+    ): Promise<ProjectRow[]> => {
       const rows = await db
-        .select({ id: projects.id, companyId: projects.companyId, name: projects.name })
+        .select()
         .from(projects)
         .where(eq(projects.companyId, companyId));
       return rows.filter((row) => deriveProjectUrlKey(row.name, row.id) === urlKey);
@@ -889,6 +913,8 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
       return dedupedIds.map((id) => byId.get(id)).filter((project): project is ProjectWithGoals => Boolean(project));
     },
 
+    getRowById: getProjectRowById,
+    hydrateRow: hydrateProjectRow,
     getById: getProjectById,
 
     resolveManagedProject: async (input: {
@@ -1349,8 +1375,13 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
           code: "project_execution_admission_pending",
         });
       }
-      const [retainedTask] = await tx.select({ id: issues.id }).from(issues)
-        .where(eq(issues.projectId, id)).limit(1);
+      const [retainedTask] = await tx.select({ id: issues.id, conversationProjectId: issues.conversationProjectId }).from(issues)
+        .where(eq(issues.projectId, id)).orderBy(sql`${issues.conversationProjectId} is not null`).limit(1);
+      if (retainedTask?.conversationProjectId) {
+        throw conflict("This project has a chat with history. Archive the project to keep the conversations.", {
+          code: "project_chat_history_retained",
+        });
+      }
       if (retainedTask) throw conflict("This project still has tasks. Move or delete its tasks before deleting the project.", {
         code: "project_tasks_pending",
       });

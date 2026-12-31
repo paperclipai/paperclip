@@ -1,7 +1,9 @@
+import { conversationComposer } from "../chat-task-navigation.js";
 import { cleanupIdentityProbes } from "./identity-support.js";
 import { expect } from "@playwright/test";
 import type { ChatCatalogCase, ChatCatalogContext } from "../chat-catalog-contract.js";
 import { observeInternal, checks, type Entity, type InternalObservation } from "./internal-support.js";
+import { turnResponseCards } from "./turn-response-card.js";
 
 export interface ExternalObservation extends InternalObservation {
   phaseReplies: Array<{ runId: string; body: string; commentId?: string }>;
@@ -45,7 +47,7 @@ export function definition(id: string, setup: ChatCatalogCase["setup"], grade: C
       if (typeof state.resultLabel === "string") await expect(ctx.input.page.getByText(state.resultLabel, { exact: true }).first()).toBeVisible();
       await ctx.input.evidence("chat-catalog-external-result.json", { scenarioId: o.scenarioId, pathname: new URL(ctx.input.page.url()).pathname, label: state.resultLabel });
       await ctx.input.page.goto(source, { waitUntil: "domcontentloaded" });
-      await expect(ctx.input.page.getByTestId("task-chat-composer-input")).toBeVisible();
+      await expect(conversationComposer(ctx.input.page)).toBeVisible();
     }, ...extra };
   return { ...result, sourceFiles: [...new Set([...result.sourceFiles, "chat-catalog-domains/identity-support.ts"])],
     async setup(ctx) { try { return await result.setup(ctx); } catch (error) { await cleanupIdentityProbes(ctx); throw error; } },
@@ -59,6 +61,13 @@ export function repliedWithPageLink(o: { links: string[]; origin: string }, path
 export function sameRows(before: unknown, after: unknown): boolean { return JSON.stringify(before) === JSON.stringify(after); }
 export { checks };
 
+export const composerCardSelector = (interactionId: string) => `[data-testid="task-chat-composer-takeover"] [data-interaction-id=${JSON.stringify(interactionId)}]`;
+export async function verifyRenderedAnswer(ctx: ChatCatalogContext, value: unknown) {
+  const o = externalObservation(value), card = o && !o.phaseReplies.some(row => row.body.trim()) ? turnResponseCards(o)[0] : undefined;
+  if (!o || !card) return verifyRenderedReply(ctx, value);
+  await expect(ctx.input.page.locator(composerCardSelector(card.id)).first()).toBeVisible();
+  await ctx.input.evidence("chat-catalog-external-visible-reply.json", { scenarioId: o.scenarioId, interactionId: card.id, runId: card.runId });
+}
 /** Bind visible result verification to the exact persisted model comment. */
 export async function verifyRenderedReply(ctx: ChatCatalogContext, value: unknown, excludeRunId?: string) {
   const o = externalObservation(value); if (!o) throw new Error("Missing rendered reply observation");

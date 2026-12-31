@@ -10,6 +10,7 @@ All environment variables that Paperclip uses for server configuration.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `PORT` | `3100` | Server port |
+| `PAPERCLIP_HTTP_LISTENERS` | `8` on Linux | Listening sockets that share the server port, from 1 to 64. Node accepts one connection per socket and event loop turn, so more sockets shorten the wait when many connections arrive at a busy server. `1` uses one plain socket. Other platforms always use one. |
 | `PAPERCLIP_BIND` | `loopback` | Reachability preset: `loopback`, `lan`, `tailnet`, or `custom` |
 | `PAPERCLIP_BIND_HOST` | (unset) | Required when `PAPERCLIP_BIND=custom` |
 | `HOST` | `127.0.0.1` | Legacy host override; prefer `PAPERCLIP_BIND` for new setups |

@@ -12,6 +12,7 @@ import { and, eq, inArray, isNull } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agentWakeupRequests, agents, connectionIntentDeliveries, heartbeatRuns, issueComments, issueQuestionResponseDeliveries, issues } from "@paperclipai/db";
 import type { IssueComment, IssueQueuedCommentQueue } from "@paperclipai/shared";
+import { attentionNeutralWakeupUpdate } from "../../../services/attention-live-invalidation.js";
 import {
   buildQueuedCommentQueueSnapshot,
   decideQueuedCommentQueueSteering,
@@ -88,7 +89,7 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
       const kept = [...heldByFirstTurn.filter((id) => !ids.includes(id)), ...ids];
       const row = await tx
         .update(agentWakeupRequests)
-        .set({ payload: withQueuedCommentIdsInWakePayload(payload, kept), updatedAt })
+        .set(attentionNeutralWakeupUpdate({ payload: withQueuedCommentIdsInWakePayload(payload, kept), updatedAt }))
         .where(and(eq(agentWakeupRequests.id, wakeId), eq(agentWakeupRequests.companyId, companyId)))
         .returning()
         .then((rows) => rows[0]);
@@ -137,7 +138,7 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
           .where(and(eq(agentWakeupRequests.id, wakeId), eq(agentWakeupRequests.companyId, companyId)));
         if (held) {
           await tx.update(agentWakeupRequests)
-            .set({ payload: withQueuedCommentIdsInWakePayload(held.payload, heldByFirstTurn), updatedAt: now })
+            .set(attentionNeutralWakeupUpdate({ payload: withQueuedCommentIdsInWakePayload(held.payload, heldByFirstTurn), updatedAt: now }))
             .where(and(eq(agentWakeupRequests.id, wakeId), eq(agentWakeupRequests.companyId, companyId)));
           return;
         }

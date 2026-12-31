@@ -104,8 +104,6 @@ export function RoutinesDirectoryWorkspace({
       <div className="flex flex-wrap items-center justify-between gap-3">
         <RoutinesViewSwitch
           activeView={view}
-          myRoutinesCount={routines.length}
-          directoryCount={templatesWithInstallState.length}
           onSelectView={setView}
         />
 

@@ -1843,7 +1843,8 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
           : isMcpBrokerMethod ? mcpBrokerError
           : isTrialInferenceSensitiveMethod ? undefined
           : isInspectionAuthoritySensitiveMethod ? undefined
-          : method === "environmentAcquireLease" || method === "environmentStartInteractiveSetup" ? environmentAcquireErrorData(err)
+          : method === "environmentAcquireLease" || method === "environmentStartInteractiveSetup"
+            ? workspaceOperationErrorData(err) ?? environmentAcquireErrorData(err)
           : method === "environmentDestroyLease" ? environmentCreationCleanupErrorData(err)
           : method === "environmentSyncOut" ? environmentSyncErrorData(err)
           : method === "environmentRunnerIngressEndpoint" ? environmentRunnerIngressErrorData(err)

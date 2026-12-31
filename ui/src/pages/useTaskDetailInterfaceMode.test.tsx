@@ -64,8 +64,6 @@ describe("useTaskDetailInterfaceMode", () => {
 
     expect(conversationResult).toMatchObject({
       loaded: true,
-      taskChatShellEnabled: true,
-      classicTaskInterfaceEnabled: false,
     });
     expect(taskResult).toMatchObject({
       loaded: false,

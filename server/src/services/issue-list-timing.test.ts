@@ -6,6 +6,7 @@ import { createInboxMineTiming } from "./inbox-mine-timing.js";
 import { mapWithConcurrency } from "./issue-comment-stats.js";
 import {
   ISSUE_LIST_OTEL_TRACER_NAME,
+  createIssueCountTiming,
   createIssueListTiming,
   createIssueSummariesTiming,
   runObservedPhase,
@@ -39,6 +40,7 @@ describe("issue list, inbox mine, and issue summaries timing", () => {
     vi.stubEnv("OTEL_EXPORTER_OTLP_ENDPOINT", "");
     const listTiming = createIssueListTiming({ view: "rows", hasIds: true });
     const summariesTiming = createIssueSummariesTiming({ navigation: true, idCount: 15 });
+    const countTiming = createIssueCountTiming({ hasSearch: false });
     const inboxTiming = createInboxMineTiming();
 
     expect(await listTiming.time("access", async () => "ok-list")).toBe("ok-list");
@@ -46,6 +48,7 @@ describe("issue list, inbox mine, and issue summaries timing", () => {
     expect(await listTiming.subphase("interruptions.wave1_runs", async () => "ok-sub")).toBe("ok-sub");
     expect(await listTiming.subphase("handoff.activity", async () => "ok-handoff")).toBe("ok-handoff");
     expect(await summariesTiming.time("summaries", async () => "ok-summaries")).toBe("ok-summaries");
+    expect(await countTiming.time("liveness", async () => 42)).toBe(42);
     expect(await inboxTiming.time("issues", () => inboxTiming.listPhases("candidates", async () => "ok-inbox"))).toBe("ok-inbox");
 
     expect(exporter.getFinishedSpans()).toHaveLength(0);
@@ -53,6 +56,7 @@ describe("issue list, inbox mine, and issue summaries timing", () => {
     expect(listTiming.header()).not.toContain("wave1_runs");
     expect(listTiming.header()).not.toContain("handoff");
     expect(summariesTiming.header()).toMatch(/^paperclip_summaries;dur=\d+\.\d, summaries_summaries;dur=\d+\.\d$/);
+    expect(countTiming.header()).toMatch(/^paperclip_issues_count;dur=\d+\.\d, issues_count_liveness;dur=\d+\.\d$/);
     expect(inboxTiming.header()).toMatch(/^paperclip_inbox;dur=\d+\.\d, inbox_issues_candidates;dur=\d+\.\d, inbox_issues;dur=\d+\.\d$/);
   });
 
@@ -105,6 +109,17 @@ describe("issue list, inbox mine, and issue summaries timing", () => {
       const timing = createIssueSummariesTiming({ navigation: true, idCount: 28 });
       await timing.time("summaries", async () => undefined);
       await timing.time("navigation", async () => undefined);
+      httpSpan.end();
+    });
+
+    await rootTracer.startActiveSpan("GET /api/companies/:companyId/issues/count", async (httpSpan) => {
+      const timing = createIssueCountTiming({ hasSearch: true });
+      await timing.time("access", async () => undefined);
+      await timing.time("candidates", async () => undefined);
+      await timing.time("liveness", async () => undefined);
+      await timing.time("search", async () => undefined);
+      expect(timing.header()).toContain("issues_count_liveness;dur=");
+      expect(timing.header()).toContain("issues_count_search;dur=");
       httpSpan.end();
     });
 
@@ -165,6 +180,14 @@ describe("issue list, inbox mine, and issue summaries timing", () => {
     expect(summariesNav.attributes).toEqual({
       "paperclip.issue_summaries.navigation": true,
       "paperclip.issue_summaries.id_count": 28,
+    });
+
+    const countHttp = byName.get("GET /api/companies/:companyId/issues/count")!;
+    const countLiveness = byName.get("issue.count.liveness")!;
+    expect(countLiveness.instrumentationScope.name).toBe(ISSUE_LIST_OTEL_TRACER_NAME);
+    expect(countLiveness.parentSpanContext?.spanId).toBe(countHttp.spanContext().spanId);
+    expect(countLiveness.attributes).toEqual({
+      "paperclip.issue_count.has_search": true,
     });
   });
 

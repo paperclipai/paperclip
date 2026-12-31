@@ -30,6 +30,7 @@ const ALWAYS_QUIET_RESOURCE_WAIT_REASONS = new Set([
   "workspace_busy",
   "environment_provider_wait",
   "runtime_update_wait",
+  "runtime_capacity_wait",
   "runner_revision_wait",
 ]);
 

@@ -58,8 +58,8 @@ import { resolveOwnerInstanceAdmin } from "../services/cloud-tenant-authority.js
 import { ensureHumanRoleDefaultGrants } from "../services/principal-access-compatibility.js";
 import { grantsForHumanRole, normalizeHumanRole } from "../services/company-member-roles.js";
 import {
+  dropLocalMembershipAndGrantReadCache,
   invalidateInstanceAdminReadCache,
-  invalidateMembershipReadCache,
   invalidatePermissionGrantReadCache,
   readCachedActiveUserCompanyMemberships,
   readCachedCloudTenantMembershipsWithStaleAdmin,
@@ -322,6 +322,8 @@ interface ActorMiddlewareOptions {
 
 const publicRoutineWebhookPath = /^\/api\/routine-triggers\/public\/[a-f0-9]{24}\/fire\/?$/i;
 
+const publicChatWebhookPath = /^\/api\/chat-webhooks\/[A-Za-z0-9_-]{43}\/(?:slack|github|telegram|microsoft-teams)\/?$/;
+
 const publicMcpGatewayProtocolPath = /^\/mcp\/gateways\/gw_[a-f0-9]{32}\/?$/i;
 
 export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHandler {
@@ -368,9 +370,13 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
           }
         : { type: "none", source: "none" };
 
-    // Routine ingress authenticates its own bearer/signature. Never interpret
-    // webhook credentials as agent keys or attach an ambient browser session.
-    if (req.method === "POST" && publicRoutineWebhookPath.test(req.path)) {
+    // Routine and chat webhook ingress authenticate their own provider bearer/signature.
+    // Never interpret webhook credentials (such as Microsoft Bot Framework JWTs) as
+    // Paperclip agent keys or attach an ambient browser session.
+    if (
+      req.method === "POST" &&
+      (publicRoutineWebhookPath.test(req.path) || publicChatWebhookPath.test(req.path))
+    ) {
       req.actor = { type: "none", source: "none" };
       next();
       return;
@@ -906,7 +912,7 @@ async function resolveCloudTenantActorOnce(
           .then((rows) => rows[0] ?? { companyId, membershipRole, status: "active" });
       }));
     });
-    invalidateMembershipReadCache(db, userScope);
+    dropLocalMembershipAndGrantReadCache(db, userScope);
 
     await measureCloudBootstrapPhase("owner.permission_grants", () =>
       withScopedMembershipCacheInvalidation(db, userScope, () => ensureHumanRoleDefaultGrants(db, {
@@ -915,7 +921,7 @@ async function resolveCloudTenantActorOnce(
         membershipRole: effectiveMembership.membershipRole ?? membershipRole,
         grantedByUserId: null,
       })));
-    invalidatePermissionGrantReadCache(db, userScope);
+    dropLocalMembershipAndGrantReadCache(db, userScope);
   });
   // Handled at once: the decision below attaches its handler only after the
   // membership read returns.

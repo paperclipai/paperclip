@@ -1,14 +1,17 @@
 // @vitest-environment jsdom
 
-import { focusManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import type { Agent, CompactIssue, HeartbeatRun, RoutineRunSummary } from "@paperclipai/shared";
+import { focusManager, QueryClientProvider } from "@tanstack/react-query";
+import type { Agent, AgentDetail, CompactIssue, HeartbeatRun, RoutineRunSummary } from "@paperclipai/shared";
 import { act, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { agentsApi } from "@/api/agents";
+import { ApiError } from "@/api/client";
 import { heartbeatsApi } from "@/api/heartbeats";
 import { issuesApi } from "@/api/issues";
 import { routinesApi } from "@/api/routines";
+import { createConnectivityStore } from "@/lib/connectivity";
+import { createAppQueryClient } from "@/lib/query-client";
 import { queryKeys } from "@/lib/queryKeys";
 import { AuditRuns } from "./AuditRuns";
 
@@ -25,6 +28,7 @@ vi.mock("@/lib/router", () => ({
 vi.mock("@/api/agents", () => ({
   agentsApi: {
     list: vi.fn(),
+    get: vi.fn(),
   },
 }));
 
@@ -84,6 +88,7 @@ beforeEach(() => {
   mockSearchParams = new URLSearchParams();
   setMockSearchParams.mockClear();
   vi.mocked(agentsApi.list).mockReset();
+  vi.mocked(agentsApi.get).mockReset();
   vi.mocked(heartbeatsApi.list).mockReset();
   vi.mocked(issuesApi.listCompact).mockReset();
   vi.mocked(routinesApi.listRuns).mockReset();
@@ -112,11 +117,13 @@ async function renderAuditRuns(props: {
   lockedAgentId?: string;
   hideHeader?: boolean;
 } = {}) {
-  const queryClient = new QueryClient({
+  const connectivity = createConnectivityStore({ probe: async () => ({ reachable: true }) });
+  const queryClient = createAppQueryClient({ connectivity }, {
     defaultOptions: {
       queries: {
-        retry: false,
-        gcTime: Infinity,
+        staleTime: 30_000,
+        gcTime: 5 * 60_000,
+        refetchOnWindowFocus: true,
       },
     },
   });
@@ -132,12 +139,13 @@ async function renderAuditRuns(props: {
     await act(async () => {
       root.unmount();
     });
+    connectivity.dispose();
+    queryClient.clear();
+    container.remove();
   };
 
   cleanup = async () => {
     await unmount();
-    container.remove();
-    queryClient.clear();
     vi.unstubAllGlobals();
   };
 
@@ -155,6 +163,90 @@ async function renderAuditRuns(props: {
   return { container, queryClient, render, unmount };
 }
 
+describe("AuditRuns retired agent filter", () => {
+  const id = makeIssueId(100);
+  const retired = { id, companyId: "company-1", status: "terminated", name: "Former builder", visibility: "open" } as AgentDetail;
+
+  it.each([403, 404])("uses one authorized name for seven matching runs, then drops it on a %i response", async status => {
+    mockSearchParams.set("agentId", id);
+    vi.mocked(heartbeatsApi.list).mockResolvedValue(Array.from({ length: 7 }, (_, i) => makeRun(i, { agentId: id })));
+    vi.mocked(agentsApi.get).mockResolvedValueOnce(retired).mockRejectedValue(new ApiError("Agent unavailable", status, null));
+    const { container, queryClient } = await renderAuditRuns();
+    const rows = () => [...container.querySelectorAll('ul[aria-label="Recent runs"] li')];
+    const filter = () => container.querySelector('[role="combobox"]')?.textContent;
+    await vi.waitFor(() => expect(rows().filter(row => row.textContent?.includes(retired.name))).toHaveLength(7));
+    expect(filter()).toBe(retired.name);
+    expect(agentsApi.get).toHaveBeenCalledTimes(1);
+    expect(agentsApi.get).toHaveBeenCalledWith(id, "company-1", { signal: expect.any(AbortSignal) });
+    await act(async () => { focusManager.setFocused(false); focusManager.setFocused(true); });
+    await vi.waitFor(() => expect(queryClient.getQueryCache().find({ queryKey: queryKeys.agents.detail(id), exact: false })?.state)
+      .toMatchObject({ status: "error", fetchStatus: "idle", fetchFailureCount: 1, error: { status } }));
+    expect(agentsApi.get).toHaveBeenCalledTimes(2);
+    await vi.waitFor(() => expect(rows().filter(row => row.textContent?.includes("Unknown agent"))).toHaveLength(7));
+    expect(filter()).toBe("Unknown agent");
+    expect(container.textContent).not.toContain(retired.name);
+  });
+
+  it("retries a temporary rate limit on tab return without repeating the run list", async () => {
+    mockSearchParams.set("agentId", id);
+    vi.mocked(heartbeatsApi.list).mockResolvedValue([makeRun(0, { agentId: id })]);
+    vi.mocked(agentsApi.get).mockResolvedValueOnce(retired)
+      .mockRejectedValueOnce(new ApiError("Rate limited", 429, null))
+      .mockResolvedValueOnce({ ...retired, name: "Recovered builder" });
+    const { container } = await renderAuditRuns();
+    await vi.waitFor(() => expect(container.querySelector("li")?.textContent).toContain(retired.name));
+    vi.useFakeTimers();
+    try {
+      await act(async () => { focusManager.setFocused(false); focusManager.setFocused(true); });
+      expect(agentsApi.get).toHaveBeenCalledTimes(2);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_100); });
+      expect(agentsApi.get).toHaveBeenCalledTimes(3);
+      expect(container.querySelector("li")?.textContent).toContain("Recovered builder");
+      expect(heartbeatsApi.list).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps redacted rows anonymous and clears the scoped label on a filter change", async () => {
+    mockSearchParams.set("agentId", id);
+    vi.mocked(heartbeatsApi.list).mockResolvedValue([makeRun(0, { agentId: id }), makeRun(1, { agentId: id, redacted: true })]);
+    vi.mocked(agentsApi.get).mockResolvedValue(retired);
+    const { container, render } = await renderAuditRuns();
+    const names = () => [...container.querySelectorAll("li")].map(row => row.querySelector("span")?.textContent);
+    await vi.waitFor(() => expect(names()).toEqual([retired.name, "Unknown agent"]));
+    mockSearchParams.delete("agentId");
+    await render();
+    await vi.waitFor(() => expect(names()).toEqual(["Unknown agent", "Unknown agent"]));
+    expect(container.querySelector('[role="combobox"]')?.textContent).toBe("All agents");
+    expect(agentsApi.get).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { id: makeIssueId(101) }, { companyId: "other" }, { visibility: "private" }, { status: "idle" },
+  ] as const)("keeps the fallback for an ineligible detail response %o", async override => {
+    mockSearchParams.set("agentId", id);
+    vi.mocked(heartbeatsApi.list).mockResolvedValue([makeRun(0, { agentId: id })]);
+    vi.mocked(agentsApi.get).mockResolvedValue({ ...retired, ...override });
+    const { container, queryClient } = await renderAuditRuns();
+    await vi.waitFor(() => expect(agentsApi.get).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(queryClient.isFetching()).toBe(0));
+    expect(container.querySelector("li")?.textContent).toContain("Unknown agent");
+    expect(container.textContent).not.toContain(retired.name);
+  });
+
+  it.each(["unfiltered", "redacted", "mismatched", "on roster"])("does not fetch details for %s history", async mode => {
+    if (mode !== "unfiltered") mockSearchParams.set("agentId", id);
+    if (mode === "on roster") vi.mocked(agentsApi.list).mockResolvedValue([{ ...retired, name: "Builder", status: "idle" }]);
+    vi.mocked(heartbeatsApi.list).mockResolvedValue([makeRun(0, {
+      agentId: mode === "mismatched" ? makeIssueId(102) : id, redacted: mode === "redacted",
+    })]);
+    const { container } = await renderAuditRuns();
+    await vi.waitFor(() => expect(container.querySelector("li")?.textContent).toContain(mode === "on roster" ? "Builder" : "Unknown agent"));
+    expect(agentsApi.get).not.toHaveBeenCalled();
+  });
+});
+
 describe("AuditRuns progressive pagination and abort behavior", () => {
   it("loads initial page with limit=50, expands to 200 via Load more, suppresses focus refetches, and supports error retry", async () => {
     const allRuns = Array.from({ length: 200 }, (_, idx) => makeRun(idx));
@@ -164,7 +256,7 @@ describe("AuditRuns progressive pagination and abort behavior", () => {
       const requested = limit ?? 50;
       if (requested === 100 && failAt100Once) {
         failAt100Once = false;
-        throw new Error("boom");
+        throw new ApiError("Run list changed", 409, null);
       }
       return allRuns.slice(0, requested);
     });

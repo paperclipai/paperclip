@@ -5,7 +5,7 @@ import path from 'node:path';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const extras = new Map([
-  ['@grpc/grpc-js@1.14.5', 'patches/@grpc__grpc-js@1.14.5.patch'],
+  ['@grpc/grpc-js@1.14.6', 'patches/@grpc__grpc-js@1.14.6.patch'],
   ['@photon-ai/advanced-imessage@2.2.0', 'patches/@photon-ai__advanced-imessage@2.2.0.patch'],
 ]);
 const fail = () => { throw new Error('Reporting dependency configuration is not compatible with the reviewed lock'); };

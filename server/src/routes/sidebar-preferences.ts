@@ -9,6 +9,7 @@ import { forbidden, unprocessable } from "../errors.js";
 import { validate } from "../middleware/validate.js";
 import { logActivity, sidebarPreferenceService } from "../services/index.js";
 import { assertBoard, assertCompanyAccess, getActorInfo, hasCompanyAccess } from "./authz.js";
+import { parseOptionalUserIdQuery, resolveUserInboxReadContext } from "./user-inbox-read-authz.js";
 import { isCloudSupportSession } from "../services/cloud-support-session.js";
 import { recordUserPresence } from "../services/user-presence.js";
 
@@ -63,10 +64,9 @@ export function sidebarPreferenceRoutes(db: Db) {
 
   router.get("/companies/:companyId/sidebar-preferences/me", async (req, res) => {
     const companyId = req.params.companyId as string;
-    assertCompanyAccess(req, companyId);
-    const userId = requireBoardUserId(req, res);
-    if (!userId) return;
-    res.json(await svc.getProjectOrder(companyId, userId));
+    const requestedUserId = parseOptionalUserIdQuery(req.query.userId);
+    const ctx = await resolveUserInboxReadContext(db, req, companyId, { requestedUserId });
+    res.json(await svc.getProjectOrder(companyId, ctx.userId));
   });
 
   router.put(
@@ -101,10 +101,9 @@ export function sidebarPreferenceRoutes(db: Db) {
 
   router.get("/companies/:companyId/sidebar-preferences/me/pins", async (req, res) => {
     const companyId = req.params.companyId as string;
-    assertCompanyAccess(req, companyId);
-    const userId = requireBoardUserId(req, res);
-    if (!userId) return;
-    res.json(await svc.getPinnedNavigation(companyId, userId));
+    const requestedUserId = parseOptionalUserIdQuery(req.query.userId);
+    const ctx = await resolveUserInboxReadContext(db, req, companyId, { requestedUserId });
+    res.json(await svc.getPinnedNavigation(companyId, ctx.userId));
   });
 
   router.put(

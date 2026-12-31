@@ -17,3 +17,10 @@ it("shows a task as running only while it or a subtask has a run", () => {
   expect(running({}, { assignee: "other_person" })).toEqual(["Waits for a subtask", false]);
   expect(running({ retrying: true })).toEqual(["Retrying", false]);
 });
+
+it("waits on the person while a task asks something, also after the task has ended", () => {
+  for (const status of ["done", "cancelled", "in_progress"]) {
+    expect(deriveTaskGroup(facts({ status, request: "question" }))).toEqual({ group: "waiting_on_you", reason: "Has a question for you" });
+  }
+  expect(deriveTaskGroup(facts({ status: "done" })).group).toBe("resolved");
+});

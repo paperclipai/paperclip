@@ -53,6 +53,27 @@ describe("main-content-focus", () => {
     expect(document.activeElement).toBe(input);
   });
 
+  it.each([
+    ["the page", true],
+    ["the sidebar", false],
+  ])("handles focus in an open popover that belongs to %s", (_owner, ownedByMain) => {
+    const sidebar = document.createElement("nav");
+    const main = document.createElement("main");
+    const trigger = document.createElement("button");
+    trigger.setAttribute("aria-controls", "filters");
+    (ownedByMain ? main : sidebar).append(trigger);
+    const popover = document.createElement("div");
+    popover.id = "filters";
+    popover.dataset.state = "open";
+    const checkbox = document.createElement("button");
+    popover.append(checkbox);
+    document.body.append(sidebar, main, popover);
+
+    expect(shouldFocusMainContentAfterNavigation(main, checkbox)).toBe(!ownedByMain);
+    popover.dataset.state = "closed";
+    expect(shouldFocusMainContentAfterNavigation(main, checkbox)).toBe(true);
+  });
+
   it("treats disconnected elements as needing main-content focus", () => {
     const main = document.createElement("main");
     main.tabIndex = -1;

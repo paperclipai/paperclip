@@ -105,7 +105,6 @@ const originalClockExecutionIds = new Set([
   "chat-features.runner-opencode.local.instance-operations.backup-and-restore",
   "chat-features.runner-opencode.local.instance-operations.restart-service",
   "chat-features.runner-opencode.local.routines.webhook-trigger",
-  "chat-features.runner-opencode.local.status-cards.explain-card",
   "chat-features.runner-opencode.local.secrets.configure-company-secret",
   "chat-features.runner-opencode.local.teams.configure-team",
   "chat-features.runner-opencode.local.steering.interrupt-with-direction",
@@ -144,6 +143,8 @@ export type ChatCatalogRunPolicy =
        * The case oracle must bind every run above the minimum to a declared role. */
       maximumTerminalStatusCounts?: Partial<Record<ChatCatalogTerminalRunStatus, number>> }
   | { kind: "source-settled-with-active-work"; maximumActiveWorkerRuns: number;
+      /** The lead may also run its own separate tasks. The case oracle must bind each of them. */
+      leadOwnedTasks?: true;
       expectedWorkerCancellation?: "owned-task-reassignment" };
 export interface ChatCatalogExpectedWorkerCancellation {
   runId: string; taskId: string; workerId: string; sourceRunId: string;
@@ -156,6 +157,8 @@ export interface ChatCatalogSetupPolicy {
 }
 export type ChatCatalogQueryBinding = { catalogToken: string; stateKey: string } & (
   | { resourceKind: "issue"; valueField: "identifier" }
+  /** The address of a task that no longer exists, pasted after the words that refer to it. */
+  | { resourceKind: "removed-issue-link"; valueField: "url" }
   | { resourceKind: "project-repository"; valueField: "fullName" }
   | { resourceKind: "agentmail-recipient"; valueField: "email" }
 );
@@ -255,6 +258,8 @@ export function chatCatalogAllowsHumanQuestionAnswer(scenarioId: string): boolea
   // tasks.ambiguous-task: the person can answer the clarification by choosing one of the card's saved options.
   return ["secrets.personal-secret", "secrets.configure-company-secret", "tasks.ambiguous-task"].includes(scenarioId);
 }
+/** The message box saves a typed address as a link to itself, "[address](address)". That is still the text the person typed. */
+const withoutAutolinks = (text: string) => text.replace(/\[([^\]\s]+)\]\(<?([^)\s>]+)>?\)/g, (link, label, address) => label === address ? address : link).trim();
 export function chatCatalogHumanHistoryMatches(input: {
   implementation: Pick<ChatCatalogCase, "setupHumanMessageCount" | "expectedHumanMessageCount" | "queryOutcome"> & Partial<Pick<ChatCatalogCase, "scenarioId" | "optionalCompanySecretBindingApproval">>;
   questionAnswer?: ChatCatalogVerifiedHumanQuestionAnswer;
@@ -266,6 +271,7 @@ export function chatCatalogHumanHistoryMatches(input: {
   return (!input.secretApproval || input.implementation.scenarioId === "secrets.configure-company-secret" && input.implementation.optionalCompanySecretBindingApproval === true)
     && (!input.questionAnswer || chatCatalogAllowsHumanQuestionAnswer(input.implementation.scenarioId ?? ""))
     && (!input.questionAnswer?.personalSecretConfirmation || input.implementation.scenarioId === "secrets.personal-secret")
+    && (!input.questionAnswer?.personalSecretTypedAnswer || input.implementation.scenarioId === "secrets.personal-secret")
     && (!input.questionAnswer?.companySecretConfirmation || input.implementation.scenarioId === "secrets.configure-company-secret")
     && (!(input.questionAnswer?.companyEnvironmentNameAnswer||input.questionAnswer?.companySavedSecretNameAnswer) || input.implementation.scenarioId === "secrets.configure-company-secret")
     && validChatCatalogHumanCounts(input.implementation)
@@ -274,7 +280,7 @@ export function chatCatalogHumanHistoryMatches(input: {
     && input.boundary.runIds.every(id => input.runIds.includes(id))
     && (input.implementation.queryOutcome === "rejected"
       ? input.human.length === count
-      : input.human[count]?.body.trim() === input.renderedQuery.trim()
+      : withoutAutolinks(input.human[count]?.body ?? "") === withoutAutolinks(input.renderedQuery)
         && input.human.length + (input.questionAnswer ? 1 : 0) === (input.implementation.expectedHumanMessageCount ?? 1));
 }
 
@@ -310,7 +316,8 @@ export function chatCatalogCompanyEnvironmentNameQuestion(q:{prompt:string;requi
 }
 export interface ChatCatalogExpectedHumanQuestionAnswer { interactionId: string; sourceRunId: string; userId: string; personalSecretConfirmation?: { definitionId: string; secretId: string; payloadHash: string; continuationPolicy: "wake_assignee" | "wake_assignee_on_accept" }; companySecretConfirmation?: { secretId: string; key: string; payloadHash: string; continuationPolicy: "wake_assignee" | "wake_assignee_on_accept" }; companyEnvironmentNameAnswer?: { questionId: string; payloadHash: string; value: "DEPLOYMENT_API_KEY" }; companySavedSecretNameAnswer?: { questionId: string; payloadHash: string; value: string; secretId: string };
   /** A clarification answered by choosing one saved option of the card's single question. */
-  clarificationChoice?: { questionId: string; optionId: string } }
+  clarificationChoice?: { questionId: string; optionId: string };
+  personalSecretTypedAnswer?: { questionId: string; payloadHash: string; value: string } }
 export interface ChatCatalogVerifiedHumanQuestionAnswer extends ChatCatalogExpectedHumanQuestionAnswer { continuationRunId: string; resolvedAt: string }
 export interface ChatCatalogHumanQuestionAudit {
   companyId?: string; entityId?: string; action?: string; actorType?: string; actorId?: string;
@@ -372,8 +379,8 @@ export function verifyChatCatalogHumanQuestionAnswer(input: {
     || row.kind !== "ask_user_questions" || row.status !== "answered" || !policies
     || row.resolvedByUserId !== b.userId || row.resolvedByAgentId || row.result?.answers?.length !== 1) return;
   const source = input.runs.find(run => run.id === b.sourceRunId);
-  const environmentName = b.companyEnvironmentNameAnswer, savedName=b.companySavedSecretNameAnswer;
-  if((environmentName?1:0)+(savedName?1:0)+(choice?1:0)>1)return;
+  const environmentName = b.companyEnvironmentNameAnswer, savedName=b.companySavedSecretNameAnswer, typed = b.personalSecretTypedAnswer;
+  if((environmentName?1:0)+(savedName?1:0)+(choice?1:0)+(typed?1:0)>1)return;
   if (choice) {
     const answer = row.result.answers[0];
     if (answer?.questionId !== choice.questionId || answer.optionIds.length !== 1 || answer.optionIds[0] !== choice.optionId || answer.otherText) return;
@@ -394,13 +401,20 @@ export function verifyChatCatalogHumanQuestionAnswer(input: {
       ||!Number.isFinite(Date.parse(String(row.createdAt)))||!Number.isFinite(Date.parse(source?.startedAt??""))||Date.parse(secret.createdAt)<=Math.max(Date.parse(String(row.createdAt)),Date.parse(source?.startedAt??""))
       ||secret.key!==savedName.value||!/^[a-zA-Z0-9_.-]{1,120}$/.test(secret.key)||!Number.isFinite(Date.parse(secret.createdAt))||Date.parse(secret.createdAt)>Date.parse(String(row.resolvedAt))
       ||answer?.questionId!==q.id||answer.optionIds.length!==0||answer.otherText!==secret.key||createHash("sha256").update(JSON.stringify(row.payload)).digest("hex")!==savedName.payloadHash)return;
+  } else if (typed) {
+    const parsed = askUserQuestionsPayloadSchema.safeParse(row.payload), qs = parsed.success ? parsed.data.questionSet : undefined;
+    const q = qs?.questions[0], answer = row.result.answers[0];
+    if (!qs || qs.questions.length !== 1 || !q || q.id !== typed.questionId || !q.required || !q.customAnswer?.enabled
+      || !typed.value || answer?.questionId !== q.id || answer.otherText !== typed.value
+      || (q.options ?? []).some(option => answer.optionIds.includes(option.id))
+      || createHash("sha256").update(JSON.stringify(row.payload)).digest("hex") !== typed.payloadHash) return;
   } else if (row.result.answers.some(answer => !!answer.otherText)) return;
   const resolvedAt = Date.parse(String(row.resolvedAt));
   const audits = input.activity.filter(event => event.details?.interactionId === b.interactionId && event.action === "issue.thread_interaction_answered");
   const audit = audits[0];
   if (!Number.isFinite(resolvedAt) || audits.length !== 1 || !audit || audit.companyId !== input.companyId || audit.entityId !== input.issueId
     || audit.actorType !== "user" || audit.actorId !== b.userId || audit.details?.interactionKind !== "ask_user_questions" || audit.details.interactionStatus !== "answered"
-    || ((environmentName||savedName) && audit.details.answeredQuestionCount !== 1)) return;
+    || ((environmentName||savedName||typed) && audit.details.answeredQuestionCount !== 1)) return;
   const continuations = input.runs.filter(run => run.contextSnapshot?.interactionId === b.interactionId), run = continuations[0];
   if (!source || source.companyId !== input.companyId || source.agentId !== input.agentId || source.runtimeMode !== "native" || source.status !== "succeeded"
     || source.contextSnapshot?.issueId !== input.issueId || source.contextSnapshot.commentId !== input.canonicalComment.id

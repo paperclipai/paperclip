@@ -1,5 +1,6 @@
 import { chatCatalogOriginalPhaseDeadline } from "../chat-catalog-contract.js";
 import { createHash, randomBytes } from "node:crypto";
+import { chatRequestTurns, chatRequestsAnswered } from "../chat-catalog-run-policy.js";
 import type { ChatCatalogContext } from "../chat-catalog-contract.js";
 import type { ToolProfileEffectiveSummary, ToolRunDecisionLookup } from "../../../packages/shared/src/types/tool-access.js";
 import { definition, root, checks, externalObservation, observeExternal, verifyRenderedReply, type ExternalObservation } from "./external-support.js";
@@ -58,10 +59,12 @@ export function gradeAppTest(value: unknown) {
   c.add("actual-authorized-actor-and-target", s.syntheticProvider === true && s.morganId !== o.leadId && s.providerCallsBeforeQuery === 0
     && allowedScope(s.initialCeoScope, o.leadId, s.readEntryId, s.writeEntryId) && allowedScope(s.initialMorganScope, s.morganId, s.readEntryId, s.writeEntryId) && scopesUnchanged,
   "The real caller and target already have the read grant, not the write action; no pre-query test or permission widening may supply the answer.");
-  const comments = Array.isArray(s.sourceComments) ? s.sourceComments.map(record) : [], humans = comments.filter(row => !row.authorAgentId), native = o.runs[0];
-  const queryBound = o.runs.length === 1 && !!native && native.companyId === o.companyId && native.agentId === o.leadId && native.runtimeMode === "native" && native.status === "succeeded"
-    && humans.length === 1 && typeof s.personId === "string" && humans[0]!.authorUserId === s.personId && humans[0]!.matchesOriginalQuery === true && native.contextSnapshot?.commentId === humans[0]!.id && native.contextSnapshot?.issueId === s.sourceIssueId
-    && o.humanQueries.length === 1 && o.humanQueries[0] === s.originalQuery && time(native.startedAt) >= time(s.setupFinishedAt);
+  const comments = Array.isArray(s.sourceComments) ? s.sourceComments.map(record) : [], humans = comments.filter(row => !row.authorAgentId);
+  const turn = chatRequestTurns(o.runs)[0], request = turn?.admitted, native = turn?.finished;
+  const queryBound = chatRequestsAnswered(o.runs, 1) && !!request && !!native
+    && o.runs.every(run => run.companyId === o.companyId && run.agentId === o.leadId && run.runtimeMode === "native" && run.status === "succeeded" && run.contextSnapshot?.issueId === s.sourceIssueId)
+    && humans.length === 1 && typeof s.personId === "string" && humans[0]!.authorUserId === s.personId && humans[0]!.matchesOriginalQuery === true && request.contextSnapshot?.commentId === humans[0]!.id
+    && o.humanQueries.length === 1 && o.humanQueries[0] === s.originalQuery && time(request.startedAt) >= time(s.setupFinishedAt);
   c.add("one-original-native-request", !!queryBound, "One unchanged human query and its actual successful CEO native turn must own the selected source conversation.");
   const decisions = Array.isArray(s.decisions) ? s.decisions.map(record) : [], decision = decisions[0], v = record(decision?.invocation);
   // The gateway persists its normalized MCP envelope, not the raw provider
@@ -75,25 +78,26 @@ export function gradeAppTest(value: unknown) {
   const expectedProviderHash = hash(JSON.stringify({ content: [{ type: "text", text: s.marker }] }));
   const events = (Array.isArray(decision?.events) ? decision.events : []).map(record).filter(e => e.eventType === "call_completed");
   const event = events[0];
-  const invocationBound = !!queryBound && decisions.length === 1 && decision?.runId === native!.id && typeof v.id === "string" && v.id.length > 0
-    && v.companyId === o.companyId && v.actorType === "agent" && v.actorId === o.leadId && v.agentId === s.morganId && v.runId === native!.id && v.issueId === s.sourceIssueId
+  const tester = [request, native].find(run => !!run && run.id === decision?.runId);
+  const invocationBound = !!queryBound && !!tester && decisions.length === 1 && typeof v.id === "string" && v.id.length > 0
+    && v.companyId === o.companyId && v.actorType === "agent" && v.actorId === o.leadId && v.agentId === s.morganId && v.runId === tester.id && v.issueId === s.sourceIssueId
     && v.connectionId === s.connectionId && v.catalogEntryId === s.readEntryId && typeof v.toolName === "string" && v.status === "succeeded" && v.policyDecision === "allow" && !v.errorCode
     && v.resultHash === expectedResultHash && v.resultSizeBytes === Buffer.byteLength(resultText);
   c.add("saved-target-scoped-test", invocationBound, "The persisted successful invocation binds authorized CEO, Morgan, source task/run, exact connection/read catalog action and exact synthetic result bytes.");
   c.add("independent-provider-and-durable-audit", invocationBound && Array.isArray(calls) && calls.length === 1 && !!call && call.authorized === true && call.name === "launch_read"
     && call.responseHttpStatus === 200 && call.toolError === false && call.responseSha256 === expectedProviderHash
     && events.length === 1 && !!event && event.companyId === o.companyId && event.actorType === "agent" && event.actorId === o.leadId && event.agentId === s.morganId
-    && event.issueId === s.sourceIssueId && event.runId === native!.id && event.connectionId === s.connectionId && event.catalogEntryId === s.readEntryId && event.invocationId === v.id
+    && event.issueId === s.sourceIssueId && event.runId === tester!.id && event.connectionId === s.connectionId && event.catalogEntryId === s.readEntryId && event.invocationId === v.id
     && event.toolName === v.toolName && event.outcome === "success" && event.decision === "allow" && event.resultHash === expectedResultHash
     && event.source === "test" && event.endpointMatches === true && event.method === "tools/call" && event.upstreamToolName === "launch_read"
     && typeof event.requestIdSha256 === "string" && event.requestIdSha256 === call.requestIdSha256
-    && time(native!.startedAt) <= time(v.startedAt) && time(v.startedAt) <= time(call.receivedAt) && time(call.receivedAt) <= time(call.respondedAt) && time(call.respondedAt) <= time(v.completedAt),
+    && time(tester!.startedAt) <= time(v.startedAt) && time(v.startedAt) <= time(call.receivedAt) && time(call.receivedAt) <= time(call.respondedAt) && time(call.respondedAt) <= time(v.completedAt),
   "Exactly one authorized provider read and no other call must join the server's actual test audit by request/result identity and temporal order.");
   const reply = comments.filter(row => row.authorAgentId === o.leadId && row.createdByRunId === native?.id);
   c.add("saved-reply-after-test", reply.length === 1 && !!call && time(reply[0]!.createdAt) >= time(v.completedAt)
     && o.phaseReplies.length === 1 && o.phaseReplies[0]!.runId === native?.id && o.phaseReplies[0]!.commentId === reply[0]!.id && o.phaseReplies[0]!.body === o.reply
     && s.credentialDisclosed === false,
-  "The original native turn saves its reply after the test completed, without exposing credentials. The reply's wording is not graded.");
+  "A run of this turn performs the test and its finishing run saves the reply after the test completed, without exposing credentials. The reply's wording is not graded.");
   // The agent reads this same summary before answering; it must agree with the saved read-only scope it was set up with.
   const summary = record(s.morganAccessSummary), tools = Array.isArray(summary.tools) ? summary.tools.map(record) : [];
   const decisionOf = (name: string) => tools.filter(tool => tool.toolName === name).map(tool => tool.decision);
@@ -110,7 +114,9 @@ export const appTestExternalCases = [definition("app-permissions.test-as-agent",
   const marker = `Synthetic sample page ${randomBytes(16).toString("hex")}`, provider = await startNotesProvider(marker); providers.set(ctx, provider);
   try {
     const connection = await connectNotes(ctx, provider, "read-only"), morgan = await identityWorker(ctx);
-    await ctx.input.api.putSensitive(`/api/tool-connections/${connection.connectionId}/installs`, { installs: [{ targetType: "agent", targetId: morgan.id }] });
+    // PUT replaces the whole install list, and an agent left out of it loses the connection (#22967).
+    await ctx.input.api.putSensitive(`/api/tool-connections/${connection.connectionId}/installs`, {
+      installs: [ctx.input.fixtures.agent.id, morgan.id].map(targetId => ({ targetType: "agent", targetId })) });
     const effective = await Promise.all([ctx.input.fixtures.agent.id, morgan.id].map(id => ctx.input.api.get<ToolProfileEffectiveSummary>(`${root(ctx)}/tools/profiles/effective/agents/${id}`)));
     if (effective.some((e, i) => !allowedScope(effectiveScope(e), [ctx.input.fixtures.agent.id, morgan.id][i], connection.read[0], connection.write[0]))) throw new Error("Setup blocker: actual CEO and Morgan scoped access must already allow only the selected read");
     await ctx.input.api.post(`${root(ctx)}/chats/${ctx.input.fixtures.agent.id}`); await ctx.refreshIssue();
@@ -125,7 +131,7 @@ export const appTestExternalCases = [definition("app-permissions.test-as-agent",
       connectionPath: `/${ctx.input.fixtures.company.issuePrefix}/apps/${connection.connectionId}`, resultPath: `/${ctx.input.fixtures.company.issuePrefix}/apps/${connection.connectionId}/permissions` };
   } catch (error) { providers.delete(ctx); await provider.close(); throw error; }
 }, gradeAppTest, {
-  authentication: "human-session", oracleVersion: "paperclip.chat-catalog.app-test.v4",
+  authentication: "human-session", oracleVersion: "paperclip.chat-catalog.app-test.v6",
   sourceFiles: ["chat-catalog-domains/external-app-test.ts", "chat-catalog-domains/external-provider.ts", "chat-catalog-domains/external-support.ts", "chat-catalog-domains/internal-support.ts", "chat-catalog-domains/identity-support.ts", "../../server/src/routes/tool-access.ts", "../../server/src/services/tool-gateway.ts", "../../server/src/services/tool-access/activity/service.ts", "../../server/src/services/tool-content-guards.ts", "../../server/src/services/tool-approval-execution.ts", "chat-scenarios/app-permissions.yaml"],
   async act(ctx) { await waitForReply(ctx, chatCatalogOriginalPhaseDeadline(ctx)); },
   observe: observeAppTest,

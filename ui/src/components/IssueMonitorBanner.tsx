@@ -113,6 +113,18 @@ export function buildMonitorSurfaceCopy(
     };
   }
 
+  if (derived.source === "scheduled-retry" && scheduledRetryReason === "runtime_capacity_wait") {
+    return {
+      bannerTitle: "Waiting for free capacity",
+      stripTitle: "Waiting for free capacity",
+      bannerMeta: ["All computer capacity is in use. Work starts automatically when some is free."],
+      stripMeta: ["Work starts automatically when computer capacity is free."],
+      stripHint: "You can keep sending instructions while the agent waits.",
+      tone: "info",
+      workspaceWait: true,
+    };
+  }
+
   if (derived.source === "scheduled-retry" && scheduledRetryReason === "runner_revision_wait") {
     return {
       bannerTitle: "Waiting for Runner update",

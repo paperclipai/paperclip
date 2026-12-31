@@ -1129,10 +1129,17 @@ async function finishPendingRemoval(
     return tx
       .update(executionWorkspaces)
       .set({
-        // Drop the failure detail but keep a terminal-reaper origin: reopening
+        // Drop the failure detail but keep a reaper origin: reopening
         // the task restores only workspaces whose reason says the reaper closed them.
         ...(workspace.status === "cleanup_failed"
-          ? { status: "archived", cleanupReason: workspace.cleanupReason?.startsWith("issue_terminal") ? "issue_terminal" : null }
+          ? {
+              status: "archived",
+              cleanupReason: workspace.cleanupReason?.startsWith("issue_terminal")
+                ? "issue_terminal"
+                : workspace.cleanupReason?.startsWith("idle_expired")
+                  ? "idle_expired"
+                  : null,
+            }
           : {}),
         metadata: {
           ...workspace.metadata,

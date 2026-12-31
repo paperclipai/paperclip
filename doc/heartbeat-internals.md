@@ -134,7 +134,7 @@ configuration variables; task bindings cannot override them.
 
 When effective run config changes, Paperclip may intentionally skip a saved adapter session, refresh persisted workspace runtime config, replace a reused execution workspace, or avoid reusing a sandbox/environment lease. Fresh execution can lose adapter-specific session, workspace, or sandbox state; correctness of the next run's config takes priority over continuity. Plain environment values affect freshness through value hashes; run result JSON and workspace operation logs expose only the non-sensitive freshness decision categories, without storing secret values, full env maps, provider credentials, or private path details.
 
-A workspace-provider plugin owns the files of the workspaces it prepares, so the run environment only decides where the runner executes. For these workspaces, a changed environment configuration is a refresh, not a replacement: Paperclip records the new workspace fingerprint once and reports the drift in that run only. Other replacement-class changes, such as the repository or base ref, keep the replacement decision.
+A workspace-provider plugin owns the files of the workspaces it prepares, so the run environment only decides where the runner executes. For these workspaces, a changed environment configuration is a refresh, not a replacement: Paperclip records the new workspace fingerprint once and reports the drift in that run only. Other replacement-class changes, such as the repository or base ref, keep the replacement decision. Across all environment drivers, the workspace-freshness environment category excludes run-scoped lifecycle fields (`runnerLifecycleMode`, `runnerIdleTimeoutMs`, `reuseLease`, `archiveOnRelease`, `streamRunLogs`, `timeoutMs`), `selectionSource`, and `configRevisionAt` (`environments.updatedAt` touches) so unchanged warm continuation turns reuse the recorded workspace fingerprint without writing a freshness replacement operation.
 
 The saved-session fingerprint covers only inputs that can change what the provider thread saw or may do, or what the native session digest compares before a follow-up turn attaches to its warm Runner. It leaves out the agent config revision row itself (its id and time), agent identity and display fields that tools read live, turn timeouts, the legacy kill grace, permission keys of a provider that is not selected, wake scheduling (`runtimeConfig.heartbeat`), the environment row's update time and selection source, and the environment's release, log-streaming, and RPC-timeout settings. Lifecycle inputs stay in: the lifecycle mode, the agent and environment warm idle windows, and the environment's lease reuse, because they become `session.lifecyclePolicy`, and a kept session with a different policy cannot attach to its warm Runner. `server/src/services/heartbeat/session-fingerprint-inputs.ts` classifies every input with the reason. Its tests fail when an agent revision field, a runner config schema field, a provider permission key, or an environment config key appears without a classification, when a new field reaches a hashed category, or when an excluded runner key reaches the native execution input. An unknown adapter or runtime config key is hashed. A session saved with the previous fingerprint composition is accepted once for the same inputs, so an upgrade does not discard saved sessions.
 
@@ -168,6 +168,20 @@ expression and skip impossible UTC dates before localized formatting.
 Keep relevant heartbeat extractions and their focused tests in `server/src/services/heartbeat/`.
 Follow [Heartbeat execution boundaries](../rules/heartbeat-execution-boundaries.mdc)
 for state lifetime, admission, recovery ownership, cleanup ordering, and verification.
+
+Warm-attempt pre-environment prefetching is split across
+`server/src/services/heartbeat/claimed-run-prefetch.ts`,
+`server/src/services/heartbeat/warm-attempt-sidecar.ts`,
+`server/src/services/heartbeat/warm-attempt-preload.ts`, and
+`server/src/services/heartbeat/warm-attempt-preload-builders.ts`. On claimed runs,
+Wave 1 overlaps the initial run/issue/session/environment/wake-comment reads with
+a single sidecar SQL query (`loadWarmAttemptWave1Sidecar`) and early
+`WarmTurnPrepareCache` fingerprint prefetching; Wave 2 (`executeWarmAttemptWave2`)
+overlaps single-CTE conversation/checkout activation, single-CTE run-identity
+initialization, prewarmed advisory lock acquisition for verified active
+issue-owned projectless workspaces, bound workspace and project reads, and
+retained-row authorization decisions while preserving fail-closed fallback to
+sequential queries on retries, resets, and operator overrides.
 
 Runtime-service coordination is in `server/src/services/heartbeat/runtime-services.ts`.
 It validates service intents, starts configured services, records adapter-managed

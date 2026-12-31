@@ -15,6 +15,7 @@ import { forbidden } from "../../../errors.js";
 import { resolveGitHubWakeAuthority, isGitHubAutomaticDelivery } from "../github/wake-authority.js";
 import { assertSlackWakeMention } from "../slack/wake-authority.js";
 import { assertTeamsWakeMention } from "../microsoft-teams/wake-authority.js";
+import { assertDiscordWakeMention } from "../discord/wake-authority.js";
 import { githubTaskRetryRuntimeFence, githubTaskRetryDestinationMatches, createGitHubTaskRetryBatchAuthority, type TaskRetryWakeAuthority } from "../github/task-retry-authorization.js";
 import type { createChatInboundAuthority } from "./authorization.js";
 import type { createChatMessageLifecycle } from "./lifecycle.js";
@@ -389,6 +390,7 @@ export function createInboundWakeAuthority(db: Db, options: WakeAuthorityOptions
     const current = await authorizeInboundWakeup(tx, action);
     if (current.endpoint.provider === "slack") assertSlackWakeMention(current.endpoint, current.conversation, current.delivery);
     if (current.endpoint.provider === "microsoft-teams") assertTeamsWakeMention(current.endpoint, current.conversation, current.delivery);
+    if (current.endpoint.provider === "discord") assertDiscordWakeMention(current.endpoint, current.conversation, current.delivery);
     return current;
   }
 

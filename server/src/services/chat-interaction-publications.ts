@@ -1,9 +1,7 @@
 import { notifyChatContinuationWork } from "./chat-continuation-notifications.js";
 import { chatInteractionForm } from "./chat-interaction-forms.js";
-import {
-  planTeamsInteractionCardFallback,
-  teamsInteractionRequiresBoard,
-} from "./chat-channels/microsoft-teams/cards.js";
+import { DISCORD_MAX_SELECT_OPTIONS, buildDiscordCardControlActionRows, discordInteractionRequiresBoard, planDiscordInteractionCardFallback } from "./chat-channels/discord/cards.js";
+import { planTeamsInteractionCardFallback, teamsInteractionRequiresBoard } from "./chat-channels/microsoft-teams/cards.js";
 import { slackInteractionRequiresBoard } from "./chat-channels/slack/cards.js";
 import {
   planTelegramInteractionPublication,
@@ -328,32 +326,16 @@ export async function enqueueIssueInteractionChatPublications(
     if (interaction.kind === "propose_automation") continue;
     // Dashboard changes are applied in Paperclip only, by someone who may edit that person's responsibilities.
     if (interaction.kind === "propose_dashboard_changes") continue;
-    if (
-      endpoint.provider !== "slack" &&
-      endpoint.provider !== "telegram" &&
-      endpoint.provider !== "microsoft-teams" &&
-      endpoint.provider !== "imessage-photon" &&
-      interaction.kind !== "ask_user_questions" &&
-      interaction.kind !== "request_confirmation"
-    ) continue;
-    const isRichActionProvider =
-      endpoint.provider === "slack" ||
-      endpoint.provider === "telegram" ||
-      endpoint.provider === "microsoft-teams";
+    const isRichActionProvider = endpoint.provider === "slack" || endpoint.provider === "discord" || endpoint.provider === "telegram" || endpoint.provider === "microsoft-teams";
+    if (!isRichActionProvider && endpoint.provider !== "imessage-photon" && interaction.kind !== "ask_user_questions" && interaction.kind !== "request_confirmation") continue;
     let connectionDecline = isRichActionProvider && endpoint.capabilities.actions && interaction.kind === "connection_intent" ? interaction : null;
     let suggestions = isRichActionProvider && endpoint.capabilities.actions ? nativeChatSuggestions(interaction) : null;
     const suggestedOptions = suggestions?.payload.tasks.filter(task => !task.hiddenInPreview).map(task => ({ actionId: createChatQuestionOptionActionToken(), option: { id: task.clientKey, label: task.title, description: task.description } })) ?? [];
     let checklist = isRichActionProvider && endpoint.capabilities.actions ? nativeChatCheckbox(interaction) : null;
     const checklistOptions = checklist?.payload.options.map(option => ({ actionId: createChatQuestionOptionActionToken(), option })) ?? [];
-    const customQuestion =
-      interaction.kind === "ask_user_questions" &&
-      (((endpoint.provider === "slack" || endpoint.provider === "microsoft-teams") &&
-        endpoint.capabilities.modals === true) ||
-        (endpoint.provider === "telegram" && endpoint.capabilities.actions === true))
-        ? nativeChatCustomQuestion(interaction, {
-            allowLegacyAllowOther: endpoint.provider === "microsoft-teams",
-          })
-        : null;
+    const customQuestion = interaction.kind === "ask_user_questions" && (((endpoint.provider === "slack" || endpoint.provider === "discord" || endpoint.provider === "microsoft-teams") && endpoint.capabilities.modals === true) || (endpoint.provider === "telegram" && endpoint.capabilities.actions === true))
+      ? nativeChatCustomQuestion(interaction, { allowLegacyAllowOther: endpoint.provider === "microsoft-teams" || endpoint.provider === "discord" })
+      : null;
     const multipleQuestion = isRichActionProvider && interaction.kind === "ask_user_questions" ? nativeChatMultiQuestion(interaction) : null;
     const telegramPlan =
       endpoint.provider === "telegram"
@@ -367,14 +349,15 @@ export async function enqueueIssueInteractionChatPublications(
     const question = interaction.kind === "ask_user_questions"
       ? multipleQuestion ?? customQuestion ?? nativeChatQuestion(interaction, isRichActionProvider ? 100 : MAX_NATIVE_QUESTION_OPTIONS) : null;
     const inlineSelection =
-      ((endpoint.provider === "slack" || endpoint.provider === "microsoft-teams") &&
-        Boolean(question && (multipleQuestion !== null || question.options.length > 5))) ||
+      ((endpoint.provider === "slack" || endpoint.provider === "microsoft-teams") && Boolean(question && (multipleQuestion !== null || question.options.length > 5))) ||
+      (endpoint.provider === "discord" && Boolean(question && (multipleQuestion !== null || question.options.length > (customQuestion !== null ? 4 : 5)))) ||
       (telegramPlan !== null && Boolean(question && (multipleQuestion !== null || question.options.length > telegramPlan.inlineSelectionThreshold)));
     const multipleActionId = multipleQuestion ? createChatQuestionOptionActionToken() : null;
     const presentation = chatInteractionPresentation(interaction, { compactChoices: endpoint.provider !== "telegram" && Boolean(inlineSelection || checklist || suggestedOptions.length > 1), nativeCustomAnswer: Boolean(customQuestion) });
     const presentationBody = telegramPlan ? telegramPlan.formatBody(presentation.body) : presentation.body;
     const requiresBoard =
       (endpoint.provider === "slack" && slackInteractionRequiresBoard(presentationBody)) ||
+      (endpoint.provider === "discord" && discordInteractionRequiresBoard(presentationBody)) ||
       (endpoint.provider === "microsoft-teams" && teamsInteractionRequiresBoard(presentationBody));
     if (requiresBoard) {
       connectionDecline = null;
@@ -409,29 +392,14 @@ export async function enqueueIssueInteractionChatPublications(
           option,
         }))
       : [];
-    const confirmation =
-      !requiresBoard &&
-      (endpoint.provider === "telegram" ||
-        endpoint.provider === "slack" ||
-        endpoint.provider === "microsoft-teams") &&
-      endpoint.capabilities.actions === true
-        ? nativeChatConfirmation(interaction) ?? checklist
-        : null;
+    const confirmation = !requiresBoard && isRichActionProvider && endpoint.capabilities.actions === true ? nativeChatConfirmation(interaction) ?? checklist : null;
     const confirmationActionTokens = confirmation || suggestions || connectionDecline
-      ? (connectionDecline ? ["reject"] as const : ["accept", "reject"] as const).map((decision) => ({
-          actionId: createChatConfirmationActionToken(),
-          decision,
-        }))
+      ? (connectionDecline ? ["reject"] as const : ["accept", "reject"] as const).map((decision) => ({ actionId: createChatConfirmationActionToken(), decision }))
       : [];
-    const selectionOptionCount = suggestions && suggestedOptions.length > 1
-      ? suggestedOptions.length
-      : checklist
-        ? checklistOptions.length
-        : inlineSelection && supportsCallbacks
-          ? questionActionTokens.length
-          : 0;
-    const telegramPaginationTokens =
-      telegramPlan?.planPaginationTokens(selectionOptionCount) ?? null;
+    const selectionOptionCount = suggestions && suggestedOptions.length > 1 ? suggestedOptions.length : checklist ? checklistOptions.length : inlineSelection && supportsCallbacks ? questionActionTokens.length : 0;
+    const telegramPaginationTokens = telegramPlan?.planPaginationTokens(selectionOptionCount) ?? null;
+    const discordPaginationTokens = endpoint.provider === "discord" && selectionOptionCount > DISCORD_MAX_SELECT_OPTIONS ? { prevActionId: createChatQuestionOptionActionToken(), nextActionId: createChatQuestionOptionActionToken() } : null;
+    const paginationTokens = telegramPaginationTokens ?? discordPaginationTokens;
     telegramPlan?.assertActionDataLimits([
       ...questionActionTokens.map((item) => item.actionId),
       ...confirmationActionTokens.map((item) => item.actionId),
@@ -502,14 +470,14 @@ export async function enqueueIssueInteractionChatPublications(
       ? {
           actionId: confirmationActionTokens.find(item => item.decision === "accept")!.actionId,
           label: "Select tasks to create", multiple: true, submitLabel: "Create selected",
-          ...(telegramPaginationTokens ?? {}),
+          ...(paginationTokens ?? {}),
           options: suggestedOptions.map(({ actionId, option }) => ({ actionId, label: option.label, ...(option.description ? { description: option.description } : {}) })),
         }
       : checklist
         ? {
             actionId: confirmationActionTokens.find(item => item.decision === "accept")!.actionId,
             label: "Select checks", multiple: true, submitLabel: checklist.payload.acceptLabel ?? "Save checks",
-            ...(telegramPaginationTokens ?? {}),
+            ...(paginationTokens ?? {}),
             options: checklistOptions.map(({ actionId, option }) => ({ actionId, label: option.label,
               ...(option.description ? { description: option.description } : {}),
               selected: checklist.payload.defaultSelectedOptionIds?.includes(option.id) ?? false })),
@@ -519,7 +487,7 @@ export async function enqueueIssueInteractionChatPublications(
               actionId: multipleActionId ?? `pcs:${interaction.id}`,
               label: multipleQuestion ? "Choose one or more" : "Choose an answer",
               ...(multipleQuestion ? { multiple: true, submitLabel: "Submit answer" } : {}),
-              ...(telegramPaginationTokens ?? {}),
+              ...(paginationTokens ?? {}),
               options: questionActionTokens.map(({ actionId, option }) => ({ actionId,
                 label: option.label + (interaction.kind === "ask_user_questions" && interaction.payload.questionSet?.questions.find(item => item.id === question.id)?.options?.find(item => item.id === option.id)?.recommended ? " (recommended)" : ""),
                 ...(option.description ? { description: option.description } : {}) })),
@@ -528,13 +496,15 @@ export async function enqueueIssueInteractionChatPublications(
     const cardTitle = interaction.kind === "ask_user_questions" && (question ?? telegramPlan?.textQuestion)
       ? (question ?? telegramPlan?.textQuestion)!.prompt
       : presentation.title;
-    const teamsPlan = endpoint.provider === "microsoft-teams"
+    const providerCardPlan = endpoint.provider === "microsoft-teams"
       ? planTeamsInteractionCardFallback({ interaction, requiresBoard, taskUrl, title: cardTitle, body: presentationBody, actions, selection: selectionPayload })
-      : null;
-    const teamsCardExceedsBudget = teamsPlan?.exceedsBudget ?? false;
-    const effectiveBody = teamsPlan ? teamsPlan.body : presentationBody;
-    const effectiveActions = teamsPlan ? teamsPlan.actions : actions;
-    const effectiveSelection = teamsPlan ? teamsPlan.selection : selectionPayload;
+      : endpoint.provider === "discord"
+        ? planDiscordInteractionCardFallback({ interaction, requiresBoard, taskUrl, title: cardTitle, body: presentationBody, actions, selection: selectionPayload })
+        : null;
+    const cardExceedsBudget = providerCardPlan?.exceedsBudget ?? false;
+    const effectiveBody = providerCardPlan ? providerCardPlan.body : presentationBody;
+    const effectiveActions = providerCardPlan ? providerCardPlan.actions : actions;
+    const effectiveSelection = providerCardPlan ? providerCardPlan.selection : selectionPayload;
     const text = [presentation.title, effectiveBody, taskUrl ? `Open the task in Paperclip to respond: ${taskUrl}` : "Open the task in Paperclip to respond."].join("\n\n");
     const payload = projectSafeChatPublication({
       classification: "external",
@@ -574,7 +544,7 @@ export async function enqueueIssueInteractionChatPublications(
           kind: "photon_interaction", providerActionId: `photon:${reference}`,
           payload: { version: 1, reference, interactionId: interaction.id, publicationId: publication.id, sessionGeneration: conversation.sessionGeneration,
             expiresAt: new Date(publication.createdAt.getTime() + CHAT_QUESTION_ACTION_TOKEN_TTL_MS).toISOString() }, status: "issued" });
-      } else if (publication && formDraft && !teamsCardExceedsBudget) {
+      } else if (publication && formDraft && !cardExceedsBudget) {
         await tx.insert(chatActions).values(
           chatQuestionFormActionRecords(formDraft, {
             companyId: interaction.companyId,
@@ -584,7 +554,7 @@ export async function enqueueIssueInteractionChatPublications(
           }),
         );
       }
-      if (publication && supportsCallbacks && !teamsCardExceedsBudget && multipleQuestion && multipleActionId) {
+      if (publication && supportsCallbacks && !cardExceedsBudget && multipleQuestion && multipleActionId) {
         await tx.insert(chatActions).values({
           companyId: interaction.companyId, endpointId: endpoint.id, conversationId: conversation.id,
           kind: "question_answer", providerActionId: multipleActionId, status: "issued",
@@ -592,7 +562,7 @@ export async function enqueueIssueInteractionChatPublications(
             selectionOptions: questionActionTokens.map(({ actionId, option }) => ({ value: actionId, optionId: option.id })),
             expiresAt: new Date(publication.createdAt.getTime() + CHAT_QUESTION_ACTION_TOKEN_TTL_MS).toISOString() },
         });
-      } else if (publication && !teamsCardExceedsBudget && question && questionActionTokens.length > 0) {
+      } else if (publication && !cardExceedsBudget && question && questionActionTokens.length > 0) {
         const expiresAt = new Date(
           publication.createdAt.getTime() + CHAT_QUESTION_ACTION_TOKEN_TTL_MS,
         ).toISOString();
@@ -616,7 +586,7 @@ export async function enqueueIssueInteractionChatPublications(
         );
       } else if (
         publication &&
-        !teamsCardExceedsBudget &&
+        !cardExceedsBudget &&
         (confirmation || suggestions || connectionDecline) &&
         confirmationActionTokens.length > 0
       ) {
@@ -642,6 +612,15 @@ export async function enqueueIssueInteractionChatPublications(
             status: "issued",
           })),
         );
+      }
+      if (publication && endpoint.provider === "discord" && !cardExceedsBudget) {
+        const discordControlRows = buildDiscordCardControlActionRows({
+          companyId: interaction.companyId, endpointId: endpoint.id, conversationId: conversation.id,
+          publicationId: publication.id, interactionId: interaction.id,
+          expiresAt: new Date(publication.createdAt.getTime() + CHAT_QUESTION_ACTION_TOKEN_TTL_MS).toISOString(),
+          paginationTokens: discordPaginationTokens, selection: effectiveSelection,
+        });
+        if (discordControlRows.length > 0) await tx.insert(chatActions).values(discordControlRows);
       }
       if (publication && telegramPlan) {
         const expiresAt = new Date(
@@ -728,6 +707,7 @@ export async function enqueueTerminalIssueInteractionChatPublications(
           "question_form_open",
           "question_form_submit",
           "confirmation_response",
+          "discord_card_control",
           "telegram_card_control",
           "telegram_reply_question",
           "telegram_reply_prompt",
@@ -962,6 +942,7 @@ export async function cancelPendingIssueInteractionChatPublications(
           "question_form_submit",
           "confirmation_response",
           "photon_interaction",
+          "discord_card_control",
           "telegram_card_control",
           "telegram_reply_question",
           "telegram_reply_prompt",
