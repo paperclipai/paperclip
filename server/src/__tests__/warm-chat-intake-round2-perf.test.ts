@@ -10,6 +10,7 @@ import {
   companies,
   companyMemberships,
   createDb,
+  dotAgentBindings,
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
   heartbeatRuns,
   issueComments,
@@ -621,6 +622,51 @@ describe.skipIf(!supported)("Round 2 warm board-chat single-statement intake and
     } finally {
       await heartbeatService(db, hbOpts).drainActiveRunExecutions();
     }
+  });
+
+  it("leaves bound agent chats to transactional admission and deduplicates a retry while pairing", async () => {
+    const { db, readCombinedMeter } = harness;
+    const bindingId = randomUUID();
+    const { companyId, agentId, chatIssueId, userId } = await seedWarmConversation({
+      adapterConfig: { provider: "grok_bot", externalBindingId: bindingId },
+    });
+    const start = vi.fn(async () => "stop_before_prepare" as const);
+    const hbOpts = {
+      runtimeEnv: { PAPERCLIP_IN_WORKTREE: "false" },
+      onExecuteRunAttemptStart: start,
+    };
+    const hb = heartbeatService(db, hbOpts);
+    const preflight = () => hb.readWarmBoardChatPreflight({
+      issueId: chatIssueId,
+      userId,
+      checkInstanceAdmin: false,
+    });
+    expect(await preflight()).not.toBeNull();
+    await db.insert(dotAgentBindings).values({
+      id: bindingId,
+      companyId,
+      agentId,
+      operatorId: userId,
+      providerKind: "grok_bot",
+      status: "pairing",
+    });
+    const before = readCombinedMeter();
+    const candidate = await preflight();
+    const after = readCombinedMeter();
+
+    const app = createBoardApp(db, companyId, userId, hbOpts);
+    const message = { body: "Follow-up while pairing", clientRequestId: randomUUID() };
+    const send = () => request(app).post(`/api/issues/${chatIssueId}/comments`).send(message).expect(201);
+    const first = await send();
+    const retry = await send();
+    await hb.drainActiveRunExecutions();
+    expect(retry.body.id).toBe(first.body.id);
+    expect(start).not.toHaveBeenCalled();
+    const runs = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.issueId, chatIssueId)));
+    expect(runs).toEqual([{ status: "queued" }]);
+    expect(after.waits - before.waits).toBe(1);
+    expect(candidate).toBeNull();
   });
 
   it("rejects warm CTE direct-claim and falls back when a running external-agent run exists even if maxConcurrentRuns > 1", async () => {
