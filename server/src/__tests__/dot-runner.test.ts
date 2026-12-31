@@ -2345,17 +2345,20 @@ describe("durable Dot Runner integration", () => {
   // webhook receiver, which can lose responses and replay an authenticated ACK.
 
   it.each([
-    ["openai_dot", "targeted"], ["openai_dot", "paged"], ["claude_duet", "paged"],
-  ] as const)("returns one %s chat reply after corrections on both sides of acceptance (%s)", async (provider, delivery) => {
+    ["openai_dot", "targeted", "paperclip"], ["openai_dot", "paged", "paperclip"],
+    ["openai_dot", "paged", "after_reset"],
+    ["claude_duet", "paged", "paperclip"], ["claude_duet", "paged", "after_reset"],
+  ] as const)("returns one %s chat reply after corrections on both sides of acceptance (%s, %s)", async (provider, delivery, origin) => {
     const prefix = provider === "claude_duet" ? "paperclip_duet" : "paperclip_dot";
     const acceptId = randomUUID();
     const { f, heartbeat, issueId, assignment, assignmentId, call, work, close, status, recordTiming } =
-      await startExternalChatAssignment(provider, "What is ten plus one?", "paperclip", acceptId, false, false, 25_000);
+      await startExternalChatAssignment(provider, "What is ten plus one?", origin, acceptId, false, false, 25_000);
     const { db } = f;
     const service = issueService(db);
     const send = async (body: string) => {
       const issue = (await service.getById(issueId))!;
       const comment = await service.addComment(issueId, body, { userId: f.userId }, { clientRequestId: randomUUID() });
+      if (origin === "after_reset") expect(comment.conversationSessionGeneration).toBeNull();
       await deliverConversationComments(db, issue, heartbeat.wakeup);
       return comment;
     };
@@ -2415,7 +2418,8 @@ describe("durable Dot Runner integration", () => {
       await heartbeat.waitForRunExecutionDrain(assignment.runId, { timeoutMs: 8_000 });
       expect(await status(reportId)).toMatchObject({ status: "completed", result: reported.result });
       await deliverConversationComments(db, (await service.getById(issueId))!, heartbeat.wakeup);
-      expect(await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.agentId, f.agent.id))).toEqual([{ status: "succeeded" }]);
+      const runs = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.agentId, f.agent.id));
+      expect(runs).toEqual(Array(origin === "after_reset" ? 2 : 1).fill({ status: "succeeded" }));
       expect(await db.select({ body: issueComments.body }).from(issueComments)
         .where(and(eq(issueComments.issueId, issueId), eq(issueComments.authorAgentId, f.agent.id)))).toEqual([{ body: "Thirteen." }]);
       recordTiming();
