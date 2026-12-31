@@ -7,24 +7,29 @@ import { ApiError } from "@/api/client";
 import { describeError } from "@/api/errors";
 import { issuesApi } from "@/api/issues";
 import { DocumentDiffModal } from "@/components/DocumentDiffModal";
-import { DocumentModePicker } from "@/components/DocumentModePicker";
 import {
   DocumentHistoricalPreviewBanner,
   DocumentRevisionPicker,
   type DocumentRevisionActorMaps,
 } from "@/components/DocumentRevisionControls";
-import { DocumentAnnotationsCountChip, IssueDocumentAnnotations } from "@/components/IssueDocumentAnnotations";
+import { IssueDocumentAnnotations } from "@/components/IssueDocumentAnnotations";
+import { IssueDocumentEditor } from "@/components/IssueDocumentEditor";
+import type { DocumentEditorMode } from "@/components/document-editor/review/types";
+import type { MentionOption } from "@/components/LazyMarkdownEditor";
 import { DocumentMarkdownBody } from "@/components/DocumentMarkdownBody";
-import { LazyMarkdownEditor, loadMarkdownEditor } from "@/components/LazyMarkdownEditor";
+import { useCopyToast } from "@/lib/use-copy-action";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
 import { TaskPanelPeekContext } from "@/context/TaskPanelPeekContext";
 import { deriveDocumentRevisionState } from "@/lib/document-revisions";
-import { documentDisplayTitle } from "@/lib/issue-artifacts";
+import { buildDocumentAnnotationHash } from "@/lib/document-annotation-hash";
+import { documentDisplayTitle, isGeneralTaskDocumentKey } from "@/lib/issue-artifacts";
 import { createIssueDetailPath } from "@/lib/issueDetailBreadcrumb";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link, useLocation } from "@/lib/router";
 import { uiStyle } from "@/lib/ui-refresh";
+import { cn } from "@/lib/utils";
+import { DocumentDialogs, DocumentMenuItems, useDocumentActions } from "./TaskDocumentActions";
 import { useDocumentTabEditor } from "./useDocumentTabEditor";
 
 type HeadingNode = { type: string; value?: string; children?: HeadingNode[] };
@@ -89,6 +94,11 @@ export function TaskDocumentPanel({
   isolateUrl = false,
   locationHash: locationHashOverride,
   annotationLinkPathname,
+  mentions,
+  documents,
+  onOpenDocument,
+  onDocumentDeleted,
+  defaultMode,
 }: {
   companyId?: string;
   issueId: string;
@@ -106,6 +116,11 @@ export function TaskDocumentPanel({
   locationHash?: string;
   /** Owning task route pathname for copying annotation links when embedded in a right panel. */
   annotationLinkPathname?: string;
+  mentions?: MentionOption[];
+  documents?: readonly Pick<IssueDocument, "key" | "title">[];
+  onOpenDocument?: (document: Pick<IssueDocument, "key" | "title">) => void;
+  onDocumentDeleted?: (documentKey: string) => void;
+  defaultMode?: DocumentEditorMode;
 }) {
   const location = useLocation();
   const queryClient = useQueryClient();
@@ -263,11 +278,22 @@ export function TaskDocumentPanel({
     issueId,
     documentKey,
     documentIssueId,
-    revisionId,
-    revisionNumber,
     currentDoc,
     isHistoricalPreview,
+    defaultMode,
   });
+  const siblingDocuments = (documents ?? []).filter(
+    ({ key }) => key === "plan" || key === documentKey || isGeneralTaskDocumentKey(key),
+  );
+  const actions = useDocumentActions({
+    issueId,
+    document: currentDoc,
+    editor,
+    onOpenDocument,
+    onDocumentDeleted,
+    getNextDocument: () => siblingDocuments.find(({ key }) => key !== documentKey),
+  });
+  const copyToClipboard = useCopyToast();
 
   const effectiveRevisionId = selectedHistoricalRevision?.id
     ?? (selection.mode === "initial" && revisionId && pinnedRevisionQuery.data ? pinnedRevisionQuery.data.id : undefined);
@@ -370,107 +396,76 @@ export function TaskDocumentPanel({
 
   const displayedRevisionNumber = displayedDocument.latestRevisionNumber ?? 1;
   const canRestore = (!documentIssueId || documentIssueId === currentIssueId) && !currentDoc.lockedAt;
-  const canEdit = !isHistoricalPreview && !currentDoc.lockedAt;
-  const editDisabledReason = isHistoricalPreview
-    ? "Return to latest revision to edit"
-    : currentDoc.lockedAt
-      ? "Document is locked"
-      : null;
+  const isOwnDocument = !documentIssueId || documentIssueId === currentIssueId;
+  const hash = locationHashOverride ?? (isolateUrl ? "" : location.hash);
+  const linkPathname = annotationLinkPathname ?? location.pathname;
+  const tabs = onOpenDocument && isOwnDocument
+    ? [
+      ...siblingDocuments,
+      ...(siblingDocuments.some(({ key }) => key === documentKey) ? [] : [currentDoc]),
+    ].map((document) => ({
+      key: document.key,
+      title: document.key === documentKey ? documentDisplayTitle(currentDoc) : documentDisplayTitle(document),
+    }))
+    : undefined;
+  const revisionPicker = (
+    <DocumentRevisionPicker
+      currentDocument={currentDoc}
+      revisions={revisionsQuery.data ?? []}
+      loading={revisionsQuery.isFetching}
+      error={revisionsQuery.error}
+      onRetry={() => void revisionsQuery.refetch()}
+      open={revisionMenuOpen}
+      onOpenChange={setRevisionMenuOpen}
+      displayedRevisionNumber={displayedRevisionNumber}
+      selectedRevisionId={selectedHistoricalRevision?.id ?? null}
+      historicalPreview={isHistoricalPreview}
+      onSelectRevision={(revision, isCurrentRevision) => {
+        setRestoreError(null);
+        if (isCurrentRevision) {
+          setSelection({ mode: "latest" });
+          return;
+        }
+        void editor.flush().then(() => setSelection({ mode: "revision", revisionId: revision.id }));
+      }}
+      onOpenDiff={() => setDiffModalOpen(true)}
+      agentMap={agentMap}
+      userProfileMap={userProfileMap}
+    />
+  );
+  const saveLabel = editor.conflictDoc
+    ? "Conflict"
+    : editor.saveError
+      ? "Not saved"
+      : editor.isDirty || editor.saveStatus === "saving"
+        ? "Saving…"
+        : editor.saveStatus === "saved"
+          ? "Saved"
+          : null;
 
   return (
     <article
-      ref={editor.articleRef}
-      className="space-y-4"
+      className={isHistoricalPreview ? "space-y-4" : "space-y-2"}
       data-document-mode={editor.mode}
       onKeyDown={(event) => {
-        if (editor.mode === "editing" && (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
+        if (!isHistoricalPreview && (event.metaKey || event.ctrlKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === "s") {
           event.preventDefault();
           void editor.saveDraft();
         }
       }}
     >
-      <header className="space-y-1">
-        {!hasMatchingHeading ? <h2 className="text-lg font-semibold">{title}</h2> : null}
-        <div className="flex min-h-6 flex-wrap items-center gap-1 text-xs text-muted-foreground">
-          <DocumentRevisionPicker
-            currentDocument={currentDoc}
-            revisions={revisionsQuery.data ?? []}
-            loading={revisionsQuery.isFetching}
-            error={revisionsQuery.error}
-            onRetry={() => void revisionsQuery.refetch()}
-            open={revisionMenuOpen}
-            onOpenChange={setRevisionMenuOpen}
-            displayedRevisionNumber={displayedRevisionNumber}
-            selectedRevisionId={selectedHistoricalRevision?.id ?? null}
-            historicalPreview={isHistoricalPreview}
-            onSelectRevision={(revision, isCurrentRevision) => {
-              setRestoreError(null);
-              if (isCurrentRevision) {
-                setSelection({ mode: "latest" });
-              } else {
-                void editor.exitEditingMode(() => {
-                  setSelection({ mode: "revision", revisionId: revision.id });
-                });
-              }
-            }}
-            onOpenDiff={() => setDiffModalOpen(true)}
-            agentMap={agentMap}
-            userProfileMap={userProfileMap}
-          />
-          <span aria-hidden>·</span>
-          <span>{`Updated ${new Date(displayedDocument.updatedAt).toLocaleString()}`}</span>
-          {!isHistoricalPreview ? (
-            <DocumentAnnotationsCountChip
-              issueId={issueId}
-              docKey={displayedDocument.key}
-              panelOpen={annotationPanelOpen}
-              onToggle={() => setAnnotationPanelOpen((open) => !open)}
-            />
-          ) : revisionId && selection.mode === "initial" ? (
-            <span>· Earlier revision</span>
-          ) : null}
-          <div className="ml-auto flex items-center gap-1.5">
-            {editor.mode === "editing" ? (
-              editor.saveStatus === "saving" ? (
-                <span data-testid="document-save-status" className="text-xs text-muted-foreground">
-                  Saving…
-                </span>
-              ) : editor.conflictDoc ? (
-                <span
-                  data-testid="document-save-status"
-                  className={uiStyle("text-xs text-amber-700 dark:text-amber-300", "text-xs text-warning")}
-                >
-                  Conflict
-                </span>
-              ) : editor.isDirty ? (
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  data-testid="document-save-button"
-                  className="h-6 px-2 py-0 text-xs"
-                  onClick={() => void editor.saveDraft()}
-                >
-                  Save
-                </Button>
-              ) : editor.saveStatus === "saved" ? (
-                <span data-testid="document-save-status" className="text-xs text-muted-foreground">
-                  Saved
-                </span>
-              ) : null
-            ) : null}
-            <DocumentModePicker
-              mode={editor.mode}
-              onModeChange={(nextMode) => void editor.handleModeChange(nextMode)}
-              canEdit={canEdit}
-              editDisabledReason={editDisabledReason}
-              disabled={editor.isSaving}
-              onPreloadEditor={() => void loadMarkdownEditor()}
-            />
+      {isHistoricalPreview ? (
+        <header className="space-y-1">
+          {!hasMatchingHeading ? <h2 className="text-lg font-semibold">{title}</h2> : null}
+          <div className="flex min-h-6 flex-wrap items-center gap-1 text-xs text-muted-foreground">
+            {revisionPicker}
+            <span aria-hidden>·</span>
+            <span>{`Updated ${new Date(displayedDocument.updatedAt).toLocaleString()}`}</span>
+            {revisionId && selection.mode === "initial" ? <span>· Earlier revision</span> : null}
           </div>
-        </div>
-      </header>
-      {editor.conflictDoc && editor.mode === "editing" ? (
+        </header>
+      ) : null}
+      {editor.conflictDoc && !isHistoricalPreview ? (
         <div
           data-testid="document-edit-conflict-banner"
           className={`rounded-md border px-3 py-3 ${uiStyle(
@@ -508,7 +503,7 @@ export function TaskDocumentPanel({
           </div>
         </div>
       ) : null}
-      {editor.saveError && editor.mode === "editing" ? (
+      {editor.saveError && !isHistoricalPreview ? (
         <div
           data-testid="document-edit-error-banner"
           role="alert"
@@ -548,63 +543,99 @@ export function TaskDocumentPanel({
           restoreError={restoreError}
         />
       ) : null}
-      <div
-        ref={editor.bodyContainerRef}
-        style={editor.preservedBodyMinHeight ? { minHeight: editor.preservedBodyMinHeight } : undefined}
-      >
-        {editor.mode === "editing" && !isHistoricalPreview ? (
-          <IssueDocumentAnnotations
-            issueId={issueId}
-            doc={displayedDocument}
-            bodyMarkdown={editor.draftBody}
-            draftDirty={editor.isDirty || editor.saveStatus === "saving"}
-            draftConflicted={Boolean(editor.conflictDoc)}
-            historicalPreview={false}
-            locationHash={locationHashOverride ?? (isolateUrl ? "" : location.hash)}
-            annotationLinkPathname={annotationLinkPathname}
-            panelOpen={annotationPanelOpen}
-            onPanelOpenChange={setAnnotationPanelOpen}
-            panelPlacement="popover"
+      {!isHistoricalPreview ? (
+        <IssueDocumentEditor
+          key={`${issueId}:${documentKey}`}
+          issueId={issueId}
+          document={currentDoc}
+          getDocument={editor.getDocument}
+          value={editor.draftBody}
+          onChange={editor.updateDraftBody}
+          mode={editor.mode}
+          readOnly={!editor.canEdit}
+          layout="page"
+          ariaLabel={`Edit ${title}`}
+          onFlush={editor.flush}
+          acceptSuggestions={editor.acceptSuggestions}
+          mentions={mentions}
+          agentMap={agentMap}
+          userProfileMap={userProfileMap}
+          locationHash={hash}
+          linkPathname={linkPathname}
+          currentIssueId={currentIssueId}
+          isolateUrl={isolateUrl}
+          chrome={{
+            title,
+            tabs,
+            activeTab: documentKey,
+            onSelectTab: (key) => {
+              const next = documents?.find((document) => document.key === key);
+              if (next) void editor.flush().then(() => onOpenDocument?.(next));
+            },
+            onCreateTab: onOpenDocument && isOwnDocument ? actions.createDocument : undefined,
+            onModeChange: (mode) => void editor.changeMode(mode),
+            canEdit: editor.canEdit,
+            canSuggest: true,
+            editDisabledReason: currentDoc.lockedAt ? "Document is locked" : null,
+            status: (
+              <>
+                {saveLabel ? (
+                  <span
+                    data-testid="document-save-status"
+                    role="status"
+                    data-settled={editor.conflictDoc || editor.saveError ? undefined : ""}
+                    className={cn("document-save-status px-1 text-xs text-muted-foreground", (editor.conflictDoc || editor.saveError) && "text-warning")}
+                  >
+                    {saveLabel}
+                  </span>
+                ) : null}
+                {revisionPicker}
+              </>
+            ),
+            onCopyLink: () => void copyToClipboard(
+              `${window.location.origin}${linkPathname}${buildDocumentAnnotationHash({ documentKey, threadId: null, commentId: null })}`,
+              "Link copied",
+            ),
+            menuItems: (
+              <DocumentMenuItems
+                document={currentDoc}
+                actions={actions}
+                canDuplicate={Boolean(onOpenDocument && isOwnDocument)}
+                canDelete={isOwnDocument && documentKey !== "plan"}
+                onOpenHistory={() => setRevisionMenuOpen(true)}
+                onCompare={currentDoc.latestRevisionNumber > 1 ? () => setDiffModalOpen(true) : undefined}
+              />
+            ),
+          }}
+        />
+      ) : displayedDocument.body.trim() ? (
+        <IssueDocumentAnnotations
+          issueId={issueId}
+          doc={displayedDocument}
+          bodyMarkdown={displayedDocument.body}
+          draftDirty={false}
+          draftConflicted={false}
+          historicalPreview
+          locationHash={hash}
+          annotationLinkPathname={annotationLinkPathname}
+          panelOpen={annotationPanelOpen}
+          onPanelOpenChange={setAnnotationPanelOpen}
+          panelPlacement="popover"
+        >
+          <DocumentMarkdownBody
+            documentKey={displayedDocument.key}
+            revisionId={effectiveRevisionId}
+            documentIssueId={documentIssueId}
+            currentIssueId={currentIssueId}
+            isolateUrl={isolateUrl}
           >
-            <LazyMarkdownEditor
-              value={editor.draftBody}
-              onChange={editor.updateDraftBody}
-              ariaLabel={`Edit ${title}`}
-              placeholder="Write document markdown…"
-              bordered={false}
-              className="paperclip-document-editor bg-transparent"
-              contentClassName="paperclip-document-editor-content"
-              onSubmit={() => void editor.saveDraft()}
-            />
-          </IssueDocumentAnnotations>
-        ) : displayedDocument.body.trim() ? (
-          <IssueDocumentAnnotations
-            issueId={issueId}
-            doc={displayedDocument}
-            bodyMarkdown={displayedDocument.body}
-            draftDirty={false}
-            draftConflicted={false}
-            historicalPreview={isHistoricalPreview}
-            locationHash={locationHashOverride ?? (isolateUrl ? "" : location.hash)}
-            annotationLinkPathname={annotationLinkPathname}
-            panelOpen={annotationPanelOpen}
-            onPanelOpenChange={setAnnotationPanelOpen}
-            panelPlacement="popover"
-          >
-            <DocumentMarkdownBody
-              documentKey={displayedDocument.key}
-              revisionId={effectiveRevisionId}
-              documentIssueId={documentIssueId}
-              currentIssueId={currentIssueId}
-              isolateUrl={isolateUrl}
-            >
-              {displayedDocument.body}
-            </DocumentMarkdownBody>
-          </IssueDocumentAnnotations>
-        ) : (
-          <p className="text-sm text-muted-foreground">Document is empty.</p>
-        )}
-      </div>
+            {displayedDocument.body}
+          </DocumentMarkdownBody>
+        </IssueDocumentAnnotations>
+      ) : (
+        <p className="text-sm text-muted-foreground">Document is empty.</p>
+      )}
+      <DocumentDialogs document={currentDoc} actions={actions} />
       <DocumentDiffModal
         issueId={issueId}
         documentKey={currentDoc.key}

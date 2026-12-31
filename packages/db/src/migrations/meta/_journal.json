@@ -4229,6 +4229,13 @@
       "when": 1798730177905,
       "tag": "0605_bouncy_spiral",
       "breakpoints": true
+    },
+    {
+      "idx": 606,
+      "version": "7",
+      "when": 1798736038742,
+      "tag": "0606_faithful_sharon_ventura",
+      "breakpoints": true
     }
   ]
 }

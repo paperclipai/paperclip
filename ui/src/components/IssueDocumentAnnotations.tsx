@@ -22,6 +22,10 @@ import type { CompanyUserProfile } from "@/lib/company-members";
 // of floating over the viewport (PAP-504).
 const DESKTOP_ANNOTATION_PANEL_WIDTH = 360;
 
+function isPassageThread(thread: DocumentAnnotationThreadWithComments): boolean {
+  return (thread.kind ?? "comment") === "comment";
+}
+
 type AnnotationDocument = Pick<IssueDocument, "key" | "latestRevisionId" | "latestRevisionNumber">;
 
 export interface IssueDocumentAnnotationsProps {
@@ -115,7 +119,7 @@ export function IssueDocumentAnnotations({
     staleTime: 30_000,
     refetchOnWindowFocus: false,
   });
-  const allThreads = annotationsQuery.data ?? [];
+  const allThreads = useMemo(() => (annotationsQuery.data ?? []).filter(isPassageThread), [annotationsQuery.data]);
 
   // Resolve deep link `#document-<key>&thread=...&comment=...` once per change.
   useEffect(() => {
@@ -410,7 +414,7 @@ export function DocumentAnnotationsCountChip({
     staleTime: 30_000,
     refetchOnWindowFocus: false,
   });
-  const threads = annotationsQuery.data ?? [];
+  const threads = useMemo(() => (annotationsQuery.data ?? []).filter(isPassageThread), [annotationsQuery.data]);
   const openCount = useMemo(
     () => threads.filter((thread) => thread.status === "open" && thread.anchorState !== "orphaned").length,
     [threads],

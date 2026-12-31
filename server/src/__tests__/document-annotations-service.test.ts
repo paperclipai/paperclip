@@ -277,6 +277,106 @@ describeEmbeddedPostgres("documentAnnotationService", () => {
     expect(kept).toEqual([{ id: others.comments[0]!.id }]);
   });
 
+  const author = { actorType: "user" as const, actorId: "author", userId: "author" };
+  const reviewer = { actorType: "user" as const, actorId: "reviewer", userId: "reviewer" };
+
+  async function createSuggestion(original: string, replacement: string) {
+    const created = await createIssueWithDocument();
+    const { issueId, document } = created;
+    const base = { baseRevisionId: document.latestRevisionId!, baseRevisionNumber: document.latestRevisionNumber };
+    const thread = await annotations.createThread(issueId, "plan", {
+      ...base, kind: "suggestion", suggestion: { original, replacement },
+    }, author);
+    return { ...created, base, thread };
+  }
+
+  it("stores a suggestion without changing the document and lets only its author edit it", async () => {
+    const { issueId, thread } = await createSuggestion("selected", "chosen");
+
+    expect(thread).toMatchObject({
+      kind: "suggestion",
+      status: "open",
+      comments: [],
+      suggestion: { original: "selected", replacement: "chosen", prefix: "Alpha ", suffix: " text omega", start: 6 },
+    });
+    expect((await docs.getIssueDocumentByKey(issueId, "plan"))?.body).toBe("Alpha selected text omega");
+
+    const suggestion = { original: "selected text", replacement: "words" };
+    await expect(annotations.updateThread(issueId, "plan", thread.id, { suggestion }, reviewer))
+      .rejects.toMatchObject({ status: 403 });
+    await expect(annotations.updateThread(issueId, "plan", thread.id, { suggestionOutcome: "withdrawn" }, reviewer))
+      .rejects.toMatchObject({ status: 403 });
+    await expect(annotations.updateThread(issueId, "plan", thread.id, { suggestion }, author))
+      .resolves.toMatchObject({ suggestion, status: "open" });
+  });
+
+  it("refuses a suggestion whose text is missing or found twice", async () => {
+    const { issueId, base } = await createSuggestion("selected", "chosen");
+    const suggest = (original: string) => annotations.createThread(issueId, "plan", {
+      ...base, kind: "suggestion", suggestion: { original, replacement: "x" },
+    }, author);
+
+    await expect(suggest("absent")).rejects.toMatchObject({ status: 422, details: { reason: "missing" } });
+    await expect(suggest("e")).rejects.toMatchObject({ status: 422, details: { reason: "ambiguous" } });
+  });
+
+  it("closes a decided suggestion once and can open a rejected one again", async () => {
+    const { issueId, thread } = await createSuggestion("selected", "chosen");
+
+    await expect(annotations.updateThread(issueId, "plan", thread.id, { suggestionOutcome: "rejected" }, reviewer))
+      .resolves.toMatchObject({ status: "resolved", suggestionOutcome: "rejected", resolvedByUserId: "reviewer" });
+    await expect(annotations.updateThread(issueId, "plan", thread.id, { suggestionOutcome: "rejected" }, reviewer))
+      .rejects.toMatchObject({ status: 409 });
+    await expect(annotations.updateThread(issueId, "plan", thread.id, { status: "open" }, reviewer))
+      .resolves.toMatchObject({ status: "open", suggestionOutcome: null, resolvedByUserId: null });
+  });
+
+  it("accepts only open suggestions of the same document", async () => {
+    const { issueId, document, thread } = await createSuggestion("selected", "chosen");
+    const other = await createSuggestion("omega", "end");
+    const accept = () => annotations.acceptSuggestions({
+      issueId, documentId: document.id, threadIds: [thread.id, other.thread.id], actor: reviewer,
+    });
+
+    await expect(accept()).resolves.toEqual([{ id: thread.id }]);
+    await expect(accept()).resolves.toEqual([]);
+    await expect(annotations.getThreadForIssueDocument(issueId, "plan", thread.id))
+      .resolves.toMatchObject({ status: "resolved", suggestionOutcome: "accepted", resolvedByUserId: "reviewer" });
+    await expect(annotations.getThreadForIssueDocument(other.issueId, "plan", other.thread.id))
+      .resolves.toMatchObject({ status: "open" });
+  });
+
+  it("moves suggestions and document comments along with a new revision", async () => {
+    const { issueId, document, base, thread } = await createSuggestion("selected", "chosen");
+    const comment = await annotations.createThread(issueId, "plan", {
+      ...base, kind: "document", body: "Good overall",
+    }, reviewer);
+    const remap = async (body: string, baseRevisionId: string) => {
+      const { document: next } = await docs.upsertIssueDocument({
+        issueId, key: "plan", title: "Plan", format: "markdown", body, baseRevisionId,
+      });
+      await annotations.remapOpenThreadsForDocument({
+        issueId,
+        key: "plan",
+        documentId: document.id,
+        nextRevisionId: next.latestRevisionId!,
+        nextRevisionNumber: next.latestRevisionNumber,
+        nextBody: body,
+      });
+      return next.latestRevisionId!;
+    };
+
+    const second = await remap("Intro.\n\nAlpha selected text omega", document.latestRevisionId!);
+    await expect(annotations.getThreadForIssueDocument(issueId, "plan", thread.id))
+      .resolves.toMatchObject({ anchorState: "active", suggestion: { start: 14, original: "selected" } });
+
+    await remap("Intro.", second);
+    await expect(annotations.getThreadForIssueDocument(issueId, "plan", thread.id))
+      .resolves.toMatchObject({ anchorState: "orphaned", status: "open", suggestion: { original: "selected" } });
+    await expect(annotations.getThreadForIssueDocument(issueId, "plan", comment.id))
+      .resolves.toMatchObject({ kind: "document", anchorState: "active", comments: [{ body: "Good overall" }] });
+  });
+
   it("rejects annotation comments linked to already-deleted issue comments", async () => {
     const { companyId, issueId, document } = await createIssueWithDocument();
     const [issueComment] = await db

@@ -12972,6 +12972,7 @@ export function issueRoutes(
           documentKey: thread.documentKey,
           documentId: thread.documentId,
           threadId: thread.id,
+          ...(thread.kind === "suggestion" ? { kind: thread.kind } : {}),
           commentId: firstComment?.id ?? null,
           revisionNumber: thread.currentRevisionNumber,
           quote: thread.selectedText.slice(0, 240),
@@ -13150,9 +13151,11 @@ export function issueRoutes(
         runId: actor.runId,
         agentApiKeyId: actor.agentApiKeyId,
         action:
-          thread.status === "resolved"
-            ? "issue.document_annotation_thread_resolved"
-            : "issue.document_annotation_thread_reopened",
+          req.body.suggestion
+            ? "issue.document_suggestion_updated"
+            : thread.status === "resolved"
+              ? "issue.document_annotation_thread_resolved"
+              : "issue.document_annotation_thread_reopened",
         entityType: "issue",
         entityId: issue.id,
         details: {
@@ -13161,6 +13164,7 @@ export function issueRoutes(
           documentId: thread.documentId,
           threadId: thread.id,
           status: thread.status,
+          ...(thread.suggestionOutcome ? { suggestionOutcome: thread.suggestionOutcome } : {}),
         },
       });
       res.json(thread);
@@ -13356,6 +13360,14 @@ export function issueRoutes(
         referenceSummaryBefore,
         referenceSummaryAfter,
       );
+      const acceptedSuggestions = req.body.acceptedSuggestionIds?.length
+        ? await documentAnnotationsSvc.acceptSuggestions({
+            issueId: issue.id,
+            documentId: doc.id,
+            threadIds: req.body.acceptedSuggestionIds,
+            actor: annotationActorInput(req).annotationActor,
+          })
+        : [];
       const remappedAnnotations = result.created
         ? []
         : await documentAnnotationsSvc.remapOpenThreadsForDocument({
@@ -13400,6 +13412,29 @@ export function issueRoutes(
           }),
         },
       });
+
+      for (const suggestion of acceptedSuggestions) {
+        await logActivity(db, {
+          companyId: issue.companyId,
+          actorType: actor.actorType,
+          actorId: actor.actorId,
+          agentId: actor.agentId,
+          runId: actor.runId,
+          agentApiKeyId: actor.agentApiKeyId,
+          action: "issue.document_annotation_thread_resolved",
+          entityType: "issue",
+          entityId: issue.id,
+          details: {
+            key: doc.key,
+            documentKey: doc.key,
+            documentId: doc.id,
+            threadId: suggestion.id,
+            status: "resolved",
+            suggestionOutcome: "accepted",
+            revisionNumber: doc.latestRevisionNumber,
+          },
+        });
+      }
 
       for (const remap of remappedAnnotations) {
         await logActivity(db, {

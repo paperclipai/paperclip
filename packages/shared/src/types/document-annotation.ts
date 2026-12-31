@@ -2,7 +2,9 @@ import type {
   DocumentAnnotationAnchorConfidence,
   DocumentAnnotationAnchorState,
   DocumentAnnotationCommentReactionName,
+  DocumentAnnotationThreadKind,
   DocumentAnnotationThreadStatus,
+  DocumentSuggestionOutcome,
   IssueCommentAuthorType,
   IssueThreadInteractionContinuationPolicy,
   IssueThreadInteractionKind,
@@ -56,6 +58,14 @@ export interface DocumentAnnotationAnchorSnapshot {
   markdownEnd: number;
 }
 
+export interface DocumentSuggestionPatch {
+  original: string;
+  replacement: string;
+  prefix: string;
+  suffix: string;
+  start: number;
+}
+
 export interface DocumentAnnotationThread {
   id: string;
   companyId: string;
@@ -63,6 +73,9 @@ export interface DocumentAnnotationThread {
   routineId?: string | null;
   documentId: string;
   documentKey: string;
+  kind?: DocumentAnnotationThreadKind;
+  suggestion?: DocumentSuggestionPatch | null;
+  suggestionOutcome?: DocumentSuggestionOutcome | null;
   status: DocumentAnnotationThreadStatus;
   anchorState: DocumentAnnotationAnchorState;
   anchorConfidence: DocumentAnnotationAnchorConfidence;
@@ -142,9 +155,19 @@ export interface DocumentAnnotationThreadWithComments extends DocumentAnnotation
 export interface CreateDocumentAnnotationThreadRequest {
   baseRevisionId: string;
   baseRevisionNumber: number;
-  selector: DocumentAnnotationAnchorSelector;
-  body: string;
+  kind?: DocumentAnnotationThreadKind;
+  selector?: DocumentAnnotationAnchorSelector;
+  suggestion?: DocumentSuggestionPatchInput;
+  body?: string;
   issueCommentId?: string | null;
+}
+
+export interface DocumentSuggestionPatchInput {
+  original: string;
+  replacement: string;
+  prefix?: string;
+  suffix?: string;
+  start?: number;
 }
 
 export interface CreateDocumentAnnotationCommentRequest {
@@ -154,6 +177,8 @@ export interface CreateDocumentAnnotationCommentRequest {
 
 export interface UpdateDocumentAnnotationThreadRequest {
   status?: DocumentAnnotationThreadStatus;
+  suggestion?: DocumentSuggestionPatchInput;
+  suggestionOutcome?: "rejected" | "withdrawn";
 }
 
 export interface PlanReviewContextAuthor {
@@ -180,6 +205,9 @@ export interface PlanReviewContextThread {
   revisionNumber: number;
   anchorState: DocumentAnnotationAnchorState;
   anchorConfidence: DocumentAnnotationAnchorConfidence;
+  kind?: DocumentAnnotationThreadKind;
+  suggestedReplacement?: string;
+  suggestedReplacementTruncated?: boolean;
   selectedText: string;
   selectedTextTruncated: boolean;
   prefixText: string;

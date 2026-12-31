@@ -380,6 +380,8 @@ export type {
   CreateDocumentAnnotationThreadRequest,
   DocumentAnnotationAnchorRemapSnapshot,
   DocumentAnnotationAnchorSelector,
+  DocumentSuggestionPatch,
+  DocumentSuggestionPatchInput,
   DocumentAnnotationAnchorSnapshot,
   DocumentAnnotationComment,
   DocumentAnnotationCommentReactionActor,

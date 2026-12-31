@@ -141,6 +141,11 @@ vi.mock("@/components/MarkdownBody", () => ({
   ),
 }));
 
+vi.mock("@/components/document-editor/LazyDocumentEditor", async () => {
+  const { LazyMarkdownEditor } = await import("@/components/LazyMarkdownEditor");
+  return { LazyDocumentEditor: LazyMarkdownEditor };
+});
+
 vi.mock("@/components/MarkdownEditor", () => ({
   MarkdownEditor: forwardRef(function MockMarkdownEditor(
     {
@@ -1367,7 +1372,7 @@ describe("Record Databases Web UI", () => {
     });
 
     const docTextarea = container.querySelector(
-      'textarea[aria-label="Record document Markdown body"]',
+      'textarea[aria-label="Record notes"]',
     ) as HTMLTextAreaElement;
     expect(docTextarea).not.toBeNull();
     expect(container.querySelector('input[aria-label="Document revision summary"]')).toBeNull();

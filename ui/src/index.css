@@ -1,5 +1,6 @@
 @import "./motion-tokens.css";
 @import "tailwindcss" source("./");
+@import "./components/document-editor/document-format.css";
 @source "../index.html";
 @plugin "@tailwindcss/typography";
 
@@ -9346,4 +9347,29 @@ html[data-design-proposal] .agent-markdown-name-field [data-slot="input"],
     animation: none;
     filter: var(--sidebar-agent-working-glow-rest);
   }
+}
+
+:root {
+  --doc-font-serif: ui-serif, "Iowan Old Style", "Palatino Linotype", Palatino, Charter, Georgia, serif;
+  --doc-page-width: 46rem;
+  --doc-gutter: 2.75rem;
+  --doc-margin-width: 18rem;
+  --doc-outline-width: 13rem;
+  --doc-panel-width: 21rem;
+  --doc-floating-max-width: calc(100vw - 1rem);
+  --doc-text-lightness: 0.52;
+  --doc-text-chroma: 0.15;
+  --doc-highlight-lightness: 0.92;
+  --doc-highlight-chroma: 0.075;
+  --doc-comment-surface: color-mix(in oklab, var(--warning) 20%, transparent);
+  --doc-comment-surface-focused: color-mix(in oklab, var(--warning) 42%, transparent);
+  --doc-comment-edge: color-mix(in oklab, var(--warning) 65%, transparent);
+  --doc-inserted: var(--success);
+}
+
+.dark {
+  --doc-text-lightness: 0.77;
+  --doc-text-chroma: 0.12;
+  --doc-highlight-lightness: 0.4;
+  --doc-highlight-chroma: 0.07;
 }

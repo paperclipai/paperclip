@@ -28,6 +28,7 @@ const t = documentAnnotationThreads;
 export const threadSelect = {
   id: t.id, companyId: t.companyId, issueId: t.issueId, routineId: t.routineId,
   documentId: t.documentId, documentKey: t.documentKey, status: t.status,
+  kind: t.kind, suggestion: t.suggestion, suggestionOutcome: t.suggestionOutcome,
   anchorState: t.anchorState, anchorConfidence: t.anchorConfidence,
   originalRevisionId: t.originalRevisionId, originalRevisionNumber: t.originalRevisionNumber,
   currentRevisionId: t.currentRevisionId, currentRevisionNumber: t.currentRevisionNumber,

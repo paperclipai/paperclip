@@ -22,6 +22,7 @@ const mockAnnotationService = vi.hoisted(() => ({
   addComment: vi.fn(),
   updateThread: vi.fn(),
   setCommentReaction: vi.fn(),
+  acceptSuggestions: vi.fn(),
   remapOpenThreadsForDocument: vi.fn(),
 }));
 const mockIssueReferenceService = vi.hoisted(() => ({
@@ -226,6 +227,7 @@ describe("document annotation routes", () => {
     mockAnnotationService.createThread.mockResolvedValue({ ...annotationThread, comments: [annotationComment] });
     mockAnnotationService.addComment.mockResolvedValue(annotationComment);
     mockAnnotationService.updateThread.mockResolvedValue({ ...annotationThread, status: "resolved" });
+    mockAnnotationService.acceptSuggestions.mockResolvedValue([]);
     mockAnnotationService.remapOpenThreadsForDocument.mockResolvedValue([]);
     mockAnnotationService.setCommentReaction.mockImplementation(async (input: { reaction: string; present: boolean }) => ({
       thread: annotationThread,
@@ -300,6 +302,27 @@ describe("document annotation routes", () => {
       action: "issue.document_updated",
     }));
     expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
+  });
+
+  it("accepts the named suggestions together with the new revision and logs each one", async () => {
+    mockAnnotationService.acceptSuggestions.mockResolvedValue([{ id: annotationThread.id }]);
+    const save = async (acceptedSuggestionIds: string[], actor: "board" | "agent" = "board", actorCompanyId = companyId) =>
+      request(await createApp(actor, actorCompanyId))
+        .put(`/api/issues/${issueId}/documents/plan`)
+        .send({ title: "Plan", format: "markdown", body: "Alpha", baseRevisionId: documentPayload.latestRevisionId, acceptedSuggestionIds });
+
+    expect((await save(["not-an-id"])).status).toBe(400);
+    expect((await save([annotationThread.id], "agent", otherCompanyId)).status).toBe(404);
+    expect(mockAnnotationService.acceptSuggestions).not.toHaveBeenCalled();
+
+    expect((await save([annotationThread.id])).status).toBe(200);
+    expect(mockAnnotationService.acceptSuggestions).toHaveBeenCalledWith(expect.objectContaining({
+      issueId, documentId: documentPayload.id, threadIds: [annotationThread.id],
+    }));
+    expect(mockLogActivity).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      action: "issue.document_annotation_thread_resolved",
+      details: expect.objectContaining({ threadId: annotationThread.id }),
+    }));
   });
 
   it("queues one bounded recovery when a board document revision expires the final review interactions", async () => {
