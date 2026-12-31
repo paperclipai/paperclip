@@ -1,0 +1,117 @@
+#[test]
+fn redaction_keeps_everyday_labels_readable() {
+    for text in [
+        "Ticket: 25 euros",
+        "Family ticket: 25 euros",
+        "**Family ticket:** 25 euros",
+        "- *Ticket:* €25.50 per person",
+        "Ticket: 25,50 € at the door",
+        "Ticket: CHF 1,200",
+        "Ticket: 25",
+        "Ticket: free for children",
+        "Ticket: VIP",
+        "Ticket: non-refundable",
+        "Ticket: für Familien",
+        "Ticket: #4821",
+        "Ticket: ENG-1234",
+        "Ticket: https://github.com/paperclipai/paperclip/issues/28374",
+        "See ticket https://tracker.example/browse/ENG-12 first.",
+        "The ticket \"Fix login page\" is done.",
+        "A ticket round-trip costs more.",
+        "E-ticket: 25 euros",
+        "Cookie: chocolate chip",
+        "Cookie: 3 euros",
+        "The cookie \"consent\" banner is gone.",
+        "Token: 25 per guest",
+        "Token: 1500 credits",
+        "Token: $0.03",
+        "Token: the unit that a model reads",
+        "Token: missing",
+        "Password: at least 12 characters",
+        "Password: 12 characters or more",
+        "Secret: use the vault",
+        "Secret: never share it",
+        "API key: required",
+        "API key: not set",
+        "API key: stored in the vault",
+        "api-token: expired",
+        "Credential: a valid passport",
+        "Authorization: required for every guest",
+        "How to create an API key:\n1. Open the settings\n2. Click Create",
+        "Get your token:\n- Open the settings",
+        "Token — input/output counts, and token input/output limits.",
+        "Plan token rate-limiting for the API.",
+        "Review the token 2026-12-31 report.",
+    ] {
+        assert_eq!(redact_text(text), text, "{text}");
+        assert_eq!(
+            sanitize_value(&json!({"text": text})),
+            json!({"text": text}),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn redaction_still_hides_credentials_behind_everyday_labels() {
+    for (text, expected) in [
+        (
+            "Ticket: AbCdEfGhIjKlMnOpQrStUvWxYzAbCdEfGhIjKlMnOpQ",
+            "Ticket: [REDACTED]",
+        ),
+        (
+            "**Ticket:** 9f3a8c7b2e1d4a5f6b7c8d9e0f1a2b3c",
+            "**Ticket:** [REDACTED]",
+        ),
+        ("ticket: opaque-value", "ticket: [REDACTED]"),
+        ("ticket=25", "ticket=[REDACTED]"),
+        ("ticket=value", "ticket=[REDACTED]"),
+        (r#"{"ticket":"value"}"#, r#"{"ticket":"[REDACTED]"}"#),
+        (
+            "Ticket: https://app.example/upload?ticket=abc",
+            "Ticket: [REDACTED]",
+        ),
+        (
+            "Ticket: https://app.example/t/9f3a8c7b2e1d4a5f",
+            "Ticket: [REDACTED]",
+        ),
+        ("ticket \"9f3a8c7b2e1d\" failed", "ticket \"[REDACTED]\" failed"),
+        ("Cookie: session=abc", "Cookie: [REDACTED]"),
+        ("Set-Cookie: value", "Set-Cookie: [REDACTED]"),
+        ("Cookie: opaque-value", "Cookie: [REDACTED]"),
+        ("Token: value", "Token: [REDACTED]"),
+        ("Token: 123456", "Token: [REDACTED]"),
+        ("Token: 123456 expires soon", "Token: [REDACTED] expires soon"),
+        ("**Token:** abc123def", "**Token:** [REDACTED]"),
+        ("Password: hunter2", "Password: [REDACTED]"),
+        ("Password: correct horse", "Password: [REDACTED] horse"),
+        ("Password: 482913", "Password: [REDACTED]"),
+        ("Password: $1234", "Password: [REDACTED]"),
+        ("**Password:** the", "**Password:** [REDACTED]"),
+        ("Password:\nhunter2", "Password:\n[REDACTED]"),
+        ("Secret: banana", "Secret: [REDACTED]"),
+        ("password=the usual", "password=[REDACTED] usual"),
+        ("password correct-horse", "password [REDACTED]"),
+        ("API key: abcdef1234567890", "API key: [REDACTED]"),
+        ("OPENAI_API_KEY: value", "OPENAI_API_KEY: [REDACTED]"),
+        ("Authorization: Token value", "Authorization: [REDACTED]"),
+        (
+            "Authorization: use key abc123def456",
+            "Authorization: [REDACTED]",
+        ),
+        ("token 1234-5678", "token [REDACTED]"),
+    ] {
+        let redacted = redact_text(text);
+        assert_eq!(redacted, expected, "{text}");
+        assert_eq!(redact_text(&redacted), expected, "{text}");
+    }
+}
+
+#[test]
+fn redaction_hides_a_long_authorization_line_with_a_late_credential() {
+    let text = format!(
+        "Authorization: use {}abc123def456",
+        "ordinary words ".repeat(200)
+    );
+    assert!(!redact_sensitive_text_values(&text).contains("abc123def456"));
+}
