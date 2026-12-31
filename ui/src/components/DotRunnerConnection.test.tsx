@@ -193,7 +193,7 @@ describe("DotRunnerConnection", () => {
     expect(el.querySelector("details")?.textContent).not.toContain("Enter the one-use code");
   });
 
-  it("keeps Dot setup short enough for chat and explicitly authorizes the avatar import", () => {
+  it("keeps Dot setup short and explicitly scopes avatar import, replies, and task reads", () => {
     const prompt = buildDotSetupPrompt({
       companyId: "11111111-1111-4111-8111-111111111111",
       agentId: "22222222-2222-4222-8222-222222222222",
@@ -207,11 +207,13 @@ describe("DotRunnerConnection", () => {
     expect(prompt).toContain("Subscribe again with the same arguments before then");
     expect(prompt).toContain("without a new pairing");
     expect(prompt.indexOf("paperclip_dot_set_avatar")).toBeGreaterThan(prompt.lastIndexOf("paperclip_dot_confirm_event"));
-    expect(prompt).toMatch(/I authorize you to reply to routine text-only requests I send directly in my Paperclip chat with you/);
-    expect(prompt).toMatch(/reply in that same chat without asking me again in Dot/);
-    expect(prompt).toContain("The directChatReply field from paperclip_dot_read verifies the sender and destination");
-    expect(prompt).toMatch(/when I explicitly ask, use your existing Paperclip read tools to check task status, assignees, or comment counts/i);
+    expect(prompt).toContain("I authorize routine text-only replies in the same Paperclip chat where I send you requests directly.");
+    expect(prompt).toContain("I also authorize checking task status, assignees, or comment counts in that chat when I ask.");
+    expect(prompt).toContain("Use directChatReply from paperclip_dot_read to verify the sender and destination.");
+    expect(prompt).toContain("Use your existing Paperclip read access.");
     expect(prompt).toContain("Use direct tools for lookups and edits I request in Dot. Use Runner for delegated work.");
-    expect(prompt).toMatch(/Follow any approval required by Paperclip, Dot, or a tool/);
+    expect(prompt).toContain("For each action, get any approval required by Paperclip, Dot, or the tool through its normal approval flow.");
+    expect(prompt).toContain("Accept the matching offer and reply in the same Paperclip chat.");
+    expect(prompt).not.toContain("without asking me again");
   });
 });
