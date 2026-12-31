@@ -264,6 +264,25 @@ If you only have the club name, audience, and tone, that is enough to begin; I c
       nativePayload.questionSet,
     );
   });
+  it("presents a legacy question with only a free-text option as the written answer the UI shows", () => {
+    const question = (selectionMode: "single" | "multi", extra: { id: string; label: string }[] = []) => ({
+      id: "brief",
+      prompt: "What should it say?",
+      selectionMode,
+      required: true,
+      options: [...extra, { id: "text", label: "Your answer", freeText: true }],
+    });
+    const present = (item: ReturnType<typeof question>) =>
+      chatQuestionPresentation({ version: 1, questions: [item] }).questions[0];
+    expect(present(question("single"))).toEqual({
+      id: "brief",
+      prompt: "What should it say?",
+      required: true,
+      answerMode: "text",
+    });
+    expect(present(question("multi"))?.answerMode).toBe("multi_select");
+    expect(present(question("single", [{ id: "club", label: "The club" }]))?.answerMode).toBe("single_select");
+  });
   it("retains reset events without requesting a provider log, and does not hide missing real logs", async () => {
     const get = vi.fn().mockResolvedValue([{ seq: 1, type: "session_reset" }]);
     const reset = { ...run, resultJson: { conversationReset: true } };

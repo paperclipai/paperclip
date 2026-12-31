@@ -270,6 +270,9 @@ export function chatQuestionPresentation(
     ...(payload.submitLabel ? { submitLabel: payload.submitLabel } : {}),
     questions: payload.questions.map((question) => {
       const freeText = question.options.find((option) => option.freeText);
+      // Same rule as the UI's isLegacyTextQuestion: this shape renders as a written answer, with no radio button.
+      if (question.selectionMode === "single" && question.options.length === 1 && freeText)
+        return { id: question.id, prompt: question.prompt, required: question.required === true, answerMode: "text" as const };
       return {
         id: question.id,
         prompt: question.prompt,
