@@ -482,14 +482,14 @@ export function RecordDetailContent({
         <div className="flex items-center justify-between gap-2 pr-8">
           <div className="flex min-w-0 flex-1 items-center gap-1">
             <Button asChild variant="ghost" size="xs" className="text-muted-foreground hover:text-foreground">
-              <Link to={`/records/item/${record.id}`} aria-label="Open full page">
+              <Link to={`/databases/item/${record.id}`} aria-label="Open full page">
                 <Maximize2 className="size-3.5" />
                 <span>Open full page</span>
               </Link>
             </Button>
             {databasePath && databaseLabel ? (
               <Link
-                to={`/records/${databasePath}`}
+                to={`/databases/${databasePath}`}
                 className="truncate rounded px-1.5 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
               >
                 {databaseLabel}

@@ -422,7 +422,7 @@ export function CommandPalette({
       { label: "Routines", path: "/routines", icon: Repeat, keywords: ["schedules", "cron", "recurring", "automation"] },
       { label: "Routines Directory", path: "/routines/directory", icon: BookOpen, keywords: ["routine templates", "templates", "catalog"] },
       { label: "Artifacts", path: "/artifacts", icon: Package, keywords: ["files", "deliverables", "outputs"] },
-      { label: "Databases", path: "/records", icon: Database, keywords: ["records", "tables", "data"] },
+      { label: "Databases", path: "/databases", icon: Database, keywords: ["records", "tables", "data"] },
     ];
     items.push({ label: "Goals", path: "/goals", icon: Target, keywords: ["okrs", "objectives", "mission"] });
     if (isolatedWorkspacesEnabled) {

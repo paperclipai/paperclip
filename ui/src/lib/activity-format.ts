@@ -521,6 +521,23 @@ function formatStructuredIssueChange(input: {
   return null;
 }
 
+function connectionActivityVerb(action: string, details: ActivityDetails): string | null {
+  const [key, event, extra] = action.split(".");
+  if (extra !== undefined || (key !== "dot" && key !== "grok" && key !== "duet")) return null;
+  const name = key === "duet" ? "Claude Duet" : key === "grok" ? "Grok Bot" : details?.provider === "openai_dot" ? "Dot" : null;
+  switch (event) {
+    case "pairing_created": return name ? `created a ${name} invitation for` : "created an invitation for";
+    case "paired": return name ? `connected ${name} to` : "connected an external agent to";
+    case "intake_created": return name ? `requested work through ${name} on` : "requested work on";
+    case "assignment_fenced": return name ? `ended ${name} access to an assignment for` : "ended access to an assignment for";
+    case "binding_revoked": return name ? `revoked ${name} access for` : "revoked external access for";
+    case "authority_fence_acknowledged": return name
+      ? `acknowledged that ${name} lost Paperclip access to an assignment for`
+      : "acknowledged the end of Paperclip access to an assignment for";
+    default: return null;
+  }
+}
+
 export function formatActivityVerb(
   action: string,
   details?: Record<string, unknown> | null,
@@ -562,7 +579,7 @@ export function formatActivityVerb(
   });
   if (structuredChange) return structuredChange;
 
-  return ACTIVITY_ROW_VERBS[action] ?? action.replace(/[._]/g, " ");
+  return ACTIVITY_ROW_VERBS[action] ?? connectionActivityVerb(action, details) ?? action.replace(/[._]/g, " ");
 }
 
 export function formatIssueActivityAction(
@@ -620,5 +637,5 @@ export function formatIssueActivityAction(
     return `${ISSUE_ACTIVITY_LABELS[action] ?? action} ${key}${title}`;
   }
 
-  return ISSUE_ACTIVITY_LABELS[action] ?? action.replace(/[._]/g, " ");
+  return ISSUE_ACTIVITY_LABELS[action] ?? connectionActivityVerb(action, details) ?? action.replace(/[._]/g, " ");
 }

@@ -19,7 +19,7 @@ import {
 } from "@paperclipai/db";
 import { DOT_RUNNER_MCP_PATH, DOT_RUNNER_MCP_SCOPES, PUBLIC_MCP_PATH, PUBLIC_MCP_SCOPES, MUSE_RESOURCE_PATH, MUSE_OAUTH_PATH, MUSE_OAUTH_SCOPES, type McpConnectionRequest, type McpDotPairingPreview } from "@paperclipai/shared";
 import { HttpError } from "../../errors.js";
-import { withExternalAdmissionGuard } from "../../modules/external-agents/index.js";
+import { connectionActivity, withExternalAdmissionGuard } from "../../modules/external-agents/index.js";
 import { assertMuseCurrentAuthority, revokeMuseOAuthGrant } from "../muse-identity.js";
 import { boardAuthService } from "../board-auth.js";
 import { isDatabaseTransaction } from "../membership-read-cache.js";
@@ -767,8 +767,8 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
         await updateAgentConfigurationInTransaction(tx as unknown as Db, agent.id, { adapterConfig: { ...agent.adapterConfig, [binding.providerKind === "openai_dot" ? "dotBindingId" : "externalBindingId"]: binding.id } },
           { recordRevision: { createdByUserId: binding.operatorId, source: binding.providerKind === "claude_duet" ? "duet-pairing" : "dot-pairing" } });
         await logActivity(tx as unknown as Db, { companyId: binding.companyId, actorType: "user", actorId: binding.operatorId,
-          action: binding.providerKind === "claude_duet" ? "duet.paired" : "dot.paired", entityType: "agent", entityId: binding.agentId,
-          details: { bindingId: binding.id, generation: binding.generation, via: "oauth_pairing_code" } });
+          entityType: "agent", entityId: binding.agentId, ...connectionActivity(binding.providerKind, "paired",
+            { bindingId: binding.id, generation: binding.generation, via: "oauth_pairing_code" }) });
         const code = secret("pcmcp_code_");
         await tx.update(mcpOauthRequests).set({ grantId: grant.id, codeHash: hashMcpSecret(code), decidedAt: new Date(),
           expiresAt: new Date(Date.now() + minute) }).where(eq(mcpOauthRequests.id, id));

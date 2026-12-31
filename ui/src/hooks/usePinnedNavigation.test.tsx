@@ -300,4 +300,21 @@ describe("usePinnedNavigation", () => {
       await view.unmount();
     }
   });
+
+  it("normalizes legacy /records pins to /databases while keeping a stable array reference across renders", async () => {
+    client.setQueryData(queryKeys.sidebarPreferences.pinnedNavigation(COMPANY, USER), {
+      pins: ["/apps", "/records", "/skills"],
+      updatedAt: null,
+    });
+    const view = mount(client);
+    try {
+      await view.render();
+      const first = view.ref.current!.pins;
+      expect(first).toEqual(["/apps", "/databases", "/skills"]);
+      await view.render();
+      expect(view.ref.current!.pins).toBe(first);
+    } finally {
+      await view.unmount();
+    }
+  });
 });

@@ -297,25 +297,29 @@ class RunnerdExternalSession implements HarnessSession {
     this.#detachPort = await o.port.attach(async operation => {
       await this.#command("external_provider.operation", { ...operation }, `${this.codec.commandPrefix}_operation_${operation.requestId}`);
     }, () => this.interrupt(), !!checkpoint, () => !this.#closed && !this.#failure && core.activeRunnerConnectionCount() > 0);
-    const preparation = {
-      provider: { kind: this.codec.provider, ...o.execution.provider.binding,
-        instructions: `${nativeSystemInstructions(o.execution)}\n\nAccept the assignment before calling tools. Invoke paperclip_finish or paperclip_block, then submit the same structured result with ${this.codec.completionGuidance}. Keep request IDs stable across retries.` },
-      authorizedTools: authorizedToolSetForProvider(undefined, [...o.dynamicTools ?? [], ...codexSemanticToolSpecs()]),
-      completionContract: { revision: o.execution.completionContract.contract.revision,
-        criterionIds: o.execution.completionContract.contract.criteria.map(c => c.id) },
-    };
     const prefix = this.codec.commandPrefix;
     const attachId = `${prefix}_attach`;
     const prepareId = `${prefix}_prepare`;
     const openId = `${prefix}_open`;
-    const useAttach = this.codec.combinedStartup && (core.getCommand(attachId) !== undefined
-      || (!checkpoint && !o.adoptExistingRunner && !core.getCommand(prepareId) && !core.getCommand(openId)));
-    if (useAttach) {
-      await this.#command("run.attach", preparation, attachId);
-    } else {
-      await this.#command("run.prepare", preparation, prepareId);
-      await this.#command("session.open", {}, openId);
-    }
+    const savedAttach = core.getCommand(attachId);
+    const savedPrepare = core.getCommand(prepareId);
+    const useAttach = this.codec.combinedStartup && (savedAttach !== undefined
+      || (!checkpoint && !o.adoptExistingRunner && !savedPrepare && !core.getCommand(openId)));
+    const startupType = useAttach ? "run.attach" : "run.prepare";
+    const savedStartup = useAttach ? savedAttach : savedPrepare;
+    const currentTools = [...o.dynamicTools ?? [], ...codexSemanticToolSpecs()];
+    const startupTools = (checkpoint || o.adoptExistingRunner) && savedStartup?.type === startupType
+      ? withJournaledToolDescriptions(currentTools, savedStartup.payload.authorizedTools)
+      : currentTools;
+    const preparation = {
+      provider: { kind: this.codec.provider, ...o.execution.provider.binding,
+        instructions: `${nativeSystemInstructions(o.execution)}\n\nAccept the assignment before calling tools. Invoke paperclip_finish or paperclip_block, then submit the same structured result with ${this.codec.completionGuidance}. Keep request IDs stable across retries.` },
+      authorizedTools: authorizedToolSetForProvider(undefined, startupTools),
+      completionContract: { revision: o.execution.completionContract.contract.revision,
+        criterionIds: o.execution.completionContract.contract.criteria.map(c => c.id) },
+    };
+    await this.#command(startupType, preparation, useAttach ? attachId : prepareId);
+    if (!useAttach) await this.#command("session.open", {}, openId);
     await core.recoverPendingSemanticInputs();
     signal?.throwIfAborted();
   }
@@ -439,6 +443,22 @@ class RunnerdExternalSession implements HarnessSession {
     await this.#command("runner.shutdown", {}, `${this.codec.commandPrefix}_shutdown`);
     await this.detachControllerForRestart();
   }
+}
+
+function withJournaledToolDescriptions(tools: readonly Readonly<Record<string, unknown>>[], savedCatalog: unknown) {
+  const operations = runtimeRequestPayload(savedCatalog)?.operations;
+  if (!Array.isArray(operations)) return tools;
+  const descriptions = new Map<string, string>();
+  for (const value of operations) {
+    const operation = runtimeRequestPayload(value);
+    if (typeof operation?.operationId === "string" && typeof operation.description === "string") {
+      descriptions.set(operation.operationId, operation.description);
+    }
+  }
+  return tools.map(tool => {
+    const description = descriptions.get(String(tool.name ?? ""));
+    return description === undefined || description === tool.description ? tool : { ...tool, description };
+  });
 }
 
 function runtimeRequestPayload(value: unknown): Record<string, unknown> | null {

@@ -52,11 +52,21 @@ For a verified direct text message, the client can display a short `directReply`
 
 The detector uses the newest eligible reference to wake the worker. The authenticated mailbox still delivers in ascending order. An unread, unclaimed offer can wake the worker again after 30 seconds. Acknowledged or expired offers stay quiet. The worker resumes acknowledged work from its saved continuation. After a transient failure the detector tries on the next five-second tick, then backs off to 10, 20 and 30 seconds for consecutive failures. Rate limits and access errors keep the 30-second delay. HTTP 410 requests detector removal.
 
+If the claim deadline or lease expiry passes before claim, a correction for that offer stays in the mailbox without waking the worker while Runner settles the offer. Stop and separate input remain eligible.
+
+Client 10 can show the same unacknowledged offer and direct reply guide again. A repeated wake gives no new permission. Check the original continuation, Stop and any private review before deciding what to do.
+
 For registered client 11, Paperclip records the first full authenticated offer response before sending it. A reference alone leaves delivery pending. An inline offer or a full explicit assignment read pauses automatic work wakes while the decision is pending. Stop remains available. Corrections stay in the mailbox and can wake the worker after acceptance. The server cannot tell whether the response reached the worker or whether a private review notice appeared. If Muse stops before the first authenticated read, the detector can still retry.
 
 Client 11 reads at most 2,000,000 bytes per response. If the full mailbox page would exceed this limit, pickup returns references. Read the referenced assignment once. If the assignment itself exceeds the limit, `assignment.read` returns `offer_too_large` without task content. Paperclip leaves the offer unread and eligible for another wake until it expires or is stopped. Leave it unclaimed. Ask the operator to use Stop, confirm the run has ended and reduce the task context before trying again.
 
-A later pickup can replace the locally saved page. If a response was lost, check the original continuation and any notice in Muse. A repeated read can return `already_presented`. Never treat it as a new offer. At the operator's request, use the paired client's `query` with `{"query":"assignment.read","assignmentId":"<original UUID>","recoverRevision":1}`, substituting the exact original revision. This returns the saved projection under `original` only for a current, unclaimed, unexpired offer without a recorded hold. It omits the direct reply shortcut and the instructions Paperclip adds for fresh delivery. It uses the same worker credential. It cannot establish operator consent, restore a mailbox cursor or accept work. Keep recovery out of automatic wakes. Use Stop if the decision is uncertain.
+A later pickup can replace the locally saved page. Check Stop, the original continuation and any notice in Muse first. A duplicate v11 pickup can return `already_presented` with the matching `assignmentId` and `revision`, even when the page also contains a correction. Preserve the other items. An automatic wake must not read, accept or acknowledge the earlier offer again.
+
+Only when the operator asks to inspect a lost response, use the paired client's `query` with `{"query":"assignment.read","assignmentId":"<original UUID>","recoverRevision":1}`. Use the original assignment ID and its exact revision. The mailbox cursor is a separate value. This returns the saved projection under `original` only for a current, unclaimed, unexpired offer without a recorded hold. It omits the direct reply shortcut and the instructions Paperclip adds for fresh delivery. It uses the same worker credential. It cannot establish operator consent, restore the saved offer or cursor, or accept work. Use Stop if the decision is uncertain.
+
+If an explicit `accept-offer` was interrupted, use `receipt --key "accept:<assignment UUID>"` to inspect its journaled request without resending it. On both clients, `accept-offer` and `complete` can send a previously journaled acceptance if Paperclip confirms the request is missing. Never use them just to check status.
+
+If the receipt confirms acceptance but a later pickup replaced the original batch, check Stop, the current lease and the saved continuation. Only when authorized to resume, repeat `accept-offer` for the same assignment without the old `--ack`. Handle the current batch before acknowledging its exact cursor. If the continuation is missing or the decision is unclear, use Stop.
 
 When review is required before acceptance and the provider permits reporting it, use the installed client's `command` with a stable key and the exact offered assignment. Send only `{"command":"offer.hold","assignmentId":"<assignment UUID>"}`. This records a hold without private details. The first committed decision wins. A held offer cannot be accepted. Paperclip shows **Muse paused for review** only after receiving the hold. Open **Muse’s main chat** to review the notice and use **Stop** in Paperclip. Do not submit new work to bypass review.
 
@@ -70,7 +80,17 @@ A successful background check confirms setup. If Muse’s background detector mi
 
 For an agent assigned directly to Muse, Paperclip keeps new tasks and chats queued once the last saved check is more than 90 seconds old. This allows one minute of silence and 30 seconds for reporting. The queue keeps the original run and wake request without starting a Runner or spending its acceptance window.
 
-When a task or chat says **Waiting for Muse connection**, choose **View Muse connection** to check the last contact on the agent’s Runtime page. If the grant is active but checks have stopped, open Muse and check the registered hook’s last execution and any errors. Leave the original message in place. Sending it again creates another request. Use **Stop** if you no longer want the work to start.
+If checks stop while a task or chat is queued or the offer is still open, the next run status refresh shows **No recent Muse detector check**. A fresh check clears that warning on refresh. It cannot confirm that Muse picked up the assignment. A review hold still takes priority.
+
+An operator can ask a connected Muse to check the existing assignment in the foreground. The installed client's `pickup --brief` reads the mailbox. It cannot start a queued run, restore detector contact or accept work. If Runner already offered the work and the offer is still open, Muse can inspect it and decide separately whether to accept under the existing permissions. Check for Stop, a previous decision or a private review notice first. Never use another pickup to override a review or repeat a decision.
+
+If the acceptance deadline or assignment expiry passes before Muse claims the offer, the next refresh shows **Waiting for Runner to confirm Muse offer expiry**. A new detector check cannot reopen the offer. Wait for Runner to record the outcome or use **Stop**. Check the original run before sending another request.
+
+An expired offer can leave a reference in the mailbox. The follow-up `assignment.read` rejects an unclaimed offer once the claim deadline passes. A generic HTTP 409 alone does not establish expiry. Check the original run. If Muse already claimed the assignment, check the original receipt and current authority before continuing.
+
+For an ordinary task that cannot wait, open **Properties** and change **Assignee**. If Paperclip asks to interrupt a run, review it before choosing **Interrupt & assign**. Assignment can start work for the new owner. If the previous worker may still be active or its effects are uncertain, resolve those risks before starting overlapping work. Changing the assignee does not clear a Muse Stop review.
+
+For that warning or **Waiting for Muse connection**, choose **View Muse connection** to check the last contact on the agent’s Runtime page. If the grant is active but checks have stopped, open Muse and check the registered hook’s last execution and any errors. Leave the original message in place. Sending it again creates another request. Use **Stop** if you no longer want the work to start.
 
 The first eligible check after a gap saves contact immediately and asks the queue to recheck the waiting work. During pairing or repair the queue waits for the authenticated background reply. All normal permission, capacity and budget checks still apply. A temporary loss of operator or agent access with otherwise active credentials returns HTTP 403, so the detector can retry after access is restored. A revoked binding, expired credential or elapsed qualification deadline still returns HTTP 410. Reconnect an expired connection from the agent’s settings.
 
@@ -86,7 +106,9 @@ Paperclip cannot restart a suspended detector. A public check alone cannot accep
 
 Approve Paperclip's hostname through Muse's permission UI. Read the permission scope shown by Muse. Its standing approval may cover a parent domain and all its subdomains. Paperclip cannot grant this permission on Muse's behalf.
 
-The authenticated `status` command reports two separate checks. `backgroundReplyVerified` confirms the worker answered the challenge. `setupComplete` also requires a ready connection and an agent that has finished setup with no lifecycle holds. Wait for both before creating a task. Each command still checks permissions. If the server lacks these fields, check the connection and agent status in Paperclip.
+The authenticated `status` command separates the verified background reply from current readiness. `backgroundReplyVerified` records that the worker answered the challenge. It stays true during a detector gap. `detectorContact` describes the last saved public check. It is `missing` before the first check, `recent` through 90 seconds and `overdue` after that. Calling `status` cannot refresh detector contact. If checks are overdue, inspect the existing detector in Muse and leave queued work in place. Check status again after contact resumes. Do not repeat the challenge.
+
+`setupComplete` requires a verified reply, recent detector contact, a ready connection and an agent that has finished setup with no lifecycle holds. An unresolved worker stop or uncertain changes from a stopped assignment keep `setupComplete` false, even after reconnecting the same agent. Check the original run in Runtime settings. An ordinary active assignment does not undo setup. Wait for both readiness checks before creating a task. A public detector check cannot grant access or prove pickup. Each command still checks permissions. If the server lacks these fields, check the connection and agent status in Paperclip.
 
 After receiver contact has committed to Paperclip, a temporary failure to create the readiness challenge is retried automatically, including after a server restart. Paperclip saves the first eligible public check immediately when the connection has active credentials. Later checks can take up to thirty seconds to appear. Only committed contact counts toward recovery. You do not need to repeat contact or select Verify to repair an ordinary transient server failure.
 
@@ -147,6 +169,14 @@ have a failed `wakeAdmission`. Tell the user which change was saved and
 that the agent did not start. If admission is uncertain, reconcile that request before doing
 anything else. Never use a new turn to repeat a denied or uncertain change.
 
+For a lost assignment response, use `receipt --key` with the original key.
+During a verified Runner handoff, the receipt API can return HTTP 409 with
+`muse_controller_reconnecting`. Wait for reconnection and inspect the same
+receipt again. The v10 and v11 clients show only the HTTP 409 message and
+keep the saved request unchanged. A generic 409 does not prove a handoff
+or authorize a resend. Stop on a 403. Never repeat a command to recover
+its receipt during a handoff.
+
 For corrections, use the assignment's `get_task_history` with the pending
 `commentIds`. Save the returned text in the current continuation before
 reporting. With v11, send `feedback.consume` with the history request ID
@@ -155,11 +185,53 @@ body and current revision of each comment. A lost history response leaves
 the correction pending. Earlier clients can finish the original report if
 a correction arrives too late. Unread corrections stay queued for follow-up.
 
+In a direct chat, `/new` starts a separate topic. A correction from the
+chat owner belongs to that topic even if it arrives before Muse picks up
+the assignment. The previous assignment cannot consume the reset command
+or the messages that follow it while the reset is pending.
+
 ### Testing the v11 candidate
 
-Invitations continue to install v10. Before testing v11, verify the exact manifest, client,
-detector and instructions hashes through tenant ingress. The unversioned
-`identify` response must include `"11"` in `supportedClientVersions`.
+Invitations continue to install v10. Serving the files alone does not qualify
+a new default. Before testing v11, verify the exact manifest, client, detector
+and instructions hashes through tenant ingress. The unversioned `identify`
+response must include `"11"` in `supportedClientVersions`. Check that capability
+separately on the same release. The v11 CLI declares its version even for
+`query` with `{"query":"identify"}`. Stop if this release evidence is missing.
+
+#### Fresh v11 installation
+
+Use a dedicated approved test agent with no prior work, installation or
+outstanding review. Verify the approved HTTPS origin and the current
+invitation's company, agent and binding IDs. Read `binding.generation` from
+the signed-in board at `GET /api/companies/<company-uuid>/agents/<agent-uuid>/muse-binding`.
+Require the same unused, unexpired pairing. Do not guess the generation.
+
+From an approved checkout, generate the installation instructions with
+only these nonsecret values. The script reads local release files. It
+does not create an invitation, verify the remote host or contact Muse.
+
+```sh
+node scripts/muse-fresh-install.mjs <https-origin> <binding-uuid> <generation> <company-uuid> <agent-uuid>
+```
+
+Keep the ticket and prompt out of the command, files and logs. Compare
+the four public files under `/api/muse/v1/assets/11/` with the printed
+SHA-256 values. In the private setup message, keep the original first
+three paragraphs through the OAuth instructions unchanged. Replace the
+entire section starting with `After consent, download the immutable asset10`
+through the end with the generated text. Verify all IDs, the single original
+consent request and the single v11 installation before sending. Stop on
+any discrepancy. Never send both installation procedures.
+
+The fresh client uses its own `v11/<binding-uuid>/` directory. The wrapper
+takes only the binding ID. Verify authenticated status, the expanded task
+operations and the actual registration. A separate wake must complete the
+background test. Check a new assignment and its saved result before
+qualification. A client declaration alone proves neither delivery nor readiness.
+
+#### Upgrading a v10 installation
+
 An upgrade keeps the existing v10 state directory, lock and journal. First
 check that work, questions and uncertain operations have settled. Keep the
 binding idle until both the installed client and the actual registration

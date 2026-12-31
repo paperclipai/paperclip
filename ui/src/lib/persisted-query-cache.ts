@@ -63,8 +63,20 @@ function isLegacyInboxQuery(key: readonly unknown[]): boolean {
     && suffix[1] === "with-routine-executions" && suffix[2] === "live-descendant-summary" && suffix[3] === 500;
 }
 
+function isLiveStatus(status: unknown) {
+  return status === "queued" || status === "running";
+}
+
 function queryDisplayData(key: readonly unknown[], data: unknown, denied: ReadonlySet<string>): unknown {
   if (taskChatFirstFrameRef(key) !== null) return displayData(boundedChatData(key, data), denied, chatExcludedFields);
+  // The task projection can independently restore a run's startup controls.
+  if (key[0] === "agent-chat" || (key[0] === "issues" && key[1] === "detail")) {
+    const issue = object(data);
+    const interruption = object(issue?.interruption);
+    if (interruption?.state === "working" && isLiveStatus(interruption.observedRunStatus)) {
+      return displayData({ ...issue, interruption: null }, denied);
+    }
+  }
   return displayData(isLegacyInboxQuery(key) && Array.isArray(data) ? data.slice(0, 100) : data, denied);
 }
 
@@ -100,7 +112,20 @@ export function taskChatFirstFrameRef(key: readonly unknown[]): string | null {
 }
 
 function boundedChatData(key: readonly unknown[], data: unknown, maxCommentsBytes = SAVED_TASK_CHAT_MAX_COMMENTS_BYTES): unknown {
+  // Keep the first frame readable, but don't let a saved run enable
+  // Stop or replace a saved reply with a live transcript before revalidation.
+  if (key[1] === "live-runs") return [];
+  if (key[1] === "active-run") return null;
   const recent = object(data);
+  if (key[1] === "runs" && recent && Array.isArray(recent.runs)) {
+    const historical = (run: unknown) => !isLiveStatus(object(run)?.status);
+    return {
+      ...recent,
+      runs: recent.runs.filter(historical),
+      ...(Array.isArray(recent.omittedRecentRuns) && { omittedRecentRuns: recent.omittedRecentRuns.filter(historical) }),
+      ...(!historical(recent.earlierRun) && { earlierRun: null }),
+    };
+  }
   if (key[1] !== "comments" || !Array.isArray(recent?.comments) || recent.comments.length === 0) return data;
   // The window is chronological; keep its newest comments within both the
   // count and byte budgets so verbose conversations still persist their tail
