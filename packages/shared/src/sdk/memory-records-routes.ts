@@ -19,10 +19,14 @@ import {
   createCompanyRecordSchema,
   linkRecordIssueSchema,
   listCompanyRecordsQuerySchema,
+  mergeRecordAttachmentMetadata,
   modifyRecordRelationsSchema,
+  normalizeRecordAttachmentMetadata,
   putRecordDocumentBodySchema,
   queryCompanyRecordsSchema,
+  recordAttachmentMetadataSchema,
   updateCompanyRecordSchema,
+  updateRecordAttachmentMetadataSchema,
   upsertCompanyRecordSchema,
 } from "../validators/records.js";
 import {
@@ -767,6 +771,19 @@ export function handleRecordItemRoute(
     }
     const rawColumn = bodyJson.get("column");
     const columnRef = typeof rawColumn === "string" && rawColumn.trim() ? rawColumn.trim() : null;
+    let parsedMetadata: import("../types/records.js").RecordAttachmentMetadata = {};
+    const rawMetadata = bodyJson.get("metadata");
+    if (typeof rawMetadata === "string" && rawMetadata.trim()) {
+      let decoded: unknown;
+      try {
+        decoded = JSON.parse(rawMetadata);
+      } catch {
+        return errRes(400, "invalid_attachment_metadata", "metadata must be valid JSON");
+      }
+      const metaParsed = parseWithSchema(recordAttachmentMetadataSchema, decoded);
+      if ("response" in metaParsed) return metaParsed.response;
+      parsedMetadata = normalizeRecordAttachmentMetadata(metaParsed.data);
+    }
     const rawExp = bodyJson.get("expectedGeneration");
     if (typeof rawExp === "string" && rawExp.trim()) {
       const parsedExp = Number(rawExp);
@@ -815,6 +832,7 @@ export function handleRecordItemRoute(
       byteSize: fileEntry.size,
       mediaKind: classifyRecordAttachmentMediaKind(contentType),
       contentPath: `/api/assets/${assetId}/content`,
+      metadata: parsedMetadata,
       createdAt: ts,
     };
 
@@ -825,6 +843,11 @@ export function handleRecordItemRoute(
         : [];
       row.rawValues[targetCol.id] =
         targetCol.config.multiple === false ? [assetId] : [...prevIds, assetId];
+      state.recordAttachmentMeta.set(`${row.id}:${targetCol.id}:${assetId}`, {
+        id: attachment.id,
+        metadata: parsedMetadata,
+        createdAt: ts,
+      });
       row.generation += 1;
       row.updatedAt = ts;
       row.updatedByUserId = actor.userId;
@@ -836,6 +859,95 @@ export function handleRecordItemRoute(
     }
 
     return jsonRes({ attachment, record: toRecordDetail(row, actor) }, 201);
+  }
+
+  // PATCH /records/:recordId/attachments/:attachmentId
+  if (recSegments.length === 3 && recSegments[1] === "attachments" && method === "PATCH") {
+    const denied = assertPermission(db, actor, "update");
+    if (denied) return denied;
+    const parsed = parseWithSchema(updateRecordAttachmentMetadataSchema, bodyJson ?? {});
+    if ("response" in parsed) return parsed.response;
+    const targetRef = decodeURIComponent(recSegments[2]!).trim().toLowerCase();
+    if (parsed.data.expectedGeneration !== undefined && parsed.data.expectedGeneration !== row.generation) {
+      return errRes(
+        409,
+        "record_generation_conflict",
+        `Expected generation ${parsed.data.expectedGeneration}, but record is at generation ${row.generation}`,
+        { record: toRecordDetail(row, actor) },
+      );
+    }
+
+    const activeCols = getDbColumns(db.id, false).filter((c) => c.kind === "files");
+    const colRef = parsed.data.column?.trim() || null;
+    const matchedCols = colRef
+      ? activeCols.filter((c) => c.id === colRef || c.key === colRef.toLowerCase())
+      : activeCols;
+    if (colRef && matchedCols.length === 0) {
+      return errRes(400, "unknown_column", `Unknown active "files" column "${colRef}"`);
+    }
+
+    let updatedAttachment: RecordHydratedAttachment | null = null;
+    for (const col of matchedCols) {
+      const prevRaw = row.rawValues[col.id];
+      const ids = Array.isArray(prevRaw) ? prevRaw.filter((v): v is string => typeof v === "string") : [];
+      for (const assetId of ids) {
+        const key = `${row.id}:${col.id}:${assetId}`;
+        const binding = state.recordAttachmentMeta.get(key);
+        const idMatches =
+          assetId.toLowerCase() === targetRef || binding?.id.toLowerCase() === targetRef;
+        if (!idMatches) continue;
+        const nextMetadata = parsed.data.merge
+          ? mergeRecordAttachmentMetadata(binding?.metadata ?? {}, parsed.data.metadata)
+          : normalizeRecordAttachmentMetadata(parsed.data.metadata);
+        const ts = ctx.nowIso();
+        const nextId = binding?.id ?? assetId;
+        state.recordAttachmentMeta.set(key, {
+          id: nextId,
+          metadata: nextMetadata,
+          createdAt: binding?.createdAt ?? ts,
+        });
+        const assetMeta = state.uploadedAssets.get(assetId);
+        const contentType = assetMeta?.contentType ?? "application/octet-stream";
+        updatedAttachment = {
+          id: nextId,
+          assetId,
+          columnId: col.id,
+          filename: assetMeta?.filename ?? assetId,
+          contentType,
+          byteSize: assetMeta?.byteSize ?? 0,
+          mediaKind: classifyRecordAttachmentMediaKind(contentType),
+          contentPath: `/api/assets/${assetId}/content`,
+          metadata: nextMetadata,
+          createdAt: binding?.createdAt ?? assetMeta?.createdAt ?? ts,
+        };
+        break;
+      }
+      if (updatedAttachment) break;
+    }
+
+    if (!updatedAttachment && !colRef) {
+      const inline = state.inlineRecordAttachments.get(row.id) ?? [];
+      const found = inline.find(
+        (item) => item.id.toLowerCase() === targetRef || item.assetId.toLowerCase() === targetRef,
+      );
+      if (found) {
+        const nextMetadata = parsed.data.merge
+          ? mergeRecordAttachmentMetadata(found.metadata ?? {}, parsed.data.metadata)
+          : normalizeRecordAttachmentMetadata(parsed.data.metadata);
+        found.metadata = nextMetadata;
+        updatedAttachment = { ...found };
+      }
+    }
+
+    if (!updatedAttachment) {
+      return errRes(404, "attachment_not_found", `Attachment "${recSegments[2]}" not found on record`);
+    }
+
+    row.generation += 1;
+    row.updatedAt = ctx.nowIso();
+    row.updatedByUserId = actor.userId;
+    row.updatedByAgentId = actor.agentId;
+    return jsonRes({ attachment: updatedAttachment, record: toRecordDetail(row, actor) }, 200);
   }
 
   // DELETE /records/:recordId/attachments/:assetId

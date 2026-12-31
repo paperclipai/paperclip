@@ -9,9 +9,13 @@ import {
   Music,
   Paperclip,
   Play,
+  Tag,
   Trash2,
 } from "lucide-react";
-import type { RecordHydratedAttachment } from "@paperclipai/shared";
+import type {
+  RecordAttachmentMetadata,
+  RecordHydratedAttachment,
+} from "@paperclipai/shared";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -23,7 +27,8 @@ import {
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn, formatDateTime } from "@/lib/utils";
 import { withArtifactThumbnailSize } from "@/components/artifacts/thumbnail-url";
-import { formatRecordByteSize } from "./record-utils";
+import { RecordAttachmentMetadataPopover } from "./RecordAttachmentMetadataPopover";
+import { formatRecordByteSize, parseAttachmentMetadata } from "./record-utils";
 
 export interface RecordMediaPreviewDialogProps {
   attachment?: RecordHydratedAttachment | null;
@@ -33,6 +38,11 @@ export interface RecordMediaPreviewDialogProps {
   onOpenChange: (open: boolean) => void;
   onRemove?: (attachment: RecordHydratedAttachment) => void;
   removeDisabled?: boolean;
+  onUpdateMetadata?: (
+    attachment: RecordHydratedAttachment,
+    metadata: RecordAttachmentMetadata,
+  ) => void | Promise<void>;
+  editMetadataDisabled?: boolean;
   contextLabel?: string;
 }
 
@@ -76,6 +86,8 @@ export function RecordMediaPreviewDialog({
   onOpenChange,
   onRemove,
   removeDisabled = false,
+  onUpdateMetadata,
+  editMetadataDisabled = false,
   contextLabel,
 }: RecordMediaPreviewDialogProps) {
   const items = useMemo<readonly RecordHydratedAttachment[]>(() => {
@@ -141,6 +153,7 @@ export function RecordMediaPreviewDialog({
   const formattedSize = formatRecordByteSize(current.byteSize);
   const formattedCreatedAt = formatAttachmentTimestamp(current.createdAt);
   const isVideo = current.mediaKind === "video";
+  const parsedMeta = parseAttachmentMetadata(current.metadata);
   const metadataParts = [
     contextLabel?.trim() || null,
     current.contentType || null,
@@ -168,6 +181,14 @@ export function RecordMediaPreviewDialog({
             >
               {current.filename}
             </DialogTitle>
+            {parsedMeta.role ? (
+              <span
+                data-gallery-role
+                className="shrink-0 rounded-md border border-border bg-muted px-2 py-0.5 text-xs font-medium text-foreground"
+              >
+                {parsedMeta.role}
+              </span>
+            ) : null}
             {hasMultiple ? (
               <span
                 data-gallery-counter
@@ -187,6 +208,29 @@ export function RecordMediaPreviewDialog({
                 <span key={`${idx}-${part}`} className="inline-flex items-center gap-2">
                   {idx > 0 ? <span aria-hidden="true">·</span> : null}
                   <span>{part}</span>
+                </span>
+              ))}
+            </div>
+          ) : null}
+
+          {parsedMeta.label || parsedMeta.notes || parsedMeta.customEntries.length > 0 ? (
+            <div
+              data-gallery-file-metadata
+              className="flex flex-wrap items-center gap-x-2.5 gap-y-1 pt-0.5 text-xs text-muted-foreground"
+            >
+              {parsedMeta.label ? (
+                <span className="font-medium text-foreground">{parsedMeta.label}</span>
+              ) : null}
+              {parsedMeta.notes ? (
+                <span className="text-muted-foreground">{parsedMeta.notes}</span>
+              ) : null}
+              {parsedMeta.customEntries.map(([key, val]) => (
+                <span
+                  key={key}
+                  className="inline-flex items-center gap-1 rounded border border-border/70 bg-muted/40 px-1.5 py-0.5 font-mono text-xs text-foreground/90"
+                >
+                  <span className="text-muted-foreground">{key}:</span>
+                  <span>{String(val)}</span>
                 </span>
               ))}
             </div>
@@ -342,6 +386,20 @@ export function RecordMediaPreviewDialog({
             >
               Close
             </Button>
+            {onUpdateMetadata && !editMetadataDisabled ? (
+              <RecordAttachmentMetadataPopover
+                attachment={current}
+                disabled={editMetadataDisabled}
+                align="start"
+                onSave={(nextMetadata) => onUpdateMetadata(current, nextMetadata)}
+                trigger={
+                  <Button type="button" variant="ghost" size="sm">
+                    <Tag className="size-3.5" />
+                    <span>{parsedMeta.hasAny ? "Edit metadata" : "Add metadata"}</span>
+                  </Button>
+                }
+              />
+            ) : null}
             {onRemove && !removeDisabled ? (
               <Button
                 type="button"

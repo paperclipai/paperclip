@@ -23,6 +23,7 @@ import {
 } from "lucide-react";
 import type {
   CompanyRecord,
+  RecordAttachmentMetadata,
   RecordColumn,
   RecordHydratedAttachment,
   RecordSortClause,
@@ -37,14 +38,17 @@ import {
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
 import { withArtifactThumbnailSize } from "@/components/artifacts/thumbnail-url";
+import { RecordAttachmentMetadataPopover } from "./RecordAttachmentMetadataPopover";
 import { RecordMediaPreviewDialog } from "./RecordMediaPreviewDialog";
 import { RecordColumnIcon, RecordHorizontalScrollArea } from "./RecordPrimitives";
 import { RecordPropertyCell } from "./RecordPropertyCell";
 import {
   acceptAttributeForFilesColumn,
   buildColumnOptionsIndex,
+  formatAttachmentMetadataTooltip,
   formatRecordByteSize,
   getRecordAttachmentItems,
+  parseAttachmentMetadata,
   type ColumnOptionsMap,
 } from "./record-utils";
 import {
@@ -93,6 +97,12 @@ export interface RecordTableViewProps {
     columnKey: string,
     assetId: string,
   ) => void | Promise<void>;
+  onUpdateAttachmentMetadata?: (
+    record: CompanyRecord,
+    columnKey: string,
+    attachmentId: string,
+    metadata: RecordAttachmentMetadata,
+  ) => void | Promise<void>;
   /** Optional deterministic instrumentation callbacks for render-cost testing. */
   onOptionIndexEntry?: () => void;
   onRowRender?: (recordId: string) => void;
@@ -131,6 +141,12 @@ interface RecordTableRowProps {
     columnKey: string,
     assetId: string,
   ) => void | Promise<void>;
+  onUpdateAttachmentMetadata?: (
+    record: CompanyRecord,
+    columnKey: string,
+    attachmentId: string,
+    metadata: RecordAttachmentMetadata,
+  ) => void | Promise<void>;
   onRowRender?: (recordId: string) => void;
 }
 
@@ -151,6 +167,7 @@ const RecordTableRow = memo(function RecordTableRow({
   onUnlinkRelation,
   onUploadFiles,
   onRemoveAttachment,
+  onUpdateAttachmentMetadata,
   onRowRender,
 }: RecordTableRowProps) {
   onRowRender?.(record.id);
@@ -229,6 +246,7 @@ const RecordTableRow = memo(function RecordTableRow({
             onUnlinkRelation={onUnlinkRelation}
             onUploadFiles={onUploadFiles}
             onRemoveAttachment={onRemoveAttachment}
+            onUpdateAttachmentMetadata={onUpdateAttachmentMetadata}
           />
         </td>
       ))}
@@ -290,6 +308,7 @@ export function RecordTableView({
   uploadingFiles = false,
   onUploadFiles,
   onRemoveAttachment,
+  onUpdateAttachmentMetadata,
   onOptionIndexEntry,
   onRowRender,
 }: RecordTableViewProps) {
@@ -486,6 +505,7 @@ export function RecordTableView({
               onUnlinkRelation={onUnlinkRelation}
               onUploadFiles={onUploadFiles}
               onRemoveAttachment={onRemoveAttachment}
+              onUpdateAttachmentMetadata={onUpdateAttachmentMetadata}
               onRowRender={onRowRender}
             />
           ))}
@@ -558,6 +578,12 @@ export interface RecordFilesCellProps {
     columnKey: string,
     assetId: string,
   ) => void | Promise<void>;
+  onUpdateAttachmentMetadata?: (
+    record: CompanyRecord,
+    columnKey: string,
+    attachmentId: string,
+    metadata: RecordAttachmentMetadata,
+  ) => void | Promise<void>;
 }
 
 export function RecordFilesCell({
@@ -570,6 +596,7 @@ export function RecordFilesCell({
   uploading = false,
   onUploadFiles,
   onRemoveAttachment,
+  onUpdateAttachmentMetadata,
 }: RecordFilesCellProps) {
   const items = getRecordAttachmentItems(record, column);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -580,6 +607,7 @@ export function RecordFilesCell({
   const acceptAttr = acceptAttributeForFilesColumn(column.config?.accept);
   const canUpload = !disabled && Boolean(onUploadFiles);
   const canRemove = !disabled && Boolean(onRemoveAttachment);
+  const canEditMetadata = !disabled && Boolean(onUpdateAttachmentMetadata);
 
   const runUpload = async (filesToSend: File[]) => {
     if (!onUploadFiles || filesToSend.length === 0) return;
@@ -652,9 +680,17 @@ export function RecordFilesCell({
           <div className="flex flex-wrap items-center gap-2">
             {items.map((item, idx) => {
               const sizeText = formatRecordByteSize(item.byteSize);
+              const parsedMeta = parseAttachmentMetadata(item.metadata);
+              const tooltipText = formatAttachmentMetadataTooltip(item);
+              const subtitleParts = [
+                parsedMeta.label && parsedMeta.label !== item.filename ? parsedMeta.label : null,
+                parsedMeta.notes,
+                ...parsedMeta.customEntries.slice(0, 2).map(([k, v]) => `${k}: ${String(v)}`),
+              ].filter((part): part is string => Boolean(part));
               return (
                 <div
                   key={`${column.id}-${item.assetId}`}
+                  title={tooltipText}
                   className="group/file inline-flex max-w-full items-center gap-2 rounded-md border border-border bg-card p-1.5 pr-2 text-xs transition-colors hover:bg-accent/30"
                 >
                   <button
@@ -681,9 +717,27 @@ export function RecordFilesCell({
                       </span>
                     )}
                     <span className="min-w-0">
-                      <span className="block max-w-52 truncate font-medium text-foreground">
-                        {item.filename}
+                      <span className="flex items-center gap-1.5">
+                        <span className="max-w-52 truncate font-medium text-foreground">
+                          {item.filename}
+                        </span>
+                        {parsedMeta.role ? (
+                          <span
+                            data-attachment-role
+                            className="shrink-0 rounded border border-border/70 bg-muted px-1.5 py-0.5 text-xs font-medium text-foreground/90"
+                          >
+                            {parsedMeta.role}
+                          </span>
+                        ) : null}
                       </span>
+                      {subtitleParts.length > 0 ? (
+                        <span
+                          data-attachment-meta-note
+                          className="block max-w-64 truncate text-xs text-muted-foreground"
+                        >
+                          {subtitleParts.join(" · ")}
+                        </span>
+                      ) : null}
                       {sizeText ? (
                         <span className="block font-mono text-xs text-muted-foreground">
                           {sizeText}
@@ -691,6 +745,16 @@ export function RecordFilesCell({
                       ) : null}
                     </span>
                   </button>
+
+                  {canEditMetadata ? (
+                    <RecordAttachmentMetadataPopover
+                      attachment={item}
+                      disabled={disabled}
+                      onSave={(nextMetadata) =>
+                        onUpdateAttachmentMetadata?.(record, column.key, item.id || item.assetId, nextMetadata)
+                      }
+                    />
+                  ) : null}
 
                   {canRemove ? (
                     <button
@@ -743,6 +807,13 @@ export function RecordFilesCell({
               : undefined
           }
           removeDisabled={disabled}
+          onUpdateMetadata={
+            canEditMetadata
+              ? (att, nextMetadata) =>
+                  onUpdateAttachmentMetadata?.(record, column.key, att.id || att.assetId, nextMetadata)
+              : undefined
+          }
+          editMetadataDisabled={disabled}
         />
       </div>
     );
@@ -790,49 +861,61 @@ export function RecordFilesCell({
         ) : null
       ) : (
         <>
-          {shown.map((item, idx) => (
-            <span
-              key={`${column.id}-${item.assetId}`}
-              className="group/chip inline-flex max-w-44 items-center gap-1 rounded border border-border/70 bg-muted/35 px-1.5 py-0.5 text-xs text-foreground transition-colors hover:bg-accent/60"
-            >
-              <button
-                type="button"
-                aria-label={`Preview ${item.filename}`}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setPreviewIndex(idx);
-                }}
-                className="inline-flex min-w-0 items-center gap-1.5 text-left"
+          {shown.map((item, idx) => {
+            const parsedMeta = parseAttachmentMetadata(item.metadata);
+            return (
+              <span
+                key={`${column.id}-${item.assetId}`}
+                title={formatAttachmentMetadataTooltip(item)}
+                className="group/chip inline-flex max-w-52 items-center gap-1 rounded border border-border/70 bg-muted/35 px-1.5 py-0.5 text-xs text-foreground transition-colors hover:bg-accent/60"
               >
-                {item.mediaKind === "image" ? (
-                  <img
-                    src={withArtifactThumbnailSize(item.contentPath, 32) ?? item.contentPath}
-                    alt=""
-                    loading="lazy"
-                    decoding="async"
-                    className="size-4 shrink-0 rounded-xs object-cover"
-                  />
-                ) : (
-                  <AttachmentMediaGlyph attachment={item} className="size-3" />
-                )}
-                <span className="truncate">{item.filename}</span>
-              </button>
-
-              {canRemove ? (
                 <button
                   type="button"
-                  aria-label={`Remove ${item.filename}`}
+                  aria-label={`Preview ${item.filename}`}
                   onClick={(e) => {
                     e.stopPropagation();
-                    void onRemoveAttachment?.(record, column.key, item.assetId);
+                    setPreviewIndex(idx);
                   }}
-                  className="hidden size-3.5 shrink-0 items-center justify-center rounded-xs text-muted-foreground group-hover/chip:inline-flex hover:text-foreground focus-visible:inline-flex pointer-coarse:inline-flex"
+                  className="inline-flex min-w-0 items-center gap-1.5 text-left"
                 >
-                  <X className="size-2.5" />
+                  {item.mediaKind === "image" ? (
+                    <img
+                      src={withArtifactThumbnailSize(item.contentPath, 32) ?? item.contentPath}
+                      alt=""
+                      loading="lazy"
+                      decoding="async"
+                      className="size-4 shrink-0 rounded-xs object-cover"
+                    />
+                  ) : (
+                    <AttachmentMediaGlyph attachment={item} className="size-3" />
+                  )}
+                  <span className="truncate">{item.filename}</span>
+                  {parsedMeta.role ? (
+                    <span
+                      data-attachment-role
+                      className="shrink-0 rounded bg-muted px-1 text-xs text-muted-foreground"
+                    >
+                      {parsedMeta.role}
+                    </span>
+                  ) : null}
                 </button>
-              ) : null}
-            </span>
-          ))}
+
+                {canRemove ? (
+                  <button
+                    type="button"
+                    aria-label={`Remove ${item.filename}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void onRemoveAttachment?.(record, column.key, item.assetId);
+                    }}
+                    className="hidden size-3.5 shrink-0 items-center justify-center rounded-xs text-muted-foreground group-hover/chip:inline-flex hover:text-foreground focus-visible:inline-flex pointer-coarse:inline-flex"
+                  >
+                    <X className="size-2.5" />
+                  </button>
+                ) : null}
+              </span>
+            );
+          })}
 
           {overflow > 0 ? (
             <span className="shrink-0 font-mono text-xs text-muted-foreground">

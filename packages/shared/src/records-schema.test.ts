@@ -26,13 +26,17 @@ import {
   createRecordColumnSchema,
   createRecordDatabaseSchema,
   matchesRecordDatabasePrefix,
+  mergeRecordAttachmentMetadata,
+  normalizeRecordAttachmentMetadata,
   normalizeRecordDatabasePath,
   normalizeRecordDatabasePrefix,
+  recordAttachmentMetadataSchema,
   recordFilterClauseSchema,
   recordViewSettingsSchema,
   renameRecordDatabaseFolderSchema,
   slugifyRecordColumnKey,
   updateCompanyRecordSchema,
+  updateRecordAttachmentMetadataSchema,
 } from "./validators/records.js";
 
 const SAMPLE_COLUMNS: RecordSchemaColumnLike[] = [
@@ -1443,5 +1447,120 @@ describe("@paperclipai/shared/sdk board.records", () => {
         { field: "recordid", operator: "eq", value: "LEG-01" },
       ),
     ).toBe(true);
+  });
+});
+
+describe("recordAttachmentMetadataSchema & helpers", () => {
+  it("validates, normalizes, and merges per-file metadata with scalar attributes", () => {
+    const parsed = recordAttachmentMetadataSchema.parse({
+      role: "  voiceover  ",
+      label: "Main VO Take 2",
+      notes: "00:00 - 01:42 cleaned narration",
+      take: 2,
+      approved: true,
+      cleared: null,
+      empty: "   ",
+    });
+
+    const normalized = normalizeRecordAttachmentMetadata(parsed);
+    expect(normalized).toEqual({
+      role: "voiceover",
+      label: "Main VO Take 2",
+      notes: "00:00 - 01:42 cleaned narration",
+      take: 2,
+      approved: true,
+    });
+
+    const merged = mergeRecordAttachmentMetadata(normalized, {
+      notes: "Final master VO",
+      take: null,
+      language: "en-US",
+    });
+    expect(merged).toEqual({
+      role: "voiceover",
+      label: "Main VO Take 2",
+      notes: "Final master VO",
+      approved: true,
+      language: "en-US",
+    });
+  });
+
+  it("rejects oversized metadata, too many keys, non-finite numbers, and reserved prototype keys", () => {
+    expect(
+      recordAttachmentMetadataSchema.safeParse({ role: "x".repeat(81) }).success,
+    ).toBe(false);
+    expect(
+      recordAttachmentMetadataSchema.safeParse({ constructor: "bad" }).success,
+    ).toBe(false);
+    expect(
+      recordAttachmentMetadataSchema.safeParse({ ratio: Number.NaN }).success,
+    ).toBe(false);
+
+    const tooManyKeys: Record<string, string> = {};
+    for (let i = 0; i < 33; i += 1) {
+      tooManyKeys[`k${i}`] = "v";
+    }
+    expect(recordAttachmentMetadataSchema.safeParse(tooManyKeys).success).toBe(false);
+
+    const tooLarge: Record<string, string> = {};
+    for (let i = 0; i < 6; i += 1) {
+      tooLarge[`note_${i}`] = "a".repeat(1600);
+    }
+    expect(recordAttachmentMetadataSchema.safeParse(tooLarge).success).toBe(false);
+
+    const patchParsed = updateRecordAttachmentMetadataSchema.parse({
+      metadata: { role: "captions" },
+      merge: true,
+      column: "source_files",
+      expectedGeneration: 3,
+    });
+    expect(patchParsed).toEqual({
+      metadata: { role: "captions" },
+      merge: true,
+      column: "source_files",
+      expectedGeneration: 3,
+    });
+  });
+
+  it("supports uploadAttachment metadata and updateAttachmentMetadata via in-memory SDK", async () => {
+    const backend = createInMemoryPaperclipBackend({ companyId: "co-meta" });
+    const client = paperclip({ fetch: backend.fetch, companyId: "co-meta" });
+    await client.records.databases.create({
+      path: "marketing/assets",
+      name: "Assets",
+      columns: [{ key: "source_files", name: "Source Files", kind: "files" }],
+    });
+    const created = await client.records.create("marketing/assets", { title: "Launch Video" });
+
+    const uploaded = await client.records.uploadAttachment(
+      created.id,
+      new TextEncoder().encode("WEBVTT"),
+      {
+        filename: "captions.vtt",
+        contentType: "text/vtt",
+        column: "source_files",
+        metadata: { role: "captions", label: "EN Subtitles" },
+      },
+    );
+    expect(uploaded.attachment.metadata).toEqual({
+      role: "captions",
+      label: "EN Subtitles",
+    });
+
+    const updated = await client.records.updateAttachmentMetadata(
+      created.id,
+      uploaded.attachment.id,
+      {
+        metadata: { notes: "Timed to final 16:9 cut" },
+        merge: true,
+        column: "source_files",
+        expectedGeneration: uploaded.record.generation,
+      },
+    );
+    expect(updated.attachment.metadata).toEqual({
+      role: "captions",
+      label: "EN Subtitles",
+      notes: "Timed to final 16:9 cut",
+    });
   });
 });

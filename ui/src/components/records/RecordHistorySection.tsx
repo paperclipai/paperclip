@@ -159,6 +159,14 @@ function renderDiffItem(params: {
               + {att.filename}
             </span>
           ))}
+          {(diff.updated ?? []).map((att) => (
+            <span
+              key={`upd-${att.assetId}`}
+              className="rounded bg-muted px-1.5 py-0.5 text-xs text-foreground"
+            >
+              ~ {att.filename} (metadata)
+            </span>
+          ))}
           {diff.removed.map((att) => (
             <span
               key={`rem-${att.assetId}`}

@@ -848,6 +848,22 @@ async function updateRecord(ctx: RecordToolContext) {
     if (expectedGen !== undefined) expectedGen = latest.generation;
   }
 
+  for (const attachmentUpdate of parsed.updateAttachments ?? []) {
+    const ref = attachmentUpdate.attachmentId ?? attachmentUpdate.assetId!;
+    const result = await ctx.call<{ record: CompanyRecordDetail }>(
+      "PATCH",
+      recordApiPath(ctx.companyId, recordId, `/attachments/${encodeURIComponent(ref)}`),
+      {
+        metadata: attachmentUpdate.metadata,
+        ...(attachmentUpdate.merge !== undefined ? { merge: attachmentUpdate.merge } : {}),
+        ...(attachmentUpdate.column ? { column: attachmentUpdate.column } : {}),
+        ...(expectedGen !== undefined ? { expectedGeneration: expectedGen } : {}),
+      },
+    );
+    latest = result.record;
+    if (expectedGen !== undefined) expectedGen = latest.generation;
+  }
+
   for (const removal of parsed.removeAttachments ?? []) {
     const params = new URLSearchParams();
     if (removal.column) params.set("column", removal.column);
@@ -924,6 +940,9 @@ async function attachRecordFile(ctx: RecordToolContext) {
 
     const form = new FormData();
     if (parsed.column) form.set("column", parsed.column);
+    if (parsed.metadata !== undefined) {
+      form.set("metadata", JSON.stringify(parsed.metadata));
+    }
     if (parsed.expectedGeneration !== undefined) {
       form.set("expectedGeneration", String(parsed.expectedGeneration));
     }

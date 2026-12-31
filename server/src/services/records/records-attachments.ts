@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray, isNull } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, or } from "drizzle-orm";
 import {
   assets,
   recordAttachments,
@@ -13,11 +13,16 @@ import {
 } from "@paperclipai/db";
 import {
   classifyRecordAttachmentMediaKind,
+  mergeRecordAttachmentMetadata,
+  normalizeRecordAttachmentMetadata,
+  recordAttachmentMetadataSchema,
   type CompanyRecordDetail,
+  type RecordAttachmentMetadata,
   type RecordHydratedAttachment,
+  type UpdateRecordAttachmentMetadataResponse,
   type UploadRecordAttachmentResponse,
 } from "@paperclipai/shared";
-import { badRequest, forbidden, unprocessable } from "../../errors.js";
+import { badRequest, forbidden, notFound, unprocessable } from "../../errors.js";
 import { canActorReadAssetContent } from "../asset-content-access.js";
 import {
   assertDatabasePermission,
@@ -260,6 +265,27 @@ export async function validateAndSyncRecordFileColumnsInTx(params: {
       validateAcceptConstraint(col, asset, `properties.${col.key}[${i}]`);
     }
 
+    const existingRows = await tx
+      .select({
+        assetId: recordAttachments.assetId,
+        metadata: recordAttachments.metadata,
+      })
+      .from(recordAttachments)
+      .where(
+        and(
+          eq(recordAttachments.companyId, companyId),
+          eq(recordAttachments.recordId, recordId),
+          eq(recordAttachments.columnId, col.id),
+        ),
+      );
+    const existingMetadataByAssetId = new Map<string, RecordAttachmentMetadata>();
+    for (const existingRow of existingRows) {
+      existingMetadataByAssetId.set(
+        existingRow.assetId,
+        normalizeRecordAttachmentMetadata(existingRow.metadata),
+      );
+    }
+
     await tx
       .delete(recordAttachments)
       .where(
@@ -279,6 +305,7 @@ export async function validateAndSyncRecordFileColumnsInTx(params: {
           columnId: col.id,
           assetId,
           position,
+          metadata: existingMetadataByAssetId.get(assetId) ?? {},
           createdByUserId: actor?.userId ?? null,
           createdByAgentId: actor?.agentId ?? null,
           createdAt: now,
@@ -361,11 +388,14 @@ export async function attachUploadedAssetToRecord(params: {
   recordId: string;
   assetRow: AssetSelectRow;
   columnRef?: string | null;
+  metadata?: RecordAttachmentMetadata;
   expectedGeneration?: number;
   actor?: RecordServiceActor;
 }): Promise<UploadRecordAttachmentResponse> {
-  const { db, companyId, recordId, assetRow, columnRef, expectedGeneration, actor } =
+  const { db, companyId, recordId, assetRow, columnRef, metadata, expectedGeneration, actor } =
     params;
+  const normalizedMetadata =
+    metadata !== undefined ? normalizeRecordAttachmentMetadata(metadata) : undefined;
 
   const newlySatisfiedIds: string[] = [];
   const res = await db.transaction(async (rawTx) => {
@@ -406,6 +436,7 @@ export async function attachUploadedAssetToRecord(params: {
 
     if (!trimmedColRef) {
       // Inline Markdown page attachment (`columnId = null`)
+      const inlineMetadata = normalizedMetadata ?? {};
       const [insertedBinding] = await tx
         .insert(recordAttachments)
         .values({
@@ -415,6 +446,7 @@ export async function attachUploadedAssetToRecord(params: {
           columnId: null,
           assetId: assetRow.id,
           position: 0,
+          metadata: inlineMetadata,
           createdByUserId: actor?.userId ?? null,
           createdByAgentId: actor?.agentId ?? null,
           createdAt: now,
@@ -471,6 +503,7 @@ export async function attachUploadedAssetToRecord(params: {
               {
                 assetId: assetRow.id,
                 filename: assetRow.originalFilename ?? "attachment",
+                ...(Object.keys(inlineMetadata).length > 0 ? { metadata: inlineMetadata } : {}),
               },
             ],
             removed: [],
@@ -506,6 +539,7 @@ export async function attachUploadedAssetToRecord(params: {
           id: insertedBinding!.id,
           asset: assetRow,
           columnId: null,
+          metadata: insertedBinding!.metadata,
           createdAt: insertedBinding!.createdAt,
         }),
         record: detail,
@@ -545,6 +579,27 @@ export async function attachUploadedAssetToRecord(params: {
           ? prevIds
           : [...prevIds, assetRow.id];
 
+    const existingColumnAttachments = await tx
+      .select({
+        assetId: recordAttachments.assetId,
+        metadata: recordAttachments.metadata,
+      })
+      .from(recordAttachments)
+      .where(
+        and(
+          eq(recordAttachments.companyId, companyId),
+          eq(recordAttachments.recordId, recordRow.id),
+          eq(recordAttachments.columnId, col.id),
+        ),
+      );
+    const existingMetadataByAssetId = new Map<string, RecordAttachmentMetadata>();
+    for (const row of existingColumnAttachments) {
+      existingMetadataByAssetId.set(
+        row.assetId,
+        normalizeRecordAttachmentMetadata(row.metadata),
+      );
+    }
+
     await tx
       .delete(recordAttachments)
       .where(
@@ -565,6 +620,10 @@ export async function attachUploadedAssetToRecord(params: {
           columnId: col.id,
           assetId: id,
           position: idx,
+          metadata:
+            id === assetRow.id
+              ? (normalizedMetadata ?? existingMetadataByAssetId.get(id) ?? {})
+              : (existingMetadataByAssetId.get(id) ?? {}),
           createdByUserId: actor?.userId ?? null,
           createdByAgentId: actor?.agentId ?? null,
           createdAt: now,
@@ -613,6 +672,8 @@ export async function attachUploadedAssetToRecord(params: {
       insertedBindings.find((b) => b.assetId === assetRow.id) ??
       insertedBindings[insertedBindings.length - 1]!;
 
+    const matchedMetadata = normalizeRecordAttachmentMetadata(matchedBinding.metadata);
+
     await appendRecordChangeInTx({
       tx,
       companyId,
@@ -630,6 +691,7 @@ export async function attachUploadedAssetToRecord(params: {
             {
               assetId: assetRow.id,
               filename: assetRow.originalFilename ?? "attachment",
+              ...(Object.keys(matchedMetadata).length > 0 ? { metadata: matchedMetadata } : {}),
             },
           ],
           removed: [],
@@ -665,6 +727,7 @@ export async function attachUploadedAssetToRecord(params: {
         id: matchedBinding.id,
         asset: assetRow,
         columnId: col.id,
+        metadata: matchedMetadata,
         createdAt: matchedBinding.createdAt,
       }),
       record: detail,
@@ -887,6 +950,247 @@ export async function removeAttachmentFromRecord(params: {
       permissionRows,
     });
   });
+  await flushCoordinationUnblocksAfterRecordTx({
+    db,
+    companyId,
+    newlySatisfiedRecordRequirementIds: newlySatisfiedIds,
+  });
+  return res;
+}
+
+export async function updateAttachmentMetadata(params: {
+  db: Db;
+  companyId: string;
+  recordId: string;
+  attachmentRef: string;
+  columnRef?: string | null;
+  metadata: RecordAttachmentMetadata;
+  merge?: boolean;
+  expectedGeneration?: number;
+  actor?: RecordServiceActor;
+}): Promise<UpdateRecordAttachmentMetadataResponse> {
+  const {
+    db,
+    companyId,
+    recordId,
+    attachmentRef,
+    columnRef,
+    metadata,
+    merge = false,
+    expectedGeneration,
+    actor,
+  } = params;
+
+  const decodedRef = decodeRefParam(attachmentRef).trim();
+  if (!isUuid(decodedRef)) {
+    throw notFound(`Attachment "${attachmentRef}" not found on record`);
+  }
+
+  const newlySatisfiedIds: string[] = [];
+  const res = await db.transaction(async (rawTx) => {
+    const tx = rawTx as unknown as DbOrTx;
+    const prelim = await findRecordWithDatabaseByIdOrThrow(tx, companyId, recordId);
+    await assertDatabasePermission(tx, prelim.databaseRow, actor, "update");
+    const { recordRow, databaseRow } = await findRecordWithDatabaseByIdOrThrow(
+      tx,
+      companyId,
+      recordId,
+      { forUpdate: true },
+    );
+    const permissionRows = await loadDatabasePermissionRows(tx, companyId, databaseRow.id);
+    const activeColumns = await loadActiveColumnsForDatabase(
+      tx,
+      companyId,
+      databaseRow.id,
+    );
+
+    if (
+      expectedGeneration !== undefined &&
+      recordRow.generation !== expectedGeneration
+    ) {
+      const currentDetail = await hydrateCompanyRecordDetailInTx({
+        tx,
+        companyId,
+        database: databaseRow,
+        recordRow,
+        activeColumns,
+        actor,
+      });
+      throw new RecordGenerationConflictError(currentDetail);
+    }
+
+    const trimmedColRef = columnRef ? decodeRefParam(columnRef).trim() : "";
+    let targetCol: RecordColumnRow | null = null;
+    if (trimmedColRef) {
+      const matched = activeColumns.find(
+        (c) =>
+          (isUuid(trimmedColRef) && c.id === trimmedColRef) ||
+          c.key === trimmedColRef.toLowerCase(),
+      );
+      if (!matched || matched.kind !== "files") {
+        throw badRequest(`Unknown active "files" column "${trimmedColRef}"`);
+      }
+      targetCol = matched;
+    }
+
+    const matches = await tx
+      .select({
+        attachment: recordAttachments,
+        asset: assets,
+      })
+      .from(recordAttachments)
+      .innerJoin(
+        assets,
+        and(eq(assets.id, recordAttachments.assetId), eq(assets.companyId, companyId)),
+      )
+      .where(
+        and(
+          eq(recordAttachments.companyId, companyId),
+          eq(recordAttachments.recordId, recordRow.id),
+          or(
+            eq(recordAttachments.id, decodedRef),
+            eq(recordAttachments.assetId, decodedRef),
+          ),
+          ...(targetCol ? [eq(recordAttachments.columnId, targetCol.id)] : []),
+        ),
+      );
+
+    if (matches.length === 0) {
+      throw notFound(`Attachment "${attachmentRef}" not found on record`);
+    }
+
+    const exactIdMatch = matches.find((m) => m.attachment.id === decodedRef);
+    const chosen = exactIdMatch ?? (matches.length === 1 ? matches[0]! : null);
+    if (!chosen) {
+      throw badRequest(
+        `Asset "${attachmentRef}" is attached to multiple columns on this record; specify "column" or the attachment row ID`,
+      );
+    }
+
+    const fromMetadata = normalizeRecordAttachmentMetadata(chosen.attachment.metadata);
+    const nextMetadata = merge
+      ? mergeRecordAttachmentMetadata(fromMetadata, metadata)
+      : normalizeRecordAttachmentMetadata(metadata);
+
+    const validatedMerged = recordAttachmentMetadataSchema.safeParse(nextMetadata);
+    if (!validatedMerged.success) {
+      throw badRequest(
+        validatedMerged.error.issues[0]?.message ?? "Invalid attachment metadata",
+        { code: "invalid_attachment_metadata" },
+      );
+    }
+
+    const now = new Date();
+    const [updatedBinding] = await tx
+      .update(recordAttachments)
+      .set({ metadata: nextMetadata })
+      .where(
+        and(
+          eq(recordAttachments.id, chosen.attachment.id),
+          eq(recordAttachments.companyId, companyId),
+        ),
+      )
+      .returning();
+
+    const [updatedRow] = await tx
+      .update(records)
+      .set({
+        generation: recordRow.generation + 1,
+        updatedByUserId: actor?.userId ?? null,
+        updatedByAgentId: actor?.agentId ?? null,
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(records.id, recordRow.id),
+          eq(records.generation, recordRow.generation),
+        ),
+      )
+      .returning();
+
+    if (!updatedRow) {
+      const [freshRow] = await tx
+        .select()
+        .from(records)
+        .where(eq(records.id, recordRow.id))
+        .limit(1);
+      const currentDetail = await hydrateCompanyRecordDetailInTx({
+        tx,
+        companyId,
+        database: databaseRow,
+        recordRow: freshRow ?? recordRow,
+        activeColumns,
+        actor,
+      });
+      throw new RecordGenerationConflictError(currentDetail);
+    }
+
+    const matchedCol = chosen.attachment.columnId
+      ? activeColumns.find((c) => c.id === chosen.attachment.columnId) ?? null
+      : null;
+
+    await appendRecordChangeInTx({
+      tx,
+      companyId,
+      databaseId: databaseRow.id,
+      recordId: updatedRow.id,
+      generation: updatedRow.generation,
+      eventKind: "attachments_changed",
+      changes: [
+        {
+          field: "attachments",
+          colId: matchedCol?.id ?? null,
+          colKey: matchedCol?.key ?? null,
+          colName: matchedCol?.name ?? null,
+          added: [],
+          removed: [],
+          updated: [
+            {
+              assetId: chosen.asset.id,
+              filename: chosen.asset.originalFilename ?? "attachment",
+              fromMetadata,
+              toMetadata: nextMetadata,
+            },
+          ],
+        },
+      ],
+      actor,
+      createdAt: now,
+    });
+
+    const coord = await onRecordPatchedInTx({
+      tx,
+      companyId,
+      database: databaseRow,
+      beforeRow: recordRow,
+      afterRow: updatedRow,
+      activeColumns,
+      afterDocMeta: "unchanged",
+    });
+    newlySatisfiedIds.push(...coord.newlySatisfiedRecordRequirementIds);
+
+    const detail = await hydrateCompanyRecordDetailInTx({
+      tx,
+      companyId,
+      database: databaseRow,
+      recordRow: updatedRow,
+      activeColumns,
+      actor,
+      permissionRows,
+    });
+
+    return {
+      attachment: mapHydratedRecordAttachment({
+        id: updatedBinding!.id,
+        asset: chosen.asset,
+        columnId: updatedBinding!.columnId,
+        metadata: nextMetadata,
+        createdAt: updatedBinding!.createdAt,
+      }),
+      record: detail,
+    };
+  });
+
   await flushCoordinationUnblocksAfterRecordTx({
     db,
     companyId,

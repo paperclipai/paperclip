@@ -706,6 +706,9 @@ export function RecordDetail() {
         onRemovePropertyAttachment={(_rec, colKey, assetId) =>
           mutations.removePropertyAttachment(colKey, assetId)
         }
+        onUpdatePropertyAttachmentMetadata={(_rec, colKey, attachmentId, metadata) =>
+          mutations.updatePropertyAttachmentMetadata(colKey, attachmentId, metadata)
+        }
         onUploadInlineAttachment={mutations.uploadInlineAttachment}
         onRemoveInlineAttachment={mutations.removeInlineAttachment}
         onLinkRelation={mutations.linkRelation}
