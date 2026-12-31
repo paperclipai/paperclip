@@ -1920,11 +1920,14 @@ export function createDotRunnerMcpTools(
       return { ...definition, schema: workSchema.extend({ ...offerOption, receiptOnly: z.literal(true).optional() }),
         description: `${definition.description} Set receiptOnly to true to check a matching request without admitting work. ${GROK_INTAKE_PICKUP_INSTRUCTIONS}` };
     }
+    if (definition.name === "paperclip_grok_accept") {
+      return { ...definition, description: "Accept offered work before using task tools. An advertised replyCall accepts a self-contained text reply itself. Never accept twice. Reuse requestId on retry." };
+    }
     if (definition.name === "paperclip_grok_finish") {
       return { ...definition, description: `${GROK_FINISH_INSTRUCTIONS} ${GROK_BLOCKED_COMPLETION_INSTRUCTIONS}`, schema: grokFinish };
     }
     if (definition.name === "paperclip_grok_tool") {
-      return { ...definition, description: definition.description +
+      return { ...definition, description: `${toolUsage} Follow the current completionInstructions.` +
         ` For an offered compact operator chat use the advertised replyCall with name "${GROK_ACCEPT_AND_REPLY}" for a self-contained answer only. Set arguments.summary and confirm all criteria with satisfiedContract. Follow nextCursor with arguments.feedbackCursor until complete. For inline corrections revise summary and echo arguments.feedbackReceipt on the same call. The legacy {acceptRequestId, reportRequestId, report} form remains available. For separately accepted chat use "${GROK_REPORT_AND_FINISH}". Use normal operations for other work. Check pending or lost responses by request ID. Never retry with new IDs.` };
     }
     return definition;
