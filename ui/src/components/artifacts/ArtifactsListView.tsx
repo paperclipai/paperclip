@@ -12,15 +12,47 @@ const GROUP_ARTIFACT_LIMIT = 100;
 
 const keyOf = (artifact: CompanyArtifact) => `${artifact.source}:${artifact.id}`;
 
-function TaskGroup({ companyId, group, kind, query, projectId, agentId, openTarget }: { companyId: string; group: CompanyArtifactGroup; kind: ArtifactKindFilter; query: string; projectId?: string; agentId?: string; openTarget: OpenTarget }) {
+function TaskGroup({
+  companyId,
+  group,
+  kind,
+  query,
+  projectId,
+  agentId,
+  openTarget,
+  preloadedArtifacts,
+}: {
+  companyId: string;
+  group: CompanyArtifactGroup;
+  kind: ArtifactKindFilter;
+  query: string;
+  projectId?: string;
+  agentId?: string;
+  openTarget: OpenTarget;
+  preloadedArtifacts?: CompanyArtifact[];
+}) {
   const [expanded, setExpanded] = useState(false);
+  const shouldFetch = expanded && preloadedArtifacts === undefined;
   const children = useQuery({
-    queryKey: [...queryKeys.artifacts.list(companyId, kind, query, group.groupBy, group.issue.id, projectId, agentId), "list-group"],
-    queryFn: () => artifactsApi.list(companyId, { scope: "library", kind, q: query || undefined, projectId, agentId, groupBy: group.groupBy, groupIssueId: group.issue.id, limit: GROUP_ARTIFACT_LIMIT }),
-    enabled: expanded,
+    queryKey: [
+      ...queryKeys.artifacts.list(companyId, kind, query, group.groupBy, group.issue.id, projectId, agentId),
+      "list-group",
+    ],
+    queryFn: () =>
+      artifactsApi.list(companyId, {
+        scope: "library",
+        kind,
+        q: query || undefined,
+        projectId,
+        agentId,
+        groupBy: group.groupBy,
+        groupIssueId: group.issue.id,
+        limit: GROUP_ARTIFACT_LIMIT,
+      }),
+    enabled: shouldFetch,
   });
   const view = useQueryView(children);
-  const artifacts = children.data?.artifacts ?? group.previewArtifacts;
+  const artifacts = preloadedArtifacts ?? children.data?.artifacts ?? group.previewArtifacts;
   return (
     <ArtifactTaskListRow
       identifier={group.issue.identifier}
@@ -33,11 +65,11 @@ function TaskGroup({ companyId, group, kind, query, projectId, agentId, openTarg
       {artifacts.map((artifact) => (
         <ArtifactListRow key={keyOf(artifact)} nested subject={subjectFromCompanyArtifact(artifact)} {...openTarget(artifact, artifacts)} />
       ))}
-      {view.kind === "error" ? (
+      {shouldFetch && view.kind === "error" ? (
         <li className="py-2 pl-18 pr-3">
           <QueryErrorState error={children.error} action="load this task's artifacts" onRetry={view.retry} retrying={view.isFetching} />
         </li>
-      ) : children.isFetching && !children.data ? (
+      ) : shouldFetch && children.isFetching && !children.data ? (
         <li className="py-2 pl-18 text-xs text-muted-foreground" role="status">Loading artifacts…</li>
       ) : null}
     </ArtifactTaskListRow>
@@ -53,6 +85,7 @@ export function ArtifactsListView({
   projectId,
   agentId,
   openTarget,
+  artifactsByGroupIssueId,
 }: {
   companyId: string;
   groups: CompanyArtifactGroup[] | null;
@@ -62,6 +95,7 @@ export function ArtifactsListView({
   projectId?: string;
   agentId?: string;
   openTarget: OpenTarget;
+  artifactsByGroupIssueId?: ReadonlyMap<string, CompanyArtifact[]>;
 }) {
   if (groups) {
     const singles = groups.flatMap((group) => (group.count === 1 && group.previewArtifacts[0] ? [group.previewArtifacts[0]] : []));
@@ -70,7 +104,19 @@ export function ArtifactsListView({
         {groups.map((group) => {
           const only = group.count === 1 ? group.previewArtifacts[0] : undefined;
           if (only) return <ArtifactListRow key={group.id} subject={subjectFromCompanyArtifact(only)} {...openTarget(only, singles)} />;
-          return <TaskGroup key={group.id} companyId={companyId} group={group} kind={kind} query={query} projectId={projectId} agentId={agentId} openTarget={openTarget} />;
+          return (
+            <TaskGroup
+              key={group.id}
+              companyId={companyId}
+              group={group}
+              kind={kind}
+              query={query}
+              projectId={projectId}
+              agentId={agentId}
+              openTarget={openTarget}
+              preloadedArtifacts={artifactsByGroupIssueId?.get(group.issue.id)}
+            />
+          );
         })}
       </ArtifactList>
     );

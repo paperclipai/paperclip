@@ -7078,6 +7078,20 @@ html[data-design-proposal] .design-navigation-group-label {
   --artifact-frame-h: 178px;
   --artifact-tile-h: 300px;
 }
+[data-artifact-surface="panel"] {
+  --artifact-grid-min: 196px;
+  --artifact-grid: repeat(auto-fill, minmax(min(100%, var(--artifact-grid-min)), 1fr));
+  --artifact-art-zoom: 0.76;
+  --artifact-frame-h: 192px;
+  --artifact-tile-h: 304px;
+}
+[data-artifact-surface="panel"][data-artifact-layout="compact"] {
+  --artifact-grid-min: 144px;
+  --artifact-grid: repeat(auto-fill, minmax(min(100%, var(--artifact-grid-min)), 1fr));
+  --artifact-art-zoom: 0.58;
+  --artifact-frame-h: 148px;
+  --artifact-tile-h: 254px;
+}
 [data-artifact-rotate] {
   transform: rotate(var(--artifact-base, 0deg));
 }

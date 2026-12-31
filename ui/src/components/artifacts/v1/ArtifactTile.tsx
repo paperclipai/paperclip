@@ -21,7 +21,7 @@ export function ArtifactTaskPill({ identifier }: { identifier: string }) {
       issueQuicklookAlign="center"
       data-artifact-pill
       data-testid="artifact-v1-task-pill"
-      className="artifact-pill pointer-events-auto relative z-10 rounded-full px-3 py-1 text-xs font-normal leading-4 outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring"
+      className="artifact-pill pointer-events-auto relative z-10 shrink-0 whitespace-nowrap rounded-full px-3 py-1 text-xs font-normal leading-4 outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring"
     >
       {sourceLabel(identifier)}
     </Link>
@@ -68,7 +68,7 @@ export function ArtifactCaption({ title, identifier, facts, fileName = false }: 
           <Facts facts={facts} />
         </>
       ) : (
-        <div className="flex items-center justify-center gap-2">
+        <div className="flex flex-wrap items-center justify-center gap-x-2 gap-y-1">
           {identifier ? <ArtifactTaskPill identifier={identifier} /> : null}
           <Facts facts={facts} />
         </div>
@@ -138,11 +138,31 @@ export function ArtifactSingleTile({ subject, to, onClick, now }: { subject: Art
   );
 }
 
-/** The grid: cells 28px apart in both directions, columns at least 330px wide. */
-export function ArtifactTileGrid({ children, layout = "grid", testId = "artifact-v1-grid" }: { children: ReactNode; layout?: ArtifactTileLayout; testId?: string }) {
+/** The grid: cells 28px apart in both directions, columns at least 330px wide (or panel-scaled in side panels). */
+export function ArtifactTileGrid({
+  children,
+  layout = "grid",
+  surface = "page",
+  testId = "artifact-v1-grid",
+}: {
+  children: ReactNode;
+  layout?: ArtifactTileLayout;
+  surface?: "page" | "panel";
+  testId?: string;
+}) {
   return (
     <LayoutContext.Provider value={layout}>
-      <ul data-testid={testId} data-artifact-layout={layout} className={cn("grid grid-cols-(--artifact-grid)", layout === "compact" ? "gap-5" : "gap-7")}>
+      <ul
+        data-testid={testId}
+        data-artifact-layout={layout}
+        data-artifact-surface={surface}
+        className={cn(
+          "grid grid-cols-(--artifact-grid)",
+          surface === "panel"
+            ? layout === "compact" ? "gap-3" : "gap-4"
+            : layout === "compact" ? "gap-5" : "gap-7",
+        )}
+      >
         {children}
       </ul>
     </LayoutContext.Provider>

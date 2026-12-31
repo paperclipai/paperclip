@@ -1,5 +1,5 @@
 import type { ArtifactGroupBy, ArtifactKindFilter } from "@/api/artifacts";
-import { TabFilters, type TabBarItem } from "@/components/TabBar";
+import { TabFilters, type TabBarItem, type TabSize } from "@/components/TabBar";
 
 /**
  * The Artifacts page's one row of views (mock node 2129:133457): Tasks —
@@ -24,6 +24,25 @@ export const ARTIFACTS_V1_VIEWS: TabBarItem<ArtifactsV1View>[] = [
 /** Any grouping reads as the Tasks view; flat views are named by their kind. */
 export const artifactsV1View = (groupBy: ArtifactGroupBy, kind: ArtifactKindFilter): ArtifactsV1View => (groupBy !== "none" ? "tasks" : kind);
 
-export function ArtifactsV1Filters({ view, onViewChange }: { view: ArtifactsV1View; onViewChange: (view: ArtifactsV1View) => void }) {
-  return <TabFilters items={ARTIFACTS_V1_VIEWS} value={view} onValueChange={onViewChange} size="standard" label="Show artifacts by task or by type" />;
+export function ArtifactsV1Filters({
+  view,
+  onViewChange,
+  size = "standard",
+  className,
+}: {
+  view: ArtifactsV1View;
+  onViewChange: (view: ArtifactsV1View) => void;
+  size?: TabSize;
+  className?: string;
+}) {
+  return (
+    <TabFilters
+      items={ARTIFACTS_V1_VIEWS}
+      value={view}
+      onValueChange={onViewChange}
+      size={size}
+      label="Show artifacts by task or by type"
+      className={className}
+    />
+  );
 }
