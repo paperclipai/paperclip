@@ -79,7 +79,7 @@ export function serializeChatPanelTabParam(payload: TaskSidePanelTabPayload): st
       return payload.taskRef ? `task:${payload.taskRef}` : null;
     case "issue-document": {
       if (!payload.documentKey) return null;
-      const ownerPrefix = payload.documentIssueId ? `${payload.documentIssueId}:` : "";
+      const ownerPrefix = payload.documentIssueId ? `@${payload.documentIssueId}:` : "";
       const revisionSuffix = payload.revisionId
         ? `:${payload.revisionId}`
         : payload.revisionNumber != null
@@ -158,8 +158,11 @@ export function parseChatPanelTabParam(raw: string | null | undefined): ParsedCh
     let revisionId: string | undefined;
     let revisionNumber: number | undefined;
 
-    if (segments.length >= 2 && isIssueOwnerRef(segments[0]!)) {
-      documentIssueId = segments.shift()!;
+    if (segments.length >= 2 && segments[0]!.startsWith("@")) {
+      const candidateOwner = segments[0]!.slice(1);
+      if (!isIssueOwnerRef(candidateOwner)) return null;
+      documentIssueId = candidateOwner;
+      segments.shift();
     }
     if (segments.length >= 2) {
       const last = segments[segments.length - 1]!;
@@ -173,6 +176,9 @@ export function parseChatPanelTabParam(raw: string | null | undefined): ParsedCh
       } else if (UUID_PATTERN.test(last)) {
         revisionId = segments.pop()!;
       }
+    }
+    if (!documentIssueId && segments.length >= 2 && isIssueOwnerRef(segments[0]!)) {
+      documentIssueId = segments.shift()!;
     }
     const documentKey = segments.join(":").trim();
     if (!documentKey) return null;
@@ -223,14 +229,19 @@ export function writeChatPanelTabToSearch(
 export function resolveHashForChatPanelTab(
   currentHash: string,
   payload: TaskSidePanelTabPayload | null,
+  currentIssueId?: string | null,
 ): string {
   if (!currentHash) return "";
   const docHash = parseDocumentAnnotationHash(currentHash);
   if (!docHash) return currentHash;
+  const payloadOwner = payload?.kind === "issue-document"
+    ? (payload.documentIssueId ?? currentIssueId ?? undefined)
+    : undefined;
+  const hashOwner = docHash.documentIssueId ?? currentIssueId ?? undefined;
   if (
     payload?.kind === "issue-document" &&
     payload.documentKey === docHash.documentKey &&
-    (payload.documentIssueId ?? undefined) === (docHash.documentIssueId ?? undefined) &&
+    payloadOwner === hashOwner &&
     (payload.revisionId ?? undefined) === (docHash.revisionId ?? undefined) &&
     (payload.revisionNumber ?? undefined) === (docHash.revisionNumber ?? undefined)
   ) {

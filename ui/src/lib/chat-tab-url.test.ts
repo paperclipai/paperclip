@@ -48,7 +48,8 @@ describe("chat-tab-url", () => {
         documentKey: "viral-you-could-do",
         documentIssueId: "PAP-42",
       };
-      expect(serializeChatPanelTabParam(withOwner)).toBe("document:PAP-42:viral-you-could-do");
+      expect(serializeChatPanelTabParam(withOwner)).toBe("document:@PAP-42:viral-you-could-do");
+      expect(parseChatPanelTabParam("document:@PAP-42:viral-you-could-do")).toEqual(withOwner);
       expect(parseChatPanelTabParam("document:PAP-42:viral-you-could-do")).toEqual(withOwner);
 
       const revId = "11111111-1111-4111-8111-111111111111";
@@ -67,11 +68,40 @@ describe("chat-tab-url", () => {
         revisionNumber: 3,
       };
       expect(serializeChatPanelTabParam(withRevNum)).toBe(
-        "document:22222222-2222-4222-8222-222222222222:plan:rev-3",
+        "document:@22222222-2222-4222-8222-222222222222:plan:rev-3",
       );
+      expect(
+        parseChatPanelTabParam("document:@22222222-2222-4222-8222-222222222222:plan:rev-3"),
+      ).toEqual(withRevNum);
       expect(
         parseChatPanelTabParam("document:22222222-2222-4222-8222-222222222222:plan:rev-3"),
       ).toEqual(withRevNum);
+
+      // Identifier-shaped local document keys with both revision forms must not be misparsed as an issue owner
+      const identifierKeyRevNum: TaskSidePanelTabPayload = {
+        kind: "issue-document",
+        documentKey: "report-123",
+        revisionNumber: 3,
+      };
+      expect(serializeChatPanelTabParam(identifierKeyRevNum)).toBe("document:report-123:rev-3");
+      expect(parseChatPanelTabParam("document:report-123:rev-3")).toEqual(identifierKeyRevNum);
+
+      const identifierKeyRevId: TaskSidePanelTabPayload = {
+        kind: "issue-document",
+        documentKey: "report-123",
+        revisionId: revId,
+      };
+      expect(serializeChatPanelTabParam(identifierKeyRevId)).toBe(`document:report-123:${revId}`);
+      expect(parseChatPanelTabParam(`document:report-123:${revId}`)).toEqual(identifierKeyRevId);
+
+      const identifierKeyWithOwner: TaskSidePanelTabPayload = {
+        kind: "issue-document",
+        documentKey: "report-123",
+        documentIssueId: "PAP-42",
+        revisionNumber: 3,
+      };
+      expect(serializeChatPanelTabParam(identifierKeyWithOwner)).toBe("document:@PAP-42:report-123:rev-3");
+      expect(parseChatPanelTabParam("document:@PAP-42:report-123:rev-3")).toEqual(identifierKeyWithOwner);
     });
 
     it("round-trips attachment, record, skill, browser, and plugin-panel tabs", () => {
@@ -190,6 +220,20 @@ describe("chat-tab-url", () => {
           kind: "issue-document",
           documentKey: "bugbot-report",
         }),
+      ).toBe("");
+      expect(
+        resolveHashForChatPanelTab(
+          "#document-bugbot-report&documentIssue=chat-issue-1&thread=t1",
+          { kind: "issue-document", documentKey: "bugbot-report" },
+          "chat-issue-1",
+        ),
+      ).toBe("#document-bugbot-report&documentIssue=chat-issue-1&thread=t1");
+      expect(
+        resolveHashForChatPanelTab(
+          "#document-bugbot-report&documentIssue=other-issue-2&thread=t1",
+          { kind: "issue-document", documentKey: "bugbot-report" },
+          "chat-issue-1",
+        ),
       ).toBe("");
       expect(resolveHashForChatPanelTab("#comment-123", { kind: "artifacts" })).toBe("#comment-123");
     });

@@ -3,7 +3,7 @@
 import { act, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { minichatPageContextSchema, type Agent, type Issue, type MinichatPageContextPayload, type Project, type ProjectChatLane, type ProjectChatTimelineEntry, type ProjectChatTimelinePage } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
@@ -377,12 +377,19 @@ describe("ProjectChatView", () => {
     clearProjectChatPreferenceMemory();
   });
 
+  let navigateProject: ReturnType<typeof useNavigate> | null = null;
+  function NavigateProbe() {
+    navigateProject = useNavigate();
+    return null;
+  }
+
   function renderProject(project: Project, primaryAgentId: string | null = "agent-mayer", url = "/") {
     const primaryAgent = AGENTS.find((agent) => agent.id === primaryAgentId) ?? null;
     act(() => {
       root!.render(
         <QueryClientProvider client={queryClient}>
           <MemoryRouter initialEntries={[url]}>
+            <NavigateProbe />
             <PrimaryAgentPresentationProvider
               value={{
                 companyId: COMPANY_ID,
@@ -849,5 +856,31 @@ describe("ProjectChatView", () => {
       taskRef: "PAP-15871",
       title: "Confirm card",
     });
+  });
+
+  it("moves page ownership to the linked agent when navigating to another agent's ?chat=&tab= deep link on an open project page", async () => {
+    const lanes = [lane("agent-mayer"), lane("agent-alpha")];
+    vi.mocked(projectsApi.listChatTimeline).mockResolvedValue({
+      lanes,
+      nextCursor: null,
+      entries: [entry("mayer-1", lanes[0]!.issueId, 1), entry("alpha-2", lanes[1]!.issueId, 2)],
+    });
+    renderProject(PROJECT_A, "agent-mayer", "/");
+    await vi.waitFor(() => expect(laneMounts).toHaveBeenCalledTimes(2));
+
+    const pageOwner = () =>
+      Array.from(new Map(surfaceSpy.mock.calls.map(([props]) => [props.conversation.agent.id, props.conversation.ownsPage])))
+        .filter(([, owns]) => owns)
+        .map(([id]) => id);
+    expect(pageOwner()).toEqual(["agent-mayer"]);
+
+    // Navigate in-place to another agent's deep-linked tab
+    act(() => {
+      navigateProject!("/?chat=agent-alpha&tab=document:bugbot-report");
+    });
+    await flush();
+
+    expect(surfaceAgent()).toBe("agent-alpha");
+    expect(pageOwner()).toEqual(["agent-alpha"]);
   });
 });

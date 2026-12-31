@@ -522,7 +522,7 @@ function TaskSidePanelForScope({
       clearFileViewerParams: options?.clearFileViewerParams,
       chatAgentId: projectChatAgentId,
     });
-    const nextHash = resolveHashForChatPanelTab(location.hash, payload);
+    const nextHash = resolveHashForChatPanelTab(location.hash, payload, issue.id);
     if (nextSearch === location.search && nextHash === location.hash) return;
     lastWrittenSearchRef.current = nextSearch;
     wasUrlDrivenRef.current = Boolean(tabParam);
@@ -530,7 +530,7 @@ function TaskSidePanelForScope({
       { pathname: location.pathname, search: nextSearch, hash: nextHash },
       { replace: options?.replace ?? false, preventScrollReset: true, state: location.state },
     );
-  }, [syncTabToUrl, projectChatAgentId, location.pathname, location.search, location.hash, location.state, navigate]);
+  }, [syncTabToUrl, projectChatAgentId, issue.id, location.pathname, location.search, location.hash, location.state, navigate]);
   const syncTabUrlRef = useRef(syncTabUrl);
   syncTabUrlRef.current = syncTabUrl;
   useEffect(() => {
@@ -871,22 +871,26 @@ function TaskSidePanelForScope({
       return;
     }
 
+    const selectFallbackTab = () => {
+      const fallbackId =
+        baseTabIdRef.current && controller.tabs.some((tab) => tab.id === baseTabIdRef.current)
+          ? baseTabIdRef.current
+          : controller.tabs[0]?.id ?? null;
+      if (fallbackId) {
+        controller.selectTab(fallbackId);
+        if (fallbackId === "agent-tasks" && coordinatorChat) {
+          chatTaskStackRef.current = undefined;
+          controller.updateTab("agent-tasks", { payload: { kind: "agent-tasks" } });
+        }
+      }
+    };
+
     if (rawTab === null) {
       pendingPluginTabRef.current = null;
       if (viewer.state || viewer.browse) return;
       if (wasUrlDrivenRef.current) {
         wasUrlDrivenRef.current = false;
-        const fallbackId =
-          baseTabIdRef.current && controller.tabs.some((tab) => tab.id === baseTabIdRef.current)
-            ? baseTabIdRef.current
-            : controller.tabs[0]?.id ?? null;
-        if (fallbackId) {
-          controller.selectTab(fallbackId);
-          if (fallbackId === "agent-tasks" && coordinatorChat) {
-            chatTaskStackRef.current = undefined;
-            controller.updateTab("agent-tasks", { payload: { kind: "agent-tasks" } });
-          }
-        }
+        selectFallbackTab();
       }
       return;
     }
@@ -894,6 +898,8 @@ function TaskSidePanelForScope({
     const parsed = parseChatPanelTabParam(rawTab);
     if (!parsed) {
       pendingPluginTabRef.current = null;
+      wasUrlDrivenRef.current = false;
+      selectFallbackTab();
       return;
     }
     const hydrated = hydrateChatPanelTab(parsed, {
@@ -910,7 +916,13 @@ function TaskSidePanelForScope({
       },
     });
     if (!hydrated) {
-      pendingPluginTabRef.current = parsed.kind === "plugin-panel" && pluginPanelsLoading ? parsed : null;
+      if (parsed.kind === "plugin-panel" && pluginPanelsLoading) {
+        pendingPluginTabRef.current = parsed;
+      } else {
+        pendingPluginTabRef.current = null;
+        wasUrlDrivenRef.current = false;
+        selectFallbackTab();
+      }
       return;
     }
     pendingPluginTabRef.current = null;
@@ -1589,7 +1601,12 @@ function TaskSidePanelForScope({
       >
         {controller.tabs.map(tab => tab.payload.kind === "browser" ? (
           <div key={tab.id} hidden={tab.id !== controller.activeTabId} className={cn("h-full min-h-0", tab.id !== controller.activeTabId && "hidden")}>
-            <TaskBrowserPanel active={tab.id === controller.activeTabId} issueId={issue.id} browser={browsersQuery.data?.find(b => tab.payload.kind === "browser" && (b.id === tab.payload.browserId || b.sessionId === tab.payload.browserId))} accessError={browsersQuery.isError} onOpenActiveBrowser={newestLiveBrowser ? () => controller.openTab(taskPanelBrowserTab(newestLiveBrowser.id)) : undefined} />
+            <TaskBrowserPanel active={tab.id === controller.activeTabId} issueId={issue.id} browser={browsersQuery.data?.find(b => tab.payload.kind === "browser" && (b.id === tab.payload.browserId || b.sessionId === tab.payload.browserId))} accessError={browsersQuery.isError} onOpenActiveBrowser={newestLiveBrowser ? () => {
+              markInteracted();
+              const nextTab = taskPanelBrowserTab(newestLiveBrowser.id);
+              controller.openTab(nextTab);
+              syncTabUrl(nextTab.payload, { replace: false, clearFileViewerParams: Boolean(viewer.state || viewer.browse) });
+            } : undefined} />
           </div>
         ) : null)}
         <TaskPanelPeekContext.Provider value={taskPeek}>

@@ -312,10 +312,23 @@ describe("TaskSidePanel chat tab URL deep-linking", () => {
     );
   });
 
-  it("gracefully falls back to the default tab when ?tab= is invalid", async () => {
+  it("gracefully falls back to the default tab when ?tab= is invalid on initial load and subsequent navigation", async () => {
     await renderPanel(["/PAP/chats/mayer?tab=not-a-real-tab"]);
     expect(getTabs()).toEqual(["Tasks*"]);
     expect(container.querySelector('[data-testid="agent-tasks-panel"]')).not.toBeNull();
+
+    // Navigate to a valid document tab, then navigate to an invalid ?tab=
+    await act(async () => {
+      latestNavigate("/PAP/chats/mayer?tab=document:bugbot-report");
+    });
+    await flush();
+    expect(getTabs()).toEqual(["Tasks", "Bugbot Report*"]);
+
+    await act(async () => {
+      latestNavigate("/PAP/chats/mayer?tab=not-a-real-tab");
+    });
+    await flush();
+    expect(getTabs()).toEqual(["Tasks*", "Bugbot Report"]);
   });
 
   it("updates the URL cleanly when closing the active tab and clears ?tab= when all tabs close", async () => {
