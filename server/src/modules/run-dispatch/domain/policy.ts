@@ -132,6 +132,8 @@ export type StalenessDecision =
     };
 
 export type QueuedRunFacts = {
+  /** The durable resolved-wait receipt and current wait were rechecked under the issue lock. */
+  resolvedWaitVerified?: boolean;
   pendingResponse?: "interaction" | "approval" | null;
   continuesNoWorkRunOnBlockedTask?: boolean;
   /** Rechecked for automatic native replacements immediately before dispatch. */
@@ -606,6 +608,12 @@ export function decideQueuedRunStaleness(
         currentAssigneeAgentId: facts.issueAssigneeAgentId,
       },
     };
+  }
+
+  if (facts.wakeReason === "resolved_wait" && facts.resolvedWaitVerified !== true) {
+    return { stale: true, errorCode: "issue_blocked",
+      reason: "Cancelled because the recorded wait or its durable admission is no longer eligible",
+      details: { issueId: facts.issueId } };
   }
 
   if (facts.wakeReason === "issue_assigned" && facts.issueStatus === "backlog") {

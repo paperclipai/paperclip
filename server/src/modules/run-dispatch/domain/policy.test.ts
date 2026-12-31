@@ -267,6 +267,15 @@ describe("decideScheduledRetryGate", () => {
 });
 
 describe("decideQueuedRunStaleness", () => {
+  it("requires fresh durable resolved-wait verification at final dispatch", () => {
+    const facts = { ...baseStalenessFacts(), issueStatus: "blocked", wakeReason: "resolved_wait" };
+    expect(decideQueuedRunStaleness(facts, NOW)).toMatchObject({ stale: true, errorCode: "issue_blocked" });
+    expect(decideQueuedRunStaleness({ ...facts, resolvedWaitVerified: false }, NOW)).toMatchObject({ stale: true });
+    expect(decideQueuedRunStaleness({ ...facts, resolvedWaitVerified: true }, NOW)).toEqual({ stale: false });
+    expect(decideQueuedRunStaleness({ ...facts, resolvedWaitVerified: true, issueAssigneeAgentId: "new-owner" }, NOW))
+      .toMatchObject({ stale: true, errorCode: "issue_assignee_changed" });
+  });
+
   it("continues a task its agent blocked to wait for the answered question", () => {
     const answer = { ...baseStalenessFacts(), isResolvedInteractionContinuation: true,
       issueStatus: "blocked", isAgentBlockingQuestionAnswer: true };

@@ -1,3 +1,4 @@
+import { RESOLVED_WAIT_REASON, readResolvedWait, hasResolvedWaitReceipt } from "../resolved-wait-admission.js";
 import { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES } from "../continuation-cause.js";
 import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "./blocker-stall-wakeups.js";
 import { wakeReadyPoolDependentsForBlocker } from "../headless-task-queue.js";
@@ -7105,7 +7106,24 @@ export function recoveryService(
           readiness.blockerIssueIds.length === 0 ||
           !resolvedBlockerIssueId
         ) {
-          result.notReadySkipped += 1;
+          // Stock handles all-done native sets. Only its unsupported resolved
+          // waits enter this branch; admission repeats this under its issue lock.
+          const wait = await readResolvedWait(db, companyId, candidate.id);
+          if (wait && !await hasResolvedWaitReceipt(db, companyId, candidate.id, wait.key)) {
+            const wake = await deps.enqueueWakeup(wait.ownerId, {
+              source: "automation", triggerDetail: "system", reason: RESOLVED_WAIT_REASON,
+              requestedByActorType: "system", requestedByActorId: "issue_graph_liveness_backstop",
+              idempotencyKey: wait.key,
+              payload: { issueId: candidate.id, blockerIssueIds: wait.blockerIssueIds },
+              contextSnapshot: { issueId: candidate.id, taskId: candidate.id, wakeReason: RESOLVED_WAIT_REASON },
+            }).catch(err => {
+              result.enqueueFailed += 1;
+              logger.warn({ err, issueId: candidate.id }, "resolved wait admission failed");
+              return null;
+            });
+            if (wake) { result.healed += 1; result.issueIds.push(candidate.id); }
+            else result.deferredOrFailed += 1;
+          } else result.notReadySkipped += 1;
           continue;
         }
 

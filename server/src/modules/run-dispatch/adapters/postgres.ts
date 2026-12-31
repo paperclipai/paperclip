@@ -1,3 +1,4 @@
+import { RESOLVED_WAIT_REASON, verifyResolvedWaitRun } from "../../../services/resolved-wait-admission.js";
 import { notFound } from "../../../errors.js";
 import { notifyExecutionRunWork } from "../../../services/execution-control-notifications.js";
 import { notifyDeferredExecutionWork, notifyDeferredWakesForIssue } from "../../../services/deferred-execution-notifications.js";
@@ -662,9 +663,13 @@ export function createPostgresRunDispatchAdapter(
           wakeupRequestId: input.wakeupRequestId,
         })
       : false;
+    const resolvedWaitAdmitted = input.contextSnapshot.wakeReason === RESOLVED_WAIT_REASON &&
+      await verifyResolvedWaitRun(dbOrTx, { id: input.runId, companyId: input.companyId,
+        agentId: input.agentId, contextSnapshot: input.contextSnapshot,
+        wakeupRequestId: input.wakeupRequestId ?? null }, issueId);
     facts.dependenciesBlocked =
       readiness && !readiness.isDependencyReady && !stallAdmitted && !responseAdmitted && !preparationWaitAdmitted
-        && !monitorAdmitted && !facts.continuesNoWorkRunOnBlockedTask
+        && !monitorAdmitted && !resolvedWaitAdmitted && !facts.continuesNoWorkRunOnBlockedTask
         ? {
             unresolvedBlockerIssueIds: readiness.unresolvedBlockerIssueIds,
             unresolvedBlockerCount: readiness.unresolvedBlockerCount,
@@ -887,6 +892,13 @@ export function createPostgresRunDispatchAdapter(
       runAgentId: input.agentId,
       issueId,
       retryReasonKind,
+      resolvedWaitVerified: wakeReason === RESOLVED_WAIT_REASON && await verifyResolvedWaitRun(dbOrTx, {
+        id: input.runId, companyId: input.companyId, agentId: input.agentId,
+        contextSnapshot: context,
+        wakeupRequestId: await dbOrTx.select({ id: heartbeatRuns.wakeupRequestId }).from(heartbeatRuns)
+          .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId)))
+          .then(rows => rows[0]?.id ?? null),
+      }, issueId),
       continuesNoWorkRunOnBlockedTask: continuesNoWorkRun,
       dependenciesBlocked: readiness && !readiness.isDependencyReady && !continuesNoWorkRun ? {
         unresolvedBlockerIssueIds: readiness.unresolvedBlockerIssueIds,

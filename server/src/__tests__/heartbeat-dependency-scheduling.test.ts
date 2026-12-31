@@ -1,3 +1,4 @@
+import { readResolvedWait } from "../services/resolved-wait-admission.js";
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -1219,4 +1220,32 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
       },
     });
   });
+  it("runs only one verified resolved wait reassessment through real queue admission", async () => {
+    const companyId=randomUUID(), agentId=randomUUID(), issueId=randomUUID(), blockerId=randomUUID();
+    await db.insert(companies).values({id:companyId,name:"Resolved wait integration",issuePrefix:`RW${companyId.slice(0,8)}`,requireBoardApprovalForNewAgents:false});
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "responsible-user", status: "active", membershipRole: "member" });
+    await db.insert(agents).values({id:agentId,companyId,name:"Wait owner",role:"engineer",status:"active",adapterType:"codex_local",
+      adapterConfig:{},runtimeConfig:{heartbeat:{wakeOnDemand:true,maxConcurrentRuns:1}},permissions:{}});
+    const identifier=`RW${companyId.slice(0,8).toUpperCase()}-1`;
+    await db.insert(issues).values([
+      {id:blockerId,companyId,title:"Cancelled blocker",identifier,status:"cancelled"},
+      {id:issueId,companyId,title:"Reassess cancelled wait",description:`Blocked by: ${identifier}`,status:"blocked",
+        assigneeAgentId:agentId,responsibleUserId:"responsible-user",blockedTransitionAt:new Date()}
+    ]);
+    await db.insert(issueRelations).values({companyId,issueId:blockerId,relatedIssueId:issueId,type:"blocks"});
+    const wait=await readResolvedWait(db,companyId,issueId);expect(wait).not.toBeNull();
+    const options={source:"automation" as const,triggerDetail:"system" as const,reason:"resolved_wait",
+      requestedByActorType:"system" as const,requestedByActorId:"issue_graph_liveness_backstop",idempotencyKey:wait!.key,
+      payload:{issueId},contextSnapshot:{issueId,taskId:issueId,wakeReason:"resolved_wait"}};
+    await Promise.all([heartbeat.wakeup(agentId,options),heartbeat.wakeup(agentId,options)]);
+    await heartbeat.drainActiveRunExecutions();
+    const runs=await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId,companyId));
+    expect(runs).toHaveLength(1);
+    expect(runs[0].status,JSON.stringify({status:runs[0].status,error:runs[0].error,context:runs[0].contextSnapshot})).toBe("succeeded");
+    expect(runs[0].contextSnapshot).toMatchObject({resolvedWaitReassessment:true,dependencyBlockedInteraction:true});
+    expect(mockAdapterExecute).toHaveBeenCalledTimes(1);
+    await heartbeat.wakeup(agentId,options);
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId,companyId))).toHaveLength(1);
+  },30000);
+
 });

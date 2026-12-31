@@ -1,3 +1,4 @@
+import { RESOLVED_WAIT_REASON, readResolvedWait, hasResolvedWaitReceipt, verifyResolvedWaitRun } from "../resolved-wait-admission.js";
 import { readDurableIssueWakeReceipt, recordDurableIssueWakeRefusal } from "../durable-issue-wakeup.js";
 import { managedSandboxRequired } from "../managed-sandbox-host-floor.js";
 import { QUEUED_MESSAGES_DELIVERED_REASON } from "../../modules/wake-queue/index.js";
@@ -2109,6 +2110,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
         const readiness = dependencyReadiness?.get(issueId);
         const unresolvedBlockerCount = readiness?.unresolvedBlockerCount ?? 0;
+        const resolvedWaitClaim = context.wakeReason === RESOLVED_WAIT_REASON
+          ? await verifyResolvedWaitRun(db, run, issueId) : false;
         const blockerStallVerified = unresolvedBlockerCount > 0 && await verifyBlockerStallWake(db, {
           companyId: run.companyId, issueId, contextSnapshot: context,
           requestedByActorType: run.wakeupRequestId
@@ -2124,7 +2127,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           wakeupRequestId: run.wakeupRequestId,
         });
         if (
-          unresolvedBlockerCount > 0 &&
+          (context.wakeReason === RESOLVED_WAIT_REASON && !resolvedWaitClaim) ||
+          (unresolvedBlockerCount > 0 && !resolvedWaitClaim &&
           !allowsDependencyBlockedWake(
             context,
             ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS,
@@ -2132,7 +2136,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             await isVerifiedDependencyInteractionResponse(db, { companyId: run.companyId,
               issueId, agentId: run.agentId, context }),
             monitorWakeVerified,
-          )
+          ))
         ) {
           await cancelQueuedRunForBlockedDependencies(
             run,
@@ -5399,6 +5403,23 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               return { kind: "durable" as const, receipt };
             }
           }
+          let resolvedWaitReassessment = false;
+          if (reason === RESOLVED_WAIT_REASON) {
+            if (source !== "automation" || opts.requestedByActorType !== "system" ||
+                opts.requestedByActorId !== "issue_graph_liveness_backstop") {
+              return { kind: "skipped" as const };
+            }
+            const wait = await readResolvedWait(tx as unknown as Db, issue.companyId, issue.id);
+            if (!wait || wait.ownerId !== agentId || wait.key !== opts.idempotencyKey ||
+                await hasResolvedWaitReceipt(tx as unknown as Db, issue.companyId, issue.id, wait.key)) {
+              return { kind: "skipped" as const };
+            }
+            resolvedWaitReassessment = true;
+            enrichedContextSnapshot.resolvedWaitReassessment = true;
+            enrichedContextSnapshot.resolvedWaitInstruction =
+              "Reassess the cleared recorded wait. Cancelled prerequisites are not successful implementation. Preserve dependency edges and all remaining decisions and execution guards.";
+          }
+
           const issueStateGuard = opts.issueStateGuard;
           const activeMonitorRun = issueStateGuard?.monitorNextCheckAt === undefined ? null
             : await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
@@ -6103,14 +6124,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           const blockedInteractionWake =
             dependencyReadiness &&
             !dependencyReadiness.isDependencyReady &&
-            allowsDependencyBlockedWake(
+            (resolvedWaitReassessment || allowsDependencyBlockedWake(
               enrichedContextSnapshot,
               ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS,
               await verifyBlockerStallWake(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id,
                 contextSnapshot: enrichedContextSnapshot, requestedByActorType: opts.requestedByActorType }),
               await isVerifiedDependencyInteractionResponse(tx, { companyId: issue.companyId,
                 issueId: issue.id, agentId, context: enrichedContextSnapshot }),
-            );
+            ));
 
           if (blockedInteractionWake) {
             enrichedContextSnapshot.dependencyBlockedInteraction = true;
