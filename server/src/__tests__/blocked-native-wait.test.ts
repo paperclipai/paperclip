@@ -3,10 +3,10 @@ import express from "express";
 import request from "supertest";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, approvals, companies, createDb, heartbeatRuns, issueApprovals, issueRecoveryActions, issueThreadInteractions, issues } from "@paperclipai/db";
+import { agents, approvals, companies, createDb, heartbeatRuns, issueApprovals, issueRecoveryActions, issueRelations, issueThreadInteractions, issues } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
-import { assertNativeBlockedWait, hasNativeBlockedWait, issueService } from "../services/issues.js";
+import { assertNativeBlockedWait, hasNativeBlockedWait, releaseResolvedBlockedDependency, issueService } from "../services/issues.js";
 import { recoveryService } from "../services/recovery/service.js";
 import { requiresNativeBlockedWait } from "../services/routable-blocked.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -118,6 +118,45 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(enqueueWakeup).not.toHaveBeenCalled();
   });
 
+
+  async function dependencyFixture() {
+    const f = await fixture("blocked");
+    const [blocker] = await db.insert(issues).values({ companyId: f.companyId, title: "Only blocker", status: "todo" }).returning();
+    await db.insert(issueRelations).values({ companyId: f.companyId, issueId: blocker!.id, relatedIssueId: f.issue.id, type: "blocks" });
+    return { ...f, blocker: blocker! };
+  }
+
+  it("persists todo when the last blocker closes and the owner is off", async () => {
+    const f = await dependencyFixture();
+    const response = await request(f.app).patch(`/api/issues/${f.blocker.id}`).send({ status: "done" });
+    expect(response.status, JSON.stringify(response.body)).toBe(200);
+    const [saved] = await db.select().from(issues).where(eq(issues.id, f.issue.id));
+    expect(saved!.status).toBe("todo");
+    expect(saved!.assigneeAgentId).toBe(f.owner.id);
+    expect((await db.select().from(agents).where(eq(agents.id, f.owner.id)))[0]!.status).toBe("paused");
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, f.owner.id))).toHaveLength(0);
+  });
+
+  it("persists ready status in recovery when enqueue returns null", async () => {
+    const f = await dependencyFixture();
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, f.blocker.id));
+    const enqueueWakeup = vi.fn().mockResolvedValue(null);
+    await recoveryService(db, { enqueueWakeup }).reconcileResolvedDependencyWakeBackstop({ companyId: f.companyId });
+    expect((await db.select().from(issues).where(eq(issues.id, f.issue.id)))[0]!.status).toBe("todo");
+  });
+
+  it("keeps a remaining blocker and a linked pending approval blocked", async () => {
+    const f = await dependencyFixture();
+    expect(await releaseResolvedBlockedDependency(db, f.companyId, f.issue.id)).toBe(false);
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, f.blocker.id));
+    const [approval] = await db.insert(approvals).values({ companyId: f.companyId, type: "budget", status: "pending", payload: {} }).returning();
+    await db.insert(issueApprovals).values({ companyId: f.companyId, issueId: f.issue.id, approvalId: approval!.id });
+    expect(await releaseResolvedBlockedDependency(db, f.companyId, f.issue.id)).toBe(false);
+    expect((await db.select().from(issues).where(eq(issues.id, f.issue.id)))[0]!.status).toBe("blocked");
+    await db.update(approvals).set({ status: "approved" }).where(eq(approvals.id, approval!.id));
+    expect(await releaseResolvedBlockedDependency(db, f.companyId, f.issue.id)).toBe(true);
+    expect(await releaseResolvedBlockedDependency(db, f.companyId, f.issue.id)).toBe(false);
+  });
 
   it("does not treat a pending question as a blocker", async () => {
     const { issue, companyId } = await fixture();

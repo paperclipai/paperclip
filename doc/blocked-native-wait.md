@@ -8,4 +8,6 @@ A refusal returns HTTP422 with code `blocked_requires_native_wait` and the choic
 
 Bounded owner-disposition repair with no qualifying wait returns the source to `todo`, preserves its assignee and attempt evidence, and resolves its recovery action. Existing run admission, Stop, budget and pause controls still apply. The change does not create another retry or reset its attempt count.
 
+When the last blocker resolves (including workspace finalization), persist the blocked dependent as `todo` before trying a wake. The recovery backstop makes the same repair even after an earlier skipped wake. An off owner or null wake result does not leave it blocked. Recheck dependency readiness under the task row lock and keep linked pending approvals blocked; normal execution admission and Stop remain unchanged.
+
 Deploy the setting with the application through the existing deployment path. Retain the previous image and environment. Rollback restores that image and environment together; no schema or data migration is required. Removing the setting disables enforcement but does not rewrite task state.

@@ -3232,6 +3232,32 @@ export async function hasNativeBlockedWait(
   return Boolean(approval);
 }
 
+// Persist readiness before attempting a wake: admission may return no run for
+// an off owner. Recheck under the same row lock used for dependency edits.
+export async function releaseResolvedBlockedDependency(db: Db, companyId: string, id: string) {
+  if (!requiresNativeBlockedWait(companyId)) return false;
+  const publications: ActivityPublication[] = [];
+  const actions: IssuePostCommitAction[] = [];
+  const changed = await db.transaction(async (tx) => {
+    const [issue] = await tx.select().from(issues)
+      .where(and(eq(issues.id, id), eq(issues.companyId, companyId))).for("update");
+    if (!issue || issue.status !== "blocked" || issue.conversationAgentId) return false;
+    const readiness = (await listIssueDependencyReadinessMap(tx, companyId, [id])).get(id);
+    if (!readiness?.isDependencyReady || readiness.blockerIssueIds.length === 0 ||
+        await hasNativeBlockedWait(tx, companyId, id)) return false;
+    await issueService(db).update(id, { status: "todo", companyGuard: companyId }, tx, publications, actions);
+    await logActivity(tx as unknown as Db, {
+      companyId, actorType: "system", actorId: "issue_dependency_resolution",
+      action: "issue.blockers_resolved_ready", entityType: "issue", entityId: id,
+      details: { previousStatus: "blocked", status: "todo", blockerIssueIds: readiness.blockerIssueIds },
+    });
+    return true;
+  });
+  for (const publication of publications) publishActivity(publication);
+  await executeIssuePostCommitActions(db, actions);
+  return changed;
+}
+
 export async function assertNativeBlockedWait(
   dbOrTx: Pick<Db, "select">,
   companyId: string,
@@ -11892,6 +11918,14 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
       }
       const candidates = [...candidateById.values()];
       if (candidates.length === 0) return [];
+
+      // Includes native status commits and HTTP mutations. Status readiness is
+      // independent of whether heartbeat admission starts the assignee.
+      for (const candidate of candidates) {
+        if (candidate.status === "blocked") {
+          await releaseResolvedBlockedDependency(db, blockerIssue.companyId, candidate.id);
+        }
+      }
 
       const wakeableCandidates = candidates.filter(
         (candidate) =>

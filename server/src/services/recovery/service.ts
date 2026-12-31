@@ -1,4 +1,4 @@
-import { hasNativeBlockedWait } from "../issues.js";
+import { hasNativeBlockedWait, releaseResolvedBlockedDependency } from "../issues.js";
 import { requiresNativeBlockedWait } from "../routable-blocked.js";
 import { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES } from "../continuation-cause.js";
 import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "./blocker-stall-wakeups.js";
@@ -7121,6 +7121,10 @@ export function recoveryService(
           result.notReadySkipped += 1;
           continue;
         }
+
+        // Heal status even if admission is paused, a previous wake was skipped,
+        // or the off assignee cannot start a run. Execution guards below remain.
+        await releaseResolvedBlockedDependency(db, companyId, candidate.id);
 
         // Level-triggered dedup: key on the full blocker set (the current ready
         // state), not on any single resolved edge. An older completed per-edge
