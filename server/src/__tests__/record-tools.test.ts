@@ -828,4 +828,100 @@ describe("record tools", () => {
     ).rejects.toMatchObject({ status: 422, details: { code: "record_attachment_too_large" } } satisfies Partial<HttpError>);
     expect(failCleaned).toBe(true);
   });
+
+  it("attach_record_file sends per-file metadata JSON and update_record supports updateAttachments", async () => {
+    const api = fakeApi({
+      [`POST /companies/${COMPANY}/records/${RECORD_ID}/attachments`]: {
+        status: 201,
+        body: {
+          attachment: {
+            id: "44444444-4444-4444-8444-444444444444",
+            assetId: ASSET_ID,
+            columnId: "55555555-5555-4555-8555-555555555555",
+            filename: "voiceover.wav",
+            contentType: "audio/wav",
+            byteSize: 12,
+            mediaKind: "audio",
+            contentPath: `/api/assets/${ASSET_ID}/content`,
+            metadata: { role: "voiceover", label: "Launch VO" },
+            createdAt: "2026-04-01T00:00:00.000Z",
+          },
+          record: recDetail({ databasePath: "marketing/assets", recordKey: "launch-video", generation: 2 }),
+        },
+      },
+      [`PATCH /companies/${COMPANY}/records/${RECORD_ID}/attachments/44444444-4444-4444-8444-444444444444`]: {
+        status: 200,
+        body: {
+          attachment: {
+            id: "44444444-4444-4444-8444-444444444444",
+            assetId: ASSET_ID,
+            columnId: "55555555-5555-4555-8555-555555555555",
+            filename: "voiceover.wav",
+            contentType: "audio/wav",
+            byteSize: 12,
+            mediaKind: "audio",
+            contentPath: `/api/assets/${ASSET_ID}/content`,
+            metadata: { role: "voiceover", label: "Launch VO", notes: "Mastered take 2" },
+            createdAt: "2026-04-01T00:00:00.000Z",
+          },
+          record: recDetail({ databasePath: "marketing/assets", recordKey: "launch-video", generation: 3 }),
+        },
+      },
+    });
+
+    const uploadRes = (await callRecordTool(
+      {
+        ...base,
+        name: "attach_record_file",
+        arguments: {
+          record: RECORD_ID,
+          path: "voiceover.wav",
+          column: "source_files",
+          metadata: { role: "voiceover", label: "Launch VO" },
+          expectedGeneration: 1,
+        },
+        readFile: async () => ({
+          filename: "voiceover.wav",
+          contentType: "audio/wav",
+          bytes: Buffer.from("RIFFDATA1234"),
+        }),
+      },
+      api.fetcher,
+    )) as Record<string, any>;
+
+    expect(uploadRes.attachment.metadata).toEqual({ role: "voiceover", label: "Launch VO" });
+    expect(JSON.parse(String(api.calls[0]?.formData?.get("metadata")))).toEqual({
+      role: "voiceover",
+      label: "Launch VO",
+    });
+
+    const updateRes = (await callRecordTool(
+      {
+        ...base,
+        name: "update_record",
+        arguments: {
+          record: RECORD_ID,
+          updateAttachments: [
+            {
+              attachmentId: "44444444-4444-4444-8444-444444444444",
+              column: "source_files",
+              metadata: { notes: "Mastered take 2" },
+              merge: true,
+            },
+          ],
+          expectedGeneration: 2,
+        },
+      },
+      api.fetcher,
+    )) as Record<string, any>;
+
+    expect(updateRes.generation).toBe(3);
+    expect(api.calls[1]?.method).toBe("PATCH");
+    expect(api.calls[1]?.body).toEqual({
+      metadata: { notes: "Mastered take 2" },
+      merge: true,
+      column: "source_files",
+      expectedGeneration: 2,
+    });
+  });
 });

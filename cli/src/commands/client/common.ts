@@ -135,11 +135,8 @@ export function apiPath(strings: TemplateStringsArray, ...values: Array<string |
 export function inferContentTypeFromPath(filePath: string): string | undefined {
   const ext = filePath.split(/[\\/]/).pop()?.split(".").pop()?.toLowerCase();
   if (!ext) return undefined;
-  // These MIME strings are matched against the server's issue-attachment
-  // allowlist (server/src/attachment-types.ts DEFAULT_ALLOWED_TYPES) by EXACT
-  // string, so text types must carry no "; charset=..." parameter or the upload
-  // is rejected with "422 Unsupported attachment content type". Keep this set in
-  // sync with that allowlist (plus svg/avif, accepted by the asset routes).
+  // Bare MIME types (no "; charset=..." parameter) so uploads stay compatible
+  // with deployments that configure a strict PAPERCLIP_ALLOWED_ATTACHMENT_TYPES.
   return {
     avif: "image/avif",
     csv: "text/csv",
@@ -158,6 +155,7 @@ export function inferContentTypeFromPath(filePath: string): string | undefined {
     qt: "video/quicktime",
     svg: "image/svg+xml",
     txt: "text/plain",
+    vtt: "text/vtt",
     webm: "video/webm",
     webp: "image/webp",
     zip: "application/zip",

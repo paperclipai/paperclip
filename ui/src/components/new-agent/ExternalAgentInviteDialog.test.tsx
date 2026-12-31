@@ -92,6 +92,7 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    sessionStorage.clear();
     host = document.createElement("div");
     document.body.appendChild(host);
   });
@@ -308,8 +309,10 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     const resourceUrl = "https://paperclip.example/mcp/runner";
     mocks.createDotInvite.mockResolvedValue({ agent: { id: "agent-1" } });
     mocks.getDotConnection.mockResolvedValueOnce({ enabled: true, resourceUrl, canConfigureConnection: true, binding: null });
-    mocks.getDotConnection.mockResolvedValue({ enabled: true, resourceUrl, canConfigureConnection: true, binding: { id: "pending-1", status: "pairing" } });
-    mocks.pairDot.mockResolvedValue({ bindingId: "pending-1", pairingCode: "fake-code", expiresAt: new Date(Date.now() + 300_000).toISOString() });
+    const expiresAt = new Date(Date.now() + 300_000).toISOString();
+    mocks.getDotConnection.mockResolvedValue({ enabled: true, resourceUrl, canConfigureConnection: true,
+      binding: { id: "pending-1", status: "pairing", pairingExpiresAt: expiresAt } });
+    mocks.pairDot.mockResolvedValue({ bindingId: "pending-1", pairingCode: "fake-code", expiresAt });
     const client = await renderDialog({ experimental: { enableOpenAiDot: true } });
     Array.from(document.querySelectorAll("button")).find(button => button.textContent?.includes("Your Dot in ChatGPT"))!.click();
     await flushReact();

@@ -1,20 +1,21 @@
-import { agents, agentWakeupRequests, dotAgentBindings as bindings, dotMailboxItems as mailbox, dotRunnerAssignments, heartbeatRuns, issues, mcpOauthGrants, type Db } from "@paperclipai/db";
+import { afterTransactionCommit, agents, agentWakeupRequests, dotAgentBindings as bindings, dotMailboxItems as mailbox, dotRunnerAssignments, heartbeatRuns, issues, mcpOauthGrants, type Db } from "@paperclipai/db";
 import { and, asc, eq, gt, isNull, not, notExists, or, sql } from "drizzle-orm";
 import { QueryBuilder } from "drizzle-orm/pg-core";
 import { inTextArray, inUuidArray } from "../../database-id-filter.js";
 import { logActivity } from "../../services/activity-log.js";
 import { readableAgentRunIds } from "../../services/authorization.js";
 import { authorizeExternalBotBinding, availableDuetOperators } from "../../services/external-bot-authority.js";
+import { publishLiveEvent } from "../../services/live-events.js";
 import { McpOAuthError, type McpPrincipal } from "../../services/public-mcp/oauth.js";
 import { notifyQueuedRunDispatch } from "../../services/run-dispatch-notifications.js";
 import { withExternalAdmissionGuard, type ExternalAdmissionTransaction } from "./admission.js";
-import { duetDirectReadySql } from "./duet.js";
+import { duetDirectReadySql, duetPickupRecovery } from "./duet.js";
 import { assignmentStopFieldsSql, assignmentStopRequested } from "./dot-assignment-fencing.js";
 import { duetResetCommandSql } from "./duet-reset.js";
 import { duetCanReadRun, duetRunFields, duetTaskCondition, firstReadableDuetPickup } from "./duet-authority.js";
 
 type Binding = typeof bindings.$inferSelect;
-const unavailable = () => new McpOAuthError("access_denied", "Check the current Claude Duet inbox for available work.", 409);
+const unavailable = () => new McpOAuthError("access_denied", `Stop. This run is unavailable. ${duetPickupRecovery}`, 409);
 const pickupPrefix = "duet-pickup:";
 const pickupKey = (runId: string) => pickupPrefix + runId;
 
@@ -183,6 +184,11 @@ export async function pickUpDuetRun(db: Db, principal: McpPrincipal, runId: stri
         if (created) {
           await logActivity(tx as unknown as Db, { companyId, actorType: "agent", actorId: agentId,
             action: "duet.work_collected", entityType: "agent", entityId: agentId, details: { bindingId: id, runId } });
+          const issueId = run.nativeIssueId ?? run.issueId;
+          if (issueId) {
+            afterTransactionCommit(() => publishLiveEvent({ companyId, type: "heartbeat.run.progress",
+              payload: { issueId, runId, agentId, executionProjectionChanged: true } }));
+          }
         }
         return { runId, status: run.status, assignment: null, newlyCollected: !!created };
       }

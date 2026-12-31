@@ -90,6 +90,26 @@ describe("Muse connection settings", () => {
     });
   }
 
+  it("directs operators to the detector when there is no assignment to pick up", async () => {
+    expect(host.textContent).not.toContain("request or safety notice");
+    const binding = {
+      ...snapshot.binding!, status: "ready", credentialState: "active",
+      lastReceiverContactAt: new Date(Date.now() - 341_000).toISOString(),
+      cleanup: { ...snapshot.binding!.cleanup, pending: false, attestationEligible: false },
+    } satisfies NonNullable<MuseConnection["binding"]>;
+    connection.mockResolvedValue({ ...snapshot, agentStatus: "idle", binding });
+    await act(async () => button("Refresh").click());
+    await vi.waitFor(() => expect(host.textContent).toContain("Queued requests stay in Paperclip"));
+    expect(host.textContent).toContain("last run");
+    expect(host.textContent).not.toContain("request or safety notice");
+
+    connection.mockResolvedValue({ ...snapshot, agentStatus: "running", binding: { ...binding, liveAssignments: 1 } });
+    await act(async () => button("Refresh").click());
+    await vi.waitFor(() => expect(host.textContent).toContain("request or safety notice"));
+    expect(pair).not.toHaveBeenCalled();
+    expect(attestStop).not.toHaveBeenCalled();
+  });
+
   it("requires independent worker confirmation and keeps unresolved effects visible after attestation", async () => {
     const boundary = {
       bindingId, generation: 1, assignmentId: "10000000-0000-4000-8000-000000000002",
@@ -98,6 +118,7 @@ describe("Muse connection settings", () => {
     };
     const binding: NonNullable<MuseConnection["binding"]> = {
       ...snapshot.binding!, status: "ready", credentialState: "active",
+      lastReceiverContactAt: new Date(Date.now() - 686_000).toISOString(), liveAssignments: 1,
       cleanup: { ...snapshot.binding!.cleanup, pending: false, attestationEligible: false },
       stop: { status: "worker_reported", nativeEffectsUnknown: true, boundary, bindingRevision: 2 },
     };
@@ -111,6 +132,8 @@ describe("Muse connection settings", () => {
     await act(async () => button("Refresh").click());
     await vi.waitFor(() => expect(button("Attest this worker stopped")).toBeDefined());
     expect(host.textContent).toContain("blocked until an operator confirms");
+    expect(host.textContent).toContain("hasn’t checked in recently");
+    expect(host.textContent).not.toMatch(/check that the Paperclip detector is enabled|request or safety notice/);
     expect(attestStop).not.toHaveBeenCalled();
     const checkRun = () => {
       const run = host.querySelector(`a[href="/QA/agents/agent/runs/${boundary.runId}"]`);
@@ -127,6 +150,7 @@ describe("Muse connection settings", () => {
     expect(attestStop).toHaveBeenCalledExactlyOnceWith("company", "agent", { boundary, expectedRevision: 2, workerStopped: true });
     await vi.waitFor(() => expect(host.textContent).toContain("An operator attested that this assignment’s Muse worker stopped."));
     expect(host.textContent).toContain("New Muse assignments stay blocked after worker confirmation");
+    expect(host.textContent).not.toMatch(/check that the Paperclip detector is enabled|request or safety notice/);
     expect(button("Attest this worker stopped")).toBeUndefined();
     checkRun();
 

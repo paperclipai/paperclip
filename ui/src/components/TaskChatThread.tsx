@@ -3246,6 +3246,11 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
         {externalProvider === "muse" && queuedExternalChat && (
           <span className="text-xs text-muted-foreground">Paperclip queued your message. No need to resend it.</span>
         )}
+        {queuedMuseConnection && liveRun?.execution?.cause === "muse_receiver_wait" && (
+          <span className="text-xs text-muted-foreground">
+            Paperclip hasn’t offered this request to Muse yet. Leave it queued while you check the connection.
+          </span>
+        )}
         {externalProvider === "muse" && delayedExternalPickup && (
           <span className="text-xs text-muted-foreground">
             {museOfferHeld ? "Check the notice in " : "Muse has not accepted this assignment yet. Check "}

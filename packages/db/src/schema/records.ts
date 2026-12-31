@@ -1,4 +1,5 @@
 import type {
+  RecordAttachmentMetadata,
   RecordChangeActorType,
   RecordChangeEntryDiff,
   RecordChangeEventKind,
@@ -417,6 +418,10 @@ export const recordAttachments = pgTable(
       .notNull()
       .references(() => assets.id, { onDelete: "cascade" }),
     position: integer("position").notNull().default(0),
+    metadata: jsonb("metadata")
+      .$type<RecordAttachmentMetadata>()
+      .notNull()
+      .default({}),
     createdByUserId: text("created_by_user_id"),
     createdByAgentId: uuid("created_by_agent_id").references(() => agents.id, {
       onDelete: "set null",
