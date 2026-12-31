@@ -2026,8 +2026,14 @@ export {
   upsertSidebarPinnedNavigationSchema,
   type UpsertSidebarPinnedNavigation,
   isSidebarPinKeyForCompany,
+  parseAgentChatPinKey,
+  isAgentChatPinKey,
+  pruneStaleAgentChatPins,
+  countAgentChatPins,
+  capAgentChatPins,
   SIDEBAR_PIN_KEY_MAX_LENGTH,
   SIDEBAR_PINS_MAX,
+  SIDEBAR_PINNED_AGENTS_MAX,
 } from "./validators/sidebar-preferences.js";
 export {
   importRecentTasksSchema,
