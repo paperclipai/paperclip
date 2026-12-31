@@ -2369,6 +2369,12 @@ describe("TaskChatThread runtime transcript selection", () => {
       expect(container.textContent?.split(reply)).toHaveLength(2);
       expect(approvalLink()).toBeNull();
       expect(pickup()).toBeNull();
+
+      nativeTranscriptState.transcriptByRun.set(run.id, []);
+      render(<TaskChatThread key="reopened" {...props} activeRun={activeRun} />);
+      expect(container.textContent?.split(reply)).toHaveLength(2);
+      expect(approvalLink()).toBeNull();
+      expect(pickup()).toBeNull();
       expect(stop()?.disabled).toBe(false);
       await act(async () => { stop()!.click(); });
       expect(onCancelRun).toHaveBeenCalledExactlyOnceWith();

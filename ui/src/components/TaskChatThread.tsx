@@ -82,7 +82,7 @@ const LazyPluginChatTurnEmbeds = lazy(() =>
   })),
 );
 import { ToolCallProgressProvider } from "@/components/task-chat/tool-call-progress";
-import { TaskChatRunnerHeader, TaskChatRunnerTurn } from "@/components/task-chat/TaskChatRunnerTurn";
+import { TaskChatRunnerHeader, TaskChatRunnerTurn, useRetainedRunnerFinalResponse } from "@/components/task-chat/TaskChatRunnerTurn";
 import { partitionRunHealthItems } from "@/components/task-chat/TaskChatRunHealthBanner";
 import {
   TaskChatTurnStatusIsland,
@@ -3228,17 +3228,18 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
   const delayedExternalPickup = waitingForProvider && !!externalProvider && !museOfferExpiring;
   const museOfferHeld = delayedExternalPickup && externalProvider === "muse" && liveRun?.execution?.cause === "muse_offer_held";
   const workingGrok = externalProvider === "grok_bot" && tailStatus === "running" && liveRun?.execution?.phase === "working";
+  const usesConnectionRouter = !!externalProvider && aiConnectionRouterBindingSchema.safeParse(tailAgent?.runtimeConfig?.aiConnection).success;
   const workingDot = externalProvider === "openai_dot" && conversationMode && tailStatus === "running"
     && liveRun?.adapterType === "paperclip_runner" && liveRun.execution?.phase === "working"
-    && connectionStatus === "online"
+    && connectionStatus === "online" && !usesConnectionRouter
     && !stopPending && props.stoppingRunId !== liveRun.id;
   const queuedMuseConnection = tailStatus === "queued" && externalProvider === "muse"
     && (liveRun?.execution?.cause === "muse_receiver_wait" || liveRun?.execution?.cause === "muse_stop_wait");
   const queuedExternalChat = conversationMode && tailStatus === "queued" && !queuedMuseConnection
     && (externalProvider === "grok_bot" || externalProvider === "muse");
   const providerLabel = externalProvider && PICKUP_PROVIDER_NAMES[externalProvider];
-  const externalWaitAction = tailAgent && (delayedExternalPickup || queuedMuseConnection || queuedExternalChat || workingGrok || workingDot)
-    && !aiConnectionRouterBindingSchema.safeParse(tailAgent.runtimeConfig?.aiConnection).success
+  const externalWaitAction = tailAgent && (delayedExternalPickup || queuedMuseConnection || queuedExternalChat || workingGrok)
+    && !usesConnectionRouter
     ? <>
         {workingGrok && (conversationMode || queuedMessageQueue) && (
           <span className="text-xs text-muted-foreground">
@@ -3283,11 +3284,9 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
           && tailAgent.companyId === companyId && liveRun.adapterType === "paperclip_runner" && (
           <DotRunPickup companyId={companyId} issueId={issueId} agentId={tailAgent.id} runId={liveRun.id} userId={currentUserId} />
         )}
-        {workingDot ? <DotChatApprovalHint /> : (
-          <Link to={agentDetailHref(agentRouteRef(tailAgent), "runtime")} className="text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground">
-            {queuedExternalChat && externalProvider === "grok_bot" ? "Check Grok Bot connection" : `View ${providerLabel} connection`}
-          </Link>
-        )}
+        <Link to={agentDetailHref(agentRouteRef(tailAgent), "runtime")} className="text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground">
+          {queuedExternalChat && externalProvider === "grok_bot" ? "Check Grok Bot connection" : `View ${providerLabel} connection`}
+        </Link>
       </>
     : null;
   const visibleTailAgentName = tailAgentName ?? tailAgent?.name ?? null;
@@ -3696,37 +3695,18 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     const last = displayedItems.at(-1);
     return last?.kind === "message" && last.id === tailOpeningId ? last : undefined;
   }, [displayedItems, tailOpeningId]);
-  const tailHasFinal = useMemo(() => {
-    if ((!tailOpeningId && !workingDot) || !renderRunnerTurn) return false;
-    const { rest } = partitionRunHealthItems(tailItems);
-    const awaiting = paperclipRunnerTail && heldRunnerAwaitingContinuation;
-    const terminal = isTerminalRunStatus(optimisticRunnerStartup ? "queued" : tailStatus);
-    const allowSummaryFallback = !paperclipRunnerTail ||
-      terminalHydratedRunIds.has(tailRunId ?? "") ||
-      tailEntries.some((entry) => entry.kind === "run_terminal");
-    return Boolean(
-      paperclipRunnerFinalResponse(
-        rest,
-        awaiting
-          ? { allowFallback: false, yielded: true, waitSummary: heldRunnerWaitSummary }
-          : { allowFallback: terminal && allowSummaryFallback },
-      ),
-    );
-  }, [
-    tailOpeningId,
-    renderRunnerTurn,
-    tailItems,
-    paperclipRunnerTail,
-    heldRunnerAwaitingContinuation,
-    optimisticRunnerStartup,
-    tailStatus,
-    terminalHydratedRunIds,
-    tailRunId,
-    tailEntries,
-    heldRunnerWaitSummary,
-    workingDot,
-  ]);
-  const waitAction = workingDot && tailHasFinal ? null : externalWaitAction;
+  const tailTurnId = tailTimelineAnchors.length ? `${tailRunId}:turn:${tailTimelineAnchors.length}` : `${tailRunId}:turn`;
+  const tailRunnerStatus = optimisticRunnerStartup ? "queued" : tailStatus;
+  const tailFinalResponse = useRetainedRunnerFinalResponse({
+    turnId: renderRunnerTurn ? tailTurnId : undefined,
+    items: tailItems,
+    allowFallback: isTerminalRunStatus(tailRunnerStatus) && (!paperclipRunnerTail ||
+      terminalHydratedRunIds.has(tailRunId ?? "") || tailEntries.some(entry => entry.kind === "run_terminal")),
+    awaitingContinuation: paperclipRunnerTail && heldRunnerAwaitingContinuation,
+    waitSummary: heldRunnerWaitSummary,
+  });
+  const tailHasFinal = Boolean(tailFinalResponse);
+  const waitAction = workingDot && !tailHasFinal ? <DotChatApprovalHint /> : externalWaitAction;
   const tailOpeningHeaderValue = useMemo(() => {
     if (!tailOpeningId || tailHasFinal || (!tailRunId && !optimisticRunnerStartup)) return null;
     return {
@@ -4641,7 +4621,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
                                       attachments={attachments}
                                       showHeader={false}
                                       fastReplyText={tailOpening}
-                                      turnId={tailTimelineAnchors.length ? `${tailRunId}:turn:${tailTimelineAnchors.length}` : undefined}
+                                      turnId={tailTurnId}
                                       runId={tailRunId}
                                       execution={
                                         liveRun?.id === tailRunId
@@ -4660,19 +4640,11 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
                                       waitAction={waitAction}
                                       startupStage={liveRun?.id === tailRunId ? liveRun.startupStage : null}
                                       startupSessionResumed={liveRun?.id === tailRunId && liveRun.startupSessionResumed === true}
-                                      allowSummaryFallback={!paperclipRunnerTail ||
-                                        terminalHydratedRunIds.has(tailRunId ?? "") ||
-                                        tailEntries.some((entry) => entry.kind === "run_terminal")}
-                                      status={
-                                        optimisticRunnerStartup
-                                          ? "queued"
-                                          : tailStatus
-                                      }
+                                      finalResponse={tailFinalResponse ?? null}
+                                      status={tailRunnerStatus}
                                       startedAtMs={tailStartedAtMs}
                                       finishedAtMs={tailFinishedAtMs}
                                       activityUnavailable={tailActivityUnavailable}
-                                      awaitingContinuation={paperclipRunnerTail && heldRunnerAwaitingContinuation}
-                                      waitSummary={heldRunnerWaitSummary}
                                       continuedAfterSteering={
                                         paperclipRunnerTail &&
                                         tailTimelineAnchors.length > 0
