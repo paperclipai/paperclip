@@ -25,6 +25,8 @@ import { CONNECTED_ACTIVE_RUN_REFETCH_MS, liveRunRefetchInterval } from "../lib/
 import { taskBrowsersQueryKey } from "../lib/task-browsers-refresh";
 import { taskBrowsersRefetchInterval } from "../hooks/useTaskBrowsers";
 import { useRunnerSubmission } from "../hooks/useRunnerSubmission";
+import { resolveInterruptibleIssueRun } from "../hooks/useStopStartingRun";
+import type { LiveRunForIssue } from "../api/heartbeats";
 import { recentIssueRunWindowQueryKey } from "../lib/issue-chat-history-queries";
 import { createAppQueryClient } from "../lib/query-client";
 import { createConnectivityStore } from "../lib/connectivity";
@@ -651,6 +653,79 @@ describe("LiveUpdatesProvider connection recovery", () => {
       connectivity.dispose();
     }
   });
+
+  it.each(["present", "empty", "missing"] as const)(
+    "clears a finished run in an unfocused chat before an older read settles (live cache %s)",
+    async liveCache => {
+      vi.stubGlobal("WebSocket", Socket);
+      vi.spyOn(document, "hasFocus").mockReturnValue(false);
+      routeSelection.pathname = "/DEMO/chats/agent-1";
+      const chat = { id: "chat-1", companyId: "company-1", assigneeAgentId: "agent-1", conversationAgentId: "agent-1" };
+      const run: LiveRunForIssue = {
+        id: "run-1", issueId: chat.id, agentId: chat.assigneeAgentId, agentName: "Dot",
+        adapterType: "paperclip_runner", runtimeMode: "native", status: "running",
+        invocationSource: "on_demand", triggerDetail: null, startedAt: new Date().toISOString(),
+        createdAt: new Date().toISOString(), finishedAt: null,
+      };
+      const runKeys = { live: queryKeys.issues.liveRuns(chat.id), active: queryKeys.issues.activeRun(chat.id),
+        detail: queryKeys.issues.detail(chat.id) };
+      client.setQueryData(queryKeys.companies.list("viewer"), { companies: [{ id: chat.companyId, issuePrefix: "DEMO" }] });
+      client.setQueryData(queryKeys.agents.list(chat.companyId), [{ id: chat.assigneeAgentId }]);
+      client.setQueryData(queryKeys.agentChats.detail(chat.companyId, "viewer", chat.assigneeAgentId), chat);
+      client.setQueryData(runKeys.detail, { ...chat, executionRunId: liveCache === "present" ? run.id : null });
+      if (liveCache !== "missing") client.setQueryData(runKeys.live, liveCache === "present" ? [run] : []);
+      client.setQueryData(runKeys.active, run);
+      let resolveOldRead!: (value: LiveRunForIssue[]) => void;
+      const oldRead = new Promise<LiveRunForIssue[]>(resolve => { resolveOldRead = resolve; });
+      let resolveFreshRead!: (value: LiveRunForIssue[]) => void;
+      const freshRead = new Promise<LiveRunForIssue[]>(resolve => { resolveFreshRead = resolve; });
+      const liveRead = vi.fn<() => Promise<LiveRunForIssue[]>>()
+        .mockReturnValueOnce(oldRead)
+        .mockReturnValueOnce(freshRead)
+        .mockImplementation(() => new Promise(() => {}));
+      const activeRead = vi.fn<() => Promise<LiveRunForIssue | null>>().mockImplementation(() => new Promise(() => {}));
+      function Chat() {
+        useTaskRunLiveUpdates({ ...chat, issueId: chat.id, issueQueryRef: chat.id });
+        const { data: live } = useQuery({ queryKey: runKeys.live, queryFn: liveRead });
+        const { data: active } = useQuery({ queryKey: runKeys.active, queryFn: activeRead });
+        const selected = resolveInterruptibleIssueRun(active, live);
+        return selected ? <span>Working <button data-testid="stop" data-run={selected.id}>Stop</button></span> : <span>Idle</span>;
+      }
+      await act(async () => root.render(<QueryClientProvider client={client}><LiveUpdatesProvider><Chat /></LiveUpdatesProvider></QueryClientProvider>));
+      await act(async () => vi.advanceTimersByTimeAsync(5));
+      const socket = Socket.instances[0];
+      await act(async () => socket.onopen?.());
+      await act(async () => vi.advanceTimersByTimeAsync(305));
+      expect(container.querySelector('[data-testid="stop"]')?.getAttribute("data-run")).toBe(run.id);
+      const fetchOldRun = () => client.invalidateQueries({ queryKey: runKeys.live, exact: true }, { cancelRefetch: false });
+      await act(async () => { void fetchOldRun(); await vi.advanceTimersByTimeAsync(5); });
+      expect(liveRead).toHaveBeenCalledTimes(1);
+      let eventId = 0;
+      const deliverTerminal = async (runId: string) => {
+        await act(async () => socket.onmessage?.({ data: JSON.stringify({ id: ++eventId, companyId: chat.companyId,
+          type: "heartbeat.run.status", createdAt: new Date().toISOString(),
+          payload: { issueId: chat.id, agentId: run.agentId, runId, status: "succeeded" } }) }));
+        await act(async () => vi.advanceTimersByTimeAsync(5));
+      };
+      await deliverTerminal("other-run");
+      expect(container.querySelector('[data-testid="stop"]')?.getAttribute("data-run")).toBe(run.id);
+      await deliverTerminal(run.id);
+      expect(container.textContent).toBe("Idle");
+      expect(client.getQueryData(runKeys.detail)).toMatchObject({ executionRunId: null });
+
+      await act(async () => resolveOldRead([run]));
+      await act(async () => vi.advanceTimersByTimeAsync(5));
+      expect(container.textContent).toBe("Idle");
+
+      const nextRun = { ...run, id: "run-2" };
+      expect(liveRead).toHaveBeenCalledTimes(2);
+      await act(async () => resolveFreshRead([nextRun]));
+      await act(async () => vi.advanceTimersByTimeAsync(5));
+      expect(container.querySelector('[data-testid="stop"]')?.getAttribute("data-run")).toBe(nextRun.id);
+      await deliverTerminal(run.id);
+      expect(container.querySelector('[data-testid="stop"]')?.getAttribute("data-run")).toBe(nextRun.id);
+    },
+  );
 
   it.each(["focused", "unfocused"])("loads the saved answer when a run ends on a %s task view", async focus => {
     vi.stubGlobal("WebSocket", Socket);

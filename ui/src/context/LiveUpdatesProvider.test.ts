@@ -1583,6 +1583,7 @@ describe("LiveUpdatesProvider issue invalidation", () => {
     ]);
     const queryClient = {
       getQueryCache: () => ({ findAll: () => [] }),
+      getQueryState: () => undefined,
       invalidateQueries: (input: unknown) => {
         invalidations.push(input);
       },
