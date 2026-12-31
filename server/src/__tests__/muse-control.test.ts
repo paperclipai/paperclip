@@ -13,6 +13,7 @@ import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, closeRegisteredClients, applyPendingMigrations, externalAgentHolds, heartbeatRuns, issueAccessGrants, issueComments, issues, projects, principalPermissionGrants, mcpOauthGrants, mcpOauthRequests, mcpOauthTokens, dotAgentBindings, dotRunnerAssignments, dotRunnerOperations, museIdleReceipts, museAgentBindings as bindings, museCredentials, museInputDeliveries, museReceiverContactBuckets, museMailboxItems as mailbox, museRunnerAssignments as assignments, museRunnerOperations as operations, nativeRunFinalizations } from "@paperclipai/db";
 import { heartbeatService } from "../services/heartbeat.js";
+import { issueService } from "../services/issues.js";
 import { startAgentLifecycle } from "../services/agent-lifecycle.js";
 import { agentHarnessVerificationService } from "../services/agent-harness-verification.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
@@ -5027,19 +5028,44 @@ describe("personal Muse control plane",()=>{
     } finally { await f.detach(); }
   });
 
-  it.each(["exact", "edited", "failed", "late", "independent", "chat"] as const)("reconciles a Muse correction after task release only with applicable completion evidence (%s)", async scenario => {
-    const f = await active(await oauthFixture(true));
+  async function chatAfterReset(setup: Awaited<ReturnType<typeof oauthFixture>>, runId: string, issueId: string) {
+    const write = (body: string) => issueService(db).addComment(issueId, body, { userId: setup.operatorId }, { clientRequestId: randomUUID() });
+    await db.update(issues).set({ conversationAgentId: setup.agent.id, conversationUserId: setup.operatorId,
+      conversationState: "active" }).where(eq(issues.id, issueId));
+    const earlier = await write("Previous topic");
+    const marker = await write("/new");
+    await db.update(issueComments).set({ conversationSessionGeneration: 1 }).where(eq(issueComments.id, marker.id));
+    await db.update(issues).set({ conversationSessionGeneration: 1, conversationBoundaryCommentId: marker.id }).where(eq(issues.id, issueId));
+    const first = await write("Start a new topic");
+    await db.update(heartbeatRuns).set({ invocationSource: "on_demand", contextSnapshot: {
+      issueId, conversationMode: true, conversationSessionGeneration: 1, source: "issue.comment",
+      commentId: first.id, wakeCommentId: first.id, wakeCommentIds: [first.id],
+    } }).where(eq(heartbeatRuns.id, runId));
+    return { earlier, marker, first, write };
+  }
+
+  it.each(["exact", "edited", "failed", "late", "independent", "chat", "after reset", "pending reset"] as const)("reconciles a Muse correction after task release only with applicable completion evidence (%s)", async scenario => {
+    const setup = await oauthFixture(true);
+    const chat = scenario === "chat" || scenario === "after reset" || scenario === "pending reset";
+    const f = await active(setup, undefined, async (runId, issueId) => {
+      if (!chat) return;
+      const { write } = await chatAfterReset(setup, runId, issueId);
+      if (scenario === "pending reset") {
+        await write("/new");
+        await db.update(heartbeatRuns).set({ createdAt: sql`clock_timestamp()` }).where(eq(heartbeatRuns.id, runId));
+      }
+    });
     try {
       const heartbeat = heartbeatService(db, { runtimeEnv: {} });
       await db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true } } }).where(eq(agents.id, f.agent.id));
-      if (scenario === "chat") await db.update(issues).set({ conversationAgentId: f.agent.id, conversationUserId: f.operatorId,
-        conversationState: "active", conversationSessionGeneration: 1 }).where(eq(issues.id, f.issue.id));
       await f.broker.inspect(f.subject, { version: 1, query: "identify", clientVersion: "10" });
       await f.broker.act(f.subject, { version: 1, command: "accept", assignmentId: f.assignment.id, requestId: randomUUID() });
-      const [comment] = await db.insert(issueComments).values({ companyId: f.company.id, issueId: f.issue.id,
-        authorType: "user", authorUserId: f.operatorId, body: "Use the corrected specification.",
-        createdAt: new Date(f.assignment.createdAt.getTime() + 1),
-        conversationSessionGeneration: scenario === "chat" ? 1 : null }).returning();
+      const comment = scenario === "after reset" || scenario === "pending reset"
+        ? await issueService(db).addComment(f.issue.id, "Use the corrected specification.", { userId: f.operatorId })
+        : (await db.insert(issueComments).values({ companyId: f.company.id, issueId: f.issue.id,
+          authorType: "user", authorUserId: f.operatorId, body: "Use the corrected specification.",
+          createdAt: new Date(f.assignment.createdAt.getTime() + 1),
+          conversationSessionGeneration: scenario === "chat" ? 1 : null }).returning())[0];
       const completionReport = { schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", summary: "Processed task." };
       const saveProposal = () => db.insert(operations).values({ companyId: f.company.id, assignmentId: f.assignment.id,
         requestId: randomUUID(), digest: "accepted-report", command: { action: "tool", input: { name: "paperclip_finish" } },
@@ -5051,6 +5077,13 @@ describe("personal Muse control plane",()=>{
           { id: comment.id, body: comment.body, updatedAt: comment.updatedAt.toISOString() },
         ] } } }).returning();
       await consumeMuseHistoryReceipt(db, history);
+      if (scenario === "pending reset") {
+        await db.insert(mailbox).values({ companyId: f.company.id, bindingId: f.binding.id, bindingGeneration: f.binding.generation,
+          assignmentId: f.assignment.id, kind: "follow_up", sourceEventId: `muse-follow-up:${f.assignment.id}:${comment.id}`,
+          references: { assignmentId: f.assignment.id, commentId: comment.id, consumed: true, consumedAt: new Date().toISOString(),
+            consumedCommentUpdatedAt: comment.updatedAt.toISOString(),
+            consumedCommentBodySha256: createHash("sha256").update(comment.body).digest("hex") } });
+      }
       if (scenario !== "late") await saveProposal();
       // A v10 receipt replay after proposal may not move the original consumption time.
       await consumeMuseHistoryReceipt(db, history);
@@ -5073,16 +5106,16 @@ describe("personal Muse control plane",()=>{
       if (scenario === "edited") await db.update(issueComments).set({ body: "Use the further revised specification." }).where(eq(issueComments.id, comment.id));
       // Preserve queued successors for inspection without contacting a provider.
       await db.update(bindings).set({ receiverContactAt: new Date(Date.now() - 120_000) }).where(eq(bindings.id, f.binding.id));
-      const idempotencyKey = `${scenario === "chat" ? "conversation-comment" : "test-released-muse-correction"}:${comment.id}`;
-      const enqueue = () => heartbeat.wakeup(f.agent.id, { source: scenario === "chat" ? "on_demand" : "automation",
-        triggerDetail: scenario === "chat" ? "manual" : "system", reason: "issue_commented", idempotencyKey,
+      const idempotencyKey = `${chat ? "conversation-comment" : "test-released-muse-correction"}:${comment.id}`;
+      const enqueue = () => heartbeat.wakeup(f.agent.id, { source: chat ? "on_demand" : "automation",
+        triggerDetail: chat ? "manual" : "system", reason: "issue_commented", idempotencyKey,
         allowRunCoalescing: scenario === "independent" ? false : undefined,
         requestedByActorType: "user", requestedByActorId: f.operatorId, payload: { issueId: f.issue.id, commentId: comment.id },
         contextSnapshot: { source: "issue.comment", issueId: f.issue.id, wakeCommentId: comment.id } });
       const admitted = await enqueue();
       const wakes = () => db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.agentId, f.agent.id),
         eq(agentWakeupRequests.idempotencyKey, idempotencyKey)));
-      if (scenario === "exact" || scenario === "chat") {
+      if (scenario === "exact" || scenario === "chat" || scenario === "after reset") {
         expect(admitted?.id).toBe(f.runId);
         expect((await enqueue())?.id).toBe(f.runId);
         expect(await wakes()).toMatchObject([{ status: "coalesced", runId: f.runId }]);
@@ -5299,12 +5332,101 @@ describe("personal Muse control plane",()=>{
     } finally { await detachRecovery?.(); await f.detach(); }
   }, 10_000);
 
+  it("limits active Muse feedback and history consumption to current owner messages after /new", async () => {
+    const setup = await oauthFixture(true);
+    const f = await active(setup, undefined, async (runId, issueId) => { await chatAfterReset(setup, runId, issueId); });
+    try {
+      await f.broker.inspect(f.subject, { version: 1, query: "identify", clientVersion: "11" });
+      await f.broker.act(f.subject, { version: 1, command: "accept", assignmentId: f.assignment.id, requestId: randomUUID() });
+      const companyId = f.company.id, issueId = f.issue.id;
+      const [other] = await db.insert(issues).values({ companyId, title: "Separate task" }).returning();
+      const row = { companyId, issueId, authorType: "user" as const, authorUserId: f.operatorId, body: "Amend the plan" };
+      const [current, ...excluded] = await db.insert(issueComments).values([
+        row, { ...row, conversationSessionGeneration: 0 }, { ...row, authorUserId: randomUUID() },
+        { ...row, issueId: other.id }, { ...row, createdByRunId: f.runId }, { ...row, derivedAuthorAgentId: f.agent.id },
+        { ...row, metadata: { version: 1, sourceChannel: "slack", sections: [] } },
+      ]).returning();
+      const [pendingReset] = await db.insert(issueComments).values({ ...row, body: " /new " }).returning();
+      const [nextTopic] = await db.insert(issueComments).values({ ...row, body: "Keep this for the next topic." }).returning();
+      excluded.push(pendingReset, nextTopic);
+      const publish = (commentId: string) => db.transaction(tx => publishActiveMuseComment(tx as unknown as typeof db, {
+        companyId, issueId, agentId: f.agent.id, bindingId: f.binding.id, runId: f.runId, commentId,
+      }));
+      expect(await publish(current.id)).toMatchObject({ assignmentId: f.assignment.id, consumed: false });
+      for (const comment of excluded) expect.soft(await publish(comment.id)).toBe(false);
+      const historyRequestId = randomUUID();
+      const comments = [current, ...excluded].map(({ id, body, updatedAt }) => ({ id, body, updatedAt: updatedAt.toISOString() }));
+      await db.insert(operations).values({ companyId, assignmentId: f.assignment.id, requestId: historyRequestId,
+        digest: "history-receipt", command: { action: "tool", input: { name: "get_task_history" } },
+        status: "settled", outcome: { status: "completed", result: { comments } } });
+      const consume = { version: 1, command: "feedback.consume", assignmentId: f.assignment.id, requestId: randomUUID(),
+        historyRequestId, continuationPersisted: true,
+        comments: comments.map(c => ({ commentId: c.id, commentUpdatedAt: c.updatedAt })) } as const;
+      const app = transport();
+      const acknowledge = () => request(app).post("/api/muse/v1/commands").set("Authorization", "Bearer " + setup.tokens!.access_token);
+      await acknowledge().send({ ...consume, continuationPersisted: undefined }).expect(400);
+      expect(await unreadMuseFeedback(db, f.assignment)).toEqual([consume.comments[0]]);
+      const receipt = await acknowledge().send(consume).expect(200);
+      expect(receipt.body).toEqual({ status: "consumed", comments: [consume.comments[0]], superseded: [] });
+      expect(await f.broker.act(f.subject, consume)).toEqual(receipt.body);
+      expect(await publish(current.id)).toMatchObject({ consumed: true });
+      const items = await db.select().from(mailbox).where(and(eq(mailbox.assignmentId, f.assignment.id), eq(mailbox.kind, "follow_up")));
+      expect(items.map(item => item.references.commentId)).toEqual([current.id]);
+      await db.insert(mailbox).values({ companyId, bindingId: f.binding.id, bindingGeneration: f.binding.generation,
+        assignmentId: f.assignment.id, kind: "follow_up", sourceEventId: `muse-follow-up:${f.assignment.id}:${pendingReset.id}`,
+        references: { assignmentId: f.assignment.id, commentId: pendingReset.id } });
+      await expect(assertMuseReportFeedbackRead(db, f.assignment)).resolves.toBeUndefined();
+      await db.update(issueComments).set({ body: "Amend the plan again" }).where(eq(issueComments.id, current.id));
+      expect(await unreadMuseFeedback(db, f.assignment)).toEqual([consume.comments[0]]);
+      await expect(assertMuseReportFeedbackRead(db, f.assignment)).rejects.toThrow("muse_feedback_required");
+    } finally { await f.detach(); }
+  });
+
+  it.each([false, true])("links only current owner corrections queued before a Muse offer after /new (messages predate run: %s)", async beforeRun => {
+    const setup = await oauthFixture(true);
+    const companyId = setup.company.id;
+    const [other] = await db.insert(issues).values({ companyId, title: "Other task" }).returning();
+    const expected: string[] = [];
+    const f = await active(setup, undefined, async (runId, issueId) => {
+      const { earlier, marker, first, write } = await chatAfterReset(setup, runId, issueId);
+      const current = await write("Correct the new request");
+      const [saved] = await db.select().from(issueComments).where(eq(issueComments.id, current.id));
+      expect(saved.conversationSessionGeneration).toBeNull();
+      const message = { companyId, issueId, authorType: "user" as const, authorUserId: setup.operatorId, body: "Follow-up" };
+      const [explicit, staleWake, ...excluded] = await db.insert(issueComments).values([
+        { ...message, conversationSessionGeneration: 1 }, message, { ...message, conversationSessionGeneration: 0 },
+        { ...message, authorUserId: randomUUID() }, { ...message, issueId: other.id },
+        { ...message, createdByRunId: runId },
+      ]).returning();
+      expected.push(current.id, explicit.id);
+      const reset = await write(" /new ");
+      const nextTopic = await write("Only after the pending reset");
+      if (beforeRun) await db.update(heartbeatRuns).set({ createdAt: sql`clock_timestamp()` }).where(eq(heartbeatRuns.id, runId));
+      const candidates = [earlier, marker, first, current, explicit, staleWake, ...excluded, reset, nextTopic];
+      await db.insert(agentWakeupRequests).values(candidates.map(({ id }) => ({
+        companyId, agentId: setup.agent.id, source: "on_demand" as const, triggerDetail: "manual" as const,
+        reason: "issue_execution_deferred", status: "deferred_issue_execution" as const, requestedByActorType: "user" as const,
+        requestedByActorId: setup.operatorId, idempotencyKey: `conversation-comment:${id}`,
+        payload: { issueId, commentId: id, [MUSE_CHAT_FOLLOW_UP_RUN_KEY]: runId,
+          _paperclipWakeContext: { source: "issue.comment", issueId, wakeCommentId: id, wakeCommentIds: [id],
+            conversationSessionGeneration: id === staleWake.id ? 0 : undefined } },
+      })));
+    });
+    try {
+      const feedback = await unreadMuseFeedback(db, f.assignment);
+      const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, f.agent.id));
+      expect(feedback.map(row => row.commentId)).toEqual(expected);
+      expect(wakes.filter(w => w.payload?.museAssignmentFollowUp === f.assignment.id)
+        .map(w => w.payload?.commentId).sort()).toEqual([...expected].sort());
+      expect(wakes.every(w => w.status === "deferred_issue_execution")).toBe(true);
+    } finally { await f.detach(); }
+  });
+
   it("links a correction queued before an offer and coalesces it once across history receipt replay", async () => {
     const setup = await oauthFixture(true);
     let correctionId = "", wakeId = "";
     const f = await active(setup, undefined, async (runId, issueId) => {
-      await db.update(issues).set({ conversationAgentId: setup.agent.id, conversationUserId: setup.operatorId,
-        conversationState: "active", conversationSessionGeneration: 1 }).where(eq(issues.id, issueId));
+      await chatAfterReset(setup, runId, issueId);
       const [comment] = await db.insert(issueComments).values({ companyId: setup.company.id, issueId,
         authorType: "user", authorUserId: setup.operatorId, body: "Use the additional pre-offer correction.",
         conversationSessionGeneration: 1 }).returning();

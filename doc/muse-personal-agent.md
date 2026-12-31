@@ -159,6 +159,11 @@ body and current revision of each comment. A lost history response leaves
 the correction pending. Earlier clients can finish the original report if
 a correction arrives too late. Unread corrections stay queued for follow-up.
 
+In a direct chat, `/new` starts a separate topic. A correction from the
+chat owner belongs to that topic even if it arrives before Muse picks up
+the assignment. The previous assignment cannot consume the reset command
+or the messages that follow it while the reset is pending.
+
 ### Testing the v11 candidate
 
 Invitations continue to install v10. Before testing v11, verify the exact manifest, client,
