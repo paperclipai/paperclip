@@ -26,16 +26,15 @@ describeEmbeddedPostgres("issue priority candidates scale and key-walk bounds", 
         issuePrefix: `BG${idx}${id.slice(0, 3).toUpperCase()}`,
       })),
     );
-    for (const tenantId of tenantIds) {
-      await ctx.db.execute(sql`
-        INSERT INTO issues (id, company_id, title, status, priority, scope, visibility, created_by_user_id)
-        SELECT gen_random_uuid(), ${tenantId}::uuid, 'Tenant #' || g,
-          CASE WHEN g % 3 = 0 THEN 'blocked' ELSE 'todo' END,
-          CASE g % 4 WHEN 0 THEN 'critical' WHEN 1 THEN 'high' WHEN 2 THEN 'medium' ELSE 'low' END,
-          'board', 'open', 'bg-user'
-        FROM generate_series(1, 600) AS g
-      `);
-    }
+    await ctx.db.execute(sql`
+      INSERT INTO issues (id, company_id, title, status, priority, scope, visibility, created_by_user_id)
+      SELECT gen_random_uuid(), t.tenant_id, 'Tenant #' || g,
+        CASE WHEN g % 3 = 0 THEN 'blocked' ELSE 'todo' END,
+        CASE g % 4 WHEN 0 THEN 'critical' WHEN 1 THEN 'high' WHEN 2 THEN 'medium' ELSE 'low' END,
+        'board', 'open', 'bg-user'
+      FROM unnest(${sql.param(tenantIds)}::uuid[]) AS t(tenant_id)
+      CROSS JOIN generate_series(1, 600) AS g
+    `);
   });
 
   it("bounds sparse upper priority buckets without walking the full company updated index on 16k+ issues", async () => {
