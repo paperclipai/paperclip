@@ -4617,12 +4617,11 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
                         companyId={companyId}
                         activeTailRunId={tailRunId}
                         tail={
-                          <>
-                            {tailRunId ||
-                            optimisticRunnerStartup ||
-                            bottomBlockerLinks || conversationMode ? (
-                              <>
-                                {tailRunId || optimisticRunnerStartup ? (
+                          tailRunId ||
+                          optimisticRunnerStartup ||
+                          bottomBlockerLinks || conversationMode ? (
+                            <>
+                              {tailRunId || optimisticRunnerStartup ? (
                                 <div className="group/runner" data-testid="task-chat-live-transcript">
                                   <TaskChatShimmerScope items={tailItems}>
                                   {!tailOpeningId && <TaskChatRunnerHeader
@@ -4717,15 +4716,16 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
                                 ) : null)}
                                 {bottomBlockerLinks}
                                 {conversationMode ? queuedMessages : null}
-                              </>
-                            ) : null}
-                            <TaskSuggestedSecretsCard
-                              companyId={companyId}
-                              issueId={issueId}
-                              onPendingProposalIdsChange={handleInlineSecretProposalIdsChange}
-                              className="mt-4"
-                            />
-                          </>
+                            </>
+                          ) : null
+                        }
+                        afterTail={
+                          <TaskSuggestedSecretsCard
+                            companyId={companyId}
+                            issueId={issueId}
+                            onPendingProposalIdsChange={handleInlineSecretProposalIdsChange}
+                            className="mt-4"
+                          />
                         }
                         contentKey={`${autoFollowContentKey}:${historyRevealed}:${conversationMode ? `${queuedMessageQueue?.revision ?? ""}:${queuedMessageQueue?.entries.length ?? 0}` : ""}`}
                         className={isMobile ? undefined : "pt-3"}

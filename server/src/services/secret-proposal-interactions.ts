@@ -1,5 +1,6 @@
 import { and, eq, inArray } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import type { IssueThreadInteractionPayload } from "@paperclipai/shared";
 import {
   agents,
   companySecretProposals,
@@ -24,7 +25,7 @@ async function insertProposalConfirmationInteraction(
   input: {
     title: string;
     summary: string;
-    payload: Record<string, unknown>;
+    payload: IssueThreadInteractionPayload;
   },
 ) {
   if (!proposal.originIssueId) return proposal;

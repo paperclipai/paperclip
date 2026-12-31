@@ -1565,6 +1565,66 @@ describeEmbeddedPostgres("secret proposal routes", () => {
       })]);
   });
 
+  it("cascade-rejects dependent binding proposals and interactions when secret interaction execution fails", async () => {
+    const fixture = await seedRun();
+    const secretProposal = await request(createAgentApp(fixture))
+      .post("/api/agents/me/secret-proposals")
+      .send({
+        kind: "secret",
+        name: "dev/card-failed-secret/key",
+        key: "CARD_FAILED_SECRET_KEY",
+        value: "secret-value-for-cascade-test",
+        justification: "Exercise cascade rejection on secret execution failure",
+      });
+    expect(secretProposal.status).toBe(201);
+    const bindingProposal = await request(createAgentApp(fixture))
+      .post("/api/agents/me/secret-proposals")
+      .send({
+        kind: "binding",
+        secretProposalId: secretProposal.body.id,
+        configPath: "access.CARD_FAILED_SECRET_KEY",
+        justification: "Bind the proposed secret",
+      });
+    expect(bindingProposal.status).toBe(201);
+    expect(bindingProposal.body.interactionId).toBeTruthy();
+
+    await db.update(issueThreadInteractions)
+      .set({
+        status: "accepted",
+        result: { version: 1, outcome: "accepted" },
+        resolvedByUserId: "board-user",
+        resolvedAt: new Date(),
+      })
+      .where(eq(issueThreadInteractions.id, secretProposal.body.interactionId));
+
+    const card = await issueThreadInteractionService(db).recordSecretProposalExecutionResult(
+      { id: fixture.issueId, companyId: fixture.companyId },
+      secretProposal.body.interactionId,
+      secretProposal.body.id,
+      { status: "failed", errorCode: "secret_name_conflict" },
+    );
+
+    expect(card).toMatchObject({
+      status: "accepted",
+      result: {
+        outcome: "accepted",
+        secretProposal: { status: "failed", errorCode: "secret_name_conflict" },
+      },
+    });
+    expect(await db.select().from(companySecretProposals)
+      .where(eq(companySecretProposals.id, bindingProposal.body.id)))
+      .toEqual([expect.objectContaining({
+        status: "rejected",
+        resolvedByUserId: "board-user",
+        resolutionReason: `Dependent secret proposal ${secretProposal.body.id} was rejected`,
+      })]);
+    expect(await db.select().from(issueThreadInteractions)
+      .where(eq(issueThreadInteractions.id, bindingProposal.body.interactionId)))
+      .toEqual([expect.objectContaining({
+        status: "rejected",
+      })]);
+  });
+
   it("waits on the issue before locking a linked proposal during card rejection", async () => {
     const fixture = await seedRun();
     const liveSecret = await secretService(db).create(fixture.companyId, {

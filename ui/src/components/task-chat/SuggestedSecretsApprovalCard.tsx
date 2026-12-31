@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -720,6 +720,8 @@ export function SuggestedSecretsApprovalCard({
   );
 }
 
+const EMPTY_PROPOSALS: SecretProposalView[] = [];
+
 /**
  * Connected container for TaskChatThread / IssueDetail AND the Company Secrets page.
  * When `issueId` is provided, queries secret proposals linked to that task/conversation
@@ -749,6 +751,7 @@ export function TaskSuggestedSecretsCard({
   const [errorsById, setErrorsById] = useState<Record<string, string | null>>({});
   // Track proposals resolved during this session so they remain visible as resolved receipts.
   const [sessionResolved, setSessionResolved] = useState<Record<string, SecretProposalView>>({});
+  const lastReportedIdsRef = useRef<string>("");
 
   const isTaskScoped = issueId !== undefined;
   const enabled = isTaskScoped
@@ -756,7 +759,7 @@ export function TaskSuggestedSecretsCard({
     : Boolean(companyId);
 
   const {
-    data: pendingRows = [],
+    data: pendingRows = EMPTY_PROPOSALS,
     isError: isLoadError,
     error: loadError,
     refetch,
@@ -795,7 +798,11 @@ export function TaskSuggestedSecretsCard({
   }, [pendingRows, sessionResolved]);
 
   useEffect(() => {
-    onPendingProposalIdsChange?.(proposals.map((row) => row.id));
+    const ids = proposals.map((row) => row.id);
+    const key = ids.join("\0");
+    if (key === lastReportedIdsRef.current) return;
+    lastReportedIdsRef.current = key;
+    onPendingProposalIdsChange?.(ids);
   }, [proposals, onPendingProposalIdsChange]);
 
   const invalidateRelated = useCallback(() => {
@@ -940,8 +947,12 @@ export function TaskSuggestedSecretsCard({
       rejectingIds={rejectingIds}
       errorsById={errorsById}
       approvingAll={approvingAll}
-      onApprove={(proposal, input) => approveMutation.mutateAsync({ proposal, input }).then(() => undefined)}
-      onReject={(proposal, reason) => rejectMutation.mutateAsync({ proposal, reason }).then(() => undefined)}
+      onApprove={(proposal, input) => {
+        approveMutation.mutate({ proposal, input });
+      }}
+      onReject={(proposal, reason) => {
+        rejectMutation.mutate({ proposal, reason });
+      }}
       onApproveAll={handleApproveAll}
       showCompanySecretsLink={showCompanySecretsLink}
       className={className}

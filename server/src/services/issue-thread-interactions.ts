@@ -5788,6 +5788,17 @@ export function issueThreadInteractionService(
               executionFailed: true,
             },
           });
+          await cascadeRejectDependentProposals(
+            tx as unknown as Db,
+            proposal,
+            "rejected",
+            {
+              actorType: current.resolvedByUserId ? "user" : "system",
+              actorId: current.resolvedByUserId ?? "system",
+              resolvedByUserId: current.resolvedByUserId ?? null,
+              now,
+            },
+          );
         }
         const result =
           current.result &&

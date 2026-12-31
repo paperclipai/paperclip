@@ -185,6 +185,8 @@ interface TaskChatThreadViewProps {
   retryFailedRunId?: string | null;
   /** Content appended inside the transcript scroller after the settled thread. */
   tail?: ReactNode;
+  /** Optional self-hiding slot rendered after `tail` without adding tail wrapper spacing when empty. */
+  afterTail?: ReactNode;
   /** Optional streaming-aware key when `tail` changes without changing `items`. */
   contentKey?: unknown;
   className?: string;
@@ -607,6 +609,7 @@ export function TaskChatThreadView({
   onRetryFailedRun,
   retryFailedRunId = null,
   tail,
+  afterTail,
   contentKey,
   className,
   scroll = true,
@@ -766,6 +769,7 @@ export function TaskChatThreadView({
       ) : null}
       {history}
       {tail ? <div data-conversation-typography="" className={cn(tailSpacing, !streamlined && followsFastReply(visibleItems.at(-1)) && "-mt-5", replayMask && ANALYTICS_MASK_CLASS)}>{tail}</div> : null}
+      {afterTail}
     </div>
   );
 
