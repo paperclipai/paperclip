@@ -35,6 +35,11 @@ the admitted chat or task path. A short reply can combine protocol calls while
 retaining acceptance, feedback checks and finalization. Direct access from the
 agent's own conversation does not replace the way Paperclip wakes the agent.
 
+For Dot, Grok Bot and Claude Duet, use the message supplied with a direct
+Paperclip chat. The assignment catalog lists `read_current_wake_comments`
+only when an external chat needs a separate fetch for its messages. Use
+`get_task_history` for earlier conversation context when available and needed.
+
 ## Check the provider before promising a capability
 
 The table describes the current implementation. The examples above are the

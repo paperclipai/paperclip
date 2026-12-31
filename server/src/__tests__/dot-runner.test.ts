@@ -418,8 +418,8 @@ describe("durable Dot Runner integration", () => {
     } finally { if (provider === "openai_dot") await f.events.unsubscribe(f.principal, f.subscription); await f.events.stop(); }
   }, 30000);
 
-  it("retains the projected Grok wake reader when an external chat needs fallback", async () => {
-    const f = await fixture({ provider: "grok_bot" }), { run, assignment } = await offeredWork(f);
+  it.each(["openai_dot", "grok_bot", "claude_duet"] as const)("retains the %s wake reader only when an external chat needs fallback", async provider => {
+    const f = await fixture({ provider }), { run, assignment } = await offeredWork(f);
     try {
       const [task] = await db.insert(issues).values({
         companyId: f.company.id, title: "External chat task", status: "in_progress",
@@ -2641,7 +2641,7 @@ describe("durable Dot Runner integration", () => {
           expect(work.toolUsageInstructions).toContain("same assignmentId");
           expect(work.tools.map((tool: { operationId: string }) => tool.operationId).sort()).toEqual([
             "paperclip_finish", "paperclip_block", "report_progress", "get_task_context", "get_task_history",
-            "request_human_input", "list_assigned_skills", "read_assigned_skill", "read_current_wake_comments",
+            "request_human_input", "list_assigned_skills", "read_assigned_skill",
             "get_identity", "read_tool_result", "get_approval", "get_approval_context", "list_approvals",
             "read_agent_instructions", "load_skill", "search_skills",
             "search_tasks", "get_task", "list_task_documents", "read_task_document",
@@ -2653,8 +2653,11 @@ describe("durable Dot Runner integration", () => {
         const acceptRequestId = randomUUID();
         const accepted = await call("paperclip_dot_accept", { assignmentId, requestId: acceptRequestId });
         if (accepted.status !== "accepted") await receipt(acceptRequestId, { status: "accepted" });
+        const projected = assignment.projection.tools as Array<{ operationId: string }>;
+        expect(projected).toContainEqual(expect.objectContaining({ operationId: "read_current_wake_comments" }));
+        const catalog = projected.filter(tool => tool.operationId !== "read_current_wake_comments");
         if (scenario === "managed task") {
-          expect(work.tools).toEqual(assignment.projection.tools);
+          expect(work.tools).toEqual(catalog);
           expect(work).not.toHaveProperty("deferredToolIds");
           expect(work.instructions).toBe(assignment.projection.instructions);
           expect(work.completionInstructions).toContain("Use paperclip_dot_tool");
@@ -2662,7 +2665,7 @@ describe("durable Dot Runner integration", () => {
         }
         if (offered) {
           const { instructions, tools, ...context } = assignment.projection;
-          const catalog = tools as Array<{ operationId: string }>;
+          expect(work.deferredToolIds).not.toContain("read_current_wake_comments");
           const deferred = new Set(work.deferredToolIds);
           const immediate = catalog.filter(tool => !deferred.has(tool.operationId));
           expect(work.tools).toHaveLength(immediate.length);
