@@ -1,3 +1,4 @@
+import { performance } from "node:perf_hooks";
 import { authorizeDotCloudEvent, currentDotEventNamespace } from "./dot-cloud-event-authority.js";
 import {cloudEventAuthoritySchema,cloudEventValidationOrigin,currentTenantEventOrigin,type CloudEventAuthority} from "./cloud-event-authority.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -33,6 +34,7 @@ const dotPickupSourcePrefix = "dot-pickup-reminder:";
 const dotPickupEventPrefix = "evt_dot_pickup_";
 type Subscription = typeof subscriptions.$inferSelect;
 export type {CloudEventAuthority} from "./cloud-event-authority.js";
+type DotCallbackOffer = { runId: string; assignmentCreatedAtMs: number; mailboxCreatedAtMs: number };
 type Destination = { url: string; secret: string; previousSecret?: string; previousUntil?: number; cloud?: CloudEventAuthority };
 
 export const publicMcpEventDefinitions = names.slice(0, 3).map((name, index) => ({
@@ -370,22 +372,30 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
       if (!row) return null;
       if (row.outcome === waitingForDotPickup) {
         await tx.update(deliveries).set({ nextAttemptAt: new Date(now() + 30_000) }).where(eq(deliveries.id, row.id));
-        return row;
+        return { ...row, timing: null };
       }
       if (row.attempts >= 6) {
         await tx.update(deliveries).set({ finishedAt: new Date(now()), outcome: "delivery_exhausted" }).where(eq(deliveries.id, row.id));
-        return { ...row, attempts: 7 };
+        return { ...row, attempts: 7, timing: null };
       }
-      await tx.update(deliveries).set({ attempts: row.attempts + 1, nextAttemptAt: new Date(now() + 30_000) }).where(eq(deliveries.id, row.id));
-      return { ...row, attempts: row.attempts + 1 };
+      const claimedAtMs = now();
+      const timing = options.enableDotRunner && row.mailboxItemId !== null && dotCallbackTracingEnabled()
+        ? { claimedAtMs, claimStartedAt: performance.now() }
+        : null;
+      await tx.update(deliveries).set({ attempts: row.attempts + 1, nextAttemptAt: new Date(claimedAtMs + 30_000) }).where(eq(deliveries.id, row.id));
+      return { ...row, attempts: row.attempts + 1, timing };
     });
     if (!claim) return false;
     if (claim.attempts > 6) return true;
     const finish = (outcome: string) => db.update(deliveries).set({ finishedAt: new Date(now()), outcome }).where(eq(deliveries.id, claim.id));
     const eventData = claim.event.data as { kind?: string; bindingGeneration?: number } | undefined;
     const assignmentItemId = eventData?.kind === "assignment" ? claim.mailboxItemId : null;
-    const callbackRun = options.enableDotRunner && assignmentItemId !== null && claim.outcome !== waitingForDotPickup && dotCallbackTracingEnabled()
-      ? db.select({ runId: dotRunnerAssignments.runId }).from(dotMailboxItems)
+    const callbackOffer = claim.timing && assignmentItemId !== null
+      ? db.select({ offer: sql<DotCallbackOffer>`json_build_object(
+          'runId', ${dotRunnerAssignments.runId},
+          'assignmentCreatedAtMs', floor(extract(epoch from ${dotRunnerAssignments.createdAt}) * 1000),
+          'mailboxCreatedAtMs', floor(extract(epoch from ${dotMailboxItems.createdAt}) * 1000)
+        )` }).from(dotMailboxItems)
         .innerJoin(dotRunnerAssignments, and(eq(dotRunnerAssignments.id, dotMailboxItems.assignmentId),
           eq(dotRunnerAssignments.companyId, dotMailboxItems.companyId), eq(dotRunnerAssignments.bindingId, dotMailboxItems.bindingId),
           eq(dotRunnerAssignments.bindingGeneration, dotMailboxItems.bindingGeneration)))
@@ -395,7 +405,7 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
       : null;
     const [s] = await db.select({
       ...getTableColumns(subscriptions),
-      callbackRunId: callbackRun ? sql<string | null>`(${callbackRun})` : sql<null>`null`,
+      callbackOffer: callbackOffer ? sql<DotCallbackOffer | null>`(${callbackOffer})` : sql<null>`null`,
     }).from(subscriptions).where(eq(subscriptions.id, claim.subscriptionId));
     if (!s || s.stoppedAt || s.expiresAt.getTime() <= now()) { await finish(claim.outcome === waitingForDotPickup ? "delivered" : "inactive"); return true; }
     if (claim.outcome === waitingForDotPickup && s.bindingId && claim.mailboxItemId !== null) {
@@ -412,11 +422,16 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
       const principal = await oauth.authorizeGrant(s.grantId);
       const binding = await authorize(principal, resourceFilters.parse(s.arguments));
       destination = await decrypt(s);
+      const hostedStartedAt = s.callbackOffer && destination.cloud ? performance.now() : undefined;
       await authorizeCloud(principal, destination.cloud);
-      if (s.callbackRunId && binding && binding.generation === eventData?.bindingGeneration) {
+      const hostedAuthorityMs = hostedStartedAt === undefined ? undefined : performance.now() - hostedStartedAt;
+      if (claim.timing && s.callbackOffer && binding && binding.generation === eventData?.bindingGeneration) {
         callbackTrace = {
-          runId: s.callbackRunId, agentId: binding.agentId, deliveryId: claim.id,
+          ...s.callbackOffer, ...claim.timing, agentId: binding.agentId, deliveryId: claim.id,
           kind: isPickupReminder ? "pickup_reminder" : "assignment", attempt: claim.attempts,
+          deliveryMaterializedAtMs: typeof claim.event.timestamp === "string" ? Date.parse(claim.event.timestamp) : undefined,
+          dueAtMs: claim.nextAttemptAt.getTime(),
+          hostedAuthorityMs,
         };
       }
     } catch (error) {

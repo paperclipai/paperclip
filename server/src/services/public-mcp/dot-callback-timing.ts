@@ -1,3 +1,4 @@
+import { performance } from "node:perf_hooks";
 import { SpanStatusCode, trace, type Span } from "@opentelemetry/api";
 import { runParent } from "../../task-run-trace.js";
 import { readRemoteConnectionFailure } from "../remote-connection-failure.js";
@@ -13,10 +14,24 @@ export type DotCallbackTrace = {
   deliveryId: string;
   kind: "assignment" | "pickup_reminder";
   attempt: number;
+  assignmentCreatedAtMs: number;
+  mailboxCreatedAtMs: number;
+  deliveryMaterializedAtMs?: number;
+  dueAtMs: number;
+  claimedAtMs: number;
+  claimStartedAt: number;
+  hostedAuthorityMs?: number;
 };
+
+function elapsedMs(startedAt: number | undefined, endedAt: number | undefined): number | undefined {
+  if (startedAt === undefined || endedAt === undefined) return undefined;
+  const elapsed = endedAt - startedAt;
+  return Number.isFinite(elapsed) && elapsed >= 0 ? Math.round(elapsed * 1000) / 1000 : undefined;
+}
 
 export async function traceDotCallback(attempt: DotCallbackTrace, send: () => Promise<Response>): Promise<Response> {
   if (!dotCallbackTracingEnabled()) return send();
+  const transportStartedAt = performance.now();
   let span: Span | undefined;
   try {
     span = trace.getTracer("paperclip.agent-mcp").startSpan("mcp.dot.callback", { attributes: {
@@ -25,6 +40,12 @@ export async function traceDotCallback(attempt: DotCallbackTrace, send: () => Pr
       "paperclip.mcp.delivery_hash": hashMcpTraceId(attempt.deliveryId),
       "paperclip.mcp.delivery_kind": attempt.kind,
       "paperclip.mcp.delivery_attempt": attempt.attempt,
+      "paperclip.mcp.assignment_to_claim_ms": elapsedMs(attempt.assignmentCreatedAtMs, attempt.claimedAtMs),
+      "paperclip.mcp.mailbox_to_claim_ms": elapsedMs(attempt.mailboxCreatedAtMs, attempt.claimedAtMs),
+      "paperclip.mcp.delivery_to_claim_ms": elapsedMs(attempt.deliveryMaterializedAtMs, attempt.claimedAtMs),
+      "paperclip.mcp.due_to_claim_ms": elapsedMs(attempt.dueAtMs, attempt.claimedAtMs),
+      "paperclip.mcp.claim_to_transport_ms": elapsedMs(attempt.claimStartedAt, transportStartedAt),
+      "paperclip.mcp.hosted_authority_ms": elapsedMs(0, attempt.hostedAuthorityMs),
     } }, runParent(attempt.runId));
   } catch {}
   if (!span) return send();
