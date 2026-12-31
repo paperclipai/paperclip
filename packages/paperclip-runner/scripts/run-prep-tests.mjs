@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 
 export const PREP_TEST_FILES = [
   "test/protocol-contract.test.mjs",
+  "test/capability-contract.test.mjs",
   "test/acpx-sidecar-contract.test.mjs",
   "test/acpx-codex-package-contract.test.mjs",
   "test/acpx-model-selection-package-contract.test.mjs",
