@@ -473,8 +473,13 @@ const now = new Date("2026-10-13T18:36:00Z");
     expect((await f.project()).get(f.runId)).toMatchObject({ phase: "failed", label: "Failed" });
   });
 
-  it.each(["offered", "accepted"] as const)("shows Reconnecting for a Grok %s assignment during a controller handoff", async status => {
-    const f = await fixture("grok_bot");
+  it.each([
+    ["grok_bot", "offered"], ["grok_bot", "accepted"], ["openai_dot", "offered"], ["openai_dot", "accepted"],
+    ["claude_duet", "offered"], ["claude_duet", "accepted"],
+  ] as const)("shows Reconnecting for %s %s during a controller handoff", async (provider, status) => {
+    if (provider === "claude_duet") await instanceSettingsService(db).updateExperimental({ enableClaudeDuet: true });
+    const duet = provider === "claude_duet" ? await readyDuet() : null;
+    const f = duet ?? await fixture(provider);
     if (status === "accepted") await db.update(dotRunnerAssignments).set({ status, acceptedAt: now }).where(eq(dotRunnerAssignments.id, f.assignmentId));
     const recoveryState = "awaiting_runner_reattach";
     await db.update(nativeRunFinalizations).set({
@@ -487,21 +492,48 @@ const now = new Date("2026-10-13T18:36:00Z");
       recoveryState, controllerGeneration: 2, leaseExpiresAt: new Date(now.getTime() + 60_000),
       recoveryHistory: [{ disposition: "reattach_remote_runner", at: now.toISOString() }],
     }).where(eq(nativeRunFinalizations.runId, f.runId));
-    expect((await f.project()).get(f.runId)).toMatchObject({ phase: "reconnecting", label: "Reconnecting", canStop: true });
-
+    const pending = (await f.project()).get(f.runId);
+    expect(pending).toMatchObject({ phase: "reconnecting", label: "Reconnecting", canStop: true });
+    expect(pending?.manualPickup).toBeUndefined();
+    if (duet) {
+      await duet.permission(false);
+      expect((await f.project()).get(f.runId)?.cause).toBe("agent_setup_failed");
+      await duet.permission(true);
+      const other = randomUUID();
+      await db.update(issues).set({ visibility: "private", privacyRootIssueId: f.issueId,
+        createdByUserId: other, responsibleUserId: other }).where(eq(issues.id, f.issueId));
+      expect((await f.project()).get(f.runId)?.cause).toBe("duet_task_access");
+      await db.update(issues).set({ visibility: "open", privacyRootIssueId: null }).where(eq(issues.id, f.issueId));
+      await db.update(heartbeatRuns).set({ resultJson: { cancellation: { reason: "Stop" } } }).where(eq(heartbeatRuns.id, f.runId));
+      const stopped = (await f.project()).get(f.runId);
+      expect(stopped?.manualPickup).toBeUndefined();
+      expect(stopped?.phase).not.toBe("reconnecting");
+      await db.update(heartbeatRuns).set({ resultJson: null }).where(eq(heartbeatRuns.id, f.runId));
+      await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, f.issueId));
+      const reassigned = (await f.project()).get(f.runId);
+      expect(reassigned?.manualPickup).toBeUndefined();
+      expect(reassigned?.phase).not.toBe("reconnecting");
+      await db.update(issues).set({ executionRunId: f.runId }).where(eq(issues.id, f.issueId));
+    }
     await db.update(dotRunnerAssignments).set({ controllerGeneration: 2 }).where(eq(dotRunnerAssignments.id, f.assignmentId));
-    expect((await f.project()).get(f.runId)?.phase).toBe(status === "offered" ? "waiting_for_provider" : "working");
+    const resumed = (await f.project()).get(f.runId);
+    expect(resumed?.phase).toBe(status === "offered" ? "waiting_for_provider" : "working");
+    expect(resumed?.manualPickup).toBe(provider === "claude_duet" && status === "offered" ? "claude_duet" : undefined);
   });
 
-  it.each(["revoked", "stopped", "expired", "different session", "malformed session", "lost task", "stale handoff", "no handoff", "Dot"] as const)(
+  it.each(["revoked", "stopped", "expired", "different session", "malformed session", "lost task", "stale handoff", "no handoff",
+    "Stop requested", "wrong provider", "old binding"] as const)(
     "does not claim that an accepted run is reconnecting with %s", async scenario => {
-      const f = await fixture(scenario === "Dot" ? "openai_dot" : "grok_bot", { revoked: scenario === "revoked" });
+      const f = await fixture(["Stop requested", "wrong provider", "old binding"].includes(scenario) ? "openai_dot" : "grok_bot",
+        { revoked: scenario === "revoked", generation: scenario === "old binding" ? 2 : 1 });
       await db.update(dotRunnerAssignments).set({ status: "accepted", acceptedAt: now,
         ...(scenario === "expired" ? { expiresAt: new Date(now.getTime() - 1) } : {}),
         ...(scenario === "different session" ? { normalizedSessionId: randomUUID() } : {}),
         ...(scenario === "malformed session" ? { normalizedSessionId: "invalid-session-id" } : {}),
       }).where(eq(dotRunnerAssignments.id, f.assignmentId));
       if (scenario === "stopped") await db.update(heartbeatRuns).set({ nativePhase: "turn_stopped" }).where(eq(heartbeatRuns.id, f.runId));
+      if (scenario === "Stop requested") await db.update(heartbeatRuns).set({ resultJson: { operatorInterrupted: true } }).where(eq(heartbeatRuns.id, f.runId));
+      if (scenario === "wrong provider") await db.update(heartbeatRuns).set({ driverKind: "grok_bot_mcp" }).where(eq(heartbeatRuns.id, f.runId));
       if (scenario === "lost task") await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, f.issueId));
       await db.update(nativeRunFinalizations).set({
         controllerGeneration: 2, recoveryState: scenario === "no handoff" ? null : "awaiting_runner_reattach",

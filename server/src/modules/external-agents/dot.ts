@@ -1,7 +1,7 @@
 import { budgetServiceInTransaction } from "../../services/budgets.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../services/delivery-work-notifications.js";
 import { withExternalAdmissionGuard, withExternalExecutionAdmission } from "./admission.js";
-import { fenceTerminalDotAssignments } from "./dot-assignment-fencing.js";
+import { assignmentStopRequested, fenceTerminalDotAssignments } from "./dot-assignment-fencing.js";
 import { createNativeExternalBroker, GROK_CONNECTED_RECEIPT_WAIT_MS, type NativeOperationOptions } from "./native-broker.js";
 import type { ApiDispatch } from "../../services/public-mcp/contracts.js";
 import { directTaskTools } from "./direct-task-tools.js";
@@ -280,7 +280,7 @@ const GROK_FEEDBACK_REQUIRED =
 const GROK_INLINE_FEEDBACK_REQUIRED =
   "Revise your reply to incorporate these comments. Retry this same call with the same IDs and echo feedbackReceipt in arguments. Skip history and operation status for this feedback response.";
 const GROK_INLINE_FEEDBACK_MAX_COMMENTS = 8;
-const GROK_RUNNER_RECONNECTING = "grok_runner_reconnecting";
+class RunnerReconnecting extends McpOAuthError {}
 
 class GrokLateCorrectionPending extends Error {}
 const GROK_PAGED_FEEDBACK_MAX_BYTES = 128 * 1024;
@@ -462,7 +462,7 @@ function createBroker(db: Db) {
       : issue.assigneeAgentId === a.agentId && [issue.checkoutRunId, issue.executionRunId].includes(run.id));
     const now = new Date();
     const ownsController = controllerGeneration === a.controllerGeneration && leaseExpiresAt && leaseExpiresAt > now;
-    const reconnecting = !ownsController && binding.providerKind === "grok_bot" && snapshot.resultId === null &&
+    const reconnecting = !ownsController && snapshot.resultId === null &&
       snapshot.failureCode === null && !run.errorCode && snapshot.coordinatorIssueId === issue?.id &&
       (a.status === "accepted" || a.acceptBy > now) && isExternalRunnerControllerHandoff({
         assignmentControllerGeneration: a.controllerGeneration, controllerGeneration, leaseExpiresAt, now,
@@ -470,15 +470,19 @@ function createBroker(db: Db) {
         lastRecoveryDisposition: snapshot.lastRecoveryDisposition, lastRecoveryAt: snapshot.lastRecoveryAt,
       });
     if (run.status !== "running" || run.runtimeMode !== "native" || run.nativeSessionId !== a.normalizedSessionId
-        || !ownsTask || (!ownsController && !reconnecting)
+        || !ownsTask || assignmentStopRequested(run.resultJson) || (!ownsController && !reconnecting)
         || (binding.providerKind === "claude_duet" && !await duetCanReadRun(queryDb, binding, run))
         || ["terminal_failure", "turn_stopping", "turn_stopped"].includes(run.nativePhase ?? "")
         || companyStatus !== "active" || ["paused", "terminated", "pending_approval"].includes(agentStatus)
         || await budgetServiceInTransaction(queryDb).getInvocationBlock(a.companyId, a.agentId, { issueId: run.nativeIssueId })) {
       throw fail("The run no longer owns this task or its execution authority.");
     }
-    if (reconnecting) throw new McpOAuthError("temporarily_unavailable",
-      "Paperclip is reconnecting this assignment. Wait for the original operation before continuing.", 409, GROK_RUNNER_RECONNECTING);
+    // Only read and operation_status interpret this signal. Preserve each provider's write denial.
+    if (reconnecting) {
+      if (binding.providerKind === "grok_bot") throw new RunnerReconnecting("temporarily_unavailable",
+        "Paperclip is reconnecting this assignment. Wait for the original operation before continuing.", 409, "grok_runner_reconnecting");
+      throw new RunnerReconnecting("access_denied", "The run no longer owns this task or its execution authority.", 409);
+    }
     recordAuthorizedAgentMcpRun(run.id);
     return { binding, assignment: a, issue, run };
   }
@@ -1970,22 +1974,6 @@ export function createDotRunnerMcpTools(
         return { outcome: "completed", result: receipt };
       }
       const input = definition.schema.parse(raw) as Record<string, unknown>;
-      if (name === "paperclip_grok_read" || name === "paperclip_grok_operation_status") {
-        const assignmentId = String(input.assignmentId);
-        try {
-          const result = name === "paperclip_grok_read"
-            ? await broker.read(principal, assignmentId)
-            : await broker.operationStatus(principal, assignmentId, String(input.requestId));
-          return { outcome: "completed", result };
-        } catch (error) {
-          if (!(error instanceof McpOAuthError) || error.reason !== GROK_RUNNER_RECONNECTING) throw error;
-          return { outcome: "completed", result: {
-            status: "pending", phase: "reconnecting", retryAfterMs: 5000,
-            message: "Paperclip is reconnecting this assignment. Wait 5 seconds and repeat this same call with the same IDs. " +
-              "Do not start new work, repeat a write, check history or accept again. Continue only after confirmation.",
-          } };
-        }
-      }
       if (name === "paperclip_grok_accept") {
         return { outcome: "completed", result: await broker.grokAccept(principal, String(input.assignmentId), String(input.requestId)) };
       }
@@ -2018,6 +2006,22 @@ export function createDotRunnerMcpTools(
         return { outcome: "completed", result: { ...receipt, instruction: duetPickupInstruction(receipt) } };
       }
       name = name.replace(/^paperclip_(grok|duet)_/, "paperclip_dot_");
+      if (name === "paperclip_dot_read" || name === "paperclip_dot_operation_status") {
+        const assignmentId = String(input.assignmentId);
+        try {
+          const result = name === "paperclip_dot_read"
+            ? await broker.read(principal, assignmentId)
+            : await broker.operationStatus(principal, assignmentId, String(input.requestId));
+          return { outcome: "completed", result };
+        } catch (error) {
+          if (!(error instanceof RunnerReconnecting)) throw error;
+          return { outcome: "completed", result: {
+            status: "pending", phase: "reconnecting", retryAfterMs: 5000,
+            message: "Paperclip is reconnecting this assignment. Wait 5 seconds and repeat this same call with the same IDs. " +
+              "Do not start new work, repeat a write, check history or accept again. Continue only after confirmation.",
+          } };
+        }
+      }
       let result: unknown;
       if (name === "paperclip_dot_set_avatar") result = await broker.setAvatar(principal, setAgentAvatarSchema.parse(input));
       else if (name === "paperclip_dot_capabilities") {
@@ -2048,9 +2052,7 @@ export function createDotRunnerMcpTools(
       else if (name === "paperclip_dot_tasks") result = await broker.tasks(principal, input.after ? String(input.after) : null);
       else if (name === "paperclip_dot_pair") result = await broker.pair(principal, String(input.pairingCode));
       else if (name === "paperclip_dot_inbox") result = await broker.mailbox(principal, Number(input.after));
-      else if (name === "paperclip_dot_read") result = await broker.read(principal, String(input.assignmentId));
       else if (name === "paperclip_dot_confirm_event") result = await broker.confirmChallenge(principal, String(input.challenge));
-      else if (name === "paperclip_dot_operation_status") result = await broker.operationStatus(principal, String(input.assignmentId), String(input.requestId));
       else if (name === "paperclip_dot_control_ack") result = await broker.controlAck(principal, String(input.assignmentId), String(input.requestId));
       else if (name === "paperclip_dot_read_feedback") result = await broker.readDotFeedback(principal, String(input.assignmentId), String(input.commentId), input.cursor as string | undefined);
       else {

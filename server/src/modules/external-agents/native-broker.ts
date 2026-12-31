@@ -1,5 +1,6 @@
 import { collectedDuetRuns } from "./duet-pickup.js";
-import { duetCanReadRun, duetStopRequested } from "./duet-authority.js";
+import { duetCanReadRun } from "./duet-authority.js";
+import { assignmentStopFieldsSql, assignmentStopRequested } from "./dot-assignment-fencing.js";
 import { observeDuetReceipt } from "./duet-receipt-access.js";
 import { publishLiveEvent } from "../../services/live-events.js";
 import { createReceiptSignals } from "./receipt-signals.js";
@@ -166,6 +167,7 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
       }
 
       const [snapshot] = await database.select({
+        stopFields: assignmentStopFieldsSql,
         run: { id: heartbeatRuns.id, nativeSessionId: heartbeatRuns.nativeSessionId,
           nativePhase: heartbeatRuns.nativePhase, contextSnapshot: heartbeatRuns.contextSnapshot },
         issue: { id: issues.id, assigneeAgentId: issues.assigneeAgentId,
@@ -175,6 +177,7 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
           eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId), validLease))
         .leftJoin(issues, and(eq(issues.id, heartbeatRuns.nativeIssueId), eq(issues.companyId, heartbeatRuns.companyId)))
         .where(activeRun);
+      if (assignmentStopRequested(snapshot?.stopFields ?? null)) throw forbidden("Native controller no longer owns this exact assignment.");
       return { run: requireCurrentRun(snapshot?.run), issue: snapshot?.issue };
     };
     const { run, issue } = await readControllerTask();
@@ -473,7 +476,7 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
             }
           }));
         } catch(error) {if(ports.get(runId)?.token===token)ports.delete(runId);throw error;}
-        if (execution.provider.kind === "grok_bot" && existing?.bindingId === ref.bindingId &&
+        if (provider === "openai_dot" && existing?.bindingId === ref.bindingId &&
             existing.bindingGeneration === ref.bindingGeneration && existing.controllerGeneration < owner.controllerGeneration &&
             (existing.status === "offered" || existing.status === "accepted")) publishAssignmentProgress();
         let timer:NodeJS.Timeout|undefined;
@@ -599,7 +602,7 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
           if (provider === "openai_dot") await notifyDeliveryWork(tx, DELIVERY_QUEUES.dotEvents, `binding:${a.bindingId}`);
           await tx.execute(sql`update ${operationTable} set status=${provider==="muse"&&outcome.status==="rejected"?"rejected":store.completed},outcome=${JSON.stringify(outcome)}::jsonb,source_event_id=${event.sourceEventId},updated_at=now() where id=${op.id}::uuid`);
           if (binding.providerKind === "claude_duet" && (binding.generation !== a.bindingGeneration || binding.revokedAt
-              || duetRun?.status !== "running" || duetStopRequested(duetRun.resultJson))) {
+              || duetRun?.status !== "running" || assignmentStopRequested(duetRun.resultJson))) {
             if (a.status === "offered" || a.status === "accepted") {
               await tx.execute(sql`update ${assignmentTable} set status='fenced' where id=${a.id}::uuid`);
             }
