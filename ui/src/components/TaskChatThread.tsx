@@ -3,7 +3,7 @@ import { useProjectChatLaneSlot } from "@/components/project-chat/project-chat-f
 import { useProjectChatRecipient } from "@/components/project-chat/project-chat-room";
 import { isReplyResult } from "@/lib/reply-result";
 import { DuetRunPickup } from "./DuetRunPickup";
-import { DotRunPickup } from "./DotRunPickup";
+import { DotChatApprovalHint, DotRunPickup } from "./DotRunPickup";
 import { MuseRunPickup } from "./MuseRunPickup";
 import { compactWorkLabel } from "./task-chat/TaskChatRunnerTimeline";
 import {
@@ -3228,12 +3228,16 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
   const delayedExternalPickup = waitingForProvider && !!externalProvider && !museOfferExpiring;
   const museOfferHeld = delayedExternalPickup && externalProvider === "muse" && liveRun?.execution?.cause === "muse_offer_held";
   const workingGrok = externalProvider === "grok_bot" && tailStatus === "running" && liveRun?.execution?.phase === "working";
+  const workingDot = externalProvider === "openai_dot" && conversationMode && tailStatus === "running"
+    && liveRun?.adapterType === "paperclip_runner" && liveRun.execution?.phase === "working"
+    && connectionStatus === "online"
+    && !stopPending && props.stoppingRunId !== liveRun.id;
   const queuedMuseConnection = tailStatus === "queued" && externalProvider === "muse"
     && (liveRun?.execution?.cause === "muse_receiver_wait" || liveRun?.execution?.cause === "muse_stop_wait");
   const queuedExternalChat = conversationMode && tailStatus === "queued" && !queuedMuseConnection
     && (externalProvider === "grok_bot" || externalProvider === "muse");
   const providerLabel = externalProvider && PICKUP_PROVIDER_NAMES[externalProvider];
-  const waitAction = tailAgent && (delayedExternalPickup || queuedMuseConnection || queuedExternalChat || workingGrok)
+  const externalWaitAction = tailAgent && (delayedExternalPickup || queuedMuseConnection || queuedExternalChat || workingGrok || workingDot)
     && !aiConnectionRouterBindingSchema.safeParse(tailAgent.runtimeConfig?.aiConnection).success
     ? <>
         {workingGrok && (conversationMode || queuedMessageQueue) && (
@@ -3279,9 +3283,11 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
           && tailAgent.companyId === companyId && liveRun.adapterType === "paperclip_runner" && (
           <DotRunPickup companyId={companyId} issueId={issueId} agentId={tailAgent.id} runId={liveRun.id} userId={currentUserId} />
         )}
-        <Link to={agentDetailHref(agentRouteRef(tailAgent), "runtime")} className="text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground">
-          {queuedExternalChat && externalProvider === "grok_bot" ? "Check Grok Bot connection" : `View ${providerLabel} connection`}
-        </Link>
+        {workingDot ? <DotChatApprovalHint /> : (
+          <Link to={agentDetailHref(agentRouteRef(tailAgent), "runtime")} className="text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground">
+            {queuedExternalChat && externalProvider === "grok_bot" ? "Check Grok Bot connection" : `View ${providerLabel} connection`}
+          </Link>
+        )}
       </>
     : null;
   const visibleTailAgentName = tailAgentName ?? tailAgent?.name ?? null;
@@ -3691,7 +3697,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     return last?.kind === "message" && last.id === tailOpeningId ? last : undefined;
   }, [displayedItems, tailOpeningId]);
   const tailHasFinal = useMemo(() => {
-    if (!tailOpeningId || !renderRunnerTurn) return false;
+    if ((!tailOpeningId && !workingDot) || !renderRunnerTurn) return false;
     const { rest } = partitionRunHealthItems(tailItems);
     const awaiting = paperclipRunnerTail && heldRunnerAwaitingContinuation;
     const terminal = isTerminalRunStatus(optimisticRunnerStartup ? "queued" : tailStatus);
@@ -3718,7 +3724,9 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     tailRunId,
     tailEntries,
     heldRunnerWaitSummary,
+    workingDot,
   ]);
+  const waitAction = workingDot && tailHasFinal ? null : externalWaitAction;
   const tailOpeningHeaderValue = useMemo(() => {
     if (!tailOpeningId || tailHasFinal || (!tailRunId && !optimisticRunnerStartup)) return null;
     return {
