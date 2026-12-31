@@ -202,8 +202,8 @@ does not grant authority on the next request. A fenced external assignment is
 not worker termination proof, and Muse transport notification is not input
 consumption. Released Muse holds require their actual settlement/attestation
 path. Dot stop holds remain unsupported because that owner has no completed
-worker-stop receipt. Grok Bot shares Dot tables but has independent routine and
-dispatch/recovery obligations; even revoked Grok bindings retain their blocker.
+worker-stop receipt. Grok Bot shares Dot tables but has independent routine,
+dispatch and recovery checks. Retired Grok bindings still block sleep.
 
 When the host requests MCP wake coverage, a blocked MCP schedule keeps the
 instance awake. Ordinary and scheduled v2 checks report this as `mcp.schedule`.
@@ -219,6 +219,28 @@ Grok Bot transport still blocks sleep. The cutover keeps new Dot device mints
 under Cloud admission and allows pre-cutover requests already in progress to
 finish through their original owner. Bound grants, event delivery, active
 assignments, and pending retries still pass their existing sleep checks.
+
+### Grok Bot wake coverage
+
+Grok Bot keeps the instance awake by default. A host can attest to both Runner
+OAuth lanes with `incomingWake.mcpOAuthProof.grokBot` set to
+`"runner-access-refresh-v1"` in its authenticated wake capability. Core also
+requires the `domain_deadlines_v1` catalog and the active `hosted-dot-v1`
+mirror and device cutover above. Disabling Dot withdraws this coverage even
+if a previous receipt remains. A Grok-only installation stays awake.
+
+The existing `dot-mcp` route covers current access and renewable refresh
+credentials for the same operator, company, agent, client and verified binding.
+The subscription and retry checks still apply independently. An expired access
+token can leave a valid refresh lane. Wake admission authorizes only a wake.
+The normal OAuth and agent checks still apply to the request after wake.
+
+A verified routine must have its current secret version and an acknowledged
+verification for that revision. Pending dispatch, uncertain delivery, setup,
+workspace recovery or an unreleased hold keeps the instance awake. A completed
+Grok chat requires the matching accepted and settled assignment, successful
+Runner completion, projected acceptance and finish receipts, and settled
+accounting. The inspection does not contact a bot or read secret material.
 
 Action/provider variants without an established receipt proof remain blocked.
 This includes Photon notice lineage and unqualified legacy action results,

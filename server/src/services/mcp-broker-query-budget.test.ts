@@ -2,12 +2,22 @@ import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign } from "
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   agents,
   authUsers,
   companies,
   companyMemberships,
+  companySecrets,
+  companySecretVersions,
+  grokBotDispatches,
+  grokBotRoutines,
+  dotRunnerAssignments,
+  dotRunnerOperations,
+  dotMailboxItems,
+  heartbeatRuns,
+  principalPermissionGrants,
   createDb,
   dotAgentBindings,
   instanceSettings,
@@ -36,6 +46,7 @@ import {
   verifyCloudControlAssertion,
 } from "./cloud-runtime-identity.js";
 import * as runtimeIdentity from "./cloud-runtime-identity.js";
+import { readIdleGrokBindings } from "./external-bot-authority.js";
 import { distributionBundleDigest } from "./distribution-plugin-catalog.js";
 import type { VerifiedIdleCapabilities } from "./idle-incoming-wake-capability.js";
 import { readIdleSleepSafety } from "./idle-sleep-safety.js";
@@ -56,6 +67,7 @@ import {
   mcpDeviceStatusGeneration,
   mcpDeviceStatusKeyId,
 } from "./public-mcp/device-status-contract.js";
+import { authorizeMcpWakeAdmission } from "./public-mcp/wake-admission.js";
 import { registerIdleMcpOwners } from "./public-mcp/idle-sleep-proof.js";
 import {
   prepareIdleMcpBrokerIdentitySnapshot,
@@ -111,7 +123,7 @@ function makeRevocationReceipt(grantId: string, instanceId: string): McpRevocati
   };
 }
 
-function makeVerifiedMcpCapability(ownerId: string, stackId: string, catalog = false): VerifiedIdleCapabilities {
+function makeVerifiedMcpCapability(ownerId: string, stackId: string, catalog = false, grok = false): VerifiedIdleCapabilities {
   const pair = generateKeyPairSync("ed25519");
   const kid = randomUUID();
   const issued = Math.floor(Date.now() / 1000);
@@ -133,7 +145,7 @@ function makeVerifiedMcpCapability(ownerId: string, stackId: string, catalog = f
         ownerId,
         generation: "a".repeat(64),
         routes: ["mcp-oauth-http-v1"],
-        mcpOAuthProof: { version: 1 as const, challenge: "c".repeat(64) },
+        mcpOAuthProof: { version: 1 as const, challenge: "c".repeat(64), ...(grok ? { grokBot: "runner-access-refresh-v1" } : {}) },
       },
     },
   });
@@ -562,6 +574,182 @@ describeDb("MCP broker O(1) query budget and held-worker idle sleep proof (Postg
       expect(ready.mcpWakeAdmission?.lanes[0]?.keys).toHaveLength(1);
     } finally {
       unregister();
+      if (settings) await db.update(instanceSettings).set({ experimental: settings.experimental });
+      else await db.delete(instanceSettings);
+    }
+  });
+
+  it("requires explicit Runner coverage and a quiet verified Grok routine for sleep", async () => {
+    const now = Date.parse("2099-08-19T00:00:00.000Z");
+    const dt = new Date(now - 1_000);
+    const [settings] = await db.select().from(instanceSettings);
+    const experimental = { enableGrokBot: true, enableOpenAiDot: true };
+    const { companyId, grantId } = await seedCompanyWithActiveGrant(1, INSTANCE_ID, true);
+    const [binding] = await db.update(dotAgentBindings).set({ providerKind: "grok_bot", readyAt: dt }).returning();
+    const { agentId, id: bindingId } = binding!;
+    const adapterConfig = { provider: "grok_bot", externalBindingId: bindingId };
+    await db.update(agents).set({ lifecycleState: "ready", adapterConfig });
+    const scopes = ["paperclip:agent", "offline_access"];
+    await db.update(mcpOauthGrants).set({ scopes });
+    const access = `token-${grantId}`, refresh = `refresh-${grantId}`;
+    await db.insert(mcpOauthTokens).values({ grantId, kind: "refresh", expiresAt: null,
+      tokenHash: createHash("sha256").update(refresh).digest("hex"), revocationRevision: 0 });
+    const secretId = randomUUID(), routineId = randomUUID();
+    const unregister = registerIdleMcpOwners(db, {
+      config: { origin: ORIGIN, resource: PERSONAL_RESOURCE }, personal: null, dot: null, clientMirrorInstanceId: INSTANCE_ID,
+    });
+    const inspect = async (grok = true, catalog = true) => {
+      const capabilities = makeVerifiedMcpCapability(OWNER_ID, STACK_ID, catalog, grok);
+      return readIdleSleepSafety(db, () => ({
+        ownerId: OWNER_ID, draining: true, startedAt: dt, expiresAt: new Date(now + 300_000), activeRuns: 0, pendingWakes: 0,
+      }), () => now, OWNER_ID, async () => "none", undefined, undefined, true, true,
+      { incomingWake: capabilities, deadlineCapability: catalog ? capabilities : undefined, collectDiagnostics: true });
+    };
+    const held = async (reason?: string, grok = true, catalog = true) => {
+      const result = await inspect(grok, catalog);
+      if (reason) expect(result.diagnostics?.checks).toContainEqual({ reason, state: "present" });
+      expect(result.backgroundWork).toBe("present");
+      expect(result.mcpWakeAdmission).toBeUndefined();
+    };
+    const quiet = async () => {
+      const result = await inspect();
+      expect(result.diagnostics?.checks.filter(check => check.state !== "none")).toEqual([]);
+      expect(result.backgroundWork).toBe("none");
+      expect(result.mcpWakeAdmission).toBeDefined();
+      return result;
+    };
+    try {
+      await db.insert(instanceSettings).values({ experimental })
+        .onConflictDoUpdate({ target: instanceSettings.singletonKey, set: { experimental } });
+      await seedPublishedMirror(now, true);
+      await db.update(mcpOauthClientMirrorState).set({
+        dotDeviceCutover: { version: 1, profile: "hosted-dot-v1", stackId: STACK_ID, instanceId: INSTANCE_ID, origin: ORIGIN },
+      });
+      await db.insert(companySecrets).values({ id: secretId, companyId, key: "GROK_TEST", name: "Test reference" });
+      await db.insert(companySecretVersions).values({ secretId, version: 1, material: {}, valueSha256: "a".repeat(64), fingerprintSha256: "b".repeat(64) });
+      await db.insert(grokBotRoutines).values({ id: routineId, companyId, agentId, bindingId, bindingGeneration: 1,
+        botName: "Test", secretId, secretVersion: 1, verifiedGrantId: grantId, verifiedAt: dt, lastContactAt: dt });
+      const dispatch = { companyId, routineId, bindingId, bindingGeneration: 1, grantId, routineRevision: 1,
+        payload: {}, expiresAt: new Date(now + 60_000), sentAt: dt, acknowledgedAt: dt, status: "acknowledged" as const };
+      await db.insert(grokBotDispatches).values({ ...dispatch, sourceEventId: "verify", kind: "verify" });
+      await db.insert(principalPermissionGrants).values({ companyId, principalType: "user",
+        principalId: "unrelated", permissionKey: "agents:create" });
+      await held("dot_agent_bindings");
+      await db.update(principalPermissionGrants).set({ principalId: binding!.operatorId });
+      await held("deadlines.catalog", false);
+      await held("mcp.schedule", true, false);
+      await db.update(instanceSettings).set({ experimental: { ...experimental, enableOpenAiDot: false } });
+      await held("deadlines.catalog");
+      await db.update(instanceSettings).set({ experimental: { ...experimental, enableClaudeDuet: true } });
+      await held("deadlines.catalog");
+      await db.update(instanceSettings).set({ experimental });
+      await db.update(mcpOauthClientMirrorState).set({ deviceCutoverStackId: randomUUID() });
+      await held("deadlines.catalog");
+      await db.update(mcpOauthClientMirrorState).set({ deviceCutoverStackId: STACK_ID });
+      const operators = await measure(() => readIdleGrokBindings(db, () => {}));
+      expect([...operators.result.keys()]).toEqual([grantId]);
+      expect([operators.statementCount, operators.waits]).toEqual([1, 1]);
+      const ready = await quiet();
+      const claim = (token: string, tokenKind: "access" | "refresh", client = clientId) =>
+        authorizeMcpWakeAdmission(ready.mcpWakeAdmission!, { stackId: STACK_ID, profile: "dot-mcp", now, token, tokenKind, clientId: client });
+      expect(claim(access, "access")).toBeDefined();
+      expect(claim(refresh, "refresh")).toBeDefined();
+      expect(claim(refresh, "refresh", "other")).toBeUndefined();
+      expect(claim(refresh, "access")).toBeUndefined();
+      expect(claim("unrelated", "access")).toBeUndefined();
+      await db.update(grokBotRoutines).set({ lastContactAt: new Date(now) });
+      expect((await quiet()).deadlineProof?.generation).not.toEqual(ready.deadlineProof!.generation);
+      await db.update(grokBotRoutines).set({ recoveryRequiredAt: dt, recoveryReason: "work_session" });
+      await held("grok_bot_routines");
+      await db.update(grokBotRoutines).set({ recoveryRequiredAt: null, recoveryReason: null, verifiedAt: null });
+      await held("grok_bot_routines");
+      await db.update(grokBotRoutines).set({ verifiedAt: dt });
+      await db.update(dotAgentBindings).set({ generation: 2 });
+      await held("dot_agent_bindings");
+      await db.update(dotAgentBindings).set({ generation: 1 });
+      await db.update(mcpOauthGrants).set({ scopes: ["paperclip:agent"] });
+      await held("mcp_oauth_grants");
+      await db.update(mcpOauthGrants).set({ scopes, revokedAt: dt });
+      await held("dot_agent_bindings");
+      await db.update(mcpOauthGrants).set({ revokedAt: null, revocationRevision: 1 });
+      await db.update(mcpOauthTokens).set({ revocationRevision: 1 });
+      await held("mcp_oauth_grants");
+      await db.update(mcpOauthGrants).set({ revocationRevision: 0 });
+      await held("mcp_oauth_grants");
+      await db.update(mcpOauthTokens).set({ revocationRevision: 0 });
+      const runId = randomUUID(), assignmentId = randomUUID();
+      const history = { companyId, bindingId, bindingGeneration: 1, assignmentId };
+      await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, driverKind: "grok_bot_mcp",
+        status: "succeeded", finishedAt: dt, resultJson: { summary: "Synthetic chat reply" } });
+      await db.insert(dotRunnerAssignments).values({
+        id: assignmentId, companyId, bindingId, bindingGeneration: 1, runId, agentId, normalizedSessionId: "chat",
+        turnId: "answer", controllerGeneration: 1, catalogDigest: "d".repeat(64), status: "settled",
+        projection: {}, acceptBy: dt, expiresAt: dt, acceptedAt: dt, settledAt: dt,
+      });
+      const operations = ["accept", "tool", "finish"].map(action => ({ companyId, assignmentId,
+        requestId: randomUUID(), digest: "e".repeat(64), sourceEventId: randomUUID(), command: { action },
+        status: "completed" as const, outcome: { status: action === "accept" ? "accepted" : "completed" } }));
+      await db.insert(dotRunnerOperations).values(operations);
+      await db.insert(dotMailboxItems).values([
+        { ...history, sourceEventId: "chat", kind: "assignment", references: {} },
+        { ...history, sourceEventId: "receipt", kind: "operation_result", references: {} },
+      ]);
+      await db.insert(grokBotDispatches).values({ ...dispatch, assignmentId, sourceEventId: "chat", kind: "mailbox_updated" });
+      await quiet();
+      const mailbox = eq(grokBotDispatches.assignmentId, assignmentId);
+      for (const status of ["prepared", "sending", "accepted", "unknown"] as const) {
+        await db.update(grokBotDispatches).set({ status, acknowledgedAt: null }).where(mailbox);
+        await held("grok_bot_dispatches");
+      }
+      await db.update(grokBotDispatches).set({ status: "acknowledged", acknowledgedAt: dt }).where(mailbox);
+      for (const op of [operations[0]!, operations[2]!]) {
+        const match = eq(dotRunnerOperations.requestId, op.requestId);
+        await db.update(dotRunnerOperations).set({ sourceEventId: null }).where(match);
+        await held("dot_runner_assignments");
+        await db.update(dotRunnerOperations).set({ sourceEventId: op.sourceEventId }).where(match);
+      }
+      await db.update(dotRunnerOperations).set({ status: "unknown" }).where(eq(dotRunnerOperations.requestId, operations[1]!.requestId));
+      await held("dot_runner_operations");
+      await db.update(dotRunnerOperations).set({ status: "completed" });
+      await db.update(dotRunnerAssignments).set({ status: "accepted", settledAt: null });
+      await held();
+      await db.update(dotRunnerAssignments).set({ status: "settled", settledAt: dt });
+      await db.update(heartbeatRuns).set({ costAccountingPending: true });
+      await held("dot_runner_assignments");
+      await db.update(heartbeatRuns).set({ costAccountingPending: false });
+      const resultJson = { workspaceRestoreRecovery: { schema: "paperclip.workspace-restore-recovery.v1" } };
+      await db.update(heartbeatRuns).set({ resultJson });
+      await held("grok_bot_routines");
+      await db.update(heartbeatRuns).set({ resultJson: null });
+      const recovery = randomUUID();
+      await db.insert(heartbeatRuns).values({ id: recovery, companyId, agentId, driverKind: "grok_bot_mcp",
+        status: "failed", finishedAt: dt, resultJson });
+      await held("grok_bot_routines");
+      await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, recovery));
+      const retired = randomUUID();
+      await db.insert(dotAgentBindings).values({ id: retired, providerKind: "grok_bot", companyId, agentId,
+        operatorId: binding!.operatorId, generation: 2, status: "revoked", revokedAt: dt });
+      await db.insert(grokBotRoutines).values({ companyId, agentId, bindingId: retired, bindingGeneration: 1,
+        botName: "Retired", secretId, secretVersion: 1, recoveryRequiredAt: dt, recoveryReason: "dispatch" });
+      await held("grok_bot_routines");
+      await db.delete(dotAgentBindings).where(eq(dotAgentBindings.id, retired));
+      const renew = eq(mcpOauthTokens.kind, "refresh");
+      await db.update(mcpOauthTokens).set({ usedAt: dt }).where(renew);
+      await held("mcp_oauth_grants");
+      await db.update(mcpOauthTokens).set({ usedAt: null, expiresAt: new Date(now + 1000) }).where(renew);
+      await held("mcp_oauth_grants");
+      await db.update(mcpOauthTokens).set({ expiresAt: null }).where(renew);
+      await quiet();
+      await db.update(mcpOauthTokens).set({ expiresAt: dt }).where(eq(mcpOauthTokens.kind, "access"));
+      expect((await quiet()).mcpWakeAdmission!.lanes.map(lane => lane.tokenKind)).toEqual(["refresh"]);
+      await db.update(mcpOauthTokens).set({ usedAt: dt }).where(eq(mcpOauthTokens.kind, "refresh"));
+      await held();
+    } finally {
+      unregister();
+      await db.delete(heartbeatRuns);
+      await db.delete(principalPermissionGrants);
+      await db.delete(grokBotRoutines);
+      await db.delete(companySecrets);
       if (settings) await db.update(instanceSettings).set({ experimental: settings.experimental });
       else await db.delete(instanceSettings);
     }
