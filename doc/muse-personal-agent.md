@@ -82,7 +82,13 @@ For an agent assigned directly to Muse, Paperclip keeps new tasks and chats queu
 
 If checks stop while a task or chat is queued or the offer is still open, the next run status refresh shows **No recent Muse detector check**. A fresh check clears that warning on refresh. It cannot confirm that Muse picked up the assignment. A review hold still takes priority.
 
+An operator can ask a connected Muse to check the existing assignment in the foreground. The installed client's `pickup --brief` reads the mailbox. It cannot start a queued run, restore detector contact or accept work. If Runner already offered the work and the offer is still open, Muse can inspect it and decide separately whether to accept under the existing permissions. Check for Stop, a previous decision or a private review notice first. Never use another pickup to override a review or repeat a decision.
+
 If the acceptance deadline or assignment expiry passes before Muse claims the offer, the next refresh shows **Waiting for Runner to confirm Muse offer expiry**. A new detector check cannot reopen the offer. Wait for Runner to record the outcome or use **Stop**. Check the original run before sending another request.
+
+An expired offer can leave a reference in the mailbox. The follow-up `assignment.read` rejects an unclaimed offer once the claim deadline passes. A generic HTTP 409 alone does not establish expiry. Check the original run. If Muse already claimed the assignment, check the original receipt and current authority before continuing.
+
+For an ordinary task that cannot wait, open **Properties** and change **Assignee**. If Paperclip asks to interrupt a run, review it before choosing **Interrupt & assign**. Assignment can start work for the new owner. If the previous worker may still be active or its effects are uncertain, resolve those risks before starting overlapping work. Changing the assignee does not clear a Muse Stop review.
 
 For that warning or **Waiting for Muse connection**, choose **View Muse connection** to check the last contact on the agent’s Runtime page. If the grant is active but checks have stopped, open Muse and check the registered hook’s last execution and any errors. Leave the original message in place. Sending it again creates another request. Use **Stop** if you no longer want the work to start.
 

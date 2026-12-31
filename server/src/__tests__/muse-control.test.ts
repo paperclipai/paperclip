@@ -3902,6 +3902,52 @@ describe("personal Muse control plane",()=>{
     };
   }
 
+  it.each(["10", "11"] as const)("closes the foreground assignment read with the unclaimed v%s offer", async version => {
+    const f = await active(await oauthFixture(true));
+    const offer = offerControls(f);
+    const contact = f.binding.receiverContactAt!.getTime();
+    try {
+      await offer.identify(version);
+      await db.update(nativeRunFinalizations).set({ leaseExpiresAt: new Date(contact + 1_800_000) })
+        .where(eq(nativeRunFinalizations.runId, f.runId));
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(f.assignment.acceptBy.getTime() - 1);
+      expect(await offer.read()).toMatchObject({ assignmentId: f.assignment.id, status: "offered" });
+      for (const now of [f.assignment.acceptBy.getTime(), contact + 686_000]) {
+        vi.setSystemTime(now);
+        const page = await offer.pickup();
+        expect(page.items).toMatchObject([{ kind: "assignment", assignmentId: f.assignment.id }]);
+        expect(page).not.toHaveProperty("offer");
+        await expect(offer.read()).rejects.toMatchObject({ status: 409, message: "Muse offer expired." });
+        await expect(offer.accept()).rejects.toMatchObject({ status: 409 });
+      }
+      expect(f.sent).toHaveLength(0);
+    } finally { vi.useRealTimers(); await f.detach(); }
+  });
+
+  it.each(["10", "11"] as const)("keeps an accepted v%s foreground assignment readable after the claim deadline", async version => {
+    const f = await active(await oauthFixture(true));
+    const offer = offerControls(f);
+    const contact = f.binding.receiverContactAt!.getTime();
+    try {
+      await offer.identify(version);
+      await db.update(nativeRunFinalizations).set({ leaseExpiresAt: new Date(contact + 1_800_000) })
+        .where(eq(nativeRunFinalizations.runId, f.runId));
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(contact + 341_000);
+      expect(await offer.pickup()).toMatchObject({ offer: { assignmentId: f.assignment.id, status: "offered" } });
+      expect(f.sent).toHaveLength(0);
+      const requestId = randomUUID();
+      const receipt = await offer.accept(requestId);
+      expect(receipt).toMatchObject({ status: "accepted" });
+      vi.setSystemTime(contact + 686_000);
+      expect(await offer.read()).toMatchObject({ assignmentId: f.assignment.id, status: "accepted" });
+      expect(await offer.accept(requestId)).toEqual(receipt);
+      expect(f.sent.map(command => command.requestId)).toEqual([requestId]);
+      expect(await offer.identify(version)).toMatchObject({ detectorContact: "overdue", setupComplete: false });
+    } finally { vi.useRealTimers(); await f.detach(); }
+  });
+
   it.each([
     { version: "10", field: "acceptBy", hold: false },
     { version: "11", field: "acceptBy", hold: true },
