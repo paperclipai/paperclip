@@ -43,11 +43,6 @@ function ids(run: Run): string[] {
 
 const PERMANENT_FAILURE_CODE_SET: ReadonlySet<string> = new Set(PERMANENT_FAILURE_CODES);
 
-/**
- * Person-owned, permanent, preflight, and workspace-validation failures cannot
- * succeed on an automatic outbox retry until the underlying blocker is fixed.
- * Exhausting immediately prevents repeated failed turns and duplicate notices.
- */
 function isNonRetryableChatCompletionRunFailure(
   run: Pick<Run, "status" | "errorCode"> | null | undefined,
 ): boolean {
