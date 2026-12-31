@@ -4167,6 +4167,45 @@ beforeEach(() => {
       expect(takeover.onSkip).not.toHaveBeenCalled();
     });
 
+    it("collapses an expanded question card on mobile when focusing the composer, but keeps it open when focusing a question input or on desktop", () => {
+      const takeover = {
+        id: "focus-collapse-q",
+        label: "Review Beat video",
+        pendingCount: 1,
+        content: <textarea aria-label="Write Beat video changes" />,
+        onDismiss: vi.fn(),
+        onSkip: vi.fn(),
+      };
+
+      renderComposer({ onAdd: vi.fn(), workMode: "standard", mobile: true, takeover });
+      const toggle = () => container.querySelector<HTMLButtonElement>("button[aria-controls][aria-expanded]")!;
+      const body = () => document.getElementById(toggle().getAttribute("aria-controls")!)!;
+      const questionInput = body().querySelector<HTMLTextAreaElement>("textarea")!;
+
+      // Focusing a custom input inside the question card keeps it expanded.
+      flushSync(() => questionInput.focus());
+      expect(toggle().textContent).toBe("See less");
+      expect(toggle().getAttribute("aria-expanded")).toBe("true");
+      expect(body().classList.contains("hidden")).toBe(false);
+
+      // Focusing the chat composer editor on mobile collapses the question card to its compact summary.
+      flushSync(() => editable().focus());
+      expect(toggle().textContent).toBe("See more");
+      expect(toggle().getAttribute("aria-expanded")).toBe("false");
+      expect(body().classList.contains("hidden")).toBe(true);
+
+      // Tapping See more re-expands the question card.
+      flushSync(() => toggle().click());
+      expect(toggle().textContent).toBe("See less");
+      expect(toggle().getAttribute("aria-expanded")).toBe("true");
+
+      // Desktop leaves the question card expanded when focusing the composer.
+      renderComposer({ onAdd: vi.fn(), workMode: "standard", mobile: false, takeover: { ...takeover, id: "focus-collapse-desktop" } });
+      const desktopBody = () => container.querySelector<HTMLElement>('[data-testid="task-chat-composer-takeover-body"]')!;
+      flushSync(() => editable().focus());
+      expect(desktopBody().classList.contains("hidden")).toBe(false);
+    });
+
     it("keeps title, pending count, pagination, and dismiss on one header row", () => {
       renderComposer({
         onAdd: vi.fn(),

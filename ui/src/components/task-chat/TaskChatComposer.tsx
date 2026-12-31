@@ -2051,6 +2051,20 @@ export function TaskChatComposer({
         className={taskChatComposerSurfaceClasses(mobile, streamlined, isCompact)}
         onPointerDownCapture={markPointerInsideSurface}
         onMouseDownCapture={markPointerInsideSurface}
+        onFocusCapture={(e) => {
+          if (!mobile || !takeoverVisible || takeoverCollapsed) return;
+          const target = e.target;
+          if (!(target instanceof HTMLElement)) return;
+          if (
+            target instanceof HTMLInputElement &&
+            (target.type === "file" || target.type === "checkbox" || target.type === "radio" || target.type === "button" || target.type === "submit")
+          ) {
+            return;
+          }
+          if (target.matches("textarea, input, [contenteditable='true']") || target.closest("[contenteditable='true']")) {
+            setTakeoverCollapsed(true);
+          }
+        }}
         onBlurCapture={(e) => {
           if (pointerInsideSurfaceRef.current) return;
           const nextTarget = e.relatedTarget as Node | null;
