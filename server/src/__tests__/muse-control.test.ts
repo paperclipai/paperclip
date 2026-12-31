@@ -3609,8 +3609,18 @@ describe("personal Muse control plane",()=>{
     await db.update(nativeRunFinalizations).set({ failureCode: "runner_lost" }).where(owner);
     await lookup().expect(403);
     await db.update(nativeRunFinalizations).set({ failureCode: null }).where(owner);
-    await db.update(heartbeatRuns).set({ resultJson: { nativeCancellation: { dispatchState: "pending" } } }).where(run);
-    await lookup().expect(403);
+    for (const resultJson of [
+      { operatorInterrupted: true }, { queuedCommentInterruptQueueId: randomUUID() }, { issueMutationStopId: randomUUID() },
+      { cancelledByActorType: "user" }, { cancelledByUserId: f.operatorId }, { cancelledByAgentId: f.agent.id },
+      { interruptedByActorType: "board" }, { interruptedByActorId: f.operatorId }, { pauseStop: true },
+      { nativeCancellation: { dispatchState: "pending" } }, { executionCancellation: {} },
+      { startupCancellation: {} }, { cancellation: {} }, { reassignmentStopRequested: true },
+    ]) {
+      await db.update(heartbeatRuns).set({ resultJson }).where(run);
+      expect((await lookup()).status, Object.keys(resultJson)[0]).toBe(403);
+    }
+    await db.update(heartbeatRuns).set({ resultJson: { operatorInterrupted: false } }).where(run);
+    expect((await lookup().expect(409)).body).toMatchObject(reconnecting);
     await db.update(heartbeatRuns).set({ resultJson: null, nativeSessionId: randomUUID() }).where(run);
     await lookup().expect(403);
     await db.update(heartbeatRuns).set({ nativeSessionId: f.ref.normalizedSessionId }).where(run);
