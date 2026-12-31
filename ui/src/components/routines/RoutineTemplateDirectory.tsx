@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { Check, Filter, Plus } from "lucide-react";
 import type {
   InstallRoutineTemplateInput,
@@ -31,7 +31,9 @@ import {
   type RoutineTemplateInspectorBodyProps,
 } from "./RoutineTemplateInspector";
 import {
+  formatCategoryLabel,
   formatServiceLabel,
+  groupRoutineTemplatesBySection,
   localTimeZone,
   resolveTemplateCreator,
   type RoutineTemplateAgentOption,
@@ -229,6 +231,40 @@ export interface RoutineTemplateDirectoryProps {
   routineHref?: (routineId: string) => string;
 }
 
+const ROUTINE_DIRECTORY_GRID = "grid gap-3 sm:grid-cols-2 xl:grid-cols-3";
+
+/** Plugin-style titled block of routine template tiles. */
+function RoutineTemplateShelf({
+  id,
+  title,
+  count,
+  children,
+}: {
+  id: string;
+  title: string;
+  count?: number;
+  children: ReactNode;
+}) {
+  return (
+    <section id={id} aria-labelledby={`${id}-title`} className="flex scroll-mt-6 flex-col gap-3">
+      <div className="flex min-h-8 items-center justify-between gap-4">
+        <h2 id={`${id}-title`} className="text-base font-semibold text-foreground">
+          {title}
+          {count === undefined ? null : (
+            <span className="font-normal text-muted-foreground tabular-nums">
+              {" "}
+              ({count.toLocaleString()})
+            </span>
+          )}
+        </h2>
+      </div>
+      <div role="list" aria-label={title} className={ROUTINE_DIRECTORY_GRID}>
+        {children}
+      </div>
+    </section>
+  );
+}
+
 /** Main directory grid surface with search, creator filter dropdown, and centered Install Dialog. */
 export function RoutineTemplateDirectory({
   templates,
@@ -284,13 +320,19 @@ export function RoutineTemplateDirectory({
       const creator = resolveTemplateCreator(template);
       if (creatorFilter && creator.id !== creatorFilter) return false;
       if (!q) return true;
-      return `${template.name} ${template.tagline} ${creator.name} ${template.tags.join(" ")} ${template.connections
+      return `${template.name} ${template.tagline} ${creator.name} ${template.category} ${formatCategoryLabel(template.category)} ${template.tags.join(" ")} ${template.connections
         .map((c) => formatServiceLabel(c.service))
         .join(" ")}`
         .toLowerCase()
         .includes(q);
     });
   }, [templates, creatorFilter, query]);
+
+  const showCategorizedShelves = query.trim().length === 0 && creatorFilter === null;
+  const sections = useMemo(
+    () => (showCategorizedShelves ? groupRoutineTemplatesBySection(filtered) : null),
+    [filtered, showCategorizedShelves],
+  );
 
   const selectedTemplate = useMemo(
     () => (activeSlug ? templates.find((t) => t.slug === activeSlug) ?? null : null),
@@ -409,11 +451,43 @@ export function RoutineTemplateDirectory({
             Reset filters
           </Button>
         </div>
+      ) : sections ? (
+        <div className="flex flex-col gap-10" data-testid="routine-directory-sections">
+          {sections.mostUsed.length > 0 ? (
+            <RoutineTemplateShelf id="routines-most-used" title="Most Used">
+              {sections.mostUsed.map((template) => (
+                <RoutineTemplateTile
+                  key={`most-used:${template.key}`}
+                  template={template}
+                  onOpen={(item) => setActiveSlug(item.slug)}
+                  onQuickInstall={(item) => setActiveSlug(item.slug)}
+                />
+              ))}
+            </RoutineTemplateShelf>
+          ) : null}
+          {sections.categories.map((group) => (
+            <RoutineTemplateShelf
+              key={group.id}
+              id={`routines-category-${group.id}`}
+              title={group.label}
+              count={group.templates.length}
+            >
+              {group.templates.map((template) => (
+                <RoutineTemplateTile
+                  key={`${group.id}:${template.key}`}
+                  template={template}
+                  onOpen={(item) => setActiveSlug(item.slug)}
+                  onQuickInstall={(item) => setActiveSlug(item.slug)}
+                />
+              ))}
+            </RoutineTemplateShelf>
+          ))}
+        </div>
       ) : (
         <div
           role="list"
           aria-label="Installable routine templates"
-          className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3"
+          className={ROUTINE_DIRECTORY_GRID}
         >
           {filtered.map((template) => (
             <RoutineTemplateTile

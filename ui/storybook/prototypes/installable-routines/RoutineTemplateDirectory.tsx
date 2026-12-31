@@ -43,7 +43,7 @@ export function RoutinesDirectoryWorkspace({
 
   const templatesWithInstallState = useMemo(
     () =>
-      ROUTINE_TEMPLATES.map((template) => {
+      ROUTINE_TEMPLATES.filter((template) => template.featured).map((template) => {
         const copies = routines.filter((r) => r.templateKey === template.key);
         return {
           ...template,

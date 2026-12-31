@@ -30,7 +30,7 @@ export const createRoutineTemplateInputSchema = {
     },
     category: {
       type: "string",
-      description: "Optional category: chief-of-staff, engineering, quality-ops, support, or community.",
+      description: "Optional category: management, coding, chief-of-staff, engineering, quality-ops, support, or community.",
     },
     icon: {
       type: "string",
