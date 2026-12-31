@@ -3,7 +3,7 @@ import { AnnouncementVisitProvider } from "./context/AnnouncementVisitContext";
 import { useCoordinatorWorkspaceEnabled } from "./hooks/useCoordinatorWorkspaceEnabled";
 import { lazy, Suspense, useContext, useEffect, type ReactNode } from "react";
 import { Navigate, Outlet, Route, Routes, useActiveCompanyPrefix, useLocation, useParams } from "@/lib/router";
-import { toCompanyRelativePath } from "./lib/company-routes";
+import { extractCompanyPrefixFromPath, toCompanyRelativePath } from "./lib/company-routes";
 import { Button } from "@/components/ui/button";
 import { useTranslation } from "@/i18n";
 import { Layout } from "./components/Layout";
@@ -672,9 +672,11 @@ export function resolveLegacyRecordsRedirectPath(location: {
   search?: string;
   hash?: string;
 }): string {
+  const companyPrefix = extractCompanyPrefixFromPath(location.pathname);
   const relativePathname = toCompanyRelativePath(location.pathname);
   const nextPathname = relativePathname.replace(/^\/records(?=\/|$)/i, "/databases");
-  return `${nextPathname}${location.search ?? ""}${location.hash ?? ""}`;
+  const prefixedPathname = companyPrefix ? `/${companyPrefix}${nextPathname}` : nextPathname;
+  return `${prefixedPathname}${location.search ?? ""}${location.hash ?? ""}`;
 }
 
 export function LegacyRecordsRedirect() {

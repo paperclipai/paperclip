@@ -254,6 +254,16 @@ describe("App deep-link routing for links written outside the app", () => {
       "DATABASE_PATH_PAGE",
     ],
     [
+      "/PAP/records/issues",
+      "/PAP/databases/issues",
+      "DATABASE_PATH_PAGE",
+    ],
+    [
+      "/PAP/records/issues?view=board#top",
+      "/PAP/databases/issues?view=board#top",
+      "DATABASE_PATH_PAGE",
+    ],
+    [
       "/PAP/records/item/rec-123?tab=body#notes",
       "/PAP/databases/item/rec-123?tab=body#notes",
       "RECORD_DETAIL_PAGE",
