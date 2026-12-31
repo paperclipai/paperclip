@@ -353,6 +353,11 @@ export function runDetailRefetchIntervalMs(status: HeartbeatRun["status"]): 5000
   return false;
 }
 
+function hasPendingRunRecovery(run: HeartbeatRun) {
+  return (run.status === "failed" || run.status === "timed_out") &&
+    (run.execution?.phase === "reconnecting" || run.execution?.phase === "retry_scheduled");
+}
+
 const UNTITLED_AGENT_VIEWS: ReadonlySet<AgentDetailView> = new Set(["overview", "instructions", "budgets"]);
 
 function agentViewDescription(view: AgentDetailView, name: string): string | null {
@@ -3624,18 +3629,39 @@ export function RunAccountingMetrics({ run }: { run: HeartbeatRun }) {
 export function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig, recoveredByRunId = null }: { run: HeartbeatRun; agentRouteId: string; adapterType: string; adapterConfig: Record<string, unknown>; recoveredByRunId?: string | null }) {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
-  const { data: hydratedRun } = useQuery({
+  const { data: hydratedRun, refetch, error: detailError } = useQuery({
     queryKey: queryKeys.runDetail(initialRun.id),
     queryFn: ({ signal }) => heartbeatsApi.get(initialRun.id, { signal }),
     enabled: Boolean(initialRun.id),
-    staleTime: (query) =>
-      isTerminalRunStatus((query.state.data ?? initialRun).status) ? Infinity : 0,
-    refetchOnWindowFocus: false,
+    staleTime: (query) => {
+      const current = query.state.data ?? initialRun;
+      return isTerminalRunStatus(current.status) && !hasPendingRunRecovery(current) ? Infinity : 0;
+    },
+    refetchOnWindowFocus: (query) => hasPendingRunRecovery(query.state.data ?? initialRun),
     refetchInterval: (query) => runDetailRefetchIntervalMs(
       (query.state.data ?? initialRun).status,
     ),
+    refetchIntervalInBackground: false,
   });
   const run = hydratedRun ?? initialRun;
+  const recoveryPending = hasPendingRunRecovery(run);
+  const failed = run.status === "failed" || run.status === "timed_out";
+  // The run list can lack the execution projection. Load the recovery state before offering a new attempt.
+  const needsRecoveryDetails = failed && adapterType === "paperclip_runner" && !hydratedRun && !run.execution;
+  const canRetryRun = failed && !needsRecoveryDetails && !recoveredByRunId && !recoveryPending
+    && run.execution?.phase !== "recovery_needed" && !run.execution?.successorRunId;
+  const retryAt = run.execution?.retryAt;
+  useEffect(() => {
+    // The recovery window can close without changing the failed run's status.
+    // Recheck once at the scheduled retry or after the one-minute control window.
+    if (!recoveryPending || recoveredByRunId || run.execution?.successorRunId) return;
+    const untilRetry = retryAt ? Date.parse(retryAt) - Date.now() : 0;
+    const delay = untilRetry > 0 ? Math.min(untilRetry + 1_000, 2_147_483_647) : 60_000;
+    const timer = window.setTimeout(() => {
+      if (!document.hidden) void refetch({ cancelRefetch: false });
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [recoveryPending, recoveredByRunId, run.id, run.execution?.successorRunId, retryAt, refetch]);
   const isTerminalRun = isTerminalRunStatus(run.status);
   const terminalCapturingDeadlineRef = useRef<number | null>(null);
   useEffect(() => {
@@ -3666,7 +3692,8 @@ export function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterC
   const runToolbarSlots = runToolbarSlotsResult?.errorMessage
     ? []
     : (runToolbarSlotsResult?.slots ?? []);
-  const canRerunWithProviderTrace = canUseProviderTrace && supportsRawProviderTrace(adapterType, adapterConfig);
+  const canRerunWithProviderTrace = canUseProviderTrace && supportsRawProviderTrace(adapterType, adapterConfig)
+    && !["queued", "running"].includes(run.status) && !needsRecoveryDetails && !recoveryPending;
   const { data: providerTraceRows } = useQuery({
     queryKey: queryKeys.providerTraceMetadata(run.companyId, [run.id]),
     queryFn: ({ signal }) => heartbeatsApi.providerTraceMetadata(run.companyId, [run.id], { signal }),
@@ -3762,9 +3789,6 @@ export function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterC
     },
   });
 
-  const canRetryRun = (run.status === "failed" || run.status === "timed_out")
-    && !recoveredByRunId
-    && run.execution?.phase !== "recovery_needed" && !run.execution?.successorRunId;
   const retryPayload = useMemo(() => {
     const payload: Record<string, unknown> = {};
     const context = asRecord(run.contextSnapshot);
@@ -3878,6 +3902,13 @@ export function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterC
           git workspace it could not validate, wired to the same reconcile / repair / re-issue /
           break-glass handlers as the task detail page. */}
       <RunWorkspaceRecoverySurface run={run} />
+      {needsRecoveryDetails && detailError && (
+        <InlineBanner tone="warning" compact actions={
+          <Button size="sm" variant="outline" onClick={() => void refetch()}>Reload details</Button>
+        }>
+          {describeError(detailError, { action: "check run recovery" }).body}
+        </InlineBanner>
+      )}
       <AiConnectionPoolRunDetails context={run.contextSnapshot} />
       <DuetRunPickup activeRun={run} />
       {grokWork && <p className="text-sm text-muted-foreground">Runs in Grok Bot. Usage not reported. Stopping this session revokes Paperclip authority; remote execution may continue. This view contains Paperclip-reported activity. {isRunning ? GROK_BOT_APPROVAL_GUIDANCE : "Open the Grok Bot desktop app to inspect it."}</p>}
@@ -3950,7 +3981,7 @@ export function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterC
                   fallback={null}
                 />
               ))}
-              {canRerunWithProviderTrace && !["queued", "running"].includes(run.status) ? (
+              {canRerunWithProviderTrace ? (
                 <Button
                   variant="ghost"
                   size="sm"
@@ -4237,11 +4268,7 @@ export function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterC
         run={run}
         open={inspectorOpen}
         onOpenChange={setInspectorOpen}
-        onRerunWithTrace={
-          canRerunWithProviderTrace && !["queued", "running"].includes(run.status)
-            ? () => rerunWithTrace.mutate()
-            : undefined
-        }
+        onRerunWithTrace={canRerunWithProviderTrace ? () => rerunWithTrace.mutate() : undefined}
       />
     </div>
   );

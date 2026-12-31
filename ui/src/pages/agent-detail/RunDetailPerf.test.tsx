@@ -336,6 +336,122 @@ describe("RunDetail and LogViewer dedup & terminal run caching", () => {
     }
   });
 
+  function failedRun(phase: NonNullable<HeartbeatRun["execution"]>["phase"], driverKind = "openai_dot_mcp") {
+    return makeRun({
+      driverKind, status: "failed", errorCode: "native_provider_terminal_failed",
+      execution: {
+        phase, label: phase, canStop: phase === "retry_scheduled" && driverKind !== "grok_bot_mcp",
+        cause: "native_provider_terminal_failed", lastConfirmedActivityAt: null,
+        retryAt: phase === "retry_scheduled" ? new Date(Date.now() + 10_000).toISOString() : null,
+        attempt: 1, maxAttempts: 3, recoveryOwner: phase === "failed" ? null : "agent",
+        nextAction: null, permittedActions: ["inspect_run"], predecessorRunId: null, successorRunId: null,
+      },
+    });
+  }
+
+  const action = (label: string) => [...container.querySelectorAll("button")].find(button => button.textContent === label);
+
+  it.each([
+    ["openai_dot_mcp", "reconnecting", "openai_dot"],
+    ["grok_bot_mcp", "retry_scheduled", "grok_bot"],
+    ["muse_external", "retry_scheduled", "muse"],
+    ["claude_duet_mcp", "reconnecting", "claude_duet"],
+  ] as const)("keeps Retry out of %s run actions while %s and preserves Stop authority", async (driverKind, phase, provider) => {
+    const run = failedRun(phase, driverKind);
+    mockHeartbeatsApi.get.mockResolvedValue(run);
+    await renderTree(<RunDetail run={run} agentRouteId="run-agent" adapterType="paperclip_runner" adapterConfig={{ provider }} />);
+    await flushReact();
+    expect(action("Inspect run")).toBeDefined();
+    expect(action("Retry")).toBeUndefined();
+    expect(action("Re-run with provider trace")).toBeUndefined();
+    expect(Boolean(action("Stop"))).toBe(run.execution?.canStop);
+  });
+
+  it("checks a pending recovery once and restores Retry if the same attempt settles as failed", async () => {
+    vi.useFakeTimers();
+    try {
+      const run = failedRun("reconnecting");
+      mockHeartbeatsApi.get.mockResolvedValueOnce(run).mockResolvedValue(failedRun("failed"));
+      await renderTree(<RunDetail run={run} agentRouteId="run-agent" adapterType="paperclip_runner" adapterConfig={{}} />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+      expect(mockHeartbeatsApi.get).toHaveBeenCalledTimes(1);
+      await act(async () => { await vi.advanceTimersByTimeAsync(61_000); });
+      expect(mockHeartbeatsApi.get).toHaveBeenCalledTimes(2);
+      expect(action("Retry")).toBeDefined();
+      expect(action("Re-run with provider trace")).toBeDefined();
+      await act(async () => { await vi.advanceTimersByTimeAsync(120_000); });
+      expect(mockHeartbeatsApi.get).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a failed summary readable while loading details, with a separate read action on error", async () => {
+    const run = failedRun("retry_scheduled");
+    const summary = { ...run, execution: undefined };
+    mockHeartbeatsApi.get.mockRejectedValueOnce(new Error("Offline")).mockResolvedValue(run);
+    await renderTree(<RunDetail run={summary} agentRouteId="run-agent" adapterType="paperclip_runner" adapterConfig={{}} />);
+    await flushReact();
+    expect(action("Inspect run")).toBeDefined();
+    expect(action("Retry")).toBeUndefined();
+    expect(action("Reload details")).toBeDefined();
+    expect(action("Re-run with provider trace")).toBeUndefined();
+    await act(async () => action("Reload details")!.click());
+    await flushReact();
+    expect(mockHeartbeatsApi.get).toHaveBeenCalledTimes(2);
+    expect(action("Stop")).toBeDefined();
+    expect(action("Retry")).toBeUndefined();
+    expect(action("Reload details")).toBeUndefined();
+  });
+
+  it("does not poll a stuck scheduled retry and checks again on remount", async () => {
+    vi.useFakeTimers();
+    try {
+      const run = failedRun("retry_scheduled");
+      mockHeartbeatsApi.get.mockResolvedValue(run);
+      const detail = <RunDetail run={run} agentRouteId="run-agent" adapterType="paperclip_runner" adapterConfig={{}} />;
+      await renderTree(detail);
+      await act(async () => { await vi.advanceTimersByTimeAsync(12_000); });
+      expect(mockHeartbeatsApi.get).toHaveBeenCalledTimes(2);
+      await act(async () => { await vi.advanceTimersByTimeAsync(180_000); });
+      expect(mockHeartbeatsApi.get).toHaveBeenCalledTimes(2);
+      await renderTree(<div />);
+      mockHeartbeatsApi.get.mockResolvedValue(failedRun("recovery_needed"));
+      await renderTree(detail);
+      await act(async () => { await vi.advanceTimersByTimeAsync(65_000); });
+      expect(mockHeartbeatsApi.get).toHaveBeenCalledTimes(3);
+      expect(action("Stop")).toBeUndefined();
+      expect(action("Retry")).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("defers the recovery check while hidden and keeps Retry off if a successor started", async () => {
+    vi.useFakeTimers();
+    const visibility = vi.spyOn(document, "hidden", "get");
+    try {
+      queryClient.setDefaultOptions({ queries: { staleTime: 30_000, refetchOnWindowFocus: true, retry: false } });
+      const run = failedRun("reconnecting");
+      const settled = failedRun("failed");
+      settled.execution!.successorRunId = "next-attempt";
+      mockHeartbeatsApi.get.mockResolvedValueOnce(run).mockResolvedValue(settled);
+      await renderTree(<RunDetail run={run} agentRouteId="run-agent" adapterType="paperclip_runner" adapterConfig={{}} />);
+      visibility.mockReturnValue(true);
+      focusManager.setFocused(false);
+      await act(async () => { await vi.advanceTimersByTimeAsync(65_000); });
+      expect(mockHeartbeatsApi.get).toHaveBeenCalledTimes(1);
+      visibility.mockReturnValue(false);
+      await act(async () => { focusManager.setFocused(true); await vi.advanceTimersByTimeAsync(100); });
+      expect(mockHeartbeatsApi.get).toHaveBeenCalledTimes(2);
+      expect(action("Retry")).toBeUndefined();
+    } finally {
+      visibility.mockRestore();
+      focusManager.setFocused(undefined);
+      vi.useRealTimers();
+    }
+  });
+
   it("treats interrupted runs as terminal and refreshes capturing provider trace metadata on live-to-terminal transition", async () => {
     expect(isTerminalRunStatus("succeeded")).toBe(true);
     expect(isTerminalRunStatus("failed")).toBe(true);
