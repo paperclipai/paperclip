@@ -10,7 +10,7 @@ import {
 } from "@paperclipai/shared";
 import { documentAnnotationsApi, type DocumentAnnotationTarget } from "@/api/document-annotations";
 import { useCopyAnnotationLink } from "@/components/DocumentAnnotationPanel";
-import { openQuestions, threadQuote } from "@/components/document-editor/review/thread-text";
+import { openQuestions, questionText, threadQuote } from "@/components/document-editor/review/thread-text";
 import type { DocumentReviewController } from "@/components/document-editor/review/types";
 import { toMinichatPageContextPayload } from "@/components/minichat/types";
 import { useSendToAgentChat } from "@/hooks/useAgentChatNavigation";
@@ -25,7 +25,6 @@ const MAX_QUOTE_LENGTH = 600;
 const DOCUMENT_RENDER_MS = 50;
 const QUESTION_POLL_MS = 2_500;
 const AUTOMATIC_SEND_MS = 10 * 60_000;
-const ADDRESSED_AGENT = /^\[@[^\]]*\]\(agent:\/\/[^)]*\)\s*/;
 
 type ReviewAgent = Pick<Agent, "id" | "name"> & Partial<Pick<Agent, "icon" | "appearance">>;
 
@@ -35,7 +34,7 @@ function quoteLines(quote: string): string {
 }
 
 export function buildDocumentMessage(body: string, quote: string | null): string {
-  const text = body.replace(ADDRESSED_AGENT, "");
+  const text = questionText(body);
   return quote ? `${quoteLines(quote)}\n\n${text}` : text;
 }
 

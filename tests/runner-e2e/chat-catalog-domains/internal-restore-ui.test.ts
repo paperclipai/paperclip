@@ -62,6 +62,7 @@ const panelModules: Record<string, unknown> = {
     }),
   },
   "@/lib/document-annotation-hash": annotationHash,
+  "@/lib/document-annotations-query": { documentAnnotationsQuery: () => ({}) },
   "@/lib/issue-artifacts": { documentDisplayTitle: () => "Plan", isGeneralTaskDocumentKey: () => true },
   "@/lib/issueDetailBreadcrumb": {},
   "@/lib/queryKeys": { queryKeys },

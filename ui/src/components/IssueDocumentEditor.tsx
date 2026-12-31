@@ -26,7 +26,7 @@ import {
 } from "@/pages/records/records-queries";
 
 export interface IssueDocumentEditorProps
-  extends Omit<LazyDocumentEditorProps, "review" | "openHref" | "resolveHref" | "openImage" | "headingHref" | "focusTarget" | "companyId" | "currentIssueId" | "taskPrefixes" | "mentions"> {
+  extends Omit<LazyDocumentEditorProps, "review" | "openHref" | "resolveHref" | "openImage" | "headingHref" | "focusTarget" | "documentRef" | "companyId" | "currentIssueId" | "taskPrefixes" | "mentions"> {
   issueId: string;
   document: IssueDocument;
   getDocument: () => IssueDocument;
@@ -141,6 +141,7 @@ export function IssueDocumentEditor({
         headingHref={headingHref}
         review={review}
         focusTarget={focusTarget}
+        documentRef={currentDocument.id}
       />
       {gallery}
     </div>

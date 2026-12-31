@@ -238,6 +238,7 @@ export function DocumentRevisionPicker({
 
 export interface DocumentHistoricalPreviewBannerProps {
   revisionNumber: number;
+  openCommentCount?: number;
   onReturnToLatest: () => void;
   onRestore?: () => void;
   canRestore?: boolean;
@@ -247,6 +248,7 @@ export interface DocumentHistoricalPreviewBannerProps {
 
 export function DocumentHistoricalPreviewBanner({
   revisionNumber,
+  openCommentCount = 0,
   onReturnToLatest,
   onRestore,
   canRestore = false,
@@ -277,6 +279,11 @@ export function DocumentHistoricalPreviewBanner({
           <p className="text-xs text-muted-foreground">
             This is a historical preview. Restoring it creates a new latest revision and keeps history append-only.
           </p>
+          {openCommentCount > 0 ? (
+            <p className="text-xs text-muted-foreground">
+              {openCommentCount === 1 ? "1 open comment is" : `${openCommentCount} open comments are`} on the latest version.
+            </p>
+          ) : null}
           {restoreError ? <p className="text-xs text-destructive">{restoreError}</p> : null}
         </div>
         <div className="flex flex-wrap items-center gap-2 shrink-0">

@@ -262,6 +262,16 @@ describe("TaskDocumentPanel", () => {
     expect(mockIssuesApi.restoreDocumentRevision).toHaveBeenCalledWith("issue-1", "teams-design-v1", "rev-1");
   });
 
+  it("stays on the live document when a link names the latest revision and a newer one is saved", async () => {
+    renderPanel({ revisionId: currentDoc.latestRevisionId! });
+    await flushTicks();
+    await type("Newer text");
+    await save();
+    expect(serverDoc.latestRevisionId).not.toBe(currentDoc.latestRevisionId);
+    expect(container.querySelector('[data-testid="document-historical-preview-banner"]')).toBeNull();
+    expect(editorValue()).toBe("Newer text");
+  });
+
   it("stays fail-closed when a pinned revisionId returns 404", async () => {
     mockIssuesApi.getDocumentRevision.mockRejectedValue(new ApiError("Not found", 404, null));
     renderPanel({ revisionId: "missing-rev" });

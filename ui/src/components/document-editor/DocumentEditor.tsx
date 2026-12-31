@@ -23,6 +23,7 @@ import { createDocumentExtensions } from "./extensions/document-extensions";
 import type { DocumentKeymapHandlers } from "./extensions/document-keymap";
 import type { TriggerMenuHandlers } from "./extensions/trigger-menu";
 import { readHeadings } from "./headings";
+import { readOpenConversation, storeOpenConversation } from "./review/open-conversation";
 import { reviewState } from "./review/review-plugin";
 import type { TextRange } from "./review/text-map";
 import { threadKind, isOwnThread, type DocumentEditorMode, type DocumentReviewController } from "./review/types";
@@ -86,6 +87,7 @@ export interface DocumentEditorProps {
   review?: DocumentReviewController;
   onFlush?: () => Promise<boolean>;
   focusTarget?: DocumentFocusTarget | null;
+  documentRef?: string;
   chrome?: DocumentEditorChrome;
 }
 
@@ -136,6 +138,7 @@ export const DocumentEditor = forwardRef<DocumentEditorRef, DocumentEditorProps>
     review,
     onFlush,
     focusTarget,
+    documentRef,
     chrome,
   },
   ref,
@@ -145,14 +148,15 @@ export const DocumentEditor = forwardRef<DocumentEditorRef, DocumentEditorProps>
   const [root, setRoot] = useState<HTMLDivElement | null>(null);
   const [page, setPage] = useState<HTMLDivElement | null>(null);
   const [width, setWidth] = useState(0);
-  const [isPanelOpen, setIsPanelOpen] = useState(false);
+  const [openedConversation] = useState(() => readOpenConversation(documentRef));
+  const [isPanelOpen, setIsPanelOpen] = useState(openedConversation.isPanelOpen);
   const [panelComposer, setPanelComposer] = useState<{ asksAgent: boolean } | null>(null);
   const [isMarginHidden, setIsMarginHidden] = useState(false);
   const [isOutlinePinned, setIsOutlinePinned] = useState(readOutlinePreference);
   const [isLinkOpen, setIsLinkOpen] = useState(false);
   const [areShortcutsOpen, setAreShortcutsOpen] = useState(false);
   const [toolbarFocusRequest, setToolbarFocusRequest] = useState(0);
-  const [focusedThreadId, setFocusedThreadId] = useState<string | null>(null);
+  const [focusedThreadId, setFocusedThreadId] = useState(openedConversation.threadId);
   const [focusedCommentId, setFocusedCommentId] = useState<string | null>(null);
   const [composer, setComposer] = useState<{ asksAgent: boolean } | null>(null);
   const [uploads, setUploads] = useState(0);
@@ -284,6 +288,10 @@ export const DocumentEditor = forwardRef<DocumentEditorRef, DocumentEditorProps>
     if (editor && !editor.isDestroyed) dispatchReview(editor, { focusedThreadId });
   }, [editor, focusedThreadId]);
 
+  useEffect(() => {
+    storeOpenConversation(documentRef, { threadId: focusedThreadId, isPanelOpen });
+  }, [documentRef, focusedThreadId, isPanelOpen]);
+
   const handledTarget = useRef<string | null>(null);
   useEffect(() => {
     if (!editor || !focusTarget) return;
@@ -390,6 +398,7 @@ export const DocumentEditor = forwardRef<DocumentEditorRef, DocumentEditorProps>
       thread={thread}
       review={review!}
       isFocused={thread.id === focusedThreadId}
+      isDetached={placement.missing.has(thread.id)}
       onFocus={() => focusThread(thread.id)}
     />
   );

@@ -77,7 +77,7 @@ test("typing saves Markdown and keeps the text an agent adds at the same time", 
   const untouched = "Setext title\n============\n\n* star list\n* second\n\nFirst   paragraph\\\nwith a break.\n\nLast paragraph.";
   const task = await createTask(request, untouched);
   try {
-    await openDocument(page, task.pagePath);
+    await openDocument(page, `${task.pagePath}&revision=${task.saved.latestRevisionId}`);
     await expect(page.getByTestId("document-top-bar")).toBeVisible();
     expect(await task.readBody()).toBe(untouched);
 
@@ -251,7 +251,8 @@ test("a question that was not sent can be sent again, and a comment on the whole
     await expect(status).toHaveCount(0);
 
     await page.reload();
-    await expect(documentText(page)).toBeVisible();
+    await expect(panel.getByText(/^Reply generation/)).toBeVisible();
+    await page.getByTestId("document-comments-toggle").click();
     await expect(page.getByTestId("document-margin-comments").getByText(/^Reply generation/)).toBeVisible();
     const threads = await task.readThreads();
     expect(threads).toHaveLength(1);
@@ -259,6 +260,10 @@ test("a question that was not sent can be sent again, and a comment on the whole
 
     await page.setViewportSize({ width: 390, height: 844 });
     await page.reload();
+    const conversation = page.getByTestId("document-thread-popover");
+    await expect(conversation.getByText(/^Reply generation/)).toBeVisible();
+    await page.mouse.click(200, 620);
+    await expect(conversation).toHaveCount(0);
     await selectText(page, "Monday");
     await page.getByTestId("document-selection-toolbar").getByRole("button", { name: "Ask an agent", exact: true }).click();
     await expect(page.getByTestId("document-comment-composer").getByTestId("document-comment-recipient")).toHaveText("To Writer");

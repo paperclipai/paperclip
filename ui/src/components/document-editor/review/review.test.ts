@@ -128,6 +128,7 @@ describe("openQuestions", () => {
     } as unknown as DocumentAnnotationThreadWithComments;
     const states = (unsent?: Set<string>) => openQuestions(thread, unsent).map(({ comment, state }) => [comment.id, state]);
     expect(states()).toEqual([["third", "working"], ["fourth", "unsent"], ["sixth", "unanswered"]]);
+    expect(openQuestions({ comments: [ask("first", "writer", "unanswered"), ask("second", "writer", "answered")] } as unknown as DocumentAnnotationThreadWithComments)).toEqual([]);
     expect(states(new Set(["third"]))).toContainEqual(["third", "unsent"]);
   });
 });

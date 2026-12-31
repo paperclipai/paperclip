@@ -49,6 +49,7 @@ export function useReviewAnchors({
   const [placement, setPlacement] = useState<ReviewPlacement>(EMPTY_PLACEMENT);
   const inputs = useRef({ getSource, getBaseSource });
   inputs.current = { getSource, getBaseSource };
+  const lastPositions = useRef<ReadonlyMap<string, number>>(new Map());
 
   useEffect(() => {
     if (!editor) return;
@@ -74,6 +75,7 @@ export function useReviewAnchors({
           });
           if (!range || thread.anchorState === "orphaned") {
             missing.add(thread.id);
+            positions.set(thread.id, Math.min(lastPositions.current.get(thread.id) ?? 0, doc.content.size));
             continue;
           }
           anchors.push({ threadId: thread.id, ...range });
@@ -101,6 +103,7 @@ export function useReviewAnchors({
       }
       dispatchReview(editor, isHidden ? { anchors: [], overlays: [] } : { anchors, overlays });
       const next = { missing, positions };
+      lastPositions.current = positions;
       setPlacement((current) => (samePlacement(current, next) ? current : next));
     };
     const schedule = ({ transaction }: { transaction: { docChanged: boolean } }) => {

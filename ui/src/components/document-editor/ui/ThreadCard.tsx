@@ -19,7 +19,7 @@ import {
 import { Link } from "@/lib/router";
 import { cn, relativeTime } from "@/lib/utils";
 import { REACTION_DISPLAY } from "../review/reactions";
-import { openQuestions, summarizeSuggestion, threadQuote, type OpenQuestion } from "../review/thread-text";
+import { openQuestions, questionText, summarizeSuggestion, threadQuote, type OpenQuestion } from "../review/thread-text";
 import { isOwnThread, threadKind, type DocumentAuthor, type DocumentReviewController } from "../review/types";
 import { CommentComposer } from "./CommentComposer";
 import { isEmojiOnly } from "./emoji";
@@ -178,7 +178,7 @@ function QuestionRow({
         {question.state === "working" && !isPaused ? <Loader2 className="size-3.5 shrink-0 animate-spin motion-reduce:animate-none" aria-hidden /> : null}
         <span>{text}</span>
         {isMine && question.state !== "unsent" && review.askAgent ? <ChatLink href={review.askAgent.chatHref(question.agentId)} /> : null}
-        {isMine && question.state === "unsent" ? (
+        {isMine && !isPaused && question.state !== "working" ? (
           <Button
             type="button"
             size="xs"
@@ -190,7 +190,7 @@ function QuestionRow({
               void Promise.resolve(onSendAgain()).finally(() => setIsSending(false));
             }}
           >
-            {isSending ? "Sending…" : "Send again"}
+            {isSending ? "Sending…" : question.state === "unsent" ? "Send again" : "Ask again"}
           </Button>
         ) : null}
       </p>
@@ -251,6 +251,8 @@ export function ThreadCard({
     if (isFocused) ref.current?.scrollIntoView?.({ block: "nearest" });
   }, [isFocused]);
 
+  const showFailure = (failure: unknown) =>
+    setError(failure instanceof Error && failure.message ? failure.message : "That did not work. Try again.");
   const run = (action: () => Promise<unknown>) => async (event: React.MouseEvent) => {
     event.stopPropagation();
     setIsBusy(true);
@@ -258,7 +260,7 @@ export function ThreadCard({
     try {
       await action();
     } catch (failure) {
-      setError(failure instanceof Error && failure.message ? failure.message : "That did not work. Try again.");
+      showFailure(failure);
     } finally {
       setIsBusy(false);
     }
@@ -337,7 +339,9 @@ export function ThreadCard({
           key={question.comment.id}
           question={question}
           review={review}
-          onSendAgain={() => review.askAgent?.send(thread, question.comment)}
+          onSendAgain={() => question.state === "unsent"
+            ? review.askAgent?.send(thread, question.comment)
+            : onSend(thread, { body: questionText(question.comment.body), agentId: question.agentId }).catch(showFailure)}
         />
       ))}
       {error ? <p role="alert" className="text-xs text-destructive">{error}</p> : null}

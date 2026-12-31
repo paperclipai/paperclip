@@ -1,5 +1,5 @@
 import type { Extensions } from "@tiptap/core";
-import { Placeholder, Selection } from "@tiptap/extensions";
+import { Placeholder } from "@tiptap/extensions";
 import { mergeAttributes } from "@tiptap/core";
 import { ReactNodeViewRenderer } from "@tiptap/react";
 import { CodeBlockView } from "../nodes/CodeBlockView";
@@ -13,6 +13,7 @@ import { DocumentReview } from "../review/review-plugin";
 import { DocumentClipboard } from "./clipboard";
 import { DocumentCollapse } from "./collapse";
 import { DocumentKeymap, type DocumentKeymapHandlers } from "./document-keymap";
+import { PreservedSelection } from "./preserved-selection";
 import { DocumentReferences } from "./references";
 import { TriggerMenu, type TriggerMenuHandlers } from "./trigger-menu";
 
@@ -52,7 +53,7 @@ export function createDocumentExtensions(handlers: DocumentExtensionHandlers): E
     DocumentReview,
     DocumentReferences.configure({ taskPrefixes: handlers.taskPrefixes }),
     DocumentClipboard.configure({ onFiles: handlers.onFiles }),
-    Selection.configure({ className: "document-blurred-selection" }),
+    PreservedSelection.configure({ className: "document-blurred-selection" }),
     Placeholder.configure({
       showOnlyCurrent: true,
       includeChildren: true,

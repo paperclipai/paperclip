@@ -105,12 +105,13 @@ async function loadDocumentQuestionNotes(
   return notes;
 }
 
-export async function withDocumentQuestions<Message extends { id: string; body: string }>(
+export async function withDocumentQuestions<Message extends { id: string; body: string; metadata?: IssueCommentMetadata | null }>(
   db: Db,
   companyId: string,
   messages: Message[],
 ): Promise<Message[]> {
-  const notes = await loadDocumentQuestionNotes(db, companyId, messages.map(({ id }) => id));
+  const candidates = messages.filter(({ metadata }) => metadata === undefined || metadata?.pageContext?.documentCommentId);
+  const notes = await loadDocumentQuestionNotes(db, companyId, candidates.map(({ id }) => id));
   if (notes.size === 0) return messages;
   return messages.map((message) => {
     const note = notes.get(message.id);

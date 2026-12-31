@@ -22,7 +22,7 @@ import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
 import { TaskPanelPeekContext } from "@/context/TaskPanelPeekContext";
 import { deriveDocumentRevisionState } from "@/lib/document-revisions";
-import { buildDocumentAnnotationHash } from "@/lib/document-annotation-hash";
+import { buildDocumentAnnotationHash, parseDocumentAnnotationHash } from "@/lib/document-annotation-hash";
 import { documentDisplayTitle, isGeneralTaskDocumentKey } from "@/lib/issue-artifacts";
 import { createIssueDetailPath } from "@/lib/issueDetailBreadcrumb";
 import { documentAnnotationsQuery } from "@/lib/document-annotations-query";
@@ -232,7 +232,7 @@ export function TaskDocumentPanel({
 
   const { data: threads } = useQuery({
     ...documentAnnotationsQuery({ kind: "issue", issueId, documentKey }),
-    enabled: revisionMenuOpen,
+    enabled: revisionMenuOpen || Boolean(revisionId) || revisionNumber != null || selection.mode === "revision",
   });
   const askedAt = useMemo(
     () => (threads ?? []).flatMap(({ comments }) => comments.filter(({ askedAgentId }) => askedAgentId).map(({ createdAt }) => createdAt)),
@@ -283,6 +283,19 @@ export function TaskDocumentPanel({
   }, [currentDoc, revisionState, selectedHistoricalRevision]);
 
   const isHistoricalPreview = Boolean(selectedHistoricalRevision);
+  const opensLatest = selection.mode === "initial" && currentDoc !== null && (
+    revisionId ? revisionId === currentDoc.latestRevisionId : revisionNumber === currentDoc.latestRevisionNumber
+  );
+  useEffect(() => {
+    if (opensLatest) setSelection({ mode: "latest" });
+  }, [opensLatest]);
+  useEffect(() => {
+    if (selection.mode !== "latest" || isolateUrl) return;
+    const target = parseDocumentAnnotationHash(window.location.hash);
+    if (target?.documentKey !== documentKey || (!target.revisionId && !target.revisionNumber)) return;
+    const hash = buildDocumentAnnotationHash({ ...target, revisionId: undefined, revisionNumber: undefined });
+    window.history.replaceState(window.history.state, "", hash);
+  }, [documentKey, isolateUrl, selection.mode]);
   const editor = useDocumentTabEditor({
     companyId,
     issueId,
@@ -536,6 +549,7 @@ export function TaskDocumentPanel({
       {isHistoricalPreview && selectedHistoricalRevision ? (
         <DocumentHistoricalPreviewBanner
           revisionNumber={selectedHistoricalRevision.revisionNumber}
+          openCommentCount={threads?.filter(({ status }) => status === "open").length}
           onReturnToLatest={() => {
             setRestoreError(null);
             setSelection({ mode: "latest" });

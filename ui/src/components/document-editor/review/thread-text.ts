@@ -44,6 +44,12 @@ export function threadMatches(thread: DocumentAnnotationThreadWithComments, quer
   ].some((text) => text.toLowerCase().includes(needle));
 }
 
+const ADDRESSED_AGENT = /^\[@[^\]]*\]\(agent:\/\/[^)]*\)\s*/;
+
+export function questionText(body: string): string {
+  return body.replace(ADDRESSED_AGENT, "");
+}
+
 export interface OpenQuestion extends DocumentQuestion {
   comment: DocumentAnnotationComment;
 }
@@ -56,7 +62,10 @@ export function openQuestions(
   for (const comment of thread.comments) {
     if (!comment.askedAgentId || comment.authorType !== "user") continue;
     const { agentId, state } = comment.question ?? { agentId: comment.askedAgentId, state: "working" as const };
-    if (state === "answered") continue;
+    if (state === "answered") {
+      questions.delete(agentId);
+      continue;
+    }
     const shownState = unsentCommentIds.has(comment.id) ? "unsent" : state;
     const key = shownState === "unsent" ? comment.id : agentId;
     questions.delete(key);
