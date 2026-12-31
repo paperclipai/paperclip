@@ -50,6 +50,10 @@ import {
   isRoutineReadableByRequest,
   resolveAgentRequestTrust,
 } from "./agent-person-authz.js";
+import {
+  isRoutineTriggerableForTrust,
+  LOW_TRUST_ROUTINE_TRIGGER_FORBIDDEN_MESSAGE,
+} from "../services/trust-preset-resolver.js";
 import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
 import { isDirectSubordinateAgent } from "../services/agent-privacy.js";
 import {
@@ -240,14 +244,15 @@ export function routineRoutes(
     throw forbidden("Agents can change who runs a routine, turn it on or change its schedule only on routines they run, unless the person they act for may assign tasks");
   }
 
-  async function assertCanManageExistingRoutine(req: Request, routineId: string) {
-    const routine = await svc.get(routineId);
-    if (!routine || !hasCompanyAccess(req, routine.companyId)) return null;
-    if (!(await canRequestAccessRoutine(db, svc, req, routine))) return null;
-    assertCompanyAccess(req, routine.companyId);
-    if (req.actor.type === "board") return routine;
-    if (req.actor.type !== "agent" || !req.actor.agentId) throw unauthorized();
-    await assertAgentCanMutateRoutines(db, req, routine.companyId);
+  async function assertAgentCanManageRoutineTarget(
+    req: Request,
+    routine: {
+      companyId: string;
+      assigneeAgentId: string | null;
+      responsibleUserId: string | null;
+      ownerTeamId: string | null;
+    },
+  ) {
     const isOwnerTeamMember = await isRequestRoutineOwnerTeamMember(
       db,
       svc,
@@ -267,7 +272,7 @@ export function routineRoutes(
       let canManageSubordinate = false;
       if (
         routine.assigneeAgentId &&
-        (await isDirectSubordinateAgent(db, routine.companyId, req.actor.agentId, routine.assigneeAgentId))
+        (await isDirectSubordinateAgent(db, routine.companyId, req.actor.agentId!, routine.assigneeAgentId))
       ) {
         const person = await agentPersonInCompany(db, req, routine.companyId);
         canManageSubordinate = Boolean(
@@ -281,6 +286,46 @@ export function routineRoutes(
         throw forbidden("Agents can only manage routines assigned to themselves, or routines the person they work for is responsible for");
       }
     }
+  }
+
+  async function assertCanManageExistingRoutine(req: Request, routineId: string) {
+    const routine = await svc.get(routineId);
+    if (!routine || !hasCompanyAccess(req, routine.companyId)) return null;
+    if (!(await canRequestAccessRoutine(db, svc, req, routine))) return null;
+    assertCompanyAccess(req, routine.companyId);
+    if (req.actor.type === "board") return routine;
+    if (req.actor.type !== "agent" || !req.actor.agentId) throw unauthorized();
+    await assertAgentCanMutateRoutines(db, req, routine.companyId);
+    await assertAgentCanManageRoutineTarget(req, routine);
+    return routine;
+  }
+
+  async function assertCanTriggerExistingRoutine(
+    req: Request,
+    routineId: string,
+    overrides: { assigneeAgentId?: string | null; projectId?: string | null },
+  ) {
+    const routine = await svc.get(routineId);
+    if (!routine || !hasCompanyAccess(req, routine.companyId)) return null;
+    if (!(await canRequestAccessRoutine(db, svc, req, routine))) return null;
+    assertCompanyAccess(req, routine.companyId);
+    if (req.actor.type === "board") return routine;
+    if (req.actor.type !== "agent" || !req.actor.agentId) throw unauthorized();
+    const trust = await resolveAgentRequestTrust(db, req, routine.companyId);
+    if (trust.kind !== "standard") {
+      if (!isRoutineTriggerableForTrust(trust, req.actor.agentId, routine, overrides)) {
+        throw forbidden(LOW_TRUST_ROUTINE_TRIGGER_FORBIDDEN_MESSAGE);
+      }
+      if (
+        overrides.projectId &&
+        overrides.projectId !== routine.projectId &&
+        !(await canRequestAccessRoutine(db, svc, req, { ...routine, projectId: overrides.projectId }))
+      ) {
+        throw forbidden(LOW_TRUST_ROUTINE_TRIGGER_FORBIDDEN_MESSAGE);
+      }
+      return routine;
+    }
+    await assertAgentCanManageRoutineTarget(req, routine);
     return routine;
   }
 
@@ -1247,7 +1292,10 @@ export function routineRoutes(
   );
 
   router.post("/routines/:id/run", validateIssueMutationBody(runRoutineSchema), async (req, res) => {
-    const routine = await assertCanManageExistingRoutine(req, req.params.id as string);
+    const routine = await assertCanTriggerExistingRoutine(req, req.params.id as string, {
+      assigneeAgentId: req.body.assigneeAgentId,
+      projectId: req.body.projectId,
+    });
     if (!routine) {
       res.status(404).json({ error: "Routine not found" });
       return;

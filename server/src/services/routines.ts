@@ -88,6 +88,12 @@ import { getTelemetryClient } from "../telemetry.js";
 import { withTelemetryCompany } from "../telemetry-company-scope.js";
 import { getConfiguredSecretProvider } from "../secrets/configured-provider.js";
 import { issueService } from "./issues.js";
+import { normalizeIssueExecutionPolicy } from "./issue-execution-policy.js";
+import {
+  isRoutineTriggerableForTrust,
+  LOW_TRUST_ROUTINE_TRIGGER_FORBIDDEN_MESSAGE,
+  resolveAgentTrustForCompany,
+} from "./trust-preset-resolver.js";
 import { assertAssignableAgent } from "./agent-assignability.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
 import { secretService } from "./secrets.js";
@@ -1997,6 +2003,7 @@ export function routineService(
     executionWorkspaceId?: string | null;
     executionWorkspacePreference?: string | null;
     executionWorkspaceSettings?: Record<string, unknown> | null;
+    executionPolicy?: ReturnType<typeof normalizeIssueExecutionPolicy>;
     descriptionAppendix?: string | null;
     nextRunAtOverride?: Date | null;
     actor?: Actor;
@@ -2257,6 +2264,7 @@ export function routineService(
             executionWorkspaceId: input.executionWorkspaceId ?? null,
             executionWorkspacePreference: input.executionWorkspacePreference ?? null,
             executionWorkspaceSettings: input.executionWorkspaceSettings ?? null,
+            ...(input.executionPolicy ? { executionPolicy: input.executionPolicy } : {}),
             ...(input.routine.visibility === "private" ? { visibility: "private" as const } : {}),
           });
           if (input.routine.visibility === "private" && createdIssue) {
@@ -4385,6 +4393,46 @@ export function routineService(
       const routine = await getRoutineById(id);
       if (!routine) throw notFound("Routine not found");
       if (routine.status === "archived") throw conflict("Routine is archived");
+      let lowTrustExecutionPolicy: ReturnType<typeof normalizeIssueExecutionPolicy> = null;
+      if (actor?.agentId && !actor.userId) {
+        const trust = await resolveAgentTrustForCompany(db, {
+          companyId: routine.companyId,
+          agentId: actor.agentId,
+          runId: actor.runId,
+        });
+        if (trust.kind !== "standard") {
+          if (
+            !isRoutineTriggerableForTrust(trust, actor.agentId, routine, {
+              assigneeAgentId: input.assigneeAgentId,
+              projectId: input.projectId,
+            })
+          ) {
+            throw forbidden(LOW_TRUST_ROUTINE_TRIGGER_FORBIDDEN_MESSAGE);
+          }
+          const visibilityActor: RoutineVisibilityActor = {
+            subjectType: "agent",
+            subjectId: actor.agentId,
+          };
+          if (!(await canActorAccessRoutine(routine, visibilityActor))) {
+            throw forbidden(LOW_TRUST_ROUTINE_TRIGGER_FORBIDDEN_MESSAGE);
+          }
+          if (
+            input.projectId &&
+            input.projectId !== routine.projectId &&
+            !(await canActorAccessRoutine({ ...routine, projectId: input.projectId }, visibilityActor))
+          ) {
+            throw forbidden(LOW_TRUST_ROUTINE_TRIGGER_FORBIDDEN_MESSAGE);
+          }
+          if (trust.kind === "low_trust_review") {
+            lowTrustExecutionPolicy = normalizeIssueExecutionPolicy({
+              authorizationPolicy: {
+                trustPreset: trust.preset,
+                trustBoundary: trust.boundary,
+              },
+            });
+          }
+        }
+      }
       await assertProject(routine.companyId, input.projectId ?? null);
       const assigneeAgentId = input.assigneeAgentId ?? routine.assigneeAgentId ?? null;
       if (
@@ -4421,6 +4469,7 @@ export function routineService(
         executionWorkspacePreference: input.executionWorkspacePreference ?? null,
         executionWorkspaceSettings:
           (input.executionWorkspaceSettings as Record<string, unknown> | null | undefined) ?? null,
+        ...(lowTrustExecutionPolicy ? { executionPolicy: lowTrustExecutionPolicy } : {}),
         actor,
       });
     },
