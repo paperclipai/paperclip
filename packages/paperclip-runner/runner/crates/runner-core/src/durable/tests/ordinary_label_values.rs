@@ -112,6 +112,12 @@ fn redaction_still_hides_credentials_behind_everyday_labels() {
             "Authorization: - Bearer value",
             "Authorization: - Bearer [REDACTED]",
         ),
+        ("Password:\n- \"patience\"", "Password:\n- \"[REDACTED]\""),
+        ("Cookie:\n- \"sessionword\"", "Cookie:\n- \"[REDACTED]\""),
+        (
+            "Secret:\n- \"correct horse\"",
+            "Secret:\n- \"[REDACTED]\"",
+        ),
         ("Password:\n- \"hunter2\"", "Password:\n- \"[REDACTED]\""),
         ("Password:\n- hunter2", "Password:\n- [REDACTED]"),
         (

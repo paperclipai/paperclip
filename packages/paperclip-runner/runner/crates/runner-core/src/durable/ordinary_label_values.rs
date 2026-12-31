@@ -113,15 +113,16 @@ pub(super) fn is_ordinary_list_item(key: &str, key_is_compound: bool, text: &str
 }
 
 pub(super) fn is_ordinary_quoted_list_item(key: &str, text: &str, quote: char) -> bool {
+    let (line, _) = inspected_line(text);
+    let Some((item, rest)) = line.split_once(quote) else {
+        return false;
+    };
     key != "authorization"
-        && inspected_prefix(text)
-            .split_once(quote)
-            .is_some_and(|(item, _)| {
-                !item.trim().is_empty()
-                    && item
-                        .split_whitespace()
-                        .all(|word| is_plain_list_word(key, trimmed(word)))
-            })
+        && !item.trim().is_empty()
+        && !trimmed(rest.trim()).is_empty()
+        && item
+            .split_whitespace()
+            .all(|word| is_plain_list_word(key, trimmed(word)))
 }
 
 pub(super) fn is_ordinary_labelled_value(key: &str, key_is_compound: bool, text: &str) -> bool {
