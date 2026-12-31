@@ -19,8 +19,8 @@ import { composioAppSetupSchema, composioAppsRefreshSchema, composioAppsSyncSche
 import { aggregatorAppsSyncSchema, aggregatorAppsRefreshSchema, arcadeDiscoverySetupSchema } from "@paperclipai/shared/aggregator-apps";
 import { Router, type NextFunction, type Request, type RequestHandler, type Response } from "express";
 import type { Db } from "@paperclipai/db";
-import { agents, companies, connectionGrants, issues, issueThreadInteractions, toolConnectionInstalls, toolMcpAppViews } from "@paperclipai/db";
-import { and, eq, or } from "drizzle-orm";
+import { agents, companies, connectionGrants, issues, issueThreadInteractions, toolConnectionInstalls, toolConnections, toolMcpAppViews } from "@paperclipai/db";
+import { and, eq, inArray, or, sql } from "drizzle-orm";
 import {
   APP_STORE_DEFINITIONS,
   isConnectorFeatureEnabled,
@@ -100,7 +100,8 @@ import { buildStandaloneHtmlContentSecurityPolicy } from "../ui-content-security
 import { accessService, logActivity, toolAccessPolicyService, toolAccessService, vercelConnectIntegrationStatus } from "../services/index.js";
 import { filterPoliciesForAgent } from "../services/tool-access-policy.js";
 import { ToolGatewayHttpError, type ToolGatewayService } from "../services/tool-gateway.js";
-import { authorizationService } from "../services/authorization.js";
+import { authorizationDeniedDetails, authorizationService } from "../services/authorization.js";
+import { canActorReadPrivateAgent } from "../services/agent-privacy.js";
 import { mcpAppViewsService } from "../services/mcp-app-views.js";
 import { createConnectionContentDeletion } from "../services/tool-access/connections/content-deletion.js";
 import { logger } from "../middleware/logger.js";
@@ -675,6 +676,50 @@ export function toolAccessRoutes(
   const access = accessService(db);
   const managementGuard = connectionManagementGuard(db, "tool");
   const contentDeletion = createConnectionContentDeletion(db, { runLogStore: getRunLogStore });
+
+  async function assertCanReadAgentEffectiveProfile(req: Request, companyId: string, agentId: string) {
+    const [agent] = await db.select({
+      id: agents.id,
+      companyId: agents.companyId,
+      visibility: agents.visibility,
+      privacyOwnerUserId: agents.privacyOwnerUserId,
+      ownerTeamId: agents.ownerTeamId,
+      createdByUserId: agents.createdByUserId,
+      reportsTo: agents.reportsTo,
+    }).from(agents).where(and(eq(agents.id, agentId), eq(agents.companyId, companyId))).limit(1);
+    if (!agent) throw notFound("Agent not found");
+    if (agent.visibility === "private" && !(await canActorReadPrivateAgent(db, req.actor, agent))) {
+      throw notFound("Agent not found");
+    }
+    const decision = await authorizationService(db).decide({
+      actor: req.actor,
+      action: "agent_config:read",
+      resource: { type: "agent", companyId, agentId },
+      scope: { targetAgentId: agentId },
+    });
+    if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
+  }
+
+  async function effectiveConnectionMetadata(companyId: string, connections: ToolConnection[]) {
+    if (connections.length === 0) return [];
+    const rows = await db.select({
+      id: toolConnections.id,
+      connector: sql<string | null>`coalesce(${toolConnections.config} ->> 'sourceTemplateKey', ${toolConnections.transportConfig} ->> 'sourceTemplateKey')`,
+      method: sql<string | null>`coalesce(${toolConnections.config} ->> 'connectionMethodKey', ${toolConnections.transportConfig} ->> 'connectionMethodKey')`,
+    }).from(toolConnections).where(and(
+      eq(toolConnections.companyId, companyId),
+      inArray(toolConnections.id, connections.map(connection => connection.id)),
+    ));
+    const byId = new Map(rows.map(row => [row.id, row]));
+    return connections.map(connection => ({
+      id: connection.id,
+      name: connection.name,
+      connector: byId.get(connection.id)?.connector ?? null,
+      method: byId.get(connection.id)?.method ?? null,
+      status: connection.status ?? "draft",
+      enabled: connection.enabled,
+    }));
+  }
 
   async function assertBoardToolPermission(req: Request, companyId: string, permissionKey: PermissionKey) {
     if (req.actor.type === "agent") {
@@ -3200,12 +3245,26 @@ export function toolAccessRoutes(
     }
   });
 
-  router.get("/companies/:companyId/tools/profiles/effective/agents/:agentId", managementGuard("connections:profiles", "GET /companies/:companyId/tools/profiles/effective/agents/:agentId", { personal: true }), async (req, res) => {
+  const effectiveProfilesGuard = managementGuard("connections:profiles", "GET /companies/:companyId/tools/profiles/effective/agents/:agentId", { personal: true });
+  router.get("/companies/:companyId/tools/profiles/effective/agents/:agentId", (req, res, next) => {
+    if (req.actor?.type === "agent") {
+      next();
+      return;
+    }
+    void effectiveProfilesGuard(req, res, next);
+  }, async (req, res) => {
     assertBoardOrAgent(req);
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
+    const agentId = req.params.agentId as string;
     const view = req.query.view === "connections" ? "connections" : req.query.view === "summary" ? "summary" : "full";
-    const effective = await svc.getEffectiveProfilesForAgent(companyId, req.params.agentId as string, { view });
+    if (req.actor.type === "agent") {
+      await assertCanReadAgentEffectiveProfile(req, companyId, agentId);
+      const effective = await svc.getEffectiveProfilesForAgent(companyId, agentId, { view });
+      res.json({ ...effective, installedConnections: await effectiveConnectionMetadata(companyId, effective.installedConnections) });
+      return;
+    }
+    const effective = await svc.getEffectiveProfilesForAgent(companyId, agentId, { view });
     const profileIds = "profileIds" in effective ? effective.profileIds : effective.profiles.map(profile => profile.id);
     const allowedConnectionIds = "allowedConnectionIds" in effective ? effective.allowedConnectionIds : effective.allowedTools.map(tool => tool.connectionId);
     const connectionIds = [...new Set([...allowedConnectionIds, ...effective.installedConnections.map(connection => connection.id)])];

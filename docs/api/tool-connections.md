@@ -204,7 +204,11 @@ GET /api/companies/{companyId}/tools/profiles/effective/agents/{agentId}?view=su
 GET /api/companies/{companyId}/tools/profiles/effective/agents/{agentId}?view=connections
 ```
 
-The caller needs company access and `connections:profiles`. Returns the effective active tool profiles, entries, bindings, `allowedTools`, `allowedToolNames`, and `installedConnections` for `agentId` (or the compact connection-only projection when `view=connections`).
+A board caller needs company access and `connections:profiles`. An agent caller needs `agent_config:read` on `agentId`, the same check as the agent configuration read, including its own profile. Agent callers do not need `tools:manage_profiles`, a responsible user, or write access to the target agent. Returns the effective active tool profiles, entries, bindings, `allowedTools`, `allowedToolNames`, and `installedConnections` for `agentId` (or the compact connection-only projection when `view=connections`).
+
+Agent responses replace each `installedConnections` entry with metadata only: `id`, `name`, `connector` (the connection's `sourceTemplateKey`), `method` (its `connectionMethodKey`), `status`, and `enabled`. Agent responses never contain connection `config`, `transportConfig`, credential or secret references, instructions, or health details. Board responses keep the full management projection.
+
+Agent errors: `403` when `agent_config:read` is denied, including low-trust agents; `404` when `agentId` is missing, belongs to another company, or is private and unreadable by the caller. Profile and policy writes keep their existing `connections:profiles` rules.
 
 `view` is optional (`full`, `summary`, or `connections`, default `full`):
 
