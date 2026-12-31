@@ -2807,7 +2807,9 @@ describe("durable Dot Runner integration", () => {
           try {
             const redacted = await call("paperclip_dot_read", { assignmentId });
             expect(redacted).not.toHaveProperty("currentMessage");
+            expect(redacted).not.toHaveProperty("deferredToolIds");
             expect(redacted.text).not.toContain(currentQuestion);
+            expect(redacted.tools).toContainEqual(expect.objectContaining({ operationId: "request_human_input" }));
           } finally {
             await f.db.update(dotRunnerAssignments).set({ projection: assignment.projection }).where(eq(dotRunnerAssignments.id, assignmentId));
           }
@@ -2820,12 +2822,13 @@ describe("durable Dot Runner integration", () => {
           expect(work.toolUsageInstructions).toContain("paperclip_dot_read");
           expect(work.toolUsageInstructions).toContain("same assignmentId");
           expect(work.tools.map((tool: { operationId: string }) => tool.operationId).sort()).toEqual([
-            "paperclip_finish", "paperclip_block", "report_progress", "get_task_context", "get_task_history",
-            "request_human_input", "list_assigned_skills", "read_assigned_skill",
-            "get_identity", "read_tool_result", "get_approval", "get_approval_context", "list_approvals",
-            "read_agent_instructions", "load_skill", "search_skills",
+            "get_task_context", "get_task_history", "get_identity", "read_tool_result", "read_agent_instructions",
             "search_tasks", "get_task", "list_task_documents", "read_task_document",
           ].sort());
+          expect(work.deferredToolIds).toEqual(expect.arrayContaining([
+            "paperclip_finish", "paperclip_block", "report_progress", "request_human_input",
+            "get_approval", "get_approval_context", "list_approvals", "list_assigned_skills", "read_assigned_skill",
+          ]));
           expect(JSON.stringify(f.received)).not.toMatch(/deferredToolIds|paperclip_finish|inputSchema/);
           expect((await call.send("paperclip_dot_finish", input("Eleven."))).body.result).toMatchObject({ isError: true });
           expect(await outcomes()).toEqual([]);
@@ -2881,9 +2884,9 @@ describe("durable Dot Runner integration", () => {
           expect(read.structuredContent.result).not.toHaveProperty("deferredToolIds");
           expect(read.structuredContent.result).not.toHaveProperty("currentMessage");
           const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
-          expect(bytes(work.tools)).toBeLessThan(bytes(catalog) * 0.5);
+          expect(bytes(work.tools)).toBeLessThan(bytes(catalog) * 0.25);
           expect(bytes(work)).toBeLessThan(bytes(read.structuredContent.result) * 0.65);
-          expect(Buffer.byteLength(offered.text)).toBeLessThan(Buffer.byteLength(full.text) * 0.65);
+          expect(Buffer.byteLength(offered.text)).toBeLessThan(Buffer.byteLength(full.text) * 0.5);
           await invoke("list_agents", {});
           const withFile = input("Eleven.");
           const response = await call.send("paperclip_dot_finish", {

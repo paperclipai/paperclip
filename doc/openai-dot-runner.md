@@ -176,9 +176,14 @@ and reply instructions before the message and tool catalog. This identifies
 the verified sender and the same chat as the reply destination. It does
 not grant access to other tasks or replace required approvals.
 `currentMessage`, when present, is the
-exact message already present in the prepared assignment text. The offer
-lists `search_tasks`, `get_task`, `list_task_documents`, and `read_task_document`
-first when available, followed by its other reply, control, and skill tools.
+exact message already present in the prepared assignment text. For an
+eligible offer with that exact message, Dot gets the complete prepared
+context, including history and instructions, with a smaller initial tool
+catalog. The offer lists `search_tasks`, `get_task`,
+`list_task_documents`, and `read_task_document` first when available,
+followed by read tools for context, history, identity, instructions, and
+saved results. Without a verified exact message, the offer keeps its full
+available catalog.
 After explicit acceptance, Dot can
 look up a task identifier with `search_tasks` and read its saved report
 without a second catalog read. Search can return similar identifiers.
@@ -187,7 +192,9 @@ document, use `read_task_document` with the task ID and document key.
 If the key is unclear, use `list_task_documents` for that task first.
 For an operation in `deferredToolIds`,
 call `paperclip_dot_read` once after acceptance with the same `assignmentId`
-to get the full catalog. The read preserves the original permissions.
+to get the full catalog. This includes approvals, skills, progress,
+human input, and separate report or block tools for clients that use the
+two-call completion path. The read preserves the original permissions.
 
 Dot invokes catalogued tools through `paperclip_dot_tool`. Every operation uses
 a UUID request ID. A pending response is reconciled with
