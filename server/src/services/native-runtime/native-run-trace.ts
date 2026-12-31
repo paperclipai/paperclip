@@ -222,6 +222,11 @@ const NOOP_SPAN: SpanHandle = {
   end() {},
 };
 
+const externalTurnTimingKeys = new Set([
+  "sessionAdmissionMs", "initialSnapshotMs", "initialCheckpointMs", "checkpointToInputsMs",
+  "firstTurnInputsMs", "sessionAppendMs", "dispatchAppendMs",
+]);
+
 const SAFE_NATIVE_RUN_SPAN_ATTRIBUTE_KEYS = new Set([
   "adapter",
   "anchor",
@@ -274,18 +279,21 @@ function hashedId(value: string): string {
 }
 
 function safeAttributes(
+  span: string,
   attributes: Record<string, string | number | boolean> | undefined,
 ): Record<string, string | number | boolean> {
   if (!attributes) return {};
   return Object.fromEntries(
     Object.entries(attributes)
-      .filter(
-        ([key, value]) =>
-          SAFE_NATIVE_RUN_SPAN_ATTRIBUTE_KEYS.has(key) &&
+      .filter(([key, value]) => {
+        if (span === "runner.turn.submit" && externalTurnTimingKeys.has(key)) {
+          return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+        }
+        return SAFE_NATIVE_RUN_SPAN_ATTRIBUTE_KEYS.has(key) &&
           (typeof value === "boolean" ||
             (typeof value === "number" && Number.isFinite(value)) ||
-            (typeof value === "string" && value.length <= 120)),
-      )
+            (typeof value === "string" && value.length <= 120));
+      })
       .slice(0, 16),
   );
 }
@@ -441,7 +449,7 @@ export function createNativeRunTrace(input: {
     const endedAtMs = Math.max(startedAtMs, finiteMs(span.endedAtMs));
     const durationMs = endedAtMs - startedAtMs;
     const outcome = span.outcome ?? "ok";
-    const attributes = safeAttributes(span.attributes);
+    const attributes = safeAttributes(span.name, span.attributes);
     return {
       eventType: NATIVE_RUN_SPAN_EVENT_TYPE,
       stream: "system",
@@ -508,7 +516,7 @@ export function createNativeRunTrace(input: {
       // The measurement can arrive before its provider span is recorded; judge now.
       if (pendingRecovery) judgeRestartRecovery();
     }
-    const attributes = safeAttributes(options.attributes);
+    const attributes = safeAttributes(name, options.attributes);
     const parent = parentFor(options.parentName);
     let span: SpanHandle;
     try {
@@ -560,7 +568,7 @@ export function createNativeRunTrace(input: {
     attributes: Record<string, string | number | boolean>,
   ): void => {
     const state = scopeState(scope);
-    const incoming = safeAttributes(attributes);
+    const incoming = safeAttributes(state.name, attributes);
     const retained = Object.fromEntries(
       Object.entries(state.attributes).slice(
         0,

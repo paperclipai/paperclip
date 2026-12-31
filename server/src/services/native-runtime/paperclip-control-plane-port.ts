@@ -109,9 +109,10 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
   #bindingVerificationPromise: Promise<void> | null = null;
   readonly #assertControllerActive?: () => void;
   readonly #assertRunAdmissionActive?: () => void;
+  readonly #initialCheckpointTiming?: { startedAt?: number };
   readonly #onResultCommitted?: () => Promise<void>;
   readonly #onEventPersistence?: (event: PrpEvent, startedAtMs: number, endedAtMs: number) => Promise<void>;
-  readonly #onCommittedEvent?: (event: PrpEvent, cursor: number) => Promise<void>;
+  readonly #onCommittedEvent?: (event: PrpEvent, cursor: number, appendMs: number) => Promise<void>;
   readonly #onDuplicateEvent?: (event: PrpEvent, cursor: number) => Promise<void>;
   readonly #materializeInlineImages?: (text: string) => Promise<string>;
   readonly #nativeRecovery?: { compatibility: NativeControllerCompatibility; owner: NativeRunnerCheckpointOwner };
@@ -156,9 +157,10 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       assertControllerActive?: () => void;
       /** Read-only admission may finish an existing startup solely for restart detachment. */
       assertRunAdmissionActive?: () => void;
+      initialCheckpointTiming?: { startedAt?: number };
       onResultCommitted?: () => Promise<void>;
       onEventPersistence?: (event: PrpEvent, startedAtMs: number, endedAtMs: number) => Promise<void>;
-      onCommittedEvent?: (event: PrpEvent, cursor: number) => Promise<void>;
+      onCommittedEvent?: (event: PrpEvent, cursor: number, appendMs: number) => Promise<void>;
       onDuplicateEvent?: (event: PrpEvent, cursor: number) => Promise<void>;
       materializeInlineImages?: (text: string) => Promise<string>;
       nativeRecovery?: { compatibility: NativeControllerCompatibility; owner: NativeRunnerCheckpointOwner };
@@ -176,6 +178,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     this.#binding = structuredClone(binding);
     this.#onCommittedEvent = options.onCommittedEvent;
     this.#onEventPersistence = options.onEventPersistence;
+    this.#initialCheckpointTiming = options.initialCheckpointTiming;
     this.#onResultCommitted = options.onResultCommitted;
     this.#onDuplicateEvent = options.onDuplicateEvent;
     this.#materializeInlineImages = options.materializeInlineImages;
@@ -360,6 +363,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
 
   async checkpointSession(snapshot: PersistedNativeSession, options?: { signal: AbortSignal }): Promise<void> {
     this.#assertActive(options);
+    if (this.#initialCheckpointTiming) this.#initialCheckpointTiming.startedAt ??= performance.now();
     if (this.#streamingEventsPending > 0) await this.#flushStreamingEvents();
     if (this.#deferredEventObservers.size > 0 || this.#deferredObserverFailure) await this.#settleDeferredObservers(options);
     if ((snapshot.semanticResult || snapshot.terminal) && hasPendingNativeProviderPackAdmission(this.#binding.runId)) {
@@ -680,7 +684,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
         });
       } catch {
       }
-      await this.#onCommittedEvent?.(event, persisted.row.seq);
+      await this.#onCommittedEvent?.(event, persisted.row.seq, persistenceEndedAt - persistenceStartedAt);
       const diagnosticCodes = extractRunPlatformDiagnosticsFromEvent(
         persisted.row.eventType,
         persisted.row.message,
