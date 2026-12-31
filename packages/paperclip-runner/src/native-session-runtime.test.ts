@@ -28,6 +28,7 @@ import {
   NativeSessionCloseUnrecoverableError,
   NativeSessionCleanupQuarantinedError,
   NativeSessionProtocolIntegrityError,
+  NativeSessionTimedOutError,
   nativeRestartContinuationInFlight, nativeRestartInterruptedTurnId,
 } from "./contracts/native-session-backend.js";
 import { PROVIDER_ATTACH_REFUSED, PROVIDER_SIDE_EFFECT_PENDING, PROVIDER_STATE_INCOMPATIBLE } from "./contracts/harness-driver.js";
@@ -6237,7 +6238,7 @@ describe("executeNativeSession recovery", () => {
         keepSessionOpen: true,
         onSession: (current) => retainedSessions.push(current),
       }),
-    ).rejects.toThrow("native session timed out after 20ms");
+    ).rejects.toThrow(new NativeSessionTimedOutError(20));
 
     expect(cancel).toHaveBeenCalledWith({
       reason: "Native session event consumption failed.",

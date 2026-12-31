@@ -145,6 +145,8 @@ export const NativeSessionCloseUnrecoverableError =
   runner.NativeSessionCloseUnrecoverableError;
 export const NativeSessionCleanupQuarantinedError =
   runner.NativeSessionCleanupQuarantinedError;
+export const NativeSessionTimedOutError = runner.NativeSessionTimedOutError;
+export const NATIVE_SESSION_TIMED_OUT_CODE = runner.NATIVE_SESSION_TIMED_OUT_CODE;
 export const NativeSessionProtocolIntegrityError =
   runner.NativeSessionProtocolIntegrityError;
 export const NativeEnvironmentProbeCleanupError = runner.NativeEnvironmentProbeCleanupError;

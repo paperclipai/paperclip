@@ -40,6 +40,7 @@ import {
   NativeSessionCloseUnrecoverableError,
   NativeSessionCleanupQuarantinedError,
   NativeSessionProtocolIntegrityError,
+  NativeSessionTimedOutError,
   isNativeRestartInterruption,
   nativeRestartContinuationInFlight,
   nativeRestartInterruptedTurnId,
@@ -1811,7 +1812,7 @@ async function consumeTurn(
         const checkDeadline = () => {
           const remaining = deadline - Date.now();
           if (remaining <= 0) {
-            reject(new Error(`native session timed out after ${timeoutMs}ms`));
+            reject(new NativeSessionTimedOutError(timeoutMs));
           } else {
             timer = setTimeout(checkDeadline, Math.min(remaining, 2_147_483_647));
           }

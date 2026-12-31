@@ -243,6 +243,21 @@ export class NativeSessionCleanupQuarantinedError extends Error {
   }
 }
 
+export const NATIVE_SESSION_TIMED_OUT_CODE = "native_session_timed_out";
+
+/**
+ * The turn reached the operator timeout (`timeoutSec`). The limit ends the
+ * run. A same-run resume would give the turn the full limit again.
+ */
+export class NativeSessionTimedOutError extends Error {
+  readonly code = NATIVE_SESSION_TIMED_OUT_CODE;
+
+  constructor(timeoutMs: number) {
+    super(`native session timed out after ${timeoutMs}ms`);
+    this.name = "NativeSessionTimedOutError";
+  }
+}
+
 export interface NativeSession {
   identity(): NativeRunIdentity;
   capabilities(): Promise<NativeSessionCapabilities>;
