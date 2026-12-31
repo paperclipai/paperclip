@@ -146,6 +146,8 @@ const DOT_CHAT_OFFER_TOOLS = new Set([
 const DOT_CHAT_OFFER_WITH_SEARCH = new Set([...DOT_CHAT_OFFER_TOOLS, "search_tasks"]);
 const DOT_IDENTIFIER_INSTRUCTIONS =
   " Pass a task identifier as query to search_tasks. Follow nextCursor until an exact identifier match or the end. Use only that match's id as taskId.";
+const DOT_DOCUMENT_INSTRUCTIONS =
+  " For an explicitly requested document lookup, use read_task_document with taskId and key. If the key is unclear, check list_task_documents with that taskId first. Answer from the saved document.";
 const DOT_DEFERRED_TOOL_INSTRUCTIONS =
   "Accept explicitly with paperclip_dot_accept using this assignmentId and a stable requestId. Follow completionInstructions for the reply. " +
   "After acceptance, use the listed read tools through paperclip_dot_tool. Only if you need an operation in deferredToolIds, call paperclip_dot_read once with the same assignmentId to load the full catalog. Do not accept again.";
@@ -172,11 +174,15 @@ function previewDotChatTools(tools: unknown, wake: Record<string, unknown> | und
   const catalog = previewDirectChatTools(tools, canSearch ? DOT_CHAT_OFFER_WITH_SEARCH : DOT_CHAT_OFFER_TOOLS);
   if (!catalog) return;
   const immediate = catalog.tools;
+  const canReadDocument = immediate.some(tool => tool.operationId === "read_task_document"
+    && tool.inputSchema?.properties?.taskId?.type === "string" && tool.inputSchema?.properties?.key?.type === "string")
+    && immediate.some(tool => tool.operationId === "list_task_documents" && tool.inputSchema?.properties?.taskId?.type === "string");
   const isLookup = (tool: { operationId: string }) => DOT_CHAT_LOOKUP_TOOLS.has(tool.operationId);
   return {
     currentMessage: readProjectedDotChatMessage(wake, messageId, projectedText),
     catalog: { ...catalog, tools: [...immediate.filter(isLookup), ...immediate.filter(tool => !isLookup(tool))] },
-    instructions: DOT_DEFERRED_TOOL_INSTRUCTIONS + (canSearch ? DOT_IDENTIFIER_INSTRUCTIONS : ""),
+    instructions: DOT_DEFERRED_TOOL_INSTRUCTIONS + (canSearch ? DOT_IDENTIFIER_INSTRUCTIONS : "")
+      + (canReadDocument ? DOT_DOCUMENT_INSTRUCTIONS : ""),
   };
 }
 
@@ -900,18 +906,7 @@ function createBroker(db: Db) {
         : undefined;
       if (options.compactReply && !compact) throw fail("This shortcut is only available for a current compact direct operator chat.");
       const completion = completionInstructions(toolPrefix, inlineDotReply);
-      return { assignmentId, revision: assignment.revision, status: assignment.status,
-        expiresAt: assignment.expiresAt,
-        ...(dotPreview ? {
-          toolUsageInstructions: dotPreview.instructions,
-          ...(dotPreview.currentMessage ? { currentMessage: dotPreview.currentMessage } : {}),
-          completionInstructions: completion,
-          completionContract: assignment.projection.completionContract,
-          ...dotPreview.catalog,
-        } : {}),
-        ...assignment.projection, ...(grokTools ? { tools: grokTools } : {}), ...toolPreview, ...dotPreview?.catalog,
-        ...(inlineDotReply ? inlineDotInstructions(assignment.projection.instructions) : {}),
-        ...(assignmentInboxAfter !== undefined ? { assignmentInboxAfter } : {}),
+      const requestContext = {
         requestOrigin: fromBotConversation ? (duet ? "duet_conversation" : grok ? "grok_conversation" : "dot_conversation") : "paperclip",
         assignmentInstructions: (fromBotConversation
           ? `This assignment carries a request from your ${duet ? "Claude Duet" : grok ? "Grok Bot" : "Dot"} conversation. Use the current request and its assignment tools to complete it.`
@@ -921,6 +916,22 @@ function createBroker(db: Db) {
             : PAPERCLIP_ASSIGNMENT_INSTRUCTIONS + (ordinaryGrokTask ? ` ${GROK_SINGLE_TASK_COMMENT_INSTRUCTIONS}` : "")) +
           assignmentInboxInstructions,
         ...(directChatReply ? { directChatReply: { sender: "pairing_operator", destination: "same_paperclip_chat" } } : {}),
+      };
+      return { assignmentId, revision: assignment.revision, status: assignment.status,
+        expiresAt: assignment.expiresAt,
+        ...(dotPreview ? {
+          // Keep the verified sender and reply boundary ahead of the message, tool schemas and history.
+          ...requestContext,
+          toolUsageInstructions: dotPreview.instructions,
+          ...(dotPreview.currentMessage ? { currentMessage: dotPreview.currentMessage } : {}),
+          completionInstructions: completion,
+          completionContract: assignment.projection.completionContract,
+          ...dotPreview.catalog,
+        } : {}),
+        ...assignment.projection, ...(grokTools ? { tools: grokTools } : {}), ...toolPreview, ...dotPreview?.catalog,
+        ...(inlineDotReply ? inlineDotInstructions(assignment.projection.instructions) : {}),
+        ...(assignmentInboxAfter !== undefined ? { assignmentInboxAfter } : {}),
+        ...requestContext,
         completionInstructions: completion,
         leaseInstructions: `Renew before expiry using ${toolPrefix}_renew and a stable requestId. Renewal is bounded to 24 hours from admission and cannot revive an expired or fenced run.`,
         ...(grok ? {

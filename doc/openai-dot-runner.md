@@ -171,15 +171,21 @@ acceptance with `paperclip_dot_operation_status` before executing tools.
 Neither a delivered webhook nor an inbox read starts work.
 
 For a low-risk direct text message from the pairing operator, the offered
-`paperclip_dot_read` response puts acceptance and completion instructions
-before the longer assignment context. `currentMessage`, when present, is the
+`paperclip_dot_read` response places the request origin, `directChatReply`
+and reply instructions before the message and tool catalog. This identifies
+the verified sender and the same chat as the reply destination. It does
+not grant access to other tasks or replace required approvals.
+`currentMessage`, when present, is the
 exact message already present in the prepared assignment text. The offer
 lists `search_tasks`, `get_task`, `list_task_documents`, and `read_task_document`
 first when available, followed by its other reply, control, and skill tools.
 After explicit acceptance, Dot can
 look up a task identifier with `search_tasks` and read its saved report
 without a second catalog read. Search can return similar identifiers.
-Use only the exact match's `id` as `taskId`. For an operation in `deferredToolIds`,
+Use only the exact match's `id` as `taskId`. For an explicitly requested
+document, use `read_task_document` with the task ID and document key.
+If the key is unclear, use `list_task_documents` for that task first.
+For an operation in `deferredToolIds`,
 call `paperclip_dot_read` once after acceptance with the same `assignmentId`
 to get the full catalog. The read preserves the original permissions.
 
