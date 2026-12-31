@@ -24,6 +24,7 @@ import {
   companyMemberships,
   companies,
   createDb,
+  heartbeatRunEvents,
   heartbeatRuns,
   issueAttachments,
   issueCommentReactions, issueComments,
@@ -503,6 +504,33 @@ import {
       const foreign = await runFor(other.id, randomUUID());
       expect(await buildNativeSessionHandoff({ ...input, before: { runId: foreign.id } })).toBeNull();
       expect(await buildNativeSessionHandoff({ ...input, before: { runId: randomUUID() } })).toBeNull();
+    });
+    it("combines prior reply sources only for a complete matching prompt wake", async () => {
+      const chat = await create();
+      const prior = await runFor(chat.id, randomUUID(), { conversationSessionGeneration: 0 });
+      const body = "The prior reply is here.";
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: sql`now()`,
+        runnerProfileJson: { sessionCheckpoint: { semanticResult: { summary: body } } },
+      }).where(eq(heartbeatRuns.id, prior.id));
+      await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: prior.id, seq: 1, eventType: "item.completed",
+        payload: { prpEvent: { payload: { kind: "agentMessage", channel: "final", text: body } } },
+      });
+      await db.insert(issueComments).values({ companyId, issueId: chat.id, authorType: "agent", authorAgentId: agentId,
+        createdByRunId: prior.id, body });
+      const currentWake = { id: randomUUID(), body: "What was your previous answer?" };
+      await db.insert(issueComments).values({ companyId, issueId: chat.id, authorType: "user", ...currentWake });
+      const run = await runFor(chat.id, currentWake.id);
+      const input = { db, companyId, issueId: chat.id, agentId, before: { runId: run.id }, throughCommentId: currentWake.id };
+      const packet = await buildNativeSessionHandoff({ ...input, currentWake });
+      expect(packet?.split(body)).toHaveLength(2);
+      expect(packet).not.toContain(prior.id);
+      expect(packet).toContain("run_summary");
+      expect(packet).toContain("agent_reply");
+      for (const wake of [undefined, { ...currentWake, body: "Edited" }]) {
+        const original = await buildNativeSessionHandoff({ ...input, currentWake: wake });
+        expect(original?.split(body)).toHaveLength(4);
+        expect(original).toContain(currentWake.body);
+      }
     });
     it("excludes late work from the prior chat generation without hiding the transcript or current inputs", async () => {
       const userId = randomUUID();

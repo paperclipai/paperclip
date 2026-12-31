@@ -69,6 +69,8 @@ describe("Grok direct chat tool preview", () => {
         `\n\n${notes.paperclipTaskMarkdownAssignment}\n\n`, `\n\n${notes.paperclipGrokChatOfferMarkdown}\n\n`,
       ) },
     });
+    expect(offer?.completionInstructions).toMatch(/replyCall.*checks for corrections/);
+    expect(offer?.completionInstructions).toContain("feedbackReceipt");
     expect(offer?.deferredToolIds).toEqual(["paperclip_block", "paperclip_finish", "report_progress"]);
     expect(offer?.replyReport.arguments).toEqual({
       reportedWorkDisposition: null, summary: "", evidence: [], verification: [],

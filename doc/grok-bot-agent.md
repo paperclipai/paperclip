@@ -248,8 +248,15 @@ A compact direct chat offer includes the conversation context, agent
 instructions, a reply report, and the context and history schemas. When the
 offer advertises `paperclip_grok_accept_and_reply`, Grok can accept and
 answer a self-contained text request from the pairing operator in one
-`paperclip_grok_tool` call. Acceptance, report and finish each keep a
-distinct stable request ID. The wake acknowledgment alone never accepts work.
+`paperclip_grok_tool` call. The call checks for corrections before reporting.
+Follow its feedback instructions instead of making a separate inbox check.
+Acceptance, report and finish each keep a distinct stable request ID.
+The wake acknowledgment alone never accepts work.
+
+For a complete direct wake, the fresh conversation history can show an
+earlier saved answer once. If the same run produced identical full text
+in a final reply or summary, the saved message carries those sources and
+their status under `also`. Distinct messages and corrections stay separate.
 
 For this shortcut, Paperclip replaces its standard task setup and separate
 finish instructions with the combined reply steps. It keeps the agent's own

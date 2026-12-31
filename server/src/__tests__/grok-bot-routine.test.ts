@@ -255,6 +255,10 @@ describe("durable Grok routine qualification", () => {
     expect(list.status).toBe(200);
     const names = list.body.result.tools.map((tool: {name: string}) => tool.name);
     expect(names).toContain("paperclip_grok_ack_wake");
+    const bridge = list.body.result.tools.find((tool: { name: string }) => tool.name === "paperclip_grok_tool");
+    expect(bridge.description).toContain("paperclip_grok_accept_and_reply");
+    expect(bridge.description).not.toContain("Invoke paperclip_finish or paperclip_block before ending the turn");
+    expect(bridge.description).toContain("completionInstructions");
     const inboxTool = list.body.result.tools.find((tool: { name: string }) => tool.name === "paperclip_grok_inbox");
     expect(inboxTool.description).toContain("Continue paging only when a page contains 50 items and nextCursor advances.");
     expect(inboxTool.description).not.toMatch(/drain after every (?:event|routine wake)/i);
@@ -290,7 +294,8 @@ describe("durable Grok routine qualification", () => {
     const read = await invoke("tools/call", { name: "paperclip_grok_read", arguments: { assignmentId: work.id } });
     const assignment = read.body.result.structuredContent.result;
     expect(assignment).toMatchObject({ status: "offered", assignmentId: work.id });
-    expect(assignment.toolUsageInstructions).toContain("For a short self-contained reply, check paperclip_grok_inbox once just before reporting.");
+    expect(assignment.toolUsageInstructions).toMatch(/replyCall.*paperclip_grok_inbox/);
+    expect(assignment.toolUsageInstructions).toContain("check paperclip_grok_inbox once just before reporting");
     expect(assignment.toolUsageInstructions).toContain("Follow the current assignment instructions if an older routine gives different inbox or completion steps.");
     expect(assignment.completionInstructions).toContain("Use one paperclip_grok_finish call");
     const firstPickup = await pickup();
