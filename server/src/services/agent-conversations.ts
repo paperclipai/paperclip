@@ -1,4 +1,6 @@
 import { isContextCompactionRun } from "./context-compaction.js";
+import { chatHistoryConditions, currentChatResetCondition } from "./current-chat-message.js";
+import { canResumeDuetReset } from "../modules/external-agents/index.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { tryPrepareConversationTurnFast } from "./agent-conversation-turn-fastpath.js";
@@ -199,6 +201,7 @@ export async function prepareConversationTurn(
      * `in_progress` conversation issue in the same single-statement CTE round-trip.
      */
     adoptCheckoutForAgentId?: string | null;
+    publications?: ActivityPublication[];
   },
 ): Promise<{
   context: Record<string, unknown>;
@@ -399,7 +402,10 @@ export async function prepareConversationTurn(
       .where(eq(heartbeatRuns.id, run.id));
     return { context: next, reset, conversation: true };
   });
-  if (publication) publishActivity(publication);
+  if (publication) {
+    if (options?.publications) options.publications.push(publication);
+    else publishActivity(publication);
+  }
   return result;
 }
 
@@ -407,6 +413,7 @@ export async function prepareConversationTurn(
 export async function settleConversationTurn(
   db: Db,
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "status" | "contextSnapshot">,
+  publications?: ActivityPublication[],
 ) {
   if (run.status !== "succeeded") return false;
   const context = run.contextSnapshot ?? {};
@@ -554,7 +561,10 @@ export async function settleConversationTurn(
     ).publication;
     return true;
   });
-  if (publication) publishActivity(publication);
+  if (publication) {
+    if (publications) publications.push(publication);
+    else publishActivity(publication);
+  }
   if (onboardingWelcomeCommentId) {
     try {
       await ensureOnboardingWelcomeChoice(db, { id: issueId, companyId: run.companyId }, onboardingWelcomeCommentId);
@@ -601,11 +611,17 @@ export async function conversationReplay(
   if (!isConversation(issue)) return "";
   const [boundary] = issue.conversationBoundaryCommentId
     ? await db
-        .select()
+        .select({ id: issueComments.id, time: sql<string>`${issueComments.createdAt}::text` })
         .from(issueComments)
-        .where(eq(issueComments.id, issue.conversationBoundaryCommentId))
+        .where(and(eq(issueComments.id, issue.conversationBoundaryCommentId),
+          eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId)))
     : [];
+  if (issue.conversationBoundaryCommentId && !boundary) return "";
   const replayCutoffId = throughCommentId ?? wakeCommentId;
+  const boundaryAt = boundary ? sql`${boundary.time}::timestamptz` : undefined;
+  const history = chatHistoryConditions({
+    companyId, issueId, agentId: issue.conversationAgentId, generation: issue.conversationSessionGeneration, boundaryAt,
+  });
   const [wake] = replayCutoffId
     ? await db
         .select()
@@ -625,8 +641,9 @@ export async function conversationReplay(
         eq(issueComments.companyId, companyId),
         eq(issueComments.issueId, issueId),
         isNull(issueComments.deletedAt),
-        boundary
-          ? sql`(${issueComments.createdAt}, ${issueComments.id}) > (select cursor.created_at, cursor.id from issue_comments cursor where cursor.id = ${boundary.id}::uuid)`
+        history?.comment,
+        boundary && boundaryAt
+          ? sql`(${issueComments.createdAt}, ${issueComments.id}) > (${boundaryAt}, ${boundary.id}::uuid)`
           : undefined,
         wake
           ? throughCommentId
@@ -682,7 +699,15 @@ export async function resumeConversationForReset(db: Db, comment: typeof issueCo
     const [issue] = await tx.select().from(issues).where(and(
       eq(issues.id, comment.issueId), eq(issues.companyId, comment.companyId),
     )).for("update");
-    if (!isConversation(issue) || comment.conversationSessionGeneration != null) return;
+    if (!isConversation(issue) || issue.conversationUserId !== comment.authorUserId || comment.conversationSessionGeneration != null) return;
+    const [current] = await tx.select().from(issueComments).where(and(
+      eq(issueComments.id, comment.id), eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
+      eq(issueComments.authorUserId, issue.conversationUserId!), currentChatResetCondition(issue.conversationSessionGeneration),
+      sql`exists (select 1 from ${issueTreeHolds} hold where hold.company_id = ${issueComments.companyId}
+        and hold.root_issue_id = ${issueComments.issueId} and hold.mode = 'pause' and hold.status = 'active'
+        and hold.created_at <= ${issueComments.createdAt})`,
+    )).for("update");
+    if (!current || !await canResumeDuetReset(tx as unknown as Db, issue.conversationAgentId!, current)) return;
     await notifyIssueRecovery(tx, { companyId: issue.companyId, everyTask: true });
     const released = await tx.update(issueTreeHolds).set({
       status: "released", releasedAt: new Date(), updatedAt: new Date(),
@@ -690,7 +715,7 @@ export async function resumeConversationForReset(db: Db, comment: typeof issueCo
       releaseReason: "Resumed by /new", releaseMetadata: { commentId: comment.id, wakeAgents: false },
     }).where(and(eq(issueTreeHolds.companyId, issue.companyId),
       eq(issueTreeHolds.rootIssueId, issue.id), eq(issueTreeHolds.mode, "pause"),
-      eq(issueTreeHolds.status, "active"))).returning();
+      eq(issueTreeHolds.status, "active"), sql`${issueTreeHolds.createdAt} <= (select created_at from issue_comments where id = ${comment.id})`)).returning();
     for (const hold of released) {
       publications.push((await persistActivity(tx as unknown as Db, {
         companyId: issue.companyId, actorType: "user", actorId: comment.authorUserId!,
@@ -825,6 +850,8 @@ export async function deliverConversationComments(
             payload: { issueId: issue.id, commentId: comment.id },
             contextSnapshot: {
               issueId: issue.id,
+              ...(comment.metadata?.duetReset && isConversationReset(comment.body)
+                ? { duetResetBindingId: comment.metadata.duetReset.bindingId } : {}),
               ...(issue.projectId ? { projectId: issue.projectId } : {}),
               taskKey: issue.id,
               commentId: comment.id,

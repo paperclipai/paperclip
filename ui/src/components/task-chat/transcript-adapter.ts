@@ -33,6 +33,7 @@ import type {
 import {
   humanizeToolName,
   isGenericToolName,
+  meaningfulProviderToolSummary,
   toolActivityPresentation,
   toolTaxonomy,
 } from "./tool-taxonomy";
@@ -630,12 +631,6 @@ function providerItemDetail(
   label: string,
 ): string | undefined {
   return item.details.find((detail) => detail.label === label)?.value;
-}
-
-function meaningfulProviderToolSummary(value: string | undefined): boolean {
-  return Boolean(
-    value && !isGenericToolName(value) && !/^tool(?:\s+|_)call\b/i.test(value),
-  );
 }
 
 /**

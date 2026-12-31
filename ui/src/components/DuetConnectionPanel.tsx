@@ -17,7 +17,7 @@ import { Button, buttonVariants } from "./ui/button";
 import { DialogDescription, DialogTitle } from "./ui/dialog";
 import { Input } from "./ui/input";
 
-type Invite = { agentName: string; companyName: string; approvalId: string | null; onClose: () => void };
+type Invite = { agentName: string; companyName: string; approvalId: string | null; prepareInitialCode: boolean; onClose: () => void };
 
 const openDuet = <a href={DUET_URL} target="_blank" rel="noopener noreferrer" className="underline underline-offset-2">Claude Duet</a>;
 const connectors = <a href={CLAUDE_CONNECTORS_URL} target="_blank" rel="noopener noreferrer" className="underline underline-offset-2">Claude Connectors</a>;
@@ -46,7 +46,7 @@ export function DuetConnectionPanel({ companyId, agentId, userId, invite }: {
   const cache = useQueryClient();
   const [pairing, setPairing] = useState<DotPairing | null>(null);
   const [confirmRevoke, setConfirmRevoke] = useState<string | null>(null);
-  const attempted = useRef(false);
+  const [codeRequest, setCodeRequest] = useState<{ replaceBindingId?: string } | null>(invite?.prepareInitialCode ? {} : null);
   const key = ["duet-binding", companyId, agentId, userId];
   const state = useQuery({
     queryKey: key,
@@ -64,13 +64,18 @@ export function DuetConnectionPanel({ companyId, agentId, userId, invite }: {
   const data = state.isFetchedAfterMount && state.isSuccess ? state.data : undefined;
   const binding = data?.binding;
   const ready = !!data && isReady(data);
+  const acceptsCode = !binding || (!binding.connected && binding.status === "pairing");
   const canPair = !!data?.enabled && data.canManageBinding && data.canConfigureConnection && !!data.resourceUrl
-    && data.agentStatus !== "pending_approval" && (!binding || binding.status === "pairing");
+    && data.agentStatus !== "pending_approval" && acceptsCode;
   const refresh = () => cache.invalidateQueries({ queryKey: key });
   const pair = useMutation({
     mutationFn: async (replaceBindingId?: string) => {
       // Never put the code in a query result, mutation result, persistent draft, or chat.
-      setPairing(await duetInvitationsApi.pair(companyId, agentId, replaceBindingId));
+      const result = await duetInvitationsApi.pair(companyId, agentId, replaceBindingId);
+      if (!(Date.parse(result.expiresAt) > Date.now())) {
+        throw new Error("The pairing code already expired. Check your clock and create a new code.");
+      }
+      setPairing(result);
     },
     gcTime: 0,
     onSettled: refresh,
@@ -85,23 +90,25 @@ export function DuetConnectionPanel({ companyId, agentId, userId, invite }: {
     onSettled: refresh,
   });
   const busy = pair.isPending || revoke.isPending;
-  // Only a newly opened invitation auto-generates an initial code. Settings need a click.
   useEffect(() => {
-    if (invite && canPair && !state.isFetching && !busy && !attempted.current) {
-      attempted.current = true;
-      pair.mutate(binding?.id);
+    if (!codeRequest || !data) return;
+    if (!acceptsCode || codeRequest.replaceBindingId !== binding?.id) {
+      setCodeRequest(null);
+      return;
     }
-  }, [invite, canPair, state.isFetching, busy, pair.mutate, binding?.id]);
+    if (!canPair || state.fetchStatus !== "idle" || busy || confirmRevoke === binding?.id) return;
+    setCodeRequest(null);
+    pair.mutate(codeRequest.replaceBindingId);
+  }, [codeRequest, data, binding?.id, acceptsCode, canPair, state.fetchStatus, busy, confirmRevoke, pair.mutate]);
   const currentCode = canPair && pairing && binding?.id === pairing.bindingId ? pairing : null;
   useEffect(() => {
-    if (!currentCode || busy || confirmRevoke === currentCode.bindingId) return;
+    if (!currentCode) return;
     const timer = window.setTimeout(() => {
       setPairing(null);
-      // The server applies the same binding guard if another tab paired in the meantime.
-      pair.mutate(currentCode.bindingId);
+      setCodeRequest({ replaceBindingId: currentCode.bindingId });
     }, Math.max(0, Date.parse(currentCode.expiresAt) - Date.now()));
     return () => window.clearTimeout(timer);
-  }, [currentCode, pair.mutate, busy, confirmRevoke]);
+  }, [currentCode]);
   useEffect(() => {
     if (binding?.connected) setPairing(null);
   }, [binding?.connected]);
@@ -153,10 +160,10 @@ export function DuetConnectionPanel({ companyId, agentId, userId, invite }: {
         <p className="text-xs text-muted-foreground">Missing tools? Check that this connector is enabled in {connectors}, then send the prompt again.</p>
         <p className="text-xs text-muted-foreground">If authorization failed or the account or agent is wrong, stop here. {recovery}</p>
       </> : currentCode ? <DuetPairingFields pairing={currentCode} url={data.resourceUrl} />
-      : canPair && (busy || (invite && !attempted.current)) ? <p role="status">Preparing a one-use code…</p>
+      : canPair && (busy || codeRequest) ? <p role="status">Preparing a one-use code…</p>
       : canPair ? <>
         <p>{binding ? "If you started setup in another tab, continue there. Creating a new code invalidates any previous code." : "Claude Duet is disconnected."}</p>
-        <Button type="button" variant="outline" disabled={busy || state.isFetching}
+        <Button type="button" variant="outline" disabled={busy || state.fetchStatus !== "idle"}
           onClick={() => pair.mutate(binding?.id)}>{binding ? "Create new code" : "Reconnect Claude Duet"}</Button>
       </> : <p role="status">Access ended. {recovery}</p>}
     {!invite && <>

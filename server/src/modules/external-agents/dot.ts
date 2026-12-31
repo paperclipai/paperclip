@@ -38,7 +38,7 @@ import type { heartbeatService } from "../../services/heartbeat.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { and, asc, desc, eq, gt, inArray, isNull, notExists, or, sql } from "drizzle-orm";
 import { z } from "zod";
-import { DOT_AGENT_TOOL_GUIDANCE, GROK_BOT_AGENT_TOOL_GUIDANCE, setAgentAvatarSchema, type SetAgentAvatarInput } from "@paperclipai/shared";
+import { DOT_AGENT_TOOL_GUIDANCE, GROK_BOT_AGENT_TOOL_GUIDANCE, ISSUE_REFERENCE_IDENTIFIER_RE, setAgentAvatarSchema, type SetAgentAvatarInput } from "@paperclipai/shared";
 import { setAgentProfileAvatar } from "../../services/agent-profile-avatar.js";
 import {
   acknowledgeExternalChatFeedback, deferRecordedExternalChatReply, hasUnqueuedExternalChatFeedback, publishDeferredChatFeedback, publishDeferredGrokChatFeedback,
@@ -61,14 +61,14 @@ import { createRunSecretRedactionRegistry } from "../../services/run-secret-reda
 import { McpOAuthError, type McpPrincipal } from "../../services/public-mcp/oauth.js";
 import { HttpError } from "../../errors.js";
 import type { PublicMcpToolExtension } from "../../services/public-mcp/dot-runner.js";
-import { timeGrokPhase, withAgentMcpSpan } from "../../services/public-mcp/agent-mcp-timing.js";
+import { recordAuthorizedAgentMcpRun, timeGrokPhase, withAgentMcpSpan } from "../../services/public-mcp/agent-mcp-timing.js";
 import { boardAuthService } from "../../services/board-auth.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../../services/activity-log.js";
 import { authorizationService } from "../../services/authorization.js";
 import { canConfigureAgentConnection, requestAgentLifecycleRecheckInTransaction } from "../agent-lifecycle/index.js";
 import { issueService } from "../../services/issues.js";
 import { DIRECT_CHAT_INSTRUCTIONS, isDirectOperatorChatMessage, isOperatorChatTurn, readDirectOperatorChatMessage } from "./direct-chat.js";
-import { DIRECT_CHAT_TOOLS, directChatReplyReportSchema, matchesDirectChatReplyContract, previewDirectChatTools } from "./direct-chat-reply.js";
+import { directChatReplyReportSchema, matchesDirectChatReplyContract, previewDirectChatTools } from "./direct-chat-reply.js";
 import { READ_CURRENT_WAKE_COMMENTS_TOOL_NAME } from "../../services/native-runtime/current-wake-comments.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "../../services/native-runtime/native-review-participant.js";
 import { resolveNativeCompletionPolicy } from "../../services/native-runtime/completion-contracts.js";
@@ -126,6 +126,13 @@ const dotActiveAssignmentStatement = preparedStatement((db) =>
     .prepare("dot_active_assignment_for_binding"),
 );
 
+const DOT_PAIRING_INSTRUCTIONS = [
+  "Connect the private Paperclip Dot plugin at /mcp/runner. Enter the one-use code on Paperclip's OAuth authorization page. Verify the company and agent before approving access. Approval completes pairing. Do not use the code again.",
+  "Use paperclip_dot_pair only with an unpaired dedicated agent grant and an unused code.",
+  'After either path, call paperclip_dot_inbox with {"after":0}. Subscribe to paperclip.dot.mailbox_updated with companyId and the bindingId from the inbox. Verify the callback, then read the automatic test challenge from the inbox and confirm it with paperclip_dot_confirm_event.',
+  DOT_AGENT_TOOL_GUIDANCE,
+].join("\n\n");
+
 const DOT_FOLLOW_UP_INSTRUCTIONS =
   "For a short direct chat reply, use the corrections returned by the reply tool. For other follow_up items, read get_task_history through paperclip_dot_tool and incorporate new comments at a safe boundary. A mailbox reference alone does not deliver a comment.";
 
@@ -138,17 +145,17 @@ const DOT_LEGACY_FINISH_INSTRUCTIONS =
 const DOT_COMPLETION_POINTER = "Follow this assignment's completionInstructions.";
 const DOT_CHAT_LOOKUP_TOOLS = new Set(["search_tasks", "get_task", "list_task_documents", "read_task_document"]);
 const DOT_CHAT_OFFER_TOOLS = new Set([
-  ...DIRECT_CHAT_TOOLS, READ_CURRENT_WAKE_COMMENTS_TOOL_NAME, "get_identity", "read_tool_result",
+  "get_task_context", "get_task_history", "get_identity", "read_tool_result", "read_agent_instructions",
   "get_task", "list_task_documents", "read_task_document",
-  "request_human_input", "get_approval", "get_approval_context", "list_approvals",
-  "list_assigned_skills", "read_assigned_skill", "load_skill", "search_skills", "read_agent_instructions",
 ]);
 const DOT_CHAT_OFFER_WITH_SEARCH = new Set([...DOT_CHAT_OFFER_TOOLS, "search_tasks"]);
-const DOT_IDENTIFIER_INSTRUCTIONS =
-  " Pass a task identifier as query to search_tasks. Follow nextCursor until an exact identifier match or the end. Use only that match's id as taskId.";
+const DOT_SEARCH_INSTRUCTIONS =
+  " Use search_tasks when the identifier is unknown or a read needs a UUID. When searching for an exact identifier, pass it as query and follow nextCursor until an exact match or the end. Use only that match's id as taskId.";
+const DOT_DOCUMENT_INSTRUCTIONS =
+  " For an explicitly requested document lookup, use read_task_document with taskId and key. If the key is unclear, check list_task_documents with the task UUID first. Answer from the saved document.";
 const DOT_DEFERRED_TOOL_INSTRUCTIONS =
   "Accept explicitly with paperclip_dot_accept using this assignmentId and a stable requestId. Follow completionInstructions for the reply. " +
-  "After acceptance, use the listed read tools through paperclip_dot_tool. Only if you need an operation in deferredToolIds, call paperclip_dot_read once with the same assignmentId to load the full catalog. Do not accept again.";
+  "After acceptance, use the listed read tools through paperclip_dot_tool. To use a deferred operation, including an approval, assigned skill, or separate finish or block report, call paperclip_dot_read once with the same assignmentId to load its full catalog. Do not accept again.";
 
 function readProjectedDotChatMessage(wake: Record<string, unknown>, messageId: string, projectedText: unknown) {
   const [comment] = Array.isArray(wake.comments) ? wake.comments : [];
@@ -161,22 +168,38 @@ function readProjectedDotChatMessage(wake: Record<string, unknown>, messageId: s
   } catch {}
 }
 
+function acceptsTaskIdentifier(schema: { anyOf?: unknown } | undefined) {
+  return Array.isArray(schema?.anyOf) &&
+    schema.anyOf.some(variant => variant?.type === "string" && variant.pattern === ISSUE_REFERENCE_IDENTIFIER_RE.source);
+}
+
 function previewDotChatTools(tools: unknown, wake: Record<string, unknown> | undefined, messageId: string, projectedText: unknown) {
   if (wake?.fallbackFetchNeeded !== false || wake.truncated !== false || wake.externalChatProvider || wake.recovery ||
     wake.interactionId || wake.dispositionRepair || wake.livenessContinuation ||
     !Array.isArray(wake.commentIds) || wake.commentIds.length !== 1 ||
     wake.commentIds[0] !== messageId || wake.latestCommentId !== messageId) return;
+  const currentMessage = readProjectedDotChatMessage(wake, messageId, projectedText);
+  if (!currentMessage) return;
   if (!Array.isArray(tools) || !tools.every(tool => typeof tool?.operationId === "string" && tool.operationId.trim() &&
     (!DOT_CHAT_OFFER_TOOLS.has(tool.operationId) || tool.inputSchema))) return;
   const canSearch = tools.some(tool => tool.operationId === "search_tasks" && tool.inputSchema?.properties?.query?.type === "string");
   const catalog = previewDirectChatTools(tools, canSearch ? DOT_CHAT_OFFER_WITH_SEARCH : DOT_CHAT_OFFER_TOOLS);
   if (!catalog) return;
   const immediate = catalog.tools;
+  const getTaskId = immediate.find(tool => tool.operationId === "get_task")?.inputSchema?.properties?.taskId;
+  const documentFields = immediate.find(tool => tool.operationId === "read_task_document")?.inputSchema?.properties;
+  const documentByIdentifier = acceptsTaskIdentifier(documentFields?.taskId) && documentFields?.key?.type === "string";
+  const canReadDocument = (documentByIdentifier || documentFields?.taskId?.type === "string") && documentFields?.key?.type === "string"
+    && immediate.some(tool => tool.operationId === "list_task_documents" && tool.inputSchema?.properties?.taskId?.type === "string");
   const isLookup = (tool: { operationId: string }) => DOT_CHAT_LOOKUP_TOOLS.has(tool.operationId);
   return {
-    currentMessage: readProjectedDotChatMessage(wake, messageId, projectedText),
+    currentMessage,
     catalog: { ...catalog, tools: [...immediate.filter(isLookup), ...immediate.filter(tool => !isLookup(tool))] },
-    instructions: DOT_DEFERRED_TOOL_INSTRUCTIONS + (canSearch ? DOT_IDENTIFIER_INSTRUCTIONS : ""),
+    instructions: DOT_DEFERRED_TOOL_INSTRUCTIONS
+      + (acceptsTaskIdentifier(getTaskId) ? " Pass an exact task identifier directly as taskId to get_task." : "")
+      + (documentByIdentifier ? " With a known document key, pass the exact task identifier directly as taskId to read_task_document." : "")
+      + (canSearch ? DOT_SEARCH_INSTRUCTIONS : "")
+      + (canReadDocument ? DOT_DOCUMENT_INSTRUCTIONS : ""),
   };
 }
 
@@ -349,19 +372,29 @@ function boundAgentCondition(b: typeof bindings.$inferSelect) {
     b.providerKind === "claude_duet" ? agentVisibleToUserSql(b.operatorId) : undefined);
 }
 
-function pendingDotOfferId(db: Pick<Db, "select">, b: typeof bindings.$inferSelect) {
-  if (b.providerKind !== "openai_dot" || b.status !== "ready") return sql<null>`null`;
+function assertAssignmentReadDeadline(assignment: typeof assignments.$inferSelect) {
+  const now = new Date();
+  if (assignment.expiresAt <= now || (assignment.status === "offered" && assignment.acceptBy <= now)) {
+    throw fail("Assignment authority expired or was revoked.");
+  }
+}
+
+function pendingDotOfferCondition(db: Pick<Db, "select">, b: typeof bindings.$inferSelect, now: Date) {
   const pendingAccept = db.select({ id: operations.id }).from(operations).where(and(
     eq(operations.companyId, b.companyId), eq(operations.assignmentId, assignments.id),
     inArray(operations.status, ["reserved", "admitted", "unknown"]), sql`${operations.command}->>'action' = 'accept'`,
   ));
-  const now = new Date();
-  const offer = db.select({ id: assignments.id }).from(assignments).where(and(
+  return and(
     eq(assignments.companyId, b.companyId), eq(assignments.agentId, b.agentId),
     eq(assignments.bindingId, b.id), eq(assignments.bindingGeneration, b.generation),
     sql`${assignments.status} = 'offered'`, gt(assignments.acceptBy, now), gt(assignments.expiresAt, now),
     notExists(pendingAccept),
-  ));
+  );
+}
+
+function pendingDotOfferId(db: Pick<Db, "select">, b: typeof bindings.$inferSelect) {
+  if (b.providerKind !== "openai_dot" || b.status !== "ready") return sql<null>`null`;
+  const offer = db.select({ id: assignments.id }).from(assignments).where(pendingDotOfferCondition(db, b, new Date()));
   return sql<string | null>`(${offer})`;
 }
 
@@ -392,6 +425,7 @@ function createBroker(db: Db) {
         ));
         if (!run || !await duetCanReadRun(queryDb, binding, run)) throw fail("This task is no longer available.");
       }
+      recordAuthorizedAgentMcpRun(a.runId);
       return { binding, assignment: a };
     }
     const [snapshot] = await queryDb.select({
@@ -440,6 +474,7 @@ function createBroker(db: Db) {
     }
     if (reconnecting) throw new McpOAuthError("temporarily_unavailable",
       "Paperclip is reconnecting this assignment. Wait for the original operation before continuing.", 409, GROK_RUNNER_RECONNECTING);
+    recordAuthorizedAgentMcpRun(run.id);
     return { binding, assignment: a, issue, run };
   }
 
@@ -566,7 +601,7 @@ function createBroker(db: Db) {
         return created!;
       }));
       return { bindingId: binding.id, pairingCode: code, expiresAt: binding.pairingExpiresAt,
-        instructions: provider === "claude_duet" ? "Enter the one-use code on the Paperclip consent page, then call paperclip_duet_connect in Claude Duet." : provider === "grok_bot" ? "Connect the Grok custom remote MCP plugin at /mcp/runner and enter this one-use code only on the Paperclip authorization page. Configure the webhook-only routine and verify its authenticated challenge before assignments." + "\n\n" + GROK_BOT_AGENT_TOOL_GUIDANCE : "Connect the private Paperclip Dot plugin at /mcp/runner, approve agent access, then call paperclip_dot_pair with this code. Subscribe to paperclip.dot.mailbox_updated for the returned binding. Paperclip sends the event test automatically before work can be assigned." + "\n\n" + DOT_AGENT_TOOL_GUIDANCE };
+        instructions: provider === "claude_duet" ? "Enter the one-use code on the Paperclip consent page, then call paperclip_duet_connect in Claude Duet." : provider === "grok_bot" ? "Connect the Grok custom remote MCP plugin at /mcp/runner and enter this one-use code only on the Paperclip authorization page. Configure the webhook-only routine and verify its authenticated challenge before assignments." + "\n\n" + GROK_BOT_AGENT_TOOL_GUIDANCE : DOT_PAIRING_INSTRUCTIONS };
     },
     async pair(principal: McpPrincipal, code: string) {
       if (principal.grant.purpose !== "agent" || !principal.grant.scopes.includes("paperclip:agent")) throw fail("A dedicated Dot agent grant is required.");
@@ -594,7 +629,7 @@ function createBroker(db: Db) {
           limitations: [b.providerKind === "grok_bot" ? "Model and persistent context managed by Grok Bot" : "Model managed by Dot", "External interruption unconfirmed", "Provider spend unmetered"] };
       }));
     },
-    async bindingForAgent(companyId: string, agentId: string) {
+    async bindingForAgent(companyId: string, agentId: string, pickupViewer?: { operatorId: string; bindingId: string }) {
       const [row] = await dotActiveBindingStatement(db).execute({ companyId, agentId });
       if (!row) return null;
       const { binding: b } = row;
@@ -622,8 +657,30 @@ function createBroker(db: Db) {
       const nowMs = Date.now();
       const expiresAt = activeSubscriptions[0]?.expiresAt.getTime();
       const subscriptionVerified = expiresAt !== undefined && expiresAt > nowMs;
+      const [offered] = pickupViewer?.operatorId === b.operatorId && pickupViewer.bindingId === b.id
+        && b.providerKind === "openai_dot" && b.status === "ready" && b.readyAt && b.grantId && connected && subscriptionVerified
+        && active?.status === "offered"
+        ? await db.select({ assignmentId: assignments.id, runId: assignments.runId,
+          acceptBy: assignments.acceptBy, expiresAt: assignments.expiresAt })
+          .from(assignments)
+          .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, assignments.runId),
+            eq(heartbeatRuns.companyId, assignments.companyId), eq(heartbeatRuns.agentId, assignments.agentId),
+            eq(heartbeatRuns.status, "running"), eq(heartbeatRuns.driverKind, "openai_dot_mcp")))
+          .innerJoin(issues, and(eq(issues.id, heartbeatRuns.nativeIssueId), eq(issues.companyId, b.companyId),
+            eq(issues.conversationAgentId, b.agentId), eq(issues.conversationUserId, b.operatorId)))
+          .innerJoin(mcpOauthGrants, and(eq(mcpOauthGrants.id, b.grantId), isNull(mcpOauthGrants.revokedAt),
+            eq(mcpOauthGrants.purpose, "agent"),
+            eq(mcpOauthGrants.companyId, b.companyId), eq(mcpOauthGrants.agentId, b.agentId),
+            eq(mcpOauthGrants.userId, b.operatorId)))
+          .where(and(eq(assignments.id, active.id), pendingDotOfferCondition(db, b, new Date()))).limit(1)
+        : [];
+      const pickupExpiresInMs = offered && expiresAt !== undefined
+        ? Math.min(offered.acceptBy.getTime(), offered.expiresAt.getTime(), expiresAt) - Date.now() : 0;
       return { id: b.id, companyId: b.companyId, agentId: b.agentId, generation: b.generation, status: b.status, providerKind: b.providerKind, dotUrl: b.dotUrl,
         readyAt: b.readyAt, pairingExpiresAt: b.pairingExpiresAt, challengeExpiresAt: b.challengeExpiresAt, connected, subscriptionVerified,
+        ...(offered && pickupExpiresInMs > 0 ? { pickupOffer: {
+          assignmentId: offered.assignmentId, runId: offered.runId, operatorId: b.operatorId, expiresInMs: pickupExpiresInMs,
+        } } : {}),
         ...(b.providerKind === "openai_dot" && { subscriptionExpiresInMs: subscriptionVerified ? expiresAt - nowMs : null }),
         // Event subscriptions last at most 24 hours. A ready binding keeps its
         // pairing; the Dot only needs to subscribe again.
@@ -809,6 +866,7 @@ function createBroker(db: Db) {
       compactReply?: boolean;
     } = {}) {
       const { binding, assignment, issue, run } = await authorizeAssignment(principal, assignmentId);
+      assertAssignmentReadDeadline(assignment);
       const grok = binding.providerKind === "grok_bot";
       const duet = binding.providerKind === "claude_duet";
       const toolPrefix = duet ? "paperclip_duet" : grok ? "paperclip_grok" : "paperclip_dot";
@@ -821,16 +879,17 @@ function createBroker(db: Db) {
       const inlineDotReply = binding.providerKind === "openai_dot" && directChatReply && isStandardLowRiskAssignment(issue, run);
       const wake = run?.contextSnapshot?.paperclipWake as Record<string, unknown> | undefined;
       const tools = assignment.projection.tools;
+      const mayNeedWakeReader = Boolean(wake?.externalChatProvider) && wake?.fallbackFetchNeeded === true;
+      const visibleTools = Array.isArray(tools) && !mayNeedWakeReader
+        ? tools.filter(tool => tool?.operationId !== READ_CURRENT_WAKE_COMMENTS_TOOL_NAME)
+        : undefined;
       const dotPreview = inlineDotReply && message?.plainText && run?.driverKind === "openai_dot_mcp" &&
         run.contextSnapshot?.source === "issue.comment" && !run.contextSnapshot.executionPolicy
-        ? previewDotChatTools(tools, wake, message.id, assignment.projection.text)
+        ? previewDotChatTools(visibleTools ?? tools, wake, message.id, assignment.projection.text)
         : undefined;
       const canLookUpPostedComments = grok && fromBotConversation && Array.isArray(tools) &&
         ["search_api", "call_api"].every(operationId => tools.some(tool => tool?.operationId === operationId));
-      const mayNeedWakeReader = Boolean(wake?.externalChatProvider) && wake?.fallbackFetchNeeded === true;
-      const grokTools = grok && Array.isArray(tools) && !mayNeedWakeReader
-        ? tools.filter(tool => tool.operationId !== READ_CURRENT_WAKE_COMMENTS_TOOL_NAME)
-        : undefined;
+      const grokTools = grok ? visibleTools : undefined;
       const standardLowRiskGrok = grok && isStandardLowRiskAssignment(issue, run);
       const toolPreview = standardLowRiskGrok && grokTools &&
         (assignment.status === "offered" || (options.compactReply && assignment.status === "accepted")) && directChatReply
@@ -854,6 +913,7 @@ function createBroker(db: Db) {
           return firstItem?.id;
         })
         : undefined;
+      assertAssignmentReadDeadline(assignment);
       const assignmentInboxAfter = firstAssignmentMailboxId === undefined ? undefined : Math.max(0, firstAssignmentMailboxId - 1);
       const assignmentInboxInstructions = assignmentInboxAfter === undefined
         ? ""
@@ -866,18 +926,7 @@ function createBroker(db: Db) {
         : undefined;
       if (options.compactReply && !compact) throw fail("This shortcut is only available for a current compact direct operator chat.");
       const completion = completionInstructions(toolPrefix, inlineDotReply);
-      return { assignmentId, revision: assignment.revision, status: assignment.status,
-        expiresAt: assignment.expiresAt,
-        ...(dotPreview ? {
-          toolUsageInstructions: dotPreview.instructions,
-          ...(dotPreview.currentMessage ? { currentMessage: dotPreview.currentMessage } : {}),
-          completionInstructions: completion,
-          completionContract: assignment.projection.completionContract,
-          ...dotPreview.catalog,
-        } : {}),
-        ...assignment.projection, ...(grokTools ? { tools: grokTools } : {}), ...toolPreview, ...dotPreview?.catalog,
-        ...(inlineDotReply ? inlineDotInstructions(assignment.projection.instructions) : {}),
-        ...(assignmentInboxAfter !== undefined ? { assignmentInboxAfter } : {}),
+      const requestContext = {
         requestOrigin: fromBotConversation ? (duet ? "duet_conversation" : grok ? "grok_conversation" : "dot_conversation") : "paperclip",
         assignmentInstructions: (fromBotConversation
           ? `This assignment carries a request from your ${duet ? "Claude Duet" : grok ? "Grok Bot" : "Dot"} conversation. Use the current request and its assignment tools to complete it.`
@@ -887,6 +936,21 @@ function createBroker(db: Db) {
             : PAPERCLIP_ASSIGNMENT_INSTRUCTIONS + (ordinaryGrokTask ? ` ${GROK_SINGLE_TASK_COMMENT_INSTRUCTIONS}` : "")) +
           assignmentInboxInstructions,
         ...(directChatReply ? { directChatReply: { sender: "pairing_operator", destination: "same_paperclip_chat" } } : {}),
+      };
+      return { assignmentId, revision: assignment.revision, status: assignment.status,
+        expiresAt: assignment.expiresAt,
+        ...(dotPreview ? {
+          ...requestContext,
+          toolUsageInstructions: dotPreview.instructions,
+          currentMessage: dotPreview.currentMessage,
+          completionInstructions: completion,
+          completionContract: assignment.projection.completionContract,
+          ...dotPreview.catalog,
+        } : {}),
+        ...assignment.projection, ...(visibleTools ? { tools: visibleTools } : {}), ...toolPreview, ...dotPreview?.catalog,
+        ...(inlineDotReply ? inlineDotInstructions(assignment.projection.instructions) : {}),
+        ...(assignmentInboxAfter !== undefined ? { assignmentInboxAfter } : {}),
+        ...requestContext,
         completionInstructions: completion,
         leaseInstructions: `Renew before expiry using ${toolPrefix}_renew and a stable requestId. Renewal is bounded to 24 hours from admission and cannot revive an expired or fenced run.`,
         ...(grok ? {

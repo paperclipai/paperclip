@@ -1,8 +1,9 @@
 import { UndoMessageProvider } from "@/components/task-chat/UndoMessage";
 import { MessageThreadProvider, useMessageThreadControl } from "@/components/task-chat/MessageThreadControls";
-import { questionAnswerRunIds, runInputCommentIds } from "@/lib/run-input-comments";
+import { liveRunInputCommentIds, questionAnswerRunIds, runInputCommentIds } from "@/lib/run-input-comments";
 import { isRunUndone, undoableMessageId } from "@/lib/undo-message";
 import { bindTaskViewport } from "@/hooks/task-viewport";
+import { useMobileVisualViewportElement } from "@/hooks/useMobileVisualViewport";
 import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { createUuid } from "@/lib/uuid";
 import { invalidateInteractionRecordViews } from "@/lib/attention-record-views";
@@ -614,6 +615,7 @@ type IssueDetailComment = (IssueComment | OptimisticIssueComment) & {
   queueTargetRunId?: string | null;
   queueReason?: "hold" | "active_run" | "other";
   consumedByRunId?: string | null;
+  deliveryFailed?: boolean;
   consumedQueueIds?: string[];
   steeredIntoRunId?: string | null;
   steeringAcknowledged?: boolean;
@@ -1297,7 +1299,7 @@ type IssueDetailChatTabProps = {
   onPauseWorkRun?: (runId: string, feedback?: "composer") => Promise<void>;
   onStopResponse?: (runId: string) => Promise<void>;
   onStopStartingResponse?: () => Promise<void>;
-  stopResponsePending?: boolean;
+  stoppingResponseRunId?: string;
   pauseWorkPending?: boolean;
   pauseWorkScope?: "leaf" | "subtree";
   runFinalizationActions?: readonly IssueChatRunFinalizationAction[];
@@ -1460,7 +1462,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   onPauseWorkRun,
   onStopResponse,
   onStopStartingResponse,
-  stopResponsePending,
+  stoppingResponseRunId,
   pauseWorkPending,
   pauseWorkScope,
   runFinalizationActions,
@@ -1900,10 +1902,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       });
     }
     for (const run of startedRuns) {
-      if (!run.startedAt || answerRunIds.has(run.id)) continue;
+      if (!run.startedAt) continue;
       const anchorAt = new Date(run.startedAt).toISOString();
-      for (const commentId of [run.contextCommentId, run.contextWakeCommentId]) {
-        if (!commentId) continue;
+      for (const commentId of liveRunInputCommentIds(run, answerRunIds)) {
         const existing = inputPlacementByCommentId.get(commentId);
         const queueIds = existing?.queueIds ?? new Set<string>();
         if (run.wakeupRequestId) queueIds.add(run.wakeupRequestId);
@@ -2175,13 +2176,19 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       string,
       { targetRunId: string; deliveryMode: string | null }
     >();
+    const failedQuestionDeliveryIds = new Set<string>();
     for (const event of resolvedActivity) {
-      if (event.action !== "issue.question_response_delivered") continue;
+      const failed = event.action === "issue.question_response_delivery_failed";
+      if (!failed && event.action !== "issue.question_response_delivered") continue;
       const details = event.details ?? {};
       const interactionId =
         typeof details["interactionId"] === "string"
           ? details["interactionId"]
           : null;
+      if (failed) {
+        if (interactionId) failedQuestionDeliveryIds.add(interactionId);
+        continue;
+      }
       const targetRunId =
         typeof details["targetRunId"] === "string"
           ? details["targetRunId"]
@@ -2251,6 +2258,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               createdAt: resolvedAt,
               updatedAt: resolvedAt,
               consumedByRunId: delivery?.targetRunId ?? null,
+              ...(answeredQuestions && !delivery && failedQuestionDeliveryIds.has(interaction.id)
+                ? { deliveryFailed: true }
+                : {}),
               ...(delivery?.deliveryMode === "steered"
                 ? { steeredIntoRunId: delivery.targetRunId }
                 : {}),
@@ -2964,9 +2974,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             onCancelQueued={onCancelQueued}
             interruptingQueuedRunId={interruptingQueuedRunId}
             stoppingRunId={
-              stopGrokWork.isPending ? stopGrokWork.variables.id : pauseWorkPending
-                ? (pausingWorkRunId ?? interruptibleIssueRun?.id ?? null)
-                : pausingWorkRunId
+              stoppingResponseRunId ??
+              (stopGrokWork.isPending ? stopGrokWork.variables.id : pausingWorkRunId) ??
+              (pauseWorkPending ? interruptibleIssueRun?.id : null)
             }
             onStopRun={
               grokWork || onPauseWorkRun
@@ -3001,7 +3011,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             onUndoDeclineRoutineTemplateOffer={onUndoDeclineRoutineTemplateOffer}
             issueWorkMode={issueWorkMode}
             onWorkModeChange={onWorkModeChange}
-            stopPending={grokWork ? stopGrokWork.isPending : stopResponsePending}
+            stopPending={grokWork ? stopGrokWork.isPending : Boolean(stoppingResponseRunId)}
             onCancelRun={
               grokWork && interruptibleIssueRun
                 ? () => stopGrokWork.mutateAsync(interruptibleIssueRun).then(() => undefined)
@@ -3113,6 +3123,8 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
   const [moreOpen, setMoreOpen] = useState(false);
   const [copied, setCopied] = useState(false);
   const [mobilePropsOpen, setMobilePropsOpen] = useState(false);
+  const [mobileSidePanelElement, setMobileSidePanelElement] = useState<HTMLDivElement | null>(null);
+  useMobileVisualViewportElement(mobileSidePanelElement, isMobile && mobilePropsOpen);
   const [artifactsOpenRequest, setArtifactsOpenRequest] = useState<{
     issueId: string;
     requestId: number;
@@ -4994,14 +5006,22 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
       const stoppedRun = await heartbeatsApi.cancel(runId);
       await waitForStoppedRuns([runId], { initialRuns: [stoppedRun] });
     },
-    onSettled: () => Promise.all(
-      issueCacheRefs.flatMap((ref) => [
+    onSettled: async (_result, error, runId) => {
+      await Promise.all(issueCacheRefs.flatMap((ref) => [
         queryClient.invalidateQueries({ queryKey: queryKeys.issues.detail(ref) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.issues.runs(ref) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.issues.liveRuns(ref) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.issues.activeRun(ref) }),
-      ]),
-    ),
+      ]));
+      if (error) return;
+      // A lagging live read must not retarget Stop or restore pickup after a confirmed stop.
+      for (const ref of issueCacheRefs) {
+        queryClient.setQueryData<ActiveRunForIssue | null>(queryKeys.issues.activeRun(ref), active =>
+          active?.id === runId ? null : undefined);
+        queryClient.setQueryData<LiveRunForIssue[]>(queryKeys.issues.liveRuns(ref), live =>
+          live?.some(run => run.id === runId) ? live.filter(run => run.id !== runId) : undefined);
+      }
+    },
   });
   const pendingCommentSubmissionRef = useRef<Promise<unknown> | null>(null);
   const pendingCommentIssueIdRef = useRef<string | null>(null);
@@ -9188,7 +9208,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
                   onStopStartingResponse={canManageTreeControl
                     ? stopStartingResponse
                     : undefined}
-                  stopResponsePending={stopResponse.isPending}
+                  stoppingResponseRunId={stopResponse.isPending ? stopResponse.variables : undefined}
                   pauseWorkPending={
                     executeTreeControl.isPending &&
                     executeTreeControl.variables?.mode === "pause"
@@ -9318,8 +9338,10 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
           {/* Mobile properties drawer */}
           {!isEmbeddedPanel ? <Sheet open={mobilePropsOpen} onOpenChange={setMobilePropsOpen}>
             <SheetContent
+              ref={setMobileSidePanelElement}
               side="bottom"
               showCloseButton={false}
+              data-mobile={isMobile ? "true" : undefined}
               onCloseAutoFocus={(event) => {
                 if (pendingFocusDecisionOnSheetCloseRef.current) {
                   pendingFocusDecisionOnSheetCloseRef.current = false;
@@ -9327,7 +9349,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
                   executionStageDecisionNoteRef.current?.focus();
                 }
               }}
-              className="mobile-task-side-panel inset-0 h-dvh max-h-dvh w-full max-w-none gap-0 border-0 p-0 pt-(--sz-safe-top) pb-(--sz-safe-bottom)"
+              className="mobile-task-side-panel inset-x-0 top-0 bottom-auto h-(--mobile-chat-viewport-height) max-h-(--mobile-chat-viewport-height) w-full max-w-none gap-0 border-0 p-0 pt-(--sz-safe-top) pb-(--sz-safe-bottom)"
               data-testid="mobile-task-side-panel"
             >
               <SheetHeader className="sr-only">

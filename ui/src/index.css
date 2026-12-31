@@ -499,6 +499,7 @@
   --motion-interaction-celebrate-check: 420ms;
   --motion-interaction-celebrate-burst: 580ms;
   --motion-interaction-celebrate-pulse: 540ms;
+  --motion-interaction-celebrate-settle: 320ms;
   --motion-interaction-celebrate-spark-distance-near: 0.875rem;
   --motion-interaction-celebrate-spark-distance-mid: 1.0625rem;
   --motion-interaction-celebrate-spark-distance-far: 1.125rem;
@@ -1627,10 +1628,17 @@ html[data-fixed-task-viewport] #root {
   );
 }
 
-:where([data-ui-refresh]) .paperclip-app-shell[data-mobile="true"] [data-takeover-scroll-scrub="true"] [data-testid="task-chat-composer-takeover"] {
+:where([data-ui-refresh]) :is(.paperclip-app-shell, .mobile-task-side-panel)[data-mobile="true"] [data-takeover-scroll-scrub="true"] [data-testid="task-chat-composer-takeover"] {
   max-height: min(
     var(--tc-mobile-interaction-card-max-h),
     max(calc(var(--spacing) * 36), calc(var(--tc-takeover-room, 100dvh) - var(--spacing) * 22))
+  );
+}
+
+:where([data-ui-refresh]) :is(.paperclip-app-shell, .mobile-task-side-panel)[data-mobile="true"][data-keyboard-open="true"] [data-takeover-scroll-scrub="true"] [data-testid="task-chat-composer-takeover"] {
+  max-height: min(
+    var(--tc-mobile-interaction-card-max-h),
+    var(--tc-takeover-room, var(--tc-mobile-interaction-card-max-h))
   );
 }
 
@@ -2165,6 +2173,19 @@ html[data-fixed-task-viewport] #root {
 .interaction-celebrate-icon-slot {
   isolation: isolate;
 }
+/* The green badge fades to the quiet receipt check; the check itself stays. */
+.interaction-success-badge {
+  transition: background-color var(--motion-interaction-celebrate-settle) var(--motion-ease-standard);
+}
+.interaction-success-check {
+  transition-property: color, width, height, stroke-width;
+  transition-duration: var(--motion-interaction-celebrate-settle);
+  transition-timing-function: var(--motion-ease-standard);
+}
+@media (prefers-reduced-motion: reduce) {
+  .interaction-success-badge,
+  .interaction-success-check { transition: none; }
+}
 .interaction-celebrate-badge {
   animation: interaction-celebrate-badge-pop var(--motion-interaction-celebrate-check) var(--motion-ease-spring-pop) both;
 }
@@ -2360,7 +2381,15 @@ html[data-fixed-task-viewport] #root {
 .tc-enter-marker { animation: tc-fade-in var(--motion-marker-enter) var(--motion-ease-out) both; }
 .tc-enter-tool { animation: tc-fade-rise var(--motion-tool-enter) var(--motion-ease-out-expo) both; }
 .tc-enter-status { animation: tc-status-in var(--motion-status-enter) var(--motion-ease-out-expo) both; }
-.mobile-task-side-panel { animation-duration: var(--motion-duration-fast); }
+.mobile-task-side-panel {
+  --tc-mobile-interaction-card-max-h: calc(var(--mobile-chat-viewport-height) * 0.5);
+  animation-duration: var(--motion-duration-fast);
+  height: var(--mobile-chat-viewport-height);
+  max-height: var(--mobile-chat-viewport-height);
+}
+.mobile-task-side-panel[data-keyboard-open="true"] {
+  padding-bottom: 0;
+}
 .tc-enter-cot-line { animation: tc-fade-rise var(--motion-duration-fast) var(--motion-ease-standard) both; }
 .tc-notice-chevron { transition-duration: var(--motion-duration-fast); }
 .tc-reveal-diff { animation: tc-fade-in var(--motion-diff-reveal) var(--motion-ease-standard) both; }

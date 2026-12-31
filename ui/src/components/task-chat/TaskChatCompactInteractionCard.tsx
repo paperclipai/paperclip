@@ -48,7 +48,7 @@ import type { MentionOption } from "@/components/MarkdownEditor";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { InteractionSuccessIcon } from "@/components/InteractionSuccessBurst";
-import { useCelebrationTrigger, useInteractionCelebration } from "@/lib/interaction-celebration";
+import { armInteractionCelebration, clearInteractionCelebration, useCelebrationTrigger, useInteractionCelebration } from "@/lib/interaction-celebration";
 import { Textarea } from "@/components/ui/textarea";
 import { Input } from "@/components/ui/input";
 import { describeInteractionAudience } from "@/lib/interaction-audience";
@@ -748,12 +748,9 @@ function ReceiptDisclosure({
     </div>
   );
 
-  const celebrating = useInteractionCelebration(
-    interaction.id,
-    interaction.status === "accepted" || interaction.status === "answered",
-  );
+  const succeeded = interaction.status === "accepted" || interaction.status === "answered";
+  const celebrating = useInteractionCelebration(interaction.id, succeeded);
   if (compact) {
-    const Icon = KIND_COPY[interaction.kind].icon;
     const summary =
       interaction.kind === "ask_user_questions" &&
       interaction.status === "answered"
@@ -776,18 +773,11 @@ function ReceiptDisclosure({
             className="flex w-6 shrink-0 items-center justify-center"
             data-testid="task-chat-interaction-receipt-icon-slot"
           >
-            {celebrating ? (
-              <InteractionSuccessIcon
-                celebrating
-                icon={Icon}
-              />
-            ) : (
-              <Icon
-                aria-hidden
-                className="h-3.5 w-3.5 shrink-0 text-muted-foreground"
-                data-testid="task-chat-interaction-receipt-icon"
-              />
-            )}
+            <InteractionSuccessIcon
+              celebrating={celebrating}
+              icon={succeeded ? Check : KIND_COPY[interaction.kind].icon}
+              className="size-3.5 shrink-0 text-muted-foreground"
+            />
           </span>
           <span>{summary}</span>
           <ChevronRight
@@ -874,6 +864,7 @@ function ConfirmationCard({
       return;
     if (!claimReviseDraftWork(sharedKey, action)) return;
     setActionError(null);
+    if (action === "accept") armInteractionCelebration(interaction.id);
     try {
       if (action === "accept") {
         await onAcceptInteraction?.(interaction);
@@ -884,6 +875,7 @@ function ConfirmationCard({
       if (draftKey) clearDraft(draftKey);
       clearReviseDraft(sharedKey);
     } catch (error) {
+      clearInteractionCelebration(interaction.id);
       setActionError(errorMessage(error));
     } finally {
       releaseReviseDraftWork(sharedKey);
@@ -1177,6 +1169,7 @@ function CheckboxConfirmationCard({
       return;
     setWorking(action);
     setActionError(null);
+    if (action === "accept") armInteractionCelebration(interaction.id);
     try {
       if (action === "accept") {
         await onAcceptInteraction?.(interaction, undefined, [...selected]);
@@ -1186,6 +1179,7 @@ function CheckboxConfirmationCard({
       }
       if (draftKey) clearDraft(draftKey);
     } catch (error) {
+      clearInteractionCelebration(interaction.id);
       setActionError(errorMessage(error));
     } finally {
       setWorking(null);
