@@ -2,7 +2,7 @@ import { budgetServiceInTransaction } from "../../services/budgets.js";
 import { renderAgentChatDirective } from "../../services/agent-conversations.js";
 import { recordMuseHandoff } from "../../services/muse-handoff-timing.js";
 import { publishLiveEvent } from "../../services/live-events.js";
-import { museStopHold, notifyWaitingMuseRuns } from "./muse-dispatch.js";
+import { museDetectorCheckOverdue, museStopHold, notifyWaitingMuseRuns } from "./muse-dispatch.js";
 import { fitsMuseOfferResponse, heldMuseOffer, oversizedMuseOffer, previousMuseOffer, repeatedMuseRead } from "./muse-offer-delivery.js";
 import { pendingMuseTerminalAssignmentCondition, releaseCommittedMuseResult } from "./muse-terminal-settlement.js";
 import { DIRECT_CHAT_INSTRUCTIONS, isDirectOperatorChatMessage } from "./direct-chat.js";
@@ -730,10 +730,15 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
           ? await db.transaction(tx => withExternalAdmissionGuard(tx, b.companyId, b.agentId, () => readStatus(tx, q.clientVersion)))
           : await readStatus(db);
         const backgroundReplyVerified = current.binding.verifiedReplyAt !== null;
-        const setupComplete = backgroundReplyVerified && current.binding.status === "ready" && current.stopId === null
+        const contact = current.binding.receiverContactAt;
+        const detectorContact = !contact ? "missing" : museDetectorCheckOverdue(contact, Date.now()) ? "overdue" : "recent";
+        const otherwiseReady = backgroundReplyVerified && current.binding.status === "ready" && current.stopId === null
           && current.agent.lifecycleState === "ready" && current.agent.status !== "paused" && current.agent.noLifecycleHolds;
         return { companyId:b.companyId, agentId:b.agentId, bindingId:b.id, generation:b.generation,
-          authorizingUserId:b.operatorId, backgroundReplyVerified, setupComplete,
+          authorizingUserId:b.operatorId, backgroundReplyVerified, detectorContact, setupComplete: otherwiseReady && detectorContact === "recent",
+          ...(otherwiseReady && detectorContact === "overdue" ? {
+            instructions: "No recent Muse detector check. New work may wait. Ask the operator to check the existing detector's last run and errors in Muse. Leave queued requests in place. Check status after contact resumes. Do not replay the challenge.",
+          } : {}),
           supportedClientVersions: MUSE_SUPPORTED_CLIENT_VERSIONS,
           idleOperations: q.clientVersion === MUSE_TASK_ACCESS_CLIENT_VERSION
             ? MUSE_TASK_ACCESS_OPERATIONS : MUSE_IDLE_OPERATIONS,

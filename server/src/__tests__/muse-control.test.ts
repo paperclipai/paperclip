@@ -2238,6 +2238,49 @@ describe("personal Muse control plane",()=>{
     await db.update(agents).set({ status: "paused", lifecycleState: "paused", lifecycleHolds: ["manual"] }).where(agent);
     await status().expect(403);
   });
+  it.each(["10", "11"])("reports detector silence and recovery on authenticated v%s status without changing task authority", async clientVersion => {
+    const f = await oauthFixture(true);
+    const [agent] = await db.select().from(agents).where(eq(agents.id, f.agent.id));
+    const app = transport();
+    const query = (body: object) => request(app).post("/api/muse/v1/queries")
+      .set("Authorization", "Bearer " + f.tokens!.access_token).send({ version: 1, ...body }).expect(200);
+    const status = async () => (await query({ query: "identify", clientVersion })).body;
+    const contact = f.binding.receiverContactAt!.getTime();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(contact + 90_000);
+      expect(await canStartNewExternalBotWork(db, agent)).toBe(true);
+      const recent = await status();
+      expect(recent).toMatchObject({ backgroundReplyVerified: true, setupComplete: true });
+      vi.setSystemTime(contact + 90_001);
+      expect(await canStartNewExternalBotWork(db, agent)).toBe(false);
+      const overdue = await status();
+      expect(overdue).toMatchObject({ backgroundReplyVerified: true, setupComplete: false });
+      expect(overdue.detectorContact).toBe("overdue");
+      expect(overdue.instructions).toContain("No recent Muse detector check");
+      expect(overdue.idleOperations).toEqual(recent.idleOperations);
+      expect(recent.detectorContact).toBe("recent");
+      expect(recent).not.toHaveProperty("instructions");
+      vi.setSystemTime(contact + 91_000);
+      expect((await query({ query: "identify" })).body).toMatchObject({ detectorContact: "overdue", setupComplete: false });
+      expect((await query({ query: "task.list" })).body.tasks).toEqual([]);
+      expect(await canStartNewExternalBotWork(db, agent)).toBe(false);
+      await museReceiver(db).signal(f.binding.id, oauthResource);
+      const recovered = await status();
+      expect(recovered).toEqual(recent);
+      expect(await canStartNewExternalBotWork(db, agent)).toBe(true);
+      await db.update(bindings).set({ receiverContactAt: null }).where(eq(bindings.id, f.binding.id));
+      const missing = await status();
+      expect(missing).toMatchObject({ backgroundReplyVerified: true, setupComplete: false, detectorContact: "missing" });
+      expect(missing).not.toHaveProperty("instructions");
+      execFileSync("python3", [
+        fileURLToPath(new URL("./fixtures/muse-client-contract.py", import.meta.url)),
+        fileURLToPath(new URL(`../services/scripts/v${clientVersion}/client.py`, import.meta.url)), "--detector-status",
+      ], { input: JSON.stringify({ statuses: [missing, recent, overdue, recovered],
+        scope: { companyId: f.company.id, companyName: f.company.name, agentId: f.agent.id, agentName: f.agent.name } }),
+        stdio: ["pipe", "pipe", "pipe"], timeout: 10000 });
+    } finally { vi.useRealTimers(); }
+  });
   it.each([false, true])("keeps Muse setup pending across OAuth repair until Stop review clears (unknown effects %s)", async unknownEffects => {
     const oauth = await oauthFixture(true);
     const f = await active(oauth);
@@ -2275,6 +2318,14 @@ describe("personal Muse control plane",()=>{
       for (const version of ["11", "11", undefined]) {
         expect((await identify(tokens.access_token, version).expect(200)).body).toMatchObject({ ...verified, setupComplete: false });
       }
+      await db.update(bindings).set({ receiverContactAt: new Date(Date.now() - 91_000) }).where(eq(bindings.id, pairing.bindingId));
+      const silent = (await identify(tokens.access_token, "11").expect(200)).body;
+      expect(silent).toMatchObject({ ...verified, detectorContact: "overdue", setupComplete: false });
+      expect(silent).not.toHaveProperty("instructions");
+      await museReceiver(db).signal(pairing.bindingId, oauthResource);
+      expect((await identify(tokens.access_token, "11").expect(200)).body)
+        .toMatchObject({ ...verified, detectorContact: "recent", setupComplete: false });
+      expect(await canStartNewExternalBotWork(db, agent)).toBe(false);
       await f.broker.attestStop(f.company.id, f.agent.id, f.operatorId, {
         boundary: state.stop.boundary!, expectedRevision: state.stop.bindingRevision!, workerStopped: true,
       });

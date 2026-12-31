@@ -2329,6 +2329,29 @@ class TaskAccessClient(unittest.TestCase):
             self.assertFalse((self.client.directory / "receiver.json").exists())
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--detector-status"]:
+        proof = json.load(sys.stdin)
+        BINDING, SCOPE = proof["statuses"][0]["bindingId"], proof["scope"]
+        CREDENTIAL_NAME = "custom.paperclip-muse-" + BINDING
+        fixture = ClientContract()
+
+        def check_status():
+            fixture.client.close()
+            for status in proof["statuses"]:
+                stdout = io.StringIO()
+                with (patch.object(sys, "argv", ["client.py", "--binding", BINDING, "status"]),
+                      patch.object(client_module, "http", return_value=copy.deepcopy(status)) as transport,
+                      redirect_stdout(stdout)):
+                    client_module.main()
+                transport.assert_called_once_with(ORIGIN + "/api/muse/v1/queries",
+                    {"version": 1, "query": "identify", "clientVersion": client_module.VERSION}, CREDENTIAL_NAME)
+                result = json.loads(stdout.getvalue())
+                fixture.assertEqual(result["localClientVersion"], client_module.VERSION)
+                fixture.assertEqual({key: result[key] for key in status}, status)
+                fixture.assertEqual(result.get("instructions"), status.get("instructions"))
+
+        case = unittest.FunctionTestCase(check_status, setUp=fixture.setUp, tearDown=fixture.tearDown)
+        sys.exit(0 if unittest.TextTestRunner().run(case).wasSuccessful() else 1)
     if sys.argv[1:] == ["--pickup-recovery"]:
         sequence = json.load(sys.stdin)
         BINDING, SCOPE = sequence["first"]["bindingId"], sequence["scope"]
