@@ -2375,13 +2375,9 @@ export async function finalizeNativeRun(input: {
           resultJson: projectedResult,
           updatedAt: now,
         })
-        .where(eq(heartbeatRuns.id, run.id))
-        .returning();
+        .where(eq(heartbeatRuns.id, run.id));
       const projection = await input.db.transaction(async transaction => {
         const tx = transaction as unknown as Db;
-
-
-
         const [before] = await tx.select({ status: heartbeatRuns.status, runtimeMode: heartbeatRuns.runtimeMode,
           nativePhase: heartbeatRuns.nativePhase, finishedAt: heartbeatRuns.finishedAt })
           .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId)))
@@ -2398,8 +2394,12 @@ export async function finalizeNativeRun(input: {
         if (input.projectRunStatus) await notifyDeliveryWork(tx, DELIVERY_QUEUES.accounting, run.companyId);
         await notifyExecutionRunWork(tx, { companyId: run.companyId, runId: run.id });
         await notifyChatRunMilestones(tx, { companyId: run.companyId, issueId: coordinator.issueId });
-        const [after] = await projectRun(tx);
-        if (after && input.projectRunStatus) await settleNativeTerminalWake(tx, after);
+        if (!input.projectRunStatus) {
+          await projectRun(tx);
+          return null;
+        }
+        const [after] = await projectRun(tx).returning();
+        if (after) await settleNativeTerminalWake(tx, after);
         return after ? { before, after } : null;
       });
       const updatedRun = projection?.after;

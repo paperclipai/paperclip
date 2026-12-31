@@ -1,4 +1,4 @@
-import { sql, type SQL } from "drizzle-orm";
+import { Column, is, sql, type SQL } from "drizzle-orm";
 import { activityLog, agents, heartbeatRuns, issues } from "@paperclipai/db";
 import { sqlPositiveIntLiteral } from "../database-id-filter.js";
 
@@ -48,16 +48,18 @@ function buildMatchedRunsUnionSql(input: {
       select hr2.id as run_id
       from ${heartbeatRuns} hr2
       inner join ${agents} ag2
-        on ag2.id = hr2.agent_id and ag2.company_id = hr2.company_id
-      where hr2.company_id = ${companyId}::uuid${selectedFilter}
+        on ag2.id = hr2.agent_id and coalesce(ag2.company_id, ag2.company_id) = hr2.company_id
+      where coalesce(hr2.company_id, hr2.company_id) = ${companyId}::uuid${selectedFilter}
         and (
           (
             hr2.issue_id = ${issueIdUuidExpr}
             and ${directConversationPredicate}
           )
           or (
-            hr2.issue_id is distinct from ${issueIdUuidExpr}
-            and ${activityConversationPredicate}
+            case
+              when hr2.issue_id is distinct from ${issueIdUuidExpr} then ${activityConversationPredicate}
+              else false
+            end
             and exists (
               select 1
               from ${activityLog} al
@@ -91,7 +93,7 @@ function buildMatchedRunsUnionSql(input: {
         from ${heartbeatRuns} hr2
         where hr2.company_id = ${companyId}::uuid
           and hr2.issue_id = ${issueIdUuidExpr}
-          and hr2.agent_id = any((select agent_ids from company_agents)::uuid[])
+          and coalesce(hr2.agent_id, hr2.agent_id) = any((select agent_ids from company_agents)::uuid[])
           and ${directConversationPredicate}
         order by hr2.created_at desc, hr2.id desc
         limit ${limitLiteral}
@@ -125,16 +127,18 @@ function buildMatchedRunsUnionSql(input: {
       early_activity_runs as (
         select hr2.id as run_id, hr2.created_at
         from ${heartbeatRuns} hr2
-        where hr2.company_id = ${companyId}::uuid
+        where coalesce(hr2.company_id, hr2.company_id) = ${companyId}::uuid
           and hr2.id = any(
             coalesce(
               (select array_agg(distinct rar.run_id) from recent_activity_rows rar where rar.run_id is not null),
               array[]::uuid[]
             )
           )
-          and hr2.agent_id = any((select agent_ids from company_agents)::uuid[])
-          and hr2.issue_id is distinct from ${issueIdUuidExpr}
-          and ${activityConversationPredicate}
+          and coalesce(hr2.agent_id, hr2.agent_id) = any((select agent_ids from company_agents)::uuid[])
+          and case
+            when hr2.issue_id is distinct from ${issueIdUuidExpr} then ${activityConversationPredicate}
+            else false
+          end
         offset 0
       ),
       early_top_runs as (
@@ -226,11 +230,13 @@ function buildMatchedRunsUnionSql(input: {
               select hr2.id as run_id, hr2.created_at
               from ${heartbeatRuns} hr2
               where cardinality(page.new_run_ids) > 0
-                and hr2.company_id = ${companyId}::uuid
+                and coalesce(hr2.company_id, hr2.company_id) = ${companyId}::uuid
                 and hr2.id = any(page.new_run_ids)
-                and hr2.agent_id = any((select agent_ids from company_agents)::uuid[])
-                and hr2.issue_id is distinct from ${issueIdUuidExpr}
-                and ${activityConversationPredicate}
+                and coalesce(hr2.agent_id, hr2.agent_id) = any((select agent_ids from company_agents)::uuid[])
+                and case
+                  when hr2.issue_id is distinct from ${issueIdUuidExpr} then ${activityConversationPredicate}
+                  else false
+                end
               offset 0
             ) pqr
           ) page_qual
@@ -277,7 +283,7 @@ function buildMatchedRunsUnionSql(input: {
               select hr2.id as run_id, hr2.created_at
               from ${heartbeatRuns} hr2
               where exists (select 1 from walk_final wf where not wf.exhausted)
-                and hr2.company_id = ${companyId}::uuid
+                and coalesce(hr2.company_id, hr2.company_id) = ${companyId}::uuid
                 and hr2.id = any(
                   coalesce(
                     (
@@ -297,9 +303,11 @@ function buildMatchedRunsUnionSql(input: {
                     array[]::uuid[]
                   )
                 )
-                and hr2.agent_id = any((select agent_ids from company_agents)::uuid[])
-                and hr2.issue_id is distinct from ${issueIdUuidExpr}
-                and ${activityConversationPredicate}
+                and coalesce(hr2.agent_id, hr2.agent_id) = any((select agent_ids from company_agents)::uuid[])
+                and case
+                  when hr2.issue_id is distinct from ${issueIdUuidExpr} then ${activityConversationPredicate}
+                  else false
+                end
               offset 0
             ) fb_hr
           ) combined_fallback
@@ -311,48 +319,66 @@ function buildMatchedRunsUnionSql(input: {
       limit ${limitLiteral}
     `;
   }
+  // Unbounded issue-runs union (`limitPerIssue === undefined`): outer query
+  // already joins `agents` and orders by `(created_at desc, id desc)`, so keep
+  // each arm strictly issue-scoped (`heartbeat_runs_company_issue_created_idx`
+  // and `activity_log_company_entity_created_idx` -> `heartbeat_runs_pkey`)
+  // without sargable `agent_id` joins that tempt `force_generic_plan` into
+  // scanning an agent's or company's entire `heartbeat_runs` history.
   return sql`
-    select combined_runs.run_id
+    select hr2.id as run_id
+    from ${heartbeatRuns} hr2
+    where hr2.company_id = ${companyId}::uuid
+      and hr2.issue_id = ${issueIdUuidExpr}
+      and ${directConversationPredicate}
+    union
+    select hr2.id as run_id
     from (
-      (
-        select hr2.id as run_id, hr2.created_at
-        from ${heartbeatRuns} hr2
-        where hr2.company_id = ${companyId}::uuid
-          and hr2.issue_id = ${issueIdUuidExpr}
-          and hr2.agent_id in (
-            select ag2.id
-            from ${agents} ag2
-            where ag2.company_id = ${companyId}::uuid
-          )
-          and ${directConversationPredicate}
-        order by hr2.created_at desc, hr2.id desc${limitClause}
-      )
-      union
-      (
-        select hr2.id as run_id, hr2.created_at
-        from (
-          select distinct raw_al.run_id
-          from (
-            select al.run_id
-            from ${activityLog} al
-            where al.company_id = ${companyId}::uuid
-              and al.entity_type = 'issue'
-              and al.entity_id = ${issueIdTextExpr}
-            offset 0
-          ) raw_al
-          where raw_al.run_id is not null
-        ) al_runs
-        inner join ${heartbeatRuns} hr2
-          on hr2.id = al_runs.run_id and hr2.company_id = ${companyId}::uuid
-        inner join ${agents} ag2
-          on ag2.id = hr2.agent_id and ag2.company_id = hr2.company_id
-        where hr2.issue_id is distinct from ${issueIdUuidExpr}
-          and ${activityConversationPredicate}
-        order by hr2.created_at desc, hr2.id desc${limitClause}
-      )
-    ) combined_runs
-    order by combined_runs.created_at desc, combined_runs.run_id desc${limitClause}
+      select distinct raw_al.run_id
+      from (
+        select al.run_id
+        from ${activityLog} al
+        where al.company_id = ${companyId}::uuid
+          and al.entity_type = 'issue'
+          and al.entity_id = ${issueIdTextExpr}
+        offset 0
+      ) raw_al
+      where raw_al.run_id is not null
+    ) al_runs
+    inner join ${heartbeatRuns} hr2
+      on hr2.id = al_runs.run_id
+     and coalesce(hr2.company_id, hr2.company_id) = ${companyId}::uuid
+    where case
+      when hr2.issue_id is distinct from ${issueIdUuidExpr} then ${activityConversationPredicate}
+      else false
+    end
   `;
+}
+
+export function buildLateralHeartbeatRunsPkJoinSource(
+  matchedRunsSubquery: SQL,
+  companyId: string,
+) {
+  return sql`${matchedRunsSubquery}
+    cross join lateral (
+      select *
+      from ${heartbeatRuns} hr_pk
+      where hr_pk.id = matched_runs.run_id
+        and coalesce(hr_pk.company_id, hr_pk.company_id) = ${companyId}::uuid
+      offset 0
+    ) as "heartbeat_runs"`;
+}
+
+export function bindLateralHeartbeatRunColumns<T extends Record<string, unknown>>(columns: T): T {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(columns)) {
+    if (is(value, Column) && value.table === heartbeatRuns) {
+      out[key] = sql`"heartbeat_runs".${sql.identifier(value.name)}`.mapWith(value);
+    } else {
+      out[key] = value;
+    }
+  }
+  return out as T;
 }
 
 export function buildMatchedRunsForIssuesSubquery(input: {

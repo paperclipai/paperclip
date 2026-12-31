@@ -12,7 +12,9 @@ export function excludeSettledIssueRuns(
   liveRuns: LiveRunForIssue[] | undefined,
   history: readonly { runId: string; status: string }[],
 ) {
-  const runs = liveRuns ?? [];
+  const runs = activeRun?.execution?.cause === "duet_stopping"
+    ? (liveRuns ?? []).map(run => run.id === activeRun.id ? { ...run, execution: activeRun.execution } : run)
+    : liveRuns ?? [];
   if (!activeRun && !runs.length) return { activeRun, liveRuns: runs };
   const settled = new Set<string>();
   for (const run of history) {
@@ -40,6 +42,7 @@ export function resolveIssueActiveRun(
   // Prefer the task's current execution identity when its cached run is stale.
   const runId = issue?.executionRunId ?? activeRun?.id;
   if (!runId) return null;
+  if (activeRun?.id === runId && activeRun.execution?.cause === "duet_stopping") return activeRun;
   return liveRuns?.find((run) => run.id === runId)
     ?? (activeRun?.id === runId ? activeRun : null);
 }

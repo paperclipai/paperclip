@@ -1600,6 +1600,7 @@ describe("LiveUpdatesProvider issue invalidation", () => {
     ]);
     const queryClient = {
       getQueryCache: () => ({ findAll: () => [] }),
+      getQueryState: () => undefined,
       invalidateQueries: (input: unknown) => {
         invalidations.push(input);
       },
@@ -2111,8 +2112,8 @@ describe("LiveUpdatesProvider run lifecycle toasts", () => {
     });
   });
 
-  it("suppresses error toasts for routine computer and Runner update waits", () => {
-    for (const errorCode of ["workspace_runtime_updating", "runner_revision_mismatch"]) {
+  it("suppresses error toasts for routine computer, capacity and Runner update waits", () => {
+    for (const errorCode of ["workspace_runtime_updating", "workspace_runtime_capacity_unavailable", "runner_revision_mismatch"]) {
       expect(
         __liveUpdatesTestUtils.buildRunStatusToast(
           {

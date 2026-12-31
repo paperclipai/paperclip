@@ -68,6 +68,38 @@ async function acceptance(f: Awaited<ReturnType<typeof fixture>>, work: typeof d
 }
 
 describe("durable Grok routine qualification", () => {
+  it("reads the current Grok routine and its last exchange in one statement before checking recovery", async () => {
+    const f = await fixture();
+    const single = createDb(databaseUrl, { maxConnections: 1 });
+    const meter = meterDatabaseStatements(single, databaseUrl);
+    const service = grokRoutineService(single);
+    const read = () => service.state(f.company.id, f.agent.id, f.pairing.bindingId);
+    try {
+      expect(await read()).toMatchObject({ verified: false, lastExchange: null });
+      const row = await verification(f);
+      await f.service.send(f.company.id, f.agent.id, row.id);
+      await f.service.acknowledge(f.principal, acknowledgement(row));
+      const before = meter.read();
+      const ready = await read();
+      const after = meter.read();
+      expect(ready).toMatchObject({ verified: true, recoveryNeeded: false,
+        lastExchange: { id: row.id, kind: "verify", status: "acknowledged", acknowledgedAt: expect.any(Date) } });
+      expect(await service.state(randomUUID(), f.agent.id, f.pairing.bindingId)).toBeNull();
+      await db.update(dotAgentBindings).set({ generation: row.bindingGeneration + 1 }).where(eq(dotAgentBindings.id, row.bindingId));
+      expect(await read()).toMatchObject({ verified: false, lastExchange: { id: row.id } });
+      await db.update(dotAgentBindings).set({ generation: row.bindingGeneration }).where(eq(dotAgentBindings.id, row.bindingId));
+      await db.update(mcpOauthGrants).set({ revokedAt: new Date() }).where(eq(mcpOauthGrants.id, f.principal.grant.id));
+      expect(await read()).toMatchObject({ verified: false, lastExchange: { id: row.id } });
+      await db.update(grokBotRoutines).set({ revision: row.routineRevision + 1 }).where(eq(grokBotRoutines.id, row.routineId));
+      expect(await read()).toMatchObject({ verified: false, lastExchange: null });
+      expect(after.waits - before.waits).toBeLessThanOrEqual(2);
+      expect(after.statements - before.statements).toBeLessThanOrEqual(3);
+    } finally {
+      meter.uninstall();
+      await single.$client.end({ timeout: 1 });
+    }
+  });
+
   it("checks routine, dispatch and workspace recovery in one wait and two statements", async () => {
     const f = await fixture();
     const row = await verification(f);
@@ -223,6 +255,10 @@ describe("durable Grok routine qualification", () => {
     expect(list.status).toBe(200);
     const names = list.body.result.tools.map((tool: {name: string}) => tool.name);
     expect(names).toContain("paperclip_grok_ack_wake");
+    const bridge = list.body.result.tools.find((tool: { name: string }) => tool.name === "paperclip_grok_tool");
+    expect(bridge.description).toContain("paperclip_grok_accept_and_reply");
+    expect(bridge.description).not.toContain("Invoke paperclip_finish or paperclip_block before ending the turn");
+    expect(bridge.description).toContain("completionInstructions");
     const inboxTool = list.body.result.tools.find((tool: { name: string }) => tool.name === "paperclip_grok_inbox");
     expect(inboxTool.description).toContain("Continue paging only when a page contains 50 items and nextCursor advances.");
     expect(inboxTool.description).not.toMatch(/drain after every (?:event|routine wake)/i);
@@ -247,6 +283,20 @@ describe("durable Grok routine qualification", () => {
       assignmentId: work.id, kind: "mailbox_updated", sourceEventId: randomUUID() });
     await f.service.send(f.company.id, f.agent.id, wake.id);
     const ack = { correlationId: wake.id, bindingId: wake.bindingId, bindingGeneration: wake.bindingGeneration };
+    const controller = and(eq(nativeRunFinalizations.companyId, f.company.id), eq(nativeRunFinalizations.runId, work.runId));
+    await db.update(nativeRunFinalizations).set({
+      recoveryState: "awaiting_runner_reattach", leaseExpiresAt: new Date(Date.now() - 100),
+      recoveryHistory: [{ disposition: "restart_suspended", at: new Date().toISOString() }],
+    }).where(controller);
+    const retry = await invoke("tools/call", { name: "paperclip_grok_ack_wake", arguments: ack });
+    expect(retry.body.result.isError).toBe(true);
+    expect(retry.body.result).not.toHaveProperty("structuredContent");
+    expect(retry.body.result.content[0].text).toMatch(/retry paperclip_grok_ack_wake.*same arguments/i);
+    const [pending] = await db.select().from(grokBotDispatches).where(eq(grokBotDispatches.id, wake.id));
+    expect(pending).toMatchObject({ status: "accepted", acknowledgedAt: null });
+    await db.update(nativeRunFinalizations).set({
+      recoveryState: null, leaseExpiresAt: new Date(Date.now() + 60_000),
+    }).where(controller);
     const offered = await invoke("tools/call", { name: "paperclip_grok_ack_wake", arguments: ack });
     expect(offered.status).toBe(200);
     expect(offered.body.result.structuredContent).toMatchObject({ outcome: "completed", result: { status: "acknowledged", assignmentId: work.id } });
@@ -258,13 +308,19 @@ describe("durable Grok routine qualification", () => {
     const read = await invoke("tools/call", { name: "paperclip_grok_read", arguments: { assignmentId: work.id } });
     const assignment = read.body.result.structuredContent.result;
     expect(assignment).toMatchObject({ status: "offered", assignmentId: work.id });
-    expect(assignment.toolUsageInstructions).toContain("For a short self-contained reply, check paperclip_grok_inbox once just before reporting.");
+    expect(assignment.toolUsageInstructions).toMatch(/replyCall.*paperclip_grok_inbox/);
+    expect(assignment.toolUsageInstructions).toContain("check paperclip_grok_inbox once just before reporting");
     expect(assignment.toolUsageInstructions).toContain("Follow the current assignment instructions if an older routine gives different inbox or completion steps.");
     expect(assignment.completionInstructions).toContain("Use one paperclip_grok_finish call");
     const firstPickup = await pickup();
     const repeatedPickup = await pickup();
     expect(firstPickup.assignment).toEqual(assignment);
     expect(repeatedPickup).toMatchObject({ status: "acknowledged", assignmentId: work.id });
+    await db.update(dotRunnerAssignments).set({ acceptBy: new Date(0) }).where(eq(dotRunnerAssignments.id, work.id));
+    const expired = await pickup();
+    expect(expired).toMatchObject({ status: "acknowledged", correlationId: wake.id, offerAvailable: false });
+    expect(expired).not.toHaveProperty("assignment");
+    expect(expired).not.toHaveProperty("assignmentId");
     await db.update(dotRunnerAssignments).set({ status: "accepted", acceptedAt: new Date() }).where(eq(dotRunnerAssignments.id, work.id));
     const late = await pickup();
     expect(late.offerAvailable).toBe(false);
@@ -385,21 +441,63 @@ describe("durable Grok routine qualification", () => {
     await expect(verification(f)).rejects.toThrow("outstanding delivery");
   });
 
-  it("claims a work wake even when the dispatch pool has only one connection", async () => {
+  it("bounds serial authority reads through Grok handoff on one connection", async () => {
     const f = await fixture();
     const { work } = await f.admitWork("offered");
-    const wake = await f.service.reserve({ companyId: f.company.id, agentId: f.agent.id,
-      bindingId: f.pairing.bindingId, assignmentId: work.id, kind: "mailbox_updated", sourceEventId: randomUUID() });
-    const url = resolveExternalTestDatabaseUrl("PAPERCLIP_GROK_ROUTINE_TEST_DATABASE_URL") ?? temporary!.connectionString;
-    const single = createDb(url, { maxConnections: 1 });
+    const single = createDb(databaseUrl, { maxConnections: 1 });
+    const meter = meterDatabaseStatements(single, databaseUrl);
     f.delivery.mockClear();
+    const handoffs: ReturnType<typeof meter.read>[] = [];
+    let statusAtHandoff: string | undefined;
+    f.delivery.mockImplementationOnce(async () => {
+      handoffs.push(meter.read());
+      const [claimed] = await db.select({ status: grokBotDispatches.status }).from(grokBotDispatches)
+        .where(eq(grokBotDispatches.assignmentId, work.id));
+      statusAtHandoff = claimed?.status;
+      return { delivery: "accepted", httpStatus: 200 };
+    });
     try {
-      await grokRoutineService(single, f.delivery).send(f.company.id, f.agent.id, wake.id);
+      const service = grokRoutineService(single, f.delivery);
+      const before = meter.read();
+      const wake = await service.reserve({ companyId: f.company.id, agentId: f.agent.id,
+        bindingId: f.pairing.bindingId, assignmentId: work.id, kind: "mailbox_updated", sourceEventId: randomUUID() });
+      const prepared = meter.read();
+      await service.send(f.company.id, f.agent.id, wake.id);
+      await service.send(f.company.id, f.agent.id, wake.id);
       expect(f.delivery).toHaveBeenCalledExactlyOnceWith(expect.anything(), wake.payload);
+      expect(statusAtHandoff).toBe("sending");
+      const [saved] = await db.select().from(grokBotDispatches).where(eq(grokBotDispatches.id, wake.id));
+      expect(saved?.status).toBe("accepted");
+      expect(prepared.waits - before.waits).toBeLessThanOrEqual(11);
+      expect(prepared.statements - before.statements).toBeLessThanOrEqual(12);
+      expect(handoffs[0]!.waits - prepared.waits).toBeLessThanOrEqual(34);
+      expect(handoffs[0]!.statements - prepared.statements).toBeLessThanOrEqual(38);
     } finally {
+      meter.uninstall();
       await single.$client.end({ timeout: 1 });
     }
   }, 10000);
+
+  it("rechecks provider and company access before claiming a prepared Grok wake", async () => {
+    const f = await fixture();
+    const wake = await verification(f);
+    const send = () => f.service.send(f.company.id, f.agent.id, wake.id);
+    const settings = instanceSettingsService(db);
+    try {
+      await settings.updateExperimental({ enableGrokBot: false });
+      await expect(send()).rejects.toMatchObject({ code: "access_denied" });
+    } finally {
+      await settings.updateExperimental({ enableGrokBot: true });
+    }
+    await db.update(companies).set({ status: "paused" }).where(eq(companies.id, f.company.id));
+    await expect(send()).rejects.toMatchObject({ code: "access_denied" });
+    expect(f.delivery).not.toHaveBeenCalled();
+    const [pending] = await db.select().from(grokBotDispatches).where(eq(grokBotDispatches.id, wake.id));
+    expect(pending).toMatchObject({ status: "prepared", sentAt: null });
+    await db.update(companies).set({ status: "active" }).where(eq(companies.id, f.company.id));
+    await send();
+    expect(f.delivery).toHaveBeenCalledExactlyOnceWith(expect.anything(), wake.payload);
+  });
 
   it("lets an unrelated Bot acknowledge work while another company's webhook is stalled", async () => {
     const slow = await fixture(), healthy = await fixture();

@@ -79,7 +79,7 @@ export const runnerApiReference: Record<string, { section: string; description?:
   },
   "GET /api/companies/{}/issues": {
     "section": "Issues (Tasks)",
-    "description": "List issues, sorted by priority. Filters: `?status=`, `?assigneeAgentId=`, `?assigneeUserId=`, `?projectId=`, `?labelId=`, `?channel=`, `?kvLabel=`, `?q=` (full-text search across title, identifier, description, comments)"
+    "description": "List issues, sorted by priority. Filters: `?status=`, `?assigneeAgentId=`, `?assigneeUserId=`, `?projectId=`, `?labelId=`, `?channel=`, `?kvLabel=`, `?q=` (full-text search across title, identifier, description, comments). Each of `ids` and `parentIds` takes 1–100 comma-separated UUIDs with view=index or view=rows without attention. Resolve display keys first with `GET /api/issues/{id}` (key in pathParams.id, view=core). Check the company and use `data.id` for each key."
   },
   "GET /api/companies/{}/issues/count": {
     "section": "Issues (Tasks)",

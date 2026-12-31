@@ -6789,7 +6789,7 @@ export function IssueChatThread({
                     />
                   ))
                 )}
-                {isRunning && <DuetRunPickup liveRuns={displayLiveRuns} agentMap={agentMap} />}
+                {isRunning && <DuetRunPickup liveRuns={displayLiveRuns} agentMap={agentMap} stoppingRunId={stoppingRunId} />}
                 {!isRunning && !startupBlocked && issueAssigneeAgentId && (runnerPreparing || retryPreparing) ? (
                   <TaskChatRunnerTurn items={[]} status="queued" startedAtMs={null}
                     agent={agentMap?.get(issueAssigneeAgentId)}

@@ -14,7 +14,7 @@ const meta = {
   component: RecordsStorybookHost,
   parameters: {
     layout: "fullscreen",
-    initialEntries: [`/PAP/records/item/${AUTONOMOUS_COMPANY_POST_RECORD_ID}`],
+    initialEntries: [`/PAP/databases/item/${AUTONOMOUS_COMPANY_POST_RECORD_ID}`],
     paperclip: {
       capabilities: ["records/record-documents-and-tasks", "records/schema-and-relations"],
       status: "current",
@@ -52,7 +52,7 @@ export const FullPageRecordDetail: Story = {
 export const SlideOverDetailDrawerOverTable: Story = {
   parameters: {
     initialEntries: [
-      `/PAP/records/aeo/blog-posts?record=${AUTONOMOUS_COMPANY_POST_RECORD_ID}`,
+      `/PAP/databases/aeo/blog-posts?record=${AUTONOMOUS_COMPANY_POST_RECORD_ID}`,
     ],
   },
   play: async ({ canvasElement }) => {
@@ -72,7 +72,7 @@ export const SlideOverDetailDrawerOverTable: Story = {
 export const CampaignDrawerWithRelationTables: Story = {
   parameters: {
     initialEntries: [
-      `/PAP/records/marketing/campaigns?record=${GOOGLE_ANTIGRAVITY_CAMPAIGN_RECORD_ID}`,
+      `/PAP/databases/marketing/campaigns?record=${GOOGLE_ANTIGRAVITY_CAMPAIGN_RECORD_ID}`,
     ],
     recordsFixture: {
       seedMarketingCampaign: true,

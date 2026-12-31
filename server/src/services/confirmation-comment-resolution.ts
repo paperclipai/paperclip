@@ -1,4 +1,4 @@
-import { and, desc, eq, isNull } from "drizzle-orm";
+import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import { companies, heartbeatRuns, issueComments, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import {
   normalizeIssueThreadInteractionResolverPolicy, resolveConfirmationFromCommentSchema,
@@ -9,6 +9,7 @@ import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { persistActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { assertIssueThreadInteractionResolverAudience } from "./issue-thread-interaction-resolution.js";
 import { issueThreadInteractionService } from "./issue-thread-interactions.js";
+import { chatSessionSourceCondition } from "./current-chat-message.js";
 
 type ResolutionActor = Parameters<ReturnType<typeof issueThreadInteractionService>["acceptInteraction"]>[3];
 
@@ -78,9 +79,14 @@ export async function resolveConfirmationFromComment(db: Db, args: {
         throw conflict("Conversation session changed");
       }
       if (issue.conversationBoundaryCommentId) {
-        const [boundary] = await tx.select().from(issueComments).where(and(
+        const [boundary] = await tx.select({ createdAt: issueComments.createdAt }).from(issueComments).where(and(
           eq(issueComments.id, issue.conversationBoundaryCommentId), eq(issueComments.companyId, args.companyId),
           eq(issueComments.issueId, issue.id),
+          card.sourceRunId ? chatSessionSourceCondition({
+            companyId: args.companyId, issueId: issue.id, agentId: issue.conversationAgentId,
+            generation: issue.conversationSessionGeneration, boundaryAt: issueComments.createdAt,
+            runId: sql`${card.sourceRunId}::uuid`,
+          }) : undefined,
         ));
         if (!boundary || card.createdAt <= boundary.createdAt || comment.createdAt <= boundary.createdAt) {
           throw conflict("A new conversation cannot answer a previous session's confirmation");

@@ -272,6 +272,12 @@ export interface RecordsFixtureSeedOptions {
   seedInlineMediaOnAutonomousPost?: boolean;
   /** Seed Marketing Campaigns + Waves/Assets/Deliverables/Publications databases for multi-relation table previews. */
   seedMarketingCampaign?: boolean;
+  /** Folder prefixes to mark as restricted (`accessMode: "restricted"`) in folder list responses. */
+  privateFolderPrefixes?: string[];
+  /** Additional lightweight databases to seed in the databases index (e.g. for multi-group table previews). */
+  extraDatabases?: Array<
+    Partial<RecordDatabase> & Pick<RecordDatabase, "id" | "path" | "name">
+  >;
 }
 
 interface CanonicalRelationEdge {
@@ -2250,6 +2256,33 @@ function buildInitialStore(options: RecordsFixtureSeedOptions) {
     }
   }
 
+  if (options.extraDatabases?.length) {
+    for (const extra of options.extraDatabases) {
+      extraDatabases.push({
+        database: {
+          companyId: RECORDS_STORYBOOK_COMPANY_ID,
+          singularName: "record",
+          description: null,
+          icon: null,
+          instructions: null,
+          useTitleInNaturalKey: false,
+          naturalKeyColumnIds: [],
+          accessMode: "company_open",
+          schemaVersion: 1,
+          createdByUserId: "user-board",
+          createdByAgentId: null,
+          archivedAt: null,
+          createdAt: "2026-12-01T10:00:00.000Z",
+          updatedAt: BASE_TIMESTAMP,
+          ...extra,
+        },
+        columns: [],
+        views: [],
+        permissions: [],
+      });
+    }
+  }
+
   const allDatabases = [...databases, ...extraDatabases];
   const allRawRecords = [...rawRecords, ...extraRecords];
   const dbById = new Map(allDatabases.map((entry) => [entry.database.id, entry.database]));
@@ -2320,7 +2353,7 @@ function buildInitialStore(options: RecordsFixtureSeedOptions) {
 
 /**
  * Shared route host rendering the real production Record Databases pages
- * across both company-prefixed (`/PAP/records/*`) and unprefixed (`/records/*`) routes.
+ * across both company-prefixed (`/PAP/databases/*`) and unprefixed (`/databases/*`) routes.
  */
 export function RecordsStorybookHost() {
   const databasesEl = createElement(RecordDatabases);
@@ -2336,10 +2369,16 @@ export function RecordsStorybookHost() {
       createElement(
         Route,
         { path: "/:companyPrefix" },
+        createElement(Route, { path: "databases", element: databasesEl }),
+        createElement(Route, { path: "databases/item/:recordId", element: detailEl }),
+        createElement(Route, { path: "databases/*", element: pathRouteEl }),
         createElement(Route, { path: "records", element: databasesEl }),
         createElement(Route, { path: "records/item/:recordId", element: detailEl }),
         createElement(Route, { path: "records/*", element: pathRouteEl }),
       ),
+      createElement(Route, { path: "/databases", element: databasesEl }),
+      createElement(Route, { path: "/databases/item/:recordId", element: detailEl }),
+      createElement(Route, { path: "/databases/*", element: pathRouteEl }),
       createElement(Route, { path: "/records", element: databasesEl }),
       createElement(Route, { path: "/records/item/:recordId", element: detailEl }),
       createElement(Route, { path: "/records/*", element: pathRouteEl }),
@@ -2476,12 +2515,13 @@ export function installRecordsStorybookFixtures(
     const activeColumns = entry.columns.filter((col) => col.archivedAt == null);
     const defaultView =
       entry.views.find((v) => v.isDefault) ?? entry.views[0] ?? null;
+    const activeRecordCount = countActiveRecords(entry.database.id);
     return {
       ...entry.database,
       columns: activeColumns,
       views: entry.views,
       defaultViewId: defaultView?.id ?? null,
-      recordCount: countActiveRecords(entry.database.id),
+      recordCount: activeRecordCount > 0 ? activeRecordCount : (entry.database.recordCount ?? 0),
       columnCount: activeColumns.length,
       effectivePermissions: computeEffectivePermissions(entry),
     };
@@ -3133,9 +3173,27 @@ export function installRecordsStorybookFixtures(
         const filtered = prefix
           ? allSummaries.filter((db) => matchesRecordDatabasePrefix(db.path, prefix))
           : allSummaries;
+        const privateFolderSet = new Set(
+          (options.privateFolderPrefixes ?? []).map((p) =>
+            p.trim().toLowerCase().replace(/^\/+|\/+$/g, ""),
+          ),
+        );
+        const annotateFolderAccess = (
+          nodes: ReturnType<typeof deriveRecordDatabaseFolders>,
+          inheritedRestricted = false,
+        ): ReturnType<typeof deriveRecordDatabaseFolders> =>
+          nodes.map((node) => {
+            const isRestricted =
+              inheritedRestricted || privateFolderSet.has(node.path.toLowerCase());
+            return {
+              ...node,
+              ...(isRestricted ? { accessMode: "restricted" as const } : {}),
+              children: annotateFolderAccess(node.children, isRestricted),
+            };
+          });
         return {
           databases: filtered,
-          folders: deriveRecordDatabaseFolders(allSummaries),
+          folders: annotateFolderAccess(deriveRecordDatabaseFolders(allSummaries)),
         };
       },
     },
