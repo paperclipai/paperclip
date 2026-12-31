@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AGENT_SETUP_PROGRESS_LIMITS } from "@paperclipai/shared";
 import type {
@@ -66,10 +66,10 @@ export function useAgentSetupProgress({
   enabled?: boolean;
   /**
    * Retain a completed (`status === "done"`) checklist across step returns and reloads until the
-   * caller saves/consumes its delivered credentials (for example, an unconfigured draft whose
-   * desktop agent finished while the user was on another tab).
+   * caller saves/consumes its delivered credentials (for example, an unconfigured draft or pending
+   * reconnect whose desktop agent finished while the user was on another tab).
    */
-  keepFinishedResult?: boolean;
+  keepFinishedResult?: boolean | ((progress: AgentSetupProgress) => boolean);
   client?: AgentSetupProgressClient;
   /** The signed-in account; stories and tests pass it, the app reads the session. */
   accountId?: string;
@@ -139,7 +139,19 @@ export function useAgentSetupProgress({
     void handoffQuery.refetch();
   };
 
-  const retainCompletedResult = keepFinishedResult && progress?.status === "done";
+  const shouldKeepFinished =
+    typeof keepFinishedResult === "function"
+      ? Boolean(progress && keepFinishedResult(progress))
+      : keepFinishedResult;
+  const retainCompletedResult = shouldKeepFinished && progress?.status === "done";
+
+  const consume = useCallback(() => {
+    storeAgentSetupHandoff(storageKey, null);
+    queryClient.removeQueries({ queryKey: handoffKey, exact: true });
+    if (progressId) {
+      queryClient.removeQueries({ queryKey: queryKeys.agentSetupProgress(progressId), exact: true });
+    }
+  }, [handoffKey, progressId, queryClient, storageKey]);
 
   // A finished checklist takes no more updates, so it is never handed to another attempt unless the
   // page still needs to consume its delivered result on an unconfigured draft.
@@ -170,6 +182,7 @@ export function useAgentSetupProgress({
     refreshError: query.error && progress ? describeError(query.error).body : null,
     retryRefresh: () => { void query.refetch(); },
     renew,
+    consume,
   };
 }
 

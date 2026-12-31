@@ -38,7 +38,7 @@ export function DiscordSetup() {
   const [params, setParams] = useSearchParams();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const { selectedCompanyId } = useCompany();
+  const { selectedCompanyId, selectedCompany } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
   const { pushToast } = useToast();
 
@@ -56,6 +56,7 @@ export function DiscordSetup() {
   const [identityReady, setIdentityReady] = useState(false);
   const [channelsVisited, setChannelsVisited] = useState(false);
   const [agentSetupActive, setAgentSetupActive] = useState(false);
+  const [credentialsSubmittedNonce, setCredentialsSubmittedNonce] = useState(0);
 
   useEffect(() => {
     setBreadcrumbs([
@@ -196,6 +197,7 @@ export function DiscordSetup() {
     onSuccess: (next) => {
       setSetupError(null);
       setBotToken("");
+      setCredentialsSubmittedNonce((count) => count + 1);
       syncEndpointSnapshot(next);
       setViewedStep(null);
     },
@@ -388,6 +390,7 @@ export function DiscordSetup() {
       {step === 1 && endpoint && (
         <DiscordCredentialsStep
           endpoint={endpoint}
+          companyPrefix={selectedCompany?.issuePrefix ?? null}
           agentName={agentName}
           repairing={repairing}
           applicationId={applicationId}
@@ -395,6 +398,7 @@ export function DiscordSetup() {
           guildId={guildId}
           setupError={setupError}
           submitting={setupAction.isPending}
+          submittedNonce={credentialsSubmittedNonce}
           onAgentProgressActiveChange={setAgentSetupActive}
           onAgentProgressFinished={() => {
             if (activeEndpointId) void resumeQuery.refetch();

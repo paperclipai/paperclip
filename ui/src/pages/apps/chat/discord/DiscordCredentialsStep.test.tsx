@@ -71,10 +71,10 @@ function makeHandoff(
 describe("buildDiscordBotAgentSetupPrompt", () => {
   it("includes instance URL, resume URL, least-privilege permissions, Message Content Intent, and anti-CAPTCHA/secret rules", () => {
     const prompt = buildDiscordBotAgentSetupPrompt({
-      instanceUrl: "http://127.0.0.1:3100",
-      resumeUrl:
-        "http://127.0.0.1:3100/DIS/apps/chat/connect?provider=discord&purpose=chat&resume=ep-discord-1",
-      agentName: "Maya",
+      instanceUrl: "http://127.0.0.1:3100/ignored-path?evil=inject#fragment",
+      companyPrefix: "DIS",
+      endpointId: "ep-discord-1",
+      agentName: "Maya\n\"Injected\" `cmd`",
       guildId: "987654321098765432",
     });
 
@@ -82,7 +82,9 @@ describe("buildDiscordBotAgentSetupPrompt", () => {
     expect(prompt).toContain(
       "Paperclip Discord setup URL: http://127.0.0.1:3100/DIS/apps/chat/connect?provider=discord&purpose=chat&resume=ep-discord-1",
     );
-    expect(prompt).toContain('Paperclip agent "Maya"');
+    expect(prompt).not.toContain("evil=inject");
+    expect(prompt).not.toContain("#fragment");
+    expect(prompt).toContain('Paperclip agent "Maya Injected cmd"');
     expect(prompt).toContain("Target Discord Server ID: 987654321098765432");
     expect(prompt).toContain("Message Content Intent");
     expect(prompt).toContain(`permissions=${DISCORD_BOT_PERMISSIONS}&scope=bot`);
@@ -201,6 +203,7 @@ describe("DiscordCredentialsStep", () => {
         <TooltipProvider>
           <DiscordCredentialsStep
             endpoint={endpoint}
+            companyPrefix="DIS"
             agentName="Maya"
             repairing={repairing}
             applicationId={applicationId}
@@ -209,7 +212,6 @@ describe("DiscordCredentialsStep", () => {
             setupError={setupError}
             submitting={false}
             instanceUrl="http://127.0.0.1:3100"
-            resumeUrl="http://127.0.0.1:3100/DIS/apps/chat/connect?provider=discord&purpose=chat&resume=ep-discord-1"
             progressClient={progressClient}
             progressAccountId="local-board"
             onAgentProgressActiveChange={onAgentProgressActiveChange}
@@ -415,6 +417,62 @@ describe("DiscordCredentialsStep", () => {
       connectButton!.click();
     });
     expect(onSubmit).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves unread replacement credentials when returning to a reconnect after the desktop agent finishes", async () => {
+    const replacementToken = [
+      "syntheticReplacementPart1",
+      "part2x",
+      "syntheticReplacementSignature12345",
+    ].join(".");
+    const reconnectingEndpoint = makeEndpoint({
+      status: "attention",
+      botExternalId: "123456789012345678",
+      providerAccountId: "987654321098765432",
+      updatedAt: "2026-12-30T00:01:00.000Z",
+      setup: { step: "complete", botTokenConfigured: true },
+    });
+    const completedProgress: AgentSetupProgress = {
+      ...makeHandoff().progress,
+      status: "done",
+      hasDiscordBot: true,
+      updatedAt: "2026-12-30T00:06:00.000Z",
+    };
+    sessionStorage.setItem(
+      "paperclip:agent-setup-progress:local-board:co-1:discord_bot_connection:ep-discord-1",
+      JSON.stringify(makeHandoff({ status: "waiting" })),
+    );
+
+    const create = vi.fn();
+    const client: AgentSetupProgressClient = {
+      create,
+      get: vi.fn(async () => completedProgress),
+      getDiscordBot: vi.fn().mockResolvedValue({
+        applicationId: "123456789012345678",
+        guildId: "987654321098765432",
+        botToken: replacementToken,
+      }),
+    };
+
+    await act(async () => {
+      root.render(
+        <Harness
+          endpoint={reconnectingEndpoint}
+          repairing
+          progressClient={client}
+        />,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(
+        container.querySelector('[data-testid="agent-discord-bot-ready"]'),
+      ).not.toBeNull();
+    });
+    expect(create).not.toHaveBeenCalled();
+    expect(
+      container.querySelector<HTMLInputElement>("#discord-bot-token")?.value,
+    ).toBe(replacementToken);
   });
 
   it("stops active polling when the checklist expires, finishes, or unmounts", async () => {
