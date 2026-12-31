@@ -1,4 +1,5 @@
 import { answerInput } from "../chat-task-navigation.js";
+import { answerForm, openTextAnswer } from "../answer-field.js";
 import { savedDesignInstruction, withRenderedCommentReference, validRenderedCommentReference } from "./internal-comment-reference.js";
 import { chosenTaskOption, linkedQuestionTakeover, observeLinkedTaskQuestion, questionCardNamesCandidates, type ClarificationObservation } from "../chat-linked-question.js";
 import { expect } from "@playwright/test";
@@ -144,16 +145,17 @@ function ambiguousTask(): ChatCatalogCase {
         state.answeredQuestion = { interactionId: card.interactionId, sourceRunId: card.sourceRunId, userId: anchor?.authorUserId ?? null, questionId: card.questionId, optionId: choice.optionId };
         return;
       }
-      const textInput = answerRoot.getByTestId("question-text-answer-composer").last();
-      if (await textInput.isVisible()) {
-        await answerInput(textInput).fill(answer);
-        await answerRoot.getByRole("button", { name: /Submit answers|Submit|Continue/, exact: true }).last().click();
+      // An open text field is outside the card, in the message box's place.
+      const form = card ? answerForm(ctx.input.page) : ctx.input.page.locator("body");
+      if (await answerRoot.getByTestId("question-text-answer-open").last().isVisible()) {
+        await answerInput(await openTextAnswer(form)).fill(answer);
+        await form.getByRole("button", { name: /Submit answers|Submit|Continue/, exact: true }).last().click();
       } else {
         const otherChoice = answerRoot.getByRole("radio", { name: "Other", exact: true }).last();
         if (await otherChoice.isVisible()) {
           await otherChoice.click();
-          await answerInput(answerRoot.getByTestId("question-other-answer-composer").last()).fill(answer);
-          await answerRoot.getByRole("button", { name: /Submit answers|Submit|Continue/, exact: true }).last().click();
+          await answerInput(form.getByTestId("question-other-answer-composer").last()).fill(answer);
+          await form.getByRole("button", { name: /Submit answers|Submit|Continue/, exact: true }).last().click();
         } else {
           if (card) throw new Error("The linked question has no supported explicit clarification input");
           const { sendChatMessage } = await import("../chat-flow.js"); await sendChatMessage(ctx.input.page, answer);

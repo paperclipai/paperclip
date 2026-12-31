@@ -5,6 +5,7 @@ import { Link } from "@/lib/router";
 import {
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ComponentProps,
   type ReactNode,
@@ -72,8 +73,10 @@ import {
   type SuggestTasksInteraction,
   type SuggestedTaskTreeNode,
 } from "@/lib/issue-thread-interactions";
+import { TaskChatComposerTakeoverField, openTakeoverField } from "./TaskChatComposerTakeoverField";
 import { claimReviseDraftWork, clearReviseDraft, getReviseDraft, releaseReviseDraftWork, reviseDraftKey, updateReviseDraft, useReviseDraft } from "@/lib/revise-draft-store";
 import { cn } from "@/lib/utils";
+import { markdownToPlainText } from "@/lib/markdown-plain-text";
 import { questionResponseForInteraction, questionSetForInteraction } from "@/lib/question-card";
 import { QuestionAnswerValue } from "./QuestionAnswerValue";
 import { hasTextConstraints } from "@/lib/question-card";
@@ -335,6 +338,12 @@ function ActionRow({
       {children}
     </div>
   );
+}
+
+/** What a card shows of a note whose field was closed before it was sent. */
+function UnsentNote({ text }: { text: string | undefined }) {
+  const plain = text ? markdownToPlainText(text) : "";
+  return plain ? <p className="mt-2 truncate text-xs text-muted-foreground">Unsent note: {plain}</p> : null;
 }
 
 function targetLabel(
@@ -829,7 +838,13 @@ function ConfirmationCard({
   const sharedKey = reviseDraftKey(interaction.id, target?.type === "issue_document" ? target.revisionId : null);
   const [draft, updateDraft] = useReviseDraft(sharedKey);
   const { revising: rejecting, reason, working } = draft;
-  const setRejecting = (revising: boolean) => revising ? updateDraft({ revising }) : clearReviseDraft(sharedKey);
+  const takeover = useTaskChatComposerTakeoverActions();
+  const setRejecting = (revising: boolean) => {
+    if (revising) openTakeoverField(() => updateDraft({ revising }));
+    // Back to the message box keeps the note.
+    else if (takeover) updateDraft({ revising });
+    else clearReviseDraft(sharedKey);
+  };
   const setReason = (value: string) => updateDraft({ reason: value });
   const [actionError, setActionError] = useState<string | null>(null);
   const [revisionUploading, setRevisionUploading] = useState(false);
@@ -882,6 +897,32 @@ function ConfirmationCard({
     }
   }
 
+  const reasonField = rejecting && takeover ? (
+    <TaskChatComposerTakeoverField
+      fieldKey="reason"
+      label={`${interaction.payload.rejectReasonLabel ?? "What should change?"}${interaction.payload.rejectRequiresReason ? "" : " (optional)"}`}
+      error={actionError}
+      submitLabel={interaction.payload.rejectLabel ?? "Reject"}
+      submitDisabled={revisionUploading || (Boolean(interaction.payload.rejectRequiresReason) && !reason.trim()) || !onRejectInteraction}
+      submitting={working === "reject"}
+      backDisabled={working !== null || revisionUploading}
+      onSubmit={() => void resolve("reject")}
+      onBack={() => setRejecting(false)}
+      input={{
+        id: `${interaction.id}-reject-reason`,
+        testId: isPlanConfirmation ? "plan-revision-composer" : undefined,
+        plainText: !isPlanConfirmation,
+        value: reason,
+        onChange: setReason,
+        placeholder: interaction.payload.declineReasonPlaceholder ?? (isPlanConfirmation ? "Describe what should change" : "Add a short note"),
+        disabled: working !== null,
+        imageUploadHandler: onUploadImage,
+        mentions,
+        onUploadingChange: setRevisionUploading,
+      }}
+    />
+  ) : null;
+
   return (
     <div
       className="relative"
@@ -892,7 +933,7 @@ function ConfirmationCard({
           interaction={interaction}
           planDocument={planDocument}
         />
-      ) : isPlanConfirmation && rejecting ? null : (
+      ) : isPlanConfirmation && rejecting && !takeover ? null : (
         <div className="space-y-2">
           <MarkdownBody className="text-sm leading-5 text-foreground" externalReferences={externalReferences} mediaMode="reference">
             {isPlanConfirmation
@@ -973,7 +1014,7 @@ function ConfirmationCard({
           </div>
         </dl>
       ) : null}
-      {rejecting ? (
+      {rejecting && !takeover ? (
         <div className={cn("space-y-2", !isPlanConfirmation && "mt-3")}>
           <p
             id={`${interaction.id}-reject-reason-label`}
@@ -1017,9 +1058,10 @@ function ConfirmationCard({
           )}
         </div>
       ) : null}
-      <InteractionActionError message={actionError} />
+      {takeover && !rejecting ? <UnsentNote text={reason} /> : null}
+      {reasonField ? null : <InteractionActionError message={actionError} />}
       {preparingApproval ? <InteractionPreparationNotice /> : null}
-      <ActionRow>
+      {reasonField ?? <ActionRow>
         {rejecting ? (
           <>
             <Button
@@ -1088,7 +1130,7 @@ function ConfirmationCard({
             </Button>
           </>
         )}
-      </ActionRow>
+      </ActionRow>}
     </div>
   );
 }
@@ -1123,6 +1165,7 @@ function CheckboxConfirmationCard({
       ),
   );
   const preparingApproval = isInteractionPreparingApproval(interaction);
+  const takeover = useTaskChatComposerTakeoverActions();
   const [rejecting, setRejecting] = useState(false);
   const [reason, setReason] = useState(restored?.reason ?? "");
   const [filter, setFilter] = useState("");
@@ -1193,6 +1236,28 @@ function CheckboxConfirmationCard({
         ? `${selected.size} selected · at least ${minimum}`
         : `${selected.size} selected`;
 
+  const reasonField = rejecting && takeover ? (
+    <TaskChatComposerTakeoverField
+      fieldKey="reason"
+      label={`${interaction.payload.rejectReasonLabel ?? "What should change?"}${interaction.payload.rejectRequiresReason ? "" : " (optional)"}`}
+      error={actionError}
+      submitLabel={interaction.payload.rejectLabel ?? "Decline"}
+      submitDisabled={(Boolean(interaction.payload.rejectRequiresReason) && !reason.trim()) || !onRejectInteraction}
+      submitting={working === "reject"}
+      backDisabled={working !== null}
+      onSubmit={() => void resolve("reject")}
+      onBack={() => setRejecting(false)}
+      input={{
+        id: `${interaction.id}-reject-reason`,
+        plainText: true,
+        value: reason,
+        onChange: setReason,
+        placeholder: interaction.payload.declineReasonPlaceholder ?? "Add a short note",
+        disabled: working !== null,
+      }}
+    />
+  ) : null;
+
   return (
     <div
       className="relative"
@@ -1258,7 +1323,7 @@ function CheckboxConfirmationCard({
           </MarkdownBody>
         </Details>
       ) : null}
-      {rejecting ? (
+      {rejecting && !takeover ? (
         <div className="mt-3 space-y-1.5">
           <label
             htmlFor={`${interaction.id}-reject-reason`}
@@ -1279,9 +1344,10 @@ function CheckboxConfirmationCard({
           />
         </div>
       ) : null}
-      <InteractionActionError message={actionError} />
+      {takeover && !rejecting ? <UnsentNote text={reason} /> : null}
+      {reasonField ? null : <InteractionActionError message={actionError} />}
       {preparingApproval ? <InteractionPreparationNotice /> : null}
-      <ActionRow hint={countHint}>
+      {reasonField ?? <ActionRow hint={countHint}>
         {rejecting ? (
           <>
             <Button
@@ -1320,7 +1386,7 @@ function CheckboxConfirmationCard({
               disabled={working !== null || !onRejectInteraction}
               onClick={() =>
                 collectsRejectReason
-                  ? setRejecting(true)
+                  ? openTakeoverField(() => setRejecting(true))
                   : void resolve("reject")
               }
             >
@@ -1347,7 +1413,7 @@ function CheckboxConfirmationCard({
             </Button>
           </>
         )}
-      </ActionRow>
+      </ActionRow>}
     </div>
   );
 }
@@ -1498,6 +1564,7 @@ function SuggestedTasksCard({
           interaction.payload.tasks.map((task) => task.clientKey),
       ),
   );
+  const takeover = useTaskChatComposerTakeoverActions();
   const [rejecting, setRejecting] = useState(false);
   const [reason, setReason] = useState(restored?.reason ?? "");
   const [filter, setFilter] = useState("");
@@ -1566,6 +1633,28 @@ function SuggestedTasksCard({
     }
   }
 
+  const reasonField = rejecting && takeover ? (
+    <TaskChatComposerTakeoverField
+      fieldKey="reason"
+      label={coordinator ? "What should change?" : "Why should these tasks change? (optional)"}
+      error={actionError}
+      submitLabel={coordinator ? "Request revision" : "Send back"}
+      submitDisabled={!onRejectInteraction || (coordinator && !reason.trim())}
+      submitting={working === "reject"}
+      backDisabled={working !== null}
+      onSubmit={() => void resolve("reject")}
+      onBack={() => setRejecting(false)}
+      input={{
+        id: `${interaction.id}-reject-reason`,
+        plainText: true,
+        value: reason,
+        onChange: setReason,
+        placeholder: "Add a short note",
+        disabled: working !== null,
+      }}
+    />
+  ) : null;
+
   return (
     <div>
       {(!coordinator || interaction.payload.tasks.length > 1) ? <p className="text-sm leading-5 text-foreground">Select the tasks to create.</p> : null}
@@ -1620,7 +1709,7 @@ function SuggestedTasksCard({
         userProfileMap={userProfileMap}
         externalReferences={externalReferences}
       />
-      {rejecting ? (
+      {rejecting && !takeover ? (
         <div className="mt-3 space-y-1.5">
           <label
             htmlFor={`${interaction.id}-reject-reason`}
@@ -1638,11 +1727,12 @@ function SuggestedTasksCard({
           />
         </div>
       ) : null}
-      <InteractionActionError message={actionError} />
+      {takeover && !rejecting ? <UnsentNote text={reason} /> : null}
+      {reasonField ? null : <InteractionActionError message={actionError} />}
       {coordinator && interaction.payload.tasks.length > 1 ? (
         <p className="mt-3 text-xs text-muted-foreground">{selected.size} of {interaction.payload.tasks.length} selected</p>
       ) : null}
-      <ActionRow
+      {reasonField ?? <ActionRow
         hint={coordinator ? null : `${selected.size} of ${interaction.payload.tasks.length} selected`}
       >
         {rejecting ? (
@@ -1678,7 +1768,7 @@ function SuggestedTasksCard({
               size="sm"
               variant="ghost"
               disabled={working !== null || !onRejectInteraction}
-              onClick={() => setRejecting(true)}
+              onClick={() => openTakeoverField(() => setRejecting(true))}
             >
               {coordinator ? "Revise…" : "Revise"}
             </Button>
@@ -1697,7 +1787,7 @@ function SuggestedTasksCard({
             </Button>
           </>
         )}
-      </ActionRow>
+      </ActionRow>}
     </div>
   );
 }
@@ -1742,6 +1832,9 @@ function ItemVerdictsCard({
   const [drafts, setDrafts] = useState<Map<string, VerdictDraft>>(
     () => new Map(restored?.drafts ?? []),
   );
+  // Reasons whose verdict was taken back with Back to message.
+  const [unsentReasons, setUnsentReasons] = useState<ReadonlyMap<string, VerdictDraft>>(new Map());
+  const itemLabelRef = useRef<HTMLParagraphElement>(null);
   const [working, setWorking] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const enabledVerdicts = interaction.payload.verdicts ?? ["approve", "reject"];
@@ -1793,9 +1886,9 @@ function ItemVerdictsCard({
   }
 
   function setVerdict(verdict: RequestItemVerdictValue) {
-    setDrafts((current) => {
+    const saveVerdict = () => setDrafts((current) => {
       const next = new Map(current);
-      const existing = next.get(item.id);
+      const existing = next.get(item.id) ?? unsentReasons.get(item.id);
       next.set(item.id, {
         verdict,
         reason: existing?.verdict === verdict ? existing.reason : "",
@@ -1803,7 +1896,20 @@ function ItemVerdictsCard({
       });
       return next;
     });
-    if (!requireReasonOn.has(verdict)) advance();
+    if (requireReasonOn.has(verdict)) openTakeoverField(saveVerdict);
+    else {
+      saveVerdict();
+      advance();
+    }
+  }
+
+  function takeBackVerdict() {
+    if (draft) setUnsentReasons((current) => new Map(current).set(item.id, draft));
+    setDrafts((current) => {
+      const next = new Map(current);
+      next.delete(item.id);
+      return next;
+    });
   }
 
   function setReason(reason: string) {
@@ -1825,6 +1931,7 @@ function ItemVerdictsCard({
       return next;
     });
     advance();
+    if (takeoverActions) itemLabelRef.current?.focus();
   }
 
   async function submit() {
@@ -1860,6 +1967,27 @@ function ItemVerdictsCard({
         !requireReasonOn.has(candidate.verdict) ||
         Boolean(candidate.reason.trim() && candidate.confirmed !== false),
     );
+
+  const reasonField = takeoverActions && draft && rejectionNeedsConfirmation ? (
+    <TaskChatComposerTakeoverField
+      fieldKey={item.id}
+      label={interaction.payload.reasonLabel ?? "Reason"}
+      summary={item.label}
+      submitLabel="Submit rejection reason"
+      submitDisabled={!draft.reason.trim() || working}
+      backDisabled={working}
+      onSubmit={confirmRejectionReason}
+      onBack={takeBackVerdict}
+      input={{
+        id: `${interaction.id}-${item.id}-reason`,
+        plainText: true,
+        value: draft.reason,
+        onChange: setReason,
+        placeholder: "Add a short reason",
+        disabled: working,
+      }}
+    />
+  ) : null;
 
   return (
     <div>
@@ -1902,7 +2030,7 @@ function ItemVerdictsCard({
       </div>
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="min-w-0 flex-1">
-          <p className="text-sm font-medium leading-5 text-foreground">
+          <p ref={itemLabelRef} tabIndex={-1} className="text-sm font-medium leading-5 text-foreground outline-none">
             {item.label}
           </p>
           {item.description ? (
@@ -1973,7 +2101,12 @@ function ItemVerdictsCard({
           ))}
         </div>
       )}
-      {!resolved && draft && requireReasonOn.has(draft.verdict) ? (
+      {takeoverActions && !resolved && !reasonField ? (
+        draft?.reason
+          ? <p className="mt-2 truncate text-xs text-muted-foreground">{interaction.payload.reasonLabel ?? "Reason"}: {draft.reason}</p>
+          : draft ? null : <UnsentNote text={unsentReasons.get(item.id)?.reason} />
+      ) : null}
+      {!takeoverActions && !resolved && draft && requireReasonOn.has(draft.verdict) ? (
         <div className="mt-2 space-y-1.5">
           <label
             htmlFor={`${interaction.id}-${item.id}-reason`}
@@ -2010,7 +2143,7 @@ function ItemVerdictsCard({
         </Details>
       ) : null}
       <InteractionActionError message={actionError} />
-      <ActionRow>
+      {reasonField ?? <ActionRow>
         {takeoverActions?.skipButton}
         <Button
           type="button"
@@ -2023,7 +2156,7 @@ function ItemVerdictsCard({
           ) : null}
           {drafts.size > 0 ? `Apply ${drafts.size}` : "Apply decisions"}
         </Button>
-      </ActionRow>
+      </ActionRow>}
     </div>
   );
 }

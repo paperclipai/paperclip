@@ -6,6 +6,14 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 
+/** The card text field that currently has the message box's place. */
+export interface TaskChatComposerTakeoverFieldState {
+  /** What the field answers; the takeover's label when absent. */
+  summary?: string;
+  /** On a phone this means the keyboard is open, so the card folds. */
+  focused: boolean;
+}
+
 interface TaskChatComposerTakeoverActions {
   mobile: boolean;
   skipButton: ReactNode;
@@ -14,6 +22,11 @@ interface TaskChatComposerTakeoverActions {
   headerSlot: HTMLElement | null;
   controlsSlot: HTMLElement | null;
   setHeaderClaimed: (claimed: boolean) => void;
+  /** The message box's place, for the card's open text field. */
+  fieldSlot: HTMLElement | null;
+  setField: (field: TaskChatComposerTakeoverFieldState | null) => void;
+  /** Moves focus to the message box once the field has closed. */
+  focusMessage: () => void;
 }
 
 export const TaskChatComposerTakeoverActionsContext =

@@ -1,4 +1,5 @@
 import { expect, type Page } from "@playwright/test";
+import { openTextAnswer } from "./answer-field.js";
 import { chatQuestionPresentation } from "./chat-flow.js";
 
 /** The same scope change is supplied through whichever supported input the agent saved. */
@@ -18,8 +19,8 @@ export async function answerBlockerThroughUi(page: Page, interaction: Record<str
           name: question.customAnswer?.label ?? "Other", exact: true,
         }).last().click();
       }
-      const editor = page.getByTestId(text ? "question-text-answer-composer" : "question-other-answer-composer")
-        .last().locator('[contenteditable="true"],textarea').first();
+      const editor = (text ? await openTextAnswer(page.locator("body")) : page.getByTestId("question-other-answer-composer").last())
+        .locator('[contenteditable="true"],textarea').first();
       await expect(editor).toBeVisible();
       await editor.fill(answer);
       await page.getByRole("button", {

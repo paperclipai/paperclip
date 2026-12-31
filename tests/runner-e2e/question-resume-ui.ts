@@ -1,4 +1,5 @@
 import { expect, type Page } from "@playwright/test";
+import { openTextAnswer } from "./answer-field.js";
 import { chatQuestionPresentation } from "./chat-flow.js";
 
 type Row = Record<string, any>;
@@ -19,7 +20,7 @@ export async function answerResumeQuestionThroughUi(page: Page, interaction: Row
         && field.customAnswer?.enabled === true, "the canonical provider form must explicitly permit a written reference").toBeTruthy();
       await page.getByRole("radio", { name: field!.customAnswer?.label ?? "Other", exact: true }).last().click();
     }
-    const composer = page.getByTestId(custom ? "question-other-answer-composer" : "question-text-answer-composer").last();
+    const composer = custom ? page.getByTestId("question-other-answer-composer").last() : await openTextAnswer(page.locator("body"));
     const plainText = composer.and(page.locator("textarea"));
     const nestedEditor = composer.locator('[contenteditable="true"],textarea');
     await plainText.or(nestedEditor).first().fill(input.text);

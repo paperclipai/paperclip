@@ -29,6 +29,8 @@ import {
 } from "./TaskChatComposerTakeoverContext";
 import { questionImages } from "./question-images";
 import { hasTextConstraints } from "@/lib/question-card";
+import { TaskChatComposerTakeoverField, openTakeoverField } from "./TaskChatComposerTakeoverField";
+import { markdownToPlainText } from "@/lib/markdown-plain-text";
 import { TaskChatRichInput } from "./TaskChatRichInput";
 import { matchSafeQuestionValidationPattern } from "./question-validation-pattern";
 
@@ -336,7 +338,12 @@ function QuestionFormForRequest({
   }
 
   const [pageDirection, setPageDirection] = useState<"next" | "prev" | null>(null);
+  // In the composer takeover the open answer field has the message box's place.
+  // Elsewhere the fields stay inside the card, and this is not used.
+  const [fieldOpen, setFieldOpen] = useState(false);
   function setPage(nextPage: number) {
+    // The next written answer keeps the field, so a phone's keyboard stays open.
+    if (questionSet.questions[nextPage]?.answerMode !== "text") setFieldOpen(false);
     setPageDirection(nextPage > page ? "next" : nextPage < page ? "prev" : null);
     update(current => ({ ...current, page: nextPage }), false);
   }
@@ -366,10 +373,10 @@ function QuestionFormForRequest({
 
   useEffect(() => {
     if (previousPage.current !== page) {
-      promptRef.current?.focus();
+      if (!fieldOpen) promptRef.current?.focus();
       previousPage.current = page;
     }
-  }, [page]);
+  }, [fieldOpen, page]);
 
   const [filters, setFilters] = useState<Record<string, string>>({});
 
@@ -422,6 +429,12 @@ function QuestionFormForRequest({
 
   function toggleOption(optionId: string) {
     if (disabled || working || inputUploading) return;
+    const opensField = Boolean(takeoverActions) && inlineTextOption?.questionId === question.id && inlineTextOption.optionId === optionId;
+    // A selected option whose field was left closed opens again.
+    if (opensField && !fieldOpen && selected.includes(optionId)) {
+      openTakeoverField(() => setFieldOpen(true));
+      return;
+    }
     const optionIds = multiple
       ? selected.includes(optionId)
         ? selected.filter((candidate) => candidate !== optionId)
@@ -431,7 +444,16 @@ function QuestionFormForRequest({
       ...answer,
       selectedOptionIds: optionIds,
     };
-    updateAnswer(nextAnswer, multiple && isCustomActive, !inlineTextOption || optionIds.includes(inlineTextOption.optionId));
+    const select = () => updateAnswer(nextAnswer, multiple && isCustomActive, !inlineTextOption || optionIds.includes(inlineTextOption.optionId));
+    if (opensField && optionIds.includes(optionId)) {
+      openTakeoverField(() => {
+        select();
+        setFieldOpen(true);
+      });
+    } else {
+      select();
+      if (opensField || !multiple) setFieldOpen(false);
+    }
     if (!multiple) {
       // Picking an option answers the question; it does not navigate. Moving on
       // stays an explicit act — Next, the pagination arrows, or Submit — so a
@@ -446,12 +468,31 @@ function QuestionFormForRequest({
 
   function toggleCustom() {
     if (disabled || working || inputUploading) return;
-    const active = !multiple || !isCustomActive;
-    updateAnswer({
+    // In the takeover a selected write-in whose field is closed opens again.
+    const active = !multiple || !isCustomActive || Boolean(takeoverActions && !fieldOpen);
+    const select = () => updateAnswer({
       ...answer,
       ...(!multiple && active ? { selectedOptionIds: [] } : {}),
       ...(active ? { customText: answer.customText ?? "" } : {}),
     }, active, false);
+    if (takeoverActions && active) {
+      openTakeoverField(() => {
+        select();
+        setFieldOpen(true);
+      });
+    } else {
+      select();
+      setFieldOpen(false);
+    }
+  }
+
+  /** Back to the message box: the write-in that opened the field is no longer chosen, but its text stays. */
+  function closeField() {
+    if (isCustomActive) updateAnswer(answer, false);
+    else if (inlineField) {
+      updateAnswer({ ...answer, selectedOptionIds: selected.filter(id => id !== inlineTextOption!.optionId) });
+    }
+    setFieldOpen(false);
   }
 
   async function submit(draft = latestDraft()) {
@@ -533,6 +574,7 @@ function QuestionFormForRequest({
     ? inlineField.prompt : validationErrors[question.id];
   const errorMessage = error?.message ?? null;
   const isLastPage = page === questionSet.questions.length - 1;
+  const submitLabel = isLastPage ? (questionSet.submitLabel ?? "Submit answers") : "Next";
   const busy = disabled || working != null || inputUploading;
   // Cancel resolves the request when the host owns that; otherwise it just
   // closes the composer takeover so the user can type freely.
@@ -544,6 +586,7 @@ function QuestionFormForRequest({
   function skipQuestion() {
     if (busy) return;
     if (!isLastPage) setPageDirection("next");
+    setFieldOpen(false);
     const next = update(current => {
       const { [question.id]: _skipped, ...remaining } = current.answers;
       return {
@@ -603,6 +646,47 @@ function QuestionFormForRequest({
   // A Needs You decision card renders the question directly under the card's
   // ask, numbered when there are several, without a nested inset container.
   const decision = presentation === "decision";
+  const answerInput = question.answerMode === "text" ? {
+    plainText: hasTextConstraints(question),
+    ariaLabelledBy: `${id}-${question.id}-prompt`,
+    testId: "question-text-answer-composer",
+    value: answer.text ?? "",
+    disabled: disabled || working != null,
+    onChange: (text: string) => updateAnswer({ text }),
+    placeholder: decision ? "Add context for the agent…" : "Write your answer",
+    attachAriaLabel: `Attach image to answer for ${question.prompt}`,
+  } : inlineField ? {
+    plainText: hasTextConstraints(inlineField),
+    ariaLabelledBy: `${id}-${question.id}-${inlineTextOption!.optionId}`,
+    testId: "question-option-answer-composer",
+    value: answers[inlineField.id]?.text ?? "",
+    disabled: busy,
+    onChange: (text: string) => update(current => ({ ...current, answers: { ...current.answers, [inlineField.id]: { text } } })),
+    placeholder: inlineField.prompt,
+    attachAriaLabel: `Attach image to answer for ${inlineField.prompt}`,
+  } : isCustomActive && allowsCustom ? {
+    plainText: hasTextConstraints(question),
+    ariaLabelledBy: `${id}-${question.id}-prompt`,
+    testId: "question-other-answer-composer",
+    value: answer.customText ?? "",
+    disabled: disabled || working != null,
+    onChange: (customText: string) => updateAnswer({ ...answer, customText }),
+    placeholder: question.customAnswer?.placeholder ?? "Type your answer",
+    attachAriaLabel: `Attach image to other answer for ${question.prompt}`,
+  } : null;
+  const inputProps = answerInput && {
+    ...answerInput,
+    questionAnswer: true,
+    imageUploadHandler: imageUploadHandler && images.stage,
+    imagePreviewHandler: images.preview,
+    mentions,
+    onUploadingChange: setInputUploading,
+  };
+  const fieldShown = Boolean(takeoverActions && fieldOpen && inputProps);
+  // The card shows what a closed field holds, so the answer can be checked.
+  const closedFieldText = takeoverActions && !fieldShown && answerInput?.value
+    ? markdownToPlainText(answerInput.value) : undefined;
+  const attemptedError = currentError && attemptedQuestions[question.id] ? currentError : null;
   const inlineHeader = Boolean(headerTitle && !takeoverActions);
   const body = <>
       {questionSet.description ? (
@@ -622,7 +706,7 @@ function QuestionFormForRequest({
           </MarkdownBody>
         </div>
       ) : null}
-      {question.answerMode === "text" && !decision ? (
+      {question.answerMode === "text" && !decision && !takeoverActions ? (
         <div className="mb-2 flex items-center gap-3 text-xs text-muted-foreground">
           {question.answerMode === "text" ? <span>Write an answer</span> : null}
         </div>
@@ -674,27 +758,24 @@ function QuestionFormForRequest({
         ) : null}
       </div>
       {question.answerMode === "text" ? (
-        <div className={decision ? undefined : "mt-3"}>
-          <TaskChatRichInput
-            questionAnswer
-            plainText={hasTextConstraints(question)}
-            ariaLabelledBy={`${id}-${question.id}-prompt`}
-            testId="question-text-answer-composer"
-            value={answer.text ?? ""}
-            disabled={disabled || working != null}
-            onChange={(value) => updateAnswer({ text: value })}
-            placeholder={decision ? "Add context for the agent…" : "Write your answer"}
-            imageUploadHandler={imageUploadHandler && images.stage}
-            imagePreviewHandler={images.preview}
-            mentions={mentions}
-            autoFocus={!decision && Boolean(takeoverActions)}
-            onUploadingChange={setInputUploading}
-            onSubmit={() => {
-              progressOrSubmit();
-            }}
-            attachAriaLabel={`Attach image to answer for ${question.prompt}`}
-          />
-        </div>
+        takeoverActions ? (
+          fieldShown ? null : (
+            <button
+              type="button"
+              data-testid="question-text-answer-open"
+              aria-describedby={`${id}-${question.id}-prompt`}
+              disabled={busy}
+              onClick={() => openTakeoverField(() => setFieldOpen(true))}
+              className="mt-3 flex min-h-11 w-full cursor-pointer items-center rounded-md bg-muted/35 px-3 text-left text-sm text-muted-foreground transition-colors hover:bg-muted focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <span className="truncate">{closedFieldText || "Write your answer"}</span>
+            </button>
+          )
+        ) : (
+          <div className={decision ? undefined : "mt-3"}>
+            <TaskChatRichInput {...inputProps!} onSubmit={progressOrSubmit} />
+          </div>
+        )
       ) : (
         <div
           className={cn("grid grid-cols-1 gap-1.5", !decision && "mt-3")}
@@ -726,7 +807,7 @@ function QuestionFormForRequest({
               key={option.id}
               id={`${id}-${question.id}-${option.id}`}
               label={option.label}
-              description={option.description}
+              description={(option.id === inlineTextOption?.optionId && inlineField && closedFieldText) || option.description}
               recommended={option.recommended}
               selected={selected.includes(option.id)}
               multiple={multiple}
@@ -735,66 +816,29 @@ function QuestionFormForRequest({
               onImageClick={handleImageClick}
             />
           ))}
-          {inlineField ? (
-            <TaskChatRichInput
-              questionAnswer
-              plainText={hasTextConstraints(inlineField)}
-              ariaLabelledBy={`${id}-${question.id}-${inlineTextOption!.optionId}`}
-              testId="question-option-answer-composer"
-              value={answers[inlineField.id]?.text ?? ""}
-              placeholder={inlineField.prompt}
-              disabled={busy}
-              onChange={text => update(current => ({ ...current, answers: { ...current.answers, [inlineField.id]: { text } } }))}
-              autoFocus
-              imageUploadHandler={imageUploadHandler && images.stage}
-              imagePreviewHandler={images.preview}
-              mentions={mentions}
-              onUploadingChange={setInputUploading}
-              onSubmit={progressOrSubmit}
-              attachAriaLabel={`Attach image to answer for ${inlineField.prompt}`}
-            />
+          {inlineField && !takeoverActions ? (
+            <TaskChatRichInput {...inputProps!} autoFocus onSubmit={progressOrSubmit} />
           ) : null}
           {allowsCustom ? (
             <div className="space-y-1.5">
               <SelectOption
                 id={`${id}-${question.id}-custom`}
                 label={question.customAnswer?.label ?? "Other"}
+                description={isCustomActive ? closedFieldText : undefined}
                 selected={isCustomActive}
                 multiple={multiple}
                 disabled={disabled || working != null}
                 onClick={toggleCustom}
               />
-              {isCustomActive ? (
-                <TaskChatRichInput
-                  questionAnswer
-                  plainText={hasTextConstraints(question)}
-                  ariaLabelledBy={`${id}-${question.id}-prompt`}
-                  testId="question-other-answer-composer"
-                  value={answer.customText ?? ""}
-                  placeholder={
-                    question.customAnswer?.placeholder ?? "Type your answer"
-                  }
-                  disabled={disabled || working != null}
-                  onChange={(value) =>
-                    updateAnswer({ ...answer, customText: value })
-                  }
-                  autoFocus
-                  imageUploadHandler={imageUploadHandler && images.stage}
-                  imagePreviewHandler={images.preview}
-                  mentions={mentions}
-                  onUploadingChange={setInputUploading}
-                  onSubmit={() => {
-                    progressOrSubmit();
-                  }}
-                  attachAriaLabel={`Attach image to other answer for ${question.prompt}`}
-                />
+              {isCustomActive && !takeoverActions ? (
+                <TaskChatRichInput {...inputProps!} autoFocus onSubmit={progressOrSubmit} />
               ) : null}
             </div>
           ) : null}
         </div>
       )}
-      {currentError && attemptedQuestions[question.id] ? (
-        <p role="alert" className="mt-2 text-xs text-destructive">{currentError}</p>
+      {attemptedError && !fieldShown ? (
+        <p role="alert" className="mt-2 text-xs text-destructive">{attemptedError}</p>
       ) : null}
   </>;
   return (
@@ -847,13 +891,13 @@ function QuestionFormForRequest({
       >
         {decision ? <div className="flex min-w-0 flex-col gap-2">{body}</div> : body}
       <div aria-live="assertive">
-        {errorMessage ? (
+        {errorMessage && !fieldShown ? (
           <div className="mt-2 rounded-sm border border-destructive/60 bg-destructive/10 px-2.5 py-2 text-sm text-destructive">
             {errorMessage}
           </div>
         ) : null}
       </div>
-      <DecisionCardFooter leading={footerSlot} className={footerSlot ? "mt-4" : "mt-3"}>
+      {fieldShown ? null : <DecisionCardFooter leading={footerSlot} className={footerSlot ? "mt-4" : "mt-3"}>
         <div className={cn(!footerSlot && "mt-3", "flex flex-wrap items-center justify-end gap-2")}>
           {cancelAction ? (
             <Button
@@ -898,10 +942,10 @@ function QuestionFormForRequest({
                 celebratingClassName="h-4 w-4 shrink-0 text-current"
               />
             ) : null}
-            {isLastPage ? (questionSet.submitLabel ?? "Submit answers") : "Next"}
+            {submitLabel}
           </Button>
         </div>
-      </DecisionCardFooter>
+      </DecisionCardFooter>}
       {lightboxImage ? (
         <ImageGalleryModal
           items={[lightboxImage]}
@@ -914,6 +958,21 @@ function QuestionFormForRequest({
         />
       ) : null}
       </div>
+      {fieldShown && inputProps ? (
+        <TaskChatComposerTakeoverField
+          fieldKey={`${question.id}:${inputProps.testId}`}
+          label="Your answer"
+          summary={markdownToPlainText(question.prompt)}
+          error={errorMessage ?? attemptedError}
+          submitLabel={submitLabel}
+          submitDisabled={busy}
+          submitting={working === "submit"}
+          backDisabled={busy}
+          onSubmit={progressOrSubmit}
+          onBack={closeField}
+          input={inputProps}
+        />
+      ) : null}
     </>
   );
 }

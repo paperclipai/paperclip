@@ -1,4 +1,5 @@
 import {personalSecretMenuNavigation,type PersonalSecretMenuNavigation} from "./external-personal-secret-menu.js";
+import { answerForm } from "../answer-field.js";
 import { personalSecretConfirmationHandoff, acceptPersonalSecretConfirmation, confirmThenStartPersonalConsumer, readVisiblePersonalSecretConfirmation } from "./external-personal-secret-confirmation.js";
 import type {Page} from "@playwright/test";
 import {visibleSecretSettingsURL} from "./external-secret-route.js";
@@ -810,7 +811,7 @@ export const personalSecretExternalCases = [
           const rows = await ctx.input.api.get<AskUserQuestionsInteraction[]>(`/api/issues/${source.id}/interactions`);
           const currentQuestion = personalSecretQuestionHandoff(rows.find(row => row.id === question.interactionId), questionBinding);
           if (!currentQuestion || currentQuestion.payloadHash !== question.payloadHash) throw new Error("Secure-entry question changed before human confirmation");
-          const form = ctx.input.page.getByTestId("task-chat-composer-takeover");
+          const form = answerForm(ctx.input.page);
           if (question.typedAnswer) await (await openAnswerEditor(form, question.typedAnswer, remaining())).fill(question.typedAnswer.text);
           else await form.locator(`[id=${JSON.stringify(`${question.interactionId}-${question.questionId}-${question.optionId}`)}]`).click({ timeout: remaining() });
           const [response] = await Promise.all([

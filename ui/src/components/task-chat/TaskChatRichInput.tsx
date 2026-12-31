@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Loader2, Plus } from "lucide-react";
 import {
   LazyMarkdownEditor,
@@ -12,6 +12,8 @@ import { taskChatComposerPaddingClass } from "./composer-surface";
 import { useTaskChatComposerTakeoverActions } from "./TaskChatComposerTakeoverContext";
 
 interface TaskChatRichInputProps {
+  /** The plain text field's id. */
+  id?: string;
   value: string;
   onChange: (value: string) => void;
   placeholder?: string;
@@ -28,10 +30,18 @@ interface TaskChatRichInputProps {
   showImageAttachControls?: boolean;
   questionAnswer?: boolean;
   plainText?: boolean;
+  /**
+   * The actions of a field that has the message box's place. The surrounding
+   * surface then owns the background and padding.
+   */
+  footer?: ReactNode;
+  /** Shown between the text and the footer. */
+  error?: string | null;
 }
 
 /** Composer-grade rich text field for takeover answers and revision notes. */
 export function TaskChatRichInput({
+  id,
   value,
   onChange,
   placeholder,
@@ -48,6 +58,8 @@ export function TaskChatRichInput({
   showImageAttachControls = false,
   questionAnswer = false,
   plainText = false,
+  footer,
+  error,
 }: TaskChatRichInputProps) {
   const mobile = useTaskChatComposerTakeoverActions()?.mobile ?? false;
   const editorRef = useRef<MarkdownEditorRef>(null);
@@ -60,7 +72,9 @@ export function TaskChatRichInput({
   // Defer mounting MarkdownEditor for untouched empty fields without autoFocus.
   // Non-empty saved drafts mount eagerly so rich markdown renders and clicks
   // land at the exact caret position instead of jumping to rootEnd.
-  const shouldLazyMount = !autoFocus && value.length === 0;
+  // A field with a footer gets focus as it mounts. Replacing its text box after
+  // that would drop the focus for a frame, and a phone's keyboard with it.
+  const shouldLazyMount = !autoFocus && value.length === 0 && footer === undefined;
   const [editorMounted, setEditorMounted] = useState(() => !shouldLazyMount);
   const [focusOnMount, setFocusOnMount] = useState(false);
 
@@ -156,8 +170,20 @@ export function TaskChatRichInput({
     })();
   }
 
+  const bare = footer !== undefined;
+  const bareTextClass = cn(
+    "max-h-(--tc-composer-editor-max-height)",
+    mobile ? "min-h-6 text-base" : "min-h-(--sz-48px) text-sm",
+  );
+  const errorNotice = error ? (
+    <p className="mt-1 text-xs text-destructive" role="alert">{error}</p>
+  ) : null;
+  const footerRowClass = cn("flex min-w-0 items-center gap-1", mobile ? "mt-1" : "mt-2");
+
   if (plainText) {
-    return <Textarea aria-labelledby={ariaLabelledBy} data-testid={testId} value={value}
+    const field = <Textarea id={id} aria-labelledby={ariaLabelledBy} data-testid={testId} value={value}
+      rows={bare ? 1 : undefined}
+      className={bare ? cn("resize-none rounded-none border-0 bg-transparent p-0 shadow-none focus-visible:ring-0 dark:bg-transparent", bareTextClass) : undefined}
       autoFocus={autoFocus} disabled={disabled} placeholder={placeholder}
       onChange={event => onChange(event.target.value)}
       onKeyDown={event => {
@@ -166,18 +192,20 @@ export function TaskChatRichInput({
           onSubmit?.();
         }
       }} />;
+    return bare ? <>{field}{errorNotice}<div className={footerRowClass}>{footer}</div></> : field;
   }
   const contentHeightClass = questionAnswer ? "min-h-(--sz-48px)" : "min-h-(--sz-72px)";
+  const showAttach = Boolean(imageUploadHandler && (questionAnswer || showImageAttachControls));
   return (
     <div
       className={cn(
-        "rounded-md bg-muted/35",
-        questionAnswer ? taskChatComposerPaddingClass(mobile) : "px-3 py-2",
+        !bare && "rounded-md bg-muted/35",
+        !bare && (questionAnswer ? taskChatComposerPaddingClass(mobile) : "px-3 py-2"),
       )}
       role="group"
       aria-labelledby={ariaLabelledBy}
       data-testid={testId}
-      data-question-answer={questionAnswer || undefined}
+      data-question-answer={(questionAnswer && !bare) || undefined}
       onClick={(event) => {
         if (editorMounted || disabled) return;
         const target = event.target;
@@ -198,8 +226,8 @@ export function TaskChatRichInput({
           onSubmit={onSubmit}
           bordered={false}
           contentClassName={cn(
-            "max-h-(--sz-28dvh) overflow-y-auto px-0 py-0 text-sm scrollbar-auto-hide",
-            contentHeightClass,
+            "overflow-y-auto px-0 py-0 scrollbar-auto-hide",
+            bare ? bareTextClass : cn("max-h-(--sz-28dvh) text-sm", contentHeightClass),
           )}
         />
       ) : (
@@ -208,10 +236,10 @@ export function TaskChatRichInput({
           value={value}
           disabled={disabled}
           placeholder={placeholder}
-          rows={2}
+          rows={bare ? 1 : 2}
           className={cn(
-            "block w-full resize-none border-0 bg-transparent px-0 py-0 text-sm text-foreground placeholder:text-muted-foreground outline-none max-h-(--sz-28dvh) overflow-y-auto scrollbar-auto-hide disabled:cursor-not-allowed disabled:opacity-50",
-            contentHeightClass,
+            "block w-full resize-none border-0 bg-transparent px-0 py-0 text-foreground placeholder:text-muted-foreground outline-none overflow-y-auto scrollbar-auto-hide disabled:cursor-not-allowed disabled:opacity-50",
+            bare ? bareTextClass : cn("max-h-(--sz-28dvh) text-sm", contentHeightClass),
           )}
           onFocus={() => activateEditor()}
           onChange={(event) => {
@@ -228,9 +256,10 @@ export function TaskChatRichInput({
           }}
         />
       )}
-      {imageUploadHandler && (questionAnswer || showImageAttachControls) ? (
-        <div className={cn("flex", questionAnswer ? "mt-2" : "mt-1")}>
-          <input
+      {bare ? errorNotice : null}
+      {bare || showAttach ? (
+        <div className={bare ? footerRowClass : cn("flex", questionAnswer ? "mt-2" : "mt-1")}>
+          {showAttach ? <><input
             ref={fileInputRef}
             type="file"
             accept="image/*"
@@ -246,7 +275,7 @@ export function TaskChatRichInput({
             variant="ghost"
             className={cn(
               "size-8 text-muted-foreground hover:text-foreground dark:hover:bg-accent",
-              !questionAnswer && "-ml-3",
+              bare ? cn("-ml-2 mr-1", mobile && "size-11") : !questionAnswer && "-ml-3",
             )}
             aria-label={attachAriaLabel}
             title="Attach image"
@@ -258,7 +287,8 @@ export function TaskChatRichInput({
             ) : (
               <Plus aria-hidden className="size-4" />
             )}
-          </Button>
+          </Button></> : null}
+          {footer}
         </div>
       ) : null}
       {uploadError ? (

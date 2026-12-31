@@ -113,7 +113,7 @@ test("clicking away and reopening cached questions keeps the latest reply in vie
   });
   const gap = () => scroller(page).evaluate(root => root.scrollHeight - root.clientHeight - root.scrollTop);
   await page.goto(chatPath); await ready(page);
-  await expect(page.getByTestId("question-text-answer-composer")).toBeVisible();
+  await expect(page.getByTestId("question-text-answer-open")).toBeVisible();
   await expect.poll(gap).toBeLessThanOrEqual(2);
   await editor(page).fill("Keep my draft on return.");
   const navigation = page.viewportSize()!.width < 768

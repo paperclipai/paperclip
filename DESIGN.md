@@ -426,6 +426,13 @@ reminder; dismissing one clears the composer and stays effective after reload fo
 that person and task. Other inputs keep a pending indicator that can reopen them;
 resolving or skipping the input removes that indicator.
 
+A card's text field (a written answer, a write-in option, a rejection note) opens
+in the message box's place, with its own label and submit button. The card stays
+above it and hides its own actions. **Back to message** returns the message box,
+clears the choice that opened the field, and keeps both texts. On a phone the card
+folds to its question while the field has focus, so the field and its actions fit
+above the keyboard. Cards outside the composer keep their fields inline.
+
 A routine offer is not an input the agent waits on, so it stays in the
 conversation instead of above the composer. After an agent finishes a task that
 recurs, its offer appears directly after the completion message as a card from

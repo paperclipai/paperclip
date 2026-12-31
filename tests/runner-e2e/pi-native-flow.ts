@@ -1,4 +1,5 @@
 import type { RestartRunnerIdentity } from "./process-tree-owner.js";
+import { openTextAnswer } from "./answer-field.js";
 import { observeRunProcesses, createDeniedTargetFixture, bindDeniedTargetPrompt } from "./copilot-local-fixtures.js";
 import { hasDeliveredPiDenial, piPermissionRequests, hasPiRemoteRetirement, hasUnchangedPiRemoteTarget } from "./pi-native-evidence.js";
 import { randomBytes } from "node:crypto";
@@ -155,7 +156,7 @@ export async function runPiNativeFlow(input: {
         check(`reconnect-${index}`, afterReload?.status === "pending" && afterReload.payload.runtimeRequestId === card.payload.runtimeRequestId, "Reload preserved the same pending runtime request");
         await input.capture(`pi-question-${index}`, form.title, `pi-question-${index}.png`);
         if (form.label) await page.getByRole("radio", { name: form.label, exact: true }).last().click();
-        else await page.getByTestId("question-text-answer-composer").last().locator('[contenteditable="true"],textarea').first().fill(form.value!);
+        else await (await openTextAnswer(page.locator("body"))).locator('[contenteditable="true"],textarea').first().fill(form.value!);
         await page.getByRole("button", { name: card.payload?.questionSet?.submitLabel ?? "Submit answers", exact: true }).last().click();
         const resolved = await pollUntil({ label: "durable native answer", deadlineAt: input.deadlineAt, load, reject: rejectFailure, accept: state => state.interactions.some(row => row.id === card.id && row.status === "answered") });
         await input.evidence(`pi-native-question-${index}-answered.json`, resolved.interactions.find(row => row.id === card.id));
