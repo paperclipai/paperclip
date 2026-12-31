@@ -2837,6 +2837,18 @@ function invalidateActivityQueries(
     queryClient.invalidateQueries({ queryKey: queryKeys.aiConnections.all(companyId) });
   }
 
+  if (
+    entityType === "company_secret_proposal" ||
+    action?.startsWith("secret.proposal.") ||
+    (action?.startsWith("issue.thread_interaction_") &&
+      readString(details?.serverOwnedPayload) === "secretProposal")
+  ) {
+    queryClient.invalidateQueries({ queryKey: ["secret-proposals", companyId] });
+    if (action === "secret.proposal.approved") {
+      queryClient.invalidateQueries({ queryKey: queryKeys.secrets.list(companyId) });
+    }
+  }
+
   if (action?.startsWith("primary_agent.") || action?.startsWith("agent.") || action?.startsWith("resource_membership.")) {
     queryClient.invalidateQueries({ queryKey: ["primary-agent", companyId] });
   }

@@ -21069,6 +21069,24 @@ export function issueRoutes(
         throw unprocessable(
           "Remembered permission is only supported for tool reviews",
         );
+      if (
+        current.kind === "request_confirmation" &&
+        current.payload.secretProposal?.proposalId &&
+        !opts.approveSecretProposal
+      ) {
+        const linkedProposal = await secretProposals.getById(
+          issue.companyId,
+          current.payload.secretProposal.proposalId,
+        );
+        if (linkedProposal) {
+          await assertCanResolveProposal({
+            db,
+            actor: req.actor,
+            companyId: issue.companyId,
+            proposal: linkedProposal,
+          });
+        }
+      }
       // Who the card was for, read before the answer (PAP-749 plan §6).
       const handledFor = await attentionHandledFor(
         db,
@@ -21426,6 +21444,23 @@ export function issueRoutes(
         });
         res.json(await interactionSvc.getById(current.id));
         return;
+      }
+      if (
+        current.kind === "request_confirmation" &&
+        current.payload.secretProposal?.proposalId
+      ) {
+        const linkedProposal = await secretProposals.getById(
+          issue.companyId,
+          current.payload.secretProposal.proposalId,
+        );
+        if (linkedProposal) {
+          await assertCanResolveProposal({
+            db,
+            actor: req.actor,
+            companyId: issue.companyId,
+            proposal: linkedProposal,
+          });
+        }
       }
       // Who the card was for, read before the answer (PAP-749 plan §6).
       const handledFor = await attentionHandledFor(

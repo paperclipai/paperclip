@@ -28,6 +28,7 @@ import {
   findStandardTrustAgentReadersForIssue,
 } from "./low-trust-privacy.js";
 import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
+import { cascadeRejectDependentProposals } from "./secret-proposal-interactions.js";
 import { isUniqueViolation } from "../db-errors.js";
 import { inUuidArray } from "../database-id-filter.js";
 import { assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
@@ -1709,56 +1710,6 @@ async function resolveLinkedSecretProposal(
     )
     .returning();
   if (!proposal) throw conflict("Linked secret proposal is no longer pending");
-  if (proposal.kind === "secret") {
-    const dependents = await db
-      .update(companySecretProposals)
-      .set({
-        status: "rejected",
-        resolvedByUserId: outcome.actor.userId ?? null,
-        resolvedAt: outcome.now,
-        resolutionReason: `Dependent secret proposal ${proposal.id} was ${outcome.status}`,
-        valueCiphertext: null,
-        ciphertextScrubbedAt: outcome.now,
-        updatedAt: outcome.now,
-      })
-      .where(
-        and(
-          eq(companySecretProposals.companyId, interaction.companyId),
-          eq(companySecretProposals.status, "pending"),
-          eq(companySecretProposals.secretProposalId, proposal.id),
-        ),
-      )
-      .returning();
-    for (const dependent of dependents) {
-      if (dependent.interactionId) {
-        await db
-          .update(issueThreadInteractions)
-          .set({
-            status: "rejected",
-            result: {
-              version: 1,
-              outcome: "rejected",
-              reason: dependent.resolutionReason ?? undefined,
-              secretProposal: {
-                version: 1,
-                status: "rejected",
-                updatedAt: outcome.now.toISOString(),
-              },
-            },
-            resolvedByUserId: outcome.actor.userId ?? null,
-            resolvedAt: outcome.now,
-            updatedAt: outcome.now,
-          })
-          .where(
-            and(
-              eq(issueThreadInteractions.id, dependent.interactionId),
-              eq(issueThreadInteractions.companyId, interaction.companyId),
-              eq(issueThreadInteractions.status, "pending"),
-            ),
-          );
-      }
-    }
-  }
   const actorType = outcome.actor.userId
     ? ("user" as const)
     : outcome.actor.agentId
@@ -1769,6 +1720,12 @@ async function resolveLinkedSecretProposal(
     outcome.actor.agentId ??
     outcome.actor.systemId ??
     "system";
+  await cascadeRejectDependentProposals(db, proposal, outcome.status, {
+    actorType,
+    actorId,
+    resolvedByUserId: outcome.actor.userId ?? null,
+    now: outcome.now,
+  });
   await logActivity(db, {
     companyId: interaction.companyId,
     actorType,

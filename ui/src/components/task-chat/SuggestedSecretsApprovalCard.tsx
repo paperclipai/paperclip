@@ -28,7 +28,7 @@ import { describeError } from "@/api/errors";
 import { queryKeys } from "@/lib/queryKeys";
 import { brandChipBadge } from "@/lib/status-colors";
 import { cn, formatDateTime } from "@/lib/utils";
-import { useToastActions } from "@/context/ToastContext";
+import { useOptionalToastActions } from "@/context/ToastContext";
 import {
   AgentRefChip,
   DeliveryBadge,
@@ -130,7 +130,7 @@ function hasId(
   id: string,
 ): boolean {
   if (!collection) return false;
-  return collection instanceof Set ? collection.has(id) : collection.includes(id);
+  return "has" in collection ? collection.has(id) : collection.includes(id);
 }
 
 function expirySummary(expiresAt: string): { label: string; urgent: boolean } | null {
@@ -742,7 +742,7 @@ export function TaskSuggestedSecretsCard({
   className?: string;
 }) {
   const queryClient = useQueryClient();
-  const { pushToast } = useToastActions();
+  const toastActions = useOptionalToastActions();
   const [approvingIds, setApprovingIds] = useState<Set<string>>(() => new Set());
   const [rejectingIds, setRejectingIds] = useState<Set<string>>(() => new Set());
   const [approvingAll, setApprovingAll] = useState(false);
@@ -755,17 +755,21 @@ export function TaskSuggestedSecretsCard({
     ? Boolean(companyId && issueId && !issueId.startsWith("chat:"))
     : Boolean(companyId);
 
-  const { data: pendingRows = [] } = useQuery({
+  const {
+    data: pendingRows = [],
+    isError: isLoadError,
+    error: loadError,
+    refetch,
+  } = useQuery({
     queryKey: enabled
       ? isTaskScoped
         ? queryKeys.secrets.proposalsForIssue(companyId!, issueId!)
         : queryKeys.secrets.proposals(companyId!, "pending")
       : ["secret-proposals", "__disabled__"],
     queryFn: () =>
-      secretsApi.listProposals(companyId!, "pending", {
-        ...(isTaskScoped && issueId ? { originIssueId: issueId } : {}),
-        limit: 50,
-      }),
+      isTaskScoped && issueId
+        ? secretsApi.listProposals(companyId!, "pending", { originIssueId: issueId, limit: 50 })
+        : secretsApi.listProposals(companyId!, "pending"),
     enabled,
     staleTime: 30_000,
     refetchOnWindowFocus: false,
@@ -791,8 +795,8 @@ export function TaskSuggestedSecretsCard({
   }, [pendingRows, sessionResolved]);
 
   useEffect(() => {
-    onPendingProposalIdsChange?.(pendingRows.map((row) => row.id));
-  }, [pendingRows, onPendingProposalIdsChange]);
+    onPendingProposalIdsChange?.(proposals.map((row) => row.id));
+  }, [proposals, onPendingProposalIdsChange]);
 
   const invalidateRelated = useCallback(() => {
     if (!companyId) return;
@@ -817,7 +821,7 @@ export function TaskSuggestedSecretsCard({
     },
     onSuccess: (resolved) => {
       setSessionResolved((prev) => ({ ...prev, [resolved.id]: resolved }));
-      pushToast({
+      toastActions?.pushToast({
         title: resolved.kind === "secret" ? "Secret approved" : "Access approved",
         body:
           resolved.kind === "secret"
@@ -853,7 +857,7 @@ export function TaskSuggestedSecretsCard({
     },
     onSuccess: (resolved) => {
       setSessionResolved((prev) => ({ ...prev, [resolved.id]: resolved }));
-      pushToast({
+      toastActions?.pushToast({
         title: "Secret proposal rejected",
         body: resolved.kind === "secret" ? (resolved.proposedName ?? undefined) : undefined,
         tone: "info",
@@ -898,7 +902,35 @@ export function TaskSuggestedSecretsCard({
     [companyId, approveMutation],
   );
 
-  if (!enabled || proposals.length === 0) return null;
+  if (!enabled) return null;
+  if (isLoadError && proposals.length === 0) {
+    return (
+      <section
+        data-testid="suggested-secrets-approval-error"
+        className={cn(
+          "flex items-center justify-between gap-3 rounded-lg border border-destructive/30 bg-destructive/5 px-3.5 py-2.5 text-xs text-destructive",
+          className,
+        )}
+      >
+        <div className="flex items-center gap-2 min-w-0">
+          <AlertTriangle className="size-3.5 shrink-0" />
+          <span className="truncate">
+            Could not load suggested secrets: {describeError(loadError).body}
+          </span>
+        </div>
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          className="h-7 shrink-0 px-2.5 text-xs"
+          onClick={() => void refetch()}
+        >
+          Retry
+        </Button>
+      </section>
+    );
+  }
+  if (proposals.length === 0) return null;
 
   return (
     <SuggestedSecretsApprovalCard

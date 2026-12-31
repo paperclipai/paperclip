@@ -776,13 +776,21 @@ export function Secrets() {
       (tabParam === "proposals" && !hideProposalsTab)
     ) {
       setActiveTabState(tabParam);
-    }
-  }, [tabParam, hideVaultsTab, hideProposalsTab]);
-  useEffect(() => {
-    if ((activeTab === "vaults" && hideVaultsTab) || (activeTab === "proposals" && hideProposalsTab)) {
+    } else {
       setActiveTabState("secrets");
+      if (tabParam !== null) {
+        setSearchParams(
+          (prev) => {
+            if (!prev.has("tab")) return prev;
+            const next = new URLSearchParams(prev);
+            next.delete("tab");
+            return next;
+          },
+          { replace: true },
+        );
+      }
     }
-  }, [activeTab, hideVaultsTab, hideProposalsTab]);
+  }, [tabParam, hideVaultsTab, hideProposalsTab, setSearchParams]);
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<SecretStatusFilter>("current");
   const [managedOpen, setManagedOpen] = useState(false);

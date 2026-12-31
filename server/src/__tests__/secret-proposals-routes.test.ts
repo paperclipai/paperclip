@@ -711,6 +711,7 @@ describeEmbeddedPostgres("secret proposal routes", () => {
       (row) => (row.payload as { secretProposal?: { proposalId?: string } }).secretProposal?.proposalId === bindingResponse.body.id,
     );
     expect(confirmation).toBeDefined();
+    if (!confirmation) throw new Error("Expected binding confirmation interaction");
     expect(confirmation).toMatchObject({
       issueId: fixture.issueId,
       kind: "request_confirmation",
@@ -2140,5 +2141,16 @@ describeEmbeddedPostgres("secret proposal routes", () => {
     const badFilter = await request(createBoardApp(fixture))
       .get(`/api/companies/${fixture.companyId}/secret-proposals?originIssueId=not-a-uuid`);
     expect(badFilter.status).toBe(422);
+
+    const overlongDescription = await request(createAgentApp(fixture))
+      .post("/api/agents/me/secret-proposals")
+      .send({
+        kind: "secret",
+        name: "OVERLONG_SECRET",
+        description: "x".repeat(2001),
+        value: "secret-val",
+        justification: "Testing metadata length limits",
+      });
+    expect(overlongDescription.status).toBe(422);
   });
 });

@@ -1732,6 +1732,16 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     };
   }, [planDocument, planDocumentSourceRunId]);
 
+  const [inlineSecretProposalIds, setInlineSecretProposalIds] = useState<Set<string>>(() => new Set());
+  const handleInlineSecretProposalIdsChange = useCallback((ids: string[]) => {
+    setInlineSecretProposalIds((prev) => {
+      if (prev.size === ids.length && ids.every((id) => prev.has(id))) {
+        return prev;
+      }
+      return new Set(ids);
+    });
+  }, []);
+
   // Comments, interactions, and the plan-doc marker merged into one
   // chronological backbone (same sort keys and same-run handoff shift as the
   // legacy buildIssueChatMessages), so plan-mode confirmation/question cards
@@ -1834,6 +1844,16 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
         !isSupersededQuestionReceipt
       )
         continue;
+      // Secret proposals owned by the rich inline TaskSuggestedSecretsCard are
+      // suppressed from the generic interaction list so users never see two
+      // actionable approval cards or duplicate receipts for one suggestion.
+      if (
+        interaction.kind === "request_confirmation" &&
+        interaction.payload.secretProposal &&
+        inlineSecretProposalIds.has(interaction.payload.secretProposal.proposalId)
+      ) {
+        continue;
+      }
       // The plan preview is already embedded at this run's write_document
       // boundary. Pending controls live in the composer takeover, so mounting
       // the interaction's second preview here would make the plan jump and
@@ -2026,6 +2046,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     tailOwnerStartedAtMs,
     finalTextForCommentDedup,
     queuedCommentIds,
+    inlineSecretProposalIds,
   ]);
 
   const legacyTimelineAnchorsByRun = useMemo(() => {
@@ -3398,15 +3419,6 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     },
     [interactions, onSubmitInteractionAnswers, onCancelInteraction],
   );
-  const [inlineSecretProposalIds, setInlineSecretProposalIds] = useState<Set<string>>(() => new Set());
-  const handleInlineSecretProposalIdsChange = useCallback((ids: string[]) => {
-    setInlineSecretProposalIds((prev) => {
-      if (prev.size === ids.length && ids.every((id) => prev.has(id))) {
-        return prev;
-      }
-      return new Set(ids);
-    });
-  }, []);
   const pendingComposerInputs = useMemo<PendingComposerInput[]>(() => {
     const result: PendingComposerInput[] = [];
     const runtimeKey = pendingRuntimeRequest
@@ -4605,11 +4617,12 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
                         companyId={companyId}
                         activeTailRunId={tailRunId}
                         tail={
-                          tailRunId ||
-                          optimisticRunnerStartup ||
-                          bottomBlockerLinks || conversationMode ? (
-                            <>
-                              {tailRunId || optimisticRunnerStartup ? (
+                          <>
+                            {tailRunId ||
+                            optimisticRunnerStartup ||
+                            bottomBlockerLinks || conversationMode ? (
+                              <>
+                                {tailRunId || optimisticRunnerStartup ? (
                                 <div className="group/runner" data-testid="task-chat-live-transcript">
                                   <TaskChatShimmerScope items={tailItems}>
                                   {!tailOpeningId && <TaskChatRunnerHeader
@@ -4697,21 +4710,22 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
                               {liveRun && <DuetRunPickup activeRun={liveRun} liveRuns={liveRuns} agentMap={agentMap} stoppingRunId={props.stoppingRunId} />}
                               {tailStartedTasks.length || tailMessagedTasks.length
                                 ? <StartedTaskRows tasks={tailStartedTasks} messaged={tailMessagedTasks} /> : null}
-                              {tailTaskCreationItems.map(item => item.kind === "interaction" ? (
-                                <div key={item.id} data-thread-anchor={item.id} data-thread-item-kind={item.kind} className="mt-4">
-                                  {renderInteraction(item)}
-                                </div>
-                              ) : null)}
-                              <TaskSuggestedSecretsCard
-                                companyId={companyId}
-                                issueId={issueId}
-                                onPendingProposalIdsChange={handleInlineSecretProposalIdsChange}
-                                className="mt-4"
-                              />
-                              {bottomBlockerLinks}
-                              {conversationMode ? queuedMessages : null}
-                            </>
-                          ) : null
+                                {tailTaskCreationItems.map(item => item.kind === "interaction" ? (
+                                  <div key={item.id} data-thread-anchor={item.id} data-thread-item-kind={item.kind} className="mt-4">
+                                    {renderInteraction(item)}
+                                  </div>
+                                ) : null)}
+                                {bottomBlockerLinks}
+                                {conversationMode ? queuedMessages : null}
+                              </>
+                            ) : null}
+                            <TaskSuggestedSecretsCard
+                              companyId={companyId}
+                              issueId={issueId}
+                              onPendingProposalIdsChange={handleInlineSecretProposalIdsChange}
+                              className="mt-4"
+                            />
+                          </>
                         }
                         contentKey={`${autoFollowContentKey}:${historyRevealed}:${conversationMode ? `${queuedMessageQueue?.revision ?? ""}:${queuedMessageQueue?.entries.length ?? 0}` : ""}`}
                         className={isMobile ? undefined : "pt-3"}

@@ -348,11 +348,36 @@ describe("SuggestedSecretsApprovalCard", () => {
     await waitForCondition(() => {
       expect(host.querySelector('[data-testid="suggested-secret-item-prop-xai-1"]')).toBeTruthy();
     });
-    expect(listSpy).toHaveBeenCalledWith("company-1", "pending", { limit: 50 });
+    expect(listSpy).toHaveBeenCalledWith("company-1", "pending");
     expect(host.textContent).toContain("Dotta");
     expect(host.textContent).toContain("Alex Rivera");
     expect(findLink(host, /PAP-16279.*Chat with Antigravity/i)).toBeDefined();
     expect(findLink(host, /PAP-16301.*Automate preview deployments/i)).toBeDefined();
     expect(findLink(host, /Company Secrets/i)).toBeUndefined();
+  });
+
+  it("renders a visible error and retry button when loading proposals fails", async () => {
+    const listSpy = vi
+      .spyOn(secretsApi, "listProposals")
+      .mockRejectedValueOnce(new Error("Proposals service unavailable"))
+      .mockResolvedValueOnce([baseSecretProposal]);
+
+    const { host } = renderWithProviders(
+      <TaskSuggestedSecretsCard companyId="company-1" issueId="issue-1" />,
+    );
+
+    await waitForCondition(() => {
+      expect(host.querySelector('[data-testid="suggested-secrets-approval-error"]')).toBeTruthy();
+      expect(host.textContent).toContain("Could not load suggested secrets");
+    });
+
+    act(() => {
+      findButton(host, /Retry/i)!.click();
+    });
+
+    await waitForCondition(() => {
+      expect(host.querySelector('[data-testid="suggested-secret-item-prop-xai-1"]')).toBeTruthy();
+    });
+    expect(listSpy).toHaveBeenCalledTimes(2);
   });
 });
