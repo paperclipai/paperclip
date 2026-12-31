@@ -1,8 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
+import express from "express";
+import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { errorHandler } from "../middleware/index.js";
+import { issueRoutes } from "../routes/issues.js";
 import { heartbeatService } from "../services/heartbeat.ts";
 import { instanceSettingsService } from "../services/instance-settings.ts";
 import { runningProcesses } from "../adapters/index.ts";
@@ -101,6 +105,24 @@ const MINUTE = 60_000;
 
   const runsOf = (agentId: string) => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId));
   const startedRunsOf = async (agentId: string) => (await runsOf(agentId)).filter(run => run.startedAt);
+
+  it("holds a comment that a person posts through the API", async () => {
+    const f = await seed();
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      (req as unknown as { actor: Record<string, unknown> }).actor = { type: "board", source: "session",
+        userId: f.userId, companyIds: [f.companyId], isInstanceAdmin: false };
+      next();
+    });
+    app.use("/api", issueRoutes(db, {} as never, {}));
+    app.use(errorHandler);
+    const res = await request(app).post(`/api/issues/${f.issueId}/comments`).send({ body: "Please look again." });
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    await vi.waitFor(async () => expect(await runsOf(f.agentId)).toHaveLength(1), { timeout: 10_000 });
+    expect((await runsOf(f.agentId))[0]).toMatchObject({ status: "queued", startedAt: null,
+      contextSnapshot: expect.objectContaining({ wakeHoldUntil: expect.any(String) }) });
+  });
 
   it("two comments 2 minutes apart cause one run", async () => {
     const f = await seed();

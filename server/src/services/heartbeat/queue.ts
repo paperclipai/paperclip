@@ -6915,6 +6915,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             : issue.status === "todo" || issue.status === "in_progress";
           if (
             canDirectClaimInteractiveRun &&
+            !isWakeHeld(newRun.contextSnapshot) &&
             issue.assigneeAgentId === agentId &&
             directClaimStatusEligible &&
             !issue.executionRunId &&
@@ -7834,7 +7835,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     projectWorkspaceId?: string | null;
     executionWorkspaceSettings?: unknown;
     actorUserId: string;
+    /** A task comment waits for the comment hold, so it cannot be claimed directly. A chat message never waits. */
+    subjectToCommentHold?: boolean;
   }): Promise<InteractiveCommentWakePrefetchResult> {
+    if (input.subjectToCommentHold && !wakeHoldOffByEnv() && instanceSettings.getGeneral
+      && wakeHoldUntil("comment", await instanceSettings.getGeneral())) {
+      return { eligible: false, agent: await getAgent(input.agentId) };
+    }
     if (!input.actorUserId || !isUuidLike(input.issueId) || Boolean(options.beforeChatControlRecoveryCheck)) {
       const agent = await getAgent(input.agentId);
       return { eligible: false, agent };
