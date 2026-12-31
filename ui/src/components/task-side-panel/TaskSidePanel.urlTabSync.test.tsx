@@ -5,6 +5,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import type { Issue } from "@paperclipai/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ChatArtifactsPanelProps } from "@/components/chat/ChatArtifactsPanel";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ThemeProvider } from "@/context/ThemeContext";
 import {
@@ -83,7 +84,16 @@ vi.mock("@/components/IssueProperties", () => ({
 }));
 vi.mock("@/components/chat/AgentWorkPanels", () => ({
   AgentTasksPanel: () => <div data-testid="agent-tasks-panel" />,
-  AgentArtifactsPanel: () => <div data-testid="agent-artifacts-panel" />,
+}));
+vi.mock("@/components/chat/ChatArtifactsPanel", () => ({
+  ChatArtifactsPanel: ({ companyId, agentId, conversationIssue }: ChatArtifactsPanelProps) => (
+    <div
+      data-testid="chat-artifacts-panel"
+      data-company-id={companyId}
+      data-agent-id={agentId}
+      data-issue-id={conversationIssue?.id}
+    />
+  ),
 }));
 vi.mock("@/components/issue-properties/IssuePropertiesArtifactsTab", () => ({
   IssuePropertiesArtifactsTab: () => <div data-testid="issue-artifacts-panel" />,
@@ -280,7 +290,12 @@ describe("TaskSidePanel chat tab URL deep-linking", () => {
     await renderPanel(["/PAP/chats/mayer?tab=artifacts"]);
 
     expect(getTabs()).toEqual(["Tasks", "Artifacts*"]);
-    expect(container.querySelector('[data-testid="agent-artifacts-panel"]')).not.toBeNull();
+    const panel = container.querySelector<HTMLElement>('[data-testid="chat-artifacts-panel"]');
+    expect(panel?.dataset).toMatchObject({
+      companyId: CHAT_ISSUE.companyId,
+      agentId: CHAT_ISSUE.conversationAgentId,
+      issueId: CHAT_ISSUE.id,
+    });
   });
 
   it("hydrates and activates a dynamic document tab on direct navigation", async () => {
