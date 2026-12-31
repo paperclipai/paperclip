@@ -264,9 +264,11 @@ it("uses sparse native transfer end-to-end, including replay and unsupported-run
     writeFile: (file: string, data: ArrayBuffer) => fs.writeFile(file, Buffer.from(data)), readFile: (file: string) => fs.readFile(file),
     listFiles: (dir: string) => fs.readdir(dir), remove: (file: string) => fs.rm(file, { force: true, recursive: true }), run,
     syncIn: sync, syncOut: sync };
+  const phases: string[] = [];
   const prepare = (overrides: Partial<Parameters<typeof prepareSandboxManagedRuntime>[0]> = {}) => prepareSandboxManagedRuntime({ spec: { provider: "test", sandboxId: "test", remoteCwd: remote, timeoutMs: 30000, apiKey: null, transport: "sandbox" },
     adapterKey: "test", client, workspaceLocalDir: f.root, workspaceCheckpoint: true,
     runtimeSpan: async (name, work) => {
+      phases.push(name);
       if (mutateDuringPack && name === "pack") await fs.writeFile(path.join(f.root, "unchanged"), "concurrent change");
       if (name === "seed.verify") {
         verificationCalls++;
@@ -278,6 +280,7 @@ it("uses sparse native transfer end-to-end, including replay and unsupported-run
     },
     workspaceSeedCacheDirectory: cache, workspaceDurableSeed: { workspaceArchivePath: path.join(f.temp, "run-seed.tar") }, ...overrides });
   const first = await prepare(); await first.restoreWorkspace(); expect(payloadBytes).toBe(0);
+  expect(phases).toEqual(expect.arrayContaining(["workspace.manifest_write", "workspace.export", "workspace.copyback"]));
   const generation = (await fs.readdir(cache))[0]!;
   await fs.writeFile(path.join(cache, generation, "workspace.tar"), "corrupt cache");
   const second = await prepare();

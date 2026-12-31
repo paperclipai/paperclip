@@ -202,6 +202,12 @@ one machine's clock. A missing field means the boundary was unavailable.
 - **Browser product analytics** (PostHog) on Paperclip Cloud needs
   `PAPERCLIP_POSTHOG_PROJECT_TOKEN` and `PAPERCLIP_POSTHOG_BROWSER_ENABLED=1`.
   See [Cloud browser product analytics](cloud-browser-analytics.md).
+- **Slow native workspace finalization.** While a controller holds the advisory
+  lock, the server logs the company ID, run ID, elapsed milliseconds and current
+  phase every 60 seconds. Set `PAPERCLIP_NATIVE_WORKSPACE_FINALIZATION_WARN_INTERVAL_MS`
+  to a positive integer in milliseconds to change the interval. Warnings leave
+  the holder running. The run trace separates export, checkpoint manifest
+  writing and copyback within workspace restore.
 - **Slow native tool calls.** A native tool call that takes at least
   `PAPERCLIP_SLOW_TOOL_MS` (default `1000`; `0` turns it off) writes a
   `slow native tool call` server warning. It never includes tool arguments,

@@ -2100,6 +2100,7 @@ export async function prepareSandboxManagedRuntime(input: {
                 workspaceInboundMode: "adopt_remote",
                 workspaceSnapshotIsolation: input.workspaceSnapshotIsolation,
                 workspaceCheckpoint: input.workspaceCheckpoint,
+                runtimeSpan: input.runtimeSpan,
                 onWorkspaceCheckpoint: input.onWorkspaceCheckpoint,
                 workspaceGitSnapshot: repository.snapshot,
                 workspaceFileMode: input.workspaceFileMode,
@@ -2230,15 +2231,17 @@ export async function prepareSandboxManagedRuntime(input: {
                   });
 
                   try {
-                    importedHead = await exportAndImport(false);
+                    importedHead = await runStepSpan("workspace.export", () => exportAndImport(false));
                   } catch (error) {
                     if (!isMissingGitPrerequisiteError(error)) throw error;
-                    importedHead = await exportAndImport(true);
+                    importedHead = await runStepSpan("workspace.export", () => exportAndImport(true));
                   }
                 }
 
                 await emitRuntimeStatus(input.onRuntimeProgress, "restore", "Restoring workspace from environment");
                 const extractedDir = path.join(tempDir, "workspace");
+                const transfer = <T>(work: () => Promise<T>) =>
+                  runStepSpan("workspace.export", () => withWorkspaceRestoreStep("workspace_transfer", work));
                 let sparseSupported = false;
                 if (input.workspaceCheckpoint && nativeSyncOut) {
                   sparseSupported = await input.client.run(
@@ -2253,7 +2256,7 @@ export async function prepareSandboxManagedRuntime(input: {
                   try {
                     const inputManifest = path.join(tempDir, "checkpoint-baseline.sqlite");
                     const helper = path.join(tempDir, "checkpoint.mjs");
-                    await writeCheckpointBaseline(checkpointBaseline, inputManifest);
+                    await runStepSpan("workspace.manifest_write", () => writeCheckpointBaseline(checkpointBaseline, inputManifest));
                     await fs.writeFile(helper, workspaceCheckpointScript());
                     const remoteRoot = path.posix.join(runtimeRootDir, `checkpoint-${randomUUID()}`);
                     const remoteManifest = path.posix.join(remoteRoot, "baseline.sqlite");
@@ -2268,7 +2271,10 @@ export async function prepareSandboxManagedRuntime(input: {
                     try {
                       let captured = false;
                       try {
-                        await input.client.run(["node", remoteHelper, workspaceRemoteDir, remoteManifest, remoteOutput, JSON.stringify(workspaceRestoreExclude)].map(shellQuote).join(" "), { timeoutMs: input.spec.timeoutMs });
+                        await runStepSpan("workspace.export", () => input.client.run(
+                          ["node", remoteHelper, workspaceRemoteDir, remoteManifest, remoteOutput, JSON.stringify(workspaceRestoreExclude)].map(shellQuote).join(" "),
+                          { timeoutMs: input.spec.timeoutMs },
+                        ));
                         captured = true;
                       } catch (error) {
                         if (!isCheckpointCaptureCapacityError(error)) throw error;
@@ -2282,7 +2288,7 @@ export async function prepareSandboxManagedRuntime(input: {
                           { sourcePath: remoteOutput, targetPath: output, kind: "directory", preserveSourceEntries: true },
                         ] }];
                         assertSyncOperationsConfined(outbound, { sourceRoots: [runtimeRootDir], targetRoots: [tempDir] });
-                        await withWorkspaceRestoreStep("workspace_transfer", () => input.client.syncOut!(outbound));
+                        await transfer(() => input.client.syncOut!(outbound));
                         checkpointSnapshot = readCheckpointSnapshot(path.join(output, "manifest.sqlite"), checkpointBaseline);
                         await fs.rename(path.join(output, "payload"), extractedDir);
                         const metrics = await validateCheckpointPayload({ baseline: checkpointBaseline, snapshot: checkpointSnapshot, payload: extractedDir });
@@ -2323,12 +2329,12 @@ export async function prepareSandboxManagedRuntime(input: {
                     "workspace",
                     { sink: input.onRuntimeProgress, phase: "restore" },
                   );
-                  const syncResult = await withWorkspaceRestoreStep("workspace_transfer", () => input.client.syncOut!(operations));
+                  const syncResult = await transfer(() => input.client.syncOut!(operations));
                   const transferredBytes = sumSyncResultBytes(syncResult);
                   await workspaceRestore.finish(transferredBytes, transferredBytes);
                 } else if (!checkpointSnapshot) {
                   const remoteWorkspaceTar = path.posix.join(runtimeRootDir, "workspace-download.tar");
-                  await withWorkspaceRestoreStep("workspace_transfer", () => input.client.run(
+                  await transfer(() => input.client.run(
                     `sh -c ${shellQuote(createRemoteTarballFromDirectoryCommand({
                       remoteDir: workspaceRemoteDir,
                       archivePath: remoteWorkspaceTar,
@@ -2343,7 +2349,7 @@ export async function prepareSandboxManagedRuntime(input: {
                     "workspace",
                     { sink: input.onRuntimeProgress, phase: "restore" },
                   );
-                  const archiveBytes = await withWorkspaceRestoreStep("workspace_transfer", () => input.client.readFile(remoteWorkspaceTar, workspaceRestore.options));
+                  const archiveBytes = await transfer(() => input.client.readFile(remoteWorkspaceTar, workspaceRestore.options));
                   const archiveBuffer = toBuffer(archiveBytes);
                   await workspaceRestore.finish(archiveBuffer.byteLength, archiveBuffer.byteLength);
                   await input.client.remove(remoteWorkspaceTar).catch(() => undefined);
@@ -2358,7 +2364,7 @@ export async function prepareSandboxManagedRuntime(input: {
                 }
                 if (!checkpointSnapshot) await confineFullWorkspaceExport(extractedDir);
                 const gitHeadToIntegrate = importedHead;
-                await withWorkspaceRestoreStep("directory_merge", async () => {
+                await runStepSpan("workspace.copyback", () => withWorkspaceRestoreStep("directory_merge", async () => {
                   const mergeBaseline = repositories.length === 0 ? baselineSnapshot! : await selectDirectorySnapshot(baselineSnapshot!, {
                     omit: repositories.map((repo) => repo.path), exclude: workspaceRestoreExclude, ignoredPaths,
                   });
@@ -2393,7 +2399,7 @@ export async function prepareSandboxManagedRuntime(input: {
                         : undefined,
                     });
                   } finally { if (mergeBaseline !== baselineSnapshot) await disposeDirectorySnapshot(mergeBaseline); }
-                });
+                }));
               } finally {
                 await disposeDirectorySnapshot(checkpointSnapshot ?? null);
                 await emitRuntimeStatus(input.onRuntimeProgress, "finalize", "Finalizing workspace");
