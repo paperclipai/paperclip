@@ -61,7 +61,7 @@ import { createRunSecretRedactionRegistry } from "../../services/run-secret-reda
 import { McpOAuthError, type McpPrincipal } from "../../services/public-mcp/oauth.js";
 import { HttpError } from "../../errors.js";
 import type { PublicMcpToolExtension } from "../../services/public-mcp/dot-runner.js";
-import { timeGrokPhase, withAgentMcpSpan } from "../../services/public-mcp/agent-mcp-timing.js";
+import { recordAuthorizedAgentMcpRun, timeGrokPhase, withAgentMcpSpan } from "../../services/public-mcp/agent-mcp-timing.js";
 import { boardAuthService } from "../../services/board-auth.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../../services/activity-log.js";
 import { authorizationService } from "../../services/authorization.js";
@@ -415,6 +415,7 @@ function createBroker(db: Db) {
         ));
         if (!run || !await duetCanReadRun(queryDb, binding, run)) throw fail("This task is no longer available.");
       }
+      recordAuthorizedAgentMcpRun(a.runId);
       return { binding, assignment: a };
     }
     const [snapshot] = await queryDb.select({
@@ -463,6 +464,7 @@ function createBroker(db: Db) {
     }
     if (reconnecting) throw new McpOAuthError("temporarily_unavailable",
       "Paperclip is reconnecting this assignment. Wait for the original operation before continuing.", 409, GROK_RUNNER_RECONNECTING);
+    recordAuthorizedAgentMcpRun(run.id);
     return { binding, assignment: a, issue, run };
   }
 

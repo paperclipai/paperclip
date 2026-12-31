@@ -148,6 +148,21 @@ for `fs`, `dns`, and `net` are disabled by default because they are too chatty
 for this workload; everything else from
 `@opentelemetry/auto-instrumentations-node` is on (HTTP, Express, PG, etc.).
 
+### Agent MCP tool calls
+
+Filter `mcp.agent.call` spans by `paperclip.mcp.tool`. The
+`paperclip.mcp.agent_hash` field correlates authenticated calls under both
+normal ingress sampling and standalone sampling. For Dot assignment calls
+that pass authorization, `paperclip.task.run.run_id` uses the same truncated
+SHA-256 as the Runner trace. Calls denied before assignment authorization can
+still have an agent hash. They carry no run hash.
+
+The `paperclip.mcp.outcome` value for Dot is `completed`, `pending`,
+`rejected`, `unknown`, or `failed`. The last three also set span
+status to error. Pending operation receipts and requests for updated feedback
+remain pending. These attributes contain no raw IDs, tool inputs, results, or
+error messages. Standalone spans use the configured root sampler.
+
 ## Other diagnostic switches
 
 - **OpenCode company traces.** When output capture is enabled, the Runner

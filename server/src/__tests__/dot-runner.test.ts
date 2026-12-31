@@ -1,3 +1,6 @@
+import { context, ROOT_CONTEXT, trace, TraceFlags } from "@opentelemetry/api";
+import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
+import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { executionProjectionsForRuns } from "../services/execution-projection.js";
@@ -46,6 +49,123 @@ import { db, externalUrl, fixture, gateway, grokTestClient, holdGrokOperation as
 
 describe("durable Dot Runner integration", () => {
   useDotRunnerHarness();
+
+  it("correlates only authorized Dot MCP work under unsampled HTTP ingress", async () => {
+    const taskId = randomUUID();
+    const readId = randomUUID();
+    const heldRead = holdDotRunnerOperation(readId);
+    const { f, assignment, assignmentId, heartbeat, work, close } = await startExternalChatAssignment(
+      "openai_dot", async ({ db, company, userId }, app) => {
+        app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(root))));
+        await db.insert(issues).values({
+          id: taskId, companyId: company.id, createdByUserId: userId, status: "done", title: "Synthetic report",
+        });
+        return "Check the status of a task and reply here.";
+      }, "paperclip", undefined, false, false, 25_000, heldRead.install,
+    );
+
+    const exporter = new InMemorySpanExporter();
+    const provider = new TracerProvider({ spanProcessors: [new SimpleSpanProcessor({ exporter })] });
+    const manager = new AsyncLocalStorageContextManager().enable();
+    const previousEndpoint = process.env.OTEL_EXPORTER_OTLP_ENDPOINT;
+    const hash = (value: string) => createHash("sha256").update(value).digest("hex").slice(0, 12);
+    const agentHash = hash(f.agent.id);
+    const runHash = hash(assignment.runId);
+    try {
+      process.env.OTEL_EXPORTER_OTLP_ENDPOINT = "http://collector.test";
+      expect(context.setGlobalContextManager(manager)).toBe(true);
+      expect(trace.setGlobalTracerProvider(provider)).toBe(true);
+      const ingress = express();
+      ingress.use((_req, _res, next) => context.with(trace.setSpanContext(ROOT_CONTEXT, {
+        traceId: "1".repeat(32), spanId: "2".repeat(16), traceFlags: TraceFlags.NONE, isRemote: true,
+      }), next));
+      const client = grokTestClient(f, ingress);
+      const unboundId = randomUUID();
+      const denied = await client.send("paperclip_dot_accept", { assignmentId: unboundId, requestId: randomUUID() });
+      expect(denied.body.result).toMatchObject({ isError: true });
+      expect(await client("paperclip_dot_read", { assignmentId })).toMatchObject({ status: "offered" });
+
+      const observe = async (requestId: string, state: Record<string, unknown>) => vi.waitFor(async () => {
+        const result = await client("paperclip_dot_operation_status", { assignmentId, requestId });
+        expect(result).toMatchObject(state);
+        return result;
+      }, { timeout: 8_000 });
+      const acceptId = randomUUID();
+      const accepted = await client("paperclip_dot_accept", { assignmentId, requestId: acceptId });
+      if (accepted.status !== "accepted") await observe(acceptId, { status: "accepted" });
+      const reading = client("paperclip_dot_tool", { assignmentId, requestId: readId, name: "get_task", arguments: { taskId } });
+      try {
+        await heldRead.waitForForward();
+        expect(await client("paperclip_dot_operation_status", { assignmentId, requestId: readId })).toEqual({
+          status: "reserved", requestId: readId,
+        });
+      } finally {
+        heldRead.release();
+      }
+      const result = await reading;
+      const completed = { status: "completed", isError: false };
+      const read = result.status === "pending" ? await observe(readId, completed) : result;
+      expect(read).toMatchObject({ ...completed, result: { ok: true, data: { id: taskId, status: "done" } } });
+      expect(await client("paperclip_dot_inbox", { after: 0 })).toHaveProperty("items");
+
+      const spans = exporter.getFinishedSpans().filter(span => span.name === "mcp.agent.call");
+      const entries = (tool: string) => spans.filter(span => span.attributes["paperclip.mcp.tool"] === `paperclip_dot_${tool}`);
+      expect(entries("read").map(span => span.attributes)).toEqual([{
+        "paperclip.mcp.tool": "paperclip_dot_read",
+        "paperclip.mcp.agent_hash": agentHash,
+        "paperclip.task.run.run_id": runHash,
+        "paperclip.mcp.outcome": "completed",
+      }]);
+      expect(entries("accept")).toMatchObject([
+        { attributes: {
+          "paperclip.mcp.tool": "paperclip_dot_accept", "paperclip.mcp.agent_hash": agentHash, "paperclip.mcp.outcome": "rejected",
+        }, status: { code: 2 } },
+        { attributes: {
+          "paperclip.mcp.agent_hash": agentHash, "paperclip.task.run.run_id": runHash,
+          "paperclip.mcp.outcome": accepted.status === "accepted" ? "completed" : "pending",
+        } },
+      ]);
+      expect(entries("accept")[0]?.attributes["paperclip.task.run.run_id"]).toBeUndefined();
+      expect(entries("tool")).toMatchObject([{ attributes: {
+        "paperclip.mcp.agent_hash": agentHash, "paperclip.task.run.run_id": runHash,
+        "paperclip.mcp.outcome": result.status === "pending" ? "pending" : "completed",
+      } }]);
+      expect(entries("operation_status")).toEqual(expect.arrayContaining([expect.objectContaining({
+        attributes: expect.objectContaining({
+          "paperclip.mcp.agent_hash": agentHash, "paperclip.task.run.run_id": runHash, "paperclip.mcp.outcome": "pending",
+        }),
+        status: { code: 0 },
+      })]));
+      expect(entries("inbox")[0]?.attributes["paperclip.task.run.run_id"]).toBeUndefined();
+      expect(spans.every(span => !span.parentSpanContext && !span.events.length)).toBe(true);
+      expect(JSON.stringify(spans.map(span => span.attributes))).not.toContain(unboundId);
+
+      const finishId = randomUUID();
+      const reportId = randomUUID();
+      const finish = () => client("paperclip_dot_finish", { assignmentId, requestId: finishId, reportRequestId: reportId,
+        report: { name: "paperclip_finish", arguments: { summary: "Done", reportedWorkDisposition: "completed",
+          completionClaim: { contractRevision: work.completionContract.revision, objectiveSatisfied: true,
+            criteria: work.completionContract.criterionIds.map((criterionId: string) => ({ criterionId, status: "passed", evidenceRefs: [] })),
+            remainingWork: [] }, evidence: [], verification: [] } },
+      });
+      let finished = await finish();
+      if (finished.phase === "report" && finished.status === "pending") {
+        await observe(reportId, completed);
+        finished = await finish();
+      }
+      expect(finished).toMatchObject({ phase: "finish", status: expect.stringMatching(/^(pending|completed)$/) });
+      await observe(finishId, { status: "completed" });
+      await heartbeat.waitForRunExecutionDrain(assignment.runId, { timeoutMs: 8_000 });
+    } finally {
+      trace.disable();
+      context.disable();
+      manager.disable();
+      await provider.shutdown();
+      if (previousEndpoint === undefined) delete process.env.OTEL_EXPORTER_OTLP_ENDPOINT;
+      else process.env.OTEL_EXPORTER_OTLP_ENDPOINT = previousEndpoint;
+      await close();
+    }
+  }, 60_000);
 
   it("releases a runtime listener with an open upgraded socket before the next test", async () => {
     const listener = startRunnerTestServer();
