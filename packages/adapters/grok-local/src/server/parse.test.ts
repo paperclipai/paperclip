@@ -14,6 +14,7 @@ describe("parseGrokJsonl", () => {
     expect(parsed).toEqual({
       sessionId: "sess-1",
       summary: "hello",
+      lastMessage: "hello",
       thought: "Plan first.",
       errorMessage: null,
       stopReason: "EndTurn",
