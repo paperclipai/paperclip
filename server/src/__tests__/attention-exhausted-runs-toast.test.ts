@@ -664,15 +664,23 @@ describeAttentionEmbeddedPostgres("attention exhausted runs: zero-TOAST bound lo
       FROM generate_series(1, 2100) AS g
     `);
 
-    const candidateRows = await db.execute<{ id: string }>(sql`
+    const allCandidateRows = await db.execute<{ id: string }>(sql`
       SELECT id::text AS id
       FROM ${issues}
       WHERE company_id = ${companyId}::uuid
-      ORDER BY id ASC
-      LIMIT 180
+      ORDER BY id::text ASC
     `);
-    const wakeIssueIds = Array.from(candidateRows).map((row) => row.id);
-    expect(wakeIssueIds).toHaveLength(180);
+    const allCandidateIds = Array.from(allCandidateRows).map((row) => row.id);
+    expect(allCandidateIds).toHaveLength(2_100);
+    // Spread 180 active wakes evenly across the entire sorted candidate array,
+    // explicitly including both endpoints (`allCandidateIds[0]` and `allCandidateIds[2099]`).
+    const wakeIssueIds = Array.from(
+      { length: 180 },
+      (_, idx) => allCandidateIds[Math.round((idx * (allCandidateIds.length - 1)) / 179)]!,
+    );
+    expect(new Set(wakeIssueIds).size).toBe(180);
+    expect(wakeIssueIds[0]).toBe(allCandidateIds[0]);
+    expect(wakeIssueIds[179]).toBe(allCandidateIds[allCandidateIds.length - 1]);
 
     await db.execute(sql`
       INSERT INTO ${agentWakeupRequests} (id, company_id, agent_id, source, status, reason, payload)
@@ -687,8 +695,19 @@ describeAttentionEmbeddedPostgres("attention exhausted runs: zero-TOAST bound lo
       FROM unnest(${sql.param(wakeIssueIds)}::text[]) AS u(issue_id)
     `);
 
-    // Historical completed tool-action-response:% wakes must never be scanned via
-    // agent_wakeup_requests_tool_action_delivery_uq during active-wake checks.
+    // Also seed non-candidate active wakes and historical completed tool-action-response:% wakes
+    // so unmatched active wakes never inflate buffer reads or detoast payloads.
+    await db.execute(sql`
+      INSERT INTO ${agentWakeupRequests} (id, company_id, agent_id, source, status, payload)
+      SELECT
+        gen_random_uuid(),
+        ${companyId}::uuid,
+        ${workerId}::uuid,
+        'assignment',
+        'deferred_issue_execution',
+        jsonb_build_object('issueId', gen_random_uuid()::text, 'blob', ${toastBlob36k}::text)
+      FROM generate_series(1, 200) AS g
+    `);
     await db.execute(sql`
       INSERT INTO ${agentWakeupRequests} (id, company_id, agent_id, source, status, idempotency_key, payload)
       SELECT
@@ -705,89 +724,97 @@ describeAttentionEmbeddedPostgres("attention exhausted runs: zero-TOAST bound lo
     // Deliberately run ANALYZE without VACUUM so visibility-map all-visible bits stay clear
     // (matching freshly inserted/updated wake rows in production) and any plan that projects
     // `payload ->> 'issueId'` or detoasts heap tuples is caught immediately.
-    await db.$client.unsafe("ANALYZE issues, agent_wakeup_requests");
+    // Use a dedicated single-connection DB client for ANALYZE, every measured query,
+    // and every `pg_stat_force_next_flush()` / `pg_stat_clear_snapshot()` call so
+    // backend statistics never split across pooled connections.
+    const singleConnDb = createDb(h.connectionString, { maxConnections: 1 });
+    try {
+      await singleConnDb.$client.unsafe("ANALYZE issues, agent_wakeup_requests");
+      const readWakeToastBlocks = async () => {
+        await singleConnDb.$client.unsafe("SELECT pg_stat_force_next_flush()");
+        await singleConnDb.$client.unsafe("SELECT pg_stat_clear_snapshot()");
+        const rows = (await singleConnDb.$client.unsafe(
+          `SELECT coalesce(sum(toast_blks_read + toast_blks_hit), 0)::int AS blocks
+           FROM pg_statio_user_tables WHERE relname = 'agent_wakeup_requests'`,
+        )) as Array<{ blocks: number }>;
+        return rows[0]?.blocks ?? 0;
+      };
 
-    const readWakeToastBlocks = async () => {
-      await db.$client.unsafe("SELECT pg_stat_force_next_flush()");
-      const rows = (await db.$client.unsafe(
-        `SELECT coalesce(sum(toast_blks_read + toast_blks_hit), 0)::int AS blocks
-         FROM pg_statio_user_tables WHERE relname = 'agent_wakeup_requests'`,
-      )) as Array<{ blocks: number }>;
-      return rows[0]?.blocks ?? 0;
-    };
+      const toastBefore = await readWakeToastBlocks();
+      const { result, queries } = await captureClientQueries(singleConnDb, () =>
+        loadSharedAttentionLivenessFacts(singleConnDb, companyId, {
+          loadActiveChatEndpoints: false,
+          loadReviewFacts: true,
+        }),
+      );
+      const toastDelta = (await readWakeToastBlocks()) - toastBefore;
 
-    const toastBefore = await readWakeToastBlocks();
-    const { result, queries } = await captureClientQueries(db, () =>
-      loadSharedAttentionLivenessFacts(db, companyId, {
+      expect(queries).toHaveLength(1);
+      expect(result.activeWakes).toHaveLength(180);
+      expect(result.activeWakes.map((w) => w.issueId).sort()).toEqual([...wakeIssueIds].sort());
+      expect(result.activeWakes.every((w) => w.payloadIssueId === w.issueId && w.recoveryActionId === null)).toBe(true);
+      expect(toastDelta).toBe(0);
+
+      const autoPlan = await singleConnDb.$client.begin(async (tx) => {
+        await tx.unsafe("SET LOCAL plan_cache_mode = auto");
+        const rows = (await tx.unsafe(
+          `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${queries[0]!.query}`,
+          queries[0]!.params as never[],
+        )) as Array<{ "QUERY PLAN": Array<{ Plan?: Record<string, unknown> }> }>;
+        return rows[0]?.["QUERY PLAN"]?.[0]?.Plan ?? {};
+      });
+      const genericPlan = await explainGenericPlanTree(singleConnDb, queries[0]!);
+
+      const autoBuffers = Number(autoPlan["Shared Hit Blocks"] ?? 0) + Number(autoPlan["Shared Read Blocks"] ?? 0);
+      const genericBuffers =
+        Number(genericPlan["Shared Hit Blocks"] ?? 0) + Number(genericPlan["Shared Read Blocks"] ?? 0);
+      const genericJson = JSON.stringify(genericPlan);
+      expect(genericJson).toContain("agent_wakeup_requests_company_active_issue_idx");
+      expect(genericJson).not.toContain("agent_wakeup_requests_tool_action_delivery_uq");
+
+      // Pre-fix heap-projected control (`SELECT id, payload ->> 'issueId' ... WHERE (payload ->> 'issueId') = ANY(...)`)
+      // detoasts all 180 36KB payloads (> 2,000 TOAST blocks and > 2,500 buffers), whereas the
+      // bitwise `= ANY` index reconstruction reads 0 TOAST blocks and < 900 total buffers under both modes.
+      const controlToastBefore = await readWakeToastBlocks();
+      const controlPlan = await explainGenericPlanTree(singleConnDb, {
+        query: `SELECT id, payload ->> 'issueId' AS "issueId", payload ->> 'issueId' AS "payloadIssueId"
+                FROM agent_wakeup_requests
+                WHERE company_id = $1
+                  AND status IN ('queued', 'deferred_issue_execution', 'claimed')
+                  AND (payload ->> 'issueId') = ANY($2::text[])`,
+        params: [companyId, allCandidateIds],
+      });
+      const controlToastDelta = (await readWakeToastBlocks()) - controlToastBefore;
+      const controlBuffers =
+        Number(controlPlan["Shared Hit Blocks"] ?? 0) + Number(controlPlan["Shared Read Blocks"] ?? 0);
+      expect(controlToastDelta).toBeGreaterThan(2_000);
+      expect(controlBuffers).toBeGreaterThan(2_500);
+      expect(autoBuffers).toBeLessThan(900);
+      expect(genericBuffers).toBeLessThan(900);
+
+      // Verify recoveryActionId parity when an active wake also carries recoveryActionId.
+      const recoveryActionId = randomUUID();
+      const recoveryWakeId = randomUUID();
+      await singleConnDb.insert(agentWakeupRequests).values({
+        id: recoveryWakeId,
+        companyId,
+        agentId: workerId,
+        source: "assignment",
+        status: "queued",
+        payload: { issueId: wakeIssueIds[0]!, recoveryActionId, blob: toastBlob36k },
+      });
+      const withRecovery = await loadSharedAttentionLivenessFacts(singleConnDb, companyId, {
         loadActiveChatEndpoints: false,
         loadReviewFacts: true,
-      }),
-    );
-    const toastDelta = (await readWakeToastBlocks()) - toastBefore;
-
-    expect(queries).toHaveLength(1);
-    expect(result.activeWakes).toHaveLength(180);
-    expect(result.activeWakes.map((w) => w.issueId).sort()).toEqual([...wakeIssueIds].sort());
-    expect(result.activeWakes.every((w) => w.payloadIssueId === w.issueId && w.recoveryActionId === null)).toBe(true);
-    expect(toastDelta).toBe(0);
-
-    const autoPlan = await db.$client.begin(async (tx) => {
-      await tx.unsafe("SET LOCAL plan_cache_mode = auto");
-      const rows = (await tx.unsafe(
-        `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${queries[0]!.query}`,
-        queries[0]!.params as never[],
-      )) as Array<{ "QUERY PLAN": Array<{ Plan?: Record<string, unknown> }> }>;
-      return rows[0]?.["QUERY PLAN"]?.[0]?.Plan ?? {};
-    });
-    const genericPlan = await explainGenericPlanTree(db, queries[0]!);
-
-    const autoBuffers = Number(autoPlan["Shared Hit Blocks"] ?? 0) + Number(autoPlan["Shared Read Blocks"] ?? 0);
-    const genericBuffers =
-      Number(genericPlan["Shared Hit Blocks"] ?? 0) + Number(genericPlan["Shared Read Blocks"] ?? 0);
-    const genericJson = JSON.stringify(genericPlan);
-    expect(genericJson).toContain("agent_wakeup_requests_company_active_issue_idx");
-    expect(genericJson).not.toContain("agent_wakeup_requests_tool_action_delivery_uq");
-
-    // Pre-fix heap-projected control (`SELECT id, payload ->> 'issueId' ... WHERE (payload ->> 'issueId') = ANY(...)`)
-    // detoasts all 180 36KB payloads (> 2,500 buffers), whereas the two-stage index-only match +
-    // lateral scalar projection reads 0 TOAST blocks and < 1,200 total buffers under both modes.
-    const controlToastBefore = await readWakeToastBlocks();
-    const controlPlan = await explainGenericPlanTree(db, {
-      query: `SELECT id, payload ->> 'issueId' AS "issueId", payload ->> 'issueId' AS "payloadIssueId"
-              FROM agent_wakeup_requests
-              WHERE company_id = $1
-                AND status IN ('queued', 'deferred_issue_execution', 'claimed')
-                AND (payload ->> 'issueId') = ANY($2::text[])`,
-      params: [companyId, wakeIssueIds],
-    });
-    const controlToastDelta = (await readWakeToastBlocks()) - controlToastBefore;
-    const controlBuffers =
-      Number(controlPlan["Shared Hit Blocks"] ?? 0) + Number(controlPlan["Shared Read Blocks"] ?? 0);
-    expect(controlToastDelta).toBeGreaterThan(2_000);
-    expect(controlBuffers).toBeGreaterThan(2_500);
-    expect(autoBuffers).toBeLessThan(1_200);
-    expect(genericBuffers).toBeLessThan(1_200);
-
-    // Verify recoveryActionId parity when an active wake also carries recoveryActionId.
-    const recoveryActionId = randomUUID();
-    const recoveryWakeId = randomUUID();
-    await db.insert(agentWakeupRequests).values({
-      id: recoveryWakeId,
-      companyId,
-      agentId: workerId,
-      source: "assignment",
-      status: "queued",
-      payload: { issueId: wakeIssueIds[0]!, recoveryActionId, blob: toastBlob36k },
-    });
-    const withRecovery = await loadSharedAttentionLivenessFacts(db, companyId, {
-      loadActiveChatEndpoints: false,
-      loadReviewFacts: true,
-    });
-    expect(withRecovery.activeWakes.find((w) => w.id === recoveryWakeId)).toMatchObject({
-      id: recoveryWakeId,
-      issueId: wakeIssueIds[0]!,
-      payloadIssueId: wakeIssueIds[0]!,
-      recoveryActionId,
-    });
+      });
+      expect(withRecovery.activeWakes.find((w) => w.id === recoveryWakeId)).toMatchObject({
+        id: recoveryWakeId,
+        issueId: wakeIssueIds[0]!,
+        payloadIssueId: wakeIssueIds[0]!,
+        recoveryActionId,
+      });
+    } finally {
+      await singleConnDb.$client.end({ timeout: 1 });
+    }
   });
 });
