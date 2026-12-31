@@ -2150,10 +2150,6 @@ type IssueUserCommentStats = {
   myLastReadAt: Date | null;
   lastExternalCommentAt: Date | null;
 };
-type IssueReadStat = {
-  issueId: string;
-  myLastReadAt: Date | null;
-};
 type IssueLastActivityStat = {
   issueId: string;
   latestCommentAt: Date | null;
@@ -4378,7 +4374,9 @@ async function watchdogMapForIssues(
         .where(
           and(
             eq(issueWatchdogs.companyId, companyId),
-            sql`${issueWatchdogs.issueId} = any(${sql.param(issueIdChunk)}::uuid[])`,
+            issueIdChunk.length === 1
+              ? eq(issueWatchdogs.issueId, issueIdChunk[0]!)
+              : sql`${issueWatchdogs.issueId} = any(${sql.param(issueIdChunk)}::uuid[])`,
             eq(issueWatchdogs.status, "active"),
           ),
         );
@@ -6766,34 +6764,6 @@ async function userCommentStatsForIssues(
   );
 }
 
-async function userReadStatsForIssues(
-  dbOrTx: any,
-  companyId: string,
-  userId: string,
-  issueIds: string[],
-): Promise<IssueReadStat[]> {
-  if (issueIds.length === 0) return [];
-  const chunkResults = await mapWithConcurrency<string[], IssueReadStat[]>(
-    chunkList(issueIds, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE),
-    ISSUE_BATCH_CHUNK_CONCURRENCY,
-    async (issueIdChunk) =>
-      dbOrTx
-        .select({
-          issueId: issueReadStates.issueId,
-          myLastReadAt: issueReadStates.lastReadAt,
-        })
-        .from(issueReadStates)
-        .where(
-          and(
-            eq(issueReadStates.companyId, companyId),
-            eq(issueReadStates.userId, userId),
-            sql`${issueReadStates.issueId} = any(${sql.param(issueIdChunk)}::uuid[])`,
-          ),
-        ),
-  );
-  return chunkResults.flat();
-}
-
 async function lastActivityStatsForIssues(
   dbOrTx: any,
   companyId: string,
@@ -6894,7 +6864,9 @@ async function blockedByMapForIssues(
         and(
           eq(issueRelations.companyId, companyId),
           eq(issueRelations.type, "blocks"),
-          sql`${issueRelations.relatedIssueId} = any(${sql.param(issueIdChunk)}::uuid[])`,
+          issueIdChunk.length === 1
+            ? eq(issueRelations.relatedIssueId, issueIdChunk[0]!)
+            : sql`${issueRelations.relatedIssueId} = any(${sql.param(issueIdChunk)}::uuid[])`,
         ),
       );
 
@@ -7146,11 +7118,11 @@ function issuePriorityRank(priority: string) {
 }
 
 function compareBlockedInboxRows(
-  left: BlockedInboxIssueRow & {
+  left: Pick<BlockedInboxCandidateIssueRow, "id" | "priority" | "updatedAt"> & {
     blockedInboxAttention: IssueBlockedInboxAttention;
     lastActivityAt?: Date | null;
   },
-  right: BlockedInboxIssueRow & {
+  right: Pick<BlockedInboxCandidateIssueRow, "id" | "priority" | "updatedAt"> & {
     blockedInboxAttention: IssueBlockedInboxAttention;
     lastActivityAt?: Date | null;
   },
@@ -8356,46 +8328,6 @@ async function blockedInboxCommentSearchIssueIds(
   return matchedIssueIds;
 }
 
-function compareBlockedInboxCandidates(
-  left: Pick<BlockedInboxCandidateIssueRow, "id" | "priority" | "updatedAt"> & {
-    blockedInboxAttention: IssueBlockedInboxAttention;
-    lastActivityAt?: Date | null;
-  },
-  right: Pick<BlockedInboxCandidateIssueRow, "id" | "priority" | "updatedAt"> & {
-    blockedInboxAttention: IssueBlockedInboxAttention;
-    lastActivityAt?: Date | null;
-  },
-) {
-  const leftAttention = left.blockedInboxAttention;
-  const rightAttention = right.blockedInboxAttention;
-  const severity =
-    blockedInboxSeverityRank(leftAttention.severity) -
-    blockedInboxSeverityRank(rightAttention.severity);
-  if (severity !== 0) return severity;
-
-  const leftStopped = leftAttention.stoppedSinceAt
-    ? new Date(leftAttention.stoppedSinceAt).getTime()
-    : Number.POSITIVE_INFINITY;
-  const rightStopped = rightAttention.stoppedSinceAt
-    ? new Date(rightAttention.stoppedSinceAt).getTime()
-    : Number.POSITIVE_INFINITY;
-  if (leftStopped !== rightStopped) return leftStopped - rightStopped;
-
-  const priority =
-    issuePriorityRank(left.priority) - issuePriorityRank(right.priority);
-  if (priority !== 0) return priority;
-
-  const leftActivity = left.lastActivityAt
-    ? new Date(left.lastActivityAt).getTime()
-    : new Date(left.updatedAt).getTime();
-  const rightActivity = right.lastActivityAt
-    ? new Date(right.lastActivityAt).getTime()
-    : new Date(right.updatedAt).getTime();
-  if (leftActivity !== rightActivity) return rightActivity - leftActivity;
-
-  return right.id.localeCompare(left.id);
-}
-
 function sameBlockedInboxPrimaryRank(
   left: { priority: string; blockedInboxAttention: IssueBlockedInboxAttention },
   right: { priority: string; blockedInboxAttention: IssueBlockedInboxAttention },
@@ -8525,7 +8457,7 @@ async function listBlockedInboxIssues(
       blockedInboxAttention: blockedInboxAttentionByIssueId.get(row.id)!,
       lastActivityAt: undefined as Date | undefined,
     }))
-    .sort(compareBlockedInboxCandidates);
+    .sort(compareBlockedInboxRows);
   if (offset >= rankedEntries.length) return [];
 
   const windowEnd =
@@ -8575,7 +8507,7 @@ async function listBlockedInboxIssues(
       }
       const sortedGroup = rankedEntries
         .slice(start, end)
-        .sort(compareBlockedInboxCandidates);
+        .sort(compareBlockedInboxRows);
       for (let i = 0; i < sortedGroup.length; i += 1) {
         rankedEntries[start + i] = sortedGroup[i]!;
       }

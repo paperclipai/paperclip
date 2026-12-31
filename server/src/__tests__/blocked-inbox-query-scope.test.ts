@@ -792,6 +792,24 @@ describeEmbeddedPostgres("blocked inbox query scope and parity", () => {
       }
 
       // Verify full parity with `list({ attention: "blocked" })` and redacted external-wait search (`q`).
+      const wakeCoveredIdSet = new Set(wakeCoveredIds);
+      const uncoveredBlockedIdsAsc = sortedBlockedIds.filter((id) => !wakeCoveredIdSet.has(id));
+      const promotedTailBlockedId = uncoveredBlockedIdsAsc[0]!;
+      await db.insert(issueComments).values({
+        id: randomUUID(),
+        companyId,
+        issueId: promotedTailBlockedId,
+        body: "Cross-page tie-breaker promotion",
+        authorAgentId: agentId,
+        createdAt: new Date(Date.now() + 60_000),
+      });
+      const expectedOrderedTieIds = [
+        promotedTailBlockedId,
+        ...uncoveredBlockedIdsAsc.slice(1).reverse(),
+      ];
+      const expectedPage1Ids = [chainedBlockedId, todoIds[1]!, ...expectedOrderedTieIds.slice(0, 48)];
+      const expectedPage2Ids = expectedOrderedTieIds.slice(48, 98);
+
       const fullList = await singleSvc.list(companyId, { attention: "blocked" });
       expect(fullList).toHaveLength(blockedCount);
       expect(await singleSvc.count(companyId, { attention: "blocked", q: "SecretVendorToken" })).toBe(0);
@@ -835,6 +853,7 @@ describeEmbeddedPostgres("blocked inbox query scope and parity", () => {
       const listActivityToastDelta = (await readToastBlocks("activity_log")) - listActivityToast0;
 
       expect(page1).toHaveLength(50);
+      expect(page1.map((row) => row.id)).toEqual(expectedPage1Ids);
       expect(page1.map((row) => row.id)).toEqual(fullList.slice(0, 50).map((row) => row.id));
       expect(
         page1.map((row) => (row as { blockedInboxAttention?: unknown }).blockedInboxAttention),
@@ -895,6 +914,7 @@ describeEmbeddedPostgres("blocked inbox query scope and parity", () => {
         offset: 50,
       });
       expect(page2).toHaveLength(50);
+      expect(page2.map((row) => row.id)).toEqual(expectedPage2Ids);
       expect(page2).toEqual(fullList.slice(50, 100));
 
       const externalRowInList = fullList.find((row) => row.id === externalBlockedId);
