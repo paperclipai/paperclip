@@ -5606,9 +5606,9 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
       );
       refreshAfterInteractionResponse();
       if (interaction.continuationPolicy === "wake_assignee") {
-        for (const ref of issueCacheRefs) {
-          void queryClient.invalidateQueries({ queryKey: queryKeys.issues.liveRuns(ref) });
-        }
+        const runReads = issueCacheRefs.map(ref => ({ queryKey: queryKeys.issues.liveRuns(ref), exact: true }));
+        for (const read of runReads) void queryClient.cancelQueries(read);
+        for (const read of runReads) void queryClient.invalidateQueries(read);
       }
       invalidateIssueCollections();
       pushToast({

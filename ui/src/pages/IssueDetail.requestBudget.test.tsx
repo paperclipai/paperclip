@@ -118,6 +118,7 @@ const liveState = vi.hoisted(() => ({
   connected: true,
   agent: null as Agent | null,
   respond: null as (() => Record<string, unknown>) | null,
+  firstLiveRuns: null as Promise<unknown[]> | null,
   issue: null as Issue | null,
   issuesByRef: new Map<string, Issue>(),
   liveRuns: [] as Array<Record<string, unknown>>,
@@ -257,6 +258,7 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
     liveState.connected = true;
     liveState.agent = null;
     liveState.respond = null;
+    liveState.firstLiveRuns = null;
     liveState.issue = { ...BASE_ISSUE };
     liveState.issuesByRef = new Map();
     liveState.liveRuns = [];
@@ -357,7 +359,7 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
               recentRuns: liveState.recentRuns,
               interactions: liveState.interactions,
               attachments: [],
-              liveRuns: liveState.liveRuns,
+              liveRuns: liveState.firstLiveRuns ? undefined : liveState.liveRuns,
               activeRun: null,
             },
           ],
@@ -426,7 +428,7 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
       }
       if (/^\/api\/issues\/[^/]+\/interactions$/.test(pathname)) return json(liveState.interactions);
       if (/^\/api\/issues\/[^/]+\/live-runs$/.test(pathname)) {
-        return json(liveState.liveRuns);
+        return json(liveState.firstLiveRuns ? await liveState.firstLiveRuns : liveState.liveRuns);
       }
       if (/^\/api\/issues\/[^/]+\/runs$/.test(pathname)) {
         return json(liveState.recentRuns);
@@ -1015,7 +1017,7 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
     expect(requests.filter((r) => r.includes(`/issues/${ISSUE_UUID}/plugin-chat-embeds`))).toEqual([]);
   });
 
-  it.each([true, false])("refreshes Duet pickup after answering and when the agent becomes free (queue event received: %s)", async received => {
+  it.each(["queue event", "missed event", "missed event with pending first read"])("refreshes Duet pickup after answering and when the agent becomes free (%s)", async scenario => {
     await import("@/components/task-chat/TaskChatInteractionCard");
     const prompt = vi.spyOn(duetPrompts, "duetPickupPrompt");
     const subscribers = new Set<(event: LiveEvent) => void>();
@@ -1046,6 +1048,11 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
         options: [{ id: "upgrade", label: "Upgrade" }, { id: "defer", label: "Defer" }] }] },
     };
     liveState.interactions = [question];
+    let finishFirstRead: (() => void) | undefined;
+    if (scenario === "missed event with pending first read") {
+      vi.useFakeTimers();
+      liveState.firstLiveRuns = new Promise(resolve => { finishFirstRead = () => resolve([]); });
+    }
     const turn = { id: "44444444-4444-4444-8444-444444444444", issueId: ISSUE_UUID, agentId: AGENT.id, triggeringChatInputId: question.id,
       adapterType: "paperclip_runner", runtimeMode: "native", status: "queued", createdAt: "2026-08-01T10:03:00.000Z", startedAt: null };
     const pickup = { phase: "queued", label: "Waiting for Claude Duet pickup", manualPickup: "claude_duet", canStop: true };
@@ -1058,12 +1065,18 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
       liveState.liveRuns = [{ ...turn, execution: { ...pickup, cause: "agent_at_capacity", nextAction: waiting,
         agentQueue: { agentId: AGENT.id, agentName: AGENT.name, position: 1, queuedCount: 1, runningCount: 1,
           maxConcurrentRuns: 1, concurrencyConfigurable: false } } }];
-      if (received) emit("heartbeat.run.queued", { agentId: AGENT.id, runId: turn.id });
+      liveState.firstLiveRuns = null;
+      if (scenario === "queue event") emit("heartbeat.run.queued", { agentId: AGENT.id, runId: turn.id });
       return answered;
     };
     await act(async () => {
       root.render(<LiveEventSubscriptionContext.Provider value={subscription}>{renderPage()}</LiveEventSubscriptionContext.Provider>);
     });
+    if (finishFirstRead) {
+      await act(async () => vi.advanceTimersByTimeAsync(100));
+      await act(async () => vi.advanceTimersByTimeAsync(15_001));
+      vi.useRealTimers();
+    }
     const prompts = () => container.querySelectorAll('button[aria-label="Copy pickup prompt"]');
     const defer = () => [...container.querySelectorAll<HTMLElement>('[role="radio"], [role="checkbox"]')].find(el => el.textContent?.includes("Defer"));
     await vi.waitFor(async () => {
@@ -1071,10 +1084,19 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
       expect(defer()).toBeDefined();
     }, { timeout: 10_000 });
     expect(prompts()).toHaveLength(0);
+    if (finishFirstRead) {
+      expect(client.getQueryState(queryKeys.issues.liveRuns(ISSUE_KEY))).toMatchObject({ data: undefined, fetchStatus: "fetching" });
+    }
     await act(async () => defer()!.click());
     await act(async () => [...container.querySelectorAll("button")].find(el => el.textContent?.trim() === "Submit answers")!.click());
     await settleUi();
     expect(liveState.interactions[0]?.status).toBe("answered");
+    if (finishFirstRead) {
+      expect(prompts()).toHaveLength(1);
+      expect(abortedRequests.some(request => request.endsWith("/live-runs"))).toBe(true);
+      await act(async () => finishFirstRead?.());
+      await settleUi();
+    }
     expect(prompts()).toHaveLength(1);
     expect(container.textContent).toContain(waiting);
     const finished = { issueId: "other-task", runId: "other-run", status: "succeeded" };
