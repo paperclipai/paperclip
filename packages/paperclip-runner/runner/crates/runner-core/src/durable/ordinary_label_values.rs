@@ -2,12 +2,13 @@ const GUIDANCE_WORDS: &[&str] = &[
     "a", "add", "after", "already", "also", "always", "an", "and", "are", "as", "ask", "at",
     "because", "before", "between", "but", "by", "can", "can't", "cannot", "check", "choose",
     "click", "copy", "could", "create", "did", "do", "does", "doesn't", "don't", "each", "every",
-    "for", "from", "get", "go", "had", "has", "have", "how", "if", "in", "is", "it", "its", "just",
-    "keep", "make", "may", "might", "must", "need", "needs", "never", "not", "of", "on", "only",
-    "open", "or", "our", "paste", "per", "pick", "run", "see", "should", "since", "so", "still",
-    "store", "stored", "that", "the", "their", "these", "they", "this", "those", "to", "under",
-    "until", "use", "via", "visit", "was", "we", "were", "what", "when", "where", "which", "while",
-    "who", "why", "will", "with", "without", "would", "you", "your",
+    "follow", "for", "from", "get", "go", "had", "has", "have", "how", "if", "in", "is", "it",
+    "its", "just", "keep", "make", "may", "might", "must", "need", "needs", "never", "not", "of",
+    "on", "only", "open", "or", "our", "paste", "per", "pick", "press", "run", "see", "select",
+    "should", "since", "so", "still", "store", "stored", "that", "the", "their", "these", "they",
+    "this", "those", "to", "under", "until", "use", "via", "visit", "was", "we", "were", "what",
+    "when", "where", "which", "while", "who", "why", "will", "with", "without", "would", "you",
+    "your",
 ];
 
 const STATUS_WORDS: &[&str] = &[
@@ -156,7 +157,7 @@ fn is_ordinary_list_item(key: &str, key_is_compound: bool, text: &str) -> bool {
     let (line, _) = inspected_line(text);
     let mut words = line.split_whitespace();
     let first = trimmed(words.next().unwrap_or_default());
-    if key == "authorization" || words.next().is_none() {
+    if key == "authorization" || is_password(key) || words.next().is_none() {
         return is_ordinary_labelled_value(key, key_is_compound, text);
     }
     is_plain_list_word(key, first)
@@ -168,6 +169,7 @@ fn is_ordinary_quoted_list_item(key: &str, text: &str, quote: char) -> bool {
         return false;
     };
     key != "authorization"
+        && !is_password(key)
         && !item.trim().is_empty()
         && !trimmed(rest.trim()).is_empty()
         && item

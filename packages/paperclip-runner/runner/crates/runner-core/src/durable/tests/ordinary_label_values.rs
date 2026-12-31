@@ -41,6 +41,7 @@ fn redaction_keeps_everyday_labels_readable() {
         "Authorization: required for every guest",
         "How to create an API key:\n1. Open the settings\n2. Click Create",
         "Get your token:\n- Open the settings",
+        "Reset your password:\n1. Open the settings\n2. Press Reset",
         "Get your token:\n- \"Settings\" page\n- don't share it",
         "Token:\n- rate-limiting applies per user\n- input/output counts differ",
         "Authorization:\n- required for every guest",
@@ -111,6 +112,11 @@ fn redaction_still_hides_credentials_behind_everyday_labels() {
         (
             "Authorization: - Bearer value",
             "Authorization: - Bearer [REDACTED]",
+        ),
+        ("Password:\n- two words", "Password:\n- [REDACTED] words"),
+        (
+            "Password:\n- \"patience\" for staging",
+            "Password:\n- \"[REDACTED]\" for staging",
         ),
         ("Password:\n- \"patience\"", "Password:\n- \"[REDACTED]\""),
         ("Cookie:\n- \"sessionword\"", "Cookie:\n- \"[REDACTED]\""),
