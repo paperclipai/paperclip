@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="postdaily-body" gradientUnits="userSpaceOnUse" x1="126.5" y1="219.1" x2="535.5" y2="927.5">
+      <stop offset="0" stop-color="#00AEFD"/>
+      <stop offset="0.23" stop-color="#0180FC"/>
+      <stop offset="0.44" stop-color="#1159F9"/>
+      <stop offset="0.6" stop-color="#2348F8"/>
+      <stop offset="0.8" stop-color="#3F30F5"/>
+      <stop offset="1" stop-color="#5420F5"/>
+    </linearGradient>
+    <linearGradient id="postdaily-lines" gradientUnits="userSpaceOnUse" x1="399.5" y1="312.3" x2="695" y2="543.3">
+      <stop offset="0" stop-color="#0191FA"/>
+      <stop offset="0.25" stop-color="#115DF9"/>
+      <stop offset="0.5" stop-color="#303AF5"/>
+      <stop offset="0.75" stop-color="#5223F4"/>
+      <stop offset="1" stop-color="#581EF4"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#postdaily-body)" d="M188 357A300 300 0 0 1 488 57H700A290 290 0 0 1 990 347V458A300 300 0 0 1 690 758H590Q568 758 562 778L507 928A75 75 0 0 1 365 878L459 622L472 555Q455 610 415 610H218A30 30 0 0 1 188 580Z"/>
+  <g fill="url(#postdaily-lines)">
+    <rect x="107" y="664" width="261" height="55" rx="27.5"/>
+    <rect x="33" y="774" width="159" height="55" rx="27.5"/>
+    <rect x="226" y="774" width="112" height="55" rx="27.5"/>
+    <rect x="129" y="884" width="186" height="55" rx="27.5"/>
+  </g>
+  <path fill="#FEFEFE" d="M776.7 222.9L396.5 354.3A30 30 0 0 0 393.2 409.7L497 460L459.2 613.1A3 3 0 0 0 464 616.1L555.9 539.2A8 8 0 0 1 566.1 539.2L641.4 600.5A20 20 0 0 0 672.8 592L802 248.9A20 20 0 0 0 776.7 222.9Z"/>
+  <path fill="#C4CDF5" d="M668 338L497 460L478 540Z"/>
+</svg>
