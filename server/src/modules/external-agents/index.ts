@@ -11,6 +11,7 @@ export {
 } from "./muse-dispatch.js";
 export {
   withExternalAdmissionGuard,
+  fenceCancelledDuetRun,
   withExternalExecutionAdmission,
   assertNoExternalOverlap,
   externalOverlapSubqueriesSql,

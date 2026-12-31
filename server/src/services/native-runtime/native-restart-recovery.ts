@@ -1,6 +1,6 @@
 import { carriesInheritedRunnerIdentity } from "./native-inherited-runner-retry.js";
-import { readPendingNativeRunStop } from "./native-cancellation-request.js";
-import { hasAcknowledgedNativeRunStopRequest } from "../acknowledged-native-stop.js";
+import { interruptedDuetStop, readPendingNativeRunStop, readUndispatchedStopAcknowledgement } from "./native-cancellation-request.js";
+import { hasAcknowledgedNativeRunStopReceipt, hasAcknowledgedNativeRunStopRequest, hasRecordedUserStopRequest } from "../acknowledged-native-stop.js";
 import { nativeRunHandedOffTask } from "./native-human-self-handoff.js";
 import { CONTROLLER_LEASE_RENEW_MS } from "../controller-instance-lease.js";
 import { currentControllerProcessStamp, UNKNOWN_PROCESS_SPACE } from "../controller-process-identity.js";
@@ -49,7 +49,7 @@ import { endedBeforeStartingWorkSql } from "../fresh-continuation-eligibility.js
 import { currentProcessProbe, proveOwnerGone, type ProcessProbe } from "../owner-proof.js";
 import { persistActivity } from "../activity-log.js";
 import { OPERATOR_ATTESTED_CONTROLLER_HOST, requestNativeControllerStopConfirmation } from "./native-controller-host-recovery.js";
-import { currentControllerBootId, currentProcessSpaceHash, currentProcessStartedAtMs, processStartsDefinitelyDiffer } from "../controller-process-identity.js";
+import { currentControllerBootId, currentProcessSpaceHash, currentProcessStartedAtMs, processStartsDefinitelyDiffer, sameProcessSpace } from "../controller-process-identity.js";
 import { getServerProcessStartedAt } from "../../server-info.js";
 import { redactSensitiveText } from "../../redaction.js";
 import { isUniqueViolation } from "../../db-errors.js";
@@ -138,6 +138,7 @@ export type NativeRestartRecoveryClaim =
 
 export type NativeRestartRecoveryDisposition =
   | NativeRestartRecoveryClaim
+  | { kind: "settle_local_stop"; runId: string; reason: "local_runner_stopped"; retryAt?: Date }
   | {
       kind: "awaiting_evidence" | "blocked" | "already_finalized";
       runId: string;
@@ -842,6 +843,43 @@ export async function proveNativeLocalRunnerStopped(input: {
   if (providers.livePids.length > 0) return refuse("provider_process_alive");
   if (providers.ambiguousLivePids.length > 0) return refuse("provider_process_identity_unverifiable");
   return { stopped: true };
+}
+
+type LocalDuetStop = {
+  run: typeof heartbeatRuns.$inferSelect;
+  coordinator: typeof nativeRunFinalizations.$inferSelect;
+};
+
+async function localDuetStopState({ run, coordinator }: LocalDuetStop, providerProcesses: NativeProviderProcessIdentity[]) {
+  if (process.env.PAPERCLIP_EPHEMERAL_SERVER === "true" || process.platform === "win32"
+    || coordinator.runId !== run.id || coordinator.companyId !== run.companyId || coordinator.issueId !== run.nativeIssueId
+    || coordinator.phase !== "observed" || coordinator.resultId || !sameProcessSpace(run.processHostHash)
+    || !sameProcessSpace(coordinator.controllerHostHash) || !coordinator.controllerPid || !coordinator.controllerProcessStartedAt
+    || !run.processPid || run.processPid !== run.processGroupId || !run.processStartedAt) return "unverified";
+  if (processIsAlive(coordinator.controllerPid) || processIsAlive(run.processPid)) return "waiting";
+  const proof = await proveNativeLocalRunnerStopped({ processPid: run.processPid, processGroupId: run.processGroupId,
+    processStartedAt: run.processStartedAt, providerProcesses });
+  return proof.stopped ? "stopped" : "waiting";
+}
+
+export async function localDuetCancellationPending(db: Db, companyId: string, runId: string) {
+  if (process.env.PAPERCLIP_EPHEMERAL_SERVER === "true") return false;
+  const [row] = await db.select({ run: heartbeatRuns, coordinator: nativeRunFinalizations }).from(heartbeatRuns)
+    .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id),
+      eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId), eq(nativeRunFinalizations.issueId, heartbeatRuns.nativeIssueId)))
+    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "running"),
+      eq(heartbeatRuns.driverKind, "claude_duet_mcp"), eq(nativeRunFinalizations.phase, "observed"))).limit(1);
+  if (!row || !hasRecordedUserStopRequest(row.run) || hasAcknowledgedNativeRunStopReceipt(row.run)) return false;
+  if ((await readNativeRemoteExecutionOwnership(db, { run: row.run, issueId: row.coordinator.issueId })).remoteProcess) return false;
+  if (!await readPendingNativeRunStop(db, row.run) && !await readUndispatchedStopAcknowledgement(db, row.run)) return true;
+  const events = await db.select({ payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents)
+    .where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId),
+      inArray(heartbeatRunEvents.eventType, [...NATIVE_PROVIDER_PROCESS_EVENT_TYPES])))
+    .orderBy(desc(heartbeatRunEvents.id)).limit(100);
+  const checkpoint = row.run.runnerProfileJson?.sessionCheckpoint;
+  const processes = nativeProviderProcessIdentities(
+    checkpoint && typeof checkpoint === "object" && !Array.isArray(checkpoint) ? checkpoint as Record<string, unknown> : {}, events);
+  return await localDuetStopState(row, processes) !== "stopped";
 }
 
 export function classifyNativeRunnerRecoveryEvidence(input: {
@@ -1989,6 +2027,21 @@ export async function claimNativeRestartRecoveries(input: {
         .orderBy(desc(heartbeatRunEvents.id))
         .limit(100);
       const providerProcessIdentities = nativeProviderProcessIdentities(checkpointRecord, providerEvents);
+      if (!remoteProcess && row.run.driverKind === "claude_duet_mcp" && row.run.status === "running"
+        && row.coordinator.phase === "observed" && hasRecordedUserStopRequest(row.run) && !hasAcknowledgedNativeRunStopReceipt(row.run)) {
+        const runId = row.run.id;
+        const stop = interruptedDuetStop(row.run);
+        if (!stop || (row.run.resultJson?.nativeCancellation != null && !stopCleanup
+          && !await readUndispatchedStopAcknowledgement(tx as unknown as Db, row.run))) {
+          return { kind: "blocked", runId, reason: "local_stop_unverified" } as const;
+        }
+        const state = await localDuetStopState(row, providerProcessIdentities);
+        if (state === "unverified") return { kind: "blocked", runId, reason: "local_stop_unverified" } as const;
+        const deadline = Date.parse(stop.recordedAt) + NATIVE_NAMESPACE_UNVERIFIED_WAIT_MS;
+        const retryAt = now.getTime() < deadline ? new Date(Math.min(deadline, now.getTime() + CONTROLLER_LEASE_RENEW_MS)) : undefined;
+        if (state === "waiting") return { kind: "blocked", runId, reason: "local_stop_awaiting_exit", retryAt } as const;
+        return { kind: "settle_local_stop", runId, reason: "local_runner_stopped", retryAt } as const;
+      }
       const providerProcesses = await evaluateNativeProviderProcesses({
         identities: (remoteProcess ? [] : providerProcessIdentities).filter(
           (identity) => identity.pid !== row.run.processPid,
