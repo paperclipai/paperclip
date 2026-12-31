@@ -414,7 +414,8 @@ export async function publishSkillVersion(db: Db, version: StoredSkillVersion): 
   return preparedSkillSource(await installSkillVersion(db, version));
 }
 
-async function materializeInstructionBundle(db: Db, agent: RuntimeAgent, agentFiles = false) {
+async function materializeInstructionBundle(db: Db, agent: RuntimeAgent, workingCopy?: { kind?: "agent_files" }) {
+  const agentFiles = workingCopy?.kind === "agent_files";
   const cacheKey = `${resolvePaperclipInstanceRoot()}:${agent.companyId}:${agent.id}:${agentFiles ? "agent_files" : "export"}`;
   const bundleMode = agentInstructionsBundleMode(agent);
   const canUseDbManagedCache = isRealInstructionCacheDbHandle(db) && (agentFiles || bundleMode !== "external");
@@ -472,9 +473,13 @@ async function materializeInstructionBundle(db: Db, agent: RuntimeAgent, agentFi
     }).catch(() => undefined);
     return { entryPath, bundle };
   }
-  const isManaged = agentInstructionsBundleMode(agent) === "managed";
-  const [exported, current] = await Promise.all([
-    agentInstructionsService(db).exportFiles(agent, { rejectSymlinks: true }),
+  const isManaged = bundleMode === "managed";
+  const instructions = agentInstructionsService(db);
+  const singleFile = canUseDbManagedCache && isManaged && !workingCopy
+    ? await instructions.readColdManagedRuntimeBundle(agent)
+    : null;
+  const [exported, current] = singleFile ? [singleFile, null] as const : await Promise.all([
+    instructions.exportFiles(agent, { rejectSymlinks: true }),
     isManaged
       ? agentInstructionRevisionService(db).readCommittedForRuntime({ companyId: agent.companyId, agentId: agent.id })
       : Promise.resolve(null),
@@ -678,7 +683,7 @@ export async function rehydratePinnedInstructionAsset(
   let exportedFiles: Record<string, string> | null = null;
   if (agent) {
     if (pinned.fileCount === 1) {
-      const rebuilt = await materializeInstructionBundle(db, agent, true).catch(() => null);
+      const rebuilt = await materializeInstructionBundle(db, agent, { kind: "agent_files" }).catch(() => null);
       if (rebuilt && rebuilt.entryPath === entryPath && matches(rebuilt.bundle)) {
         return { ...context, instructions: { ...context.instructions, bundle: rebuilt.bundle } };
       }
@@ -975,7 +980,7 @@ export async function buildNativeRuntimeContext(input: { appTools?: "live" | "di
   const preconfigured = input.runtimeConfig.homeMode === "preconfigured";
   const emptyMcpDigest = sha256("preconfigured");
   const [instructions, skills, mcp] = await Promise.all([
-    measureRunPhase("runtime_context.instructions", () => materializeInstructionBundle(input.db, input.agent, input.instructionWorkingCopy?.kind === "agent_files")),
+    measureRunPhase("runtime_context.instructions", () => materializeInstructionBundle(input.db, input.agent, input.instructionWorkingCopy)),
     measureRunPhase("runtime_context.skills", () => preconfigured ? [] : materializeSelectedSkills(input.runtimeConfig, input.runtimeSkillEntries, input.agent.adapterType === "paperclip_runner")),
     measureRunPhase("runtime_context.mcp", () => {
       if (preconfigured) return { assignmentSetId: `sha256:${emptyMcpDigest}`, digest: emptyMcpDigest, bindingId: null };
