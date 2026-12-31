@@ -1,11 +1,15 @@
 import { and, desc, eq, inArray, sql, type SQL } from "drizzle-orm";
 import {
   agentWakeupRequests,
+  chatActions,
   companies,
   issues,
   type Db,
 } from "@paperclipai/db";
+import { chatActionDeadline } from "./chat-action-work.js";
+import { canonicalExecutionUuid } from "./execution-identity.js";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
+import { boundedJsonString } from "./task-interruption-loaders.js";
 
 export type ActiveInterruptionContextAndGates = {
   agentRows: Array<{ id: string; status: string; pauseReason: string | null; adapterType: string; aiConnectionId: string | null }>;
@@ -208,4 +212,106 @@ export async function loadWaitingOnOpenSubtasks(
       sql`${issues.status} not in ('done', 'cancelled')`,
     ));
   return new Set(rows.flatMap((row) => (row.parentId ? [row.parentId] : [])));
+}
+
+export function loadDeferredInterruptionWaits(
+  db: Db,
+  companyId: string,
+  ids: readonly string[],
+  unpricedUsageWait: (reason: SQL, message: SQL) => SQL<string | null>,
+) {
+  const uniqueIds = [...new Set(ids)];
+  const wakeIssue = sql<string>`${agentWakeupRequests.payload}->>'issueId'`;
+  const distinctDeferredWaits = sql`(
+    with matched_deferred_waits as materialized (
+      select
+        target.issue_id as wait_issue_id,
+        matched.wait_id,
+        matched.wait_company_id,
+        matched.wait_agent_id,
+        matched.wait_requested_at,
+        matched.wait_requested_by_actor_id,
+        matched.payload_obj
+      from unnest(${sql.param(uniqueIds)}::text[]) as target(issue_id)
+      inner join lateral (
+        select
+          ${agentWakeupRequests.id} as wait_id,
+          ${agentWakeupRequests.companyId} as wait_company_id,
+          ${agentWakeupRequests.agentId} as wait_agent_id,
+          ${agentWakeupRequests.requestedAt} as wait_requested_at,
+          ${agentWakeupRequests.requestedByActorId} as wait_requested_by_actor_id,
+          jsonb_path_query_first(${agentWakeupRequests.payload}, 'strict $ ? (@.type() == "object")') as payload_obj
+        from ${agentWakeupRequests}
+        where ${agentWakeupRequests.companyId} = ${companyId}
+          and ${wakeIssue} = target.issue_id
+          and ${agentWakeupRequests.status} = 'deferred_issue_execution'
+          and ${agentWakeupRequests.requestedByActorType} = 'user'
+        offset 0
+      ) matched on true
+    )
+    select distinct on (
+      mdw.wait_issue_id,
+      coalesce(jsonb_typeof(wp."taskRetry"->'sourceRunId') = 'string', false)
+    )
+      mdw.wait_issue_id,
+      mdw.wait_id,
+      mdw.wait_company_id,
+      mdw.wait_agent_id,
+      mdw.wait_requested_at,
+      mdw.wait_requested_by_actor_id,
+      ${boundedJsonString(sql`wp."taskRetry"->'sourceRunId'`, 160)} as source_run_id,
+      (wp."taskRetry"->>'sourceRunId') as raw_source_run_id,
+      ${canonicalExecutionUuid(sql`wp."taskRetry"->>'chatActionId'`)} as chat_action_id,
+      ${boundedJsonString(
+        sql`to_jsonb(${unpricedUsageWait(sql`wp."executionWait"->>'reason'`, sql`wp."executionWait"->>'message'`)})`,
+        80,
+      )} as execution_wait_reason,
+      coalesce(
+        jsonb_typeof(wp."commentId") = 'string'
+        or jsonb_array_length(
+          case when jsonb_typeof(wp."_paperclipWakeContext"->'wakeCommentIds') = 'array'
+            then wp."_paperclipWakeContext"->'wakeCommentIds'
+          end
+        ) > 0,
+        false
+      ) as queued_comment
+    from matched_deferred_waits mdw
+    left join lateral jsonb_to_record(mdw.payload_obj) as wp(
+      "taskRetry" jsonb,
+      "executionWait" jsonb,
+      "commentId" jsonb,
+      "_paperclipWakeContext" jsonb
+    ) on true
+    order by
+      mdw.wait_issue_id,
+      coalesce(jsonb_typeof(wp."taskRetry"->'sourceRunId') = 'string', false),
+      mdw.wait_requested_at desc,
+      mdw.wait_id desc
+  ) as distinct_deferred_waits`;
+
+  return db
+    .select({
+      issueId: sql<string>`distinct_deferred_waits.wait_issue_id`,
+      id: sql<string>`distinct_deferred_waits.wait_id`,
+      requestedAt: sql<Date>`distinct_deferred_waits.wait_requested_at`.mapWith(agentWakeupRequests.requestedAt),
+      requestedByActorId: sql<string | null>`distinct_deferred_waits.wait_requested_by_actor_id`,
+      sourceRunId: sql<string | null>`distinct_deferred_waits.source_run_id`,
+      executionWaitReason: sql<string | null>`distinct_deferred_waits.execution_wait_reason`,
+      preparationStatus: chatActions.status,
+      preparationRetryAt: chatActionDeadline("failed_run_retry"),
+      preparationUpdatedAt: chatActions.updatedAt,
+      queuedComment: sql<boolean>`distinct_deferred_waits.queued_comment`,
+    })
+    .from(distinctDeferredWaits)
+    .leftJoin(chatActions, and(
+      sql`distinct_deferred_waits.chat_action_id is not null`,
+      sql`${chatActions.companyId} = distinct_deferred_waits.wait_company_id`,
+      sql`${chatActions.id} = distinct_deferred_waits.chat_action_id`,
+      sql`${chatActions.kind} = 'failed_run_retry'`,
+      sql`${chatActions.payload}->>'taskRetryIntentId' = distinct_deferred_waits.wait_id::text`,
+      sql`${chatActions.payload}->>'issueId' = distinct_deferred_waits.wait_issue_id`,
+      sql`${chatActions.payload}->>'agentId' = distinct_deferred_waits.wait_agent_id::text`,
+      sql`${chatActions.payload}->>'failedRunId' = distinct_deferred_waits.raw_source_run_id`,
+      sql`${chatActions.status} in ('issued', 'processing', 'failed', 'cancelled')`,
+    ));
 }
