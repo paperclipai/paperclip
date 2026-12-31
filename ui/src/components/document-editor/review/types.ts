@@ -7,6 +7,7 @@ import type {
   DocumentSuggestionPatch,
 } from "@paperclipai/shared";
 import type { AvatarAgent } from "@/components/AgentAvatar";
+import type { AgentRecipient } from "@/components/AgentRecipientPicker";
 
 export type DocumentEditorMode = "editing" | "suggesting" | "viewing";
 
@@ -17,16 +18,22 @@ export interface DocumentAuthor {
   imageUrl?: string | null;
 }
 
-export interface AskAgentOption {
-  id: string;
-  name: string;
-  agent: AvatarAgent;
+export interface EarlierComment {
+  author: string;
+  body: string;
 }
 
 export interface AskAgentController {
-  agents: readonly AskAgentOption[];
+  agents: readonly AgentRecipient[];
   defaultAgentId: string | null;
-  send: (input: { agentId: string; threadId: string; body: string; quote: string | null }) => Promise<void>;
+  address: (agentId: string, body: string) => string;
+  send: (input: {
+    agentId: string;
+    threadId: string;
+    body: string;
+    quote: string | null;
+    earlier: readonly EarlierComment[];
+  }) => Promise<void>;
 }
 
 export interface DocumentReviewController {

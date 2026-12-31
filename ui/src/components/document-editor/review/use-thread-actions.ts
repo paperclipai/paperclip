@@ -49,10 +49,27 @@ export function useThreadActions({
     const requireSaved = async () => {
       if (!(await latest.current.flush())) throw new Error("Save the document first, then try again.");
     };
-    const ask = async (thread: DocumentAnnotationThreadWithComments, draft: ThreadDraft) => {
+    const commentBody = ({ agentId, body }: ThreadDraft) => {
       const { askAgent } = latest.current.review!;
+      return agentId && askAgent ? askAgent.address(agentId, body) : body;
+    };
+    const ask = async (
+      thread: DocumentAnnotationThreadWithComments,
+      draft: ThreadDraft,
+      earlier: DocumentAnnotationThreadWithComments["comments"] = [],
+    ) => {
+      const { askAgent, resolveAuthor } = latest.current.review!;
       if (!draft.agentId || !askAgent) return;
-      await askAgent.send({ agentId: draft.agentId, threadId: thread.id, body: draft.body, quote: threadQuote(thread) });
+      await askAgent.send({
+        agentId: draft.agentId,
+        threadId: thread.id,
+        body: draft.body,
+        quote: threadQuote(thread),
+        earlier: earlier.map(({ authorAgentId, authorUserId, body }) => ({
+          author: resolveAuthor({ agentId: authorAgentId, userId: authorUserId }).name,
+          body,
+        })),
+      });
     };
     const create = async (range: TextRange | null, draft: ThreadDraft) => {
       await requireSaved();
@@ -64,7 +81,7 @@ export function useThreadActions({
           ? createSelectorForRange(source.doc, rangeInBase(editor, source, range), source.markdown)
           : createSelectorForRange(editor.state.doc, range, markdown());
       if (range && !selector) throw new Error("Comments can't be placed here. Select some text that is already in the document.");
-      const thread = await controller!.createComment({ selector, body: draft.body });
+      const thread = await controller!.createComment({ selector, body: commentBody(draft) });
       latest.current.onFocusThread(thread.id);
       await ask(thread, draft);
     };
@@ -77,8 +94,8 @@ export function useThreadActions({
       commentOnRange: (range: TextRange, body: string) => create(range, { body, agentId: null }),
       commentOnDocument: (draft: ThreadDraft) => create(null, draft),
       reply: async (thread: DocumentAnnotationThreadWithComments, draft: ThreadDraft) => {
-        await latest.current.review!.reply(thread.id, draft.body);
-        await ask(thread, draft);
+        await latest.current.review!.reply(thread.id, commentBody(draft));
+        await ask(thread, draft, thread.comments);
       },
       accept: async (threadIds: readonly string[]) => {
         await requireSaved();

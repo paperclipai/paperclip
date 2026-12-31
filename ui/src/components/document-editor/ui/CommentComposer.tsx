@@ -1,14 +1,7 @@
-import { useEffect, useId, useRef, useState } from "react";
-import { ArrowUp, ChevronDown, Loader2, X } from "lucide-react";
-import { AgentAvatar } from "@/components/AgentAvatar";
+import { useEffect, useRef, useState } from "react";
+import { ArrowUp, Loader2, X } from "lucide-react";
+import { AgentRecipientPicker } from "@/components/AgentRecipientPicker";
 import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
 import { Textarea } from "@/components/ui/textarea";
 import { useComposerSubmit } from "@/hooks/useComposerSubmitKey";
 import { cn } from "@/lib/utils";
@@ -41,11 +34,11 @@ export function CommentComposer({
   const [body, setBody] = useState("");
   const [isSending, setIsSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [agentId, setAgentId] = useState<string | null>(askAgent?.defaultAgentId ?? askAgent?.agents[0]?.id ?? null);
-  const [sendsToAgent, setSendsToAgent] = useState(startsWithAgent);
+  const [agentId, setAgentId] = useState<string | null>(
+    startsWithAgent ? askAgent?.defaultAgentId ?? askAgent?.agents[0]?.id ?? null : null,
+  );
   const inputRef = useRef<HTMLTextAreaElement>(null);
-  const checkboxId = useId();
-  const agent = askAgent?.agents.find((option) => option.id === agentId) ?? askAgent?.agents[0] ?? null;
+  const agent = askAgent?.agents.find((option) => option.id === agentId) ?? null;
 
   useEffect(() => {
     if (autoFocus) inputRef.current?.focus({ preventScroll: true });
@@ -57,7 +50,7 @@ export function CommentComposer({
     setIsSending(true);
     setError(null);
     try {
-      await onSubmit({ body: text, agentId: sendsToAgent && agent ? agent.id : null });
+      await onSubmit({ body: text, agentId: agent?.id ?? null });
       setBody("");
     } catch (failure) {
       setError(failure instanceof Error && failure.message ? failure.message : "The comment was not sent. Try again.");
@@ -73,8 +66,8 @@ export function CommentComposer({
         ref={inputRef}
         value={body}
         rows={2}
-        placeholder={sendsToAgent && agent ? `Ask ${agent.name}…` : placeholder}
-        aria-label={sendsToAgent && agent ? `Ask ${agent.name}` : placeholder}
+        placeholder={agent ? `Ask ${agent.name}…` : placeholder}
+        aria-label={agent ? `Ask ${agent.name}` : placeholder}
         className="min-h-16 resize-none text-sm"
         onChange={(event) => setBody(event.target.value)}
         onKeyDown={(event) => {
@@ -88,37 +81,16 @@ export function CommentComposer({
       />
       {error ? <p role="alert" className="text-xs text-destructive">{error}</p> : null}
       <div className="flex items-center gap-2">
-        {agent ? (
-          <div className="flex min-w-0 flex-1 items-center gap-2 text-xs text-muted-foreground">
-            <Checkbox
-              id={checkboxId}
-              checked={sendsToAgent}
-              onCheckedChange={(checked) => setSendsToAgent(checked === true)}
+        {askAgent && askAgent.agents.length > 0 ? (
+          <div className="flex min-w-0 flex-1 items-center">
+            <AgentRecipientPicker
+              agents={askAgent.agents}
+              agentId={agent?.id ?? null}
+              onChange={setAgentId}
+              compact
+              triggerTestId="document-comment-recipient"
+              className="min-w-0 pointer-coarse:h-11"
             />
-            <label htmlFor={checkboxId} className="min-w-0 truncate">{`Send to ${agent.name}`}</label>
-            {askAgent!.agents.length > 1 ? (
-              <DropdownMenu modal={false}>
-                <DropdownMenuTrigger asChild>
-                  <Button type="button" variant="ghost" size="icon-xs" aria-label="Choose an agent" title="Choose an agent">
-                    <ChevronDown aria-hidden />
-                  </Button>
-                </DropdownMenuTrigger>
-                <DropdownMenuContent align="start" className="max-h-72 overflow-y-auto" data-document-floating="">
-                  {askAgent!.agents.map((option) => (
-                    <DropdownMenuItem
-                      key={option.id}
-                      onSelect={() => {
-                        setAgentId(option.id);
-                        setSendsToAgent(true);
-                      }}
-                    >
-                      <AgentAvatar agent={option.agent} size={16} />
-                      {option.name}
-                    </DropdownMenuItem>
-                  ))}
-                </DropdownMenuContent>
-              </DropdownMenu>
-            ) : null}
           </div>
         ) : <span className="flex-1" />}
         {onCancel ? (

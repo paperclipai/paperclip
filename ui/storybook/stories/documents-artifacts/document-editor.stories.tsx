@@ -1,5 +1,6 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { useState } from "react";
+import { expect, screen, userEvent, within } from "storybook/test";
 import type { DocumentAnnotationThreadWithComments } from "@paperclipai/shared";
 import { DocumentEditor, type DocumentEditorProps } from "@/components/document-editor/DocumentEditor";
 import type { DocumentEditorMode } from "@/components/document-editor/review/types";
@@ -16,7 +17,7 @@ const meta = {
       status: "current",
       implementation: "production",
       boundary: "fixtures",
-      notes: "Mounts the production DocumentEditor on a local document and local comments. Type, press / for blocks, select text to format or comment, and switch between Editing, Suggesting and Viewing. Agents answer with a fixed line. Uploads become local object URLs. No API requests.",
+      notes: "Mounts the production DocumentEditor on a local document and local comments. Type, press / for blocks, select text to format or comment, and switch between Editing, Suggesting and Viewing. A comment sent to an agent stays on the page; no agent answers. Uploads become local object URLs. No API requests.",
     },
   },
 } satisfies Meta;
@@ -84,6 +85,20 @@ export const Editing: Story = {
 export const CommentsAndSuggestions: Story = {
   name: "Comments and suggestions",
   render: () => <Stage markdown={SAMPLE_DOCUMENT} threads={sampleThreads} />,
+};
+
+export const SendToAnAgent: Story = {
+  name: "Send a comment to an agent",
+  render: () => <Stage markdown={SAMPLE_DOCUMENT} threads={sampleThreads} />,
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(await canvas.findByTestId("document-comments-toggle"));
+    const panel = within(await canvas.findByTestId("document-comments-panel"));
+    const picker = panel.getAllByTestId("document-comment-recipient")[0]!;
+    await expect(picker).toHaveTextContent("Only people");
+    await userEvent.click(picker);
+    await expect(await screen.findByPlaceholderText("Send to…")).toBeVisible();
+  },
 };
 
 export const Suggesting: Story = {

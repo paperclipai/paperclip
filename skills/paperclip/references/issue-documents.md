@@ -69,10 +69,6 @@ thread with `POST .../annotations/{threadId}/comments` and `{ "body": "..." }`.
 Say what changed. Resolve the thread with `PATCH .../annotations/{threadId}` and
 `{ "status": "resolved" }` only when nothing is left to discuss.
 
-An answer to a question in a comment does not finish the task, so do not mark an
-open task as done for it. Ask anything back in the same thread, not in a question
-card. In the task chat, only say that you replied.
-
 When the requester wants to review edits first, propose them instead of saving
 them. Create one suggestion for each separate change:
 

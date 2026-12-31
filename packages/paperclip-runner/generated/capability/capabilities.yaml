@@ -1208,9 +1208,9 @@
       "expectedMockState": "operation_result"
     },
     {
-      "id": "skill:skills/paperclip/references/issue-documents.md:93",
+      "id": "skill:skills/paperclip/references/issue-documents.md:89",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/issue-documents.md#L93:document-formatting",
+      "sourceAnchor": "skills/paperclip/references/issue-documents.md#L89:document-formatting",
       "heading": "Document formatting",
       "primaryDisposition": "always_agent_tool",
       "semanticOperation": "write_document",

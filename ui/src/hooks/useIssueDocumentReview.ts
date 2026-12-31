@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   buildAgentMentionHref,
@@ -9,16 +9,20 @@ import {
   AcceptedDocumentSuggestion,
 } from "@paperclipai/shared";
 import { documentAnnotationsApi, type DocumentAnnotationTarget } from "@/api/document-annotations";
-import { issuesApi } from "@/api/issues";
 import { useCopyAnnotationLink } from "@/components/DocumentAnnotationPanel";
-import type { DocumentReviewController } from "@/components/document-editor/review/types";
+import type { DocumentReviewController, EarlierComment } from "@/components/document-editor/review/types";
+import { toMinichatPageContextPayload } from "@/components/minichat/types";
+import { useOptionalToastActions } from "@/context/ToastContext";
+import { useSendToAgentChat } from "@/hooks/useAgentChatNavigation";
 import { useDocumentAnnotationMutations } from "@/hooks/useDocumentAnnotationMutations";
 import { isAgentTaskTarget, type CompanyUserProfile } from "@/lib/company-members";
 import { buildDocumentAnnotationHash } from "@/lib/document-annotation-hash";
 import { documentAnnotationsQuery } from "@/lib/document-annotations-query";
 import { queryKeys } from "@/lib/queryKeys";
+import { agentRouteRef } from "@/lib/utils";
 
 const MAX_QUOTE_LENGTH = 600;
+const MAX_EARLIER_COMMENTS = 5;
 
 type ReviewAgent = Pick<Agent, "id" | "name"> & Partial<Pick<Agent, "icon" | "appearance">>;
 
@@ -27,32 +31,22 @@ function quoteLines(quote: string): string {
   return text.split("\n").map((line) => `> ${line}`).join("\n");
 }
 
-export function buildDocumentQuestion({
-  agent,
-  body,
-  quote,
-  title,
-  href,
-  isOpenTask,
-}: {
-  agent: { id: string; name: string; icon?: string | null };
+export function buildDocumentMessage({ body, quote, earlier }: {
   body: string;
   quote: string | null;
-  title: string;
-  href: string;
-  isOpenTask: boolean;
+  earlier: readonly EarlierComment[];
 }): string {
-  const label = title.replace(/[[\]\\]/g, "\\$&");
   return [
-    `[@${agent.name}](${buildAgentMentionHref(agent.id, agent.icon ?? null)}) ${body}`,
     ...(quote ? [quoteLines(quote)] : []),
-    `Asked in a comment on [${label}](${href}). Reply in that comment, and ask anything back there too. In the task chat, only say that you replied.`,
-    ...(isOpenTask ? ["Answering this does not finish the task, so do not mark the task as done."] : []),
+    ...earlier.slice(-MAX_EARLIER_COMMENTS).map((comment) => quoteLines(`**${comment.author}:** ${comment.body}`)),
+    body,
   ].join("\n\n");
 }
 
 export function useIssueDocumentReview({
+  companyId,
   issueId,
+  taskRef,
   documentKey,
   title,
   getDocument,
@@ -60,11 +54,12 @@ export function useIssueDocumentReview({
   agentMap,
   userProfileMap,
   defaultAgentId,
-  isOpenTask,
   linkPathname,
   acceptSuggestions,
 }: {
+  companyId: string;
   issueId: string;
+  taskRef: string | null;
   documentKey: string;
   title: string;
   getDocument: () => Pick<IssueDocument, "latestRevisionId" | "latestRevisionNumber">;
@@ -72,11 +67,13 @@ export function useIssueDocumentReview({
   agentMap?: ReadonlyMap<string, ReviewAgent>;
   userProfileMap?: ReadonlyMap<string, CompanyUserProfile>;
   defaultAgentId: string | null;
-  isOpenTask: boolean;
   linkPathname?: string;
   acceptSuggestions?: (suggestions: AcceptedDocumentSuggestion[], markdown: string) => Promise<boolean>;
 }): DocumentReviewController {
   const queryClient = useQueryClient();
+  const sendToAgentChat = useSendToAgentChat(companyId);
+  const pushToast = useOptionalToastActions()?.pushToast;
+  const [lastAgentId, setLastAgentId] = useState<string | null>(null);
   const target = useMemo<DocumentAnnotationTarget>(
     () => ({ kind: "issue", issueId, documentKey }),
     [documentKey, issueId],
@@ -171,21 +168,54 @@ export function useIssueDocumentReview({
       ...(askableAgents.length > 0
         ? {
           askAgent: {
-            agents: askableAgents.map((agent) => ({ id: agent.id, name: agent.name, agent })),
-            defaultAgentId,
-            send: async ({ agentId, threadId, body, quote }) => {
+            agents: askableAgents.map((agent) => ({
+              id: agent.id, name: agent.name, title: agent.title, status: agent.status, avatar: agent,
+            })),
+            defaultAgentId: askableAgents.some(({ id }) => id === lastAgentId) ? lastAgentId : defaultAgentId,
+            address: (agentId, body) => {
+              const agent = askableAgents.find(({ id }) => id === agentId);
+              return agent ? `[@${agent.name}](${buildAgentMentionHref(agent.id, agent.icon ?? null)}) ${body}` : body;
+            },
+            send: async ({ agentId, threadId, ...message }) => {
               const agent = askableAgents.find(({ id }) => id === agentId);
               if (!agent) throw new Error("This agent can't take new work.");
-              const hash = buildDocumentAnnotationHash({ documentKey, threadId, commentId: null });
-              await issuesApi.addComment(issueId, buildDocumentQuestion({
-                agent,
-                body,
-                quote,
-                title,
-                href: `${linkPathname ?? window.location.pathname}${hash}`,
-                isOpenTask,
-              }));
-              void queryClient.invalidateQueries({ queryKey: queryKeys.issues.comments(issueId) });
+              setLastAgentId(agentId);
+              const request = {
+                agentId,
+                body: buildDocumentMessage(message),
+                clientRequestId: crypto.randomUUID(),
+                pageContext: toMinichatPageContextPayload({
+                  kind: "document",
+                  kindLabel: "Document",
+                  entityTitle: title,
+                  entityId: issueId,
+                  pageUrl: `${linkPathname ?? window.location.pathname}${buildDocumentAnnotationHash({ documentKey, threadId, commentId: null })}`,
+                  params: [
+                    ...(taskRef ? [{ label: "Task", value: taskRef, mono: true }] : []),
+                    { label: "Document", value: documentKey, mono: true },
+                    { label: "Comment thread", value: threadId, mono: true },
+                  ],
+                }),
+              };
+              const deliver = async () => {
+                try {
+                  await sendToAgentChat(request);
+                  pushToast?.({
+                    tone: "success",
+                    title: `Sent to ${agent.name}`,
+                    action: { label: "Open chat", href: `/chats/${encodeURIComponent(agentRouteRef(agent))}` },
+                  });
+                } catch {
+                  pushToast?.({
+                    tone: "error",
+                    title: `Your comment was not sent to ${agent.name}`,
+                    body: "The comment is saved on the document.",
+                    ttlMs: 15_000,
+                    action: { label: "Try again", onClick: () => void deliver() },
+                  });
+                }
+              };
+              await deliver();
             },
           },
         }
@@ -203,9 +233,11 @@ export function useIssueDocumentReview({
     documentKey,
     issueId,
     linkPathname,
-    queryClient,
+    lastAgentId,
+    pushToast,
+    sendToAgentChat,
     target,
-    isOpenTask,
+    taskRef,
     threads,
     title,
     toggleReaction.mutate,

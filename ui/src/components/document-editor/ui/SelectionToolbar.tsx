@@ -48,7 +48,6 @@ export interface SelectionToolbarActions {
   onAsk?: () => void;
   onReact?: (emoji: string) => void;
   onLink: () => void;
-  askLabel?: string;
 }
 
 const STYLES = [
@@ -216,7 +215,7 @@ export function SelectionToolbar({
         <ToolbarButton label="Comment" shortcut="⌥⌘M" onClick={actions.onComment}><MessageSquarePlus aria-hidden /></ToolbarButton>
       ) : null}
       {actions.onAsk ? (
-        <ToolbarButton label={actions.askLabel ?? "Ask an agent"} onClick={actions.onAsk}><Sparkles aria-hidden /></ToolbarButton>
+        <ToolbarButton label="Ask an agent" onClick={actions.onAsk}><Sparkles aria-hidden /></ToolbarButton>
       ) : null}
     </>
   );

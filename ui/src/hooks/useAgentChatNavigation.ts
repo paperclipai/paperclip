@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { QueryClient } from "@tanstack/react-query";
-import type { Agent, Issue } from "@paperclipai/shared";
+import type { Agent, Issue, MinichatPageContextPayload } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
 import { agentChatsApi } from "@/api/agentChats";
 import { accountSessionQueryOptions, useAccountIdentity } from "@/api/companies-query";
@@ -11,6 +11,7 @@ import { useCompany } from "@/context/CompanyContext";
 import { useSidebar } from "@/context/SidebarContext";
 import { agentChatsListQuery } from "@/lib/agent-chats-query";
 import { queryKeys } from "@/lib/queryKeys";
+import { recordAgentChatVisit } from "@/lib/recent-agent-chats";
 import { startIssueChatBootstrap } from "@/lib/issue-chat-bootstrap";
 import { useNavigate } from "@/lib/router";
 import { agentRouteRef } from "@/lib/utils";
@@ -83,6 +84,39 @@ export interface StartAgentChatMessage {
   clientRequestId: string;
 }
 
+async function postAgentChatMessage(client: QueryClient, { companyId, userId, chat, body, attachmentIds, clientRequestId, pageContext }: {
+  companyId: string;
+  userId: string | null;
+  chat: Issue;
+  body: string;
+  attachmentIds?: string[];
+  clientRequestId: string;
+  pageContext?: MinichatPageContextPayload;
+}) {
+  const reopen = chat.status === "done" || chat.status === "cancelled" || chat.status === "blocked" ? true : undefined;
+  await issuesApi.addComment(chat.id, body, reopen, undefined, attachmentIds, clientRequestId, undefined, pageContext);
+  void client.invalidateQueries({ queryKey: queryKeys.issues.comments(chat.id) });
+  void client.invalidateQueries({ queryKey: queryKeys.agentChats.list(companyId, userId) });
+}
+
+export function useSendToAgentChat(companyId: string | null) {
+  const client = useQueryClient();
+  const session = useQuery(accountSessionQueryOptions);
+  const userId = session.data?.user?.id ?? session.data?.session?.userId ?? null;
+  return useCallback(async ({ agentId, body, pageContext, clientRequestId }: {
+    agentId: string;
+    body: string;
+    pageContext: MinichatPageContextPayload;
+    clientRequestId: string;
+  }) => {
+    if (!companyId) throw new Error("Choose a company first.");
+    const chat = await agentChatsApi.ensure(companyId, agentId);
+    rememberChat(client, companyId, userId, agentId, chat);
+    await postAgentChatMessage(client, { companyId, userId, chat, body, clientRequestId, pageContext });
+    recordAgentChatVisit(companyId, userId, agentId, chat.id);
+  }, [client, companyId, userId]);
+}
+
 function escapeMarkdownLabel(name: string): string {
   return name.replace(/[[\]]/g, "\\$&");
 }
@@ -136,12 +170,10 @@ export function useStartAgentChat(companyId: string | null, userId: string | nul
       })
       .join("\n");
     const fullBody = [body.trim(), refLines].filter(Boolean).join("\n\n");
-    // A finished or blocked conversation picks up again with a new message, as in the chat itself.
-    const reopen = chat.status === "done" || chat.status === "cancelled" || chat.status === "blocked" ? true : undefined;
-    await issuesApi.addComment(chat.id, fullBody, reopen, undefined, uploaded.map((attachment) => attachment.id), clientRequestId);
+    await postAgentChatMessage(client, {
+      companyId, userId, chat, body: fullBody, attachmentIds: uploaded.map((attachment) => attachment.id), clientRequestId,
+    });
     uploads.current.delete(uploadKey);
-    void client.invalidateQueries({ queryKey: queryKeys.issues.comments(chat.id) });
-    void client.invalidateQueries({ queryKey: queryKeys.agentChats.list(companyId, userId) });
     // The message is sent either way; only follow it when the person is still where they sent it from.
     if (!current.mounted || scope.current !== current) return;
     navigate(`/chats/${encodeURIComponent(agentRouteRef(agent))}`);

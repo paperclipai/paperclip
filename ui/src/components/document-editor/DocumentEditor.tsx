@@ -426,9 +426,7 @@ export const DocumentEditor = forwardRef<DocumentEditorRef, DocumentEditorProps>
     (threadId: string) => placement.positions.get(threadId) ?? Number.MAX_SAFE_INTEGER,
     [placement],
   );
-  const askAgent = review?.askAgent;
-  const askTarget = askAgent?.agents.find(({ id }) => id === askAgent.defaultAgentId) ?? askAgent?.agents[0];
-  const askLabel = askTarget ? `Ask ${askTarget.name}` : undefined;
+  const canAsk = Boolean(review?.askAgent?.agents.length);
   const canComment = Boolean(review && !review.disabledReason);
 
   const reactToSelection = (emoji: string) => {
@@ -563,8 +561,7 @@ export const DocumentEditor = forwardRef<DocumentEditorRef, DocumentEditorProps>
                   editor={editor}
                   canUpload={Boolean(imageUploadHandler)}
                   pickFile={pickFile}
-                  askLabel={askLabel}
-                  onAsk={askLabel && canComment ? () => startSelectionComment(true) : undefined}
+                  onAsk={canAsk && canComment ? () => startSelectionComment(true) : undefined}
                   onOpenShortcuts={() => setAreShortcutsOpen(true)}
                   showPageSettings={layout === "page"}
                 />
@@ -624,7 +621,7 @@ export const DocumentEditor = forwardRef<DocumentEditorRef, DocumentEditorProps>
                       ? {
                         onComment: () => startSelectionComment(false),
                         onReact: reactToSelection,
-                        ...(askLabel ? { onAsk: () => startSelectionComment(true), askLabel } : {}),
+                        ...(canAsk ? { onAsk: () => startSelectionComment(true) } : {}),
                       }
                       : {}),
                   }}

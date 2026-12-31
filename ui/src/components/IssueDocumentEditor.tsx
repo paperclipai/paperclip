@@ -77,7 +77,9 @@ export function IssueDocumentEditor({
   );
   const pathname = linkPathname ?? location.pathname;
   const review = useIssueDocumentReview({
+    companyId,
     issueId,
+    taskRef: issue?.identifier ?? null,
     documentKey,
     title: documentDisplayTitle(currentDocument),
     getDocument,
@@ -85,7 +87,6 @@ export function IssueDocumentEditor({
     agentMap,
     userProfileMap: memberProfiles,
     defaultAgentId: issue?.conversationAgentId ?? issue?.assigneeAgentId ?? null,
-    isOpenTask: !!issue && !issue.conversationAgentId && issue.status !== "done" && issue.status !== "cancelled",
     linkPathname: pathname,
     acceptSuggestions,
   });

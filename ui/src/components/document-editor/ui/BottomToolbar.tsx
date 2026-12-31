@@ -34,7 +34,6 @@ export function BottomToolbar({
   editor,
   canUpload,
   pickFile,
-  askLabel,
   onAsk,
   onOpenShortcuts,
   showPageSettings,
@@ -42,7 +41,6 @@ export function BottomToolbar({
   editor: Editor;
   canUpload: boolean;
   pickFile: (accept: string) => void;
-  askLabel?: string;
   onAsk?: () => void;
   onOpenShortcuts: () => void;
   showPageSettings: boolean;
@@ -138,8 +136,8 @@ export function BottomToolbar({
       {onAsk ? (
         <>
           <ToolbarDivider />
-          <Button type="button" size="sm" variant="secondary" className="h-8 max-w-48 pointer-coarse:h-11" onMouseDown={(event) => event.preventDefault()} onClick={onAsk}>
-            <span className="truncate">{askLabel}</span>
+          <Button type="button" size="sm" variant="secondary" className="h-8 pointer-coarse:h-11" onMouseDown={(event) => event.preventDefault()} onClick={onAsk}>
+            Ask an agent
           </Button>
         </>
       ) : null}

@@ -264,6 +264,7 @@ export const ISSUE_COMMENT_METADATA_ROW_TYPES = [
 export type IssueCommentMetadataRowType = (typeof ISSUE_COMMENT_METADATA_ROW_TYPES)[number];
 
 export const MINICHAT_CONTEXT_KINDS = [
+  "document",
   "record",
   "database",
   "agent_config",

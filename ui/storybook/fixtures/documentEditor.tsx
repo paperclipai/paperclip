@@ -13,8 +13,10 @@ import type { MentionOption } from "@/components/MarkdownEditor";
 import type { DocumentEditorMode, DocumentReviewController } from "@/components/document-editor/review/types";
 
 export const VIEWER_ID = "user-viewer";
-const WRITER = { id: "agent-writer", name: "Writer" };
-const REVIEWER = { id: "agent-reviewer", name: "Reviewer" };
+const WRITER = { id: "agent-writer", name: "Writer", title: "Content writer", status: "idle" };
+const REVIEWER = { id: "agent-reviewer", name: "Reviewer", title: "Editor", status: "idle" };
+const ANALYST = { id: "agent-analyst", name: "Analyst", title: "Data analyst", status: "paused" };
+const AGENTS = [WRITER, REVIEWER, ANALYST];
 const NOW = new Date("2026-12-30T15:00:00Z");
 
 export const SAMPLE_DOCUMENT = `# Winter launch plan
@@ -195,20 +197,15 @@ export function useStoryDocument(initial: string, initialThreads: DocumentAnnota
       },
       copyThreadLink: () => undefined,
       resolveAuthor: ({ agentId, userId }) => {
-        const agent = [WRITER, REVIEWER].find(({ id }) => id === agentId);
+        const agent = AGENTS.find(({ id }) => id === agentId);
         if (agent) return { name: agent.name, kind: "agent", agent };
         return { name: userId === VIEWER_ID ? "You" : "Sam Rivera", kind: "user" };
       },
       askAgent: {
-        agents: [WRITER, REVIEWER].map((agent) => ({ id: agent.id, name: agent.name, agent })),
+        agents: AGENTS.map((agent) => ({ id: agent.id, name: agent.name, title: agent.title, status: agent.status, avatar: agent })),
         defaultAgentId: WRITER.id,
-        send: async ({ threadId, agentId }) => {
-          await new Promise((resolve) => setTimeout(resolve, 900));
-          change(threadId, (entry) => ({
-            ...entry,
-            comments: [...entry.comments, comment(threadId, "On it. I will suggest the change here.", { agentId })],
-          }));
-        },
+        address: (agentId, body) => `[@${AGENTS.find(({ id }) => id === agentId)?.name}](agent://${agentId}) ${body}`,
+        send: async () => new Promise((resolve) => setTimeout(resolve, 900)),
       },
     };
   }, [change, threads]);

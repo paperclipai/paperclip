@@ -148,7 +148,7 @@ test("suggestions leave the document unchanged until someone accepts them", asyn
   }
 });
 
-test("a comment stays with its text and can ask the task's agent", async ({ page, request }) => {
+test("a comment stays with its text and can go to an agent's chat", async ({ page, request }) => {
   const task = await createTask(request, "# Brief\n\nWe tell every customer on Monday.");
   try {
     await openDocument(page, task.pagePath);
@@ -164,19 +164,40 @@ test("a comment stays with its text and can ask the task's agent", async ({ page
     await expect.poll(task.readBody).toContain("Soon: We tell");
     await expect.poll(async () => (await task.readThreads())[0]).toMatchObject({ anchorState: "active", selectedText: "every customer" });
 
+    const editor = await json(await request.post(`/api/companies/${task.issue.companyId}/agents`, {
+      data: { name: "Editor", adapterType: "process", adapterConfig: { command: process.execPath, args: ["-e", "0"] } },
+    }));
+    await page.reload();
     await selectText(page, "Monday");
-    await page.getByTestId("document-selection-toolbar").getByRole("button", { name: "Ask Writer", exact: true }).click();
-    await page.keyboard.type("Check this date");
+    await page.getByTestId("document-selection-toolbar").getByRole("button", { name: "Ask an agent", exact: true }).click();
+    const composer = page.getByTestId("document-comment-composer");
+    await expect(composer.getByTestId("document-comment-recipient")).toHaveText("To Writer");
+    await composer.getByTestId("document-comment-recipient").click();
+    await page.getByPlaceholder("Send to…").fill("Editor");
+    await page.keyboard.press("Enter");
+    await expect(composer.getByTestId("document-comment-recipient")).toHaveText("To Editor");
+    await composer.getByRole("textbox").fill("Check this date");
     await page.keyboard.press("ControlOrMeta+Enter");
-    await expect.poll(async () => {
-      const comments = await json(await request.get(`/api/issues/${task.issue.id}/comments`));
-      return comments.map(({ body }: { body: string }) => body).join("\n");
-    }).toMatch(new RegExp(`agent://${task.agent.id}[\\s\\S]*Check this date`));
+    await expect(page.getByText("Sent to Editor")).toBeVisible();
+
+    const chat = await json(await request.get(`/api/companies/${task.issue.companyId}/chats/${editor.id}`));
+    const [message] = await json(await request.get(`/api/issues/${chat.id}/comments`));
+    expect(message.body).toBe("> Monday\n\nCheck this date");
+    expect(message.metadata.pageContext).toMatchObject({
+      kind: "document",
+      entityTitle: "Brief",
+      params: expect.arrayContaining([{ label: "Task", value: task.issue.identifier, mono: true }]),
+    });
+    expect(await json(await request.get(`/api/issues/${task.issue.id}/comments`))).toEqual([]);
 
     await page.getByTestId("document-comments-toggle").click();
     const panel = page.getByTestId("document-comments-panel");
     await expect(panel.getByText("Is this right?")).toBeVisible();
     await expect(panel.getByText("Check this date")).toBeVisible();
+    await page.getByRole("link", { name: "Open chat" }).click();
+    await expect(page).toHaveURL(/\/chats\/editor/);
+    await expect(page.getByText("Check this date")).toBeVisible();
+    await expect(page.getByText("Sent from document")).toBeVisible();
   } finally {
     await task.archive();
   }
