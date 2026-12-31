@@ -969,6 +969,11 @@ describeEmbeddedPostgres("issue priority candidates fast path", () => {
       // Sparse critical (0 rows) and high (6 rows) buckets must not walk all 16k company issues (~9,000+ buffers).
       expect(blockedGenericBuffers).toBeLessThan(2_500);
 
+      const unfilteredOracle = await svc.list(companyId, {
+        readCondition,
+        listProjection: "index",
+        includeRoutineExecutions: true,
+      });
       const unfilteredCaptured = await captureClientQueries(planDb, () =>
         selectPriorityCandidatePage(planDb, {
           companyId,
@@ -977,6 +982,7 @@ describeEmbeddedPostgres("issue priority candidates fast path", () => {
           offset: 0,
         }),
       );
+      expect(unfilteredCaptured.result.map((r) => r.id)).toEqual(unfilteredOracle.slice(0, 50).map((r) => r.id));
       const unfilteredCandidateQs = unfilteredCaptured.queries.filter(
         (q) => q.query.includes("seed_top") || q.query.includes("recent_log_issues"),
       );
@@ -987,7 +993,147 @@ describeEmbeddedPostgres("issue priority candidates fast path", () => {
           Number(tree["Shared Hit Blocks"] ?? 0) + Number(tree["Shared Read Blocks"] ?? 0);
       }
       // Unfiltered limit=50 must neither scan all 16k issues backward for critical nor scan 30k unrelated low-priority logs (~15,000+ buffers before fix).
-      expect(unfilteredTotalBuffers).toBeLessThan(3_600);
+      expect(unfilteredTotalBuffers).toBeLessThan(5_000);
+    } finally {
+      await planDb.$client.end({ timeout: 1 });
+    }
+  }, 120_000);
+
+  it("bounds dense critical buckets and caps historical key walks when recent activity is small", async () => {
+    const denseCompanyId = randomUUID();
+    const histCompanyId = randomUUID();
+    const userId = `prio-bounds-${randomUUID()}`;
+    await ctx.db.insert(companies).values([
+      { id: denseCompanyId, name: "Dense Critical Co", issuePrefix: "DNSC" },
+      { id: histCompanyId, name: "Historical Keys Co", issuePrefix: "HSTC" },
+    ]);
+
+    await ctx.db.execute(sql`
+      INSERT INTO issues (id, company_id, title, status, priority, scope, visibility, created_by_user_id, created_at, updated_at)
+      SELECT gen_random_uuid(), ${denseCompanyId}::uuid, 'Dense #' || g, 'todo',
+        CASE WHEN g <= 2500 THEN 'critical' ELSE 'low' END,
+        'board', 'open', ${userId},
+        TIMESTAMP WITH TIME ZONE '2026-10-01T00:00:00Z' + (g * interval '1 minute'),
+        CASE
+          WHEN g <= 2500 THEN TIMESTAMP WITH TIME ZONE '2026-10-10T00:00:00Z' + (g * interval '1 minute')
+          ELSE TIMESTAMP WITH TIME ZONE '2026-10-01T00:00:00Z' + (g * interval '1 minute')
+        END
+      FROM generate_series(1, 5000) AS g
+    `);
+
+    await ctx.db.execute(sql`
+      INSERT INTO issues (id, company_id, title, status, priority, scope, visibility, created_by_user_id, created_at, updated_at)
+      SELECT gen_random_uuid(), ${histCompanyId}::uuid, 'Hist #' || g, 'todo',
+        CASE WHEN g <= 3500 THEN 'high' ELSE 'low' END,
+        'board', 'open', ${userId},
+        TIMESTAMP WITH TIME ZONE '2026-09-01T00:00:00Z' + (g * interval '1 minute'),
+        TIMESTAMP WITH TIME ZONE '2026-09-01T00:00:00Z' + (g * interval '1 minute')
+      FROM generate_series(1, 4000) AS g
+    `);
+
+    // 3,500 distinct historical logged tasks BEFORE t_cutoff, plus 520 recent logs after t_cutoff (including 1 old high task).
+    await ctx.db.execute(sql`
+      INSERT INTO activity_log (id, company_id, entity_type, entity_id, actor_type, actor_id, action, created_at)
+      SELECT gen_random_uuid(), ${histCompanyId}::uuid, 'issue', i.id::text, 'system', 'system', 'issue.updated',
+        TIMESTAMP WITH TIME ZONE '2026-08-15T00:00:00Z'
+      FROM (SELECT id FROM issues WHERE company_id = ${histCompanyId}::uuid LIMIT 3500) i
+    `);
+    const [boostedHistHigh] = await ctx.db
+      .select({ id: issues.id })
+      .from(issues)
+      .where(sql`${issues.companyId} = ${histCompanyId} AND ${issues.priority} = 'high'`)
+      .orderBy(issues.updatedAt)
+      .limit(1);
+    const [noisyHistLow] = await ctx.db
+      .select({ id: issues.id })
+      .from(issues)
+      .where(sql`${issues.companyId} = ${histCompanyId} AND ${issues.priority} = 'low'`)
+      .limit(1);
+    await ctx.db.execute(sql`
+      INSERT INTO activity_log (id, company_id, entity_type, entity_id, actor_type, actor_id, action, created_at)
+      SELECT gen_random_uuid(), ${histCompanyId}::uuid, 'issue',
+        CASE WHEN g = 520 THEN ${boostedHistHigh!.id}::text ELSE ${noisyHistLow!.id}::text END,
+        'system', 'system', 'issue.updated',
+        TIMESTAMP WITH TIME ZONE '2026-11-01T00:00:00Z' + (g * interval '1 second')
+      FROM generate_series(1, 520) AS g
+    `);
+    await ctx.db.execute(sql`ANALYZE issues, issue_comments, activity_log`);
+
+    const planDb = createDb(ctx.connectionString, { maxConnections: 1 });
+    try {
+      const svc = issueService(planDb);
+      const readCondition = sql<boolean>`true`;
+
+      const denseOracle = await svc.list(denseCompanyId, {
+        readCondition,
+        listProjection: "index",
+        includeRoutineExecutions: true,
+      });
+      const denseCaptured = await captureClientQueries(planDb, () =>
+        selectPriorityCandidatePage(planDb, {
+          companyId: denseCompanyId,
+          baseConditions: [sql`${issues.companyId} = ${denseCompanyId}`],
+          limit: 50,
+          offset: 0,
+        }),
+      );
+      expect(denseCaptured.result.map((r) => r.id)).toEqual(denseOracle.slice(0, 50).map((r) => r.id));
+      const denseSeedTree = await explainGenericPlanTree(
+        planDb,
+        denseCaptured.queries.find((q) => q.query.includes("seed_top"))!,
+      );
+      const denseBuffers =
+        Number(denseSeedTree["Shared Hit Blocks"] ?? 0) + Number(denseSeedTree["Shared Read Blocks"] ?? 0);
+      expect(denseBuffers).toBeLessThan(650);
+
+      // 1) Small recent burst (520 recent rows > 500 priority cap, <= 1,500 delta direct cap) across 3,500 historical keys:
+      // bounded_log_scan finishes directly without starting the recursive key walk (< 1,500 buffers).
+      const histOracle = await svc.list(histCompanyId, {
+        readCondition,
+        listProjection: "index",
+        includeRoutineExecutions: true,
+      });
+      const histCaptured = await captureClientQueries(planDb, () =>
+        selectPriorityCandidatePage(planDb, {
+          companyId: histCompanyId,
+          baseConditions: [sql`${issues.companyId} = ${histCompanyId}`],
+          limit: 50,
+          offset: 0,
+        }),
+      );
+      expect(histCaptured.result.map((r) => r.id)).toEqual(histOracle.slice(0, 50).map((r) => r.id));
+      expect(histCaptured.result[0]?.id).toBe(boostedHistHigh!.id);
+      const histDeltaQ = histCaptured.queries.find((q) => q.query.includes("recent_log_issues"))!;
+      expect(histDeltaQ).toBeDefined();
+      const histDeltaTree = await explainGenericPlanTree(planDb, histDeltaQ);
+      const histDeltaBuffers =
+        Number(histDeltaTree["Shared Hit Blocks"] ?? 0) + Number(histDeltaTree["Shared Read Blocks"] ?? 0);
+      expect(histDeltaBuffers).toBeLessThan(1_500);
+
+      // 2) Larger recent burst (1,600 recent rows > 1,500 delta direct cap) across 3,500 historical keys:
+      // 1-probe key discovery stops at 301 steps and falls back to the 1,600-row timestamp scan (< 4,800 buffers vs ~17,000+ if all 3,500 keys were walked).
+      await ctx.db.execute(sql`
+        INSERT INTO activity_log (id, company_id, entity_type, entity_id, actor_type, actor_id, action, created_at)
+        SELECT gen_random_uuid(), ${histCompanyId}::uuid, 'issue', ${noisyHistLow!.id}::text, 'system', 'system', 'issue.updated',
+          TIMESTAMP WITH TIME ZONE '2026-11-01T00:10:00Z' + (g * interval '1 second')
+        FROM generate_series(1, 1080) AS g
+      `);
+      const histBurstCaptured = await captureClientQueries(planDb, () =>
+        selectPriorityCandidatePage(planDb, {
+          companyId: histCompanyId,
+          baseConditions: [sql`${issues.companyId} = ${histCompanyId}`],
+          limit: 50,
+          offset: 0,
+        }),
+      );
+      expect(histBurstCaptured.result[0]?.id).toBe(boostedHistHigh!.id);
+      const histBurstDeltaTree = await explainGenericPlanTree(
+        planDb,
+        histBurstCaptured.queries.find((q) => q.query.includes("recent_log_issues"))!,
+      );
+      const histBurstBuffers =
+        Number(histBurstDeltaTree["Shared Hit Blocks"] ?? 0) + Number(histBurstDeltaTree["Shared Read Blocks"] ?? 0);
+      expect(histBurstBuffers).toBeLessThan(4_800);
     } finally {
       await planDb.$client.end({ timeout: 1 });
     }

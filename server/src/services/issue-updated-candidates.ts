@@ -18,9 +18,11 @@ import {
 import { positiveIntSqlLiteral } from "./issue-participation-cutoff.js";
 import { toArray } from "./issue-comment-stats.js";
 import {
+  buildBoundedLogEntitySkipCtes,
   compareDescCandidate,
   comparePriorityCandidate,
   fetchUpdatedDeltaCandidates,
+  SKIP_KEY_WALK_CAP,
   toBigInt,
   toRankedRow,
   type CandidateRowRaw,
@@ -36,7 +38,7 @@ export type IssueUpdatedCandidate = {
 };
 
 const NARROW_INLINE_PROBE_LIMIT = PARTICIPATION_ADAPTIVE_PROBE_THRESHOLD;
-const PRIORITY_BOUNDED_CUTOFF_ROW_CAP = 100;
+const PRIORITY_BOUNDED_CUTOFF_ROW_CAP = 500;
 
 export async function selectUpdatedCandidatePage(
   db: Db,
@@ -322,12 +324,21 @@ export async function selectPriorityCandidatePage(
   const usePgInputIsValid = await supportsPgInputIsValid(db);
   const uuidCondition = lowercaseUuidTextCondition(sql`entity_id`, usePgInputIsValid);
   const pageWindowSql = positiveIntSqlLiteral(pageWindow);
-  const sparseBucketProbeCap = 5000;
+  const sparseBucketProbeCap = Math.min(NARROW_INLINE_PROBE_LIMIT, Math.max(pageWindow * 2, 100));
   const sparseBucketProbeCapSql = positiveIntSqlLiteral(sparseBucketProbeCap);
   const sparseBucketProbeLimitSql = positiveIntSqlLiteral(sparseBucketProbeCap + 1);
+  const recentWindowLimitSql = positiveIntSqlLiteral(
+    Math.min(NARROW_INLINE_PROBE_LIMIT, Math.max(pageWindow * 6, 300)),
+  );
+  const skewedBucketProbeCap = 5000;
+  const skewedBucketProbeCapSql = positiveIntSqlLiteral(skewedBucketProbeCap);
+  const skewedBucketProbeLimitSql = positiveIntSqlLiteral(skewedBucketProbeCap + 1);
+  const inlineSkipKeyCapSql = positiveIntSqlLiteral(SKIP_KEY_WALK_CAP);
+  const inlineSkipMinRemainingSql = positiveIntSqlLiteral(
+    Math.max(PARTICIPATION_BOUNDED_CUTOFF_MIN_REMAINING, SKIP_KEY_WALK_CAP * 3),
+  );
   const probeCapSql = positiveIntSqlLiteral(NARROW_INLINE_PROBE_LIMIT);
   const probeLimitSql = positiveIntSqlLiteral(NARROW_INLINE_PROBE_LIMIT + 1);
-  const minRemainingSql = positiveIntSqlLiteral(PARTICIPATION_BOUNDED_CUTOFF_MIN_REMAINING);
   const scanCapSql = positiveIntSqlLiteral(PRIORITY_BOUNDED_CUTOFF_ROW_CAP);
   const indexedLogFilter = indexedIssueActivityLogFilter(companyId);
 
@@ -341,6 +352,16 @@ export async function selectPriorityCandidatePage(
             (2, ${STANDARD_PRIORITY_NAMES[2]}::text),
             (3, ${STANDARD_PRIORITY_NAMES[3]}::text)
         ),
+        recent_window AS MATERIALIZED (
+          SELECT
+            ${issues.id} AS id,
+            ${issues.priority} AS priority,
+            ${issues.updatedAt} AS updated_at
+          FROM ${issues}
+          WHERE ${whereClause}
+          ORDER BY ${issues.updatedAt} DESC, ${issues.id} DESC
+          LIMIT ${recentWindowLimitSql}
+        ),
         seed_raw AS MATERIALIZED (
           SELECT
             b.priority_rank,
@@ -348,15 +369,34 @@ export async function selectPriorityCandidatePage(
             i.updated_at
           FROM buckets b
           CROSS JOIN LATERAL (
-            WITH bucket_probe AS MATERIALIZED (
-              SELECT
-                ${issues.id} AS id,
-                ${issues.updatedAt} AS updated_at
-              FROM ${issues}
-              WHERE ${whereClause}
-                AND ${issues.priority} = b.priority_val
-              LIMIT ${sparseBucketProbeLimitSql}
-            )
+            WITH
+              bucket_probe AS MATERIALIZED (
+                SELECT
+                  ${issues.id} AS id,
+                  ${issues.updatedAt} AS updated_at
+                FROM ${issues}
+                WHERE ${whereClause}
+                  AND ${issues.priority} = b.priority_val
+                LIMIT ${sparseBucketProbeLimitSql}
+              ),
+              recent_bucket AS MATERIALIZED (
+                SELECT rw.id, rw.updated_at
+                FROM recent_window rw
+                WHERE (SELECT count(*) FROM bucket_probe) > ${sparseBucketProbeCapSql}
+                  AND rw.priority = b.priority_val
+                ORDER BY rw.updated_at DESC, rw.id DESC
+              ),
+              skewed_bucket_probe AS MATERIALIZED (
+                SELECT
+                  ${issues.id} AS id,
+                  ${issues.updatedAt} AS updated_at
+                FROM ${issues}
+                WHERE (SELECT count(*) FROM bucket_probe) > ${sparseBucketProbeCapSql}
+                  AND (SELECT count(*) FROM recent_bucket) < ${pageWindowSql}
+                  AND ${whereClause}
+                  AND ${issues.priority} = b.priority_val
+                LIMIT ${skewedBucketProbeLimitSql}
+              )
             (
               SELECT bp.id, bp.updated_at
               FROM bucket_probe bp
@@ -366,11 +406,31 @@ export async function selectPriorityCandidatePage(
             )
             UNION ALL
             (
+              SELECT rb.id, rb.updated_at
+              FROM recent_bucket rb
+              WHERE (SELECT count(*) FROM bucket_probe) > ${sparseBucketProbeCapSql}
+                AND (SELECT count(*) FROM recent_bucket) >= ${pageWindowSql}
+              LIMIT ${pageWindowSql}
+            )
+            UNION ALL
+            (
+              SELECT sp.id, sp.updated_at
+              FROM skewed_bucket_probe sp
+              WHERE (SELECT count(*) FROM bucket_probe) > ${sparseBucketProbeCapSql}
+                AND (SELECT count(*) FROM recent_bucket) < ${pageWindowSql}
+                AND (SELECT count(*) FROM skewed_bucket_probe) <= ${skewedBucketProbeCapSql}
+              ORDER BY sp.updated_at DESC, sp.id DESC
+              LIMIT ${pageWindowSql}
+            )
+            UNION ALL
+            (
               SELECT
                 ${issues.id} AS id,
                 ${issues.updatedAt} AS updated_at
               FROM ${issues}
               WHERE (SELECT count(*) FROM bucket_probe) > ${sparseBucketProbeCapSql}
+                AND (SELECT count(*) FROM recent_bucket) < ${pageWindowSql}
+                AND (SELECT count(*) FROM skewed_bucket_probe) > ${skewedBucketProbeCapSql}
                 AND ${whereClause}
                 AND ${issues.priority} = b.priority_val
               ORDER BY ${issues.updatedAt} DESC, ${issues.id} DESC
@@ -451,74 +511,22 @@ export async function selectPriorityCandidatePage(
           scanCap: PRIORITY_BOUNDED_CUTOFF_ROW_CAP,
           parameterizeScanLimit: true,
         })},
-        inline_log_entity_skip AS (
-          (
-            SELECT
-              1::int AS step_num,
-              first_al.entity_id,
-              latest_al.raw_latest_log_at,
-              COALESCE(latest_al.action = 'issue.recovery_action_resolved', false) AS has_recovery_action
-            FROM (
-              SELECT ${activityLog.entityId} AS entity_id
-              FROM ${activityLog}
-              WHERE NOT (SELECT use_recent_logs FROM recent_cutoff_flags)
-                AND (SELECT remaining_cnt FROM remaining_probe_meta) > ${minRemainingSql}
-                AND (SELECT remaining_cnt FROM remaining_probe_meta) <= ${probeCapSql}
-                AND (SELECT t_cutoff FROM cutoff) IS NOT NULL
-                AND ${activityLog.companyId} = ${companyId}
-                AND ${activityLog.entityType} = 'issue'
-              ORDER BY ${activityLog.entityId} ASC
-              LIMIT 1
-            ) first_al
-            LEFT JOIN LATERAL (
-              SELECT
-                ${activityLog.createdAt} AS raw_latest_log_at,
-                ${activityLog.action} AS action
-              FROM ${activityLog}
-              WHERE ${indexedLogFilter}
-                AND ${activityLog.entityId} = first_al.entity_id
-                AND ${activityLog.createdAt} > (SELECT t_cutoff FROM cutoff)
-              ORDER BY ${activityLog.createdAt} DESC
-              LIMIT 1
-            ) latest_al ON TRUE
-          )
-          UNION ALL
-          (
-            SELECT
-              prev.step_num + 1,
-              next_al.entity_id,
-              latest_al.raw_latest_log_at,
-              COALESCE(latest_al.action = 'issue.recovery_action_resolved', false) AS has_recovery_action
-            FROM inline_log_entity_skip prev
-            CROSS JOIN LATERAL (
-              SELECT ${activityLog.entityId} AS entity_id
-              FROM ${activityLog}
-              WHERE ${activityLog.companyId} = ${companyId}
-                AND ${activityLog.entityType} = 'issue'
-                AND ${activityLog.entityId} > prev.entity_id
-              ORDER BY ${activityLog.entityId} ASC
-              LIMIT 1
-            ) next_al
-            LEFT JOIN LATERAL (
-              SELECT
-                ${activityLog.createdAt} AS raw_latest_log_at,
-                ${activityLog.action} AS action
-              FROM ${activityLog}
-              WHERE ${indexedLogFilter}
-                AND ${activityLog.entityId} = next_al.entity_id
-                AND ${activityLog.createdAt} > (SELECT t_cutoff FROM cutoff)
-              ORDER BY ${activityLog.createdAt} DESC
-              LIMIT 1
-            ) latest_al ON TRUE
-            WHERE prev.step_num < (SELECT remaining_cnt FROM remaining_probe_meta)
-          )
-        ),
+        ${buildBoundedLogEntitySkipCtes({
+          companyId,
+          indexedLogFilter,
+          logCutoffCond: sql`${activityLog.createdAt} > (SELECT t_cutoff FROM cutoff)`,
+          enableCond: sql`NOT (SELECT use_recent_logs FROM recent_cutoff_flags)
+            AND (SELECT remaining_cnt FROM remaining_probe_meta) > ${inlineSkipMinRemainingSql}
+            AND (SELECT remaining_cnt FROM remaining_probe_meta) <= ${probeCapSql}
+            AND (SELECT t_cutoff FROM cutoff) IS NOT NULL`,
+          ctePrefix: "inline_log_entity",
+        })},
         inline_log_skip_meta AS MATERIALIZED (
           SELECT
             NOT (SELECT use_recent_logs FROM recent_cutoff_flags)
-            AND (SELECT remaining_cnt FROM remaining_probe_meta) > ${minRemainingSql}
+            AND (SELECT remaining_cnt FROM remaining_probe_meta) > ${inlineSkipMinRemainingSql}
             AND (SELECT remaining_cnt FROM remaining_probe_meta) <= ${probeCapSql}
-            AND (SELECT count(*) FROM inline_log_entity_skip) < (SELECT remaining_cnt FROM remaining_probe_meta) AS use_skip_logs
+            AND (SELECT count(*) FROM inline_log_entity_keys_mat) <= ${inlineSkipKeyCapSql} AS use_skip_logs
         ),
         inline_skip_logs_agg AS MATERIALIZED (
           SELECT
@@ -527,7 +535,7 @@ export async function selectPriorityCandidatePage(
               WHEN s.has_recovery_action THEN verified_log.latest_log_at
               ELSE s.raw_latest_log_at
             END AS latest_log_at
-          FROM inline_log_entity_skip s
+          FROM inline_log_entity_probed s
           INNER JOIN remaining_eligible re ON re.id::text = s.entity_id
           LEFT JOIN LATERAL (
             SELECT ${activityLog.createdAt} AS latest_log_at
@@ -540,7 +548,6 @@ export async function selectPriorityCandidatePage(
             LIMIT 1
           ) verified_log ON TRUE
           WHERE (SELECT use_skip_logs FROM inline_log_skip_meta)
-            AND s.raw_latest_log_at IS NOT NULL
         ),
         inline_probed AS (
           SELECT
@@ -924,8 +931,6 @@ export async function selectPriorityCandidatePage(
       includeComments: !commentsComplete,
       includeLogs: !logsComplete,
       inclusiveCutoff: boundaryKth.canonicalAtUs > tCutoffRow.canonicalAtUs,
-      skipDirectCommentProbe: !commentsComplete,
-      skipDirectLogProbe: !logsComplete,
     });
     for (const row of deltaRows) {
       if (seenIds.has(row.id)) continue;

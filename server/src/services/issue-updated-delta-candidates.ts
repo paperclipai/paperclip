@@ -13,141 +13,46 @@ import {
 import { parseSqlTimestamp, toArray } from "./issue-comment-stats.js";
 import { positiveIntSqlLiteral } from "./issue-participation-cutoff.js";
 
-const DELTA_DIRECT_SCAN_CAP = 500;
+const DELTA_DIRECT_SCAN_CAP = 1500;
 const DELTA_DIRECT_SCAN_CAP_SQL = positiveIntSqlLiteral(DELTA_DIRECT_SCAN_CAP);
 const DELTA_DIRECT_SCAN_PROBE_LIMIT_SQL = positiveIntSqlLiteral(DELTA_DIRECT_SCAN_CAP + 1);
+export const SKIP_KEY_WALK_CAP = 300;
+const SKIP_KEY_CAP_SQL = positiveIntSqlLiteral(SKIP_KEY_WALK_CAP);
+const SKIP_KEY_PROBE_LIMIT_SQL = positiveIntSqlLiteral(SKIP_KEY_WALK_CAP + 1);
 
-function buildAdaptiveRecentCommentIssuesCtes(
-  companyId: string,
-  commentCutoffCond: SQL,
-  skipDirectScanProbe: boolean,
-): SQL {
-  const directGuard = skipDirectScanProbe ? sql`FALSE AND ` : sql``;
+export function buildBoundedLogEntitySkipCtes(params: {
+  companyId: string;
+  indexedLogFilter: SQL;
+  logCutoffCond: SQL;
+  enableCond: SQL;
+  ctePrefix: "log_entity" | "inline_log_entity";
+}): SQL {
+  const { companyId, indexedLogFilter, logCutoffCond, enableCond, ctePrefix } = params;
+  const keysCte = sql.raw(`${ctePrefix}_keys`);
+  const keysMatCte = sql.raw(`${ctePrefix}_keys_mat`);
+  const probedCte = sql.raw(`${ctePrefix}_probed`);
   return sql`
-        bounded_comment_scan AS MATERIALIZED (
-          SELECT
-            ${issueComments.issueId} AS id,
-            ${issueComments.createdAt} AS created_at
-          FROM ${issueComments}
-          WHERE ${directGuard}${issueComments.companyId} = ${companyId}
-            AND ${commentCutoffCond}
-          ORDER BY ${issueComments.createdAt} DESC
-          LIMIT ${DELTA_DIRECT_SCAN_PROBE_LIMIT_SQL}
-        ),
-        comment_issue_skip AS (
+        ${keysCte} AS (
           (
             SELECT
-              first_ic.issue_id,
-              latest_ic.latest_comment_at
-            FROM (
-              SELECT ${issueComments.issueId} AS issue_id
-              FROM ${issueComments}
-              WHERE (${skipDirectScanProbe ? sql`TRUE` : sql`(SELECT count(*) FROM bounded_comment_scan) > ${DELTA_DIRECT_SCAN_CAP_SQL}`})
-                AND ${issueComments.companyId} = ${companyId}
-              ORDER BY ${issueComments.issueId} ASC
-              LIMIT 1
-            ) first_ic
-            LEFT JOIN LATERAL (
-              SELECT ${issueComments.createdAt} AS latest_comment_at
-              FROM ${issueComments}
-              WHERE ${issueComments.companyId} = ${companyId}
-                AND ${issueComments.issueId} = first_ic.issue_id
-                AND ${commentCutoffCond}
-              ORDER BY ${issueComments.createdAt} DESC
-              LIMIT 1
-            ) latest_ic ON TRUE
-          )
-          UNION ALL
-          (
-            SELECT
-              next_ic.issue_id,
-              latest_ic.latest_comment_at
-            FROM comment_issue_skip prev
-            CROSS JOIN LATERAL (
-              SELECT ${issueComments.issueId} AS issue_id
-              FROM ${issueComments}
-              WHERE ${issueComments.companyId} = ${companyId}
-                AND ${issueComments.issueId} > prev.issue_id
-              ORDER BY ${issueComments.issueId} ASC
-              LIMIT 1
-            ) next_ic
-            LEFT JOIN LATERAL (
-              SELECT ${issueComments.createdAt} AS latest_comment_at
-              FROM ${issueComments}
-              WHERE ${issueComments.companyId} = ${companyId}
-                AND ${issueComments.issueId} = next_ic.issue_id
-                AND ${commentCutoffCond}
-              ORDER BY ${issueComments.createdAt} DESC
-              LIMIT 1
-            ) latest_ic ON TRUE
-          )
-        ),
-        recent_comment_issues AS MATERIALIZED (
-          SELECT id, MAX(created_at) AS latest_comment_at
-          FROM bounded_comment_scan
-          WHERE NOT (${skipDirectScanProbe ? sql`TRUE` : sql`FALSE`})
-            AND (SELECT count(*) FROM bounded_comment_scan) <= ${DELTA_DIRECT_SCAN_CAP_SQL}
-          GROUP BY id
-          UNION ALL
-          SELECT issue_id AS id, latest_comment_at
-          FROM comment_issue_skip
-          WHERE latest_comment_at IS NOT NULL
-        )`;
-}
-
-function buildAdaptiveRecentLogIssuesCtes(
-  companyId: string,
-  indexedLogFilter: SQL,
-  logCutoffCond: SQL,
-  skipDirectScanProbe: boolean,
-): SQL {
-  const directGuard = skipDirectScanProbe ? sql`FALSE AND ` : sql``;
-  return sql`
-        bounded_log_scan AS MATERIALIZED (
-          SELECT
-            ${activityLog.entityId} AS entity_id,
-            ${activityLog.action} AS action,
-            ${activityLog.createdAt} AS created_at
-          FROM ${activityLog}
-          WHERE ${directGuard}${indexedLogFilter}
-            AND ${logCutoffCond}
-          ORDER BY ${activityLog.createdAt} DESC
-          LIMIT ${DELTA_DIRECT_SCAN_PROBE_LIMIT_SQL}
-        ),
-        log_entity_skip AS (
-          (
-            SELECT
-              first_al.entity_id,
-              latest_al.raw_latest_log_at,
-              COALESCE(latest_al.action = 'issue.recovery_action_resolved', false) AS has_recovery_action
+              1::int AS step_num,
+              first_al.entity_id
             FROM (
               SELECT ${activityLog.entityId} AS entity_id
               FROM ${activityLog}
-              WHERE (${skipDirectScanProbe ? sql`TRUE` : sql`(SELECT count(*) FROM bounded_log_scan) > ${DELTA_DIRECT_SCAN_CAP_SQL}`})
+              WHERE ${enableCond}
                 AND ${activityLog.companyId} = ${companyId}
                 AND ${activityLog.entityType} = 'issue'
               ORDER BY ${activityLog.entityId} ASC
               LIMIT 1
             ) first_al
-            LEFT JOIN LATERAL (
-              SELECT
-                ${activityLog.createdAt} AS raw_latest_log_at,
-                ${activityLog.action} AS action
-              FROM ${activityLog}
-              WHERE ${indexedLogFilter}
-                AND ${activityLog.entityId} = first_al.entity_id
-                AND ${logCutoffCond}
-              ORDER BY ${activityLog.createdAt} DESC
-              LIMIT 1
-            ) latest_al ON TRUE
           )
           UNION ALL
           (
             SELECT
-              next_al.entity_id,
-              latest_al.raw_latest_log_at,
-              COALESCE(latest_al.action = 'issue.recovery_action_resolved', false) AS has_recovery_action
-            FROM log_entity_skip prev
+              prev.step_num + 1,
+              next_al.entity_id
+            FROM ${keysCte} prev
             CROSS JOIN LATERAL (
               SELECT ${activityLog.entityId} AS entity_id
               FROM ${activityLog}
@@ -157,35 +62,178 @@ function buildAdaptiveRecentLogIssuesCtes(
               ORDER BY ${activityLog.entityId} ASC
               LIMIT 1
             ) next_al
-            LEFT JOIN LATERAL (
-              SELECT
-                ${activityLog.createdAt} AS raw_latest_log_at,
-                ${activityLog.action} AS action
-              FROM ${activityLog}
-              WHERE ${indexedLogFilter}
-                AND ${activityLog.entityId} = next_al.entity_id
-                AND ${logCutoffCond}
-              ORDER BY ${activityLog.createdAt} DESC
-              LIMIT 1
-            ) latest_al ON TRUE
+            WHERE prev.step_num < ${SKIP_KEY_PROBE_LIMIT_SQL}
           )
         ),
+        ${keysMatCte} AS MATERIALIZED (
+          SELECT entity_id FROM ${keysCte}
+        ),
+        ${probedCte} AS MATERIALIZED (
+          SELECT
+            k.entity_id,
+            latest_al.raw_latest_log_at,
+            COALESCE(latest_al.action = 'issue.recovery_action_resolved', false) AS has_recovery_action
+          FROM ${keysMatCte} k
+          LEFT JOIN LATERAL (
+            SELECT
+              ${activityLog.createdAt} AS raw_latest_log_at,
+              ${activityLog.action} AS action
+            FROM ${activityLog}
+            WHERE (SELECT count(*) FROM ${keysMatCte}) <= ${SKIP_KEY_CAP_SQL}
+              AND ${indexedLogFilter}
+              AND ${activityLog.entityId} = k.entity_id
+              AND ${logCutoffCond}
+            ORDER BY ${activityLog.createdAt} DESC
+            LIMIT 1
+            OFFSET 0
+          ) latest_al ON TRUE
+          WHERE (SELECT count(*) FROM ${keysMatCte}) <= ${SKIP_KEY_CAP_SQL}
+            AND latest_al.raw_latest_log_at IS NOT NULL
+        )`;
+}
+
+function buildAdaptiveRecentCommentIssuesCtes(
+  companyId: string,
+  commentCutoffCond: SQL,
+): SQL {
+  return sql`
+        bounded_comment_scan AS MATERIALIZED (
+          SELECT
+            ${issueComments.issueId} AS id,
+            ${issueComments.createdAt} AS created_at
+          FROM ${issueComments}
+          WHERE ${issueComments.companyId} = ${companyId}
+            AND ${commentCutoffCond}
+          ORDER BY ${issueComments.createdAt} DESC
+          LIMIT ${DELTA_DIRECT_SCAN_PROBE_LIMIT_SQL}
+        ),
+        comment_issue_keys AS (
+          (
+            SELECT
+              1::int AS step_num,
+              first_ic.issue_id
+            FROM (
+              SELECT ${issueComments.issueId} AS issue_id
+              FROM ${issueComments}
+              WHERE (SELECT count(*) FROM bounded_comment_scan) > ${DELTA_DIRECT_SCAN_CAP_SQL}
+                AND ${issueComments.companyId} = ${companyId}
+              ORDER BY ${issueComments.issueId} ASC
+              LIMIT 1
+            ) first_ic
+          )
+          UNION ALL
+          (
+            SELECT
+              prev.step_num + 1,
+              next_ic.issue_id
+            FROM comment_issue_keys prev
+            CROSS JOIN LATERAL (
+              SELECT ${issueComments.issueId} AS issue_id
+              FROM ${issueComments}
+              WHERE ${issueComments.companyId} = ${companyId}
+                AND ${issueComments.issueId} > prev.issue_id
+              ORDER BY ${issueComments.issueId} ASC
+              LIMIT 1
+            ) next_ic
+            WHERE prev.step_num < ${SKIP_KEY_PROBE_LIMIT_SQL}
+          )
+        ),
+        comment_issue_keys_mat AS MATERIALIZED (
+          SELECT issue_id FROM comment_issue_keys
+        ),
+        comment_issue_probed AS MATERIALIZED (
+          SELECT
+            k.issue_id,
+            latest_ic.latest_comment_at
+          FROM comment_issue_keys_mat k
+          LEFT JOIN LATERAL (
+            SELECT ${issueComments.createdAt} AS latest_comment_at
+            FROM ${issueComments}
+            WHERE (SELECT count(*) FROM comment_issue_keys_mat) <= ${SKIP_KEY_CAP_SQL}
+              AND ${issueComments.companyId} = ${companyId}
+              AND ${issueComments.issueId} = k.issue_id
+              AND ${commentCutoffCond}
+            ORDER BY ${issueComments.createdAt} DESC
+            LIMIT 1
+            OFFSET 0
+          ) latest_ic ON TRUE
+          WHERE (SELECT count(*) FROM comment_issue_keys_mat) <= ${SKIP_KEY_CAP_SQL}
+            AND latest_ic.latest_comment_at IS NOT NULL
+        ),
+        recent_comment_issues AS MATERIALIZED (
+          SELECT id, MAX(created_at) AS latest_comment_at
+          FROM bounded_comment_scan
+          WHERE (SELECT count(*) FROM bounded_comment_scan) <= ${DELTA_DIRECT_SCAN_CAP_SQL}
+          GROUP BY id
+          UNION ALL
+          SELECT issue_id AS id, latest_comment_at
+          FROM comment_issue_probed
+          WHERE (SELECT count(*) FROM bounded_comment_scan) > ${DELTA_DIRECT_SCAN_CAP_SQL}
+            AND (SELECT count(*) FROM comment_issue_keys_mat) <= ${SKIP_KEY_CAP_SQL}
+          UNION ALL
+          SELECT
+            ${issueComments.issueId} AS id,
+            MAX(${issueComments.createdAt}) AS latest_comment_at
+          FROM ${issueComments}
+          WHERE (SELECT count(*) FROM bounded_comment_scan) > ${DELTA_DIRECT_SCAN_CAP_SQL}
+            AND (SELECT count(*) FROM comment_issue_keys_mat) > ${SKIP_KEY_CAP_SQL}
+            AND ${issueComments.companyId} = ${companyId}
+            AND ${commentCutoffCond}
+          GROUP BY ${issueComments.issueId}
+        )`;
+}
+
+function buildAdaptiveRecentLogIssuesCtes(
+  companyId: string,
+  indexedLogFilter: SQL,
+  logCutoffCond: SQL,
+): SQL {
+  return sql`
+        bounded_log_scan AS MATERIALIZED (
+          SELECT
+            ${activityLog.entityId} AS entity_id,
+            ${activityLog.action} AS action,
+            ${activityLog.createdAt} AS created_at
+          FROM ${activityLog}
+          WHERE ${indexedLogFilter}
+            AND ${logCutoffCond}
+          ORDER BY ${activityLog.createdAt} DESC
+          LIMIT ${DELTA_DIRECT_SCAN_PROBE_LIMIT_SQL}
+        ),
+        ${buildBoundedLogEntitySkipCtes({
+          companyId,
+          indexedLogFilter,
+          logCutoffCond,
+          enableCond: sql`(SELECT count(*) FROM bounded_log_scan) > ${DELTA_DIRECT_SCAN_CAP_SQL}`,
+          ctePrefix: "log_entity",
+        })},
         recent_log_issues AS MATERIALIZED (
           SELECT
             entity_id,
             MAX(created_at) AS raw_latest_log_at,
             bool_or(action = 'issue.recovery_action_resolved') AS has_recovery_action
           FROM bounded_log_scan
-          WHERE NOT (${skipDirectScanProbe ? sql`TRUE` : sql`FALSE`})
-            AND (SELECT count(*) FROM bounded_log_scan) <= ${DELTA_DIRECT_SCAN_CAP_SQL}
+          WHERE (SELECT count(*) FROM bounded_log_scan) <= ${DELTA_DIRECT_SCAN_CAP_SQL}
           GROUP BY entity_id
           UNION ALL
           SELECT
             entity_id,
             raw_latest_log_at,
             has_recovery_action
-          FROM log_entity_skip
-          WHERE raw_latest_log_at IS NOT NULL
+          FROM log_entity_probed
+          WHERE (SELECT count(*) FROM bounded_log_scan) > ${DELTA_DIRECT_SCAN_CAP_SQL}
+            AND (SELECT count(*) FROM log_entity_keys_mat) <= ${SKIP_KEY_CAP_SQL}
+          UNION ALL
+          SELECT
+            ${activityLog.entityId} AS entity_id,
+            MAX(${activityLog.createdAt}) AS raw_latest_log_at,
+            bool_or(${activityLog.action} = 'issue.recovery_action_resolved') AS has_recovery_action
+          FROM ${activityLog}
+          WHERE (SELECT count(*) FROM bounded_log_scan) > ${DELTA_DIRECT_SCAN_CAP_SQL}
+            AND (SELECT count(*) FROM log_entity_keys_mat) > ${SKIP_KEY_CAP_SQL}
+            AND ${indexedLogFilter}
+            AND ${logCutoffCond}
+          GROUP BY ${activityLog.entityId}
         )`;
 }
 
@@ -268,8 +316,6 @@ export async function fetchUpdatedDeltaCandidates(
     includeComments?: boolean;
     includeLogs?: boolean;
     inclusiveCutoff?: boolean;
-    skipDirectCommentProbe?: boolean;
-    skipDirectLogProbe?: boolean;
   },
 ): Promise<RankedCandidateRow[]> {
   const {
@@ -282,8 +328,6 @@ export async function fetchUpdatedDeltaCandidates(
     includeComments = true,
     includeLogs = true,
     inclusiveCutoff = false,
-    skipDirectCommentProbe = false,
-    skipDirectLogProbe = false,
   } = params;
 
   if (!includeComments && !includeLogs) return [];
@@ -300,7 +344,7 @@ export async function fetchUpdatedDeltaCandidates(
     const extraMatched = toArray<CandidateRowRaw>(
       await db.execute(sql`
         WITH RECURSIVE
-          ${buildAdaptiveRecentCommentIssuesCtes(companyId, commentCutoffCond, skipDirectCommentProbe)},
+          ${buildAdaptiveRecentCommentIssuesCtes(companyId, commentCutoffCond)},
           extra_ranked AS MATERIALIZED (
             SELECT
               rc.id,
@@ -363,7 +407,7 @@ export async function fetchUpdatedDeltaCandidates(
     const extraMatched = toArray<CandidateRowRaw>(
       await db.execute(sql`
         WITH RECURSIVE
-          ${buildAdaptiveRecentLogIssuesCtes(companyId, indexedLogFilter, logCutoffCond, skipDirectLogProbe)},
+          ${buildAdaptiveRecentLogIssuesCtes(companyId, indexedLogFilter, logCutoffCond)},
           recent_log_uuids AS MATERIALIZED (
             SELECT
               entity_id::uuid AS id,
@@ -443,8 +487,8 @@ export async function fetchUpdatedDeltaCandidates(
   const extraMatched = toArray<CandidateRowRaw>(
     await db.execute(sql`
       WITH RECURSIVE
-        ${buildAdaptiveRecentCommentIssuesCtes(companyId, commentCutoffCond, skipDirectCommentProbe)},
-        ${buildAdaptiveRecentLogIssuesCtes(companyId, indexedLogFilter, logCutoffCond, skipDirectLogProbe)},
+        ${buildAdaptiveRecentCommentIssuesCtes(companyId, commentCutoffCond)},
+        ${buildAdaptiveRecentLogIssuesCtes(companyId, indexedLogFilter, logCutoffCond)},
         recent_log_uuids AS MATERIALIZED (
           SELECT
             entity_id::uuid AS id,
