@@ -3,6 +3,7 @@ import {
   agents, authUsers, companies, companyMemberships, dotAgentBindings, heartbeatRuns, instanceUserRoles, mcpOauthGrants,
   mcpOauthTokens, principalPermissionGrants, type Db,
 } from "@paperclipai/db";
+import type { InstanceExperimentalSettings } from "@paperclipai/shared";
 import { canConfigureAgentConnection } from "../modules/agent-lifecycle/index.js";
 import { inUuidArray } from "../database-id-filter.js";
 import { conflict, forbidden } from "../errors.js";
@@ -59,6 +60,10 @@ export async function externalBotEnabled(db: Db, provider: ExternalBotProvider, 
   const experimental = queryOwner
     ? await settings.getExperimentalReadOnly(queryOwner)
     : await settings.getExperimental();
+  return externalBotEnabledIn(experimental, provider);
+}
+
+export function externalBotEnabledIn(experimental: InstanceExperimentalSettings, provider: ExternalBotProvider) {
   if (provider === "claude_duet") return experimental.enableClaudeDuet === true;
   return provider === "openai_dot" ? experimental.enableOpenAiDot : provider === "grok_bot" && experimental.enableGrokBot;
 }

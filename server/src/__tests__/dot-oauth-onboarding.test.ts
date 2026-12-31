@@ -11,6 +11,7 @@ import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.j
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { createPublicMcpOAuth, publicMcpConfig, hashMcpSecret, DEVICE_GRANT } from "../services/public-mcp/oauth.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
+import { invalidateInstanceSettingsCache } from "../services/instance-settings-cache.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import {
   applyCloudRuntimeIdentityAssertion, CLOUD_CONTROL_AUDIENCE, CLOUD_CONTROL_HEADER, CLOUD_CONTROL_JWS_TYPE,
@@ -538,6 +539,25 @@ describe("Dot onboarding with an operator-issued pairing capability", () => {
     await expect(broker.pair(unpaired, f.pairing.pairingCode)).rejects.toMatchObject({ code: "access_denied" });
   });
 
+  it("checks the paired provider before cache invalidation arrives from another server", async () => {
+    const f = await fixture(undefined, "ready", "grok_bot");
+    const tokens = await connect(f);
+    const other = createDb(temp.connectionString);
+    try {
+      await f.oauth.authenticate(tokens.access_token);
+      // Simulate a committed settings update before the notification reaches this server.
+      await other.update(instanceSettings).set({
+        experimental: sql`${instanceSettings.experimental} || '{"enableGrokBot":false}'::jsonb`,
+      }).where(eq(instanceSettings.singletonKey, "default"));
+      await expect(f.oauth.authenticate(tokens.access_token)).rejects.toMatchObject({ code: "invalid_token" });
+      await expect(f.oauth.token({ grant_type: "refresh_token", client_id: f.client.client_id,
+        resource: config.resource, refresh_token: tokens.refresh_token })).rejects.toMatchObject({ code: "invalid_grant" });
+    } finally {
+      invalidateInstanceSettingsCache();
+      await other.$client.end({ timeout: 1 });
+    }
+  });
+
   it("does not turn a failed binding lookup into a request to reconnect", async () => {
     const f = await fixture(undefined, "ready", "grok_bot");
     const { access_token } = await connect(f);
@@ -555,10 +575,14 @@ describe("Dot onboarding with an operator-issued pairing capability", () => {
     await expect(f.oauth.authenticate(access_token)).resolves.toMatchObject({ actor: { agentId: f.agent.id } });
   });
 
-  it.each(["openai_dot", "grok_bot"] as const)("authenticates a warm %s token within three database statements", async (provider) => {
+  it.each([
+    ["openai_dot", "cold"], ["openai_dot", "warm"],
+    ["grok_bot", "cold"], ["grok_bot", "warm"],
+  ] as const)("authenticates %s with a %s settings cache within three database statements", async (provider, cache) => {
     const f = await fixture(undefined, "ready", provider);
     const tokens = await connect(f);
-    await f.oauth.authenticate(tokens.access_token);
+    if (cache === "warm") await f.oauth.authenticate(tokens.access_token);
+    else invalidateInstanceSettingsCache();
     const meter = meterDatabaseStatements(db, temp.connectionString);
     try {
       const before = meter.read();

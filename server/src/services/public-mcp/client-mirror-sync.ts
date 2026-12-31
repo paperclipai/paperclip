@@ -138,8 +138,9 @@ export function startMcpClientMirrorSync(db: Db, coordinator: Pick<ReturnType<ty
         activeInstanceId = instanceId;
         enabled=true;
         const feature = await instanceSettingsService(db).getExperimentalReadOnly();
-        // Dot and Grok share the hosted /mcp/runner transport. OAuth checks
-        // each binding's own provider independently of this routing profile.
+        // Dot and Grok can use wrapped credentials on /mcp/runner. Duet's
+        // metadata client requires the original Claude callback and receives
+        // direct Core credentials, so Duet alone needs no hosted cutover.
         const dotProfile = feature.enableOpenAiDot || feature.enableGrokBot ? "hosted-dot-v1" as const : undefined;
         const assertCurrentAuthority=()=>{
           const identity=getCloudRuntimeIdentity();
