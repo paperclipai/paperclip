@@ -700,6 +700,96 @@ describe("ChatArtifactsPanel", () => {
     });
   });
 
+  it("does not erase a newer draft when an earlier document create request resolves", async () => {
+    const convIssue = {
+      id: "conv-1",
+      companyId: "company-1",
+      identifier: "PAP-9000",
+      title: "Agent chat",
+    } as Issue;
+    const firstCreatedDoc: IssueDocument = {
+      id: "first-doc-1",
+      companyId: "company-1",
+      issueId: "conv-1",
+      key: "first-draft",
+      title: "First Draft",
+      format: "markdown",
+      body: "First body",
+      latestRevisionId: "rev-1",
+      latestRevisionNumber: 1,
+      createdByAgentId: null,
+      createdByUserId: "user-1",
+      updatedByAgentId: null,
+      updatedByUserId: "user-1",
+      lockedAt: null,
+      lockedByAgentId: null,
+      lockedByUserId: null,
+      createdAt: new Date("2026-12-31T14:00:00.000Z"),
+      updatedAt: new Date("2026-12-31T14:00:00.000Z"),
+    };
+
+    let resolveFirst!: (doc: IssueDocument) => void;
+    const pendingFirst = new Promise<IssueDocument>((resolve) => {
+      resolveFirst = resolve;
+    });
+
+    mockList.mockResolvedValue({ artifacts: [], groups: [], nextCursor: null });
+    mockListDocuments.mockResolvedValue([]);
+    mockUpsertDocument.mockReturnValueOnce(pendingFirst);
+
+    const { host } = renderPanel(
+      <ChatArtifactsPanel companyId="company-1" agentId="agent-1" conversationIssue={convIssue} />,
+    );
+
+    await vi.waitFor(() => {
+      expect(host.querySelector('[data-testid="chat-artifacts-new-doc"]')).toBeTruthy();
+    });
+
+    const setNativeValue = (el: HTMLInputElement | HTMLTextAreaElement, value: string) => {
+      const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, "value")!.set!;
+      setter.call(el, value);
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+
+    // Start first draft and submit while request stays pending
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="chat-artifacts-new-doc"]')!.click();
+    });
+    await act(async () => {
+      setNativeValue(host.querySelector<HTMLInputElement>('[data-testid="chat-artifacts-new-doc-title"]')!, "First Draft");
+      setNativeValue(host.querySelector<HTMLTextAreaElement>('[data-testid="chat-artifacts-new-doc-body"]')!, "First body");
+    });
+    await act(async () => {
+      host
+        .querySelector<HTMLFormElement>('[data-testid="chat-artifacts-new-doc-form"] form')!
+        .dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+
+    // Navigate back via Artifacts breadcrumb, open New doc again, and start typing a second draft
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="chat-artifacts-crumb-root"]')!.click();
+    });
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="chat-artifacts-new-doc"]')!.click();
+    });
+    await act(async () => {
+      setNativeValue(host.querySelector<HTMLInputElement>('[data-testid="chat-artifacts-new-doc-title"]')!, "Second Draft");
+      setNativeValue(host.querySelector<HTMLTextAreaElement>('[data-testid="chat-artifacts-new-doc-body"]')!, "Keep my second draft");
+    });
+
+    // Now resolve the earlier save — must NOT clear the second draft or navigate away
+    await act(async () => {
+      resolveFirst(firstCreatedDoc);
+      await pendingFirst;
+    });
+
+    expect(host.querySelector('[data-testid="chat-artifacts-new-doc-form"]')).toBeTruthy();
+    expect(host.querySelector<HTMLInputElement>('[data-testid="chat-artifacts-new-doc-title"]')?.value).toBe("Second Draft");
+    expect(host.querySelector<HTMLTextAreaElement>('[data-testid="chat-artifacts-new-doc-body"]')?.value).toBe("Keep my second draft");
+    expect(host.querySelector('[data-testid="chat-artifact-inline-document"]')).toBeNull();
+  });
+
   it("keeps previous results visible via placeholderData when switching filters on the same scope", async () => {
     let resolveDocs!: (value: { artifacts: CompanyArtifact[]; groups: CompanyArtifactGroup[]; nextCursor: null }) => void;
     const pendingDocs = new Promise<{ artifacts: CompanyArtifact[]; groups: CompanyArtifactGroup[]; nextCursor: null }>((resolve) => {

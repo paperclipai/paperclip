@@ -253,6 +253,7 @@ export function ChatArtifactsPanel({
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [docActionError, setDocActionError] = useState<string | null>(null);
   const loadMoreRef = useRef<HTMLDivElement | null>(null);
+  const createFormSessionRef = useRef(0);
 
   const groupBy: ArtifactGroupBy = view === "tasks" ? "task" : "none";
   const kind: ArtifactKindFilter = view === "tasks" ? "all" : view;
@@ -263,6 +264,7 @@ export function ChatArtifactsPanel({
   // Reset navigation when switching chats/projects.
   useEffect(() => {
     if (isFixture) return;
+    createFormSessionRef.current += 1;
     setSelectedGroup(null);
     setSelectedArtifact(null);
     setCreatingDoc(false);
@@ -489,19 +491,26 @@ export function ChatArtifactsPanel({
   }, [conversationExtraDocs, conversationIssue, isFixture, kind, query]);
 
   const createDocumentMutation = useMutation({
-    mutationFn: async (input: { issueId: string; key: string; title: string | null; body: string }) =>
+    mutationFn: async (input: {
+      issueId: string;
+      key: string;
+      title: string | null;
+      body: string;
+      formSession: number;
+    }) =>
       issuesApi.upsertDocument(input.issueId, input.key, {
         title: input.title,
         format: "markdown",
         body: input.body,
         baseRevisionId: null,
       }),
-    onSuccess: async (created) => {
-      if (!conversationIssue) return;
+    onSuccess: async (created, input) => {
       await Promise.all([
-        queryClient.invalidateQueries({ queryKey: queryKeys.issues.documents(conversationIssue.id) }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.issues.documents(input.issueId) }),
         queryClient.invalidateQueries({ queryKey: ["artifacts", companyId] }),
       ]);
+      if (createFormSessionRef.current !== input.formSession) return;
+      if (!conversationIssue || conversationIssue.id !== input.issueId) return;
       setCreatingDoc(false);
       setNewDocTitle("");
       setNewDocKey("");
@@ -510,7 +519,8 @@ export function ChatArtifactsPanel({
       setNewDocError(null);
       setSelectedArtifact(toConversationDocumentArtifact(conversationIssue, created));
     },
-    onError: (err) => {
+    onError: (err, input) => {
+      if (createFormSessionRef.current !== input.formSession) return;
       setNewDocError(describeError(err, { action: "create the document" }).body);
     },
   });
@@ -570,12 +580,14 @@ export function ChatArtifactsPanel({
   );
 
   const goToRoot = useCallback(() => {
+    createFormSessionRef.current += 1;
     setSelectedArtifact(null);
     setSelectedGroup(null);
     setCreatingDoc(false);
   }, []);
 
   const startNewDocument = useCallback(() => {
+    createFormSessionRef.current += 1;
     setSelectedArtifact(null);
     setNewDocTitle("");
     setNewDocKey("");
@@ -583,6 +595,12 @@ export function ChatArtifactsPanel({
     setNewDocBody("");
     setNewDocError(null);
     setCreatingDoc(true);
+  }, []);
+
+  const cancelNewDocument = useCallback(() => {
+    createFormSessionRef.current += 1;
+    setCreatingDoc(false);
+    setNewDocError(null);
   }, []);
 
   const handleCreateDocumentSubmit = useCallback(
@@ -601,6 +619,7 @@ export function ChatArtifactsPanel({
         key: normalizedKey,
         title: newDocTitle.trim() || null,
         body: newDocBody,
+        formSession: createFormSessionRef.current,
       });
     },
     [conversationIssue, createDocumentMutation, newDocBody, newDocKey, newDocTitle],
@@ -920,13 +939,12 @@ export function ChatArtifactsPanel({
                 {newDocError}
               </p>
             ) : null}
-            <div className="flex items-center justify-end gap-2 pt-1">
+            <div className="flex w-full items-center justify-between gap-2 pt-1">
               <Button
                 type="button"
                 variant="outline"
                 size="sm"
-                onClick={() => setCreatingDoc(false)}
-                disabled={createDocumentMutation.isPending}
+                onClick={cancelNewDocument}
               >
                 Cancel
               </Button>
