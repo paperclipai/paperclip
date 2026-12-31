@@ -17,18 +17,18 @@ const toolFamilies = new Set([
 
 type DotOutcome = "completed" | "pending" | "rejected" | "unknown" | "failed";
 const dotAssignmentTools = new Set([
-  "paperclip_dot_read", "paperclip_dot_accept", "paperclip_dot_tool", "paperclip_dot_finish",
+  "paperclip_dot_inbox", "paperclip_dot_read", "paperclip_dot_accept", "paperclip_dot_tool", "paperclip_dot_finish",
   "paperclip_dot_operation_status", "paperclip_dot_renew", "paperclip_dot_read_feedback",
 ]);
 const authorizedRun = new AsyncLocalStorage<{ hash?: string }>();
 
-function hashId(value: string) {
+export function hashMcpTraceId(value: string) {
   return createHash("sha256").update(value).digest("hex").slice(0, 12);
 }
 
 export function recordAuthorizedAgentMcpRun(runId: string) {
   const observation = authorizedRun.getStore();
-  if (observation) observation.hash ??= hashId(runId);
+  if (observation) observation.hash ??= hashMcpTraceId(runId);
 }
 
 function record(value: unknown): Record<string, unknown> {
@@ -89,7 +89,7 @@ export function withAgentMcpSpan<T>(phase: Phase, work: () => Promise<T>, agentI
   const observeDot = authenticatedCall && toolName !== undefined && toolName.startsWith("paperclip_dot_");
   const assignment: { hash?: string } | undefined = observeDot && dotAssignmentTools.has(toolName) ? {} : undefined;
   const attributes = {
-    ...(agentId ? { "paperclip.mcp.agent_hash": hashId(agentId) } : {}),
+    ...(agentId ? { "paperclip.mcp.agent_hash": hashMcpTraceId(agentId) } : {}),
     ...(toolName ? { "paperclip.mcp.tool": toolName } : {}),
   };
   let outcome: DotOutcome | undefined;

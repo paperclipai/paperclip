@@ -1,7 +1,7 @@
 import { authorizeDotCloudEvent, currentDotEventNamespace } from "./dot-cloud-event-authority.js";
 import {cloudEventAuthoritySchema,cloudEventValidationOrigin,currentTenantEventOrigin,type CloudEventAuthority} from "./cloud-event-authority.js";
 import { createHash, randomUUID } from "node:crypto";
-import { and, asc, count, inArray, eq, gt, gte, isNotNull, isNull, lt, lte, or, sql } from "drizzle-orm";
+import { and, asc, count, getTableColumns, inArray, eq, gt, gte, isNotNull, isNull, lt, lte, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { companies, activityLog, issueComments, heartbeatRuns, dotMailboxItems, dotAgentBindings, dotRunnerAssignments, mcpEventAdmissions as admissions, mcpEventDeliveries as deliveries, mcpEventSubscriptions as subscriptions, type Db } from "@paperclipai/db";
 import { dotRunnerBroker } from "../dot-runner-broker.js";
@@ -16,6 +16,7 @@ import { type ApiDispatch } from "./capabilities.js";
 import { PublicMcpDisabledError, type McpPrincipal, type PublicMcpOAuth } from "./oauth.js";
 import { boundedJson, callbackUrl, eventFetch, McpEventError, postEvent, signingKey, verifyCallback, type EventFetch } from "./event-webhooks.js";
 import { waitingForDotPickup } from "./idle-event-schedule.js";
+import { dotCallbackTracingEnabled, traceDotCallback, type DotCallbackTrace } from "./dot-callback-timing.js";
 
 const names = ["paperclip.task.status_changed", "paperclip.task.comment_created", "paperclip.task.document_updated", "paperclip.dot.work_available", "paperclip.dot.mailbox_updated"] as const;
 const filters = z.object({ companyId: z.uuid(), taskId: z.uuid(), statuses: z.array(z.enum(ISSUE_STATUSES)).min(1).max(ISSUE_STATUSES.length).optional() }).strict();
@@ -78,7 +79,7 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
   async function authorize(principal: McpPrincipal, args: z.infer<typeof resourceFilters>) {
     if (args.bindingId) {
       if (!options.enableDotRunner) throw new McpEventError(-32602, "Dot requires the dedicated agent endpoint.");
-      await dotRunnerBroker(db).authorizeBinding(principal, args.companyId, args.bindingId); return;
+      return dotRunnerBroker(db).authorizeBinding(principal, args.companyId, args.bindingId);
     }
     if (args.companyId !== principal.grant.companyId || !principal.grant.scopes.includes("paperclip:read")) throw new McpEventError(-32602, "This task is outside the authorized company.");
     await api(principal, "GET", `/issues/${args.taskId}`);
@@ -381,23 +382,43 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
     if (!claim) return false;
     if (claim.attempts > 6) return true;
     const finish = (outcome: string) => db.update(deliveries).set({ finishedAt: new Date(now()), outcome }).where(eq(deliveries.id, claim.id));
-    const [s] = await db.select().from(subscriptions).where(eq(subscriptions.id, claim.subscriptionId));
+    const eventData = claim.event.data as { kind?: string; bindingGeneration?: number } | undefined;
+    const assignmentItemId = eventData?.kind === "assignment" ? claim.mailboxItemId : null;
+    const callbackRun = options.enableDotRunner && assignmentItemId !== null && claim.outcome !== waitingForDotPickup && dotCallbackTracingEnabled()
+      ? db.select({ runId: dotRunnerAssignments.runId }).from(dotMailboxItems)
+        .innerJoin(dotRunnerAssignments, and(eq(dotRunnerAssignments.id, dotMailboxItems.assignmentId),
+          eq(dotRunnerAssignments.companyId, dotMailboxItems.companyId), eq(dotRunnerAssignments.bindingId, dotMailboxItems.bindingId),
+          eq(dotRunnerAssignments.bindingGeneration, dotMailboxItems.bindingGeneration)))
+        .where(and(eq(dotMailboxItems.id, assignmentItemId), eq(dotMailboxItems.kind, "assignment"),
+          eq(dotMailboxItems.companyId, subscriptions.companyId), eq(dotMailboxItems.bindingId, subscriptions.bindingId),
+          eq(dotMailboxItems.bindingGeneration, eventData?.bindingGeneration ?? 0)))
+      : null;
+    const [s] = await db.select({
+      ...getTableColumns(subscriptions),
+      callbackRunId: callbackRun ? sql<string | null>`(${callbackRun})` : sql<null>`null`,
+    }).from(subscriptions).where(eq(subscriptions.id, claim.subscriptionId));
     if (!s || s.stoppedAt || s.expiresAt.getTime() <= now()) { await finish(claim.outcome === waitingForDotPickup ? "delivered" : "inactive"); return true; }
     if (claim.outcome === waitingForDotPickup && s.bindingId && claim.mailboxItemId !== null) {
       await enqueueDotPickupReminder(s, claim.id, s.bindingId, claim.mailboxItemId);
       return true;
     }
     if (s.name === names[3] && !options.enableDotPrototype) { await finish("dot_prototype_disabled"); return true; }
-    const dotAssignmentItemId = s.bindingId && claim.mailboxItemId !== null
-      && (claim.event.data as { kind?: string } | undefined)?.kind === "assignment" ? claim.mailboxItemId : null;
+    const dotAssignmentItemId = s.bindingId ? assignmentItemId : null;
     const isPickupReminder = String(claim.event.eventId).startsWith(dotPickupEventPrefix);
     if (dotAssignmentItemId !== null && isPickupReminder && !await readOpenDotOffer(db, s, dotAssignmentItemId, now())) { await finish("filtered"); return true; }
     let destination: Destination;
+    let callbackTrace: DotCallbackTrace | undefined;
     try {
       const principal = await oauth.authorizeGrant(s.grantId);
-      await authorize(principal, resourceFilters.parse(s.arguments));
+      const binding = await authorize(principal, resourceFilters.parse(s.arguments));
       destination = await decrypt(s);
       await authorizeCloud(principal, destination.cloud);
+      if (s.callbackRunId && binding && binding.generation === eventData?.bindingGeneration) {
+        callbackTrace = {
+          runId: s.callbackRunId, agentId: binding.agentId, deliveryId: claim.id,
+          kind: isPickupReminder ? "pickup_reminder" : "assignment", attempt: claim.attempts,
+        };
+      }
     } catch (error) {
       if (error instanceof PublicMcpDisabledError) {
         // A live disable pauses the claimed delivery without spending a retry.
@@ -413,7 +434,11 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
     let status = 0;
     try {
       const secrets = [destination.secret, ...(destination.previousSecret && (destination.previousUntil ?? 0) > now() ? [destination.previousSecret] : [])];
-      const response = await postEvent(fetcher, s.id, destination.url, secrets, String(claim.event.eventId), claim.event, now());
+      const observation = callbackTrace;
+      const transport: EventFetch = observation
+        ? (url, init) => traceDotCallback(observation, () => fetcher(url, init))
+        : fetcher;
+      const response = await postEvent(transport, s.id, destination.url, secrets, String(claim.event.eventId), claim.event, now());
       status = response.status;
       await response.body?.cancel();
     } catch { /* bounded retries; response details and callback secrets are never logged */ }
