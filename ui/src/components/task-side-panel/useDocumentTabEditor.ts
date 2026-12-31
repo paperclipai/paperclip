@@ -9,9 +9,17 @@ import { queryKeys } from "@/lib/queryKeys";
 
 const AUTOSAVE_DEBOUNCE_MS = 1200;
 
+let nextEditorInstanceSeq = 1;
+function createEditorInstanceId(): string {
+  const id = `doc-tab-editor-${nextEditorInstanceSeq}`;
+  nextEditorInstanceSeq += 1;
+  return id;
+}
+
 type StoredDocumentTabDraft = {
   body: string;
   baseRevisionId: string | null;
+  ownerId?: string;
 };
 
 function documentTabDraftStorageKey(issueId: string, documentKey: string): string {
@@ -27,6 +35,7 @@ export function loadStoredTabDraft(issueId: string, documentKey: string): Stored
     return {
       body: parsed.body,
       baseRevisionId: typeof parsed.baseRevisionId === "string" ? parsed.baseRevisionId : null,
+      ownerId: typeof parsed.ownerId === "string" ? parsed.ownerId : undefined,
     };
   } catch {
     return null;
@@ -47,6 +56,22 @@ export function clearStoredTabDraft(issueId: string, documentKey: string): void 
   } catch {
     // Ignore storage errors.
   }
+}
+
+function isStoredDraftOwnedBy(stored: StoredDocumentTabDraft | null, ownerId: string): boolean {
+  return !stored || !stored.ownerId || stored.ownerId === ownerId;
+}
+
+function clearStoredTabDraftIfMatches(
+  issueId: string,
+  documentKey: string,
+  options: { ownerId: string; expectedBody?: string },
+): void {
+  const stored = loadStoredTabDraft(issueId, documentKey);
+  if (!stored) return;
+  if (stored.ownerId && stored.ownerId !== options.ownerId) return;
+  if (options.expectedBody !== undefined && stored.body !== options.expectedBody) return;
+  clearStoredTabDraft(issueId, documentKey);
 }
 
 function isLockedDocumentApiError(error: unknown): boolean {
@@ -124,6 +149,12 @@ export function useDocumentTabEditor({
   const autosaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const activeTargetRef = useRef({ issueId, documentKey, companyId, documentIssueId });
   activeTargetRef.current = { issueId, documentKey, companyId, documentIssueId };
+  const instanceIdRef = useRef<string | null>(null);
+  if (instanceIdRef.current === null) {
+    instanceIdRef.current = createEditorInstanceId();
+  }
+  const instanceId = instanceIdRef.current;
+  const isMountedRef = useRef(true);
 
   const clearAutosaveTimer = useCallback(() => {
     if (autosaveTimerRef.current) {
@@ -146,7 +177,9 @@ export function useDocumentTabEditor({
 
   // Persist and best-effort flush any pending dirty draft when the tab unmounts.
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
       clearAutosaveTimer();
       const doc = currentDocRef.current;
       const target = activeTargetRef.current;
@@ -154,10 +187,14 @@ export function useDocumentTabEditor({
       const bodyToPersist = draftBodyRef.current;
       if (bodyToPersist === doc.body) return;
       const baseRev = draftBaseRevisionIdRef.current ?? doc.latestRevisionId;
-      saveStoredTabDraft(target.issueId, target.documentKey, {
-        body: bodyToPersist,
-        baseRevisionId: baseRev,
-      });
+      const existingStored = loadStoredTabDraft(target.issueId, target.documentKey);
+      if (isStoredDraftOwnedBy(existingStored, instanceId)) {
+        saveStoredTabDraft(target.issueId, target.documentKey, {
+          body: bodyToPersist,
+          baseRevisionId: baseRev,
+          ownerId: instanceId,
+        });
+      }
       if (conflictDocRef.current || saveErrorRef.current || savePendingRef.current || doc.lockedAt) {
         return;
       }
@@ -169,10 +206,10 @@ export function useDocumentTabEditor({
           baseRevisionId: baseRev,
         })
         .then((saved) => {
-          const stored = loadStoredTabDraft(target.issueId, target.documentKey);
-          if (!stored || stored.body === bodyToPersist) {
-            clearStoredTabDraft(target.issueId, target.documentKey);
-          }
+          clearStoredTabDraftIfMatches(target.issueId, target.documentKey, {
+            ownerId: instanceId,
+            expectedBody: bodyToPersist,
+          });
           queryClient.setQueryData<IssueDocument | null>(
             [
               ...queryKeys.issues.documents(target.issueId),
@@ -191,7 +228,7 @@ export function useDocumentTabEditor({
           // Local draft remains saved in localStorage for recovery when the tab reopens.
         });
     };
-  }, [clearAutosaveTimer, queryClient]);
+  }, [clearAutosaveTimer, instanceId, queryClient]);
 
   const saveMutation = useMutation({
     mutationFn: (vars: {
@@ -224,30 +261,38 @@ export function useDocumentTabEditor({
       void queryClient.invalidateQueries({
         queryKey: queryKeys.issues.documentRevisions(vars.targetIssueId, vars.targetDocumentKey),
       });
-      if (
+      const isActiveInstance =
+        isMountedRef.current &&
         activeTargetRef.current.issueId === vars.targetIssueId &&
-        activeTargetRef.current.documentKey === vars.targetDocumentKey
-      ) {
+        activeTargetRef.current.documentKey === vars.targetDocumentKey;
+      if (isActiveInstance) {
         setDraftBaseRevisionId(saved.latestRevisionId);
         lastSyncedServerBodyRef.current = saved.body;
         if (draftBodyRef.current === vars.body) {
-          clearStoredTabDraft(vars.targetIssueId, vars.targetDocumentKey);
+          clearStoredTabDraftIfMatches(vars.targetIssueId, vars.targetDocumentKey, {
+            ownerId: instanceId,
+            expectedBody: vars.body,
+          });
           setDraftBody(saved.body);
           setSaveStatus("saved");
         } else {
-          saveStoredTabDraft(vars.targetIssueId, vars.targetDocumentKey, {
-            body: draftBodyRef.current,
-            baseRevisionId: saved.latestRevisionId,
-          });
+          const stored = loadStoredTabDraft(vars.targetIssueId, vars.targetDocumentKey);
+          if (isStoredDraftOwnedBy(stored, instanceId)) {
+            saveStoredTabDraft(vars.targetIssueId, vars.targetDocumentKey, {
+              body: draftBodyRef.current,
+              baseRevisionId: saved.latestRevisionId,
+              ownerId: instanceId,
+            });
+          }
           setSaveStatus("idle");
         }
         setSaveError(null);
         setConflictDoc(null);
       } else {
-        const stored = loadStoredTabDraft(vars.targetIssueId, vars.targetDocumentKey);
-        if (!stored || stored.body === vars.body) {
-          clearStoredTabDraft(vars.targetIssueId, vars.targetDocumentKey);
-        }
+        clearStoredTabDraftIfMatches(vars.targetIssueId, vars.targetDocumentKey, {
+          ownerId: instanceId,
+          expectedBody: vars.body,
+        });
       }
     },
   });
@@ -365,7 +410,10 @@ export function useDocumentTabEditor({
       clearAutosaveTimer();
       const bodyToSave = draftBodyRef.current;
       if (bodyToSave === currentDoc.body && !options?.overrideBaseRevisionId) {
-        clearStoredTabDraft(issueId, documentKey);
+        clearStoredTabDraftIfMatches(issueId, documentKey, {
+          ownerId: instanceId,
+          expectedBody: bodyToSave,
+        });
         setSaveError(null);
         setConflictDoc(null);
         return true;
@@ -386,6 +434,7 @@ export function useDocumentTabEditor({
         return true;
       } catch (error) {
         if (
+          !isMountedRef.current ||
           activeTargetRef.current.issueId !== issueId ||
           activeTargetRef.current.documentKey !== documentKey
         ) {
@@ -401,6 +450,13 @@ export function useDocumentTabEditor({
         if (error instanceof ApiError && error.status === 409) {
           try {
             const latest = await issuesApi.getDocument(issueId, documentKey);
+            if (
+              !isMountedRef.current ||
+              activeTargetRef.current.issueId !== issueId ||
+              activeTargetRef.current.documentKey !== documentKey
+            ) {
+              return false;
+            }
             if (latest.lockedAt) {
               queryClient.setQueryData<IssueDocument | null>(
                 [
@@ -416,7 +472,10 @@ export function useDocumentTabEditor({
               return false;
             }
             if (latest.body === bodyToSave) {
-              clearStoredTabDraft(issueId, documentKey);
+              clearStoredTabDraftIfMatches(issueId, documentKey, {
+                ownerId: instanceId,
+                expectedBody: bodyToSave,
+              });
               queryClient.setQueryData<IssueDocument | null>(
                 [
                   ...queryKeys.issues.documents(issueId),
@@ -427,7 +486,7 @@ export function useDocumentTabEditor({
               );
               setDraftBaseRevisionId(latest.latestRevisionId);
               lastSyncedServerBodyRef.current = latest.body;
-              setSaveStatus("saved");
+              setSaveStatus(draftBodyRef.current === bodyToSave ? "saved" : "idle");
               setSaveError(null);
               setConflictDoc(null);
               return true;
@@ -437,6 +496,7 @@ export function useDocumentTabEditor({
             setSaveError(null);
             return false;
           } catch {
+            if (!isMountedRef.current) return false;
             setSaveStatus("error");
             setSaveError("Document changed elsewhere and the latest version could not be loaded.");
             return false;
@@ -447,7 +507,7 @@ export function useDocumentTabEditor({
         return false;
       }
     },
-    [clearAutosaveTimer, companyId, currentDoc, documentIssueId, documentKey, issueId, queryClient, saveMutation],
+    [clearAutosaveTimer, companyId, currentDoc, documentIssueId, documentKey, instanceId, issueId, queryClient, saveMutation],
   );
 
   // Debounced autosave while editing. Pauses on error or conflict until the user edits or retries.
@@ -507,10 +567,18 @@ export function useDocumentTabEditor({
         captureScrollPosition(true);
         const storedDraft = loadStoredTabDraft(issueId, documentKey);
         const hasStoredLocalDraft = storedDraft && storedDraft.body !== currentDoc.body;
+        const nextBaseRevisionId = hasStoredLocalDraft
+          ? (storedDraft.baseRevisionId ?? currentDoc.latestRevisionId)
+          : currentDoc.latestRevisionId;
+        if (hasStoredLocalDraft) {
+          saveStoredTabDraft(issueId, documentKey, {
+            body: storedDraft.body,
+            baseRevisionId: nextBaseRevisionId,
+            ownerId: instanceId,
+          });
+        }
         setDraftBody(hasStoredLocalDraft ? storedDraft.body : currentDoc.body);
-        setDraftBaseRevisionId(
-          hasStoredLocalDraft ? (storedDraft.baseRevisionId ?? currentDoc.latestRevisionId) : currentDoc.latestRevisionId,
-        );
+        setDraftBaseRevisionId(nextBaseRevisionId);
         lastSyncedServerBodyRef.current = currentDoc.body;
         setSaveStatus("idle");
         setSaveError(null);
@@ -520,7 +588,7 @@ export function useDocumentTabEditor({
       }
       await exitEditingMode();
     },
-    [captureScrollPosition, currentDoc, documentKey, exitEditingMode, isHistoricalPreview, issueId, mode],
+    [captureScrollPosition, currentDoc, documentKey, exitEditingMode, instanceId, isHistoricalPreview, issueId, mode],
   );
 
   const updateDraftBody = useCallback(
@@ -530,21 +598,22 @@ export function useDocumentTabEditor({
         saveStoredTabDraft(issueId, documentKey, {
           body: next,
           baseRevisionId: draftBaseRevisionIdRef.current ?? currentDoc.latestRevisionId,
+          ownerId: instanceId,
         });
       } else {
-        clearStoredTabDraft(issueId, documentKey);
+        clearStoredTabDraftIfMatches(issueId, documentKey, { ownerId: instanceId });
       }
       if (saveStatus === "saved" || saveStatus === "error") {
         setSaveStatus("idle");
       }
       if (saveError) setSaveError(null);
     },
-    [currentDoc, documentKey, issueId, saveError, saveStatus],
+    [currentDoc, documentKey, instanceId, issueId, saveError, saveStatus],
   );
 
   const reloadLatestFromConflict = useCallback(() => {
     if (!conflictDoc) return;
-    clearStoredTabDraft(issueId, documentKey);
+    clearStoredTabDraftIfMatches(issueId, documentKey, { ownerId: instanceId });
     queryClient.setQueryData<IssueDocument | null>(
       [
         ...queryKeys.issues.documents(issueId),
@@ -559,7 +628,7 @@ export function useDocumentTabEditor({
     setConflictDoc(null);
     setSaveError(null);
     setSaveStatus("idle");
-  }, [companyId, conflictDoc, documentIssueId, documentKey, issueId, queryClient]);
+  }, [companyId, conflictDoc, documentIssueId, documentKey, instanceId, issueId, queryClient]);
 
   return {
     mode,

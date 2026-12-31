@@ -663,4 +663,163 @@ describe("TaskDocumentPanel", () => {
       "Draft while locked",
     );
   });
+
+  it("does not let an old in-flight save from an unmounted tab erase or overwrite a newer backup draft", async () => {
+    let resolveFirstSave!: (doc: IssueDocument) => void;
+    const firstSavePromise = new Promise<IssueDocument>((resolve) => {
+      resolveFirstSave = resolve;
+    });
+    mockIssuesApi.upsertDocument.mockImplementationOnce(() => firstSavePromise);
+
+    renderPanel();
+    await flushTicks();
+
+    // Instance 1: enter Editing, type "First draft", and start saving.
+    await openModeMenu();
+    await act(async () => {
+      (document.body.querySelector('[data-testid="document-mode-option-editing"]') as HTMLElement).dispatchEvent(
+        new MouseEvent("click", { bubbles: true }),
+      );
+    });
+    await flushTicks();
+
+    const editor1 = container.querySelector('[data-testid="doc-editor"]') as HTMLTextAreaElement;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+      setter?.call(editor1, "First draft");
+      editor1.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flushTicks();
+
+    await act(async () => {
+      (container.querySelector('[data-testid="document-save-button"]') as HTMLButtonElement).click();
+    });
+
+    // Switch tabs (unmount instance 1) while the first save is still in flight.
+    await act(async () => {
+      root.unmount();
+    });
+    await flushTicks();
+
+    // Return to the document tab (mount instance 2), enter Editing, and type newer text.
+    root = createRoot(container);
+    renderPanel();
+    await flushTicks();
+
+    await openModeMenu();
+    await act(async () => {
+      (document.body.querySelector('[data-testid="document-mode-option-editing"]') as HTMLElement).dispatchEvent(
+        new MouseEvent("click", { bubbles: true }),
+      );
+    });
+    await flushTicks();
+
+    const editor2 = container.querySelector('[data-testid="doc-editor"]') as HTMLTextAreaElement;
+    expect(editor2.value).toBe("First draft");
+
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+      setter?.call(editor2, "Second newer draft");
+      editor2.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flushTicks();
+
+    // Now the old save from instance 1 finishes.
+    const savedV3: IssueDocument = {
+      ...currentDoc,
+      body: "First draft",
+      latestRevisionId: "rev-3",
+      latestRevisionNumber: 3,
+    };
+    serverDoc = savedV3;
+    await act(async () => {
+      resolveFirstSave(savedV3);
+    });
+    await flushTicks();
+
+    // The newer backup in localStorage must remain intact.
+    const rawStored = window.localStorage.getItem("paperclip:doc-tab-draft:issue-1:teams-design-v1");
+    expect(rawStored).toBeTruthy();
+    expect(JSON.parse(rawStored!).body).toBe("Second newer draft");
+  });
+
+  it("does not let an old in-flight save with stale local edits overwrite a newer tab's backup draft", async () => {
+    let resolveFirstSave!: (doc: IssueDocument) => void;
+    const firstSavePromise = new Promise<IssueDocument>((resolve) => {
+      resolveFirstSave = resolve;
+    });
+    mockIssuesApi.upsertDocument.mockImplementationOnce(() => firstSavePromise);
+
+    renderPanel();
+    await flushTicks();
+
+    // Instance 1: enter Editing, type "First draft", start saving, then type stale extra text before unmounting.
+    await openModeMenu();
+    await act(async () => {
+      (document.body.querySelector('[data-testid="document-mode-option-editing"]') as HTMLElement).dispatchEvent(
+        new MouseEvent("click", { bubbles: true }),
+      );
+    });
+    await flushTicks();
+
+    const editor1 = container.querySelector('[data-testid="doc-editor"]') as HTMLTextAreaElement;
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+    await act(async () => {
+      setter?.call(editor1, "First draft");
+      editor1.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flushTicks();
+
+    await act(async () => {
+      (container.querySelector('[data-testid="document-save-button"]') as HTMLButtonElement).click();
+    });
+
+    await act(async () => {
+      setter?.call(editor1, "Stale extra from unmounted tab");
+      editor1.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flushTicks();
+
+    await act(async () => {
+      root.unmount();
+    });
+    await flushTicks();
+
+    // Instance 2: remount, enter Editing, and type newer text.
+    root = createRoot(container);
+    renderPanel();
+    await flushTicks();
+
+    await openModeMenu();
+    await act(async () => {
+      (document.body.querySelector('[data-testid="document-mode-option-editing"]') as HTMLElement).dispatchEvent(
+        new MouseEvent("click", { bubbles: true }),
+      );
+    });
+    await flushTicks();
+
+    const editor2 = container.querySelector('[data-testid="doc-editor"]') as HTMLTextAreaElement;
+    await act(async () => {
+      setter?.call(editor2, "Newest draft in active tab");
+      editor2.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flushTicks();
+
+    // Instance 1's old save finishes; it must not overwrite localStorage with "Stale extra from unmounted tab".
+    const savedV3: IssueDocument = {
+      ...currentDoc,
+      body: "First draft",
+      latestRevisionId: "rev-3",
+      latestRevisionNumber: 3,
+    };
+    serverDoc = savedV3;
+    await act(async () => {
+      resolveFirstSave(savedV3);
+    });
+    await flushTicks();
+
+    const rawStored = window.localStorage.getItem("paperclip:doc-tab-draft:issue-1:teams-design-v1");
+    expect(rawStored).toBeTruthy();
+    expect(JSON.parse(rawStored!).body).toBe("Newest draft in active tab");
+  });
 });
