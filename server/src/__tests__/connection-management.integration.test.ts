@@ -767,6 +767,8 @@ describe("connection management with production default agents", () => {
       companyId: f.companyId, grantId: delegatedGrant!.id, agentId: f.agentId, createdByUserId: otherUserId,
     });
     expect(await f.request("GET", `/companies/${f.companyId}/tools/profiles/effective/agents/${f.agentId}`)).toMatchObject({ status: 200 });
+    const unattendedJwt = createLocalAgentJwt(f.agentId, f.companyId, "paperclip_runner", f.runId, null)!;
+    expect(await f.request("GET", `/companies/${f.companyId}/tools/profiles/effective/agents/${f.agentId}`, undefined, unattendedJwt)).toMatchObject({ status: 200 });
   });
 
   it("keeps agent effective-profile reads behind agent_config:read across peers, low trust, privacy, companies, and responsible users", async () => {

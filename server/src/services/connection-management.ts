@@ -110,16 +110,17 @@ export async function hiddenPersonalConnectionIdsForAgent(
   ));
   const personal = rows.filter(row => row.credentialPolicy === "per_user" && row.createdByUserId !== responsibleUserId);
   if (personal.length === 0) return new Set();
-  if (!responsibleUserId) return new Set(personal.map(row => row.id));
   const personalIds = personal.map(row => row.id);
   const [grants, delegated] = await Promise.all([
-    db.select({ connectionId: connectionGrants.connectionId }).from(connectionGrants).where(and(
-      eq(connectionGrants.companyId, companyId),
-      eq(connectionGrants.kind, "user"),
-      eq(connectionGrants.status, "active"),
-      eq(connectionGrants.subjectUserId, responsibleUserId),
-      inUuidArray(connectionGrants.connectionId, personalIds),
-    )),
+    responsibleUserId
+      ? db.select({ connectionId: connectionGrants.connectionId }).from(connectionGrants).where(and(
+          eq(connectionGrants.companyId, companyId),
+          eq(connectionGrants.kind, "user"),
+          eq(connectionGrants.status, "active"),
+          eq(connectionGrants.subjectUserId, responsibleUserId),
+          inUuidArray(connectionGrants.connectionId, personalIds),
+        ))
+      : Promise.resolve([]),
     actor.agentId
       ? db.select({ connectionId: connectionGrants.connectionId }).from(connectionGrantDelegations)
           .innerJoin(connectionGrants, and(
