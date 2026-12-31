@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { executePaperclipScript } from "./run-paperclip-script.js";
 import { runInNewContext } from "node:vm";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -326,6 +327,23 @@ describe("native-skill-library-tools", () => {
     expect(calls[1]).toMatchObject({ skill: skillId, versionId: expect.any(String), offset: 23_999 });
     await expect(run(randomUUID())).rejects.toThrow();
   });
+
+  it("runs the Code Mode example with decoded skill pages", async () => {
+    const markdown = "A".repeat(24_001) + "\nlast line";
+    const { skillId } = await seedSkill({ key: "company/code", slug: "code", name: "Code", markdown });
+    const load = SKILL_LIBRARY_TOOL_DEFINITIONS.find(tool => tool.name === "load_skill")!;
+    const code = load.description.match(/In run_paperclip_script[^\n]*\n```js\n([^]+?)\n```/)?.[1];
+    if (!code) throw Error("Missing Code Mode example");
+    const cache = new SkillLibraryReadCache();
+    const envelope = await executePaperclipScript({
+      tools: [{ name: load.name, description: load.description, readOnly: true }],
+      input: { code, args: { skill: skillId }, readOnly: true, timeoutMs: 10000 },
+      dispatchToolCall: ({ arguments: args }) => executeSkillLibraryTool({
+        db, companyId, tool: "load_skill", arguments: args, cache, authorize: async () => actor,
+      }),
+    });
+    expect(envelope.result).toEqual(markdown.split("\n"));
+  }, 15000);
 
   it("keeps the skill and version when following a reference and paging its text", async () => {
     const appendix = "A".repeat(25_000);
