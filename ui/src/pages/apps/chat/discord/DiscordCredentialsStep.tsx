@@ -1,7 +1,32 @@
-import { AlertTriangle, CircleHelp, ExternalLink, Loader2 } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  ChevronRight,
+  CircleHelp,
+  ExternalLink,
+  Loader2,
+} from "lucide-react";
+import type {
+  AgentSetupDiscordBotResult,
+  AgentSetupProgressHandoff,
+} from "@paperclipai/shared";
+import { agentSetupProgressApi } from "@/api/agentSetupProgress";
 import type { ChatEndpoint } from "@/api/chatEndpoints";
+import {
+  AgentSetupProgressPanel,
+  agentSetupProgressInstructions,
+  useAgentSetupProgress,
+  type AgentSetupProgressClient,
+  type AgentSetupStep,
+} from "@/components/AgentSetupProgress";
+import { InlineBanner } from "@/components/InlineBanner";
 import { SetupWizardFooter } from "@/components/SetupWizard";
 import { Button } from "@/components/ui/button";
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from "@/components/ui/collapsible";
 import { Input } from "@/components/ui/input";
 import {
   Tooltip,
@@ -10,12 +35,113 @@ import {
 } from "@/components/ui/tooltip";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
+import { buildSetupPrompt, SetupPrompt } from "../SetupPrompt";
 import {
+  DISCORD_BOT_PERMISSIONS,
   discordBotInstallUrl,
   validateDiscordApplicationId,
   validateDiscordBotToken,
   validateDiscordGuildId,
 } from "./setup-state";
+
+export const DISCORD_BOT_AGENT_SETUP_STEPS: AgentSetupStep[] = [
+  {
+    key: "check-discord",
+    title: "Open Discord Developer Portal and target server",
+  },
+  {
+    key: "create-app",
+    title: "Create Discord application and copy Application ID",
+  },
+  {
+    key: "configure-bot",
+    title: "Enable Message Content Intent and generate Bot Token",
+  },
+  {
+    key: "install-bot",
+    title: "Install bot in Discord server with least-privilege permissions",
+  },
+  {
+    key: "connect-paperclip",
+    title: "Send credentials to Paperclip and finish setup",
+  },
+];
+
+export interface DiscordBotAgentSetupPromptInput {
+  instanceUrl?: string;
+  resumeUrl?: string | null;
+  agentName: string;
+  applicationId?: string | null;
+  guildId?: string | null;
+  handoff?: AgentSetupProgressHandoff | null;
+}
+
+export function buildDiscordBotAgentSetupPrompt({
+  instanceUrl = "",
+  resumeUrl = null,
+  agentName,
+  applicationId = null,
+  guildId = null,
+  handoff = null,
+}: DiscordBotAgentSetupPromptInput): string {
+  const cleanAppId =
+    applicationId && validateDiscordApplicationId(applicationId).valid
+      ? applicationId.trim()
+      : null;
+  const cleanGuildId =
+    guildId && validateDiscordGuildId(guildId).valid ? guildId.trim() : null;
+  const progressInstructions = handoff
+    ? agentSetupProgressInstructions(handoff, DISCORD_BOT_AGENT_SETUP_STEPS)
+    : null;
+
+  const installLinkTemplate = `https://discord.com/oauth2/authorize?client_id=${cleanAppId ?? "<APPLICATION_ID>"}&permissions=${DISCORD_BOT_PERMISSIONS}&scope=bot&guild_id=${cleanGuildId ?? "<SERVER_ID>"}&disable_guild_select=true`;
+
+  const deliveryStep = handoff?.urls.discordBot
+    ? [
+        "5. Send the Discord Application ID, Server ID, and Bot Token encrypted straight back to Paperclip (never print the Bot Token in chat or in the finish summary):",
+        `   curl -sS -X POST ${handoff.urls.discordBot} -H "Authorization: Bearer ${handoff.token}" -H "Content-Type: application/json" -d '{"applicationId":"<APPLICATION_ID>","guildId":"<SERVER_ID>","botToken":"<BOT_TOKEN>"}'`,
+        "   Then mark connect-paperclip done and call finish with a short non-secret summary (Application name, Application ID, Server ID). If you are signed into the Paperclip setup tab in your browser, click Connect bot; otherwise ask me to click Connect bot.",
+      ].join("\n")
+    : [
+        "5. Return to the Paperclip Discord setup tab, expand 'Advanced — enter bot credentials manually', fill Application ID, Bot token (using safe DOM/clipboard transfer without printing or logging the token, or ask me to paste it directly if safe transfer is unavailable), and Server ID, then click Connect bot.",
+      ].join("\n");
+
+  const instructions = [
+    `Set up a dedicated Discord bot for my Paperclip agent "${agentName}" and connect it to my Discord server.`,
+    "",
+    "Context:",
+    `- Assigned Paperclip agent: ${agentName} (permanent 1:1 bot-to-agent binding)`,
+    ...(resumeUrl ? [`- Paperclip Discord setup URL: ${resumeUrl}`] : []),
+    ...(cleanGuildId ? [`- Target Discord Server ID: ${cleanGuildId}`] : []),
+    ...(cleanAppId ? [`- Existing Discord Application ID: ${cleanAppId}`] : []),
+    "",
+    "How to work with me:",
+    "- Use your browser (built-in browser, OpenBrowser, Playwright, Chrome/CDP, or computer-use) to drive the Discord Developer Portal, Discord Web, and Paperclip directly. Do not ask me to click through the Discord Developer Portal myself unless you have no browser tool available.",
+    "- Keep Paperclip, Discord Developer Portal (https://discord.com/developers/applications), and Discord Web in separate tabs.",
+    "- Ask me to take over ONLY for Discord login, two-factor authentication, CAPTCHA (hCaptcha — never try to click, solve, or bypass a CAPTCHA yourself), choosing which Discord server or channels to use if I haven't specified them, or server-admin consent.",
+    "- Never ask me to paste passwords or Bot Tokens into chat, and never print, echo, log, save to disk, or screenshot the Discord Bot Token.",
+    "- End each turn where you pause on me with the single next action I need to take.",
+    ...(progressInstructions ? ["", progressInstructions] : []),
+    "",
+    "Steps:",
+    cleanGuildId
+      ? `1. Confirm we are installing into Discord Server ID ${cleanGuildId} (and ask which #channel(s) to enable in Step 4 if I haven't told you yet).`
+      : "1. Ask me which Discord server (and which #channel(s)) to connect if I haven't told you yet, then read its 17–20 digit numeric Server ID from the Discord channel URL (https://discord.com/channels/<SERVER_ID>/...) or right-click server icon -> Copy Server ID.",
+    `2. Open https://discord.com/developers/applications in your browser, click 'New Application', name it "${agentName}" (pause for me if Discord prompts for login or CAPTCHA), and copy the numeric Application ID from General Information (not the 64-character Public Key).`,
+    "3. Open the 'Bot' tab in the Discord Developer Portal:",
+    "   - Under Privileged Gateway Intents, turn ON 'Message Content Intent' and click Save Changes (required — Paperclip connects over Discord's Gateway with no public webhook URL needed, and verifies Message Content Intent during setup).",
+    "   - Click 'Reset Token' (pause for 2FA/CAPTCHA if prompted) and capture the Bot Token (three dot-separated segments — not the Public Key or OAuth2 Client Secret) without echoing or logging it.",
+    `4. Open this exact least-privilege bot install link in your browser (permissions=${DISCORD_BOT_PERMISSIONS}: View Channels, Send Messages, Create Public Threads, Send Messages in Threads, Embed Links, Attach Files, Read Message History, Add Reactions) and pause if Discord asks me to click Authorize or complete CAPTCHA:`,
+    `   ${installLinkTemplate}`,
+    deliveryStep,
+    "6. Once Connect bot advances Paperclip to Step 3 ('Connect your Discord account'):",
+    "   - Run `/paperclip connect` in the Discord server or DM (or ask me to send `/paperclip connect`), then confirm 'This is my Discord account' in Paperclip only after verifying it matches my Discord identity.",
+    "   - On Step 4 ('Choose allowed channels'), leave unrelated channels disabled and enable only the channel(s) I approved, then click Continue.",
+    "   - On Step 5 ('Try it'), send a short `@mention` test (selecting the bot from Discord's autocomplete) if I asked for a live test, or click Done to finish setup.",
+  ].join("\n");
+
+  return buildSetupPrompt(instanceUrl, instructions);
+}
 
 export function DiscordCredentialsStep({
   endpoint,
@@ -26,6 +152,11 @@ export function DiscordCredentialsStep({
   guildId,
   setupError,
   submitting,
+  instanceUrl,
+  resumeUrl,
+  progressClient,
+  progressAccountId,
+  onAgentProgressActiveChange,
   onApplicationIdChange,
   onBotTokenChange,
   onGuildIdChange,
@@ -41,6 +172,11 @@ export function DiscordCredentialsStep({
   guildId: string;
   setupError: string | null;
   submitting: boolean;
+  instanceUrl?: string;
+  resumeUrl?: string | null;
+  progressClient?: AgentSetupProgressClient;
+  progressAccountId?: string;
+  onAgentProgressActiveChange?: (active: boolean) => void;
   onApplicationIdChange: (value: string) => void;
   onBotTokenChange: (value: string) => void;
   onGuildIdChange: (value: string) => void;
@@ -48,6 +184,109 @@ export function DiscordCredentialsStep({
   onContinueWithSaved: () => void;
   onSaveExit: () => void;
 }) {
+  const [advancedOpen, setAdvancedOpen] = useState(
+    Boolean(repairing || setupError),
+  );
+  const [agentCredentialsReady, setAgentCredentialsReady] = useState(false);
+  const [agentCredentialsError, setAgentCredentialsError] = useState<
+    string | null
+  >(null);
+  const loadedRevision = useRef<string | null>(null);
+
+  const agentProgress = useAgentSetupProgress({
+    companyId: endpoint.companyId,
+    purpose: "discord_bot_connection",
+    subjectId: endpoint.id,
+    enabled: Boolean(endpoint.companyId),
+    ...(progressClient ? { client: progressClient } : {}),
+    ...(progressAccountId ? { accountId: progressAccountId } : {}),
+  });
+
+  const progressId = agentProgress.handoff?.progress.id ?? null;
+  const progressStatus = agentProgress.progress?.status ?? "waiting";
+  const progressHasDiscordBot = Boolean(agentProgress.progress?.hasDiscordBot);
+  const progressUpdatedAt = agentProgress.progress?.updatedAt ?? null;
+  const fetchDiscordBot =
+    progressClient?.getDiscordBot ?? agentSetupProgressApi.getDiscordBot;
+
+  useEffect(() => {
+    onAgentProgressActiveChange?.(
+      progressStatus === "in_progress" || progressStatus === "done",
+    );
+  }, [progressStatus, onAgentProgressActiveChange]);
+
+  useEffect(() => {
+    if (repairing || setupError) setAdvancedOpen(true);
+  }, [repairing, setupError]);
+
+  useEffect(() => {
+    if (!progressId || !progressHasDiscordBot) return;
+    const revisionKey = `${progressId}:${progressUpdatedAt ?? ""}`;
+    if (loadedRevision.current === revisionKey) return;
+    let cancelled = false;
+    void fetchDiscordBot(progressId).then(
+      (result: AgentSetupDiscordBotResult) => {
+        if (cancelled) return;
+        loadedRevision.current = revisionKey;
+        setAgentCredentialsError(null);
+        setAgentCredentialsReady(true);
+        onApplicationIdChange(result.applicationId);
+        onGuildIdChange(result.guildId);
+        onBotTokenChange(result.botToken);
+      },
+      () => {
+        if (cancelled) return;
+        setAgentCredentialsError(
+          "Paperclip received your agent's Discord bot credentials, but couldn't load them. Expand Advanced to enter them manually.",
+        );
+        setAdvancedOpen(true);
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    progressId,
+    progressHasDiscordBot,
+    progressUpdatedAt,
+    fetchDiscordBot,
+    onApplicationIdChange,
+    onGuildIdChange,
+    onBotTokenChange,
+  ]);
+
+  const resolvedInstanceUrl =
+    instanceUrl ??
+    (typeof window !== "undefined" ? window.location.origin : "");
+  const resolvedResumeUrl =
+    resumeUrl ?? (typeof window !== "undefined" ? window.location.href : null);
+
+  const prompt = useMemo(
+    () =>
+      buildDiscordBotAgentSetupPrompt({
+        instanceUrl: resolvedInstanceUrl,
+        resumeUrl: resolvedResumeUrl,
+        agentName,
+        applicationId: applicationId.trim() || endpoint.botExternalId || null,
+        guildId: guildId.trim() || endpoint.providerAccountId || null,
+        handoff: agentProgress.handoff,
+      }),
+    [
+      resolvedInstanceUrl,
+      resolvedResumeUrl,
+      agentName,
+      applicationId,
+      endpoint.botExternalId,
+      guildId,
+      endpoint.providerAccountId,
+      agentProgress.handoff,
+    ],
+  );
+
+  const promptReady = Boolean(
+    !endpoint.companyId || agentProgress.handoff || agentProgress.error,
+  );
+
   const credentialsSaved = Boolean(
     endpoint.setup?.botTokenConfigured ??
       (endpoint.botExternalId && endpoint.providerAccountId),
@@ -61,8 +300,10 @@ export function DiscordCredentialsStep({
 
   const hasDirtyInputs = Boolean(
     botToken.trim() ||
-      (applicationId.trim() && applicationId.trim() !== (endpoint.botExternalId ?? "")) ||
-      (guildId.trim() && guildId.trim() !== (endpoint.providerAccountId ?? "")),
+      (applicationId.trim() &&
+        applicationId.trim() !== (endpoint.botExternalId ?? "")) ||
+      (guildId.trim() &&
+        guildId.trim() !== (endpoint.providerAccountId ?? "")),
   );
   const canContinueWithSaved =
     !repairing && credentialsSaved && !hasDirtyInputs;
@@ -72,7 +313,9 @@ export function DiscordCredentialsStep({
   );
   const missingRequired =
     !credentialsSaved &&
-    (!appIdValidation.valid || !guildIdValidation.valid || !tokenValidation.valid);
+    (!appIdValidation.valid ||
+      !guildIdValidation.valid ||
+      !tokenValidation.valid);
 
   return (
     <div className="space-y-6">
@@ -90,25 +333,80 @@ export function DiscordCredentialsStep({
       </div>
 
       <div
-        role="status"
-        className="flex items-start gap-3 rounded-lg border border-(--status-task-todo)/30 bg-(--status-task-todo)/10 p-3.5 text-sm"
+        className="rounded-xl border border-border bg-card p-5 space-y-4"
+        data-testid="discord-agent-setup"
       >
-        <AlertTriangle className="mt-0.5 size-4 shrink-0 text-(--status-task-todo)" />
-        <div className="space-y-1">
-          <p className="font-medium">
-            Enable Message Content Intent in the Bot tab
+        <div className="space-y-1.5">
+          <p className="text-sm font-medium text-foreground">
+            Have your desktop agent set up this Discord bot for you
           </p>
-          <p className="text-muted-foreground">
-            Paperclip connects over Discord&apos;s Gateway (no public webhook
-            URL required), and Discord requires{" "}
-            <strong className="text-foreground">Message Content Intent</strong>{" "}
-            to be turned on under{" "}
-            <strong className="text-foreground">
-              Bot → Privileged Gateway Intents
-            </strong>{" "}
-            before the bot can read messages.
+          <p className="text-sm text-muted-foreground">
+            Copy this prompt into a browser-enabled desktop agent such as Claude
+            Code, Codex, OpenCode, or ChatGPT.
+            {agentProgress.handoff
+              ? " It will create the Discord application, turn on Message Content Intent, install the bot into your server, report live progress here, and send the bot credentials straight back to Paperclip."
+              : " It will create the Discord application, turn on Message Content Intent, install the bot into your server, and fill the credentials under Advanced."}
           </p>
         </div>
+
+        {agentProgress.error ? (
+          <InlineBanner tone="warning" title="Live progress isn’t available">
+            {agentProgress.error} The prompt still works; your agent just won’t
+            send credentials automatically.{" "}
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="ml-1"
+              onClick={agentProgress.renew}
+            >
+              Try again
+            </Button>
+          </InlineBanner>
+        ) : null}
+
+        {promptReady ? (
+          <SetupPrompt
+            prompt={prompt}
+            label="Copy prompt"
+            title={`Set up ${agentName} in Discord with your agent`}
+            description={
+              agentProgress.handoff
+                ? "Paste this into your desktop agent. It includes a short-lived link that lets your agent report live progress and send the Discord bot credentials straight back to Paperclip, so don’t share it."
+                : "Paste this into your desktop agent to create, install, and connect the Discord bot."
+            }
+            side="bottom"
+          />
+        ) : (
+          <p className="flex items-center gap-2 text-sm text-muted-foreground">
+            <Loader2 className="size-4 animate-spin" /> Preparing the setup
+            prompt…
+          </p>
+        )}
+
+        {agentProgress.handoff ? (
+          <AgentSetupProgressPanel
+            progress={agentProgress.progress}
+            subject={`${agentName}'s Discord bot`}
+            expired={agentProgress.expired}
+            onRenew={agentProgress.renew}
+            refreshError={agentProgress.refreshError}
+            onRetryRefresh={agentProgress.retryRefresh}
+          />
+        ) : null}
+
+        {agentCredentialsReady ? (
+          <InlineBanner tone="info" data-testid="agent-discord-bot-ready">
+            Your agent sent the Discord bot credentials (Application ID{" "}
+            <span className="font-mono">{effectiveAppId}</span>, Server ID{" "}
+            <span className="font-mono">{effectiveGuildId}</span>). Click{" "}
+            <strong>Connect bot</strong> below to continue.
+          </InlineBanner>
+        ) : null}
+
+        {agentCredentialsError ? (
+          <InlineBanner tone="warning">{agentCredentialsError}</InlineBanner>
+        ) : null}
       </div>
 
       {setupError && (
@@ -121,235 +419,293 @@ export function DiscordCredentialsStep({
         </div>
       )}
 
-      <div className="space-y-6">
-        <div className="space-y-2.5">
-          <ol className="list-decimal space-y-1.5 pl-5 text-sm">
-            <li>
-              <a
-                href="https://discord.com/developers/applications"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="underline underline-offset-4"
-              >
-                Open the Discord Developer Portal{" "}
-                <ExternalLink className="inline size-3" />
-              </a>{" "}
-              and click <strong>New Application</strong> named{" "}
-              <strong>{agentName}</strong> (or choose its existing application).
-            </li>
-            <li>
-              In <strong>General Information</strong>, copy the{" "}
-              <strong>Application ID</strong> and paste it below.
-            </li>
-          </ol>
+      <Collapsible open={advancedOpen} onOpenChange={setAdvancedOpen}>
+        <CollapsibleTrigger asChild>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="-ml-2 h-auto px-2 py-1 text-xs text-muted-foreground hover:text-foreground"
+            data-testid="discord-advanced-toggle"
+          >
+            <ChevronRight
+              className={cn(
+                "mr-1 size-3.5 transition-transform",
+                advancedOpen && "rotate-90",
+              )}
+            />
+            Advanced — enter bot credentials manually
+          </Button>
+        </CollapsibleTrigger>
 
-          <div className="flex items-center gap-1.5">
-            <label
-              htmlFor="discord-application-id"
-              className="text-sm font-medium"
-            >
-              Application ID
-            </label>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <button
-                  type="button"
-                  aria-label="How to find Discord Application ID"
-                  className="inline-flex rounded-sm text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                >
-                  <CircleHelp className="size-4" />
-                </button>
-              </TooltipTrigger>
-              <TooltipContent
-                className={cn("max-w-xs text-xs", ANALYTICS_MASK_CLASS)}
-              >
-                Found in Discord Developer Portal → General Information →
-                Application ID. It is a 17–20 digit number (not the Public Key).
-              </TooltipContent>
-            </Tooltip>
-          </div>
-          <Input
-            id="discord-application-id"
-            type="text"
-            autoComplete="off"
-            spellCheck={false}
-            placeholder="123456789012345678"
-            value={applicationId}
-            aria-invalid={Boolean(appIdValidation.error) || undefined}
-            aria-describedby={
-              appIdValidation.error ? "discord-application-id-error" : undefined
-            }
-            onChange={(event) => onApplicationIdChange(event.target.value)}
-          />
-          {appIdValidation.error && (
-            <p
-              id="discord-application-id-error"
-              role="alert"
-              className="text-sm text-destructive"
-            >
-              {appIdValidation.error}
-            </p>
-          )}
-        </div>
-
-        <div className="space-y-2.5">
-          <ol className="list-decimal space-y-1.5 pl-5 text-sm">
-            <li>
-              <a
-                href="https://discord.com/developers/applications"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="underline underline-offset-4"
-              >
-                Open the Discord Developer Portal{" "}
-                <ExternalLink className="inline size-3" />
-              </a>{" "}
-              and choose <strong>{agentName}</strong>.
-            </li>
-            <li>
-              Open the <strong>Bot</strong> tab, turn on{" "}
-              <strong>Message Content Intent</strong> under Privileged Gateway
-              Intents, and save changes.
-            </li>
-            <li>
-              Click <strong>Reset Token</strong>, copy the{" "}
-              <strong>Bot Token</strong>, and paste it below.
-            </li>
-          </ol>
-
-          <div className="flex items-center gap-1.5">
-            <label htmlFor="discord-bot-token" className="text-sm font-medium">
-              Bot token
-            </label>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <button
-                  type="button"
-                  aria-label="How to find Discord Bot token"
-                  className="inline-flex rounded-sm text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                >
-                  <CircleHelp className="size-4" />
-                </button>
-              </TooltipTrigger>
-              <TooltipContent
-                className={cn("max-w-xs text-xs", ANALYTICS_MASK_CLASS)}
-              >
-                Found in Developer Portal → Bot → Reset Token. It has three
-                dot-separated parts (not the Public Key or OAuth2 Client
-                Secret).
-              </TooltipContent>
-            </Tooltip>
-          </div>
-          <Input
-            id="discord-bot-token"
-            type="password"
-            autoComplete="off"
-            spellCheck={false}
-            className={ANALYTICS_MASK_CLASS}
-            placeholder={
-              credentialsSaved
-                ? "Saved — leave blank to keep"
-                : "Paste the Bot Token from the Bot tab"
-            }
-            value={botToken}
-            aria-invalid={Boolean(tokenValidation.error) || undefined}
-            aria-describedby={
-              tokenValidation.error ? "discord-bot-token-error" : undefined
-            }
-            onChange={(event) => onBotTokenChange(event.target.value)}
-          />
-          {tokenValidation.error && (
-            <p
-              id="discord-bot-token-error"
-              role="alert"
-              className="text-sm text-destructive"
-            >
-              {tokenValidation.error}
-            </p>
-          )}
-        </div>
-
-        <div className="space-y-2.5">
-          <ol className="list-decimal space-y-1.5 pl-5 text-sm">
-            <li>
-              In Discord, open <strong>User Settings → Advanced</strong> and
-              turn on <strong>Developer Mode</strong>.
-            </li>
-            <li>
-              Right-click your server icon in the left sidebar, choose{" "}
-              <strong>Copy Server ID</strong>, and paste it below.
-            </li>
-          </ol>
-
-          <div className="flex items-center gap-1.5">
-            <label htmlFor="discord-server-id" className="text-sm font-medium">
-              Server ID
-            </label>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <button
-                  type="button"
-                  aria-label="How to find Discord Server ID"
-                  className="inline-flex rounded-sm text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                >
-                  <CircleHelp className="size-4" />
-                </button>
-              </TooltipTrigger>
-              <TooltipContent
-                className={cn("max-w-xs text-xs", ANALYTICS_MASK_CLASS)}
-              >
-                Turn on Developer Mode in Discord User Settings → Advanced,
-                right-click your server icon, and select Copy Server ID.
-              </TooltipContent>
-            </Tooltip>
-          </div>
-          <Input
-            id="discord-server-id"
-            type="text"
-            autoComplete="off"
-            spellCheck={false}
-            placeholder="987654321098765432"
-            value={guildId}
-            aria-invalid={Boolean(guildIdValidation.error) || undefined}
-            aria-describedby={
-              guildIdValidation.error ? "discord-server-id-error" : undefined
-            }
-            onChange={(event) => onGuildIdChange(event.target.value)}
-          />
-          {guildIdValidation.error && (
-            <p
-              id="discord-server-id-error"
-              role="alert"
-              className="text-sm text-destructive"
-            >
-              {guildIdValidation.error}
-            </p>
-          )}
-        </div>
-
-        {installUrl && (
-          <div className="rounded-lg border border-border bg-muted/40 p-4 space-y-2 text-sm">
-            <p className="font-medium">Install bot in this server</p>
-            <p className="text-muted-foreground">
-              Add <strong>{agentName}</strong> to your Discord server with the
-              exact least-privilege permissions Paperclip needs before clicking{" "}
-              <strong>Connect bot</strong>.
-            </p>
-            <div className="pt-1">
-              <Button asChild variant="outline" size="sm">
-                <a
-                  href={installUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                >
-                  Install bot in this server
-                  <ExternalLink className="size-3.5" />
-                </a>
-              </Button>
+        <CollapsibleContent className="mt-3 space-y-6 border-t border-border pt-5">
+          <div
+            role="status"
+            className="flex items-start gap-3 rounded-lg border border-(--status-task-todo)/30 bg-(--status-task-todo)/10 p-3.5 text-sm"
+          >
+            <AlertTriangle className="mt-0.5 size-4 shrink-0 text-(--status-task-todo)" />
+            <div className="space-y-1">
+              <p className="font-medium">
+                Enable Message Content Intent in the Bot tab
+              </p>
+              <p className="text-muted-foreground">
+                Paperclip connects over Discord&apos;s Gateway (no public
+                webhook URL required), and Discord requires{" "}
+                <strong className="text-foreground">
+                  Message Content Intent
+                </strong>{" "}
+                to be turned on under{" "}
+                <strong className="text-foreground">
+                  Bot → Privileged Gateway Intents
+                </strong>{" "}
+                before the bot can read messages.
+              </p>
             </div>
           </div>
-        )}
-      </div>
+
+          <div className="space-y-6">
+            <div className="space-y-2.5">
+              <ol className="list-decimal space-y-1.5 pl-5 text-sm">
+                <li>
+                  <a
+                    href="https://discord.com/developers/applications"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="underline underline-offset-4"
+                  >
+                    Open the Discord Developer Portal{" "}
+                    <ExternalLink className="inline size-3" />
+                  </a>{" "}
+                  and click <strong>New Application</strong> named{" "}
+                  <strong>{agentName}</strong> (or choose its existing
+                  application).
+                </li>
+                <li>
+                  In <strong>General Information</strong>, copy the{" "}
+                  <strong>Application ID</strong> and paste it below.
+                </li>
+              </ol>
+
+              <div className="flex items-center gap-1.5">
+                <label
+                  htmlFor="discord-application-id"
+                  className="text-sm font-medium"
+                >
+                  Application ID
+                </label>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <button
+                      type="button"
+                      aria-label="How to find Discord Application ID"
+                      className="inline-flex rounded-sm text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      <CircleHelp className="size-4" />
+                    </button>
+                  </TooltipTrigger>
+                  <TooltipContent
+                    className={cn("max-w-xs text-xs", ANALYTICS_MASK_CLASS)}
+                  >
+                    Found in Discord Developer Portal → General Information →
+                    Application ID. It is a 17–20 digit number (not the Public
+                    Key).
+                  </TooltipContent>
+                </Tooltip>
+              </div>
+              <Input
+                id="discord-application-id"
+                type="text"
+                autoComplete="off"
+                spellCheck={false}
+                placeholder="123456789012345678"
+                value={applicationId}
+                aria-invalid={Boolean(appIdValidation.error) || undefined}
+                aria-describedby={
+                  appIdValidation.error
+                    ? "discord-application-id-error"
+                    : undefined
+                }
+                onChange={(event) => onApplicationIdChange(event.target.value)}
+              />
+              {appIdValidation.error && (
+                <p
+                  id="discord-application-id-error"
+                  role="alert"
+                  className="text-sm text-destructive"
+                >
+                  {appIdValidation.error}
+                </p>
+              )}
+            </div>
+
+            <div className="space-y-2.5">
+              <ol className="list-decimal space-y-1.5 pl-5 text-sm">
+                <li>
+                  <a
+                    href="https://discord.com/developers/applications"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="underline underline-offset-4"
+                  >
+                    Open the Discord Developer Portal{" "}
+                    <ExternalLink className="inline size-3" />
+                  </a>{" "}
+                  and choose <strong>{agentName}</strong>.
+                </li>
+                <li>
+                  Open the <strong>Bot</strong> tab, turn on{" "}
+                  <strong>Message Content Intent</strong> under Privileged
+                  Gateway Intents, and save changes.
+                </li>
+                <li>
+                  Click <strong>Reset Token</strong>, copy the{" "}
+                  <strong>Bot Token</strong>, and paste it below.
+                </li>
+              </ol>
+
+              <div className="flex items-center gap-1.5">
+                <label
+                  htmlFor="discord-bot-token"
+                  className="text-sm font-medium"
+                >
+                  Bot token
+                </label>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <button
+                      type="button"
+                      aria-label="How to find Discord Bot token"
+                      className="inline-flex rounded-sm text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      <CircleHelp className="size-4" />
+                    </button>
+                  </TooltipTrigger>
+                  <TooltipContent
+                    className={cn("max-w-xs text-xs", ANALYTICS_MASK_CLASS)}
+                  >
+                    Found in Developer Portal → Bot → Reset Token. It has three
+                    dot-separated parts (not the Public Key or OAuth2 Client
+                    Secret).
+                  </TooltipContent>
+                </Tooltip>
+              </div>
+              <Input
+                id="discord-bot-token"
+                type="password"
+                autoComplete="off"
+                spellCheck={false}
+                className={ANALYTICS_MASK_CLASS}
+                placeholder={
+                  credentialsSaved
+                    ? "Saved — leave blank to keep"
+                    : "Paste the Bot Token from the Bot tab"
+                }
+                value={botToken}
+                aria-invalid={Boolean(tokenValidation.error) || undefined}
+                aria-describedby={
+                  tokenValidation.error ? "discord-bot-token-error" : undefined
+                }
+                onChange={(event) => onBotTokenChange(event.target.value)}
+              />
+              {tokenValidation.error && (
+                <p
+                  id="discord-bot-token-error"
+                  role="alert"
+                  className="text-sm text-destructive"
+                >
+                  {tokenValidation.error}
+                </p>
+              )}
+            </div>
+
+            <div className="space-y-2.5">
+              <ol className="list-decimal space-y-1.5 pl-5 text-sm">
+                <li>
+                  In Discord, open <strong>User Settings → Advanced</strong> and
+                  turn on <strong>Developer Mode</strong>.
+                </li>
+                <li>
+                  Right-click your server icon in the left sidebar, choose{" "}
+                  <strong>Copy Server ID</strong>, and paste it below.
+                </li>
+              </ol>
+
+              <div className="flex items-center gap-1.5">
+                <label
+                  htmlFor="discord-server-id"
+                  className="text-sm font-medium"
+                >
+                  Server ID
+                </label>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <button
+                      type="button"
+                      aria-label="How to find Discord Server ID"
+                      className="inline-flex rounded-sm text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      <CircleHelp className="size-4" />
+                    </button>
+                  </TooltipTrigger>
+                  <TooltipContent
+                    className={cn("max-w-xs text-xs", ANALYTICS_MASK_CLASS)}
+                  >
+                    Turn on Developer Mode in Discord User Settings → Advanced,
+                    right-click your server icon, and select Copy Server ID.
+                  </TooltipContent>
+                </Tooltip>
+              </div>
+              <Input
+                id="discord-server-id"
+                type="text"
+                autoComplete="off"
+                spellCheck={false}
+                placeholder="987654321098765432"
+                value={guildId}
+                aria-invalid={Boolean(guildIdValidation.error) || undefined}
+                aria-describedby={
+                  guildIdValidation.error
+                    ? "discord-server-id-error"
+                    : undefined
+                }
+                onChange={(event) => onGuildIdChange(event.target.value)}
+              />
+              {guildIdValidation.error && (
+                <p
+                  id="discord-server-id-error"
+                  role="alert"
+                  className="text-sm text-destructive"
+                >
+                  {guildIdValidation.error}
+                </p>
+              )}
+            </div>
+
+            {installUrl && (
+              <div className="rounded-lg border border-border bg-muted/40 p-4 space-y-2 text-sm">
+                <p className="font-medium">Install bot in this server</p>
+                <p className="text-muted-foreground">
+                  Add <strong>{agentName}</strong> to your Discord server with
+                  the exact least-privilege permissions Paperclip needs before
+                  clicking <strong>Connect bot</strong>.
+                </p>
+                <div className="pt-1">
+                  <Button asChild variant="outline" size="sm">
+                    <a
+                      href={installUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      Install bot in this server
+                      <ExternalLink className="size-3.5" />
+                    </a>
+                  </Button>
+                </div>
+              </div>
+            )}
+          </div>
+        </CollapsibleContent>
+      </Collapsible>
 
       <SetupWizardFooter disabled={submitting} onSaveExit={onSaveExit}>
         <Button

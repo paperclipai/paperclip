@@ -55,6 +55,7 @@ export function DiscordSetup() {
   const [viewedStep, setViewedStep] = useState<number | null>(null);
   const [identityReady, setIdentityReady] = useState(false);
   const [channelsVisited, setChannelsVisited] = useState(false);
+  const [agentSetupActive, setAgentSetupActive] = useState(false);
 
   useEffect(() => {
     setBreadcrumbs([
@@ -69,9 +70,11 @@ export function DiscordSetup() {
     queryFn: () => agentsApi.list(selectedCompanyId!),
     enabled: Boolean(selectedCompanyId),
   });
+  const activeEndpointId = resumeEndpointId || endpoint?.id || "";
   const resumeQuery = useQuery(
-    chatEndpointSetupResumeQuery(resumeEndpointId, {
-      enabled: Boolean(resumeEndpointId),
+    chatEndpointSetupResumeQuery(activeEndpointId, {
+      enabled: Boolean(resumeEndpointId || (agentSetupActive && endpoint?.id)),
+      pollUntilProviderConfigured: agentSetupActive,
     }),
   );
   const resumeView = useQueryView(resumeQuery);
@@ -392,6 +395,7 @@ export function DiscordSetup() {
           guildId={guildId}
           setupError={setupError}
           submitting={setupAction.isPending}
+          onAgentProgressActiveChange={setAgentSetupActive}
           onApplicationIdChange={setApplicationId}
           onBotTokenChange={setBotToken}
           onGuildIdChange={setGuildId}

@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AGENT_SETUP_PROGRESS_LIMITS } from "@paperclipai/shared";
 import type {
+  AgentSetupDiscordBotResult,
   AgentSetupOAuthClientResult,
   AgentSetupProgress,
   AgentSetupProgressHandoff,
@@ -32,6 +33,7 @@ export interface AgentSetupProgressClient {
   create(companyId: string, input: CreateAgentSetupProgress): Promise<AgentSetupProgressHandoff>;
   get(id: string): Promise<AgentSetupProgress>;
   getOAuthClient?(id: string): Promise<AgentSetupOAuthClientResult>;
+  getDiscordBot?(id: string): Promise<AgentSetupDiscordBotResult>;
 }
 
 export const agentSetupProgressApiClient: AgentSetupProgressClient = agentSetupProgressApi;
