@@ -11,8 +11,9 @@ import {
   useMinichat,
 } from "@/context/MinichatContext";
 import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
+import { ThemeProvider } from "@/context/ThemeContext";
 import { saveExperimentalMinichat } from "@/lib/experimental-minichat";
-import { orderMinichatAgents } from "./MinichatHost";
+import { minichatMessages, orderMinichatAgents } from "./MinichatHost";
 import { MinichatWindow } from "./MinichatWindow";
 import { SentFromContextBadge } from "./SentFromContextBadge";
 import { toMinichatPageContextPayload, type MinichatPageContext } from "./types";
@@ -236,6 +237,26 @@ describe("MinichatProvider and SentFromContextBadge", () => {
       });
     }
     expect(sortCalls).toBe(1);
+  });
+
+  it("shows the same session divider in minichat even when the original question is outside the window", () => {
+    const message = (id: string, body: string, time: number) => ({
+      id, body, issueId: "issue", companyId: "company", authorType: "user" as const, authorUserId: "user",
+      authorAgentId: null, presentation: null, metadata: null, createdAt: new Date(time), updatedAt: new Date(time),
+    });
+    const messages = minichatMessages([
+      message("pending", "/new", 6),
+      { ...message("reply", "Earlier result", 4), authorType: "agent", authorAgentId: "agent", authorUserId: null },
+      message("after", "New request", 3),
+      { ...message("reset", "/new", 2), conversationSessionGeneration: 1, conversationSessionStartedAt: new Date(5) },
+    ]);
+    root = createRoot(container);
+    act(() => root!.render(<ThemeProvider><MinichatWindow open minimized={false} agents={[{ id: "agent", name: "Leo" } as Agent]}
+      activeAgentId="agent" onSelectAgent={vi.fn()} context={SAMPLE_RECORD_CONTEXT} messages={messages}
+      onSendMessage={vi.fn()} onMinimizeChange={vi.fn()} onClose={vi.fn()} reducedMotion /></ThemeProvider>));
+    const text = container.querySelector('[data-testid="minichat-thread"]')?.textContent;
+    expect(text).toMatch(/Earlier result.*New session.*New request.*\/new/s);
+    expect(text?.match(/\/new/g)).toHaveLength(1);
   });
 
   it("renders MinichatWindow without a composer context chip, prevents horizontal scroll, and hides/disables dragging on mobile", () => {

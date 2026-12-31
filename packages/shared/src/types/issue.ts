@@ -1222,6 +1222,7 @@ export interface IssueComment {
    */
   referencedAttachments?: IssueCommentReferencedAttachment[];
   conversationSessionGeneration?: number | null;
+  conversationSessionStartedAt?: Date | null;
   id: string;
   companyId: string;
   issueId: string;

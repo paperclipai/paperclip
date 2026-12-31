@@ -246,6 +246,36 @@ it("opens the agent's chat from a task and settings from the direct chat", () =>
   expect(link()).toBe("/agents/agent-id/overview");
 });
 
+it("keeps a late corrected reply before a queued session divider with and without live run anchors", () => {
+  const at = (second: number) => new Date(2026, 0, 1, 10, 0, second);
+  const input = (id: string, body: string, second: number) => ({
+    id, body, companyId: "company", issueId: "chat", authorType: "user" as const,
+    authorAgentId: null, authorUserId: "board", presentation: null, metadata: null,
+    createdAt: at(second), updatedAt: at(second),
+  });
+  const response = (id: string, body: string, second: number) => ({
+    ...input(id, body, second), authorType: "agent" as const, authorAgentId: "agent", authorUserId: null,
+    createdByRunId: id, replyToCommentId: "question",
+  });
+  const question = input("question", "First request", 1);
+  const correction = input("correction", "Use cedar", 2);
+  const reset = { ...input("reset", "/new", 3), conversationSessionGeneration: 1, conversationSessionStartedAt: at(7) };
+  const next = input("later", "Second request", 4);
+  const prior = response("old", "Cedar result", 6);
+  const current = response("current", "Cobalt result", 9);
+  const show = (comments: ComponentProps<typeof TaskChatThread>["comments"]) =>
+    render(<TaskChatThread conversationMode comments={comments} onAdd={async () => {}} />);
+  show([{ ...question, conversationAnchorAt: at(5) }, correction, input("reset", "/new", 3), next]);
+  expect(container.textContent).toMatch(/First request.*Use cedar.*\/new.*Second request/s);
+  expect(container.textContent).not.toContain("New session");
+  show([{ ...question, conversationAnchorAt: at(5) }, correction, { ...reset, conversationAnchorAt: at(7) }, next, prior]);
+  expect(container.textContent).toMatch(/First request.*Use cedar.*Cedar result.*New session.*Second request/s);
+  show([question, correction, reset, next, current]);
+  expect(container.textContent).toMatch(/New session.*Second request.*Cobalt result/s);
+  show([question, correction, reset, next, prior, current]);
+  expect(container.textContent).toMatch(/First request.*Use cedar.*Cedar result.*New session.*Second request.*Cobalt result/s);
+});
+
 describe.each(["legacy", "native"] as const)("historical %s system status", (runtimeMode) => {
   const run = (id: string, status: string, minute: number) => ({
     runId: id, status, runtimeMode, agentId: "agent", agentName: "Assistant",

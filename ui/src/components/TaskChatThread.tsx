@@ -90,6 +90,7 @@ import {
 } from "@/components/task-chat/TaskChatTurnStatusIsland";
 import { runBeforeUndo, transcriptBeforeUndo } from "@/lib/undo-message";
 import { commentsToTaskChatItems, groupFastReplies, replyCopyText } from "@/components/task-chat/task-chat-adapter";
+import { chatCommentPositions } from "@/lib/chat-session-order";
 import {
   taskChatStatusRelevance,
   withoutHistoricalRunStatus,
@@ -1745,9 +1746,6 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     }[] = [];
     // commentsToTaskChatItems skips deleted comments — mirror its filter so the
     // two lists stay index-aligned.
-    const FAST_RESPONSE_ORDER_OFFSET = 0.0005;
-    const commentOrderKey = (sequence?: number) =>
-      1 + Math.min(sequence ?? 0, 999) / 1000;
     const deletedCommentIds = new Set(
       projectedComments
         .filter((comment) => Boolean(comment.deletedAt))
@@ -1756,20 +1754,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     const visibleComments = projectedComments.filter(
       (comment) => !comment.deletedAt,
     );
-    const sourceAnchorByCommentId = new Map<
-      string,
-      { ms: number; order: number }
-    >();
-    for (const comment of visibleComments) {
-      if (comment.origin === "fast_response" || queuedCommentIds.has(comment.id))
-        continue;
-      sourceAnchorByCommentId.set(comment.id, {
-        ms: comment.conversationAnchorAt
-          ? toMs(comment.conversationAnchorAt)
-          : toMs(comment.createdAt),
-        order: commentOrderKey(comment.conversationAnchorSequence),
-      });
-    }
+    const positions = chatCommentPositions(visibleComments.filter(comment => !queuedCommentIds.has(comment.id)), !!conversationMode);
     visibleComments.forEach((comment, index) => {
       if (queuedCommentIds.has(comment.id)) return;
       if (
@@ -1796,22 +1781,8 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
         return;
       const item = commentItems[index];
       if (!item) return;
-      const sourceAnchor =
-        comment.origin === "fast_response" && comment.fastResponseSourceCommentId
-          ? sourceAnchorByCommentId.get(comment.fastResponseSourceCommentId)
-          : undefined;
       entries.push({
-        // A fast-response receipt always renders immediately after its source
-        // comment, even when the source comment's causal anchor moved to
-        // run.startedAt after the receipt landed.
-        ms: sourceAnchor
-          ? sourceAnchor.ms
-          : comment.conversationAnchorAt
-            ? toMs(comment.conversationAnchorAt)
-            : toMs(comment.createdAt),
-        order: sourceAnchor
-          ? sourceAnchor.order + FAST_RESPONSE_ORDER_OFFSET
-          : commentOrderKey(comment.conversationAnchorSequence),
+        ...positions.get(comment.id)!,
         id: item.id,
         item,
       });
@@ -2010,6 +1981,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     comments,
     projectedComments,
     commentItems,
+    conversationMode,
     interactions,
     documents,
     props.creationActivity,

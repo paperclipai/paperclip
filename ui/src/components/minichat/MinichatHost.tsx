@@ -11,6 +11,7 @@ import {
   useOptionalMinichat,
 } from "@/context/MinichatContext";
 import { companyAgentsQuery } from "@/lib/company-agents-query";
+import { chatCommentPositions, isConversationSessionStartComment } from "@/lib/chat-session-order";
 import { queryKeys } from "@/lib/queryKeys";
 import {
   recordAgentChatVisit,
@@ -39,12 +40,24 @@ function commentToMinichatMessage(comment: IssueComment): MinichatMessage | null
   if (comment.authorType === "system") return null;
   return {
     id: comment.id,
+    sessionStart: isConversationSessionStartComment(comment),
     author: isUser ? "user" : "agent",
     agentId: comment.authorAgentId ?? undefined,
     body: comment.body,
     timestamp: formatShortTime(comment.createdAt),
     pageContext: comment.metadata?.pageContext ?? null,
   };
+}
+
+export function minichatMessages(comments: IssueComment[]): MinichatMessage[] {
+  const visible = comments.filter(comment => !comment.deletedAt);
+  const positions = chatCommentPositions(visible, true);
+  visible.sort((a, b) => {
+    const left = positions.get(a.id)!;
+    const right = positions.get(b.id)!;
+    return left.ms - right.ms || left.order - right.order || a.id.localeCompare(b.id);
+  });
+  return visible.flatMap(comment => commentToMinichatMessage(comment) ?? []);
 }
 
 function createClientRequestId(): string {
@@ -185,14 +198,7 @@ export function MinichatHost() {
 
   const serverMessages = useMemo(() => {
     const raw = Array.isArray(commentsQuery.data) ? commentsQuery.data : [];
-    // `order: "desc"` returns newest first; reverse to chronological (oldest -> newest) for display.
-    const chronological = [...raw].reverse();
-    const mapped: MinichatMessage[] = [];
-    for (const comment of chronological) {
-      const msg = commentToMinichatMessage(comment);
-      if (msg) mapped.push(msg);
-    }
-    return mapped;
+    return minichatMessages(raw);
   }, [commentsQuery.data]);
 
   const messages = useMemo(() => {
