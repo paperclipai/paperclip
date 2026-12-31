@@ -469,6 +469,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
       items={pinnedAgentGridItems}
       availableAgents={unpinnedGridAgents}
       canPin={pinnedNavigation.canPin}
+      canPinMore={pinnedNavigation.canPinAgent}
       touchMode={isTouchOrMobile}
       editMode={editMode}
       onPin={pinnedNavigation.toggle}

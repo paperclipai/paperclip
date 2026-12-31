@@ -1,6 +1,13 @@
 import { useCallback, useMemo, useState } from "react";
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
-import { isSidebarPinKeyForCompany, type SidebarPinnedNavigationPreference } from "@paperclipai/shared";
+import {
+  SIDEBAR_PINNED_AGENTS_MAX,
+  capAgentChatPins,
+  countAgentChatPins,
+  isAgentChatPinKey,
+  isSidebarPinKeyForCompany,
+  type SidebarPinnedNavigationPreference,
+} from "@paperclipai/shared";
 import { sidebarPreferencesApi } from "@/api/sidebarPreferences";
 import { useQueryView } from "@/components/QueryView";
 import { queryKeys } from "@/lib/queryKeys";
@@ -32,8 +39,8 @@ export function readLegacyPinnedNavigation(companyId: string, userId: string): s
   try {
     const entries: unknown = JSON.parse(raw);
     if (!Array.isArray(entries)) return null;
-    return [...new Set(entries.filter((entry): entry is string =>
-      typeof entry === "string" && isSidebarPinKeyForCompany(entry, companyId)))];
+    return capAgentChatPins([...new Set(entries.filter((entry): entry is string =>
+      typeof entry === "string" && isSidebarPinKeyForCompany(entry, companyId)))]);
   } catch { return null; }
 }
 
@@ -168,6 +175,8 @@ export function usePinnedNavigation(companyId: string | null | undefined, userId
   const pins = enabled ? pinsOf(query.data) : NO_PINS;
   const keys = useMemo(() => new Set(pins), [pins]);
   const canPin = enabled && query.data !== undefined;
+  const pinnedAgentCount = useMemo(() => countAgentChatPins(pins), [pins]);
+  const canPinAgent = canPin && pinnedAgentCount < SIDEBAR_PINNED_AGENTS_MAX;
 
   const save = useCallback((next: string[]) => {
     // A read already in flight would replace this change with the old list.
@@ -189,7 +198,14 @@ export function usePinnedNavigation(companyId: string | null | undefined, userId
     if (!enabled) return;
     const list = current();
     if (!list) return;
-    save(list.includes(to) ? list.filter(entry => entry !== to) : [...list, to]);
+    if (list.includes(to)) {
+      save(list.filter(entry => entry !== to));
+      return;
+    }
+    if (isAgentChatPinKey(to) && countAgentChatPins(list) >= SIDEBAR_PINNED_AGENTS_MAX) {
+      return;
+    }
+    save([...list, to]);
   }, [current, enabled, save]);
 
   const reorder = useCallback((visibleOrder: string[]) => {
@@ -219,6 +235,8 @@ export function usePinnedNavigation(companyId: string | null | undefined, userId
     toggle,
     reorder,
     canPin,
+    canPinAgent,
+    pinnedAgentCount,
     error: saveError ?? readError,
     /** Reads the pins again (and retries saving this browser's pins). Null when there is nothing to retry. */
     retry: saveError === null && readError !== null ? view.retry : null,

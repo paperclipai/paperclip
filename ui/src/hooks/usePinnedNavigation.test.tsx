@@ -317,4 +317,69 @@ describe("usePinnedNavigation", () => {
       await view.unmount();
     }
   });
+
+  it("enforces a 9-agent pin limit while still allowing unpinning and non-agent pins", async () => {
+    const nineAgents = Array.from({ length: 9 }, (_, i) => `agent-chat:${COMPANY}:agent-${i}`);
+    const tenthAgent = `agent-chat:${COMPANY}:agent-9`;
+    let serverPins = nineAgents;
+    api.getPinnedNavigation.mockImplementation(async () => ({
+      pins: serverPins,
+      updatedAt: new Date(1_000),
+    }));
+    api.updatePinnedNavigation.mockImplementation(async (_companyId, body) => {
+      serverPins = body.pins;
+      return {
+        pins: body.pins,
+        updatedAt: new Date(2_000),
+      };
+    });
+    const view = mount(client);
+    try {
+      await view.render();
+      await flush();
+
+      expect(view.ref.current!.canPinAgent).toBe(false);
+
+      // Attempting to pin a 10th agent is blocked.
+      await act(async () => view.ref.current!.toggle(tenthAgent));
+      await flush();
+      expect(api.updatePinnedNavigation).not.toHaveBeenCalled();
+      expect(view.ref.current!.pins).toEqual(nineAgents);
+
+      // Pinning a non-agent destination still works at 9 pinned agents.
+      await act(async () => view.ref.current!.toggle("/skills"));
+      await flush();
+      expect(api.updatePinnedNavigation).toHaveBeenCalledWith(COMPANY, { pins: [...nineAgents, "/skills"] });
+
+      // Unpinning one of the 9 agents works and re-enables pinning agents.
+      await act(async () => view.ref.current!.toggle(nineAgents[0]!));
+      await flush();
+      expect(view.ref.current!.canPinAgent).toBe(true);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("caps legacy localStorage agent pins at 9 during migration while preserving non-agent pins", async () => {
+    const elevenAgents = Array.from({ length: 11 }, (_, i) => `agent-chat:${COMPANY}:agent-${i}`);
+    api.getPinnedNavigation.mockResolvedValue({ pins: null, updatedAt: null });
+    api.updatePinnedNavigation.mockImplementation(async (_companyId, body) => ({
+      pins: body.pins,
+      updatedAt: new Date(2_000),
+    }));
+    localStorage.setItem(
+      legacyPinnedNavigationStorageKey(USER),
+      JSON.stringify(["/apps", ...elevenAgents, "/skills"]),
+    );
+    const view = mount(client);
+    try {
+      await view.render();
+      await flush();
+      expect(api.updatePinnedNavigation).toHaveBeenCalledWith(COMPANY, {
+        pins: ["/apps", ...elevenAgents.slice(0, 9), "/skills"],
+      });
+    } finally {
+      await view.unmount();
+    }
+  });
 });

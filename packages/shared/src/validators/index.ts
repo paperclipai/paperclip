@@ -148,8 +148,12 @@ export {
   upsertSidebarPinnedNavigationSchema,
   type UpsertSidebarPinnedNavigation,
   isSidebarPinKeyForCompany,
+  isAgentChatPinKey,
+  countAgentChatPins,
+  capAgentChatPins,
   SIDEBAR_PIN_KEY_MAX_LENGTH,
   SIDEBAR_PINS_MAX,
+  SIDEBAR_PINNED_AGENTS_MAX,
 } from "./sidebar-preferences.js";
 export {
   importRecentTasksSchema,

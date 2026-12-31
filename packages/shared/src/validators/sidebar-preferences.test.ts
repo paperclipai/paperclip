@@ -22,4 +22,25 @@ describe("sidebar pin keys", () => {
     expect(upsertSidebarPinnedNavigationSchema.safeParse({ pins: ["x".repeat(513)] }).success).toBe(false);
     expect(upsertSidebarPinnedNavigationSchema.safeParse({ pins: Array.from({ length: 1001 }, (_, i) => `/p${i}`) }).success).toBe(false);
   });
+
+  it("enforces at most 9 pinned agent chats while allowing additional non-agent pins", () => {
+    const nineAgents = Array.from({ length: 9 }, (_, i) => `agent-chat:company-1:agent-${i}`);
+    const tenAgents = Array.from({ length: 10 }, (_, i) => `agent-chat:company-1:agent-${i}`);
+
+    expect(
+      upsertSidebarPinnedNavigationSchema.safeParse({
+        pins: [...nineAgents, "/apps", "task:company-1:task-1", "project:company-1:project-1"],
+      }).success,
+    ).toBe(true);
+    expect(
+      upsertSidebarPinnedNavigationSchema.safeParse({
+        pins: tenAgents,
+      }).success,
+    ).toBe(false);
+    expect(
+      upsertSidebarPinnedNavigationSchema.safeParse({
+        pins: [...nineAgents, nineAgents[0]!],
+      }).success,
+    ).toBe(true);
+  });
 });

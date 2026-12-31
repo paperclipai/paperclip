@@ -4,7 +4,11 @@ import {
   companyUserSidebarPreferences,
   userSidebarPreferences,
 } from "@paperclipai/db";
-import type { SidebarOrderPreference, SidebarPinnedNavigationPreference } from "@paperclipai/shared";
+import {
+  capAgentChatPins,
+  type SidebarOrderPreference,
+  type SidebarPinnedNavigationPreference,
+} from "@paperclipai/shared";
 
 function normalizeOrderedIds(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
@@ -30,7 +34,7 @@ function toPreference(orderedIds: unknown, updatedAt: Date | null): SidebarOrder
 
 function toPinnedNavigation(pins: unknown, updatedAt: Date | null): SidebarPinnedNavigationPreference {
   return {
-    pins: pins === null || pins === undefined ? null : normalizeOrderedIds(pins),
+    pins: pins === null || pins === undefined ? null : capAgentChatPins(normalizeOrderedIds(pins)),
     updatedAt,
   };
 }

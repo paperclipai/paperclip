@@ -15,6 +15,37 @@ export type UpsertSidebarOrderPreference = z.infer<typeof upsertSidebarOrderPref
 
 export const SIDEBAR_PIN_KEY_MAX_LENGTH = 512;
 export const SIDEBAR_PINS_MAX = 1000;
+export const SIDEBAR_PINNED_AGENTS_MAX = 9;
+
+export function isAgentChatPinKey(key: string): boolean {
+  return /^agent-chat:[^:]+:.+$/.test(key);
+}
+
+export function countAgentChatPins(pins: readonly string[]): number {
+  const seen = new Set<string>();
+  for (const pin of pins) {
+    if (isAgentChatPinKey(pin)) seen.add(pin);
+  }
+  return seen.size;
+}
+
+export function capAgentChatPins(
+  pins: readonly string[],
+  max: number = SIDEBAR_PINNED_AGENTS_MAX,
+): string[] {
+  const result: string[] = [];
+  const seenAgentPins = new Set<string>();
+  for (const pin of pins) {
+    if (!isAgentChatPinKey(pin)) {
+      result.push(pin);
+      continue;
+    }
+    if (seenAgentPins.has(pin) || seenAgentPins.size >= max) continue;
+    seenAgentPins.add(pin);
+    result.push(pin);
+  }
+  return result;
+}
 
 const sidebarPinKeySchema = z.string().trim().min(1).max(SIDEBAR_PIN_KEY_MAX_LENGTH);
 
@@ -24,7 +55,13 @@ export const sidebarPinnedNavigationPreferenceSchema = z.object({
 });
 
 export const upsertSidebarPinnedNavigationSchema = z.object({
-  pins: z.array(sidebarPinKeySchema).max(SIDEBAR_PINS_MAX),
+  pins: z
+    .array(sidebarPinKeySchema)
+    .max(SIDEBAR_PINS_MAX)
+    .refine(
+      (pins) => countAgentChatPins(pins) <= SIDEBAR_PINNED_AGENTS_MAX,
+      { message: `Cannot pin more than ${SIDEBAR_PINNED_AGENTS_MAX} agents` },
+    ),
 });
 
 export type UpsertSidebarPinnedNavigation = z.infer<typeof upsertSidebarPinnedNavigationSchema>;

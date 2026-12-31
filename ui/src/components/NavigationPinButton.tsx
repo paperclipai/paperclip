@@ -1,8 +1,11 @@
 import { Pin, PinOff } from "lucide-react";
+import { SIDEBAR_PINNED_AGENTS_MAX, isAgentChatPinKey } from "@paperclipai/shared";
 import { cn } from "@/lib/utils";
 import type { usePinnedNavigation } from "@/hooks/usePinnedNavigation";
 
-export type PinControls = Pick<ReturnType<typeof usePinnedNavigation>, "keys" | "canPin" | "toggle">;
+export type PinControls = Pick<ReturnType<typeof usePinnedNavigation>, "keys" | "canPin" | "toggle"> & {
+  canPinAgent?: boolean;
+};
 
 interface NavigationPinButtonProps {
   pinKey: string;
@@ -13,6 +16,7 @@ interface NavigationPinButtonProps {
 
 export function NavigationPinButton({ pinKey, label, pins, className }: NavigationPinButtonProps) {
   const pinned = pins.keys.has(pinKey);
+  const atAgentLimit = !pinned && isAgentChatPinKey(pinKey) && pins.canPinAgent === false;
   const Icon = pinned ? PinOff : Pin;
   const action = `${pinned ? "Unpin" : "Pin"} ${label}`;
 
@@ -20,16 +24,16 @@ export function NavigationPinButton({ pinKey, label, pins, className }: Navigati
     <button
       type="button"
       aria-label={action}
-      title={`${action} ${pinned ? "from" : "to"} sidebar`}
+      title={atAgentLimit ? `You can pin up to ${SIDEBAR_PINNED_AGENTS_MAX} agents` : `${action} ${pinned ? "from" : "to"} sidebar`}
       aria-pressed={pinned}
-      disabled={!pins.canPin}
+      disabled={!pins.canPin || atAgentLimit}
       onClick={(event) => {
         event.preventDefault();
         event.stopPropagation();
-        pins.toggle(pinKey);
+        if (!atAgentLimit) pins.toggle(pinKey);
       }}
       className={cn(
-        "flex items-center justify-center rounded-md outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring",
+        "flex items-center justify-center rounded-md outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40 disabled:pointer-events-none",
         pinned ? "text-foreground" : "text-muted-foreground",
         className,
       )}
