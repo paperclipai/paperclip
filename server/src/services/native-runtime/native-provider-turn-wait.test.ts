@@ -115,6 +115,26 @@ describe.skipIf(!support.supported)("native provider-turn wait control-plane hoo
     expect(await nativeProviderTurnWaitStartedAt(db, f)).toBeNull();
   });
 
+  it("restores the wait clock from the latest workflow report after the awaited terminal", async () => {
+    const f = await seed();
+    const report = (workflow: boolean) => appendHeartbeatRunEvent(db, {
+      companyId: f.companyId, runId: f.runId, agentId: f.agentId, eventType: "delegation.updated", stream: "system", level: "info",
+      message: "delegation updated", payload: { prpEvent: { eventType: "delegation.updated",
+        payload: { schema: "paperclip.delegation.v1", ...(workflow ? { workflow: { name: "review" } } : {}) } } } });
+    const pause = () => new Promise(resolve => setTimeout(resolve, 20));
+    await report(true);
+    await pause();
+    await prpTerminal(f, true);
+    const terminal = await nativeProviderTurnWaitStartedAt(db, f);
+    await pause();
+    await report(false);
+    expect(await nativeProviderTurnWaitStartedAt(db, f)).toBe(terminal);
+    await report(true);
+    expect(await nativeProviderTurnWaitStartedAt(db, f)).toBeGreaterThan(terminal!);
+    await prpTurnStarted(f);
+    expect(await nativeProviderTurnWaitStartedAt(db, f)).toBeNull();
+  });
+
   it("counts only a person's queued comment made during this run", async () => {
     const f = await seed(new Date(Date.now() - 60_000));
     await comment(f, "user", true, new Date(Date.now() - 120_000));

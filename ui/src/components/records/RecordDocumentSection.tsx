@@ -23,10 +23,10 @@ import { recordsApi } from "@/api/records";
 import { DocumentDiffModal } from "@/components/DocumentDiffModal";
 import { MarkdownBody } from "@/components/MarkdownBody";
 import {
-  LazyMarkdownEditor as MarkdownEditor,
-  type MarkdownEditorRef,
-  type MentionOption,
-} from "@/components/LazyMarkdownEditor";
+  LazyDocumentEditor,
+  type DocumentEditorRef,
+} from "@/components/document-editor/LazyDocumentEditor";
+import type { MentionOption } from "@/components/LazyMarkdownEditor";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -38,6 +38,7 @@ import {
   withArtifactThumbnailSize,
 } from "@/components/artifacts/thumbnail-url";
 import { useResolvedTheme } from "@/context/ThemeContext";
+import { useDocumentLinks } from "@/hooks/useDocumentLinks";
 import { queryKeys } from "@/lib/queryKeys";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn, relativeTime } from "@/lib/utils";
@@ -51,9 +52,6 @@ import {
   resolveRelativeRecordImage,
   type RecordMarkdownImageCandidate,
 } from "./record-markdown-images";
-
-const RECORD_DOCUMENT_CONTENT_CLASS =
-  "paperclip-edit-in-place-content min-h-(--sz-220px) text-sm leading-7";
 
 export interface RecordDocumentDiffRequest {
   leftRevisionNumber?: number | null;
@@ -480,12 +478,13 @@ export function RecordDocumentSection({
 }: RecordDocumentSectionProps) {
   const theme = useResolvedTheme();
   const savedBody = document?.body ?? body ?? "";
+  const { openHref, resolveHref } = useDocumentLinks();
   const [editing, setEditing] = useState(false);
   const [draftBody, setDraftBody] = useState(savedBody);
   const [uploadingInline, setUploadingInline] = useState(false);
   const [previewAttachment, setPreviewAttachment] =
     useState<RecordHydratedAttachment | null>(null);
-  const editorRef = useRef<MarkdownEditorRef>(null);
+  const editorRef = useRef<DocumentEditorRef>(null);
   const attachInputRef = useRef<HTMLInputElement | null>(null);
 
   const activeRecordIdRef = useRef(recordId);
@@ -673,7 +672,7 @@ export function RecordDocumentSection({
         aria-label="Record notes editor"
         className="space-y-3"
         onKeyDown={(event) => {
-          if (event.key === "Escape" && draftBody === savedBody) {
+          if (event.key === "Escape" && !event.defaultPrevented && draftBody === savedBody) {
             event.preventDefault();
             handleCancel();
           }
@@ -689,15 +688,16 @@ export function RecordDocumentSection({
         />
 
         <div className="rounded-md px-1.5 py-1">
-          <MarkdownEditor
+          <LazyDocumentEditor
             ref={editorRef}
             value={draftBody}
             onChange={setDraftBody}
-            ariaLabel="Record document Markdown body"
-            placeholder="Write notes, or drop images, videos, and files…"
-            bordered={false}
-            className="bg-transparent"
-            contentClassName={RECORD_DOCUMENT_CONTENT_CLASS}
+            ariaLabel="Record notes"
+            placeholder="Write notes, type / for commands, or drop files…"
+            companyId={companyId}
+            openHref={openHref}
+            resolveHref={resolveHref}
+            resolveMediaSource={(source) => resolveRecordMarkdownImageSrc(source) ?? source}
             mentions={mentions}
             imageUploadHandler={
               onUploadInlineAttachment

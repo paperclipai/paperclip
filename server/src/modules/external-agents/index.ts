@@ -3,6 +3,9 @@ import type { Db } from "@paperclipai/db";
 import { dotPrincipalControlBodyParser, dotPrincipalControlRoutes, isDotPrincipalControlPost } from "./cloud-principal-http.js";
 
 export { museExternalAgents, withMuseQuestionGuidance } from "./muse.js";
+export {
+  requestMusePickup, musePickupEligibility, authorizeSelectedClaim, selectedRunMatchesAgent, type SelectedQueuedRun,
+} from "./muse-foreground.js";
 export { museOfferHeldSql } from "./muse-offer-delivery.js";
 export { expiredPickupProvider, unacceptedExpirySql } from "./pickup-expiry.js";
 export {
@@ -11,6 +14,7 @@ export {
 } from "./muse-dispatch.js";
 export {
   withExternalAdmissionGuard,
+  fenceCancelledDuetRun,
   withExternalExecutionAdmission,
   assertNoExternalOverlap,
   externalOverlapSubqueriesSql,

@@ -4,12 +4,15 @@ import { agents, issues, projects, routineTriggers, routines } from "@paperclipa
 import {
   formatRoutineTemplateCadence,
   renderRoutineTemplateInstructions,
+  routineTemplateScheduleToCron,
   validateRoutineTemplateSchedule,
 } from "../vendor/routines-catalog/index.js";
 import {
   ROUTINE_ORIGIN_KIND_CATALOG_TEMPLATE,
   acceptRoutineTemplateOfferSchema,
+  createRoutineSchema,
   createRoutineTemplateOfferSchema,
+  createRoutineTriggerSchema,
   declineRoutineTemplateOfferSchema,
   type AcceptRoutineTemplateOfferInput,
   type CreateRoutineTemplateOfferInput,
@@ -20,7 +23,7 @@ import {
   type RecommendRoutineTemplatePayload,
 } from "@paperclipai/shared";
 import type { Request } from "express";
-import { conflict, notFound, unprocessable } from "../errors.js";
+import { HttpError, conflict, notFound, unprocessable } from "../errors.js";
 import { authorizationService } from "./authorization.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { issueThreadInteractionService } from "./issue-thread-interactions.js";
@@ -464,15 +467,94 @@ export function routineTemplateOfferService(
             startPaused: overrides.startPaused ?? false,
           };
 
-          const installed = await txTemplates.installTemplate(
-            issue.companyId,
-            payload.templateKey,
-            installInput,
-            {
+          let installed: InstallRoutineTemplateResult;
+          try {
+            installed = await txTemplates.installTemplate(
+              issue.companyId,
+              payload.templateKey,
+              installInput,
+              {
+                userId: actor.userId,
+                runId: actor.runId ?? null,
+              },
+            );
+          } catch (error) {
+            if (
+              !(error instanceof HttpError) ||
+              error.status !== 404 ||
+              error.message !== "Routine template not found"
+            ) {
+              throw error;
+            }
+            const fallbackSchedule = installInput.schedule ?? payload.schedule;
+            const scheduleErrors = validateRoutineTemplateSchedule(fallbackSchedule);
+            if (scheduleErrors.length > 0) {
+              throw unprocessable(scheduleErrors.join(" "), { code: "invalid_routine_template_schedule" });
+            }
+            const fallbackTimezone = await resolveTimeZone(installInput.timezone, actor.userId);
+            const fallbackCron = routineTemplateScheduleToCron(fallbackSchedule);
+            const fallbackCadenceLabel = formatRoutineTemplateCadence(fallbackSchedule);
+            const fallbackInstructions = (renderedCustomInstructions ?? payload.instructions).trim();
+            const startPaused = Boolean(installInput.startPaused);
+            const routineActor = {
               userId: actor.userId,
+              agentId: null,
               runId: actor.runId ?? null,
-            },
-          );
+            };
+            let createdRoutine: Awaited<ReturnType<typeof txRoutines.create>> | null = null;
+            let createdTrigger: Awaited<ReturnType<typeof txRoutines.createTrigger>>;
+            try {
+              createdRoutine = await txRoutines.create(
+                issue.companyId,
+                createRoutineSchema.parse({
+                  title: installInput.title ?? payload.recommendedTitle,
+                  description: fallbackInstructions,
+                  assigneeAgentId: installInput.assigneeAgentId ?? null,
+                  projectId: installInput.projectId ?? null,
+                  status: startPaused ? "paused" : "active",
+                }),
+                routineActor,
+                {
+                  origin: {
+                    kind: ROUTINE_ORIGIN_KIND_CATALOG_TEMPLATE,
+                    id: payload.templateKey,
+                    unique: false,
+                  },
+                },
+              );
+              createdTrigger = await txRoutines.createTrigger(
+                createdRoutine.id,
+                createRoutineTriggerSchema.parse({
+                  kind: "schedule",
+                  label: fallbackCadenceLabel,
+                  cronExpression: fallbackCron,
+                  timezone: fallbackTimezone,
+                  enabled: true,
+                }),
+                { ...routineActor, requester: null },
+              );
+            } catch (fallbackError) {
+              if (createdRoutine) {
+                await txRoutines
+                  .update(createdRoutine.id, { status: "archived" }, routineActor)
+                  .catch(() => {});
+              }
+              throw fallbackError;
+            }
+            installed = {
+              routine: {
+                id: createdRoutine.id,
+                title: createdRoutine.title,
+                status: createdRoutine.status,
+                originKind: createdRoutine.originKind ?? ROUTINE_ORIGIN_KIND_CATALOG_TEMPLATE,
+                originId: createdRoutine.originId ?? payload.templateKey,
+              },
+              triggerId: createdTrigger.trigger.id,
+              cadenceLabel: fallbackCadenceLabel,
+              timezone: fallbackTimezone,
+              startPaused: startPaused || createdRoutine.status === "paused",
+            };
+          }
 
           return {
             installed,

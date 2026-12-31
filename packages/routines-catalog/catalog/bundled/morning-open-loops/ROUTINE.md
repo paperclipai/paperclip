@@ -4,7 +4,8 @@ slug: morning-open-loops
 order: 1
 name: Morning open-loops briefing
 tagline: Scans your inbox, pending approvals, blocked work, and failed routines into a 45-second morning briefing.
-category: chief-of-staff
+category: management
+featured: true
 icon: sunrise
 recommendedRole: general
 tags:

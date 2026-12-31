@@ -417,6 +417,29 @@ Manually triggers a wakeup or heartbeat for the agent.
 - `paperclip_runner` agents require task scope (`issueId`, `taskId`, or `taskKey`). A taskless wake (including a payload containing only `commentId` or an empty body) does not create a run; it records a skipped wakeup receipt with reason `heartbeat.task_required`.
 - When a taskless wake is skipped for that reason, `POST /api/agents/{agentId}/wakeup` returns `202` with `{ status: "skipped", reason: "task_required", message, issueId: null, executionRunId: null, executionAgentId: null, executionAgentName: null }`. The legacy `POST /api/agents/{agentId}/heartbeat/invoke` endpoint returns `202` with `{ status: "skipped" }`.
 
+## Personal Muse pairing
+
+`GET /api/companies/{companyId}/agents/{agentId}/muse-binding` reads connection
+status. The standard POST to that path issues a single-use v10 setup prompt.
+Only a signed-in owner on a server explicitly configured for a
+[self-hosted v11 installation](../../doc/muse-personal-agent.md#self-hosted-board-installation)
+can use the optional fresh setup review. The board verifies the release and
+submits the current review with explicit confirmation. The response contains
+the private prompt. Do not persist it or retry automatically.
+
+## Offer a queued task to Muse
+
+```
+GET /api/companies/{companyId}/agents/{agentId}/muse-binding/pickup?issueId={issueId}&runId={runId}
+POST /api/companies/{companyId}/agents/{agentId}/muse-binding/pickup
+```
+
+Requires a signed-in board or tenant session for the company owner who connected Muse. Support sessions and API keys cannot use these routes. The owner needs configuration, wake and task access. This recovery option is limited to a verified v11 agent with overdue detector checks and one unclaimed assignment wake for the selected Todo.
+
+The GET returns `{ selection: null }` when the task is ineligible. Otherwise it returns `taskTitle`, `taskIdentifier` and a `selection` containing the task, run, binding, generation, revision and update timestamps. After explicit confirmation, POST the fields of that selection together with `confirm: true` in one object.
+
+A `submitted` receipt identifies the existing `runId`. Runner must still offer the task and Muse must accept separately. The same confirmed selection can retrieve the receipt while access remains valid. On a conflict or an interrupted response, check the original run before requesting another offer. This action cannot restore detector health or clear a Stop review.
+
 ## List Runs
 
 ```

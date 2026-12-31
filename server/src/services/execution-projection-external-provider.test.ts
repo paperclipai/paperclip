@@ -366,6 +366,8 @@ const now = new Date("2026-10-13T18:36:00Z");
     const recovering = await fixture("muse", { companyId });
     const offers = [held, claimed, accepted, recovering];
     const deadline = new Date(now.getTime() + 1_000);
+    await db.update(museAgentBindings).set({ receiverContactAt: new Date(now.getTime() - 341_000) })
+      .where(eq(museAgentBindings.companyId, companyId));
     await db.update(museRunnerAssignments).set({ acceptBy: deadline }).where(eq(museRunnerAssignments.companyId, companyId));
     await db.insert(museRunnerOperations).values([
       { companyId, assignmentId: held.assignmentId, requestId: randomUUID(), digest: "hold", command: { action: "offer.hold" }, status: "settled" },
@@ -430,7 +432,7 @@ const now = new Date("2026-10-13T18:36:00Z");
       const projections = await executionProjectionsForRuns(reader, companyId, [staleRun, foreignRun, ...unchanged], now);
       expect(museReceiverReads()).toHaveLength(1);
       expect(projections.get(staleRun)).toMatchObject({
-        phase: "queued", cause: "muse_receiver_wait", label: "No recent Muse detector check", canStop: true,
+        phase: "queued", cause: "muse_receiver_wait", label: "No recent Muse detector check", canStop: true, museDetectorOverdue: true,
       });
       expect(projections.has(foreignRun)).toBe(false);
       for (const id of unchanged) expect(projections.get(id)).toMatchObject({ phase: "queued", cause: null, canStop: true });
