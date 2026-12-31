@@ -3,6 +3,9 @@ import { resolveExternalTestDatabaseUrl } from "./external-test-database.js";
 import { grokRoutineService } from "../../services/grok-bot/routine.js";
 import { accessService } from "../../services/access.js";
 import { setTimeout as delay } from "node:timers/promises";
+import { issueRoutes } from "../../routes/issues.js";
+import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
+import { createStorageService } from "../../storage/service.js";
 import { issueService } from "../../services/issues.js";
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
@@ -13,7 +16,7 @@ import { fileURLToPath } from "node:url";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { and, eq } from "drizzle-orm";
+import { and, eq, ne } from "drizzle-orm";
 import express, { type Request } from "express";
 import request from "supertest";
 import { afterAll, aroundEach, beforeAll, expect, onTestFinished, vi } from "vitest";
@@ -223,6 +226,28 @@ export async function fixture(options: { cloudOrigin?: string; provider?: "opena
   return { db, company: company!, agent: agent!, userId, broker, principal, oauth, events, subscription, received, snapshot, tokens, client, tickDotEvents, verifications: () => verifications };
 }
 
+export function boardChat(f: Awaited<ReturnType<typeof fixture>>, issueId: string, source: "session" | "mcp_oauth" | "board_key" = "session") {
+  const app = express();
+  app.use(express.json());
+  app.use((req, _res, next) => {
+    req.actor = { type: "board", source, userId: f.userId, companyIds: [f.company.id] };
+    next();
+  });
+  app.use("/api", issueRoutes(f.db, createStorageService(createLocalDiskStorageProvider(root))));
+  app.use(errorHandler);
+  const path = `/api/issues/${issueId}`;
+  return {
+    send: (body: string, clientRequestId = randomUUID(), extra: Record<string, unknown> = {}) =>
+      request(app).post(`${path}/comments`).send({ body, clientRequestId, ...extra }).expect(201),
+    async edit(commentId: string, body: string) {
+      const queue = await request(app).get(`${path}/queued-comments`).expect(200);
+      await request(app).patch(`${path}/queued-comments/${commentId}`).send({
+        body, queueId: queue.body.queueId, revision: queue.body.revision,
+      }).expect(200);
+    },
+  };
+}
+
 export async function offeredWork(f: Awaited<ReturnType<typeof fixture>>, includeMailboxItem = true) {
   const { db } = f;
   const [run] = await db.insert(heartbeatRuns).values({ companyId: f.company.id, agentId: f.agent.id,
@@ -350,7 +375,7 @@ export async function receiveGrokOffer(f: Awaited<ReturnType<typeof fixture>>, a
   return { work, acknowledge };
 }
 
-type ExternalChatOrigin = "paperclip" | "grok" | "task" | "duet";
+type ExternalChatOrigin = "paperclip" | "after_reset" | "grok" | "task" | "duet";
 type GrokChatAssignmentOptions = {
   origin?: ExternalChatOrigin;
   acceptId?: ReturnType<typeof randomUUID>;
@@ -367,7 +392,8 @@ export function startGrokChatAssignment(
 }
 
 export function startExternalChatAssignment(
-  provider: "grok_bot" | "openai_dot" | "claude_duet", prompt: string,
+  provider: "grok_bot" | "openai_dot" | "claude_duet",
+  promptSource: string | ((state: Awaited<ReturnType<typeof fixture>>, app: express.Express) => Promise<string>),
   origin: ExternalChatOrigin = "paperclip", acceptId = randomUUID(),
   includeAssignment: boolean | "default" = false, accept = true, offerTimeoutMs = 25_000,
   install?: GrokChatAssignmentOptions["install"],
@@ -444,6 +470,7 @@ export function startExternalChatAssignment(
     const call = grokTestClient(fixtureState, app, resolveLocalRuntimeApiUrl());
     app.use(actorMiddleware(fixtureDb, { deploymentMode: "authenticated" }));
     app.use("/api", coordinationRoutes(fixtureDb, { heartbeat }));
+    const prompt = typeof promptSource === "string" ? promptSource : await promptSource(fixtureState, app);
     app.use(errorHandler);
     const previousSecret = process.env.PAPERCLIP_AGENT_JWT_SECRET;
     const fixtureSecret = randomBytes(32).toString("hex");
@@ -457,6 +484,7 @@ export function startExternalChatAssignment(
     let collected: number | undefined;
     let issueId: string;
     let wakeCommentId: string | undefined;
+    let resetRunId: string | undefined;
     if (origin === "grok" || origin === "duet") {
       const request = { prompt, requestId: randomUUID() };
       const intake = await call(`${prefix}_request_turn`, request);
@@ -485,7 +513,24 @@ export function startExternalChatAssignment(
         title: `Chat with ${providerName}`, assigneeAgentId: fixtureState.agent.id, conversationAgentId: fixtureState.agent.id,
         conversationUserId: fixtureState.userId, createdByUserId: fixtureState.userId, conversationState: "waiting", status: "in_review",
       });
+      if (origin === "after_reset") {
+        const command = provider === "claude_duet"
+          ? (await boardChat(fixtureState, chat.id).send("/new")).body
+          : await service.addComment(chat.id, "/new", { userId: fixtureState.userId }, { clientRequestId: randomUUID() });
+        if (provider !== "claude_duet") await deliverConversationComments(fixtureDb, chat, heartbeat.wakeup);
+        resetRunId = await vi.waitFor(async () => {
+          const [reset] = await fixtureDb.select({ id: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns).where(and(
+            eq(heartbeatRuns.companyId, chat.companyId), eq(heartbeatRuns.agentId, fixtureState.agent.id)));
+          expect(reset?.status).toBe("succeeded");
+          return reset!.id;
+        }, { timeout: 8_000 });
+        await heartbeat.waitForRunExecutionDrain(resetRunId, { timeoutMs: 8_000 });
+        expect(await service.getById(chat.id)).toMatchObject({
+          conversationSessionGeneration: 1, conversationBoundaryCommentId: command.id,
+        });
+      }
       const message = await service.addComment(chat.id, prompt, { userId: fixtureState.userId }, { clientRequestId: randomUUID() });
+      if (origin === "after_reset") expect(message.conversationSessionGeneration).toBeNull();
       shutdown.signal.throwIfAborted();
       await deliverConversationComments(fixtureDb, chat, heartbeat.wakeup);
       issueId = chat.id;
@@ -500,13 +545,15 @@ export function startExternalChatAssignment(
       const pickup = () => call("paperclip_duet_pick_up", { runId });
       collected = performance.now();
       await Promise.all([pickup(), pickup()]);
-      expect(await fixtureDb.select({ id: dotMailboxItems.id }).from(dotMailboxItems).where(and(
-        eq(dotMailboxItems.bindingId, fixtureState.snapshot.bindingId), eq(dotMailboxItems.kind, "pickup")))).toHaveLength(1);
+      const pickups = await fixtureDb.select({ source: dotMailboxItems.sourceEventId }).from(dotMailboxItems).where(and(
+        eq(dotMailboxItems.bindingId, fixtureState.snapshot.bindingId), eq(dotMailboxItems.kind, "pickup")));
+      expect(pickups.map(row => row.source)).toEqual([`duet-pickup:${runId}`]);
     }
     const assignment = await vi.waitFor(async () => {
       if (shutdown.signal.aborted) return null;
       const [run] = await fixtureDb.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode }).from(heartbeatRuns)
-        .where(and(eq(heartbeatRuns.companyId, fixtureState.company.id), eq(heartbeatRuns.agentId, fixtureState.agent.id)));
+        .where(and(eq(heartbeatRuns.companyId, fixtureState.company.id), eq(heartbeatRuns.agentId, fixtureState.agent.id),
+          resetRunId ? ne(heartbeatRuns.id, resetRunId) : undefined));
       if (run && ["failed", "cancelled", "timed_out"].includes(run.status)) {
         return new Error(`${providerName} chat startup failed with ${run.errorCode ?? run.status} (run ${run.id})`);
       }

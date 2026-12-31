@@ -14,7 +14,10 @@ import { describe, expect, it, vi } from "vitest";
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { ONBOARDING_FIRST_TASK_ORIGIN_KIND } from "@paperclipai/shared";
 import { __liveUpdatesTestUtils } from "./LiveUpdatesProvider";
+import { createConnectivityStore } from "../lib/connectivity";
 import { issueCommentInputFactsQueryKey, recentIssueActivityQueryKey } from "../lib/issue-chat-history-queries";
+import { createLiveInvalidationBatcher } from "../lib/live-invalidation-batcher";
+import { createAppQueryClient } from "../lib/query-client";
 import { issueListOlderPageKey, parseMineOlderPageKey, queryKeys } from "../lib/queryKeys";
 
 describe("LiveUpdatesProvider issue invalidation", () => {
@@ -378,14 +381,54 @@ describe("LiveUpdatesProvider issue invalidation", () => {
     expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.issues.comments("chat-1") });
     client.clear();
   });
-  it("fetches the open chat's saved comments when its conversation is updated, and not for other tasks", () => {
-    const client = new QueryClient();
+  function openChat(client: QueryClient) {
     client.setQueryData(queryKeys.auth.session, { user: { id: "user-1" } });
     client.setQueryData(queryKeys.companies.list("user-1"), { companies: [{ id: "company-1", issuePrefix: "PAP" }], unauthorized: false });
     client.setQueryData(queryKeys.agents.list("company-1"), [{ id: "agent-1", name: "Coder", urlKey: "coder" }]);
     const chat = { id: "chat-1", companyId: "company-1", identifier: "PAP-1", assigneeAgentId: "agent-1" };
     client.setQueryData(queryKeys.agentChats.detail("company-1", "user-1", "agent-1"), chat);
     client.setQueryData(queryKeys.issues.detail("chat-1"), chat);
+  }
+  it.each([true, false])("keeps a message sent from another tab after the queue clears (focused: %s)", async isForegrounded => {
+    const connectivity = createConnectivityStore({ browserOnline: true });
+    const client = createAppQueryClient({ connectivity }, { defaultOptions: { queries: { staleTime: 30_000 } } });
+    openChat(client);
+    const batcher = createLiveInvalidationBatcher(client, "company-1");
+    const previous = [{ id: "first" }, { id: "reply" }];
+    const question = { id: "question", body: "Full saved question" };
+    const recentKey = [...queryKeys.issues.comments("chat-1"), "recent"];
+    const queueKey = queryKeys.issues.queuedComments("chat-1");
+    const readHistory = vi.fn(async () => ({ comments: [...previous, question], latestCommentId: question.id, hasMore: false }));
+    client.setQueryData(recentKey, { comments: previous, oldestCommentId: "first", latestCommentId: "reply", hasMore: false });
+    client.setQueryData(queueKey, { entries: [{ comment: question }] });
+    const stopHistory = new QueryObserver(client, { queryKey: recentKey, queryFn: readHistory }).subscribe(() => {});
+    const stopQueue = new QueryObserver(client, { queryKey: queueKey, queryFn: async () => ({ entries: [] }) }).subscribe(() => {});
+    const deliver = (commentId: string) => __liveUpdatesTestUtils.invalidateActivityQueries(batcher.clientForEvent(false), "company-1", {
+      entityType: "issue", entityId: "chat-1", action: "issue.comment_added", actorType: "user", actorId: "user-1",
+      notificationDetails: { commentId, bodySnippet: "Full…" },
+    }, { userId: "user-1", agentId: null }, { pathname: "/PAP/chats/agent-1", isForegrounded });
+    try {
+      deliver(question.id);
+      await batcher.flush();
+      expect(client.getQueryData(queueKey)).toEqual({ entries: [] });
+      expect(client.getQueryData(recentKey)).toMatchObject({ comments: [...previous, question] });
+      expect(readHistory).toHaveBeenCalledOnce();
+      deliver(question.id);
+      client.setQueryData(queryKeys.issues.acknowledgedComments("chat-1"), [{ id: "local" }]);
+      deliver("local");
+      await batcher.flush();
+      expect(readHistory).toHaveBeenCalledOnce();
+    } finally {
+      batcher.dispose();
+      stopHistory();
+      stopQueue();
+      client.clear();
+      connectivity.dispose();
+    }
+  });
+  it("fetches the open chat's saved comments when its conversation is updated, and not for other tasks", () => {
+    const client = new QueryClient();
+    openChat(client);
     const invalidate = vi.spyOn(client, "invalidateQueries");
     const deliver = (path: string, entityId: string, action: string) => __liveUpdatesTestUtils.invalidateActivityQueries(client, "company-1",
       { entityType: "issue", entityId, action, actorType: "system", actorId: "system" }, { userId: "user-1", agentId: null }, { pathname: path, isForegrounded: true });
@@ -2051,8 +2094,8 @@ describe("LiveUpdatesProvider run lifecycle toasts", () => {
     });
   });
 
-  it("suppresses error toasts for routine computer and Runner update waits", () => {
-    for (const errorCode of ["workspace_runtime_updating", "runner_revision_mismatch"]) {
+  it("suppresses error toasts for routine computer, capacity and Runner update waits", () => {
+    for (const errorCode of ["workspace_runtime_updating", "workspace_runtime_capacity_unavailable", "runner_revision_mismatch"]) {
       expect(
         __liveUpdatesTestUtils.buildRunStatusToast(
           {

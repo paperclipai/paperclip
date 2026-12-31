@@ -61,7 +61,8 @@ const CREATES_A_CREDENTIAL: Record<string, Record<string, number>> = {
   "insert(mcpOauthGrants)": { "services/public-mcp/oauth.ts": 2 },
   "insert(toolMcpGatewayTokens)": { "services/tool-gateway.ts": 1 },
   "insert(chatIdentityLinks)": {
-    "services/chat-channels/identity-links.ts": 1, "services/chat-channels/microsoft-teams/commands.ts": 1,
+    "services/chat-channels/discord/identity-links.ts": 1, "services/chat-channels/identity-links.ts": 1,
+    "services/chat-channels/microsoft-teams/commands.ts": 1,
     "services/chat-channels/slack/commands.ts": 1, "services/chat-channels/slack/setup-services.ts": 1,
     "services/chat-channels/telegram/commands.ts": 1, "services/chat-github-management.ts": 1,
   },

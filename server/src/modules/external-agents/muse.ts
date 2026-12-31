@@ -2,8 +2,8 @@ import { budgetServiceInTransaction } from "../../services/budgets.js";
 import { renderAgentChatDirective } from "../../services/agent-conversations.js";
 import { recordMuseHandoff } from "../../services/muse-handoff-timing.js";
 import { publishLiveEvent } from "../../services/live-events.js";
-import { notifyWaitingMuseRuns } from "./muse-dispatch.js";
-import { heldMuseOffer, previousMuseOffer } from "./muse-offer-delivery.js";
+import { museDetectorCheckOverdue, museStopHold, notifyWaitingMuseRuns } from "./muse-dispatch.js";
+import { fitsMuseOfferResponse, heldMuseOffer, oversizedMuseOffer, previousMuseOffer, repeatedMuseRead } from "./muse-offer-delivery.js";
 import { pendingMuseTerminalAssignmentCondition, releaseCommittedMuseResult } from "./muse-terminal-settlement.js";
 import { DIRECT_CHAT_INSTRUCTIONS, isDirectOperatorChatMessage } from "./direct-chat.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../services/delivery-work-notifications.js";
@@ -255,15 +255,18 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
       ||await budgetServiceInTransaction(db).getInvocationBlock(a.companyId,a.agentId,{issueId:run.nativeIssueId})) throw forbidden("Native run no longer owns execution authority.");
     return {b,a,run,issue,projection,companyPrefix: current.companyPrefix};
   }
-  async function assignmentProjection({a, b: binding, issue, run, projection: saved, companyPrefix}: Awaited<ReturnType<typeof authorizeAssignment>>) {
+  async function assignmentProjection({a, b: binding, issue, run, projection: saved, companyPrefix}: Awaited<ReturnType<typeof authorizeAssignment>>,
+      purpose: "delivery" | "recovery" = "delivery") {
     if (!saved) throw forbidden("Assignment projection is unavailable.");
-    const direct = await isDirectOperatorChatMessage(db, binding, issue, run);
-    const projection = { ...saved };
+    const projection: Record<string, unknown> = { ...saved, assignmentId: a.id, revision: a.revision,
+      status: a.status, accounting: { usage: null, cost: null } };
     delete projection.directChatReply;
     // The brief display may fold only Paperclip's own standard chat reference.
     // Never use an agent-supplied digest or hash a substring of the task.
     delete projection.chatGuideSha256;
     delete projection.chatGuideReferenceBytes;
+    if (purpose === "recovery") return projection;
+    const direct = await isDirectOperatorChatMessage(db, binding, issue, run);
     if (direct && issue?.workMode === "standard" && companyPrefix) {
       // Runner can redact the CLI examples. Keep those and the privacy rules
       // visible, and fingerprint only the preceding built-in reference.
@@ -275,7 +278,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
       }
     }
     return {
-      ...projection, assignmentId: a.id, revision: a.revision, status: a.status,
+      ...projection,
       ...(direct ? { directChatReply: { sender: "pairing_operator", destination: "same_paperclip_chat" } } : {}),
       // The installed client reads this field. Keep the durable Runner
       // projection intact and add current reply context only on read.
@@ -291,7 +294,6 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
         "Observe native acceptance before any task effect. Check the mailbox for corrections before completing work.",
         "Use one get_task_history read under the same active lease for outstanding follow_up items. Match each commentId and its current updatedAt revision, then save the complete correction in your continuation. If you are using the v11 client, acknowledge those ingested revisions through its feedback-consume helper before finishing.",
       ].join("\n\n"),
-      accounting: {usage:null,cost:null},
     };
   }
 
@@ -309,10 +311,10 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
       if (a.status !== "offered" || a.claimedAt || a.nativeAcceptedAt || a.acceptBy <= new Date() ||
           a.runId !== ref.runId || a.revision !== ref.revision) return;
       const result = { ...page, items: [item], offer: await assignmentProjection(current) };
-      if (Buffer.byteLength(JSON.stringify(result)) > 2_000_000) return;
+      if (!fitsMuseOfferResponse(result)) return;
       if (current.b.clientVersion === MUSE_TASK_ACCESS_CLIENT_VERSION) {
         const delivery = await nativeBroker.museOfferDelivery(s, current.a, { kind: "present" });
-        if (delivery !== "presented") return { ...page, ...(delivery === "held" ? heldMuseOffer : previousMuseOffer) };
+        if (delivery !== "presented") return { ...page, ...(delivery === "held" ? heldMuseOffer : repeatedMuseRead(a)) };
       }
       recordMuseHandoff("inline", item.references.runId, item.createdAt, item.signalAttempt);
       return result;
@@ -684,17 +686,21 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
     async inspect(s:AgentConnectionSubject,q:MuseQuery):Promise<Record<string,unknown>> {
       if (q.query === "assignment.read") {
         const current = await authorizeAssignment(s, q.assignmentId, "projection");
-        const result = await assignmentProjection(current);
         if (q.recoverRevision !== undefined) {
+          const original = await assignmentProjection(current, "recovery");
           await nativeBroker.museOfferDelivery(s, current.a, { kind: "recover", revision: q.recoverRevision });
-          const { directChatReply: _guide, ...original } = result;
-          return { ...previousMuseOffer, assignmentId: current.a.id, original };
+          const recovered = { ...previousMuseOffer, assignmentId: current.a.id, original };
+          return fitsMuseOfferResponse(recovered) ? recovered : oversizedMuseOffer;
         }
+        const result = await assignmentProjection(current);
         if (current.a.status === "offered") {
           if (current.b.clientVersion === MUSE_TASK_ACCESS_CLIENT_VERSION) {
-            const delivery = await nativeBroker.museOfferDelivery(s, current.a, { kind: "present" });
-            if (delivery !== "presented") return { ...(delivery === "held" ? heldMuseOffer : previousMuseOffer),
-              assignmentId: current.a.id, revision: current.a.revision };
+            const delivery = await nativeBroker.museOfferDelivery(s, current.a, {
+              kind: fitsMuseOfferResponse(result) ? "present" : "oversized",
+            });
+            if (delivery === "offer_too_large") return oversizedMuseOffer;
+            if (delivery === "held") return { ...heldMuseOffer, assignmentId: current.a.id, revision: current.a.revision };
+            if (delivery !== "presented") return repeatedMuseRead(current.a);
           }
           recordMuseHandoff("read", current.a.runId, current.a.offeredAt);
         }
@@ -702,20 +708,37 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
       }
       const { binding: b, agent } = await subjectContext(s,q.query!=="mailbox"&&q.query!=="identify",q.query==="mailbox",q.query==="mailbox");
       if(q.query==="identify") {
-        if(q.clientVersion)await db.transaction(tx=>withExternalAdmissionGuard(tx,b.companyId,b.agentId,async()=>{
-          const [current]=await tx.select().from(bindings).where(and(eq(bindings.id,b.id),eq(bindings.companyId,s.companyId),eq(bindings.agentId,s.agentId),eq(bindings.generation,s.generation),isNull(bindings.revokedAt))).for("update");
-          if(!current)throw forbidden("Muse connection authority is unavailable.");
-          await assertMuseSubjectCredential(tx,s,connectionResource());await assertMuseCurrentAuthority(tx,current,true);
-          if (Number(current.clientVersion) >= Number(q.clientVersion)) return;
-          await tx.update(bindings).set({clientVersion:q.clientVersion}).where(and(eq(bindings.id,current.id),eq(bindings.generation,s.generation),isNull(bindings.revokedAt)));
-        }));
-        // The challenge verifies a reply before the hire finishes. Reuse the
-        // authenticated snapshot so status can distinguish these two milestones.
-        const backgroundReplyVerified = b.verifiedReplyAt !== null;
-        const setupComplete = backgroundReplyVerified && b.status === "ready" && b.revokedAt === null
-          && agent.lifecycleState === "ready" && agent.status !== "paused" && agent.noLifecycleHolds;
+        const readStatus = async (database: Db | ExternalAdmissionTransaction, clientVersion?: string) => {
+          const lookup = database.select({ binding: bindings, stopId: holds.id }).from(bindings)
+            .leftJoin(holds, museStopHold()).where(and(
+              eq(bindings.id, b.id), eq(bindings.companyId, s.companyId), eq(bindings.agentId, s.agentId),
+              eq(bindings.generation, s.generation), isNull(bindings.revokedAt),
+            )).limit(1);
+          const [row] = await (clientVersion ? lookup.for("update", { of: bindings }) : lookup);
+          if (!row) throw forbidden("Muse connection authority is unavailable.");
+          if (!clientVersion) return { ...row, agent };
+          await assertMuseSubjectCredential(database, s, connectionResource());
+          const currentAgent = await assertMuseCurrentAuthority(database, row.binding, true);
+          if (!row.binding.clientVersion || Number(row.binding.clientVersion) < Number(clientVersion)) {
+            await database.update(bindings).set({ clientVersion }).where(and(
+              eq(bindings.id, row.binding.id), eq(bindings.generation, s.generation), isNull(bindings.revokedAt),
+            ));
+          }
+          return { ...row, agent: currentAgent };
+        };
+        const current = q.clientVersion
+          ? await db.transaction(tx => withExternalAdmissionGuard(tx, b.companyId, b.agentId, () => readStatus(tx, q.clientVersion)))
+          : await readStatus(db);
+        const backgroundReplyVerified = current.binding.verifiedReplyAt !== null;
+        const contact = current.binding.receiverContactAt;
+        const detectorContact = !contact ? "missing" : museDetectorCheckOverdue(contact, Date.now()) ? "overdue" : "recent";
+        const otherwiseReady = backgroundReplyVerified && current.binding.status === "ready" && current.stopId === null
+          && current.agent.lifecycleState === "ready" && current.agent.status !== "paused" && current.agent.noLifecycleHolds;
         return { companyId:b.companyId, agentId:b.agentId, bindingId:b.id, generation:b.generation,
-          authorizingUserId:b.operatorId, backgroundReplyVerified, setupComplete,
+          authorizingUserId:b.operatorId, backgroundReplyVerified, detectorContact, setupComplete: otherwiseReady && detectorContact === "recent",
+          ...(otherwiseReady && detectorContact === "overdue" ? {
+            instructions: "No recent Muse detector check. New work may wait. Ask the operator to check the existing detector's last run and errors in Muse. Leave queued requests in place. Check status after contact resumes. Do not replay the challenge.",
+          } : {}),
           supportedClientVersions: MUSE_SUPPORTED_CLIENT_VERSIONS,
           idleOperations: q.clientVersion === MUSE_TASK_ACCESS_CLIENT_VERSION
             ? MUSE_TASK_ACCESS_OPERATIONS : MUSE_IDLE_OPERATIONS,
@@ -739,12 +762,24 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
         if (!item) return page;
         recordMuseHandoff("mailbox", item.references.runId, item.createdAt, item.signalAttempt);
         if (item.assignmentId && item.references.offerPresented === true && !page.items.some(row => row.kind === "authority_revoked")) {
-          const [pending] = await db.select({ id: assignments.id }).from(assignments).where(and(
+          const [pending] = await db.select({
+            id: assignments.id, revision: assignments.revision, runId: assignments.runId, references: mailbox.references,
+          }).from(assignments).innerJoin(mailbox, and(
+            eq(mailbox.id, item.id), eq(mailbox.kind, "assignment"), eq(mailbox.assignmentId, assignments.id),
+            eq(mailbox.companyId, assignments.companyId), eq(mailbox.bindingId, assignments.bindingId),
+            eq(mailbox.bindingGeneration, assignments.bindingGeneration),
+          )).where(and(
             eq(assignments.companyId, s.companyId), eq(assignments.agentId, s.agentId),
             eq(assignments.bindingId, s.bindingId), eq(assignments.bindingGeneration, s.generation),
-            eq(assignments.id, item.assignmentId), eq(assignments.status, "offered"), isNull(assignments.claimedAt),
+            eq(assignments.id, item.assignmentId), eq(assignments.status, "offered"), isNull(assignments.claimedAt), isNull(assignments.nativeAcceptedAt),
             gt(assignments.acceptBy, new Date()), gt(assignments.expiresAt, new Date())));
-          if (pending) return { ...page, ...(item.references.offerHeld === true ? heldMuseOffer : previousMuseOffer) };
+          if (pending) {
+            if (item.references.offerHeld === true || pending.references.offerHeld === true) return { ...page, ...heldMuseOffer };
+            if (b.clientVersion !== MUSE_TASK_ACCESS_CLIENT_VERSION || item.companyId !== s.companyId ||
+                ![item.references, pending.references].every(ref => ref.offerPresented === true && ref.assignmentId === pending.id &&
+                  ref.revision === pending.revision && ref.runId === pending.runId)) return { ...page, ...previousMuseOffer };
+            return { ...page, ...repeatedMuseRead(pending) };
+          }
         }
         if (!q.includeOffer || page.items.length > 2 || page.nextCursor !== item.id) return page;
         const prior = page.items.length === 2 ? page.items[0] : undefined;

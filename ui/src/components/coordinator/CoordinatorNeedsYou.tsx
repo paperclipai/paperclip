@@ -59,6 +59,7 @@ import { NEEDS_YOU_SECTIONS, NeedsYouAnchor, NeedsYouPanelRow, isPlainPrimaryCli
 import { NeedsYouAudience, NeedsYouReceiptCard, NeedsYouRequester, NeedsYouTaskLink, NeedsYouTypeLabel, needsYouTaskRef } from "./NeedsYouCardParts";
 import { CoordinatorNeedsYouSidePanel, needsYouReviewTab, needsYouReviewTabId, needsYouTabArtifact, type NeedsYouReviewPayload } from "./CoordinatorNeedsYouSidePanel";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { clearInteractionCelebration, markInteractionCelebrated } from "@/lib/interaction-celebration";
 import { cn } from "@/lib/utils";
 
 const inboxFolders: ReadonlyArray<{ value: "needs" | "waiting" | "history"; label: string; description?: string }> = [
@@ -606,6 +607,9 @@ export function CoordinatorNeedsYou({ threeColumn = false }: { threeColumn?: boo
   const onResolving = useCallback((item: AttentionItem, originCompanyId: string | null, optimistic?: { label?: string; outcome?: string }) => {
     if (activeCompanyIdRef.current !== originCompanyId) return;
     const id = `${item.sourceKind}:${item.subject.id}`;
+    if (optimistic?.outcome === "accepted" || optimistic?.outcome === "answered") {
+      markInteractionCelebrated(item.subject.id);
+    }
     settledMotionIdsRef.current.delete(id);
     optimisticResolvedKeysRef.current.add(id);
     hideCard(item, true, true);
@@ -617,6 +621,7 @@ export function CoordinatorNeedsYou({ threeColumn = false }: { threeColumn?: boo
     const id = `${item.sourceKind}:${item.subject.id}`;
     optimisticResolvedKeysRef.current.delete(id);
     settledMotionIdsRef.current.delete(id);
+    clearInteractionCelebration(item.subject.id);
     showCard(item);
     clearSettlingCard(id);
     if (error !== undefined) {

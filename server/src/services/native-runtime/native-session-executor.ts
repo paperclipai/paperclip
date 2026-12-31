@@ -183,7 +183,7 @@ import { createAgentIdentityRedactor } from "../agent-identity-redaction.js";
 import { redactNativeFailureError } from "./native-failure-redaction.js";
 import { parseCodexCliVersion } from "./codex-runtime-compatibility.js";
 import { createNativeToolTrace, type NativeToolTrace } from "./native-tool-trace.js";
-import { ACPX_STALLED_TOOL_ERROR_CODE, createNativeProviderFailureObservation, nativeAttemptProviderFailure, nativeProviderUsageLimitFromEvent, type NativeTurnFailureDiagnostic } from "./native-provider-failure.js";
+import { ACPX_STALLED_TOOL_ERROR_CODE, isAcpxStalledToolMessage, createNativeProviderFailureObservation, nativeAttemptProviderFailure, nativeProviderUsageLimitFromEvent, type NativeTurnFailureDiagnostic } from "./native-provider-failure.js";
 import { explainNativeTurnFailure } from "./native-run-failure-explanation.js";
 import { nativeStartupRetryExhaustedAction, nativeStartupRetryWait, planNativeStartupRetry } from "./native-startup-retry.js";
 import { nativeToolCatalogFallbackMode, openWithNativeToolCatalog, type NativeToolCatalogStartup } from "./native-tool-catalog-fallback.js";
@@ -397,6 +397,7 @@ import {
   priorRemoteSandboxLeasesExcludeCurrent,
 } from "./native-never-opened-run.js";
 import { nativeToolTelemetryOperation, PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
+import { DOT_TASK_IDENTIFIER_READS_VERSION, dotTaskIdentifiersForRun } from "./runner-bridge-tools.js";
 import {
   dispatchToolCallback, interruptedToolCallbackOutcome, recoverToolCallback, toolCallbackRunningInThisProcess,
   type SemanticInputAdmission,
@@ -487,6 +488,7 @@ import {
   type NativeRunSpanScope,
   type NativeRunTrace,
 } from "./native-run-trace.js";
+import { ExternalTurnTiming } from "./external-turn-timing.js";
 import { createNativeHarnessBackupStamp } from "./native-harness-backup-stamp.js";
 import { readNativeRunWakeRequestedAtMs } from "./native-run-wake-anchor.js";
 import { noteNativeRunnerEvidence } from "./native-runner-evidence-signal.js";
@@ -12737,6 +12739,7 @@ export function nativeSessionFailureDisposition(
     sourceFailureCode === PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PREFIX ||
     sourceFailureCode === PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED ||
     sourceFailureCode === PAPERCLIP_RUNNER_ATTACHMENT_STAGING_COUNT_DENIED ||
+    sourceFailureCode === "configuration_incomplete" ||
     sourceFailureCode === "dot_remote_workspace_access_unavailable";
   const permissionDeclined = sourceFailureCode === "native_permission_declined";
   const exhausted = permanentFailure || permissionDeclined || attempt >= 3;
@@ -13289,7 +13292,9 @@ function classifyNativeSessionFailure(
   if (error instanceof NativeProviderSideEffectPendingError) return NATIVE_PROVIDER_SIDE_EFFECT_PENDING;
   if (error instanceof NativeProviderTerminalFailure) {
     if (error.providerCode === "approval_required") return "native_provider_approval_required";
-    if (error.providerCode === ACPX_STALLED_TOOL_ERROR_CODE) return ACPX_STALLED_TOOL_ERROR_CODE;
+    if (error.providerCode === ACPX_STALLED_TOOL_ERROR_CODE || isAcpxStalledToolMessage(error.message)) {
+      return ACPX_STALLED_TOOL_ERROR_CODE;
+    }
     // A /swarm turn the swarm route failed by its own closed code (no result,
     // helpers timed out, a blocked escape): each automatic attempt is a full,
     // billed swarm, so the person decides whether to retry it. Interruptions
@@ -13317,6 +13322,16 @@ function classifyNativeSessionFailure(
     return "native_provider_terminal_failed";
   }
   if (error instanceof NativeFinalizationMissingError) {
+    if (
+      isAcpxStalledToolMessage(error.message) ||
+      isAcpxStalledToolMessage(
+        (error as { cause?: unknown })?.cause instanceof Error
+          ? ((error as { cause: Error }).cause).message
+          : "",
+      )
+    ) {
+      return ACPX_STALLED_TOOL_ERROR_CODE;
+    }
     return error.dispositionRecoveryAttempted
       ? "native_provider_terminal_failed"
       : "native_session_interrupted";
@@ -13507,6 +13522,15 @@ function classifyNativeSessionFailure(
   }
   if (sandboxProviderFailureLabel(error).label === "sandbox_not_running") {
     return "provider_transport_failed";
+  }
+  if (isAcpxStalledToolMessage(message)) {
+    return ACPX_STALLED_TOOL_ERROR_CODE;
+  }
+  if (
+    /Plugin Runner does not support the selected provider routing/i.test(message) ||
+    (typeof (error as { code?: unknown })?.code === "string" && (error as { code: string }).code === "configuration_incomplete")
+  ) {
+    return "configuration_incomplete";
   }
   return "native_session_interrupted";
 }
@@ -16097,6 +16121,8 @@ async function executePaperclipNativeSessionAttempt(
   let claimedStopCleanup = false;
   let controllerGeneration = 0;
   let toolCatalogMode: NativeToolCatalogStartup["mode"] = "initial";
+  const isDotExecution = input.execution.provider.kind === "openai_dot";
+  let dotTaskIdentifiers = false;
   const providerPackAdmissionEpoch = randomUUID();
   let providerPackAdmissionSource: NativeProviderPackAdmissionSource | undefined;
   let confirmedLeaseDeadline = 0;
@@ -16545,6 +16571,10 @@ async function executePaperclipNativeSessionAttempt(
             ? nativeToolCatalogFallbackMode(boundRun.runnerProfileJson, coordinator.runId)
             : toolCatalogMode;
           const providerPackAdmission = prepareNativeProviderPackAdmission(coordinator.runId, boundRun.runnerProfileJson, providerPackAdmissionEpoch);
+          const nextDotTaskIdentifiers = isDotExecution && dotTaskIdentifiersForRun(
+            boundRun.runnerProfileJson,
+            coordinator.attempt === 0 && !recovering && !durableRunnerBinding,
+          );
           const prebindProducerUsageInClaim =
             producerOwnsUsageForClaim &&
             !recovering &&
@@ -16604,6 +16634,7 @@ async function executePaperclipNativeSessionAttempt(
                     }
                   : {}),
                 runnerProfileJson: sql`coalesce(${heartbeatRuns.runnerProfileJson}, '{}'::jsonb) || ${JSON.stringify({ ...providerPackAdmission.patch,
+                  ...(nextDotTaskIdentifiers ? { dotTaskIdentifierReads: DOT_TASK_IDENTIFIER_READS_VERSION } : {}),
                   ...(claimedStartupContext ? { nativeStartupContext: { schema: "paperclip.native-startup-context.v1",
                     companyId: input.execution.binding.companyId, agentId: input.execution.binding.agentId, runId: input.execution.binding.runId,
                     contextId: claimedStartupContext.id, deadlineAtMs: claimedStartupContext.deadlineAtMs, leaseId: target?.kind === "remote" ? target.leaseId : null,
@@ -16618,6 +16649,7 @@ async function executePaperclipNativeSessionAttempt(
             ? effectiveRunnerInstanceId
             : undefined;
           toolCatalogMode = nextToolCatalogMode;
+          dotTaskIdentifiers = nextDotTaskIdentifiers;
           providerPackAdmissionSource = providerPackAdmission.source;
           controllerGeneration = nextControllerGeneration;
           claimedStopCleanup = stopRecovery;
@@ -17052,6 +17084,8 @@ async function executePaperclipNativeSessionAttempt(
       );
   };
   let nativeSessionExecuteStartedAtMs = Date.now();
+  const externalTurn = input.execution.schema === "paperclip.native-execution-input.v6" && !input.restartRecovery
+    ? new ExternalTurnTiming() : undefined;
   let sessionStartedAtMs: number | null = null;
   let sessionStartupMode: "bootstrap" | "resume" | null = null;
   let turnSubmittedAtMs: number | null = null;
@@ -17249,6 +17283,7 @@ async function executePaperclipNativeSessionAttempt(
         owner: { ...input.execution.binding, authorityRunId: input.execution.binding.runId,
           bootId: controller.bootId, leaseOwner, generation: controllerGeneration },
       } : undefined,
+      initialCheckpointTiming: externalTurn?.checkpoint,
       onResultCommitted: async () => {
         const at=Date.now();
         await trace.record({name:"completion.result_committed",parentName:"native.session.execute",startedAtMs:at,endedAtMs:at});
@@ -17259,7 +17294,7 @@ async function executePaperclipNativeSessionAttempt(
             attributes:{eventKind:event.eventType}});
         }
       },
-      onCommittedEvent: async (event, cursor) => {
+      onCommittedEvent: async (event, cursor, appendMs) => {
         if (event.eventType === "run.result.proposed") {
           const at = Date.now();
           await trace.record({name:"completion.tool_accepted",parentName:"native.session.execute",startedAtMs:at,endedAtMs:at});
@@ -17331,6 +17366,7 @@ async function executePaperclipNativeSessionAttempt(
           sessionStartedAtMs === null
         ) {
           sessionStartedAtMs = milestoneAtMs;
+          if (externalTurn) externalTurn.sessionAppendMs = appendMs;
           sessionStartupMode = "bootstrap";
           trace.setBudgetStart("cold");
           trace.defer(() =>
@@ -17390,6 +17426,8 @@ async function executePaperclipNativeSessionAttempt(
             {
               name: "runner.turn.submit",
               parentName: "runner.session.startup",
+              attributes: externalBotAssignmentOffered && sessionStartupMode === "bootstrap"
+                ? externalTurn?.attributes(appendMs) : undefined,
               startedAtMs: sessionStartedAtMs,
               endedAtMs: milestoneAtMs,
             },
@@ -18098,6 +18136,7 @@ async function executePaperclipNativeSessionAttempt(
     const createExecutionBackend = () => createRunnerdBackend({
       ...input,
       toolCatalogStartup,
+      dotTaskIdentifiers,
       takeWarmAppTools: warmApps.take,
       onDiagnosticLease: ownDiagnosticLease,
       providerPackAdmissionSource,
@@ -18914,6 +18953,7 @@ async function executePaperclipNativeSessionAttempt(
         runnerdBackend = await createRunnerdBackend({
           ...input,
           toolCatalogStartup,
+          dotTaskIdentifiers,
           pluginTaskDescription,
           onDiagnosticLease: ownDiagnosticLease,
           providerPackAdmissionSource,
@@ -19072,6 +19112,11 @@ async function executePaperclipNativeSessionAttempt(
               }
             }
           }
+          const attachments = isAntigravitySwarmExecution(input.execution) ? undefined : input.prepareAttachmentPrompt;
+          const queuedInput = () => isAntigravitySwarmExecution(input.execution) ? Promise.resolve(null) : claimFirstTurnQueuedInput(input.db, input.execution.binding).catch((error) => {
+            logger.warn({ err: error, runId: input.execution.binding.runId }, "first-turn queued input was not sealed");
+            return null;
+          });
           return executeNativeSession({
             resumeInterruptedTurn: input.restartRecovery?.kind === "resume_dead_runner"
               || input.restartRecovery?.kind === "reattach_remote_runner" || scheduledResumeContinuation,
@@ -19081,11 +19126,8 @@ async function executePaperclipNativeSessionAttempt(
             // turn boundary instead of failing this run before its turn.
             // A swarm turn's instruction is only the user's recorded request:
             // no wake attachments, queued messages or handoff text join it.
-            prepareWakeAttachmentPrompt: isAntigravitySwarmExecution(input.execution) ? undefined : input.prepareAttachmentPrompt,
-            getFirstTurnQueuedInput: () => isAntigravitySwarmExecution(input.execution) ? Promise.resolve(null) : claimFirstTurnQueuedInput(input.db, input.execution.binding).catch((error) => {
-              logger.warn({ err: error, runId: input.execution.binding.runId }, "first-turn queued input was not sealed");
-              return null;
-            }),
+            prepareWakeAttachmentPrompt: externalTurn && attachments ? externalTurn.observeInput(attachments) : attachments,
+            getFirstTurnQueuedInput: externalTurn ? externalTurn.observeInput(queuedInput) : queuedInput,
             getUnreadSteeredMessages: async () => {
               const messages = await readUnreadSteeredMessages(input.db, {
                 companyId: input.execution.binding.companyId,
@@ -19195,6 +19237,7 @@ async function executePaperclipNativeSessionAttempt(
             requireSessionCloseBeforeReturn: runnerdBackend !== null || input.instructionWorkingCopy !== undefined,
             onSessionClosed: input.instructionWorkingCopy?.collectStopped,
             onCheckpoint: async (snapshot) => {
+              if (externalTurn) externalTurn.checkpointSavedAt ??= performance.now();
               // The runtime invokes this only after its existing database
               // snapshot transaction commits. Retirement coalesces into the
               // next PRP command; this notification performs no persistence.
@@ -19263,6 +19306,7 @@ async function executePaperclipNativeSessionAttempt(
               );
             },
             onSession: async (session) => {
+              if (externalTurn && session) externalTurn.admissionStartedAt = performance.now();
               if (session) settleReattachRun(input.execution.binding.runId, "reached");
               if (session && relaunchReleased) relaunchReleased.published = true;
               input.bindAttachmentSession?.(session);
@@ -19708,6 +19752,7 @@ async function executePaperclipNativeSessionAttempt(
                 }
                 executionContext?.assertOpen();
                 executionContext?.finish();
+                if (externalTurn) externalTurn.admittedAt = performance.now();
               } else {
                 liveQuestions.close();
                 activeNativeSessions.delete(input.execution.binding.runId);
@@ -23676,6 +23721,7 @@ export function remoteCheckpointIncompleteFailure(
 /** Production runnerd backend seam, exported so provider wiring can be regression tested. */
 export async function createRunnerdBackend(input: {
   toolCatalogStartup?: NativeToolCatalogStartup;
+  dotTaskIdentifiers?: boolean;
   takeWarmAppTools?: ReturnType<typeof warmAppCatalog>["take"];
   executionContext?: NativeExecutionContext;
   responsibilitiesEnabled?: boolean;
@@ -24397,6 +24443,7 @@ async function createRunnerdBackendWithinSessionClaim(
     workspaceBridge: input.execution.provider.kind === "openai_dot" && !!input.dotWorkspaceRoot,
     taskAttachmentRead: dotAttachmentActor?.config.dotAttachmentAccess === true,
     dotRuntime: input.execution.schema === "paperclip.native-execution-input.v6",
+    dotTaskIdentifiers: input.dotTaskIdentifiers === true && input.execution.provider.kind === "openai_dot",
     firstPartyOnly,
     museRuntime,
     duetRuntime: input.execution.provider.kind === "claude_duet",

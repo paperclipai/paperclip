@@ -3,6 +3,8 @@ import { SpanStatusCode, trace, type Span } from "@opentelemetry/api";
 export type ChatBootstrapPhase =
   | "company"
   | "resolve"
+  | "filter"
+  | "batch"
   | "agent"
   | "labels"
   | "core"
@@ -23,7 +25,7 @@ export type ChatBootstrapDetailSpan =
   | "comments.redactor"
   | "comments.input_facts";
 
-export type ChatBootstrapKind = "prefix_chat" | "single_issue";
+export type ChatBootstrapKind = "prefix_chat" | "single_issue" | "batch_issues";
 
 type AllowedAttributeValue = string | number | boolean;
 
@@ -31,6 +33,8 @@ export type ChatBootstrapRootAttributes = {
   "chat_bootstrap.kind"?: ChatBootstrapKind;
   "chat_bootstrap.has_conversation"?: boolean;
   "chat_bootstrap.is_conversation"?: boolean;
+  "chat_bootstrap.requested_count"?: number;
+  "chat_bootstrap.item_count"?: number;
   "chat_bootstrap.comment_count"?: number;
   "chat_bootstrap.activity_count"?: number;
   "chat_bootstrap.run_count"?: number;

@@ -212,10 +212,11 @@ export type MicrosoftTeamsRscPermissionName =
   | "ChannelSettings.Read.Group";
 
 export interface MicrosoftTeamsAppManifest {
-  $schema: "https://developer.microsoft.com/en-us/json-schemas/teams/v1.17/MicrosoftTeams.schema.json";
-  manifestVersion: "1.17";
+  $schema: "https://developer.microsoft.com/en-us/json-schemas/teams/v1.25/MicrosoftTeams.schema.json";
+  manifestVersion: "1.25";
   version: string;
   id: string;
+  supportsChannelFeatures: "tier1";
   developer: {
     name: string;
     websiteUrl: string;
@@ -315,12 +316,25 @@ export interface ChatEndpointSetupState {
   messagingEndpoint?: string | null;
   /** Safe presence signal only; the secret value is returned once by its generation endpoint. */
   webhookSecretConfigured?: boolean;
-  /** Safe presence signal only; indicates a Telegram BotFather token is persisted. */
+  /** Safe presence signal only; indicates a Telegram or Discord bot token is persisted. */
   botTokenConfigured?: boolean;
+  /** Set when Paperclip last synced the assigned agent's avatar to Telegram or Discord. */
+  avatarSyncedAt?: string | null;
+  /** Reported by Telegram getMe (can_read_all_group_messages); true when Group Privacy is disabled. */
+  canReadAllGroupMessages?: boolean | null;
   /** Provider callback surfaces observed at the endpoint's current public URL. */
   callbackSurfaces?: ChatEndpointCallbackSurfaces;
   /** True when at least one previously observed callback still targets an old public URL. */
   callbacksNeedUpdate?: boolean;
+}
+
+export interface TelegramTestMessageResult {
+  status: "sent";
+  telegramUrl?: string | null;
+}
+
+export interface TelegramSyncAvatarResult {
+  avatarSyncedAt: string;
 }
 
 export interface ChatEndpointSetupSecret {

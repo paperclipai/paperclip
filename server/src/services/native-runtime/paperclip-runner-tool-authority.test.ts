@@ -1318,7 +1318,7 @@ describe("PaperclipRunnerToolAuthority", () => {
     }
   });
 
-  it("dispatches hire_agent with fixed caller context and replays its API receipt", async () => {
+  it.each(["idle", "pending_approval"])("dispatches hire_agent with fixed caller context and replays its %s receipt", async status => {
     const previousEnabled = process.env.PAPERCLIP_RUNNER_API_TOOLS_ENABLED;
     const previousCompanies = process.env.PAPERCLIP_RUNNER_API_TOOLS_COMPANY_IDS;
     const previousSecret = process.env.PAPERCLIP_AGENT_JWT_SECRET;
@@ -1326,7 +1326,7 @@ describe("PaperclipRunnerToolAuthority", () => {
     process.env.PAPERCLIP_RUNNER_API_TOOLS_ENABLED = "true";
     process.env.PAPERCLIP_RUNNER_API_TOOLS_COMPANY_IDS = companyId;
     const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
-      new Response(JSON.stringify({ id: randomUUID(), status: "active" }), {
+      new Response(JSON.stringify({ agent: { id: randomUUID(), status }, approval: status === "idle" ? null : { id: randomUUID() } }), {
         status: 201,
         headers: { "content-type": "application/json" },
       }),
@@ -1341,7 +1341,7 @@ describe("PaperclipRunnerToolAuthority", () => {
       });
       const call = {
         tool: "hire_agent",
-        callId: "hire-agent-receipt",
+        callId: `hire-agent-receipt-${status}`,
         arguments: {
           name: "QA teammate",
           role: "qa",
@@ -1352,6 +1352,11 @@ describe("PaperclipRunnerToolAuthority", () => {
       } as const;
       const first = await authority.execute(call);
       expect(first).toMatchObject({ ok: true, status: 201, apiOperationId: "POST /api/companies/{companyId}/agent-hires" });
+      if (status === "idle") {
+        expect(first).toMatchObject({ hireGuidance: expect.stringContaining("does not need activation") });
+      } else {
+        expect(first).not.toHaveProperty("hireGuidance");
+      }
       expect(fetchMock).toHaveBeenCalledTimes(1);
       const [url, request] = fetchMock.mock.calls[0] as [string, RequestInit];
       expect(String(url)).toBe(`http://runner-test.invalid/api/companies/${companyId}/agent-hires`);
@@ -4069,6 +4074,34 @@ describe("PaperclipRunnerToolAuthority", () => {
       expect(await db.select().from(issues).where(eq(issues.parentId, scriptIssueId))).toHaveLength(1);
       await db.update(issues).set({ workMode: "standard" }).where(eq(issues.id, scriptIssueId));
 
+      const recoveredTimeout = await authority.recover({
+        tool: "run_paperclip_script",
+        callId: "script-ro-timeout-recover",
+        arguments: { readOnly: true, timeoutMs: 250, code: "while (true) {}" },
+      });
+      expect(recoveredTimeout).toMatchObject({
+        isError: true,
+        result: {
+          success: false,
+          contentItems: [{ type: "inputText", text: expect.stringMatching(/^paperclip_runner_script_timeout:/) }],
+        },
+      });
+      let bridgeChecks = 0;
+      const revokedAfterTimeoutAuthority = new PaperclipRunnerToolAuthority(db, {
+        ...baseBinding,
+        assertBridgeAuthority: async () => {
+          bridgeChecks += 1;
+          if (bridgeChecks >= 2) throw new Error("bridge_authority_revoked");
+        },
+      });
+      await expect(
+        revokedAfterTimeoutAuthority.recover({
+          tool: "run_paperclip_script",
+          callId: "script-ro-timeout-revoked-recover",
+          arguments: { readOnly: true, timeoutMs: 250, code: "while (true) {}" },
+        }),
+      ).rejects.toThrow("bridge_authority_revoked");
+
       // authority.close() immediately kills an active while (true) {} child without waiting for timeout.
       const closeAuthority = new PaperclipRunnerToolAuthority(db, baseBinding);
       const closeStart = Date.now();
@@ -4081,6 +4114,16 @@ describe("PaperclipRunnerToolAuthority", () => {
         }),
       ).rejects.toThrow("paperclip_runner_script_run_stopped");
       expect(Date.now() - closeStart).toBeLessThan(2_500);
+
+      const closeRecoverAuthority = new PaperclipRunnerToolAuthority(db, baseBinding);
+      setTimeout(() => closeRecoverAuthority.close(), 120);
+      await expect(
+        closeRecoverAuthority.recover({
+          tool: "run_paperclip_script",
+          callId: "script-close-recover-abort",
+          arguments: { readOnly: true, code: "while (true) {}", timeoutMs: 30_000 },
+        }),
+      ).rejects.toThrow("paperclip_runner_script_run_stopped");
 
       // Stop signal halts script before inner dispatch (both upfront and mid-script).
       const [beforeStopRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scriptRunId));

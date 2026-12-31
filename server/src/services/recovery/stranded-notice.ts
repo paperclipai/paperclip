@@ -72,6 +72,8 @@ const STRANDED_RECOVERY_NOTICE_TITLES_BY_RUN_ERROR_CODE: Record<string, string> 
   acpx_auth_required: "Error: agent login required",
   context_window_exhausted: "Context window full — session reset",
   project_access_denied: "Project access required",
+  github_auth_required: "GitHub authorization required",
+  github_repo_not_accessible: "GitHub repository not accessible",
 };
 
 const TEMPORARY_SETUP_NEXT_ACTION = "Setting up the workspace took too long, so no agent work started. "
@@ -99,6 +101,7 @@ const WORKSPACE_SCAN_NOTICES: Record<string, { title: string; nextAction: string
   workspace_storage_pending: { title: "Project storage was still being prepared", nextAction: "The project's workspace storage was not ready yet, so no agent work started. Press Retry once the project's storage is ready." },
   workspace_storage_incomplete: { title: "Workspace storage operation did not finish", nextAction: "Preparing the task's workspace storage did not finish, so no agent work started. Press Retry to try the same workspace again." },
   workspace_runtime_updating: { title: "Agent computer was still updating", nextAction: "The agent computer was applying an update and did not accept new work, so no agent work started. Paperclip waited up to an hour for the update. Press Retry once the computer has finished updating." },
+  workspace_runtime_capacity_unavailable: { title: "No free capacity for this task", nextAction: "The provider had no free capacity to start this task's computer, so no agent work started. Paperclip waited about four hours for capacity. Press Retry to wait again." },
   workspace_runtime_unavailable: { title: "Agent computer was not ready", nextAction: "The selected runtime was not ready yet, so no agent work started. Press Retry once it is ready." },
   environment_provider_unavailable: { title: "Environment provider was temporarily unavailable", nextAction: "Paperclip kept retrying automatically for 30 minutes, but the provider was still unavailable. No agent work started. Retry the task once the provider is available." },
   reusable_sandbox_resume_failed: { title: "Saved sandbox could not be resumed", nextAction: "The sandbox service did not start the saved sandbox in time. "
@@ -128,6 +131,18 @@ const SETUP_FAILURE_NOTICES: Record<string, StrandedRecoveryNoticeSeed> = {
     title: "Project access required",
     body: "This agent does not have access to this project, so the agent did not start. Running it again without granting access will fail the same way.",
     nextAction: "Grant this agent access to the project, then press Retry.",
+    tone: "danger",
+  },
+  github_auth_required: {
+    title: "GitHub authorization required",
+    body: "GitHub refused repository access while preparing the workspace, so the agent did not start. Running it again without GitHub authorization will fail the same way.",
+    nextAction: "Connect or authorize GitHub access for this project's repository, then press Retry.",
+    tone: "danger",
+  },
+  github_repo_not_accessible: {
+    title: "GitHub repository not accessible",
+    body: "The configured GitHub repository could not be accessed while preparing the workspace, so the agent did not start. Running it again without repository access will fail the same way.",
+    nextAction: "Verify the repository exists and that your GitHub connection can access it, then press Retry.",
     tone: "danger",
   },
 };
@@ -605,7 +620,7 @@ export function buildStrandedRecoveryEscalationNotice(input: {
     metadata: {
       version: 1,
       recoveryResponsibility: input.recoveryCause === "configuration_incomplete" ||
-        ["provider_quota", "claude_auth_required", "acpx_auth_required", "binding_not_allowed", "project_access_denied", "workspace_provider_failed"].includes(input.sourceRun?.errorCode ?? "")
+        ["provider_quota", "claude_auth_required", "acpx_auth_required", "binding_not_allowed", "project_access_denied", "workspace_provider_failed", "github_auth_required", "github_repo_not_accessible"].includes(input.sourceRun?.errorCode ?? "")
         ? "user" : "system",
       sourceRunId: input.sourceRun?.id ?? null,
       sections,

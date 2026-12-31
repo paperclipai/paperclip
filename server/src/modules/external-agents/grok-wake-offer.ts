@@ -7,10 +7,12 @@ import {
   buildNativeModelEnvelope,
   NATIVE_EXECUTION_INPUT_SCHEMA_V6,
   NATIVE_MODEL_ENVELOPE_SCHEMA,
+  PAPERCLIP_EXECUTION_PROMPT,
   parseNativeExecutionInput,
+  type NativeRuntimeContextSnapshot,
 } from "../../vendor/paperclip-runner/index.js";
 import { McpOAuthError } from "../../services/public-mcp/oauth.js";
-import { directChatReplyReportSchema } from "./direct-chat-reply.js";
+import { DIRECT_CHAT_TOOLS, directChatReplyReportSchema, splitDirectChatTools } from "./direct-chat-reply.js";
 
 type GrokWakeReceipt = {
   assignmentId?: string | null;
@@ -21,23 +23,6 @@ type GrokAssignment = {
   status: string;
   [key: string]: unknown;
 };
-
-const GROK_DIRECT_CHAT_TOOLS = new Set([
-  "get_task_context", "get_task_history", "paperclip_block", "paperclip_finish", "report_progress",
-]);
-
-function splitGrokTools<T extends { operationId: string }>(tools: readonly T[], immediateIds: ReadonlySet<string>) {
-  const available = new Set(tools.map(tool => tool.operationId));
-  if ([...GROK_DIRECT_CHAT_TOOLS].some(id => !available.has(id))) return undefined;
-  const immediate = tools.filter(tool => immediateIds.has(tool.operationId));
-  const deferredToolIds = tools.filter(tool => !immediateIds.has(tool.operationId)).map(tool => tool.operationId);
-  return { tools: immediate, deferredToolIds };
-}
-
-export function previewGrokDirectChatTools<T extends { operationId: string }>(tools: readonly T[]) {
-  const preview = splitGrokTools(tools, GROK_DIRECT_CHAT_TOOLS);
-  return preview?.deferredToolIds.length ? preview : undefined;
-}
 
 const COMPACT_CHAT_CONTEXT_TOOLS = new Set(["get_task_context", "get_task_history"]);
 
@@ -147,6 +132,26 @@ export function expandGrokShortReply(
   });
 }
 
+const GROK_SEPARATE_FINISH =
+  "Accept the assignment before calling tools. Invoke paperclip_finish or paperclip_block, then submit the same structured result with paperclip_grok_finish. Keep request IDs stable across retries.";
+
+function compactGrokInstructions(instructions: unknown, context: NativeRuntimeContextSnapshot) {
+  if (typeof instructions !== "string" || context.prompt.revision !== "paperclip-execution.v10" ||
+    context.prompt.text !== PAPERCLIP_EXECUTION_PROMPT) return undefined;
+  const prefix = context.prompt.text + "\n\n";
+  const skills = context.skills.map(skill => skill.runtimeName).join(", ") || "none";
+  const suffix = "\n\n" + GROK_SEPARATE_FINISH;
+  if (!instructions.startsWith(prefix) || !instructions.endsWith(`\n\nAssigned Paperclip skills: ${skills}.${suffix}`)) {
+    return undefined;
+  }
+  return [
+    "Follow the agent instructions and assigned skills. Never change your own permissions, approve your own actions or bypass a restriction.",
+    instructions.slice(prefix.length, -suffix.length),
+    "For a self-contained text answer, replyCall accepts, reports and finishes together. Follow completionInstructions. Do not also accept, post, report or finish separately. " +
+      "If a skill, tool, approval, handoff or other action is needed, accept with paperclip_grok_accept and read the full assignment with paperclip_grok_read before acting. Keep request IDs stable across retries.",
+  ].join("\n\n");
+}
+
 export function compactGrokChatOffer<T extends { operationId: string }>(input: {
   projection: Record<string, unknown>;
   context: Record<string, unknown> | null | undefined;
@@ -189,13 +194,15 @@ export function compactGrokChatOffer<T extends { operationId: string }>(input: {
   const criterionIds = criteria.map(criterion => criterion.id);
   if (!criterionIds.length || !isDeepStrictEqual(projection.completionContract, { revision, criterionIds })) return undefined;
 
-  const preview = splitGrokTools(tools, COMPACT_CHAT_CONTEXT_TOOLS);
+  const preview = splitDirectChatTools(tools, COMPACT_CHAT_CONTEXT_TOOLS);
   if (!preview) return undefined;
   const compactModel = buildNativeModelEnvelope({ ...execution, task: { ...execution.task, prompt } });
   compactModel.task.prompt = runnerHandoff + compactModel.task.prompt;
+  const instructions = compactGrokInstructions(projection.instructions, execution.runtimeContext);
 
   return {
     offerView: "compact_direct_chat" as const,
+    ...(instructions ? { instructions } : {}),
     text: JSON.stringify(compactModel),
     ...preview,
     completionInstructions: "For a text reply with no other actions, send replyCall (paperclip_grok_accept_and_reply) to paperclip_grok_tool. Set only arguments.summary to the exact answer. " +
@@ -244,7 +251,7 @@ export function grokAssignmentInboxInstructions(after?: number) {
 }
 
 const GROK_INTAKE_TOOLS = new Set([
-  ...GROK_DIRECT_CHAT_TOOLS, "search_tasks", "get_task", "create_task", "create_coordinated_tasks",
+  ...DIRECT_CHAT_TOOLS, "search_tasks", "get_task", "create_task", "create_coordinated_tasks",
   "list_agents", "get_agent", "search_api", "call_api",
 ]);
 
@@ -252,7 +259,7 @@ function previewConversationOffer(offer: GrokAssignment) {
   const { tools, toolUsageInstructions } = offer;
   if (offer.requestOrigin !== "grok_conversation" || typeof toolUsageInstructions !== "string"
     || !Array.isArray(tools) || !tools.every(tool => typeof tool?.operationId === "string")) return;
-  const preview = splitGrokTools(tools, GROK_INTAKE_TOOLS);
+  const preview = splitDirectChatTools(tools, GROK_INTAKE_TOOLS);
   if (!preview) return;
   if (!preview.deferredToolIds.length) return offer;
   const canLookUpTask = ["search_tasks", "get_task"].every(id => preview.tools.some(tool => tool.operationId === id));

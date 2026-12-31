@@ -256,6 +256,7 @@ export function CoordinatorCreatedTaskLink({ task, createdAt, updatedAt, variant
     status?: ConversationTaskHandoff["status"];
     groupReason?: string;
     assigneeAgentId?: string | null;
+    otherProjectName?: string | null;
     createdAt?: string;
     updatedAt?: string;
   } & Partial<Pick<IssueSummary, "displayStatus" | "externalConversationState" | "blockerAttention">>;
@@ -284,16 +285,26 @@ export function CoordinatorCreatedTaskLink({ task, createdAt, updatedAt, variant
       <span className="min-w-0 flex-1">
         <span className={cn("block truncate text-sm font-medium", isList && "leading-5", ANALYTICS_WORK_CONTENT_CLASS)}>{task.title}</span>
         {isList ? (
-          assigneeAgent ? (
-            <span className="mt-0.5 flex min-w-0 items-center text-xs text-muted-foreground">
-              <span
+          assigneeAgent || task.otherProjectName ? (
+            <span className="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+              {assigneeAgent ? <span
                 data-slot="task-assignee-indicator"
                 title={`Assigned to ${assigneeLabel}`}
                 className="inline-flex min-w-0 items-center gap-1 text-xs text-muted-foreground"
               >
                 <AgentAvatar agent={assigneeAgent} size={16} label={`Assigned to ${assigneeLabel}`} />
                 {assigneeAgent.name ? <span className="truncate">{assigneeAgent.name}</span> : null}
-              </span>
+              </span> : null}
+              {assigneeAgent && task.otherProjectName ? <span aria-hidden="true" className="shrink-0">·</span> : null}
+              {task.otherProjectName ? (
+                <span
+                  data-slot="task-other-project"
+                  title={`In project ${task.otherProjectName}`}
+                  className={cn("min-w-0 truncate", ANALYTICS_WORK_CONTENT_CLASS)}
+                >
+                  {task.otherProjectName}
+                </span>
+              ) : null}
             </span>
           ) : null
         ) : (

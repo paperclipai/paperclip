@@ -27,17 +27,10 @@ requiredConnections:
   - github
 optionalConnections: []
 recommendedSkills: []
-setupFields:
-  - key: sentry_project
-    label: Sentry project slug
-    type: text
-    placeholder: "e.g. paperclip-server"
-    hint: "Limits triage to errors from this Sentry project."
-    autoFillFrom: sentry.project
-    required: true
+setupFields: []
 ---
 
-Every 6 hours, inspect new or regressing unresolved Sentry issues in `{{sentry_project}}`.
+Every 6 hours, inspect new or regressing unresolved Sentry issues for the connected Sentry account and selected project.
 
 ## Triage rules
 1. **Filter noise first:** Ignore transient network blips with fewer than 5 events or a single affected user unless the error is fatal or impacts authentication, billing, or data integrity.

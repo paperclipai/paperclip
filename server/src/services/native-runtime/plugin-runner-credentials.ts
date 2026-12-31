@@ -43,6 +43,12 @@ export async function readPluginRunnerCodexAuthFile(home: string | undefined): P
   }
 }
 
+function unsupportedRoutingError(): Error {
+  return Object.assign(new Error("Plugin Runner does not support the selected provider routing"), {
+    code: "configuration_incomplete",
+  });
+}
+
 /** Transfer only the selected account. Provider configuration stays at the dedicated provider boundary. */
 export async function preparePluginRunnerCredentials(input: {
   provider: string;
@@ -98,7 +104,7 @@ export async function preparePluginRunnerCredentials(input: {
     };
   }
   if (input.provider === "grok" && !input.environment.XAI_API_KEY) {
-    if (input.environment.XAI_BASE_URL) throw new Error("Plugin Runner does not support the selected provider routing");
+    if (input.environment.XAI_BASE_URL) throw unsupportedRoutingError();
     if (!input.home) throw new Error("Plugin Runner selected credential home unavailable");
     const content = await readLocalAiCredentialFile(join(await realpath(input.home), "auth.json"));
     let usable = false;
@@ -112,7 +118,7 @@ export async function preparePluginRunnerCredentials(input: {
   }
   if (input.provider === "claude") {
     if (input.environment.ANTHROPIC_BASE_URL || input.environment.ANTHROPIC_AUTH_TOKEN) {
-      throw new Error("Plugin Runner does not support the selected provider routing");
+      throw unsupportedRoutingError();
     }
     const environment = Object.fromEntries(["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"]
       .flatMap(key => input.environment[key] ? [[key, input.environment[key]]] : []));
@@ -129,7 +135,7 @@ export async function preparePluginRunnerCredentials(input: {
   ) {
     const provider: PluginEnvironmentTaskCredentialProvider = input.provider;
     if (provider === "grok") {
-      if (input.environment.XAI_BASE_URL) throw new Error("Plugin Runner does not support the selected provider routing");
+      if (input.environment.XAI_BASE_URL) throw unsupportedRoutingError();
     }
     if (provider === "antigravity") {
       if (input.environment[ANTIGRAVITY_SIGN_IN_ENV]?.trim()) throw new Error("Plugin Runner selected credential unavailable");

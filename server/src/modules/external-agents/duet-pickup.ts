@@ -1,13 +1,15 @@
 import { agents, agentWakeupRequests, dotAgentBindings as bindings, dotMailboxItems as mailbox, dotRunnerAssignments, heartbeatRuns, issues, mcpOauthGrants, type Db } from "@paperclipai/db";
-import { and, asc, eq, gt, isNull, notExists, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, isNull, not, notExists, or, sql } from "drizzle-orm";
 import { QueryBuilder } from "drizzle-orm/pg-core";
 import { inTextArray, inUuidArray } from "../../database-id-filter.js";
 import { logActivity } from "../../services/activity-log.js";
-import { authorizeExternalBotBinding, availableDuetBindings } from "../../services/external-bot-authority.js";
+import { readableAgentRunIds } from "../../services/authorization.js";
+import { authorizeExternalBotBinding, availableDuetOperators } from "../../services/external-bot-authority.js";
 import { McpOAuthError, type McpPrincipal } from "../../services/public-mcp/oauth.js";
 import { notifyQueuedRunDispatch } from "../../services/run-dispatch-notifications.js";
 import { withExternalAdmissionGuard, type ExternalAdmissionTransaction } from "./admission.js";
 import { duetDirectReadySql } from "./duet.js";
+import { duetResetCommandSql } from "./duet-reset.js";
 import { duetCanReadRun, duetRunFields, duetTaskCondition, firstReadableDuetPickup } from "./duet-authority.js";
 
 type Binding = typeof bindings.$inferSelect;
@@ -46,7 +48,7 @@ export function duetPickupWindow(availableBindingIds: readonly string[], withAge
     .where(and(
       availableBindingIds.length ? inUuidArray(bindings.id, availableBindingIds) : sql`false`,
       withAgentJoin ? sql`${agents.adapterType} = 'paperclip_runner' and ${agents.adapterConfig}->>'provider' = 'claude_duet'` : undefined,
-      eq(heartbeatRuns.status, "queued"), isNull(heartbeatRuns.startedAt),
+      eq(heartbeatRuns.status, "queued"), isNull(heartbeatRuns.startedAt), not(duetResetCommandSql()),
       eq(bindings.companyId, heartbeatRuns.companyId), eq(bindings.agentId, heartbeatRuns.agentId),
       isNull(bindings.revokedAt), duetDirectReadySql(bindings.id, bindings.grantId), currentIntake(),
     )).limit(1).as("duet_pickup");
@@ -66,7 +68,7 @@ export async function duetPickupStatesForRuns(db: Db, companyId: string, input: 
   unstartedAgentRows: readonly Pick<typeof agents.$inferSelect, "id" | "adapterType" | "adapterConfig">[];
   offeredBindings: ReadonlyMap<string, string>;
 }) {
-  const states = new Map<string, "pickup" | "unavailable">();
+  const states = new Map<string, "pickup" | "unavailable" | "access">();
   const bindingByAgent = new Map<string, string | null>();
   for (const agent of input.unstartedAgentRows) {
     if (agent.adapterType !== "paperclip_runner" || agent.adapterConfig.provider !== "claude_duet") continue;
@@ -80,16 +82,30 @@ export async function duetPickupStatesForRuns(db: Db, companyId: string, input: 
   }
   const duetRuns = input.runs.filter(run => bindingByRun.has(run.id));
   const agentIds = [...new Set(duetRuns.map(run => run.agentId))];
-  const available = await availableDuetBindings(db, companyId, agentIds);
-  if (available.size && bindingByAgent.size) {
-    const awaitingPickup = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
-      .where(and(eq(heartbeatRuns.companyId, companyId), inUuidArray(heartbeatRuns.id, input.unstartedQueuedRuns.map(run => run.id)),
-        uncollectedDuetRunSql([...available.values()])));
-    for (const row of awaitingPickup) states.set(row.id, "pickup");
-  }
+  const available = await availableDuetOperators(db, companyId, agentIds);
+  const operators = new Map<string, string>();
+  const pending: string[] = [];
+  const queued: string[] = [];
   for (const run of duetRuns) {
-    if (bindingByRun.get(run.id) !== available.get(run.agentId)) states.set(run.id, "unavailable");
+    const binding = available.get(run.agentId);
+    if (!binding || bindingByRun.get(run.id) !== binding.bindingId) {
+      states.set(run.id, "unavailable");
+      continue;
+    }
+    operators.set(run.agentId, binding.operatorId);
+    if (input.offeredBindings.has(run.id)) pending.push(run.id);
+    else queued.push(run.id);
   }
+  if (queued.length) {
+    const awaitingPickup = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, companyId), inUuidArray(heartbeatRuns.id, queued),
+        uncollectedDuetRunSql([...available.values()].map(binding => binding.bindingId))));
+    for (const row of awaitingPickup) pending.push(row.id);
+  }
+  // Only advertise pickup where the inbox can return the run. A task can
+  // become private after queuing or even after Runner has offered it.
+  const readable = await readableAgentRunIds(db, companyId, operators, pending);
+  for (const id of pending) states.set(id, readable.has(id) ? "pickup" : "access");
   return states;
 }
 
@@ -120,7 +136,7 @@ export async function pendingDuetPickup(db: Db | ExternalAdmissionTransaction, b
     .innerJoin(issues, eq(issues.id, sql`coalesce(${heartbeatRuns.nativeIssueId}, ${heartbeatRuns.issueId})`))
     .where(and(eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId),
       eq(heartbeatRuns.status, "queued"), isNull(heartbeatRuns.startedAt), currentIntake(binding), notExists(alreadyCollected),
-      taskCondition, after ? sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (${after.cursorAt}::timestamptz, ${after.id}::uuid)` : undefined))
+      not(duetResetCommandSql()), taskCondition, after ? sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (${after.cursorAt}::timestamptz, ${after.id}::uuid)` : undefined))
     .orderBy(asc(heartbeatRuns.createdAt), asc(heartbeatRuns.id)).limit(pageSize);
   let page = await readPage();
   while (page.length) {
@@ -138,7 +154,7 @@ export async function pickUpDuetRun(db: Db, principal: McpPrincipal, runId: stri
   return db.transaction(async tx => {
     const [run] = await tx.select({ ...duetRunFields, status: heartbeatRuns.status, startedAt: heartbeatRuns.startedAt })
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId),
-        eq(heartbeatRuns.agentId, agentId), currentIntake(binding))).for("update");
+        eq(heartbeatRuns.agentId, agentId), currentIntake(binding), not(duetResetCommandSql()))).for("update");
     if (!run) throw unavailable();
     return withExternalAdmissionGuard(tx, companyId, agentId, async () => {
       const [current] = await tx.select({ id: bindings.id }).from(bindings).where(and(

@@ -23,6 +23,8 @@ async function invoke(method: string, error: unknown) {
     async onWorkspaceOperation() { throw error; },
     async onEnvironmentTask() { throw error; },
     async onEnvironmentProbe() { throw error; },
+    async onEnvironmentAcquireLease() { throw error; },
+    async onEnvironmentStartInteractiveSetup() { throw error; },
   }) });
   try {
     const response = new Promise<JsonRpcResponse>((resolve) => {
@@ -75,7 +77,14 @@ describe("workspace operation failure reasons", () => {
     expect(readWorkspaceOperationFailureReason(new JsonRpcCallError(response.error))).toBe("storage_grant_unavailable");
   });
 
-  it("only attaches the envelope to workspaceOperation and environmentTask calls", async () => {
+  it.each(["environmentAcquireLease", "environmentStartInteractiveSetup"])("carries a capacity refusal across the real %s RPC ahead of the create status", async method => {
+    const response = await invoke(method, Object.assign(new Error("private provider text"), { workspaceFailureReason: "capacity_unavailable", status: 503 }));
+    if (!("error" in response) || !response.error) throw new Error("Expected RPC error");
+    expect(response.error.data).toEqual({ schema: "paperclip/workspace-operation-error/v1", reason: "capacity_unavailable" });
+    expect(readWorkspaceOperationFailureReason(new JsonRpcCallError(response.error))).toBe("capacity_unavailable");
+  });
+
+  it("does not attach the envelope to a call without this contract", async () => {
     const response = await invoke("environmentProbe", new PluginWorkspaceOperationError("binding_mismatch"));
     expect("error" in response && response.error).not.toHaveProperty("data");
   });

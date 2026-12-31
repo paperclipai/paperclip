@@ -192,6 +192,16 @@ describe("durable Dot Runner integration (part 2)", () => {
         .where(and(eq(issueComments.issueId, issueId), eq(issueComments.createdByRunId, assignment.runId))))
         .toEqual([{ body: answer }]);
       expect(await status(finishRequestId)).toMatchObject({ status: "completed" });
+      const spans = await db.select({ payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents).where(and(
+        eq(heartbeatRunEvents.runId, assignment.runId), eq(heartbeatRunEvents.eventType, "run.performance.span"),
+        sql`${heartbeatRunEvents.payload}->>'span' = 'runner.turn.submit'`,
+      ));
+      expect(spans).toHaveLength(1);
+      const timing = spans[0]!.payload!;
+      for (const field of ["sessionAdmissionMs", "initialSnapshotMs", "initialCheckpointMs",
+        "checkpointToInputsMs", "firstTurnInputsMs", "sessionAppendMs", "dispatchAppendMs"]) {
+        expect(timing[field]).toBeGreaterThanOrEqual(0);
+      }
     } finally { await close(); }
   }, 30_000);
 
@@ -819,14 +829,14 @@ describe("durable Dot Runner integration (part 2)", () => {
     }
   }, 70_000);
 
-  it("settles silently while the daily limit holds a Grok correction, then replies once after release", async () => {
+  it.each(["paperclip", "after_reset"] as const)("settles silently while the daily limit holds a Grok correction, then replies once after release (%s)", async origin => {
     const original = "What is twenty-six plus six?";
     const corrected = "Correction: use twenty-nine instead of twenty-six.";
     const { f, heartbeat, issueId, assignmentId, assignment, call, status, work, close } =
-      await startGrokChatAssignment(original);
+      await startGrokChatAssignment(original, { origin });
     try {
       await db.update(agents).set({
-        runtimeConfig: { ...f.agent.runtimeConfig, heartbeat: { maxDailyRuns: 1 } },
+        runtimeConfig: { ...f.agent.runtimeConfig, heartbeat: { maxDailyRuns: origin === "after_reset" ? 2 : 1 } },
       }).where(and(eq(agents.companyId, f.company.id), eq(agents.id, f.agent.id)));
       const issue = (await issueService(db).getById(issueId))!;
       const correction = await issueService(db).addComment(issueId, corrected, { userId: f.userId }, { clientRequestId: randomUUID() });
@@ -1028,9 +1038,15 @@ describe("durable Dot Runner integration (part 2)", () => {
       await startGrokChatAssignment(prompt, { includeAssignment: "default" });
     try {
       expect(work).toMatchObject({ offerView: "compact_direct_chat", replyReport: { name: "paperclip_finish" } });
-      expect(work.instructions).toEqual(assignment.projection.instructions);
+      expect(work.instructions).toContain("replyCall accepts, reports and finishes together");
+      expect(work.instructions).not.toContain("then submit the same structured result with paperclip_grok_finish");
+      expect(work.instructions).toContain("Never use another Paperclip connection or identity to bypass a denial");
+      const full = await call("paperclip_grok_read", { assignmentId });
+      expect(full.instructions).toEqual(assignment.projection.instructions);
+      expect(full.instructions).toContain("then submit the same structured result with paperclip_grok_finish");
       expect(JSON.parse(work.text).completionContract).toEqual(JSON.parse(String(assignment.projection.text)).completionContract);
-      expect(Buffer.byteLength(JSON.stringify(work))).toBeLessThan(16_000);
+      expect(JSON.parse(work.text).task.prompt.split(prompt)).toHaveLength(2);
+      expect(Buffer.byteLength(JSON.stringify(work))).toBeLessThan(13_000);
       expect(work.completionInstructions).toContain("paperclip_grok_accept_and_reply");
       expect(work.completionInstructions).toContain("no other actions");
       expect(work.assignmentInstructions).not.toMatch(/one exact task comment/i);
@@ -1847,7 +1863,7 @@ describe("durable Dot Runner integration (part 2)", () => {
         expect(observed.filter(event => event.eventType === "turn.started")).toHaveLength(0);
         expect(JSON.stringify(work)).not.toContain(root);
         expect((work.tools as Array<{ operationId: string }>).some(tool => tool.operationId === "register_deliverable")).toBe(provider === "openai_dot");
-        expect((work.tools as Array<{ operationId: string }>).some(tool => tool.operationId === "read_current_wake_comments")).toBe(provider === "openai_dot");
+        expect(work.tools).not.toContainEqual(expect.objectContaining({ operationId: "read_current_wake_comments" }));
         expect(assignment!.projection.tools).toContainEqual(expect.objectContaining({ operationId: "read_current_wake_comments" }));
         expect(await f.broker.operation(f.principal, assignment!.id, randomUUID(), "tool", { name: "write_document", arguments: {} })).toMatchObject({ status: "rejected" });
         if (provider === "grok_bot") {

@@ -107,7 +107,9 @@ import {
   allowsIssueInteractionWake,
   deriveCommentId,
   isNonAssigneeWorkspaceBusyRetry,
+  isPreparationWaitRetryReason,
   isResolvedInteractionContinuationWakeContext,
+  wasAdmittedAsNonAssignee,
 } from "../domain/wake-context.js";
 import type {
   CancelStaleQueuedRunInput,
@@ -691,7 +693,10 @@ export function createPostgresRunDispatchAdapter(
         agentId: run.agentId,
         conversationContinuation: run.runtimeMode === "legacy" && hasConversationContinuationPolicy(run.resultJson),
         responsibleUserId: run.responsibleUserId,
-        contextSnapshot: parseObject(run.contextSnapshot),
+        // The successor of this wait keeps the authority its run was admitted with (`preparationWaitDeferredWhileAssignee`).
+        contextSnapshot: { ...parseObject(run.contextSnapshot),
+          ...(isPreparationWaitRetryReason(input.retryReasonOverride) && wasAdmittedAsNonAssignee(run)
+            ? { preparationWaitDeferredWhileAssignee: false } : {}) },
         scheduledRetryReason: run.scheduledRetryReason,
         retryReasonOverride: input.retryReasonOverride,
         wakeupRequestId: run.wakeupRequestId,
@@ -1910,6 +1915,12 @@ export function createPostgresRunDispatchAdapter(
               SELECT 1 FROM ${budgetPolicies} AS bp
               WHERE bp.company_id = ${input.companyId}::uuid
                 AND bp.is_active = true
+                AND (
+                  bp.scope_type = 'company'
+                  OR (bp.scope_type = 'agent' AND bp.scope_id = ${agentId}::uuid)
+                  OR (${projectId !== null} AND bp.scope_type = 'project' AND bp.scope_id = ${projectId}::uuid)
+                  OR bp.scope_type NOT IN ('company', 'agent', 'project')
+                )
             )
             AND NOT EXISTS (
               SELECT 1 FROM ${budgetIncidents} AS bi

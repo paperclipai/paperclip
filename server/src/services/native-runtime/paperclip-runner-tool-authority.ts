@@ -56,7 +56,7 @@ import { emitSkillUsed } from "../skill-telemetry.js";
 import { assertDuetQuestion, withDuetQuestionGuidance, withExternalExecutionAdmission, withMuseQuestionGuidance, type ExternalAdmissionTransaction } from "../../modules/external-agents/index.js";
 import { apiResultMayHaveWorkspace, callTaskWorkspaceTool, pendingTaskRepositoryContinuation, withWorkspacePageHref } from "../task-workspace-tools.js";
 import { TaskAttachmentReadCache, TASK_ATTACHMENT_DEFINITIONS, TASK_ATTACHMENT_SCHEMAS, listTaskAttachments, readTaskAttachment } from "./runner-task-attachments.js";
-import { RUNNER_BRIDGE_READ_OPERATIONS, RUNNER_BRIDGE_SCHEMAS, runnerBridgeDefinitions, readAssignedSkill, executeWorkspaceTool, readWorkspaceUploadFile, openWorkspaceUploadFile, settleRunnerBridgeRead, assertRunnerWorkspacePathAllowed } from "./runner-bridge-tools.js";
+import { RUNNER_BRIDGE_READ_OPERATIONS, RUNNER_BRIDGE_SCHEMAS, runnerBridgeDefinitions, runnerBridgeSchema, readAssignedSkill, executeWorkspaceTool, readWorkspaceUploadFile, openWorkspaceUploadFile, settleRunnerBridgeRead, assertRunnerWorkspacePathAllowed } from "./runner-bridge-tools.js";
 import type { NativeRuntimeContextSnapshot } from "../../vendor/paperclip-runner/index.js";
 import { assertCanManageIssueMonitor, eligibleIssueMonitorWait, prepareIssueMonitorUpdate, setTaskMonitorSchema, summarizeIssueMonitor } from "../issue-monitors.js";
 import { readTaskQuestionContext, taskHistoryQuestionContext } from "../issue-question-context.js";
@@ -331,7 +331,7 @@ function nativeToolAllowedInMode(operationId: string, workMode: string): boolean
 const RECOVERABLE_READ_ERRORS = new Set([
   "paperclip_runner_document_not_found", "paperclip_runner_agent_not_found",
   "paperclip_runner_approval_not_found", "paperclip_runner_tool_input_invalid",
-  "paperclip_runner_read_result_too_large",
+  "paperclip_runner_read_result_too_large", "paperclip_runner_script_timeout",
 ]);
 // A tool result travels as one durable PRP command. A document read larger than
 // that bound cannot be journaled: it would disconnect the run, and restart
@@ -393,6 +393,7 @@ type Binding = {
   workspaceBridge?: boolean;
   /** Pinned provider identity; configuration edits cannot remove API file guards. */
   dotRuntime?: boolean;
+  dotTaskIdentifiers?: boolean;
   museRuntime?: boolean;
   duetRuntime?: boolean;
   externalAuthorizingUserId?: string;
@@ -535,6 +536,15 @@ function hireAgentApiRequest(input: Record<string, unknown>, binding: Pick<Bindi
 }
 
 function hireAgentResult(value: unknown, provider: unknown) {
+  const response = record(value);
+  const data = record(response.data);
+  if (provider !== "openai_dot" && response.ok === true && response.status === 201
+    && data.approval === null && record(data.agent).status === "idle") {
+    return {
+      ...apiToolResult(value),
+      hireGuidance: "The idle teammate does not need activation. Do not change its status or start work to verify the hire. If only a hire was requested, report the result now.",
+    };
+  }
   return { ...apiToolResult(value), ...(provider === "openai_dot" ? { setupRequired: "This creates a separate Paperclip Dot agent. Its operator must pair a separate OpenAI Dot before it can run. The existing Dot binding and workspace permission are never inherited." } : {}) };
 }
 
@@ -842,7 +852,11 @@ export class PaperclipRunnerToolAuthority {
     definitions.push(READ_CHAT_ATTACHMENT_TOOL_DEFINITION);
     if (this.binding.taskAttachmentRead) definitions.push(...TASK_ATTACHMENT_DEFINITIONS);
     definitions.push(...SKILL_LIBRARY_TOOL_DEFINITIONS);
-    definitions.push(...runnerBridgeDefinitions({ workspace: !this.binding.firstPartyOnly && !!this.binding.workspaceRoot && this.binding.workspaceBridge === true, skills: !!this.binding.runtimeContext, api: runnerApiToolsEnabled(this.binding.companyId, this.binding.apiToolsEnabled), mode: workMode, conversation: this.binding.conversation === true }));
+    definitions.push(...runnerBridgeDefinitions({
+      workspace: !this.binding.firstPartyOnly && !!this.binding.workspaceRoot && this.binding.workspaceBridge === true,
+      skills: !!this.binding.runtimeContext, api: runnerApiToolsEnabled(this.binding.companyId, this.binding.apiToolsEnabled),
+      mode: workMode, conversation: this.binding.conversation === true, dotTaskIdentifiers: this.binding.dotTaskIdentifiers,
+    }));
     // Budget API guidance before selecting optional connector tools.
     const scriptDefinition = this.binding.codeModeEnabled === true
       ? scriptDefinitionWithTools(definitions, false)
@@ -950,8 +964,8 @@ export class PaperclipRunnerToolAuthority {
       let request = call.arguments;
       if (Object.hasOwn(TASK_API_PATHS, call.tool)) {
         if (!this.#hasDefinition(call.tool)) return null;
-        const parsed = RUNNER_BRIDGE_SCHEMAS.get(call.tool)!.safeParse(call.arguments);
-        if (!parsed.success) return null;
+        const parsed = runnerBridgeSchema(call.tool, this.binding.dotTaskIdentifiers)?.safeParse(call.arguments);
+        if (!parsed?.success) return null;
         request = taskBridgeApiRequest(call.tool, parsed.data as Record<string, any>, this.binding.issueId);
       } else if (call.tool === "hire_agent") request = hireAgentApiRequest(input, this.binding);
       let validated: ReturnType<typeof validateRunnerApiCall>;
@@ -1149,12 +1163,13 @@ export class PaperclipRunnerToolAuthority {
         assignedSkillKeys,
         authorize: async () => { const current = await this.#boundContext({ tool: call.tool, omitTaskText: true }); return this.#privacyActor(current.run); } });
     }
-    if (RUNNER_BRIDGE_SCHEMAS.has(call.tool)) {
+    const bridgeSchema = runnerBridgeSchema(call.tool, this.binding.dotTaskIdentifiers);
+    if (bridgeSchema) {
       // One bind authorizes this dispatch. Branches below reuse it until they
       // perform I/O of their own; later rechecks still re-bind.
       const bound = await this.#boundContext({ tool: call.tool });
       if (!this.#hasDefinition(call.tool)) throw forbidden("Tool is not available to this run");
-      const parsed = RUNNER_BRIDGE_SCHEMAS.get(call.tool)!.safeParse(call.arguments);
+      const parsed = bridgeSchema.safeParse(call.arguments);
       if (!parsed.success) return { outcome: "failed", code: "runner_bridge_invalid_arguments", message: "Arguments do not match this tool's advertised schema." };
       const input = parsed.data as Record<string, any>;
       if (call.tool.startsWith("workspace_")) {

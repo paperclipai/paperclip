@@ -35,6 +35,11 @@ the admitted chat or task path. A short reply can combine protocol calls while
 retaining acceptance, feedback checks and finalization. Direct access from the
 agent's own conversation does not replace the way Paperclip wakes the agent.
 
+For Dot, Grok Bot and Claude Duet, use the message supplied with a direct
+Paperclip chat. The assignment catalog lists `read_current_wake_comments`
+only when an external chat needs a separate fetch for its messages. Use
+`get_task_history` for earlier conversation context when available and needed.
+
 ## Check the provider before promising a capability
 
 The table describes the current implementation. The examples above are the
@@ -65,6 +70,11 @@ pairing code bind the grant to one company, agent and operator. Enter the
 code only on Paperclip's consent page. Other conversations with access to
 the same connector on the Claude account can act as this agent.
 
+The tab that creates a pairing code shows it and renews it when it expires.
+If you reopen the invitation, continue in the original tab or choose
+**Create new code** to invalidate the previous code. If you revoked access,
+choose **Reconnect Claude Duet** and approve the connection again.
+
 Check `paperclip_duet_capabilities` against the invitation, then pass the
 invited `companyId` and `agentId` to `paperclip_duet_connect`. A mismatch
 leaves the binding unchanged. Verification leaves `wakeVerified` false. A conversation in
@@ -73,7 +83,36 @@ can call the direct tools immediately after setup. For delegated work, use
 `paperclip_duet_request_work` on an eligible assigned task or
 `paperclip_duet_request_turn` with a stable request ID for a new intake.
 
-For a Paperclip message or assignment, ask Duet to check
+To start a new session, send `/new` by itself in your paired Paperclip chat.
+Paperclip processes the command locally when it reaches the front of the
+queue. If a turn is active, the reset waits for it to finish. Its reply
+stays in the transcript even if it arrives after the command. Paperclip
+excludes that turn's replies, decisions and document revisions from the
+history it sends automatically for the new session. You can still open
+the saved work. The command does not clear Claude Duet's own conversation.
+
+Send your next message in Paperclip and copy the pickup prompt for it. If you
+replace the connection while a reset is waiting, Paperclip cancels that
+reset. Send a fresh `/new` to start a session on the new connection.
+
+For a Paperclip message or assignment, select **Copy pickup prompt** below
+the current turn in the chat or task. If several turns are waiting, check
+the queue position and **View run** link first. If copying fails, select and
+copy the full prompt in the preview or choose **Try copying again**. Select
+**Open claude.ai/duet**. If the browser blocks the tab, open
+[claude.ai/duet](https://claude.ai/duet) manually. Paste the prompt and send
+it. Return to the original Paperclip chat or task for updates. Copying alone
+does not start work.
+
+If the offer expires, changes or stays pending, refresh Paperclip. Copy a
+prompt again only if the original turn still shows **Copy pickup prompt**.
+If you see **Claude Duet offer expired**, wait for the run to end or use
+**Stop**. The offer can no longer be accepted.
+Do not substitute a different queued turn. Stop in the composer targets the
+current turn. A cancelled turn loses its pickup prompt. Other queued turns
+keep their own prompts.
+
+The prompt asks Duet to check
 `paperclip_duet_capabilities`, then `paperclip_duet_inbox`. Use
 `paperclip_duet_pick_up` with the exact queued run ID. An existing offer
 can be read and accepted directly. Retry with the same IDs. A pickup receipt

@@ -62,9 +62,11 @@ export function canEnterAppsConnect(
   {
     chatConnectorsEnabled = false,
     microsoftTeamsBotEnabled = false,
+    telegramBotEnabled,
   }: {
     chatConnectorsEnabled?: boolean;
     microsoftTeamsBotEnabled?: boolean;
+    telegramBotEnabled?: boolean;
   } = {},
 ): boolean {
   if (searchParams.get("aiLogin")?.trim()) return true;
@@ -83,6 +85,7 @@ export function canEnterAppsConnect(
   const experimentalSettings = {
     enableChatConnectors: chatConnectorsEnabled,
     enableMicrosoftTeamsBot: microsoftTeamsBotEnabled,
+    ...(telegramBotEnabled !== undefined ? { enableTelegramBot: telegramBotEnabled } : {}),
   };
   const entry = getAppStoreDefinition(source);
   const channelEnabled = isChatProviderEnabled(source, experimentalSettings);

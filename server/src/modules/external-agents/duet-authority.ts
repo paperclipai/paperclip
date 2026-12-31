@@ -54,7 +54,7 @@ export async function duetCanReadRun(db: Database, binding: Operator, run: Run) 
 export async function firstReadableDuetPickup(db: Database, binding: Operator, candidates: readonly Run[]) {
   const runIds = candidates.filter(run => (run.nativeIssueId ?? run.issueId) && !duetStopRequested(run.resultJson))
     .map(run => run.id);
-  const readable = await readableAgentRunIds(db, duetActor(binding), runIds);
+  const readable = await readableAgentRunIds(db, binding.companyId, new Map([[binding.agentId, binding.operatorId]]), runIds);
   const runId = runIds.find(id => readable.has(id));
   return runId ? { runId } : null;
 }

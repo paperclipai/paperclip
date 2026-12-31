@@ -171,7 +171,7 @@ export interface TaskSidePanelProps {
     hasError?: boolean;
     isLoading?: boolean;
   };
-  openTask?: { taskRef: string; title?: string | null; requestId: number } | null;
+  openTask?: { taskRef: string; title?: string | null; hash?: string | null; requestId: number } | null;
   onTaskOpened?: () => void;
   taskPeekEnabled?: boolean;
   onAttachmentOpened?: () => void;
@@ -368,6 +368,7 @@ function TaskSidePanelForScope({
   const coordinatorChat = coordinatorWorkspaceEnabled && Boolean(conversationAgentId);
   const chatTaskStackRef = useRef<RightTaskStackEntry[] | undefined>(undefined);
   const [chatTaskOpens, setChatTaskOpens] = useState(0);
+  const [taskTabHashKeys, setTaskTabHashKeys] = useState<Record<string, number>>({});
   const showRelatedTasks = showSubtasksTab && !conversationAgentId;
   const viewer = useTaskSidePanelFileRouting();
   const artifactUploads = useIssueArtifactUploads(issue);
@@ -724,7 +725,11 @@ function TaskSidePanelForScope({
   }
 
   const activeChatTask = activeTab?.payload.kind === "agent-tasks" && coordinatorChat && activeTab.payload.taskRef
-    ? { taskRef: activeTab.payload.taskRef, title: activeTab.payload.taskTitle ?? null }
+    ? {
+        taskRef: activeTab.payload.taskRef,
+        title: activeTab.payload.taskTitle ?? null,
+        hash: activeTab.payload.taskHash ?? null,
+      }
     : null;
   const scrollKey = activeChatTask ? `${controller.activeTabId}:task` : controller.activeTabId;
 
@@ -794,9 +799,26 @@ function TaskSidePanelForScope({
       setChatTaskOpens((count) => count + 1);
       controller.openTab(taskPanelAgentTasksTab());
       controller.updateTab("agent-tasks", {
-        payload: { kind: "agent-tasks", taskRef: target.taskRef, taskTitle: target.title ?? null },
+        payload: {
+          kind: "agent-tasks",
+          taskRef: target.taskRef,
+          taskTitle: target.title ?? null,
+          ...(target.hash ? { taskHash: target.hash } : {}),
+        },
       });
-    } else controller.openTab(taskPanelTaskTab(target.taskRef, target.title));
+    } else {
+      const tab = taskPanelTaskTab(target.taskRef, target.title, target.hash);
+      if (target.hash) {
+        rightTaskStacksRef.current.delete(tab.id);
+        setTaskTabHashKeys((previous) => ({ ...previous, [tab.id]: (previous[tab.id] ?? 0) + 1 }));
+      }
+      controller.openTab(tab);
+      if (target.hash) {
+        controller.updateTab(tab.id, {
+          payload: { kind: "task", taskRef: target.taskRef, hash: target.hash },
+        });
+      }
+    }
     if (viewer.state || viewer.browse) viewer.close();
   }
   function showChatTaskList() {
@@ -862,7 +884,7 @@ function TaskSidePanelForScope({
         icon: <ListChecks />,
         alreadyOpen: controller.tabs.some((tab) => tab.id === "agent-tasks"),
       },
-      { id: "artifacts", label: "Artifacts", description: "Files this agent produced", icon: <Box />, alreadyOpen: controller.tabs.some((tab) => tab.id === "artifacts") },
+      { id: "artifacts", label: "Artifacts", description: projectId ? "Files in this project" : "Files this agent produced", icon: <Box />, alreadyOpen: controller.tabs.some((tab) => tab.id === "artifacts") },
       { id: "properties", label: "Properties", icon: <SlidersHorizontal />, alreadyOpen: controller.tabs.some((tab) => tab.id === "properties") },
     ] : [
       { id: "properties", label: "Properties", icon: <SlidersHorizontal />, alreadyOpen: controller.tabs.some((tab) => tab.id === "properties") },
@@ -920,7 +942,7 @@ function TaskSidePanelForScope({
       });
     }
     return sections;
-  }, [pluginPanels, browsersQuery.data, conversationAgentId, taskCount, taskLabel, tasksTab, controller.tabs, documents, fileTabsEnabled, planDocument, recentFilesQuery.data, recentFilesView.kind, recentFilesQuery.isLoading, subtasksAvailable]);
+  }, [pluginPanels, browsersQuery.data, conversationAgentId, projectId, taskCount, taskLabel, tasksTab, controller.tabs, documents, fileTabsEnabled, planDocument, recentFilesQuery.data, recentFilesView.kind, recentFilesQuery.isLoading, subtasksAvailable]);
 
   function selectLauncherItem(item: SidePanelLauncherItem) {
     markInteracted();
@@ -1082,6 +1104,8 @@ function TaskSidePanelForScope({
                 <RightTaskPanel
                   taskRef={activeChatTask.taskRef}
                   initialTitle={activeChatTask.title}
+                  initialHash={activeChatTask.hash}
+                  initialHashKey={chatTaskOpens}
                   initialStack={chatTaskStackRef.current}
                   onStackChange={(nextStack) => {
                     chatTaskStackRef.current = nextStack;
@@ -1109,7 +1133,7 @@ function TaskSidePanelForScope({
         <section aria-label="Conversation documents">
           <TaskGeneralDocuments issue={issue} documentEditor={documentEditor ?? {}} />
         </section>
-        <AgentArtifactsPanel companyId={issue.companyId} agentId={conversationAgentId} />
+        <AgentArtifactsPanel companyId={issue.companyId} agentId={conversationAgentId} projectId={projectId} />
       </div>
     );
   } else if (activeTab.payload.kind === "artifacts") {
@@ -1158,6 +1182,8 @@ function TaskSidePanelForScope({
         key={activeTab.id}
         taskRef={activeTab.payload.taskRef}
         initialTitle={activeTab.label}
+        initialHash={activeTab.payload.hash ?? null}
+        initialHashKey={taskTabHashKeys[activeTab.id] ?? 0}
         initialStack={rightTaskStacksRef.current.get(activeTab.id)}
         onStackChange={(nextStack) => {
           rightTaskStacksRef.current.set(activeTab.id, nextStack);

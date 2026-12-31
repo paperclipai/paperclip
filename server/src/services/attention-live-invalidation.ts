@@ -20,6 +20,11 @@ export const ATTENTION_NEUTRAL_LIVE_EVENT_TYPES: ReadonlySet<LiveEventType> = ne
 ]);
 
 const ATTENTION_NEUTRAL_ACTIVITY_ACTIONS: ReadonlySet<unknown> = new Set([
+  "asset.created",
+  "cost.reported",
+  "environment.lease_acquired",
+  "environment.lease_released",
+  "environment.lease_replacement_requested",
   "tool_gateway.call_allowed",
   "tool_gateway.call_completed",
   "tool_gateway.discovery",
@@ -35,6 +40,9 @@ export function shouldInvalidateAttentionSummaryForLiveEvent(
   }
   if (eventType === "activity.logged" && isPlainRow(event?.payload)) {
     return !ATTENTION_NEUTRAL_ACTIVITY_ACTIONS.has(event.payload.action);
+  }
+  if (eventType === "agent.session.goal.changed") {
+    return !isPlainRow(event?.payload) || event.payload.goalStatusChanged !== false;
   }
   return !ATTENTION_NEUTRAL_LIVE_EVENT_TYPES.has(eventType as LiveEventType);
 }
@@ -100,9 +108,23 @@ const ATTENTION_NEUTRAL_HEARTBEAT_RUN_COLUMNS: ReadonlySet<string> = new Set([
   "sessionIdBefore",
   "sessionIdAfter",
   "executionStatusDeliveryId",
+  "livenessState",
+  "livenessReason",
+  "continuationAttempt",
+  "nextAction",
 ]);
 
 const ATTENTION_NEUTRAL_AGENT_COLUMNS: ReadonlySet<string> = new Set(["lifecycleOperation", "lifecycleError"]);
+
+const ATTENTION_NEUTRAL_WAKEUP_COLUMNS: ReadonlySet<string> = new Set([
+  "coalescedCount",
+  "claimedAt",
+  "finishedAt",
+  "error",
+  "triggerDetail",
+  "requestedByActorType",
+  "requestedByActorId",
+]);
 
 function changesColumnOutside(set: unknown, neutralColumns: ReadonlySet<string>): boolean {
   if (!isPlainRow(set)) return true;
@@ -111,9 +133,15 @@ function changesColumnOutside(set: unknown, neutralColumns: ReadonlySet<string>)
 }
 
 const attentionNeutralRunUpdates = new WeakSet<object>();
+const attentionNeutralWakeupUpdates = new WeakSet<object>();
 
 export function attentionNeutralRunUpdate<T extends object>(set: T): T {
   attentionNeutralRunUpdates.add(set);
+  return set;
+}
+
+export function attentionNeutralWakeupUpdate<T extends object>(set: T): T {
+  attentionNeutralWakeupUpdates.add(set);
   return set;
 }
 
@@ -127,8 +155,13 @@ export function shouldInvalidateAttentionSummaryForAgentUpdate(set: unknown): bo
 }
 
 export function shouldInvalidateAttentionSummaryForWakeupUpdate(set: unknown): boolean {
-  if (!isPlainRow(set) || set.updatedAt === undefined) return true;
-  return Object.keys(set).some((column) => column !== "updatedAt" && set[column] !== undefined);
+  if (typeof set === "object" && set !== null && attentionNeutralWakeupUpdates.has(set)) return false;
+  if (!isPlainRow(set)) return true;
+  const definedColumns = Object.keys(set).filter((column) => set[column] !== undefined);
+  if (definedColumns.length === 0) return true;
+  return definedColumns.some(
+    (column) => column !== "updatedAt" && !ATTENTION_NEUTRAL_WAKEUP_COLUMNS.has(column),
+  );
 }
 
 const CLEAR_CAUSE_NAME = /^[A-Za-z0-9_.-]{1,60}$/;

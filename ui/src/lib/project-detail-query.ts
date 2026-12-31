@@ -14,13 +14,43 @@ function matchesProjectRef(
   return project.id === routeProjectRef || projectRouteRef(project) === routeProjectRef;
 }
 
+export const PROJECT_DETAIL_STALE_TIME_MS = 30_000;
+
+function normalizeProject(project: Project): Project {
+  return Array.isArray(project.workspaces) ? project : { ...project, workspaces: [] };
+}
+
+function findCachedProjectFromList(
+  queryClient: QueryClient,
+  lookupCompanyId: string | undefined,
+  routeProjectRef: string,
+): { project: Project; dataUpdatedAt: number | undefined } | undefined {
+  if (!lookupCompanyId || !routeProjectRef) return undefined;
+  const slugMatches = new Map<string, { project: Project; dataUpdatedAt: number | undefined }>();
+  for (const includeArchived of [true, false]) {
+    const listKey = queryKeys.projects.list(lookupCompanyId, { includeArchived });
+    const state = queryClient.getQueryState<Project[]>(listKey);
+    const items = state?.data ?? [];
+    for (const item of items) {
+      if (!matchesProjectRef(item, lookupCompanyId, routeProjectRef)) continue;
+      if (item.id === routeProjectRef) {
+        return { project: normalizeProject(item), dataUpdatedAt: state?.dataUpdatedAt };
+      }
+      if (!slugMatches.has(item.id)) {
+        slugMatches.set(item.id, { project: normalizeProject(item), dataUpdatedAt: state?.dataUpdatedAt });
+      }
+      if (slugMatches.size > 1) return undefined;
+    }
+  }
+  return slugMatches.size === 1 ? [...slugMatches.values()][0] : undefined;
+}
+
 function findCachedProjectPlaceholder(
   queryClient: QueryClient,
   previous: Project | undefined,
   lookupCompanyId: string | undefined,
   routeProjectRef: string,
 ): Project | undefined {
-  const normalize = (p: Project) => (Array.isArray(p.workspaces) ? p : { ...p, workspaces: [] });
   if (previous && previous.id === routeProjectRef && matchesProjectRef(previous, lookupCompanyId, routeProjectRef)) {
     return previous;
   }
@@ -32,12 +62,12 @@ function findCachedProjectPlaceholder(
   for (const includeArchived of [true, false]) {
     for (const item of queryClient.getQueryData<Project[]>(queryKeys.projects.list(lookupCompanyId, { includeArchived })) ?? []) {
       if (!matchesProjectRef(item, lookupCompanyId, routeProjectRef)) continue;
-      if (item.id === routeProjectRef) return normalize(item);
+      if (item.id === routeProjectRef) return normalizeProject(item);
       if (!slugMatches.has(item.id)) slugMatches.set(item.id, item);
       if (slugMatches.size > 1) return undefined;
     }
   }
-  return slugMatches.size === 1 ? normalize([...slugMatches.values()][0]!) : undefined;
+  return slugMatches.size === 1 ? normalizeProject([...slugMatches.values()][0]!) : undefined;
 }
 
 export function canFetchProjectDetail(
@@ -53,12 +83,21 @@ export function projectDetailQueryOptions(
   lookupCompanyId: string | undefined,
   opts: { enabled?: boolean } = {},
 ) {
+  const cachedFromList = findCachedProjectFromList(queryClient, lookupCompanyId, projectRef);
   return queryOptions({
     queryKey: [...queryKeys.projects.detail(projectRef), lookupCompanyId ?? null],
     queryFn: () => projectsApi.get(projectRef, lookupCompanyId),
     enabled: (opts.enabled ?? true) && canFetchProjectDetail(projectRef, lookupCompanyId),
-    // Seed from projects.list cache on navigation from /projects or sidebar, and
-    // preserve current project across URL canonicalization without crossing companies.
+    staleTime: PROJECT_DETAIL_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
+    ...(cachedFromList
+      ? {
+          initialData: cachedFromList.project,
+          initialDataUpdatedAt: cachedFromList.dataUpdatedAt,
+        }
+      : {}),
+    // Seed from projects.list cache when it resolves mid-flight on cold loads,
+    // and preserve current project across URL canonicalization without crossing companies.
     placeholderData: (previous) =>
       findCachedProjectPlaceholder(queryClient, previous, lookupCompanyId, projectRef),
   });

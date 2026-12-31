@@ -664,6 +664,8 @@ export const queryKeys = {
       ] as const,
     byAgent: (companyId: string, agentId: string) =>
       ["artifacts", companyId, "by-agent", agentId] as const,
+    byProject: (companyId: string, projectId: string) =>
+      ["artifacts", companyId, "by-project", projectId] as const,
   },
   budgets: {
     overview: (companyId: string) =>

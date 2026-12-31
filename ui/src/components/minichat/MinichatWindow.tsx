@@ -4,7 +4,6 @@ import {
   useMemo,
   useRef,
   useState,
-  type KeyboardEvent,
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import { AnimatePresence, MotionConfig, motion } from "motion/react";
@@ -34,6 +33,7 @@ import {
 } from "@/components/ui/command";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import { useComposerSubmit } from "@/hooks/useComposerSubmitKey";
 import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
 import { SentFromContextBadge } from "./SentFromContextBadge";
@@ -300,13 +300,7 @@ export function MinichatWindow({
     setDraft("");
   };
 
-  const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
-    if (event.key === "Enter" && !event.shiftKey) {
-      event.preventDefault();
-      handleSend();
-    }
-  };
+  const submit = useComposerSubmit(handleSend);
 
   const springTransition = useMemo(
     () =>
@@ -847,7 +841,7 @@ export function MinichatWindow({
                   rows={1}
                   value={draft}
                   onChange={(e) => setDraft(e.target.value)}
-                  onKeyDown={handleKeyDown}
+                  onKeyDown={submit.onKeyDown}
                   placeholder={`Message ${activeAgent.name}…`}
                   aria-label={`Message ${activeAgent.name}`}
                   className="max-h-24 min-h-6 min-w-0 flex-1 resize-none bg-transparent text-sm leading-6 text-foreground placeholder:text-muted-foreground focus:outline-none"
@@ -858,6 +852,7 @@ export function MinichatWindow({
                   disabled={!draft.trim() || sending}
                   onClick={handleSend}
                   aria-label="Send message"
+                  title={`Send (${submit.shortcutLabel})`}
                   className="size-7 shrink-0 rounded-full bg-primary text-primary-foreground hover:bg-(--primary-hover) disabled:opacity-40"
                 >
                   <ArrowUp className="size-3.5" aria-hidden="true" />

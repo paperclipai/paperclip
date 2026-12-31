@@ -320,6 +320,20 @@ describe("Routines list with folder sections", () => {
 
     expect(sectionLabels()).toEqual(["Engineering", "Operations", "Unfiled"]);
 
+    // Group headers omit counts and use text-base (one step above text-sm routine rows)
+    expect(container.querySelectorAll(".count-badge")).toHaveLength(0);
+    const engHeaderLabel = section("folder-eng").querySelector("button[aria-expanded] span.truncate");
+    expect(engHeaderLabel?.className).toContain("text-base");
+
+    // Grouped routine item titles are indented to align with group header text
+    const dailyCheckCell = section("folder-eng").querySelector("[data-routine-link]")?.closest('[role="cell"]');
+    expect(dailyCheckCell?.className).toContain("pl-6");
+
+    // Row kebab menu stays pinned to the right edge of each routine row
+    const kebabBtn = section("folder-eng").querySelector('button[aria-label="More actions for Daily check"]');
+    expect(kebabBtn).not.toBeNull();
+    expect(kebabBtn?.closest('[role="cell"]')?.className).toContain("sticky right-0");
+
     const gridRows = Array.from(container.querySelectorAll<HTMLElement>(".routine-table-grid"));
     expect(gridRows.length).toBe(4); // 1 header + 3 routines
     const template = gridRows[0]!.style.gridTemplateColumns;
@@ -335,6 +349,19 @@ describe("Routines list with folder sections", () => {
     await click(section("folder-eng").querySelector<HTMLElement>("button[aria-expanded]")!);
     expect(tableEl.textContent).not.toContain("Daily check");
     expect(tableEl.textContent).toContain("Unfiled cleanup");
+  });
+
+  it("renders icons on My routines and Directory tabs when installable routines is enabled", async () => {
+    vi.mocked(instanceSettingsApi.getExperimental).mockResolvedValue({ enableInstallableRoutines: true } as never);
+    await renderPage();
+
+    const nav = container.querySelector('nav[aria-label="Routines view"]');
+    expect(nav).not.toBeNull();
+    const tabs = Array.from(nav!.querySelectorAll("a.canonical-tab"));
+    expect(tabs.map((tab) => tab.textContent?.trim())).toEqual(["My routines", "Directory"]);
+    for (const tab of tabs) {
+      expect(tab.querySelector("svg")).not.toBeNull();
+    }
   });
 
   it("shows empty folders until the list is filtered", async () => {

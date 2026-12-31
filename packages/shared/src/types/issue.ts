@@ -1214,9 +1214,9 @@ export interface IssueComment {
   replyToCommentId?: string | null;
   reactions?: CommentReaction[];
   /**
-   * Server-resolved metadata for `/api/attachments/<id>/content` links inside
-   * `body` that the requesting actor is authorized to read (including
-   * attachments owned by handed-off or linked tasks).
+   * Server-resolved metadata for `/api/attachments/<id>/content` and
+   * `/api/assets/<id>/content` links inside `body` that the requesting actor
+   * is authorized to read (including cross-task and record attachments).
    */
   referencedAttachments?: IssueCommentReferencedAttachment[];
   conversationSessionGeneration?: number | null;
@@ -1384,6 +1384,7 @@ export interface MinichatPageContextPayload {
 
 export interface IssueCommentMetadata {
   version: 1;
+  duetReset?: { bindingId: string; generation: number; operatorId: string };
   onboardingWelcomeAgentId?: string;
   /** Informational UI navigation context attached from Minichat; untrusted, never grants authority. */
   pageContext?: MinichatPageContextPayload;
@@ -1495,7 +1496,8 @@ export interface ConversationTaskHandoff {
   reportCommentIds?: string[];
   checkInCommentIds?: string[];
   reportingRunId?: string | null;
-  origin?: "created" | "followed";
+  /** "asked": this chat did not start the task or send it work, but the task asked the person something here. */
+  origin?: "created" | "followed" | "asked";
   sentMessages?: { commentId: string; runId: string }[];
   sourceCommentId?: string | null;
   group?: TaskGroup;
@@ -1514,6 +1516,8 @@ export interface ProjectChatTask {
   title: string;
   status: IssueStatus;
   assigneeAgentId?: string | null;
+  /** Set when a chat of this project works on a task that belongs to another project. */
+  otherProjectName?: string | null;
   group?: TaskGroup;
   groupReason?: string;
   createdAt: string;

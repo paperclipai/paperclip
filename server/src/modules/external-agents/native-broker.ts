@@ -21,7 +21,7 @@ import { conflict, forbidden } from "../../errors.js";
 import { externalOperationDigest, digestPaperclipSemanticContent, parsePaperclipQuestionSet, type ExternalProviderOperation, type ExternalProviderPort, type DotBindingSnapshot } from "../../vendor/paperclip-runner/index.js";
 import { consumeDotHistoryReceipt } from "../../services/dot-assignment-follow-up.js";
 import { grokRoutineService, isGrokProactiveRequest, lockGrokRoutineAcceptance } from "../../services/grok-bot/routine.js";
-import { authorizeExternalBotOperator } from "../../services/external-bot-authority.js";
+import { authorizeExternalBotOperator, authorizeGrokExecution } from "../../services/external-bot-authority.js";
 import { inspectMuseConnectionCredential } from "../../services/muse-identity.js";
 import { acknowledgeMuseFeedback, consumeMuseHistoryReceipt, MUSE_FEEDBACK_REQUIRED, publishDeferredMuseChatFeedback, unreadMuseFeedback } from "../../services/muse-assignment-follow-up.js";
 import { MUSE_TASK_ACCESS_CLIENT_VERSION, type MuseCommand } from "@paperclipai/shared";
@@ -87,6 +87,11 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
     if(allowFence)return;
     const actualProvider=provider==="muse"?"muse":b.providerKind;
     if(!actualProvider||!["openai_dot","grok_bot","claude_duet","muse"].includes(actualProvider)||!await identity.enabled(database,actualProvider==="muse"?undefined:actualProvider)||b.status!=="ready"||b.revokedAt)throw forbidden("External binding is unavailable for new effects.");
+    if (actualProvider === "grok_bot") await authorizeGrokExecution(database as Db, b);
+    else await assertOtherProviderAuthority(database, b, actualProvider);
+    if(await budgetServiceInTransaction(database as Db).getInvocationBlock(b.companyId,b.agentId))throw forbidden("External execution budget is exhausted.");
+  }
+  async function assertOtherProviderAuthority(database: Database, b: Binding, actualProvider: "muse" | "openai_dot" | "claude_duet") {
     const [agent] = await database.select({
       status: agents.status,
       adapterType: agents.adapterType,
@@ -116,11 +121,10 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
     if(provider==="openai_dot") {
       const [grant]=b.grantId?await database.select().from(mcpOauthGrants).where(and(eq(mcpOauthGrants.id,b.grantId),isNull(mcpOauthGrants.revokedAt))):[];
       if(!grant||grant.companyId!==b.companyId||grant.agentId!==b.agentId||grant.userId!==b.operatorId)throw forbidden("External agent grant authority is unavailable.");
-      if (actualProvider === "grok_bot" || actualProvider === "claude_duet") {
-        await authorizeExternalBotOperator(database as Db, b.companyId, b.operatorId, actualProvider === "claude_duet" ? b.agentId : undefined);
+      if (actualProvider === "claude_duet") {
+        await authorizeExternalBotOperator(database as Db, b.companyId, b.operatorId, b.agentId);
       }
     }
-    if(await budgetServiceInTransaction(database as Db).getInvocationBlock(b.companyId,b.agentId))throw forbidden("External execution budget is exhausted.");
   }
   async function authorizeController(database: Database, a: Assignment, generation: number, binding: Binding) {
     const validLease = and(

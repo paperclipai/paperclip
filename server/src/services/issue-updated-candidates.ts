@@ -10,6 +10,7 @@ import {
   canonicalIssueActivityLogFilter,
   lowercaseUuidTextCondition,
   PARTICIPATION_ADAPTIVE_PROBE_THRESHOLD,
+  PARTICIPATION_BOUNDED_CUTOFF_SCAN_CAP,
   supportsPgInputIsValid,
 } from "./issue-participation-candidates.js";
 import { positiveIntSqlLiteral } from "./issue-participation-cutoff.js";
@@ -64,6 +65,9 @@ export async function selectUpdatedCandidatePage(
   const probeLimit = hasNarrowFilter && pageWindow < NARROW_INLINE_PROBE_LIMIT
     ? NARROW_INLINE_PROBE_LIMIT + 1
     : pageWindow;
+  const pageWindowSql = positiveIntSqlLiteral(pageWindow);
+  const probeLimitSql = positiveIntSqlLiteral(probeLimit);
+  const narrowInlineProbeLimitSql = positiveIntSqlLiteral(NARROW_INLINE_PROBE_LIMIT);
 
   let seedRows: RankedCandidateRow[];
 
@@ -78,7 +82,7 @@ export async function selectUpdatedCandidatePage(
             FROM "issues"
             WHERE ${whereClause}
             ORDER BY "issues"."updated_at" DESC, "issues"."id" DESC
-            LIMIT ${probeLimit}
+            LIMIT ${probeLimitSql}
           ),
           narrow_raw AS MATERIALIZED (
             SELECT
@@ -93,7 +97,7 @@ export async function selectUpdatedCandidatePage(
           seed_raw AS MATERIALIZED (
             SELECT id, updated_at
             FROM narrow_raw
-            WHERE rn <= ${pageWindow}
+            WHERE rn <= ${pageWindowSql}
           ),
           seed_top AS MATERIALIZED (
             SELECT
@@ -130,11 +134,14 @@ export async function selectUpdatedCandidatePage(
           remaining_eligible AS MATERIALIZED (
             SELECT id, updated_at
             FROM narrow_raw
-            WHERE rn > ${pageWindow}
-              AND (SELECT total_cnt FROM narrow_stats) <= ${NARROW_INLINE_PROBE_LIMIT}
+            WHERE rn > ${pageWindowSql}
+              AND (SELECT total_cnt FROM narrow_stats) <= ${narrowInlineProbeLimitSql}
               AND (SELECT t_cutoff FROM cutoff) IS NOT NULL
           ),
-          ${buildBoundedRecentCutoffCtes(companyId, canonicalLogFilter)},
+          ${buildBoundedRecentCutoffCtes(companyId, canonicalLogFilter, {
+            enablePartialWatermark: true,
+            scanCap: PARTICIPATION_BOUNDED_CUTOFF_SCAN_CAP,
+          })},
           inline_probed AS (
             SELECT
               e.id::text AS id,
@@ -148,28 +155,40 @@ export async function selectUpdatedCandidatePage(
               ) AS canonical_at
             FROM remaining_eligible e
             LEFT JOIN recent_comments_agg rc
-              ON (SELECT use_recent_comments FROM recent_cutoff_flags)
+              ON ((SELECT use_recent_comments FROM recent_cutoff_flags) OR (SELECT use_partial_comments FROM recent_cutoff_flags))
               AND rc.issue_id = e.id
             LEFT JOIN LATERAL (
               SELECT "issue_comments"."created_at" AS latest_comment_at
               FROM "issue_comments"
               WHERE NOT (SELECT use_recent_comments FROM recent_cutoff_flags)
+                AND rc.latest_comment_at IS NULL
                 AND "issue_comments"."company_id" = ${companyId}
                 AND "issue_comments"."issue_id" = e.id
                 AND "issue_comments"."created_at" > (SELECT t_cutoff FROM cutoff)
+                AND (
+                  NOT (SELECT use_partial_comments FROM recent_cutoff_flags)
+                  OR (SELECT comments_watermark FROM recent_cutoff_flags) IS NULL
+                  OR "issue_comments"."created_at" <= (SELECT comments_watermark FROM recent_cutoff_flags)
+                )
               ORDER BY "issue_comments"."created_at" DESC
               LIMIT 1
             ) lc ON TRUE
             LEFT JOIN recent_logs_agg rl
-              ON (SELECT use_recent_logs FROM recent_cutoff_flags)
+              ON ((SELECT use_recent_logs FROM recent_cutoff_flags) OR (SELECT use_partial_logs FROM recent_cutoff_flags))
               AND rl.entity_id = e.id::text
             LEFT JOIN LATERAL (
               SELECT "activity_log"."created_at" AS latest_log_at
               FROM "activity_log"
               WHERE NOT (SELECT use_recent_logs FROM recent_cutoff_flags)
+                AND rl.latest_log_at IS NULL
                 AND ${canonicalLogFilter}
                 AND "activity_log"."entity_id" = e.id::text
                 AND "activity_log"."created_at" > (SELECT t_cutoff FROM cutoff)
+                AND (
+                  NOT (SELECT use_partial_logs FROM recent_cutoff_flags)
+                  OR (SELECT logs_watermark FROM recent_cutoff_flags) IS NULL
+                  OR "activity_log"."created_at" <= (SELECT logs_watermark FROM recent_cutoff_flags)
+                )
               ORDER BY "activity_log"."created_at" DESC
               LIMIT 1
             ) ll ON TRUE
@@ -213,7 +232,7 @@ export async function selectUpdatedCandidatePage(
             FROM "issues"
             WHERE ${whereClause}
             ORDER BY "issues"."updated_at" DESC, "issues"."id" DESC
-            LIMIT ${pageWindow}
+            LIMIT ${pageWindowSql}
           ),
           seed_top AS MATERIALIZED (
             SELECT
@@ -329,6 +348,7 @@ export async function selectPriorityCandidatePage(
   const whereClause = and(...baseConditions);
   const usePgInputIsValid = await supportsPgInputIsValid(db);
   const uuidCondition = lowercaseUuidTextCondition(sql`entity_id`, usePgInputIsValid);
+  const pageWindowSql = positiveIntSqlLiteral(pageWindow);
   const probeCapSql = positiveIntSqlLiteral(NARROW_INLINE_PROBE_LIMIT);
   const probeLimitSql = positiveIntSqlLiteral(NARROW_INLINE_PROBE_LIMIT + 1);
   const scanCapSql = positiveIntSqlLiteral(PRIORITY_BOUNDED_CUTOFF_ROW_CAP);
@@ -357,9 +377,9 @@ export async function selectPriorityCandidatePage(
             WHERE ${whereClause}
               AND ${issues.priority} = b.priority_val
             ORDER BY ${issues.updatedAt} DESC, ${issues.id} DESC
-            LIMIT ${pageWindow}
+            LIMIT ${pageWindowSql}
           ) i
-          LIMIT ${pageWindow}
+          LIMIT ${pageWindowSql}
         ),
         seed_top AS MATERIALIZED (
           SELECT
@@ -408,7 +428,7 @@ export async function selectPriorityCandidatePage(
             ${issues.id} AS id,
             ${issues.updatedAt} AS updated_at
           FROM ${issues}
-          WHERE (SELECT seed_cnt FROM boundary_meta) >= ${pageWindow}
+          WHERE (SELECT seed_cnt FROM boundary_meta) >= ${pageWindowSql}
             AND (SELECT t_cutoff FROM cutoff) IS NOT NULL
             AND ${whereClause}
             AND ${issues.priority} = (
@@ -748,7 +768,7 @@ export async function selectPriorityCandidatePage(
               LIMIT 1
             ) matched
             ORDER BY o.canonical_at_us DESC
-            FETCH FIRST ${boundaryNeeded} ROWS WITH TIES
+            FETCH FIRST ${positiveIntSqlLiteral(boundaryNeeded)} ROWS WITH TIES
           )
         SELECT
           m.id::text AS id,

@@ -17,6 +17,7 @@ export interface GrokBotSetupContentProps {
   created: boolean; loading?: boolean; busy?: boolean; error?: string; accessEnded?: boolean; awaitingVerification?: boolean;
   managers: Array<{ id: string; name: string }>;
   connection?: GrokConnection; pairing: DotPairing | null; approvalHref?: string;
+  onReplacePairing?: () => void; invalidPairingExpiry?: boolean;
   webhookUrl: string; webhookKey: string; editingCredentials?: boolean;
   onEditCredentials?: () => void;
   onDetails: (details: CreateGrokInvitation) => void;
@@ -60,7 +61,13 @@ export function GrokBotSetupContent(p: GrokBotSetupContentProps) {
         {p.step === 1 && <div className="space-y-4 text-sm">
           <p>Copy the connection instructions into your Bot’s chat. Add the custom MCP plugin and complete its browser authorization.</p>
           {p.connection?.resourceUrl && <AgentSetupPrompt prompt={buildGrokAccessPrompt(p.connection.resourceUrl, p.details.botName)} label="Copy connection instructions" title="Connect Paperclip access" description="Send these instructions to your Bot. The pairing code stays in your browser." />}
-          {!binding?.connected && p.pairing && <div className="space-y-2">
+          {p.onReplacePairing && <div className="space-y-2">
+            {p.invalidPairingExpiry
+              ? <p role="alert">The new pairing code appears expired or has an invalid expiry time. Check your device clock, then replace the code.</p>
+              : <p>Use the code from the original tab. If you lost it or it expired, replace it here. This invalidates the previous code.</p>}
+            <Button variant="outline" disabled={p.busy} onClick={p.onReplacePairing}>Replace pairing code</Button>
+          </div>}
+          {!binding?.connected && p.pairing && <div key={p.pairing.bindingId} className="space-y-2">
             <label htmlFor={pairingCodeId}>One-use pairing code</label>
             <div className="flex items-center gap-2">
               <Input id={pairingCodeId} value={p.pairing.pairingCode} readOnly type="password" autoComplete="off" />
@@ -82,7 +89,7 @@ export function GrokBotSetupContent(p: GrokBotSetupContentProps) {
           <p className="text-xs text-muted-foreground">Copy these fields directly from Grok into Paperclip. Credentials are stored securely and are never included in instructions.</p>
         </div>}
         {p.step === 3 && <section aria-label="Grok connection checks" className="space-y-4 text-sm">
-          {[{ label: "Assignment delivered", done: delivered }, { label: "Reply received", done: replied }].map(check => <p key={check.label} className="flex items-center gap-3">{check.done ? <Check className="size-4" /> : pending ? <Loader2 className="size-4 animate-spin motion-reduce:animate-none" /> : <Circle className="size-4 text-muted-foreground" />}{check.label}<span className="text-muted-foreground">{check.done ? "Complete" : "Waiting"}</span></p>)}
+          {[{ label: "Connection check delivered", done: delivered }, { label: "Check acknowledged", done: replied }].map(check => <p key={check.label} className="flex items-center gap-3">{check.done ? <Check className="size-4" /> : pending ? <Loader2 className="size-4 animate-spin motion-reduce:animate-none" /> : <Circle className="size-4 text-muted-foreground" />}{check.label}<span className="text-muted-foreground">{check.done ? "Complete" : "Waiting"}</span></p>)}
           <p role="status" aria-live="polite" className="text-muted-foreground">{routine?.recoveryNeeded ? "Recovery needed. Inspect Grok’s activity in this agent’s configuration before another delivery." : p.awaitingVerification ? "Waiting for an authenticated reply to the new check." : ready ? "Both directions verified. Your Bot is ready for tasks." : replied ? "Both directions verified. Paperclip is finishing agent setup." : exchange?.status === "rejected" ? "The routine rejected delivery. Check its URL and key, then try again." : delivered ? "The routine accepted delivery. Waiting for an authenticated reply to Paperclip." : "Send a harmless challenge. This creates no task."}</p>
           <p className="text-xs text-muted-foreground">Grok runs externally. Usage and spending are not reported. Paperclip contact does not prove the Bot is continuously available.</p>
         </section>}

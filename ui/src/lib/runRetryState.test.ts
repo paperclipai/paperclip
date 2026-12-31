@@ -16,6 +16,7 @@ describe("runRetryState", () => {
     expect(formatRetryReason("agent_directory_wait")).toBe("Waiting for agent files");
     expect(formatRetryReason("workspace_busy")).toBe("Waiting for workspace");
     expect(formatRetryReason("runtime_update_wait")).toBe("Waiting for computer update");
+    expect(formatRetryReason("runtime_capacity_wait")).toBe("Waiting for free capacity");
     expect(formatRetryReason("runner_revision_wait")).toBe("Waiting for Runner update");
     expect(formatRetryReason("environment_provider_wait")).toBe("Waiting for sandbox provider");
     expect(formatRetryReason("interaction_continuation_infra_retry")).toBe("Temporary interruption");

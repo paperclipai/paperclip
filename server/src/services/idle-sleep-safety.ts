@@ -12,6 +12,7 @@ import { createIdleDeadlineInspectionBudget, readIdleDeadlineOwners, deadlineOwn
 import type { IdleDeadlineOwners, DomainScheduledWake, IdleDeadlineReceipt } from "./idle-deadline-types.js";
 import type { IdlePluginCatalogEntry } from "./plugin-idle-catalog.js";
 import type { ApiWakeAdmission } from "./idle-api-wake-admission.js";
+import type { TelegramWakeAdmission } from "./idle-telegram-wake-admission.js";
 import {
   readIdleIncomingWakeProof,
   incomingWakeWorkQuery,
@@ -84,6 +85,7 @@ export interface IdleSleepSafety {
   deadlineProof?: IdleDeadlineReceipt;
   apiWakeAdmission?: ApiWakeAdmission;
   mcpWakeAdmission?: McpWakeAdmission;
+  telegramWakeAdmission?: TelegramWakeAdmission;
 }
 
 export type InspectIdlePlugins = (hold: { ownerId: string; expiresAt: number }) => Promise<{
@@ -439,7 +441,8 @@ export async function readIdleSleepSafety(
     return { version: backgroundWork === "none" && (incomingProof || deadlineProof) ? 3 : backgroundWork === "none" && wake ? 2 : 1, backgroundWork,
       ...(backgroundWork === "none" && incomingProof ? { incomingWake: incomingProof.capability,
         ...(incomingProof.apiWakeAdmission ? { apiWakeAdmission: incomingProof.apiWakeAdmission } : {}),
-        ...(incomingProof.mcp ? { mcpWakeAdmission: incomingProof.mcp.ingress.admission } : {}) } : {}),
+        ...(incomingProof.mcp ? { mcpWakeAdmission: incomingProof.mcp.ingress.admission } : {}),
+        ...(incomingProof.telegramWakeAdmission ? { telegramWakeAdmission: incomingProof.telegramWakeAdmission } : {}) } : {}),
       ...(backgroundWork === "none" && deadlineProof?.generation ? { deadlineProof: {
         catalog: "domain_deadlines_v1" as const, generation: deadlineProof.generation } } : {}),
       ...(backgroundWork === "none" && wake ? { scheduledWake: wake } : {}),

@@ -1,5 +1,6 @@
 import { slackPublicProgressReceiptToReplace, slackPublicProgressSupersessionReason, isSlackPublicProgress, slackProgressCompletionTarget } from "./slack/public-progress.js";
 import { nativeProgressOrTeamsFastResponseToReplace, teamsFastResponseReceiptToReplace, teamsPublicProgressSupersessionReason, isTeamsNativeProgress } from "./microsoft-teams/public-progress.js";
+import { nativeProgressOrDiscordFastResponseToReplace, discordFastResponseReceiptToReplace, discordPublicProgressSupersessionReason, isDiscordNativeProgress } from "./discord/public-progress.js";
 import { imessageProgressSupersessionReason } from "./imessage-photon/publications.js";
 import { fastResponseRequests } from "@paperclipai/db";
 
@@ -126,13 +127,15 @@ export function createChatPublicationReplacement(db: Db, options: ChatPublicatio
         .then((rows) => rows[0] ?? null);
     });
     const milestoneProvider = (await endpointRecord(publication.endpointId))?.endpoint.provider;
-    if (milestoneProvider === "slack") {
-      const reason = await slackPublicProgressSupersessionReason(db, publication, runId);
-      if (reason) return reason;
-    } else if (milestoneProvider === "microsoft-teams") {
-      const reason = await teamsPublicProgressSupersessionReason(db, publication, runId);
-      if (reason) return reason;
-    }
+    const providerSupersessionReason =
+      milestoneProvider === "slack"
+        ? await slackPublicProgressSupersessionReason(db, publication, runId)
+        : milestoneProvider === "microsoft-teams"
+          ? await teamsPublicProgressSupersessionReason(db, publication, runId)
+          : milestoneProvider === "discord"
+            ? await discordPublicProgressSupersessionReason(db, publication, runId)
+            : null;
+    if (providerSupersessionReason) return providerSupersessionReason;
     const baseProgressKey = `run:${runId}:${progress}:${publication.endpointId}`;
     const nativeProgressPrefix = `run:${runId}:working:${publication.endpointId}:native:`;
     const isTerminalizableProgress =
@@ -403,12 +406,9 @@ export function createChatPublicationReplacement(db: Db, options: ChatPublicatio
         );
         if (!replacement?.providerMessageId) {
           const provider = (await endpointRecord(publication.endpointId))?.endpoint.provider;
-          if (provider === "slack") {
-            return slackPublicProgressReceiptToReplace(db, publication, currentRunId);
-          }
-          if (provider === "microsoft-teams") {
-            return teamsFastResponseReceiptToReplace(db, publication, currentRunId);
-          }
+          if (provider === "slack") return slackPublicProgressReceiptToReplace(db, publication, currentRunId);
+          if (provider === "microsoft-teams") return teamsFastResponseReceiptToReplace(db, publication, currentRunId);
+          if (provider === "discord") return discordFastResponseReceiptToReplace(db, publication, currentRunId);
           return null;
         }
         if (
@@ -704,16 +704,17 @@ export function createChatPublicationReplacement(db: Db, options: ChatPublicatio
       if (providerMessageId) return providerMessageId;
     }
     const provider = (await endpointRecord(publication.endpointId))?.endpoint.provider;
+    if (provider === "discord") return nativeProgressOrDiscordFastResponseToReplace(db, publication, interaction.sourceRunId);
     return nativeProgressOrTeamsFastResponseToReplace(db, publication, interaction.sourceRunId, provider);
   }
 
   async function progressSupersededByFastResponse(publication: typeof chatPublications.$inferSelect): Promise<boolean> {
     if (!["queued", "working"].includes(publication.payload.progressState ?? "")) return false;
     if (isSlackPublicProgress(publication)) return false;
+    const fastProvider = (await endpointRecord(publication.endpointId))?.endpoint.provider;
     if (
-      isTeamsNativeProgress(publication) &&
-      (await endpointRecord(publication.endpointId))?.endpoint.provider ===
-        "microsoft-teams"
+      (isTeamsNativeProgress(publication) && fastProvider === "microsoft-teams") ||
+      (isDiscordNativeProgress(publication) && fastProvider === "discord")
     ) {
       return false;
     }

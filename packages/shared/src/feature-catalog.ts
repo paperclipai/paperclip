@@ -167,6 +167,14 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: false,
     selfHostedDefault: false,
   },
+  enableTelegramBot: {
+    title: "Telegram Bot",
+    description:
+      "Show Telegram Bot setup and task conversation controls independently of other experimental chat connectors. Existing connections keep running when hidden.",
+    tier: "managed",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
   enablePaperclipNotebook: {
     title: "Paperclip Notebook",
     description: "Allow Paperclip Notebook connections and publishing through an explicitly enabled instance rollout.",
@@ -250,17 +258,17 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     selfHostedDefault: true,
   },
   enableClassicTaskInterface: {
-    title: "Classic Task Interface",
+    title: "Classic Task Interface (compatibility)",
     description:
-      "Restore the pre-chat task detail page: the page-level header with inline description editor, the plain comment thread, and the fixed Properties sidebar. Chat-only features (streaming activity folding, inline plan/question cards, the three-mode composer) are unavailable in the classic view.",
-    tier: "preference",
+      "Deprecated compatibility key. Classic Task Interface has been removed; stored and managed values are ignored.",
+    tier: "managed",
     cloudDefault: false,
     selfHostedDefault: false,
   },
   enableLegacyComposerSubmit: {
     title: "Command/Ctrl+Enter to Submit",
     description:
-      "Require Command/Ctrl+Enter to submit task replies and new tasks. Enter inserts a new line.",
+      "Default send shortcut for people who have not chosen their own in Settings → Profile. When on, Command/Ctrl+Enter sends and Enter adds a new line.",
     tier: "preference",
     cloudDefault: false,
     selfHostedDefault: false,

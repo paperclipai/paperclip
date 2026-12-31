@@ -1,7 +1,7 @@
 import { issueComments, type Db, type heartbeatRuns, type issues } from "@paperclipai/db";
 import { and, inArray } from "drizzle-orm";
 import { z } from "zod";
-import { directChatCommentCondition } from "../../services/dot-assignment-follow-up.js";
+import { directChatCommentCondition, plainTextChatComment } from "../../services/dot-assignment-follow-up.js";
 import { deriveCommentId, extractWakeCommentIds } from "../run-dispatch/index.js";
 
 export const DIRECT_CHAT_INSTRUCTIONS =
@@ -20,8 +20,7 @@ export async function isDirectOperatorChatMessage(
   return isOperatorChatTurn(db, binding, issue, run);
 }
 
-export async function isOperatorChatTurn(
-  db: Db,
+function operatorChatComments(
   binding: { companyId: string; agentId: string; operatorId: string },
   issue: typeof issues.$inferSelect | null | undefined,
   run: Pick<typeof heartbeatRuns.$inferSelect, "invocationSource" | "contextSnapshot"> | null | undefined,
@@ -29,14 +28,27 @@ export async function isOperatorChatTurn(
   const context = run?.contextSnapshot;
   if (!issue || run?.invocationSource !== "on_demand" || context?.conversationMode !== true
     || issue.conversationAgentId !== binding.agentId || issue.conversationUserId !== binding.operatorId
-    || context.conversationSessionGeneration !== issue.conversationSessionGeneration) return false;
+    || context.conversationSessionGeneration !== issue.conversationSessionGeneration) return;
   const ids = extractWakeCommentIds(context);
   const latest = deriveCommentId(context);
   if (!ids.length && latest) ids.push(latest);
-  if (!ids.length || !ids.every(id => z.uuid().safeParse(id).success)) return false;
-  const messages = await db.select({ id: issueComments.id }).from(issueComments).where(and(
+  if (!ids.length || !ids.every(id => z.uuid().safeParse(id).success)) return;
+  return { count: ids.length, condition: and(
     inArray(issueComments.id, ids),
     directChatCommentCondition(binding, issue.id, issue.conversationSessionGeneration),
-  ));
-  return messages.length === ids.length;
+  ) };
+}
+
+export async function readDirectOperatorChatMessage(db: Db, ...input: Parameters<typeof operatorChatComments>) {
+  const source = operatorChatComments(...input);
+  if (source?.count !== 1) return;
+  const [message] = await db.select({ id: issueComments.id, plainText: plainTextChatComment() }).from(issueComments).where(source.condition);
+  return message;
+}
+
+export async function isOperatorChatTurn(db: Db, ...input: Parameters<typeof operatorChatComments>) {
+  const source = operatorChatComments(...input);
+  if (!source) return false;
+  const messages = await db.select({ id: issueComments.id }).from(issueComments).where(source.condition);
+  return messages.length === source.count;
 }

@@ -1078,7 +1078,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     logger.warn({ event: "assigned_work_invariant.queued_run_stalled", companyId: issue.companyId, issueId: issue.id, runId,
       agentId: issue.assigneeAgentId, queuedForMs: stall ? at.getTime() - stall.queuedSince.getTime() : null,
       personWork: stall?.personWork ?? null, replacement: stall?.replacement ?? null },
-    "queued run its agent keeps passing over was left in place");
+    "stalled queued run was left in place");
   }
 
   async function replaceStalledRun(issue: IssueRow, claimed: Claimed, runId: string, refusal: Record<string, string>,

@@ -26,8 +26,13 @@ Approve the fixed Paperclip company and agent in the browser. Grok Bot needs
 ongoing access for future assignments. If the preview says the connection
 lasts only 15 minutes, restart OAuth in Grok Bot with both `paperclip:agent`
 and `offline_access`. Paperclip cannot extend an existing short-lived grant.
-Copy the one-use
-pairing code with **Copy code**; enter it only on the authorization page.
+Select **Copy code** and enter the one-use code only on the authorization page.
+Opening setup in another tab keeps the original code valid. If you closed
+the original tab or lost the code, select **Replace pairing code**. This
+invalidates the previous code. Only the tab that issued the current code
+can copy it or renew it automatically when it expires.
+If a new code already appears expired, setup pauses automatic renewal.
+Check your device clock, then select **Replace pairing code**.
 Grok plugins are account-wide, so connecting a Bot does not isolate credentials
 between Bots on that Grok account.
 
@@ -73,11 +78,22 @@ For a routine text reply in the pairing operator's personal chat, Paperclip can
 verify the sender and the destination. The Bot puts the answer in the completion
 summary. Posting a separate comment can duplicate the reply. Other senders,
 attachments and externally directed actions retain their normal permission checks.
+
+After `/new` starts a fresh session, you can correct a question in that session
+while Grok is working on it. If the daily run limit holds the correction,
+Paperclip keeps the question with it and waits to publish the corrected answer
+until the hold clears. You don’t need to repeat the question.
+
 In personal chat, **Check Grok Bot connection** opens Runtime when a turn stays
 queued without a specific reason. A queue behind other work shows a place in line.
 In task or personal chat, **Waiting for Grok Bot** without a place in line means
 Paperclip offered the assignment and Grok has yet to accept it. A prolonged
 pickup wait adds **View Grok Bot connection**, which also opens Runtime.
+Runtime shows the last connection check, mailbox update or revocation notice
+separately from the current assignment. Acknowledging a mailbox update confirms
+that the bot checked in. It can still be waiting to accept the assignment.
+Check the chat for the saved answer.
+
 Refreshing the chat restores the wait from the saved offer. Acceptance clears
 the pickup status. If the run is still **Working** a minute after it started,
 Paperclip shows the connection link. Personal chats and turns with a queued
@@ -234,6 +250,14 @@ offer advertises `paperclip_grok_accept_and_reply`, Grok can accept and
 answer a self-contained text request from the pairing operator in one
 `paperclip_grok_tool` call. Acceptance, report and finish each keep a
 distinct stable request ID. The wake acknowledgment alone never accepts work.
+
+For this shortcut, Paperclip replaces its standard task setup and separate
+finish instructions with the combined reply steps. It keeps the agent's own
+instructions, assigned skills, permission boundaries and completion criteria.
+If the standard instructions don't match the expected version, the original
+instructions remain intact. For work beyond a self-contained text answer,
+accept separately and use `paperclip_grok_read` to get the full assignment
+before acting. A combined reply needs no second report or finish call.
 
 When the offer includes `replyCall`, copy it into `paperclip_grok_tool` and
 fill in `arguments.summary` with the exact answer. Sending `satisfiedContract`

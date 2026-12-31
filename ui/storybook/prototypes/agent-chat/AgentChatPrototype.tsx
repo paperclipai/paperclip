@@ -472,7 +472,6 @@ export function AgentChatPrototype({
         return Response.json({
           enableAgentChat: scenario !== "disabled",
           enableStreamlinedUi: true,
-          enableClassicTaskInterface: false,
           enableExperimentalFileViewer: true,
         });
       if (path === "/api/instance/settings")
@@ -600,7 +599,7 @@ export function AgentChatPrototype({
       queryClient.setQueryData(queryKeys.agents.list(issue.companyId), fixtureAgents);
       queryClient.setQueryData(queryKeys.instance.experimentalSettings, {
         enableAgentChat: scenario !== "disabled", enableStreamlinedUi: true,
-        enableClassicTaskInterface: false, enableExperimentalFileViewer: true,
+        enableExperimentalFileViewer: true,
       });
       for (const a of fixtureAgents) {
         const task = chats.get(a.id) ?? null;

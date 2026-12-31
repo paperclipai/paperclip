@@ -88,7 +88,6 @@ import {
 } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
-  ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY,
   type HeartbeatRunStatusPhase,
   type RequestConfirmationResult,
   type RunLivenessState,
@@ -97,11 +96,8 @@ import {
   agents,
   agentRuntimeState,
   agentWakeupRequests,
-  activityLog,
   approvals,
   companySkillTestRuns,
-  documentRevisions,
-  issueDocuments,
   heartbeatRunEvents,
   heartbeatRuns,
   nativeRunFinalizations,
@@ -111,9 +107,7 @@ import {
   issueRelations,
   issueThreadInteractions,
   issues,
-  issueWorkProducts,
   routines,
-  workspaceOperations,
 } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
 import { publishLiveEvent } from "../live-events.js";
@@ -159,10 +153,8 @@ import {
 } from "../activity-log.js";
 import { runnerGoalService } from "../runner-goals.js";
 import { visibleIssueCondition } from "../issue-visibility.js";
-import {
-  getIssueContinuationSummaryDocument,
-  refreshIssueContinuationSummary,
-} from "../issue-continuation-summary.js";
+import { refreshIssueContinuationSummary } from "../issue-continuation-summary.js";
+import { readRunLivenessFacts } from "./run-liveness-facts.js";
 import {
   RECOVERY_ORIGIN_KINDS,
   FINISH_SUCCESSFUL_RUN_HANDOFF_REASON,
@@ -268,18 +260,6 @@ export function redactSuccessfulRunHandoffEvidence(
     redactCurrentUserText(value, currentUserRedactionOptions),
   );
 }
-
-const LIVENESS_BOOKKEEPING_ACTIVITY_ACTIONS = [
-  "environment.lease_acquired",
-  "environment.lease_released",
-  "cost.reported",
-];
-
-const LIVENESS_BOOKKEEPING_EVENT_TYPES = [
-  "lifecycle",
-  "adapter.invoke",
-  "error",
-];
 
 export { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES };
 
@@ -3127,31 +3107,6 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       : result;
   }
 
-  function countValue(value: unknown) {
-    const parsed = Number(value ?? 0);
-    return Number.isFinite(parsed) ? Math.max(0, Math.floor(parsed)) : 0;
-  }
-
-  function dateValue(value: unknown) {
-    if (value instanceof Date)
-      return Number.isNaN(value.getTime()) ? null : value;
-    if (typeof value === "string" || typeof value === "number") {
-      const parsed = new Date(value);
-      return Number.isNaN(parsed.getTime()) ? null : parsed;
-    }
-    return null;
-  }
-
-  function latestDate(...values: unknown[]) {
-    let latest: Date | null = null;
-    for (const value of values) {
-      const parsed = dateValue(value);
-      if (!parsed) continue;
-      if (!latest || parsed.getTime() > latest.getTime()) latest = parsed;
-    }
-    return latest;
-  }
-
   async function buildRunLivenessInput(
     run: typeof heartbeatRuns.$inferSelect,
     resultJson: Record<string, unknown> | null | undefined,
@@ -3163,169 +3118,15 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       run.continuationAttempt ?? 0,
     );
 
-    const issue = contextIssueId
-      ? await db
-          .select({
-            status: issues.status,
-            title: issues.title,
-            description: issues.description,
-            workMode: issues.workMode,
-          })
-          .from(issues)
-          .where(
-            and(
-              eq(issues.companyId, run.companyId),
-              eq(issues.id, contextIssueId),
-            ),
-          )
-          .then((rows) => rows[0] ?? null)
-      : null;
-
-    const [commentStats] = contextIssueId
-      ? await db
-          .select({
-            count: sql<number>`count(*)::int`,
-            latestAt: sql<Date | null>`max(${issueComments.createdAt})`,
-          })
-          .from(issueComments)
-          .where(
-            and(
-              eq(issueComments.companyId, run.companyId),
-              eq(issueComments.issueId, contextIssueId),
-              eq(issueComments.createdByRunId, run.id),
-              isNull(issueComments.deletedAt),
-            ),
-          )
-      : [{ count: 0, latestAt: null }];
-
-    const issueCommentBodies = contextIssueId
-      ? await db
-          .select({ body: issueComments.body })
-          .from(issueComments)
-          .where(
-            and(
-              eq(issueComments.companyId, run.companyId),
-              eq(issueComments.issueId, contextIssueId),
-              eq(issueComments.createdByRunId, run.id),
-            ),
-          )
-          .orderBy(desc(issueComments.createdAt), desc(issueComments.id))
-          .limit(5)
-          .then((rows) => rows.reverse().map((row) => row.body))
-      : [];
-
-    const continuationSummary = contextIssueId
-      ? await getIssueContinuationSummaryDocument(db, contextIssueId)
-      : null;
-
-    const [documentStats] = contextIssueId
-      ? await db
-          .select({
-            count: sql<number>`count(*)::int`,
-            planCount: sql<number>`count(*) filter (where ${issueDocuments.key} = 'plan')::int`,
-            latestAt: sql<Date | null>`max(${documentRevisions.createdAt})`,
-          })
-          .from(documentRevisions)
-          .innerJoin(
-            issueDocuments,
-            eq(documentRevisions.documentId, issueDocuments.documentId),
-          )
-          .where(
-            and(
-              eq(documentRevisions.companyId, run.companyId),
-              eq(documentRevisions.createdByRunId, run.id),
-              eq(issueDocuments.companyId, run.companyId),
-              eq(issueDocuments.issueId, contextIssueId),
-              sql`${issueDocuments.key} != ${ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY}`,
-            ),
-          )
-      : [{ count: 0, planCount: 0, latestAt: null }];
-
-    const [workProductStats] = contextIssueId
-      ? await db
-          .select({
-            count: sql<number>`count(*)::int`,
-            latestAt: sql<Date | null>`max(${issueWorkProducts.createdAt})`,
-          })
-          .from(issueWorkProducts)
-          .where(
-            and(
-              eq(issueWorkProducts.companyId, run.companyId),
-              eq(issueWorkProducts.issueId, contextIssueId),
-              eq(issueWorkProducts.createdByRunId, run.id),
-            ),
-          )
-      : [{ count: 0, latestAt: null }];
-
-    const [workspaceOperationStats] = await db
-      .select({
-        count: sql<number>`count(*)::int`,
-        latestAt: sql<Date | null>`max(${workspaceOperations.startedAt})`,
-      })
-      .from(workspaceOperations)
-      .where(
-        and(
-          eq(workspaceOperations.companyId, run.companyId),
-          eq(workspaceOperations.heartbeatRunId, run.id),
-        ),
-      );
-
-    const [activityStats] = await db
-      .select({
-        count: sql<number>`count(*)::int`,
-        latestAt: sql<Date | null>`max(${activityLog.createdAt})`,
-      })
-      .from(activityLog)
-      .where(
-        and(
-          eq(activityLog.companyId, run.companyId),
-          eq(activityLog.runId, run.id),
-          notInArray(activityLog.action, LIVENESS_BOOKKEEPING_ACTIVITY_ACTIONS),
-        ),
-      );
-
-    const [eventStats] = await db
-      .select({
-        count: sql<number>`count(*)::int`,
-        latestAt: sql<Date | null>`max(${heartbeatRunEvents.createdAt})`,
-      })
-      .from(heartbeatRunEvents)
-      .where(
-        and(
-          eq(heartbeatRunEvents.companyId, run.companyId),
-          eq(heartbeatRunEvents.runId, run.id),
-          notInArray(heartbeatRunEvents.eventType, LIVENESS_BOOKKEEPING_EVENT_TYPES),
-        ),
-      );
-
     return {
+      ...await readRunLivenessFacts(db, run, contextIssueId),
       runStatus: run.status,
-      issue,
       resultJson: resultJson ?? run.resultJson ?? null,
-      issueCommentBodies,
-      continuationSummaryBody: continuationSummary?.body ?? null,
       stdoutExcerpt: run.stdoutExcerpt ?? null,
       stderrExcerpt: run.stderrExcerpt ?? null,
       error: run.error ?? null,
       errorCode: run.errorCode ?? null,
       continuationAttempt,
-      evidence: {
-        issueCommentsCreated: countValue(commentStats?.count),
-        documentRevisionsCreated: countValue(documentStats?.count),
-        planDocumentRevisionsCreated: countValue(documentStats?.planCount),
-        workProductsCreated: countValue(workProductStats?.count),
-        workspaceOperationsCreated: countValue(workspaceOperationStats?.count),
-        activityEventsCreated: countValue(activityStats?.count),
-        toolOrActionEventsCreated: countValue(eventStats?.count),
-        latestEvidenceAt: latestDate(
-          commentStats?.latestAt,
-          documentStats?.latestAt,
-          workProductStats?.latestAt,
-          workspaceOperationStats?.latestAt,
-          activityStats?.latestAt,
-          eventStats?.latestAt,
-        ),
-      },
     };
   }
 

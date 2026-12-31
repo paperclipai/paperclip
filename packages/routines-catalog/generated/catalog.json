@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "packageName": "@paperclipai/routines-catalog",
   "packageVersion": "0.1.0",
-  "generatedAt": "2026-12-29T16:16:04.102Z",
+  "generatedAt": "2026-12-30T19:36:34.243Z",
   "templates": [
     {
       "id": "paperclipai:routines:morning-open-loops",
@@ -97,42 +97,7 @@
       "recommendedSkills": [
         "paperclipai/bundled/software-development/github-pr-workflow"
       ],
-      "setupFields": [
-        {
-          "key": "github_author",
-          "label": "GitHub username",
-          "type": "text",
-          "placeholder": "e.g. octocat",
-          "hint": "Only pull requests authored by this GitHub handle will be touched.",
-          "autoFillFrom": "github.login",
-          "required": true
-        },
-        {
-          "key": "repositories",
-          "label": "Repositories",
-          "type": "text",
-          "hint": "Use the selected project's linked repositories or enter a comma-separated list of owner/repo names.",
-          "required": true,
-          "default": "Selected project"
-        },
-        {
-          "key": "merge_mode",
-          "label": "When checks & review pass",
-          "type": "select",
-          "required": true,
-          "default": "auto_merge",
-          "options": [
-            {
-              "value": "auto_merge",
-              "label": "Automatically merge eligible PRs"
-            },
-            {
-              "value": "ask_first",
-              "label": "Ask for approval before merging or queuing"
-            }
-          ]
-        }
-      ],
+      "setupFields": [],
       "estimatedReadMinutes": 4,
       "path": "catalog/bundled/hourly-pr-followup",
       "entrypoint": "ROUTINE.md",
@@ -142,8 +107,8 @@
         {
           "path": "ROUTINE.md",
           "kind": "routine",
-          "sizeBytes": 6545,
-          "sha256": "3736c89bfec69eaa0f0739988daeb5cd09c9d134098b9ffee1fb1392c494a61e"
+          "sizeBytes": 5885,
+          "sha256": "5b7adfd4de385c31dfe883ad136b7413a48a587a06332ad464f146d1efc38831"
         },
         {
           "path": "sample-output.md",
@@ -152,7 +117,7 @@
           "sha256": "bad6eacd691737583e632eac23196ccb2323f62d149a7ad7329e4bf36dae6909"
         }
       ],
-      "contentHash": "sha256:fccef8b84bf6fd9435e0fd738093d2b4c6549dee564ac5cb71d9065a411f0e0c"
+      "contentHash": "sha256:4ffe0166db49be6190e381e31718ee57cc34f856578e740e4df29eaaa5d0b312"
     },
     {
       "id": "paperclipai:routines:daily-staging-qa-smoke",
@@ -191,16 +156,7 @@
       "recommendedSkills": [
         "paperclipai/bundled/quality/qa-acceptance"
       ],
-      "setupFields": [
-        {
-          "key": "staging_url",
-          "label": "Staging URL",
-          "type": "text",
-          "placeholder": "https://staging.example.com",
-          "hint": "Base URL of the staging environment to smoke-test each morning.",
-          "required": true
-        }
-      ],
+      "setupFields": [],
       "estimatedReadMinutes": 1,
       "path": "catalog/bundled/daily-staging-qa-smoke",
       "entrypoint": "ROUTINE.md",
@@ -210,11 +166,11 @@
         {
           "path": "ROUTINE.md",
           "kind": "routine",
-          "sizeBytes": 1676,
-          "sha256": "8aca03f2dfdaf233a23670a8ed386689f79a8910cdcd6c320f190d9ebddb72b2"
+          "sizeBytes": 1519,
+          "sha256": "49a2d91c3015ee4abd12996def31e7c6487534a94eb8f754d34d61c5e9f4af2e"
         }
       ],
-      "contentHash": "sha256:f81fb1473664b8c1e804103ae7157b1745c50ea6b60743cb8e952388e1f4a812"
+      "contentHash": "sha256:9f6cc769293c57783c3966b740c0a8a65e9480af5e6fdc73c369b7ee83d13ff2"
     },
     {
       "id": "paperclipai:routines:sentry-triage-repair",
@@ -252,17 +208,7 @@
       ],
       "optionalConnections": [],
       "recommendedSkills": [],
-      "setupFields": [
-        {
-          "key": "sentry_project",
-          "label": "Sentry project slug",
-          "type": "text",
-          "placeholder": "e.g. paperclip-server",
-          "hint": "Limits triage to errors from this Sentry project.",
-          "autoFillFrom": "sentry.project",
-          "required": true
-        }
-      ],
+      "setupFields": [],
       "estimatedReadMinutes": 1,
       "path": "catalog/bundled/sentry-triage-repair",
       "entrypoint": "ROUTINE.md",
@@ -272,11 +218,11 @@
         {
           "path": "ROUTINE.md",
           "kind": "routine",
-          "sizeBytes": 1901,
-          "sha256": "72317b580703405573906dbe537d3b81be68f7253fb56a15b8687c0de747fd74"
+          "sizeBytes": 1709,
+          "sha256": "2a963d62a739dbe60e3e3f662b2c7f8837e176286b8ffb291bb034b2b4143303"
         }
       ],
-      "contentHash": "sha256:3016175310995ee86e2344f4ecbfa9daab89afb4936eb4bb2f93613d2f1ef43a"
+      "contentHash": "sha256:c0d25d55eb46f62805a62fce138eec66c38a286aa79e3da2ad26bced1698750f"
     },
     {
       "id": "paperclipai:routines:daily-discord-briefing",

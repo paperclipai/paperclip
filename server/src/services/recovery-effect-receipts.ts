@@ -3,6 +3,7 @@ import { activityLog, chatActions, heartbeatRuns, toolInvocations, type Db } fro
 import { getSecretProvider } from "../secrets/provider-registry.js";
 import { isDefiniteSlackPreflightRejectionCode } from "./connectors/slack-write-errors.js";
 import { isDefiniteMicrosoftTeamsPreflightRejectionCode } from "./connectors/microsoft-teams-write-errors.js";
+import { isDefiniteDiscordPreflightRejectionCode } from "./connectors/discord-write-errors.js";
 import { recoveryRunAncestry } from "./recovery-run-ancestry.js";
 
 const record = (value: unknown): Record<string, unknown> =>
@@ -64,13 +65,20 @@ export async function unresolvedRecoveryToolInvocation(db: Db, input: {
   if (priors.length === 0) return null;
   const isSlackBotTool = input.toolName.startsWith("slack-bot.");
   const isTeamsBotTool = input.toolName.startsWith("teams-bot.");
-  if (!isSlackBotTool && !isTeamsBotTool) {
+  const isDiscordBotTool = input.toolName.startsWith("discord-bot.");
+  if (!isSlackBotTool && !isTeamsBotTool && !isDiscordBotTool) {
     return priors[0]!.id;
   }
-  const actionKind = isTeamsBotTool ? "teams_tool_write" : "slack_tool_write";
-  const isDefinitePreflightRejection = isTeamsBotTool
-    ? isDefiniteMicrosoftTeamsPreflightRejectionCode
-    : isDefiniteSlackPreflightRejectionCode;
+  const actionKind = isDiscordBotTool
+    ? "discord_tool_write"
+    : isTeamsBotTool
+      ? "teams_tool_write"
+      : "slack_tool_write";
+  const isDefinitePreflightRejection = isDiscordBotTool
+    ? isDefiniteDiscordPreflightRejectionCode
+    : isTeamsBotTool
+      ? isDefiniteMicrosoftTeamsPreflightRejectionCode
+      : isDefiniteSlackPreflightRejectionCode;
   const priorIds = priors.map((prior) => prior.id);
   const actionRows = await db
     .select({

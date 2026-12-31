@@ -107,7 +107,6 @@ describe("PropertiesPanel layout row fitting", () => {
     mockSandbox.enabled = false;
     mockInstanceSettingsApi.getExperimental.mockResolvedValue({
       enableStreamlinedUi: true,
-      enableClassicTaskInterface: false,
     });
     queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   });
