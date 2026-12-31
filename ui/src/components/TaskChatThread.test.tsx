@@ -8396,6 +8396,18 @@ describe("TaskChatThread live transcript", () => {
     }
     expect(container.textContent).not.toMatch(/native_provider|Try again|Copy .*pickup prompt/);
     expect(container.querySelector('[data-testid="task-chat-composer-stop"]')).toBeNull();
+    // Older recovery notices were saved without a recoveryResponsibility.
+    renderThread({ ...props, comments: [{
+      id: "recovery-after-expiry", issueId: "chat", companyId: "company", authorType: "system",
+      authorAgentId: null, authorUserId: null, metadata: null,
+      body: "Paperclip retried continuation, but it still has no live execution path.",
+      presentation: { kind: "system_notice", title: "No live execution path", tone: "danger", detailsDefaultOpen: false },
+      createdAt: new Date("2026-12-01T10:10:06Z"), updatedAt: new Date("2026-12-01T10:10:06Z"),
+    }] });
+    expect(container.textContent).toContain("No live execution path");
+    expect(container.textContent).toContain(`This assignment expired before ${name} accepted it.`);
+    expect(container.querySelector('a[href="/agents/my-grok/runs/missed-pickup"]')?.textContent).toBe("View run");
+    expect(container.textContent).not.toContain("Try again");
     renderThread({ ...props, agentMap: undefined, interruption: null });
     expect(container.querySelector('a[href="/agents/agent/runs/missed-pickup"]')?.textContent).toBe("View run");
     expect(container.textContent).not.toContain("Try again");
