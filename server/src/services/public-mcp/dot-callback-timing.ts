@@ -42,8 +42,11 @@ export async function traceDotCallback(attempt: DotCallbackTrace, send: () => Pr
     return response;
   } catch (error) {
     try {
-      const timeout = (error instanceof Error && error.name === "TimeoutError")
-        || readRemoteConnectionFailure(error) === "connection_timeout";
+      const deadline = error instanceof Error && (
+        error.name === "TimeoutError"
+        || (error.name === "AbortError" && error.cause instanceof Error && error.cause.name === "TimeoutError")
+      );
+      const timeout = deadline || readRemoteConnectionFailure(error) === "connection_timeout";
       span.setAttribute("paperclip.mcp.outcome", timeout ? "timeout" : "network_error");
       span.setStatus({ code: SpanStatusCode.ERROR });
     } catch {}

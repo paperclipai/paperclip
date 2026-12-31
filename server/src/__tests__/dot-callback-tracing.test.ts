@@ -123,17 +123,23 @@ it("correlates a first callback, durable retry, reminder and the inbox that retu
   expect(spans.find(span => span.attributes["paperclip.mcp.tool"] === "paperclip_dot_inbox")?.attributes).toMatchObject(expected);
 });
 
+const privateFailure = "Private callback failure https://secret.example/value";
+const deadline = () => new DOMException(privateFailure, "TimeoutError");
+
 it.each([
-  ["TimeoutError", "timeout", false],
-  ["transport deadline", "timeout", true],
-  ["Error", "network_error", false],
-] as const)("records a bounded %s without error details or an HTTP response", async (name, outcome, marked) => {
+  { name: "direct deadline", outcome: "timeout", failure: deadline },
+  { name: "transport deadline", outcome: "timeout",
+    failure: () => markRemoteConnectionFailure(new Error(privateFailure), "connection_timeout") },
+  { name: "Node HTTP abort caused by a deadline", outcome: "timeout",
+    failure: () => Object.assign(new Error(privateFailure, { cause: deadline() }), { name: "AbortError" }) },
+  { name: "ordinary abort", outcome: "network_error",
+    failure: () => new DOMException(privateFailure, "AbortError") },
+  { name: "other transport failure", outcome: "network_error", failure: () => new Error(privateFailure) },
+])("records a bounded outcome for $name without error details or an HTTP response", async ({ outcome, failure: makeFailure }) => {
   const f = await fixture({}, db);
   const { run } = await readyOffer(f);
   const exporter = tracing();
-  const failure = new Error("Private callback failure https://secret.example/value");
-  if (marked) markRemoteConnectionFailure(failure, "connection_timeout");
-  else failure.name = name;
+  const failure = makeFailure();
   const fetch = vi.fn<EventFetch>().mockRejectedValue(failure);
   const events = worker(f, fetch);
   await events.tick();
