@@ -80,7 +80,7 @@ export function recoverableSandboxCreationCondition() {
 }
 
 export function recoveredCleanupFirstAttemptSql() {
-  return sql`(${environmentLeases.failureReason} in ('orphaned_active_lease_recovered', 'retained_orphan_sandbox_released', 'plugin_runner_task_cleanup_unconfirmed', 'release_cleanup_failed')
+  return sql`(${environmentLeases.failureReason} in ('orphaned_active_lease_recovered', 'retained_orphan_sandbox_released', 'plugin_runner_task_cleanup_unconfirmed', 'release_cleanup_failed', 'company_emergency_stop')
     or ${environmentLeases.metadata}->'sandboxStopAndRetain'->>'recoveredOrphanedRunLease' = 'true'
     or ${environmentLeases.metadata}->'sandboxStopAndRetain'->>'warmWindowExpired' = 'true'
     or ${environmentLeases.metadata}->'workspaceRecoveryCleanup'->>'runId' = ${environmentLeases.heartbeatRunId}::text)

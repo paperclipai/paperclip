@@ -37,8 +37,25 @@ export interface EmergencyStopDependencies {
   releaseLease?: (
     leaseId: string,
     status: "released" | "pending_cleanup",
-    options?: { failureReason?: string; cleanupStatus?: "success" | "failed" | "pending" | "not_needed" },
+    options?: {
+      expectedStatuses?: readonly ("active" | "retained")[];
+      failureReason?: string;
+      cleanupStatus?: "success" | "failed" | "pending" | "not_needed";
+    },
   ) => Promise<unknown>;
+}
+
+function releasableEmergencyStopLeaseWhere(companyId: string) {
+  return and(
+    eq(environmentLeases.companyId, companyId),
+    or(
+      eq(environmentLeases.status, "active"),
+      and(
+        eq(environmentLeases.status, "retained"),
+        or(isNotNull(environmentLeases.providerLeaseId), sql`coalesce(${environmentLeases.cleanupStatus}, '') <> 'success'`),
+      ),
+    ),
+  );
 }
 
 export async function getCompanyStopStatus(db: Db, companyId: string): Promise<CompanyStopStatus> {
@@ -362,18 +379,7 @@ export async function emergencyStopCompany(
         providerLeaseId: environmentLeases.providerLeaseId,
       })
       .from(environmentLeases)
-      .where(
-        and(
-          eq(environmentLeases.companyId, companyId),
-          or(
-            eq(environmentLeases.status, "active"),
-            and(
-              eq(environmentLeases.status, "retained"),
-              or(isNotNull(environmentLeases.providerLeaseId), sql`coalesce(${environmentLeases.cleanupStatus}, '') <> 'success'`),
-            ),
-          ),
-        ),
-      );
+      .where(releasableEmergencyStopLeaseWhere(companyId));
 
     await logActivity(tx as unknown as Db, {
       companyId,
@@ -425,16 +431,28 @@ export async function emergencyStopCompany(
     }
   }
 
+  const leasesToRelease = deps.cancelRun && captured.runsToCancel.length > 0
+    ? await db
+        .select({
+          id: environmentLeases.id,
+          providerLeaseId: environmentLeases.providerLeaseId,
+        })
+        .from(environmentLeases)
+        .where(releasableEmergencyStopLeaseWhere(companyId))
+    : captured.activeLeases;
+
   const releaseLease = deps.releaseLease ?? environmentService(db).releaseLease;
-  for (const lease of captured.activeLeases) {
+  for (const lease of leasesToRelease) {
     try {
       if (lease.providerLeaseId) {
         await releaseLease(lease.id, "pending_cleanup", {
+          expectedStatuses: ["active", "retained"],
           failureReason: "company_emergency_stop",
           cleanupStatus: "pending",
         });
       } else {
         await releaseLease(lease.id, "released", {
+          expectedStatuses: ["active", "retained"],
           failureReason: "company_emergency_stop",
           cleanupStatus: "success",
         });

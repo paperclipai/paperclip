@@ -2949,6 +2949,7 @@ export function environmentService(db: Db) {
       status: Extract<EnvironmentLeaseStatus, "released" | "expired" | "failed" | "retained" | "pending_cleanup"> = "released",
       options?: {
         expectedPendingCleanupAttemptId?: string;
+        expectedStatuses?: readonly EnvironmentLeaseStatus[];
         failureReason?: string;
         cleanupStatus?: EnvironmentLeaseCleanupStatus;
         remoteExecutionTermination?: Record<string, unknown>;
@@ -2973,10 +2974,16 @@ export function environmentService(db: Db) {
             sql`${executionWorkspaces.metadata}->'remoteWorkspace'->'location'->>'leaseId' = ${id}`,
           )).orderBy(asc(executionWorkspaces.id)).for("update");
         }
-        const condition = and(eq(environmentLeases.id, id), options?.expectedPendingCleanupAttemptId
-          ? and(eq(environmentLeases.status, "pending_cleanup"),
-              sql`${environmentLeases.metadata}->>'pendingCleanupAttemptId' = ${options.expectedPendingCleanupAttemptId}`)
-          : undefined);
+        const condition = and(
+          eq(environmentLeases.id, id),
+          options?.expectedStatuses?.length
+            ? inArray(environmentLeases.status, [...options.expectedStatuses])
+            : undefined,
+          options?.expectedPendingCleanupAttemptId
+            ? and(eq(environmentLeases.status, "pending_cleanup"),
+                sql`${environmentLeases.metadata}->>'pendingCleanupAttemptId' = ${options.expectedPendingCleanupAttemptId}`)
+            : undefined,
+        );
         const [previous] = await tx.select({ companyId: environmentLeases.companyId, issueId: environmentLeases.issueId,
           heartbeatRunId: environmentLeases.heartbeatRunId, status: environmentLeases.status,
           cleanupStatus: environmentLeases.cleanupStatus, releasedAt: environmentLeases.releasedAt,
