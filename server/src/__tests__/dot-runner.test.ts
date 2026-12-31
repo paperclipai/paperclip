@@ -592,16 +592,23 @@ describe("durable Dot Runner integration", () => {
     const context = {
       conversationMode: true, conversationSessionGeneration: chat!.conversationSessionGeneration, source: "issue.comment",
       wakeCommentId: message!.id, wakeCommentIds: [message!.id],
-      paperclipWake: { commentIds: [message!.id], latestCommentId: message!.id, fallbackFetchNeeded: false, truncated: false },
+      paperclipWake: {
+        commentIds: [message!.id], latestCommentId: message!.id, fallbackFetchNeeded: false, truncated: false,
+        comments: [{ id: message!.id, authorType: "user", body: message!.body, bodyTruncated: false, deletedAt: null }],
+      },
     };
     await db.update(heartbeatRuns).set({
       status: "running", invocationSource: "on_demand", runtimeMode: "native", nativeIssueId: chat!.id,
       nativeSessionId: assignment.normalizedSessionId, driverKind: `${provider}_mcp`, contextSnapshot: context,
     }).where(eq(heartbeatRuns.id, run.id));
-    const core = ["get_task_context", "get_task_history", "paperclip_block", "paperclip_finish", "report_progress"]
+    const immediate = ["get_task_context", "get_task_history"]
       .map(operationId => ({ operationId, inputSchema: { type: "object" } }));
-    const tools = [...core, { operationId: "call_api" }, { operationId: "save_api_response" }];
-    await db.update(dotRunnerAssignments).set({ projection: { tools } }).where(eq(dotRunnerAssignments.id, assignment.id));
+    const deferred = ["paperclip_block", "paperclip_finish", "report_progress", "call_api", "save_api_response"];
+    const tools = [...immediate, ...deferred.map(operationId => ({ operationId, inputSchema: { type: "object" } }))];
+    const projection = { tools, text: JSON.stringify({ task: { prompt: message!.body } }) };
+    const setProjection = (value: typeof projection) => db.update(dotRunnerAssignments).set({ projection: value })
+      .where(eq(dotRunnerAssignments.id, assignment.id));
+    await setProjection(projection);
     await db.insert(nativeRunFinalizations).values({
       runId: run.id, companyId: f.company.id, issueId: chat!.id, phase: "observed",
       controllerGeneration: assignment.controllerGeneration, leaseExpiresAt: new Date(Date.now() + 60_000),
@@ -618,15 +625,24 @@ describe("durable Dot Runner integration", () => {
         expect(direct.assignmentInstructions).toContain("Do not post a separate reply");
       } else {
         expect(direct.assignmentInstructions).not.toMatch(/read_current_wake_comments|get_task_history/);
-        expect(direct).toMatchObject({ tools: core, deferredToolIds: ["call_api", "save_api_response"] });
+        expect(direct).toMatchObject({
+          currentMessage: { id: message!.id, text: message!.body }, tools: immediate, deferredToolIds: deferred,
+        });
         expect(direct.toolUsageInstructions).not.toContain("search_tasks");
         expect(direct.toolUsageInstructions).not.toMatch(/read_task_document|list_task_documents/);
-        await db.update(dotRunnerAssignments).set({ projection: { tools: [...tools, { operationId: "search_tasks" }] } })
+        await db.update(dotRunnerAssignments).set({ projection: { ...projection, tools: [...tools, { operationId: "search_tasks" }] } })
           .where(eq(dotRunnerAssignments.id, assignment.id));
         const withoutSchema = await read();
-        expect(withoutSchema).toMatchObject({ tools: core, deferredToolIds: ["call_api", "save_api_response", "search_tasks"] });
+        expect(withoutSchema).toMatchObject({ tools: immediate, deferredToolIds: [...deferred, "search_tasks"] });
         expect(withoutSchema.toolUsageInstructions).not.toContain("search_tasks");
-        await db.update(dotRunnerAssignments).set({ projection: { tools } }).where(eq(dotRunnerAssignments.id, assignment.id));
+        const redactedText = JSON.stringify({ task: { prompt: "[REDACTED]" } });
+        await setProjection({ ...projection, text: redactedText });
+        const redacted = await read();
+        expect(redacted).toMatchObject({ tools, text: redactedText });
+        expect(redacted).not.toHaveProperty("deferredToolIds");
+        expect(redacted).not.toHaveProperty("currentMessage");
+        expect(JSON.stringify(redacted)).not.toContain(message!.body);
+        await setProjection(projection);
         for (const extra of [{ fallbackFetchNeeded: true }, { recovery: { attemptCount: 1 } }, { commentIds: [randomUUID()] }]) {
           await db.update(heartbeatRuns).set({ contextSnapshot: { ...context, paperclipWake: { ...context.paperclipWake, ...extra } } })
             .where(eq(heartbeatRuns.id, run.id));
@@ -643,6 +659,8 @@ describe("durable Dot Runner integration", () => {
       await db.update(issueComments).set({ authorUserId: randomUUID() }).where(eq(issueComments.id, message!.id));
       const otherSender = await read();
       expect(otherSender).not.toHaveProperty("directChatReply");
+      expect(otherSender).not.toHaveProperty("deferredToolIds");
+      expect(otherSender).not.toHaveProperty("currentMessage");
       expect(otherSender.tools).toEqual(tools);
       expect(otherSender.assignmentInstructions).not.toMatch(/read_current_wake_comments|get_task_history/);
       await db.update(issueComments).set({ authorUserId: f.userId, deletedAt: new Date() }).where(eq(issueComments.id, message!.id));
@@ -2807,7 +2825,9 @@ describe("durable Dot Runner integration", () => {
           try {
             const redacted = await call("paperclip_dot_read", { assignmentId });
             expect(redacted).not.toHaveProperty("currentMessage");
+            expect(redacted).not.toHaveProperty("deferredToolIds");
             expect(redacted.text).not.toContain(currentQuestion);
+            expect(redacted.tools).toContainEqual(expect.objectContaining({ operationId: "request_human_input" }));
           } finally {
             await f.db.update(dotRunnerAssignments).set({ projection: assignment.projection }).where(eq(dotRunnerAssignments.id, assignmentId));
           }
@@ -2820,12 +2840,13 @@ describe("durable Dot Runner integration", () => {
           expect(work.toolUsageInstructions).toContain("paperclip_dot_read");
           expect(work.toolUsageInstructions).toContain("same assignmentId");
           expect(work.tools.map((tool: { operationId: string }) => tool.operationId).sort()).toEqual([
-            "paperclip_finish", "paperclip_block", "report_progress", "get_task_context", "get_task_history",
-            "request_human_input", "list_assigned_skills", "read_assigned_skill",
-            "get_identity", "read_tool_result", "get_approval", "get_approval_context", "list_approvals",
-            "read_agent_instructions", "load_skill", "search_skills",
+            "get_task_context", "get_task_history", "get_identity", "read_tool_result", "read_agent_instructions",
             "search_tasks", "get_task", "list_task_documents", "read_task_document",
           ].sort());
+          expect(work.deferredToolIds).toEqual(expect.arrayContaining([
+            "paperclip_finish", "paperclip_block", "report_progress", "request_human_input",
+            "get_approval", "get_approval_context", "list_approvals", "list_assigned_skills", "read_assigned_skill",
+          ]));
           expect(JSON.stringify(f.received)).not.toMatch(/deferredToolIds|paperclip_finish|inputSchema/);
           expect((await call.send("paperclip_dot_finish", input("Eleven."))).body.result).toMatchObject({ isError: true });
           expect(await outcomes()).toEqual([]);
@@ -2881,9 +2902,9 @@ describe("durable Dot Runner integration", () => {
           expect(read.structuredContent.result).not.toHaveProperty("deferredToolIds");
           expect(read.structuredContent.result).not.toHaveProperty("currentMessage");
           const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
-          expect(bytes(work.tools)).toBeLessThan(bytes(catalog) * 0.5);
+          expect(bytes(work.tools)).toBeLessThan(bytes(catalog) * 0.25);
           expect(bytes(work)).toBeLessThan(bytes(read.structuredContent.result) * 0.65);
-          expect(Buffer.byteLength(offered.text)).toBeLessThan(Buffer.byteLength(full.text) * 0.65);
+          expect(Buffer.byteLength(offered.text)).toBeLessThan(Buffer.byteLength(full.text) * 0.5);
           await invoke("list_agents", {});
           const withFile = input("Eleven.");
           const response = await call.send("paperclip_dot_finish", {
