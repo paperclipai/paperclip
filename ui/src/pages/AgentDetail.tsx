@@ -3912,7 +3912,9 @@ export function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterC
         </InlineBanner>
       )}
       <AiConnectionPoolRunDetails context={run.contextSnapshot} />
-      {(cancelRun.isIdle || (cancelRun.isError && !detailError)) && <DuetRunPickup activeRun={run} />}
+      {(cancelRun.isIdle || (cancelRun.isError && !detailError)) && ( // query-error-ok: Stop mutation result gates pickup after a successful run refresh
+        <DuetRunPickup activeRun={run} />
+      )}
       {grokWork && <p className="text-sm text-muted-foreground">Runs in Grok Bot. Usage not reported. Stopping this session revokes Paperclip authority; remote execution may continue. This view contains Paperclip-reported activity. {isRunning ? GROK_BOT_APPROVAL_GUIDANCE : "Open the Grok Bot desktop app to inspect it."}</p>}
       {run.driverKind === "claude_duet_mcp" && <p className="text-sm text-muted-foreground">Claude Duet doesn’t report usage or cost. Stop ends this run’s Paperclip access. Check <a className="underline" href="https://claude.ai/duet" target="_blank" rel="noopener noreferrer">Claude Duet</a> for active work or pending approvals.</p>}
       {/* Run summary card */}
