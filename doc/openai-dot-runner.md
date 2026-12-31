@@ -178,15 +178,21 @@ Check `pendingOffer` on the final page, even when `items` is empty. This
 reference identifies an offer that still needs acceptance. If a controller
 handoff interrupted pickup, drain again after recovery with the saved cursor.
 The same assignment can reappear without a new event or a cursor change.
-Use `paperclip_dot_read` with its `assignmentId` to check the current revision
-and status. If still offered, explicitly call `paperclip_dot_accept` before
+If the Dot inbox schema advertises `includeAssignment`, pass
+`includeAssignment: true` when picking up a chat. An eligible offer includes
+`pendingOffer.assignment` on the final page. It is the same authorized compact
+projection as `paperclip_dot_read`. After processing the mailbox fences, check
+that its ID and revision match `pendingOffer` and its status is `offered`.
+If a live `pendingOffer` has no `assignment`, call `paperclip_dot_read` with the
+offer's `assignmentId` to check the current revision and status.
+If still offered, explicitly call `paperclip_dot_accept` before
 `acceptByUnixMs`. Reuse the same request ID for retries. Check a pending
 acceptance with `paperclip_dot_operation_status` before executing tools.
 Neither a delivered webhook nor an inbox read starts work.
 
 For a low-risk direct text message from the pairing operator, the offered
-`paperclip_dot_read` response places the request origin, `directChatReply`
-and reply instructions before the message and tool catalog. This identifies
+assignment places the request origin, `directChatReply` and reply instructions
+before the message and tool catalog. This identifies
 the verified sender and the same chat as the reply destination. It does
 not grant access to other tasks or replace required approvals.
 `currentMessage`, when present, is the
@@ -221,7 +227,8 @@ If admission is still pending, retry `paperclip_dot_request_turn` with the same
 ID and exact prompt to inspect the same intake; no second task or human nudge
 is required. Events also notify work queued behind another active assignment.
 
-Follow `completionInstructions` from the current `paperclip_dot_read` response.
+Follow `completionInstructions` for the current assignment from
+`pendingOffer.assignment` or the standalone `paperclip_dot_read` response.
 For an eligible short text reply in the pairing operator's Paperclip chat,
 Dot can call `paperclip_dot_finish` once after explicit acceptance if the
 tool schema supports `report`. Pass the
