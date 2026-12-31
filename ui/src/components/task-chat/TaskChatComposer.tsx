@@ -1170,8 +1170,12 @@ export function TaskChatComposer({
   const canShowStop =
     !queuedEdit &&
     Boolean(onStop || stopControl.stopping);
+  const dictation = useSpeechDictation({
+    onFinalText: (text) => changeBody(appendDictatedText(bodyRef.current, text)),
+  });
+  const hasSpeechText = dictation.listening && dictation.interimText.trim() !== "";
   const hasDraftContent =
-    hasText || attachments.length > 0;
+    hasText || hasSpeechText || attachments.length > 0;
   const showStop =
     canShowStop &&
     !submitting &&
@@ -1263,9 +1267,6 @@ export function TaskChatComposer({
   const addSlotRef = useRef<HTMLDivElement | null>(null);
   const rightSlotRef = useRef<HTMLDivElement | null>(null);
   const sendButtonRef = useRef<HTMLButtonElement | null>(null);
-  const dictation = useSpeechDictation({
-    onFinalText: (text) => changeBody(appendDictatedText(bodyRef.current, text)),
-  });
   const canBeCompact = Boolean(
     compactWhenEmpty &&
     !creation &&
@@ -2548,7 +2549,7 @@ export function TaskChatComposer({
                     uploadPending ||
                     uploadFailed ||
                     Boolean(creation?.submitDisabled) ||
-                    (!hasText && attachedRefs.length === 0 && !creation?.canSubmitWithoutBody)
+                    (!hasText && !hasSpeechText && attachedRefs.length === 0 && !creation?.canSubmitWithoutBody)
               }
               title={
                 showStop

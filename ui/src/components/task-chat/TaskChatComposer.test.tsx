@@ -552,6 +552,17 @@ beforeEach(() => {
       expect(editable().textContent).toBe("");
     });
 
+    it("offers Send for an empty draft that only has words still being recognized", async () => {
+      const onAdd = vi.fn().mockResolvedValue(undefined);
+      renderComposer({ onAdd, onStop: vi.fn(), workMode: "standard", draftKey: "dictation-speech-only" });
+      expect(sendButton()).toBeNull();
+      flushSync(() => dictateButton()!.click());
+      FakeRecognition.instances[0]!.say("hello there", false);
+      expect(sendButton()?.disabled).toBe(false);
+      await act(async () => sendButton()!.click());
+      expect(onAdd).toHaveBeenCalledWith("hello there", undefined, undefined, undefined, expect.any(String));
+    });
+
     it("keeps listening while a held message is sent automatically", async () => {
       const settle: Array<() => void> = [];
       const onAdd = vi.fn((..._args: unknown[]) => new Promise<void>(resolve => { settle.push(resolve); }));
