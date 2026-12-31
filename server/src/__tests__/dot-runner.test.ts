@@ -47,6 +47,7 @@ import { classifyAdapterFailureForRecovery, classifyContinuationFailure } from "
 import { continuesAutomatically } from "../services/continuation-cause.js";
 import { assignedWorkSweep } from "../services/recovery/assigned-work-sweep.js";
 import { meterDatabaseStatements, type MeteredStatement } from "./helpers/database-statement-meter.js";
+import { uniqueIssuePrefix } from "./helpers/issue-prefix.js";
 import { boardChat, db, externalUrl, fixture, gateway, grokTestClient, holdGrokOperation as holdDotRunnerOperation, offeredWork, root, startExternalChatAssignment, startRunnerTestServer, temporary, uploadGrantUrl, useDotRunnerHarness } from "./helpers/dot-runner-harness.js";
 
 describe("durable Dot Runner integration", () => {
@@ -636,6 +637,14 @@ describe("durable Dot Runner integration", () => {
         const withoutSchema = await read();
         expect(withoutSchema).toMatchObject({ tools: immediate, deferredToolIds: [...deferred, "search_tasks"] });
         expect(withoutSchema.toolUsageInstructions).not.toContain("search_tasks");
+        await db.update(dotRunnerAssignments).set({ projection: { ...projection, tools: [...tools,
+          { operationId: "search_tasks", inputSchema: { properties: { query: { type: "string" } } } },
+          { operationId: "get_task", inputSchema: { properties: { taskId: { type: "string", format: "uuid" } } } },
+          { operationId: "read_task_document", inputSchema: { properties: { taskId: { anyOf: [{ type: "string" }] }, key: { type: "string" } } } },
+        ] } }).where(eq(dotRunnerAssignments.id, assignment.id));
+        const olderCatalog = await read();
+        expect(olderCatalog.toolUsageInstructions).toContain("Use search_tasks when the identifier is unknown or a read needs a UUID");
+        expect(olderCatalog.toolUsageInstructions).not.toContain("directly as taskId");
         const redactedText = JSON.stringify({ task: { prompt: "[REDACTED]" } });
         await setProjection({ ...projection, text: redactedText });
         const redacted = await read();
@@ -3029,18 +3038,34 @@ describe("durable Dot Runner integration", () => {
       const holdReport = scenario === "pending with correction" || scenario === "late correction";
       const ids = [randomUUID(), randomUUID()].sort();
       const taskId = ids[1]!;
+      const foreignPrefix = uniqueIssuePrefix("FT");
       const { f, heartbeat, issueId, assignment, assignmentId, call, status, work, close } =
         await startExternalChatAssignment("openai_dot", scenario === "one call" ? async ({ db, company, userId }, app) => {
           app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(root))));
           const identifier = `${company.issuePrefix}-42`;
           const task = { companyId: company.id, title: "Arithmetic", createdByUserId: userId, status: "done" };
-          await db.insert(issues).values([
-            { ...task, id: ids[0]!, identifier: `${identifier}0` },
-            { ...task, id: taskId, identifier },
-          ]);
-          await documentService(db).upsertIssueDocument({
-            issueId: taskId, key: "report", format: "markdown", body: "Eleven.", createdByUserId: userId,
+          const privateTaskId = randomUUID();
+          const privateOwnerId = randomUUID();
+          const foreignCompanyId = randomUUID();
+          const foreignTaskId = randomUUID();
+          await db.insert(authUsers).values({
+            id: privateOwnerId, name: "Other owner", email: privateOwnerId + "@example.test", createdAt: new Date(), updatedAt: new Date(),
           });
+          await db.insert(companies).values({ id: foreignCompanyId, name: "Other company", issuePrefix: foreignPrefix });
+          await db.insert(issues).values([
+            { ...task, id: ids[0]!, identifier: `${identifier}0`, status: "todo" },
+            { ...task, id: taskId, identifier },
+            { ...task, id: privateTaskId, identifier: `${identifier}1`, visibility: "private", title: "Private arithmetic",
+              privacyRootIssueId: privateTaskId, createdByUserId: privateOwnerId, responsibleUserId: privateOwnerId },
+            { id: foreignTaskId, companyId: foreignCompanyId, identifier: `${foreignPrefix}-42`, title: "Foreign arithmetic" },
+          ]);
+          for (const [reportTaskId, body, createdByUserId] of [
+            [taskId, "Eleven.", userId], [privateTaskId, "Private report.", privateOwnerId], [foreignTaskId, "Foreign report.", null],
+          ] as const) {
+            await documentService(db).upsertIssueDocument({
+              issueId: reportTaskId, key: "report", format: "markdown", body, createdByUserId,
+            });
+          }
           return `Read the saved report on task ${identifier} and reply with its result.`;
         } : "Reply with ten plus one.", scenario === "managed task" ? "task" : "paperclip",
           undefined, false, false, 25_000, holdReport ? held.install : undefined);
@@ -3083,6 +3108,7 @@ describe("durable Dot Runner integration", () => {
           expect(modern.body.result).toMatchObject({ resultType: "complete", isError: false });
           expect(modern.body.result.structuredContent).toEqual(offered.body.result.structuredContent);
           expect(modern.body.result.content).toEqual(offered.body.result.content);
+          expect((await heartbeat.getRun(assignment.runId))?.runnerProfileJson).toMatchObject({ dotTaskIdentifierReads: 1 });
           const currentQuestion = `Read the saved report on task ${f.company.issuePrefix}-42 and reply with its result.`;
           expect(work.currentMessage).toEqual({
             id: (await heartbeat.getRun(assignment.runId))?.contextSnapshot?.wakeCommentId, text: currentQuestion,
@@ -3134,6 +3160,8 @@ describe("durable Dot Runner integration", () => {
           expect(work.deferredToolIds).not.toContain("search_tasks");
           expect(work.toolUsageInstructions).toContain("search_tasks");
           expect(work.toolUsageInstructions).toContain("exact identifier");
+          expect(work.toolUsageInstructions).toContain("directly as taskId to get_task");
+          expect(work.toolUsageInstructions).toContain("directly as taskId to read_task_document");
           expect(work.toolUsageInstructions).toContain("read_task_document");
           expect(work.toolUsageInstructions).toContain("list_task_documents");
           expect(work.deferredToolIds).toEqual(expect.arrayContaining(["write_document", "list_agents"]));
@@ -3148,6 +3176,13 @@ describe("durable Dot Runner integration", () => {
             "get_approval", "get_approval_context", "list_approvals", "list_assigned_skills", "read_assigned_skill",
           ]));
           expect(JSON.stringify(f.received)).not.toMatch(/deferredToolIds|paperclip_finish|inputSchema/);
+          const unacceptedReadId = randomUUID();
+          const unaccepted = await call("paperclip_dot_tool", {
+            assignmentId, requestId: unacceptedReadId, name: "get_task", arguments: { taskId: `${f.company.issuePrefix}-42` },
+          });
+          const rejected = { status: "rejected" };
+          expect(unaccepted.status === "pending" ? await receipt(unacceptedReadId, rejected) : unaccepted).toMatchObject(rejected);
+          expect((await call("paperclip_dot_read", { assignmentId })).status).toBe("offered");
           expect((await call.send("paperclip_dot_finish", input("Eleven."))).body.result).toMatchObject({ isError: true });
           expect(await outcomes()).toEqual([]);
         }
@@ -3178,8 +3213,7 @@ describe("durable Dot Runner integration", () => {
           expect(work.instructions).toBe(String(instructions).replace(legacy, "Follow this assignment's completionInstructions."));
           expect(work.completionInstructions).toContain("after explicit acceptance use one paperclip_dot_finish call");
           expect(work.completionInstructions).toContain("clients without report support");
-          const invoke = async (name: string, args: Record<string, unknown>) => {
-            const requestId = randomUUID();
+          const invoke = async (name: string, args: Record<string, unknown>, requestId = randomUUID()) => {
             const initial = await call("paperclip_dot_tool", { assignmentId, requestId, name, arguments: args });
             const completed = { status: "completed", isError: false };
             const outcome = initial.status === "pending" ? await receipt(requestId, completed) : initial;
@@ -3187,11 +3221,30 @@ describe("durable Dot Runner integration", () => {
             return outcome.result;
           };
           const identifier = `${f.company.issuePrefix}-42`;
-          const { tasks } = await invoke("search_tasks", { query: identifier });
-          expect(tasks).toMatchObject([{ identifier: `${identifier}0` }, { identifier, id: taskId }]);
-          const exact = tasks.find((task: { identifier: string }) => task.identifier === identifier);
-          expect(await invoke("read_task_document", { taskId: exact.id, key: "report" }))
-            .toMatchObject({ ok: true, data: { key: "report", body: "Eleven." } });
+          const sourceTask = () => db.select().from(issues).where(eq(issues.id, taskId));
+          const sourceDocument = () => documentService(db).getIssueDocumentByKey(taskId, "report");
+          const taskBefore = await sourceTask();
+          const documentBefore = await sourceDocument();
+          const lookupId = randomUUID();
+          const lookup = await invoke("get_task", { taskId: identifier }, lookupId);
+          expect(lookup).toMatchObject({ ok: true, data: { id: taskId, identifier, status: "done" } });
+          expect(await invoke("read_task_document", { taskId: identifier, key: "report" }))
+            .toMatchObject({ ok: true, data: { key: "report", body: "Eleven.", latestRevisionId: documentBefore?.latestRevisionId } });
+          expect(await invoke("get_task", { taskId: identifier }, lookupId)).toEqual(lookup);
+          expect((await call.send("paperclip_dot_tool", {
+            assignmentId, requestId: lookupId, name: "get_task", arguments: { taskId: `${identifier}0` },
+          })).body.result).toMatchObject({ isError: true });
+          expect(await db.select().from(dotRunnerOperations).where(eq(dotRunnerOperations.requestId, lookupId))).toHaveLength(1);
+          for (const deniedIdentifier of [`${identifier}1`, `${foreignPrefix}-42`, `${identifier}2`]) {
+            expect(await invoke("get_task", { taskId: deniedIdentifier })).toMatchObject({ ok: false, status: 404 });
+            expect(await invoke("read_task_document", { taskId: deniedIdentifier, key: "report" }))
+              .toMatchObject({ ok: false, status: 404 });
+          }
+          expect(await invoke("get_task", { taskId })).toEqual(lookup);
+          expect(await sourceTask()).toEqual(taskBefore);
+          expect(await sourceDocument()).toEqual(documentBefore);
+          expect(await db.select().from(issueComments).where(eq(issueComments.issueId, taskId))).toHaveLength(0);
+          expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.nativeIssueId, taskId))).toHaveLength(0);
           const full = await call.send("paperclip_dot_read", { assignmentId });
           const read = full.body.result;
           expect(JSON.parse(read.content[0].text)).toEqual(read.structuredContent);

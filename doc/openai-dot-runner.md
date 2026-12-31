@@ -192,12 +192,13 @@ catalog. The offer lists `search_tasks`, `get_task`,
 followed by read tools for context, history, identity, instructions, and
 saved results. Without a verified exact message, the offer keeps its full
 available catalog.
-After explicit acceptance, Dot can
-look up a task identifier with `search_tasks` and read its saved report
-without a second catalog read. Search can return similar identifiers.
-Use only the exact match's `id` as `taskId`. For an explicitly requested
-document, use `read_task_document` with the task ID and document key.
-If the key is unclear, use `list_task_documents` for that task first.
+After explicit acceptance, Dot can pass the exact task identifier shown in
+Paperclip, such as `ACME-42`, directly to `get_task` or to
+`read_task_document` with a known document key. Both use the same task
+permissions and accept UUIDs. Use `search_tasks` when only a title is known
+or the offer still requires a UUID. For an identifier search, use only the
+exact match's `id` as `taskId`. If the document key is unclear, use
+`list_task_documents` with the task UUID first.
 For an operation in `deferredToolIds`,
 call `paperclip_dot_read` once after acceptance with the same `assignmentId`
 to get the full catalog. This includes approvals, skills, progress,

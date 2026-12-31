@@ -397,6 +397,7 @@ import {
   priorRemoteSandboxLeasesExcludeCurrent,
 } from "./native-never-opened-run.js";
 import { nativeToolTelemetryOperation, PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
+import { DOT_TASK_IDENTIFIER_READS_VERSION, dotTaskIdentifiersForRun } from "./runner-bridge-tools.js";
 import {
   dispatchToolCallback, interruptedToolCallbackOutcome, recoverToolCallback, toolCallbackRunningInThisProcess,
   type SemanticInputAdmission,
@@ -16120,6 +16121,8 @@ async function executePaperclipNativeSessionAttempt(
   let claimedStopCleanup = false;
   let controllerGeneration = 0;
   let toolCatalogMode: NativeToolCatalogStartup["mode"] = "initial";
+  const isDotExecution = input.execution.provider.kind === "openai_dot";
+  let dotTaskIdentifiers = false;
   const providerPackAdmissionEpoch = randomUUID();
   let providerPackAdmissionSource: NativeProviderPackAdmissionSource | undefined;
   let confirmedLeaseDeadline = 0;
@@ -16568,6 +16571,10 @@ async function executePaperclipNativeSessionAttempt(
             ? nativeToolCatalogFallbackMode(boundRun.runnerProfileJson, coordinator.runId)
             : toolCatalogMode;
           const providerPackAdmission = prepareNativeProviderPackAdmission(coordinator.runId, boundRun.runnerProfileJson, providerPackAdmissionEpoch);
+          const nextDotTaskIdentifiers = isDotExecution && dotTaskIdentifiersForRun(
+            boundRun.runnerProfileJson,
+            coordinator.attempt === 0 && !recovering && !durableRunnerBinding,
+          );
           const prebindProducerUsageInClaim =
             producerOwnsUsageForClaim &&
             !recovering &&
@@ -16627,6 +16634,7 @@ async function executePaperclipNativeSessionAttempt(
                     }
                   : {}),
                 runnerProfileJson: sql`coalesce(${heartbeatRuns.runnerProfileJson}, '{}'::jsonb) || ${JSON.stringify({ ...providerPackAdmission.patch,
+                  ...(nextDotTaskIdentifiers ? { dotTaskIdentifierReads: DOT_TASK_IDENTIFIER_READS_VERSION } : {}),
                   ...(claimedStartupContext ? { nativeStartupContext: { schema: "paperclip.native-startup-context.v1",
                     companyId: input.execution.binding.companyId, agentId: input.execution.binding.agentId, runId: input.execution.binding.runId,
                     contextId: claimedStartupContext.id, deadlineAtMs: claimedStartupContext.deadlineAtMs, leaseId: target?.kind === "remote" ? target.leaseId : null,
@@ -16641,6 +16649,7 @@ async function executePaperclipNativeSessionAttempt(
             ? effectiveRunnerInstanceId
             : undefined;
           toolCatalogMode = nextToolCatalogMode;
+          dotTaskIdentifiers = nextDotTaskIdentifiers;
           providerPackAdmissionSource = providerPackAdmission.source;
           controllerGeneration = nextControllerGeneration;
           claimedStopCleanup = stopRecovery;
@@ -18127,6 +18136,7 @@ async function executePaperclipNativeSessionAttempt(
     const createExecutionBackend = () => createRunnerdBackend({
       ...input,
       toolCatalogStartup,
+      dotTaskIdentifiers,
       takeWarmAppTools: warmApps.take,
       onDiagnosticLease: ownDiagnosticLease,
       providerPackAdmissionSource,
@@ -18943,6 +18953,7 @@ async function executePaperclipNativeSessionAttempt(
         runnerdBackend = await createRunnerdBackend({
           ...input,
           toolCatalogStartup,
+          dotTaskIdentifiers,
           pluginTaskDescription,
           onDiagnosticLease: ownDiagnosticLease,
           providerPackAdmissionSource,
@@ -23710,6 +23721,7 @@ export function remoteCheckpointIncompleteFailure(
 /** Production runnerd backend seam, exported so provider wiring can be regression tested. */
 export async function createRunnerdBackend(input: {
   toolCatalogStartup?: NativeToolCatalogStartup;
+  dotTaskIdentifiers?: boolean;
   takeWarmAppTools?: ReturnType<typeof warmAppCatalog>["take"];
   executionContext?: NativeExecutionContext;
   responsibilitiesEnabled?: boolean;
@@ -24431,6 +24443,7 @@ async function createRunnerdBackendWithinSessionClaim(
     workspaceBridge: input.execution.provider.kind === "openai_dot" && !!input.dotWorkspaceRoot,
     taskAttachmentRead: dotAttachmentActor?.config.dotAttachmentAccess === true,
     dotRuntime: input.execution.schema === "paperclip.native-execution-input.v6",
+    dotTaskIdentifiers: input.dotTaskIdentifiers === true && input.execution.provider.kind === "openai_dot",
     firstPartyOnly,
     museRuntime,
     duetRuntime: input.execution.provider.kind === "claude_duet",
