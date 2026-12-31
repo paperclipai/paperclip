@@ -90,7 +90,57 @@ const CURRENCY_SYMBOLS: &[char] = &['$', '€', '£', '¥'];
 
 const MAX_INSPECTED_BYTES: usize = 512;
 
-pub(super) fn list_marker_length(text: &str, starts_on_new_line: bool) -> usize {
+pub(super) struct ProseLabelValue {
+    pub(super) start: usize,
+    pub(super) is_ordinary: bool,
+}
+
+pub(super) fn inspect_prose_label_value(
+    key: &str,
+    key_is_compound: bool,
+    text: &str,
+) -> ProseLabelValue {
+    let label_end = closing_emphasis_length(text);
+    let value = text[label_end..].trim_start_matches(|value: char| value.is_ascii_whitespace());
+    let value_start = text.len() - value.len();
+    let has_gap = text[label_end..].starts_with(char::is_whitespace);
+    let marker_length = if has_gap {
+        list_marker_length(value, text[label_end..value_start].contains(['\n', '\r']))
+    } else {
+        0
+    };
+    let value = &value[marker_length..];
+    let is_ordinary = has_gap
+        && match (value.chars().next(), marker_length > 0) {
+            (Some('\\'), _) | (Some('"' | '\''), false) => false,
+            (Some(quote @ ('"' | '\'')), true) => {
+                is_ordinary_quoted_list_item(key, &value[1..], quote)
+            }
+            (_, true) => is_ordinary_list_item(key, key_is_compound, value),
+            (_, false) => is_ordinary_labelled_value(key, key_is_compound, value),
+        };
+    ProseLabelValue {
+        start: value_start + marker_length,
+        is_ordinary,
+    }
+}
+
+pub(super) fn is_ordinary_unlabelled_value(
+    key: &str,
+    key_is_compound: bool,
+    value: &str,
+    following_text: &str,
+    quote: Option<(u8, usize)>,
+) -> bool {
+    match quote {
+        _ if key_is_compound => false,
+        Some((quote, 0)) => is_ordinary_quoted_title(key, following_text, char::from(quote)),
+        Some(_) => false,
+        None => is_ordinary_adjacent_value(key, value),
+    }
+}
+
+fn list_marker_length(text: &str, starts_on_new_line: bool) -> usize {
     let (line, _) = inspected_line(text);
     let Some((marker, item)) = line.split_once([' ', '\t']) else {
         return 0;
@@ -102,7 +152,7 @@ pub(super) fn list_marker_length(text: &str, starts_on_new_line: bool) -> usize 
     line.len() - item.len()
 }
 
-pub(super) fn is_ordinary_list_item(key: &str, key_is_compound: bool, text: &str) -> bool {
+fn is_ordinary_list_item(key: &str, key_is_compound: bool, text: &str) -> bool {
     let (line, _) = inspected_line(text);
     let mut words = line.split_whitespace();
     let first = trimmed(words.next().unwrap_or_default());
@@ -112,7 +162,7 @@ pub(super) fn is_ordinary_list_item(key: &str, key_is_compound: bool, text: &str
     is_plain_list_word(key, first)
 }
 
-pub(super) fn is_ordinary_quoted_list_item(key: &str, text: &str, quote: char) -> bool {
+fn is_ordinary_quoted_list_item(key: &str, text: &str, quote: char) -> bool {
     let (line, _) = inspected_line(text);
     let Some((item, rest)) = line.split_once(quote) else {
         return false;
@@ -125,7 +175,7 @@ pub(super) fn is_ordinary_quoted_list_item(key: &str, text: &str, quote: char) -
             .all(|word| is_plain_list_word(key, trimmed(word)))
 }
 
-pub(super) fn is_ordinary_labelled_value(key: &str, key_is_compound: bool, text: &str) -> bool {
+fn is_ordinary_labelled_value(key: &str, key_is_compound: bool, text: &str) -> bool {
     let (line, line_is_complete) = inspected_line(text);
     let words = line.split_whitespace().collect::<Vec<_>>();
     let Some(first) = words.first().copied() else {
@@ -139,8 +189,12 @@ pub(super) fn is_ordinary_labelled_value(key: &str, key_is_compound: bool, text:
     let guidance = has_more && is_listed(first, GUIDANCE_WORDS);
     let status = is_listed(first, STATUS_WORDS) && (has_more || !is_password(key));
     if key == "authorization" {
+        let explains = words
+            .get(1)
+            .is_none_or(|word| is_listed(trimmed(word), GUIDANCE_WORDS));
         return line_is_complete
-            && (guidance || status)
+            && status
+            && explains
             && words
                 .iter()
                 .map(|word| trimmed(word))
@@ -154,14 +208,16 @@ pub(super) fn is_ordinary_labelled_value(key: &str, key_is_compound: bool, text:
             && (key == "ticket" || (has_more && is_plain_word(trimmed(words[1])))))
 }
 
-pub(super) fn is_ordinary_adjacent_value(key: &str, value: &str) -> bool {
+fn is_ordinary_adjacent_value(key: &str, value: &str) -> bool {
     let value = trimmed(value);
-    is_familiar_compound(value)
-        || (!is_password(key) && (is_word_pair_with_slash(value) || is_calendar_value(value)))
+    (!is_password(key)
+        && (is_familiar_compound(value)
+            || is_word_pair_with_slash(value)
+            || is_calendar_value(value)))
         || is_everyday_value(key, value)
 }
 
-pub(super) fn is_ordinary_quoted_title(key: &str, text: &str, quote: char) -> bool {
+fn is_ordinary_quoted_title(key: &str, text: &str, quote: char) -> bool {
     if !is_everyday_label(key) {
         return false;
     }
@@ -175,7 +231,7 @@ pub(super) fn is_ordinary_quoted_title(key: &str, text: &str, quote: char) -> bo
             .all(|word| word.is_empty() || is_short_count(word) || is_everyday_value(key, word))
 }
 
-pub(super) fn closing_emphasis_length(text: &str) -> usize {
+fn closing_emphasis_length(text: &str) -> usize {
     let length = text
         .bytes()
         .take_while(|value| matches!(value, b'*' | b'_'))

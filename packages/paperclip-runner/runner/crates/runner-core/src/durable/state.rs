@@ -18,11 +18,7 @@ use sha2::{Digest, Sha256};
 use crate::attachment_download::{DOWNLOAD_COMMAND, DOWNLOAD_RESULT_EVENT};
 use crate::provider_bridge::{semantic_value_digest, MAX_COMPLETION_SUMMARY_CHARS};
 
-use super::ordinary_label_values::{
-    closing_emphasis_length, is_ordinary_adjacent_value, is_ordinary_labelled_value,
-    is_ordinary_list_item, is_ordinary_quoted_list_item, is_ordinary_quoted_title,
-    list_marker_length,
-};
+use super::ordinary_label_values::{inspect_prose_label_value, is_ordinary_unlabelled_value};
 use super::{DurableRunnerConfig, DurableRunnerError, PROTOCOL, PROTOCOL_VERSION};
 
 const STATE_SCHEMA: &str = "paperclip.runner.durable.state.v1";
@@ -2848,13 +2844,13 @@ pub(crate) fn redact_sensitive_text_values(input: &str) -> String {
                     && bytes[candidate_start..candidate_end].iter().any(|value| {
                         value.is_ascii_digit() || matches!(value, b'_' | b'-' | b'/' | b'+' | b'=')
                     })))
-            && !match candidate_quote {
-                Some((quote, 0)) => {
-                    is_ordinary_quoted_title(key, &input[candidate_start..], char::from(quote))
-                }
-                Some(_) => false,
-                None => is_ordinary_adjacent_value(key, &input[candidate_start..candidate_end]),
-            };
+            && !is_ordinary_unlabelled_value(
+                key,
+                key_is_compound,
+                &input[candidate_start..candidate_end],
+                &input[candidate_start..],
+                candidate_quote,
+            );
         let has_whitespace_separator = separator > whitespace_start
             && (is_compound_field
                 || is_cli_key
@@ -2871,42 +2867,17 @@ pub(crate) fn redact_sensitive_text_values(input: &str) -> String {
             separator
         };
         if is_prose_label {
-            value_start += closing_emphasis_length(&input[value_start..]);
+            let value = inspect_prose_label_value(key, key_is_compound, &input[value_start..]);
+            if value.is_ordinary {
+                continue;
+            }
+            value_start += value.start;
         }
-        let label_end = value_start;
         while value_start < bytes.len() && bytes[value_start].is_ascii_whitespace() {
             value_start += 1;
         }
-        let marker_length = if is_prose_label && value_start > label_end {
-            list_marker_length(
-                &input[value_start..],
-                input[label_end..value_start].contains(['\n', '\r']),
-            )
-        } else {
-            0
-        };
-        value_start += marker_length;
         let (next_value_start, mut quote) = quoted_value_start(value_start);
         value_start = next_value_start;
-        if is_prose_label
-            && quote.is_none()
-            && input[label_end..].starts_with(char::is_whitespace)
-            && if marker_length > 0 {
-                is_ordinary_list_item(key, key_is_compound, &input[value_start..])
-            } else {
-                is_ordinary_labelled_value(key, key_is_compound, &input[value_start..])
-            }
-        {
-            continue;
-        }
-        if marker_length > 0
-            && quote.is_some_and(|(quote, backslashes)| {
-                backslashes == 0
-                    && is_ordinary_quoted_list_item(key, &input[value_start..], char::from(quote))
-            })
-        {
-            continue;
-        }
         let mut recognized_authorization_scheme = false;
         if key == "authorization" {
             for scheme in ["bearer", "basic"] {

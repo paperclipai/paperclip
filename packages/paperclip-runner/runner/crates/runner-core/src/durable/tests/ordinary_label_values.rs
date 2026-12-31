@@ -135,6 +135,18 @@ fn redaction_still_hides_credentials_behind_everyday_labels() {
             "Authorization: use key abc123def456",
             "Authorization: [REDACTED]",
         ),
+        ("Authorization: use abcdef", "Authorization: [REDACTED]"),
+        ("Authorization: required abcdef", "Authorization: [REDACTED]"),
+        (
+            "Authorization:\n- required abcdef",
+            "Authorization:\n- [REDACTED]",
+        ),
+        ("password round-trip", "password [REDACTED]"),
+        ("secret read-only", "secret [REDACTED]"),
+        (
+            "set-cookie \"chocolate chip\" failed",
+            "set-cookie \"[REDACTED]\" failed",
+        ),
         ("token 1234-5678", "token [REDACTED]"),
     ] {
         let redacted = redact_text(text);
