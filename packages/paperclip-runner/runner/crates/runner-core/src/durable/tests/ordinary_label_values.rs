@@ -113,6 +113,20 @@ fn redaction_still_hides_credentials_behind_everyday_labels() {
             "Authorization: - Bearer value",
             "Authorization: - Bearer [REDACTED]",
         ),
+        ("Token:\n- mytoken failed", "Token:\n- [REDACTED] failed"),
+        ("API key:\n- mytoken failed", "API key:\n- [REDACTED] failed"),
+        (
+            "Set-Cookie:\n- sessionword failed",
+            "Set-Cookie:\n- [REDACTED] failed",
+        ),
+        (
+            "Token:\n- \"mytoken\" failed",
+            "Token:\n- \"[REDACTED]\" failed",
+        ),
+        (
+            "Cookie:\n- \"sessionword\" failed",
+            "Cookie:\n- \"[REDACTED]\" failed",
+        ),
         ("Password:\n- two words", "Password:\n- [REDACTED] words"),
         (
             "Password:\n- \"patience\" for staging",

@@ -115,7 +115,7 @@ pub(super) fn inspect_prose_label_value(
         && match (value.chars().next(), marker_length > 0) {
             (Some('\\'), _) | (Some('"' | '\''), false) => false,
             (Some(quote @ ('"' | '\'')), true) => {
-                is_ordinary_quoted_list_item(key, &value[1..], quote)
+                is_ordinary_quoted_list_item(key, key_is_compound, &value[1..], quote)
             }
             (_, true) => is_ordinary_list_item(key, key_is_compound, value),
             (_, false) => is_ordinary_labelled_value(key, key_is_compound, value),
@@ -156,25 +156,25 @@ fn list_marker_length(text: &str, starts_on_new_line: bool) -> usize {
 fn is_ordinary_list_item(key: &str, key_is_compound: bool, text: &str) -> bool {
     let (line, _) = inspected_line(text);
     let mut words = line.split_whitespace();
-    let first = trimmed(words.next().unwrap_or_default());
-    if key == "authorization" || is_password(key) || words.next().is_none() {
-        return is_ordinary_labelled_value(key, key_is_compound, text);
-    }
-    is_plain_list_word(key, first)
+    let first = words.next().unwrap_or_default();
+    is_ordinary_labelled_value(key, key_is_compound, text)
+        || (key != "authorization"
+            && !key_is_compound
+            && words.next().is_some()
+            && is_ordinary_adjacent_value(key, first))
 }
 
-fn is_ordinary_quoted_list_item(key: &str, text: &str, quote: char) -> bool {
+fn is_ordinary_quoted_list_item(key: &str, key_is_compound: bool, text: &str, quote: char) -> bool {
     let (line, _) = inspected_line(text);
     let Some((item, rest)) = line.split_once(quote) else {
         return false;
     };
     key != "authorization"
         && !is_password(key)
-        && !item.trim().is_empty()
+        && !key_is_compound
+        && item.starts_with(char::is_uppercase)
         && !trimmed(rest.trim()).is_empty()
-        && item
-            .split_whitespace()
-            .all(|word| is_plain_list_word(key, trimmed(word)))
+        && item.split_whitespace().all(is_plain_word)
 }
 
 fn is_ordinary_labelled_value(key: &str, key_is_compound: bool, text: &str) -> bool {
@@ -315,17 +315,6 @@ fn is_plain_word(word: &str) -> bool {
             .chars()
             .all(|value| value.is_alphabetic() || matches!(value, '\'' | '’'))
         && has_plain_case(word)
-}
-
-fn is_plain_list_word(key: &str, word: &str) -> bool {
-    is_plain_link(word) || is_ordinary_adjacent_value(key, word) || !looks_generated(word)
-}
-
-fn looks_generated(word: &str) -> bool {
-    word.len() >= 6
-        && (word.bytes().any(|value| {
-            value.is_ascii_digit() || matches!(value, b'_' | b'-' | b'/' | b'+' | b'=')
-        }) || !has_plain_case(word))
 }
 
 fn is_digits(value: &str, maximum: usize) -> bool {
