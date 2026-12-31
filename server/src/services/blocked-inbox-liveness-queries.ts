@@ -367,6 +367,31 @@ export async function loadCoveredBlockedExternalWaitDescriptions(
     )) as Array<{ id: string; description: string | null }>;
 }
 
+export async function loadBlockedExternalWaitDescriptionPreviews(
+  dbOrTx: any,
+  companyId: string,
+  blockedIssueIds: readonly string[],
+  maxChars: number,
+): Promise<Array<{ id: string; description: string | null }>> {
+  if (blockedIssueIds.length === 0) return [];
+  const previewExpr = sql<string>`substring(${issues.description} from 1 for ${maxChars})`;
+  return (await dbOrTx
+    .select({
+      id: issues.id,
+      description: previewExpr,
+    })
+    .from(issues)
+    .where(
+      and(
+        eq(issues.companyId, companyId),
+        eq(issues.status, "blocked"),
+        sql`${issues.id} = any(${sql.param([...blockedIssueIds])}::uuid[])`,
+        isNotNull(issues.description),
+        sql`position('external' in lower(${previewExpr})) > 0`,
+      ),
+    )) as Array<{ id: string; description: string | null }>;
+}
+
 export async function loadBlockedInboxCompanyLivenessFacts(
   dbOrTx: any,
   companyId: string,

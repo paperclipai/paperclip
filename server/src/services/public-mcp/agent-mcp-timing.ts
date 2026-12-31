@@ -20,22 +20,33 @@ const dotAssignmentTools = new Set([
   "paperclip_dot_inbox", "paperclip_dot_read", "paperclip_dot_accept", "paperclip_dot_tool", "paperclip_dot_finish",
   "paperclip_dot_operation_status", "paperclip_dot_renew", "paperclip_dot_read_feedback",
 ]);
-const authorizedRun = new AsyncLocalStorage<{ hash?: string }>();
+type DotObservation = {
+  hash?: string;
+  includeAssignment?: boolean;
+  inboxOffer?: "none" | "reference" | "inline";
+  readStatus?: "offered" | "accepted";
+};
+const dotObservation = new AsyncLocalStorage<DotObservation>();
 
 export function hashMcpTraceId(value: string) {
   return createHash("sha256").update(value).digest("hex").slice(0, 12);
 }
 
 export function recordAuthorizedAgentMcpRun(runId: string) {
-  const observation = authorizedRun.getStore();
+  const observation = dotObservation.getStore();
   if (observation) observation.hash ??= hashMcpTraceId(runId);
+}
+
+export function recordDotInboxOptIn(includeAssignment: boolean) {
+  const observation = dotObservation.getStore();
+  if (observation) observation.includeAssignment = includeAssignment;
 }
 
 function record(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === "object" ? value as Record<string, unknown> : {};
 }
 
-function dotOutcome(value: unknown): DotOutcome | undefined {
+function observeDotResult(value: unknown, tool: string, observation?: DotObservation): DotOutcome | undefined {
   const response = record(value);
   const outer = response.outcome;
   if (outer === "rejected" || outer === "unknown" || outer === "pending" || outer === "failed") return outer;
@@ -45,6 +56,13 @@ function dotOutcome(value: unknown): DotOutcome | undefined {
   if (status === "rejected" || status === "unknown" || status === "failed" || status === "pending") return status;
   if (status === "reserved" || status === "admitted" || status === "feedback_required" || status === "follow_up_pending") return "pending";
   if (receipt.isError === true || (status === "completed" && record(receipt.result).ok === false)) return "failed";
+  if (tool === "paperclip_dot_inbox" && observation?.includeAssignment !== undefined) {
+    const offer = receipt.pendingOffer;
+    observation.inboxOffer = !offer ? "none" : record(offer).assignment ? "inline" : "reference";
+  }
+  if (tool === "paperclip_dot_read" && observation?.hash && (status === "offered" || status === "accepted")) {
+    observation.readStatus = status;
+  }
   return "completed";
 }
 
@@ -87,7 +105,7 @@ export function withAgentMcpSpan<T>(phase: Phase, work: () => Promise<T>, agentI
   const grokDurations: GrokPhaseDurations | undefined =
     authenticatedCall && toolName?.startsWith("paperclip_grok_") ? new Map() : undefined;
   const observeDot = authenticatedCall && toolName !== undefined && toolName.startsWith("paperclip_dot_");
-  const assignment: { hash?: string } | undefined = observeDot && dotAssignmentTools.has(toolName) ? {} : undefined;
+  const assignment: DotObservation | undefined = observeDot && dotAssignmentTools.has(toolName) ? {} : undefined;
   const attributes = {
     ...(agentId ? { "paperclip.mcp.agent_hash": hashMcpTraceId(agentId) } : {}),
     ...(toolName ? { "paperclip.mcp.tool": toolName } : {}),
@@ -100,6 +118,11 @@ export function withAgentMcpSpan<T>(phase: Phase, work: () => Promise<T>, agentI
       const runHash = assignment?.hash;
       if (runHash) span.setAttribute("paperclip.task.run.run_id", runHash);
       if (outcome) span.setAttribute("paperclip.mcp.outcome", outcome);
+      if (assignment?.inboxOffer && assignment.includeAssignment !== undefined) {
+        span.setAttribute("paperclip.mcp.include_assignment", assignment.includeAssignment);
+        span.setAttribute("paperclip.mcp.inbox_offer", assignment.inboxOffer);
+      }
+      if (assignment?.readStatus) span.setAttribute("paperclip.mcp.read_status", assignment.readStatus);
       if (failed || outcome === "rejected" || outcome === "failed" || outcome === "unknown") {
         span.setStatus({ code: SpanStatusCode.ERROR });
       }
@@ -109,8 +132,8 @@ export function withAgentMcpSpan<T>(phase: Phase, work: () => Promise<T>, agentI
   const run = (span?: Span) => operation ??= Promise.resolve().then(async () => {
     try {
       const result = await (grokDurations ? grokPhaseDurations.run(grokDurations, work)
-        : assignment ? authorizedRun.run(assignment, work) : work());
-      if (observeDot) outcome = dotOutcome(result);
+        : assignment ? dotObservation.run(assignment, work) : work());
+      if (observeDot) outcome = observeDotResult(result, toolName, assignment);
       return result;
     } catch (error) {
       failed = true;

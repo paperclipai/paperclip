@@ -127,9 +127,11 @@ matching live offer. The original chat gets the reply. You can still use
 
 Paperclip checks the current offer when you open or copy the prompt. If that
 check fails temporarily, choose **Retry**. Copying puts the prompt on your
-clipboard and keeps the same run and event delivery. Continue to wait if Dot
-is already working. If the offer expires or changes, discard the old prompt.
-**Test event delivery** in Runtime checks the connection.
+clipboard and keeps the same run and event delivery. Once Dot is working, the
+pickup action disappears. If the reply is delayed, check your Dot conversation
+in ChatGPT for any approval request. Use **Stop** in Paperclip to end the run.
+Discard a copied pickup prompt after its offer was accepted, expired, or
+changed. **Test event delivery** in Runtime checks the connection.
 
 ## Troubleshoot plugin OAuth discovery
 
@@ -301,6 +303,22 @@ also revoke the matching binding, fence its assignments, and cancel waiting
 Paperclip runs. Revoking an old grant cannot revoke a replacement binding.
 Reopening an agent form restores the binding reference from the server so a
 previously completed pairing remains visible. Completing pairing also saves the exact binding reference and a configuration revision atomically; revocation clears only that matching reference. A separate form save is unnecessary.
+
+## Checking pickup in traces
+
+With tracing enabled, a completed, authenticated `paperclip_dot_inbox` call
+records two fields on its existing `mcp.agent.call` span.
+`paperclip.mcp.include_assignment` is true only when the client requested
+`includeAssignment: true`. False includes clients with an older tool schema
+that omit the option. `paperclip.mcp.inbox_offer` describes the returned
+`pendingOffer` even on an empty page. It is `none` for no offer, `reference`
+for a reference alone, or `inline` for a reference with an assignment.
+
+An inline response shows what Paperclip returned. It cannot confirm the
+client used it. On a successful `paperclip_dot_read`, check
+`paperclip.mcp.read_status` for `offered` or `accepted`. An accepted read can
+retrieve the deferred tool catalog even after an inline offer. These fields
+exclude assignment IDs, mailbox contents and message text.
 
 ## Verification evidence
 

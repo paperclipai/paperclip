@@ -8,6 +8,7 @@ export interface DocumentAnnotationHashTarget {
   /** Document owner can differ from the task containing the review conversation. */
   documentIssueId?: string;
   image?: number;
+  heading?: string;
   /**
    * `viewer=full` (LOOA-2181): external deep links — e.g. the Slack gateway's
    * "Open task" button on an approval card — request the document opened in
@@ -47,6 +48,7 @@ export function parseDocumentAnnotationHash(hash: string): DocumentAnnotationHas
     ...(params.get("interaction") ? { interactionId: params.get("interaction")! } : {}),
     ...(params.get("documentIssue") ? { documentIssueId: params.get("documentIssue")! } : {}),
     ...(Number.isSafeInteger(image) && image > 0 ? { image } : {}),
+    ...(params.get("heading") ? { heading: params.get("heading")! } : {}),
   };
 }
 
@@ -64,6 +66,7 @@ export function buildDocumentAnnotationHash(
   if (target.interactionId) params.set("interaction", target.interactionId);
   if (target.documentIssueId) params.set("documentIssue", target.documentIssueId);
   if (target.image && Number.isSafeInteger(target.image) && target.image > 0) params.set("image", String(target.image));
+  if (target.heading) params.set("heading", target.heading);
   const qs = params.toString();
   const encodedKey = encodeURIComponent(target.documentKey);
   return qs ? `${DOCUMENT_HASH_PREFIX}${encodedKey}&${qs}` : `${DOCUMENT_HASH_PREFIX}${encodedKey}`;

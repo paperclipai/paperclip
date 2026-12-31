@@ -26,39 +26,73 @@ const { resolveIssueDocumentDeepLink } = uiModule("lib/issue-document-deep-link.
   throw new Error(`Unexpected document route dependency ${name}`);
 }) as unknown as { resolveIssueDocumentDeepLink(hash: string): { kind: string; documentKey?: string } | null };
 const fixture = { document: {} as Record<string, unknown> };
-const planSource = readFileSync(new URL("../../../ui/src/components/issue-properties/IssuePropertiesPlansTab.tsx", import.meta.url), "utf8");
-const compiledPlans = transformSync(planSource, { loader: "tsx", jsx: "automatic", format: "cjs" }).code;
-const plansModule = { exports: {} as { IssuePropertiesPlansTab?: unknown } };
-runInNewContext(compiledPlans, { module: plansModule, exports: plansModule.exports, require: (name: string) => {
-  if (name === "react" || name === "react/jsx-runtime") return uiRequire(name);
-  if (name === "@tanstack/react-query") return {
-    useQuery: () => ({ data: [], isFetching: false, error: null, refetch: () => {} }),
-    useMutation: () => ({ mutate: () => {}, isPending: false }),
-    useQueryClient: () => ({ invalidateQueries: () => {} }),
-  };
-  if (name === "@/api/errors") return { describeError: () => ({ title: "Error", body: "Error", retryable: false }) };
-  if (name === "@/api/issues") return { issuesApi: {} };
-  if (name === "@/components/DocumentDiffModal") return { DocumentDiffModal: () => null };
-  if (name === "@/components/DocumentRevisionControls") return {
+const queryKeys = { issues: { acceptedPlanDecompositions: () => [], interactions: () => [], documentRevisions: () => [], documents: () => [], detail: () => [] } };
+const queryModule = {
+  useQuery: ({ initialData = [] }: { initialData?: unknown }) => ({ data: initialData, isLoading: false, isFetching: false, error: null, refetch: () => {} }),
+  queryOptions: <Options>(options: Options) => options,
+  useMutation: () => ({ mutate: () => {}, isPending: false }),
+  useQueryClient: () => ({ invalidateQueries: () => {}, setQueryData: () => {} }),
+};
+const panelModules: Record<string, unknown> = {
+  "@tanstack/react-query": queryModule,
+  "lucide-react": {},
+  "mdast-util-from-markdown": { fromMarkdown: () => ({ children: [] }) },
+  "@/api/client": { ApiError: class extends Error {} },
+  "@/api/errors": { describeError: () => ({ title: "Error", body: "Error", retryable: false }) },
+  "@/api/issues": { issuesApi: {} },
+  "@/components/DocumentDiffModal": { DocumentDiffModal: () => null },
+  "@/components/DocumentRevisionControls": {
     DocumentRevisionPicker: ({ displayedRevisionNumber }: { displayedRevisionNumber: number }) =>
       createElement("span", {}, `Revision ${displayedRevisionNumber}`),
     DocumentHistoricalPreviewBanner: () => null,
-  };
-  if (name === "@/lib/document-revisions") return {
+  },
+  "@/components/IssueDocumentAnnotations": {},
+  "@/components/IssueDocumentEditor": {
+    IssueDocumentEditor: ({ value, chrome }: { value: string; chrome: { status: unknown } }) =>
+      createElement("div", {}, chrome.status, createElement(Markdown, {}, value)),
+  },
+  "@/components/DocumentMarkdownBody": {},
+  "@/lib/use-copy-action": { useCopyToast: () => () => {} },
+  "@/components/QueryView": { useQueryView: () => ({ kind: "ready" }) },
+  "@/components/ui/button": {},
+  "@/context/TaskPanelPeekContext": {},
+  "@/hooks/useIssuePlanDocument": { issuePlanDocumentQueryOptions: () => ({}) },
+  "@/lib/document-revisions": {
     deriveDocumentRevisionState: (doc: { latestRevisionId: string; latestRevisionNumber: number; body: string; updatedAt: string }) => ({
       currentRevision: { id: doc.latestRevisionId, revisionNumber: doc.latestRevisionNumber, body: doc.body, createdAt: doc.updatedAt },
       revisions: [],
     }),
-  };
-  if (name === "@/lib/queryKeys") return { queryKeys: { issues: { acceptedPlanDecompositions: () => [], interactions: () => [], documentRevisions: () => [], documents: () => [], detail: () => [] } } };
+  },
+  "@/lib/document-annotation-hash": annotationHash,
+  "@/lib/document-annotations-query": { documentAnnotationsQuery: () => ({}) },
+  "@/lib/issue-artifacts": { documentDisplayTitle: () => "Plan", isGeneralTaskDocumentKey: () => true },
+  "@/lib/issueDetailBreadcrumb": {},
+  "@/lib/queryKeys": { queryKeys },
+  "@/lib/router": { useLocation: () => ({ hash: "#document-plan", pathname: "/RUN/issues/RUN-1" }) },
+  "@/lib/ui-refresh": { uiStyle: () => "" },
+  "@/lib/utils": { cn: () => "" },
+  "./TaskDocumentActions": { DocumentDialogs: () => null, DocumentMenuItems: () => null, useDocumentActions: () => ({}) },
+  "./useDocumentTabEditor": {
+    useDocumentTabEditor: ({ currentDoc, defaultMode }: { currentDoc: { body: string }; defaultMode: string }) =>
+      ({ draftBody: currentDoc.body, mode: defaultMode, canEdit: true, saveStatus: "idle" }),
+  },
+};
+const documentPanel = uiModule("components/task-side-panel/TaskDocumentPanel.tsx", name => {
+  if (name === "react" || name === "react/jsx-runtime") return uiRequire(name);
+  if (name in panelModules) return panelModules[name];
+  throw new Error(`Unexpected document panel dependency ${name}`);
+});
+const plansModule = uiModule("components/issue-properties/IssuePropertiesPlansTab.tsx", name => {
+  if (name === "react" || name === "react/jsx-runtime") return uiRequire(name);
+  if (name === "@tanstack/react-query") return queryModule;
+  if (name === "@/api/issues") return { issuesApi: {} };
   if (name === "@/components/IssuePlanDecompositionsSection") return { IssuePlanDecompositionsSection: () => null };
-  if (name === "@/components/MarkdownBody") return { MarkdownBody: ({ children }: { children: string }) => createElement(Markdown, {}, children) };
-  if (name === "@/components/IssueDocumentAnnotations") return { DocumentAnnotationsCountChip: () => null, IssueDocumentAnnotations: ({ children }: { children: unknown }) => children };
+  if (name === "@/components/task-side-panel/TaskDocumentPanel") return documentPanel;
   if (name === "@/hooks/useIssuePlanDocument") return { useIssuePlanDocument: () => ({ data: fixture.document, isLoading: false }) };
-  if (name === "@/lib/router") return { useLocation: () => ({ hash: "#document-plan" }) };
+  if (name === "@/lib/queryKeys") return { queryKeys };
   throw new Error(`Unexpected Plans render dependency ${name}`);
-} });
-const IssuePropertiesPlansTab = plansModule.exports.IssuePropertiesPlansTab;
+});
+const IssuePropertiesPlansTab = plansModule.IssuePropertiesPlansTab;
 vi.mock("@playwright/test", () => ({ expect: (locator: Locator) => ({
   toBeVisible: async () => expect(await locator.isVisible()).toBe(true),
   toContainText: async (text: string) => expect(locator.text().replace(/\s+/g, " ")).toContain(text.replace(/\s+/g, " ")),
