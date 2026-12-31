@@ -1,3 +1,4 @@
+import { alias } from "drizzle-orm/pg-core";
 import { and, asc, desc, eq, isNull, lte, or, sql, type SQL } from "drizzle-orm";
 import { documents, heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
@@ -55,21 +56,25 @@ export async function buildNativeSessionHandoff(input: {
   throughCommentId?: string | null;
 }): Promise<string | null> {
   const { db, companyId, issueId, agentId } = input;
+  const reset = alias(issueComments, "handoff_reset");
+  const through = alias(issueComments, "handoff_through");
   const [issue] = await db.select({
-    id: issues.id, companyId: issues.companyId, projectId: issues.projectId,
-    executionPolicy: issues.executionPolicy, conversationAgentId: issues.conversationAgentId,
-    generation: issues.conversationSessionGeneration, boundaryId: issues.conversationBoundaryCommentId,
-  }).from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, companyId), eq(issues.assigneeAgentId, agentId))).limit(1);
+    conversationAgentId: issues.conversationAgentId, generation: issues.conversationSessionGeneration,
+    boundaryId: issues.conversationBoundaryCommentId,
+    boundaryTime: sql<string | null>`${reset.createdAt}::text`,
+    cutoffTime: sql<string | null>`${through.createdAt}::text`,
+  }).from(issues)
+    .leftJoin(reset, and(eq(reset.id, issues.conversationBoundaryCommentId),
+      eq(reset.companyId, issues.companyId), eq(reset.issueId, issues.id)))
+    .leftJoin(through, input.throughCommentId ? and(eq(through.id, input.throughCommentId),
+      eq(through.companyId, issues.companyId), eq(through.issueId, issues.id)) : sql`false`)
+    .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId), eq(issues.assigneeAgentId, agentId))).limit(1);
   if (!issue || (issue.conversationAgentId && issue.conversationAgentId !== agentId)) return null;
-  const [boundary] = issue.boundaryId ? await db.select({ id: issueComments.id, createdAt: issueComments.createdAt })
-    .from(issueComments).where(and(eq(issueComments.id, issue.boundaryId), eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId))).limit(1) : [];
-  // An invalid reset boundary must never expose the earlier conversation.
-  if (issue.boundaryId && !boundary) return null;
-  const [cutoff] = input.throughCommentId ? await db.select({ id: issueComments.id, createdAt: issueComments.createdAt })
-    .from(issueComments).where(and(eq(issueComments.id, input.throughCommentId), eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId))).limit(1) : [];
-  if (input.throughCommentId && !cutoff) return null;
+  if ((issue.boundaryId && !issue.boundaryTime) || (input.throughCommentId && !issue.cutoffTime)) return null;
+  const boundaryAt = issue.boundaryTime ? sql`${issue.boundaryTime}::timestamptz` : undefined;
+  const cutoffAt = issue.cutoffTime ? sql`${issue.cutoffTime}::timestamptz` : undefined;
   const afterBoundary = (date: typeof issueComments.createdAt | typeof issueThreadInteractions.createdAt | typeof heartbeatRuns.createdAt | typeof issueDocuments.createdAt) =>
-    boundary ? sql`${date} > ${boundary.createdAt.toISOString()}::timestamptz` : undefined;
+    boundaryAt ? sql`${date} > ${boundaryAt}` : undefined;
   const excerpt = (body: SQL) => sql<string>`case when length(${body}) > ${ENTRY_MAX_CHARS}
     then left(${body}, 2900) || ${"\n[content omitted]\n"} || right(${body}, 900) else ${body} end`;
   const commentFields = {
@@ -80,8 +85,8 @@ export async function buildNativeSessionHandoff(input: {
   };
   const commentScope = and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), isNull(issueComments.deletedAt),
     lte(issueComments.createdAt, input.before),
-    boundary ? sql`(${issueComments.createdAt}, ${issueComments.id}) > (${boundary.createdAt.toISOString()}::timestamptz, ${boundary.id}::uuid)` : undefined,
-    cutoff ? sql`(${issueComments.createdAt}, ${issueComments.id}) <= (${cutoff.createdAt.toISOString()}::timestamptz, ${cutoff.id}::uuid)` : undefined);
+    boundaryAt ? sql`(${issueComments.createdAt}, ${issueComments.id}) > (${boundaryAt}, ${issue.boundaryId}::uuid)` : undefined,
+    cutoffAt ? sql`(${issueComments.createdAt}, ${issueComments.id}) <= (${cutoffAt}, ${input.throughCommentId}::uuid)` : undefined);
   const runIssueScope = or(eq(heartbeatRuns.nativeIssueId, issueId), and(isNull(heartbeatRuns.nativeIssueId),
     or(sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`, sql`${heartbeatRuns.contextSnapshot}->>'taskId' = ${issueId}`)));
   const runSummaryBody = sql`coalesce(${heartbeatRuns.runnerProfileJson} #>> '{sessionCheckpoint,semanticResult,summary}',
@@ -105,7 +110,7 @@ export async function buildNativeSessionHandoff(input: {
       lte(issueThreadInteractions.resolvedAt, input.before), afterBoundary(issueThreadInteractions.createdAt),
       sql`not exists (select 1 from ${heartbeatRuns} where ${heartbeatRuns.id} = ${issueThreadInteractions.sourceRunId}
         and ${undoneRunContentCondition(issueThreadInteractions.createdAt)})`,
-      cutoff ? and(lte(issueThreadInteractions.createdAt, cutoff.createdAt), lte(issueThreadInteractions.resolvedAt, cutoff.createdAt)) : undefined,
+      cutoffAt ? and(lte(issueThreadInteractions.createdAt, cutoffAt), lte(issueThreadInteractions.resolvedAt, cutoffAt)) : undefined,
     )).orderBy(desc(issueThreadInteractions.resolvedAt), desc(issueThreadInteractions.id)).limit(9),
     db.select({ id: sql<string>`${heartbeatRunEvents.id}::text`, runId: heartbeatRuns.id,
       body: excerpt(sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,text}'`),
@@ -118,7 +123,7 @@ export async function buildNativeSessionHandoff(input: {
         lte(heartbeatRunEvents.createdAt, input.before), afterBoundary(heartbeatRuns.createdAt),
         sql`not ${undoneRunContentCondition(heartbeatRunEvents.createdAt)}`,
         issue.conversationAgentId ? sql`${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' = ${String(issue.generation)}` : undefined,
-        cutoff ? and(lte(heartbeatRuns.createdAt, cutoff.createdAt), lte(heartbeatRunEvents.createdAt, cutoff.createdAt)) : undefined,
+        cutoffAt ? and(lte(heartbeatRuns.createdAt, cutoffAt), lte(heartbeatRunEvents.createdAt, cutoffAt)) : undefined,
       )).orderBy(desc(heartbeatRunEvents.createdAt), desc(heartbeatRunEvents.id)).limit(5),
     db.select({ id: documents.id, key: issueDocuments.key, revisionId: documents.latestRevisionId,
       // Workflow instructions have one on-demand document source. Never copy
@@ -130,7 +135,7 @@ export async function buildNativeSessionHandoff(input: {
         else length(${documents.latestBody}) > ${ENTRY_MAX_CHARS} end`,
     }).from(issueDocuments).innerJoin(documents, and(eq(documents.id, issueDocuments.documentId), eq(documents.companyId, companyId)))
       .where(and(eq(issueDocuments.companyId, companyId), eq(issueDocuments.issueId, issueId), lte(documents.updatedAt, input.before), afterBoundary(issueDocuments.createdAt),
-        cutoff ? lte(documents.updatedAt, cutoff.createdAt) : undefined))
+        cutoffAt ? lte(documents.updatedAt, cutoffAt) : undefined))
       .orderBy(sql`case when ${issueDocuments.key} = 'plan' then 0 else 1 end`, desc(documents.updatedAt)).limit(4),
     db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status,
       body: excerpt(runSummaryBody),
@@ -139,7 +144,7 @@ export async function buildNativeSessionHandoff(input: {
       lte(heartbeatRuns.finishedAt, input.before), afterBoundary(heartbeatRuns.createdAt),
       sql`not ${undoneRunContentCondition(heartbeatRuns.finishedAt)}`,
       issue.conversationAgentId ? sql`${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' = ${String(issue.generation)}` : undefined,
-      cutoff ? and(lte(heartbeatRuns.createdAt, cutoff.createdAt), lte(heartbeatRuns.finishedAt, cutoff.createdAt)) : undefined,
+      cutoffAt ? and(lte(heartbeatRuns.createdAt, cutoffAt), lte(heartbeatRuns.finishedAt, cutoffAt)) : undefined,
     )).orderBy(desc(heartbeatRuns.finishedAt), desc(heartbeatRuns.id)).limit(3),
   ]);
   const entries: HandoffEntry[] = [];
