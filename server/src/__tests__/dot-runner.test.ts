@@ -52,6 +52,8 @@ describe("durable Dot Runner integration", () => {
 
   it("correlates only authorized Dot MCP work under unsampled HTTP ingress", async () => {
     const taskId = randomUUID();
+    const readId = randomUUID();
+    const heldRead = holdDotRunnerOperation(readId);
     const { f, assignment, assignmentId, heartbeat, work, close } = await startExternalChatAssignment(
       "openai_dot", async ({ db, company, userId }, app) => {
         app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(root))));
@@ -59,7 +61,7 @@ describe("durable Dot Runner integration", () => {
           id: taskId, companyId: company.id, createdByUserId: userId, status: "done", title: "Synthetic report",
         });
         return "Check the status of a task and reply here.";
-      }, "paperclip", undefined, false, false,
+      }, "paperclip", undefined, false, false, 25_000, heldRead.install,
     );
 
     const exporter = new InMemorySpanExporter();
@@ -91,8 +93,16 @@ describe("durable Dot Runner integration", () => {
       const acceptId = randomUUID();
       const accepted = await client("paperclip_dot_accept", { assignmentId, requestId: acceptId });
       if (accepted.status !== "accepted") await observe(acceptId, { status: "accepted" });
-      const readId = randomUUID();
-      const result = await client("paperclip_dot_tool", { assignmentId, requestId: readId, name: "get_task", arguments: { taskId } });
+      const reading = client("paperclip_dot_tool", { assignmentId, requestId: readId, name: "get_task", arguments: { taskId } });
+      try {
+        await heldRead.waitForForward();
+        expect(await client("paperclip_dot_operation_status", { assignmentId, requestId: readId })).toEqual({
+          status: "reserved", requestId: readId,
+        });
+      } finally {
+        heldRead.release();
+      }
+      const result = await reading;
       const completed = { status: "completed", isError: false };
       const read = result.status === "pending" ? await observe(readId, completed) : result;
       expect(read).toMatchObject({ ...completed, result: { ok: true, data: { id: taskId, status: "done" } } });
@@ -120,6 +130,12 @@ describe("durable Dot Runner integration", () => {
         "paperclip.mcp.agent_hash": agentHash, "paperclip.task.run.run_id": runHash,
         "paperclip.mcp.outcome": result.status === "pending" ? "pending" : "completed",
       } }]);
+      expect(entries("operation_status")).toEqual(expect.arrayContaining([expect.objectContaining({
+        attributes: expect.objectContaining({
+          "paperclip.mcp.agent_hash": agentHash, "paperclip.task.run.run_id": runHash, "paperclip.mcp.outcome": "pending",
+        }),
+        status: { code: 0 },
+      })]));
       expect(entries("inbox")[0]?.attributes["paperclip.task.run.run_id"]).toBeUndefined();
       expect(spans.every(span => !span.parentSpanContext && !span.events.length)).toBe(true);
       expect(JSON.stringify(spans.map(span => span.attributes))).not.toContain(unboundId);

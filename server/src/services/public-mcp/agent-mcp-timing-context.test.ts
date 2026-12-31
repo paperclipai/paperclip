@@ -4,6 +4,7 @@ import { context, ROOT_CONTEXT, trace, TraceFlags } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
 import { AlwaysOffSampler, InMemorySpanExporter, ParentBasedSampler, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { McpCapabilityError } from "./contracts.js";
 import { recordAuthorizedAgentMcpRun, timeGrokPhase, withAgentMcpSpan } from "./agent-mcp-timing.js";
 
 function requestParent(traceFlags: TraceFlags) {
@@ -230,6 +231,8 @@ it.each([TraceFlags.NONE, TraceFlags.SAMPLED])("correlates authorized assignment
     { tool: "accept", result: { status: "accepted" }, outcome: "completed", error: false },
     { tool: "accept", result: { status: "rejected", code: "private rejection" }, outcome: "rejected", error: true },
     { tool: "accept", result: { status: "pending" }, outcome: "pending", error: false },
+    { tool: "operation_status", result: { status: "reserved", requestId: "private-request" }, outcome: "pending", error: false },
+    { tool: "operation_status", result: { status: "admitted", requestId: "private-request" }, outcome: "pending", error: false },
     { tool: "operation_status", result: { status: "unknown" }, outcome: "unknown", error: true },
     { tool: "tool", result: { status: "completed", isError: true, result: { message: "private error" } }, outcome: "failed", error: true },
     { tool: "tool", result: { status: "completed", isError: false, result: { ok: false, status: 404 } }, outcome: "failed", error: true },
@@ -287,4 +290,20 @@ it("separates denied and concurrent Dot calls without attributing mailbox reads 
     events: [], status: { code: 2 },
   });
   expect(observed("paperclip_dot_accept")?.attributes["paperclip.task.run.run_id"]).toBeUndefined();
+});
+
+it.each([TraceFlags.NONE, TraceFlags.SAMPLED])("classifies a Dot capability refusal with ingress flags %i", async flags => {
+  const exporter = setupTracing();
+  const refusal = new McpCapabilityError("private budget details");
+  await context.with(trace.setSpanContext(ROOT_CONTEXT, requestParent(flags)), async () => {
+    const write = withAgentMcpSpan("call", async () => { throw refusal; }, "private-agent", "paperclip_dot_update_task");
+    await expect(write).rejects.toBe(refusal);
+  });
+  expect(exporter.getFinishedSpans()).toMatchObject([{
+    name: "mcp.agent.call",
+    attributes: { "paperclip.mcp.tool": "paperclip_dot_update_task", "paperclip.mcp.agent_hash": agentHash, "paperclip.mcp.outcome": "rejected" },
+    status: { code: 2 },
+    events: [],
+  }]);
+  expect(exporter.getFinishedSpans()[0]?.attributes["paperclip.task.run.run_id"]).toBeUndefined();
 });

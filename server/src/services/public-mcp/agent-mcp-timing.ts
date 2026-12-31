@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { isSpanContextValid, ROOT_CONTEXT, SpanStatusCode, trace, TraceFlags, type Span } from "@opentelemetry/api";
+import { McpCapabilityError } from "./contracts.js";
 
 type Phase = "authenticate" | "resolve" | "call";
 type GrokPhase = "connection" | "admission" | "contact" | "dispatch" | "recheck"
@@ -42,14 +43,15 @@ function dotOutcome(value: unknown): DotOutcome | undefined {
   const receipt = record(response.result);
   const status = receipt.status;
   if (status === "rejected" || status === "unknown" || status === "failed" || status === "pending") return status;
-  if (status === "feedback_required" || status === "follow_up_pending") return "pending";
+  if (status === "reserved" || status === "admitted" || status === "feedback_required" || status === "follow_up_pending") return "pending";
   if (receipt.isError === true || (status === "completed" && record(receipt.result).ok === false)) return "failed";
   return "completed";
 }
 
 function thrownOutcome(error: unknown): DotOutcome {
   const { name, status } = record(error);
-  return name === "ZodError" || (typeof status === "number" && status >= 400 && status < 500) ? "rejected" : "failed";
+  return error instanceof McpCapabilityError || name === "ZodError" || (typeof status === "number" && status >= 400 && status < 500)
+    ? "rejected" : "failed";
 }
 
 function knownToolName(tool: string | undefined) {
