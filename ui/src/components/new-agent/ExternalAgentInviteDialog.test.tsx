@@ -778,6 +778,11 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     mocks.pairMuse.mockResolvedValueOnce(pairing("initial", 1)).mockResolvedValueOnce(pairing("replacement", 2));
     await renderDialog(options);
     await vi.waitFor(() => expect(copy()).not.toBeNull());
+    const scope = Array.from(document.querySelectorAll("p")).find(p => p.textContent?.includes("Always allow"));
+    expect(scope?.textContent).toMatch(/may cover a parent domain and all its subdomains/);
+    expect(scope?.textContent).toMatch(/accept tasks assigned to this agent in this company without asking again/);
+    expect(scope?.textContent).toContain("Muse tool permissions and Paperclip approvals still apply");
+    expect(scope?.compareDocumentPosition(copy()!)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
     expect(mocks.pairMuse).toHaveBeenCalledExactlyOnceWith("company-1", "maia", {});
     flushSync(() => root!.unmount());
 
@@ -786,6 +791,7 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     await vi.waitFor(() => expect(replace()).toBeDefined());
     expect(mocks.pairMuse).toHaveBeenCalledTimes(1);
     expect(copy()).toBeNull();
+    expect(document.body.textContent).not.toContain("Always allow");
     expect(document.body.textContent).toContain("another tab");
     const next = { ...binding, id: "replacement", generation: 2 };
     mocks.getMuseConnection.mockResolvedValue({ ...connection, binding: next });
