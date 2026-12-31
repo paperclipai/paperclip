@@ -283,7 +283,9 @@ describe("DotRunnerConnection", () => {
     expect(prompt.indexOf("paperclip_dot_set_avatar")).toBeGreaterThan(prompt.lastIndexOf("paperclip_dot_confirm_event"));
     expect(prompt).toContain("I authorize routine text-only replies in the same Paperclip chat where I send you requests directly.");
     expect(prompt).toContain("I also authorize checking task status, assignees, or comment counts in that chat when I ask.");
-    expect(prompt).toContain("Use directChatReply from paperclip_dot_read to verify the sender and destination.");
+    expect(prompt).toContain("includeAssignment:true if advertised");
+    expect(prompt).toContain("pendingOffer.assignment or paperclip_dot_read");
+    expect(prompt).toContain("Verify sender and destination with directChatReply");
     expect(prompt).toContain("Use your existing Paperclip read access.");
     expect(prompt).toContain("Use direct tools for lookups and edits I request in Dot. Use Runner for delegated work.");
     expect(prompt).toContain("For each action, get any approval required by Paperclip, Dot, or the tool through its normal approval flow.");

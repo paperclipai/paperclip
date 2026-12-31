@@ -178,8 +178,14 @@ Check `pendingOffer` on the final page, even when `items` is empty. This
 reference identifies an offer that still needs acceptance. If a controller
 handoff interrupted pickup, drain again after recovery with the saved cursor.
 The same assignment can reappear without a new event or a cursor change.
-Use `paperclip_dot_read` with its `assignmentId` to check the current revision
-and status. If still offered, explicitly call `paperclip_dot_accept` before
+If the Dot inbox schema advertises `includeAssignment`, pass
+`includeAssignment: true` when picking up a chat. An eligible offer includes
+`pendingOffer.assignment` on the final page. It is the same authorized compact
+projection as `paperclip_dot_read`. Check that its ID, revision, and offered
+status match `pendingOffer` after processing the mailbox fences. If the field
+is absent or the client uses the original schema, call `paperclip_dot_read`
+with the offer's `assignmentId` to check the current revision and status.
+If still offered, explicitly call `paperclip_dot_accept` before
 `acceptByUnixMs`. Reuse the same request ID for retries. Check a pending
 acceptance with `paperclip_dot_operation_status` before executing tools.
 Neither a delivered webhook nor an inbox read starts work.
