@@ -175,8 +175,9 @@ export function MuseFreshSetup(props: Props) {
           setError(null);
         }}>Review v11 access</Button> : !connection.freshSetup ? null : connection.freshSetup.unavailable ? (
           <>
-            <p role="status" className="text-sm">v11 setup is unavailable. Check the approved release, owner and source connection.
-              The destination must be an approved agent with no previous work or connection.</p>
+            <p role="status" className="text-sm">Check the approved release, owner and idle v10 source.
+              The approved destination must have no previous work or connection.
+              After correcting the setup, ask the source to run <code>identify</code> without a client version. Then refresh.</p>
             <Button type="button" variant="outline" disabled={busy} onClick={onRefresh}>Refresh setup</Button>
           </>
         ) : <>

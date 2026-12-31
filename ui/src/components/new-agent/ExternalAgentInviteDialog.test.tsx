@@ -854,7 +854,8 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     mocks.getMuseConnection.mockResolvedValue({ ...connection, freshSetup: { review: null, pending: false, unavailable: true } });
     await refetchBinding();
     await vi.waitFor(() => expect(document.body.textContent).toContain("no previous work or connection"));
-    expect(document.body.textContent).not.toContain("run identify");
+    const message = document.querySelector('[role="status"]')?.textContent;
+    expect(message).toMatch(/no previous work or connection.*After.*identify.*without a client version.*refresh/i);
     expect(museButton("Refresh setup")).toBeDefined();
     expect(museButton("Copy v11 prompt")).toBeUndefined();
     expect(mocks.pairMuse).not.toHaveBeenCalled();
