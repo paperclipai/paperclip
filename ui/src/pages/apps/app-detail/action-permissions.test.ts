@@ -65,6 +65,21 @@ describe("quarantinedReviewMutation", () => {
       reviewed: new Set(["gen-video", "del-asset", "list-info"]),
     });
   });
+
+  it("preserves existing Ask-first choices when re-approving a changed tool and drops Ask-first when rejected", () => {
+    expect(quarantinedReviewMutation({
+      quarantined,
+      allowedIds: ["gen-video"],
+      enabledIds: new Set(["existing", "gen-video", "del-asset"]),
+      askFirstIds: new Set(["existing", "gen-video", "del-asset"]),
+      appSlug: "notion",
+      methodKey: "mcp-oauth",
+    })).toEqual({
+      enabled: new Set(["existing", "gen-video"]),
+      askFirst: new Set(["existing", "gen-video"]),
+      reviewed: new Set(["gen-video", "del-asset", "list-info"]),
+    });
+  });
 });
 
 describe("finishAppPermissions", () => {

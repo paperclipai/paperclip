@@ -52,8 +52,11 @@ export function quarantinedReviewMutation(input: {
 }) {
   const quarantinedIds = new Set(input.quarantined.map((entry) => entry.id));
   const quarantinedById = new Map(input.quarantined.map((entry) => [entry.id, entry]));
+  const allowedSet = new Set(input.allowedIds);
   const enabled = new Set([...input.enabledIds].filter((id) => !quarantinedIds.has(id)));
-  const askFirst = new Set([...input.askFirstIds].filter((id) => !quarantinedIds.has(id)));
+  const askFirst = new Set(
+    [...input.askFirstIds].filter((id) => !quarantinedIds.has(id) || allowedSet.has(id)),
+  );
   const appDef = input.appSlug ? getConnectableAppDefinition(input.appSlug) : null;
   const recommended = appDef ? recommendedDefaultsForApp(appDef, input.methodKey) : null;
   const defaultAskFirstRisks = new Set(
