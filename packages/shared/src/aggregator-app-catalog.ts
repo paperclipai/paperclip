@@ -27,6 +27,7 @@ const SERVICE_IDENTITY_ALIASES = new Map([
   ["closeio", "close"],
   ["filloutforms", "fillout"],
   ["fixerio", "fixer"],
+  ["higgsfieldmcp", "higgsfield"],
   ["hubspotcms", "hubspot"],
   ["hubspotcmsapi", "hubspot"],
   ["hubspotcrm", "hubspot"],
