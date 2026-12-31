@@ -1579,6 +1579,12 @@
       "localAsset": "/brands/apps/positionstack.svg"
     },
     {
+      "slug": "postdaily",
+      "provider": "PostDaily",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/postdaily.svg"
+    },
+    {
       "slug": "posthog",
       "provider": "PostHog",
       "catalogVisible": true,

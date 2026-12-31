@@ -281,6 +281,7 @@ export const CONNECTABLE_APP_SLUGS = new Set([
   "hightouch",
   "activecampaign",
   "supermetrics",
+  "postdaily",
 ]);
 
 export const CONNECTABLE_APP_DEFINITIONS = APP_DEFINITIONS.filter((app) =>
@@ -591,14 +592,16 @@ export function recommendedDefaultsForApp(app: AppDefinition, methodKey?: string
   // credits, publish live apps, and execute arbitrary SQL against Lovable Cloud
   // databases, and Greptile's dashboard API keys carry the organization ADMIN
   // role and its writes post PR reviews, change org-wide review settings, and
-  // invite members. Start write and destructive actions on Ask first on new
-  // connections while keeping read actions immediately usable.
+  // invite members, and PostDaily publishes to public social accounts. Start
+  // write and destructive actions on Ask first on new connections while keeping
+  // read actions immediately usable.
   if (
     app.slug === "spreadjam" ||
     app.slug === "okara" ||
     app.slug === "kitful" ||
     app.slug === "lovable" ||
-    app.slug === "greptile"
+    app.slug === "greptile" ||
+    app.slug === "postdaily"
   ) {
     return {
       access: "all_agents",

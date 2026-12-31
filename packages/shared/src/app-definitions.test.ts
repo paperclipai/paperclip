@@ -932,6 +932,7 @@ describe("AppDefinition catalog", () => {
           app.slug === "kitful" ||
           app.slug === "lovable" ||
           app.slug === "greptile" ||
+          app.slug === "postdaily" ||
           (app.slug === "gmail" && method.capabilityProfile?.key === "archive")
         ) {
           expect(recommendedDefaultsForApp(app, method.key)).toEqual({
@@ -1035,7 +1036,7 @@ describe("AppDefinition catalog", () => {
       "similarweb",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(335);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(336);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -6795,6 +6796,46 @@ it("includes Supermetrics as a hosted MCP OAuth DCR and API key connector", () =
   expect(app!.reviewedTools?.read).toHaveLength(18);
   expect(app!.reviewedTools?.write).toHaveLength(12);
   expect(app!.agentInstructions?.id).toBe("supermetrics-default-v1");
+});
+
+it("exposes PostDaily in the app store with hosted MCP OAuth, reviewed tools, and Ask-first write defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "postdaily");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/postdaily.svg");
+  expect(getAppDefinitionForUrl("https://mcp.postdaily.app/mcp")?.slug).toBe("postdaily");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "mcp-oauth",
+    transport: "mcp_remote",
+    auth: "oauth",
+    ownershipModes: ["dcr"],
+    riskTier: "S4",
+    defaults: {
+      serverUrl: "https://mcp.postdaily.app/mcp",
+      scopesHint: ["posts:read", "posts:write", "posts:publish"],
+    },
+  });
+  expect(app!.reviewedTools).toMatchObject({
+    quarantineNewEntries: true,
+    unlisted: "write",
+  });
+  expect(app!.reviewedTools?.read).toHaveLength(12);
+  expect(app!.reviewedTools?.write).toEqual([
+    "complete_media_upload",
+    "create_media_upload",
+    "import_media",
+    "make_carousel",
+  ]);
+  // The server annotates these with destructiveHint, publishing included.
+  expect(app!.reviewedTools?.destructive).toHaveLength(10);
+  expect(app!.reviewedTools?.destructive).toEqual(
+    expect.arrayContaining(["create_post", "schedule_post", "retry_post", "reply_to_comment", "delete_post"]),
+  );
+  expect(app!.agentInstructions?.id).toBe("postdaily-default-v1");
+  expect(recommendedDefaultsForApp(app!, "mcp-oauth")).toEqual({
+    access: "all_agents",
+    askFirstRiskLevels: ["write", "destructive"],
+  });
 });
 
 it("assigns at least one discovery category to every store-visible app definition", () => {

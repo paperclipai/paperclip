@@ -5335,6 +5335,27 @@
       "keyPermissions": "Copy your Positionstack API access key from https://app.apilayer.com/api-details/positionstack."
     },
     {
+      "app": "postdaily",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "posts:read",
+        "posts:write",
+        "posts:publish"
+      ],
+      "capability": "write",
+      "supportedActions": "Read workspaces, channels, posts, the queue, comments, and analytics; validate, create, change, schedule, publish, retry, cancel, and delete posts; reply to comments; upload media; and set posting times. PostDaily's sign-in page lets the person choose the workspaces and limit access to Read only or Drafts only.",
+      "evidence": [
+        "https://github.com/GalaxyWayAI/postdaily-mcp#tools",
+        "https://mcp.postdaily.app/.well-known/oauth-protected-resource/mcp",
+        "https://mcp.postdaily.app/.well-known/oauth-authorization-server",
+        "https://www.postdaily.app/help/connect-ai-apps"
+      ],
+      "reviewedAt": "2026-12-31",
+      "liveProof": "partial: On 2026-12-31 the full account-bound flow ran in a Paperclip 2026.1221.0 instance against a local, non-production PostDaily server with a disposable account and mock channels: DCR sign-in, 26 tools discovered (12 read, 4 write, 10 destructive), an allowed read, an approved draft, a declined draft that never reached the provider, schedule and cancel, immediate publish refused without confirmation, catalog refresh, provider-side revoke that failed closed, and reconnect. The production server is protocol-verified: RFC 9728 and RFC 8414 metadata 200 OK with CIMD, DCR, and PKCE S256. No production account and no real social network were used."
+    },
+    {
       "app": "posthog",
       "method": "mcp-api-key",
       "auth": "api_key",
