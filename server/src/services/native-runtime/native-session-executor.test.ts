@@ -11593,7 +11593,7 @@ describe("native resumed preparation timing", () => {
       await emit("external_provider.dispatch_requested", 150, 29, { kind: "authority_revoked" });
       await emit("external_provider.dispatch_requested", 300, 55, { text: "Reply briefly." });
       await emit("external_provider.dispatch_requested", 320, 95, { text: "Repeated offer." });
-      await emit("turn.started", 1_250);
+      await emit("turn.started", 1_250, 12);
       return { result: { summary: "cancelled" }, terminal: { runTerminalState: "cancelled" },
         turnId: "turn", normalizedSessionId: grokExecution.session.normalizedSessionId, providerSessionId: null,
         driverKind: "grok_bot_mcp", driverVersion: "1", nativeEventCount: 5, highestContiguousSourceSeq: 5 };
