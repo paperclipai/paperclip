@@ -145,7 +145,7 @@ const DOT_LEGACY_FINISH_INSTRUCTIONS =
 const DOT_COMPLETION_POINTER = "Follow this assignment's completionInstructions.";
 const DOT_CHAT_LOOKUP_TOOLS = new Set(["search_tasks", "get_task", "list_task_documents", "read_task_document"]);
 const DOT_CHAT_OFFER_TOOLS = new Set([
-  ...DIRECT_CHAT_TOOLS, READ_CURRENT_WAKE_COMMENTS_TOOL_NAME, "get_identity", "read_tool_result",
+  ...DIRECT_CHAT_TOOLS, "get_identity", "read_tool_result",
   "get_task", "list_task_documents", "read_task_document",
   "request_human_input", "get_approval", "get_approval_context", "list_approvals",
   "list_assigned_skills", "read_assigned_skill", "load_skill", "search_skills", "read_agent_instructions",
@@ -867,16 +867,17 @@ function createBroker(db: Db) {
       const inlineDotReply = binding.providerKind === "openai_dot" && directChatReply && isStandardLowRiskAssignment(issue, run);
       const wake = run?.contextSnapshot?.paperclipWake as Record<string, unknown> | undefined;
       const tools = assignment.projection.tools;
+      const mayNeedWakeReader = Boolean(wake?.externalChatProvider) && wake?.fallbackFetchNeeded === true;
+      const visibleTools = Array.isArray(tools) && !mayNeedWakeReader
+        ? tools.filter(tool => tool?.operationId !== READ_CURRENT_WAKE_COMMENTS_TOOL_NAME)
+        : undefined;
       const dotPreview = inlineDotReply && message?.plainText && run?.driverKind === "openai_dot_mcp" &&
         run.contextSnapshot?.source === "issue.comment" && !run.contextSnapshot.executionPolicy
-        ? previewDotChatTools(tools, wake, message.id, assignment.projection.text)
+        ? previewDotChatTools(visibleTools ?? tools, wake, message.id, assignment.projection.text)
         : undefined;
       const canLookUpPostedComments = grok && fromBotConversation && Array.isArray(tools) &&
         ["search_api", "call_api"].every(operationId => tools.some(tool => tool?.operationId === operationId));
-      const mayNeedWakeReader = Boolean(wake?.externalChatProvider) && wake?.fallbackFetchNeeded === true;
-      const grokTools = grok && Array.isArray(tools) && !mayNeedWakeReader
-        ? tools.filter(tool => tool.operationId !== READ_CURRENT_WAKE_COMMENTS_TOOL_NAME)
-        : undefined;
+      const grokTools = grok ? visibleTools : undefined;
       const standardLowRiskGrok = grok && isStandardLowRiskAssignment(issue, run);
       const toolPreview = standardLowRiskGrok && grokTools &&
         (assignment.status === "offered" || (options.compactReply && assignment.status === "accepted")) && directChatReply
@@ -934,7 +935,7 @@ function createBroker(db: Db) {
           completionContract: assignment.projection.completionContract,
           ...dotPreview.catalog,
         } : {}),
-        ...assignment.projection, ...(grokTools ? { tools: grokTools } : {}), ...toolPreview, ...dotPreview?.catalog,
+        ...assignment.projection, ...(visibleTools ? { tools: visibleTools } : {}), ...toolPreview, ...dotPreview?.catalog,
         ...(inlineDotReply ? inlineDotInstructions(assignment.projection.instructions) : {}),
         ...(assignmentInboxAfter !== undefined ? { assignmentInboxAfter } : {}),
         ...requestContext,
