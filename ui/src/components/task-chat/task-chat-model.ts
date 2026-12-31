@@ -353,6 +353,8 @@ export interface TaskChatMarkerItem {
   createdAtIso?: string;
   runHref?: string;
   planHref?: string;
+  /** A missed pickup needs a fresh prompt or a connection check, never a direct retry. */
+  expiredPickup?: { providerName: string; runtimeHref: string | null };
   /** An actionable credential denial is always expanded in the task conversation. */
   credentialAccess?: {
     agentName: string;

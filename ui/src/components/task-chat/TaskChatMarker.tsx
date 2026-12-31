@@ -67,6 +67,24 @@ export function TaskChatMarker({
     );
   }
 
+  if (item.expiredPickup) {
+    const { providerName, runtimeHref } = item.expiredPickup;
+    return (
+      <div role="status" className="tc-enter-marker flex items-start gap-2 py-1 text-sm text-foreground">
+        <Icon className="mt-0.5 size-4 shrink-0 text-destructive" aria-hidden />
+        <p>
+          This assignment expired before {providerName} accepted it.{" "}
+          {runtimeHref ? (
+            <>Check the agent’s connection in <Link to={runtimeHref} className="underline underline-offset-2">Runtime settings</Link>.</>
+          ) : (
+            "Start a new assignment and send Claude Duet the fresh pickup prompt."
+          )}{" "}
+          {item.runHref && <Link to={item.runHref} className="underline underline-offset-2">View run</Link>}
+        </p>
+      </div>
+    );
+  }
+
   if (item.collapsible) {
     return (
       <div

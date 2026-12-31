@@ -27,7 +27,10 @@ import { NATIVE_RESPONSE_WAKE_WAITING_REASON } from "./native-runtime/status-arb
 import { isExternalRunnerControllerHandoff } from "./native-runtime/native-runner-recovery-contract.js";
 import { activeNativeReviewRunIds, readNativeReviewAssignmentContext } from "./native-runtime/native-review-participant.js";
 import { agentQueueLinesForRuns } from "./heartbeat/queued-run-line.js";
-import { duetPickupStatesForRuns, museDetectorCheckOverdue, museOfferHeldSql, museQueueWaitsByAgent, type MuseQueueWait } from "../modules/external-agents/index.js";
+import {
+  duetPickupStatesForRuns, expiredPickupProvider, museDetectorCheckOverdue, museOfferHeldSql,
+  museQueueWaitsByAgent, unacceptedExpirySql, type MuseQueueWait,
+} from "../modules/external-agents/index.js";
 import { isAcknowledgedLegacyUserStop } from "./run-cancellation.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "./runner-revision-mismatch.js";
 import { ACPX_STALLED_TOOL_ERROR_CODE } from "./native-runtime/native-provider-failure.js";
@@ -60,7 +63,12 @@ const coordinatorColumns = {
   controlDeadlineAt: nativeRunFinalizations.controlDeadlineAt,
   nextAttemptAt: nativeRunFinalizations.nextAttemptAt,
 };
-type Coordinator = Pick<typeof nativeRunFinalizations.$inferSelect, keyof typeof coordinatorColumns>;
+type Coordinator = Pick<typeof nativeRunFinalizations.$inferSelect, keyof typeof coordinatorColumns> & {
+  unacceptedExpiry?: boolean;
+};
+function coordinatorReadColumns() {
+  return { ...coordinatorColumns, unacceptedExpiry: unacceptedExpirySql() };
+}
 
 const executionProjectionRunsStatement = preparedStatement((db: Db) =>
   db
@@ -77,7 +85,7 @@ const executionProjectionRunsStatement = preparedStatement((db: Db) =>
 
 const executionProjectionCoordinatorsStatement = preparedStatement((db: Db) =>
   db
-    .select(coordinatorColumns)
+    .select(coordinatorReadColumns())
     .from(nativeRunFinalizations)
     .where(
       and(
@@ -248,7 +256,7 @@ export async function executionProjectionsForRuns(
               runIds: coordinatorTargetRunIds,
             })
           : db
-              .select(coordinatorColumns)
+              .select(coordinatorReadColumns())
               .from(nativeRunFinalizations)
               .where(
                 and(
@@ -727,6 +735,11 @@ export function projectExecution(
     predecessorRunId: run.retryOfRunId,
     successorRunId,
   };
+  if (run.runtimeMode === "native" && run.status === "failed" && run.errorCode === "native_provider_terminal_failed"
+    && coordinator?.unacceptedExpiry && coordinator.runId === run.id && coordinator.issueId === run.nativeIssueId && !successorRunId) {
+    const provider = expiredPickupProvider(run.driverKind, detail.originalFailureCode);
+    if (provider) projection.pickupExpiredFor = provider;
+  }
   const set = (phase: ExecutionProjection["phase"], label: string) =>
     Object.assign(projection, { phase, label });
   const duetUnavailable = () => {
