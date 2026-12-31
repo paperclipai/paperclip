@@ -559,12 +559,20 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
         authorType: i % 2 === 0 ? "user" : "agent",
         authorUserId: i % 2 === 0 ? f.userId : null,
         authorAgentId: i % 2 === 0 ? null : agent!.id,
-        body: `conv-${i}`,
+        body: i === 0 ? "/new" : `conv-${i}`,
+        conversationSessionGeneration: i === 0 ? 1 : null,
         createdAt: new Date(Date.parse("2026-11-09T10:00:00.000Z") + i * 60_000),
       });
     }
 
+    await ctx.db.update(issues).set({ conversationBoundaryCommentId: convCommentIds[0], conversationSessionGeneration: 1 })
+      .where(eq(issues.id, conversationId));
     const convRes = await request(server).get(`/api/issues/${conversationId}/recent-comments`).expect(200);
+    expect(convRes.body.conversationBoundaryCommentId).toBe(convCommentIds[0]);
+    const single = await request(server).get(`/api/issues/${conversationId}/chat-bootstrap`).expect(200);
+    const batch = await request(server).get(url(f.companyId)).query({ ids: [ordinaryId, conversationId].join(",") }).expect(200);
+    expect(single.body.recentComments).toEqual(convRes.body);
+    expect(batch.body.items[1].recentComments).toEqual(convRes.body);
     expect(convRes.body.hasMore).toBe(true);
     expect(convRes.body.comments).toHaveLength(20);
     expect(convRes.body.latestCommentId).toBe(convCommentIds[21]);

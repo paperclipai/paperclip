@@ -239,6 +239,23 @@ describe("MinichatProvider and SentFromContextBadge", () => {
     expect(sortCalls).toBe(1);
   });
 
+  it("keeps the minichat session divider and send order with or without full chat batch and steering data", () => {
+    const input = { companyId: "company", issueId: "chat", authorType: "user" as const, authorUserId: "board",
+      authorAgentId: null, metadata: null, presentation: null, updatedAt: new Date(1), body: "Question" };
+    const comments = ["a", "b", "steer", "reset", "next"].map((id, i) => ({
+      ...input, id, createdAt: new Date(i + 1),
+      ...(id === "reset" ? { body: "/new", conversationSessionGeneration: 1, conversationSessionStartedAt: new Date(8) } : {}),
+    }));
+    const projected = comments.map((row, i) => i < 2
+      ? { ...row, consumedByRunId: "run", conversationAnchorAt: new Date(6), conversationAnchorSequence: 1 - i }
+      : row.id === "steer" ? { ...row, steeredIntoRunId: "run", conversationAnchorAt: new Date(7) } : row);
+    for (const rows of [comments, projected]) {
+      const messages = minichatMessages(rows.slice().reverse());
+      expect(messages.map(row => row.id)).toEqual(["a", "b", "steer", "reset", "next"]);
+      expect(messages.filter(row => row.sessionStart).map(row => row.id)).toEqual(["reset"]);
+    }
+  });
+
   it("shows the same session divider in minichat even when the original question is outside the window", () => {
     const message = (id: string, body: string, time: number) => ({
       id, body, issueId: "issue", companyId: "company", authorType: "user" as const, authorUserId: "user",

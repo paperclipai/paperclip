@@ -538,8 +538,8 @@ import {
       const svc = issueService(db);
       const first = await svc.addComment(chat.id, "/new", { userId });
       const queued = await svc.addComment(chat.id, "Next question", { userId });
-      const complete = async (id: string) => {
-        const run = await runFor(chat.id, id);
+      const complete = async (id: string, overrides = {}) => {
+        const run = await runFor(chat.id, id, overrides);
         const { context, reset } = await prepareConversationTurn(db, run);
         expect(reset).toBe(true);
         const now = new Date();
@@ -550,7 +550,7 @@ import {
       };
       const firstStart = await complete(first.id);
       const second = await svc.addComment(chat.id, "/new", { userId });
-      const secondStart = await complete(second.id);
+      const secondStart = await complete(second.id, { wakeCommentId: null });
       await db.insert(heartbeatRuns).values([
         { issueId: randomUUID(), conversationSessionGeneration: 1 },
         { issueId: chat.id, conversationSessionGeneration: 2 },

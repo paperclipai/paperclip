@@ -94,7 +94,9 @@ Paperclip processes the command locally when it reaches the front of the
 queue. If a turn is active, the reset waits for it to finish. Its reply
 stays above **New session** in chat and minichat even if it arrives after
 you send the command. Messages you queue after the command appear below
-the divider once the reset finishes. Paperclip
+the divider once the reset finishes. Minichat lists your messages in send
+order within each session. Open the full chat to see the order the agent
+received a reordered batch or a steering message. Paperclip
 excludes that turn's replies, decisions and document revisions from the
 history it sends automatically for the new session. You can still open
 the saved work. The command does not clear Claude Duet's own conversation.

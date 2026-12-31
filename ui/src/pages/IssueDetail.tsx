@@ -17,7 +17,7 @@ import { AgentChatReadProvider } from "@/hooks/useAgentChatRead";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
 import { bindAccount } from "@/lib/account-scope";
-import { mergeWindowComments, useIssueHistoryWindow } from "../hooks/useIssueHistoryWindow";
+import { mergeWindowComments, useIssueHistoryWindow, useWindowSessionBoundary } from "../hooks/useIssueHistoryWindow";
 import type {
   AcceptRoutineTemplateOfferInput,
   DeclineRoutineTemplateOfferInput,
@@ -3497,12 +3497,14 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
     ? activeHash.slice("#comment-".length)
     : null;
   const linkedCommentId = commentAnchor && isUuidLike(commentAnchor) ? commentAnchor.trim() : null;
-  const windowComments = useMemo(
+  const loadedComments = useMemo(
     () => mergeWindowComments(recentComments.data?.comments ?? [], paginatedConversation
       ? earlierChatComments.data?.pages.flatMap(page => page.comments) ?? []
       : flattenIssueCommentPages(commentPages?.pages), acknowledgedComments),
     [paginatedConversation, earlierChatComments.data?.pages, commentPages?.pages, recentComments.data?.comments, acknowledgedComments],
   );
+  const windowComments = useWindowSessionBoundary(loadedComments,
+    paginatedConversation && recentComments.data?.hasMore ? recentComments.data.conversationBoundaryCommentId : null);
   const linkedComment = useQuery({
     queryKey: [...queryKeys.issues.comments(issueId!), "linked", linkedCommentId],
     queryFn: ({ signal }) => issuesApi.getComment(issue!.id, linkedCommentId!, { signal }),

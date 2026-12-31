@@ -11,19 +11,21 @@ function time(value: Date | string) {
   return new Date(value).getTime() || 0;
 }
 
-export function chatCommentPositions(comments: readonly IssueChatComment[], conversationMode: boolean) {
+export function chatCommentPositions(comments: readonly IssueChatComment[], view: "task" | "conversation" | "minichat") {
+  const conversationMode = view !== "task";
   const positions = new Map<string, { ms: number; order: number }>();
   const inputs: { id: string; sent: number; runId?: string | null }[] = [];
   for (const comment of comments) {
     const sent = time(comment.createdAt);
     const reset = conversationMode && isConversationSessionStartComment(comment) && comment.conversationSessionStartedAt;
+    const placement = view === "minichat" ? undefined : comment;
     positions.set(comment.id, {
-      ms: reset ? Math.max(sent, time(reset)) : comment.conversationAnchorAt ? time(comment.conversationAnchorAt) : sent,
-      order: 1 + Math.min(comment.conversationAnchorSequence ?? 0, 999) / 1000,
+      ms: reset ? Math.max(sent, time(reset)) : placement?.conversationAnchorAt ? time(placement.conversationAnchorAt) : sent,
+      order: 1 + Math.min(placement?.conversationAnchorSequence ?? 0, 999) / 1000,
     });
     if (conversationMode && comment.authorType === "user" && comment.origin !== "fast_response" &&
-        !comment.steeredIntoRunId && !comment.derivedAuthorAgentId && !comment.id.startsWith("interaction-response:")) {
-      inputs.push({ id: comment.id, sent, runId: comment.consumedByRunId });
+        !placement?.steeredIntoRunId && !comment.derivedAuthorAgentId && !comment.id.startsWith("interaction-response:")) {
+      inputs.push({ id: comment.id, sent, runId: placement?.consumedByRunId });
     }
   }
   inputs.sort((a, b) => a.sent - b.sent || a.id.localeCompare(b.id));

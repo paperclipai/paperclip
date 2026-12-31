@@ -6,6 +6,7 @@ import { accountSessionQueryOptions } from "@/api/companies-query";
 import { describeError } from "@/api/errors";
 import { issuesApi } from "@/api/issues";
 import { useCompany } from "@/context/CompanyContext";
+import { useWindowSessionBoundary } from "@/hooks/useIssueHistoryWindow";
 import {
   resolveMinichatDefaultAgentId,
   useOptionalMinichat,
@@ -51,7 +52,7 @@ function commentToMinichatMessage(comment: IssueComment): MinichatMessage | null
 
 export function minichatMessages(comments: IssueComment[]): MinichatMessage[] {
   const visible = comments.filter(comment => !comment.deletedAt);
-  const positions = chatCommentPositions(visible, true);
+  const positions = chatCommentPositions(visible, "minichat");
   visible.sort((a, b) => {
     const left = positions.get(a.id)!;
     const right = positions.get(b.id)!;
@@ -196,10 +197,11 @@ export function MinichatHost() {
     enabled: Boolean(chatIssue?.id && minichat?.open),
   });
 
-  const serverMessages = useMemo(() => {
-    const raw = Array.isArray(commentsQuery.data) ? commentsQuery.data : [];
-    return minichatMessages(raw);
-  }, [commentsQuery.data]);
+  const raw = Array.isArray(commentsQuery.data) ? commentsQuery.data : [];
+  const boundaryId = chatsListQuery.data?.find(chat => chat.id === chatIssue?.id)?.conversationBoundaryCommentId
+    ?? chatIssue?.conversationBoundaryCommentId;
+  const windowComments = useWindowSessionBoundary(raw, minichat?.open && raw.length === MINICHAT_RECENT_LIMIT ? boundaryId : null);
+  const serverMessages = useMemo(() => minichatMessages(windowComments), [windowComments]);
 
   const messages = useMemo(() => {
     if (optimisticMessages.length === 0) return serverMessages;

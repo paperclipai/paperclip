@@ -1,11 +1,29 @@
-import { useCallback, useEffect } from "react";
+import { useCallback, useEffect, useMemo } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Issue, IssueComment } from "@paperclipai/shared";
-import { getIssueRecentCommentsQueryOptions, mergeWindowComments } from "@/lib/issue-comment-window-query";
+import { isConversationSessionStartComment } from "@/lib/chat-session-order";
+import { getIssueRecentCommentsQueryOptions, mergeWindowComments, sessionBoundaryQuery } from "@/lib/issue-comment-window-query";
 import { ISSUE_CHAT_BOOTSTRAP_FRESH_MS } from "@/lib/issueChatBootstrapCache";
 import { queryKeys } from "@/lib/queryKeys";
 
 export { mergeWindowComments } from "@/lib/issue-comment-window-query";
+
+export function useWindowSessionBoundary(comments: IssueComment[], boundaryId?: string | null) {
+  const reply = useMemo(() => {
+    if (!boundaryId || comments.some(row => row.id === boundaryId)) return;
+    const ids = new Set(comments.map(row => row.id));
+    return comments.find(row => !row.deletedAt && row.authorType === "agent" &&
+      row.replyToCommentId && !ids.has(row.replyToCommentId));
+  }, [comments, boundaryId]);
+  const { data: boundary } = useQuery(sessionBoundaryQuery(reply, boundaryId));
+  return useMemo(() => {
+    if (!reply || !boundary || boundary.deletedAt || boundary.id !== boundaryId || boundary.companyId !== reply.companyId ||
+        boundary.issueId !== reply.issueId || !isConversationSessionStartComment(boundary) || !boundary.conversationSessionStartedAt) return comments;
+    const start = new Date(boundary.conversationSessionStartedAt).getTime();
+    if (!comments.some(row => row.authorType === "agent" && new Date(row.createdAt).getTime() <= start)) return comments;
+    return mergeWindowComments([boundary], comments);
+  }, [comments, boundary, boundaryId, reply]);
+}
 
 /** Freeze the cold-open window, then retain every message observed while open. */
 export function useIssueHistoryWindow(

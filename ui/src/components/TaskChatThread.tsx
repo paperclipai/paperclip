@@ -1754,7 +1754,10 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     const visibleComments = projectedComments.filter(
       (comment) => !comment.deletedAt,
     );
-    const positions = chatCommentPositions(visibleComments.filter(comment => !queuedCommentIds.has(comment.id)), !!conversationMode);
+    const positions = chatCommentPositions(
+      visibleComments.filter(comment => !queuedCommentIds.has(comment.id)),
+      conversationMode ? "conversation" : "task",
+    );
     visibleComments.forEach((comment, index) => {
       if (queuedCommentIds.has(comment.id)) return;
       if (

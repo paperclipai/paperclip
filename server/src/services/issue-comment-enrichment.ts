@@ -838,16 +838,21 @@ async function readConversationSessionStarts(db: Db, rows: Array<typeof issueCom
   if (boundaries.length === 0) return starts;
   const byId = new Map(boundaries.map(row => [row.id, row]));
   const companies = [...new Set(boundaries.map(row => row.companyId))];
+  const issues = [...new Set(boundaries.map(row => row.issueId))];
+  const earliest = boundaries.reduce((start, row) => row.createdAt < start ? row.createdAt : start, boundaries[0]!.createdAt);
   const context = heartbeatRuns.contextSnapshot;
-  const wakeId = sql<string>`${context}->>'wakeCommentId'`;
+  const issueId = sql<string>`${context}->>'issueId'`;
+  const wakeId = sql<string>`coalesce(${context}->>'wakeCommentId', ${context}->>'commentId', ${context}->'wakeCommentIds'->>-1)`;
   const resets = await db.select({
     companyId: heartbeatRuns.companyId,
-    issueId: sql<string>`${context}->>'issueId'`,
+    issueId,
     generation: sql<number>`${context}->'conversationSessionGeneration'`,
     commentId: wakeId,
     finishedAt: heartbeatRuns.finishedAt,
   }).from(heartbeatRuns).where(and(
     sql`${heartbeatRuns.companyId} = any(${sql.param(companies)}::uuid[])`,
+    sql`${issueId} = any(${sql.param(issues)}::text[])`,
+    sql`${heartbeatRuns.createdAt} >= ${earliest.toISOString()}::timestamptz`,
     sql`${wakeId} = any(${sql.param([...byId.keys()])}::text[])`,
     eq(heartbeatRuns.status, "succeeded"),
     sql`${context}->'conversationReset' = 'true'::jsonb`,

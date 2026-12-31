@@ -17,7 +17,7 @@ describe("commentsToTaskChatItems", () => {
       { ...batch, id: "a", createdAt: new Date(1), conversationAnchorSequence: 1 },
       { ...batch, id: "b", createdAt: new Date(2), conversationAnchorSequence: 0 },
       { ...input, id: "c", createdAt: new Date(3) },
-    ], true);
+    ], "conversation");
     expect(positions.get("c")?.ms).toBe(4);
     expect(positions.get("b")!.order).toBeLessThan(positions.get("a")!.order);
     expect(positions.get("a")!.order).toBeLessThan(positions.get("c")!.order);
@@ -36,7 +36,7 @@ describe("commentsToTaskChatItems", () => {
       ...(i % 300 === 0 ? { conversationSessionGeneration: i / 300 + 1, conversationSessionStartedAt: new Date(i + 200) } : {}),
       ...(i === 302 ? { origin: "fast_response", fastResponseSourceCommentId: "301", conversationSessionGeneration: 2 } : {}),
     })).reverse();
-    const positions = chatCommentPositions(comments, true);
+    const positions = chatCommentPositions(comments, "conversation");
     expect(positions.get("001")?.ms).toBe(200);
     expect(positions.get("299")?.ms).toBe(299);
     expect(positions.get("303")?.ms).toBe(500);

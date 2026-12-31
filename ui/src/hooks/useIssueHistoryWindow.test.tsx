@@ -4,10 +4,54 @@ import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { expect, it, vi } from "vitest";
 import type { IssueComment } from "@paperclipai/shared";
-import { useIssueHistoryWindow } from "./useIssueHistoryWindow";
+import { useIssueHistoryWindow, useWindowSessionBoundary } from "./useIssueHistoryWindow";
 import { queryKeys } from "@/lib/queryKeys";
-const api = vi.hoisted(() => ({ recentComments: vi.fn(), listComments: vi.fn() }));
+import { createConnectivityStore } from "@/lib/connectivity";
+import { createAppQueryClient } from "@/lib/query-client";
+const api = vi.hoisted(() => ({ recentComments: vi.fn(), listComments: vi.fn(), getComment: vi.fn() }));
 vi.mock("@/api/issues", () => ({ issuesApi: api }));
+
+it.each([19, 39])("restores an excluded session divider after reload with %i queued inputs", async count => {
+  const connectivity = createConnectivityStore({ browserOnline: true });
+  const client = createAppQueryClient({ connectivity });
+  const root = createRoot(document.createElement("div"));
+  const message = (id: string, ms: number) => ({
+    id, companyId: "company", issueId: "chat", authorType: "user" as const, authorUserId: "user", authorAgentId: null,
+    body: id, presentation: null, metadata: null, createdAt: new Date(ms), updatedAt: new Date(ms),
+  });
+  const reset = { ...message("reset", 1), conversationSessionGeneration: 1, conversationSessionStartedAt: new Date(60) };
+  const reply = { ...message("answer", 50), authorType: "agent" as const, authorUserId: null, authorAgentId: "agent", replyToCommentId: "prior" };
+  const recent = [reply, ...Array.from({ length: count }, (_, i) => message("q" + i, count + 1 - i))];
+  api.getComment.mockReset().mockResolvedValueOnce(reset).mockResolvedValueOnce({
+    ...reset, id: "older", conversationSessionStartedAt: new Date(1),
+  });
+  let rows: IssueComment[] = [];
+  function Probe({ boundary, comments }: { boundary: string; comments: IssueComment[] }) {
+    rows = useWindowSessionBoundary(comments, boundary);
+    return null;
+  }
+  const render = (boundary: string, comments: IssueComment[]) => act(async () => {
+    root.render(<QueryClientProvider client={client}><Probe boundary={boundary} comments={comments} /></QueryClientProvider>);
+  });
+  try {
+    await render("reset", recent);
+    await vi.waitFor(() => expect(rows.map(row => row.id)).toContain("reset"));
+    expect(recent).toHaveLength(count + 1);
+    await render("reset", [...recent, reset]);
+    expect(rows.filter(row => row.id === "reset")).toHaveLength(1);
+    await render("older", [reply, message("prior", 2)]);
+    expect(api.getComment).toHaveBeenCalledTimes(1);
+    await render("older", recent);
+    await vi.waitFor(() => expect(api.getComment).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(client.isFetching()).toBe(0));
+    expect(rows).toEqual(recent);
+  } finally {
+    await act(async () => root.unmount());
+    client.clear();
+    connectivity.dispose();
+    api.getComment.mockReset();
+  }
+});
 
 it.each([true, false])("retains a burst larger than the preview window (initially empty: %s)", async (empty) => {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
