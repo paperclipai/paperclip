@@ -104,6 +104,7 @@ import {
   reconcileNativeFinalizations,
   reconcileRetainedNativeSessionCleanup,
 } from "../native-runtime/index.js";
+import { NATIVE_ATTACHMENT_SHUTDOWN_WAIT_MS, settleNativeRunAttachments } from "../native-runtime/native-run-attachments.js";
 import { settleUnstartedNativeSessionResume } from "../native-runtime/native-failed-run-owner-release.js";
 import { runningProcesses } from "../../adapters/index.js";
 import { parseObject } from "../../adapters/utils.js";
@@ -1233,6 +1234,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     // the same turn.
     markHandedOffByThisController(run.id);
     const detachStartedAt = performance.now();
+    await settleNativeRunAttachments(NATIVE_ATTACHMENT_SHUTDOWN_WAIT_MS, run.id);
     await detachNativeSessionsForRestart([run.id]);
     if (timing) timing.detachMs = Math.round(performance.now() - detachStartedAt);
     const recoveryHistoryEntry = JSON.stringify({
