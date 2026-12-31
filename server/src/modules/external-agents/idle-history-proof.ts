@@ -1,10 +1,12 @@
 import { finishedIdleRun } from "../../services/idle-work-proof.js";
 
 function grokCompletionReceipts(alias: string) {
-  return `AND (SELECT bool_or(op.command->>'action' = 'accept' AND op.outcome->>'status' = 'accepted')
-        AND bool_or(op.command->>'action' = 'finish' AND op.outcome->>'status' = 'completed')
-      FROM dot_runner_operations op WHERE op.assignment_id = ${alias}.id AND op.company_id = ${alias}.company_id
-        AND op.source_event_id IS NOT NULL AND op.status = 'completed')`;
+  return `AND (${alias}.id, ${alias}.company_id) IN (
+      SELECT op.assignment_id, op.company_id FROM dot_runner_operations op
+      WHERE op.source_event_id IS NOT NULL AND op.status = 'completed'
+      GROUP BY op.assignment_id, op.company_id
+      HAVING bool_or(op.command->>'action' = 'accept' AND op.outcome->>'status' = 'accepted')
+        AND bool_or(op.command->>'action' = 'finish' AND op.outcome->>'status' = 'completed'))`;
 }
 
 function completedAssignment(alias: string, provider: "dot" | "muse"): string {
@@ -37,9 +39,13 @@ function completedAssignment(alias: string, provider: "dot" | "muse"): string {
             OR h.released_at IS NULL OR h.worker_unknown OR h.native_effects_unknown)))`;
 }
 
-function completedOperation(alias: string, provider: "dot" | "muse"): string {
+function terminalOperation(alias: string, provider: "dot" | "muse"): string {
   return `${alias}.status IN (${provider === 'dot' ? "'completed', 'rejected'" : "'settled', 'rejected'"})
-    AND jsonb_typeof(${alias}.outcome) = 'object'
+    AND jsonb_typeof(${alias}.outcome) = 'object'`;
+}
+
+function completedOperation(alias: string, provider: "dot" | "muse"): string {
+  return `${terminalOperation(alias, provider)}
     AND EXISTS (SELECT 1 FROM ${provider}_runner_assignments a WHERE a.id = ${alias}.assignment_id
       AND a.company_id = ${alias}.company_id AND (${completedAssignment('a', provider)}))`;
 }
@@ -47,7 +53,7 @@ function completedOperation(alias: string, provider: "dot" | "muse"): string {
 function assignmentCheck(provider: "dot" | "muse") {
   return { reason: `${provider}_runner_assignments`, query: `SELECT 1 FROM ${provider}_runner_assignments a WHERE (
     (${completedAssignment('a', provider)}) AND NOT EXISTS (SELECT 1 FROM ${provider}_runner_operations o
-      WHERE o.assignment_id = a.id AND (o.company_id <> a.company_id OR (${completedOperation('o', provider)}) IS NOT TRUE))) IS NOT TRUE` };
+      WHERE o.assignment_id = a.id AND (o.company_id <> a.company_id OR (${terminalOperation('o', provider)}) IS NOT TRUE))) IS NOT TRUE` };
 }
 
 function mailboxCheck(provider: "dot" | "muse") {

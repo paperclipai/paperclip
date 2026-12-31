@@ -9,14 +9,8 @@ import {
   authUsers,
   companies,
   companyMemberships,
-  companySecrets,
-  companySecretVersions,
-  grokBotDispatches,
-  grokBotRoutines,
-  dotRunnerAssignments,
-  dotRunnerOperations,
-  heartbeatRuns,
-  principalPermissionGrants,
+  companySecrets, companySecretVersions, grokBotDispatches, grokBotRoutines,
+  dotRunnerAssignments, dotRunnerOperations, heartbeatRuns, principalPermissionGrants,
   createDb,
   dotAgentBindings,
   instanceSettings,
@@ -29,7 +23,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
-import { seedSettledGrokChat } from "../__tests__/helpers/settled-grok-chat.js";
+import { checkGrokHistoryBudget, seedSettledGrokChat } from "../__tests__/helpers/settled-grok-chat.js";
 import { meterDatabaseStatements } from "../__tests__/helpers/database-statement-meter.js";
 import {
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
@@ -346,6 +340,7 @@ describeDb("MCP broker O(1) query budget and held-worker idle sleep proof (Postg
     await db.delete(authUsers);
     await db.delete(pluginCompanySettings);
     await db.delete(plugins);
+    await db.delete(heartbeatRuns);
     await db.delete(agents);
     await db.delete(companies);
     await rm(root, { recursive: true, force: true });
@@ -579,6 +574,13 @@ describeDb("MCP broker O(1) query budget and held-worker idle sleep proof (Postg
     }
   });
 
+  it("bounds Grok receipt reads per assignment and isolates missing receipts across chats", async () => {
+    const { companyId } = await seedCompanyWithActiveGrant(1, INSTANCE_ID, true);
+    const [binding] = await db.update(dotAgentBindings).set({ providerKind: "grok_bot" })
+      .where(eq(dotAgentBindings.companyId, companyId)).returning();
+    await checkGrokHistoryBudget(db, binding!);
+  });
+
   it("requires explicit Runner coverage and a quiet verified Grok routine for sleep", async () => {
     const now = Date.parse("2099-08-19T00:00:00.000Z");
     const dt = new Date(now - 1_000);
@@ -683,7 +685,7 @@ describeDb("MCP broker O(1) query budget and held-worker idle sleep proof (Postg
       await held("mcp_oauth_grants");
       await db.update(mcpOauthTokens).set({ revocationRevision: 0 });
       const { runId, assignmentId, operations } = await seedSettledGrokChat(db, companyId, agentId, bindingId, dt);
-      await db.insert(grokBotDispatches).values({ ...dispatch, assignmentId, sourceEventId: "chat", kind: "mailbox_updated" });
+      await db.insert(grokBotDispatches).values({ ...dispatch, assignmentId, sourceEventId: assignmentId, kind: "mailbox_updated" });
       await quiet();
       const mailbox = eq(grokBotDispatches.assignmentId, assignmentId);
       for (const status of ["prepared", "sending", "accepted", "unknown"] as const) {
@@ -752,7 +754,6 @@ describeDb("MCP broker O(1) query budget and held-worker idle sleep proof (Postg
       await held("grok_bot_dispatches");
     } finally {
       unregister();
-      await db.delete(heartbeatRuns);
       await db.delete(principalPermissionGrants);
       await db.delete(grokBotRoutines);
       await db.delete(companySecrets);
