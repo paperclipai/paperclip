@@ -106,7 +106,7 @@ export async function hiddenPersonalConnectionIdsForAgent(
     createdByUserId: toolConnections.createdByUserId,
   }).from(toolConnections).where(and(
     eq(toolConnections.companyId, companyId),
-    inArray(toolConnections.id, uniqueIds),
+    inUuidArray(toolConnections.id, uniqueIds),
   ));
   const personal = rows.filter(row => row.credentialPolicy === "per_user" && row.createdByUserId !== responsibleUserId);
   if (personal.length === 0) return new Set();
@@ -116,7 +116,7 @@ export async function hiddenPersonalConnectionIdsForAgent(
     eq(connectionGrants.kind, "user"),
     eq(connectionGrants.status, "active"),
     eq(connectionGrants.subjectUserId, responsibleUserId),
-    inArray(connectionGrants.connectionId, personal.map(row => row.id)),
+    inUuidArray(connectionGrants.connectionId, personal.map(row => row.id)),
   ));
   const granted = new Set(grants.map(row => row.connectionId));
   return new Set(personal.filter(row => !granted.has(row.id)).map(row => row.id));
