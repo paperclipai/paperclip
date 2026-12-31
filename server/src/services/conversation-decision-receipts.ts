@@ -1,6 +1,6 @@
 import { and, asc, desc, eq, getTableName, isNotNull, isNull, or, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
-import { loadTaskGroups, personRequestKindCondition } from "./task-groups.js";
+import { loadTaskGroups, personRequestKindCondition, taskAskedPersonCondition, taskAsksPersonCondition } from "./task-groups.js";
 import { approvals, chatCompletionDeliveries, chatTaskFollows, chatTaskHandoffs, decisions, heartbeatRuns, issueApprovals, issueComments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { isUuidLike, normalizeIssueIdentifier, type AttentionItem, type ConversationTaskHandoff, type ConversationTaskHandoffPage, type DecisionHistoryPage, type DecisionHistoryQuery } from "@paperclipai/shared";
 import { inUuidArray } from "../database-id-filter.js";
@@ -339,14 +339,27 @@ export function conversationDecisionReceiptsService(db: Db) {
         } catch { throw badRequest("Invalid chat handoff cursor"); }
       }
       const linkFields = { taskId: chatTaskHandoffs.taskId, createdAt: chatTaskHandoffs.createdAt, sourceCommentId: chatTaskHandoffs.sourceCommentId, origin: chatTaskHandoffs.origin };
-      const links = db.select(linkFields).from(chatTaskHandoffs)
+      const scopes = await taskScopes(companyId, conversation, { ...options, readable,
+        extraIssueCondition: taskAskedPersonCondition(companyId, options.userId, conversation.createdAt) });
+      const askedIds = [...new Set([...scopes.handoffIds, ...scopes.directIds])].filter(id => id !== conversationId);
+      const chatLinks = db.select(linkFields).from(chatTaskHandoffs)
         .where(and(eq(chatTaskHandoffs.companyId, companyId), eq(chatTaskHandoffs.conversationId, conversationId),
           eq(chatTaskHandoffs.agentId, conversation.conversationAgentId!)))
         .unionAll(db.select({ taskId: chatTaskFollows.taskId, createdAt: chatTaskFollows.createdAt, sourceCommentId: chatTaskFollows.sourceCommentId,
           origin: chatTaskFollows.origin }).from(chatTaskFollows)
           .where(and(eq(chatTaskFollows.companyId, companyId), eq(chatTaskFollows.conversationId, conversationId),
-            eq(chatTaskFollows.agentId, conversation.conversationAgentId!)))).as("links");
-      const rows = await db.select({ issueId: issues.id, identifier: issues.identifier, title: issues.title,
+            eq(chatTaskFollows.agentId, conversation.conversationAgentId!))));
+      const links = (askedIds.length ? chatLinks.unionAll(db.select({
+        taskId: issues.id,
+        createdAt: sql<Date>`coalesce((select max(${issueThreadInteractions.createdAt}) from ${issueThreadInteractions}
+          where ${issueThreadInteractions.companyId} = ${companyId} and ${issueThreadInteractions.issueId} = ${OUTER_ISSUE_ID}
+            and ${personRequestKindCondition()}), ${issues.createdAt})`.mapWith(issues.createdAt).as("created_at"),
+        sourceCommentId: sql<string | null>`null::uuid`.as("source_comment_id"),
+        origin: sql<"created" | "followed">`'asked'`.as("origin"),
+      }).from(issues).where(and(eq(issues.companyId, companyId), inUuidArray(issues.id, askedIds),
+        sql`not exists (select 1 from ${chatTaskHandoffs} where ${chatTaskHandoffs.taskId} = ${issues.id} and ${chatTaskHandoffs.conversationId} = ${conversationId})`,
+        sql`not exists (select 1 from ${chatTaskFollows} where ${chatTaskFollows.taskId} = ${issues.id} and ${chatTaskFollows.conversationId} = ${conversationId})`))) : chatLinks).as("links");
+      const readRows = (condition: SQL | undefined, count: number) => db.select({ issueId: issues.id, identifier: issues.identifier, title: issues.title,
         status: issues.status, assigneeAgentId: issues.assigneeAgentId, createdAt: links.createdAt, updatedAt: issues.updatedAt, sourceCommentId: links.sourceCommentId, origin: links.origin, sourceRunId: issues.originRunId,
         createdAtCursor: sql<string>`${links.createdAt}::text`,
         suggestionInteractionId: sql<string | null>`(select ${issueThreadInteractions.id} from ${issueThreadInteractions}
@@ -372,11 +385,18 @@ export function conversationDecisionReceiptsService(db: Db) {
           and ${chatCompletionDeliveries.status} = 'queued'
           order by ${chatCompletionDeliveries.statusVersion} desc limit 1)`,
       }).from(links).innerJoin(issues, and(eq(issues.id, links.taskId), eq(issues.companyId, companyId)))
-        .where(and(readable,
-          cursor ? sql`(${links.createdAt}, ${issues.id}) < (${cursor.at}::timestamptz, ${cursor.id}::uuid)` : undefined))
-        .orderBy(desc(links.createdAt), desc(issues.id)).limit(limit + 1);
+        .where(and(readable, condition))
+        .orderBy(desc(links.createdAt), desc(issues.id)).limit(count);
+      const rows = await readRows(cursor
+        ? sql`(${links.createdAt}, ${issues.id}) < (${cursor.at}::timestamptz, ${cursor.id}::uuid)` : undefined, limit + 1);
       const page = rows.slice(0, limit);
       const last = page.at(-1);
+      // A task that waits for an answer is on the first page, however long ago the chat started it.
+      if (!cursor && rows.length > limit) {
+        const listed = new Set(page.map(row => row.issueId));
+        const asking = await readRows(taskAsksPersonCondition(companyId, options.userId), PENDING_QUESTION_FAST_PATH_LIMIT);
+        page.push(...asking.filter(row => !listed.has(row.issueId)));
+      }
       const taskIds = page.map(row => row.issueId);
       const [groups, sentMessages] = await Promise.all([
         loadTaskGroups(db, { companyId, taskIds, viewerUserId: options.userId, readable }),

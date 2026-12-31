@@ -12,7 +12,11 @@ import {
 } from "@paperclipai/db";
 import { inUuidArray, sqlPositiveIntLiteral, textAsUuid } from "../database-id-filter.js";
 import { preparedStatement } from "./prepared-statements.js";
-export { buildMatchedRunsForIssuesSubquery } from "./activity-issue-runs-queries.js";
+export {
+  bindLateralHeartbeatRunColumns,
+  buildLateralHeartbeatRunsPkJoinSource,
+  buildMatchedRunsForIssuesSubquery,
+} from "./activity-issue-runs-queries.js";
 
 export async function queryActivityInputFactsForIssues(
   db: Db,
@@ -531,7 +535,9 @@ const environmentLeasesForRunsStatement = preparedStatement((db: Db) =>
     .innerJoin(environments, eq(environmentLeases.environmentId, environments.id))
     .where(
       and(
-        eq(environmentLeases.companyId, sql.placeholder("companyId")),
+        // Fence company_id so force_generic_plan probes environment_leases_heartbeat_run_idx
+        // directly rather than BitmapAnd-ing company-wide environment_leases_company_last_used_idx.
+        sql`coalesce(${environmentLeases.companyId}, ${environmentLeases.companyId}) = ${sql.placeholder("companyId")}::uuid`,
         sql`${environmentLeases.heartbeatRunId} = any(${sql.placeholder("runIds")}::uuid[])`,
       ),
     )
@@ -584,7 +590,12 @@ export async function queryActivityEnvironmentLeasesForRuns(db: Db, companyId: s
     })
     .from(environmentLeases)
     .innerJoin(environments, eq(environmentLeases.environmentId, environments.id))
-    .where(and(eq(environmentLeases.companyId, companyId), inUuidArray(environmentLeases.heartbeatRunId, runIds)))
+    .where(
+      and(
+        sql`coalesce(${environmentLeases.companyId}, ${environmentLeases.companyId}) = ${companyId}::uuid`,
+        inUuidArray(environmentLeases.heartbeatRunId, runIds),
+      ),
+    )
     .orderBy(desc(environmentLeases.lastUsedAt), desc(environmentLeases.createdAt), desc(environmentLeases.id));
 }
 

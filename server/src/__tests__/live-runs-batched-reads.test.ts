@@ -273,6 +273,21 @@ describeEmbeddedPostgres("live runs read in a bounded number of statements", () 
     expect(rec.statements.length).toBeLessThanOrEqual(14);
   });
 
+  it("names the answered question as the input of an answer run", async () => {
+    const { id } = await insertRun({ companyId: f.companyId, agentId: f.readerAgentId, issueId: f.publicIds[0]! });
+    try {
+      await ctx.db.update(heartbeatRuns).set({
+        contextSnapshot: { issueId: f.publicIds[0]!, wakeReason: "issue_commented", interactionId: "question", wakeCommentId: "request" },
+      }).where(eq(heartbeatRuns.id, id));
+      const res = await request(app(f.actors["board owner"])).get(`/api/companies/${f.companyId}/live-runs?limit=100`);
+      expect(res.status).toBe(200);
+      expect((res.body as Array<{ id: string }>).find((run) => run.id === id))
+        .toMatchObject({ contextWakeCommentId: "request", triggeringChatInputId: "question" });
+    } finally {
+      await ctx.db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, id));
+    }
+  });
+
   it("batches predecessor cleanup checks identically to single-run checks and emits Server-Timing on issue live runs", async () => {
     const taskId = f.publicIds[0]!;
     const predActiveLeaseId = randomUUID();

@@ -28,7 +28,7 @@ import {
   resetIssueChatBootstrapsForTest,
   type EarlyAgentChatBootstrapPayload,
 } from "@/lib/issue-chat-bootstrap";
-import { seedIssueChatBootstrap } from "@/lib/issueChatBootstrapCache";
+import { seedIssueChatBootstrap, type IssueChatBootstrapEntry } from "@/lib/issueChatBootstrapCache";
 import {
   persistedQueryScope,
   QUERY_CACHE_ACTIVE,
@@ -270,7 +270,7 @@ vi.mock("@/components/MarkdownBody", () => ({
   MarkdownBody: ({ children }: { children: string }) => <div>{children}</div>,
 }));
 
-function buildBootstrapEntry() {
+function buildBootstrapEntry(createdByRunId?: string) {
   return {
     ref: CHAT_ID,
     issue: CHAT_ISSUE,
@@ -282,6 +282,7 @@ function buildBootstrapEntry() {
           issueId: CHAT_ID,
           authorType: "agent",
           authorAgentId: AGENT.id,
+          createdByRunId,
           authorUserId: null,
           body: "Ready to review your release checklist.",
           presentation: null,
@@ -306,7 +307,7 @@ function buildBootstrapEntry() {
 
 function seedPersistedSnapshot(
   storage: MemoryStorage,
-  options: { includeBoardAccess?: boolean; includeHealth?: boolean; includeChat?: boolean } = {},
+  options: { includeBoardAccess?: boolean; includeHealth?: boolean; includeChat?: boolean; bootstrap?: IssueChatBootstrapEntry } = {},
 ) {
   const { includeBoardAccess = true, includeHealth = true, includeChat = true } = options;
   const seedClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -368,10 +369,11 @@ function seedPersistedSnapshot(
   if (includeChat) {
     seedClient.setQueryData(
       queryKeys.agentChats.detail(COMPANY_ID, USER_ID, AGENT.id),
-      CHAT_ISSUE,
+      options.bootstrap?.issue ?? CHAT_ISSUE,
       { updatedAt: now },
     );
-    seedIssueChatBootstrap(seedClient, buildBootstrapEntry(), {
+    if (options.bootstrap) seedClient.setQueryData(queryKeys.issues.detail(CHAT_ID), options.bootstrap.issue);
+    seedIssueChatBootstrap(seedClient, options.bootstrap ?? buildBootstrapEntry(), {
       companyId: COMPANY_ID,
       requestedAt: now,
     });
@@ -553,6 +555,63 @@ describe("AgentChat warm persisted-cache instant paint and fail-closed security"
     expect(container.querySelector('[data-testid="task-chat-composer-input"] textarea')).not.toBeNull();
     // Background revalidation shares the in-flight early agent-chat bootstrap rather than firing a duplicate GET /chats/:agentId.
     expect(mocks.getChat).not.toHaveBeenCalled();
+  });
+
+  it.each(["reply", "interruption"])("paints a saved %s without restoring Stop until fresh run presence arrives", async (source) => {
+    const storage = new MemoryStorage();
+    const run = {
+      id: "33333333-3333-4333-8333-333333333333", status: "running", invocationSource: "assignment",
+      triggerDetail: null, agentId: AGENT.id, agentName: AGENT.name, adapterType: "paperclip_runner", runtimeMode: "native" as const,
+      startedAt: "2026-08-01T10:00:00Z", createdAt: "2026-08-01T10:00:00Z", finishedAt: null,
+    };
+    const entry = buildBootstrapEntry(source === "reply" ? run.id : undefined);
+    const issue: Issue = source === "reply" ? CHAT_ISSUE : {
+      ...CHAT_ISSUE,
+      interruption: {
+        state: "working", observedRunId: run.id, observedRunStatus: run.status, sourceRunIds: [run.id],
+        intentId: null, responsibility: "system", nextRetryAt: null, canRetry: false, userAction: null,
+      },
+    };
+    mocks.getBoardAccess.mockResolvedValue({ userId: USER_ID, isInstanceAdmin: false, companyIds: [COMPANY_ID] });
+    mocks.apiGet.mockImplementation((path: string) => {
+      if (path.includes("/events?")) {
+        const runId = path.split("/")[2];
+        return Promise.resolve([{
+          id: "event-1", runId, companyId: COMPANY_ID, seq: 1, eventType: "item.completed", createdAt: run.startedAt,
+          payload: { prpEvent: {
+            schema: "paperclip.prp.event.v1", schemaVersion: 1, eventType: "item.completed", runId,
+            emittedAt: run.startedAt, itemId: "item-1", payload: { kind: "agentMessage", text: "Ready to review your release checklist." },
+          } },
+        }]);
+      }
+      return new Promise(() => {});
+    });
+    const history = { ...run, runId: run.id, usageJson: null, resultJson: null };
+    seedPersistedSnapshot(storage, {
+      bootstrap: { ...entry, issue, activeRun: run, liveRuns: [run], recentRuns: [history] },
+    });
+    cacheHandle = startPersistedQueryCache(client, { storage, buildId: BUILD_ID, eventTarget: null });
+    let resolveEarly!: (payload: EarlyAgentChatBootstrapPayload) => void;
+    (window as unknown as Record<string, unknown>)[EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL] = {
+      prefix: "ACME", agentRef: "builder", startedAt: Date.now(),
+      promise: new Promise<EarlyAgentChatBootstrapPayload>((resolve) => { resolveEarly = resolve; }),
+    };
+    adoptHardLoadChatBootstrap(client);
+    await renderApp(root, client);
+    await flushFrames(9);
+    const stop = () => container.querySelector('[data-testid="task-chat-composer-stop"]');
+    expect(container.textContent).toContain("Ready to review your release checklist.");
+    expect(stop()).toBeNull();
+    expect(container.textContent).not.toContain("Working");
+
+    const next = { ...run, id: "44444444-4444-4444-8444-444444444444" };
+    await act(async () => resolveEarly({
+      companyId: COMPANY_ID, userId: USER_ID, agentRef: "builder", agent: AGENT, chat: CHAT_ISSUE,
+      bootstrap: { ...entry, activeRun: next, liveRuns: [next], recentRuns: [{ ...history, status: "succeeded" }] },
+    }));
+    await flushFrames(6);
+    expect(stop()).not.toBeNull();
+    expect(client.getQueryData(queryKeys.issues.liveRuns(CHAT_ID))).toEqual([next]);
   });
 
   it("also paints immediately on warm reload when board-access was not yet cached, while health, session, board-access, and early bootstrap remain pending", async () => {

@@ -7,6 +7,7 @@ import { ApiError } from "@/api/client";
 import { describeError } from "@/api/errors";
 import { issuesApi } from "@/api/issues";
 import { DocumentDiffModal } from "@/components/DocumentDiffModal";
+import { DocumentModePicker } from "@/components/DocumentModePicker";
 import {
   DocumentHistoricalPreviewBanner,
   DocumentRevisionPicker,
@@ -14,6 +15,7 @@ import {
 } from "@/components/DocumentRevisionControls";
 import { DocumentAnnotationsCountChip, IssueDocumentAnnotations } from "@/components/IssueDocumentAnnotations";
 import { DocumentMarkdownBody } from "@/components/DocumentMarkdownBody";
+import { LazyMarkdownEditor, loadMarkdownEditor } from "@/components/LazyMarkdownEditor";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
 import { TaskPanelPeekContext } from "@/context/TaskPanelPeekContext";
@@ -22,6 +24,8 @@ import { documentDisplayTitle } from "@/lib/issue-artifacts";
 import { createIssueDetailPath } from "@/lib/issueDetailBreadcrumb";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link, useLocation } from "@/lib/router";
+import { uiStyle } from "@/lib/ui-refresh";
+import { useDocumentTabEditor } from "./useDocumentTabEditor";
 
 type HeadingNode = { type: string; value?: string; children?: HeadingNode[] };
 
@@ -254,6 +258,17 @@ export function TaskDocumentPanel({
   }, [currentDoc, revisionState, selectedHistoricalRevision]);
 
   const isHistoricalPreview = Boolean(selectedHistoricalRevision);
+  const editor = useDocumentTabEditor({
+    companyId,
+    issueId,
+    documentKey,
+    documentIssueId,
+    revisionId,
+    revisionNumber,
+    currentDoc,
+    isHistoricalPreview,
+  });
+
   const effectiveRevisionId = selectedHistoricalRevision?.id
     ?? (selection.mode === "initial" && revisionId && pinnedRevisionQuery.data ? pinnedRevisionQuery.data.id : undefined);
   const title = displayedDocument ? documentDisplayTitle(displayedDocument) : "";
@@ -355,12 +370,28 @@ export function TaskDocumentPanel({
 
   const displayedRevisionNumber = displayedDocument.latestRevisionNumber ?? 1;
   const canRestore = (!documentIssueId || documentIssueId === currentIssueId) && !currentDoc.lockedAt;
+  const canEdit = !isHistoricalPreview && !currentDoc.lockedAt;
+  const editDisabledReason = isHistoricalPreview
+    ? "Return to latest revision to edit"
+    : currentDoc.lockedAt
+      ? "Document is locked"
+      : null;
 
   return (
-    <article className="space-y-4">
+    <article
+      ref={editor.articleRef}
+      className="space-y-4"
+      data-document-mode={editor.mode}
+      onKeyDown={(event) => {
+        if (editor.mode === "editing" && (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
+          event.preventDefault();
+          void editor.saveDraft();
+        }
+      }}
+    >
       <header className="space-y-1">
         {!hasMatchingHeading ? <h2 className="text-lg font-semibold">{title}</h2> : null}
-        <div className="flex flex-wrap items-center gap-1 text-xs text-muted-foreground">
+        <div className="flex min-h-6 flex-wrap items-center gap-1 text-xs text-muted-foreground">
           <DocumentRevisionPicker
             currentDocument={currentDoc}
             revisions={revisionsQuery.data ?? []}
@@ -377,7 +408,9 @@ export function TaskDocumentPanel({
               if (isCurrentRevision) {
                 setSelection({ mode: "latest" });
               } else {
-                setSelection({ mode: "revision", revisionId: revision.id });
+                void editor.exitEditingMode(() => {
+                  setSelection({ mode: "revision", revisionId: revision.id });
+                });
               }
             }}
             onOpenDiff={() => setDiffModalOpen(true)}
@@ -396,8 +429,104 @@ export function TaskDocumentPanel({
           ) : revisionId && selection.mode === "initial" ? (
             <span>· Earlier revision</span>
           ) : null}
+          <div className="ml-auto flex items-center gap-1.5">
+            {editor.mode === "editing" ? (
+              editor.saveStatus === "saving" ? (
+                <span data-testid="document-save-status" className="text-xs text-muted-foreground">
+                  Saving…
+                </span>
+              ) : editor.conflictDoc ? (
+                <span
+                  data-testid="document-save-status"
+                  className={uiStyle("text-xs text-amber-700 dark:text-amber-300", "text-xs text-warning")}
+                >
+                  Conflict
+                </span>
+              ) : editor.isDirty ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  data-testid="document-save-button"
+                  className="h-6 px-2 py-0 text-xs"
+                  onClick={() => void editor.saveDraft()}
+                >
+                  Save
+                </Button>
+              ) : editor.saveStatus === "saved" ? (
+                <span data-testid="document-save-status" className="text-xs text-muted-foreground">
+                  Saved
+                </span>
+              ) : null
+            ) : null}
+            <DocumentModePicker
+              mode={editor.mode}
+              onModeChange={(nextMode) => void editor.handleModeChange(nextMode)}
+              canEdit={canEdit}
+              editDisabledReason={editDisabledReason}
+              disabled={editor.isSaving}
+              onPreloadEditor={() => void loadMarkdownEditor()}
+            />
+          </div>
         </div>
       </header>
+      {editor.conflictDoc && editor.mode === "editing" ? (
+        <div
+          data-testid="document-edit-conflict-banner"
+          className={`rounded-md border px-3 py-3 ${uiStyle(
+            "border-amber-500/30 bg-amber-500/5",
+            "border-warning/30 bg-warning-surface",
+          )}`}
+        >
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+            <div className="space-y-0.5">
+              <p className={uiStyle("text-sm font-medium text-amber-800 dark:text-amber-200", "text-sm font-medium text-warning")}>
+                Document changed elsewhere
+              </p>
+              <p className="text-xs text-muted-foreground">
+                {`Revision ${editor.conflictDoc.latestRevisionNumber} was saved while you were editing. Autosave is paused.`}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={editor.reloadLatestFromConflict}
+              >
+                Reload latest
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                disabled={editor.isSaving}
+                onClick={() => void editor.saveDraft({ overrideBaseRevisionId: editor.conflictDoc?.latestRevisionId })}
+              >
+                {editor.isSaving ? "Saving…" : "Overwrite"}
+              </Button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+      {editor.saveError && editor.mode === "editing" ? (
+        <div
+          data-testid="document-edit-error-banner"
+          role="alert"
+          className="flex items-center justify-between gap-2 rounded-md border border-destructive/30 bg-danger-surface px-3 py-2 text-xs text-destructive"
+        >
+          <span>{editor.saveError}</span>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="h-6 px-2 text-xs"
+            disabled={editor.isSaving}
+            onClick={() => void editor.saveDraft()}
+          >
+            Retry
+          </Button>
+        </div>
+      ) : null}
       {isHistoricalPreview && selectedHistoricalRevision ? (
         <DocumentHistoricalPreviewBanner
           revisionNumber={selectedHistoricalRevision.revisionNumber}
@@ -419,33 +548,63 @@ export function TaskDocumentPanel({
           restoreError={restoreError}
         />
       ) : null}
-      {displayedDocument.body.trim() ? (
-        <IssueDocumentAnnotations
-          issueId={issueId}
-          doc={displayedDocument}
-          bodyMarkdown={displayedDocument.body}
-          draftDirty={false}
-          draftConflicted={false}
-          historicalPreview={isHistoricalPreview}
-          locationHash={locationHashOverride ?? (isolateUrl ? "" : location.hash)}
-          annotationLinkPathname={annotationLinkPathname}
-          panelOpen={annotationPanelOpen}
-          onPanelOpenChange={setAnnotationPanelOpen}
-          panelPlacement="popover"
-        >
-          <DocumentMarkdownBody
-            documentKey={displayedDocument.key}
-            revisionId={effectiveRevisionId}
-            documentIssueId={documentIssueId}
-            currentIssueId={currentIssueId}
-            isolateUrl={isolateUrl}
+      <div
+        ref={editor.bodyContainerRef}
+        style={editor.preservedBodyMinHeight ? { minHeight: editor.preservedBodyMinHeight } : undefined}
+      >
+        {editor.mode === "editing" && !isHistoricalPreview ? (
+          <IssueDocumentAnnotations
+            issueId={issueId}
+            doc={displayedDocument}
+            bodyMarkdown={editor.draftBody}
+            draftDirty={editor.isDirty || editor.saveStatus === "saving"}
+            draftConflicted={Boolean(editor.conflictDoc)}
+            historicalPreview={false}
+            locationHash={locationHashOverride ?? (isolateUrl ? "" : location.hash)}
+            annotationLinkPathname={annotationLinkPathname}
+            panelOpen={annotationPanelOpen}
+            onPanelOpenChange={setAnnotationPanelOpen}
+            panelPlacement="popover"
           >
-            {displayedDocument.body}
-          </DocumentMarkdownBody>
-        </IssueDocumentAnnotations>
-      ) : (
-        <p className="text-sm text-muted-foreground">Document is empty.</p>
-      )}
+            <LazyMarkdownEditor
+              value={editor.draftBody}
+              onChange={editor.updateDraftBody}
+              ariaLabel={`Edit ${title}`}
+              placeholder="Write document markdown…"
+              bordered={false}
+              className="paperclip-document-editor bg-transparent"
+              contentClassName="paperclip-document-editor-content"
+              onSubmit={() => void editor.saveDraft()}
+            />
+          </IssueDocumentAnnotations>
+        ) : displayedDocument.body.trim() ? (
+          <IssueDocumentAnnotations
+            issueId={issueId}
+            doc={displayedDocument}
+            bodyMarkdown={displayedDocument.body}
+            draftDirty={false}
+            draftConflicted={false}
+            historicalPreview={isHistoricalPreview}
+            locationHash={locationHashOverride ?? (isolateUrl ? "" : location.hash)}
+            annotationLinkPathname={annotationLinkPathname}
+            panelOpen={annotationPanelOpen}
+            onPanelOpenChange={setAnnotationPanelOpen}
+            panelPlacement="popover"
+          >
+            <DocumentMarkdownBody
+              documentKey={displayedDocument.key}
+              revisionId={effectiveRevisionId}
+              documentIssueId={documentIssueId}
+              currentIssueId={currentIssueId}
+              isolateUrl={isolateUrl}
+            >
+              {displayedDocument.body}
+            </DocumentMarkdownBody>
+          </IssueDocumentAnnotations>
+        ) : (
+          <p className="text-sm text-muted-foreground">Document is empty.</p>
+        )}
+      </div>
       <DocumentDiffModal
         issueId={issueId}
         documentKey={currentDoc.key}

@@ -10,7 +10,7 @@ import { queryKeys } from "@/lib/queryKeys";
 import { Link } from "@/lib/router";
 import { formatDateTime } from "@/lib/utils";
 import { AgentSetupPrompt } from "./AgentSetupPrompt";
-import { MuseConnectionChecks } from "./new-agent/ExternalAgentInviteContent";
+import { MuseConnectionChecks, MuseSetupScope } from "./new-agent/ExternalAgentInviteContent";
 import { Input } from "./ui/input";
 import { Button } from "./ui/button";
 
@@ -78,7 +78,10 @@ export function MuseConnectionDetails({ connection, agentId, pairing, busy, erro
           ["Usage and cost", "Unavailable"],
         ].map(([label, value]) => <div key={label} className="flex flex-wrap items-baseline justify-between gap-2"><dt className="text-muted-foreground">{label}</dt><dd className="font-mono">{value}</dd></div>)}
       </dl>
-      <p className="text-xs text-muted-foreground">Public receiver checks are unverified and may appear up to {Math.ceil(b.contactPersistenceLagMs / 1000)} seconds late. If an assignment is still waiting, the person who connected Muse can check its main chat for a request or safety notice.</p>
+      <p className="text-xs text-muted-foreground">
+        Public receiver checks are unverified and may appear up to {Math.ceil(b.contactPersistenceLagMs / 1000)} seconds late.
+        {state.ready && !offline && b.liveAssignments > 0 && " If a task shows an open offer, the person who connected Muse can check its main chat for a request or safety notice."}
+      </p>
       {b.status === "revoked" && <p role="status" className="text-sm text-muted-foreground">Disconnected. Paperclip credentials and execution authority were revoked.</p>}
       {(b.cleanup.pending || b.status === "revoked") && <div className="space-y-2 text-sm text-muted-foreground">
         {"detectorRemovalRequested" in b.cleanup && b.cleanup.detectorRemovalRequested === true && !b.cleanup.detectorRemoved && <p>Detector removal requested; completion is not confirmed.</p>}
@@ -93,7 +96,7 @@ export function MuseConnectionDetails({ connection, agentId, pairing, busy, erro
         <p>Detector removal, worker stopping, and sandbox cleanup are separate. Paperclip cannot verify every private Muse tool or stop all personal Muse conversations.</p>
       </div>}
       {b.stop.status !== "none" && <div className="space-y-3 text-sm">
-        <p className="text-muted-foreground">{b.stop.status === "operator_attested" ? "You attested that this assignment’s Muse worker stopped."
+        <p className="text-muted-foreground">{b.stop.status === "operator_attested" ? "An operator attested that this assignment’s Muse worker stopped."
           : b.stop.status === "worker_reported" ? "Muse reported that this assignment’s worker stopped."
           : "Paperclip fenced this assignment’s authority. Its external stop cannot be confirmed."}</p>
         {b.stop.boundary && <dl className="space-y-2 text-xs">
@@ -158,8 +161,9 @@ export function MuseConnectionDetails({ connection, agentId, pairing, busy, erro
       </div>
     </section>}
     {pairing && !b?.paired && <div className="space-y-2">
-      <AgentSetupPrompt key={pairing.bindingId + pairing.revision} prompt={pairing.setupInstruction} label="Copy setup prompt" title="Connect your Muse" agent={{ name: "Muse", icon: <Bot className="size-5" /> }} description="Paste into your current Muse conversation. Complete Connect Paperclip if Muse asks, then approve the Paperclip hostname." />
-      <p className="text-xs text-muted-foreground">One-use setup expires {formatDateTime(pairing.expiresAt)}. Muse keeps the connection credential in its secure vault. Hostname permission applies to future requests to this Paperclip hostname.</p>
+      <p className="text-sm leading-relaxed text-muted-foreground"><MuseSetupScope /></p>
+      <AgentSetupPrompt key={pairing.bindingId + pairing.revision} prompt={pairing.setupInstruction} label="Copy setup prompt" title="Connect your Muse" agent={{ name: "Muse", icon: <Bot className="size-5" /> }} description="Paste into your current Muse conversation. Choose Connect Paperclip if Muse asks." />
+      <p className="text-xs text-muted-foreground">One-use setup expires {formatDateTime(pairing.expiresAt)}.</p>
     </div>}
     <div className="flex flex-wrap items-center gap-2">
       {live && <Button type="button" variant="outline" disabled={!configure || b.credentialState !== "active" || !b.paired || !b.receiverDetected || busy || testing} onClick={onTest}>{testing ? "Testing background reply…" : "Test background reply"}</Button>}

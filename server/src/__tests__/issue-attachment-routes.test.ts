@@ -488,23 +488,71 @@ describe("issue attachment routes", () => {
     });
   });
 
-  it("rejects disallowed upload content types with 422", async () => {
+  it("accepts text/vtt and arbitrary file types by default", async () => {
     const storage = createStorageService();
     mockIssueService.getById.mockResolvedValue({
       id: "11111111-1111-4111-8111-111111111111",
       companyId: "company-1",
       identifier: "PAP-1",
     });
+    mockIssueService.createAttachment.mockResolvedValue(makeAttachment("text/vtt", "transcript.vtt"));
 
     const app = await createApp(storage);
-    const res = await request(app)
+    const vttRes = await request(app)
+      .post("/api/companies/company-1/issues/11111111-1111-4111-8111-111111111111/attachments")
+      .attach("file", Buffer.from("WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nHello\n"), {
+        filename: "transcript.vtt",
+        contentType: "text/vtt",
+      });
+
+    expect(vttRes.status).toBe(201);
+    expect(storage.__calls.putFile).toMatchObject({
+      contentType: "text/vtt",
+      originalFilename: "transcript.vtt",
+    });
+
+    mockIssueService.createAttachment.mockResolvedValue(makeAttachment("application/x-msdownload", "payload.exe"));
+    const arbitraryRes = await request(app)
       .post("/api/companies/company-1/issues/11111111-1111-4111-8111-111111111111/attachments")
       .attach("file", Buffer.from("exe"), { filename: "payload.exe", contentType: "application/x-msdownload" });
 
-    expect(res.status).toBe(422);
-    expect(res.body.error).toContain("Unsupported file type: application/x-msdownload");
-    expect(storage.__calls.putFile).toBeUndefined();
-    expect(mockIssueService.createAttachment).not.toHaveBeenCalled();
+    expect(arbitraryRes.status).toBe(201);
+    expect(storage.__calls.putFile).toMatchObject({
+      contentType: "application/x-msdownload",
+      originalFilename: "payload.exe",
+    });
+  });
+
+  it("still rejects disallowed upload content types when PAPERCLIP_ALLOWED_ATTACHMENT_TYPES is explicitly configured", async () => {
+    const previous = process.env.PAPERCLIP_ALLOWED_ATTACHMENT_TYPES;
+    process.env.PAPERCLIP_ALLOWED_ATTACHMENT_TYPES = "image/png";
+    try {
+      vi.resetModules();
+      registerRouteMocks();
+      const storage = createStorageService();
+      mockIssueService.getById.mockResolvedValue({
+        id: "11111111-1111-4111-8111-111111111111",
+        companyId: "company-1",
+        identifier: "PAP-1",
+      });
+
+      const app = await createApp(storage);
+      const res = await request(app)
+        .post("/api/companies/company-1/issues/11111111-1111-4111-8111-111111111111/attachments")
+        .attach("file", Buffer.from("exe"), { filename: "payload.exe", contentType: "application/x-msdownload" });
+
+      expect(res.status).toBe(422);
+      expect(res.body.error).toContain("Unsupported file type: application/x-msdownload");
+      expect(storage.__calls.putFile).toBeUndefined();
+      expect(mockIssueService.createAttachment).not.toHaveBeenCalled();
+    } finally {
+      if (previous === undefined) {
+        delete process.env.PAPERCLIP_ALLOWED_ATTACHMENT_TYPES;
+      } else {
+        process.env.PAPERCLIP_ALLOWED_ATTACHMENT_TYPES = previous;
+      }
+      vi.resetModules();
+    }
   });
 
   it("sanitizes valid SVG uploads and rejects malformed or script-only SVGs with 422", async () => {
@@ -606,23 +654,36 @@ describe("issue attachment routes", () => {
     );
   });
 
-  it("rejects generic binary uploads when the filename is not an allowed document or media type", async () => {
+  it("accepts generic binary uploads and infers text/vtt for .vtt uploads", async () => {
     const storage = createStorageService();
     mockIssueService.getById.mockResolvedValue({
       id: "11111111-1111-4111-8111-111111111111",
       companyId: "company-1",
       identifier: "PAP-1",
     });
+    mockIssueService.createAttachment.mockResolvedValue(makeAttachment("application/octet-stream", "payload.bin"));
 
     const app = await createApp(storage);
-    const res = await request(app)
+    const binRes = await request(app)
       .post("/api/companies/company-1/issues/11111111-1111-4111-8111-111111111111/attachments")
       .attach("file", Buffer.from("bin"), { filename: "payload.bin", contentType: "application/octet-stream" });
 
-    expect(res.status).toBe(422);
-    expect(res.body.error).toContain("Unsupported file type: application/octet-stream");
-    expect(storage.__calls.putFile).toBeUndefined();
-    expect(mockIssueService.createAttachment).not.toHaveBeenCalled();
+    expect(binRes.status).toBe(201);
+    expect(storage.__calls.putFile).toMatchObject({
+      contentType: "application/octet-stream",
+      originalFilename: "payload.bin",
+    });
+
+    mockIssueService.createAttachment.mockResolvedValue(makeAttachment("text/vtt", "captions.vtt"));
+    const vttRes = await request(app)
+      .post("/api/companies/company-1/issues/11111111-1111-4111-8111-111111111111/attachments")
+      .attach("file", Buffer.from("WEBVTT\n"), { filename: "captions.vtt", contentType: "application/octet-stream" });
+
+    expect(vttRes.status).toBe(201);
+    expect(storage.__calls.putFile).toMatchObject({
+      contentType: "text/vtt",
+      originalFilename: "captions.vtt",
+    });
   });
 
   it("allows issue attachments larger than 10 MB under the default 1 GB limit and streams them from disk", async () => {
@@ -688,32 +749,31 @@ describe("issue attachment routes", () => {
     }
   });
 
-  it("serves html and svg attachments as downloads with nosniff and sandbox CSP", async () => {
-    const storage = createStorageService();
-    mockIssueService.getAttachmentById.mockResolvedValue(makeAttachment("text/html", "report.html"));
+  it.each([
+    { contentType: "text/html", filename: "report.html" },
+    { contentType: "image/svg+xml", filename: "icon.svg" },
+    { contentType: "application/javascript", filename: "script.js" },
+    { contentType: "application/xhtml+xml", filename: "page.xhtml" },
+    { contentType: "text/xml", filename: "feed.xml" },
+    { contentType: "text/vtt", filename: "captions.vtt" },
+  ])(
+    "serves $contentType attachments as downloads with nosniff and sandbox CSP",
+    async ({ contentType, filename }) => {
+      const storage = createStorageService();
+      mockIssueService.getAttachmentById.mockResolvedValue(makeAttachment(contentType, filename));
 
-    const app = await createApp(storage);
-    const res = await request(app)
-      .get("/api/attachments/attachment-1/content")
-      .buffer(true)
-      .parse(parseBinaryResponse);
+      const app = await createApp(storage);
+      const res = await request(app)
+        .get("/api/attachments/attachment-1/content")
+        .buffer(true)
+        .parse(parseBinaryResponse);
 
-    expect(res.status).toBe(200);
-    expect(res.headers["content-disposition"]).toBe('attachment; filename="report.html"');
-    expect(res.headers["x-content-type-options"]).toBe("nosniff");
-    expect(res.headers["content-security-policy"]).toBe("sandbox; default-src 'none'");
-
-    mockIssueService.getAttachmentById.mockResolvedValue(makeAttachment("image/svg+xml", "icon.svg"));
-    const svgRes = await request(app)
-      .get("/api/attachments/attachment-1/content")
-      .buffer(true)
-      .parse(parseBinaryResponse);
-
-    expect(svgRes.status).toBe(200);
-    expect(svgRes.headers["content-disposition"]).toBe('attachment; filename="icon.svg"');
-    expect(svgRes.headers["x-content-type-options"]).toBe("nosniff");
-    expect(svgRes.headers["content-security-policy"]).toBe("sandbox; default-src 'none'");
-  });
+      expect(res.status).toBe(200);
+      expect(res.headers["content-disposition"]).toBe(`attachment; filename="${filename}"`);
+      expect(res.headers["x-content-type-options"]).toBe("nosniff");
+      expect(res.headers["content-security-policy"]).toBe("sandbox; default-src 'none'");
+    },
+  );
 
   it("serves arbitrary binary attachments as downloads with nosniff", async () => {
     const storage = createStorageService();

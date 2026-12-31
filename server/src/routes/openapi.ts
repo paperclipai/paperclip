@@ -1,4 +1,4 @@
-import { createAgentSetupProgressSchema, createComputerFileUploadSessionSchema, setAgentSetupChecklistSchema, submitAgentSetupGitHubAppSchema, submitAgentSetupOAuthClientSchema, updateAgentSetupItemSchema, finishAgentSetupSchema } from "@paperclipai/shared";
+import { createAgentSetupProgressSchema, createComputerFileUploadSessionSchema, setAgentSetupChecklistSchema, submitAgentSetupDiscordBotSchema, submitAgentSetupGitHubAppSchema, submitAgentSetupOAuthClientSchema, updateAgentSetupItemSchema, finishAgentSetupSchema } from "@paperclipai/shared";
 import {
   agentIdentityPolicySchema,
   BatchCreateIssuesSchema,
@@ -1469,6 +1469,7 @@ const AGENT_SETUP_TOKEN_OPERATIONS = new Set([
   "POST /api/agent-setup-progress/{id}/finish",
   "POST /api/agent-setup-progress/{id}/oauth-client",
   "POST /api/agent-setup-progress/{id}/github-app",
+  "POST /api/agent-setup-progress/{id}/discord-bot",
 ]);
 
 const PUBLIC_OPERATIONS = new Set([
@@ -1550,6 +1551,8 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "GET /api/agent-setup-progress/{id}",
   "GET /api/agent-setup-progress/{id}/oauth-client",
   "GET /api/agent-setup-progress/{id}/github-app",
+  "GET /api/agent-setup-progress/{id}/discord-bot",
+  "DELETE /api/agent-setup-progress/{id}/discord-bot",
   "POST /api/companies/{companyId}/chats/{agentRef}/onboarding",
   "POST /api/companies/{companyId}/chats/{agentRef}/onboarding/greeting",
   "PATCH /api/agents/{id}/permission-grants",
@@ -5195,7 +5198,13 @@ registry.registerPath({
   path: "/api/issues/{id}",
   tags: ["issues"],
   summary: "Get an issue",
-  request: { params: z.object({ id: z.string() }), query: z.object({ view: z.literal("core").optional().describe("Task fields with saved document and work-product cards, without recovery or related-task enrichment and without provider refresh.") }) },
+  request: {
+    params: z.object({ id: z.string() }),
+    query: z.object({
+      view: z.literal("core").optional().describe("Task fields with saved document and work-product cards, without recovery or related-task enrichment and without provider refresh."),
+      includeCommentCount: z.enum(["true", "false"]).optional().describe("Set to true to include commentCount, the total number of posted task comments excluding deleted comments."),
+    }),
+  },
   responses: { 200: r.ok(), 401: r.unauthorized, 404: r.notFound },
 });
 
@@ -10889,6 +10898,8 @@ const agentSetupProgressDoc = z.object({
   id: z.string().uuid(), companyId: z.string().uuid(), purpose: z.string(), subjectId: z.string().nullable(),
   status: z.enum(["waiting", "in_progress", "done", "failed"]), items: z.array(agentSetupItem), summary: z.string().nullable(),
   hasOAuthClient: z.boolean().optional(),
+  hasGitHubApp: z.boolean().optional(),
+  hasDiscordBot: z.boolean().optional(),
   expiresAt: z.string().datetime(), createdAt: z.string().datetime(), updatedAt: z.string().datetime(),
 }).strict();
 const agentSetupProgressId = z.object({ id: z.string().uuid() });
@@ -10904,7 +10915,18 @@ registry.registerPath({
   description: "Users only. For aws_connection, subjectId must be a connection of this company that the caller may configure. Creates an empty checklist and returns it with a bearer token (shown once; only its hash is kept) and the URLs the agent uses to set the checklist, update items and finish. The token works for six hours and can only write to this checklist.",
   request: { params: z.object({ companyId: z.string().uuid() }), body: { content: { "application/json": { schema: createAgentSetupProgressSchema } } } },
   responses: {
-    201: r.ok(z.object({ progress: agentSetupProgressDoc, token: z.string(), urls: z.object({ checklist: z.string().url(), item: z.string(), finish: z.string().url(), oauthClient: z.string().url().optional() }).strict() }).strict()),
+    201: r.ok(z.object({
+      progress: agentSetupProgressDoc,
+      token: z.string(),
+      urls: z.object({
+        checklist: z.string().url(),
+        item: z.string(),
+        finish: z.string().url(),
+        oauthClient: z.string().url().optional(),
+        githubApp: z.string().url().optional(),
+        discordBot: z.string().url().optional(),
+      }).strict(),
+    }).strict()),
     400: r.badRequest, 401: r.unauthorized, 403: r.forbidden,
   },
 });
@@ -10975,6 +10997,36 @@ registry.registerPath({
   request: { params: agentSetupProgressId },
   responses: {
     200: r.ok(z.object({ appId: z.string(), installationId: z.string().nullable(), privateKey: z.string() }).strict()),
+    401: r.unauthorized, 403: r.forbidden, 404: r.notFound,
+  },
+});
+
+registry.registerPath({
+  method: "post", path: "/api/agent-setup-progress/{id}/discord-bot", tags: ["agent-setup-progress"],
+  summary: "Submit Discord bot credentials from the setup agent",
+  description: "Called by the person's own agent with Authorization: Bearer <token> for discord_bot_connection setups. Encrypts and stores the Application ID, Server ID, and Bot Token without exposing bot tokens in progress responses.",
+  request: { params: agentSetupProgressId, body: { content: { "application/json": { schema: submitAgentSetupDiscordBotSchema } } } },
+  responses: { 200: r.ok(agentSetupProgressDoc), ...agentSetupAgentErrors },
+});
+
+registry.registerPath({
+  method: "get", path: "/api/agent-setup-progress/{id}/discord-bot", tags: ["agent-setup-progress"],
+  summary: "Read submitted Discord bot credentials for a setup checklist",
+  description: "Users only, for the person who started the discord_bot_connection setup; anyone else gets 404. Returns the decrypted Application ID, Server ID, and Bot Token with Cache-Control: no-store.",
+  request: { params: agentSetupProgressId },
+  responses: {
+    200: r.ok(z.object({ applicationId: z.string(), guildId: z.string(), botToken: z.string() }).strict()),
+    401: r.unauthorized, 403: r.forbidden, 404: r.notFound,
+  },
+});
+
+registry.registerPath({
+  method: "delete", path: "/api/agent-setup-progress/{id}/discord-bot", tags: ["agent-setup-progress"],
+  summary: "Clear consumed Discord bot credentials from a setup checklist",
+  description: "Users only, for the person who started the discord_bot_connection setup; anyone else gets 404. Deletes the temporary encrypted Discord bot credentials once the connection has saved them.",
+  request: { params: agentSetupProgressId },
+  responses: {
+    200: r.ok(z.object({ ok: z.boolean() }).strict()),
     401: r.unauthorized, 403: r.forbidden, 404: r.notFound,
   },
 });
@@ -15320,10 +15372,13 @@ const dotInvitationResponseSchema = z.object({
   agent: z.object({ id: z.string().uuid(), name: z.string(), status: z.string() }),
   approvalId: z.string().uuid().nullable(),
   binding: z.object({
-    id: z.string().uuid(), status: z.string(), connected: z.boolean(),
+    id: z.string().uuid(), generation: z.number().int().positive().optional(), status: z.string(), connected: z.boolean(),
     subscriptionVerified: z.boolean(), subscriptionExpired: z.boolean().optional(), hasPendingChallenge: z.boolean(),
     subscriptionExpiresInMs: z.number().int().positive().nullable().optional(),
     assignment: z.object({ status: z.string(), attentionRequired: z.boolean() }).nullable().optional(),
+    chatOperatorId: z.string().optional(),
+    pickupOffer: z.object({ assignmentId: z.string().uuid(), runId: z.string().uuid(),
+      operatorId: z.string(), expiresInMs: z.number().int().positive() }).optional(),
     pairingExpiresAt: z.string().datetime().nullable(), challengeExpiresAt: z.string().datetime().nullable(),
   }).nullable(),
 });

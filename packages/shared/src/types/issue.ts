@@ -964,6 +964,8 @@ export type IssueSummary = Pick<
 };
 
 export interface Issue {
+  /** Number of posted, non-deleted comments when includeCommentCount=true is requested. */
+  commentCount?: number;
   /** Read-only status for task presentation; never use it for execution admission. */
   displayStatus?: IssueDisplayStatus;
   /** Collection projections omit task bodies and cannot seed the detail cache. */
@@ -1384,6 +1386,7 @@ export interface MinichatPageContextPayload {
 
 export interface IssueCommentMetadata {
   version: 1;
+  duetReset?: { bindingId: string; generation: number; operatorId: string };
   onboardingWelcomeAgentId?: string;
   /** Informational UI navigation context attached from Minichat; untrusted, never grants authority. */
   pageContext?: MinichatPageContextPayload;
@@ -1495,7 +1498,8 @@ export interface ConversationTaskHandoff {
   reportCommentIds?: string[];
   checkInCommentIds?: string[];
   reportingRunId?: string | null;
-  origin?: "created" | "followed";
+  /** "asked": this chat did not start the task or send it work, but the task asked the person something here. */
+  origin?: "created" | "followed" | "asked";
   sentMessages?: { commentId: string; runId: string }[];
   sourceCommentId?: string | null;
   group?: TaskGroup;

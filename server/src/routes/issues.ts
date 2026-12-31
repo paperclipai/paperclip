@@ -92,6 +92,7 @@ import { setIssueTitleSchema } from "@paperclipai/shared";
 import { resolveConfirmationFromComment } from "../services/confirmation-comment-resolution.js";
 import { createIssueReadTiming } from "../services/issue-read-timing.js";
 import {
+  createIssueCountTiming,
   createIssueListTiming,
   createIssueSummariesTiming,
   type IssueListHandoffSubphase,
@@ -556,6 +557,7 @@ import {
 } from "../services/trust-preset-resolver.js";
 import { externalObjectService } from "../services/external-objects.js";
 import { getExternalChannelBindingSummary } from "../services/chat-channel-binding.js";
+import { duetResetMetadata } from "../modules/external-agents/index.js";
 import { deliverAgentUnblockNotification } from "../services/routable-blocked.js";
 import {
   assertIssueReviewVerdictActorAllowed,
@@ -10502,8 +10504,18 @@ export function issueRoutes(
       return;
     }
 
+    const countTiming = createIssueCountTiming({
+      hasSearch: Boolean((req.query.q as string | undefined)?.trim()),
+    });
+    const [readCondition, canReadCompanyScope] = await countTiming.time("access", () =>
+      Promise.all([
+        issueReadSqlCondition(db, req.actor),
+        actorCanReadCompanyScope(req, companyId),
+      ]),
+    );
+
     const blockedCountFilters = {
-      readCondition: await issueReadSqlCondition(db, req.actor),
+      readCondition,
       attention: "blocked",
       status: req.query.status as string | string[] | undefined,
       displayStatus: req.query.displayStatus as string | string[] | undefined,
@@ -10536,26 +10548,33 @@ export function issueRoutes(
       q: req.query.q as string | undefined,
     } as const;
 
-    if (!(await actorCanReadCompanyScope(req, companyId))) {
+    if (!canReadCompanyScope) {
       const trustResolution =
         req.actor.type === "agent"
-          ? await resolveAgentTrustForIssue(
-              {
-                agentId: req.actor.agentId,
-                runId: req.actor.runId,
-              },
-              companyId,
-              null,
+          ? await countTiming.time("access", () =>
+              resolveAgentTrustForIssue(
+                {
+                  agentId: req.actor.agentId,
+                  runId: req.actor.runId,
+                },
+                companyId,
+                null,
+              ),
             )
           : null;
       if (trustResolution?.kind === "denied") {
         throw forbidden(trustResolution.detail);
       }
       if (trustResolution?.kind === "low_trust_review") {
-        const count = await svc.count(companyId, {
-          ...blockedCountFilters,
-          lowTrustBoundary: trustResolution.boundary,
-        });
+        const count = await svc.count(
+          companyId,
+          {
+            ...blockedCountFilters,
+            lowTrustBoundary: trustResolution.boundary,
+          },
+          { timePhase: countTiming.time },
+        );
+        res.setHeader("Server-Timing", countTiming.header());
         res.json({ count });
         return;
       }
@@ -10563,20 +10582,28 @@ export function issueRoutes(
       let offset = 0;
       let visibleCount = 0;
       while (true) {
-        const rows = await svc.list(companyId, {
-          ...blockedCountFilters,
-          limit: ISSUE_LIST_MAX_LIMIT,
-          offset,
-        });
-        visibleCount += (await filterIssuesForActor(req, rows)).length;
+        const rows = await countTiming.time("liveness", () =>
+          svc.list(companyId, {
+            ...blockedCountFilters,
+            limit: ISSUE_LIST_MAX_LIMIT,
+            offset,
+          }),
+        );
+        visibleCount += (
+          await countTiming.time("filter", () => filterIssuesForActor(req, rows))
+        ).length;
         if (rows.length < ISSUE_LIST_MAX_LIMIT) break;
         offset += rows.length;
       }
+      res.setHeader("Server-Timing", countTiming.header());
       res.json({ count: visibleCount });
       return;
     }
 
-    const count = await svc.count(companyId, blockedCountFilters);
+    const count = await svc.count(companyId, blockedCountFilters, {
+      timePhase: countTiming.time,
+    });
+    res.setHeader("Server-Timing", countTiming.header());
     res.json({ count });
   });
 
@@ -11203,11 +11230,16 @@ export function issueRoutes(
       return false;
     });
     if (!issueReadAllowed) return;
+    const commentCountFields = req.query.includeCommentCount === "true"
+      ? timing.time("comment_count", async () => ({
+          commentCount: await svc.countPostedComments(issue.companyId, issue.id),
+        }))
+      : null;
     if (req.query.view === "core") {
-      const core = await readIssueCore(req, issue, timing.time);
+      const [core, counts] = await Promise.all([readIssueCore(req, issue, timing.time), commentCountFields]);
       await recordAgentChildTaskRead(db, req, issue);
       res.setHeader("Server-Timing", timing.header());
-      res.json(core);
+      res.json(counts ? { ...core, ...counts } : core);
       return;
     }
     const inboxArchiveFieldsPromise =
@@ -11232,6 +11264,7 @@ export function issueRoutes(
       workProducts,
       createdFrom,
       rawStalledDependencies,
+      counts,
     ] = await Promise.all([
       timing.time("project_goal", async () =>
         typeof svc.getIssueProjectAndGoal === "function"
@@ -11272,6 +11305,7 @@ export function issueRoutes(
           ? svc.listIssueStalledDependencies(issue.companyId, issue.id)
           : listStalledDependencies(db, { companyId: issue.companyId, issueId: issue.id }),
       ),
+      commentCountFields,
     ]);
     const revalidatePromise = activeRecoveryAction
       ? timing.time("revalidate_recovery", () => revalidateActiveSourceRecoveryForRead({
@@ -11450,6 +11484,7 @@ export function issueRoutes(
         }));
     res.json({
       ...stripIssueClaimTokenHash(issue),
+      ...counts,
       ...inboxArchiveFields,
       goalId: standardTrust ? (visibleGoal?.id ?? issue.goalId) : null,
       ancestors: visibleAncestors,
@@ -23069,7 +23104,10 @@ export function issueRoutes(
         }
         const publications: ActivityPublication[] = [];
         const chatCommentMetadata = mergeCommentPageContextMetadata(
-          undefined,
+          isChatReset && (req.actor.source === "session" || req.actor.source === "cloud_tenant" || req.actor.source === "local_implicit") &&
+            !req.actor.supportSession && !req.actor.runId && !hasChatAttachments && !hasChatReplyTarget && !req.body.metadata && !req.body.nativeCommand &&
+            !req.body.presentation && !req.actor.authorizingUserId && !req.actor.onBehalfOfUserId && !currentPluginInteractionOrigin()?.agentId
+            ? await duetResetMetadata(db, chatWakePrefetch.agent, userId) : undefined,
           req.body.pageContext,
         );
         const pregeneratedChatCommentId = randomUUID();

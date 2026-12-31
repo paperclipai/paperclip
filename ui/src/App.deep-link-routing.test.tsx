@@ -63,6 +63,11 @@ vi.mock("./pages/apps/AppsConnect", () => ({ AppsConnect: () => <div>CONNECT_APP
 vi.mock("./pages/AgentChats", () => ({ AgentChats: () => <div>CHATS_PAGE</div> }));
 vi.mock("./pages/Inbox", () => ({ Inbox: () => <div>INBOX_PAGE</div> }));
 vi.mock("./pages/Issues", () => ({ Issues: () => <div>TASKS_PAGE</div> }));
+vi.mock("./pages/RecordDatabases", () => ({
+  RecordDatabases: () => <div>DATABASES_PAGE</div>,
+  RecordDetail: () => <div>RECORD_DETAIL_PAGE</div>,
+  RecordPathRoute: () => <div>DATABASE_PATH_PAGE</div>,
+}));
 
 const PAP_COMPANY = {
   id: "company-1",
@@ -82,7 +87,7 @@ vi.mock("./context/CompanyContext", () => ({
 
 function LocationProbe() {
   const location = useLocation();
-  return <output data-testid="location">{`${location.pathname}${location.search}`}</output>;
+  return <output data-testid="location">{`${location.pathname}${location.search}${location.hash}`}</output>;
 }
 
 async function renderAppAt(container: HTMLElement, path: string) {
@@ -234,6 +239,50 @@ describe("App deep-link routing for links written outside the app", () => {
     } finally {
       flushSync(() => root.unmount());
       client.clear();
+    }
+  });
+
+  it.each([
+    ["/PAP/databases", "/PAP/databases", "DATABASES_PAGE"],
+    ["/PAP/databases/aeo/competitors", "/PAP/databases/aeo/competitors", "DATABASE_PATH_PAGE"],
+    ["/PAP/databases/item/rec-123", "/PAP/databases/item/rec-123", "RECORD_DETAIL_PAGE"],
+    ["/databases", "/PAP/databases", "DATABASES_PAGE"],
+    ["/PAP/records", "/PAP/databases", "DATABASES_PAGE"],
+    [
+      "/PAP/records/aeo/competitors?view=board&record=rec-1#top",
+      "/PAP/databases/aeo/competitors?view=board&record=rec-1#top",
+      "DATABASE_PATH_PAGE",
+    ],
+    [
+      "/PAP/records/issues",
+      "/PAP/databases/issues",
+      "DATABASE_PATH_PAGE",
+    ],
+    [
+      "/PAP/records/issues?view=board#top",
+      "/PAP/databases/issues?view=board#top",
+      "DATABASE_PATH_PAGE",
+    ],
+    [
+      "/PAP/records/item/rec-123?tab=body#notes",
+      "/PAP/databases/item/rec-123?tab=body#notes",
+      "RECORD_DETAIL_PAGE",
+    ],
+    ["/records", "/PAP/databases", "DATABASES_PAGE"],
+    [
+      "/records/aeo/competitors?view=board",
+      "/PAP/databases/aeo/competitors?view=board",
+      "DATABASE_PATH_PAGE",
+    ],
+  ])("routes %s to %s (%s)", async (initialPath, expectedLocation, expectedMarker) => {
+    const root = await renderAppAt(container, initialPath);
+    try {
+      await vi.waitFor(() => {
+        expect(container.textContent).toContain(expectedMarker);
+        expect(currentLocation(container)).toBe(expectedLocation);
+      });
+    } finally {
+      flushSync(() => root.unmount());
     }
   });
 });

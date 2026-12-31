@@ -478,6 +478,8 @@ describe("openapi routes", () => {
       ["/api/agent-setup-progress/{id}/items/{key}", "post"],
       ["/api/agent-setup-progress/{id}/finish", "post"],
       ["/api/agent-setup-progress/{id}/oauth-client", "post"],
+      ["/api/agent-setup-progress/{id}/github-app", "post"],
+      ["/api/agent-setup-progress/{id}/discord-bot", "post"],
     ] as const) {
       const operation = spec.paths[path][method];
       expect(operation.security, `${method} ${path}`).toEqual([{ AgentSetupTokenAuth: [] }]);
