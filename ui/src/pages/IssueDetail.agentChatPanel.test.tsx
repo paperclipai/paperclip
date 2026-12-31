@@ -117,6 +117,7 @@ const testState = vi.hoisted(() => ({
   runs: [] as Array<Record<string, unknown>>,
   cancelledRunIds: [] as string[],
   verifiedStopIds: [] as string[],
+  stopVerification: null as Promise<void> | null,
   postCommentDelay: null as (() => Promise<void>) | null,
 }));
 
@@ -312,6 +313,7 @@ function installMockFetch() {
       const runId = pathname.split("/")[3]!;
       if (testState.cancelledRunIds.includes(runId)) {
         testState.verifiedStopIds.push(runId);
+        await testState.stopVerification;
         return json(nativeStop(runId, "acknowledged"));
       }
     }
@@ -409,6 +411,7 @@ describe("AgentChat desktop side panel toggle", () => {
     testState.runs = [];
     testState.cancelledRunIds = [];
     testState.verifiedStopIds = [];
+    testState.stopVerification = null;
     testState.postCommentDelay = null;
     localStorage.clear();
     restoreFetch = installMockFetch();
@@ -581,6 +584,40 @@ describe("AgentChat desktop side panel toggle", () => {
     expect(testState.verifiedStopIds).toContain(first.id);
     expect(container.textContent).not.toContain("Collect Duet turn 1.");
     expect(container.textContent).toContain("Collect Duet turn 2.");
+  });
+
+  it("hides only the stopping Duet pickup and its open preview during native stop verification", async ({ onTestFinished }) => {
+    const { agent, first, second } = duetQueue();
+    testState.issue = CHAT_ISSUE;
+    testState.liveRuns = [second, first];
+    testState.activeRun = first;
+    let confirm!: () => void;
+    testState.stopVerification = new Promise<void>(resolve => { confirm = resolve; });
+    onTestFinished(() => confirm());
+    const write = vi.spyOn(await import("../lib/clipboard"), "copyTextToClipboard").mockResolvedValue(undefined);
+    onTestFinished(() => write.mockRestore());
+    await renderChat(testState.issue, { agent });
+    const copy = () => container.querySelectorAll<HTMLButtonElement>('button[aria-label="Copy pickup prompt"]');
+    await vi.waitFor(() => expect(copy()).toHaveLength(2));
+    await act(async () => copy()[0]!.click());
+    expect(document.body.textContent).toContain(`Only work on run ${first.id}`);
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]')!.click());
+    await flush();
+    expect(testState.verifiedStopIds).toContain(first.id);
+    expect(copy()).toHaveLength(1);
+    expect(document.body.textContent).not.toContain(`Only work on run ${first.id}`);
+    expect(container.textContent).toContain("Collect Duet turn 2.");
+    // Both live projections can lag behind the confirmed cancellation.
+    testState.liveRuns = [second, first];
+    await act(async () => confirm());
+    await flush();
+    expect(copy()).toHaveLength(1);
+    expect(container.textContent).not.toContain("Collect Duet turn 1.");
+    testState.activeRun = null;
+    testState.liveRuns = [second];
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]')!.click());
+    await flush();
+    expect(testState.cancelledRunIds).toEqual([first.id, second.id]);
   });
 
   it("copies the same Duet run as Stop when the active run refreshes before the live list", async ({ onTestFinished }) => {
