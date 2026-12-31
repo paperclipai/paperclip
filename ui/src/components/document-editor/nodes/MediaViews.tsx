@@ -1,6 +1,7 @@
 import { useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { NodeViewWrapper, type NodeViewProps } from "@tiptap/react";
 import { AlignCenter, AlignLeft, AlignRight, Captions, Maximize2, Trash2 } from "lucide-react";
+import { withArtifactThumbnailSize } from "@/components/artifacts/thumbnail-url";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -14,6 +15,7 @@ const ALIGNMENTS = [
   ["right", "Align right", AlignRight],
 ] as const;
 const MIN_WIDTH = 80;
+const PAGE_WIDTH = 720;
 
 function MediaToolbar({ node, updateAttributes, deleteNode }: Pick<NodeViewProps, "node" | "updateAttributes" | "deleteNode">) {
   const isImage = node.type.name === "image";
@@ -74,6 +76,7 @@ export function MediaView(props: NodeViewProps) {
   const isImage = node.type.name === "image";
   const width = draftWidth ?? (Number(node.attrs.width) || null);
   const source = resolveMediaSource(String(node.attrs.src));
+  const previewWidth = (Number(node.attrs.width) || PAGE_WIDTH) * window.devicePixelRatio;
 
   const showImage = () => {
     if (imageRef.current) openImage?.(imageRef.current, openButtonRef.current ?? undefined);
@@ -113,7 +116,9 @@ export function MediaView(props: NodeViewProps) {
         {isImage ? (
           <img
             ref={imageRef}
-            src={source}
+            src={withArtifactThumbnailSize(source, previewWidth) ?? undefined}
+            loading="lazy"
+            decoding="async"
             alt={node.attrs.alt}
             title={node.attrs.title ?? undefined}
             draggable={isEditable}

@@ -38,6 +38,7 @@ import {
   withArtifactThumbnailSize,
 } from "@/components/artifacts/thumbnail-url";
 import { useResolvedTheme } from "@/context/ThemeContext";
+import { useDocumentLinks } from "@/hooks/useDocumentLinks";
 import { queryKeys } from "@/lib/queryKeys";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn, relativeTime } from "@/lib/utils";
@@ -477,6 +478,7 @@ export function RecordDocumentSection({
 }: RecordDocumentSectionProps) {
   const theme = useResolvedTheme();
   const savedBody = document?.body ?? body ?? "";
+  const { openHref, resolveHref } = useDocumentLinks();
   const [editing, setEditing] = useState(false);
   const [draftBody, setDraftBody] = useState(savedBody);
   const [uploadingInline, setUploadingInline] = useState(false);
@@ -693,6 +695,8 @@ export function RecordDocumentSection({
             ariaLabel="Record notes"
             placeholder="Write notes, type / for commands, or drop files…"
             companyId={companyId}
+            openHref={openHref}
+            resolveHref={resolveHref}
             resolveMediaSource={(source) => resolveRecordMarkdownImageSrc(source) ?? source}
             mentions={mentions}
             imageUploadHandler={

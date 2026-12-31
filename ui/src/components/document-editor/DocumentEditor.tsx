@@ -36,7 +36,7 @@ import { CommentComposer } from "./ui/CommentComposer";
 import { CommentsPanel } from "./ui/CommentsPanel";
 import { DocumentTopBar, type DocumentEditorChrome } from "./ui/DocumentTopBar";
 import { HeadingRail, OutlineList, scrollToPosition } from "./ui/HeadingRail";
-import { LinkEditor } from "./ui/LinkEditor";
+import { isSafeHref, LinkEditor } from "./ui/LinkEditor";
 import { MarginMarkers, MarginThreads, ThreadPopover, type MarginItem } from "./ui/MarginThreads";
 import { SelectionToolbar } from "./ui/SelectionToolbar";
 import { ShortcutsDialog } from "./ui/ShortcutsDialog";
@@ -81,6 +81,7 @@ export interface DocumentEditorProps {
   currentIssueId?: string | null;
   taskPrefixes?: readonly string[];
   openHref?: (href: string) => void;
+  resolveHref?: (href: string) => string | null;
   headingHref?: (slug: string) => string;
   review?: DocumentReviewController;
   onFlush?: () => Promise<boolean>;
@@ -130,6 +131,7 @@ export const DocumentEditor = forwardRef<DocumentEditorRef, DocumentEditorProps>
     currentIssueId,
     taskPrefixes,
     openHref,
+    resolveHref,
     headingHref,
     review,
     onFlush,
@@ -322,9 +324,10 @@ export const DocumentEditor = forwardRef<DocumentEditorRef, DocumentEditorProps>
     openImage: openImage ?? null,
     mentions: mentions ?? [],
     openHref: followHref,
+    resolveHref: resolveHref ?? ((href) => (isSafeHref(href) ? href : null)),
     headingHref: headingHref ?? null,
     reportError: setError,
-  }), [followHref, headingHref, imageUploadHandler, isEditable, mentions, openImage, resolveMediaSource]);
+  }), [followHref, headingHref, imageUploadHandler, isEditable, mentions, openImage, resolveHref, resolveMediaSource]);
 
   filesHandler.current = (files, position) => {
     if (!editor || !isEditable || (!imageUploadHandler && !onDropFile)) return false;
@@ -627,7 +630,7 @@ export const DocumentEditor = forwardRef<DocumentEditorRef, DocumentEditorProps>
                   }}
                 />
               ) : null}
-              <LinkEditor editor={editor} isEditable={isEditable} isOpen={isLinkOpen} onOpenChange={setIsLinkOpen} openHref={followHref} />
+              <LinkEditor editor={editor} isEditable={isEditable} isOpen={isLinkOpen} onOpenChange={setIsLinkOpen} />
               {isEditable ? (
                 <TriggerMenuPanel
                   editor={editor}

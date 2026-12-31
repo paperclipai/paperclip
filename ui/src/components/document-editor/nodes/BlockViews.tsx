@@ -70,7 +70,7 @@ export function RawBlockView({ node, updateAttributes, selected }: NodeViewProps
               className="font-mono text-xs"
               onChange={(event) => setDraft(event.target.value)}
             />
-            <div className="flex justify-end gap-2">
+            <div className="flex items-center justify-between gap-2">
               <Button type="button" variant="ghost" size="xs" onClick={() => setDraft(null)}>Cancel</Button>
               <Button
                 type="button"

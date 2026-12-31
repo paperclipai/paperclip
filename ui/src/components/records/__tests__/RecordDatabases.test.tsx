@@ -70,6 +70,10 @@ const mockInstanceSettingsApi = vi.hoisted(() => ({
   getExperimental: vi.fn(),
 }));
 
+vi.mock("@/hooks/useDocumentLinks", () => ({
+  useDocumentLinks: () => ({ openHref: vi.fn(), resolveHref: (href: string) => href }),
+}));
+
 vi.mock("@/api/records", () => ({
   recordsApi: mockRecordsApi,
   useRecordDetailMutations: () => ({

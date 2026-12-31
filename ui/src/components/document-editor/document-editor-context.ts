@@ -12,6 +12,7 @@ export interface DocumentEditorEnvironment {
   openImage: OpenDocumentImage | null;
   mentions: readonly MentionOption[];
   openHref: (href: string) => void;
+  resolveHref: (href: string) => string | null;
   headingHref: ((slug: string) => string) | null;
   reportError: (message: string) => void;
 }
@@ -23,6 +24,7 @@ export const DocumentEditorContext = createContext<DocumentEditorEnvironment>({
   openImage: null,
   mentions: [],
   openHref: () => undefined,
+  resolveHref: (href) => href,
   headingHref: null,
   reportError: () => undefined,
 });

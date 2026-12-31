@@ -310,6 +310,26 @@ describeEmbeddedPostgres("documentAnnotationService", () => {
       .resolves.toMatchObject({ suggestion, status: "open" });
   });
 
+  it("refuses a suggestion change that adds a mention the author may not write", async () => {
+    const { companyId, issueId, base } = await createSuggestion("omega", "end");
+    const [agentId, mentionedId] = [randomUUID(), randomUUID()];
+    await db.insert(agents).values([
+      { id: agentId, companyId, name: "Writer", role: "worker", adapterType: "process", adapterConfig: {},
+        permissions: { interactions: { canMentionAgents: false } } },
+      { id: mentionedId, companyId, name: "Reviewer", role: "worker", adapterType: "process", adapterConfig: {} },
+    ]);
+    const writer = { actorType: "agent" as const, actorId: agentId, agentId };
+    const thread = await annotations.createThread(issueId, "plan", {
+      ...base, kind: "suggestion", suggestion: { original: "selected", replacement: "chosen" },
+    }, writer);
+    const change = (replacement: string) => annotations.updateThread(issueId, "plan", thread.id, {
+      suggestion: { original: "selected", replacement },
+    }, writer);
+
+    await expect(change(`[@Reviewer](agent://${mentionedId})`)).rejects.toMatchObject({ status: 403 });
+    await expect(change("picked")).resolves.toMatchObject({ suggestion: { replacement: "picked" } });
+  });
+
   it("refuses a suggestion whose text is missing or found twice", async () => {
     const { issueId, base } = await createSuggestion("selected", "chosen");
     const suggest = (original: string) => annotations.createThread(issueId, "plan", {

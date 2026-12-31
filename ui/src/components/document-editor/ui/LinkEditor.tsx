@@ -6,6 +6,7 @@ import { Check, Copy, ExternalLink, Hash, Pencil, Unlink } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useCopyAction } from "@/lib/use-copy-action";
 import { readHeadings } from "../headings";
+import { DestinationLink } from "./DestinationLink";
 import { FloatingMenu } from "./FloatingMenu";
 import { selectionRect } from "./toolbar-state";
 
@@ -94,13 +95,11 @@ export function LinkEditor({
   isEditable,
   isOpen,
   onOpenChange,
-  openHref,
 }: {
   editor: Editor;
   isEditable: boolean;
   isOpen: boolean;
   onOpenChange: (open: boolean) => void;
-  openHref: (href: string) => void;
 }) {
   const { href, isCursor, isFocused, from } = useEditorState({
     editor,
@@ -145,15 +144,16 @@ export function LinkEditor({
         <LinkForm editor={editor} initialHref={href ?? ""} onDone={() => onOpenChange(false)} />
       ) : (
         <div className="flex max-w-80 items-center gap-0.5 p-1" onMouseDown={(event) => event.preventDefault()}>
-          <button
-            type="button"
+          <DestinationLink
+            destination={href!}
             className="min-w-0 truncate rounded-md px-2 py-1 text-sm text-info outline-none hover:underline"
-            onClick={() => openHref(href!)}
           >
             {href}
-          </button>
+          </DestinationLink>
+          <Button asChild variant="ghost" size="icon-xs">
+            <DestinationLink destination={href!} aria-label="Open link" title="Open link"><ExternalLink aria-hidden /></DestinationLink>
+          </Button>
           {([
-            ["Open link", ExternalLink, () => openHref(href!)],
             [status === "copied" ? "Copied" : "Copy link", status === "copied" ? Check : Copy, () => void copy(href!)],
             ...(isEditable
               ? [

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { ImageGalleryModal, type GalleryMediaItem } from "@/components/ImageGalleryModal";
+import { stripArtifactThumbnailSize } from "@/components/artifacts/thumbnail-url";
 import { buildDocumentAnnotationHash, parseDocumentAnnotationHash } from "@/lib/document-annotation-hash";
 
 interface DocumentImageGalleryInput {
@@ -16,8 +17,8 @@ interface DocumentImageGalleryInput {
 function toGalleryItems(images: HTMLImageElement[]): GalleryMediaItem[] {
   return images.map((element, index) => ({
     id: String(index),
-    contentPath: element.getAttribute("src")!,
-    downloadPath: element.getAttribute("src")!,
+    contentPath: stripArtifactThumbnailSize(element.getAttribute("src")!),
+    downloadPath: stripArtifactThumbnailSize(element.getAttribute("src")!),
     contentType: "image/*",
     originalFilename: element.alt || `Image ${index + 1}`,
   }));

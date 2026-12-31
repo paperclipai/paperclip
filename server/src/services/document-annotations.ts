@@ -339,6 +339,10 @@ export function documentAnnotationService(db: Db) {
       `);
       const doc = await getRoutineDocument(routineId, key, tx);
       if (!doc) throw notFound("Document not found");
+      if (input.suggestion) {
+        await assertAgentInteraction(tx, { companyId: doc.companyId, actorAgentId: actor.agentId,
+          operation: "mention", texts: [input.suggestion.replacement], lock: true });
+      }
       if (
         input.baseRevisionId !== doc.latestRevisionId
         || input.baseRevisionNumber !== doc.latestRevisionNumber
@@ -733,7 +737,7 @@ export function documentAnnotationService(db: Db) {
       const thread = await getThreadForIssue(issueId, key, threadId, tx);
       if (!doc || !thread) throw notFound("Annotation thread not found");
       await assertAgentInteraction(tx, { companyId: thread.companyId, actorAgentId: actor.agentId,
-        operation: "edit", issueId, lock: true });
+        operation: "edit", issueId, texts: input.suggestion ? [input.suggestion.replacement] : [], lock: true });
       if (input.suggestion || input.suggestionOutcome) {
         return changeSuggestion(tx, thread, doc.latestBody, input, actor);
       }
@@ -775,6 +779,10 @@ export function documentAnnotationService(db: Db) {
       if (!doc) throw notFound("Document not found");
       const thread = await getThreadForRoutine(routineId, key, threadId, doc.companyId, doc.documentId, tx);
       if (!thread) throw notFound("Annotation thread not found");
+      if (input.suggestion) {
+        await assertAgentInteraction(tx, { companyId: doc.companyId, actorAgentId: actor.agentId,
+          operation: "mention", texts: [input.suggestion.replacement], lock: true });
+      }
       if (input.suggestion || input.suggestionOutcome) {
         return changeSuggestion(tx, thread, doc.latestBody, input, actor);
       }

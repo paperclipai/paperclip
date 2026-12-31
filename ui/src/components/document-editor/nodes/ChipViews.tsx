@@ -8,6 +8,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { mentionChipInlineStyle, parseMentionChipHref } from "@/lib/mention-chips";
 import { useDocumentEditorEnvironment } from "../document-editor-context";
 import { formatChipDate } from "../schema/inline-nodes";
+import { DestinationLink } from "../ui/DestinationLink";
 import { MonthCalendar } from "../ui/MonthCalendar";
 
 export function DateChipView({ node, updateAttributes, selected }: NodeViewProps) {
@@ -115,7 +116,7 @@ export function DropdownChipView({ node, updateAttributes, selected }: NodeViewP
 }
 
 export function MentionChipView({ node, selected }: NodeViewProps) {
-  const { mentions, openHref } = useDocumentEditorEnvironment();
+  const { mentions } = useDocumentEditorEnvironment();
   const href = String(node.attrs.href);
   const mention = parseMentionChipHref(href);
   const option = mentions.find((entry) => {
@@ -128,20 +129,16 @@ export function MentionChipView({ node, selected }: NodeViewProps) {
   const label = String(node.attrs.label).replace(/^@/, "") || option?.name || href;
   return (
     <NodeViewWrapper as="span" className="document-chip-wrapper">
-      <a
-        href={href}
+      <DestinationLink
+        destination={href}
         className="document-chip document-mention"
         data-mention-kind={mention?.kind}
         data-selected={selected || undefined}
         style={styled ? mentionChipInlineStyle(styled) : undefined}
-        onClick={(event) => {
-          event.preventDefault();
-          openHref(href);
-        }}
       >
         {mention?.kind === "user" ? <MentionAvatar name={option?.name ?? label} image={option?.userImage} /> : null}
         {label}
-      </a>
+      </DestinationLink>
     </NodeViewWrapper>
   );
 }

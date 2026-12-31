@@ -212,7 +212,7 @@ function RenameForm({ document, actions }: { document: IssueDocument; actions: D
     >
       <Input autoFocus value={title} maxLength={200} aria-label="Document name" onChange={(event) => setTitle(event.target.value)} onFocus={(event) => event.target.select()} />
       {hasFailed ? <p role="alert" className="text-sm text-destructive">The new name was not saved. Try again.</p> : null}
-      <DialogFooter>
+      <DialogFooter className="flex-row items-center justify-between sm:justify-between">
         <Button type="button" variant="ghost" onClick={() => actions.setDialog(null)}>Cancel</Button>
         <Button type="submit" disabled={!title.trim() || isSaving}>{isSaving ? "Saving…" : "Rename"}</Button>
       </DialogFooter>
@@ -238,7 +238,7 @@ export function DocumentDialogs({ document, actions }: { document: IssueDocument
             <AlertDialogTitle>{`Delete “${documentDisplayTitle(document)}”?`}</AlertDialogTitle>
             <AlertDialogDescription>This removes the document, its comments and its version history. You can't undo this.</AlertDialogDescription>
           </AlertDialogHeader>
-          <AlertDialogFooter>
+          <AlertDialogFooter className="flex-row items-center justify-between sm:justify-between">
             <AlertDialogCancel>Cancel</AlertDialogCancel>
             <AlertDialogAction
               className={buttonVariants({ variant: "destructive" })}

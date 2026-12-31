@@ -10,6 +10,7 @@ import {
 } from "@/components/document-editor/LazyDocumentEditor";
 import { useOptionalCompany } from "@/context/CompanyContext";
 import { useDocumentImageGallery } from "@/hooks/useDocumentImageGallery";
+import { useDocumentLinks } from "@/hooks/useDocumentLinks";
 import { useIssueDocumentReview } from "@/hooks/useIssueDocumentReview";
 import {
   buildCompanyUserProfileMap,
@@ -18,35 +19,14 @@ import {
 import { buildDocumentAnnotationHash, parseDocumentAnnotationHash } from "@/lib/document-annotation-hash";
 import { documentDisplayTitle } from "@/lib/issue-artifacts";
 import { getIssueDetailQueryOptions, ISSUE_DETAIL_STALE_TIME_MS } from "@/lib/issueDetailCache";
-import { parseMentionChipHref } from "@/lib/mention-chips";
-import { useLocation, useNavigate } from "@/lib/router";
-import { safeNavigableUrl } from "@/lib/safe-url";
+import { useLocation } from "@/lib/router";
 import {
   recordAgentsDirectoryQueryOptions,
   recordMembersDirectoryQueryOptions,
 } from "@/pages/records/records-queries";
 
-function mentionPath(href: string): string | null {
-  const mention = parseMentionChipHref(href);
-  if (!mention) return null;
-  switch (mention.kind) {
-    case "agent":
-      return `/agents/${mention.agentId}`;
-    case "project":
-      return `/projects/${mention.projectId}`;
-    case "issue":
-      return `/issues/${mention.identifier}`;
-    case "skill":
-      return `/skills/${mention.skillId}`;
-    case "routine":
-      return `/routines/${mention.routineId}`;
-    default:
-      return "/company/settings/access";
-  }
-}
-
 export interface IssueDocumentEditorProps
-  extends Omit<LazyDocumentEditorProps, "review" | "openHref" | "openImage" | "headingHref" | "focusTarget" | "companyId" | "currentIssueId" | "taskPrefixes" | "mentions"> {
+  extends Omit<LazyDocumentEditorProps, "review" | "openHref" | "resolveHref" | "openImage" | "headingHref" | "focusTarget" | "companyId" | "currentIssueId" | "taskPrefixes" | "mentions"> {
   issueId: string;
   document: IssueDocument;
   getDocument: () => IssueDocument;
@@ -76,7 +56,6 @@ export function IssueDocumentEditor({
   ...editorProps
 }: IssueDocumentEditorProps) {
   const queryClient = useQueryClient();
-  const navigate = useNavigate();
   const location = useLocation();
   const company = useOptionalCompany();
   const { companyId, key: documentKey } = currentDocument;
@@ -116,15 +95,7 @@ export function IssueDocumentEditor({
     return { threadId: target.threadId, commentId: target.commentId, heading: target.heading ?? null };
   }, [documentKey, locationHash]);
 
-  const openHref = useCallback((href: string) => {
-    const path = mentionPath(href) ?? (href.startsWith("/") && !href.startsWith("//") && !href.startsWith("/api/") ? href : null);
-    if (path) {
-      navigate(path);
-      return;
-    }
-    const url = safeNavigableUrl(href);
-    if (url) window.open(url, "_blank", "noopener,noreferrer");
-  }, [navigate]);
+  const { openHref, resolveHref } = useDocumentLinks();
 
   const headingHref = useCallback(
     (heading: string) =>
@@ -163,6 +134,7 @@ export function IssueDocumentEditor({
         taskPrefixes={taskPrefixes}
         imageUploadHandler={imageUploadHandler ?? uploadFile}
         openHref={openHref}
+        resolveHref={resolveHref}
         openImage={openImage}
         headingHref={headingHref}
         review={review}
