@@ -5,6 +5,7 @@ import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { assignmentWakePayloadSql, type DeferredExecutionScope, type DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
+import { SHARED_WORKSPACE_BUSY_WAIT } from "../fresh-workspace-continuation.js";
 import { dependencyResolvedWakePayloadSql } from "../issue-dependency-wakeups.js";
 import { DEFERRED_CHAT_WAKE_RETRY_KEY, deferredChatWakeNextAttemptAt } from "../durable-chat-wakeup.js";
 
@@ -30,6 +31,15 @@ export function registerDeferredReceiptWork(
   function releaseRefresh() {
     unsubscribeRefresh?.();
     unsubscribeRefresh = undefined;
+  }
+  async function sharedWorkspaceWait(entry: Entry) {
+    const [waiting] = await db.select({
+      parentRequestId: sql<string | null>`${agentWakeupRequests.payload}->>'taskRetryRequestId'`,
+    }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, entry.companyId), eq(agentWakeupRequests.id, entry.id),
+      sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`,
+      sql`${agentWakeupRequests.payload}#>>'{executionWait,reason}' = ${SHARED_WORKSPACE_BUSY_WAIT}`));
+    return waiting;
   }
   function register(kind: "deferred" | "task_chat" | "native") {
     const cursors = new Map<string, string>();
@@ -166,11 +176,23 @@ export function registerDeferredReceiptWork(
         else if (kind === "task_chat") await owner.settleTaskChat(scope);
         else {
           const failed = (error: unknown) => { if (!(error instanceof PersistedExecutionWaitRefusal)) errors.push(error); };
-          try { await owner.resume({ ...scope, onError: failed,
-            onDeferredDeadline: at => { next = next === null ? at : Math.min(next, at); } }); }
-          catch (error) { failed(error); }
+          const resume = async (requestId: string) => {
+            try { await owner.resume({ ...scope, requestId, onError: failed,
+              onDeferredDeadline: at => { next = next === null ? at : Math.min(next, at); } }); }
+            catch (error) { failed(error); }
+          };
+          await resume(entry.id);
+          // A connected-conversation Retry records this wait on its chat receipt,
+          // but only the parent Retry receipt can start that chat request again.
+          const chatRetry = await sharedWorkspaceWait(entry);
+          if (chatRetry?.parentRequestId) await resume(chatRetry.parentRequestId);
         }
         if (errors.length) throw new AggregateError(errors, `Deferred receipt ${entry.id} could not settle`);
+        if (kind !== "native") {
+          // ponytail: a workspace operation finishing sends no notification, so a
+          // Retry waiting on the shared folder polls every 30 s while it waits.
+          if (await sharedWorkspaceWait(entry)) next = Math.min(next ?? Infinity, Date.now() + 30_000);
+        }
         return next === null ? null : { ...entry, dueAt: next, immediate: false, forced: false, gateCleared: false };
       },
     }, canRun);
