@@ -3757,7 +3757,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
   const awaitsFirstSign = conversationMode === true && (Boolean(liveRun) || optimisticRunnerStartup)
     && !showsOwnChatProgress(tailAgent) && (tailMessagedTasks.length === 0 || tailTimelineAnchors.length > 0);
   const handleCancelRun = useMemo(() => {
-    if (!onCancelRun || (!liveRun && !optimisticRunnerStartup)) return undefined;
+    if (!onCancelRun || liveRun?.execution?.canStop === false || (!liveRun && !optimisticRunnerStartup)) return undefined;
     return async () => {
       const targetedAttemptId = submissionAttemptId;
       await onCancelRun();

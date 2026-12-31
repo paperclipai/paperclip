@@ -1637,10 +1637,14 @@ function createBroker(db: Db) {
         if (old) { if (old.digest !== digest) throw fail("requestId was reused with different arguments."); return old.outcome; }
         const [acknowledged] = await tx.select().from(operations).where(and(eq(operations.assignmentId, a.id), sql`${operations.command}->>'action' = 'control_ack'`));
         if (acknowledged) return acknowledged.outcome;
-        const outcome = { status: "acknowledged", externalStopConfirmed: false, message: "Acknowledgement records that Dot saw the authority fence; it does not confirm a global external stop." };
+        const acknowledgement = { provider: b.providerKind, assignmentId, externalStopConfirmed: false };
+        const outcome = { status: "acknowledged", ...acknowledgement,
+          message: "This agent acknowledged that its Paperclip access to the assignment ended. External work may continue." };
         await tx.insert(operations).values({ companyId: a.companyId, assignmentId: a.id, requestId, digest, command, status: "completed", outcome });
+        const action = b.providerKind === "claude_duet" ? "duet.authority_fence_acknowledged"
+          : b.providerKind === "grok_bot" ? "grok.authority_fence_acknowledged" : "dot.authority_fence_acknowledged";
         await logActivity(tx as unknown as Db, { companyId: b.companyId, actorType: "agent", actorId: b.agentId,
-          action: "dot.authority_fence_acknowledged", entityType: "agent", entityId: b.agentId, details: { assignmentId, externalStopConfirmed: false } });
+          action, entityType: "agent", entityId: b.agentId, details: acknowledgement });
         return outcome;
       });
     },

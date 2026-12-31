@@ -521,6 +521,15 @@ function formatStructuredIssueChange(input: {
   return null;
 }
 
+function assignmentAccessAcknowledgement(action: string, details: ActivityDetails): string | null {
+  if (action === "duet.authority_fence_acknowledged") return "acknowledged that Claude Duet lost Paperclip access to an assignment for";
+  if (action === "grok.authority_fence_acknowledged") return "acknowledged that Grok Bot lost Paperclip access to an assignment for";
+  if (action !== "dot.authority_fence_acknowledged") return null;
+  return details?.provider === "openai_dot"
+    ? "acknowledged that Dot lost Paperclip access to an assignment for"
+    : "acknowledged the end of Paperclip access to an assignment for";
+}
+
 export function formatActivityVerb(
   action: string,
   details?: Record<string, unknown> | null,
@@ -562,7 +571,7 @@ export function formatActivityVerb(
   });
   if (structuredChange) return structuredChange;
 
-  return ACTIVITY_ROW_VERBS[action] ?? action.replace(/[._]/g, " ");
+  return ACTIVITY_ROW_VERBS[action] ?? assignmentAccessAcknowledgement(action, details) ?? action.replace(/[._]/g, " ");
 }
 
 export function formatIssueActivityAction(
@@ -620,5 +629,5 @@ export function formatIssueActivityAction(
     return `${ISSUE_ACTIVITY_LABELS[action] ?? action} ${key}${title}`;
   }
 
-  return ISSUE_ACTIVITY_LABELS[action] ?? action.replace(/[._]/g, " ");
+  return ISSUE_ACTIVITY_LABELS[action] ?? assignmentAccessAcknowledgement(action, details) ?? action.replace(/[._]/g, " ");
 }

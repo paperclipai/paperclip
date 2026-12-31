@@ -11,6 +11,7 @@ import { activityService } from "./activity.js";
 import { meterDatabaseStatements } from "../__tests__/helpers/database-statement-meter.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { accessService } from "./access.js";
+import { requestedRunCancellation } from "./run-cancellation.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const now = new Date("2026-10-13T18:36:00Z");
@@ -107,6 +108,37 @@ const now = new Date("2026-10-13T18:36:00Z");
     expect(await projectAt(1)).toMatchObject({ phase: "reconnecting", label: "Confirming execution" });
     await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date(cutoff + 2) }).where(eq(heartbeatRuns.id, runId));
     expect(await projectAt(2)).toMatchObject({ phase: "failed", label: "Cancelled", canStop: false });
+  });
+
+  it.each(["queued", "collected", "offered", "accepted", "fenced"] as const)("hides %s Duet pickup after a recorded Stop before settlement", async state => {
+    await instanceSettingsService(db).updateExperimental({ enableClaudeDuet: true });
+    const offer = await readyDuet();
+    const { companyId, agentId, assignmentId } = offer;
+    const queued = state === "queued" || state === "collected";
+    const runId = queued ? randomUUID() : offer.runId;
+    if (queued) {
+      const issueId = randomUUID();
+      await db.insert(issues).values({ id: issueId, companyId, title: "Waiting for Duet", assigneeAgentId: agentId });
+      await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId, status: "queued", contextSnapshot: { issueId } });
+    } else if (state === "accepted") {
+      await db.update(dotRunnerAssignments).set({ status: "accepted", acceptedAt: now }).where(eq(dotRunnerAssignments.id, assignmentId));
+    }
+    const read = async () => (await executionProjectionsForRuns(db, companyId, [runId], now)).get(runId);
+    expect(await read()).toMatchObject(state === "accepted" ? { phase: "working" } : { manualPickup: "claude_duet" });
+    if (state === "collected") await db.insert(dotMailboxItems).values({
+      bindingId: offer.bindingId, bindingGeneration: 1, companyId, kind: "pickup",
+      sourceEventId: `duet-pickup:${runId}`, references: { runId },
+    });
+    if (state === "fenced") await db.update(dotRunnerAssignments).set({ status: "fenced" }).where(eq(dotRunnerAssignments.id, assignmentId));
+    const cancellation = requestedRunCancellation({ cancelledByUserId: offer.userId }, "Stop");
+    await db.update(heartbeatRuns).set({ resultJson: { cancellation: { ...cancellation, recordedAt: now.toISOString() } } })
+      .where(eq(heartbeatRuns.id, runId));
+    const stopped = await read();
+    expect(stopped?.manualPickup).toBeUndefined();
+    expect(stopped?.manualPickupExpiresAt).toBeUndefined();
+    expect(stopped).toMatchObject({ phase: "finishing", cause: "duet_stopping", label: "Stopping in Paperclip", canStop: false,
+      nextAction: expect.stringContaining("Check Claude Duet") });
+    if (queued) expect((await offer.project()).get(offer.runId)?.manualPickup).toBe("claude_duet");
   });
 
   it("keeps accepted Duet work running after its acceptance deadline", async () => {

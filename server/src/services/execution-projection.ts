@@ -28,7 +28,7 @@ import { isExternalRunnerControllerHandoff } from "./native-runtime/native-runne
 import { activeNativeReviewRunIds, readNativeReviewAssignmentContext } from "./native-runtime/native-review-participant.js";
 import { agentQueueLinesForRuns } from "./heartbeat/queued-run-line.js";
 import {
-  assignmentStopFieldsSql, assignmentStopRequested, duetPickupStatesForRuns, expiredPickupProvider,
+  assignmentStopFieldsSql, assignmentStopRequested, duetPickupStatesForRuns, expiredPickupProvider, type DuetPickupState,
   museDetectorCheckOverdue, museOfferHeldSql,
   museQueueWaitsByAgent, unacceptedExpirySql, type MuseQueueWait,
 } from "../modules/external-agents/index.js";
@@ -345,7 +345,14 @@ export async function executionProjectionsForRuns(
           phase: nativeRunFinalizations.phase,
           lastRecoveryDisposition: sql<string | null>`${nativeRunFinalizations.recoveryHistory} -> -1 ->> 'disposition'`,
           lastRecoveryAt: sql<string | null>`${nativeRunFinalizations.recoveryHistory} -> -1 ->> 'at'`,
-          matchingSession: sql<boolean>`${heartbeatRuns.id} is not null`,
+          matchingSession: sql<boolean>`(${and(
+            eq(heartbeatRuns.nativeIssueId, nativeRunFinalizations.issueId),
+            eq(heartbeatRuns.status, "running"), eq(heartbeatRuns.runtimeMode, "native"),
+            eq(heartbeatRuns.nativeSessionId, textAsUuid(dotRunnerAssignments.normalizedSessionId)),
+            sql`coalesce(${heartbeatRuns.nativePhase}, '') not in ('terminal_failure', 'turn_stopping', 'turn_stopped')`,
+            isNull(heartbeatRuns.errorCode),
+          )})`,
+          nativePhase: heartbeatRuns.nativePhase,
           stopFields: assignmentStopFieldsSql,
           ownsTask: sql<boolean>`${issues.id} is not null`,
           nativeReviewInteractionId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'nativeReviewInteractionId'`,
@@ -368,17 +375,13 @@ export async function executionProjectionsForRuns(
           isNull(nativeRunFinalizations.resultId),
           isNull(nativeRunFinalizations.failureCode),
         ))
-        .leftJoin(heartbeatRuns, and(
-          eq(heartbeatRuns.id, nativeRunFinalizations.runId),
-          eq(heartbeatRuns.nativeIssueId, nativeRunFinalizations.issueId),
+        .innerJoin(heartbeatRuns, and(
+          eq(heartbeatRuns.id, dotRunnerAssignments.runId),
           eq(heartbeatRuns.companyId, dotRunnerAssignments.companyId),
           eq(heartbeatRuns.agentId, dotRunnerAssignments.agentId),
-          eq(heartbeatRuns.status, "running"), eq(heartbeatRuns.runtimeMode, "native"),
-          eq(heartbeatRuns.nativeSessionId, textAsUuid(dotRunnerAssignments.normalizedSessionId)),
-          sql`coalesce(${heartbeatRuns.nativePhase}, '') not in ('terminal_failure', 'turn_stopping', 'turn_stopped')`,
-          isNull(heartbeatRuns.errorCode),
         ))
         .leftJoin(issues, and(
+          isNotNull(nativeRunFinalizations.runId),
           eq(issues.id, heartbeatRuns.nativeIssueId), eq(issues.companyId, heartbeatRuns.companyId),
           eq(issues.assigneeAgentId, heartbeatRuns.agentId),
           or(eq(issues.checkoutRunId, heartbeatRuns.id), eq(issues.executionRunId, heartbeatRuns.id)),
@@ -386,7 +389,7 @@ export async function executionProjectionsForRuns(
         .where(and(
           eq(dotRunnerAssignments.companyId, companyId),
           inUuidArray(dotRunnerAssignments.runId, [...dotJournalProviderByRun.keys()]),
-          or(dotAssignmentOffered, isNotNull(heartbeatRuns.id)),
+          or(dotAssignmentOffered, isNotNull(nativeRunFinalizations.runId), eq(dotAgentBindings.providerKind, "claude_duet")),
         )))
       : Promise.resolve([]),
     unstartedAgentIds.length
@@ -508,6 +511,7 @@ export async function executionProjectionsForRuns(
   ]));
 
   const duetOffers = new Map<string, string>();
+  const stoppingDuetRuns = new Set<string>();
   const coordinatorByRun = new Map(coordinators.map(row => [row.runId, row]));
   const waitingByRun = new Map<string, ExternalProviderWait>();
   for (const { runId, ...offer } of museOffered) {
@@ -516,8 +520,13 @@ export async function executionProjectionsForRuns(
   const reviewHandoffs: string[] = [];
   for (const assignment of dotJournalAssignments) {
     const { runId, provider, offeredAt, offered, matchingSession, controllerGeneration, phase } = assignment;
-    if (dotJournalProviderByRun.get(runId) !== provider || (controllerGeneration !== null && !matchingSession)
-        || assignmentStopRequested(assignment.stopFields)) continue;
+    if (dotJournalProviderByRun.get(runId) !== provider) continue;
+    if (provider === "claude_duet" && (assignmentStopRequested(assignment.stopFields) ||
+        assignment.nativePhase === "turn_stopping" || assignment.nativePhase === "turn_stopped")) {
+      stoppingDuetRuns.add(runId);
+      continue;
+    }
+    if (controllerGeneration !== null && (!matchingSession || assignmentStopRequested(assignment.stopFields))) continue;
     // A replacement controller cannot offer pickup until it has adopted this assignment.
     if (offered && (controllerGeneration === null || controllerGeneration === assignment.assignmentControllerGeneration)) {
       if (provider === "claude_duet") {
@@ -676,7 +685,7 @@ export async function executionProjectionsForRuns(
         run.status === "queued" && !run.startedAt ? routineHolderByIssue.get(issueIdOf(run) ?? "") : undefined,
         cleanupRequiredKeys.has(run.id),
         revisionWaitSuccessorByRun.get(run.id) ?? null,
-        duetStates.get(run.id) ?? null,
+        stoppingDuetRuns.has(run.id) ? "stopping" : duetStates.get(run.id) ?? null,
         museWaits.get(run.agentId),
       ),
     );
@@ -710,7 +719,7 @@ export function projectExecution(
   routineHolder?: string,
   predecessorCleanupRequired = false,
   retrySuccessorRunId: string | null = null,
-  duetState: "pickup" | "unavailable" | "access" | null = null,
+  duetState: DuetPickupState | null = null,
   museWait?: MuseQueueWait,
 ): ExecutionProjection {
   const detail = coordinator?.failureDetail ?? {};
@@ -926,6 +935,12 @@ export function projectExecution(
       return set("waiting_for_answer", "Waiting for a reply");
     }
     return set("completed", "Completed");
+  }
+  if (duetState === "stopping" && (run.status === "running" || run.status === "queued")) {
+    projection.canStop = false;
+    projection.cause = "duet_stopping";
+    projection.nextAction = "Paperclip is stopping this run. Check Claude Duet for work that may still be running.";
+    return set("finishing", "Stopping in Paperclip");
   }
   if (isAcknowledgedLegacyUserStop(run)) {
     projection.cause = null;
