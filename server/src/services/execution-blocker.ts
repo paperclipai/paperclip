@@ -1,3 +1,4 @@
+import { suppressedRepairDispatchExclusionSql } from "./suppressed-repair-dispatch.js";
 import { isPreDispatchReviewWait } from "./pre-dispatch-review-wait.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { preDispatchExecutionWaitRecoveryActionPredicate } from "./pre-dispatch-execution-wait.js";
@@ -169,6 +170,7 @@ export function executionBlockerPredicate() {
     not(preDispatchExecutionWaitRecoveryActionPredicate()),
     not(legacyShutdownBeforeDispatchExclusionSql()),
     not(neverStartedDispatchCancellationExclusionSql()),
+    not(suppressedRepairDispatchExclusionSql()),
     or(unreconciledNativeExportPredicate(), effectiveReconciliationHoldPredicate()),
   );
 }
