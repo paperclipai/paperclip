@@ -104,11 +104,7 @@ import { hasNativePreDispatchFailureRecord } from "./run-failure-cause.js";
 import { hasProvenNoNativeProviderWork } from "../native-runtime/unclaimed-coordinator.js";
 import { currentRunFailureText } from "../native-runtime/native-exact-resume-failure.js";
 import { NATIVE_SANDBOX_DISK_FULL, NATIVE_SANDBOX_DISK_FULL_ACTION } from "../native-runtime/native-sandbox-disk-full.js";
-import {
-  isNativeRunPayloadTooLarge,
-  NATIVE_RUN_PAYLOAD_TOO_LARGE,
-  NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION,
-} from "../native-runtime/native-run-payload-too-large.js";
+import { NATIVE_RUN_PAYLOAD_TOO_LARGE, NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION } from "../native-runtime/native-run-payload-too-large.js";
 import {
   nativeAttachmentStagingRefusalAction,
   PAPERCLIP_RUNNER_ATTACHMENT_STAGING_COUNT_DENIED,
@@ -387,11 +383,8 @@ export function readTransientRecoveryContractFromRun(
     : null;
 }
 
-export function isSpawnLikeFailureMessage(value: unknown) {
+function isSpawnLikeFailureMessage(value: unknown) {
   if (typeof value !== "string") return false;
-  if (isNativeRunPayloadTooLarge(value) || /\bE2BIG\b|\bargument list too long\b/i.test(value)) {
-    return false;
-  }
   return /failed to start command|spawn\b|\bENOENT\b/i.test(value);
 }
 

@@ -19,8 +19,6 @@ export const NATIVE_RUN_CONFIGURATION_LIMIT_SQL_PATTERN =
   + "|runner_skill_"
   + "|durable_prp_canonical_json_too_large"
   + "|command_payload_too_large"
-  + "|(spawn|Failed to start command)[^\\n]*E2BIG"
-  + "|E2BIG: argument list too long"
   + "|native_run_payload_too_large)";
 
 export const NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION =
@@ -96,11 +94,6 @@ const CONFIGURATION_LIMIT_PATTERNS: ReadonlyArray<{
     pattern: /runtime context\b[^\n]*\bexceeds|\brunner_skill_/i,
     message:
       "One of this agent's pinned skills exceeds the runtime bundle limit (64 MiB or 10,000 files per skill). Unpin or trim the oversized skill, then press Retry.",
-    manageSkills: true,
-  },
-  {
-    pattern: /(?:spawn|Failed to start command)\b[^\n]*\bE2BIG\b|\bE2BIG:\s*argument list too long/i,
-    message: OS_LAUNCH_PAYLOAD_TOO_LARGE_ACTION,
     manageSkills: true,
   },
   {

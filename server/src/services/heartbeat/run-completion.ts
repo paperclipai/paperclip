@@ -789,16 +789,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       normalizeResponsibleUserDenialCode(latestRun?.errorCode);
     const providerInputRejected = outcome === "failed" &&
       isProviderInputLimitError(adapterResult.errorCode, adapterResult.errorMessage);
-    const launchPayloadTooLarge =
-      outcome === "failed" &&
-      !adapterResult.nativeFinalization &&
-      (!adapterResult.errorCode || adapterResult.errorCode === "adapter_failed") &&
-      (isNativeRunPayloadTooLarge(adapterResult.errorMessage) ||
-        ((adapterResult.exitCode === 126 || adapterResult.exitCode === 127) &&
-          (rawUsage == null || (rawUsage.inputTokens === 0 && rawUsage.outputTokens === 0)) &&
-          /\bargument list too long\b/i.test(`${adapterResult.errorMessage ?? ""}\n${output.stderrExcerpt ?? ""}`)));
     const exhaustedAiProviderPluginKey =
-      outcome === "failed" && !providerInputRejected && !launchPayloadTooLarge && shouldCheckAiProviderBudgetExhaustion(adapterResult.errorCode)
+      outcome === "failed" && !providerInputRejected && shouldCheckAiProviderBudgetExhaustion(adapterResult.errorCode)
         ? await findExhaustedBoundAiProviderPluginKey(
             db,
             pluginWorkerManager,
@@ -814,8 +806,6 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           : outcome === "failed"
             ? (providerInputRejected
                 ? PROVIDER_INPUT_LIMIT_ERROR_CODE
-                : launchPayloadTooLarge
-                ? NATIVE_RUN_PAYLOAD_TOO_LARGE
                 : exhaustedAiProviderPluginKey
                 ? AI_PROVIDER_BUDGET_EXHAUSTED_ERROR_CODE
                 : (adapterResult.errorCode ??
@@ -1875,6 +1865,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         : null;
     const stagedAttachmentRefusal = nativeTerminalFailureCode === null && hasDeterministicStagedAttachmentRefusal(err);
     const attachmentStagingRefusal = nativeTerminalFailureCode === null ? classifyNativeAttachmentStagingRefusal(err) : null;
+    const launchPayloadTooLarge = nativeTerminalFailureCode === null && isNativeRunPayloadTooLarge(err);
     // A same-run exact-checkpoint retry can fail closed before the executor
     // claims a provider attempt, for example when the interrupted attempt left
     // its checkpoint unresumable. The refusal alone hides why the run retried,
@@ -1924,6 +1915,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       (portableTaskOwnershipUnverified ? PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PREFIX : null) ??
       (stagedAttachmentRefusal ? "runner_harness_state_mismatch" : null) ??
       attachmentStagingRefusal ??
+      (launchPayloadTooLarge ? NATIVE_RUN_PAYLOAD_TOO_LARGE : null) ??
       preExecutionNativePlatformCode ??
       "adapter_failed";
     // Only a `storage_unavailable` run gets a storage wait. Under any other code
@@ -2302,7 +2294,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           // exhaustion. Once its durable coordinator has classified a
           // terminal failure, generic issue recovery must not create a
           // replacement retryOfRunId chain for the same provider work.
-          suppressImmediateRecovery: nativeTerminalFailureCode !== null || settledStagedAttachmentCoordinator || attachmentStagingRefusal !== null || storageWait?.outcome === "scheduled"
+          suppressImmediateRecovery: nativeTerminalFailureCode !== null || settledStagedAttachmentCoordinator || attachmentStagingRefusal !== null || launchPayloadTooLarge || storageWait?.outcome === "scheduled"
             || storageWait?.outcome === "retry_exhausted" || runnerRevisionWait?.outcome === "scheduled"
             || runnerRevisionWait?.outcome === "retry_exhausted"
             || workspaceStorageWait?.outcome === "scheduled" || workspaceStorageWait?.outcome === "retry_exhausted"
@@ -2891,7 +2883,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         broadcastSetupRun = (await getRun(livenessRun.id).catch(() => null)) ?? livenessRun;
       }
       await releaseIssueExecutionAndPromote(livenessRun, {
-        suppressImmediateRecovery: storageWaitScheduled || nativePreDispatchRetryScheduled ||
+        suppressImmediateRecovery: launchPayloadTooLarge || storageWaitScheduled || nativePreDispatchRetryScheduled ||
           chatCompletionOutboxRetryPending ||
           readNonEmptyString(
             parseObject(livenessRun.contextSnapshot).goalControlRequestId,

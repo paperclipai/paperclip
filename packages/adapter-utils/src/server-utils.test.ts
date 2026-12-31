@@ -840,6 +840,33 @@ describe("runChildProcess", () => {
     expect(result.stdout).toBe("done");
   });
 
+  it("preserves structured OS spawn errno and cause when argument limits are exceeded", async () => {
+    const oversizedArg = "x".repeat(3 * 1024 * 1024);
+    const expectedCode = process.platform === "win32" ? "ENAMETOOLONG" : "E2BIG";
+    const error = await runChildProcess(
+      randomUUID(),
+      process.execPath,
+      ["-e", "", oversizedArg],
+      {
+        cwd: process.cwd(),
+        env: {},
+        timeoutSec: 5,
+        graceSec: 1,
+        onLog: async () => {},
+      },
+    ).then(
+      () => null,
+      (err: unknown) => err,
+    );
+
+    expect(error).toBeInstanceOf(Error);
+    expect(error).toMatchObject({
+      code: expectedCode,
+      message: expect.stringContaining("Failed to start command"),
+    });
+    expect((error as Error).cause).toMatchObject({ code: expectedCode });
+  });
+
   it("waits for onSpawn before sending stdin to the child", async () => {
     const spawnDelayMs = 150;
     const startedAt = Date.now();
