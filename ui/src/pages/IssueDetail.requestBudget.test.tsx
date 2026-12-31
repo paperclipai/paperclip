@@ -12,6 +12,9 @@ import { ToastProvider } from "../context/ToastContext";
 import { DialogProvider } from "../context/DialogContext";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { queryKeys } from "@/lib/queryKeys";
+import { createAppQueryClient } from "@/lib/query-client";
+import { createConnectivityStore } from "@/lib/connectivity";
+import { isRestoredSavedRead, recordTaskOpen, startPersistedQueryCache } from "@/lib/persisted-query-cache";
 import * as duetPrompts from "@/lib/duet-setup-prompt";
 import { resetIssueChatBootstrapsForTest } from "@/lib/issue-chat-bootstrap";
 import { seedIssueChatBootstrap } from "@/lib/issueChatBootstrapCache";
@@ -119,6 +122,7 @@ const liveState = vi.hoisted(() => ({
   agent: null as Agent | null,
   respond: null as (() => Record<string, unknown>) | null,
   firstLiveRuns: null as Promise<unknown[]> | null,
+  holdBootstrap: null as Promise<void> | null,
   issue: null as Issue | null,
   issuesByRef: new Map<string, Issue>(),
   liveRuns: [] as Array<Record<string, unknown>>,
@@ -240,6 +244,7 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
   let requests: string[];
   let abortedRequests: string[];
   let originalFetch: typeof globalThis.fetch;
+  let disposeSavedCache: (() => void) | undefined;
 
   const renderPage = () => (
     <Providers client={client} initialEntry={`/ACME/issues/${ISSUE_KEY}`}>
@@ -259,6 +264,7 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
     liveState.agent = null;
     liveState.respond = null;
     liveState.firstLiveRuns = null;
+    liveState.holdBootstrap = null;
     liveState.issue = { ...BASE_ISSUE };
     liveState.issuesByRef = new Map();
     liveState.liveRuns = [];
@@ -348,7 +354,7 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
       }
       if (pathname === `/api/companies/${COMPANY_ID}/issues/chat-bootstrap`) {
         const currentIssue = liveState.issue ?? BASE_ISSUE;
-        return json({
+        const response = json({
           items: [
             {
               ref: url.searchParams.get("ids") ?? ISSUE_KEY,
@@ -364,6 +370,8 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
             },
           ],
         });
+        if (liveState.holdBootstrap) await liveState.holdBootstrap;
+        return response;
       }
       if (/^\/api\/issues\/[^/]+$/.test(pathname)) {
         const ref = decodeURIComponent(pathname.slice("/api/issues/".length));
@@ -459,6 +467,8 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
   afterEach(() => {
     act(() => root.unmount());
     container.remove();
+    disposeSavedCache?.();
+    disposeSavedCache = undefined;
     client.clear();
     globalThis.fetch = originalFetch;
     vi.useRealTimers();
@@ -1017,9 +1027,30 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
     expect(requests.filter((r) => r.includes(`/issues/${ISSUE_UUID}/plugin-chat-embeds`))).toEqual([]);
   });
 
-  it.each(["queue event", "missed event", "missed event with pending first read"])("refreshes Duet pickup after answering and when the agent becomes free (%s)", async scenario => {
-    await import("@/components/task-chat/TaskChatInteractionCard");
-    const prompt = vi.spyOn(duetPrompts, "duetPickupPrompt");
+  function restoreQuestion(issue: Issue) {
+    const options = { storage: window.localStorage, eventTarget: null, buildId: "test-build", debounceMs: 100_000 };
+    const writer = startPersistedQueryCache(client, options);
+    try {
+      const userId = "user-1";
+      client.setQueryData(queryKeys.auth.session, { session: { id: "s1", userId }, user: { id: userId, name: "User", email: "user@example.test", image: null } });
+      client.setQueryData(queryKeys.companies.list(userId), { companies: [{ id: COMPANY_ID, name: "Acme", issuePrefix: "ACME" }], unauthorized: false });
+      client.setQueryData([...queryKeys.access.currentBoardAccess, userId], { userId, companyIds: [COMPANY_ID], isInstanceAdmin: false });
+      seedEmptyBootstrap(ISSUE_KEY, issue);
+      for (const ref of [ISSUE_KEY, ISSUE_UUID]) client.setQueryData(queryKeys.issues.interactions(ref), liveState.interactions);
+      recordTaskOpen(client, issue);
+      writer.flush();
+    } finally {
+      writer.dispose();
+      client.clear();
+    }
+    const connectivity = createConnectivityStore({ browserOnline: true });
+    client = createAppQueryClient({ connectivity }, { defaultOptions: { queries: { staleTime: 30_000 } } });
+    const restored = startPersistedQueryCache(client, options);
+    disposeSavedCache = () => { restored.dispose(); connectivity.dispose(); };
+    expect(isRestoredSavedRead(client, queryKeys.issues.liveRuns(ISSUE_KEY))).toBe(true);
+  }
+
+  function taskEvents() {
     const subscribers = new Set<(event: LiveEvent) => void>();
     const subscription = {
       companyId: COMPANY_ID,
@@ -1036,6 +1067,20 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
         gate, { userId: "user-1", agentId: null });
       __liveUpdatesTestUtils.dispatchLiveEventToSubscribers(subscribers, COMPANY_ID, event);
     };
+    return { subscription, emit };
+  }
+
+  it.each([
+    { scenario: "loaded task", received: true },
+    { scenario: "loaded task", received: false },
+    { scenario: "pending first read", received: false },
+    { scenario: "pickup during refresh", received: false },
+    { scenario: "saved question", received: true },
+    { scenario: "saved question", received: false },
+  ])("refreshes Duet pickup after answering and when the agent becomes free ($scenario, event received: $received)", async ({ scenario, received }) => {
+    await import("@/components/task-chat/TaskChatInteractionCard");
+    const prompt = vi.spyOn(duetPrompts, "duetPickupPrompt");
+    const { subscription, emit } = taskEvents();
     liveState.agent = { ...AGENT, adapterType: "paperclip_runner", adapterConfig: { provider: "claude_duet" } };
     liveState.issue = { ...BASE_ISSUE, status: "in_review", completedAt: null };
     liveState.recentRuns = [{ ...liveState.recentRuns[0], status: "succeeded", adapterType: "paperclip_runner",
@@ -1049,10 +1094,18 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
     };
     liveState.interactions = [question];
     let finishFirstRead: (() => void) | undefined;
-    if (scenario === "missed event with pending first read") {
+    let finishRefresh: (() => void) | undefined;
+    const pendingFirstRead = scenario === "pending first read" || scenario === "pickup during refresh";
+    const other = queryKeys.issues.liveRuns("ACME-99");
+    if (scenario === "saved question") {
+      restoreQuestion(liveState.issue);
+      liveState.holdBootstrap = new Promise<void>(resolve => { finishFirstRead = resolve; });
+      client.setQueryData(other, [{ id: "other-run" }]);
+    } else if (pendingFirstRead) {
       vi.useFakeTimers();
       liveState.firstLiveRuns = new Promise(resolve => { finishFirstRead = () => resolve([]); });
     }
+    const otherBefore = client.getQueryState(other);
     const turn = { id: "44444444-4444-4444-8444-444444444444", issueId: ISSUE_UUID, agentId: AGENT.id, triggeringChatInputId: question.id,
       adapterType: "paperclip_runner", runtimeMode: "native", status: "queued", createdAt: "2026-08-01T10:03:00.000Z", startedAt: null };
     const pickup = { phase: "queued", label: "Waiting for Claude Duet pickup", manualPickup: "claude_duet", canStop: true };
@@ -1066,13 +1119,17 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
         agentQueue: { agentId: AGENT.id, agentName: AGENT.name, position: 1, queuedCount: 1, runningCount: 1,
           maxConcurrentRuns: 1, concurrencyConfigurable: false } } }];
       liveState.firstLiveRuns = null;
-      if (scenario === "queue event") emit("heartbeat.run.queued", { agentId: AGENT.id, runId: turn.id });
+      if (scenario === "pickup during refresh") {
+        const waitingRuns = liveState.liveRuns;
+        liveState.firstLiveRuns = new Promise(resolve => { finishRefresh = () => resolve(waitingRuns); });
+      }
+      if (received) emit("heartbeat.run.queued", { agentId: AGENT.id, runId: turn.id });
       return answered;
     };
     await act(async () => {
       root.render(<LiveEventSubscriptionContext.Provider value={subscription}>{renderPage()}</LiveEventSubscriptionContext.Provider>);
     });
-    if (finishFirstRead) {
+    if (pendingFirstRead) {
       await act(async () => vi.advanceTimersByTimeAsync(100));
       await act(async () => vi.advanceTimersByTimeAsync(15_001));
       vi.useRealTimers();
@@ -1085,19 +1142,41 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
     }, { timeout: 10_000 });
     expect(prompts()).toHaveLength(0);
     if (finishFirstRead) {
-      expect(client.getQueryState(queryKeys.issues.liveRuns(ISSUE_KEY))).toMatchObject({ data: undefined, fetchStatus: "fetching" });
+      expect(client.getQueryState(queryKeys.issues.liveRuns(ISSUE_KEY))).toMatchObject({
+        data: scenario === "saved question" ? [] : undefined, fetchStatus: "fetching",
+      });
     }
     await act(async () => defer()!.click());
     await act(async () => [...container.querySelectorAll("button")].find(el => el.textContent?.trim() === "Submit answers")!.click());
     await settleUi();
     expect(liveState.interactions[0]?.status).toBe("answered");
+    const progress = { issueId: ISSUE_UUID, agentId: AGENT.id, runId: turn.id, executionProjectionChanged: true };
+    if (scenario === "pickup during refresh") {
+      expect(client.getQueryState(queryKeys.issues.liveRuns(ISSUE_KEY))?.fetchStatus).toBe("fetching");
+      liveState.liveRuns = [{ ...turn, execution: { phase: "queued", label: "Queued" } }];
+      liveState.firstLiveRuns = null;
+      await act(async () => emit("heartbeat.run.progress", progress));
+      await settleUi();
+      await act(async () => { finishFirstRead!(); finishRefresh!(); });
+      await settleUi();
+      expect(prompts()).toHaveLength(0);
+      expect(client.getQueryData(queryKeys.issues.liveRuns(ISSUE_KEY))).toEqual(liveState.liveRuns);
+      return;
+    }
     if (finishFirstRead) {
+      if (scenario === "pending first read") {
+        expect(abortedRequests.some(request => request.endsWith("/live-runs"))).toBe(true);
+      }
       expect(prompts()).toHaveLength(1);
-      expect(abortedRequests.some(request => request.endsWith("/live-runs"))).toBe(true);
       await act(async () => finishFirstRead?.());
       await settleUi();
     }
     expect(prompts()).toHaveLength(1);
+    if (scenario === "saved question") {
+      expect(requests.filter(request => request.includes("/issues/chat-bootstrap"))).toHaveLength(1);
+      expect(requests.filter(request => /\/issues\/[^/]+\/live-runs$/.test(request))).toEqual([`GET /api/issues/${ISSUE_KEY}/live-runs`]);
+      expect(client.getQueryState(other)).toEqual(otherBefore);
+    }
     expect(container.textContent).toContain(waiting);
     const finished = { issueId: "other-task", runId: "other-run", status: "succeeded" };
     liveState.liveRuns = [{ ...turn, execution: { ...pickup, cause: "manual_pickup", nextAction: ready } }];
@@ -1117,7 +1196,6 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
     expect(instructions).toContain("its own pickup prompt");
     expect(instructions).not.toContain(RUN_ID);
 
-    const progress = { issueId: ISSUE_UUID, agentId: AGENT.id, runId: turn.id, executionProjectionChanged: true };
     liveState.liveRuns = [{ ...turn, execution: { phase: "queued", label: "Queued" } }];
     await act(async () => emit("heartbeat.run.progress", progress));
     await settleUi();

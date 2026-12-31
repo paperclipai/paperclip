@@ -149,7 +149,7 @@ import {
   startIssueChatBootstrap,
 } from "../lib/issue-chat-bootstrap";
 import { hasFreshIssueChatFirstFrame, ISSUE_CHAT_BOOTSTRAP_FRESH_MS } from "../lib/issueChatBootstrapCache";
-import { recordTaskOpen } from "../lib/persisted-query-cache";
+import { isRestoredSavedRead, recordTaskOpen } from "../lib/persisted-query-cache";
 import {
   heartbeatsApi,
   type ActiveRunForIssue,
@@ -5606,9 +5606,15 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
       );
       refreshAfterInteractionResponse();
       if (interaction.continuationPolicy === "wake_assignee") {
-        const runReads = issueCacheRefs.map(ref => ({ queryKey: queryKeys.issues.liveRuns(ref), exact: true }));
-        for (const read of runReads) void queryClient.cancelQueries(read);
-        for (const read of runReads) void queryClient.invalidateQueries(read);
+        const runKeys = issueCacheRefs.map(ref => queryKeys.issues.liveRuns(ref));
+        for (const queryKey of runKeys) void queryClient.cancelQueries({ queryKey, exact: true });
+        for (const queryKey of runKeys) {
+          const state = queryClient.getQueryState(queryKey);
+          if (state && (state.data === undefined || isRestoredSavedRead(queryClient, queryKey))) {
+            queryClient.setQueryData<LiveRunForIssue[]>(queryKey, runs => runs ?? []);
+          }
+          void queryClient.invalidateQueries({ queryKey, exact: true });
+        }
       }
       invalidateIssueCollections();
       pushToast({
