@@ -56,7 +56,7 @@ import { PromptText } from "./PromptText";
 import { Button } from "./ui/button";
 import { Checkbox } from "./ui/checkbox";
 import { InteractionSuccessIcon } from "./InteractionSuccessBurst";
-import { useCelebrationTrigger, useInteractionCelebration } from "@/lib/interaction-celebration";
+import { armInteractionCelebration, clearInteractionCelebration, useCelebrationTrigger, useInteractionCelebration } from "@/lib/interaction-celebration";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "./ui/collapsible";
 import { PriorityIcon } from "./PriorityIcon";
 import { SHOW_TASK_PRIORITY_UI } from "../lib/ui-flags";
@@ -1548,6 +1548,7 @@ function AskUserQuestionsCard({
     if (!onSubmitInteractionAnswers || !canSubmit) return;
     setWorking(true);
     setActionError(null);
+    armInteractionCelebration(interaction.id);
     try {
       await images.send(async () => {
         const { answers: currentAnswers, customActive } = latestDraft();
@@ -1566,6 +1567,7 @@ function AskUserQuestionsCard({
       triggerCelebration(interaction.id);
       await images.clear();
     } catch (error) {
+      clearInteractionCelebration(interaction.id);
       if (error instanceof DOMException && error.name === "AbortError") return;
       setActionError(resolutionErrorMessage(error));
     } finally {
@@ -2667,10 +2669,12 @@ function RequestSecretProposalCard({
     if (!onAcceptInteraction) return;
     setWorking("accept");
     setActionError(null);
+    armInteractionCelebration(interaction.id);
     try {
       await onAcceptInteraction(interaction);
       triggerCelebration(interaction.id);
     } catch (error) {
+      clearInteractionCelebration(interaction.id);
       setActionError(resolutionErrorMessage(error));
     } finally {
       setWorking(null);
@@ -3425,11 +3429,13 @@ function RequestConfirmationCard({
     if (draftKey && !claimReviseDraftWork(draftKey, "accept")) return;
     setWorking("accept");
     setActionError(null);
+    armInteractionCelebration(interaction.id);
     try {
       await onAcceptInteraction(interaction);
       if (draftKey) clearReviseDraft(draftKey);
       triggerCelebration(interaction.id);
     } catch (error) {
+      clearInteractionCelebration(interaction.id);
       setActionError(resolutionErrorMessage(error));
     } finally {
       setWorking(null);
@@ -3814,10 +3820,12 @@ function RequestCheckboxConfirmationCard({
     if (!onAcceptInteraction || !selectionValid) return;
     setWorking("accept");
     setActionError(null);
+    armInteractionCelebration(interaction.id);
     try {
       await onAcceptInteraction(interaction, undefined, [...selectedOptionIds]);
       triggerCelebration(interaction.id);
     } catch (error) {
+      clearInteractionCelebration(interaction.id);
       setActionError(resolutionErrorMessage(error));
     } finally {
       setWorking(null);

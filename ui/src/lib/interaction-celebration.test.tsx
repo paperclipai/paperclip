@@ -18,6 +18,7 @@ import { CoordinatorInteractionReceipt } from "@/components/coordinator/Coordina
 import { CoordinatorDecisionReceipt } from "@/components/coordinator/CoordinatorDecisionReceipt";
 import {
   INTERACTION_CELEBRATION_DURATION_MS,
+  INTERACTION_CELEBRATION_TTL_MS,
   clearInteractionCelebration,
   isInteractionRecentlyCelebrated,
   markInteractionCelebrated,
@@ -369,18 +370,80 @@ describe("Interaction celebratory micro-animations", () => {
     expect(host.innerHTML).toBe("");
   });
 
-  it("notifies an already-mounted receipt when celebration is marked and uses CSS tokens without inline spark styles", () => {
-    const { host } = renderInApp(
-      <CoordinatorInteractionReceipt interaction={answeredAskUserQuestionsInteraction} />,
-    );
-    expect(host.querySelector('[data-testid="coordinator-decision-receipt"]')?.getAttribute("data-celebrating")).toBeNull();
+  // The answered receipt that the live update shows, next to the form that submits the answers.
+  function answerFlow(onSubmit: () => Promise<void>) {
+    const answered = answeredAskUserQuestionsInteraction;
+    const oneQuestion = { ...multiStepQuestionSet, questions: multiStepQuestionSet.questions.slice(0, 1) };
+    const form = renderInApp(<QuestionForm id={answered.id} questionSet={oneQuestion} onSubmit={onSubmit} />).host;
+    act(() => form.querySelector<HTMLElement>(`#${answered.id}-channel-stable`)!.click());
+    return {
+      submit: () => act(async () => {
+        Array.from(form.querySelectorAll("button")).find(button => button.textContent?.includes("Submit answers"))!.click();
+        await Promise.resolve();
+      }),
+      showReceipts: () => [
+        renderInApp(<CoordinatorInteractionReceipt interaction={answered} />).host,
+        renderInApp(<TaskChatCompactInteractionCard interaction={answered} />).host,
+      ],
+    };
+  }
+  const playing = (host: HTMLElement) => host.querySelector('[data-interaction-celebration-burst="true"]') !== null;
+  const check = (host: HTMLElement) => host.querySelector(".interaction-celebrate-icon-slot.size-5 .interaction-success-check");
 
-    act(() => {
-      markInteractionCelebrated(answeredAskUserQuestionsInteraction.id);
-    });
-    expect(host.querySelector('[data-testid="coordinator-decision-receipt"]')?.getAttribute("data-celebrating")).toBe("true");
+  it("shows the receipt with its check when the live update arrives before the submit response, and never restarts it", async () => {
+    let respond!: () => void;
+    const flow = answerFlow(() => new Promise<void>((resolve) => { respond = resolve; }));
+    await flow.submit();
+    // A slow save must not outlive the celebration.
+    act(() => vi.advanceTimersByTime(INTERACTION_CELEBRATION_TTL_MS * 2));
+    const receipts = flow.showReceipts();
+    expect(receipts.map(playing)).toEqual([true, true]);
+    const checks = receipts.map(check);
+    expect(checks.every(Boolean)).toBe(true);
 
-    const sparks = host.querySelectorAll<HTMLElement>(".interaction-celebrate-spark");
+    act(() => vi.advanceTimersByTime(INTERACTION_CELEBRATION_DURATION_MS));
+    expect(receipts.map(playing)).toEqual([false, false]);
+    // The same element stays in the same slot: it settles, it does not blink out.
+    expect(receipts.map(check)).toEqual(checks);
+
+    await act(async () => { respond(); await Promise.resolve(); });
+    expect(receipts.map(playing)).toEqual([false, false]);
+    expect(flow.showReceipts().map(playing)).toEqual([false, false]);
+  });
+
+  it("plays the check once when the submit response arrives before the receipt", async () => {
+    const flow = answerFlow(async () => {});
+    await flow.submit();
+    const receipts = flow.showReceipts();
+    expect(receipts.map(playing)).toEqual([true, true]);
+    act(() => vi.advanceTimersByTime(INTERACTION_CELEBRATION_DURATION_MS));
+    expect(receipts.map(playing)).toEqual([false, false]);
+    expect(receipts.map(check).every(Boolean)).toBe(true);
+  });
+
+  it("does not celebrate a receipt after the submit failed", async () => {
+    const flow = answerFlow(async () => { throw new Error("offline"); });
+    await flow.submit();
+    expect(isInteractionRecentlyCelebrated(answeredAskUserQuestionsInteraction.id)).toBe(false);
+    expect(flow.showReceipts().map(playing)).toEqual([false, false]);
+  });
+
+  it("goes straight to the final check with reduced motion", async () => {
+    mockReducedMotion(true);
+    const flow = answerFlow(async () => {});
+    await flow.submit();
+    const receipts = flow.showReceipts();
+    expect(receipts.map(playing)).toEqual([false, false]);
+    expect(receipts.map(check).every(Boolean)).toBe(true);
+  });
+
+  it("does not start on a receipt that already shows, and uses CSS tokens without inline spark styles", () => {
+    const render = () => renderInApp(<CoordinatorInteractionReceipt interaction={answeredAskUserQuestionsInteraction} />).host;
+    const showing = render();
+    act(() => markInteractionCelebrated(answeredAskUserQuestionsInteraction.id));
+    expect(playing(showing)).toBe(false);
+
+    const sparks = render().querySelectorAll<HTMLElement>(".interaction-celebrate-spark");
     expect(sparks.length).toBe(8);
     for (const spark of sparks) {
       expect(spark.getAttribute("style")).toBeNull();

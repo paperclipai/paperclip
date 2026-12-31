@@ -11,6 +11,7 @@ interface Submission {
   agentId: string;
   previousAgentId: string | null;
   runIds: Set<string>;
+  /** The sent message's request id, or the comment id of an answer's receipt. */
   clientRequestId: string;
   interruptionKey: string;
   interruptionIntentId: string | null;
@@ -60,7 +61,7 @@ export function useRunnerSubmission({
   const startupBlocked = blocked ||
     ((!submission || submission.agentId === agentId) && agentBlocksStartup(agent));
   const savedComment = submission && comments.find(comment =>
-    comment.clientRequestId === submission.clientRequestId && !comment.clientStatus);
+    (comment.clientRequestId === submission.clientRequestId || comment.id === submission.clientRequestId) && !comment.clientStatus);
   const acknowledgedAt = savedComment ? new Date(savedComment.createdAt).getTime() : null;
   const submissionRuns = submission && savedComment ? linkedRuns.filter(run =>
     run.agentId === submission.agentId && (
@@ -69,7 +70,7 @@ export function useRunnerSubmission({
         new Date(run.createdAt).getTime() >= acknowledgedAt)
     )) : [];
   const settled = Boolean(submission && (
-    runId || startupBlocked ||
+    runId || startupBlocked || savedComment?.deliveryFailed ||
     (isTerminalIssueStatus(issueStatus) && submission.reopeningStatus !== issueStatus) ||
     (submission.agentId !== agentId && submission.previousAgentId !== agentId) ||
     (submission.issueId && submission.issueId !== issueId) ||

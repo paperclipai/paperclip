@@ -1,5 +1,6 @@
 import type { ActivityEvent } from "@paperclipai/shared";
 import type { RunForIssue } from "@/api/activity";
+import type { LiveRunForIssue } from "@/api/heartbeats";
 
 type RunInput = Pick<RunForIssue,
   "runId" | "wakeCommentIds" | "wakeCommentId" | "contextCommentId" | "firstTurnCommentIds" | "triggeringChatInputId">;
@@ -20,4 +21,16 @@ export function runInputCommentIds(run: RunInput, answerRunIds: ReadonlySet<stri
   const answers = answerRunIds.has(run.runId)
     || Boolean(run.triggeringChatInputId && !wake.includes(run.triggeringChatInputId));
   return [...new Set([...(answers ? [] : wake), ...ids(run.firstTurnCommentIds)])];
+}
+
+/** The same rule for a live run, whose saved run record may not have loaded yet. */
+export function liveRunInputCommentIds(
+  run: Pick<LiveRunForIssue, "id" | "contextCommentId" | "contextWakeCommentId" | "triggeringChatInputId">,
+  answerRunIds: ReadonlySet<string>,
+): string[] {
+  return runInputCommentIds({
+    runId: run.id,
+    wakeCommentIds: ids([run.contextCommentId, run.contextWakeCommentId]),
+    triggeringChatInputId: run.triggeringChatInputId,
+  }, answerRunIds);
 }

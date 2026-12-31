@@ -3615,6 +3615,29 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     },
     [beginSubmission, rejectSubmission, onAdd, pendingComposerInputs, selectedPendingInput, dismissInput, agentMap, takeoverMode, issueReviewPolicy],
   );
+  // An answer that wakes the agent shows the agent's row in the same update as
+  // its receipt, so the thread moves once and not again when the run arrives.
+  const [answeringInteractionId, setAnsweringInteractionId] = useState<string | null>(null);
+  const handleSubmitInteractionAnswers = useMemo(() => {
+    if (!onSubmitInteractionAnswers) return undefined;
+    return async (...args: Parameters<typeof onSubmitInteractionAnswers>) => {
+      const { id, issueId: answeredIssueId, continuationPolicy } = args[0];
+      if (answeredIssueId === issueId && continuationPolicy === "wake_assignee") setAnsweringInteractionId(id);
+      try {
+        await onSubmitInteractionAnswers(...args);
+      } catch (error) {
+        setAnsweringInteractionId(current => current === id ? null : current);
+        throw error;
+      }
+    };
+  }, [issueId, onSubmitInteractionAnswers]);
+  useLayoutEffect(() => {
+    if (!answeringInteractionId) return;
+    const status = interactions?.find(interaction => interaction.id === answeringInteractionId)?.status;
+    if (!status || status === "pending") return;
+    if (status === "answered") beginSubmission(`interaction-response:${answeringInteractionId}`);
+    setAnsweringInteractionId(null);
+  }, [answeringInteractionId, beginSubmission, interactions]);
   // A message an MCP Apps view proposed, sent only after the viewer clicked
   // Send, through the same path as a typed message.
   const sendMcpAppMessage = useCallback(
@@ -3861,7 +3884,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
           userProfileMap={userProfileMap}
           onAcceptInteraction={onAcceptInteraction}
           onRejectInteraction={onRejectInteraction}
-          onSubmitInteractionAnswers={onSubmitInteractionAnswers}
+          onSubmitInteractionAnswers={handleSubmitInteractionAnswers}
           onCancelInteraction={onCancelInteraction}
           onSubmitInteractionVerdicts={onSubmitInteractionVerdicts}
           onSubmitInteractionDecision={onSubmitInteractionDecision}
@@ -3882,7 +3905,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
       userProfileMap,
       onAcceptInteraction,
       onRejectInteraction,
-      onSubmitInteractionAnswers,
+      handleSubmitInteractionAnswers,
       onCancelInteraction,
       onSubmitInteractionVerdicts,
       onSubmitInteractionDecision,
@@ -3954,7 +3977,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
           userProfileMap={userProfileMap}
           onAcceptInteraction={handleTakeoverAcceptInteraction}
           onRejectInteraction={handleTakeoverRejectInteraction}
-          onSubmitInteractionAnswers={onSubmitInteractionAnswers}
+          onSubmitInteractionAnswers={handleSubmitInteractionAnswers}
           onSubmitInteractionVerdicts={onSubmitInteractionVerdicts}
           onSubmitInteractionDecision={onSubmitInteractionDecision}
           onAcceptRoutineTemplateOffer={onAcceptRoutineTemplateOffer}

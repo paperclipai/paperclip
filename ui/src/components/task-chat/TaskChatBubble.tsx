@@ -531,6 +531,11 @@ function TaskChatBubbleContent({
           <CommentKvLabelsBar kvLabels={item.kvLabels} />
         </div>
       ) : null}
+      {item.deliveryFailed ? (
+        <p role="status" className="px-1 text-xs text-destructive">
+          This answer was saved but did not reach the agent. Send a message to continue.
+        </p>
+      ) : null}
       {!artifactsV1 && imageRefs.length > 0 ? (
         <div
           className="flex max-w-(--pct-85) flex-col gap-2"
