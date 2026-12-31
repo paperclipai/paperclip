@@ -504,6 +504,56 @@ import {
       expect(await buildNativeSessionHandoff({ ...input, before: { runId: foreign.id } })).toBeNull();
       expect(await buildNativeSessionHandoff({ ...input, before: { runId: randomUUID() } })).toBeNull();
     });
+    it("excludes late work from the prior chat generation without hiding the transcript or current inputs", async () => {
+      const userId = randomUUID();
+      const chat = await create(userId);
+      const svc = issueService(db);
+      const first = await svc.addComment(chat.id, "Before reset", { userId });
+      const old = await runFor(chat.id, first.id);
+      await prepareConversationTurn(db, old);
+      const reset = await svc.addComment(chat.id, "/new", { userId });
+      const reply = await svc.addComment(chat.id, "Prior reply", { agentId, runId: old.id });
+      await db.insert(issueThreadInteractions).values({
+        companyId, issueId: chat.id, createdByAgentId: agentId, sourceRunId: old.id,
+        kind: "ask_user_questions", status: "answered", payload: { version: 1, questions: [] },
+        result: { version: 1, answers: [], summaryMarkdown: "Prior decision" }, resolvedAt: sql`now()`,
+      });
+      const plan = { issueId: chat.id, key: "plan", title: "Plan", format: "markdown" };
+      const { document } = await documentService(db).upsertIssueDocument({
+        ...plan, body: "Prior plan",
+        createdByAgentId: agentId, createdByRunId: old.id,
+      });
+      expect((await prepareConversationTurn(db, await runFor(chat.id, reset.id))).reset).toBe(true);
+      const message = await svc.addComment(chat.id, "Current question", { userId });
+      const current = await runFor(chat.id, message.id);
+      await prepareConversationTurn(db, current);
+      await svc.addComment(chat.id, "Current reply", { agentId, runId: current.id });
+      const other = await runFor((await create()).id, randomUUID(), { conversationSessionGeneration: 0 });
+      await db.insert(issueComments).values({
+        companyId, issueId: chat.id, authorAgentId: agentId, createdByRunId: other.id, body: "Other task update",
+      });
+      const wake = await svc.addComment(chat.id, "Next turn", { userId });
+      const next = await runFor(chat.id, wake.id);
+      const packet = await buildNativeSessionHandoff({
+        db, companyId, issueId: chat.id, agentId, before: { runId: next.id }, throughCommentId: wake.id,
+      });
+      for (const history of [packet, await conversationReplay(db, companyId, chat.id, wake.id)]) {
+        expect(history).toContain("Current question");
+        expect(history).toContain("Current reply");
+        expect(history).toContain("Other task update");
+        expect(history).not.toContain("Prior");
+      }
+      const [saved] = await db.select().from(issueComments).where(eq(issueComments.id, reply.id));
+      expect(saved).toMatchObject({ body: "Prior reply", deletedAt: null });
+      await documentService(db).upsertIssueDocument({
+        ...plan, body: "Revised by owner", baseRevisionId: document.latestRevisionId, createdByUserId: userId,
+      });
+      const later = await svc.addComment(chat.id, "See new plan", { userId });
+      const run = await runFor(chat.id, later.id);
+      expect(await buildNativeSessionHandoff({
+        db, companyId, issueId: chat.id, agentId, before: { runId: run.id }, throughCommentId: later.id,
+      })).toContain("Revised by owner");
+    });
     it("recognizes the pairing operator's first ordinary chat message after /new", async () => {
       const operatorId = randomUUID();
       const chat = await create(operatorId);

@@ -2759,14 +2759,14 @@ describe("durable Dot Runner integration", () => {
     }, 30_000,
   );
 
-  it("orders a Duet board reset behind accepted work and before the next manual pickup", async () => {
+  it.each(["before", "after"])("orders a Duet board reset with the next message sent %s the old reply", async timing => {
     const { f, heartbeat, issueId, assignment, assignmentId, call, work, close } =
       await startExternalChatAssignment("claude_duet", "What is two plus two?");
     const { send } = boardChat(f, issueId);
     const service = issueService(f.db);
     try {
       const command = await send("/new");
-      const next = await send("What is six plus one?");
+      const queued = timing === "before" ? await send("What is six plus one?") : null;
       expect(await service.getById(issueId)).toMatchObject({
         executionRunId: assignment.runId, conversationSessionGeneration: 0, conversationBoundaryCommentId: null,
       });
@@ -2786,11 +2786,24 @@ describe("durable Dot Runner integration", () => {
       expect(await service.getById(issueId)).toMatchObject({
         conversationSessionGeneration: 1, conversationBoundaryCommentId: command.body.id,
       });
+      const next = queued ?? await send("What is six plus one?");
       const inbox = await call("paperclip_duet_inbox", {});
       expect(await heartbeat.getRun(inbox.pendingPickup.runId)).toMatchObject({
         status: "queued", startedAt: null, contextSnapshot: { wakeCommentId: next.body.id },
       });
       expect(await db.select().from(dotRunnerAssignments).where(eq(dotRunnerAssignments.agentId, f.agent.id))).toHaveLength(1);
+      const runId = inbox.pendingPickup.runId;
+      await call("paperclip_duet_pick_up", { runId });
+      const newOffer = await vi.waitFor(async () => {
+        const [row] = await f.db.select({ id: dotRunnerAssignments.id, status: dotRunnerAssignments.status })
+          .from(dotRunnerAssignments).where(and(eq(dotRunnerAssignments.bindingId, f.snapshot.bindingId), eq(dotRunnerAssignments.runId, runId)));
+        expect(row?.status).toBe("offered");
+        return row!;
+      }, { timeout: 15_000, interval: 100 });
+      const offer = await call("paperclip_duet_read", { assignmentId: newOffer.id });
+      expect(offer.text).toContain("What is six plus one?");
+      expect(offer.text).not.toContain("What is two plus two?");
+      expect(offer.text).not.toContain("Four.");
     } finally { await close(); }
   }, 60_000);
 
