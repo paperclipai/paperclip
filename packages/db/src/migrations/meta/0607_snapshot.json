@@ -1,6 +1,6 @@
 {
-  "id": "e9a75388-90c2-4d21-910b-4128d73a0bcc",
-  "prevId": "65ee7993-2c28-4ae0-9e68-cd5f61e87623",
+  "id": "9b984262-e539-4177-9d5a-0c1b50e8571b",
+  "prevId": "4ee383e3-c4f8-41b0-a120-85417d58b52d",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -17134,12 +17134,6 @@
           "primaryKey": false,
           "notNull": true
         },
-        "client_request_id": {
-          "name": "client_request_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -17149,34 +17143,6 @@
         }
       },
       "indexes": {
-        "chat_shares_creator_request_uq": {
-          "name": "chat_shares_creator_request_uq",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "created_by_user_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "client_request_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "where": "\"chat_shares\".\"client_request_id\" is not null",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
         "chat_shares_company_issue_idx": {
           "name": "chat_shares_company_issue_idx",
           "columns": [
@@ -61658,6 +61624,13 @@
           "primaryKey": false,
           "notNull": true,
           "default": 0
+        },
+        "metadata": {
+          "name": "metadata",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'{}'::jsonb"
         },
         "created_by_user_id": {
           "name": "created_by_user_id",

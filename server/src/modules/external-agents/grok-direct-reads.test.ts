@@ -5,6 +5,7 @@ import { directTaskReads } from "./direct-task-reads.js";
 
 const companyId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const taskId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+const taskReadPath = `/issues/${taskId}?view=core&includeCommentCount=true`;
 const agentId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
 const blockerId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
 const chatId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
@@ -35,9 +36,10 @@ function run(name: string, args: Record<string, unknown>, api: ApiDispatch, pref
 describe("Grok direct MCP reads", () => {
   it("looks up an identifier with the named agent and includes the newest comment", async () => {
     const api = vi.fn<ApiDispatch>(async (_principal, _method, path) => {
-      if (path === "/issues/acme-42?view=core") {
+      if (path === "/issues/acme-42?view=core&includeCommentCount=true") {
         return {
           ...ordinaryTask,
+          commentCount: 2,
           documentSummaries: [{ key: "plan", title: "Delivery plan", body: "a body available through document read" }],
           executionState: { internal: "redact" },
         };
@@ -53,7 +55,7 @@ describe("Grok direct MCP reads", () => {
     expect(result).toEqual({
       task: {
         id: taskId, companyId, identifier: "ACME-42", title: "Check deliveries", status: "todo",
-        assigneeAgentId: agentId, assigneeName: "Delivery coordinator", description: "Read the delivery tracker.",
+        assigneeAgentId: agentId, assigneeName: "Delivery coordinator", description: "Read the delivery tracker.", commentCount: 2,
       },
       url: `${origin}/ACME/issues/ACME-42`,
       documents: [{ key: "plan", title: "Delivery plan" }],
@@ -70,6 +72,27 @@ describe("Grok direct MCP reads", () => {
     }
   });
 
+  it.each([
+    { count: 12, expected: 12 },
+    { count: 0, expected: 0 },
+    { count: undefined, expected: null },
+    { count: -1, expected: null },
+    { count: 1.5, expected: null },
+    { count: "12", expected: null },
+  ])("reports the server's comment count independently of the preview (%o)", async ({ count, expected }) => {
+    const preview = count === 0 ? [] : [{ id: "latest", body: "Shipped today." }];
+    const api = vi.fn<ApiDispatch>(async (_principal, _method, path) => {
+      if (path === taskReadPath) return { ...ordinaryTask, assigneeAgentId: null, commentCount: count };
+      if (path === `/issues/${taskId}/comments?order=desc&limit=1`) return preview;
+      throw new Error(`Unexpected path ${path}`);
+    });
+    const result = await run("get_task", { taskId, commentLimit: 1 }, api);
+    expect(result.task).toMatchObject({ commentCount: expected });
+    expect(result.comments).toEqual(preview);
+    expect(api).toHaveBeenCalledWith(principal, "GET", taskReadPath);
+    expect(api).toHaveBeenCalledTimes(2);
+  });
+
   it.each(["paperclip_grok", "paperclip_dot"])("uses the task's attachment records for %s and returns only a bounded metadata preview", async (prefix) => {
     const filename = "x".repeat(241);
     const attachments = Array.from({ length: 11 }, (_, index) => ({
@@ -83,7 +106,7 @@ describe("Grok direct MCP reads", () => {
     const api = vi.fn<ApiDispatch>(async (actor, method, path) => {
       expect(actor).toBe(principal);
       expect(method).toBe("GET");
-      if (path === "/issues/ACME-42?view=core") return { ...ordinaryTask, assigneeAgentId: null };
+      if (path === "/issues/ACME-42?view=core&includeCommentCount=true") return { ...ordinaryTask, assigneeAgentId: null };
       if (path === `/issues/${taskId}/comments?order=desc&limit=5`) return [{ body: "mentioned-only.pdf" }];
       if (path === `/issues/${taskId}/attachments`) return attachments;
       throw new Error(`Unexpected path ${path}`);
@@ -107,7 +130,7 @@ describe("Grok direct MCP reads", () => {
     { label: "invalid response", response: { attachments: [] }, expected: { status: "unavailable" } },
   ])("distinguishes attachment metadata availability for $label", async ({ response, expected }) => {
     const api = vi.fn<ApiDispatch>(async (_principal, _method, path) => {
-      if (path === `/issues/${taskId}?view=core`) return { ...ordinaryTask, assigneeAgentId: null };
+      if (path === taskReadPath) return { ...ordinaryTask, assigneeAgentId: null };
       if (path === `/issues/${taskId}/comments?order=desc&limit=5`) return [];
       if (path === `/issues/${taskId}/attachments`) {
         if (response instanceof McpApiError) throw response;
@@ -120,7 +143,7 @@ describe("Grok direct MCP reads", () => {
 
   it.each([{ issueId: chatId }, { companyId: "elsewhere" }])("rejects an attachment outside task scope beyond the preview (%o)", async fields => {
     const api = vi.fn<ApiDispatch>(async (_principal, _method, path) => {
-      if (path === `/issues/${taskId}?view=core`) return { ...ordinaryTask, assigneeAgentId: null };
+      if (path === taskReadPath) return { ...ordinaryTask, assigneeAgentId: null };
       if (path === `/issues/${taskId}/comments?order=desc&limit=5`) return [];
       if (path === `/issues/${taskId}/attachments`) return Array.from({ length: 11 }, (_, index) => ({
         ...savedAttachment,
@@ -134,7 +157,7 @@ describe("Grok direct MCP reads", () => {
 
   it.each([429, 503])("keeps an attachment HTTP %i error visible", async status => {
     const api = vi.fn<ApiDispatch>(async (_principal, _method, path) => {
-      if (path === `/issues/${taskId}?view=core`) return { ...ordinaryTask, assigneeAgentId: null };
+      if (path === taskReadPath) return { ...ordinaryTask, assigneeAgentId: null };
       if (path === `/issues/${taskId}/comments?order=desc&limit=5`) return [];
       if (path === `/issues/${taskId}/attachments`) throw new McpApiError(status);
       throw new Error(`Unexpected path ${path}`);
@@ -144,7 +167,7 @@ describe("Grok direct MCP reads", () => {
 
   it("returns a blocked task with permitted ordinary blockers when assignee metadata is restricted", async () => {
     const api = vi.fn<ApiDispatch>(async (_principal, _method, path) => {
-      if (path === `/issues/${taskId}?view=core`) return { ...ordinaryTask, status: "blocked" };
+      if (path === taskReadPath) return { ...ordinaryTask, status: "blocked" };
       if (path === `/agents/${agentId}`) throw new McpApiError(404);
       if (path.endsWith("/comments?order=desc&limit=2")) return [];
       if (path.endsWith("/diagnostics/blockers")) return {
@@ -177,7 +200,7 @@ describe("Grok direct MCP reads", () => {
     { companyId: "elsewhere" },
   ])("conceals excluded tasks from direct reads and document reads (%o)", async (fields) => {
     const api = vi.fn<ApiDispatch>(async (_principal, _method, path) => {
-      if (path === `/issues/${taskId}?view=core`) return { ...ordinaryTask, ...fields };
+      if (path === taskReadPath || path === `/issues/${taskId}?view=core`) return { ...ordinaryTask, ...fields };
       throw new Error(`Unexpected access to task contents at ${path}`);
     });
     await expect(run("get_task", { taskId, includeAttachments: true }, api)).rejects.toMatchObject({ status: 404 });
