@@ -128,6 +128,66 @@ describe("live documents", () => {
     expect(ben.text).toBe(ann.text);
   });
 
+  it.each([0, 1, 2, 3, 4, 5, 6, 7])("keep each person's letters together when they type at the same place (order %i)", async (order) => {
+    const server = new TestServer("One");
+    const people = [open(server, "Ann"), open(server, "Ben")];
+    await run();
+    server.delay = () => 40;
+    const typed = [[..." abcdefgh"], [..." ABCDEFGH"]];
+    const hasStarted = [false, false];
+    for (let turn = 0; typed.some(({ length }) => length > 0); turn += 1) {
+      const index = (turn * (order + 3) + (turn >> (order % 4))) % 2;
+      const letter = typed[index]!.shift();
+      if (!letter) {
+        typed.forEach((rest, other) => rest.splice(0).forEach((left) => people[other]!.typeAt(left, null)));
+        break;
+      }
+      const { editor } = people[index]!;
+      if (!hasStarted[index]) editor.commands.setTextSelection(editor.state.doc.content.size - 1);
+      hasStarted[index] = true;
+      people[index]!.typeAt(letter, null);
+      await run((turn * 13 + order * 7) % 35);
+    }
+    await run(2_000);
+    const [ann, ben] = people.map(({ text }) => text);
+    expect(ann).toBe(ben);
+    expect(ann).toContain("abcdefgh");
+    expect(ann).toContain("ABCDEFGH");
+  });
+
+  it.each([1, 2, 3, 4, 5])("keep a space typed just before the connection was ready (%i)", async (typedFirst) => {
+    const server = new TestServer("One");
+    const ann = open(server, "Ann");
+    await run();
+    server.delay = () => typedFirst * 25;
+    const ben = open(server, "Ben");
+    ben.editor.commands.setTextSelection(ben.editor.state.doc.content.size - 1);
+    for (const letter of " a b c d e f") {
+      ben.typeAt(letter, null);
+      await run(20);
+    }
+    await run(2_000);
+    expect(ben.text).toBe("One a b c d e f");
+    expect(ann.text).toBe(ben.text);
+  });
+
+  it("keep the caret behind text that was typed before the connection was ready", async () => {
+    const server = new TestServer("One");
+    const ann = open(server, "Ann");
+    await run();
+    server.delay = () => 100;
+    const ben = open(server, "Ben");
+    ben.editor.commands.setTextSelection(ben.editor.state.doc.content.size - 1);
+    ann.typeAt(" ann", "One");
+    for (const letter of " ben was here") {
+      ben.typeAt(letter, null);
+      await run(30);
+    }
+    await run(2_000);
+    expect(ben.text).toContain("ben was here");
+    expect(ann.text).toBe(ben.text);
+  });
+
   it("merge a revision that an agent saved, once", async () => {
     const server = new TestServer("One\n\nTwo");
     const [ann, ben] = [open(server, "Ann"), open(server, "Ben")];

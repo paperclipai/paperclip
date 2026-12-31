@@ -14,7 +14,8 @@ import { DOCUMENT_LIVE_MAX_LINEAGE, DOCUMENT_LIVE_MAX_SEED_STEPS, DOCUMENT_LIVE_
 import { withLocalOperatorSocketToken } from "@/lib/local-operator";
 import { tryCreateWebSocket } from "@/lib/websocket";
 import { buildSameOriginWebSocketUrl } from "@/lib/websocket-url";
-import { readPendingInput } from "../replace-document";
+import { readPendingInput, restoreSelection } from "../replace-document";
+import { diffDocuments } from "../review/diff-documents";
 import { mergeRemoteMarkdown } from "../review/suggestion-patches";
 import { withInverses, applySteps, collabState, confirmedTransform, describeSchema, mergeDocuments, readSteps, receiveSteps, setCollab, type PendingStep } from "./collab";
 import { peerLabel, remoteCursors, setRemoteCursors, type RemoteCursor } from "./remote-cursors";
@@ -45,6 +46,7 @@ export interface LiveContentHost {
   getText: () => string;
   textOf: (doc: ProseMirrorNode) => string;
   adopt: (doc: ProseMirrorNode, stamp: DocumentLiveStamp) => void;
+  replaceDoc: (doc: ProseMirrorNode) => void;
   replaceText: (markdown: string) => void;
   useSource: (markdown: string) => void;
 }
@@ -538,11 +540,15 @@ export class LiveDocumentSession {
         owner.onConflict();
         return;
       }
+      const before = editor.state;
       host.adopt(doc, { epoch: message.epoch, version: message.version });
       this.confirmedSteps = [];
       this.remember(withInverses(editor.schema.nodeFromJSON(message.doc), steps), message.version, message.clientIds);
-      this.isJoinMerge = merged !== theirs;
-      if (merged !== theirs) host.replaceText(merged);
+      const keepsMine = this.canWrite && theirs === base && diffDocuments(doc, before.doc).length > 0;
+      this.isJoinMerge = !keepsMine && merged !== theirs;
+      if (keepsMine) host.replaceDoc(before.doc);
+      else if (merged !== theirs) host.replaceText(merged);
+      restoreSelection(editor, before);
     } else if (stamp?.epoch === PROVISIONAL_EPOCH) {
       setCollab(editor, { stamp: { epoch: message.epoch, version: message.version }, pending });
     } else if (stamp) {
@@ -596,13 +602,15 @@ export class LiveDocumentSession {
     readPendingInput(editor);
     const steps = readSteps(editor.schema, message.steps);
     if (this.isJoinMerge && this.hasPendingSteps) {
-      const before = confirmedTransform(editor.state).doc;
+      const shown = editor.state;
+      const before = confirmedTransform(shown).doc;
       const after = applySteps(before, steps);
       const merged = mergeRemoteMarkdown(host.textOf(before), host.getText(), host.textOf(after));
       if (merged !== null) {
         host.adopt(after, { epoch: collabState(editor.state).stamp!.epoch, version: message.version });
         this.remember(withInverses(before, steps), message.version, steps.map(() => message.from));
         if (merged !== host.getText()) host.replaceText(merged);
+        restoreSelection(editor, shown);
         this.placeCursor(message.from, message.selection, message.version);
         if (this.hasPendingSteps) this.scheduleSend();
         else this.settled();

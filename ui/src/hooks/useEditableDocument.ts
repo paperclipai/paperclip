@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import type { AcceptedDocumentSuggestion } from "@paperclipai/shared";
 import type { DocumentLiveRevision, DocumentLiveStamp } from "@paperclipai/shared/document-live";
 import { ApiError } from "@/api/client";
-import { describeError } from "@/api/errors";
+import { describeError, isConnectivityError } from "@/api/errors";
 import type { DocumentLiveStatus, LiveDocumentBinding, LiveDocumentOwner, LiveDocumentSession } from "@/components/document-editor/live/live-document-session";
 import { mergeRemoteMarkdown } from "@/components/document-editor/review/suggestion-patches";
 import type { DocumentEditorMode } from "@/components/document-editor/review/types";
@@ -13,6 +13,7 @@ const MAX_SAVE_ATTEMPTS = 3;
 const MAX_LIVE_SAVE_ATTEMPTS = 6;
 const RETRY_DELAYS_MS = [2_000, 5_000, 10_000, 30_000];
 const LOCKED_MESSAGE = "Document is locked. Unlock it before editing.";
+const WAITING_MESSAGE = "Will save when reconnected";
 
 export interface EditableDocument {
   id: string;
@@ -409,7 +410,7 @@ export function useEditableDocument<T extends EditableDocument>({
         }
         if (!(error instanceof ApiError) || error.status !== 409) {
           setSaveStatus("error");
-          setSaveError(describeError(error, { action: "save the document" }).body);
+          setSaveError(isConnectivityError(error) ? WAITING_MESSAGE : describeError(error, { action: "save the document" }).body);
           if (!(error instanceof ApiError) || error.status >= 500 || error.status === 429) setFailedSaves((count) => count + 1);
           return false;
         }
@@ -464,7 +465,7 @@ export function useEditableDocument<T extends EditableDocument>({
         }
         if (!(error instanceof ApiError) || error.status !== 409) {
           setSaveStatus("error");
-          setSaveError(describeError(error, { action: "save the document" }).body);
+          setSaveError(isConnectivityError(error) ? WAITING_MESSAGE : describeError(error, { action: "save the document" }).body);
           if (!(error instanceof ApiError) || error.status >= 500 || error.status === 429) setFailedSaves((count) => count + 1);
           return false;
         }
@@ -686,6 +687,7 @@ export function useEditableDocument<T extends EditableDocument>({
     isDirty,
     saveStatus,
     saveError,
+    isWaitingForConnection: saveError === WAITING_MESSAGE,
     conflictDoc,
     isSaving,
     getDocument: useCallback(() => currentDocRef.current!, []),

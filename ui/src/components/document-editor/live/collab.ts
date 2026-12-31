@@ -8,11 +8,13 @@ import { stepsBetween } from "../replace-document";
 export interface PendingStep {
   step: Step;
   inverted: Step;
+  continuesOwnText?: boolean;
 }
 
 export interface CollabState {
   stamp: DocumentLiveStamp | null;
   pending: readonly PendingStep[];
+  ownTextEnd?: number | null;
 }
 
 const collabKey = new PluginKey<CollabState>("documentCollab");
@@ -29,10 +31,15 @@ export const DocumentCollab = Extension.create({
           init: () => DETACHED,
           apply(transaction, state) {
             const next = transaction.getMeta(collabKey) as CollabState | undefined;
-            if (next) return next;
+            const ownTextEnd = state.ownTextEnd == null ? null : transaction.mapping.map(state.ownTextEnd, -1);
+            if (next) return { ...next, ownTextEnd };
             if (!state.stamp || !transaction.docChanged) return state;
-            const added = transaction.steps.map((step, index) => ({ step, inverted: step.invert(transaction.docs[index]!) }));
-            return { stamp: state.stamp, pending: [...state.pending, ...added] };
+            const added = transaction.steps.map((step, index) => ({
+              step,
+              inverted: step.invert(transaction.docs[index]!),
+              continuesOwnText: index > 0 || (step instanceof ReplaceStep && step.from === state.ownTextEnd),
+            }));
+            return { stamp: state.stamp, pending: [...state.pending, ...added], ownTextEnd: transaction.selection.head };
           },
         },
       } as ConstructorParameters<typeof Plugin<CollabState>>[0]),
@@ -84,6 +91,12 @@ function insertionOf(step: Step, mapping: Mappable): Step | null {
   return new ReplaceStep(position, position, step.slice);
 }
 
+function afterOwnText(step: Step, mapping: Mappable): Step | null {
+  if (!(step instanceof ReplaceStep) || step.from !== step.to) return step.map(mapping);
+  const position = mapping.map(step.from, -1);
+  return new ReplaceStep(position, position, step.slice);
+}
+
 function wouldRemoveMore(step: Step, mapped: Step | null): boolean {
   return step instanceof ReplaceStep && mapped instanceof ReplaceStep && mapped.to - mapped.from > step.to - step.from;
 }
@@ -98,15 +111,15 @@ function rebase(
   for (const step of over) transaction.step(step);
   const rebased: PendingStep[] = [];
   let mapFrom = pending.length;
-  for (const { step } of pending) {
+  for (const { step, continuesOwnText } of pending) {
     const mapping = transaction.mapping.slice(mapFrom);
     mapFrom -= 1;
-    const direct = step.map(mapping);
+    const direct = continuesOwnText ? afterOwnText(step, mapping) : step.map(mapping);
     const mapped = [keepsAdded && wouldRemoveMore(step, direct) ? null : direct, insertionOf(step, mapping)]
       .find((candidate) => candidate && !transaction.maybeStep(candidate).failed);
     if (!mapped) continue;
     (transaction.mapping as unknown as { setMirror: (from: number, to: number) => void }).setMirror(mapFrom, transaction.steps.length - 1);
-    rebased.push({ step: mapped, inverted: mapped.invert(transaction.docs.at(-1)!) });
+    rebased.push({ step: mapped, inverted: mapped.invert(transaction.docs.at(-1)!), continuesOwnText });
   }
   return rebased;
 }
@@ -123,7 +136,7 @@ export function receiveSteps(
   ownCount: number,
   stamp: DocumentLiveStamp,
 ): { transaction: Transaction; confirmed: readonly PendingStep[] } {
-  const { pending: all } = collabState(state);
+  const { pending: all, ownTextEnd } = collabState(state);
   const pending = all.slice(ownCount);
   const over = steps.slice(ownCount);
   const { tr } = state;
@@ -133,7 +146,8 @@ export function receiveSteps(
   const rebased = rebase(tr, pending, over);
   if (state.selection instanceof TextSelection) {
     const { anchor, head } = state.selection;
-    const place = (position: number) => tr.doc.resolve(tr.mapping.map(position, -1));
+    const side = state.selection.empty && head !== ownTextEnd ? 1 : -1;
+    const place = (position: number) => tr.doc.resolve(tr.mapping.map(position, side));
     tr.setSelection(TextSelection.between(place(anchor), place(head), 1));
   }
   return {

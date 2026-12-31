@@ -191,6 +191,10 @@ export class TestClient {
         replaceDocument(this.editor, doc, { prepare: (transaction) => withCollab(transaction, { stamp, pending: [] }) });
         publish();
       },
+      replaceDoc: (doc) => {
+        replaceDocument(this.editor, doc);
+        publish();
+      },
       replaceText: (markdown) => {
         changeMarkdown(this.editor, this.text, markdown);
         publish();
@@ -206,7 +210,11 @@ export class TestClient {
     this.editor.emit("focus", { editor: this.editor, event: new FocusEvent("focus"), transaction: this.editor.state.tr });
   }
 
-  typeAt(text: string, needle: string) {
+  typeAt(text: string, needle: string | null) {
+    if (needle === null) {
+      this.editor.view.dispatch(this.editor.state.tr.insertText(text));
+      return;
+    }
     let position = -1;
     this.editor.state.doc.descendants((node, offset) => {
       const index = node.isText ? node.text!.indexOf(needle) : -1;

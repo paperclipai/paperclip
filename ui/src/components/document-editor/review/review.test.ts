@@ -77,7 +77,7 @@ describe("diffWords", () => {
       const [before, after] = [parse(from).doc.child(0), parse(to).doc.child(0)];
       return diffWords(before, after).map(({ fromA, toA, fromB, toB }) => [before.textBetween(fromA, toA), after.textBetween(fromB, toB)]);
     };
-    expect(changed("We ship red apples today", "We ship green pears today")).toEqual([["red", "green"], ["apples", "pears"]]);
+    expect(changed("We ship red apple today", "We ship green pear today")).toEqual([["red", "green"], ["apple", "pear"]]);
     expect(changed("One long line", "One longer line")).toEqual([["", "er"]]);
     expect(changed("One two", "One two")).toEqual([]);
   });

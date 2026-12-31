@@ -118,6 +118,10 @@ export function useDocumentContent({
       replaceDocument(editor, doc, { prepare: (transaction) => withCollab(transaction, { stamp, pending: [] }) });
       publish(source.current!.serialize(editor.state.doc));
     },
+    replaceDoc: (doc) => {
+      replaceDocument(editor, doc);
+      publish(source.current!.serialize(editor.state.doc));
+    },
     replaceText: (markdown) => {
       readPendingInput(editor);
       changeMarkdown(editor, shown.current, markdown);

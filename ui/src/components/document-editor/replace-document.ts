@@ -1,9 +1,9 @@
 import type { Editor } from "@tiptap/core";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
-import { TextSelection, type Transaction } from "@tiptap/pm/state";
+import { TextSelection, type EditorState, type Selection, type Transaction } from "@tiptap/pm/state";
 import { Transform, type Step } from "@tiptap/pm/transform";
 import { DocumentSource } from "./markdown/document-source";
-import { changedBlocks, diffWords, diffDocuments, mapThroughChanges, withUnchangedBlocks } from "./review/diff-documents";
+import { changedBlocks, diffWords, diffDocuments, mapThroughChanges, withUnchangedBlocks, type DocumentChange } from "./review/diff-documents";
 
 export const REMOTE_UPDATE = "documentRemoteUpdate";
 
@@ -38,6 +38,19 @@ export function stepsBetween(before: ProseMirrorNode, after: ProseMirrorNode): S
   return transform.steps;
 }
 
+function placeSelection(tr: Transaction, selection: Selection, changes: readonly DocumentChange[]) {
+  if (!(selection instanceof TextSelection)) return;
+  const resolve = (position: number) =>
+    tr.doc.resolve(Math.max(0, Math.min(mapThroughChanges(changes, position), tr.doc.content.size)));
+  tr.setSelection(TextSelection.between(resolve(selection.anchor), resolve(selection.head)));
+}
+
+export function restoreSelection(editor: Editor, { doc, selection }: EditorState) {
+  const { tr } = editor.state;
+  placeSelection(tr, selection, diffDocuments(doc, tr.doc));
+  if (tr.selectionSet) editor.view.dispatch(tr);
+}
+
 export function replaceDocument(
   editor: Editor,
   next: ProseMirrorNode,
@@ -49,11 +62,7 @@ export function replaceDocument(
   if (!doc.content.eq(next.content)) {
     replaceChildren(tr, doc, next, 0);
     if (!tr.doc.content.eq(next.content)) tr.replaceWith(0, tr.doc.content.size, next.content);
-    if (selection instanceof TextSelection) {
-      const resolve = (position: number) =>
-        tr.doc.resolve(Math.max(0, Math.min(mapThroughChanges(changes, position), tr.doc.content.size)));
-      tr.setSelection(TextSelection.between(resolve(selection.anchor), resolve(selection.head)));
-    }
+    placeSelection(tr, selection, changes);
   }
   if (JSON.stringify(doc.attrs.page) !== JSON.stringify(next.attrs.page)) tr.setDocAttribute("page", next.attrs.page);
   options.prepare?.(tr);

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useMemo, useSyncExternalStore } from "react";
 import type { Editor } from "@tiptap/core";
 import type { DocumentEditorMode } from "../review/types";
 import {
@@ -20,7 +20,7 @@ export function useLiveDocument({ session, binding, editor, host, mode }: {
   mode: DocumentEditorMode;
 }): DocumentLiveSnapshot {
   const isSuggesting = mode === "suggesting";
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!session || !binding || !editor || !host) return;
     session.setOwner(binding.attach(session));
     if (isSuggesting) session.observe(editor);

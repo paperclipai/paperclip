@@ -5,11 +5,12 @@ import { cn } from "@/lib/utils";
 
 type SavingEditor = Pick<
   ReturnType<typeof useEditableDocument<EditableDocument>>,
-  "conflictDoc" | "saveError" | "saveStatus" | "isDirty" | "isSaving" | "saveDraft" | "reloadLatestFromConflict"
+  "conflictDoc" | "saveError" | "isWaitingForConnection" | "saveStatus" | "isDirty" | "isSaving" | "saveDraft" | "reloadLatestFromConflict"
 >;
 
-function saveLabel({ conflictDoc, saveError, isDirty, saveStatus }: SavingEditor): string | null {
+function saveLabel({ conflictDoc, saveError, isWaitingForConnection, isDirty, saveStatus }: SavingEditor): string | null {
   if (conflictDoc) return "Conflict";
+  if (isWaitingForConnection) return saveError;
   if (saveError) return "Not saved";
   if (isDirty || saveStatus === "saving") return "Saving…";
   return saveStatus === "saved" ? "Saved" : null;
@@ -31,7 +32,7 @@ export function DocumentSaveStatus({ editor }: { editor: SavingEditor }) {
 }
 
 export function DocumentSaveNotices({ editor }: { editor: SavingEditor }) {
-  const { conflictDoc, saveError, isSaving } = editor;
+  const { conflictDoc, saveError, isWaitingForConnection, isSaving } = editor;
   return (
     <>
       {conflictDoc ? (
@@ -67,7 +68,7 @@ export function DocumentSaveNotices({ editor }: { editor: SavingEditor }) {
           </div>
         </div>
       ) : null}
-      {saveError ? (
+      {saveError && !isWaitingForConnection ? (
         <div
           data-testid="document-edit-error-banner"
           role="alert"
