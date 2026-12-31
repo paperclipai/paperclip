@@ -66,7 +66,7 @@ If an explicit `accept-offer` was interrupted, use `receipt --key "accept:<assig
 
 If the receipt confirms acceptance but a later pickup replaced the original batch, check Stop, the current lease and the saved continuation. Only when authorized to resume, repeat `accept-offer` for the same assignment without the old `--ack`. Handle the current batch before acknowledging its exact cursor. If the continuation is missing or the decision is unclear, use Stop.
 
-If a private review blocks acceptance, leave the assignment unclaimed. Check the original notice in Muse and use **Stop** in Paperclip. Client 10 cannot report a hold. Upgrading after presentation does not make that offer new or enable a hold for it.
+If a private review blocks acceptance, leave the assignment unclaimed. Check the original notice in Muse and use **Stop** in Paperclip. Client 10 cannot report a hold. If Paperclip recorded the first presentation as v10, upgrading to v11 keeps that offer quiet and does not enable a hold for it.
 
 For an offer first presented to registered client 11, if the provider permits reporting the review, use the installed client's `command` with a stable key and the exact offered assignment. Send only `{"command":"offer.hold","assignmentId":"<assignment UUID>"}`. This records a hold without private details. The first committed decision wins. A held offer cannot be accepted. Paperclip shows **Muse paused for review** only after receiving the hold. Open **Muse’s main chat** to review the notice and use **Stop** in Paperclip. Do not submit new work to bypass review.
 

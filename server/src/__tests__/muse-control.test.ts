@@ -3893,7 +3893,7 @@ describe("personal Muse control plane",()=>{
         f.broker.inspect(f.subject, { ...envelope, query: "assignment.read", recoverRevision }),
       accept: (requestId = randomUUID()) => f.broker.act(f.subject, { ...envelope, command: "accept", requestId }),
       hold: (requestId = randomUUID()) => f.broker.act(f.subject, { ...envelope, command: "offer.hold", requestId }),
-      signal: (client = db) => museReceiver(client).signal(f.binding.id),
+      signal: (client = db) => museReceiver(client).signal(f.binding.id, oauthResource),
       rewindSignal: () => db.update(mailbox).set({ signalNotifiedAt: new Date(Date.now() - 31_000) })
         .where(eq(mailbox.assignmentId, f.assignment.id)),
       followUp: async () => (await db.insert(mailbox).values({ companyId: f.company.id, bindingId: f.binding.id,
@@ -3957,7 +3957,7 @@ describe("personal Muse control plane",()=>{
   ] as const)("keeps a correction from waking an unclaimed Muse offer after $field on v$version", async ({ version, field, hold }) => {
     const f = await active(await oauthFixture(true));
     const offer = offerControls(f);
-    const signal = () => museReceiver(db).signal(f.binding.id, oauthResource);
+    const { signal } = offer;
     try {
       await offer.identify(version);
       expect((await signal()).signal).not.toBeNull();
@@ -4095,11 +4095,11 @@ describe("personal Muse control plane",()=>{
     } finally { await f.detach(); }
   });
 
-  it("keeps an oversized v11 assignment unread after the explicit fallback and still delivers Stop", async () => {
-    const f = await active();
+  it.each(["10", "11"] as const)("keeps an oversized v%s assignment unread after the explicit fallback and still delivers Stop", async version => {
+    const f = await active(await oauthFixture(true));
     const offer = offerControls(f);
     try {
-      await offer.identify();
+      await offer.identify(version);
       await db.update(assignments).set({ projection: { ...f.assignment.projection, text: "界".repeat(667_000) } })
         .where(eq(assignments.id, f.assignment.id));
       const first = await offer.signal();
@@ -4108,6 +4108,10 @@ describe("personal Muse control plane",()=>{
       expect(page).toMatchObject({ items: [{ kind: "assignment", assignmentId: f.assignment.id }] });
       expect(page).not.toHaveProperty("offer");
       expect(await offer.read()).toEqual({ status: "offer_too_large", instructions: expect.stringContaining("Stop") });
+      const [item] = await db.select({ references: mailbox.references }).from(mailbox)
+        .where(and(eq(mailbox.assignmentId, f.assignment.id), eq(mailbox.kind, "assignment")));
+      expect(item.references).not.toHaveProperty("offerPresented");
+      expect(item.references).not.toHaveProperty("offerPresentedVersion");
       await expect(offer.recover()).rejects.toThrow();
       await expect(offer.hold()).rejects.toThrow();
       await offer.rewindSignal();
@@ -4192,7 +4196,7 @@ describe("personal Muse control plane",()=>{
     const f = await active(await oauthFixture(true));
     const offer = offerControls(f);
     const read = (after: number) => f.broker.inspect(f.subject, { version: 1, query: "mailbox", after, includeOffer: true });
-    const signal = () => museReceiver(db).signal(f.binding.id, oauthResource);
+    const { signal } = offer;
     try {
       await offer.identify(version);
       expect((await signal()).signal).not.toBeNull();
