@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ChevronRight,
@@ -254,6 +254,10 @@ interface ManualFieldEdits {
   guildId: boolean;
 }
 
+function keepDeliveredDiscordCredentials(candidate: AgentSetupProgress): boolean {
+  return Boolean(candidate.hasDiscordBot);
+}
+
 export function DiscordCredentialsStep({
   endpoint,
   companyPrefix,
@@ -264,10 +268,10 @@ export function DiscordCredentialsStep({
   guildId,
   setupError,
   submitting,
-  submittedNonce = 0,
   instanceUrl,
   progressClient,
   progressAccountId,
+  onAgentProgressIdChange,
   onAgentProgressActiveChange,
   onAgentProgressFinished,
   onApplicationIdChange,
@@ -286,10 +290,10 @@ export function DiscordCredentialsStep({
   guildId: string;
   setupError: string | null;
   submitting: boolean;
-  submittedNonce?: number;
   instanceUrl?: string;
   progressClient?: AgentSetupProgressClient;
   progressAccountId?: string;
+  onAgentProgressIdChange?: (progressId: string | null) => void;
   onAgentProgressActiveChange?: (active: boolean) => void;
   onAgentProgressFinished?: () => void;
   onApplicationIdChange: (value: string) => void;
@@ -312,45 +316,24 @@ export function DiscordCredentialsStep({
       (endpoint.botExternalId && endpoint.providerAccountId),
   );
 
-  const endpointUpdatedAtMs = endpoint.updatedAt
-    ? Date.parse(endpoint.updatedAt)
-    : NaN;
-  const keepUnreadDeliveredCredentials = useCallback(
-    (candidate: AgentSetupProgress) => {
-      if (!candidate.hasDiscordBot) return false;
-      const candidateUpdatedAtMs = Date.parse(candidate.updatedAt);
-      if (
-        Number.isFinite(endpointUpdatedAtMs) &&
-        Number.isFinite(candidateUpdatedAtMs)
-      ) {
-        return candidateUpdatedAtMs > endpointUpdatedAtMs;
-      }
-      return true;
-    },
-    [endpointUpdatedAtMs],
-  );
-
   const agentProgress = useAgentSetupProgress({
     companyId: endpoint.companyId,
     purpose: "discord_bot_connection",
     subjectId: endpoint.id,
     enabled: Boolean(endpoint.companyId),
-    // Preserve any completed checklist carrying unread Discord credentials (on both initial setup
-    // and reconnect) until those credentials have been submitted and saved to the endpoint.
-    keepFinishedResult: keepUnreadDeliveredCredentials,
+    // Always preserve a completed checklist while `hasDiscordBot` is true (on both initial setup
+    // and reconnect, regardless of background endpoint updates). Once the parent setup submission
+    // succeeds, DiscordSetup consumes both the local handoff and server-stored payload.
+    keepFinishedResult: keepDeliveredDiscordCredentials,
     ...(progressClient ? { client: progressClient } : {}),
     ...(progressAccountId ? { accountId: progressAccountId } : {}),
   });
 
-  const lastSubmittedNonceRef = useRef(submittedNonce);
-  useEffect(() => {
-    if (submittedNonce !== lastSubmittedNonceRef.current) {
-      lastSubmittedNonceRef.current = submittedNonce;
-      agentProgress.consume();
-    }
-  }, [submittedNonce, agentProgress]);
-
   const progressId = agentProgress.handoff?.progress.id ?? null;
+
+  useEffect(() => {
+    onAgentProgressIdChange?.(progressId);
+  }, [progressId, onAgentProgressIdChange]);
   const progressStatus = agentProgress.progress?.status ?? "waiting";
   const progressHasDiscordBot = Boolean(agentProgress.progress?.hasDiscordBot);
   const progressUpdatedAt = agentProgress.progress?.updatedAt ?? null;

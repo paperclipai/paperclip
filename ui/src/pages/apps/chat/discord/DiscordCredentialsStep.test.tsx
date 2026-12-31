@@ -419,17 +419,19 @@ describe("DiscordCredentialsStep", () => {
     expect(onSubmit).toHaveBeenCalledTimes(1);
   });
 
-  it("preserves unread replacement credentials when returning to a reconnect after the desktop agent finishes", async () => {
+  it("preserves unread replacement credentials when returning to a reconnect even after background endpoint updates", async () => {
     const replacementToken = [
       "syntheticReplacementPart1",
       "part2x",
       "syntheticReplacementSignature12345",
     ].join(".");
+    // Background Gateway health checks can update endpoint.updatedAt after the agent finishes;
+    // unread replacement credentials must still be preserved until Reconnect bot succeeds.
     const reconnectingEndpoint = makeEndpoint({
       status: "attention",
       botExternalId: "123456789012345678",
       providerAccountId: "987654321098765432",
-      updatedAt: "2026-12-30T00:01:00.000Z",
+      updatedAt: "2026-12-30T00:10:00.000Z",
       setup: { step: "complete", botTokenConfigured: true },
     });
     const completedProgress: AgentSetupProgress = {

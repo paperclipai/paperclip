@@ -196,5 +196,28 @@ export function agentSetupProgressBoardRoutes(db: Db) {
       botToken: discordBot.botToken,
     });
   });
+  router.delete("/agent-setup-progress/:id/discord-bot", async (req, res) => {
+    assertBoard(req);
+    const id = idSchema.safeParse(req.params.id);
+    const existing = await getAccessibleResource(
+      req,
+      res,
+      id.success ? service.get(id.data) : null,
+      "Setup progress Discord bot not found",
+    );
+    if (!existing || existing.purpose !== "discord_bot_connection") {
+      if (existing) res.status(404).json({ error: "Setup progress Discord bot not found" });
+      return;
+    }
+    const { actorId } = getActorInfo(req);
+    const unrestricted = req.actor.source === "local_implicit" || req.actor.isInstanceAdmin;
+    if (!unrestricted && existing.createdByUserId !== actorId) {
+      res.status(404).json({ error: "Setup progress Discord bot not found" });
+      return;
+    }
+    await service.consumeDiscordBot(existing.id);
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ ok: true });
+  });
   return router;
 }

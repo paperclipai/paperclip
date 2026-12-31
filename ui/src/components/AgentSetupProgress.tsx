@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { AGENT_SETUP_PROGRESS_LIMITS } from "@paperclipai/shared";
 import type {
   AgentSetupDiscordBotResult,
@@ -7,6 +7,7 @@ import type {
   AgentSetupProgress,
   AgentSetupProgressHandoff,
   AgentSetupProgressItemStatus,
+  AgentSetupProgressPurpose,
   CreateAgentSetupProgress,
 } from "@paperclipai/shared";
 import { agentSetupProgressApi } from "@/api/agentSetupProgress";
@@ -34,6 +35,47 @@ export interface AgentSetupProgressClient {
   get(id: string): Promise<AgentSetupProgress>;
   getOAuthClient?(id: string): Promise<AgentSetupOAuthClientResult>;
   getDiscordBot?(id: string): Promise<AgentSetupDiscordBotResult>;
+  consumeDiscordBot?(id: string): Promise<{ ok: boolean }>;
+}
+
+/**
+ * Clears a completed setup handoff from tab storage and the query cache after the parent setup
+ * flow has durably saved its delivered credentials (even when the credential step unmounts in the
+ * same render as submission success).
+ */
+export function consumeAgentSetupHandoff(
+  queryClient: QueryClient,
+  input: {
+    accountId: string;
+    companyId: string | null | undefined;
+    purpose: AgentSetupProgressPurpose;
+    subjectId?: string | null;
+    progressId?: string | null;
+  },
+) {
+  const storageKey = agentSetupHandoffStorageKey(
+    input.accountId,
+    input.companyId,
+    input.purpose,
+    input.subjectId ?? undefined,
+  );
+  storeAgentSetupHandoff(storageKey, null);
+  queryClient.removeQueries({
+    queryKey: [
+      "agent-setup-progress-handoff",
+      input.accountId,
+      input.companyId ?? null,
+      input.purpose,
+      input.subjectId ?? null,
+    ] as const,
+    exact: true,
+  });
+  if (input.progressId) {
+    queryClient.removeQueries({
+      queryKey: queryKeys.agentSetupProgress(input.progressId),
+      exact: true,
+    });
+  }
 }
 
 export const agentSetupProgressApiClient: AgentSetupProgressClient = agentSetupProgressApi;
@@ -139,27 +181,28 @@ export function useAgentSetupProgress({
     void handoffQuery.refetch();
   };
 
-  const shouldKeepFinished =
+  const retainFinishedResult =
     typeof keepFinishedResult === "function"
-      ? Boolean(progress && keepFinishedResult(progress))
-      : keepFinishedResult;
-  const retainCompletedResult = shouldKeepFinished && progress?.status === "done";
+      ? Boolean(progress && finished && keepFinishedResult(progress))
+      : Boolean(keepFinishedResult && progress?.status === "done");
 
   const consume = useCallback(() => {
-    storeAgentSetupHandoff(storageKey, null);
-    queryClient.removeQueries({ queryKey: handoffKey, exact: true });
-    if (progressId) {
-      queryClient.removeQueries({ queryKey: queryKeys.agentSetupProgress(progressId), exact: true });
-    }
-  }, [handoffKey, progressId, queryClient, storageKey]);
+    consumeAgentSetupHandoff(queryClient, {
+      accountId,
+      companyId,
+      purpose,
+      subjectId: subjectId ?? null,
+      progressId,
+    });
+  }, [accountId, companyId, progressId, purpose, queryClient, subjectId]);
 
   // A finished checklist takes no more updates, so it is never handed to another attempt unless the
-  // page still needs to consume its delivered result on an unconfigured draft.
+  // page still needs to consume its delivered result.
   useEffect(() => {
-    if (finished && !retainCompletedResult) storeAgentSetupHandoff(storageKey, null);
-  }, [finished, retainCompletedResult, storageKey]);
+    if (finished && !retainFinishedResult) storeAgentSetupHandoff(storageKey, null);
+  }, [finished, retainFinishedResult, storageKey]);
   // Only a checklist from an earlier visit is replaced: one this page created that finishes while it is
-  // open stays on screen, and a completed checklist whose delivered credentials have not yet been saved
+  // open stays on screen, and a finished checklist whose delivered credentials have not yet been saved
   // is preserved when the person returns.
   const openedAt = useRef(Date.now());
   const checkedKey = useRef<string | null>(null);
@@ -167,9 +210,9 @@ export function useAgentSetupProgress({
     if (!handoffQuery.data || !query.isFetched || checkedKey.current === storageKey) return;
     checkedKey.current = storageKey;
     const fromEarlier = handoffQuery.data.fromEarlierVisit || handoffQuery.dataUpdatedAt < openedAt.current;
-    if (fromEarlier && finished && !retainCompletedResult) renew();
+    if (fromEarlier && finished && !retainFinishedResult) renew();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [handoffQuery.data, handoffQuery.dataUpdatedAt, query.isFetched, storageKey, finished, retainCompletedResult]);
+  }, [handoffQuery.data, handoffQuery.dataUpdatedAt, query.isFetched, storageKey, finished, retainFinishedResult]);
 
   return {
     handoff,

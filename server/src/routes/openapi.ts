@@ -1552,6 +1552,7 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "GET /api/agent-setup-progress/{id}/oauth-client",
   "GET /api/agent-setup-progress/{id}/github-app",
   "GET /api/agent-setup-progress/{id}/discord-bot",
+  "DELETE /api/agent-setup-progress/{id}/discord-bot",
   "POST /api/companies/{companyId}/chats/{agentRef}/onboarding",
   "POST /api/companies/{companyId}/chats/{agentRef}/onboarding/greeting",
   "PATCH /api/agents/{id}/permission-grants",
@@ -11009,6 +11010,17 @@ registry.registerPath({
   request: { params: agentSetupProgressId },
   responses: {
     200: r.ok(z.object({ applicationId: z.string(), guildId: z.string(), botToken: z.string() }).strict()),
+    401: r.unauthorized, 403: r.forbidden, 404: r.notFound,
+  },
+});
+
+registry.registerPath({
+  method: "delete", path: "/api/agent-setup-progress/{id}/discord-bot", tags: ["agent-setup-progress"],
+  summary: "Clear consumed Discord bot credentials from a setup checklist",
+  description: "Users only, for the person who started the discord_bot_connection setup; anyone else gets 404. Deletes the temporary encrypted Discord bot credentials once the connection has saved them.",
+  request: { params: agentSetupProgressId },
+  responses: {
+    200: r.ok(z.object({ ok: z.boolean() }).strict()),
     401: r.unauthorized, 403: r.forbidden, 404: r.notFound,
   },
 });

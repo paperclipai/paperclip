@@ -432,5 +432,36 @@ export function agentSetupProgressService(db: Db, options: { now?: () => Date } 
         botToken: parsed.botToken,
       };
     },
+
+    async consumeDiscordBot(
+      id: string,
+    ): Promise<{ companyId: string; createdByUserId: string | null } | null> {
+      const [row] = await db.select().from(agentSetupProgress).where(eq(agentSetupProgress.id, id));
+      if (!row || row.purpose !== "discord_bot_connection") return null;
+      if (row.encryptedOauthClient) {
+        const [saved] = await db
+          .update(agentSetupProgress)
+          .set({
+            encryptedOauthClient: null,
+            updatedAt: now(),
+          })
+          .where(eq(agentSetupProgress.id, row.id))
+          .returning();
+        await logActivity(db, {
+          companyId: row.companyId,
+          actorType: "user",
+          actorId: row.createdByUserId ?? "board",
+          action: "agent_setup_progress.discord_bot_consumed",
+          entityType: "agent_setup_progress",
+          entityId: row.id,
+          details: { purpose: row.purpose },
+        });
+        if (saved) publish(saved);
+      }
+      return {
+        companyId: row.companyId,
+        createdByUserId: row.createdByUserId,
+      };
+    },
   };
 }

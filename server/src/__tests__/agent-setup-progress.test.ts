@@ -384,6 +384,24 @@ describe("agent setup progress", () => {
     await request(app([org.id], otherUserId))
       .get(`/api/agent-setup-progress/${handoff.progress.id}/discord-bot`)
       .expect(404);
+    await request(app([outsider.id]))
+      .delete(`/api/agent-setup-progress/${handoff.progress.id}/discord-bot`)
+      .expect(404);
+    await request(app([org.id], otherUserId))
+      .delete(`/api/agent-setup-progress/${handoff.progress.id}/discord-bot`)
+      .expect(404);
+
+    // Consuming clears the temporary encrypted payload and flips hasDiscordBot back to false.
+    await request(server)
+      .delete(`/api/agent-setup-progress/${handoff.progress.id}/discord-bot`)
+      .expect(200);
+    const afterConsume = await request(server)
+      .get(`/api/agent-setup-progress/${handoff.progress.id}`)
+      .expect(200);
+    expect(afterConsume.body.hasDiscordBot).toBe(false);
+    await request(server)
+      .get(`/api/agent-setup-progress/${handoff.progress.id}/discord-bot`)
+      .expect(404);
 
     // Non-Discord purposes reject Discord bot credential submission.
     const aws = (await request(server)

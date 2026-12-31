@@ -2,7 +2,9 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Loader2 } from "lucide-react";
 import { isAgentStatusInvokable } from "@paperclipai/shared";
+import { agentSetupProgressApi } from "@/api/agentSetupProgress";
 import { agentsApi } from "@/api/agents";
+import { useAccountIdentity } from "@/api/companies-query";
 import { authApi } from "@/api/auth";
 import { healthApi } from "@/api/health";
 import {
@@ -12,6 +14,7 @@ import {
 } from "@/api/chatEndpoints";
 import { describeError } from "@/api/errors";
 import { AgentSelect } from "@/components/AgentMultiSelect";
+import { consumeAgentSetupHandoff } from "@/components/AgentSetupProgress";
 import { ChatSetupNavigation } from "@/components/chat/ChatSetupNavigation";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { SetupWizardFooter } from "@/components/SetupWizard";
@@ -39,6 +42,7 @@ export function DiscordSetup() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const { selectedCompanyId, selectedCompany } = useCompany();
+  const accountIdentity = useAccountIdentity();
   const { setBreadcrumbs } = useBreadcrumbs();
   const { pushToast } = useToast();
 
@@ -56,7 +60,7 @@ export function DiscordSetup() {
   const [identityReady, setIdentityReady] = useState(false);
   const [channelsVisited, setChannelsVisited] = useState(false);
   const [agentSetupActive, setAgentSetupActive] = useState(false);
-  const [credentialsSubmittedNonce, setCredentialsSubmittedNonce] = useState(0);
+  const activeSetupProgressIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     setBreadcrumbs([
@@ -197,7 +201,20 @@ export function DiscordSetup() {
     onSuccess: (next) => {
       setSetupError(null);
       setBotToken("");
-      setCredentialsSubmittedNonce((count) => count + 1);
+      const consumedProgressId = activeSetupProgressIdRef.current;
+      activeSetupProgressIdRef.current = null;
+      consumeAgentSetupHandoff(queryClient, {
+        accountId: accountIdentity.userId ?? "anonymous",
+        companyId: next.companyId,
+        purpose: "discord_bot_connection",
+        subjectId: next.id,
+        progressId: consumedProgressId,
+      });
+      if (consumedProgressId) {
+        void agentSetupProgressApi
+          .consumeDiscordBot(consumedProgressId)
+          .catch(() => {});
+      }
       syncEndpointSnapshot(next);
       setViewedStep(null);
     },
@@ -398,7 +415,9 @@ export function DiscordSetup() {
           guildId={guildId}
           setupError={setupError}
           submitting={setupAction.isPending}
-          submittedNonce={credentialsSubmittedNonce}
+          onAgentProgressIdChange={(id) => {
+            activeSetupProgressIdRef.current = id;
+          }}
           onAgentProgressActiveChange={setAgentSetupActive}
           onAgentProgressFinished={() => {
             if (activeEndpointId) void resumeQuery.refetch();
