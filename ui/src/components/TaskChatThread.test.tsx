@@ -2366,10 +2366,15 @@ describe("TaskChatThread runtime transcript selection", () => {
     renderThread({ ...props, activeRun });
     await vi.waitFor(() => expect(copy()).not.toBeNull());
 
+    const approvalLink = () => container.querySelector<HTMLAnchorElement>('a[href="https://chatgpt.com/"]');
+    expect(approvalLink()?.textContent).toBe("ChatGPT");
+    expect(approvalLink()?.parentElement?.textContent).toContain("Check your Dot conversation in ChatGPT for an approval request");
+    expect(approvalLink()?.rel).toContain("noreferrer");
     readConnection.mockResolvedValueOnce({ ...connection, binding: { ...binding, pickupOffer: undefined } });
     await act(async () => { copy()!.click(); });
     expect(readConnection).toHaveBeenCalledTimes(2);
     expect(write).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(approvalLink()).toBeNull());
     expect(document.body.querySelector('[aria-label="Setup prompt"]')).toBeNull();
     await refreshPickup();
     expect(copy()).not.toBeNull();
@@ -2416,11 +2421,13 @@ describe("TaskChatThread runtime transcript selection", () => {
     session.mockReturnValue({ userId: "other-person", current: true, settled: true, failed: false, updatedAt: 0, bootstrap: undefined });
     renderThread({ ...props, activeRun });
     expect(copy()).toBeNull();
+    expect(approvalLink()).toBeNull();
     session.mockReturnValue({ userId: "operator", current: true, settled: true, failed: false, updatedAt: 0, bootstrap: undefined });
     renderThread({ ...props, activeRun });
     await vi.waitFor(() => expect(copy()).not.toBeNull());
     renderThread({ ...props, activeRun: { ...run, execution: { ...execution, phase: "working", label: "Working" } } });
     expect(copy()).toBeNull();
+    expect(approvalLink()).toBeNull();
     expect(write).toHaveBeenCalledTimes(2);
 
     queryClient.setQueryDefaults(["dot-chat-pickup"], { retry: 1, retryDelay: 30_000 });

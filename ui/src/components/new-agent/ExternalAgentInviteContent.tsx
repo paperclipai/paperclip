@@ -223,7 +223,7 @@ export function ExternalAgentInviteContent({
               : !prompt ? "We’re checking whether this instance can prepare Muse setup."
               : "Paste the setup prompt into your current Muse conversation. Complete Connect Paperclip if Muse asks, then approve this Paperclip hostname. Muse keeps the connection credential in its secure vault. The hostname permission applies to future requests."
               : expired ? "Your Dot is still paired. It cannot start new work until it renews its event subscription."
-              : ready ? `Your Dot can now receive assignments and work with ${companyName}.`
+              : ready ? `Your Dot can now receive assignments from ${companyName}. Dot may ask for approval in ChatGPT before reading a task or document.`
               : connection.problem === "agent_unavailable" ? "Your Dot is connected. This agent must be available in Paperclip before it can receive assignments."
               : connection.phase === "finishing" ? "Your Dot has connected and confirmed task updates. Paperclip is preparing it for assignments."
               : connecting ? "Your Dot has connected. We’re checking that task updates can travel both ways."

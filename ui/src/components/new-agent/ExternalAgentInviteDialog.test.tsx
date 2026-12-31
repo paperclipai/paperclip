@@ -285,6 +285,8 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     Array.from(document.querySelectorAll("button")).find(button => button.textContent?.includes("Your Dot in ChatGPT"))!.click();
     await flushReact();
     expect(document.body.textContent).toContain("Done");
+    const approvalNotice = "Dot may ask for approval in ChatGPT before reading a task or document.";
+    expect(document.body.textContent).toContain(approvalNotice);
     await vi.advanceTimersByTimeAsync(59_999);
     expect(mocks.getDotConnection).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(1);
@@ -292,11 +294,13 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     expect(document.body.textContent).toContain("paperclip.dot.mailbox_updated");
     expect(document.body.textContent).toContain("Task updates enabled: needs attention");
     expect(document.body.textContent).toContain("You do not need to pair it again");
+    expect(document.body.textContent).not.toContain(approvalNotice);
     expect(document.body.textContent).not.toContain("Done");
     expect(document.body.textContent).not.toContain("Set up the plugin manually");
     await vi.advanceTimersByTimeAsync(2500);
     await flushReact();
     expect(document.body.textContent).toContain("Done");
+    expect(document.body.textContent).toContain(approvalNotice);
     expect(mocks.pairDot).not.toHaveBeenCalled();
   });
 

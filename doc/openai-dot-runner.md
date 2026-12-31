@@ -104,8 +104,16 @@ Dot is enabled, even when the general Runner option is off.
 
 ## Pick up a delayed Paperclip chat
 
-If your Paperclip chat is still waiting for Dot after 30 seconds, the pairing
-operator can choose **Copy Dot pickup prompt** while the offer remains active.
+If your Paperclip chat is still waiting for Dot after 30 seconds, open your
+Dot conversation in [ChatGPT](https://chatgpt.com/) first. Dot may have asked
+for approval to read a task or document. A verified connection confirms event
+delivery. Dot can still require a separate decision for the requested read.
+Check the task, action and destination against the current request. If you
+approve it, wait for the reply in Paperclip. If the assignment expired or you
+stopped it, leave the old approval request unanswered.
+
+If there is no pending decision and the offer is still active, the pairing
+operator can choose **Copy Dot pickup prompt**.
 Paste it into the Dot conversation that already has your Paperclip connection.
 Dot checks that connection, drains the mailbox and explicitly accepts only the
 matching live offer. The original chat gets the reply. You can still use
