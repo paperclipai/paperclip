@@ -664,6 +664,7 @@ export interface TaskChatMaterializedResourceItem {
   resourceKind: "document" | "deliverable" | "attachment";
   title: string;
   subtitle: string;
+  byline?: string;
   href: string | null;
   timestamp?: string;
   document?: IssueDocumentSummary;

@@ -1326,6 +1326,7 @@ export const minichatPageContextSchema = z
         (value) => value.startsWith("/") && !value.startsWith("//") && !/[\r\n]/.test(value),
         { message: "pageUrl must be a single-line app-relative path starting with /" },
       ),
+    documentCommentId: z.string().guid().optional(),
     params: z.array(minichatContextParamSchema).max(8),
   })
   .strict();
@@ -2803,6 +2804,12 @@ export const upsertIssueDocumentSchema = z.object({
   body: multilineTextSchema.pipe(z.string().max(524288)),
   changeSummary: z.string().trim().max(500).nullable().optional(),
   baseRevisionId: z.string().guid().nullable().optional(),
+  acceptedSuggestions: z.array(z.object({
+    id: z.string().guid(),
+    original: z.string().max(200_000),
+    replacement: z.string().max(200_000),
+    start: z.number().int().nonnegative(),
+  }).strict()).max(200).optional(),
 });
 
 export const restoreIssueDocumentRevisionSchema = z.object({}).default({});

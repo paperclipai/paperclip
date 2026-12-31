@@ -19,7 +19,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import type { CompanyUserProfile } from "@/lib/company-members";
-import { deriveDocumentRevisionState } from "@/lib/document-revisions";
+import { deriveDocumentRevisionState, groupDocumentRevisions, joinNames } from "@/lib/document-revisions";
 import { uiStyle } from "@/lib/ui-refresh";
 import { cn, relativeTime } from "@/lib/utils";
 
@@ -82,6 +82,7 @@ export interface DocumentRevisionPickerProps {
   historicalPreview: boolean;
   onSelectRevision: (revision: DocumentRevision, isCurrentRevision: boolean) => void;
   onOpenDiff?: () => void;
+  askedAt?: readonly (Date | string)[];
   agentMap?: DocumentRevisionActorMaps["agentMap"];
   userProfileMap?: DocumentRevisionActorMaps["userProfileMap"];
 }
@@ -99,6 +100,7 @@ export function DocumentRevisionPicker({
   historicalPreview,
   onSelectRevision,
   onOpenDiff,
+  askedAt,
   agentMap,
   userProfileMap,
 }: DocumentRevisionPickerProps) {
@@ -109,9 +111,11 @@ export function DocumentRevisionPicker({
 
   const revisionState = deriveDocumentRevisionState(currentDocument, revisions);
   const currentRevisionId = revisionState.currentRevision.id;
-  const activeValue = selectedRevisionId ?? currentRevisionId;
-  const visibleRevisions = revisionState.revisions.slice(0, visibleCount);
-  const remainingCount = Math.max(0, revisionState.revisions.length - visibleRevisions.length);
+  const groups = groupDocumentRevisions(revisionState.revisions, askedAt);
+  const activeRevisionId = selectedRevisionId ?? currentRevisionId;
+  const activeValue = groups.find(({ revisions }) => revisions.some(({ id }) => id === activeRevisionId))?.latest.id;
+  const visibleGroups = groups.slice(0, visibleCount);
+  const remainingCount = Math.max(0, groups.length - visibleGroups.length);
   const hasError = Boolean(error);
   const errorMessage = hasError ? describeError(error, { action: "load revision history" }).body : null;
   const canDiff = Boolean(
@@ -161,12 +165,13 @@ export function DocumentRevisionPicker({
           </div>
         ) : loading && revisionState.revisions.length <= 1 ? (
           <DropdownMenuItem disabled>Loading revisions…</DropdownMenuItem>
-        ) : visibleRevisions.length > 0 ? (
+        ) : visibleGroups.length > 0 ? (
           <div className="max-h-72 overflow-y-auto">
             <DropdownMenuRadioGroup value={activeValue}>
-              {visibleRevisions.map((revision) => {
+              {visibleGroups.map(({ latest: revision, revisions: session }) => {
                 const isCurrentRevision = revision.id === currentRevisionId;
                 const actor = resolveDocumentRevisionActor(revision, { agentMap, userProfileMap });
+                const names = [...new Set(session.map((entry) => resolveDocumentRevisionActor(entry, { agentMap, userProfileMap }).name))];
                 return (
                   <DropdownMenuRadioItem
                     key={revision.id}
@@ -189,7 +194,7 @@ export function DocumentRevisionPicker({
                       <div className="mt-1 flex min-w-0 items-center gap-1.5 text-(length:--text-micro) text-muted-foreground">
                         <RevisionActorAvatar actor={actor} />
                         <span className="truncate">
-                          {relativeTime(revision.createdAt)} · {actor.name}
+                          {relativeTime(revision.createdAt)} · {joinNames(names)}
                         </span>
                       </div>
                       {revision.changeSummary ? (
@@ -233,6 +238,7 @@ export function DocumentRevisionPicker({
 
 export interface DocumentHistoricalPreviewBannerProps {
   revisionNumber: number;
+  openCommentCount?: number;
   onReturnToLatest: () => void;
   onRestore?: () => void;
   canRestore?: boolean;
@@ -242,6 +248,7 @@ export interface DocumentHistoricalPreviewBannerProps {
 
 export function DocumentHistoricalPreviewBanner({
   revisionNumber,
+  openCommentCount = 0,
   onReturnToLatest,
   onRestore,
   canRestore = false,
@@ -272,6 +279,11 @@ export function DocumentHistoricalPreviewBanner({
           <p className="text-xs text-muted-foreground">
             This is a historical preview. Restoring it creates a new latest revision and keeps history append-only.
           </p>
+          {openCommentCount > 0 ? (
+            <p className="text-xs text-muted-foreground">
+              {openCommentCount === 1 ? "1 open comment is" : `${openCommentCount} open comments are`} on the latest version.
+            </p>
+          ) : null}
           {restoreError ? <p className="text-xs text-destructive">{restoreError}</p> : null}
         </div>
         <div className="flex flex-wrap items-center gap-2 shrink-0">

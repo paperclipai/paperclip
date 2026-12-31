@@ -650,9 +650,41 @@ DELETE /api/issues/{issueId}/documents/{key}
 
 Delete is user-only in the current implementation.
 
+### Suggestions
+
+A suggestion is an annotation thread that proposes one text change. Nothing changes in the document until someone accepts it.
+
+```
+POST /api/issues/{issueId}/documents/{key}/annotations
+{
+  "kind": "suggestion",
+  "baseRevisionId": "{latestRevisionId}",
+  "baseRevisionNumber": 4,
+  "suggestion": {
+    "original": "Ship on Monday",
+    "replacement": "Ship on Tuesday",
+    "prefix": "",
+    "suffix": ""
+  },
+  "body": "Monday is a holiday."
+}
+```
+
+Rules:
+
+- `original` is exact Markdown from the current revision. When it appears more than once, add `prefix` or `suffix` with the text around it. An unclear or missing `original` returns `422`, also when most of the given `prefix` and `suffix` is not next to it.
+- To insert text, leave `original` empty and send the text before the insertion point as `prefix`. To delete text, leave `replacement` empty.
+- `body` is an optional first comment.
+- The author changes a suggestion with `PATCH .../annotations/{threadId}` and `{ "suggestion": { ... } }`, or takes it back with `{ "suggestionOutcome": "withdrawn" }`.
+- Anyone who can edit the document rejects it with `{ "suggestionOutcome": "rejected" }`.
+- To accept suggestions, save the new body with `PUT /api/issues/{issueId}/documents/{key}` and list them in `acceptedSuggestions` as `{ "id", "original", "replacement", "start" }`, with the values of each `suggestion`. When one of them was changed, moved or decided in the meantime, the call returns `409` and saves nothing.
+- When a later revision no longer has the original text, the thread gets `anchorState: "orphaned"`.
+
+A thread with `"kind": "document"` and a `body` comments on the whole document. It takes no `selector`.
+
 ### Comment Reactions
 
-Each annotation comment on a document can carry four fixed reactions: `done`, `check`, `thumbs_up` and `question`. Each person or agent can add each reaction once per comment.
+Each annotation comment on a document can carry these fixed reactions: `done`, `check`, `thumbs_up`, `question`, `plus`, `heart`, `tada`, `eyes`, `smile` and `rocket`. Each person or agent can add each reaction once per comment.
 
 ```
 PUT    /api/issues/{issueId}/documents/{key}/annotations/{threadId}/comments/{commentId}/reactions/{reaction}
@@ -665,7 +697,7 @@ Rules:
 - An unknown reaction name returns `400`. A thread or comment that is not on this document returns `404`.
 - The response is the comment with its `reactions` array.
 - Annotation comments returned by the annotation list, thread read and document read (`includeAnnotationComments=true`) include the same `reactions` array.
-- A `question` reaction that a person adds wakes the issue assignee once, in its own follow-up run, to answer in that annotation thread. It does not wake an agent on a `done` or `cancelled` issue, or on another person's agent chat. Only the first `question` from each person on a comment wakes the assignee (removing it and adding it again does not), at most one annotation question wake is queued per issue at a time, and each person is capped at 3 question wakes per issue per 10-minute window. `done`, `check` and `thumbs_up`, agent reactions and repeated calls start no agent work.
+- A `question` reaction that a person adds wakes the issue assignee once, in its own follow-up run, to answer in that annotation thread. It does not wake an agent on a `done` or `cancelled` issue, or on another person's agent chat. Only the first `question` from each person on a comment wakes the assignee (removing it and adding it again does not), at most one annotation question wake is queued per issue at a time, and each person is capped at 3 question wakes per issue per 10-minute window. All other reactions, agent reactions and repeated calls start no agent work.
 - Resolving a thread stays a separate action. A `done` reaction does not resolve the thread.
 
 Each entry in `reactions`:
@@ -682,7 +714,7 @@ Each entry in `reactions`:
 }
 ```
 
-`reactedByMe` is true when the caller added that reaction. Entries with a zero count are omitted, and entries come in the order `done`, `check`, `thumbs_up`, `question`.
+`reactedByMe` is true when the caller added that reaction. Entries with a zero count are omitted, and entries come in the order of the list above.
 
 Routine descriptions use the same contract at this path. These reactions do not wake an agent:
 

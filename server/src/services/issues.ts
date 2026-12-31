@@ -16,6 +16,7 @@ import { notifyExternalObjectRefresh } from "./external-object-refresh-notificat
 import { notifyNativeHarnessBackupExpiration } from "./native-harness-backup-expiration-notifications.js";
 import { notifyExternalConversationSettlement } from "./external-conversation-settlement-notifications.js";
 import { agentReplyTarget, requireReplyTarget } from "./comment-replies.js";
+import { answerDocumentQuestions, linkDocumentQuestion } from "./document-questions.js";
 import { notifyNativeRecoveryNotices } from "./native-recovery-notice-notifications.js";
 import { notifyNativeRunProjection } from "./native-run-projection-notifications.js";
 import { notifyNativeResultCommit } from "./native-result-commit-notifications.js";
@@ -17076,7 +17077,10 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
             !shouldUpgradeAttachmentAuthorization &&
             !shouldBindAttachments
           ) {
-            if (options?.completionReply && actor.agentId && createdByRunId) await acknowledgeChatCompletionReply(dbOrTx, createdByRunId, existing.id);
+            if (options?.completionReply && actor.agentId && createdByRunId) {
+              await acknowledgeChatCompletionReply(dbOrTx, createdByRunId, existing.id);
+              await answerDocumentQuestions(dbOrTx, { ...existing, agentId: actor.agentId, runId: createdByRunId });
+            }
             return redactIssueComment(
               existing,
               currentUserRedactionOptions.enabled,
@@ -17145,7 +17149,13 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
       if (insertedNewComment && authorType === "user" && issue.conversationAgentId) {
         await emitChatStartedIfFirstOwnerTurn(dbOrTx, { issueId, actor, commentIds: [comment.id] });
       }
-      if (options?.completionReply && actor.agentId && createdByRunId) await acknowledgeChatCompletionReply(dbOrTx, createdByRunId, comment.id);
+      if (insertedNewComment && authorType === "user" && actor.userId && issue.conversationAgentId) {
+        await linkDocumentQuestion(dbOrTx, { companyId: issue.companyId, agentId: issue.conversationAgentId, userId: actor.userId }, comment);
+      }
+      if (options?.completionReply && actor.agentId && createdByRunId) {
+        await acknowledgeChatCompletionReply(dbOrTx, createdByRunId, comment.id);
+        await answerDocumentQuestions(dbOrTx, { ...comment, agentId: actor.agentId, runId: createdByRunId });
+      }
 
       const boundAttachments: Array<{
         id: string;

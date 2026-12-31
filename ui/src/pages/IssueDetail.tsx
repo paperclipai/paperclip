@@ -9412,6 +9412,9 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
               side="bottom"
               showCloseButton={false}
               data-mobile={isMobile ? "true" : undefined}
+              onEscapeKeyDown={(event) => {
+                if (event.target instanceof Element && event.target.closest(".document-editor")) event.preventDefault();
+              }}
               onCloseAutoFocus={(event) => {
                 if (pendingFocusDecisionOnSheetCloseRef.current) {
                   pendingFocusDecisionOnSheetCloseRef.current = false;

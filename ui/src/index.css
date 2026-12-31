@@ -1,5 +1,6 @@
 @import "./motion-tokens.css";
 @import "tailwindcss" source("./");
+@import "./components/document-editor/document-format.css";
 @source "../index.html";
 @plugin "@tailwindcss/typography";
 
@@ -9398,4 +9399,60 @@ html[data-design-proposal] .agent-markdown-name-field [data-slot="input"],
     animation: none;
     filter: var(--sidebar-agent-working-glow-rest);
   }
+}
+
+:root {
+  --doc-font-serif: ui-serif, "Iowan Old Style", "Palatino Linotype", Palatino, Charter, Georgia, serif;
+  --doc-page-width: 46rem;
+  --doc-gutter: 2.75rem;
+  --doc-margin-width: 18rem;
+  --doc-outline-width: 13rem;
+  --doc-panel-width: 21rem;
+  --doc-floating-max-width: calc(100vw - 1rem);
+  --doc-text-xs: var(--text-xs);
+  --doc-text-sm: var(--text-label);
+  --doc-text-body: var(--text-copy);
+  --doc-text-h4: var(--text-base);
+  --doc-text-h3: var(--text-lg);
+  --doc-text-h2: 1.375rem;
+  --doc-text-h1: 1.75rem;
+  --doc-tracking-h1: -0.02em;
+  --doc-tracking-h2: -0.015em;
+  --doc-text-code: 0.875em;
+  --doc-text-chip: 0.9em;
+  --doc-text-note: 0.75em;
+  --doc-leading-body: 1.6;
+  --doc-leading-heading: 1.25;
+  --doc-leading-item: 1.25rem;
+  --doc-leading-chip: 1.5;
+  --doc-leading-1: 1.2;
+  --doc-leading-1-15: 1.4;
+  --doc-leading-1-5: 1.8;
+  --doc-leading-2: 2.4;
+  --doc-gap-text: 0.65em;
+  --doc-gap-tight: 0.15em;
+  --doc-gap-block: 1em;
+  --doc-gap-heading: 1.5em;
+  --doc-gap-heading-after: 0.5em;
+  --doc-gap-extra: 2em;
+  --doc-gap-raw: 0.75em;
+  --doc-inset-mark: 0.1em;
+  --doc-inset-code: 0.35em;
+  --doc-line: 1.6em;
+  --doc-radius-round: 9999px;
+  --doc-text-lightness: 0.52;
+  --doc-text-chroma: 0.15;
+  --doc-highlight-lightness: 0.92;
+  --doc-highlight-chroma: 0.075;
+  --doc-comment-surface: color-mix(in oklab, var(--warning) 20%, transparent);
+  --doc-comment-surface-focused: color-mix(in oklab, var(--warning) 42%, transparent);
+  --doc-comment-edge: color-mix(in oklab, var(--warning) 65%, transparent);
+  --doc-inserted: var(--success);
+}
+
+.dark {
+  --doc-text-lightness: 0.77;
+  --doc-text-chroma: 0.12;
+  --doc-highlight-lightness: 0.4;
+  --doc-highlight-chroma: 0.07;
 }

@@ -550,7 +550,7 @@ function TaskSidePanelForScope({
     );
   const { data: documentsData } = useIssueDocuments(issue.id, { enabled: needsFullDocumentsFallback });
   const documents: readonly IssueDocumentSummary[] =
-    documentsData ?? issue.documentSummaries ?? EMPTY_ISSUE_DOCUMENTS;
+    issue.documentSummaries ?? documentsData ?? EMPTY_ISSUE_DOCUMENTS;
   const fullDocumentByKey = useMemo(
     () => new Map((documentsData ?? []).map((document) => [document.key, document])),
     [documentsData],
@@ -1481,6 +1481,9 @@ function TaskSidePanelForScope({
         inline={inline}
         agentMap={documentEditor?.agentMap}
         userProfileMap={documentEditor?.userProfileMap}
+        mentions={documentEditor?.mentions}
+        documents={documents}
+        onOpenDocument={openDocument}
       />
     ) : (
       <TaskDocumentPanel
@@ -1495,6 +1498,10 @@ function TaskSidePanelForScope({
         initialDocument={!documentIssueId || documentIssueId === issue.id ? fullDocumentByKey.get(documentKey) : undefined}
         agentMap={documentEditor?.agentMap}
         userProfileMap={documentEditor?.userProfileMap}
+        mentions={documentEditor?.mentions}
+        documents={documents}
+        onOpenDocument={openDocument}
+        onDocumentDeleted={(key) => controller.closeTab(taskPanelDocumentTab(key, key).id)}
       />
     );
     content = showDocumentSourceTask && !fromThisChat ? (
@@ -1627,7 +1634,7 @@ function TaskSidePanelForScope({
         ) : null)}
         <TaskPanelPeekContext.Provider value={taskPeek}>
           {contentMode === "prose" ? (
-            <div data-side-panel-prose-content="true" className="mx-auto w-full max-w-4xl px-6 py-4">
+            <div data-side-panel-prose-content="true" className="mx-auto w-full max-w-4xl px-6 py-4 has-[.document-editor]:max-w-none">
               {content}
             </div>
           ) : content}

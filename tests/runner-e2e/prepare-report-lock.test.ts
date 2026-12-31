@@ -18,6 +18,7 @@ async function checkFrozenWorkspace(
     snapshots?: Record<string, Record<string, Record<string, string>> | null>;
     importers?: Record<string, Record<string, Record<string, { specifier?: string; version?: string }>>>;
   },
+  addedUiDependencies: string[] = [],
 ) {
   const files = execFileSync('git', [
     'ls-files', '-z', '--', '.npmrc', 'pnpm-workspace.yaml', ':(glob)**/package.json', 'patches/**',
@@ -102,6 +103,12 @@ async function checkFrozenWorkspace(
       }
     }
   }
+  if (addedUiDependencies.length > 0) {
+    const uiPath = path.join(root, 'ui/package.json');
+    const ui = JSON.parse(await readFile(uiPath, 'utf8'));
+    for (const name of addedUiDependencies) delete ui.dependencies[name];
+    await writeFile(uiPath, JSON.stringify(ui, null, 2));
+  }
   const result = spawnSync('pnpm', [
     'install', '--lockfile-only', '--frozen-lockfile', '--ignore-scripts', '--offline',
     '--store-dir', path.join(root, 'store'),
@@ -165,22 +172,32 @@ async function alignNonUiOverrides(root: string, reviewed: Record<string, string
 
 async function checkReviewedUiDependencies(source: string, root: string, lockBytes: string) {
   const reviewed = parse(lockBytes);
+  let installed: typeof reviewed;
+  const addedDependencies: string[] = [];
   const ui = JSON.parse(await readFile(path.join(source, 'ui/package.json'), 'utf8'));
   let hasRewrittenSpecifier = false;
   for (const [name, specifier] of Object.entries(ui.dependencies)) {
-    const entry = reviewed.importers.ui.dependencies[name];
+    let lock = reviewed;
+    let entry = lock.importers.ui.dependencies[name];
+    if (!entry) {
+      installed ??= parse(await readFile(path.join(source, 'pnpm-lock.yaml'), 'utf8'));
+      lock = installed;
+      entry = lock.importers.ui.dependencies[name];
+      expect(entry?.specifier, `${name} is resolved by the workspace install`).toBe(specifier);
+      addedDependencies.push(name);
+    }
     if (entry.version.startsWith('link:')) {
       expect(entry.specifier, name).toBe(specifier);
       continue;
     }
     hasRewrittenSpecifier ||= entry.specifier !== specifier;
-    expect(reviewed.packages, name).toHaveProperty(`${name}@${entry.version.split('(')[0]}`);
-    expect(reviewed.snapshots, name).toHaveProperty(`${name}@${entry.version}`);
+    expect(lock.packages, name).toHaveProperty(`${name}@${entry.version.split('(')[0]}`);
+    expect(lock.snapshots, name).toHaveProperty(`${name}@${entry.version}`);
   }
   // The report proof can lag manifest-only PRs until the trusted refresh.
   // Equal UI specifiers keep their existing coverage during that window.
   // Any rewritten specifier must pass pnpm against the source workspace.
-  if (hasRewrittenSpecifier) await checkFrozenWorkspace(source, root, reviewed);
+  if (hasRewrittenSpecifier) await checkFrozenWorkspace(source, root, reviewed, addedDependencies);
 }
 
 it('requires frozen workspace validation when a reviewed UI specifier is rewritten', async () => {

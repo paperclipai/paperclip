@@ -2,6 +2,7 @@ import { deriveTaskKey } from "./task-session-reset.js";
 export { deriveTaskKey };
 import type { DurableIssueWake } from "../durable-issue-wakeup.js";
 import { withReplyContext } from "../comment-replies.js";
+import { withDocumentQuestions } from "../document-questions.js";
 import { ConfigurationIncompleteFailure } from "../configuration-incomplete.js";
 import { isUniqueViolation } from "../../db-errors.js";
 import { skillPackageStore, skillVersionMetadataColumns } from "../skill-package-store.js";
@@ -2446,7 +2447,7 @@ export async function readHeartbeatWakeComments(db: Db, companyId: string, issue
         inArray(issueComments.id, commentIds),
       ),
     );
-  return withReplyContext(db, { companyId }, comments);
+  return withDocumentQuestions(db, companyId, await withReplyContext(db, { companyId }, comments));
 }
 
 // Answer routes for interaction kinds that can be addressed to an agent.
