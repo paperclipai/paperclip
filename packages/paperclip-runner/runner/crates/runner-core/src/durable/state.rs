@@ -20,7 +20,8 @@ use crate::provider_bridge::{semantic_value_digest, MAX_COMPLETION_SUMMARY_CHARS
 
 use super::ordinary_label_values::{
     closing_emphasis_length, is_ordinary_adjacent_value, is_ordinary_labelled_value,
-    is_ordinary_quoted_title,
+    is_ordinary_list_item, is_ordinary_quoted_list_item, is_ordinary_quoted_title,
+    list_marker_length,
 };
 use super::{DurableRunnerConfig, DurableRunnerError, PROTOCOL, PROTOCOL_VERSION};
 
@@ -2876,20 +2877,33 @@ pub(crate) fn redact_sensitive_text_values(input: &str) -> String {
         while value_start < bytes.len() && bytes[value_start].is_ascii_whitespace() {
             value_start += 1;
         }
+        let marker_length = if is_prose_label && value_start > label_end {
+            list_marker_length(
+                &input[value_start..],
+                input[label_end..value_start].contains(['\n', '\r']),
+            )
+        } else {
+            0
+        };
+        value_start += marker_length;
         let (next_value_start, mut quote) = quoted_value_start(value_start);
         value_start = next_value_start;
         if is_prose_label
             && quote.is_none()
-            && input[label_end..]
-                .chars()
-                .next()
-                .is_some_and(char::is_whitespace)
-            && is_ordinary_labelled_value(
-                key,
-                key_is_compound,
-                input[label_end..value_start].contains(['\n', '\r']),
-                &input[value_start..],
-            )
+            && input[label_end..].starts_with(char::is_whitespace)
+            && if marker_length > 0 {
+                is_ordinary_list_item(key, key_is_compound, &input[value_start..])
+            } else {
+                is_ordinary_labelled_value(key, key_is_compound, &input[value_start..])
+            }
+        {
+            continue;
+        }
+        if marker_length > 0
+            && quote.is_some_and(|(quote, backslashes)| {
+                backslashes == 0
+                    && is_ordinary_quoted_list_item(key, &input[value_start..], char::from(quote))
+            })
         {
             continue;
         }

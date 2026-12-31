@@ -40,6 +40,8 @@ fn redaction_keeps_everyday_labels_readable() {
         "Authorization: required for every guest",
         "How to create an API key:\n1. Open the settings\n2. Click Create",
         "Get your token:\n- Open the settings",
+        "Get your token:\n- \"Settings\" page\n- don't share it",
+        "Authorization:\n- required for every guest",
         "Token — input/output counts, and token input/output limits.",
         "Plan token rate-limiting for the API.",
         "Review the token 2026-12-31 report.",
@@ -92,6 +94,24 @@ fn redaction_still_hides_credentials_behind_everyday_labels() {
         ("Password: 482913", "Password: [REDACTED]"),
         ("Password: $1234", "Password: [REDACTED]"),
         ("**Password:** the", "**Password:** [REDACTED]"),
+        (
+            "Authorization:\n- Basic dXNlcjpwYXNz",
+            "Authorization:\n- Basic [REDACTED]",
+        ),
+        (
+            "Authorization:\n- Custom credential-value",
+            "Authorization:\n- [REDACTED]",
+        ),
+        (
+            "Authorization: - Bearer value",
+            "Authorization: - Bearer [REDACTED]",
+        ),
+        ("Password:\n- \"hunter2\"", "Password:\n- \"[REDACTED]\""),
+        ("Password:\n- hunter2", "Password:\n- [REDACTED]"),
+        (
+            "Token:\n1. abc123def for staging",
+            "Token:\n1. [REDACTED] for staging",
+        ),
         ("Password:\nhunter2", "Password:\n[REDACTED]"),
         ("Secret: banana", "Secret: [REDACTED]"),
         ("password=the usual", "password=[REDACTED] usual"),

@@ -90,19 +90,48 @@ const CURRENCY_SYMBOLS: &[char] = &['$', '€', '£', '¥'];
 
 const MAX_INSPECTED_BYTES: usize = 512;
 
-pub(super) fn is_ordinary_labelled_value(
-    key: &str,
-    key_is_compound: bool,
-    starts_on_new_line: bool,
-    text: &str,
-) -> bool {
+pub(super) fn list_marker_length(text: &str, starts_on_new_line: bool) -> usize {
+    let (line, _) = inspected_line(text);
+    let Some((marker, item)) = line.split_once([' ', '\t']) else {
+        return 0;
+    };
+    let item = item.trim_start();
+    if item.is_empty() || !is_list_marker(marker, starts_on_new_line) {
+        return 0;
+    }
+    line.len() - item.len()
+}
+
+pub(super) fn is_ordinary_list_item(key: &str, key_is_compound: bool, text: &str) -> bool {
+    let (line, _) = inspected_line(text);
+    let mut words = line.split_whitespace();
+    let first = trimmed(words.next().unwrap_or_default());
+    if key == "authorization" || words.next().is_none() {
+        return is_ordinary_labelled_value(key, key_is_compound, text);
+    }
+    is_plain_link(first) || !looks_generated(first)
+}
+
+pub(super) fn is_ordinary_quoted_list_item(key: &str, text: &str, quote: char) -> bool {
+    key != "authorization"
+        && inspected_prefix(text)
+            .split_once(quote)
+            .is_some_and(|(item, _)| {
+                !item.trim().is_empty()
+                    && item
+                        .split_whitespace()
+                        .all(|word| !looks_generated(trimmed(word)))
+            })
+}
+
+pub(super) fn is_ordinary_labelled_value(key: &str, key_is_compound: bool, text: &str) -> bool {
     let (line, line_is_complete) = inspected_line(text);
     let words = line.split_whitespace().collect::<Vec<_>>();
     let Some(first) = words.first().copied() else {
         return false;
     };
     let has_more = words.len() > 1;
-    if is_list_marker(first, starts_on_new_line && has_more) {
+    if !has_more && is_list_marker(first, false) {
         return true;
     }
     let first = trimmed(first);
@@ -227,6 +256,13 @@ fn is_plain_word(word: &str) -> bool {
             .chars()
             .all(|value| value.is_alphabetic() || matches!(value, '\'' | '’'))
         && has_plain_case(word)
+}
+
+fn looks_generated(word: &str) -> bool {
+    word.len() >= 6
+        && (word.bytes().any(|value| {
+            value.is_ascii_digit() || matches!(value, b'_' | b'-' | b'/' | b'+' | b'=')
+        }) || !has_plain_case(word))
 }
 
 fn is_digits(value: &str, maximum: usize) -> bool {
