@@ -68,6 +68,38 @@ async function acceptance(f: Awaited<ReturnType<typeof fixture>>, work: typeof d
 }
 
 describe("durable Grok routine qualification", () => {
+  it("reads the current Grok routine and its last exchange in one statement before checking recovery", async () => {
+    const f = await fixture();
+    const single = createDb(databaseUrl, { maxConnections: 1 });
+    const meter = meterDatabaseStatements(single, databaseUrl);
+    const service = grokRoutineService(single);
+    const read = () => service.state(f.company.id, f.agent.id, f.pairing.bindingId);
+    try {
+      expect(await read()).toMatchObject({ verified: false, lastExchange: null });
+      const row = await verification(f);
+      await f.service.send(f.company.id, f.agent.id, row.id);
+      await f.service.acknowledge(f.principal, acknowledgement(row));
+      const before = meter.read();
+      const ready = await read();
+      const after = meter.read();
+      expect(ready).toMatchObject({ verified: true, recoveryNeeded: false,
+        lastExchange: { id: row.id, kind: "verify", status: "acknowledged", acknowledgedAt: expect.any(Date) } });
+      expect(await service.state(randomUUID(), f.agent.id, f.pairing.bindingId)).toBeNull();
+      await db.update(dotAgentBindings).set({ generation: row.bindingGeneration + 1 }).where(eq(dotAgentBindings.id, row.bindingId));
+      expect(await read()).toMatchObject({ verified: false, lastExchange: { id: row.id } });
+      await db.update(dotAgentBindings).set({ generation: row.bindingGeneration }).where(eq(dotAgentBindings.id, row.bindingId));
+      await db.update(mcpOauthGrants).set({ revokedAt: new Date() }).where(eq(mcpOauthGrants.id, f.principal.grant.id));
+      expect(await read()).toMatchObject({ verified: false, lastExchange: { id: row.id } });
+      await db.update(grokBotRoutines).set({ revision: row.routineRevision + 1 }).where(eq(grokBotRoutines.id, row.routineId));
+      expect(await read()).toMatchObject({ verified: false, lastExchange: null });
+      expect(after.waits - before.waits).toBeLessThanOrEqual(2);
+      expect(after.statements - before.statements).toBeLessThanOrEqual(3);
+    } finally {
+      meter.uninstall();
+      await single.$client.end({ timeout: 1 });
+    }
+  });
+
   it("checks routine, dispatch and workspace recovery in one wait and two statements", async () => {
     const f = await fixture();
     const row = await verification(f);
