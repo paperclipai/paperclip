@@ -2247,6 +2247,7 @@ type IssueCreateInput = Omit<typeof issues.$inferInsert, "companyId" | "title" |
   watchdog?: { agentId: string; instructions?: string | null } | null;
   watchdogActorRunId?: string | null;
   actorRunId?: string | null;
+  latchCreatorRun?: boolean;
   actorResponsibleUserId?: string | null;
   trustExplicitResponsibleUserId?: boolean;
   idempotencyKey?: string | null;
@@ -2370,6 +2371,8 @@ export const TERMINAL_HEARTBEAT_RUN_STATUSES = new Set([
   "cancelled",
   "timed_out",
 ]);
+/** Issue statuses that end the lifecycle; no execution claim may live on them. */
+export const ISSUE_TERMINAL_STATUSES = new Set(["done", "cancelled"]);
 const ISSUE_LIST_DESCRIPTION_MAX_CHARS = 1200;
 const ISSUE_LIST_DESCRIPTION_MAX_BYTES = ISSUE_LIST_DESCRIPTION_MAX_CHARS * 4;
 
@@ -9425,6 +9428,8 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
     actorAgentId: string;
     actorRunId: string;
     expectedCheckoutRunId: string;
+    /** Tighter status re-assertion when the caller has one (svc.checkout). */
+    expectedStatuses?: string[];
   }) {
     return db.transaction(async (tx) => {
       const lockedIssue = await tx
@@ -9445,7 +9450,8 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
       }
 
       if (
-        lockedIssue.status !== "in_progress" ||
+        ISSUE_TERMINAL_STATUSES.has(lockedIssue.status) ||
+        lockedIssue.status === "blocked" ||
         lockedIssue.assigneeAgentId !== input.actorAgentId ||
         lockedIssue.checkoutRunId !== input.expectedCheckoutRunId
       ) {
@@ -9500,12 +9506,20 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           checkoutRunId: input.actorRunId,
           executionRunId: input.actorRunId,
           executionLockedAt: now,
+          status: "in_progress",
           updatedAt: now,
+          ...(lockedIssue.status !== "in_progress" ? { startedAt: now } : {}),
         })
         .where(
           and(
             eq(issues.id, input.issueId),
-            eq(issues.status, "in_progress"),
+            input.expectedStatuses
+              ? inArray(issues.status, input.expectedStatuses)
+              : notInArray(issues.status, [...ISSUE_TERMINAL_STATUSES]),
+            // A blocked issue keeps its recovery hold: adoption never moves it
+            // out of blocked, that transition stays owned by the guarded
+            // leave-blocked flow.
+            ne(issues.status, "blocked"),
             eq(issues.assigneeAgentId, input.actorAgentId),
             eq(issues.checkoutRunId, input.expectedCheckoutRunId),
           ),
@@ -9526,6 +9540,7 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
       const latest = await tx
         .select({
           id: issues.id,
+          companyId: issues.companyId,
           status: issues.status,
           assigneeAgentId: issues.assigneeAgentId,
           checkoutRunId: issues.checkoutRunId,
@@ -9557,12 +9572,29 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
       await tx.execute(
         sql`select ${heartbeatRuns.id} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${input.actorRunId} for no key update`,
       );
-      const actorRun = await tx
-        .select({ status: heartbeatRuns.status, companyId: heartbeatRuns.companyId })
-        .from(heartbeatRuns)
-        .where(eq(heartbeatRuns.id, input.actorRunId))
-        .then((rows) => rows[0] ?? null);
+      const [actorRun, lockedIssue] = await Promise.all([
+        tx
+          .select({ status: heartbeatRuns.status, companyId: heartbeatRuns.companyId })
+          .from(heartbeatRuns)
+          .where(eq(heartbeatRuns.id, input.actorRunId))
+          .then((rows) => rows[0] ?? null),
+        tx
+          .select({ status: issues.status })
+          .from(issues)
+          .where(eq(issues.id, input.issueId))
+          .then((rows) => rows[0] ?? null),
+      ]);
       if (!actorRun || TERMINAL_HEARTBEAT_RUN_STATUSES.has(actorRun.status))
+        return null;
+      // Stale-holder recovery applies at every non-terminal status except
+      // blocked: a blocked issue keeps its recovery hold and is never moved
+      // out of blocked as a side effect of adoption; a terminal issue keeps
+      // its assignment history untouched.
+      if (
+        lockedIssue &&
+        (ISSUE_TERMINAL_STATUSES.has(lockedIssue.status) ||
+          lockedIssue.status === "blocked")
+      )
         return null;
 
       await options?.onBeforeAdoptUnownedCheckoutUpdate?.();
@@ -9574,12 +9606,15 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           checkoutRunId: input.actorRunId,
           executionRunId: input.actorRunId,
           executionLockedAt: now,
+          status: "in_progress",
           updatedAt: now,
+          ...(!lockedIssue || lockedIssue.status !== "in_progress" ? { startedAt: now } : {}),
         })
         .where(
           and(
             eq(issues.id, input.issueId),
-            eq(issues.status, "in_progress"),
+            notInArray(issues.status, [...ISSUE_TERMINAL_STATUSES]),
+            ne(issues.status, "blocked"),
             eq(issues.assigneeAgentId, input.actorAgentId),
             isNull(issues.checkoutRunId),
             or(
@@ -9598,6 +9633,156 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
         .then((rows) => rows[0] ?? null)
         .catch(rethrowRoutineExecutionSlotConflict);
 
+      return adopted;
+    });
+  }
+
+  async function adoptCreatorCheckoutLatch(input: {
+    issueId: string;
+    companyId: string;
+    actorAgentId: string;
+    actorRunId: string;
+    holderRunId: string;
+    expectedStatuses: string[];
+    blockedState?: { lastStatusDecisionId: string; statusVersion: number };
+  }) {
+    return db.transaction(async (tx) => {
+      const lockedIssue = await tx
+        .select({
+          id: issues.id,
+          companyId: issues.companyId,
+          status: issues.status,
+          assigneeAgentId: issues.assigneeAgentId,
+          checkoutRunId: issues.checkoutRunId,
+          executionRunId: issues.executionRunId,
+        })
+        .from(issues)
+        .where(eq(issues.id, input.issueId))
+        .for("no key update")
+        .then((rows) => rows[0] ?? null);
+      if (
+        !lockedIssue
+        || lockedIssue.companyId !== input.companyId
+        || lockedIssue.assigneeAgentId !== input.actorAgentId
+        || lockedIssue.checkoutRunId !== input.holderRunId
+        || ISSUE_TERMINAL_STATUSES.has(lockedIssue.status)
+      ) {
+        return null;
+      }
+
+      await Promise.all([
+        tx.execute(
+          sql`select ${heartbeatRuns.id} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${input.holderRunId} for no key update`,
+        ),
+        tx.execute(
+          sql`select ${heartbeatRuns.id} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${input.actorRunId} for no key update`,
+        ),
+      ]);
+      const [holderRun, actorRun] = await Promise.all([
+        tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, input.holderRunId)).then((rows) => rows[0] ?? null),
+        tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, input.actorRunId)).then((rows) => rows[0] ?? null),
+      ]);
+      if (!holderRun || holderRun.companyId !== input.companyId || holderRun.agentId !== input.actorAgentId) {
+        return null;
+      }
+      if (!actorRun || actorRun.companyId !== input.companyId
+        || actorRun.agentId !== input.actorAgentId
+        || TERMINAL_HEARTBEAT_RUN_STATUSES.has(actorRun.status)) {
+        return null;
+      }
+      if (
+        isExplicitContinuationRetryClaim(lockedIssue, holderRun)
+        || (await nativeManualAdmissionHoldsExecution(tx as unknown as Db, {
+          companyId: lockedIssue.companyId,
+          runId: input.holderRunId,
+          issueId: input.issueId,
+        }))
+      ) {
+        return null;
+      }
+      if (lockedIssue.executionRunId && lockedIssue.executionRunId !== input.holderRunId) {
+        const executionRun = await tx.select().from(heartbeatRuns)
+          .where(eq(heartbeatRuns.id, lockedIssue.executionRunId)).for("no key update")
+          .then((rows) => rows[0] ?? null);
+        if (
+          isExplicitContinuationRetryClaim(lockedIssue, executionRun)
+          || (await nativeManualAdmissionHoldsExecution(tx as unknown as Db, {
+            companyId: lockedIssue.companyId,
+            runId: lockedIssue.executionRunId,
+            issueId: input.issueId,
+          }))
+        ) {
+          return null;
+        }
+      }
+      const snapshot = actorRun.contextSnapshot
+        && typeof actorRun.contextSnapshot === "object"
+        && !Array.isArray(actorRun.contextSnapshot)
+        ? actorRun.contextSnapshot as Record<string, unknown>
+        : null;
+      const snapshotIssueId = typeof snapshot?.issueId === "string" && snapshot.issueId.trim().length > 0
+        ? snapshot.issueId.trim()
+        : null;
+      const boundReference = actorRun.nativeIssueId ?? actorRun.issueId ?? snapshotIssueId;
+      if (!boundReference) return null;
+      const boundCondition = isUuidLike(boundReference)
+        ? eq(issues.id, boundReference)
+        : eq(issues.identifier, boundReference);
+      const [boundIssue] = await tx
+        .select({ id: issues.id })
+        .from(issues)
+        .where(and(boundCondition, eq(issues.companyId, input.companyId)))
+        .limit(1);
+      if (!boundIssue || boundIssue.id !== input.issueId) return null;
+
+      const now = new Date();
+      const adopted = await tx
+        .update(issues)
+        .set({
+          checkoutRunId: input.actorRunId,
+          executionRunId: input.actorRunId,
+          executionLockedAt: now,
+          status: "in_progress",
+          updatedAt: now,
+          ...(lockedIssue.status !== "in_progress" ? { startedAt: now } : {}),
+          ...(input.expectedStatuses.includes("blocked") ? {
+            unblockDescriptor: sql`case when ${issues.status} = 'blocked' then null else ${issues.unblockDescriptor} end`,
+            blockedTransitionAt: sql`case when ${issues.status} = 'blocked' then null else ${issues.blockedTransitionAt} end`,
+            blockedOwnerNotifiedAt: sql`case when ${issues.status} = 'blocked' then null else ${issues.blockedOwnerNotifiedAt} end`,
+          } : {}),
+        })
+        .where(and(
+          eq(issues.id, input.issueId),
+          eq(issues.companyId, input.companyId),
+          inArray(issues.status, input.expectedStatuses),
+          eq(issues.assigneeAgentId, input.actorAgentId),
+          eq(issues.checkoutRunId, input.holderRunId),
+          input.blockedState ? or(
+            ne(issues.status, "blocked"),
+            and(
+              eq(issues.lastStatusDecisionId, input.blockedState.lastStatusDecisionId),
+              eq(issues.statusVersion, input.blockedState.statusVersion),
+            ),
+          ) : undefined,
+        ))
+        .returning()
+        .then((rows) => rows[0] ?? null);
+      if (!adopted) return null;
+      await logActivity(tx as unknown as Db, {
+        companyId: input.companyId,
+        actorType: "agent",
+        actorId: input.actorAgentId,
+        agentId: input.actorAgentId,
+        runId: input.actorRunId,
+        action: "issue.checkout_lock_adopted",
+        entityType: "issue",
+        entityId: input.issueId,
+        details: {
+          previousCheckoutRunId: input.holderRunId,
+          checkoutRunId: input.actorRunId,
+          reason: "assignment_claim",
+        },
+      });
       return adopted;
     });
   }
@@ -13312,6 +13497,24 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
         if (values.status === "cancelled") {
           values.cancelledAt = new Date();
         }
+        if (
+          data.latchCreatorRun
+          && actorRunId
+          && !ISSUE_TERMINAL_STATUSES.has(values.status ?? "backlog")
+          && (await instanceSettings.getExperimental({ db: tx })).enableCreateLatchOwnership
+        ) {
+          const [creatorRun] = await tx
+            .select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId })
+            .from(heartbeatRuns)
+            .where(and(eq(heartbeatRuns.id, actorRunId), eq(heartbeatRuns.companyId, companyId)))
+            .limit(1);
+          if (
+            creatorRun
+            && (values.assigneeAgentId == null || values.assigneeAgentId === creatorRun.agentId)
+          ) {
+            values.checkoutRunId = actorRunId;
+          }
+        }
         Object.assign(
           values,
           buildInitialIssueMonitorFields({
@@ -15209,6 +15412,7 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
       options: {
         blockedState?: { lastStatusDecisionId: string; statusVersion: number };
         actorUserId?: string | null;
+        actorRunIdVerified?: boolean;
         companyId?: string;
         includeLabels?: boolean;
       } = {},
@@ -15362,7 +15566,18 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
                 and(eq(issues.lastStatusDecisionId, options.blockedState.lastStatusDecisionId),
                   eq(issues.statusVersion, options.blockedState.statusVersion)),
               ) : undefined,
-              or(isNull(issues.assigneeAgentId), sameRunAssigneeCondition),
+              or(
+                and(
+                  isNull(issues.assigneeAgentId),
+                  options.actorRunIdVerified && checkoutRunId
+                    ? or(
+                        isNull(issues.checkoutRunId),
+                        eq(issues.checkoutRunId, checkoutRunId),
+                      )
+                    : isNull(issues.checkoutRunId),
+                ),
+                sameRunAssigneeCondition,
+              ),
               executionLockCondition,
             ),
           )
@@ -15460,6 +15675,28 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
       }
 
       if (
+        checkoutRunId
+        && current.assigneeAgentId === agentId
+        && current.checkoutRunId
+        && current.checkoutRunId !== checkoutRunId
+        && !ISSUE_TERMINAL_STATUSES.has(current.status)
+        && (await instanceSettings.getExperimental({ db })).enableCreateLatchOwnership
+      ) {
+        const claimAdopted = await adoptCreatorCheckoutLatch({
+          issueId: id,
+          companyId,
+          actorAgentId: agentId,
+          actorRunId: checkoutRunId,
+          holderRunId: current.checkoutRunId,
+          expectedStatuses,
+          blockedState: options.blockedState,
+        });
+        if (claimAdopted) {
+          return formatCheckedOutIssue(claimAdopted);
+        }
+      }
+
+      if (
         checkoutRunId &&
         current.assigneeAgentId === agentId &&
         current.status === "in_progress" &&
@@ -15471,6 +15708,7 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           actorAgentId: agentId,
           actorRunId: checkoutRunId,
           expectedCheckoutRunId: current.checkoutRunId,
+          expectedStatuses,
         });
         if (staleAdoption.adopted) {
           const row = await db
@@ -15582,6 +15820,7 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
         db
           .select({
             id: issues.id,
+            companyId: issues.companyId,
             status: issues.status,
             assigneeAgentId: issues.assigneeAgentId,
             checkoutRunId: issues.checkoutRunId,
@@ -15594,6 +15833,36 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
 
       if (!current) throw notFound("Issue not found");
 
+      // Adoption at in_progress writes lock fields only (no transition), so it
+      // keeps the pre-widening semantics. Adopting any other non-terminal
+      // status moves the issue to in_progress — that transition must hold the
+      // same dependency-readiness and subtree-pause-hold gates svc.checkout
+      // enforces before it may proceed. A declined gate falls through to the
+      // ownership 409 below instead of adopting.
+      const widenedAdoptionAllowed = async (candidate: {
+        id: string;
+        companyId: string;
+        status: string;
+      }) => {
+        if (candidate.status === "in_progress") return true;
+        const [readinessMap, pauseHold] = await Promise.all([
+          listIssueDependencyReadinessMap(db, candidate.companyId, [candidate.id]),
+          treeControlSvc.getActivePauseHoldGate(candidate.companyId, candidate.id),
+        ]);
+        const readiness = readinessMap.get(candidate.id);
+        if ((readiness?.unresolvedBlockerIssueIds ?? []).length > 0) return false;
+        if (
+          pauseHold &&
+          !(await isTreeHoldInteractionCheckoutAllowed(
+            candidate.companyId,
+            actorRunId,
+            pauseHold,
+          ))
+        )
+          return false;
+        return true;
+      };
+
       const resolveSameRunOwnership = (candidate: {
         id: string;
         status: string;
@@ -15602,7 +15871,7 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
         executionRunId: string | null;
       }) => {
         if (
-          candidate.status === "in_progress" &&
+          !ISSUE_TERMINAL_STATUSES.has(candidate.status) &&
           candidate.assigneeAgentId === actorAgentId &&
           sameRunLock(candidate.checkoutRunId, actorRunId)
         ) {
@@ -15618,7 +15887,8 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
         executionRunId: string | null;
       }) =>
         actorRunId &&
-        candidate.status === "in_progress" &&
+        !ISSUE_TERMINAL_STATUSES.has(candidate.status) &&
+        candidate.status !== "blocked" &&
         candidate.assigneeAgentId === actorAgentId &&
         candidate.checkoutRunId == null &&
         (candidate.executionRunId == null ||
@@ -15626,6 +15896,7 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
 
       const resolveOwnership = async (candidate: {
         id: string;
+        companyId: string;
         status: string;
         assigneeAgentId: string | null;
         checkoutRunId: string | null;
@@ -15635,7 +15906,10 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
         if (sameRunOwnership)
           return { ownership: sameRunOwnership, latest: null };
 
-        if (canAdoptUnownedCheckout(candidate)) {
+        if (
+          canAdoptUnownedCheckout(candidate) &&
+          (await widenedAdoptionAllowed(candidate))
+        ) {
           const adopted = await adoptUnownedCheckoutRun({
             issueId: id,
             actorAgentId,
@@ -15655,10 +15929,12 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
 
         if (
           actorRunId &&
-          candidate.status === "in_progress" &&
+          !ISSUE_TERMINAL_STATUSES.has(candidate.status) &&
+          candidate.status !== "blocked" &&
           candidate.assigneeAgentId === actorAgentId &&
           candidate.checkoutRunId &&
-          candidate.checkoutRunId !== actorRunId
+          candidate.checkoutRunId !== actorRunId &&
+          (await widenedAdoptionAllowed(candidate))
         ) {
           const previousCheckoutRunId = candidate.checkoutRunId;
           const staleAdoption = await adoptStaleCheckoutRun({
@@ -15750,11 +16026,13 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
         }
         if (
           actorAgentId &&
-          existing.status === "in_progress" &&
           existing.assigneeAgentId === actorAgentId &&
           existing.checkoutRunId &&
           !sameRunLock(existing.checkoutRunId, actorRunId ?? null)
         ) {
+          // Stale-holders-only at every status (T4): a live foreign holder is
+          // never silently cleared by an assignee release, at any issue
+          // status. Terminal/missing holders stay recoverable everywhere.
           const stale = await isTerminalOrMissingHeartbeatRun(
             existing.checkoutRunId,
             tx,
