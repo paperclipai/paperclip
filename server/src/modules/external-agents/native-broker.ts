@@ -537,6 +537,12 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
               return;
             }
             const references={assignmentId:a.id,runId,externalStopConfirmed:false};
+            if (binding.providerKind === "claude_duet" && a.status === "fenced") {
+              const [receipt] = await tx.execute(sql`select id from ${mailboxTable} where company_id=${a.companyId}::uuid
+                and binding_id=${a.bindingId}::uuid and binding_generation=${a.bindingGeneration}
+                and assignment_id=${a.id}::uuid and kind='authority_revoked' limit 1`);
+              if (receipt) return;
+            }
             if(binding.providerKind==="grok_bot"&&!["offered","accepted"].includes(a.status))return;
             if(await reserveRevocationEvent(tx,a,event.sourceEventId,references)){
               await tx.execute(sql`update ${assignmentTable} set status='fenced' where id=${a.id}::uuid`);
@@ -604,6 +610,9 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
           if (binding.providerKind === "claude_duet" && (binding.generation !== a.bindingGeneration || binding.revokedAt
               || duetRun?.status !== "running" || assignmentStopRequested(duetRun.resultJson))) {
             if (a.status === "offered" || a.status === "accepted") {
+              if (binding.generation === a.bindingGeneration && !binding.revokedAt && assignmentStopRequested(duetRun?.resultJson ?? null)) {
+                await reserveRevocationEvent(tx, a, randomUUID(), { assignmentId: a.id, runId, externalStopConfirmed: false });
+              }
               await tx.execute(sql`update ${assignmentTable} set status='fenced' where id=${a.id}::uuid`);
             }
             return;

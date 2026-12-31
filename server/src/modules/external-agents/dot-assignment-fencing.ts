@@ -25,7 +25,7 @@ export const assignmentStopFieldsSql = sql<typeof heartbeatRuns.$inferSelect.res
 /** The caller holds the agent's admission guard. A terminal run has lost tool
  * authority. Retire its mailbox assignment without claiming an external stop. */
 export async function fenceTerminalDotAssignments(tx: ExternalAdmissionTransaction, input: {
-  companyId: string; agentId: string; bindingId: string; provider?: "openai_dot";
+  companyId: string; agentId: string; bindingId: string; provider?: "openai_dot" | "claude_duet"; runId?: string;
 }) {
   const { companyId, agentId, bindingId, provider } = input;
   const [binding] = await tx.select().from(dotAgentBindings).where(and(
@@ -40,6 +40,7 @@ export async function fenceTerminalDotAssignments(tx: ExternalAdmissionTransacti
       eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId)))
     .where(and(eq(dotRunnerAssignments.companyId, companyId), eq(dotRunnerAssignments.agentId, agentId),
       eq(dotRunnerAssignments.bindingId, bindingId), eq(dotRunnerAssignments.bindingGeneration, binding.generation),
+      input.runId ? eq(dotRunnerAssignments.runId, input.runId) : undefined,
       inArray(dotRunnerAssignments.status, activeStatuses),
       inArray(heartbeatRuns.status, ["succeeded", "failed", "cancelled", "timed_out"]),
       notExists(tx.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
