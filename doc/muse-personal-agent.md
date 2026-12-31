@@ -168,9 +168,46 @@ or the messages that follow it while the reset is pending.
 
 ### Testing the v11 candidate
 
-Invitations continue to install v10. Before testing v11, verify the exact manifest, client,
-detector and instructions hashes through tenant ingress. The unversioned
-`identify` response must include `"11"` in `supportedClientVersions`.
+Invitations continue to install v10. Serving the files alone does not qualify
+a new default. Before testing v11, verify the exact manifest, client, detector
+and instructions hashes through tenant ingress. The unversioned `identify`
+response must include `"11"` in `supportedClientVersions`. Check that capability
+separately on the same release. The v11 CLI declares its version even for
+`query` with `{"query":"identify"}`. Stop if this release evidence is missing.
+
+#### Fresh v11 installation
+
+Use a dedicated approved test agent with no prior work, installation or
+outstanding review. Verify the approved HTTPS origin and the current
+invitation's company, agent and binding IDs. Read `binding.generation` from
+the signed-in board at `GET /api/companies/<company-uuid>/agents/<agent-uuid>/muse-binding`.
+Require the same unused, unexpired pairing. Do not guess the generation.
+
+From an approved checkout, generate the installation instructions with
+only these nonsecret values. The script reads local release files. It
+does not create an invitation, verify the remote host or contact Muse.
+
+```sh
+node scripts/muse-fresh-install.mjs <https-origin> <binding-uuid> <generation> <company-uuid> <agent-uuid>
+```
+
+Keep the ticket and prompt out of the command, files and logs. Compare
+the four public files under `/api/muse/v1/assets/11/` with the printed
+SHA-256 values. In the private setup message, keep the original first
+three paragraphs through the OAuth instructions unchanged. Replace the
+entire section starting with `After consent, download the immutable asset10`
+through the end with the generated text. Verify all IDs, the single original
+consent request and the single v11 installation before sending. Stop on
+any discrepancy. Never send both installation procedures.
+
+The fresh client uses its own `v11/<binding-uuid>/` directory. The wrapper
+takes only the binding ID. Verify authenticated status, the expanded task
+operations and the actual registration. A separate wake must complete the
+background test. Check a new assignment and its saved result before
+qualification. A client declaration alone proves neither delivery nor readiness.
+
+#### Upgrading a v10 installation
+
 An upgrade keeps the existing v10 state directory, lock and journal. First
 check that work, questions and uncertain operations have settled. Keep the
 binding idle until both the installed client and the actual registration
