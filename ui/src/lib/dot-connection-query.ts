@@ -13,7 +13,9 @@ export function dotConnectionQuery(
     refetchOnWindowFocus: "always",
     queryFn: async ({ signal }) => {
       const startedAt = performance.now();
-      const connection = await dotInvitationsApi.connection(companyId!, agentId!, signal);
+      const connection = surface === "invitation"
+        ? await dotInvitationsApi.connection(companyId!, agentId!, signal, true)
+        : await dotInvitationsApi.connection(companyId!, agentId!, signal);
       const lifetime = connection.binding?.subscriptionExpiresInMs;
       return { ...connection, recheckAt: lifetime == null ? null : startedAt + lifetime };
     },

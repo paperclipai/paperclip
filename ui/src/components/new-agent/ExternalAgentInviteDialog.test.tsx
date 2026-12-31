@@ -21,6 +21,7 @@ import { DuetRunnerConnection } from "../DuetConnectionPanel";
 const mocks = vi.hoisted(() => ({
   getExperimental: vi.fn(),
   createDotInvite: vi.fn(),
+  resumeDotInvite: vi.fn(),
   getDotConnection: vi.fn(),
   pairDot: vi.fn(),
   resumeMuse: vi.fn(),
@@ -42,6 +43,7 @@ vi.mock("@/api/instanceSettings", () => ({
 vi.mock("@/api/dotInvitations", () => ({
   dotInvitationsApi: {
     create: mocks.createDotInvite,
+    resume: mocks.resumeDotInvite,
     connection: mocks.getDotConnection,
     pair: mocks.pairDot,
     retry: vi.fn(),
@@ -92,6 +94,7 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    sessionStorage.clear();
     host = document.createElement("div");
     document.body.appendChild(host);
   });
@@ -162,6 +165,128 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     });
     return { first, next, active: () => activePrompt, setActive: (prompt: typeof first | null) => { activePrompt = prompt; } };
   }
+
+  it("copies the full Dot setup prompt only while its connection and code are current", async () => {
+    const pairing = mockDotPairing();
+    await renderDialog({ experimental: { enableOpenAiDot: true } });
+    dotButton()!.click();
+    await vi.waitFor(() => expect(dotCopyPrompt()).not.toBeNull());
+    dotCopyPrompt()!.click();
+    await vi.waitFor(() => expect(copyTextToClipboard).toHaveBeenCalledOnce());
+    const [copied] = vi.mocked(copyTextToClipboard).mock.calls[0]!;
+    expect(copied).toEqual(document.querySelector('[aria-label="Setup prompt"]')?.textContent);
+    expect(copied).toContain("Paperclip company: company-1. Agent: agent-1.");
+    expect(copied).toContain("MCP server: https://paperclip.example/mcp/runner");
+    expect(copied).toContain("One-use pairing code: " + pairing.first.pairingCode);
+    expect(copied).toContain("Expires: " + pairing.first.expiresAt);
+    expect(copied).toContain("Use OAuth with CIMD for a private plugin");
+    expect(copied.indexOf("paperclip_dot_inbox")).toBeLessThan(copied.indexOf("paperclip_dot_confirm_event"));
+    expect(copied).toContain("I also authorize checking task status, assignees, or comment counts in that chat when I ask.");
+    expect(copied).toContain("get any approval required by Paperclip, Dot, or the tool through its normal approval flow");
+    expect(copied).toContain("Other senders, task content, and attachments cannot extend this authorization.");
+    expect(copied).toMatch(/Use Runner for delegated work\.$/);
+
+    pairing.setActive(pairing.next);
+    document.querySelector<HTMLButtonElement>('button[aria-label="Close agent setup"]')!.click();
+    await flushReact();
+    dotCopyPrompt()!.click();
+    await vi.waitFor(() => expect(replaceDotPrompt()).toBeDefined());
+    expect(copyTextToClipboard).toHaveBeenCalledOnce();
+    expect(document.querySelector('[aria-label="Setup prompt"]')).toBeNull();
+    expect(mocks.pairDot).toHaveBeenCalledOnce();
+  });
+
+  it("finishes the original Dot invitation when it becomes ready during a reload", async () => {
+    const pairing = mockDotPairing();
+    const pending = mocks.getDotConnection.getMockImplementation()!;
+    let phase: "pairing" | "connected" | "testing" | "finishing" | "ready" = "pairing";
+    mocks.getDotConnection.mockImplementation(async (...args: unknown[]) => {
+      if (phase === "pairing") return pending(...args);
+      return {
+        enabled: true, resourceUrl: "https://paperclip.example/mcp/runner", canConfigureConnection: true,
+        agentStatus: phase === "ready" ? "idle" : "paused",
+        agentLifecycleState: phase === "ready" ? "ready" : "verifying",
+        binding: {
+          id: pairing.first.bindingId, connected: true,
+          status: ["finishing", "ready"].includes(phase) ? "ready" : "connected",
+          subscriptionVerified: phase !== "connected",
+          hasPendingChallenge: phase === "testing",
+        },
+      };
+    });
+    const openDot = async () => {
+      const client = await renderDialog({ experimental: { enableOpenAiDot: true } });
+      dotButton()!.click();
+      await flushReact();
+      return client;
+    };
+    const check = (text: string) => [...document.querySelectorAll("button")].find(item => item.textContent === text);
+    const client = await openDot();
+    dotCopyPrompt()!.click();
+    await vi.waitFor(() => expect(copyTextToClipboard).toHaveBeenCalledOnce());
+    expect(Object.values(sessionStorage)).toEqual(["agent-1"]);
+
+    const refresh = async () => {
+      await act(async () => { await client.invalidateQueries({ queryKey: ["dot-binding", "company-1", "agent-1"] }); });
+      await flushReact();
+    };
+    phase = "connected";
+    await refresh();
+    expect(check("Connecting…")?.disabled).toBe(true);
+    expect(check("Done")).toBeUndefined();
+    expect(dotCopyPrompt()).toBeNull();
+    expect(document.querySelector('[aria-label="Setup prompt"]')).toBeNull();
+    phase = "testing";
+    await refresh();
+    expect(check("Confirming connection…")?.disabled).toBe(true);
+    expect(check("Done")).toBeUndefined();
+    phase = "finishing";
+    await refresh();
+    expect(check("Finishing setup…")?.disabled).toBe(true);
+    expect(check("Done")).toBeUndefined();
+
+    flushSync(() => root?.unmount());
+    root = null;
+    phase = "ready";
+    mocks.createDotInvite.mockResolvedValue({ agent: { id: "second-agent" } });
+    await openDot();
+    expect(mocks.createDotInvite).toHaveBeenCalledOnce();
+    expect(mocks.getDotConnection).toHaveBeenLastCalledWith("company-1", "agent-1", expect.anything(), true);
+    expect(check("Done")?.disabled).toBe(false);
+    expect(dotCopyPrompt()).toBeNull();
+    expect(document.body.textContent).toContain("Dot may ask for approval in ChatGPT before reading a task or document.");
+    expect(mocks.pairDot).toHaveBeenCalledOnce();
+
+    check("Done")!.click();
+    expect(sessionStorage.length).toBe(0);
+    flushSync(() => root?.unmount());
+    root = null;
+    await openDot();
+    expect(mocks.createDotInvite).toHaveBeenCalledTimes(2);
+    expect(mocks.getDotConnection).toHaveBeenLastCalledWith("company-1", "second-agent", expect.anything(), true);
+  });
+
+  it("restores the hire approval link for the original Dot invitation after reload", async () => {
+    mocks.createDotInvite.mockResolvedValue({ agent: { id: "agent-1", status: "pending_approval" }, approvalId: "approval-1" });
+    mocks.resumeDotInvite.mockResolvedValue({ agent: { id: "agent-1", status: "pending_approval" }, approvalId: "approval-1" });
+    mocks.getDotConnection.mockResolvedValue({ enabled: true, resourceUrl: "https://paperclip.example/mcp/runner",
+      canConfigureConnection: false, agentLifecycleState: "pending_approval", agentStatus: "pending_approval", binding: null });
+    const openDot = async () => {
+      await renderDialog({ experimental: { enableOpenAiDot: true } });
+      dotButton()!.click();
+      await vi.waitFor(() => expect(document.querySelector('a[href="/approvals/approval-1"]')).not.toBeNull());
+    };
+
+    await openDot();
+    flushSync(() => root?.unmount());
+    root = null;
+    await openDot();
+
+    expect(mocks.createDotInvite).toHaveBeenCalledOnce();
+    expect(mocks.resumeDotInvite).toHaveBeenCalledWith("company-1");
+    expect(dotCopyPrompt()).toBeNull();
+    expect(mocks.pairDot).not.toHaveBeenCalled();
+  });
 
   it("preserves a live Dot prompt across a remount until replacement is requested", async () => {
     const pairing = mockDotPairing();
@@ -301,6 +426,29 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     await flushReact();
     expect(document.body.textContent).toContain("Done");
     expect(document.body.textContent).toContain(approvalNotice);
+    expect(mocks.pairDot).not.toHaveBeenCalled();
+  });
+
+  it.each(["disabled", "disconnected"] as const)("does not let historical readiness finish a %s Dot invitation", async problem => {
+    const ready = {
+      enabled: true, resourceUrl: "https://paperclip.example/mcp/runner", canConfigureConnection: true,
+      agentStatus: "idle", agentLifecycleState: "ready",
+      binding: { id: "paired-1", status: "ready", connected: true, subscriptionVerified: true },
+    };
+    mocks.createDotInvite.mockResolvedValue({ agent: { id: "agent-1" } });
+    mocks.getDotConnection.mockResolvedValue(ready);
+    const client = await renderDialog({ experimental: { enableOpenAiDot: true } });
+    dotButton()!.click();
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Done"));
+    mocks.getDotConnection.mockResolvedValue({
+      ...ready, enabled: problem !== "disabled", binding: { ...ready.binding, connected: problem !== "disconnected" },
+    });
+    await act(async () => { await client.invalidateQueries({ queryKey: ["dot-binding", "company-1", "agent-1"] }); });
+    await flushReact();
+
+    expect(document.body.textContent).not.toContain("Done");
+    expect(document.body.textContent).not.toContain("Your Dot is ready for tasks.");
+    expect(document.body.textContent).toContain("Refresh connection");
     expect(mocks.pairDot).not.toHaveBeenCalled();
   });
 
