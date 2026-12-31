@@ -8353,6 +8353,59 @@ describe("TaskChatThread live transcript", () => {
     },
   );
 
+  it.each([
+    ["openai_dot", "Dot"],
+    ["grok_bot", "Grok Bot"],
+    ["muse", "Muse"],
+    ["claude_duet", "Claude Duet"],
+  ] as const)("explains an expired %s pickup and links to that run during recovery", (pickupExpiredFor, name) => {
+    const runId = "missed-pickup";
+    const execution: ExecutionProjection = {
+      phase: "recovery_needed", label: "Stopped", cause: "provider_effect_inventory_unavailable", canStop: false, pickupExpiredFor,
+      lastConfirmedActivityAt: null, retryAt: null, attempt: 1, maxAttempts: 3, recoveryOwner: null,
+      nextAction: null, permittedActions: ["inspect_run"], predecessorRunId: null, successorRunId: null,
+    };
+    const run = {
+      runId, runtimeMode: "native" as const, status: "failed", agentId: "agent", adapterType: "paperclip_runner",
+      createdAt: "2026-12-01T10:00:00Z", startedAt: "2026-12-01T10:00:00Z", finishedAt: "2026-12-01T10:10:05Z",
+      errorCode: "native_provider_terminal_failed", error: null, resultJson: null, execution,
+    };
+    const props = {
+      issueId: "chat", issueStatus: "blocked", issueAssigneeAgentId: "agent", conversationMode: true,
+      comments: [], onAdd: async () => {}, onCancelRun: vi.fn(), onRetryFailedRun: vi.fn(),
+      // The agent can change providers after the assignment expired.
+      agentMap: new Map([["agent", grokRunnerAgent("agent")]]),
+      linkedRuns: [run],
+      interruption: { state: "failed" as const, responsibility: "system" as const, userAction: null, canRetry: false,
+        intentId: null, nextRetryAt: null, observedRunId: runId, observedRunStatus: "failed", sourceRunIds: [runId] },
+    };
+    nativeTranscriptState.transcriptByRun.set(runId, [
+      { kind: "run_terminal", ts: run.finishedAt, turnState: "failed", runState: "failed", disposition: "blocked" },
+    ]);
+    renderThread(props);
+    expect(container.textContent).toContain("Failed after 10m 5s");
+    expect(container.textContent).toContain(`This assignment expired before ${name} accepted it.`);
+    expect(container.querySelector('a[href="/agents/my-grok/runs/missed-pickup"]')?.textContent).toBe("View run");
+    const runtime = container.querySelector('a[href="/agents/my-grok/runtime"]');
+    if (pickupExpiredFor === "claude_duet") {
+      expect(runtime).toBeNull();
+      expect(container.textContent).toContain("new assignment");
+      expect(container.textContent).toContain("fresh pickup prompt");
+    } else {
+      expect(runtime?.textContent).toBe("Runtime settings");
+    }
+    expect(container.textContent).not.toMatch(/native_provider|Try again|Copy .*pickup prompt/);
+    expect(container.querySelector('[data-testid="task-chat-composer-stop"]')).toBeNull();
+    renderThread({ ...props, agentMap: undefined, interruption: null });
+    expect(container.querySelector('a[href="/agents/agent/runs/missed-pickup"]')?.textContent).toBe("View run");
+    expect(container.textContent).not.toContain("Try again");
+    renderThread({ ...props, linkedRuns: [{ ...run, execution: { ...execution, pickupExpiredFor: undefined },
+      error: "Private provider text: assignment expired" }] });
+    expect(container.textContent).not.toMatch(/assignment expired|Private provider text|Runtime settings/);
+    renderThread({ ...props, issueStatus: "done" });
+    expect(container.textContent).not.toContain("This assignment expired");
+  });
+
   it("rechecks temporary recovery once without inventing a new run for the saved failure", async () => {
     vi.useFakeTimers();
     try {

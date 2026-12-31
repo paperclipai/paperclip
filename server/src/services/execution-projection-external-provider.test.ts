@@ -3,10 +3,11 @@ import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agents, agentWakeupRequests, companies, companyMemberships, createDb, dotAgentBindings, dotMailboxItems, dotRunnerAssignments, dotRunnerOperations, heartbeatRuns,
-  authUsers, issues, mcpOauthClients, mcpOauthGrants, museAgentBindings, museRunnerAssignments, museRunnerOperations, nativeRunFinalizations,
+  authUsers, issues, issueRecoveryActions, mcpOauthClients, mcpOauthGrants, museAgentBindings, museRunnerAssignments, museRunnerOperations, nativeRunFinalizations,
 } from "@paperclipai/db";
 import { EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { executionProjectionsForRuns } from "./execution-projection.js";
+import { activityService } from "./activity.js";
 import { meterDatabaseStatements } from "../__tests__/helpers/database-statement-meter.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { accessService } from "./access.js";
@@ -399,6 +400,67 @@ const now = new Date("2026-10-13T18:36:00Z");
       meter.uninstall();
       await reader.$client.end({ timeout: 1 });
     }
+  });
+
+  it.each(["openai_dot", "grok_bot", "claude_duet", "muse"] as const)(
+    "distinguishes an expired %s pickup from a timeout after acceptance",
+    async provider => {
+      const f = await fixture(provider);
+      const originalFailureCode = provider === "muse" ? "muse_assignment_expired" : "dot_assignment_expired";
+      await db.update(heartbeatRuns).set({ status: "failed", errorCode: "native_provider_terminal_failed",
+        error: "private provider detail", finishedAt: now }).where(eq(heartbeatRuns.id, f.runId));
+      await db.update(nativeRunFinalizations).set({ phase: "terminal_failure",
+        failureDetail: { originalFailureCode, message: "private provider detail" } })
+        .where(eq(nativeRunFinalizations.runId, f.runId));
+      const failed = (await f.project()).get(f.runId);
+      expect(failed).toMatchObject({ pickupExpiredFor: provider, canStop: false, permittedActions: ["inspect_run", "inspect_recovery"] });
+      expect(failed?.manualPickup).toBeUndefined();
+      expect(JSON.stringify(failed)).not.toContain("private provider detail");
+
+      if (provider === "muse") await db.update(museRunnerAssignments).set({ nativeAcceptedAt: now })
+        .where(eq(museRunnerAssignments.id, f.assignmentId));
+      else await db.update(dotRunnerAssignments).set({ acceptedAt: now }).where(eq(dotRunnerAssignments.id, f.assignmentId));
+      expect((await f.project()).get(f.runId)?.pickupExpiredFor).toBeUndefined();
+    },
+  );
+
+  it("keeps the pickup explanation after recovery stops, in recent and targeted chat history", async () => {
+    const { runId, companyId, issueId, assignmentId } = await fixture("openai_dot");
+    const cause = "provider_effect_inventory_unavailable";
+    await db.update(heartbeatRuns).set({ issueId, status: "failed", finishedAt: now, errorCode: "native_provider_terminal_failed",
+      error: "private provider detail" }).where(eq(heartbeatRuns.id, runId));
+    await db.update(nativeRunFinalizations).set({ phase: "terminal_failure", failureCode: "native_provider_terminal_failed",
+      failureDetail: { originalFailureCode: "dot_assignment_expired", replacementDenied: cause } })
+      .where(eq(nativeRunFinalizations.runId, runId));
+    await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "execution_reconciliation",
+      status: "resolved", cause, fingerprint: runId, evidence: { runId, automaticRecovery: true }, nextAction: "Inspect the run." });
+    const service = activityService(db);
+    for (const ids of [undefined, [runId]]) {
+      const [row] = await service.runsForIssue(companyId, issueId, null, 10, ids, { skipLivenessBackfill: true });
+      expect(row).toMatchObject({ runId, error: null, execution: { phase: "recovery_needed", label: "Stopped", cause,
+        pickupExpiredFor: "openai_dot", permittedActions: ["inspect_run"] } });
+      expect(JSON.stringify(row)).not.toContain("private provider detail");
+    }
+    const [offer] = await db.select().from(dotRunnerAssignments).where(eq(dotRunnerAssignments.id, assignmentId));
+    await db.insert(dotRunnerAssignments).values({ ...offer!, id: randomUUID(), turnId: randomUUID(), status: "fenced" });
+    const [ambiguous] = await service.runsForIssue(companyId, issueId, null, 10, [runId], { skipLivenessBackfill: true });
+    expect(ambiguous?.execution?.pickupExpiredFor).toBeUndefined();
+  });
+
+  it("requires a matching pickup in the same company and a terminal expiry", async () => {
+    const other = await fixture("openai_dot");
+    const foreign = await fixture("openai_dot", { companyId: other.companyId, assignmentCompanyId: (await fixture("openai_dot")).companyId });
+    const failureDetail = { originalFailureCode: "dot_assignment_expired" };
+    await db.update(heartbeatRuns).set({ status: "failed", errorCode: "native_provider_terminal_failed", finishedAt: now })
+      .where(eq(heartbeatRuns.companyId, other.companyId));
+    await db.update(nativeRunFinalizations).set({ phase: "terminal_failure", failureDetail })
+      .where(eq(nativeRunFinalizations.companyId, other.companyId));
+    expect((await foreign.project()).get(foreign.runId)?.pickupExpiredFor).toBeUndefined();
+    await db.update(nativeRunFinalizations).set({ phase: "retryable_failure" }).where(eq(nativeRunFinalizations.runId, other.runId));
+    expect((await other.project()).get(other.runId)?.pickupExpiredFor).toBeUndefined();
+    await db.update(nativeRunFinalizations).set({ phase: "terminal_failure", failureDetail: { originalFailureCode: "muse_assignment_expired" } })
+      .where(eq(nativeRunFinalizations.runId, other.runId));
+    expect((await other.project()).get(other.runId)?.pickupExpiredFor).toBeUndefined();
   });
 
   it.each(["muse", "openai_dot", "grok_bot"] as const)("uses the %s native acceptance timestamp, then respects terminal status", async provider => {
