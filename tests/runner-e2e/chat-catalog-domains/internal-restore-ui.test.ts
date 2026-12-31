@@ -29,6 +29,7 @@ const fixture = { document: {} as Record<string, unknown> };
 const queryKeys = { issues: { acceptedPlanDecompositions: () => [], interactions: () => [], documentRevisions: () => [], documents: () => [], detail: () => [] } };
 const queryModule = {
   useQuery: ({ initialData = [] }: { initialData?: unknown }) => ({ data: initialData, isLoading: false, isFetching: false, error: null, refetch: () => {} }),
+  queryOptions: <Options>(options: Options) => options,
   useMutation: () => ({ mutate: () => {}, isPending: false }),
   useQueryClient: () => ({ invalidateQueries: () => {}, setQueryData: () => {} }),
 };
@@ -55,6 +56,7 @@ const panelModules: Record<string, unknown> = {
   "@/components/QueryView": { useQueryView: () => ({ kind: "ready" }) },
   "@/components/ui/button": {},
   "@/context/TaskPanelPeekContext": {},
+  "@/hooks/useIssuePlanDocument": { issuePlanDocumentQueryOptions: () => ({}) },
   "@/lib/document-revisions": {
     deriveDocumentRevisionState: (doc: { latestRevisionId: string; latestRevisionNumber: number; body: string; updatedAt: string }) => ({
       currentRevision: { id: doc.latestRevisionId, revisionNumber: doc.latestRevisionNumber, body: doc.body, createdAt: doc.updatedAt },
