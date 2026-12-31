@@ -53,9 +53,10 @@ import { fileResourcesApi } from "@/api/file-resources";
 import { IssueProperties } from "@/components/IssueProperties";
 import { PROPERTIES_PANE_HEADER_SLOT_ID } from "@/components/PropertiesPanel";
 import { WorkspaceFileBrowser } from "@/components/WorkspaceFileBrowser";
-import { AgentArtifactsPanel, AgentTasksPanel } from "@/components/chat/AgentWorkPanels";
+import { AgentTasksPanel } from "@/components/chat/AgentWorkPanels";
+import { ChatArtifactsPanel } from "@/components/chat/ChatArtifactsPanel";
 import { useAgentChatEnabled } from "@/hooks/useAgentChatEnabled";
-import { IssuePropertiesArtifactsTab, TaskGeneralDocuments, type TaskDocumentEditorOptions } from "@/components/issue-properties/IssuePropertiesArtifactsTab";
+import { IssuePropertiesArtifactsTab, type TaskDocumentEditorOptions } from "@/components/issue-properties/IssuePropertiesArtifactsTab";
 import { ArtifactDropzone } from "@/components/artifacts/ArtifactDropzone";
 import { ArtifactUploadButton } from "@/components/artifacts/ArtifactUploadControls";
 import { useIssueArtifactUploads } from "@/hooks/useIssueArtifactUploads";
@@ -1129,12 +1130,25 @@ function TaskSidePanelForScope({
     ) : null;
   } else if (activeTab.payload.kind === "artifacts" && conversationAgentId) {
     content = (
-      <div className="space-y-4">
-        <section aria-label="Conversation documents">
-          <TaskGeneralDocuments issue={issue} documentEditor={documentEditor ?? {}} />
-        </section>
-        <AgentArtifactsPanel companyId={issue.companyId} agentId={conversationAgentId} projectId={projectId} />
-      </div>
+      <ChatArtifactsPanel
+        companyId={issue.companyId}
+        agentId={conversationAgentId}
+        projectId={projectId}
+        conversationIssue={issue}
+        documentEditor={documentEditor}
+        onOpenDocumentInTab={(doc) => {
+          markInteracted();
+          controller.openTab(
+            taskPanelDocumentTab(
+              doc.documentKey,
+              doc.title,
+              undefined,
+              doc.issueId === issue.id ? undefined : doc.issueId,
+            ),
+          );
+          if (viewer.state || viewer.browse) viewer.close();
+        }}
+      />
     );
   } else if (activeTab.payload.kind === "artifacts") {
     content = <TextAttachmentContext.Provider value={(id, title) => {
@@ -1239,7 +1253,9 @@ function TaskSidePanelForScope({
   }
 
   const contentMode =
-    activeChatTask || activeTab?.payload.kind === "task"
+    activeChatTask ||
+    activeTab?.payload.kind === "task" ||
+    (activeTab?.payload.kind === "artifacts" && Boolean(conversationAgentId))
       ? "full-bleed"
       : activeTab?.contentMode ?? "full-bleed";
   const header = <>{tabStrip}{hasArtifactUploadSlot ? (

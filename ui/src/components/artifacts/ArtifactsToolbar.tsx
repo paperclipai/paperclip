@@ -90,6 +90,10 @@ export interface ArtifactsToolbarProps {
   filters?: ReactNode;
   viewControls?: ReactNode;
   filterPopover?: ArtifactsFilterConfig;
+  /** Compact spacing and search copy for narrower side panels. */
+  compact?: boolean;
+  searchLabel?: string;
+  searchPlaceholder?: string;
 }
 
 function sliceFilterOptions(
@@ -269,49 +273,90 @@ function ArtifactsFilterPopover({
 }
 
 /** Shared shipped Artifacts controls. Canonical proposal: Components / Toolbars / Artifacts. */
-export function ArtifactsToolbar({ query: draftQuery, onQueryChange: setDraftQuery, groupBy, onGroupByChange: selectGroupBy, kind, onKindChange: selectKind, filters, viewControls, filterPopover }: ArtifactsToolbarProps) {
+export function ArtifactsToolbar({
+  query: draftQuery,
+  onQueryChange: setDraftQuery,
+  groupBy,
+  onGroupByChange: selectGroupBy,
+  kind,
+  onKindChange: selectKind,
+  filters,
+  viewControls,
+  filterPopover,
+  compact = false,
+  searchLabel = "Search library",
+  searchPlaceholder = "Search library…",
+}: ArtifactsToolbarProps) {
   const grouping = groupBy !== "none";
+  const filterNode = filters ?? <ArtifactKindFilters kind={kind} onKindChange={selectKind} size={compact ? "compact" : "standard"} />;
+  const controlsNode = (
+    <div className={compact ? "flex w-full flex-nowrap items-center gap-2" : "design-toolbar-controls"}>
+      <ToolbarSearch
+        expandable={!compact}
+        query={draftQuery}
+        onQueryChange={setDraftQuery}
+        label={searchLabel}
+        placeholder={searchPlaceholder}
+        clearLabel="Clear library search"
+        className={compact ? "!min-w-0 flex-1" : undefined}
+      />
+
+      {filterPopover ? <ArtifactsFilterPopover {...filterPopover} /> : null}
+
+      {viewControls ?? <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <Button
+            type="button"
+            variant="outline"
+            size="icon"
+            aria-label={`Group artifacts (currently ${artifactGroupByLabel(groupBy)})`}
+            title="Group artifacts"
+            data-testid="artifact-group-control"
+            data-group-by={groupBy}
+            data-active={grouping}
+            className={cn("h-8 w-8 shrink-0", grouping && "bg-accent")}
+          >
+            <Layers className="h-3.5 w-3.5" aria-hidden="true" />
+          </Button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end" className="w-44">
+          <DropdownMenuLabel>Group by</DropdownMenuLabel>
+          {ARTIFACT_GROUP_OPTIONS.map((option) => (
+            <DropdownMenuItem
+              key={option.value}
+              data-testid={`artifact-group-option-${option.value}`}
+              aria-selected={groupBy === option.value}
+              onSelect={() => selectGroupBy(option.value)}
+              className="justify-between"
+            >
+              {option.label}
+              {groupBy === option.value ? <Check className="h-3.5 w-3.5" /> : null}
+            </DropdownMenuItem>
+          ))}
+        </DropdownMenuContent>
+      </DropdownMenu>}
+    </div>
+  );
+
+  if (compact) {
+    return (
+      <div
+        data-canonical-toolbar="artifacts"
+        data-compact="true"
+        role="toolbar"
+        aria-label="Library controls"
+        className="flex flex-col items-start gap-2.5"
+      >
+        {controlsNode}
+        {filterNode}
+      </div>
+    );
+  }
+
   return (
     <div data-canonical-toolbar="artifacts" role="toolbar" aria-label="Library controls">
-      {filters ?? <ArtifactKindFilters kind={kind} onKindChange={selectKind} size="standard" />}
-      <div className="design-toolbar-controls">
-        <ToolbarSearch expandable query={draftQuery} onQueryChange={setDraftQuery} label="Search library" placeholder="Search library…" clearLabel="Clear library search" />
-
-        {filterPopover ? <ArtifactsFilterPopover {...filterPopover} /> : null}
-
-        {viewControls ?? <DropdownMenu>
-          <DropdownMenuTrigger asChild>
-            <Button
-              type="button"
-              variant="outline"
-              size="icon"
-              aria-label={`Group artifacts (currently ${artifactGroupByLabel(groupBy)})`}
-              title="Group artifacts"
-              data-testid="artifact-group-control"
-              data-group-by={groupBy}
-              data-active={grouping}
-              className={cn("h-8 w-8 shrink-0", grouping && "bg-accent")}
-            >
-              <Layers className="h-3.5 w-3.5" aria-hidden="true" />
-            </Button>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" className="w-44">
-            <DropdownMenuLabel>Group by</DropdownMenuLabel>
-            {ARTIFACT_GROUP_OPTIONS.map((option) => (
-              <DropdownMenuItem
-                key={option.value}
-                data-testid={`artifact-group-option-${option.value}`}
-                aria-selected={groupBy === option.value}
-                onSelect={() => selectGroupBy(option.value)}
-                className="justify-between"
-              >
-                {option.label}
-                {groupBy === option.value ? <Check className="h-3.5 w-3.5" /> : null}
-              </DropdownMenuItem>
-            ))}
-          </DropdownMenuContent>
-        </DropdownMenu>}
-      </div>
+      {filterNode}
+      {controlsNode}
     </div>
   );
 }
