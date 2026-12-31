@@ -293,7 +293,10 @@ export function DiscordCredentialsStep({
   instanceUrl?: string;
   progressClient?: AgentSetupProgressClient;
   progressAccountId?: string;
-  onAgentProgressIdChange?: (progressId: string | null) => void;
+  onAgentProgressIdChange?: (state: {
+    progressId: string | null;
+    hasDiscordBot: boolean;
+  }) => void;
   onAgentProgressActiveChange?: (active: boolean) => void;
   onAgentProgressFinished?: () => void;
   onApplicationIdChange: (value: string) => void;
@@ -330,15 +333,18 @@ export function DiscordCredentialsStep({
   });
 
   const progressId = agentProgress.handoff?.progress.id ?? null;
-
-  useEffect(() => {
-    onAgentProgressIdChange?.(progressId);
-  }, [progressId, onAgentProgressIdChange]);
   const progressStatus = agentProgress.progress?.status ?? "waiting";
   const progressHasDiscordBot = Boolean(agentProgress.progress?.hasDiscordBot);
   const progressUpdatedAt = agentProgress.progress?.updatedAt ?? null;
   const fetchDiscordBot =
     progressClient?.getDiscordBot ?? agentSetupProgressApi.getDiscordBot;
+
+  useEffect(() => {
+    onAgentProgressIdChange?.({
+      progressId,
+      hasDiscordBot: progressHasDiscordBot,
+    });
+  }, [progressId, progressHasDiscordBot, onAgentProgressIdChange]);
 
   const activeProgressIdRef = useRef<string | null>(progressId);
   const unmountedRef = useRef(false);
