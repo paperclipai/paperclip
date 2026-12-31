@@ -209,6 +209,8 @@ async function agentProviderLimitCredential(
 export type ProviderLimitWaitRelease =
   /** The agent's AI connection changed, so its next run may use another account. */
   | "ai_connection_changed"
+  /** The agent changed harness, so its next run signs in to another account. */
+  | "harness_changed"
   /** An account was revoked or removed, so limits reported on it no longer apply. */
   | "ai_connection_revoked"
   /** Someone replied on the task; the reply rechecks the wait now. */
