@@ -51,6 +51,7 @@ export interface RoutineTemplateSummarySource {
   name: string;
   tagline: string;
   category: RoutineTemplateCategory;
+  featured: boolean;
   icon: RoutineTemplateIcon;
   tags: string[];
   recommendedRole: string | null;
@@ -136,6 +137,7 @@ export function bundledEntryToSummarySource(
     name: entry.name,
     tagline: entry.tagline,
     category: entry.category,
+    featured: Boolean(entry.featured),
     icon: entry.icon,
     tags: entry.tags,
     recommendedRole: entry.recommendedRole,
@@ -273,6 +275,7 @@ export function companyTemplateSummaryRowToSource(
       name: row.name,
       tagline: row.tagline,
       category: row.category as RoutineTemplateCategory,
+      featured: false,
       icon: row.icon as RoutineTemplateIcon,
       tags: row.tags ?? [],
       recommendedRole: row.recommendedRole ?? null,

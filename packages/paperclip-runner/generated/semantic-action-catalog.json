@@ -3247,6 +3247,8 @@
         "category": {
           "description": "Filter by template category.",
           "enum": [
+            "management",
+            "coding",
             "chief-of-staff",
             "engineering",
             "quality-ops",
@@ -3256,7 +3258,7 @@
           "type": "string"
         },
         "connection": {
-          "description": "Filter by connection service (github, slack, sentry, discord, plain).",
+          "description": "Filter by connection service (for example github or slack).",
           "maxLength": 100,
           "minLength": 1,
           "type": "string"
@@ -3499,7 +3501,7 @@
       "additionalProperties": false,
       "properties": {
         "category": {
-          "description": "Optional category: chief-of-staff, engineering, quality-ops, support, or community.",
+          "description": "Optional category: management, coding, chief-of-staff, engineering, quality-ops, support, or community.",
           "type": "string"
         },
         "defaultSchedule": {

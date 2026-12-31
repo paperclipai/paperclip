@@ -3,6 +3,8 @@ import type { AgentAppearance } from "../agent-appearance.js";
 export const ROUTINE_ORIGIN_KIND_CATALOG_TEMPLATE = "catalog_template" as const;
 
 export const ROUTINE_TEMPLATE_CATEGORIES = [
+  "management",
+  "coding",
   "chief-of-staff",
   "engineering",
   "quality-ops",
@@ -135,6 +137,7 @@ export interface RoutineTemplateSummary {
   name: string;
   tagline: string;
   category: RoutineTemplateCategory;
+  featured?: boolean;
   icon: RoutineTemplateIcon;
   tags: string[];
   recommendedRole?: string | null;
