@@ -918,6 +918,8 @@ const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
   // A refused /swarm waits for the user; every automatic attempt would refuse again.
   ANTIGRAVITY_SWARM_UNAVAILABLE,
   "project_access_denied",
+  "github_auth_required",
+  "github_repo_not_accessible",
   "configuration_incomplete",
   "native_provider_model_rejected",
   "provider_tool_definition_invalid",
@@ -3305,7 +3307,11 @@ export function recoveryService(
                         ? parseObject(parseObject(input.latestRun.resultJson).projectAccessDenied).reason === "private_project"
                           ? "Add this agent to the private project’s access members, then press Retry."
                           : "Grant this agent access to the project, then press Retry."
-                        : input.latestRun?.errorCode === WORKSPACE_PROVIDER_FAILED_CODE
+                        : input.latestRun?.errorCode === "github_auth_required"
+                          ? "Connect or authorize GitHub access for this project's repository, then press Retry."
+                          : input.latestRun?.errorCode === "github_repo_not_accessible"
+                            ? "Verify the repository exists and that your GitHub connection can access it, then press Retry."
+                            : input.latestRun?.errorCode === WORKSPACE_PROVIDER_FAILED_CODE
                           ? (() => {
                               const msg = workspaceProviderFailureMessage(readWorkspaceProviderFailure(input.latestRun.resultJson));
                               return msg ? `${msg.replace(/[.!?]+$/, "")}.` : RETRY_FROM_SAVED_WORK_NEXT_ACTION;

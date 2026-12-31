@@ -91,6 +91,30 @@ export function isRemoteWorkspaceSandboxDiskFullError(error: unknown): boolean {
   return false;
 }
 
+const remoteOperationRepoUrls = new WeakMap<RemoteWorkspaceOperationError, string>();
+
+function sanitizeRemoteRepoUrl(repoUrl?: string | null): string | null {
+  if (typeof repoUrl !== "string") return null;
+  const trimmed = repoUrl.trim();
+  if (!trimmed || /[\s\u0000-\u001f\u007f]/.test(trimmed)) return null;
+  if (/^(?:https?|ssh|git):\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      parsed.username = "";
+      parsed.password = "";
+      parsed.search = "";
+      parsed.hash = "";
+      return parsed.toString();
+    } catch {
+      return null;
+    }
+  }
+  if (/^(?:[^\s/@:]+@)?[a-z0-9][a-z0-9.-]+:[^:\s][^\s]*$/i.test(trimmed) && !/^[a-z]:[\\/]/i.test(trimmed)) {
+    return trimmed;
+  }
+  return null;
+}
+
 export function isRemoteWorkspaceGitAuthFailedError(error: unknown): boolean {
   let current = error;
   for (let depth = 0; depth < 5 && current instanceof Error; depth++) {
@@ -100,6 +124,17 @@ export function isRemoteWorkspaceGitAuthFailedError(error: unknown): boolean {
     current = current.cause;
   }
   return false;
+}
+
+export function readRemoteWorkspaceGitAuthRepoUrl(error: unknown): string | null {
+  let current = error;
+  for (let depth = 0; depth < 5 && current instanceof Error; depth++) {
+    if (current instanceof RemoteWorkspaceOperationError && SANDBOX_PREPARE_GIT_AUTH_FAILED.test(current.message)) {
+      return remoteOperationRepoUrls.get(current) ?? null;
+    }
+    current = current.cause;
+  }
+  return null;
 }
 
 export function isRemoteWorkspaceGitNetworkFailedError(error: unknown): boolean {
@@ -158,9 +193,11 @@ export class RemoteWorkspaceOperationTimeoutError extends Error {
  * fields and an optional sandbox cause in a fixed grammar; never command output.
  */
 export class RemoteWorkspaceOperationError extends Error {
-  constructor(message: string) {
+  constructor(message: string, options?: { repoUrl?: string | null }) {
     super(message);
     this.name = "RemoteWorkspaceOperationError";
+    const repoUrl = sanitizeRemoteRepoUrl(options?.repoUrl);
+    if (repoUrl) remoteOperationRepoUrls.set(this, repoUrl);
   }
 }
 
@@ -310,7 +347,7 @@ export function sandboxProviderFailureLabel(error: unknown): { label: string; co
 const WORKSPACE_COMMAND_TIMEOUT_MS = 300_000;
 
 async function command(target: RemoteWorkspaceTarget, operation: RemoteWorkspaceOperation,
-  args: string[], env?: Record<string, string>, timeoutMs = WORKSPACE_COMMAND_TIMEOUT_MS) {
+  args: string[], env?: Record<string, string>, timeoutMs = WORKSPACE_COMMAND_TIMEOUT_MS, repoUrl?: string) {
   const execute = () => target.runner!.execute({ command: "node", args, cwd: target.remoteCwd,
     env: { NODE_OPTIONS: "", NODE_PATH: "", ...env, NODE_NO_WARNINGS: "1" }, timeoutMs, bypassSession: true });
   // Copy-back and restore record why the provider refused the command.
@@ -337,7 +374,7 @@ async function command(target: RemoteWorkspaceTarget, operation: RemoteWorkspace
       Number.isSafeInteger(result.exitCode) ? `exit=${result.exitCode}` : null,
       typeof result.signal === "string" && /^SIG[A-Z0-9]{1,12}$/.test(result.signal) ? `signal=${result.signal}` : null,
     ].filter(Boolean).join(" ");
-    throw new RemoteWorkspaceOperationError(`remote_workspace_operation_failed: ${status}${cause ? `; ${cause}` : ""}`);
+    throw new RemoteWorkspaceOperationError(`remote_workspace_operation_failed: ${status}${cause ? `; ${cause}` : ""}`, { repoUrl });
   }
   return result.stdout;
 }
@@ -499,7 +536,8 @@ export async function prepareRemoteWorkspaceDirectory(input: {
   const output = await command(input.target, "prepare", ["-e", PREPARE, input.remoteCwd,
     JSON.stringify({ ...input.source, preparationIdentity: input.preparationIdentity,
       blobless: input.source.kind === "git" && bloblessCloneSource(input.source.repoUrl),
-      authArgs: auth?.configArgs ?? [], authEnvKeys: Object.keys(auth?.env ?? {}) })], auth?.env);
+      authArgs: auth?.configArgs ?? [], authEnvKeys: Object.keys(auth?.env ?? {}) })], auth?.env,
+    WORKSPACE_COMMAND_TIMEOUT_MS, input.source.kind === "git" ? input.source.repoUrl : undefined);
   const result = JSON.parse(output) as { cwd: string };
   if (result.cwd !== input.remoteCwd) throw new Error("remote_workspace_root_changed");
 }
@@ -558,7 +596,8 @@ export async function prepareRemoteRepository(input: {
   const auth = await input.resolveGitAuth(input.repoUrl);
   const output = await command(input.target, "repository", ["-e", script, input.remoteCwd,
     JSON.stringify({ ...payload, blobless: bloblessCloneSource(input.repoUrl),
-      authArgs: auth?.configArgs ?? [], authEnvKeys: Object.keys(auth?.env ?? {}) })], auth?.env);
+      authArgs: auth?.configArgs ?? [], authEnvKeys: Object.keys(auth?.env ?? {}) })], auth?.env,
+    WORKSPACE_COMMAND_TIMEOUT_MS, input.repoUrl);
   const value = JSON.parse(output) as { cwd: string; pinnedCommit: string; branchName: string | null };
   if (value.cwd !== input.remoteCwd || !/^[a-f0-9]{40,64}$/.test(value.pinnedCommit)) throw new Error("remote_workspace_repository_receipt_invalid");
   return value;
