@@ -192,6 +192,8 @@ describe("runner API catalog", () => {
   it("explains how to resolve display keys for task list filters", () => {
     const operationId = "GET /api/companies/{companyId}/issues";
     const description = searchRunnerApi({ query: operationId, limit: 1 }).results[0]?.skillReference?.description;
+    expect.soft(description).toContain("?channel=");
+    expect.soft(description).toContain("?kvLabel=");
     expect(description).toMatch(/ids.*parentIds.*100 comma-separated.*UUIDs/);
     expect(description).toMatch(/view=index.*view=rows.*without attention/);
     expect(description).toContain("GET /api/issues/{id}");
