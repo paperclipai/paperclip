@@ -1543,7 +1543,6 @@ describe.skipIf(!support.supported)("chat bootstrap cb_runs and cb_comments Post
       const cleanBuffers = (cleanPlan["Shared Hit Blocks"] ?? 0) + (cleanPlan["Shared Read Blocks"] ?? 0);
       expect(cleanBuffers, `expected zero TOAST reads on clean issue under ${mode}, got ${cleanBuffers}`).toBeLessThan(250);
     }
-    }
 
     // 5. Verify runsForIssue defers background backfill until after foreground read queries complete.
     const deferredRunId = randomUUID();
