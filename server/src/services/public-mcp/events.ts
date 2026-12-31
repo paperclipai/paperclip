@@ -331,15 +331,21 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
         .leftJoin(deliveries, and(eq(deliveries.subscriptionId, s.id), eq(deliveries.mailboxItemId, dotMailboxItems.id)))
         .where(and(eq(dotMailboxItems.companyId, s.companyId), eq(dotMailboxItems.bindingId, b.id), eq(dotMailboxItems.bindingGeneration, b.generation), isNull(deliveries.id)))
         .orderBy(asc(dotMailboxItems.id)).limit(100);
-      if (rows.length === 100) moreSources = true;
-      for (const { item, assignment, challengeHash, challengeExpiresAt } of rows) {
-        const wanted = item.kind === "readiness_challenge" ? dotRunnerBroker(db).isCurrentChallenge(item.references.challenge, challengeHash, challengeExpiresAt, now())
-          : item.kind === "authority_revoked" || (item.kind !== "follow_up" || item.references.consumed !== true)
-            && !!assignment && ["offered", "accepted"].includes(assignment.status) && assignment.expiresAt > new Date(now());
-        await db.insert(deliveries).values({ subscriptionId: s.id, mailboxItemId: item.id, nextAttemptAt: new Date(now()),
-          event: wanted ? dotMailboxEvent(s, item, item.sourceEventId.startsWith(dotPickupSourcePrefix)) : {},
-          ...(!wanted ? { finishedAt: new Date(now()), outcome: "filtered" } : {}) }).onConflictDoNothing();
-      }
+      if (rows.length) await db.transaction(async tx => {
+        const [active] = await tx.select({ id: subscriptions.id }).from(subscriptions).where(and(
+          eq(subscriptions.id, s.id), isNull(subscriptions.stoppedAt), gt(subscriptions.expiresAt, new Date(now())),
+        )).for("key share");
+        if (!active) return;
+        if (rows.length === 100) moreSources = true;
+        for (const { item, assignment, challengeHash, challengeExpiresAt } of rows) {
+          const wanted = item.kind === "readiness_challenge" ? dotRunnerBroker(db).isCurrentChallenge(item.references.challenge, challengeHash, challengeExpiresAt, now())
+            : item.kind === "authority_revoked" || (item.kind !== "follow_up" || item.references.consumed !== true)
+              && !!assignment && ["offered", "accepted"].includes(assignment.status) && assignment.expiresAt > new Date(now());
+          await tx.insert(deliveries).values({ subscriptionId: s.id, mailboxItemId: item.id, nextAttemptAt: new Date(now()),
+            event: wanted ? dotMailboxEvent(s, item, item.sourceEventId.startsWith(dotPickupSourcePrefix)) : {},
+            ...(!wanted ? { finishedAt: new Date(now()), outcome: "filtered" } : {}) }).onConflictDoNothing();
+        }
+      });
       await db.update(subscriptions).set({ scannedAt: new Date(now()) }).where(eq(subscriptions.id, s.id));
       return;
     }

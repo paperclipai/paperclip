@@ -359,6 +359,46 @@ describe("durable Dot Runner integration", () => {
     expect(await subscriptions()).toEqual([sibling]);
   });
 
+  it("delivers a sibling Dot event when a scanned subscription is removed before insertion", async () => {
+    const first = await fixture();
+    const second = await fixture({ company: first.company });
+    const byBinding = await db.select({ id: mcpEventSubscriptions.id, bindingId: mcpEventSubscriptions.bindingId })
+      .from(mcpEventSubscriptions).where(eq(mcpEventSubscriptions.companyId, first.company.id)).orderBy(mcpEventSubscriptions.id);
+    const [removed, sibling] = byBinding;
+    await first.broker.challenge(first.company.id, first.agent.id);
+    await second.broker.challenge(second.company.id, second.agent.id);
+    const called: string[] = [];
+    const worker = createPublicMcpEvents(db, first.oauth, async () => { throw new Error("Unexpected personal dispatch"); }, {
+      enableDotRunner: true,
+      fetch: async (_url, init) => {
+        called.push(JSON.parse(String(init.body)).data.bindingId);
+        return new Response(null, { status: 204 });
+      },
+    });
+    try {
+      const { scan } = await db.transaction(async tx => {
+        await tx.select({ id: mcpEventSubscriptions.id }).from(mcpEventSubscriptions)
+          .where(eq(mcpEventSubscriptions.id, removed!.id)).for("update");
+        const [holder] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+        const scan = worker.tick({ after: null, ids: [removed!.id, sibling!.id] })
+          .then(() => ({ done: true }), error => ({ error }));
+        await vi.waitFor(async () => {
+          const [state] = await db.execute<{ waiting: boolean }>(sql`select exists (
+            select 1 from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'
+              and query ilike '%mcp_event_%' and ${holder!.pid}=any(pg_blocking_pids(pid))
+          ) as waiting`);
+          expect(state?.waiting).toBe(true);
+        }, { timeout: 5000, interval: 20 });
+        await tx.delete(mcpEventSubscriptions).where(eq(mcpEventSubscriptions.id, removed!.id));
+        return { scan };
+      });
+      expect(await scan).toEqual({ done: true });
+      expect(called).toEqual([sibling!.bindingId]);
+    } finally {
+      await worker.stop();
+    }
+  });
+
   it("sweeps historical revoked Dot subscriptions in bounded reconciliation batches", async () => {
     const first = await fixture();
     const second = await fixture({ company: first.company });
