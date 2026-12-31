@@ -2619,7 +2619,7 @@ describe("TaskChatThread runtime transcript selection", () => {
       });
       const run = { ...nativeRunningRun(), status: "queued", startedAt: null, issueId: "task", adapterType: "",
         invocationSource: "assignment", runtimeMode: "legacy" as const };
-      const agent = museRunnerAgent(run.agentId);
+      const agent: Agent = { ...museRunnerAgent(run.agentId), status: "idle" };
       const execution: ExecutionProjection = {
         phase: "queued", label: "No recent Muse detector check", cause: "muse_receiver_wait", museDetectorOverdue: true,
         canStop: true, lastConfirmedActivityAt: null, retryAt: null, attempt: 0, maxAttempts: 3, recoveryOwner: null,
@@ -2647,6 +2647,44 @@ describe("TaskChatThread runtime transcript selection", () => {
       return { props, agent, selection, read, send, session, button, review };
     }
 
+    it("makes a queued Todo available when its busy agent becomes idle in the open thread", async () => {
+      const { props, agent, read, send, button } = setup();
+      read.mockResolvedValueOnce({ selection: null });
+      const busy: Agent = { ...agent, status: "running" };
+      renderThread({ ...props, agentMap: new Map([[busy.id, busy]]) });
+      await vi.waitFor(() => {
+        expect(read).toHaveBeenCalledOnce();
+        expect(queryClient.isFetching({ queryKey: ["muse-run-pickup"] })).toBe(0);
+      });
+      expect(button("Offer task in Muse")).toBeUndefined();
+      renderThread(props);
+      await vi.waitFor(() => expect(button("Offer task in Muse")).toBeDefined());
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(send).not.toHaveBeenCalled();
+    });
+
+    it("requires a new review after a queued task changes and keeps a submitted receipt on refresh", async () => {
+      const { props, selection, read, send, button, review } = setup();
+      await review();
+      const issueUpdatedAt = "2026-08-25T18:01:00.000Z";
+      const updated = { ...selection, expectedIssueUpdatedAt: issueUpdatedAt };
+      read.mockResolvedValue({ selection: updated, taskTitle: "Review revised totals", taskIdentifier: "PC-1" });
+      renderThread({ ...props, issueUpdatedAt });
+      await vi.waitFor(() => {
+        expect(button("Offer task")).toBeUndefined();
+        expect(button("Offer task in Muse")?.disabled).toBe(false);
+      });
+      expect(send).not.toHaveBeenCalled();
+      act(() => button("Offer task in Muse")!.click());
+      expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Review revised totals");
+      await act(async () => { button("Offer task")!.click(); });
+      await vi.waitFor(() => expect(container.textContent).toContain("Offer requested"));
+      renderThread({ ...props, issueUpdatedAt: "2026-08-25T18:02:00.000Z" });
+      expect(container.textContent).toContain("Offer requested");
+      expect(send).toHaveBeenCalledOnce();
+      expect(send.mock.calls[0]?.[2]).toEqual({ ...updated, confirm: true });
+    });
+
     it("submits the reviewed task once and only advises pickup during an open offer", async () => {
       const { props, agent, selection, send, button, review } = setup();
       await review();
@@ -2661,7 +2699,7 @@ describe("TaskChatThread runtime transcript selection", () => {
       renderThread({ ...props, activeRun: offered });
       expect(container.textContent).toContain("pickup --brief");
       expect(button("Offer task in Muse")).toBeUndefined();
-      for (const cause of ["muse_offer_held", "muse_offer_expiring"]) {
+      for (const cause of ["muse_offer_held", "muse_offer_expiring", null]) {
         renderThread({ ...props, activeRun: { ...offered, execution: { ...offered.execution, cause } } });
         expect(container.textContent).not.toContain("pickup --brief");
       }

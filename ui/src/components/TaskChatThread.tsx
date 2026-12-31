@@ -524,6 +524,7 @@ function resolvedWithoutUserFacingResponse(value: unknown): boolean {
 
 export type TaskChatThreadProps = ComponentProps<typeof IssueChatThread> & {
   issueReviewPolicy?: Issue["reviewPolicy"];
+  issueUpdatedAt?: Date | string;
   conversationMode?: boolean;
   secondaryQueriesReady?: boolean;
   creationActivity?: ActivityEvent[];
@@ -3258,7 +3259,9 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
           && (!liveRun.issueId || liveRun.issueId === issueId) && liveRun.agentId === tailAgent.id
           && issueAssigneeAgentId === tailAgent.id && tailAgent.companyId === companyId && (
           <MuseRunPickup companyId={companyId} issueId={issueId} agentId={tailAgent.id}
-            agentName={tailAgent.name} runId={liveRun.id} userId={currentUserId} />
+            agentName={tailAgent.name} runId={liveRun.id} userId={currentUserId}
+            agentStatus={tailAgent.status} agentUpdatedAtMs={toMs(tailAgent.updatedAt)}
+            issueUpdatedAtMs={toMs(props.issueUpdatedAt)} />
         )}
         {externalProvider === "muse" && delayedExternalPickup && !stopPending && props.stoppingRunId !== liveRun?.id && (
           <span className="text-xs text-muted-foreground">

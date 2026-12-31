@@ -119,7 +119,7 @@ const externalProviderLabels = {
 } as const;
 const museSilentLabel = "No recent Muse detector check";
 type ExternalProviderWait =
-  | { provider: Exclude<keyof typeof externalProviderLabels, "claude_duet">; offeredAt?: Date; reconnecting?: false; held?: boolean; pickupClosed?: boolean; receiverContactAt?: Date | null }
+  | { provider: Exclude<keyof typeof externalProviderLabels, "claude_duet">; offeredAt?: Date; reconnecting?: false; held?: boolean; claimed?: boolean; pickupClosed?: boolean; receiverContactAt?: Date | null }
   | { provider: "claude_duet"; offeredAt: Date; reconnecting?: false; pickupDeadline: Date }
   | { provider: typeof dotAgentBindings.$inferSelect.providerKind; reconnecting: true };
 type Recovery = Pick<
@@ -308,6 +308,7 @@ export async function executionProjectionsForRuns(
       ? read(async () => db
         .select({
           runId: museRunnerAssignments.runId, offeredAt: museRunnerAssignments.offeredAt, held: museOfferHeldSql(),
+          claimed: sql<boolean>`(${museRunnerAssignments.status} = 'claimed' or ${museRunnerAssignments.claimedAt} is not null)`,
           receiverContactAt: museAgentBindings.receiverContactAt,
           pickupClosed: sql<boolean>`(${and(
             eq(museRunnerAssignments.status, "offered"), isNull(museRunnerAssignments.claimedAt),
@@ -998,7 +999,7 @@ export function projectExecution(
         projection.nextAction = "Muse can no longer accept this offer. Wait for Runner to record the expiry or use Stop.";
         return set("waiting_for_provider", "Waiting for Runner to confirm Muse offer expiry");
       }
-      if (waitingForProvider.provider === "muse" && !projection.cause
+      if (waitingForProvider.provider === "muse" && !waitingForProvider.claimed && !projection.cause
         && museDetectorCheckOverdue(waitingForProvider.receiverContactAt, now.getTime())) {
         projection.cause = "muse_receiver_wait";
         projection.nextAction = "Muse has not accepted this assignment. Check the connection in Runtime and the detector in Muse.";

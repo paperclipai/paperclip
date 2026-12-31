@@ -1,6 +1,6 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { MusePickupEligibility } from "@paperclipai/shared";
+import type { Agent, MusePickupEligibility } from "@paperclipai/shared";
 import { ApiError } from "@/api/api-error";
 import { useAccountIdentity } from "@/api/companies-query";
 import { museInvitationsApi } from "@/api/museInvitations";
@@ -15,6 +15,9 @@ type PickupProps = {
   issueId: string;
   agentId: string;
   agentName: string;
+  agentStatus: Agent["status"];
+  agentUpdatedAtMs: number;
+  issueUpdatedAtMs: number;
   runId: string;
   userId: string;
 };
@@ -27,17 +30,19 @@ export function MuseRunPickup(props: PickupProps) {
   return <PickupAction key={[companyId, issueId, agentId, runId, userId].join("/")} {...props} />;
 }
 
-function PickupAction({ companyId, issueId, agentId, agentName, runId, userId }: PickupProps) {
+function PickupAction({
+  companyId, issueId, agentId, agentName, runId, userId, agentStatus, agentUpdatedAtMs, issueUpdatedAtMs,
+}: PickupProps) {
   const client = useQueryClient();
   const [review, setReview] = useState<Eligible | null>(null);
+  useEffect(() => { setReview(null); }, [agentStatus, agentUpdatedAtMs, issueUpdatedAtMs]);
   const submitted = useRef(false);
   const eligibility = useQuery({
-    queryKey: ["muse-run-pickup", companyId, issueId, agentId, runId, userId],
+    queryKey: ["muse-run-pickup", companyId, issueId, agentId, runId, userId, agentStatus, agentUpdatedAtMs, issueUpdatedAtMs],
     queryFn: ({ signal }) => museInvitationsApi.pickupEligibility(companyId, agentId, issueId, runId, signal),
     gcTime: 0,
     refetchOnMount: "always",
     refetchOnWindowFocus: "always",
-    retry: false,
   });
   const view = useQueryView(eligibility);
   const refreshRun = (identifier: string | null) => {
@@ -53,8 +58,6 @@ function PickupAction({ companyId, issueId, agentId, agentName, runId, userId }:
       const result = await museInvitationsApi.requestPickup(companyId, agentId, { ...selection, confirm: true }, AbortSignal.timeout(30_000));
       if (result.status !== "submitted" || result.runId !== runId) throw new Error("Unexpected pickup receipt");
     },
-    networkMode: "always",
-    retry: false,
     onSettled: (_data, _error, target) => refreshRun(target.taskIdentifier),
   });
 
