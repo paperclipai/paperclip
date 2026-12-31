@@ -819,14 +819,14 @@ describe("durable Dot Runner integration (part 2)", () => {
     }
   }, 70_000);
 
-  it("settles silently while the daily limit holds a Grok correction, then replies once after release", async () => {
+  it.each(["paperclip", "after_reset"] as const)("settles silently while the daily limit holds a Grok correction, then replies once after release (%s)", async origin => {
     const original = "What is twenty-six plus six?";
     const corrected = "Correction: use twenty-nine instead of twenty-six.";
     const { f, heartbeat, issueId, assignmentId, assignment, call, status, work, close } =
-      await startGrokChatAssignment(original);
+      await startGrokChatAssignment(original, { origin });
     try {
       await db.update(agents).set({
-        runtimeConfig: { ...f.agent.runtimeConfig, heartbeat: { maxDailyRuns: 1 } },
+        runtimeConfig: { ...f.agent.runtimeConfig, heartbeat: { maxDailyRuns: origin === "after_reset" ? 2 : 1 } },
       }).where(and(eq(agents.companyId, f.company.id), eq(agents.id, f.agent.id)));
       const issue = (await issueService(db).getById(issueId))!;
       const correction = await issueService(db).addComment(issueId, corrected, { userId: f.userId }, { clientRequestId: randomUUID() });

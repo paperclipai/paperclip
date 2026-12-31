@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { and, eq } from "drizzle-orm";
+import { and, eq, ne } from "drizzle-orm";
 import express, { type Request } from "express";
 import request from "supertest";
 import { afterAll, aroundEach, beforeAll, expect, onTestFinished, vi } from "vitest";
@@ -350,7 +350,7 @@ export async function receiveGrokOffer(f: Awaited<ReturnType<typeof fixture>>, a
   return { work, acknowledge };
 }
 
-type ExternalChatOrigin = "paperclip" | "grok" | "task" | "duet";
+type ExternalChatOrigin = "paperclip" | "after_reset" | "grok" | "task" | "duet";
 type GrokChatAssignmentOptions = {
   origin?: ExternalChatOrigin;
   acceptId?: ReturnType<typeof randomUUID>;
@@ -459,6 +459,7 @@ export function startExternalChatAssignment(
     let collected: number | undefined;
     let issueId: string;
     let wakeCommentId: string | undefined;
+    let resetRunId: string | undefined;
     if (origin === "grok" || origin === "duet") {
       const request = { prompt, requestId: randomUUID() };
       const intake = await call(`${prefix}_request_turn`, request);
@@ -487,7 +488,27 @@ export function startExternalChatAssignment(
         title: `Chat with ${providerName}`, assigneeAgentId: fixtureState.agent.id, conversationAgentId: fixtureState.agent.id,
         conversationUserId: fixtureState.userId, createdByUserId: fixtureState.userId, conversationState: "waiting", status: "in_review",
       });
+      if (origin === "after_reset") {
+        const command = await service.addComment(chat.id, "/new", { userId: fixtureState.userId }, { clientRequestId: randomUUID() });
+        await deliverConversationComments(fixtureDb, chat, heartbeat.wakeup);
+        if (provider === "claude_duet") {
+          const inbox = await call("paperclip_duet_inbox", {});
+          expect(inbox.pendingPickup).toMatchObject({ runId: expect.any(String) });
+          await call("paperclip_duet_pick_up", { runId: inbox.pendingPickup.runId });
+        }
+        resetRunId = await vi.waitFor(async () => {
+          const [reset] = await fixtureDb.select({ id: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns).where(and(
+            eq(heartbeatRuns.companyId, chat.companyId), eq(heartbeatRuns.agentId, fixtureState.agent.id)));
+          expect(reset?.status).toBe("succeeded");
+          return reset!.id;
+        }, { timeout: 8_000 });
+        await heartbeat.waitForRunExecutionDrain(resetRunId, { timeoutMs: 8_000 });
+        expect(await service.getById(chat.id)).toMatchObject({
+          conversationSessionGeneration: 1, conversationBoundaryCommentId: command.id,
+        });
+      }
       const message = await service.addComment(chat.id, prompt, { userId: fixtureState.userId }, { clientRequestId: randomUUID() });
+      if (origin === "after_reset") expect(message.conversationSessionGeneration).toBeNull();
       shutdown.signal.throwIfAborted();
       await deliverConversationComments(fixtureDb, chat, heartbeat.wakeup);
       issueId = chat.id;
@@ -498,17 +519,20 @@ export function startExternalChatAssignment(
       expect(inbox.pendingPickup).toMatchObject({ runId: expect.any(String) });
       const runId: string = inbox.pendingPickup.runId;
       expect(await heartbeat.getRun(runId)).toMatchObject({ status: "queued", startedAt: null });
-      expect(inbox.items).toEqual([]);
+      expect(inbox.items).toMatchObject(resetRunId ? [{ kind: "pickup", references: { runId: resetRunId } }] : []);
       const pickup = () => call("paperclip_duet_pick_up", { runId });
       collected = performance.now();
       await Promise.all([pickup(), pickup()]);
-      expect(await fixtureDb.select({ id: dotMailboxItems.id }).from(dotMailboxItems).where(and(
-        eq(dotMailboxItems.bindingId, fixtureState.snapshot.bindingId), eq(dotMailboxItems.kind, "pickup")))).toHaveLength(1);
+      const pickups = await fixtureDb.select({ source: dotMailboxItems.sourceEventId }).from(dotMailboxItems).where(and(
+        eq(dotMailboxItems.bindingId, fixtureState.snapshot.bindingId), eq(dotMailboxItems.kind, "pickup")));
+      const expected = resetRunId ? [resetRunId, runId] : [runId];
+      expect(pickups.map(row => row.source).sort()).toEqual(expected.map(id => `duet-pickup:${id}`).sort());
     }
     const assignment = await vi.waitFor(async () => {
       if (shutdown.signal.aborted) return null;
       const [run] = await fixtureDb.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode }).from(heartbeatRuns)
-        .where(and(eq(heartbeatRuns.companyId, fixtureState.company.id), eq(heartbeatRuns.agentId, fixtureState.agent.id)));
+        .where(and(eq(heartbeatRuns.companyId, fixtureState.company.id), eq(heartbeatRuns.agentId, fixtureState.agent.id),
+          resetRunId ? ne(heartbeatRuns.id, resetRunId) : undefined));
       if (run && ["failed", "cancelled", "timed_out"].includes(run.status)) {
         return new Error(`${providerName} chat startup failed with ${run.errorCode ?? run.status} (run ${run.id})`);
       }

@@ -78,6 +78,12 @@ For a routine text reply in the pairing operator's personal chat, Paperclip can
 verify the sender and the destination. The Bot puts the answer in the completion
 summary. Posting a separate comment can duplicate the reply. Other senders,
 attachments and externally directed actions retain their normal permission checks.
+
+After `/new` starts a fresh session, you can correct a question in that session
+while Grok is working on it. If the daily run limit holds the correction,
+Paperclip keeps the question with it and waits to publish the corrected answer
+until the hold clears. You don’t need to repeat the question.
+
 In personal chat, **Check Grok Bot connection** opens Runtime when a turn stays
 queued without a specific reason. A queue behind other work shows a place in line.
 In task or personal chat, **Waiting for Grok Bot** without a place in line means
