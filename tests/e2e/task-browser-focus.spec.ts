@@ -2,7 +2,7 @@ import { expect, test } from "@playwright/test";
 
 test.use({ viewport: { width: 1492, height: 820 }, serviceWorkers: "block" });
 
-const CROSS_ORIGIN_VIEWER_URL = "https://live.browser-use.test/view/session-1";
+const CROSS_ORIGIN_VIEWER_URL = "https://live.browser-use.com/view/session-1";
 
 const FOCUS_STEALING_VIEWER_HTML = `<!doctype html>
 <html>
@@ -25,6 +25,9 @@ const FOCUS_STEALING_VIEWER_HTML = `<!doctype html>
       input.addEventListener("blur", () => {
         state.textContent = "blurred";
         stealFocus();
+      });
+      window.addEventListener("focus", () => {
+        input.focus();
       });
       window.addEventListener("blur", () => {
         stealFocus();
@@ -136,6 +139,7 @@ test("task composer keeps focus while cross-origin embedded browser tries to ste
     await page.waitForTimeout(200);
     await expect(composer).toBeFocused();
     await expect(composer).toContainText("Typing works with browser open");
+    await expect(remoteInput).toHaveValue("");
 
     const viewportBox = await frame.boundingBox();
     expect(viewportBox).not.toBeNull();
@@ -147,6 +151,10 @@ test("task composer keeps focus while cross-origin embedded browser tries to ste
     await expect(frame).not.toHaveAttribute("inert", "");
     await expect(frame).toBeFocused();
     await expect(frameLocator.locator("#focus-state")).toHaveText("focused");
+
+    await page.keyboard.type("remote keystrokes");
+    await expect(remoteInput).toHaveValue("remote keystrokes");
+    await expect(composer).not.toContainText("remote keystrokes");
 
     await composer.click();
     await page.waitForTimeout(200);

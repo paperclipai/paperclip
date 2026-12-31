@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { type BrowserUseControl, type TaskBrowser } from "@paperclipai/shared";
 import { browserUseApi } from "@/api/browser-use";
 import { QueryErrorState, QueryStaleHint } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
 import { Globe, LoaderCircle } from "lucide-react";
+import { useBrowserIframeFocusGuard } from "@/hooks/useBrowserIframeFocusGuard";
 import { useBrowserViewport } from "@/hooks/useBrowserViewport";
 import { useResilientFetch } from "@/hooks/useResilientFetch";
 import { cn } from "@/lib/utils";
@@ -12,18 +13,6 @@ import { TaskBrowserFooter } from "./TaskBrowserFooter";
 
 /** Revalidate the viewer credential this often, even while the panel is hidden. */
 const VIEWER_REVALIDATION_MS = 15_000;
-
-function hasExternalFocus(viewportContainer: HTMLElement | null): boolean {
-  const activeElement = document.activeElement;
-  if (
-    !activeElement ||
-    activeElement === document.body ||
-    activeElement === document.documentElement
-  ) {
-    return false;
-  }
-  return !viewportContainer?.contains(activeElement);
-}
 
 export function TaskBrowserPanel({
   issueId,
@@ -52,42 +41,6 @@ export function TaskBrowserPanel({
   const [now, setNow] = useState(Date.now());
   const frameRef = useRef<HTMLIFrameElement>(null);
   const viewportContainerRef = useRef<HTMLDivElement>(null);
-  const [iframeFocusGuarded, setIframeFocusGuarded] = useState(() =>
-    hasExternalFocus(null),
-  );
-  const iframeFocusGuardedRef = useRef(iframeFocusGuarded);
-  iframeFocusGuardedRef.current = iframeFocusGuarded;
-  const setIframeInertImmediate = useCallback((guarded: boolean) => {
-    const frame = frameRef.current;
-    if (!frame) return;
-    frame.inert = guarded;
-    if (guarded) {
-      frame.setAttribute("inert", "");
-    } else {
-      frame.removeAttribute("inert");
-    }
-  }, []);
-  const guardIframeFocus = useCallback(() => {
-    if (iframeFocusGuardedRef.current) return;
-    iframeFocusGuardedRef.current = true;
-    setIframeInertImmediate(true);
-    setIframeFocusGuarded(true);
-  }, [setIframeInertImmediate]);
-  const releaseIframeFocusGuard = useCallback(
-    (focusFrame = false) => {
-      const wasGuarded = iframeFocusGuardedRef.current;
-      iframeFocusGuardedRef.current = false;
-      setIframeInertImmediate(false);
-      viewportContainerRef.current?.removeAttribute("tabindex");
-      if (wasGuarded) {
-        setIframeFocusGuarded(false);
-      }
-      if (focusFrame) {
-        frameRef.current?.focus();
-      }
-    },
-    [setIframeInertImmediate],
-  );
   const viewable = Boolean(
     browser && ["running", "idle"].includes(browser.status) && !accessError,
   );
@@ -161,33 +114,18 @@ export function TaskBrowserPanel({
     }, 15_000);
     return () => clearTimeout(timer);
   }, [active, url, refresh, viewerLoad]);
-  useEffect(() => {
-    if (!active || !viewable || !url) return;
-    if (hasExternalFocus(viewportContainerRef.current)) {
-      guardIframeFocus();
-    }
-    const handleDocumentPointerDown = (event: PointerEvent) => {
-      const target = event.target as Node | null;
-      if (!target || viewportContainerRef.current?.contains(target)) return;
-      guardIframeFocus();
-    };
-    const handleDocumentFocusIn = (event: FocusEvent) => {
-      const target = event.target as Node | null;
-      if (!target || viewportContainerRef.current?.contains(target)) return;
-      guardIframeFocus();
-    };
-    document.addEventListener("pointerdown", handleDocumentPointerDown, true);
-    document.addEventListener("focusin", handleDocumentFocusIn, true);
-    return () => {
-      document.removeEventListener(
-        "pointerdown",
-        handleDocumentPointerDown,
-        true,
-      );
-      document.removeEventListener("focusin", handleDocumentFocusIn, true);
-    };
-  }, [active, viewable, url, guardIframeFocus]);
-  const iframeInert = !active || iframeFocusGuarded;
+  const {
+    iframeInert,
+    viewportTabIndex,
+    handleViewportPointerDownCapture,
+    handleViewportFocus,
+  } = useBrowserIframeFocusGuard({
+    active,
+    enabled: Boolean(viewable && url),
+    loaded: viewerLoad === "loaded",
+    frameRef,
+    viewportContainerRef,
+  });
   const [presenceError, setPresenceError] = useState(false);
   useEffect(() => {
     if (!active || !viewable || !url || !browser || browser.status !== "idle")
@@ -273,32 +211,9 @@ export function TaskBrowserPanel({
       ) : viewable && url ? (
         <div
           ref={viewportContainerRef}
-          tabIndex={
-            iframeInert && active && viewerLoad === "loaded" ? 0 : undefined
-          }
-          onPointerDownCapture={(event) => {
-            if (!iframeFocusGuardedRef.current || viewerLoad !== "loaded") return;
-            if (
-              event.target instanceof Element &&
-              event.target.closest(
-                "button, a, input, textarea, select, [role='button']",
-              )
-            ) {
-              return;
-            }
-            event.preventDefault();
-            releaseIframeFocusGuard(true);
-          }}
-          onFocus={(event) => {
-            if (
-              event.target !== event.currentTarget ||
-              !iframeFocusGuardedRef.current ||
-              viewerLoad !== "loaded"
-            ) {
-              return;
-            }
-            releaseIframeFocusGuard(true);
-          }}
+          tabIndex={viewportTabIndex}
+          onPointerDownCapture={handleViewportPointerDownCapture}
+          onFocus={handleViewportFocus}
           className="relative min-h-0 flex-1 outline-none"
         >
           <iframe
