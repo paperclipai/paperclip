@@ -14694,14 +14694,6 @@ async function performNativeCancellation(
         if (!coordinator)
           throw new Error("native_cancellation_coordinator_missing");
 
-        let stoppedOwnerProof: Awaited<ReturnType<typeof verifyStoppedNativeSessionForCancellation>> = null;
-        if (stoppedOwnerEvidence || isNativeRunnerOwnershipHeld(lockedRun)) {
-          const proof = stoppedOwnerEvidence && runStop && !options.replacementAccepted
-            ? await verifyStoppedNativeSessionForCancellation(tx as unknown as Db, lockedRun, coordinator) : null;
-          if (!proof || !proof.revalidate() || nativeSha256(proof.evidence) !== nativeSha256(stoppedOwnerEvidence))
-            throw new NativeRunnerOwnershipUnverifiedError();
-          stoppedOwnerProof = proof;
-        }
         const resultJson = record(lockedRun.resultJson);
         const intent = record(resultJson.nativeCancellation);
         const matchingIntent =
@@ -14713,7 +14705,18 @@ async function performNativeCancellation(
           intent.issueId === cancellationContext.issueId;
         if (!matchingIntent)
           throw new Error("native_cancellation_intent_conflict");
-        if (intent.dispatchState === "acknowledged" && (intent.dispatched === true || !dispatched)) {
+        const alreadyAcknowledged = intent.dispatchState === "acknowledged" && (intent.dispatched === true || !dispatched);
+        let stoppedOwnerProof: Awaited<ReturnType<typeof verifyStoppedNativeSessionForCancellation>> = null;
+        // A concurrent acknowledgement may have already released the hold. Only
+        // a matching receipt can make the earlier proof unnecessary.
+        if (isNativeRunnerOwnershipHeld(lockedRun) || (stoppedOwnerEvidence && !alreadyAcknowledged)) {
+          const proof = stoppedOwnerEvidence && runStop && !options.replacementAccepted
+            ? await verifyStoppedNativeSessionForCancellation(tx as unknown as Db, lockedRun, coordinator) : null;
+          if (!proof || !proof.revalidate() || nativeSha256(proof.evidence) !== nativeSha256(stoppedOwnerEvidence))
+            throw new NativeRunnerOwnershipUnverifiedError();
+          stoppedOwnerProof = proof;
+        }
+        if (alreadyAcknowledged) {
           return {
             publication: null,
             decisionId:

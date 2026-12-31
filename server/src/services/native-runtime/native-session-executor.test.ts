@@ -9054,6 +9054,7 @@ describe("stopped native conversation physical cleanup", () => {
   it.each(["codex", "acpx"].flatMap(provider => ["continuation", "cancellation", "cancel_api"].flatMap(purpose => [
     "stopped", "provider_alive", "worker_alive", "missing_receipt", "wrong_receipt", "new_launch",
     "foreign_run", "foreign_company", "foreign_runner", "remote", "unreleased", "changed_state", "changed_pid", "symlink", "startup_intent", "pending_identity", "wrong_schema", "replacement", "replacement_alive", "agent_alive", "checkpoint_owner_alive", "diagnostic_owner_alive", "normalized_session_receipt", "live_lease", "controller_lease", "unknown_host", "eperm", "lease_changed", "missing_lease",
+    ...(purpose === "cancel_api" ? ["concurrent_acknowledgement"] : []),
   ].map(mode => ({ provider, purpose, mode })))))("$purpose $provider $mode", async ({ provider, purpose, mode }) => {
     const base = await mkdtemp(join(tmpdir(), "native-conversation-cleanup-"));
     const previous = process.env.PAPERCLIP_RUNNER_STATE_DIR;
@@ -9147,7 +9148,7 @@ describe("stopped native conversation physical cleanup", () => {
           };
           (fixture.db as any).select = routedSelect;
           (fixture.tx as any).select = routedSelect;
-          const accepted = ["stopped", "replacement", "normalized_session_receipt"].includes(mode);
+          const accepted = ["stopped", "replacement", "normalized_session_receipt", "concurrent_acknowledgement"].includes(mode);
           let transaction = 0;
           const transact = fixture.db.transaction.bind(fixture.db);
           (fixture.db as any).transaction = async (operation: any) => {
@@ -9155,6 +9156,18 @@ describe("stopped native conversation physical cleanup", () => {
             if (transaction === 2 && mode === "changed_state") await writeFile(runnerPath, "{}");
             if (transaction === 2 && mode === "lease_changed") apiCoordinator.leaseExpiresAt = new Date(Date.now() + 60_000);
             if (transaction === 2 && mode === "changed_pid") permission = vi.spyOn(process, "kill").mockReturnValue(true);
+            if (transaction === 2 && mode === "concurrent_acknowledgement") {
+              // Another process commits the same Stop after our intent transaction.
+              const resultJson = fixture.getResultJson();
+              expect(resultJson.nativeCancellation).toMatchObject({ dispatchState: "pending" });
+              await fixture.tx.update(heartbeatRuns).set({
+                errorCode: NATIVE_OWNERSHIP_RELEASED_FOR_CANCELLATION_ERROR_CODE,
+                resultJson: { ...resultJson, nativeCancellation: {
+                  ...resultJson.nativeCancellation as Record<string, unknown>,
+                  dispatchState: "acknowledged", dispatched: false, acknowledgementAuditId: "concurrent-ack",
+                } },
+              }).where();
+            }
             return transact(operation);
           };
           if (accepted) {
@@ -9163,6 +9176,10 @@ describe("stopped native conversation physical cleanup", () => {
               stoppedOwnerEvidence: { runId: run.id, stateFingerprint: expect.any(String) }, acknowledgementAuditId: expect.any(String) });
             expect(isNativeRunnerOwnershipHeld(fixture.getRun())).toBe(false);
             expect(fixture.getRun().errorCode).toBe(NATIVE_OWNERSHIP_RELEASED_FOR_CANCELLATION_ERROR_CODE);
+            if (mode === "concurrent_acknowledgement") {
+              expect(fixture.getResultJson().nativeCancellation).toMatchObject({ acknowledgementAuditId: "concurrent-ack" });
+              expect(fixture.getResultJsonUpdateCount()).toBe(2);
+            }
           } else {
             await expect(cancelNativeSession(run.id, "Operator stop", { db: fixture.db })).rejects.toBeInstanceOf(NativeRunnerOwnershipUnverifiedError);
             expect((fixture.getResultJson().nativeCancellation as any)?.dispatchState).not.toBe("acknowledged");
