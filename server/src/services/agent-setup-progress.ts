@@ -4,6 +4,7 @@ import type { Db } from "@paperclipai/db";
 import { agentSetupProgress, type AgentSetupProgressItemRecord } from "@paperclipai/db";
 import {
   AGENT_SETUP_PROGRESS_LIMITS,
+  type AgentSetupDiscordBotResult,
   type AgentSetupGitHubAppResult,
   type AgentSetupOAuthClientResult,
   type AgentSetupProgress,
@@ -12,6 +13,7 @@ import {
   type AgentSetupProgressStatus,
   type FinishAgentSetup,
   type SetAgentSetupChecklist,
+  type SubmitAgentSetupDiscordBot,
   type SubmitAgentSetupGitHubApp,
   type SubmitAgentSetupOAuthClient,
   type UpdateAgentSetupItem,
@@ -43,6 +45,7 @@ function toProgress(row: Row): AgentSetupProgress {
     summary: row.summary,
     ...(row.purpose === "google_oauth_connection" ? { hasOAuthClient: Boolean(row.encryptedOauthClient) } : {}),
     ...(row.purpose === "github_app_connection" ? { hasGitHubApp: Boolean(row.encryptedOauthClient) } : {}),
+    ...(row.purpose === "discord_bot_connection" ? { hasDiscordBot: Boolean(row.encryptedOauthClient) } : {}),
     expiresAt: row.expiresAt.toISOString(),
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
@@ -62,6 +65,7 @@ export function agentSetupProgressUrls(
     finish: `${base}/finish`,
     ...(purpose === "google_oauth_connection" ? { oauthClient: `${base}/oauth-client` } : {}),
     ...(purpose === "github_app_connection" ? { githubApp: `${base}/github-app` } : {}),
+    ...(purpose === "discord_bot_connection" ? { discordBot: `${base}/discord-bot` } : {}),
   };
 }
 
@@ -355,6 +359,108 @@ export function agentSetupProgressService(db: Db, options: { now?: () => Date } 
         appId: parsed.appId,
         installationId: typeof parsed.installationId === "string" && parsed.installationId.trim() ? parsed.installationId : null,
         privateKey: parsed.privateKey,
+      };
+    },
+
+    async submitDiscordBot(
+      id: string,
+      authorization: string | undefined,
+      input: SubmitAgentSetupDiscordBot,
+    ): Promise<AgentSetupProgress> {
+      const row = await openForAgent(id, authorization);
+      if (row.purpose !== "discord_bot_connection") {
+        throw unprocessable("Discord bot credential submission is only supported for Discord bot setup.", {
+          code: "agent_setup_progress_unsupported_purpose",
+        });
+      }
+      const prepared = await localEncryptedProvider.createSecret({
+        value: JSON.stringify({
+          applicationId: input.applicationId,
+          guildId: input.guildId,
+          botToken: input.botToken,
+        }),
+        externalRef: null,
+      });
+      const [saved] = await db.update(agentSetupProgress).set({
+        encryptedOauthClient: prepared.material,
+        updateCount: sql`${agentSetupProgress.updateCount} + 1`,
+        updatedAt: now(),
+      }).where(and(eq(agentSetupProgress.id, row.id), eq(agentSetupProgress.updateCount, row.updateCount))).returning();
+      if (!saved) {
+        throw conflict("The checklist changed at the same time. Send the update again.", {
+          code: "agent_setup_progress_conflict",
+        });
+      }
+      await logActivity(db, {
+        companyId: row.companyId,
+        actorType: "system",
+        actorId: "agent-setup",
+        action: "agent_setup_progress.discord_bot_submitted",
+        entityType: "agent_setup_progress",
+        entityId: row.id,
+        details: { purpose: row.purpose, applicationId: input.applicationId, guildId: input.guildId },
+      });
+      publish(saved);
+      return toProgress(saved);
+    },
+
+    async getDiscordBot(
+      id: string,
+    ): Promise<(AgentSetupDiscordBotResult & { companyId: string; createdByUserId: string | null }) | null> {
+      const [row] = await db.select().from(agentSetupProgress).where(eq(agentSetupProgress.id, id));
+      if (!row || row.purpose !== "discord_bot_connection" || !row.encryptedOauthClient) return null;
+      const decrypted = await localEncryptedProvider.resolveVersion({
+        material: row.encryptedOauthClient,
+        externalRef: null,
+      });
+      const parsed = JSON.parse(decrypted) as { applicationId?: unknown; guildId?: unknown; botToken?: unknown };
+      if (
+        typeof parsed.applicationId !== "string" ||
+        !parsed.applicationId.trim() ||
+        typeof parsed.guildId !== "string" ||
+        !parsed.guildId.trim() ||
+        typeof parsed.botToken !== "string" ||
+        !parsed.botToken.trim()
+      ) {
+        return null;
+      }
+      return {
+        companyId: row.companyId,
+        createdByUserId: row.createdByUserId,
+        applicationId: parsed.applicationId,
+        guildId: parsed.guildId,
+        botToken: parsed.botToken,
+      };
+    },
+
+    async consumeDiscordBot(
+      id: string,
+    ): Promise<{ companyId: string; createdByUserId: string | null } | null> {
+      const [row] = await db.select().from(agentSetupProgress).where(eq(agentSetupProgress.id, id));
+      if (!row || row.purpose !== "discord_bot_connection") return null;
+      if (row.encryptedOauthClient) {
+        const [saved] = await db
+          .update(agentSetupProgress)
+          .set({
+            encryptedOauthClient: null,
+            updatedAt: now(),
+          })
+          .where(eq(agentSetupProgress.id, row.id))
+          .returning();
+        await logActivity(db, {
+          companyId: row.companyId,
+          actorType: "user",
+          actorId: row.createdByUserId ?? "board",
+          action: "agent_setup_progress.discord_bot_consumed",
+          entityType: "agent_setup_progress",
+          entityId: row.id,
+          details: { purpose: row.purpose },
+        });
+        if (saved) publish(saved);
+      }
+      return {
+        companyId: row.companyId,
+        createdByUserId: row.createdByUserId,
       };
     },
   };

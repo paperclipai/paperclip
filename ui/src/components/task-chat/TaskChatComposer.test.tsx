@@ -1763,7 +1763,7 @@ beforeEach(() => {
       submitLabel: "Create task", onSelectFiles: vi.fn(), runSettings: null, onRunSettingsChange: vi.fn(),
     };
     render(<QueryClientProvider client={client}><TaskChatComposer creation={creation} workMode="standard" /></QueryClientProvider>);
-    expect(sendButton().title).toBe(`Create task (${legacy ? "⌘/Ctrl+Enter" : "Enter"})`);
+    expect(sendButton().title).toBe(`Create task (${legacy ? "Ctrl+Enter" : "Enter"})`);
     pressKey("Enter", { shiftKey: true });
     expect(creation.onSubmit).not.toHaveBeenCalled();
     pressKey("Enter");
@@ -1818,7 +1818,7 @@ beforeEach(() => {
     const onAdd = vi.fn().mockResolvedValue(undefined);
     render(<QueryClientProvider client={client}><TaskChatComposer onAdd={onAdd} workMode="standard" /></QueryClientProvider>);
     typeText("first message");
-    expect(sendButton().title).toBe("Send (⌘/Ctrl+Enter)");
+    expect(sendButton().title).toBe("Send (Ctrl+Enter)");
     pressKey("Enter");
     pressKey("Enter", { shiftKey: true });
     await flushAsync();
@@ -4165,6 +4165,48 @@ beforeEach(() => {
       expect(toggle().getAttribute("aria-expanded")).toBe("true");
       expect(takeover.onDismiss).not.toHaveBeenCalled();
       expect(takeover.onSkip).not.toHaveBeenCalled();
+    });
+
+    it("collapses an expanded question card on mobile when focusing the composer, but keeps it open when focusing a question input or on desktop", () => {
+      const takeover = {
+        id: "focus-collapse-q",
+        label: "Review Beat video",
+        pendingCount: 1,
+        content: <textarea aria-label="Write Beat video changes" />,
+        onDismiss: vi.fn(),
+        onSkip: vi.fn(),
+      };
+
+      renderComposer({ onAdd: vi.fn(), workMode: "standard", mobile: true, takeover });
+      const toggle = () => container.querySelector<HTMLButtonElement>("button[aria-controls][aria-expanded]")!;
+      const body = () => document.getElementById(toggle().getAttribute("aria-controls")!)!;
+      const questionInput = body().querySelector<HTMLTextAreaElement>("textarea")!;
+
+      // Focusing a custom input inside the question card keeps it expanded.
+      flushSync(() => questionInput.focus());
+      expect(toggle().textContent).toBe("See less");
+      expect(toggle().getAttribute("aria-expanded")).toBe("true");
+      expect(body().classList.contains("hidden")).toBe(false);
+
+      // Focusing the chat composer editor on mobile collapses the question card to its compact summary.
+      flushSync(() => editable().focus());
+      expect(toggle().textContent).toBe("See more");
+      expect(toggle().getAttribute("aria-expanded")).toBe("false");
+      expect(body().classList.contains("hidden")).toBe(true);
+
+      // Tapping See more re-expands the question card.
+      flushSync(() => toggle().click());
+      expect(toggle().textContent).toBe("See less");
+      expect(toggle().getAttribute("aria-expanded")).toBe("true");
+
+      // Desktop leaves the question card expanded when focusing the composer.
+      flushSync(() => editable().blur());
+      renderComposer({ onAdd: vi.fn(), workMode: "standard", mobile: false, takeover: { ...takeover, id: "focus-collapse-desktop" } });
+      const desktopBody = () => container.querySelector<HTMLElement>('[data-testid="task-chat-composer-takeover-body"]')!;
+      expect(document.activeElement).not.toBe(editable());
+      flushSync(() => editable().focus());
+      expect(document.activeElement).toBe(editable());
+      expect(desktopBody().classList.contains("hidden")).toBe(false);
     });
 
     it("keeps title, pending count, pagination, and dismiss on one header row", () => {

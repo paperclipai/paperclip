@@ -180,7 +180,7 @@ describe("useComposerSubmitKey", () => {
     act(() => root!.unmount());
     onSend.mockClear();
     renderWithClient(<SendBox onSend={onSend} />, false, true);
-    expect(container.querySelector("textarea")!.title).toBe("⌘/Ctrl+Enter");
+    expect(container.querySelector("textarea")!.title).toBe("Ctrl+Enter");
     expect([press({}), press({ metaKey: true }), press({ ctrlKey: true })]).toEqual([false, true, true]);
     expect(onSend).toHaveBeenCalledTimes(2);
   });

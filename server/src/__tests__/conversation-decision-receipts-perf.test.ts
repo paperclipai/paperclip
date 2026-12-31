@@ -463,6 +463,7 @@ describe("conversationDecisionReceiptsService ACL deduplication and pending-ques
     const updatedAt = new Date("2026-10-06T12:15:00Z");
     const { db } = makeMockDb([
       [makeConversationRow()], // source()
+      [], // tasks that asked the person something
       [
         {
           issueId: taskId,

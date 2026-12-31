@@ -701,8 +701,8 @@ Multipart form fields:
 
 Content-type validation and SVG sanitization:
 
-- Allowed MIME types are governed by `PAPERCLIP_ALLOWED_ATTACHMENT_TYPES` (comma-separated exact MIME types or `*` / `type/*` / `prefix.*` wildcards; defaults to `image/png`, `image/jpeg`, `image/jpg`, `image/webp`, `image/gif`, `application/pdf`, `text/plain`, `text/csv`, `application/json`, common Office/OpenDocument types, common chat audio types, and common video types including `video/mp4`, `video/webm`, `video/quicktime`, `video/x-m4v`, and `video/3gpp`), plus `image/svg+xml`.
-- Generic binary uploads (`application/octet-stream` or `binary/octet-stream`) infer known MIME types from the uploaded filename extension when that inferred type is permitted.
+- Allowed MIME types are governed by `PAPERCLIP_ALLOWED_ATTACHMENT_TYPES` (comma-separated exact MIME types or `*` / `type/*` / `prefix.*` wildcards; defaults to `*`, allowing arbitrary valid MIME types including `text/vtt` and binary files). Operators can set `PAPERCLIP_ALLOWED_ATTACHMENT_TYPES` to restrict uploads to an explicit allowlist; `image/svg+xml` remains accepted on issue, asset, and record attachment routes and is always sanitized before storage.
+- Empty or generic binary uploads (`application/octet-stream`, `binary/octet-stream`, or `application/x-binary`) infer known MIME types from the uploaded filename extension (including `.vtt` → `text/vtt`, Office/OpenDocument types, text/data formats, images, audio, and video) when the inferred type is permitted; unknown extensions remain `application/octet-stream`.
 - Disallowed content types return `422` (`{ "error": "Unsupported file type: <contentType>" }`).
 - `image/svg+xml` uploads are sanitized before storage (removing `<script>`, event-handler attributes, `<foreignObject>`, external references, and unsafe URLs), so stored SVG bytes and `byteSize` may differ from the raw uploaded input. Malformed or unsanitizable SVGs return `422` (`{ "error": "SVG could not be sanitized" }`).
 
@@ -718,7 +718,7 @@ GET /api/issues/{issueId}/attachments
 GET /api/attachments/{attachmentId}/content
 ```
 
-Active content types (`image/svg+xml` and `text/html`) and non-inline binary types are always served with `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, and `Content-Security-Policy: sandbox; default-src 'none'`. Approved passive inline types (such as raster images, PDF, plain text, and video) default to `Content-Disposition: inline` unless `download=1` is passed.
+Active web types (`text/html`, `image/svg+xml`, `image/x-svg+xml`, `application/javascript`, `application/xhtml+xml`, `text/xml`), `text/vtt`, and all other non-inline types are always served with `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, and `Content-Security-Policy: sandbox; default-src 'none'`. Approved passive inline types (safe raster images such as PNG/JPEG/WebP/GIF/AVIF/BMP/ICO/HEIC/HEIF, PDF, plain text, Markdown, JSON, CSV, and common video types) default to `Content-Disposition: inline` with `X-Content-Type-Options: nosniff` unless `download=1` is passed.
 
 Optional query parameters:
 

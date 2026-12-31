@@ -2,19 +2,31 @@ import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api/client";
 import { describeError } from "../api/errors";
-import { dotInvitationsApi, type DotPairing } from "../api/dotInvitations";
+import { useAccountIdentity } from "../api/companies-query";
+import { dotInvitationsApi, type DotConnection, type DotPairing } from "../api/dotInvitations";
 import { Button } from "./ui/button";
 import { dotConnectionQuery } from "../lib/dot-connection-query";
-import { buildDotSetupPrompt, dotSubscriptionRenewal } from "../lib/dot-setup-prompt";
+import { buildDotSetupPrompt, dotChatPrompt, dotSubscriptionRenewal } from "../lib/dot-setup-prompt";
 import { AgentSetupPrompt } from "./AgentSetupPrompt";
 import { DotManualPairingGuide } from "./DotManualPairingGuide";
 import { QueryErrorState, useQueryView } from "./QueryView";
+
+function idleChatBinding(connection: DotConnection | undefined, userId: string) {
+  const binding = connection?.binding;
+  return connection?.enabled && connection.canConfigureConnection && connection.agentLifecycleState === "ready"
+    && connection.agentStatus === "idle"
+    && binding?.chatOperatorId === userId && binding.connected && binding.status === "ready"
+    && binding.subscriptionVerified && !binding.subscriptionExpired && !binding.hasPendingChallenge && !binding.assignment
+    && binding.generation != null ? { bindingId: binding.id, generation: binding.generation } : null;
+}
 
 /** Pairing codes stay in component memory and expire; never save them in config. */
 export function DotRunnerConnection({ companyId, agentId }: {
   companyId?: string; agentId?: string;
 }) {
   const client = useQueryClient();
+  const identity = useAccountIdentity();
+  const [copyBlockedFor, setCopyBlockedFor] = useState<string>();
   const [pairing, setPairing] = useState<DotPairing | null>(null);
   const path = `/companies/${companyId}/agents/${agentId}/dot-binding`;
   const options = dotConnectionQuery(companyId, agentId, "runtime");
@@ -56,6 +68,8 @@ export function DotRunnerConnection({ companyId, agentId }: {
     ? buildDotSetupPrompt({ companyId, agentId, resourceUrl, ...pairing })
     : "";
   const cannotPair = !state.data?.enabled || !resourceUrl || pair.isPending || revoke.isPending;
+  const userId = identity.current && identity.userId;
+  const chat = userId && !updatesPaused && !revoke.isPending && !pair.isPending && idleChatBinding(state.data, userId);
   return <div className="space-y-3">
     <p className="text-sm text-muted-foreground">Dot manages its model and external tools. Paperclip supplies task coordination, people, assigned skills, and connected app tools. Dot can start a task directly from its conversation. Enable Read task attachments below to send assigned task file contents to OpenAI. Enable workspace files and commands for work in the assigned workspace. Provider usage and cost are unavailable; stopping a Paperclip run revokes access without confirming an external stop.</p>
     {state.data && !state.data.enabled && <p className="text-sm text-muted-foreground">Enable OpenAI Dot in experimental settings.</p>}
@@ -78,11 +92,39 @@ export function DotRunnerConnection({ companyId, agentId }: {
     </div>}
     {pending && !setupPrompt && <p className="text-sm text-muted-foreground">Get a fresh code to continue setup. If you already added a plugin for this agent in ChatGPT, keep using it.</p>}
     {resourceUrl && b && b.status !== "ready" && (pending || b.connected) && <DotManualPairingGuide resourceUrl={resourceUrl} connected={b.connected} />}
+    {chat && userId && companyId && <details key={chat.bindingId} className="text-sm">
+      <summary className="cursor-pointer font-medium">Task lookups in chat</summary>
+      <p className="my-3 text-muted-foreground">
+        If you paired Dot for replies only, paste these instructions into your connected Dot in ChatGPT.
+        They cover routine replies and checks you request for task status, assignees and comment counts.
+        Dot uses its existing access and may still ask for approval.
+      </p>
+      <AgentSetupPrompt
+        key={chat.generation}
+        label="Copy chat instructions"
+        title="Task lookups in chat"
+        description="Review the instructions before sending them to your connected Dot in ChatGPT."
+        prompt={dotChatPrompt({ companyId, agentId, userId, ...chat })}
+        promptPending={state.isFetching}
+        validatePrompt={async () => {
+          // A connection poll may have started before the operator clicked.
+          const current = await api.get<DotConnection>(path, { fresh: true, cache: "no-store" }).catch(() => undefined);
+          const latest = idleChatBinding(current, userId);
+          const same = !!latest && latest.bindingId === chat.bindingId && latest.generation === chat.generation;
+          setCopyBlockedFor(same ? undefined : agentId);
+          return same;
+        }}
+        agent={{ name: "Dot", src: "/brands/adapters/openai-dot.svg" }}
+      />
+    </details>}
+    {copyBlockedFor === agentId && <p role="status" className="text-sm text-muted-foreground">
+      Chat instructions weren’t copied. Refresh the connection and check that this Dot is still ready and idle.
+    </p>}
     <div className="flex flex-wrap items-center gap-2">
       {!b && <Button type="button" variant="outline" disabled={cannotPair} onClick={() => pair.mutate()}>Pair Dot</Button>}
       {pending && !setupPrompt && <Button type="button" variant="outline" disabled={cannotPair} onClick={() => pair.mutate(b.id)}>Create a new prompt</Button>}
       {b?.subscriptionVerified && !updatesPaused && <Button type="button" variant="outline" disabled={test.isPending || b.hasPendingChallenge} onClick={() => test.mutate()}>Test event delivery</Button>}
-      <Button type="button" variant="outline" onClick={() => { void state.refetch(); }}>Refresh connection</Button>
+      <Button type="button" variant="outline" onClick={() => { setCopyBlockedFor(undefined); void state.refetch(); }}>Refresh connection</Button>
       {b && <Button type="button" variant="outline" disabled={revoke.isPending || pair.isPending} onClick={() => revoke.mutate()}>Revoke connection</Button>}
     </div>
     {b?.hasPendingChallenge && !b.subscriptionExpired && <p className="text-sm text-muted-foreground">Waiting for Dot to read and confirm the harmless mailbox challenge.</p>}

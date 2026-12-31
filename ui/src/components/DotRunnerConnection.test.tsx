@@ -22,6 +22,10 @@ vi.mock("../api/client", () => ({
   api: apiMock,
 }));
 
+vi.mock("@/api/companies-query", () => ({ useAccountIdentity: () => ({ current: true, userId: "operator" }) }));
+const copy = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/clipboard", () => ({ copyTextToClipboard: copy }));
+
 describe("DotRunnerConnection", () => {
   let container: HTMLDivElement | null = null;
   let root: Root | null = null;
@@ -38,6 +42,7 @@ describe("DotRunnerConnection", () => {
     apiMock.get.mockReset();
     apiMock.post.mockReset();
     apiMock.delete.mockReset();
+    copy.mockReset();
   });
 
   function runtimeQueryClient() {
@@ -160,6 +165,74 @@ describe("DotRunnerConnection", () => {
     expect(el.textContent).not.toContain("Create a new prompt");
   });
 
+  const idle = {
+    enabled: true, canConfigureConnection: true, agentLifecycleState: "ready", agentStatus: "idle",
+    resourceUrl: "https://paperclip.example/mcp/runner",
+    binding: { id: "33333333-3333-4333-8333-333333333333", generation: 7, chatOperatorId: "operator",
+      status: "ready", connected: true, subscriptionVerified: true, hasPendingChallenge: false },
+  };
+
+  it("lets the operator copy just the chat instructions for an existing Dot without pairing again", async () => {
+    apiMock.get.mockResolvedValue(idle);
+    const el = await renderConnection();
+    const button = el.querySelector<HTMLButtonElement>('button[aria-label="Copy chat instructions"]');
+    expect(button).toBeTruthy();
+    expect(copy).not.toHaveBeenCalled();
+    await act(async () => button!.click());
+    await vi.waitFor(() => expect(copy).toHaveBeenCalledOnce());
+    expect(apiMock.get).toHaveBeenLastCalledWith(expect.stringContaining("/dot-binding"), expect.objectContaining({
+      fresh: true, cache: "no-store",
+    }));
+    const text = copy.mock.calls[0]![0] as string;
+    const setup = buildDotSetupPrompt({ companyId: "company", agentId: "agent", resourceUrl: idle.resourceUrl,
+      pairingCode: "unused", expiresAt: "2030-01-01" });
+    expect(text).toContain(setup.split("\n\n").find(part => part.includes("directChatReply"))!);
+    expect(text).toContain(idle.binding.id);
+    expect(text).toContain("generation=7");
+    expect(text).not.toMatch(/OAuth|pairing code|subscribe|set_avatar|https:/i);
+    expect(apiMock.post).not.toHaveBeenCalled();
+    expect(apiMock.delete).not.toHaveBeenCalled();
+  });
+
+  it.each([{ generation: 8 }, { chatOperatorId: "other" }, { assignment: { status: "offered" } },
+    { subscriptionVerified: false }, { connected: false }])("withholds the clipboard when the connection changes to %j", async change => {
+    apiMock.get.mockResolvedValueOnce(idle).mockResolvedValue({ ...idle, binding: { ...idle.binding, ...change } });
+    const el = await renderConnection();
+    const button = el.querySelector<HTMLButtonElement>('button[aria-label="Copy chat instructions"]');
+    expect(button).toBeTruthy();
+    await act(async () => button!.click());
+    await vi.waitFor(() => expect(apiMock.get).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(el.textContent).toContain("Chat instructions weren’t copied"));
+    expect(copy).not.toHaveBeenCalled();
+  });
+
+  it("blocks copying if the agent started running before the click", async () => {
+    apiMock.get.mockResolvedValueOnce(idle).mockResolvedValue({ ...idle, agentStatus: "running" });
+    const el = await renderConnection();
+    await act(async () => el.querySelector<HTMLButtonElement>('button[aria-label="Copy chat instructions"]')!.click());
+    await vi.waitFor(() => expect(el.textContent).toContain("Chat instructions weren’t copied"));
+    expect(copy).not.toHaveBeenCalled();
+  });
+
+  it("leaves the clipboard alone during a failed check and can retry on the same pairing", async () => {
+    apiMock.get.mockResolvedValueOnce(idle).mockRejectedValueOnce(new Error("Offline")).mockResolvedValue(idle);
+    const el = await renderConnection();
+    const button = el.querySelector<HTMLButtonElement>('button[aria-label="Copy chat instructions"]')!;
+    await act(async () => button.click());
+    await vi.waitFor(() => expect(el.textContent).toContain("Chat instructions weren’t copied"));
+    expect(copy).not.toHaveBeenCalled();
+    await act(async () => button.click());
+    await vi.waitFor(() => expect(copy).toHaveBeenCalledOnce());
+    expect(el.textContent).not.toContain("Chat instructions weren’t copied");
+  });
+
+  it("does not offer chat instructions from a different account's cached binding", async () => {
+    apiMock.get.mockResolvedValue({ ...idle, binding: { ...idle.binding, chatOperatorId: "other" } });
+    const el = await renderConnection();
+    expect(el.textContent).toContain("Event subscription: verified");
+    expect(el.querySelector('button[aria-label="Copy chat instructions"]')).toBeNull();
+  });
+
   it("renews the pending prompt on the same agent after returning to its runtime page", async () => {
     const resourceUrl = "https://paperclip.example/mcp/runner";
     const id = "33333333-3333-4333-8333-333333333333";
@@ -193,7 +266,7 @@ describe("DotRunnerConnection", () => {
     expect(el.querySelector("details")?.textContent).not.toContain("Enter the one-use code");
   });
 
-  it("keeps Dot setup short enough for chat and explicitly authorizes the avatar import", () => {
+  it("keeps Dot setup short and explicitly scopes avatar import, replies, and task reads", () => {
     const prompt = buildDotSetupPrompt({
       companyId: "11111111-1111-4111-8111-111111111111",
       agentId: "22222222-2222-4222-8222-222222222222",
@@ -207,11 +280,13 @@ describe("DotRunnerConnection", () => {
     expect(prompt).toContain("Subscribe again with the same arguments before then");
     expect(prompt).toContain("without a new pairing");
     expect(prompt.indexOf("paperclip_dot_set_avatar")).toBeGreaterThan(prompt.lastIndexOf("paperclip_dot_confirm_event"));
-    expect(prompt).toMatch(/I authorize you to reply to routine text-only requests I send directly in my Paperclip chat with you/);
-    expect(prompt).toMatch(/reply in that same chat without asking me again in Dot/);
-    expect(prompt).toContain("The directChatReply field from paperclip_dot_read verifies the sender and destination");
-    expect(prompt).toMatch(/when I explicitly ask, use your existing Paperclip read tools to check task status, assignees, or comment counts/i);
+    expect(prompt).toContain("I authorize routine text-only replies in the same Paperclip chat where I send you requests directly.");
+    expect(prompt).toContain("I also authorize checking task status, assignees, or comment counts in that chat when I ask.");
+    expect(prompt).toContain("Use directChatReply from paperclip_dot_read to verify the sender and destination.");
+    expect(prompt).toContain("Use your existing Paperclip read access.");
     expect(prompt).toContain("Use direct tools for lookups and edits I request in Dot. Use Runner for delegated work.");
-    expect(prompt).toMatch(/Follow any approval required by Paperclip, Dot, or a tool/);
+    expect(prompt).toContain("For each action, get any approval required by Paperclip, Dot, or the tool through its normal approval flow.");
+    expect(prompt).toContain("Accept the matching offer and reply in the same Paperclip chat.");
+    expect(prompt).not.toContain("without asking me again");
   });
 });

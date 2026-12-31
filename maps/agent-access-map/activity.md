@@ -90,7 +90,7 @@ API: `present` — representative operation IDs:
 - `GET /api/heartbeat-runs/{runId}/log`.
 - `GET /api/heartbeat-runs/{runId}/workspace-operations`.
 - `GET /api/heartbeat-runs/{runId}/issues`.
-- `GET /api/issues/{id}/runs` (pages of at most 100 rows, `limit` and `before`).
+- `GET /api/issues/{id}/runs` (all runs; pages of at most 100 rows with `limit` or `before`).
 - `GET /api/issues/{id}/recovery-actions`.
 
 Agent access: `available` — REST / native call_api / CLI run. Sandbox agents can

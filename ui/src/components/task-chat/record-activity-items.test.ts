@@ -275,7 +275,7 @@ describe("record-activity-items", () => {
     expect(tableItems[0]?.presentation.variant).toBe("table");
     if (tableItems[0]?.presentation.variant === "table") {
       const parsed = new URL(tableItems[0].presentation.tableHref!, "https://example.test");
-      expect(parsed.pathname).toBe("/records/marketing/deliverables");
+      expect(parsed.pathname).toBe("/databases/marketing/deliverables");
       expect(parsed.searchParams.get("ids")).toBe(`${id1},${id2}`);
       expect(parsed.searchParams.get("filterOverride")).toBe("1");
     }
@@ -1092,7 +1092,7 @@ describe("record-activity-items", () => {
     expect(items[0]?.presentation.variant).toBe("table");
     if (items[0]?.presentation.variant === "table") {
       expect(items[0].presentation.tableHref).toBe(
-        `/records/marketing/deliverables?ids=${encodeURIComponent(activeId)}&filterOverride=1`,
+        `/databases/marketing/deliverables?ids=${encodeURIComponent(activeId)}&filterOverride=1`,
       );
     }
   });
@@ -1166,9 +1166,9 @@ describe("record-activity-items", () => {
       const delivGroup = items[0].presentation.groups.find((g) => g.id === DB_DELIVERABLES_ID);
       const campaignGroup = items[0].presentation.groups.find((g) => g.id === DB_CAMPAIGNS_ID);
       expect(delivGroup?.tableHref).toBe(
-        `/records/marketing/deliverables?ids=${encodeURIComponent(activeDelivId)}&filterOverride=1`,
+        `/databases/marketing/deliverables?ids=${encodeURIComponent(activeDelivId)}&filterOverride=1`,
       );
-      expect(campaignGroup?.tableHref).toBe("/records/marketing/campaigns");
+      expect(campaignGroup?.tableHref).toBe("/databases/marketing/campaigns");
     }
   });
 

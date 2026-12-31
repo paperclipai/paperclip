@@ -268,6 +268,7 @@
   --muted-foreground: oklch(0.556 0 0);
   --accent: oklch(0.97 0 0);
   --accent-foreground: oklch(0.205 0 0);
+  --inline-code-bg: color-mix(in oklab, var(--accent) 60%, transparent);
   --destructive: oklch(0.577 0.245 27.325);
   --destructive-foreground: oklch(0.985 0 0);
   --border: oklch(0.922 0 0);
@@ -499,6 +500,7 @@
   --motion-interaction-celebrate-check: 420ms;
   --motion-interaction-celebrate-burst: 580ms;
   --motion-interaction-celebrate-pulse: 540ms;
+  --motion-interaction-celebrate-settle: 320ms;
   --motion-interaction-celebrate-spark-distance-near: 0.875rem;
   --motion-interaction-celebrate-spark-distance-mid: 1.0625rem;
   --motion-interaction-celebrate-spark-distance-far: 1.125rem;
@@ -910,6 +912,7 @@
   --muted-foreground: oklch(0.708 0 0);
   --accent: oklch(0.269 0 0);
   --accent-foreground: oklch(0.985 0 0);
+  --inline-code-bg: #ffffff0f;
   --destructive: oklch(0.637 0.237 25.331); /* Gallery feedback round 1: user preferred master's original dark destructive red over the preset's softer 0.704 0.191 22.216. */
   --destructive-foreground: oklch(0.985 0 0);
   --border: oklch(1 0 0 / 10%);
@@ -1627,10 +1630,17 @@ html[data-fixed-task-viewport] #root {
   );
 }
 
-:where([data-ui-refresh]) .paperclip-app-shell[data-mobile="true"] [data-takeover-scroll-scrub="true"] [data-testid="task-chat-composer-takeover"] {
+:where([data-ui-refresh]) :is(.paperclip-app-shell, .mobile-task-side-panel)[data-mobile="true"] [data-takeover-scroll-scrub="true"] [data-testid="task-chat-composer-takeover"] {
   max-height: min(
     var(--tc-mobile-interaction-card-max-h),
     max(calc(var(--spacing) * 36), calc(var(--tc-takeover-room, 100dvh) - var(--spacing) * 22))
+  );
+}
+
+:where([data-ui-refresh]) :is(.paperclip-app-shell, .mobile-task-side-panel)[data-mobile="true"][data-keyboard-open="true"] [data-takeover-scroll-scrub="true"] [data-testid="task-chat-composer-takeover"] {
+  max-height: min(
+    var(--tc-mobile-interaction-card-max-h),
+    var(--tc-takeover-room, var(--tc-mobile-interaction-card-max-h))
   );
 }
 
@@ -2165,6 +2175,19 @@ html[data-fixed-task-viewport] #root {
 .interaction-celebrate-icon-slot {
   isolation: isolate;
 }
+/* The green badge fades to the quiet receipt check; the check itself stays. */
+.interaction-success-badge {
+  transition: background-color var(--motion-interaction-celebrate-settle) var(--motion-ease-standard);
+}
+.interaction-success-check {
+  transition-property: color, width, height, stroke-width;
+  transition-duration: var(--motion-interaction-celebrate-settle);
+  transition-timing-function: var(--motion-ease-standard);
+}
+@media (prefers-reduced-motion: reduce) {
+  .interaction-success-badge,
+  .interaction-success-check { transition: none; }
+}
 .interaction-celebrate-badge {
   animation: interaction-celebrate-badge-pop var(--motion-interaction-celebrate-check) var(--motion-ease-spring-pop) both;
 }
@@ -2360,7 +2383,15 @@ html[data-fixed-task-viewport] #root {
 .tc-enter-marker { animation: tc-fade-in var(--motion-marker-enter) var(--motion-ease-out) both; }
 .tc-enter-tool { animation: tc-fade-rise var(--motion-tool-enter) var(--motion-ease-out-expo) both; }
 .tc-enter-status { animation: tc-status-in var(--motion-status-enter) var(--motion-ease-out-expo) both; }
-.mobile-task-side-panel { animation-duration: var(--motion-duration-fast); }
+.mobile-task-side-panel {
+  --tc-mobile-interaction-card-max-h: calc(var(--mobile-chat-viewport-height) * 0.5);
+  animation-duration: var(--motion-duration-fast);
+  height: var(--mobile-chat-viewport-height);
+  max-height: var(--mobile-chat-viewport-height);
+}
+.mobile-task-side-panel[data-keyboard-open="true"] {
+  padding-bottom: 0;
+}
 .tc-enter-cot-line { animation: tc-fade-rise var(--motion-duration-fast) var(--motion-ease-standard) both; }
 .tc-notice-chevron { transition-duration: var(--motion-duration-fast); }
 .tc-reveal-diff { animation: tc-fade-in var(--motion-diff-reveal) var(--motion-ease-standard) both; }
@@ -3465,6 +3496,152 @@ a.paperclip-mention-chip[data-mention-kind="skill"]::before {
   overflow-x: auto;
 }
 
+/* Zero-shift document editor parity with .paperclip-markdown (Viewing mode).
+   Scoped to .paperclip-document-editor so composers and comment inputs keep
+   their own sizing. */
+.paperclip-document-editor.paperclip-mdxeditor-scope,
+.paperclip-document-editor .paperclip-mdxeditor {
+  --baseLineHeight: 1.6;
+  font-family: inherit;
+  font-size: 0.9375rem;
+  line-height: 1.6;
+  color: var(--foreground);
+}
+
+.paperclip-document-editor .mdxeditor-root-contenteditable {
+  min-height: 0;
+  padding: 0;
+  line-height: 1.6;
+}
+
+.paperclip-document-editor [class*="_contentEditable_"] {
+  padding: 0 !important;
+}
+
+.paperclip-document-editor-content {
+  min-width: 0;
+  max-width: 100%;
+  padding: 0;
+  font-size: 0.9375rem;
+  line-height: 1.6;
+  color: var(--foreground);
+  overflow-wrap: break-word;
+}
+
+.paperclip-document-editor-content p {
+  margin-top: 0.7rem;
+  margin-bottom: 0.7rem;
+  line-height: 1.6;
+}
+
+.paperclip-document-editor-content p + p {
+  margin-top: 0.7rem;
+}
+
+.paperclip-document-editor-content h1,
+.paperclip-document-editor-content h2,
+.paperclip-document-editor-content h3,
+.paperclip-document-editor-content h4 {
+  margin-top: 1.75rem;
+  margin-bottom: 0.45rem;
+  color: var(--foreground);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  line-height: 1.3;
+}
+
+.paperclip-document-editor-content h1 {
+  font-size: 1.5rem;
+}
+
+.paperclip-document-editor-content h2 {
+  font-size: 1.25rem;
+}
+
+.paperclip-document-editor-content h3 {
+  font-size: 1.05rem;
+}
+
+.paperclip-document-editor-content h4 {
+  font-size: 0.95rem;
+}
+
+.paperclip-document-editor-content ul,
+.paperclip-document-editor-content ol {
+  margin-top: 0.7rem;
+  margin-bottom: 0.7rem;
+}
+
+.paperclip-document-editor-content ul {
+  list-style-type: disc;
+  padding-left: 1.5rem;
+}
+
+.paperclip-document-editor-content ol {
+  list-style-type: decimal;
+  padding-left: 2.5rem;
+}
+
+.paperclip-document-editor-content li {
+  margin: 0.14rem 0;
+  padding-left: 0.2rem;
+  line-height: 1.6;
+}
+
+.paperclip-document-editor-content li > :where(p, ul, ol) {
+  margin-top: 0.3rem;
+  margin-bottom: 0.3rem;
+}
+
+.paperclip-document-editor-content li[class*="_nestedListItem_"],
+.paperclip-document-editor-content li:has(> ul:only-child),
+.paperclip-document-editor-content li:has(> ol:only-child) {
+  list-style-type: none;
+  margin: 0;
+  padding-left: 0;
+}
+
+.paperclip-document-editor-content blockquote {
+  margin-top: 0.7rem;
+  margin-bottom: 0.7rem;
+  margin-left: 0;
+  padding-left: 0.95rem;
+  border-left: 0.24rem solid color-mix(in oklab, var(--border) 84%, var(--muted-foreground) 16%);
+  color: var(--muted-foreground);
+  line-height: 1.6;
+}
+
+.paperclip-document-editor-content hr {
+  margin: 1.25rem 0;
+  border-color: var(--border);
+}
+
+.paperclip-document-editor-content :where(strong, b) {
+  color: var(--foreground);
+  font-weight: 600;
+}
+
+.paperclip-document-editor-content :not(pre) > code {
+  background-color: var(--inline-code-bg);
+  padding: 0.15em 0.35em;
+  border-radius: 3px;
+  font-weight: var(--font-weight-medium);
+}
+
+.paperclip-document-editor-content :not(pre) > code [class*="_code_"] {
+  background: none;
+  padding: 0;
+  font-size: inherit;
+}
+
+.paperclip-document-editor-content > :first-child {
+  margin-top: 0;
+}
+
+.paperclip-document-editor-content > :last-child {
+  margin-bottom: 0;
+}
+
 /* Dark theme for CodeMirror code blocks inside the MDXEditor.
    Overrides the default cm6-theme-basic-light that MDXEditor bundles. */
 .paperclip-mdxeditor .cm-editor {
@@ -3638,14 +3815,10 @@ a.paperclip-mention-chip[data-mention-kind="skill"]::before {
 
 /* Inline code background (not inside a code block) */
 .prose :not(pre) > code {
-  background-color: color-mix(in oklab, var(--accent) 60%, transparent);
+  background-color: var(--inline-code-bg);
   padding: 0.15em 0.35em;
   border-radius: 3px;
   font-weight: var(--font-weight-medium);
-}
-
-.dark .prose :not(pre) > code {
-  background-color: #ffffff0f;
 }
 
 .paperclip-markdown.paperclip-markdown-on-accent :not(pre) > code {
@@ -9121,10 +9294,36 @@ html[data-design-proposal] .agent-markdown-name-field [data-slot="input"],
   animation: pinned-agent-tile-settle var(--motion-duration-slow) var(--motion-ease-out-expo) var(--motion-duration-instant) both;
 }
 
-/* Opaque, so the hover-only Pin button in the same corner does not show through. */
 .sidebar-shortcut-hint {
   border-color: color-mix(in oklab, var(--foreground) 28%, var(--sidebar));
   background: color-mix(in oklab, var(--foreground) 14%, var(--sidebar));
+}
+
+@keyframes pinned-agent-picked-hop {
+  0%, 100% { transform: none; }
+  16% { transform: scale(1.07, 0.9); }
+  42% { transform: translateY(calc(var(--spacing) * -1.5)) scale(0.96, 1.06); }
+  66% { transform: scale(1.05, 0.94); }
+  82% { transform: translateY(calc(var(--spacing) * -0.5)); }
+}
+
+/* The same hop under a second name: a new name is what restarts it when the
+   same agent is picked again. */
+@keyframes pinned-agent-picked-hop-again {
+  0%, 100% { transform: none; }
+  16% { transform: scale(1.07, 0.9); }
+  42% { transform: translateY(calc(var(--spacing) * -1.5)) scale(0.96, 1.06); }
+  66% { transform: scale(1.05, 0.94); }
+  82% { transform: translateY(calc(var(--spacing) * -0.5)); }
+}
+
+.pinned-agent-picked-hop {
+  transform-origin: bottom;
+  animation: pinned-agent-picked-hop var(--motion-sidebar-agent-hop) var(--motion-ease-standard);
+}
+
+.pinned-agent-picked-hop-again {
+  animation-name: pinned-agent-picked-hop-again;
 }
 
 @keyframes pinned-agent-working-glow-pulse {
@@ -9138,7 +9337,8 @@ html[data-design-proposal] .agent-markdown-name-field [data-slot="input"],
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .pinned-agent-tile-settle {
+  .pinned-agent-tile-settle,
+  .pinned-agent-picked-hop {
     animation: none;
   }
 

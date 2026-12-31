@@ -198,7 +198,7 @@ describe("CommandPalette", () => {
       ["Routines", "/routines"],
       ["Routines Directory", "/routines/directory"],
       ["Artifacts", "/artifacts"],
-      ["Databases", "/records"],
+      ["Databases", "/databases"],
       ["Skills", "/skills"],
       ["Skill Sources", "/skills/sources"],
       ["My Skills", "/skills/studio"],
@@ -269,7 +269,7 @@ describe("CommandPalette", () => {
       ["Inbox", "/decisions"],
       ["My work", "/issues?view=mine"],
       ["Teams", "/company/settings/teams"],
-      ["Databases", "/records"],
+      ["Databases", "/databases"],
       ["Workspaces", "/workspaces"],
     ];
 

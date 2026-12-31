@@ -18,6 +18,7 @@ import {
 } from "@paperclipai/shared";
 import { ApiError } from "../../api/client";
 import { issuesApi } from "../../api/issues";
+import { enterKeyLabel } from "../../lib/keyboardShortcuts";
 import { queryKeys } from "../../lib/queryKeys";
 import { cn } from "../../lib/utils";
 import { PropertyRow } from "../issue-properties/primitives";
@@ -821,9 +822,9 @@ export function IssueUnifiedLabelsRow({
                       {filteredTags.length === 0 && filteredKvGroups.length === 0 ? (
                         <p className="px-2 py-2 text-xs text-muted-foreground">
                           {parsedInput.mode === "key_prefix"
-                            ? `Type a value after "${parsedInput.normalizedKey}=" and press Enter.`
+                            ? `Type a value after "${parsedInput.normalizedKey}=" and press ${enterKeyLabel()}.`
                             : query.trim()
-                              ? "Press Enter below to apply this label."
+                              ? `Press ${enterKeyLabel()} below to apply this label.`
                               : "Type a tag (e.g. urgent) or key=value (e.g. stage=verified)."}
                         </p>
                       ) : null}

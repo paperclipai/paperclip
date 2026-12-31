@@ -434,7 +434,7 @@ describe("activity routes", () => {
     expect(res.status).toBe(200);
     expect(mockIssueService.getByIdentifier).toHaveBeenCalledWith("PC1A2-475");
     expect(mockIssueService.getById).not.toHaveBeenCalled();
-    expect(mockActivityService.runsForIssue).toHaveBeenCalledWith("company-1", "issue-uuid-1", "user-1", { limit: 50, before: undefined }, undefined, { skipLivenessBackfill: false });
+    expect(mockActivityService.runsForIssue).toHaveBeenCalledWith("company-1", "issue-uuid-1", "user-1", { limit: undefined, before: undefined }, undefined, { skipLivenessBackfill: false });
     expect(res.body).toEqual([{ runId: "run-1", adapterType: "codex_local" }]);
   });
 

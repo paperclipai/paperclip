@@ -40,6 +40,7 @@ import {
   mapDatabaseRow,
   mapPermissionRow,
   mapViewRow,
+  resolveInitialRecordViewSettings,
   toAuthorizationActorForRecords,
   type DbOrTx,
   type RecordServiceActor,
@@ -526,6 +527,10 @@ export async function createDatabase(
         filters: [],
         sorts: [],
         visibleColumnIds: null,
+        settings: resolveInitialRecordViewSettings({
+          layout: "board",
+          columns: createdColumns,
+        }),
         position: 1,
         isDefault: false,
         createdAt: now,
