@@ -37,6 +37,17 @@ describe("Duet pickup", () => {
     vi.unstubAllGlobals();
   });
 
+  it("puts the selected pickup first on a tie without moving it ahead of ranked or running work", () => {
+    const older = { ...run, id: "previous" };
+    const queue = { agentId: run.agentId, agentName: "Leo", position: 1, queuedCount: 1, runningCount: 1, maxConcurrentRuns: 1 };
+    const ranked = { ...run, id: "ranked", execution: { ...run.execution, agentQueue: queue } };
+    const offered = { ...run, id: "offered", status: "running", execution: { ...run.execution, phase: "waiting_for_provider" as const } };
+    act(() => root.render(<DuetRunPickup activeRun={run} liveRuns={[older, run, ranked, offered]} />));
+    expect([...container.querySelectorAll('a[href*="/runs/"]')].map(link => link.getAttribute("href"))).toEqual([
+      "/agents/leo/runs/offered", "/agents/leo/runs/ranked", "/agents/leo/runs/queued-one", "/agents/leo/runs/previous",
+    ]);
+  });
+
   it("keeps the exact prompt selectable after clipboard failure and allows a retry", async () => {
     writeText.mockRejectedValueOnce(new Error("Denied"));
     await act(async () => button("Copy pickup prompt").click());
