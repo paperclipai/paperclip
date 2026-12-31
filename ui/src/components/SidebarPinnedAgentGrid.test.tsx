@@ -807,6 +807,8 @@ describe("SidebarPinnedAgentGrid", () => {
     });
 
     expect(container.querySelectorAll('[data-slot="pinned-agent-tile"]')).toHaveLength(PINNED_AGENT_GRID_PAGE_SIZE);
+    const gridSection = container.querySelector<HTMLElement>('[data-slot="pinned-agent-grid"]')!;
+    expect(gridSection.querySelector(".overflow-y-auto")).toBeNull();
     const showMore = container.querySelector<HTMLButtonElement>('[data-slot="pinned-agent-grid-show-more"]');
     expect(showMore).not.toBeNull();
     expect(showMore?.textContent).toContain(`${totalAgents - PINNED_AGENT_GRID_PAGE_SIZE} remaining`);
@@ -816,6 +818,7 @@ describe("SidebarPinnedAgentGrid", () => {
     });
 
     expect(container.querySelectorAll('[data-slot="pinned-agent-tile"]')).toHaveLength(PINNED_AGENT_GRID_PAGE_SIZE * 2);
+    expect(gridSection.querySelector(".overflow-y-auto")).not.toBeNull();
     expect(
       container.querySelector<HTMLButtonElement>('[data-slot="pinned-agent-grid-show-more"]')?.textContent,
     ).toContain(`${totalAgents - PINNED_AGENT_GRID_PAGE_SIZE * 2} remaining`);
@@ -1152,8 +1155,8 @@ describe("SidebarPinnedAgentGrid", () => {
     expect(shouldShowPinnedAgentGridAddTile(5, true, 2)).toBe(true);
     expect(shouldShowPinnedAgentGridAddTile(6, true, 2)).toBe(false);
     expect(shouldShowPinnedAgentGridAddTile(9, true, 2)).toBe(false);
-    expect(shouldShowPinnedAgentGridAddTile(10, true, 2, 9)).toBe(false);
-    expect(shouldShowPinnedAgentGridAddTile(8, true, 2, 8)).toBe(true);
+    expect(shouldShowPinnedAgentGridAddTile(10, false, 2)).toBe(false);
+    expect(shouldShowPinnedAgentGridAddTile(8, true, 2)).toBe(true);
     expect(shouldShowPinnedAgentGridAddTile(2, false, 2)).toBe(false);
     expect(shouldShowPinnedAgentGridAddTile(2, true, 0)).toBe(false);
 
@@ -1555,6 +1558,15 @@ describe("SidebarPinnedAgentGrid", () => {
         </MemoryRouter>,
       );
     });
+
+    // Initially capped at 9 visible tiles so unread overflow does not crowd desktop navigation.
+    expect(container.querySelectorAll('[data-slot="pinned-agent-tile"]')).toHaveLength(9);
+    const showMoreBtn = container.querySelector<HTMLButtonElement>('[data-slot="pinned-agent-grid-show-more"]');
+    expect(showMoreBtn?.textContent).toContain("1 remaining");
+    act(() => {
+      showMoreBtn!.click();
+    });
+    expect(container.querySelectorAll('[data-slot="pinned-agent-tile"]')).toHaveLength(10);
 
     // + Add is hidden at 9 pinned agents even though visible items = 10.
     expect(container.querySelector('[data-slot="pin-agent-tile"]:not([data-exiting="true"])')).toBeNull();

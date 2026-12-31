@@ -17,8 +17,26 @@ export const SIDEBAR_PIN_KEY_MAX_LENGTH = 512;
 export const SIDEBAR_PINS_MAX = 1000;
 export const SIDEBAR_PINNED_AGENTS_MAX = 9;
 
+const AGENT_CHAT_PIN_KEY_PATTERN = /^agent-chat:([^:]+):(.+)$/;
+
+export function parseAgentChatPinKey(key: string): { companyId: string; agentId: string } | null {
+  const match = AGENT_CHAT_PIN_KEY_PATTERN.exec(key);
+  if (!match) return null;
+  return { companyId: match[1]!, agentId: match[2]! };
+}
+
 export function isAgentChatPinKey(key: string): boolean {
-  return /^agent-chat:[^:]+:.+$/.test(key);
+  return parseAgentChatPinKey(key) !== null;
+}
+
+export function pruneStaleAgentChatPins(
+  pins: readonly string[],
+  activeAgentIds: ReadonlySet<string>,
+): string[] {
+  return pins.filter((pin) => {
+    const parsed = parseAgentChatPinKey(pin);
+    return !parsed || activeAgentIds.has(parsed.agentId);
+  });
 }
 
 export function countAgentChatPins(pins: readonly string[]): number {

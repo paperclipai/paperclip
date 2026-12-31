@@ -6,6 +6,7 @@ import {
   countAgentChatPins,
   isAgentChatPinKey,
   isSidebarPinKeyForCompany,
+  pruneStaleAgentChatPins,
   type SidebarPinnedNavigationPreference,
 } from "@paperclipai/shared";
 import { sidebarPreferencesApi } from "@/api/sidebarPreferences";
@@ -136,12 +137,22 @@ function pinsOf(preference: SidebarPinnedNavigationPreference | undefined): read
   return normalizePinList(preference.pins ?? DEFAULT_PINNED_NAVIGATION);
 }
 
+export interface UsePinnedNavigationOptions {
+  /** Active (non-terminated) agent IDs for this company; when provided, stale agent pins are pruned from counts and saves. */
+  activeAgentIds?: ReadonlySet<string> | null;
+}
+
 /**
  * The person's ordered sidebar pins in one company. The server keeps them, so
  * every client (browser, mobile, desktop) shows the same pins. Stores route
  * names and record keys, never work data.
  */
-export function usePinnedNavigation(companyId: string | null | undefined, userId: string | null | undefined) {
+export function usePinnedNavigation(
+  companyId: string | null | undefined,
+  userId: string | null | undefined,
+  options?: UsePinnedNavigationOptions,
+) {
+  const activeAgentIds = options?.activeAgentIds ?? null;
   const queryClient = useQueryClient();
   const enabled = Boolean(companyId && userId);
   const queryKey = useMemo(
@@ -172,7 +183,11 @@ export function usePinnedNavigation(companyId: string | null | undefined, userId
     },
   });
 
-  const pins = enabled ? pinsOf(query.data) : NO_PINS;
+  const rawPins = enabled ? pinsOf(query.data) : NO_PINS;
+  const pins = useMemo(
+    () => (activeAgentIds ? pruneStaleAgentChatPins(rawPins, activeAgentIds) : rawPins),
+    [rawPins, activeAgentIds],
+  );
   const keys = useMemo(() => new Set(pins), [pins]);
   const canPin = enabled && query.data !== undefined;
   const pinnedAgentCount = useMemo(() => countAgentChatPins(pins), [pins]);
@@ -191,8 +206,10 @@ export function usePinnedNavigation(companyId: string | null | undefined, userId
   // Read the cache, not the render's pins, so quick changes build on each other.
   const current = useCallback(() => {
     const cached = queryClient.getQueryData<SidebarPinnedNavigationPreference>(queryKey);
-    return cached ? [...pinsOf(cached)] : null;
-  }, [queryClient, queryKey]);
+    if (!cached) return null;
+    const list = [...pinsOf(cached)];
+    return activeAgentIds ? pruneStaleAgentChatPins(list, activeAgentIds) : list;
+  }, [activeAgentIds, queryClient, queryKey]);
 
   const toggle = useCallback((to: string) => {
     if (!enabled) return;

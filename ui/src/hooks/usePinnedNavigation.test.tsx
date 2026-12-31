@@ -24,11 +24,11 @@ async function flush() {
   for (let i = 0; i < 5; i += 1) await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
 }
 
-function mount(client: QueryClient) {
+function mount(client: QueryClient, options?: { activeAgentIds?: ReadonlySet<string> | null }) {
   const host = document.createElement("div"); document.body.append(host);
   const root = createRoot(host);
   const ref: { current: ReturnType<typeof usePinnedNavigation> | null } = { current: null };
-  function Harness() { ref.current = usePinnedNavigation(COMPANY, USER); return null; }
+  function Harness() { ref.current = usePinnedNavigation(COMPANY, USER, options); return null; }
   return {
     ref,
     render: () => act(async () => root.render(<QueryClientProvider client={client}><Harness /></QueryClientProvider>)),
@@ -378,6 +378,45 @@ describe("usePinnedNavigation", () => {
       expect(api.updatePinnedNavigation).toHaveBeenCalledWith(COMPANY, {
         pins: ["/apps", ...elevenAgents.slice(0, 9), "/skills"],
       });
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("ignores and prunes deleted or terminated agent pins when counting and saving against the 9-agent limit", async () => {
+    const activeEight = Array.from({ length: 8 }, (_, i) => `agent-chat:${COMPANY}:agent-${i}`);
+    const deletedPin = `agent-chat:${COMPANY}:deleted-agent`;
+    const replacementPin = `agent-chat:${COMPANY}:agent-replacement`;
+    let serverPins = [...activeEight, deletedPin, "/apps"];
+    api.getPinnedNavigation.mockImplementation(async () => ({
+      pins: serverPins,
+      updatedAt: new Date(1_000),
+    }));
+    api.updatePinnedNavigation.mockImplementation(async (_companyId, body) => {
+      serverPins = body.pins;
+      return { pins: body.pins, updatedAt: new Date(2_000) };
+    });
+
+    const activeAgentIds = new Set([
+      ...Array.from({ length: 8 }, (_, i) => `agent-${i}`),
+      "agent-replacement",
+    ]);
+    const view = mount(client, { activeAgentIds });
+    try {
+      await view.render();
+      await flush();
+
+      expect(view.ref.current!.pinnedAgentCount).toBe(8);
+      expect(view.ref.current!.canPinAgent).toBe(true);
+      expect(view.ref.current!.pins).toEqual([...activeEight, "/apps"]);
+
+      await act(async () => view.ref.current!.toggle(replacementPin));
+      await flush();
+      expect(api.updatePinnedNavigation).toHaveBeenCalledWith(COMPANY, {
+        pins: [...activeEight, "/apps", replacementPin],
+      });
+      expect(view.ref.current!.pinnedAgentCount).toBe(9);
+      expect(view.ref.current!.canPinAgent).toBe(false);
     } finally {
       await view.unmount();
     }

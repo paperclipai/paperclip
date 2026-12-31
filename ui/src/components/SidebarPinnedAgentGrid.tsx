@@ -31,6 +31,7 @@ import { Link, NavLink } from "@/lib/router";
 import { useSidebar } from "@/context/SidebarContext";
 import { useCoarsePointer } from "@/hooks/useCoarsePointer";
 import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
+import { useScrollbarWhileScrolling } from "./side-panel/use-scrollbar-while-scrolling";
 import { useTouchLongPress } from "@/hooks/useTouchLongPress";
 import { motionCssValue, motionEase, motionMilliseconds, motionNumber } from "@/lib/onboarding-motion-tokens";
 import {
@@ -57,7 +58,7 @@ import {
 import { Flyout, FlyoutContent, FlyoutTrigger } from "./ui/flyout";
 
 export const PIN_PICKER_PAGE_SIZE = 24;
-export const PINNED_AGENT_GRID_PAGE_SIZE = 24;
+export const PINNED_AGENT_GRID_PAGE_SIZE = SIDEBAR_PINNED_AGENTS_MAX;
 export const PINNED_AGENT_GRID_COLUMNS = 3;
 
 const POST_DRAG_CLICK_GUARD_MS = 100;
@@ -66,11 +67,7 @@ export function shouldShowPinnedAgentGridAddTile(
   visibleItemCount: number,
   canPin: boolean,
   availableAgentCount: number,
-  pinnedCount?: number,
 ): boolean {
-  if (pinnedCount !== undefined && pinnedCount >= SIDEBAR_PINNED_AGENTS_MAX) {
-    return false;
-  }
   return (
     canPin &&
     availableAgentCount > 0 &&
@@ -986,14 +983,14 @@ export function SidebarPinnedAgentGrid({
   const inertiaSnapshotRef = useRef<DragInertiaSnapshot>(createNeutralDragInertiaSnapshot());
   const overlayMotionRef = useRef<HTMLDivElement | null>(null);
 
+  const handleScroll = useScrollbarWhileScrolling();
   const visibleItems = useMemo(() => items.slice(0, visibleCount), [items, visibleCount]);
   const remainingItemCount = Math.max(0, items.length - visibleItems.length);
   const pinnedKeys = useMemo(
     () => items.filter((item) => item.isPinned).map((item) => item.key),
     [items],
   );
-  const pinnedCount = pinnedKeys.length;
-  const canPinAgent = canPin && (canPinMore ?? true) && pinnedCount < SIDEBAR_PINNED_AGENTS_MAX;
+  const canPinAgent = canPin && (canPinMore ?? pinnedKeys.length < SIDEBAR_PINNED_AGENTS_MAX);
   const handlePin = useCallback(
     (pinKey: string) => {
       if (!canPinAgent) return;
@@ -1169,9 +1166,9 @@ export function SidebarPinnedAgentGrid({
     visibleItems.length,
     canPinAgent,
     availableAgents.length,
-    pinnedCount,
   );
   const mountAddFlyout = showAddTile || isPickerOpen;
+  const isExpandedOverflow = visibleItems.length > SIDEBAR_PINNED_AGENTS_MAX;
 
   return (
     <section
@@ -1180,7 +1177,10 @@ export function SidebarPinnedAgentGrid({
       data-dragging={isAnyDragging ? "true" : undefined}
       className="group/agent-grid mx-2 mb-2 flex flex-col"
     >
-      <div>
+      <div
+        className={isExpandedOverflow ? "max-h-[40vh] overflow-y-auto scrollbar-while-scrolling" : undefined}
+        onScroll={isExpandedOverflow ? handleScroll : undefined}
+      >
         <DndContext
           sensors={sensors}
           collisionDetection={closestCenter}

@@ -7,6 +7,24 @@ export type PinControls = Pick<ReturnType<typeof usePinnedNavigation>, "keys" | 
   canPinAgent?: boolean;
 };
 
+export function getPinButtonState(
+  pins: Pick<PinControls, "keys" | "canPin" | "canPinAgent">,
+  pinKey: string,
+  label: string,
+  options?: { suffix?: boolean },
+) {
+  const pinned = pins.keys.has(pinKey);
+  const atAgentLimit = pins.canPin && !pinned && isAgentChatPinKey(pinKey) && pins.canPinAgent === false;
+  const action = `${pinned ? "Unpin" : "Pin"} ${label}`;
+  const disabled = !pins.canPin || atAgentLimit;
+  const title = atAgentLimit
+    ? `You can pin up to ${SIDEBAR_PINNED_AGENTS_MAX} agents`
+    : options?.suffix
+      ? `${action} ${pinned ? "from" : "to"} sidebar`
+      : action;
+  return { pinned, atAgentLimit, action, disabled, title };
+}
+
 interface NavigationPinButtonProps {
   pinKey: string;
   label: string;
@@ -15,25 +33,23 @@ interface NavigationPinButtonProps {
 }
 
 export function NavigationPinButton({ pinKey, label, pins, className }: NavigationPinButtonProps) {
-  const pinned = pins.keys.has(pinKey);
-  const atAgentLimit = !pinned && isAgentChatPinKey(pinKey) && pins.canPinAgent === false;
+  const { pinned, action, disabled, title } = getPinButtonState(pins, pinKey, label, { suffix: true });
   const Icon = pinned ? PinOff : Pin;
-  const action = `${pinned ? "Unpin" : "Pin"} ${label}`;
 
   return (
     <button
       type="button"
       aria-label={action}
-      title={atAgentLimit ? `You can pin up to ${SIDEBAR_PINNED_AGENTS_MAX} agents` : `${action} ${pinned ? "from" : "to"} sidebar`}
+      title={title}
       aria-pressed={pinned}
-      disabled={!pins.canPin || atAgentLimit}
+      disabled={disabled}
       onClick={(event) => {
         event.preventDefault();
         event.stopPropagation();
-        if (!atAgentLimit) pins.toggle(pinKey);
+        if (!disabled) pins.toggle(pinKey);
       }}
       className={cn(
-        "flex items-center justify-center rounded-md outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40 disabled:pointer-events-none",
+        "flex items-center justify-center rounded-md outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40",
         pinned ? "text-foreground" : "text-muted-foreground",
         className,
       )}

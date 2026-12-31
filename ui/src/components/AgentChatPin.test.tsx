@@ -114,4 +114,43 @@ describe("AgentChatPin and NavigationPinButton 9-agent pin limit", () => {
     });
     expect(toggle).toHaveBeenCalledWith("task:company-1:task-1");
   });
+
+  it("does not show the 9-agent limit tooltip while pins are still loading or disabled", () => {
+    const toggle = vi.fn();
+    const agent = { id: "agent-1", companyId: "company-1", name: "First Agent" };
+    const loadingPins = {
+      pins: [],
+      orderedKeys: [],
+      keys: new Set<string>(),
+      toggle,
+      reorder: vi.fn(),
+      canPin: false,
+      canPinAgent: false,
+      pinnedAgentCount: 0,
+      error: null,
+      retry: null,
+    };
+
+    root = createRoot(container);
+    act(() => {
+      root!.render(
+        <div>
+          <AgentChatPin agent={agent} pins={loadingPins} />
+          <NavigationPinButton
+            pinKey={agentChatPinKey("company-1", "agent-1")}
+            label="First Agent"
+            pins={loadingPins}
+            className=""
+          />
+        </div>,
+      );
+    });
+
+    const buttons = Array.from(container.querySelectorAll<HTMLButtonElement>('button[aria-label="Pin First Agent"]'));
+    expect(buttons).toHaveLength(2);
+    for (const button of buttons) {
+      expect(button.disabled).toBe(true);
+      expect(button.getAttribute("title")).not.toContain("You can pin up to 9 agents");
+    }
+  });
 });
