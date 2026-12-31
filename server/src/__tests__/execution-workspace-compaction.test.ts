@@ -307,6 +307,34 @@ describeEmbeddedPostgres("terminal workspace compaction", () => {
     await expectRegenerablePresent(seeded.worktreePath, false);
   }, 30_000);
 
+  it("archives a clean terminal worktree through the reaper when Git expiration is a dry run", async () => {
+    const seeded = await seedWorkspace({ populate: false, terminalAgoMs: 48 * HOUR_MS });
+    const svc = service({
+      workspaceCompactionDelayMs: null,
+      gitCacheExpirationEnabled: true,
+      gitCacheExpirationDryRun: true,
+    });
+
+    // A dry run changes no row, so the usual reaper rules still apply.
+    expect(await svc.sweepTerminalWorkspaces()).toMatchObject({ archived: 1 });
+    expect(await workspaceStatus(seeded.executionWorkspaceId)).toBe("archived");
+    expect(await exists(seeded.worktreePath)).toBe(false);
+  }, 30_000);
+
+  it("keeps a dirty terminal worktree when Git expiration declines it before changing the row", async () => {
+    const seeded = await seedWorkspace({ terminalAgoMs: 48 * HOUR_MS });
+    const svc = service({
+      workspaceCompactionDelayMs: null,
+      gitCacheExpirationEnabled: true,
+      gitCacheExpirationDryRun: false,
+    });
+
+    // The early decline falls through, and the reaper's local-data rule keeps it.
+    expect(await svc.sweepTerminalWorkspaces()).toMatchObject({ archived: 0, skippedUndelivered: 1 });
+    expect(await workspaceStatus(seeded.executionWorkspaceId)).toBe("active");
+    await expectWorkPreserved(seeded.worktreePath);
+  }, 30_000);
+
   it("leaves leftover trash for a later sweep when a sweep skips compaction", async () => {
     const seeded = await seedWorkspace({ populate: false });
     const trashEntry = path.join(path.dirname(seeded.worktreePath), WORKSPACE_COMPACTION_TRASH_DIR, "interrupted");

@@ -4976,15 +4976,26 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
             } : undefined,
           });
           const expirationDueAt = now().getTime() + 60 * 60 * 1000;
+          const archiveCheckAt = archiveDueAt > now().getTime() ? archiveDueAt : expirationDueAt;
           terminalWorkspaceDeadlines.set(workspace.id,
             compactionPending && compactedTerminalAt.get(workspace.id) !== latestTerminalAt
-              ? Math.min(expirationDueAt, compactionDueAt) : expirationDueAt);
-          if (expiration.candidate) result.eligible += 1;
+              ? Math.min(expirationDueAt, archiveCheckAt, compactionDueAt)
+              : Math.min(expirationDueAt, archiveCheckAt));
           if (expiration.expired) result.archived += 1;
           logger.info({ event: "execution_workspace.git_cache_expiration", executionWorkspaceId: workspace.id,
             companyId: workspace.companyId, dryRun: opts.gitCacheExpirationDryRun ?? false, ...expiration },
           "Git workspace cache expiration inspected");
-          continue;
+          // Only a claimed row stays away from the reaper. A dry run or an
+          // early decline changed no row, so fall through to the usual
+          // cooldown, delivery, and archive rules below. A live consumer, a
+          // busy lifecycle lock, or a changed row also stops here.
+          if (expiration.claimed || expiration.expired || isClosedExecutionWorkspaceStatus(workspace.status)
+            || expiration.skipReason === "live_or_unresolved_consumer"
+            || expiration.skipReason === "lifecycle_busy"
+            || expiration.skipReason === "workspace_changed") {
+            if (expiration.candidate) result.eligible += 1;
+            continue;
+          }
         }
         if (workspaceReaperCooldownMs > 0 && latestTerminalAt + workspaceReaperCooldownMs > now().getTime()) {
           result.skippedCooldown += 1;
