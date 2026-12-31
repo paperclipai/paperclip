@@ -261,9 +261,10 @@ it.each([TraceFlags.NONE, TraceFlags.SAMPLED])("correlates authorized assignment
   });
 });
 
-it("separates denied and concurrent Dot calls without attributing mailbox reads to a run", async () => {
+it("keeps concurrent Dot run attribution isolated from denied calls and capability checks", async () => {
   const exporter = setupTracing();
   const runId = "authorized-run";
+  const offeredRunId = "authorized-inbox-offer";
   const denial = Object.assign(new Error("private error details"), { status: 409 });
   const invoke = (tool: string, work: () => Promise<unknown>) => context.with(
     trace.setSpanContext(ROOT_CONTEXT, requestParent(TraceFlags.NONE)),
@@ -277,6 +278,10 @@ it("separates denied and concurrent Dot calls without attributing mailbox reads 
       return { outcome: "completed" };
     }),
     invoke("inbox", async () => {
+      recordAuthorizedAgentMcpRun(offeredRunId);
+      return { outcome: "completed" };
+    }),
+    invoke("capabilities", async () => {
       recordAuthorizedAgentMcpRun(runId);
       return { outcome: "completed" };
     }),
@@ -284,7 +289,8 @@ it("separates denied and concurrent Dot calls without attributing mailbox reads 
 
   const observed = (tool: string) => exporter.getFinishedSpans().find(span => span.attributes["paperclip.mcp.tool"] === tool);
   expect(observed("paperclip_dot_read")?.attributes["paperclip.task.run.run_id"]).toBe(hash(runId));
-  expect(observed("paperclip_dot_inbox")?.attributes["paperclip.task.run.run_id"]).toBeUndefined();
+  expect(observed("paperclip_dot_inbox")?.attributes["paperclip.task.run.run_id"]).toBe(hash(offeredRunId));
+  expect(observed("paperclip_dot_capabilities")?.attributes["paperclip.task.run.run_id"]).toBeUndefined();
   expect(observed("paperclip_dot_accept")).toMatchObject({
     attributes: { "paperclip.mcp.agent_hash": agentHash, "paperclip.mcp.outcome": "rejected" },
     events: [], status: { code: 2 },

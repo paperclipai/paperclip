@@ -411,7 +411,7 @@ function createBroker(db: Db) {
     return authorizeExternalBotBinding(queryDb, principal, { requireReady, allowPaused });
   }
 
-  async function authorizeAssignment(principal: McpPrincipal, assignmentId: string, allowSettled = false, queryDb: Db = db) {
+  async function authorizeAssignment(principal: McpPrincipal, assignmentId: string, allowSettled = false, queryDb: Db = db, recordRun = true) {
     const binding = await principalBinding(principal, true, false, queryDb);
     const [a] = await queryDb.select().from(assignments).where(and(eq(assignments.id, assignmentId), eq(assignments.companyId, binding.companyId),
       eq(assignments.bindingId, binding.id), eq(assignments.agentId, binding.agentId), eq(assignments.bindingGeneration, binding.generation)));
@@ -430,7 +430,7 @@ function createBroker(db: Db) {
         ));
         if (!run || !await duetCanReadRun(queryDb, binding, run)) throw fail("This task is no longer available.");
       }
-      recordAuthorizedAgentMcpRun(a.runId);
+      if (recordRun) recordAuthorizedAgentMcpRun(a.runId);
       return { binding, assignment: a };
     }
     const [snapshot] = await queryDb.select({
@@ -479,15 +479,16 @@ function createBroker(db: Db) {
     }
     if (reconnecting) throw new McpOAuthError("temporarily_unavailable",
       "Paperclip is reconnecting this assignment. Wait for the original operation before continuing.", 409, GROK_RUNNER_RECONNECTING);
-    recordAuthorizedAgentMcpRun(run.id);
+    if (recordRun) recordAuthorizedAgentMcpRun(run.id);
     return { binding, assignment: a, issue, run };
   }
 
   async function pendingDotOffer(principal: McpPrincipal, assignmentId: string, queryDb: Db) {
     try {
-      const { assignment } = await authorizeAssignment(principal, assignmentId, false, queryDb);
+      const { assignment } = await authorizeAssignment(principal, assignmentId, false, queryDb, false);
       const now = new Date();
       if (assignment.status !== "offered" || assignment.acceptBy <= now || assignment.expiresAt <= now) return {};
+      recordAuthorizedAgentMcpRun(assignment.runId);
       return { pendingOffer: {
         assignmentId, revision: assignment.revision, acceptByUnixMs: assignment.acceptBy.getTime(),
         nextAction: "Call paperclip_dot_read with this assignmentId. If still offered, call paperclip_dot_accept before acceptByUnixMs. Reuse the same UUID requestId on retry.",
