@@ -11,6 +11,7 @@ import {
   parseNativeExecutionInput,
   type NativeRuntimeContextSnapshot,
 } from "../../vendor/paperclip-runner/index.js";
+import { isGrokRunnerReconnecting } from "../../services/public-mcp/contracts.js";
 import { McpOAuthError } from "../../services/public-mcp/oauth.js";
 import { DIRECT_CHAT_TOOLS, directChatReplyReportSchema, splitDirectChatTools } from "./direct-chat-reply.js";
 
@@ -226,6 +227,23 @@ async function readCurrentOffer(
   } catch (error) {
     if (error instanceof McpOAuthError && error.code === "access_denied" && error.status === 409) return null;
     throw error;
+  }
+}
+
+export async function acknowledgeGrokWake(
+  acknowledge: () => Promise<{ receipt: GrokWakeReceipt; compactOfferCandidate: boolean }>,
+  includeAssignment: boolean | undefined,
+  readAssignment: (id: string) => Promise<GrokAssignment>,
+) {
+  try {
+    const { receipt, compactOfferCandidate } = await acknowledge();
+    return await maybeIncludeGrokWakeOffer(receipt, includeAssignment ?? (compactOfferCandidate ? "compact" : false), readAssignment);
+  } catch (error) {
+    if (!(error instanceof McpOAuthError) || !isGrokRunnerReconnecting(error)) throw error;
+    throw new McpOAuthError(error.code,
+      "Paperclip is reconnecting. Wait 5 seconds, then retry paperclip_grok_ack_wake with the same arguments. " +
+      "Retry at most twice for this wake. While waiting, do not start work or check the inbox. Stop if offerAvailable is false.",
+      error.status, error.reason);
   }
 }
 

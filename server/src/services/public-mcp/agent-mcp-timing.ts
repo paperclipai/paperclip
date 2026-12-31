@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { isSpanContextValid, ROOT_CONTEXT, SpanStatusCode, trace, TraceFlags, type Span } from "@opentelemetry/api";
-import { McpCapabilityError } from "./contracts.js";
+import { isGrokRunnerReconnecting, McpCapabilityError } from "./contracts.js";
 
 type Phase = "authenticate" | "resolve" | "call";
 type GrokPhase = "connection" | "admission" | "contact" | "dispatch" | "recheck"
@@ -92,7 +92,7 @@ export function withAgentMcpSpan<T>(phase: Phase, work: () => Promise<T>, agentI
     ...(agentId ? { "paperclip.mcp.agent_hash": hashMcpTraceId(agentId) } : {}),
     ...(toolName ? { "paperclip.mcp.tool": toolName } : {}),
   };
-  let outcome: DotOutcome | undefined;
+  let outcome: DotOutcome | "reconnecting" | undefined;
   let failed = false;
   const finish = (span: Span, endTime?: number) => {
     addGrokPhaseAttributes(span, grokDurations);
@@ -115,6 +115,9 @@ export function withAgentMcpSpan<T>(phase: Phase, work: () => Promise<T>, agentI
     } catch (error) {
       failed = true;
       if (observeDot) outcome = thrownOutcome(error);
+      if (authenticatedCall && toolName === "paperclip_grok_ack_wake") {
+        outcome = isGrokRunnerReconnecting(record(error)) ? "reconnecting" : thrownOutcome(error);
+      }
       throw error;
     } finally {
       if (span) finish(span);

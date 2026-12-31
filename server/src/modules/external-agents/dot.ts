@@ -4,7 +4,7 @@ import { withExternalAdmissionGuard, withExternalExecutionAdmission } from "./ad
 import { connectionActivity } from "./connection-activity.js";
 import { assignmentStopRequested, fenceTerminalDotAssignments } from "./dot-assignment-fencing.js";
 import { createNativeExternalBroker, GROK_CONNECTED_RECEIPT_WAIT_MS, type NativeOperationOptions } from "./native-broker.js";
-import type { ApiDispatch } from "../../services/public-mcp/contracts.js";
+import { GROK_RUNNER_RECONNECTING, type ApiDispatch } from "../../services/public-mcp/contracts.js";
 import { directTaskTools } from "./direct-task-tools.js";
 import { pendingDuetPickup, pickUpDuetRun } from "./duet-pickup.js";
 import { duetCanReadRun, duetRunFields, duetTaskCondition, readableDuetTaskIds } from "./duet-authority.js";
@@ -30,7 +30,7 @@ import {
   grokOperationRequestId,
   grokShortReplyArguments,
   maybeIncludeGrokIntakeOffer,
-  maybeIncludeGrokWakeOffer,
+  acknowledgeGrokWake,
   reconstructGrokShortReply,
 } from "./grok-wake-offer.js";
 import { authorizeExternalBotBinding, authorizeExternalBotOperator, externalBotEnabled, grokGrantAccessIsCurrent, requireGrokRefreshScope } from "../../services/external-bot-authority.js";
@@ -281,7 +281,6 @@ const GROK_FEEDBACK_REQUIRED =
 const GROK_INLINE_FEEDBACK_REQUIRED =
   "Revise your reply to incorporate these comments. Retry this same call with the same IDs and echo feedbackReceipt in arguments. Skip history and operation status for this feedback response.";
 const GROK_INLINE_FEEDBACK_MAX_COMMENTS = 8;
-const GROK_RUNNER_RECONNECTING = "grok_runner_reconnecting";
 const RUNNER_RECONNECTING = "runner_reconnecting";
 
 class GrokLateCorrectionPending extends Error {}
@@ -1968,10 +1967,9 @@ export function createDotRunnerMcpTools(
       // The wake receipt verifies the binding and records contact atomically.
       if (name === "paperclip_grok_ack_wake") {
         const { includeAssignment, ...wake } = grokAck.parse(raw);
-        const { receipt, compactOfferCandidate } = await grokRoutineService(db).acknowledgeWithOfferHint(principal, wake);
-        return { outcome: "completed", result: await maybeIncludeGrokWakeOffer(
-          receipt,
-          includeAssignment ?? (compactOfferCandidate ? "compact" : false),
+        return { outcome: "completed", result: await acknowledgeGrokWake(
+          () => grokRoutineService(db).acknowledgeWithOfferHint(principal, wake),
+          includeAssignment,
           (assignmentId) => timeGrokPhase("offer", () => broker.read(principal, assignmentId, { compactChatOffer: true })),
         ) };
       }
