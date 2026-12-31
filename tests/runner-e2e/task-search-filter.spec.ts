@@ -140,3 +140,13 @@ test("task search opens the visible filter after the toolbar replaces its trigge
   const filters = await openFilters(page);
   await expect(filters.getByRole("button", { name: "Clear" })).toBeVisible();
 });
+
+test("task search retries when the filter stays disabled past one click timeout", async ({ page }) => {
+  await page.setContent(`
+    <button disabled title="Filter" onclick="document.querySelector('dialog').showModal()"></button>
+    <dialog aria-label="Filters"><button>Clear</button></dialog>
+    <script>setTimeout(() => document.querySelector("button").disabled = false, 3500)</script>
+  `);
+  const filters = await openFilters(page);
+  await expect(filters.getByRole("button", { name: "Clear" })).toBeVisible();
+});

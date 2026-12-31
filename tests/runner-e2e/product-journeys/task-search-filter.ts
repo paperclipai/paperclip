@@ -1,4 +1,4 @@
-import { expect, type Locator, type Page } from "@playwright/test";
+import { errors, expect, type Locator, type Page } from "@playwright/test";
 import { taskSearchEvidencePasses, type SearchTask } from "./task-search-evidence.js";
 import { JourneyError, type JourneyContext, type JourneyEvidence, type TargetSession } from "./types.js";
 
@@ -35,10 +35,13 @@ export async function openFilters(page: Page) {
   const trigger = page.getByRole("button", { name: /^(Filter|Filters: \d+)$/ })
     .or(page.getByTitle(/^(Filter|Filters: \d+)$/)).filter({ visible: true });
   const filters = page.getByRole("dialog", { name: "Filters", exact: true });
-  // A view change can replace the toolbar during the click. Recheck before
-  // clicking again so a late dialog is never deliberately toggled closed.
   await expect.poll(async () => {
-    if (!(await filters.isVisible())) await trigger.click({ timeout: 3000 });
+    if (await filters.isVisible()) return true;
+    try {
+      await trigger.click({ timeout: 3000 });
+    } catch (error) {
+      if (!(error instanceof errors.TimeoutError)) throw error;
+    }
     return filters.isVisible();
   }, { intervals: [500, 1000], timeout: 30_000 }).toEqual(true);
   return filters;
