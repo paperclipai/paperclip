@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { Check, Grid3x3, Layers, LayoutGrid, List, type LucideIcon } from "lucide-react";
 import type { ArtifactGroupBy, ArtifactKindFilter } from "@/api/artifacts";
 import { FilterGroup, FilterRow, ToolbarFilterPopover } from "@/components/CollectionFilterOptions";
@@ -55,6 +55,8 @@ export function ArtifactLayoutToggle({ layout, onLayoutChange }: { layout: Artif
   );
 }
 
+export const ARTIFACTS_FILTER_INITIAL_VISIBLE_COUNT = 25;
+
 export interface ArtifactsFilterOption {
   id: string;
   name: string;
@@ -67,7 +69,12 @@ export interface ArtifactsFilterConfig {
   onAgentIdChange: (value: string | undefined) => void;
   projects: ArtifactsFilterOption[];
   agents: ArtifactsFilterOption[];
-  loadingOptions?: boolean;
+  loadingProjects?: boolean;
+  loadingAgents?: boolean;
+  projectsError?: Error | null;
+  agentsError?: Error | null;
+  onRetryProjects?: () => void;
+  onRetryAgents?: () => void;
   onClear: () => void;
   onOpenChange?: (open: boolean) => void;
 }
@@ -85,6 +92,29 @@ export interface ArtifactsToolbarProps {
   filterPopover?: ArtifactsFilterConfig;
 }
 
+function sliceFilterOptions(
+  options: ArtifactsFilterOption[],
+  selectedId: string | undefined,
+  query: string,
+  limit: number,
+): { items: ArtifactsFilterOption[]; remainingCount: number } {
+  const normalized = query.trim().toLowerCase();
+  const matched = normalized
+    ? options.filter((option) => option.name.toLowerCase().includes(normalized))
+    : options;
+  if (matched.length <= limit) {
+    return { items: matched, remainingCount: 0 };
+  }
+  const items = matched.slice(0, limit);
+  if (selectedId && !items.some((option) => option.id === selectedId)) {
+    const selected = matched.find((option) => option.id === selectedId);
+    if (selected) {
+      items[items.length - 1] = selected;
+    }
+  }
+  return { items, remainingCount: matched.length - items.length };
+}
+
 function ArtifactsFilterPopover({
   projectId,
   onProjectIdChange,
@@ -92,20 +122,50 @@ function ArtifactsFilterPopover({
   onAgentIdChange,
   projects,
   agents,
-  loadingOptions,
+  loadingProjects,
+  loadingAgents,
+  projectsError,
+  agentsError,
+  onRetryProjects,
+  onRetryAgents,
   onClear,
   onOpenChange,
 }: ArtifactsFilterConfig) {
   const [projectQuery, setProjectQuery] = useState("");
   const [agentQuery, setAgentQuery] = useState("");
+  const [projectLimit, setProjectLimit] = useState(ARTIFACTS_FILTER_INITIAL_VISIBLE_COUNT);
+  const [agentLimit, setAgentLimit] = useState(ARTIFACTS_FILTER_INITIAL_VISIBLE_COUNT);
   const activeCount = (projectId ? 1 : 0) + (agentId ? 1 : 0);
-  const visibleProjects = projects.filter((option) => option.name.toLowerCase().includes(projectQuery.toLowerCase()));
-  const visibleAgents = agents.filter((option) => option.name.toLowerCase().includes(agentQuery.toLowerCase()));
+
+  const visibleProjects = useMemo(
+    () => sliceFilterOptions(projects, projectId, projectQuery, projectLimit),
+    [projects, projectId, projectQuery, projectLimit],
+  );
+  const visibleAgents = useMemo(
+    () => sliceFilterOptions(agents, agentId, agentQuery, agentLimit),
+    [agents, agentId, agentQuery, agentLimit],
+  );
+
+  const handleProjectQueryChange = (value: string) => {
+    setProjectQuery(value);
+    setProjectLimit(ARTIFACTS_FILTER_INITIAL_VISIBLE_COUNT);
+  };
+  const handleAgentQueryChange = (value: string) => {
+    setAgentQuery(value);
+    setAgentLimit(ARTIFACTS_FILTER_INITIAL_VISIBLE_COUNT);
+  };
+  const handleClear = () => {
+    onClear();
+    setProjectQuery("");
+    setAgentQuery("");
+    setProjectLimit(ARTIFACTS_FILTER_INITIAL_VISIBLE_COUNT);
+    setAgentLimit(ARTIFACTS_FILTER_INITIAL_VISIBLE_COUNT);
+  };
 
   return (
     <ToolbarFilterPopover
       activeCount={activeCount}
-      onClear={onClear}
+      onClear={handleClear}
       onOpenChange={onOpenChange}
       label="Filter artifacts"
       contentLabel="Filter artifacts"
@@ -118,38 +178,90 @@ function ArtifactsFilterPopover({
           optionsKey="projects"
           searchLabel={projects.length > 6 ? "projects" : undefined}
           query={projectQuery}
-          onQueryChange={setProjectQuery}
+          onQueryChange={handleProjectQueryChange}
         >
-          {visibleProjects.map((project) => (
-            <FilterRow
-              key={project.id}
-              label={project.name}
-              checked={projectId === project.id}
-              onToggle={() => onProjectIdChange(projectId === project.id ? undefined : project.id)}
-            />
-          ))}
-          {!visibleProjects.length ? (
-            <p className="text-xs text-muted-foreground">{loadingOptions ? "Loading projects…" : "No projects"}</p>
-          ) : null}
+          {projectsError && projects.length === 0 ? (
+            <div role="alert" className="flex items-center justify-between gap-2 text-xs text-destructive">
+              <span>Failed to load projects.</span>
+              {onRetryProjects ? (
+                <Button type="button" variant="ghost" size="xs" onClick={onRetryProjects}>
+                  Retry
+                </Button>
+              ) : null}
+            </div>
+          ) : (
+            <>
+              {visibleProjects.items.map((project) => (
+                <FilterRow
+                  key={project.id}
+                  label={project.name}
+                  checked={projectId === project.id}
+                  onToggle={() => onProjectIdChange(projectId === project.id ? undefined : project.id)}
+                />
+              ))}
+              {visibleProjects.remainingCount > 0 ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  className="w-full justify-start text-xs text-muted-foreground"
+                  onClick={() => setProjectLimit((limit) => limit + ARTIFACTS_FILTER_INITIAL_VISIBLE_COUNT)}
+                >
+                  Show more ({visibleProjects.remainingCount} more)
+                </Button>
+              ) : null}
+              {!visibleProjects.items.length ? (
+                <p className="text-xs text-muted-foreground">
+                  {loadingProjects ? "Loading projects…" : projectQuery.trim() ? "No projects match." : "No projects"}
+                </p>
+              ) : null}
+            </>
+          )}
         </FilterGroup>
         <FilterGroup
           title="Agent"
           optionsKey="agents"
           searchLabel={agents.length > 6 ? "agents" : undefined}
           query={agentQuery}
-          onQueryChange={setAgentQuery}
+          onQueryChange={handleAgentQueryChange}
         >
-          {visibleAgents.map((agent) => (
-            <FilterRow
-              key={agent.id}
-              label={agent.name}
-              checked={agentId === agent.id}
-              onToggle={() => onAgentIdChange(agentId === agent.id ? undefined : agent.id)}
-            />
-          ))}
-          {!visibleAgents.length ? (
-            <p className="text-xs text-muted-foreground">{loadingOptions ? "Loading agents…" : "No agents"}</p>
-          ) : null}
+          {agentsError && agents.length === 0 ? (
+            <div role="alert" className="flex items-center justify-between gap-2 text-xs text-destructive">
+              <span>Failed to load agents.</span>
+              {onRetryAgents ? (
+                <Button type="button" variant="ghost" size="xs" onClick={onRetryAgents}>
+                  Retry
+                </Button>
+              ) : null}
+            </div>
+          ) : (
+            <>
+              {visibleAgents.items.map((agent) => (
+                <FilterRow
+                  key={agent.id}
+                  label={agent.name}
+                  checked={agentId === agent.id}
+                  onToggle={() => onAgentIdChange(agentId === agent.id ? undefined : agent.id)}
+                />
+              ))}
+              {visibleAgents.remainingCount > 0 ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  className="w-full justify-start text-xs text-muted-foreground"
+                  onClick={() => setAgentLimit((limit) => limit + ARTIFACTS_FILTER_INITIAL_VISIBLE_COUNT)}
+                >
+                  Show more ({visibleAgents.remainingCount} more)
+                </Button>
+              ) : null}
+              {!visibleAgents.items.length ? (
+                <p className="text-xs text-muted-foreground">
+                  {loadingAgents ? "Loading agents…" : agentQuery.trim() ? "No agents match." : "No agents"}
+                </p>
+              ) : null}
+            </>
+          )}
         </FilterGroup>
       </div>
     </ToolbarFilterPopover>

@@ -7,10 +7,10 @@ import {
   type ArtifactGroupBy,
   type ArtifactKindFilter,
 } from "../api/artifacts";
-import { projectsApi } from "../api/projects";
 import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { companyAgentsQuery } from "@/lib/company-agents-query";
+import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { queryKeys } from "../lib/queryKeys";
 import { EMPTY_GRAPHIC_KIND, sourceLabel } from "@/components/artifacts/v1/kinds";
 import { ArtifactEmptyGraphic } from "@/components/artifacts/v1/ArtifactEmptyGraphic";
@@ -237,10 +237,7 @@ export function Artifacts() {
 
   const shouldLoadFilterOptions = Boolean(selectedCompanyId) && (filterOpen || Boolean(projectId) || Boolean(agentId));
   const projectsQuery = useQuery({
-    queryKey: queryKeys.projects.list(selectedCompanyId!),
-    queryFn: () => projectsApi.list(selectedCompanyId!),
-    staleTime: 60_000,
-    refetchOnWindowFocus: false,
+    ...companyProjectsQuery(selectedCompanyId!, { includeArchived: true }),
     enabled: shouldLoadFilterOptions,
   });
   const agentsQuery = useQuery({
@@ -249,10 +246,11 @@ export function Artifacts() {
   });
   const projectFilterOptions = useMemo(
     () =>
-      [...(projectsQuery.data ?? [])]
+      (projectsQuery.data ?? [])
+        .filter((project) => !project.archivedAt || project.id === projectId)
         .sort((a, b) => a.name.localeCompare(b.name))
         .map((project) => ({ id: project.id, name: project.name })),
-    [projectsQuery.data],
+    [projectsQuery.data, projectId],
   );
   const agentFilterOptions = useMemo(
     () =>
@@ -380,7 +378,26 @@ export function Artifacts() {
           onAgentIdChange: selectAgentId,
           projects: projectFilterOptions,
           agents: agentFilterOptions,
-          loadingOptions: projectsQuery.isLoading || agentsQuery.isLoading,
+          loadingProjects: projectsQuery.isLoading,
+          loadingAgents: agentsQuery.isLoading,
+          projectsError:
+            !projectsQuery.data && projectsQuery.isError
+              ? projectsQuery.error instanceof Error
+                ? projectsQuery.error
+                : new Error("Failed to load projects")
+              : null,
+          agentsError:
+            !agentsQuery.data && agentsQuery.isError
+              ? agentsQuery.error instanceof Error
+                ? agentsQuery.error
+                : new Error("Failed to load agents")
+              : null,
+          onRetryProjects: () => {
+            void projectsQuery.refetch();
+          },
+          onRetryAgents: () => {
+            void agentsQuery.refetch();
+          },
           onClear: clearFilters,
           onOpenChange: setFilterOpen,
         }}

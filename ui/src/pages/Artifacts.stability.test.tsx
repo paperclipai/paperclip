@@ -5,8 +5,10 @@ import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { focusManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Project } from "@paperclipai/shared";
 import { api } from "@/api/client";
 import type { CompanyArtifact } from "@/api/artifacts";
+import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { ConnectivityProvider, createConnectivityStore, type ConnectivityStore } from "@/lib/connectivity";
 import { Artifacts } from "./Artifacts";
 
@@ -390,8 +392,11 @@ describe("Artifacts infinite query stability", () => {
   it("lazily loads filter options on popover open and filters artifacts by project and agent", async () => {
     v1Enabled = true;
     const getSpy = vi.spyOn(api, "get").mockImplementation((path: string) => {
-      if (path === "/companies/company-1/projects") {
-        return Promise.resolve([{ id: "proj-1", name: "Alpha Project" }]);
+      if (path === "/companies/company-1/projects?includeArchived=true") {
+        return Promise.resolve([
+          { id: "proj-1", name: "Alpha Project", archivedAt: null },
+          { id: "proj-archived", name: "Archived Project", archivedAt: "2026-01-01T00:00:00.000Z" },
+        ]);
       }
       if (path === "/companies/company-1/agents") {
         return Promise.resolve([
@@ -417,8 +422,9 @@ describe("Artifacts infinite query stability", () => {
     });
     await flushReact();
 
-    expect(getSpy.mock.calls.map((call) => call[0])).toContain("/companies/company-1/projects");
+    expect(getSpy.mock.calls.map((call) => call[0])).toContain("/companies/company-1/projects?includeArchived=true");
     expect(getSpy.mock.calls.map((call) => call[0])).toContain("/companies/company-1/agents");
+    expect(document.body.querySelector('button[role="checkbox"][aria-label="Archived Project"]')).toBeNull();
     expect(document.body.querySelector('button[role="checkbox"][aria-label="Retired"]')).toBeNull();
 
     const projectCheckbox = document.body.querySelector<HTMLButtonElement>('button[role="checkbox"][aria-label="Alpha Project"]');
@@ -454,5 +460,82 @@ describe("Artifacts infinite query stability", () => {
     await flushReact();
 
     expect(filterTrigger!.dataset.active).toBe("false");
+  });
+
+  it("reuses warm companyProjectsQuery cache without refetching when opening the filter popover", async () => {
+    v1Enabled = true;
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client.setQueryData(companyProjectsQuery("company-1", { includeArchived: true }).queryKey, [
+      { id: "proj-warm", name: "Warm Sidebar Project", archivedAt: null } as Project,
+    ]);
+
+    const getSpy = vi.spyOn(api, "get").mockImplementation((path: string) => {
+      if (path === "/companies/company-1/agents") {
+        return Promise.resolve([{ id: "agent-1", name: "Builder", status: "idle" }]);
+      }
+      return Promise.resolve({
+        artifacts: [sampleArtifact("warm-1")],
+        nextCursor: null,
+      });
+    });
+
+    await renderArtifacts(client);
+    const filterTrigger = container.querySelector<HTMLButtonElement>("[data-artifacts-filter]");
+    await act(async () => {
+      filterTrigger!.click();
+    });
+    await flushReact();
+
+    expect(getSpy.mock.calls.map((call) => call[0])).not.toContain("/companies/company-1/projects?includeArchived=true");
+    expect(getSpy.mock.calls.map((call) => call[0])).not.toContain("/companies/company-1/projects");
+    expect(
+      document.body.querySelector('button[role="checkbox"][aria-label="Warm Sidebar Project"]'),
+    ).not.toBeNull();
+  });
+
+  it("shows an error and retries when loading filter options fails", async () => {
+    v1Enabled = true;
+    let projectAttempts = 0;
+    vi.spyOn(api, "get").mockImplementation((path: string) => {
+      if (path === "/companies/company-1/projects?includeArchived=true") {
+        projectAttempts += 1;
+        if (projectAttempts === 1) {
+          return Promise.reject(new Error("Project service unavailable"));
+        }
+        return Promise.resolve([{ id: "proj-1", name: "Recovered Project", archivedAt: null }]);
+      }
+      if (path === "/companies/company-1/agents") {
+        return Promise.resolve([{ id: "agent-1", name: "Builder", status: "idle" }]);
+      }
+      return Promise.resolve({
+        artifacts: [sampleArtifact("err-1")],
+        nextCursor: null,
+      });
+    });
+
+    await renderArtifacts();
+    const filterTrigger = container.querySelector<HTMLButtonElement>("[data-artifacts-filter]");
+    await act(async () => {
+      filterTrigger!.click();
+    });
+    await flushReact();
+
+    const projectsOptions = document.body.querySelector('[data-filter-options="projects"]')!;
+    expect(projectsOptions.textContent).toContain("Failed to load projects.");
+    expect(projectsOptions.textContent).not.toContain("No projects");
+
+    const retryButton = Array.from(projectsOptions.querySelectorAll<HTMLButtonElement>("button")).find(
+      (button) => button.textContent?.trim() === "Retry",
+    );
+    expect(retryButton).toBeTruthy();
+
+    await act(async () => {
+      retryButton!.click();
+    });
+    await flushReact();
+
+    expect(
+      document.body.querySelector('button[role="checkbox"][aria-label="Recovered Project"]'),
+    ).not.toBeNull();
   });
 });
