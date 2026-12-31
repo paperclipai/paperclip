@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { verifiedIdleGrokRoutine } from "./grok-bot/eligibility.js";
 import { and, eq, isNull, ne, or, sql } from "drizzle-orm";
 import {
   agents, authUsers, companies, companyMemberships, dotAgentBindings, heartbeatRuns, instanceUserRoles, mcpOauthGrants,
@@ -163,17 +165,18 @@ export async function readIdleGrokBindings(db: Pick<Db, "select">, checkBudget: 
     .innerJoin(grokBotRoutines, and(eq(grokBotRoutines.bindingId, dotAgentBindings.id),
       eq(grokBotRoutines.companyId, companies.id), eq(grokBotRoutines.agentId, agents.id),
       eq(grokBotRoutines.bindingGeneration, dotAgentBindings.generation), eq(grokBotRoutines.verifiedGrantId, mcpOauthGrants.id),
-      isNull(grokBotRoutines.recoveryRequiredAt), isNull(grokBotRoutines.recoveryReason)))
+      isNull(grokBotRoutines.recoveryRequiredAt), isNull(grokBotRoutines.recoveryReason), verifiedIdleGrokRoutine()))
     .where(and(eq(dotAgentBindings.providerKind, "grok_bot"), eq(dotAgentBindings.status, "ready"),
       isNull(dotAgentBindings.revokedAt), isNull(dotAgentBindings.pairingCodeHash), isNull(dotAgentBindings.challengeHash)))
     .orderBy(dotAgentBindings.id).limit(1001);
   if (rows.length > 1000) throw new Error("Too many Grok bindings for wake inspection");
-  const ready = new Map<string, typeof rows[number]>();
+  const ready = new Map<string, { grantId: string; bindingId: string; generation: string }>();
   for (const row of rows) {
     checkBudget();
     if (row.externalBindingId === row.bindingId && row.membership.membershipRole !== "viewer" && row.generation > 0 && row.revision > 0
       && row.verifiedAt && row.readyAt && row.lastContactAt && (await operatorPermissionDecision(db as Db, row)).allowed) {
-      ready.set(row.grantId, row);
+      ready.set(row.grantId, { grantId: row.grantId, bindingId: row.bindingId,
+        generation: createHash("sha256").update(JSON.stringify(row)).digest("hex") });
     }
   }
   return ready;

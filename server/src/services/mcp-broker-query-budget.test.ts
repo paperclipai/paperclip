@@ -15,7 +15,6 @@ import {
   grokBotRoutines,
   dotRunnerAssignments,
   dotRunnerOperations,
-  dotMailboxItems,
   heartbeatRuns,
   principalPermissionGrants,
   createDb,
@@ -30,6 +29,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
+import { seedSettledGrokChat } from "../__tests__/helpers/settled-grok-chat.js";
 import { meterDatabaseStatements } from "../__tests__/helpers/database-statement-meter.js";
 import {
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
@@ -590,7 +590,7 @@ describeDb("MCP broker O(1) query budget and held-worker idle sleep proof (Postg
     const adapterConfig = { provider: "grok_bot", externalBindingId: bindingId };
     await db.update(agents).set({ lifecycleState: "ready", adapterConfig });
     const scopes = ["paperclip:agent", "offline_access"];
-    await db.update(mcpOauthGrants).set({ scopes });
+    await db.update(mcpOauthGrants).set({ scopes }).where(eq(mcpOauthGrants.id, grantId));
     const access = `token-${grantId}`, refresh = `refresh-${grantId}`;
     await db.insert(mcpOauthTokens).values({ grantId, kind: "refresh", expiresAt: null,
       tokenHash: createHash("sha256").update(refresh).digest("hex"), revocationRevision: 0 });
@@ -610,6 +610,7 @@ describeDb("MCP broker O(1) query budget and held-worker idle sleep proof (Postg
       if (reason) expect(result.diagnostics?.checks).toContainEqual({ reason, state: "present" });
       expect(result.backgroundWork).toBe("present");
       expect(result.mcpWakeAdmission).toBeUndefined();
+      return result;
     };
     const quiet = async () => {
       const result = await inspect();
@@ -649,6 +650,10 @@ describeDb("MCP broker O(1) query budget and held-worker idle sleep proof (Postg
       const operators = await measure(() => readIdleGrokBindings(db, () => {}));
       expect([...operators.result.keys()]).toEqual([grantId]);
       expect([operators.statementCount, operators.waits]).toEqual([1, 1]);
+      await db.update(companySecretVersions).set({ revokedAt: dt });
+      expect((await readIdleGrokBindings(db, () => {})).size).toBe(0);
+      await held("grok_bot_routines");
+      await db.update(companySecretVersions).set({ revokedAt: null });
       const ready = await quiet();
       const claim = (token: string, tokenKind: "access" | "refresh", client = clientId) =>
         authorizeMcpWakeAdmission(ready.mcpWakeAdmission!, { stackId: STACK_ID, profile: "dot-mcp", now, token, tokenKind, clientId: client });
@@ -677,23 +682,7 @@ describeDb("MCP broker O(1) query budget and held-worker idle sleep proof (Postg
       await db.update(mcpOauthGrants).set({ revocationRevision: 0 });
       await held("mcp_oauth_grants");
       await db.update(mcpOauthTokens).set({ revocationRevision: 0 });
-      const runId = randomUUID(), assignmentId = randomUUID();
-      const history = { companyId, bindingId, bindingGeneration: 1, assignmentId };
-      await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, driverKind: "grok_bot_mcp",
-        status: "succeeded", finishedAt: dt, resultJson: { summary: "Synthetic chat reply" } });
-      await db.insert(dotRunnerAssignments).values({
-        id: assignmentId, companyId, bindingId, bindingGeneration: 1, runId, agentId, normalizedSessionId: "chat",
-        turnId: "answer", controllerGeneration: 1, catalogDigest: "d".repeat(64), status: "settled",
-        projection: {}, acceptBy: dt, expiresAt: dt, acceptedAt: dt, settledAt: dt,
-      });
-      const operations = ["accept", "tool", "finish"].map(action => ({ companyId, assignmentId,
-        requestId: randomUUID(), digest: "e".repeat(64), sourceEventId: randomUUID(), command: { action },
-        status: "completed" as const, outcome: { status: action === "accept" ? "accepted" : "completed" } }));
-      await db.insert(dotRunnerOperations).values(operations);
-      await db.insert(dotMailboxItems).values([
-        { ...history, sourceEventId: "chat", kind: "assignment", references: {} },
-        { ...history, sourceEventId: "receipt", kind: "operation_result", references: {} },
-      ]);
+      const { runId, assignmentId, operations } = await seedSettledGrokChat(db, companyId, agentId, bindingId, dt);
       await db.insert(grokBotDispatches).values({ ...dispatch, assignmentId, sourceEventId: "chat", kind: "mailbox_updated" });
       await quiet();
       const mailbox = eq(grokBotDispatches.assignmentId, assignmentId);
@@ -705,7 +694,10 @@ describeDb("MCP broker O(1) query budget and held-worker idle sleep proof (Postg
       for (const op of [operations[0]!, operations[2]!]) {
         const match = eq(dotRunnerOperations.requestId, op.requestId);
         await db.update(dotRunnerOperations).set({ sourceEventId: null }).where(match);
-        await held("dot_runner_assignments");
+        const checks = (await held()).diagnostics?.checks;
+        for (const reason of ["dot_runner_assignments", "dot_runner_operations", "dot_mailbox_items"]) {
+          expect(checks).toContainEqual({ reason, state: "present" });
+        }
         await db.update(dotRunnerOperations).set({ sourceEventId: op.sourceEventId }).where(match);
       }
       await db.update(dotRunnerOperations).set({ status: "unknown" }).where(eq(dotRunnerOperations.requestId, operations[1]!.requestId));
@@ -717,7 +709,9 @@ describeDb("MCP broker O(1) query budget and held-worker idle sleep proof (Postg
       await db.update(heartbeatRuns).set({ costAccountingPending: true });
       await held("dot_runner_assignments");
       await db.update(heartbeatRuns).set({ costAccountingPending: false });
-      const resultJson = { workspaceRestoreRecovery: { schema: "paperclip.workspace-restore-recovery.v1" } };
+      const resultJson = { workspaceRestoreFailure: "restore_failed", workspaceRestoreRecovery: {
+        schema: "paperclip.workspace-restore-recovery.v1", runId, leaseIds: [],
+      } };
       await db.update(heartbeatRuns).set({ resultJson });
       await held("grok_bot_routines");
       await db.update(heartbeatRuns).set({ resultJson: null });
@@ -742,8 +736,20 @@ describeDb("MCP broker O(1) query budget and held-worker idle sleep proof (Postg
       await quiet();
       await db.update(mcpOauthTokens).set({ expiresAt: dt }).where(eq(mcpOauthTokens.kind, "access"));
       expect((await quiet()).mcpWakeAdmission!.lanes.map(lane => lane.tokenKind)).toEqual(["refresh"]);
-      await db.update(mcpOauthTokens).set({ usedAt: dt }).where(eq(mcpOauthTokens.kind, "refresh"));
-      await held();
+      await db.update(mcpOauthTokens).set({ usedAt: dt }).where(renew);
+      await held("mcp_oauth_grants");
+      await db.update(mcpOauthTokens).set({ usedAt: null }).where(renew);
+      await db.update(heartbeatRuns).set({ status: "cancelled" });
+      await db.delete(dotRunnerOperations).where(eq(dotRunnerOperations.requestId, operations[1]!.requestId));
+      await db.update(dotRunnerOperations).set({ command: { action: "paperclip_grok_decline_reply" },
+        sourceEventId: null, outcome: { status: "declined" } }).where(eq(dotRunnerOperations.requestId, operations[2]!.requestId));
+      await held("dot_runner_assignments");
+      await db.delete(dotRunnerOperations).where(eq(dotRunnerOperations.assignmentId, assignmentId));
+      await db.update(dotRunnerAssignments).set({ status: "fenced", acceptedAt: null, settledAt: null });
+      await db.update(grokBotDispatches).set({ status: "rejected", acknowledgedAt: null, httpStatus: 429 }).where(mailbox);
+      await held("dot_runner_assignments");
+      await db.update(grokBotDispatches).set({ status: "cancelled", httpStatus: null }).where(mailbox);
+      await held("grok_bot_dispatches");
     } finally {
       unregister();
       await db.delete(heartbeatRuns);

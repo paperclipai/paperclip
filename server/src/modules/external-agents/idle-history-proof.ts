@@ -7,7 +7,7 @@ function grokCompletionReceipts(alias: string) {
         AND op.source_event_id IS NOT NULL AND op.status = 'completed')`;
 }
 
-function completedAssignment(alias: string, provider: "dot" | "muse", checkReceipts = false): string {
+function completedAssignment(alias: string, provider: "dot" | "muse"): string {
   const muse = provider === "muse";
   const identity = muse ? 'muse' : 'openai_dot';
   return `EXISTS (SELECT 1 FROM ${provider}_agent_bindings binding JOIN heartbeat_runs run
@@ -17,7 +17,7 @@ function completedAssignment(alias: string, provider: "dot" | "muse", checkRecei
           binding.provider_kind = 'grok_bot' AND ${alias}.binding_generation = binding.generation
           AND ${alias}.status = 'settled' AND ${alias}.accepted_at IS NOT NULL
           AND run.status = 'succeeded' AND run.driver_kind = 'grok_bot_mcp'
-          ${checkReceipts ? grokCompletionReceipts(alias) : ''}))`}
+          ${grokCompletionReceipts(alias)}))`}
         AND binding.agent_id = ${alias}.agent_id AND ${alias}.binding_generation > 0
         AND ${alias}.binding_generation <= binding.generation AND ${finishedIdleRun('run')}
         AND ((${alias}.status = 'settled' AND ${muse
@@ -46,7 +46,7 @@ function completedOperation(alias: string, provider: "dot" | "muse"): string {
 
 function assignmentCheck(provider: "dot" | "muse") {
   return { reason: `${provider}_runner_assignments`, query: `SELECT 1 FROM ${provider}_runner_assignments a WHERE (
-    (${completedAssignment('a', provider, true)}) AND NOT EXISTS (SELECT 1 FROM ${provider}_runner_operations o
+    (${completedAssignment('a', provider)}) AND NOT EXISTS (SELECT 1 FROM ${provider}_runner_operations o
       WHERE o.assignment_id = a.id AND (o.company_id <> a.company_id OR (${completedOperation('o', provider)}) IS NOT TRUE))) IS NOT TRUE` };
 }
 

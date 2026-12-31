@@ -240,7 +240,15 @@ verification for that revision. Pending dispatch, uncertain delivery, setup,
 workspace recovery or an unreleased hold keeps the instance awake. A completed
 Grok chat requires the matching accepted and settled assignment, successful
 Runner completion, projected acceptance and finish receipts, and settled
-accounting. The inspection does not contact a bot or read secret material.
+accounting. A declined reply or an unaccepted fenced offer can still leave a
+cancelled native coordinator and an active conversation. They remain outside
+this proof even after re-verification. An access fence does not confirm that
+a worker stopped. Do not delete history to clear a hold.
+
+Workspace inspection checks the admitted no-files contract for a failed or
+stopped run. The separate recovery backfill can also own a descriptor on a
+successful run until system adoption. Active recovery actions retain their own
+checks. The sleep inspection does not contact a bot or read secret material.
 
 Action/provider variants without an established receipt proof remain blocked.
 This includes Photon notice lineage and unqualified legacy action results,
