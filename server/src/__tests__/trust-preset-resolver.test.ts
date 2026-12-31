@@ -304,5 +304,39 @@ describe("resolveCoreTrustPreset", () => {
         { projectId: projectB },
       ),
     ).toBe(false);
+
+    // Workspace overrides are rejected for low-trust callers (prevents cross-project workspace/branch leaks).
+    expect(
+      isRoutineTriggerableForTrust(
+        lowTrust,
+        agentA,
+        { assigneeAgentId: agentA, projectId: projectA },
+        { executionWorkspaceId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc" },
+      ),
+    ).toBe(false);
+    expect(
+      isRoutineTriggerableForTrust(
+        lowTrust,
+        agentA,
+        { assigneeAgentId: agentA, projectId: projectA },
+        { projectWorkspaceId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd" },
+      ),
+    ).toBe(false);
+    expect(
+      isRoutineTriggerableForTrust(
+        lowTrust,
+        agentA,
+        { assigneeAgentId: agentA, projectId: projectA },
+        { executionWorkspaceSettings: { mode: "isolated_workspace" } },
+      ),
+    ).toBe(false);
+    expect(
+      isRoutineTriggerableForTrust(
+        standard,
+        agentA,
+        { assigneeAgentId: agentA, projectId: projectA },
+        { executionWorkspaceId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc" },
+      ),
+    ).toBe(true);
   });
 });

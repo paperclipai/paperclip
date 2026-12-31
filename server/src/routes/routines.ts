@@ -50,10 +50,6 @@ import {
   isRoutineReadableByRequest,
   resolveAgentRequestTrust,
 } from "./agent-person-authz.js";
-import {
-  isRoutineTriggerableForTrust,
-  LOW_TRUST_ROUTINE_TRIGGER_FORBIDDEN_MESSAGE,
-} from "../services/trust-preset-resolver.js";
 import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
 import { isDirectSubordinateAgent } from "../services/agent-privacy.js";
 import {
@@ -300,33 +296,18 @@ export function routineRoutes(
     return routine;
   }
 
-  async function assertCanTriggerExistingRoutine(
-    req: Request,
-    routineId: string,
-    overrides: { assigneeAgentId?: string | null; projectId?: string | null },
-  ) {
+  async function assertCanTriggerExistingRoutine(req: Request, routineId: string) {
     const routine = await svc.get(routineId);
     if (!routine || !hasCompanyAccess(req, routine.companyId)) return null;
     if (!(await canRequestAccessRoutine(db, svc, req, routine))) return null;
     assertCompanyAccess(req, routine.companyId);
-    if (req.actor.type === "board") return routine;
+    if (req.actor.type === "board") return { routine, resolvedTrust: undefined };
     if (req.actor.type !== "agent" || !req.actor.agentId) throw unauthorized();
     const trust = await resolveAgentRequestTrust(db, req, routine.companyId);
-    if (trust.kind !== "standard") {
-      if (!isRoutineTriggerableForTrust(trust, req.actor.agentId, routine, overrides)) {
-        throw forbidden(LOW_TRUST_ROUTINE_TRIGGER_FORBIDDEN_MESSAGE);
-      }
-      if (
-        overrides.projectId &&
-        overrides.projectId !== routine.projectId &&
-        !(await canRequestAccessRoutine(db, svc, req, { ...routine, projectId: overrides.projectId }))
-      ) {
-        throw forbidden(LOW_TRUST_ROUTINE_TRIGGER_FORBIDDEN_MESSAGE);
-      }
-      return routine;
+    if (trust.kind === "standard") {
+      await assertAgentCanManageRoutineTarget(req, routine);
     }
-    await assertAgentCanManageRoutineTarget(req, routine);
-    return routine;
+    return { routine, resolvedTrust: trust };
   }
 
   async function canRestoreRoutine(
@@ -1292,26 +1273,27 @@ export function routineRoutes(
   );
 
   router.post("/routines/:id/run", validateIssueMutationBody(runRoutineSchema), async (req, res) => {
-    const routine = await assertCanTriggerExistingRoutine(req, req.params.id as string, {
-      assigneeAgentId: req.body.assigneeAgentId,
-      projectId: req.body.projectId,
-    });
-    if (!routine) {
+    const triggerTarget = await assertCanTriggerExistingRoutine(req, req.params.id as string);
+    if (!triggerTarget) {
       res.status(404).json({ error: "Routine not found" });
       return;
     }
+    const { routine, resolvedTrust } = triggerTarget;
     await assertBoardCanAssignTasks(req, routine.companyId);
     const effectiveAssigneeAgentId = req.body.assigneeAgentId ?? routine.assigneeAgentId;
     const runsRoutineSelf =
       routine.assigneeAgentId === req.actor.agentId &&
       effectiveAssigneeAgentId === req.actor.agentId;
     // Starting another agent's routine starts that agent's work, as an assignment does.
-    await assertAgentCanAssign(
-      req,
-      routine,
-      runsRoutineSelf,
-      effectiveAssigneeAgentId !== routine.assigneeAgentId ? effectiveAssigneeAgentId : undefined,
-    );
+    // Non-standard trust callers are enforced fail-closed inside svc.runRoutine.
+    if (req.actor.type !== "agent" || resolvedTrust?.kind === "standard") {
+      await assertAgentCanAssign(
+        req,
+        routine,
+        runsRoutineSelf,
+        effectiveAssigneeAgentId !== routine.assigneeAgentId ? effectiveAssigneeAgentId : undefined,
+      );
+    }
     if (
       req.actor.type === "agent" &&
       effectiveAssigneeAgentId !== routine.assigneeAgentId &&
@@ -1328,11 +1310,19 @@ export function routineRoutes(
         assigneeAdapterOverrides: req.body.assigneeAdapterOverrides,
       }),
     );
+    const visibilityActor =
+      req.actor.type === "agent"
+        ? await resolveRoutineVisibilityActor(db, req, routine.companyId)
+        : null;
     const input = req.actor.type === "agent" ? { ...req.body, source: "manual" as const } : req.body;
     const run = await svc.runRoutine(routine.id, input, {
       agentId: req.actor.type === "agent" ? req.actor.agentId : null,
       userId: req.actor.type === "board" ? req.actor.userId ?? null : null,
       runId: req.actor.runId ?? null,
+      ...(visibilityActor?.responsibleUserIds?.length
+        ? { responsibleUserIds: visibilityActor.responsibleUserIds }
+        : {}),
+      ...(resolvedTrust ? { resolvedTrust } : {}),
     });
     const actor = getActorInfo(req);
     await logActivity(db, {

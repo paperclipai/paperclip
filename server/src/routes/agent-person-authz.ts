@@ -4,7 +4,11 @@ import { heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { forbidden } from "../errors.js";
 import { loadRunBoundIssue } from "../services/issue-creation-source.js";
-import { resolveAgentTrustForCompany, type TrustPresetResolution } from "../services/trust-preset-resolver.js";
+import {
+  isRoutineWithinLowTrustBoundary,
+  resolveAgentTrustForCompany,
+  type TrustPresetResolution,
+} from "../services/trust-preset-resolver.js";
 
 const directedRuns = new WeakMap<Request, Promise<boolean>>();
 const requestTrustCache = new WeakMap<Request, Map<string, Promise<TrustPresetResolution>>>();
@@ -126,11 +130,7 @@ export function isRoutineReadableForTrust(
   actorAgentId: string | null | undefined,
   routine: { assigneeAgentId: string | null; projectId: string | null },
 ): boolean {
-  if (trust.kind === "standard") return true;
-  if (trust.kind !== "low_trust_review" || !actorAgentId) return false;
-  if (routine.assigneeAgentId !== actorAgentId) return false;
-  if (!routine.projectId) return false;
-  return Boolean(trust.boundary.projectIds?.includes(routine.projectId));
+  return isRoutineWithinLowTrustBoundary(trust, actorAgentId, routine);
 }
 
 export async function isRoutineReadableByRequest(

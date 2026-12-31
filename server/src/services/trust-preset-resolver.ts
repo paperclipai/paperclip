@@ -550,28 +550,57 @@ export const LOW_TRUST_ROUTINE_TRIGGER_FORBIDDEN_MESSAGE =
   "Low-trust agents can only trigger routines assigned to themselves within their allowed project access";
 
 /**
+ * Whether a routine falls within an agent's resolved low-trust boundary:
+ * standard trust always passes; low-trust review requires the routine to be
+ * assigned to the actor and scoped to a non-null project in `trust.boundary.projectIds`.
+ */
+export function isRoutineWithinLowTrustBoundary(
+  trust: TrustPresetResolution,
+  actorAgentId: string | null | undefined,
+  routine: { assigneeAgentId: string | null; projectId: string | null },
+): boolean {
+  if (trust.kind === "standard") return true;
+  if (trust.kind !== "low_trust_review" || !actorAgentId) return false;
+  if (routine.assigneeAgentId !== actorAgentId) return false;
+  if (!routine.projectId) return false;
+  return Boolean(trust.boundary.projectIds?.includes(routine.projectId));
+}
+
+/**
  * Whether a routine may be triggered by an agent under the resolved trust preset.
  * Standard-trust agents are governed by normal routine and assignment permissions.
  * Low-trust agents may trigger a routine if and only if they are already assigned
- * to that routine, keep themselves as the effective assignee, and have boundary
- * access to both the routine's project and any overridden target project.
+ * to that routine, keep themselves as the effective assignee, have boundary
+ * access to both the routine's project and any overridden target project, and do
+ * not supply workspace overrides.
  * Routines with `projectId == null` and denied trust resolutions fail closed.
  */
 export function isRoutineTriggerableForTrust(
   trust: TrustPresetResolution,
   actorAgentId: string | null | undefined,
   routine: { assigneeAgentId: string | null; projectId: string | null },
-  overrides?: { assigneeAgentId?: string | null; projectId?: string | null },
+  overrides?: {
+    assigneeAgentId?: string | null;
+    projectId?: string | null;
+    executionWorkspaceId?: string | null;
+    projectWorkspaceId?: string | null;
+    executionWorkspaceSettings?: unknown;
+  },
 ): boolean {
   if (trust.kind === "standard") return true;
+  if (!isRoutineWithinLowTrustBoundary(trust, actorAgentId, routine)) return false;
   if (trust.kind !== "low_trust_review" || !actorAgentId) return false;
-  if (routine.assigneeAgentId !== actorAgentId) return false;
   const effectiveAssigneeAgentId = overrides?.assigneeAgentId ?? routine.assigneeAgentId;
   if (effectiveAssigneeAgentId !== actorAgentId) return false;
-  if (!routine.projectId) return false;
-  if (!trust.boundary.projectIds?.includes(routine.projectId)) return false;
   const effectiveProjectId = overrides?.projectId ?? routine.projectId;
   if (!effectiveProjectId || !trust.boundary.projectIds?.includes(effectiveProjectId)) return false;
+  if (
+    overrides?.executionWorkspaceId != null ||
+    overrides?.projectWorkspaceId != null ||
+    overrides?.executionWorkspaceSettings != null
+  ) {
+    return false;
+  }
   return true;
 }
 
