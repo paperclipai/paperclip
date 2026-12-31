@@ -401,6 +401,20 @@ function findConfigurationIncompleteFailure(error: unknown): ConfigurationIncomp
   );
 }
 
+function findEnvironmentInactiveOrNotFoundFailure(error: unknown): ConfigurationIncompleteFailure | null {
+  return mapErrorInCauseChain(error, (value) => {
+    if (value instanceof EnvironmentRunError && (value.code === "environment_inactive" || value.code === "environment_not_found")) {
+      return new ConfigurationIncompleteFailure(value.message, {
+        configurationIncomplete: {
+          reason: value.code,
+          environmentId: value.environmentId ?? null,
+        },
+      });
+    }
+    return null;
+  });
+}
+
 function findWorkspaceValidationFailure(error: unknown) {
   return mapErrorInCauseChain(error, (value) =>
     isWorkspaceValidationFailure(value) ? value : null,
@@ -1819,7 +1833,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       redactFailureText(err instanceof Error ? err.message : "Unknown adapter failure"), thrownFailureCause);
     const workspaceValidationFailure = findWorkspaceValidationFailure(err);
     const configurationIncompleteFailure =
-      findConfigurationIncompleteFailure(err) ?? dotConfigIncompleteFailure(err, run);
+      findConfigurationIncompleteFailure(err) ??
+      findEnvironmentInactiveOrNotFoundFailure(err) ??
+      dotConfigIncompleteFailure(err, run);
     const recordedRun = await getRun(run.id).catch(() => null);
     const recordedResponsibleUserDenialCode =
       normalizeResponsibleUserDenialCode(recordedRun?.errorCode);
@@ -2431,6 +2447,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     );
     const configurationIncompleteSetupFailure =
       findConfigurationIncompleteFailure(outerErr) ??
+      findEnvironmentInactiveOrNotFoundFailure(outerErr) ??
       dotConfigIncompleteFailure(outerErr, run);
     const unresolvedBaseRefSetupFailure = isUnresolvedWorkspaceBaseRefError(
       outerErr,

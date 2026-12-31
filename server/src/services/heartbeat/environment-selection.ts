@@ -459,6 +459,20 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
       selectedEnvironmentForConfig = await environmentsSvc.getById(selectedEnvironmentId);
     }
   }
+  if (environmentResolution.source === "instance" && (!selectedEnvironmentForConfig || selectedEnvironmentForConfig.status !== "active")) {
+    logger.warn(
+      {
+        runId: run.id,
+        agentId: agent.id,
+        companyId: agent.companyId,
+        instanceDefaultEnvironmentId: selectedEnvironmentId,
+        fallbackEnvironmentId: localEnvironment.id,
+      },
+      "Instance default environment is not active or not found; falling back to default active environment",
+    );
+    selectedEnvironmentId = needsManagedSandboxRedirect && managedSandboxEnvironment ? managedSandboxEnvironment.id : localEnvironment.id;
+    selectedEnvironmentForConfig = needsManagedSandboxRedirect && managedSandboxEnvironment ? managedSandboxEnvironment : localEnvironment;
+  }
   const isNativeCompletionReview =
     !controllerOnly && readNativeReviewAssignmentContext(context) !== null;
   let detachedCrossStorageReview = false;
