@@ -283,6 +283,20 @@ describe("durable Grok routine qualification", () => {
       assignmentId: work.id, kind: "mailbox_updated", sourceEventId: randomUUID() });
     await f.service.send(f.company.id, f.agent.id, wake.id);
     const ack = { correlationId: wake.id, bindingId: wake.bindingId, bindingGeneration: wake.bindingGeneration };
+    const controller = and(eq(nativeRunFinalizations.companyId, f.company.id), eq(nativeRunFinalizations.runId, work.runId));
+    await db.update(nativeRunFinalizations).set({
+      recoveryState: "awaiting_runner_reattach", leaseExpiresAt: new Date(Date.now() - 100),
+      recoveryHistory: [{ disposition: "restart_suspended", at: new Date().toISOString() }],
+    }).where(controller);
+    const retry = await invoke("tools/call", { name: "paperclip_grok_ack_wake", arguments: ack });
+    expect(retry.body.result.isError).toBe(true);
+    expect(retry.body.result).not.toHaveProperty("structuredContent");
+    expect(retry.body.result.content[0].text).toMatch(/retry paperclip_grok_ack_wake.*same arguments/i);
+    const [pending] = await db.select().from(grokBotDispatches).where(eq(grokBotDispatches.id, wake.id));
+    expect(pending).toMatchObject({ status: "accepted", acknowledgedAt: null });
+    await db.update(nativeRunFinalizations).set({
+      recoveryState: null, leaseExpiresAt: new Date(Date.now() + 60_000),
+    }).where(controller);
     const offered = await invoke("tools/call", { name: "paperclip_grok_ack_wake", arguments: ack });
     expect(offered.status).toBe(200);
     expect(offered.body.result.structuredContent).toMatchObject({ outcome: "completed", result: { status: "acknowledged", assignmentId: work.id } });

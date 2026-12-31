@@ -237,6 +237,13 @@ call returns pending, check the original request ID with
 `paperclip_grok_operation_status` before starting work. Never send a second
 accept request with a new ID.
 
+If `paperclip_grok_ack_wake` explicitly reports a reconnect and asks for a
+retry, wait five seconds and repeat that call with exactly the same arguments.
+Retry at most twice for that wake. Paperclip checks the current authority
+again even if it already saved the acknowledgment. While waiting, keep the
+inbox closed and start no work. Stop on `offerAvailable: false`, loss of
+authority, or exhaustion of the retries. Never trigger another wake.
+
 During a server restart, an assignment read or operation status check can
 return `pending` with `phase: "reconnecting"`. Wait for `retryAfterMs` and
 repeat that same read with the original IDs. Paperclip keeps the assignment
@@ -385,6 +392,9 @@ to response headers. The later `paperclip_grok_ack_wake` call records Bot
 contact. For combined replies, the time until Runner acceptance also includes
 Grok preparing the answer. The `mcp.agent.call` span separates offer loading,
 acceptance and short or full reply handling without recording message text.
+For a failed authenticated wake acknowledgment, `paperclip.mcp.outcome`
+distinguishes `reconnecting`, `rejected` and `failed`. The classification
+excludes request arguments and exception text.
 
 During managed work, use the task UUID from authorized results to read
 another task's posted comments. When the assignment offers `search_api` and

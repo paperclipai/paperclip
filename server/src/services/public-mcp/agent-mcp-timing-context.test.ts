@@ -88,6 +88,29 @@ it.each(["paperclip_grok_read", "paperclip_dot_accept"])("honors the configured 
   expect(exporter.getFinishedSpans()).toEqual([]);
 });
 
+it.each([TraceFlags.NONE, TraceFlags.SAMPLED])("classifies Grok wake failures without exposing inputs, flags %i", async flags => {
+  const exporter = setupTracing();
+  const errors = [
+    [Object.assign(new Error("private"), { code: "temporarily_unavailable", status: 409, reason: "grok_runner_reconnecting" }), "reconnecting"],
+    [Object.assign(new Error("private"), { code: "access_denied", status: 409, reason: "private" }), "rejected"],
+    [new Error("private"), "failed"],
+  ] as const;
+  await context.with(trace.setSpanContext(ROOT_CONTEXT, requestParent(flags)), async () => {
+    for (const [error] of errors) {
+      const work = async () => { throw error; };
+      await expect(withAgentMcpSpan("call", work, "private-agent", "paperclip_grok_ack_wake")).rejects.toBe(error);
+    }
+  });
+  const spans = exporter.getFinishedSpans();
+  expect(spans.map(span => span.attributes["paperclip.mcp.outcome"])).toEqual(errors.map(([, outcome]) => outcome));
+  for (const span of spans) {
+    expect(span.status).toEqual({ code: 2 });
+    expect(span.events).toEqual([]);
+    expect(Object.keys(span.attributes).sort()).toEqual(["paperclip.mcp.agent_hash", "paperclip.mcp.outcome", "paperclip.mcp.tool"]);
+    expect(JSON.stringify(span.attributes)).not.toContain("private");
+  }
+});
+
 it("exports an unsampled Grok call failure without attaching error details", async () => {
   const exporter = setupTracing();
   const parent = requestParent(TraceFlags.NONE);
