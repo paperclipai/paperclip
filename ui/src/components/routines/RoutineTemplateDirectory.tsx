@@ -206,6 +206,7 @@ export function RoutineTemplateTile({
 }
 
 export interface RoutineTemplateDirectoryProps {
+  scope?: ReactNode;
   templates: readonly (RoutineTemplateSummary | RoutineTemplateDetail)[];
   agents?: readonly RoutineTemplateAgentOption[];
   projects?: readonly RoutineTemplateProjectOption[];
@@ -233,7 +234,6 @@ export interface RoutineTemplateDirectoryProps {
 
 const ROUTINE_DIRECTORY_GRID = "grid gap-3 sm:grid-cols-2 xl:grid-cols-3";
 
-/** Plugin-style titled block of routine template tiles. */
 function RoutineTemplateShelf({
   id,
   title,
@@ -265,8 +265,8 @@ function RoutineTemplateShelf({
   );
 }
 
-/** Main directory grid surface with search, creator filter dropdown, and centered Install Dialog. */
 export function RoutineTemplateDirectory({
+  scope,
   templates,
   agents = [],
   projects = [],
@@ -342,94 +342,101 @@ export function RoutineTemplateDirectory({
   const activeFilterCount = creatorFilter ? 1 : 0;
 
   return (
-    <div className="space-y-5">
-      {/* Search + filter dropdown */}
-      <div
+    <div className="space-y-6">
+      <header
         data-canonical-toolbar="routine-directory"
         role="toolbar"
         aria-label="Routine template controls"
-        className="flex flex-wrap items-center justify-end gap-2"
+        className="design-page-toolbar"
       >
-        <ToolbarSearch
-          expandable
-          query={query}
-          onQueryChange={setQuery}
-          label="Search routine templates"
-          placeholder="Search templates…"
-        />
-        <Popover>
-          <PopoverTrigger asChild>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              className="shrink-0"
-              title="Filter"
-              aria-label={
-                activeFilterCount > 0
-                  ? `Filter templates (${activeFilterCount})`
-                  : "Filter templates"
-              }
-              data-active={activeFilterCount > 0 || undefined}
-            >
-              <Filter className="size-4" aria-hidden="true" />
-            </Button>
-          </PopoverTrigger>
-          <PopoverContent align="end" className="w-56 p-0">
-            <FlyoutHeader className="flex items-center justify-between">
-              <span>Creator</span>
-              {creatorFilter ? (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="xs"
-                  onClick={() => setCreatorFilter(null)}
-                >
-                  Clear
-                </Button>
-              ) : null}
-            </FlyoutHeader>
-            <div className="space-y-0.5 p-2">
-              <button
+        {scope ? <div className="shrink-0">{scope}</div> : null}
+        <div
+          data-testid="routine-directory-controls"
+          className="ml-auto flex w-full min-w-0 items-center justify-end gap-1.5 sm:w-auto"
+        >
+          <div className="min-w-0 flex-1 sm:w-72 sm:flex-none [&_.design-task-search]:w-full!">
+            <ToolbarSearch
+              query={query}
+              onQueryChange={setQuery}
+              label="Search routine templates"
+              placeholder="Search templates…"
+              inputType="search"
+            />
+          </div>
+          <Popover>
+            <PopoverTrigger asChild>
+              <Button
                 type="button"
-                className={cn(
-                  "flex w-full items-center justify-between gap-2 rounded-sm px-2 py-1.5 text-left text-xs transition-colors",
-                  creatorFilter === null
-                    ? "bg-selected font-medium text-foreground"
-                    : "text-muted-foreground hover:bg-muted/60 hover:text-foreground",
-                )}
-                onClick={() => setCreatorFilter(null)}
+                variant="ghost"
+                size="icon"
+                className="shrink-0"
+                title="Filter"
+                aria-label={
+                  activeFilterCount > 0
+                    ? `Filter templates (${activeFilterCount})`
+                    : "Filter templates"
+                }
+                data-active={activeFilterCount > 0 || undefined}
               >
-                <span>All creators</span>
-                {creatorFilter === null ? <Check className="size-3.5 shrink-0" aria-hidden="true" /> : null}
-              </button>
-              {creatorOptions.map((creator) => (
+                <Filter className="size-4" aria-hidden="true" />
+              </Button>
+            </PopoverTrigger>
+            <PopoverContent align="end" className="w-56 p-0">
+              <FlyoutHeader className="flex items-center justify-between">
+                <span>Creator</span>
+                {creatorFilter ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    onClick={() => setCreatorFilter(null)}
+                  >
+                    Clear
+                  </Button>
+                ) : null}
+              </FlyoutHeader>
+              <div className="space-y-0.5 p-2">
                 <button
-                  key={creator.id}
                   type="button"
                   className={cn(
                     "flex w-full items-center justify-between gap-2 rounded-sm px-2 py-1.5 text-left text-xs transition-colors",
-                    creatorFilter === creator.id
+                    creatorFilter === null
                       ? "bg-selected font-medium text-foreground"
                       : "text-muted-foreground hover:bg-muted/60 hover:text-foreground",
                   )}
-                  onClick={() =>
-                    setCreatorFilter((current) => (current === creator.id ? null : creator.id))
-                  }
+                  onClick={() => setCreatorFilter(null)}
                 >
-                  <span className="flex min-w-0 items-center gap-2">
-                    <CreatorAvatar creator={creator} />
-                    <span className="truncate">{creator.name}</span>
-                  </span>
-                  {creatorFilter === creator.id ? (
-                    <Check className="size-3.5 shrink-0" aria-hidden="true" />
-                  ) : null}
+                  <span>All creators</span>
+                  {creatorFilter === null ? <Check className="size-3.5 shrink-0" aria-hidden="true" /> : null}
                 </button>
-              ))}
-            </div>
-          </PopoverContent>
-        </Popover>
-      </div>
+                {creatorOptions.map((creator) => (
+                  <button
+                    key={creator.id}
+                    type="button"
+                    className={cn(
+                      "flex w-full items-center justify-between gap-2 rounded-sm px-2 py-1.5 text-left text-xs transition-colors",
+                      creatorFilter === creator.id
+                        ? "bg-selected font-medium text-foreground"
+                        : "text-muted-foreground hover:bg-muted/60 hover:text-foreground",
+                    )}
+                    onClick={() =>
+                      setCreatorFilter((current) => (current === creator.id ? null : creator.id))
+                    }
+                  >
+                    <span className="flex min-w-0 items-center gap-2">
+                      <CreatorAvatar creator={creator} />
+                      <span className="truncate">{creator.name}</span>
+                    </span>
+                    {creatorFilter === creator.id ? (
+                      <Check className="size-3.5 shrink-0" aria-hidden="true" />
+                    ) : null}
+                  </button>
+                ))}
+              </div>
+            </PopoverContent>
+          </Popover>
+        </div>
+      </header>
 
       {/* Results grid */}
       {filtered.length === 0 ? (

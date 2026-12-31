@@ -71,10 +71,6 @@ export interface RoutineTemplateCategorySection<T> {
   templates: T[];
 }
 
-/**
- * Organizes directory templates into a "Most Used" featured shelf and ordered category shelves.
- * Featured templates appear in both "Most Used" and their own category section.
- */
 export function groupRoutineTemplatesBySection<
   T extends Pick<RoutineTemplateSummary, "category" | "featured">,
 >(templates: readonly T[]): {

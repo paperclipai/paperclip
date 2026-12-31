@@ -250,6 +250,7 @@ describe("RoutineTemplateDirectory", () => {
     await act(async () => {
       root.render(
         <RoutineTemplateDirectory
+          scope={<nav aria-label="Routines view">My routines | Directory</nav>}
           templates={TEMPLATES}
           agents={AGENTS}
           projects={PROJECTS}
@@ -261,7 +262,15 @@ describe("RoutineTemplateDirectory", () => {
       );
     });
 
-    // Plugin-style sections: Most Used (2 featured), Management (1), Coding (1), Quality & Ops (1)
+    const toolbar = container.querySelector('[data-canonical-toolbar="routine-directory"]');
+    expect(toolbar).not.toBeNull();
+    expect(toolbar?.querySelector('nav[aria-label="Routines view"]')).not.toBeNull();
+    const controls = toolbar?.querySelector('[data-testid="routine-directory-controls"]');
+    expect(controls).not.toBeNull();
+    expect(controls?.className).toContain("ml-auto");
+    expect(controls?.querySelector('input[aria-label="Search routine templates"]')).not.toBeNull();
+    expect(controls?.querySelector('button[aria-label="Filter templates"]')).not.toBeNull();
+
     const sectionHeadings = Array.from(container.querySelectorAll("section h2")).map((el) =>
       el.textContent?.replace(/\s+/g, " ").trim(),
     );
@@ -287,7 +296,6 @@ describe("RoutineTemplateDirectory", () => {
     ).map((el) => el.getAttribute("data-template-slug"));
     expect(codingSlugs).toEqual(["hourly-pr-followup"]);
 
-    // Removed UI elements: no Ready now filter, no readiness indicators, no cadence timers
     expect(container.textContent).not.toContain("Ready now");
     expect(container.textContent).not.toContain("Needs Sentry");
     expect(container.textContent).not.toContain("Every hour");
@@ -303,7 +311,6 @@ describe("RoutineTemplateDirectory", () => {
     expect(installedBy).not.toBeNull();
     expect(installedBy?.getAttribute("aria-label")).toContain("Alice Chen");
 
-    // Open Filter dropdown and filter by creator "Codie" -> switches to flat non-duplicated list
     const filterBtn = container.querySelector<HTMLButtonElement>('button[aria-label="Filter templates"]');
     expect(filterBtn).not.toBeNull();
     await act(async () => {

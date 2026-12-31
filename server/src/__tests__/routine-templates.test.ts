@@ -268,7 +268,6 @@ describeEmbeddedPostgres("routine templates routes and service", () => {
       },
     ]);
 
-    // Morning briefing template matches general primary agent
     const morningTemplate = listRes.body.find((item: { slug: string }) => item.slug === "morning-open-loops");
     expect(morningTemplate).toBeDefined();
     expect(morningTemplate.category).toBe("management");
@@ -407,7 +406,6 @@ describeEmbeddedPostgres("routine templates routes and service", () => {
       { id: createdRoutine!.id, title: "Morning Briefing Copy", status: "active" },
     ]);
 
-    // Existing routines installed earlier from removed bundled templates still coexist cleanly
     await db.insert(routines).values({
       companyId: company.id,
       projectId: project.id,
