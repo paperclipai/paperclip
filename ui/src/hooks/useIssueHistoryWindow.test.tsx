@@ -8,10 +8,11 @@ import { useIssueHistoryWindow, useWindowSessionBoundary } from "./useIssueHisto
 import { queryKeys } from "@/lib/queryKeys";
 import { createConnectivityStore } from "@/lib/connectivity";
 import { createAppQueryClient } from "@/lib/query-client";
+import { chatCommentPositions } from "@/lib/chat-session-order";
 const api = vi.hoisted(() => ({ recentComments: vi.fn(), listComments: vi.fn(), getComment: vi.fn() }));
 vi.mock("@/api/issues", () => ({ issuesApi: api }));
 
-it.each([19, 39])("restores an excluded session divider after reload with %i queued inputs", async count => {
+it.each([16, 19, 36, 39])("restores an excluded session divider after reload with %i queued inputs", async count => {
   const connectivity = createConnectivityStore({ browserOnline: true });
   const client = createAppQueryClient({ connectivity });
   const root = createRoot(document.createElement("div"));
@@ -20,8 +21,12 @@ it.each([19, 39])("restores an excluded session divider after reload with %i que
     body: id, presentation: null, metadata: null, createdAt: new Date(ms), updatedAt: new Date(ms),
   });
   const reset = { ...message("reset", 1), conversationSessionGeneration: 1, conversationSessionStartedAt: new Date(60) };
-  const reply = { ...message("answer", 50), authorType: "agent" as const, authorUserId: null, authorAgentId: "agent", replyToCommentId: "prior" };
-  const recent = [reply, ...Array.from({ length: count }, (_, i) => message("q" + i, count + 1 - i))];
+  const reply = { ...message("answer", 50), authorType: "agent" as const, authorUserId: null, authorAgentId: "agent",
+    replyToCommentId: count < 20 ? null : "prior" };
+  const recent = [reply, ...Array.from({ length: count }, (_, i) => message("q" + i, i + 5)).reverse()];
+  const next = { ...message("reset2", 3), conversationSessionGeneration: 2, conversationSessionStartedAt: new Date(80) };
+  const second = { ...reply, id: "answer2", createdAt: new Date(70), replyToCommentId: "b" };
+  api.listComments.mockReset().mockResolvedValue([reset, message("prior", 0)]);
   api.getComment.mockReset().mockResolvedValueOnce(reset).mockResolvedValueOnce({
     ...reset, id: "older", conversationSessionStartedAt: new Date(1),
   });
@@ -34,12 +39,25 @@ it.each([19, 39])("restores an excluded session divider after reload with %i que
     root.render(<QueryClientProvider client={client}><Probe boundary={boundary} comments={comments} /></QueryClientProvider>);
   });
   try {
+    if (count === 16 || count === 36) {
+      await render(next.id, [second, ...recent, next, message("b", 2)]);
+      await vi.waitFor(() => expect(rows.map(row => row.id)).toContain("reset"));
+      expect(rows).toHaveLength(count + 5);
+      for (const view of ["conversation", "minichat"] as const) {
+        const times = chatCommentPositions(rows, view);
+        const order = [...times].sort(([, a], [, b]) => a.ms - b.ms || a.order - b.order);
+        expect(order.slice(0, 6).map(([id]) => id)).toEqual(["answer", "reset", "b", "answer2", "reset2", "q0"]);
+      }
+      expect(api.listComments).toHaveBeenCalledTimes(1);
+      expect(api.getComment).not.toHaveBeenCalled();
+      return;
+    }
     await render("reset", recent);
     await vi.waitFor(() => expect(rows.map(row => row.id)).toContain("reset"));
     expect(recent).toHaveLength(count + 1);
     await render("reset", [...recent, reset]);
     expect(rows.filter(row => row.id === "reset")).toHaveLength(1);
-    await render("older", [reply, message("prior", 2)]);
+    await render("older", [{ ...reply, replyToCommentId: "prior" }, message("prior", 2)]);
     expect(api.getComment).toHaveBeenCalledTimes(1);
     await render("older", recent);
     await vi.waitFor(() => expect(api.getComment).toHaveBeenCalledTimes(2));
@@ -50,6 +68,7 @@ it.each([19, 39])("restores an excluded session divider after reload with %i que
     client.clear();
     connectivity.dispose();
     api.getComment.mockReset();
+    api.listComments.mockReset();
   }
 });
 

@@ -28,10 +28,29 @@ export function mergeWindowComments(...windows: readonly IssueComment[][]): Issu
     .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime() || a.id.localeCompare(b.id));
 }
 
-export function sessionBoundaryQuery(reply: IssueComment | undefined, boundaryId?: string | null) {
+async function earlierSessionStarts(boundary: IssueComment, signal: AbortSignal) {
+  if ((boundary.conversationSessionGeneration ?? 0) <= 1) return [];
+  const page = await issuesApi.listComments(boundary.issueId, {
+    order: "desc", after: boundary.id, limit: 50,
+  }, { signal, fresh: true });
+  return page.filter(row => row.companyId === boundary.companyId && row.issueId === boundary.issueId &&
+    !row.deletedAt && isConversationSessionStartComment(row) && row.conversationSessionStartedAt);
+}
+
+export function sessionBoundaryQuery(reply: IssueComment | undefined, boundaryId?: string | null, loaded?: IssueComment) {
   return queryOptions({
-    queryKey: ["issues", "session-boundary", reply?.companyId, reply?.issueId, boundaryId],
-    queryFn: ({ signal }) => issuesApi.getComment(reply!.issueId, boundaryId!, { signal, fresh: true }),
+    queryKey: ["issues", "session-boundary", reply?.companyId, reply?.issueId, boundaryId, loaded?.id, reply?.id],
+    queryFn: async ({ signal }) => {
+      if (!reply || !boundaryId) return [];
+      const boundary = loaded ?? await issuesApi.getComment(reply.issueId, boundaryId, { signal, fresh: true });
+      if ((!loaded && boundary.id !== boundaryId) || boundary.deletedAt ||
+          boundary.companyId !== reply.companyId || boundary.issueId !== reply.issueId ||
+          !isConversationSessionStartComment(boundary) || !boundary.conversationSessionStartedAt) return [];
+      if (new Date(boundary.conversationSessionStartedAt).getTime() < new Date(reply.createdAt).getTime()) return [];
+      const starts = await earlierSessionStarts(boundary, signal);
+      if (!loaded) starts.push(boundary);
+      return starts;
+    },
     enabled: !!reply && !!boundaryId,
   });
 }
@@ -83,12 +102,21 @@ export function getIssueRecentCommentsQueryOptions(queryClient: QueryClient, iss
       }
       const comments = mergeWindowComments(previous.comments, incoming, snapshot.comments);
       const boundaryId = snapshot.conversationBoundaryCommentId;
-      if (boundaryId && !snapshot.comments.some(row => row.id === boundaryId)) {
+      if (boundaryId) {
         const index = comments.findIndex(row => row.id === boundaryId);
         const boundary = comments[index];
-        if (boundary && !boundary.deletedAt && !boundary.conversationSessionStartedAt) {
-          const current = await issuesApi.getComment(issueRef, boundary.id, { signal, fresh: true });
-          comments[index] = retainSessionStart(boundary, current);
+        if (boundary && !boundary.deletedAt) {
+          if (!boundary.conversationSessionStartedAt && !snapshot.comments.some(row => row.id === boundaryId)) {
+            const current = await issuesApi.getComment(issueRef, boundary.id, { signal, fresh: true });
+            comments[index] = retainSessionStart(boundary, current);
+          }
+          if (previous.conversationBoundaryCommentId !== boundaryId &&
+              comments.some((row, i) => i < index && row.authorType === "user" && !row.deletedAt &&
+                !row.conversationSessionStartedAt && row.body.trim() === "/new")) {
+            const earlier = await earlierSessionStarts(comments[index]!, signal);
+            const byId = new Map(earlier.map(row => [row.id, row]));
+            for (let i = 0; i < index; i++) comments[i] = retainSessionStart(comments[i]!, byId.get(comments[i]!.id));
+          }
         }
       }
       return {

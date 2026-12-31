@@ -12,6 +12,7 @@ import {
   useOptionalMinichat,
 } from "@/context/MinichatContext";
 import { companyAgentsQuery } from "@/lib/company-agents-query";
+import { agentChatsListQuery } from "@/lib/agent-chats-query";
 import { chatCommentPositions, isConversationSessionStartComment } from "@/lib/chat-session-order";
 import { queryKeys } from "@/lib/queryKeys";
 import {
@@ -110,7 +111,7 @@ export function MinichatHost() {
   }, [minichat, selectedCompanyId]);
 
   const sessionQuery = useQuery(accountSessionQueryOptions);
-  const userId = sessionQuery.data?.user?.id ?? null;
+  const userId = sessionQuery.data?.user?.id ?? sessionQuery.data?.session?.userId ?? null;
 
   const agentsQuery = useQuery({
     ...companyAgentsQuery(selectedCompanyId ?? ""),
@@ -118,8 +119,7 @@ export function MinichatHost() {
   });
 
   const chatsListQuery = useQuery({
-    queryKey: queryKeys.agentChats.list(selectedCompanyId ?? ""),
-    queryFn: ({ signal }) => agentChatsApi.list(selectedCompanyId!, { signal }),
+    ...agentChatsListQuery(selectedCompanyId ?? "", userId),
     enabled: Boolean(selectedCompanyId && minichat?.open),
   });
 
@@ -273,7 +273,7 @@ export function MinichatHost() {
       void queryClient.invalidateQueries({ queryKey: queryKeys.issues.comments(issueId) });
       if (selectedCompanyId) {
         void queryClient.invalidateQueries({
-          queryKey: queryKeys.agentChats.list(selectedCompanyId),
+          queryKey: queryKeys.agentChats.list(selectedCompanyId, userId),
         });
       }
     },
