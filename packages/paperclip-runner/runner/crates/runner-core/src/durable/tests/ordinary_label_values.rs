@@ -18,6 +18,8 @@ fn redaction_keeps_everyday_labels_readable() {
         "See ticket https://tracker.example/browse/ENG-12 first.",
         "The ticket \"Fix login page\" is done.",
         "The ticket \"Fix login page\" and the ticket \"Fix logout page\" are done.",
+        "The ticket \"fix login page\" is done.",
+        "The ticket 'fix login' isn't done, and the ticket 'fix logout' is.",
         "A ticket round-trip costs more.",
         "E-ticket: 25 euros",
         "Cookie: chocolate chip",
@@ -180,6 +182,10 @@ fn redaction_still_hides_credentials_behind_everyday_labels() {
         (
             "ticket \"fix login\"\nabc123def456\" failed",
             "ticket \"[REDACTED]\" failed",
+        ),
+        (
+            "ticket 'fix login' abc'def456' failed",
+            "ticket '[REDACTED]' failed",
         ),
         (
             "Ticket:\n- \"Fix login\"abc123def456\" failed",

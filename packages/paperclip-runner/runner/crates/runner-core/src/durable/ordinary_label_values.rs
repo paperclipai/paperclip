@@ -238,9 +238,18 @@ fn split_closed_quote(text: &str, quote: char) -> Option<(&str, &str)> {
     let quote_closes = rest.chars().next().is_none_or(|next| {
         next.is_whitespace() || matches!(next, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}')
     });
-    let later_quotes_are_paired = rest.matches(quote).count() % 2 == 0;
+    let later_quotes = rest
+        .match_indices(quote)
+        .filter(|(index, _)| quote != '\'' || !is_apostrophe(rest, *index))
+        .count();
+    let later_quotes_are_paired = later_quotes % 2 == 0;
     (quote_closes && later_quotes_are_paired && !quoted.contains(['\n', '\r']))
         .then_some((quoted, rest))
+}
+
+fn is_apostrophe(text: &str, index: usize) -> bool {
+    text[..index].ends_with(char::is_alphabetic)
+        && text[index + 1..].starts_with(char::is_alphabetic)
 }
 
 fn closing_emphasis_length(text: &str) -> usize {
