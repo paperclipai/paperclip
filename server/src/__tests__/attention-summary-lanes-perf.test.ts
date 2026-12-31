@@ -9,6 +9,7 @@ import {
   chatExternalPrincipals,
   chatMessageLinks,
   createDb,
+  executionWorkspaces,
   heartbeatRuns,
   issueComments,
   issueRecoveryActions,
@@ -29,7 +30,13 @@ import {
   createAttentionServiceHarness,
   describeAttentionEmbeddedPostgres,
 } from "./helpers/attention-service-harness.js";
-import { captureClientQueries, explainGenericPlan, explainGenericPlanTree } from "./helpers/query-plan.js";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
+import {
+  captureClientQueries,
+  explainGenericPlan,
+  explainGenericPlanTree,
+  flattenRawPlan,
+} from "./helpers/query-plan.js";
 
 describeAttentionEmbeddedPostgres("attention summary lanes: review_liveness TOAST & external-wait RTT reductions", () => {
   const h = createAttentionServiceHarness();
@@ -989,4 +996,657 @@ describeAttentionEmbeddedPostgres("attention summary lanes: review_liveness TOAS
       exactCutoffResult.activeWakes.find((w) => w.id === tailCandidateWakeId),
     );
   });
+
+  it(
+    "keeps large-workspace review_liveness wake reconstruction O(N log N) with zero TOAST reads and index-only external-wait scans before and after VACUUM",
+    async () => {
+      const { companyId, workerId } = await seedCompany("LWS");
+      const at = new Date("2026-07-09T12:00:00.000Z");
+      const toastBlob36k = Array.from(
+        { length: 4_500 },
+        (_, i) => ((i * 2654435761) >>> 0).toString(16).padStart(8, "0"),
+      ).join("");
+      const descPad = "x".repeat(600);
+
+      // Seed 4,500 blocked tasks, 500 in_review tasks, 1,500 child backlog/todo/in_progress tasks,
+      // and 2,000 done tasks (6,500+ candidate tasks across >8,500 company tasks).
+      await db.execute(sql`
+        INSERT INTO ${issues} (id, company_id, identifier, title, description, status, assignee_agent_id)
+        SELECT
+          gen_random_uuid(),
+          ${companyId}::uuid,
+          'LWS-BLK-' || g,
+          'Blocked ' || g,
+          ${descPad},
+          'blocked',
+          ${workerId}::uuid
+        FROM generate_series(1, 4500) AS g
+      `);
+      const blockedRows = await db.execute<{ id: string }>(sql`
+        SELECT id::text AS id
+        FROM ${issues}
+        WHERE company_id = ${companyId}::uuid AND status = 'blocked'
+        ORDER BY id::text ASC
+      `);
+      const blockedIds = Array.from(blockedRows).map((row) => row.id);
+
+      await db.execute(sql`
+        INSERT INTO ${issues} (id, company_id, identifier, title, description, status, assignee_agent_id)
+        SELECT
+          gen_random_uuid(),
+          ${companyId}::uuid,
+          'LWS-REV-' || g,
+          'Review ' || g,
+          ${descPad},
+          'in_review',
+          ${workerId}::uuid
+        FROM generate_series(1, 500) AS g
+      `);
+      const reviewRows = await db.execute<{ id: string }>(sql`
+        SELECT id::text AS id
+        FROM ${issues}
+        WHERE company_id = ${companyId}::uuid AND status = 'in_review'
+        ORDER BY id::text ASC
+      `);
+      const reviewIds = Array.from(reviewRows).map((row) => row.id);
+
+      await db.execute(sql`
+        INSERT INTO ${issues} (id, company_id, parent_id, identifier, title, description, status, assignee_agent_id)
+        SELECT
+          gen_random_uuid(),
+          ${companyId}::uuid,
+          (${sql.param(blockedIds.slice(0, 500))}::uuid[])[1 + (g % 500)],
+          'LWS-CHD-' || g,
+          'Child ' || g,
+          ${descPad},
+          CASE WHEN g % 3 = 0 THEN 'backlog' WHEN g % 3 = 1 THEN 'todo' ELSE 'in_progress' END,
+          ${workerId}::uuid
+        FROM generate_series(1, 1500) AS g
+      `);
+      await db.execute(sql`
+        INSERT INTO ${issues} (id, company_id, identifier, title, description, status, assignee_agent_id)
+        SELECT
+          gen_random_uuid(),
+          ${companyId}::uuid,
+          'LWS-DON-' || g,
+          'Done ' || g,
+          ${descPad},
+          'done',
+          ${workerId}::uuid
+        FROM generate_series(1, 2000) AS g
+      `);
+      const doneRows = await db.execute<{ id: string }>(sql`
+        SELECT id::text AS id
+        FROM ${issues}
+        WHERE company_id = ${companyId}::uuid AND status = 'done'
+        ORDER BY id::text ASC
+        LIMIT 4
+      `);
+      const settledDoneBlockerId = doneRows[0]!.id;
+      const workspaceDoneBlockerId = doneRows[1]!.id;
+
+      // A done blocker that still holds an executionWorkspaceId remains eligible,
+      // while a settled done blocker without executionWorkspaceId must be excluded.
+      const workspaceId = randomUUID();
+      await db.insert(executionWorkspaces).values({
+        id: workspaceId,
+        companyId,
+        mode: "isolated_workspace",
+        strategyType: "git_worktree",
+        name: "Active Blocker Workspace",
+      });
+      await db.execute(sql`
+        UPDATE ${issues}
+        SET execution_workspace_id = ${workspaceId}::uuid
+        WHERE id = ${workspaceDoneBlockerId}::uuid
+      `);
+
+      const rootTodoBlockerId = await insertIssue({
+        companyId,
+        identifier: "LWS-ROOT-TODO-BLK",
+        title: "Root todo blocker via blocks relation",
+        status: "todo",
+        assigneeAgentId: workerId,
+      });
+
+      // 600 issue_relations blocks edges across blocked tasks + root todo blocker + both done blockers.
+      await db.execute(sql`
+        INSERT INTO ${issueRelations} (company_id, issue_id, related_issue_id, type)
+        SELECT
+          ${companyId}::uuid,
+          (${sql.param(blockedIds.slice(0, 600))}::uuid[])[g],
+          (${sql.param(blockedIds.slice(600, 1200))}::uuid[])[g],
+          'blocks'
+        FROM generate_series(1, 600) AS g
+      `);
+      await db.insert(issueRelations).values([
+        { companyId, issueId: rootTodoBlockerId, relatedIssueId: blockedIds[0]!, type: "blocks" },
+        { companyId, issueId: workspaceDoneBlockerId, relatedIssueId: blockedIds[1]!, type: "blocks" },
+        { companyId, issueId: settledDoneBlockerId, relatedIssueId: blockedIds[2]!, type: "blocks" },
+      ]);
+
+      // Seed active Slack endpoint, 1,500 historical chat_conversations, 2,000 historical status_decisions,
+      // and 500 in_review lastStatusDecisionId rows (6 genuine external_chat_response_waiting + 494 non-wait).
+      const applicationId = randomUUID();
+      const connectionId = randomUUID();
+      const endpointId = randomUUID();
+      const principalId = randomUUID();
+      await db.insert(toolApplications).values({
+        id: applicationId,
+        companyId,
+        name: "LWS Chat App",
+        type: "chat",
+        createdAt: at,
+        updatedAt: at,
+      });
+      await db.insert(toolConnections).values({
+        id: connectionId,
+        companyId,
+        applicationId,
+        name: "LWS Slack",
+        uid: `lws-slack-${connectionId}`,
+        connectionPurpose: "channel",
+        transport: "chat_sdk",
+        status: "active",
+        enabled: true,
+        createdAt: at,
+        updatedAt: at,
+      });
+      await db.insert(chatEndpoints).values({
+        id: endpointId,
+        companyId,
+        connectionId,
+        publicId: `lws-ep-${endpointId}`,
+        assignedAgentId: workerId,
+        provider: "slack",
+        providerAccountId: "T-LWS",
+        status: "active",
+        allowDirectMessages: true,
+        allowGroupChats: true,
+        allowUnlinkedPeople: true,
+        createdAt: at,
+        updatedAt: at,
+      });
+      await db.insert(chatExternalPrincipals).values({
+        id: principalId,
+        companyId,
+        provider: "slack",
+        providerAccountId: "T-LWS",
+        externalId: "U-LWS",
+        displayName: "Operator",
+        createdAt: at,
+        updatedAt: at,
+      });
+
+      const expectedExternalWaitIssueIds = reviewIds.slice(0, 6);
+      await db.transaction(async (tx) => {
+        await tx.execute(sql`set local session_replication_role = replica`);
+        await tx.execute(sql`
+          INSERT INTO ${chatConversations} (
+            id, company_id, endpoint_id, issue_id, external_conversation_id, external_thread_id,
+            external_label, is_direct_message, state
+          )
+          SELECT
+            gen_random_uuid(),
+            ${companyId}::uuid,
+            ${endpointId}::uuid,
+            (${sql.param(blockedIds.slice(0, 1500))}::uuid[])[g],
+            'C-HIST-' || g,
+            'slack:hist:' || g,
+            'DM',
+            true,
+            CASE WHEN g % 3 = 0 THEN 'waiting' ELSE 'completed' END
+          FROM generate_series(1, 1500) AS g
+        `);
+        await tx.execute(sql`
+          WITH ins_runs AS (
+            INSERT INTO ${heartbeatRuns} (id, company_id, agent_id, scope_kind, native_issue_id, status, context_snapshot)
+            SELECT
+              gen_random_uuid(),
+              ${companyId}::uuid,
+              ${workerId}::uuid,
+              'issue',
+              (${sql.param(blockedIds.slice(0, 2000))}::uuid[])[g],
+              'succeeded',
+              jsonb_build_object('blob', ${toastBlob36k}::text)
+            FROM generate_series(1, 2000) AS g
+            RETURNING id, native_issue_id
+          )
+          INSERT INTO ${statusDecisions} (
+            id, company_id, issue_id, run_id, assessment_id, decision_version, policy_version,
+            from_status, to_status, application_state, reason_code, decision_json, decision_digest
+          )
+          SELECT
+            gen_random_uuid(),
+            ${companyId}::uuid,
+            r.native_issue_id,
+            r.id,
+            gen_random_uuid(),
+            1,
+            'v1',
+            'in_progress',
+            'blocked',
+            'applied',
+            'blocker_detected',
+            '{}'::jsonb,
+            'digest:' || r.id::text
+          FROM ins_runs r
+        `);
+
+        // Bulk-seed the 494 non-waiting in_review runs + decisions, plus 20 waiting conversations
+        // whose latest decision is work_completed_for_review (must NOT surface as external waits).
+        const nonWaitReviewIds = reviewIds.slice(6);
+        await tx.execute(sql`
+          INSERT INTO ${chatConversations} (
+            id, company_id, endpoint_id, issue_id, external_conversation_id, external_thread_id,
+            external_label, is_direct_message, state
+          )
+          SELECT
+            gen_random_uuid(),
+            ${companyId}::uuid,
+            ${endpointId}::uuid,
+            (${sql.param(nonWaitReviewIds.slice(0, 20))}::uuid[])[g],
+            'C-NONWAIT-' || g,
+            'slack:nonwait:' || g,
+            'DM',
+            true,
+            'waiting'
+          FROM generate_series(1, 20) AS g
+        `);
+        await tx.execute(sql`
+          WITH ins_rev_runs AS (
+            INSERT INTO ${heartbeatRuns} (id, company_id, agent_id, scope_kind, native_issue_id, status, context_snapshot)
+            SELECT
+              gen_random_uuid(),
+              ${companyId}::uuid,
+              ${workerId}::uuid,
+              'issue',
+              u.issue_id::uuid,
+              'succeeded',
+              jsonb_build_object('blob', ${toastBlob36k}::text)
+            FROM unnest(${sql.param(nonWaitReviewIds)}::text[]) AS u(issue_id)
+            RETURNING id, native_issue_id
+          ),
+          ins_rev_decisions AS (
+            INSERT INTO ${statusDecisions} (
+              id, company_id, issue_id, run_id, assessment_id, decision_version, policy_version,
+              from_status, to_status, application_state, reason_code, decision_json, decision_digest
+            )
+            SELECT
+              gen_random_uuid(),
+              ${companyId}::uuid,
+              r.native_issue_id,
+              r.id,
+              gen_random_uuid(),
+              1,
+              'v1',
+              'in_progress',
+              'in_review',
+              'applied',
+              'work_completed_for_review',
+              '{}'::jsonb,
+              'digest:' || r.id::text
+            FROM ins_rev_runs r
+            RETURNING id, issue_id
+          )
+          UPDATE ${issues}
+          SET last_status_decision_id = d.id
+          FROM ins_rev_decisions d
+          WHERE ${issues.id} = d.issue_id
+        `);
+
+        for (const issueId of expectedExternalWaitIssueIds) {
+          const conversationId = randomUUID();
+          const commentId = randomUUID();
+          const deliveryId = randomUUID();
+          const runId = randomUUID();
+          const decisionId = randomUUID();
+          const identityContextId = randomUUID();
+          await tx.insert(chatConversations).values({
+            id: conversationId,
+            companyId,
+            endpointId,
+            issueId,
+            externalConversationId: `C-${issueId}`,
+            externalThreadId: `slack:${issueId}`,
+            externalLabel: "DM",
+            isDirectMessage: true,
+            state: "waiting",
+            createdAt: at,
+            updatedAt: at,
+          });
+          await tx.insert(issueComments).values({
+            id: commentId,
+            companyId,
+            issueId,
+            authorType: "user",
+            body: "Waiting reply",
+            createdAt: at,
+            updatedAt: at,
+          });
+          await tx.insert(chatDeliveries).values({
+            id: deliveryId,
+            companyId,
+            endpointId,
+            conversationId,
+            principalId,
+            providerEventId: `evt:${issueId}`,
+            deduplicationKey: `dedup:${issueId}`,
+            eventKind: "message",
+            normalizedEvent: {},
+            state: "processed",
+            receivedAt: at,
+            processedAt: at,
+            updatedAt: at,
+          });
+          await tx.insert(chatMessageLinks).values({
+            companyId,
+            endpointId,
+            conversationId,
+            deliveryId,
+            commentId,
+            direction: "inbound",
+            providerMessageId: `msg:${issueId}`,
+            createdAt: at,
+          });
+          await tx.insert(heartbeatRuns).values({
+            id: runId,
+            companyId,
+            agentId: workerId,
+            scopeKind: "issue",
+            nativeIssueId: issueId,
+            status: "succeeded",
+            responsibleUserId: "user-1",
+            activeIdentityContextId: identityContextId,
+            contextSnapshot: {
+              source: "chat:slack",
+              paperclipHarnessCheckedOut: true,
+              wakeCommentId: commentId,
+              wakeCommentIds: [commentId],
+              blob: toastBlob36k,
+            },
+            createdAt: at,
+            updatedAt: at,
+            finishedAt: at,
+          });
+          await tx.insert(runIdentityContexts).values({
+            id: identityContextId,
+            companyId,
+            runId,
+            revision: 1,
+            cause: "chat_message",
+            correlationId: `corr:${issueId}`,
+            status: "accepted",
+            responsibleUserId: "user-1",
+            messageId: commentId,
+            createdAt: at,
+          });
+          await tx.insert(statusDecisions).values({
+            id: decisionId,
+            companyId,
+            issueId,
+            runId,
+            assessmentId: randomUUID(),
+            decisionVersion: 1,
+            policyVersion: "v1",
+            fromStatus: "in_progress",
+            toStatus: "in_review",
+            applicationState: "applied",
+            reasonCode: "external_chat_response_waiting",
+            decisionJson: {},
+            decisionDigest: `digest:${decisionId}`,
+            createdAt: at,
+          });
+          await tx.execute(sql`
+            UPDATE ${issues}
+            SET last_status_decision_id = ${decisionId}::uuid
+            WHERE id = ${issueId}::uuid
+          `);
+        }
+      });
+
+      // Determine exact sorted candidate list so we explicitly cover bucket boundaries
+      // (idxOffset = 0, 63, 64, N - 1) and multiple wakes sharing one candidate issueId.
+      const sortedCandidateRows = await db.execute<{ id: string }>(sql`
+        SELECT DISTINCT candidate_id AS id
+        FROM (
+          SELECT id::text AS candidate_id
+          FROM ${issues}
+          WHERE company_id = ${companyId}::uuid AND status IN ('in_review', 'blocked')
+          UNION ALL
+          SELECT id::text AS candidate_id
+          FROM ${issues}
+          WHERE company_id = ${companyId}::uuid
+            AND status IN ('backlog', 'todo', 'in_progress')
+            AND parent_id IS NOT NULL
+          UNION ALL
+          SELECT ir.issue_id::text AS candidate_id
+          FROM ${issueRelations} ir
+          INNER JOIN ${issues} bi
+            ON bi.company_id = ${companyId}::uuid
+            AND bi.id = ir.issue_id
+            AND (bi.status <> 'done' OR bi.execution_workspace_id IS NOT NULL)
+          WHERE ir.company_id = ${companyId}::uuid AND ir.type = 'blocks'
+        ) c
+        ORDER BY candidate_id ASC
+      `);
+      const allEligibleCandidateIds = Array.from(sortedCandidateRows).map((r) => r.id);
+      expect(allEligibleCandidateIds.length).toBeGreaterThan(6_500);
+
+      const spreadWakeIssueIds = [
+        allEligibleCandidateIds[0]!,
+        allEligibleCandidateIds[63]!,
+        allEligibleCandidateIds[64]!,
+        allEligibleCandidateIds[allEligibleCandidateIds.length - 1]!,
+        rootTodoBlockerId,
+        workspaceDoneBlockerId,
+        ...Array.from(
+          { length: 294 },
+          (_, idx) =>
+            allEligibleCandidateIds[
+              1 + Math.floor(((idx + 1) * (allEligibleCandidateIds.length - 3)) / 295)
+            ]!,
+        ),
+      ];
+      const uniqueEligibleWakeIssueIds = [...new Set(spreadWakeIssueIds)];
+      expect(uniqueEligibleWakeIssueIds.length).toBeGreaterThanOrEqual(290);
+
+      // Include a second active wake on the exact same blocked task (allEligibleCandidateIds[64])
+      // to verify multi-wake reconstruction per candidate bucket slot.
+      const duplicateTargetIssueId = allEligibleCandidateIds[64]!;
+      const allMatchingWakeTargetIds = [...uniqueEligibleWakeIssueIds, duplicateTargetIssueId];
+
+      await db.execute(sql`
+        INSERT INTO ${agentWakeupRequests} (id, company_id, agent_id, source, status, reason, payload)
+        SELECT
+          gen_random_uuid(),
+          ${companyId}::uuid,
+          ${workerId}::uuid,
+          'assignment',
+          'deferred_issue_execution',
+          'issue_assigned',
+          jsonb_build_object('issueId', u.issue_id, 'blob', ${toastBlob36k}::text)
+        FROM unnest(${sql.param(allMatchingWakeTargetIds)}::text[]) AS u(issue_id)
+      `);
+      // Add 150 active wakes on non-candidate tasks (including settledDoneBlockerId) + 1,000 completed wakes.
+      await db.insert(agentWakeupRequests).values({
+        id: randomUUID(),
+        companyId,
+        agentId: workerId,
+        source: "assignment",
+        status: "deferred_issue_execution",
+        payload: { issueId: settledDoneBlockerId, blob: toastBlob36k },
+      });
+      await db.execute(sql`
+        INSERT INTO ${agentWakeupRequests} (id, company_id, agent_id, source, status, payload)
+        SELECT
+          gen_random_uuid(),
+          ${companyId}::uuid,
+          ${workerId}::uuid,
+          'assignment',
+          CASE WHEN g <= 149 THEN 'deferred_issue_execution' ELSE 'completed' END,
+          jsonb_build_object('issueId', gen_random_uuid()::text, 'blob', ${toastBlob36k}::text)
+        FROM generate_series(1, 1149) AS g
+      `);
+
+      const singleConnDb = createDb(h.connectionString, { maxConnections: 1 });
+      const meter = meterDatabaseStatements(singleConnDb, h.connectionString);
+      try {
+        const readWakeToastBlocks = async () => {
+          await singleConnDb.$client.unsafe("SELECT pg_stat_force_next_flush()");
+          await singleConnDb.$client.unsafe("SELECT pg_stat_clear_snapshot()");
+          const rows = (await singleConnDb.$client.unsafe(
+            `SELECT coalesce(sum(toast_blks_read + toast_blks_hit), 0)::int AS blocks
+             FROM pg_statio_user_tables WHERE relname = 'agent_wakeup_requests'`,
+          )) as Array<{ blocks: number }>;
+          return rows[0]?.blocks ?? 0;
+        };
+
+        const verifyBothPlansAndParity = async () => {
+          const toastBefore = await readWakeToastBlocks();
+          const meterBefore = meter.read();
+          const { result: shared, queries: sharedQueries } = await captureClientQueries(singleConnDb, () =>
+            loadSharedAttentionLivenessFacts(singleConnDb, companyId, {
+              loadActiveChatEndpoints: false,
+              loadReviewFacts: true,
+            }),
+          );
+          const meterAfter = meter.read();
+          const toastDelta = (await readWakeToastBlocks()) - toastBefore;
+
+          expect(meterAfter.statements - meterBefore.statements).toBe(1);
+          expect(meterAfter.waits - meterBefore.waits).toBe(1);
+          expect(sharedQueries).toHaveLength(1);
+          expect(toastDelta).toBe(0);
+
+          expect(shared.activeWakes).toHaveLength(allMatchingWakeTargetIds.length);
+          expect(shared.activeWakes.map((w) => w.issueId).sort()).toEqual(
+            [...allMatchingWakeTargetIds].sort(),
+          );
+          expect(shared.activeWakes.some((w) => w.issueId === settledDoneBlockerId)).toBe(false);
+          expect(shared.activeWakes.some((w) => w.issueId === rootTodoBlockerId)).toBe(true);
+          expect(shared.activeWakes.some((w) => w.issueId === workspaceDoneBlockerId)).toBe(true);
+          expect(
+            shared.activeWakes.filter((w) => w.issueId === duplicateTargetIssueId),
+          ).toHaveLength(2);
+          expect(
+            shared.activeWakes.every(
+              (w) => w.payloadIssueId === w.issueId && w.recoveryActionId === null,
+            ),
+          ).toBe(true);
+
+          for (const forceGeneric of [false, true]) {
+            const plan = forceGeneric
+              ? await explainGenericPlanTree(singleConnDb, sharedQueries[0]!)
+              : await singleConnDb.$client.begin(async (tx) => {
+                  await tx.unsafe("SET LOCAL plan_cache_mode = auto");
+                  const rows = (await tx.unsafe(
+                    `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${sharedQueries[0]!.query}`,
+                    sharedQueries[0]!.params as never[],
+                  )) as Array<{ "QUERY PLAN": Array<{ Plan: Record<string, unknown> }> }>;
+                  return rows[0]!["QUERY PLAN"][0]!.Plan;
+                });
+            const nodes = flattenRawPlan(plan);
+            const totalBuffers =
+              Number(plan["Shared Hit Blocks"] ?? 0) + Number(plan["Shared Read Blocks"] ?? 0);
+            const totalTimeMs = Number(plan["Actual Total Time"] ?? 0);
+
+            expect(
+              nodes.some((n) => n["Index Name"] === "agent_wakeup_requests_company_active_issue_idx"),
+            ).toBe(true);
+            // _shared_candidate_wake_issue_ord is scanned at most ceil(log2(N)) <= 31 times across
+            // bit planes (never O(M) per matched wake), and wake/bucket CTEs scan once (never O(M^2)):
+            const perWakeOrdScans = nodes.filter(
+              (n) =>
+                n["Node Type"] === "CTE Scan" &&
+                n["CTE Name"] === "_shared_candidate_wake_issue_ord" &&
+                Number(n["Actual Loops"] ?? 1) > 31,
+            );
+            const multiLoopWakeJoinScans = nodes.filter(
+              (n) =>
+                n["Node Type"] === "CTE Scan" &&
+                (n["CTE Name"] === "_shared_wake_bit_offsets" ||
+                  n["CTE Name"] === "_shared_matched_wakes_indexed" ||
+                  n["CTE Name"] === "_shared_candidate_wake_issue_buckets" ||
+                  n["CTE Name"] === "_shared_matched_wakes_resolved") &&
+                Number(n["Actual Loops"] ?? 1) > 2,
+            );
+            expect(perWakeOrdScans).toEqual([]);
+            expect(multiLoopWakeJoinScans).toEqual([]);
+            expect(totalBuffers).toBeLessThan(3_800);
+            expect(totalTimeMs).toBeLessThan(150);
+          }
+
+          // Also verify listExternalReviewWaits across all 500 in_review IDs & 2,500 status_decisions.
+          const { result: extWaits, queries: extQueries } = await captureClientQueries(singleConnDb, () =>
+            listExternalReviewWaits(singleConnDb, companyId, reviewIds, {
+              activeEndpoints: [{ id: endpointId, assignedAgentId: workerId }],
+            }),
+          );
+          expect(extWaits.map((w) => w.issueId).sort()).toEqual(
+            [...expectedExternalWaitIssueIds].sort(),
+          );
+          expect(extQueries).toHaveLength(3);
+
+          for (const forceGeneric of [false, true]) {
+            const extPlan = forceGeneric
+              ? await explainGenericPlanTree(singleConnDb, extQueries[0]!)
+              : await singleConnDb.$client.begin(async (tx) => {
+                  await tx.unsafe("SET LOCAL plan_cache_mode = auto");
+                  const rows = (await tx.unsafe(
+                    `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${extQueries[0]!.query}`,
+                    extQueries[0]!.params as never[],
+                  )) as Array<{ "QUERY PLAN": Array<{ Plan: Record<string, unknown> }> }>;
+                  return rows[0]!["QUERY PLAN"][0]!.Plan;
+                });
+            const extNodes = flattenRawPlan(extPlan);
+            expect(
+              extNodes.some((n) => n["Index Name"] === "status_decisions_company_external_wait_idx"),
+            ).toBe(true);
+            expect(
+              extNodes.some((n) => n["Index Name"] === "chat_conversations_company_active_issue_idx"),
+            ).toBe(true);
+            expect(
+              extNodes.filter(
+                (n) =>
+                  n["Node Type"] === "Seq Scan" &&
+                  (n["Relation Name"] === "status_decisions" ||
+                    n["Relation Name"] === "heartbeat_runs" ||
+                    n["Relation Name"] === "chat_conversations"),
+              ),
+            ).toEqual([]);
+          }
+        };
+
+        // 1. Freshly written rows before VACUUM (visibility-map all-visible bits unset):
+        await singleConnDb.$client.unsafe(
+          "ANALYZE issues, issue_relations, agent_wakeup_requests, status_decisions, heartbeat_runs, chat_conversations",
+        );
+        await verifyBothPlansAndParity();
+
+        // Non-vacuous TOAST counter proof: direct payload projection detoasts >1,500 blocks.
+        const controlToastBefore = await readWakeToastBlocks();
+        await singleConnDb.$client.unsafe(
+          `SELECT count(*) FROM agent_wakeup_requests
+           WHERE company_id = $1
+             AND status IN ('queued', 'deferred_issue_execution', 'claimed')
+             AND (payload ->> 'issueId') = ANY($2::text[])
+             AND (payload ->> 'blob') IS NOT NULL`,
+          [companyId, allEligibleCandidateIds],
+        );
+        const controlToastDelta = (await readWakeToastBlocks()) - controlToastBefore;
+        expect(controlToastDelta).toBeGreaterThan(1_500);
+
+        // 2. Steady-state vacuumed heap pages (visibility-map bits set):
+        await singleConnDb.$client.unsafe(
+          "VACUUM ANALYZE issues, issue_relations, agent_wakeup_requests, status_decisions, heartbeat_runs, chat_conversations",
+        );
+        await verifyBothPlansAndParity();
+      } finally {
+        meter.uninstall();
+        await singleConnDb.$client.end({ timeout: 1 });
+      }
+    },
+    30_000,
+  );
 });
