@@ -68,10 +68,14 @@ export function usePageContentReady(
 /**
  * Marks a full-page loading state (spinner, route Suspense fallback) as on
  * screen. A navigation cannot count as loaded while one is mounted.
+ *
+ * Pass `enabled: false` for a spinner that is not the page itself, such as a
+ * dialog that is still loading its code: the page behind it has loaded.
  */
-export function useBlockingPageGate(): void {
+export function useBlockingPageGate({ enabled = true }: { enabled?: boolean } = {}): void {
   useLayoutEffect(() => {
+    if (!enabled) return;
     const id = registerPageContentGate("blocking");
     return () => unregisterPageContentGate(id);
-  }, []);
+  }, [enabled]);
 }

@@ -1,7 +1,7 @@
 import * as React from "react";
 import { Router, UNSAFE_createBrowserHistory as createBrowserHistory, type Location } from "react-router-dom";
 import { QueryClientContext, type QueryClient } from "@tanstack/react-query";
-import { readPageContentGates } from "./browser-tracing/page-content-gates";
+import { readPageContentGates, subscribePageContentGates } from "./browser-tracing/page-content-gates";
 import { connectivity } from "./connectivity";
 import { hasPendingWrites, subscribePendingWrites } from "./reload-safety";
 
@@ -151,13 +151,23 @@ export function BrowserRouter({
     recoveryRef.current = recovery;
   });
 
-  // Every navigation gets one stall check. The first page load is left to
-  // chunk-load recovery and the app's own error handling.
+  // Lets the stall check below see the moment the transition commits.
+  const checkArrivalRef = React.useRef<(() => void) | null>(null);
+  React.useEffect(() => {
+    checkArrivalRef.current?.();
+  }, [pendingLocation]);
+
+  // Every navigation gets one stall check. It ends as soon as the page has
+  // arrived, so a loading state that appears later (a dialog, a refetch) can
+  // never reload the page. The first page load is left to chunk-load recovery
+  // and the app's own error handling.
   const navigation = requested.navigation;
   React.useEffect(() => {
     if (navigation === 0 || typeof document === "undefined") return;
     let timer: ReturnType<typeof setTimeout> | null = null;
     let unsubscribeSafety: (() => void) | null = null;
+    let unsubscribeGates: (() => void) | null = null;
+    let arrivalCheckQueued = false;
     let finished = false;
 
     const stopWaitingForSafety = () => {
@@ -169,8 +179,22 @@ export function BrowserRouter({
       if (timer !== null) clearTimeout(timer);
       timer = null;
       stopWaitingForSafety();
+      unsubscribeGates?.();
+      unsubscribeGates = null;
+      if (checkArrivalRef.current === checkArrival) checkArrivalRef.current = null;
       document.removeEventListener("visibilitychange", onVisibility);
     };
+    // Gates mount and unmount one by one inside a commit, so look once the
+    // commit is over: an old page's spinner leaving before the new page's
+    // spinner arrives must not count as arrival.
+    function checkArrival() {
+      if (finished || arrivalCheckQueued) return;
+      arrivalCheckQueued = true;
+      queueMicrotask(() => {
+        arrivalCheckQueued = false;
+        if (!finished && !navigationIncomplete(pendingRef.current)) finish();
+      });
+    }
     const tryRecover = () => {
       if (finished || timer !== null || document.visibilityState !== "visible") return;
       if (!navigationIncomplete(pendingRef.current)) {
@@ -201,6 +225,9 @@ export function BrowserRouter({
 
     arm();
     document.addEventListener("visibilitychange", onVisibility);
+    checkArrivalRef.current = checkArrival;
+    unsubscribeGates = subscribePageContentGates(checkArrival);
+    checkArrival();
     return finish;
   }, [navigation, stallTimeoutMs]);
 

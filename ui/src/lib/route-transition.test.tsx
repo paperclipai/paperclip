@@ -13,7 +13,13 @@ import {
   reloadForStalledRouteTransition,
   useRouteTransition,
 } from "./route-transition";
-import { resetPageContentGatesForTest } from "./browser-tracing/page-content-gates";
+import {
+  readPageContentGates,
+  registerPageContentGate,
+  resetPageContentGatesForTest,
+  unregisterPageContentGate,
+} from "./browser-tracing/page-content-gates";
+import { PaperclipLoading } from "../components/AnimatedPaperclipIcon";
 import { useBlockingPageGate } from "../hooks/usePageContentReady";
 import { trackPendingWrite } from "./reload-safety";
 
@@ -222,6 +228,37 @@ describe("BrowserRouter route transitions", () => {
     expect(onStalled).not.toHaveBeenCalled();
   });
 
+  it("stops watching once the page has arrived, so a later loading state never reloads", async () => {
+    const onStalled = vi.fn();
+    renderApp(onStalled, 5_000);
+
+    await act(async () => navigate!("/fast"));
+    expect(container.textContent).toContain("FAST_PAGE");
+    // Something on the page (a dialog, a refetch) shows a blocking spinner
+    // shortly before the deadline and is still loading when it passes.
+    await act(async () => vi.advanceTimersByTime(4_000));
+    const gate = registerPageContentGate("blocking");
+    await act(async () => vi.advanceTimersByTime(10_000));
+    expect(onStalled).not.toHaveBeenCalled();
+    unregisterPageContentGate(gate);
+  });
+
+  it("stops watching once a route's own Suspense boundary has finished", async () => {
+    const onStalled = vi.fn();
+    renderApp(onStalled, 5_000);
+
+    await act(async () => navigate!("/nested"));
+    await act(async () => {
+      resolveNestedPage!();
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(container.textContent).toContain("NESTED_PAGE");
+    const gate = registerPageContentGate("blocking");
+    await act(async () => vi.advanceTimersByTime(10_000));
+    expect(onStalled).not.toHaveBeenCalled();
+    unregisterPageContentGate(gate);
+  });
+
   it("waits for unfinished writes before recovering", async () => {
     const onStalled = vi.fn();
     let safe = false;
@@ -305,5 +342,29 @@ describe("BrowserRouter route transitions", () => {
     await act(async () => link.click());
     expect(container.textContent).toContain("FAST_PAGE");
     expect(link.className).toBe("on");
+  });
+});
+
+describe("PaperclipLoading page gate", () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    resetPageContentGatesForTest();
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+  });
+
+  it("counts a full-page spinner as page loading, but not a dialog's spinner", () => {
+    act(() => root.render(<PaperclipLoading className="min-h-0" blocksPage={false} />));
+    expect(readPageContentGates().blockingCount).toBe(0);
+    act(() => root.render(<PaperclipLoading />));
+    expect(readPageContentGates().blockingCount).toBe(1);
   });
 });
