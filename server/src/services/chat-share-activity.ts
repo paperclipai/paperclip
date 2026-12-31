@@ -21,7 +21,12 @@ export function privateChatActivityCondition(viewerUserId?: string | null) {
   const types = sql.raw(PRIVATE_CHAT_ACTIVITY_ENTITY_TYPES.map((type) => `'${type.replace(/[^a-z_]/g, "")}'`).join(", "));
   const ordinary = sql`${activityLog.entityType} not in (${types})`;
   if (!viewerUserId) return sql<boolean>`${ordinary}`;
-  return sql<boolean>`(${ordinary}
-    or (${activityLog.actorType} = 'user' and ${activityLog.actorId} = ${viewerUserId})
-    or coalesce(${activityLog.details} -> 'recipientUserIds', '[]'::jsonb) @> to_jsonb(${viewerUserId}::text))`;
+  // CASE, not OR: the branches are taken in order, so an ordinary row returns
+  // at the first one and its `details` are unpacked only for a share entry of
+  // another person. The activity feed applies this before its candidate limit.
+  return sql<boolean>`(case
+    when ${ordinary} then true
+    when ${activityLog.actorType} = 'user' and ${activityLog.actorId} = ${viewerUserId} then true
+    else coalesce(${activityLog.details} -> 'recipientUserIds', '[]'::jsonb) @> to_jsonb(${viewerUserId}::text)
+  end)`;
 }
