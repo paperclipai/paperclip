@@ -654,7 +654,7 @@ describe("LiveUpdatesProvider connection recovery", () => {
     }
   });
 
-  it.each(["present", "empty", "missing"] as const)(
+  it.each(["present", "empty", "missing", "newer run"] as const)(
     "clears a finished run in an unfocused chat before an older read settles (live cache %s)",
     async liveCache => {
       vi.stubGlobal("WebSocket", Socket);
@@ -700,6 +700,12 @@ describe("LiveUpdatesProvider connection recovery", () => {
       const fetchOldRun = () => client.invalidateQueries({ queryKey: runKeys.live, exact: true }, { cancelRefetch: false });
       await act(async () => { void fetchOldRun(); await vi.advanceTimersByTimeAsync(5); });
       expect(liveRead).toHaveBeenCalledTimes(1);
+      const nextRun = { ...run, id: "run-2" };
+      const nextRunInCache = liveCache === "newer run";
+      if (nextRunInCache) {
+        await act(async () => client.setQueryData(runKeys.live, [nextRun]));
+      }
+      const displayedRunId = () => container.querySelector('[data-testid="stop"]')?.getAttribute("data-run") ?? null;
       let eventId = 0;
       const deliverTerminal = async (runId: string) => {
         await act(async () => socket.onmessage?.({ data: JSON.stringify({ id: ++eventId, companyId: chat.companyId,
@@ -710,14 +716,14 @@ describe("LiveUpdatesProvider connection recovery", () => {
       await deliverTerminal("other-run");
       expect(container.querySelector('[data-testid="stop"]')?.getAttribute("data-run")).toBe(run.id);
       await deliverTerminal(run.id);
-      expect(container.textContent).toBe("Idle");
+      expect(displayedRunId()).toBe(nextRunInCache ? nextRun.id : null);
       expect(client.getQueryData(runKeys.detail)).toMatchObject({ executionRunId: null });
+      expect(Object.values(runKeys).map(key => client.getQueryState(key)?.error ?? null)).toEqual([null, null, null]);
 
       await act(async () => resolveOldRead([run]));
       await act(async () => vi.advanceTimersByTimeAsync(5));
-      expect(container.textContent).toBe("Idle");
+      expect(displayedRunId()).toBe(nextRunInCache ? nextRun.id : null);
 
-      const nextRun = { ...run, id: "run-2" };
       expect(liveRead).toHaveBeenCalledTimes(2);
       await act(async () => resolveFreshRead([nextRun]));
       await act(async () => vi.advanceTimersByTimeAsync(5));

@@ -783,7 +783,7 @@ function clearSettledIssueRunCache(queryClient: QueryClient, issueRef: string, r
   const keys = nextIssue === issue ? [liveKey, activeKey] : [liveKey, activeKey, detailKey];
   for (const queryKey of keys) {
     if (queryClient.getQueryState(queryKey)?.fetchStatus === "fetching") {
-      void queryClient.cancelQueries({ queryKey, exact: true }, { revert: false });
+      void queryClient.cancelQueries({ queryKey, exact: true });
     }
   }
   if (nextLive !== liveRuns) queryClient.setQueryData(liveKey, nextLive);
