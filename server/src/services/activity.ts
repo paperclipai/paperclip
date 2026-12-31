@@ -39,7 +39,7 @@ import { hasWorkspaceRestoreFailure, safeWorkspaceRestorePath, normalizeRunFailu
 import { logger } from "../middleware/logger.js";
 import { inUuidArray, textAsUuid } from "../database-id-filter.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
-import type { IssueRunsTiming } from "./issue-runs-timing.js";
+import { currentIssueRunsReadContext, type IssueRunsTiming } from "./issue-runs-timing.js";
 import { backfillMissingRunLivenessForIssue } from "./run-liveness-backfill-query.js";
 
 export interface ActivityFilters {
@@ -620,6 +620,9 @@ export function activityService(db: Db) {
       }
       if (selectedRunIds && !selectedRunIds.length) return [];
       if (!UUID_PATTERN.test(issueId)) return [];
+      const readContext = currentIssueRunsReadContext();
+      const timing = options.timing ?? readContext?.timing;
+      const conversationIssueIds = options.conversationIssueIds ?? readContext?.conversationIssueIds;
       const realDb = isRealDrizzleDb(db);
       if (!realDb && !options.skipLivenessBackfill) scheduleRunLivenessBackfill(companyId, issueId);
       try {
@@ -629,7 +632,7 @@ export function activityService(db: Db) {
           validIssueIds: [issueId],
           limitPerIssue: limit,
           selectedRunIds: uniqueSelectedRunIds,
-          conversationIssueIds: options.conversationIssueIds,
+          conversationIssueIds,
         });
         const localExecutionProjections =
           !options.precomputedExecutionProjections && uniqueSelectedRunIds
@@ -666,8 +669,8 @@ export function activityService(db: Db) {
                 .innerJoin(matchedRunsSubquery, sql`${heartbeatRuns.id} = matched_runs.run_id`)
                 .where(eq(heartbeatRuns.companyId, companyId))
                 .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id));
-        const runs = options.timing
-          ? await options.timing.time("query", readProjectedRuns)
+        const runs = timing
+          ? await timing.time("query", readProjectedRuns)
           : await readProjectedRuns();
         if (runs.length === 0) return [];
         const enrichRuns = () =>
@@ -678,12 +681,18 @@ export function activityService(db: Db) {
             precomputedLeaseRows,
             Boolean(options.precomputedExecutionProjections && options.precomputedExecutionProjectionsLiveOnly),
           );
-        const enriched = options.timing
-          ? await options.timing.time("enrich", enrichRuns)
+        const enriched = timing
+          ? await timing.time("enrich", enrichRuns)
           : await enrichRuns();
         return enriched.get(issueId) ?? [];
       } finally {
-        if (realDb && !options.skipLivenessBackfill) scheduleRunLivenessBackfill(companyId, issueId);
+        if (realDb && !options.skipLivenessBackfill) {
+          if (readContext?.onDeferLivenessBackfill) {
+            readContext.onDeferLivenessBackfill(() => scheduleRunLivenessBackfill(companyId, issueId));
+          } else {
+            scheduleRunLivenessBackfill(companyId, issueId);
+          }
+        }
       }
     },
 

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { SpanStatusCode, trace, type Span } from "@opentelemetry/api";
 
 // Closed, content-free Observability dimensions (operator-gated via
@@ -16,6 +17,32 @@ export type IssueRunsRootAttributes = {
   "issue_runs.count"?: number;
   "issue_runs.is_conversation"?: boolean;
 };
+
+export interface IssueRunsTiming {
+  run<T>(work: () => Promise<T>): Promise<T>;
+  time<T>(phase: IssueRunsReadPhase, read: () => Promise<T>): Promise<T>;
+  setAttributes(attributes: IssueRunsRootAttributes): void;
+  header(): string;
+}
+
+export interface IssueRunsReadContext {
+  timing: Pick<IssueRunsTiming, "time">;
+  conversationIssueIds?: ReadonlySet<string>;
+  onDeferLivenessBackfill?: (callback: () => void) => void;
+}
+
+const issueRunsReadContextStorage = new AsyncLocalStorage<IssueRunsReadContext>();
+
+export function withIssueRunsReadContext<T>(
+  context: IssueRunsReadContext,
+  work: () => Promise<T>,
+): Promise<T> {
+  return issueRunsReadContextStorage.run(context, work);
+}
+
+export function currentIssueRunsReadContext(): IssueRunsReadContext | undefined {
+  return issueRunsReadContextStorage.getStore();
+}
 
 function otelEndpointConfigured(): boolean {
   return Boolean(process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim());
@@ -88,13 +115,6 @@ function runWithOptionalSpan<T>(
     // Fail open if tracer lookup or span creation throws.
   }
   return operation ?? invoke(undefined);
-}
-
-export interface IssueRunsTiming {
-  run<T>(work: () => Promise<T>): Promise<T>;
-  time<T>(phase: IssueRunsReadPhase, read: () => Promise<T>): Promise<T>;
-  setAttributes(attributes: IssueRunsRootAttributes): void;
-  header(): string;
 }
 
 export function createIssueRunsTiming(

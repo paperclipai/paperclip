@@ -20,7 +20,7 @@ import { contextCompactionService } from "../services/context-compaction.js";
 import { canActorReadHeartbeatRun } from "../services/heartbeat-run-privacy.js";
 import { withoutGoogleActivityDetailsForSupportSession, withoutGoogleRunContentForSupportSession } from "../services/cloud-support-session.js";
 import { issueReadSqlCondition } from "../services/authorization.js";
-import { createIssueRunsTiming, type IssueRunsView } from "../services/issue-runs-timing.js";
+import { createIssueRunsTiming, withIssueRunsReadContext, type IssueRunsView } from "../services/issue-runs-timing.js";
 import { skillAccessService } from "../services/skill-access.js";
 
 function appendServerTimingHeader(res: import("express").Response, entry: string) {
@@ -488,18 +488,15 @@ export function activityRoutes(db: Db) {
         : undefined;
       const viewerUserId = req.actor.type === "board" ? getActorInfo(req).actorId : null;
 
+      const deferredBackfills: Array<() => void> = [];
       if (view === "selected") {
         const parsed = z.array(z.string().uuid()).min(1).max(100).safeParse(
           typeof req.query.runIds === "string" ? req.query.runIds.split(",") : null,
         );
         if (!parsed.success) throw badRequest("runIds must contain 1 to 100 UUIDs");
-        const selected = await svc.runsForIssue(
-          issue.companyId,
-          issue.id,
-          viewerUserId,
-          undefined,
-          parsed.data,
-          { skipLivenessBackfill: true, conversationIssueIds, timing },
+        const selected = await withIssueRunsReadContext(
+          { timing, conversationIssueIds },
+          () => svc.runsForIssue(issue.companyId, issue.id, viewerUserId, undefined, parsed.data, { skipLivenessBackfill: true }),
         );
         const redacted = await timing.time("redact", () =>
           withoutGoogleRunContentForSupportSession(db, req.actor, issue.companyId, selected, (run) => run.runId),
@@ -510,25 +507,26 @@ export function activityRoutes(db: Db) {
         return;
       }
 
-      const result = await svc.runsForIssue(
-        issue.companyId,
-        issue.id,
-        viewerUserId,
-        view === "recent" ? 2 : undefined,
-        undefined,
+      const result = await withIssueRunsReadContext(
         {
-          skipLivenessBackfill: true,
-          conversationIssueIds,
           timing,
+          conversationIssueIds,
+          onDeferLivenessBackfill: (cb) => {
+            deferredBackfills.push(cb);
+          },
         },
+        () =>
+          view === "recent"
+            ? svc.runsForIssue(issue.companyId, issue.id, viewerUserId, 2, undefined, { skipLivenessBackfill: true })
+            : svc.runsForIssue(issue.companyId, issue.id, viewerUserId),
       );
       const redacted = await timing.time("redact", () =>
         withoutGoogleRunContentForSupportSession(db, req.actor, issue.companyId, result, (run) => run.runId),
       );
       timing.setAttributes({ "issue_runs.count": redacted.length });
-      if (view === "all") {
+      if (deferredBackfills.length > 0) {
         res.once("finish", () => {
-          svc.scheduleRunLivenessBackfill(issue.companyId, issue.id);
+          for (const runDeferred of deferredBackfills) runDeferred();
         });
       }
       appendServerTimingHeader(res, timing.header());
