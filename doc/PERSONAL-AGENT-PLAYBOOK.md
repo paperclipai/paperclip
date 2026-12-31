@@ -110,6 +110,12 @@ copy the full prompt in the preview or choose **Try copying again**. Select
 it. Return to the original Paperclip chat or task for updates. Copying alone
 does not start work.
 
+When you answer a saved question that resumes the task, the answer starts a
+new turn. Use that turn's pickup prompt. The old prompt still refers to the
+run that asked the question. If Duet is busy with another assignment, wait
+for it to finish. Return to the task and check the queue position before
+sending the prompt. Duet receives no automatic notification.
+
 If the offer expires, changes or stays pending, refresh Paperclip. Copy a
 prompt again only if the original turn still shows **Copy pickup prompt**.
 If you see **Claude Duet offer expired**, wait for the run to end or use
