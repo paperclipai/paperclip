@@ -43,7 +43,7 @@ import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { nativeCompletionFeedback } from "../services/native-runtime/native-completion-feedback.js";
 import { documentService } from "../services/documents.js";
-import { assertNoExternalOverlap, withExternalAdmissionGuard } from "../modules/external-agents/index.js";
+import { assertNoExternalOverlap, pendingMuseTerminalBindings, withExternalAdmissionGuard } from "../modules/external-agents/index.js";
 import { digestPaperclipSemanticContent, externalOperationDigest, parseNativeExecutionInput, canonicalNativeRuntimeContextDigest, nativeRuntimePromptDigest, NATIVE_RUNTIME_ASSET_SCHEMA, PAPERCLIP_EXECUTION_PROMPT, PAPERCLIP_EXECUTION_PROMPT_REVISION, type ExternalProviderOperation } from "../vendor/paperclip-runner/index.js";
 import { actorMiddleware } from "../middleware/auth.js";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
@@ -3677,6 +3677,45 @@ describe("personal Muse control plane",()=>{
       await expect(propose(randomUUID(), "Late original")).rejects.toThrow(conflict);
       expect(f.sent.filter(op => op.action === "tool").map(op => op.requestId)).toEqual([retryId]);
     } finally { await f.detach(); }
+  });
+
+  it.each(["success", "stop", "effects", "generation mismatch", "other agent"])("rechecks the Muse queue after terminal reconciliation for %s", async scenario => {
+    const f = await active();
+    const companyId = f.company.id;
+    const agentId = f.agent.id;
+    const checkAdmission = () => db.transaction(tx => withExternalAdmissionGuard(tx, companyId, agentId,
+      () => assertNoExternalOverlap(tx, companyId, agentId)));
+    const hints: string[] = [];
+    const unsubscribe = subscribeDatabaseWork(db, DELIVERY_QUEUES.queuedRunDispatch, (event, scopes) => {
+      if (event === "settled") hints.push(...(scopes ?? ["*"]));
+    });
+    try {
+      await f.broker.act(f.subject, { version: 1, command: "accept", assignmentId: f.assignment.id, requestId: randomUUID() });
+      await f.broker.act(f.subject, { version: 1, command: "finish", assignmentId: f.assignment.id, requestId: randomUUID(), result: {} });
+      const queuedAgentId = scenario === "other agent"
+        ? (await db.insert(agents).values({ companyId, name: "Other", role: "engineer", status: "idle" }).returning())[0].id
+        : agentId;
+      const [waiting] = await db.insert(heartbeatRuns).values({ companyId, agentId: queuedAgentId, status: "queued" }).returning();
+      if (scenario === "stop") await f.port.dispatch({ sourceEventId: randomUUID(), payload: { kind: "authority_revoked", binding: f.ref } });
+      if (scenario === "effects") await db.update(externalAgentHolds).set({ nativeEffectsUnknown: true })
+        .where(eq(externalAgentHolds.assignmentId, f.assignment.id));
+      if (scenario === "generation mismatch") await db.update(externalAgentHolds).set({ bindingGeneration: f.binding.generation + 1 })
+        .where(eq(externalAgentHolds.assignmentId, f.assignment.id));
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.runId));
+      await expect(checkAdmission()).rejects.toMatchObject({ details: { code: "external_agent_overlap" } });
+      hints.length = 0;
+      await f.broker.reconcileTerminalAssignments(companyId, agentId, f.binding.id);
+      await f.broker.reconcileTerminalAssignments(companyId, agentId, f.binding.id);
+      expect(hints).toEqual(scenario === "success" ? [JSON.stringify({ companyId })] : []);
+      expect(await pendingMuseTerminalBindings(db, { companyId, runId: f.runId })).toEqual([]);
+      if (scenario === "stop" || scenario === "effects" || scenario === "generation mismatch") {
+        await expect(checkAdmission()).rejects.toMatchObject({ details: { code: "external_agent_overlap" } });
+      } else {
+        await expect(checkAdmission()).resolves.toBeUndefined();
+      }
+      expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, waiting.id)))[0])
+        .toMatchObject({ status: "queued", startedAt: null });
+    } finally { unsubscribe(); await f.detach(); }
   });
 
   it("does not rewrite settled Muse terminal history", async () => {
