@@ -2803,7 +2803,11 @@ export const upsertIssueDocumentSchema = z.object({
   body: multilineTextSchema.pipe(z.string().max(524288)),
   changeSummary: z.string().trim().max(500).nullable().optional(),
   baseRevisionId: z.string().guid().nullable().optional(),
-  acceptedSuggestionIds: z.array(z.string().guid()).max(200).optional(),
+  acceptedSuggestions: z.array(z.object({
+    id: z.string().guid(),
+    original: z.string().max(200_000),
+    replacement: z.string().max(200_000),
+  }).strict()).max(200).optional(),
 });
 
 export const restoreIssueDocumentRevisionSchema = z.object({}).default({});

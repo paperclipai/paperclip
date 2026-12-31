@@ -805,7 +805,7 @@ export function documentAnnotationService(db: Db) {
       return updated;
     }),
 
-    acceptSuggestions: (input: Parameters<typeof acceptSuggestions>[1]) => acceptSuggestions(db, input),
+    acceptSuggestions,
 
     remapOpenThreadsForDocument: async (input: {
       issueId: string;

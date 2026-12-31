@@ -25,7 +25,7 @@
 :where(.document-content, .paperclip-markdown) mark {
   --doc-mark-hue: var(--doc-hue, 95);
   border-radius: var(--radius-sm);
-  padding-inline: 0.1em;
+  padding-inline: var(--doc-inset-mark);
   color: inherit;
   background: oklch(var(--doc-highlight-lightness) calc(var(--doc-highlight-chroma) * var(--doc-saturation, 1)) var(--doc-mark-hue));
 }
@@ -38,27 +38,27 @@
 :where(.document-content, .paperclip-markdown) [data-align="center"] { text-align: center; }
 :where(.document-content, .paperclip-markdown) [data-align="right"] { text-align: right; }
 :where(.document-content, .paperclip-markdown) [data-align="justify"] { text-align: justify; }
-:where(.document-content, .paperclip-markdown) [data-line-spacing="1"] { line-height: 1.2; }
-:where(.document-content, .paperclip-markdown) [data-line-spacing="1.15"] { line-height: 1.4; }
-:where(.document-content, .paperclip-markdown) [data-line-spacing="1.5"] { line-height: 1.8; }
-:where(.document-content, .paperclip-markdown) [data-line-spacing="2"] { line-height: 2.4; }
-:where(.document-content, .paperclip-markdown) [data-space-before] { margin-top: 2em; }
-:where(.document-content, .paperclip-markdown) [data-space-after] { margin-bottom: 2em; }
-:where(.document-content, .paperclip-markdown) [data-indent="1"] { margin-inline-start: 2rem; }
-:where(.document-content, .paperclip-markdown) [data-indent="2"] { margin-inline-start: 4rem; }
-:where(.document-content, .paperclip-markdown) [data-indent="3"] { margin-inline-start: 6rem; }
-:where(.document-content, .paperclip-markdown) [data-indent="4"] { margin-inline-start: 8rem; }
-:where(.document-content, .paperclip-markdown) [data-indent="5"] { margin-inline-start: 10rem; }
-:where(.document-content, .paperclip-markdown) [data-indent="6"] { margin-inline-start: 12rem; }
-:where(.document-content, .paperclip-markdown) [data-indent="7"] { margin-inline-start: 14rem; }
-:where(.document-content, .paperclip-markdown) [data-indent="8"] { margin-inline-start: 16rem; }
+:where(.document-content, .paperclip-markdown) [data-line-spacing="1"] { line-height: var(--doc-leading-1); }
+:where(.document-content, .paperclip-markdown) [data-line-spacing="1.15"] { line-height: var(--doc-leading-1-15); }
+:where(.document-content, .paperclip-markdown) [data-line-spacing="1.5"] { line-height: var(--doc-leading-1-5); }
+:where(.document-content, .paperclip-markdown) [data-line-spacing="2"] { line-height: var(--doc-leading-2); }
+:where(.document-content, .paperclip-markdown) [data-space-before] { margin-top: var(--doc-gap-extra); }
+:where(.document-content, .paperclip-markdown) [data-space-after] { margin-bottom: var(--doc-gap-extra); }
+:where(.document-content, .paperclip-markdown) [data-indent="1"] { margin-inline-start: calc(var(--spacing) * 8); }
+:where(.document-content, .paperclip-markdown) [data-indent="2"] { margin-inline-start: calc(var(--spacing) * 16); }
+:where(.document-content, .paperclip-markdown) [data-indent="3"] { margin-inline-start: calc(var(--spacing) * 24); }
+:where(.document-content, .paperclip-markdown) [data-indent="4"] { margin-inline-start: calc(var(--spacing) * 32); }
+:where(.document-content, .paperclip-markdown) [data-indent="5"] { margin-inline-start: calc(var(--spacing) * 40); }
+:where(.document-content, .paperclip-markdown) [data-indent="6"] { margin-inline-start: calc(var(--spacing) * 48); }
+:where(.document-content, .paperclip-markdown) [data-indent="7"] { margin-inline-start: calc(var(--spacing) * 56); }
+:where(.document-content, .paperclip-markdown) [data-indent="8"] { margin-inline-start: calc(var(--spacing) * 64); }
 
 :where(.document-content, .paperclip-markdown) blockquote[data-callout] {
   --doc-callout: var(--info);
-  margin-block: 1em;
+  margin-block: var(--doc-gap-block);
   border: 1px solid color-mix(in oklab, var(--doc-callout) 28%, transparent);
   border-radius: var(--radius-lg);
-  padding: 0.75rem 1rem;
+  padding: calc(var(--spacing) * 3) calc(var(--spacing) * 4);
   background: color-mix(in oklab, var(--doc-callout) 8%, transparent);
   color: var(--foreground);
   font-style: normal;
@@ -70,9 +70,9 @@
 :where(.document-content, .paperclip-markdown) blockquote[data-callout]::before {
   content: "Note";
   display: block;
-  margin-bottom: 0.25rem;
+  margin-bottom: var(--spacing);
   color: var(--doc-callout);
-  font-size: 0.8125rem;
+  font-size: var(--doc-text-sm);
   font-weight: var(--font-weight-semibold);
 }
 :where(.document-content, .paperclip-markdown) blockquote[data-callout="tip"]::before { content: "Tip"; }
@@ -85,14 +85,14 @@
   display: inline-flex;
   max-width: 100%;
   align-items: center;
-  gap: 0.25rem;
-  border-radius: 9999px;
-  padding: 0 0.5rem;
+  gap: var(--spacing);
+  border-radius: var(--doc-radius-round);
+  padding: 0 calc(var(--spacing) * 2);
   background: var(--muted);
   color: var(--foreground);
   font: inherit;
-  font-size: 0.9em;
-  line-height: 1.5;
+  font-size: var(--doc-text-chip);
+  line-height: var(--doc-leading-chip);
   text-decoration: none;
   vertical-align: baseline;
 }

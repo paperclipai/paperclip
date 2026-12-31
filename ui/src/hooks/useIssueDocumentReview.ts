@@ -6,6 +6,7 @@ import {
   type DocumentAnnotationThreadWithComments,
   type DocumentSuggestionPatch,
   type IssueDocument,
+  AcceptedDocumentSuggestion,
 } from "@paperclipai/shared";
 import { documentAnnotationsApi, type DocumentAnnotationTarget } from "@/api/document-annotations";
 import { issuesApi } from "@/api/issues";
@@ -67,7 +68,7 @@ export function useIssueDocumentReview({
   userProfileMap?: ReadonlyMap<string, CompanyUserProfile>;
   defaultAgentId: string | null;
   linkPathname?: string;
-  acceptSuggestions?: (threadIds: string[], markdown: string) => Promise<boolean>;
+  acceptSuggestions?: (suggestions: AcceptedDocumentSuggestion[], markdown: string) => Promise<boolean>;
 }): DocumentReviewController {
   const queryClient = useQueryClient();
   const target = useMemo<DocumentAnnotationTarget>(
@@ -149,8 +150,8 @@ export function useIssueDocumentReview({
           updateSuggestion: (threadId: string, suggestion: DocumentSuggestionPatch) => updateThread(threadId, { suggestion }),
           decideSuggestion: (threadId: string, suggestionOutcome: "rejected" | "withdrawn") =>
             updateThread(threadId, { suggestionOutcome }),
-          acceptSuggestions: (threadIds: string[], markdown: string) =>
-            latest.current.acceptSuggestions!(threadIds, markdown),
+          acceptSuggestions: (suggestions: AcceptedDocumentSuggestion[], markdown: string) =>
+            latest.current.acceptSuggestions!(suggestions, markdown),
         }
         : {}),
       copyThreadLink: (threadId) => copyLink(documentKey, threadId),

@@ -123,7 +123,7 @@ export function MediaView(props: NodeViewProps) {
             onDoubleClick={isEditable ? showImage : undefined}
           />
         ) : (
-          <video src={source} title={node.attrs.title ?? undefined} controls preload="metadata" />
+          <video src={source} title={node.attrs.title ?? undefined} controls preload="none" />
         )}
         {isImage && openImage ? (
           <Button

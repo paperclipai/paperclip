@@ -27,16 +27,21 @@ export function selectCells(editor: Editor, target: TableTarget, axis: "row" | "
   editor.view.dispatch(editor.state.tr.setSelection(selection));
 }
 
+export function hasMergedCells({ table }: TableTarget): boolean {
+  let isMerged = false;
+  table.descendants((node) => {
+    if (node.attrs.rowspan > 1 || node.attrs.colspan > 1) isMerged = true;
+    return node.type.name === "tableRow";
+  });
+  return isMerged;
+}
+
 export function canSortColumn(target: TableTarget): boolean {
   let body = 0;
-  let hasSpans = false;
   target.table.forEach((row) => {
     if (row.firstChild?.type.name !== "tableHeader" || row.lastChild?.type.name !== "tableHeader") body += 1;
-    row.forEach((cell) => {
-      if (cell.attrs.rowspan > 1 || cell.attrs.colspan > 1) hasSpans = true;
-    });
   });
-  return body > 1 && !hasSpans;
+  return body > 1 && !hasMergedCells(target);
 }
 
 export function sortColumn(editor: Editor, target: TableTarget, column: number, direction: 1 | -1) {

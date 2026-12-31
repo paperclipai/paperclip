@@ -30,7 +30,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { runTableAction } from "../extensions/document-keymap";
 import { CELL_COLORS } from "../schema/format-options";
-import { canSortColumn, moveLine, selectCells, sortColumn, tableAt } from "./table-actions";
+import { canSortColumn, hasMergedCells, moveLine, selectCells, sortColumn, tableAt } from "./table-actions";
 
 interface Line {
   start: number;
@@ -160,6 +160,7 @@ function LineMenu({
 }) {
   const isRow = axis === "row";
   const target = tableAt(editor, position);
+  const canMove = target !== null && !hasMergedCells(target);
   const name = isRow ? "row" : "column";
   const withTarget = (run: (current: NonNullable<typeof target>) => void) => () => {
     const current = tableAt(editor, position);
@@ -193,12 +194,12 @@ function LineMenu({
           {isRow ? <ArrowDown className="size-4" aria-hidden /> : <ArrowRight className="size-4" aria-hidden />}
           {isRow ? "Insert row below" : "Insert column right"}
         </DropdownMenuItem>
-        {index > 0 ? (
+        {index > 0 && canMove ? (
           <DropdownMenuItem onSelect={withTarget((current) => moveLine(editor, current, axis, index, -1))}>
             {isRow ? "Move up" : "Move left"}
           </DropdownMenuItem>
         ) : null}
-        {index < count - 1 ? (
+        {index < count - 1 && canMove ? (
           <DropdownMenuItem onSelect={withTarget((current) => moveLine(editor, current, axis, index, 1))}>
             {isRow ? "Move down" : "Move right"}
           </DropdownMenuItem>

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import type { DocumentAnnotationThreadWithComments, IssueDocument } from "@paperclipai/shared";
+import type { AcceptedDocumentSuggestion, DocumentAnnotationThreadWithComments, IssueDocument } from "@paperclipai/shared";
 import { ApiError } from "@/api/client";
 import { describeError } from "@/api/errors";
 import { issuesApi } from "@/api/issues";
@@ -104,7 +104,7 @@ interface DocumentDraft {
 
 interface SaveOptions {
   overrideBaseRevisionId?: string | null;
-  acceptedSuggestionIds?: string[];
+  acceptedSuggestions?: AcceptedDocumentSuggestion[];
   body?: string;
   title?: string;
 }
@@ -211,19 +211,19 @@ export function useDocumentTabEditor({
   }, [adoptRemote, currentDoc, documentKey, instanceId, issueId, setConflictDoc, setDraft]);
 
   const saveMutation = useMutation({
-    mutationFn: ({ title, format, body, baseRevisionId, acceptedSuggestionIds }: {
+    mutationFn: ({ title, format, body, baseRevisionId, acceptedSuggestions }: {
       title: string | null;
       format: IssueDocument["format"];
       body: string;
       baseRevisionId: string | null;
-      acceptedSuggestionIds?: string[];
+      acceptedSuggestions?: AcceptedDocumentSuggestion[];
     }) =>
       issuesApi.upsertDocument(issueId, documentKey, {
         title,
         format,
         body,
         baseRevisionId,
-        ...(acceptedSuggestionIds?.length ? { acceptedSuggestionIds } : {}),
+        ...(acceptedSuggestions?.length ? { acceptedSuggestions } : {}),
       }),
   });
   const { mutateAsync: save } = saveMutation;
@@ -277,9 +277,9 @@ export function useDocumentTabEditor({
           format: document.format || "markdown",
           body: options.body ?? local.body,
           baseRevisionId: options.overrideBaseRevisionId ?? local.baseRevisionId,
-          acceptedSuggestionIds: options.acceptedSuggestionIds,
+          acceptedSuggestions: options.acceptedSuggestions,
         });
-        finishSave(saved, local.body, options.acceptedSuggestionIds);
+        finishSave(saved, local.body, options.acceptedSuggestions?.map(({ id }) => id));
         return true;
       } catch (error) {
         if (!isMountedRef.current) return false;
@@ -316,6 +316,7 @@ export function useDocumentTabEditor({
         }
         if (!hasMerged) return false;
         if (isAccepting) {
+          void queryClient.invalidateQueries({ queryKey: queryKeys.issues.documentAnnotations(issueId, documentKey, "all") });
           setSaveStatus("idle");
           return false;
         }
@@ -349,7 +350,7 @@ export function useDocumentTabEditor({
   }, [saveDraft]);
 
   const acceptSuggestions = useCallback(
-    (acceptedSuggestionIds: string[], body: string) => saveDraft({ acceptedSuggestionIds, body }),
+    (acceptedSuggestions: AcceptedDocumentSuggestion[], body: string) => saveDraft({ acceptedSuggestions, body }),
     [saveDraft],
   );
 

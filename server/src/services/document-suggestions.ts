@@ -1,6 +1,6 @@
 import { and, eq } from "drizzle-orm";
 import { documentAnnotationThreads } from "@paperclipai/db";
-import type { DocumentAnnotationThread, UpdateDocumentAnnotationThread } from "@paperclipai/shared";
+import type { AcceptedDocumentSuggestion, DocumentAnnotationThread, UpdateDocumentAnnotationThread } from "@paperclipai/shared";
 import { inUuidArray } from "../database-id-filter.js";
 import { conflict, forbidden, unprocessable } from "../errors.js";
 import { placeSuggestion } from "./document-annotation-anchors.js";
@@ -57,12 +57,41 @@ export async function changeSuggestion(
 }
 
 export async function acceptSuggestions(
-  db: any,
-  input: { issueId: string; documentId: string; threadIds: string[]; actor: SuggestionActor },
+  tx: any,
+  input: {
+    issueId: string;
+    documentId: string;
+    suggestions: readonly AcceptedDocumentSuggestion[];
+    actor: SuggestionActor;
+  },
 ): Promise<Array<Pick<DocumentAnnotationThread, "id">>> {
-  if (input.threadIds.length === 0) return [];
+  const expected = new Map(input.suggestions.map((suggestion) => [suggestion.id, suggestion]));
+  if (expected.size === 0) return [];
+  const ids = [...expected.keys()];
+  const current: Array<Pick<DocumentAnnotationThread, "id" | "suggestion">> = await tx
+    .select({ id: documentAnnotationThreads.id, suggestion: documentAnnotationThreads.suggestion })
+    .from(documentAnnotationThreads)
+    .where(and(
+      inUuidArray(documentAnnotationThreads.id, ids),
+      eq(documentAnnotationThreads.issueId, input.issueId),
+      eq(documentAnnotationThreads.documentId, input.documentId),
+      eq(documentAnnotationThreads.kind, "suggestion"),
+      eq(documentAnnotationThreads.status, "open"),
+    ))
+    .for("update");
+  const unchanged = new Set(current
+    .filter(({ id, suggestion }) =>
+      suggestion?.original === expected.get(id)!.original
+      && suggestion.replacement === expected.get(id)!.replacement)
+    .map(({ id }) => id));
+  const staleIds = ids.filter((id) => !unchanged.has(id));
+  if (staleIds.length > 0) {
+    throw conflict("A suggestion was changed or decided before it was accepted. Read it again", {
+      suggestionIds: staleIds,
+    });
+  }
   const now = new Date();
-  return db
+  await tx
     .update(documentAnnotationThreads)
     .set({
       status: "resolved",
@@ -72,12 +101,6 @@ export async function acceptSuggestions(
       resolvedAt: now,
       updatedAt: now,
     })
-    .where(and(
-      inUuidArray(documentAnnotationThreads.id, input.threadIds),
-      eq(documentAnnotationThreads.issueId, input.issueId),
-      eq(documentAnnotationThreads.documentId, input.documentId),
-      eq(documentAnnotationThreads.kind, "suggestion"),
-      eq(documentAnnotationThreads.status, "open"),
-    ))
-    .returning({ id: documentAnnotationThreads.id });
+    .where(inUuidArray(documentAnnotationThreads.id, ids));
+  return ids.map((id) => ({ id }));
 }

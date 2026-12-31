@@ -4,7 +4,12 @@ import { Selection } from "@tiptap/pm/state";
 
 export const REMOTE_UPDATE = "documentRemoteUpdate";
 
+export function readPendingInput(editor: Editor) {
+  (editor.view as unknown as { domObserver?: { flush: () => void } }).domObserver?.flush();
+}
+
 export function replaceDocument(editor: Editor, next: ProseMirrorNode, options: { isUndoable?: boolean } = {}) {
+  readPendingInput(editor);
   const { doc, tr, selection } = editor.state;
   const start = doc.content.findDiffStart(next.content);
   if (start !== null) {

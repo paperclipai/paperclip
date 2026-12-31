@@ -186,7 +186,8 @@ export function useStoryDocument(initial: string, initialThreads: DocumentAnnota
       createSuggestion: async (suggestion) => add(thread(viewer, { suggestion })),
       updateSuggestion: async (id, suggestion) => change(id, (entry) => ({ ...entry, suggestion })),
       decideSuggestion: async (id, suggestionOutcome) => change(id, (entry) => ({ ...entry, status: "resolved", suggestionOutcome })),
-      acceptSuggestions: async (ids, markdown) => {
+      acceptSuggestions: async (suggestions, markdown) => {
+        const ids = suggestions.map(({ id }) => id);
         setThreads((current) => current.map((entry) =>
           ids.includes(entry.id) ? { ...entry, status: "resolved", suggestionOutcome: "accepted" } : entry));
         setValue(markdown);

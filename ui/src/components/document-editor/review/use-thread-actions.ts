@@ -85,12 +85,16 @@ export function useThreadActions({
         const { review: controller, getValue: value } = latest.current;
         const threads = controller!.threads.filter(({ id, suggestion }) => threadIds.includes(id) && suggestion);
         const { markdown, appliedIndexes } = applyDocumentSuggestions(value(), threads.map(({ suggestion }) => suggestion!));
-        const ids = appliedIndexes.map((index) => threads[index]!.id);
+        const accepted = appliedIndexes.map((index) => {
+          const { id, suggestion } = threads[index]!;
+          return { id, original: suggestion!.original, replacement: suggestion!.replacement };
+        });
+        const ids = accepted.map(({ id }) => id);
         if (ids.length === 0) throw new Error("The text this suggestion changes is gone.");
         setSettled((current) => new Set([...current, ...ids]));
         const unsettle = () => setSettled((current) => new Set([...current].filter((id) => !ids.includes(id))));
         try {
-          if (!(await controller!.acceptSuggestions!(ids, markdown))) throw new Error("The document changed. Try again.");
+          if (!(await controller!.acceptSuggestions!(accepted, markdown))) throw new Error("The document or the suggestion changed. Check it and try again.");
         } catch (error) {
           unsettle();
           throw error;

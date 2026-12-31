@@ -47,6 +47,7 @@ const mockIssueThreadInteractionService = vi.hoisted(() => ({
   expireStaleRequestConfirmationsForIssueDocument: vi.fn(async (): Promise<Array<{ id: string; kind: string; status: string }>> => []),
 }));
 const mockLogActivity = vi.hoisted(() => vi.fn(async () => undefined));
+const mockLogActivitiesBatch = vi.hoisted(() => vi.fn(async () => []));
 
 const documentPayload = {
   id: "document-1",
@@ -115,6 +116,11 @@ const annotationComment = {
 };
 
 function registerModuleMocks() {
+  vi.doMock("../services/activity-log.js", () => ({
+    createActivityDetailsRedactor: vi.fn(),
+    prepareTransactionalIssueActivityWrite: vi.fn(),
+    logActivitiesBatch: mockLogActivitiesBatch,
+  }));
   vi.doMock("../services/index.js", () => ({
     accessService: () => ({
       canUser: vi.fn(),
@@ -305,24 +311,30 @@ describe("document annotation routes", () => {
   });
 
   it("accepts the named suggestions together with the new revision and logs each one", async () => {
+    const accepted = { id: annotationThread.id, original: "selected", replacement: "chosen" };
+    const tx = {};
+    mockDocumentService.upsertIssueDocument.mockImplementation(async (input) => {
+      await input.beforeRevisionWrite?.(tx, documentPayload.id);
+      return { created: false, document: documentPayload };
+    });
     mockAnnotationService.acceptSuggestions.mockResolvedValue([{ id: annotationThread.id }]);
-    const save = async (acceptedSuggestionIds: string[], actor: "board" | "agent" = "board", actorCompanyId = companyId) =>
+    const save = async (acceptedSuggestions: unknown[], actor: "board" | "agent" = "board", actorCompanyId = companyId) =>
       request(await createApp(actor, actorCompanyId))
         .put(`/api/issues/${issueId}/documents/plan`)
-        .send({ title: "Plan", format: "markdown", body: "Alpha", baseRevisionId: documentPayload.latestRevisionId, acceptedSuggestionIds });
+        .send({ title: "Plan", format: "markdown", body: "Alpha", baseRevisionId: documentPayload.latestRevisionId, acceptedSuggestions });
 
-    expect((await save(["not-an-id"])).status).toBe(400);
-    expect((await save([annotationThread.id], "agent", otherCompanyId)).status).toBe(404);
+    expect((await save([{ ...accepted, id: "not-an-id" }])).status).toBe(400);
+    expect((await save([accepted], "agent", otherCompanyId)).status).toBe(404);
     expect(mockAnnotationService.acceptSuggestions).not.toHaveBeenCalled();
 
-    expect((await save([annotationThread.id])).status).toBe(200);
-    expect(mockAnnotationService.acceptSuggestions).toHaveBeenCalledWith(expect.objectContaining({
-      issueId, documentId: documentPayload.id, threadIds: [annotationThread.id],
+    expect((await save([accepted])).status).toBe(200);
+    expect(mockAnnotationService.acceptSuggestions).toHaveBeenCalledWith(tx, expect.objectContaining({
+      issueId, documentId: documentPayload.id, suggestions: [accepted],
     }));
-    expect(mockLogActivity).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+    expect(mockLogActivitiesBatch).toHaveBeenCalledWith(expect.anything(), [expect.objectContaining({
       action: "issue.document_annotation_thread_resolved",
       details: expect.objectContaining({ threadId: annotationThread.id }),
-    }));
+    })]);
   });
 
   it("queues one bounded recovery when a board document revision expires the final review interactions", async () => {

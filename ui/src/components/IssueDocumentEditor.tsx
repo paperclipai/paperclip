@@ -1,6 +1,6 @@
 import { useCallback, useMemo, useRef } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import type { IssueDocument } from "@paperclipai/shared";
+import type { AcceptedDocumentSuggestion, IssueDocument } from "@paperclipai/shared";
 import { issuesApi } from "@/api/issues";
 import type { DocumentRevisionActorMaps } from "@/components/DocumentRevisionControls";
 import type { MentionOption } from "@/components/LazyMarkdownEditor";
@@ -51,7 +51,7 @@ export interface IssueDocumentEditorProps
   document: IssueDocument;
   getDocument: () => IssueDocument;
   mentions?: MentionOption[];
-  acceptSuggestions?: (threadIds: string[], markdown: string) => Promise<boolean>;
+  acceptSuggestions?: (suggestions: AcceptedDocumentSuggestion[], markdown: string) => Promise<boolean>;
   agentMap?: DocumentRevisionActorMaps["agentMap"];
   userProfileMap?: DocumentRevisionActorMaps["userProfileMap"];
   locationHash?: string;

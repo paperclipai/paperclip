@@ -1,31 +1,47 @@
 import type { DocumentSuggestionPatch, DocumentSuggestionPatchInput } from "./types/document-annotation.js";
 
 const CONTEXT_LENGTH = 64;
+const SUPPORTING_CONTEXT_LENGTH = 24;
 
 export type LocateDocumentSuggestionResult =
   | { ok: true; patch: DocumentSuggestionPatch }
   | { ok: false; reason: "missing" | "ambiguous" };
 
-function sharedSuffixLength(left: string, right: string): number {
-  const limit = Math.min(left.length, right.length);
-  let length = 0;
-  while (length < limit && left[left.length - 1 - length] === right[right.length - 1 - length]) length += 1;
-  return length;
+function codeUnits(value: string, reversed: boolean): Uint16Array {
+  const units = new Uint16Array(value.length);
+  for (let index = 0; index < value.length; index += 1) {
+    units[index] = value.charCodeAt(reversed ? value.length - 1 - index : index);
+  }
+  return units;
 }
 
-function sharedPrefixLength(left: string, right: string): number {
-  const limit = Math.min(left.length, right.length);
-  let length = 0;
-  while (length < limit && left[length] === right[length]) length += 1;
-  return length;
+function prefixMatchLengths(source: string, search: string, reversed = false): Int32Array {
+  const separator = -1;
+  const offset = search.length + 1;
+  const units = new Int32Array(offset + source.length);
+  units.set(codeUnits(search, reversed));
+  units[search.length] = separator;
+  units.set(codeUnits(source, reversed), offset);
+  const lengths = new Int32Array(units.length);
+  let windowStart = 0;
+  let windowEnd = 0;
+  for (let index = 1; index < units.length; index += 1) {
+    let length = index < windowEnd ? Math.min(windowEnd - index, lengths[index - windowStart]!) : 0;
+    while (index + length < units.length && units[length] === units[index + length]) length += 1;
+    lengths[index] = length;
+    if (index + length > windowEnd) {
+      windowStart = index;
+      windowEnd = index + length;
+    }
+  }
+  return lengths.subarray(offset);
 }
 
 function occurrences(source: string, search: string): number[] {
+  const lengths = prefixMatchLengths(source, search);
   const starts: number[] = [];
-  let index = source.indexOf(search);
-  while (index !== -1) {
-    starts.push(index);
-    index = source.indexOf(search, index + 1);
+  for (let index = 0; index < lengths.length; index += 1) {
+    if (lengths[index] === search.length) starts.push(index);
   }
   return starts;
 }
@@ -73,7 +89,7 @@ export function locateDocumentSuggestion(
     return markdown.trim() === "" ? found(0) : { ok: false, reason: "ambiguous" };
   }
 
-  const candidates = original
+  let candidates = original
     ? occurrences(markdown, original)
     : prefix
       ? occurrences(markdown, prefix).map((index) => index + prefix.length)
@@ -82,29 +98,31 @@ export function locateDocumentSuggestion(
     const shortPrefix = prefix.slice(-24);
     const shortSuffix = suffix.slice(0, 24);
     if (shortPrefix.trim().length >= 6) {
-      candidates.push(...occurrences(markdown, shortPrefix).map((index) => index + shortPrefix.length));
+      candidates = occurrences(markdown, shortPrefix).map((index) => index + shortPrefix.length);
     }
     if (candidates.length === 0 && shortSuffix.trim().length >= 6) {
-      candidates.push(...occurrences(markdown, shortSuffix));
+      candidates = occurrences(markdown, shortSuffix);
     }
   }
   if (candidates.length === 0) return { ok: false, reason: "missing" };
-  if (candidates.length === 1) return found(candidates[0]!);
 
-  const scored = candidates
-    .map((at) => ({
-      at,
-      score:
-        sharedSuffixLength(prefix, markdown.slice(0, at))
-        + sharedPrefixLength(suffix, markdown.slice(at + original.length)),
-      distance: start === undefined ? 0 : Math.abs(at - start),
-    }))
-    .sort((left, right) => right.score - left.score || left.distance - right.distance);
-  const [best, second] = scored;
-  if (best && second && best.score === second.score && best.distance === second.distance) {
-    return { ok: false, reason: "ambiguous" };
+  const beforeLengths = prefixMatchLengths(markdown, prefix, true);
+  const afterLengths = prefixMatchLengths(markdown, suffix);
+  let best = { at: candidates[0]!, score: -1, distance: 0 };
+  let tied = false;
+  for (const at of candidates) {
+    const score = (beforeLengths[markdown.length - at] ?? 0) + (afterLengths[at + original.length] ?? 0);
+    const distance = start === undefined ? 0 : Math.abs(at - start);
+    if (score > best.score || (score === best.score && distance < best.distance)) {
+      best = { at, score, distance };
+      tied = false;
+    } else if (score === best.score && distance === best.distance) {
+      tied = true;
+    }
   }
-  return found(best!.at);
+  const supportingLength = Math.min(SUPPORTING_CONTEXT_LENGTH, Math.ceil((prefix.length + suffix.length) / 2));
+  if (best.score < supportingLength) return { ok: false, reason: "missing" };
+  return tied ? { ok: false, reason: "ambiguous" } : found(best.at);
 }
 
 export function applyDocumentSuggestion(

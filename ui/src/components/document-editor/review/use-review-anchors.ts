@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { Editor } from "@tiptap/core";
 import type { DocumentAnnotationThreadWithComments } from "@paperclipai/shared";
 import type { DocumentSource } from "../markdown/document-source";
+import { readPendingInput } from "../replace-document";
 import { diffDocuments, mapThroughChanges } from "./diff-documents";
 import { reviewPluginKey, type CommentAnchor, type ReviewUpdate, type SuggestionOverlay } from "./review-plugin";
 import { resolveSuggestionChanges } from "./suggestion-changes";
@@ -12,6 +13,7 @@ const REFRESH_DELAY_MS = 200;
 
 export function dispatchReview(editor: Editor, update: ReviewUpdate) {
   if (editor.isDestroyed) return;
+  readPendingInput(editor);
   editor.view.dispatch(editor.state.tr.setMeta(reviewPluginKey, update).setMeta("addToHistory", false));
 }
 

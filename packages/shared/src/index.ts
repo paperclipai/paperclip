@@ -1235,6 +1235,7 @@ export type {
   DocumentAnnotationAnchorRemapSnapshot,
   DocumentAnnotationAnchorSelector,
   DocumentSuggestionPatch,
+  AcceptedDocumentSuggestion,
   DocumentSuggestionPatchInput,
   DocumentAnnotationAnchorSnapshot,
   DocumentAnnotationComment,

@@ -13333,6 +13333,9 @@ export function issueRoutes(
       const actor = getActorInfo(req);
       const referenceSummaryBefore =
         await issueReferencesSvc.listIssueReferenceSummary(issue.id);
+      let acceptedSuggestions: Awaited<
+        ReturnType<typeof documentAnnotationsSvc.acceptSuggestions>
+      > = [];
       const result = await documentsSvc.upsertIssueDocument({
         issueId: issue.id,
         key: keyParsed.data,
@@ -13346,6 +13349,17 @@ export function issueRoutes(
         createdByRunId: actor.runId ?? null,
         lockedDocumentStrategy:
           req.actor.type === "agent" ? "create_new_document" : "conflict",
+        beforeRevisionWrite: req.body.acceptedSuggestions?.length
+          ? async (tx, documentId) => {
+              acceptedSuggestions =
+                await documentAnnotationsSvc.acceptSuggestions(tx, {
+                  issueId: issue.id,
+                  documentId,
+                  suggestions: req.body.acceptedSuggestions,
+                  actor: annotationActorInput(req).annotationActor,
+                });
+            }
+          : undefined,
       });
       const doc = result.document;
       const redirectedFromLockedDocument =
@@ -13360,14 +13374,6 @@ export function issueRoutes(
         referenceSummaryBefore,
         referenceSummaryAfter,
       );
-      const acceptedSuggestions = req.body.acceptedSuggestionIds?.length
-        ? await documentAnnotationsSvc.acceptSuggestions({
-            issueId: issue.id,
-            documentId: doc.id,
-            threadIds: req.body.acceptedSuggestionIds,
-            actor: annotationActorInput(req).annotationActor,
-          })
-        : [];
       const remappedAnnotations = result.created
         ? []
         : await documentAnnotationsSvc.remapOpenThreadsForDocument({
@@ -13413,27 +13419,30 @@ export function issueRoutes(
         },
       });
 
-      for (const suggestion of acceptedSuggestions) {
-        await logActivity(db, {
-          companyId: issue.companyId,
-          actorType: actor.actorType,
-          actorId: actor.actorId,
-          agentId: actor.agentId,
-          runId: actor.runId,
-          agentApiKeyId: actor.agentApiKeyId,
-          action: "issue.document_annotation_thread_resolved",
-          entityType: "issue",
-          entityId: issue.id,
-          details: {
-            key: doc.key,
-            documentKey: doc.key,
-            documentId: doc.id,
-            threadId: suggestion.id,
-            status: "resolved",
-            suggestionOutcome: "accepted",
-            revisionNumber: doc.latestRevisionNumber,
-          },
-        });
+      if (acceptedSuggestions.length > 0) {
+        await logActivitiesBatch(
+          db,
+          acceptedSuggestions.map(({ id: threadId }) => ({
+            companyId: issue.companyId,
+            actorType: actor.actorType,
+            actorId: actor.actorId,
+            agentId: actor.agentId,
+            runId: actor.runId,
+            agentApiKeyId: actor.agentApiKeyId,
+            action: "issue.document_annotation_thread_resolved",
+            entityType: "issue",
+            entityId: issue.id,
+            details: {
+              key: doc.key,
+              documentKey: doc.key,
+              documentId: doc.id,
+              threadId,
+              status: "resolved",
+              suggestionOutcome: "accepted",
+              revisionNumber: doc.latestRevisionNumber,
+            },
+          })),
+        );
       }
 
       for (const remap of remappedAnnotations) {

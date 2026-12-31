@@ -206,6 +206,12 @@ export const DocumentEditor = forwardRef<DocumentEditorRef, DocumentEditorProps>
     async () => (await sync.flush()) && (await (latest.current.onFlush?.() ?? Promise.resolve(true))),
     [sync],
   );
+  const changeMode = useCallback(
+    async (next: DocumentEditorMode) => {
+      if (await sync.flush()) chrome?.onModeChange(next);
+    },
+    [chrome, sync],
+  );
   const focusThread = useCallback((threadId: string | null) => {
     setFocusedThreadId(threadId);
     setFocusedCommentId(null);
@@ -462,7 +468,7 @@ export const DocumentEditor = forwardRef<DocumentEditorRef, DocumentEditorProps>
             <DocumentTopBar
               editor={editor}
               mode={mode}
-              chrome={chrome}
+              chrome={{ ...chrome, onModeChange: (next) => void changeMode(next) }}
               commentCount={review ? openThreads.length : null}
               isPanelOpen={isPanelOpen}
               onPanelOpenChange={togglePanel}

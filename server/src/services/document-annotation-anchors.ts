@@ -51,7 +51,7 @@ export function placeSuggestion(markdown: string, input: DocumentSuggestionPatch
   if (!located.ok) {
     throw unprocessable(
       located.reason === "missing"
-        ? "The original text of this suggestion is not in the current document revision"
+        ? "The original text of this suggestion, with the text around it, is not in the current document revision"
         : "The original text of this suggestion appears more than once. Add prefix or suffix text",
       { reason: located.reason },
     );

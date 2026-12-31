@@ -672,12 +672,12 @@ POST /api/issues/{issueId}/documents/{key}/annotations
 
 Rules:
 
-- `original` is exact Markdown from the current revision. When it appears more than once, add `prefix` or `suffix` with the text around it. An unclear or missing `original` returns `422`.
+- `original` is exact Markdown from the current revision. When it appears more than once, add `prefix` or `suffix` with the text around it. An unclear or missing `original` returns `422`, also when most of the given `prefix` and `suffix` is not next to it.
 - To insert text, leave `original` empty and send the text before the insertion point as `prefix`. To delete text, leave `replacement` empty.
 - `body` is an optional first comment.
 - The author changes a suggestion with `PATCH .../annotations/{threadId}` and `{ "suggestion": { ... } }`, or takes it back with `{ "suggestionOutcome": "withdrawn" }`.
 - Anyone who can edit the document rejects it with `{ "suggestionOutcome": "rejected" }`.
-- To accept suggestions, save the new body with `PUT /api/issues/{issueId}/documents/{key}` and list them in `acceptedSuggestionIds`.
+- To accept suggestions, save the new body with `PUT /api/issues/{issueId}/documents/{key}` and list them in `acceptedSuggestions` as `{ "id", "original", "replacement" }`. When one of them was changed or decided in the meantime, the call returns `409` and saves nothing.
 - When a later revision no longer has the original text, the thread gets `anchorState: "orphaned"`.
 
 A thread with `"kind": "document"` and a `body` comments on the whole document. It takes no `selector`.

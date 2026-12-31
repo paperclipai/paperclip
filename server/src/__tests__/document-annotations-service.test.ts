@@ -331,15 +331,31 @@ describeEmbeddedPostgres("documentAnnotationService", () => {
       .resolves.toMatchObject({ status: "open", suggestionOutcome: null, resolvedByUserId: null });
   });
 
-  it("accepts only open suggestions of the same document", async () => {
+  it("accepts suggestions in the save that applies them and refuses one that changed", async () => {
     const { issueId, document, thread } = await createSuggestion("selected", "chosen");
     const other = await createSuggestion("omega", "end");
-    const accept = () => annotations.acceptSuggestions({
-      issueId, documentId: document.id, threadIds: [thread.id, other.thread.id], actor: reviewer,
+    const stale = { id: thread.id, original: "selected", replacement: "chosen" };
+    const current = { ...stale, replacement: "picked" };
+    await annotations.updateThread(issueId, "plan", thread.id, {
+      suggestion: { original: "selected", replacement: "picked" },
+    }, author);
+    const save = (suggestions: Array<typeof stale>) => docs.upsertIssueDocument({
+      issueId, key: "plan", title: "Plan", format: "markdown", body: "Alpha picked text omega",
+      baseRevisionId: document.latestRevisionId,
+      beforeRevisionWrite: async (tx, documentId) => {
+        await annotations.acceptSuggestions(tx, { issueId, documentId, suggestions, actor: reviewer });
+      },
     });
 
-    await expect(accept()).resolves.toEqual([{ id: thread.id }]);
-    await expect(accept()).resolves.toEqual([]);
+    const foreign = { id: other.thread.id, original: "omega", replacement: "end" };
+    for (const refused of [[stale], [current, foreign]]) {
+      await expect(save(refused)).rejects.toMatchObject({ status: 409 });
+    }
+    expect((await docs.getIssueDocumentByKey(issueId, "plan"))?.body).toBe("Alpha selected text omega");
+    await expect(annotations.getThreadForIssueDocument(issueId, "plan", thread.id))
+      .resolves.toMatchObject({ status: "open" });
+
+    await expect(save([current])).resolves.toMatchObject({ document: { body: "Alpha picked text omega" } });
     await expect(annotations.getThreadForIssueDocument(issueId, "plan", thread.id))
       .resolves.toMatchObject({ status: "resolved", suggestionOutcome: "accepted", resolvedByUserId: "reviewer" });
     await expect(annotations.getThreadForIssueDocument(other.issueId, "plan", other.thread.id))

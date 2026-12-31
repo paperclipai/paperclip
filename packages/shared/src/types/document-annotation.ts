@@ -170,6 +170,12 @@ export interface DocumentSuggestionPatchInput {
   start?: number;
 }
 
+export interface AcceptedDocumentSuggestion {
+  id: string;
+  original: string;
+  replacement: string;
+}
+
 export interface CreateDocumentAnnotationCommentRequest {
   body: string;
   issueCommentId?: string | null;

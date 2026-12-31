@@ -1,4 +1,5 @@
 import type {
+  AcceptedDocumentSuggestion,
   DocumentAnnotationAnchorSelector,
   DocumentAnnotationCommentReactionName,
   DocumentAnnotationThreadStatus,
@@ -47,7 +48,7 @@ export interface DocumentReviewController {
   createSuggestion?: (patch: DocumentSuggestionPatch) => Promise<DocumentAnnotationThreadWithComments>;
   updateSuggestion?: (threadId: string, patch: DocumentSuggestionPatch) => Promise<void>;
   decideSuggestion?: (threadId: string, outcome: "rejected" | "withdrawn") => Promise<void>;
-  acceptSuggestions?: (threadIds: string[], markdown: string) => Promise<boolean>;
+  acceptSuggestions?: (suggestions: AcceptedDocumentSuggestion[], markdown: string) => Promise<boolean>;
   copyThreadLink?: (threadId: string) => void;
   resolveAuthor: (actor: { agentId: string | null; userId: string | null }) => DocumentAuthor;
   askAgent?: AskAgentController;

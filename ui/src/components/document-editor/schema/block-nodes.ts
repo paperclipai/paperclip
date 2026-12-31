@@ -226,6 +226,6 @@ export const DocumentVideo = Node.create({
     return [{ tag: "video[src]" }];
   },
   renderHTML({ HTMLAttributes }) {
-    return ["video", mergeAttributes({ controls: "", preload: "metadata" }, HTMLAttributes)];
+    return ["video", mergeAttributes({ controls: "", preload: "none" }, HTMLAttributes)];
   },
 });

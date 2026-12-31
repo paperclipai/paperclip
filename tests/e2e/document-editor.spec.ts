@@ -126,13 +126,18 @@ test("suggestions leave the document unchanged until someone accepts them", asyn
     await page.keyboard.type("all paying customers");
     await expect.poll(async () => (await task.readThreads()).length).toBe(2);
     await expect(documentText(page).locator(".document-suggestion-deleted").first()).toBeVisible();
+    await selectText(page, "paying");
+    await page.keyboard.type("loyal");
+    await chooseMode(page, "editing");
+    const suggested = (await task.readThreads()).map((thread: { suggestion: { replacement: string } }) => thread.suggestion.replacement);
+    expect(suggested).toHaveLength(2);
+    expect(suggested).toContainEqual(expect.stringContaining("all loyal"));
     expect(await task.readBody()).toBe(task.saved.body);
 
     await page.reload();
-    await chooseMode(page, "editing");
     await expect(page.getByRole("button", { name: "Accept suggestion" })).toHaveCount(2);
     await page.getByRole("button", { name: "Accept suggestion" }).first().click();
-    await expect.poll(task.readBody).toContain("We tell all paying customers on Monday.");
+    await expect.poll(task.readBody).toContain("We tell all loyal customers on Monday.");
     await page.getByRole("button", { name: /^(Reject|Withdraw) suggestion$/ }).click();
     await expect(page.getByRole("button", { name: "Accept suggestion" })).toHaveCount(0);
     await expect.poll(async () => (await task.readThreads()).map((thread: { suggestionOutcome: string }) => thread.suggestionOutcome).sort())
