@@ -65,8 +65,13 @@ access. When the pairing operator sends a text-only message directly in their
 Paperclip chat with Dot, the assignment's `directChatReply` field verifies the
 sender and reply destination. Dot can still ask for approval in ChatGPT for a
 specific task lookup. Review that request in the connected Dot conversation.
-If setup only covered routine replies, give Dot the task-read instruction in
-that conversation. You can do this with the existing connection.
+If setup only covered routine replies, the person who paired Dot can open
+**Harness / Runtime → Task lookups in chat** while the connection is ready
+and idle. Choose **Copy chat instructions**, review the text and paste it into
+the existing Dot conversation in ChatGPT. Dot checks that the instructions
+match the current pairing. They apply to future requests and contain no
+pairing code. Review any approval request in ChatGPT before sending the next
+question in Paperclip.
 
 Only the operator's one-use pairing code is displayed. OAuth tokens and callback
 signing secrets stay on the server and never enter the Runner descriptor,

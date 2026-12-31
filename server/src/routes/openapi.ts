@@ -15324,6 +15324,7 @@ const dotInvitationResponseSchema = z.object({
     subscriptionVerified: z.boolean(), subscriptionExpired: z.boolean().optional(), hasPendingChallenge: z.boolean(),
     subscriptionExpiresInMs: z.number().int().positive().nullable().optional(),
     assignment: z.object({ status: z.string(), attentionRequired: z.boolean() }).nullable().optional(),
+    chatOperatorId: z.string().optional(),
     pickupOffer: z.object({ assignmentId: z.string().uuid(), runId: z.string().uuid(),
       operatorId: z.string(), expiresInMs: z.number().int().positive() }).optional(),
     pairingExpiresAt: z.string().datetime().nullable(), challengeExpiresAt: z.string().datetime().nullable(),

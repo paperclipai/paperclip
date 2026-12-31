@@ -61,7 +61,7 @@ export function dotRunnerRoutes(db: Db, resourceUrl?: LiveOrigin<string | undefi
       && req.actor.userId && ["session", "cloud_tenant"].includes(req.actor.source ?? "")
       && !isCloudSupportSession(req.actor)
       && req.actor.memberships?.find(m => m.companyId === input.companyId)?.membershipRole !== "viewer"
-      ? { operatorId: req.actor.userId, bindingId: pickupBindingId } : undefined;
+      ? { operatorId: req.actor.userId, bindingId: pickupBindingId, idle: agent.status === "idle" } : undefined;
     const binding = await broker.bindingForAgent(input.companyId, input.agentId, pickupViewer);
     res.set("Cache-Control", "no-store").json({
       agentStatus: agent.status,
