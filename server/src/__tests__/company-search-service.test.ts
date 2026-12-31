@@ -1368,6 +1368,8 @@ describeEmbeddedPostgres("companySearchService", () => {
     );
     expect(commentsScope.countsByType.comment).toBe(1);
     expect(commentsScope.results.map((row) => row.id)).toEqual([issueId]);
+  });
+
   it("issue list search keeps non-ASCII term case on C-locale databases", async () => {
     const companyId = await createCompany();
     const cyrillicId = await createIssue(companyId, { title: "Баг: починить сборку" });
