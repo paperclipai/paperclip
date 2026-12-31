@@ -28,7 +28,7 @@ Paperclip company: ${companyId}. Agent: ${agentId}.
 One-use pairing code: ${pairingCode}
 Expires: ${expiresAt}
 
-Use OAuth with CIMD for a private plugin, separate from any existing agent’s plugin. Enter the code only on Paperclip’s authorization page. Verify the company and agent in the scope preview. OAuth completes pairing.
+Use a separate private OAuth plugin with CIMD for this agent. Enter the code only on Paperclip’s authorization page. Check the company, agent, and permissions before connecting.
 
 Call paperclip_dot_inbox with {"after":0} for the binding ID. Subscribe to paperclip.dot.mailbox_updated with the company and binding ID and verify the callback. Request ttlMs: null if supported. If refreshBefore is a timestamp, subscribe again with the same arguments before then. After expiry, resubscribe without a new pairing. Drain the inbox after your last cursor when events arrive.
 

@@ -237,6 +237,8 @@ export function boardChat(f: Awaited<ReturnType<typeof fixture>>, issueId: strin
   app.use(errorHandler);
   const path = `/api/issues/${issueId}`;
   return {
+    respond: (interactionId: string, answers: { questionId: string; optionIds: string[] }[]) =>
+      request(app).post(`${path}/interactions/${interactionId}/respond`).send({ answers }).expect(200),
     send: (body: string, clientRequestId = randomUUID(), extra: Record<string, unknown> = {}) =>
       request(app).post(`${path}/comments`).send({ body, clientRequestId, ...extra }).expect(201),
     async edit(commentId: string, body: string) {

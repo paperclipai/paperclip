@@ -78,6 +78,8 @@ export const duetInstructions =
   "Follow the assignment’s completion instructions, honor corrections, approvals and Stop, and use your own tools under their existing permissions. " +
   "There is no automatic wake. Provider usage and costs are unavailable.";
 
+export const duetPickupRecovery = "Ask the user to refresh the original task or chat in Paperclip. A follow-up needs its own pickup prompt. Do not switch runs or start new work.";
+
 export function duetPickupInstruction({ status, assignment }: { status: string; assignment: { status: string } | null }) {
   if (assignment?.status === "accepted") {
     return "This assignment was already accepted. Stop and report its status. Do not accept it again or repeat the work.";
@@ -85,11 +87,10 @@ export function duetPickupInstruction({ status, assignment }: { status: string; 
   if (assignment?.status === "offered") {
     return "Read this assignment with paperclip_duet_read. Use paperclip_duet_accept only if it is still offered. If its status changed, stop and report the change.";
   }
-  const recovery = "Ask the user to return to Paperclip and refresh this run. Do not switch runs or start new work.";
   if (status === "queued" || status === "running") {
-    return "Retry paperclip_duet_pick_up briefly with the same runId only. If there is still no assignment, stop and report that pickup is pending. " + recovery;
+    return "Paperclip recorded pickup. Retry paperclip_duet_pick_up briefly with the same runId only. If there is still no assignment, stop and report that the assignment is pending. " + duetPickupRecovery;
   }
-  return `Stop and report the run status (${status.replaceAll("_", " ")}). ${recovery}`;
+  return `Stop and report the run status (${status.replaceAll("_", " ")}). ${duetPickupRecovery}`;
 }
 
 // A new tool for another provider must not automatically become a Claude permission.
