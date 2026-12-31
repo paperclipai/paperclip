@@ -480,5 +480,61 @@ const support = await getEmbeddedPostgresTestSupport();
         await cleanup();
       }
     });
+
+    it("avoids full project hydration queries on Project Detail sub-routes (/context, /workspaces, /external-object-summary, /access-members, /chat-tasks, /chat-timeline) and uses 1 statement on cross-company 404", async () => {
+      const { app, meter, cleanup } = createMeteredApp();
+      try {
+        for (const subPath of [
+          `/api/projects/${otherCompanyProjectId}/context`,
+          `/api/projects/${otherCompanyProjectId}/workspaces`,
+          `/api/projects/${otherCompanyProjectId}/external-object-summary`,
+          `/api/projects/${otherCompanyProjectId}/access-members`,
+          `/api/projects/${otherCompanyProjectId}/chat-tasks`,
+          `/api/projects/${otherCompanyProjectId}/chat-timeline`,
+        ]) {
+          const before404 = meter.read();
+          meter.startLog();
+          const res404 = await request(app).get(subPath).expect(404);
+          const log404 = meter.stopLog();
+          const after404 = meter.read();
+          expect(res404.body).toEqual({ error: "Project not found" });
+          expect(after404.statements - before404.statements).toBe(1);
+          expect(after404.waits - before404.waits).toBe(1);
+          expect(log404).toHaveLength(1);
+          expect(log404[0]!.sql).toMatch(/\bfrom\s+"projects"(?:\s|$)/i);
+        }
+
+        for (const deniedPath of [
+          `/api/projects/${privateProjectId}/context`,
+          `/api/projects/secret-roadmap/context?companyId=${companyId}`,
+          `/api/projects/${privateProjectId}/workspaces`,
+          `/api/projects/${privateProjectId}/external-object-summary`,
+        ]) {
+          const deniedRes = await request(app).get(deniedPath).expect(404);
+          expect(deniedRes.body).toEqual({ error: "Project not found" });
+        }
+
+        for (const [subPath, checkBody] of [
+          [`/api/projects/${openProjectId}/context`, (body: unknown) => expect(body).toEqual([])],
+          [`/api/projects/growth-engine/context?companyId=${companyId}`, (body: unknown) => expect(body).toEqual([])],
+          [`/api/projects/${openProjectId}/external-object-summary`, (body: unknown) => expect(body).toBeTruthy()],
+          [`/api/projects/${openProjectId}/access-members`, (body: unknown) => expect(Array.isArray(body)).toBe(true)],
+          [`/api/projects/${openProjectId}/workspaces`, (body: unknown) => expect(Array.isArray(body) && body.length === 1).toBe(true)],
+        ] as const) {
+          meter.startLog();
+          const okRes = await request(app).get(subPath).expect(200);
+          const okStatements = meter.stopLog();
+          checkBody(okRes.body);
+          expect(okStatements.some((s) => /\bfrom\s+"project_goals"(?:\s|$)/i.test(s.sql))).toBe(false);
+          expect(okStatements.some((s) => /\bfrom\s+"plugin_managed_resources"(?:\s|$)/i.test(s.sql))).toBe(false);
+          expect(okStatements.some((s) => /\bfrom\s+"cost_events"(?:\s|$)/i.test(s.sql))).toBe(false);
+          if (!subPath.endsWith("/workspaces")) {
+            expect(okStatements.some((s) => /\bfrom\s+"workspace_runtime_services"(?:\s|$)/i.test(s.sql))).toBe(false);
+          }
+        }
+      } finally {
+        await cleanup();
+      }
+    });
   },
 );

@@ -12972,8 +12972,10 @@ export function issueRoutes(
           documentKey: thread.documentKey,
           documentId: thread.documentId,
           threadId: thread.id,
+          ...(thread.kind === "suggestion" ? { kind: thread.kind } : {}),
           commentId: firstComment?.id ?? null,
           revisionNumber: thread.currentRevisionNumber,
+          ...(firstComment?.askedAgentId ? { askedAgentId: firstComment.askedAgentId } : {}),
           quote: thread.selectedText.slice(0, 240),
           ...summarizeIssueReferenceActivityDetails({
             addedReferencedIssues: referenceDiff.addedReferencedIssues.map(
@@ -13091,6 +13093,7 @@ export function issueRoutes(
           threadId: comment.threadId,
           commentId: comment.id,
           bodySnippet: comment.body.slice(0, 120),
+          ...(comment.askedAgentId ? { askedAgentId: comment.askedAgentId } : {}),
           ...summarizeIssueReferenceActivityDetails({
             addedReferencedIssues: referenceDiff.addedReferencedIssues.map(
               summarizeIssueRelationForActivity,
@@ -13150,9 +13153,11 @@ export function issueRoutes(
         runId: actor.runId,
         agentApiKeyId: actor.agentApiKeyId,
         action:
-          thread.status === "resolved"
-            ? "issue.document_annotation_thread_resolved"
-            : "issue.document_annotation_thread_reopened",
+          req.body.suggestion
+            ? "issue.document_suggestion_updated"
+            : thread.status === "resolved"
+              ? "issue.document_annotation_thread_resolved"
+              : "issue.document_annotation_thread_reopened",
         entityType: "issue",
         entityId: issue.id,
         details: {
@@ -13161,6 +13166,7 @@ export function issueRoutes(
           documentId: thread.documentId,
           threadId: thread.id,
           status: thread.status,
+          ...(thread.suggestionOutcome ? { suggestionOutcome: thread.suggestionOutcome } : {}),
         },
       });
       res.json(thread);
@@ -13329,19 +13335,37 @@ export function issueRoutes(
       const actor = getActorInfo(req);
       const referenceSummaryBefore =
         await issueReferencesSvc.listIssueReferenceSummary(issue.id);
+      let acceptedSuggestions: Awaited<
+        ReturnType<typeof documentAnnotationsSvc.acceptSuggestions>
+      > = [];
       const result = await documentsSvc.upsertIssueDocument({
         issueId: issue.id,
         key: keyParsed.data,
         title: req.body.title ?? null,
         format: req.body.format,
         body: req.body.body,
-        changeSummary: req.body.changeSummary ?? null,
+        changeSummary:
+          req.body.changeSummary ??
+          (req.body.acceptedSuggestions?.length
+            ? `Accepted ${req.body.acceptedSuggestions.length === 1 ? "a suggestion" : `${req.body.acceptedSuggestions.length} suggestions`}`
+            : null),
         baseRevisionId: req.body.baseRevisionId ?? null,
         createdByAgentId: actor.agentId ?? null,
         createdByUserId: actor.actorType === "user" ? actor.actorId : null,
         createdByRunId: actor.runId ?? null,
         lockedDocumentStrategy:
           req.actor.type === "agent" ? "create_new_document" : "conflict",
+        beforeRevisionWrite: req.body.acceptedSuggestions?.length
+          ? async (tx, documentId) => {
+              acceptedSuggestions =
+                await documentAnnotationsSvc.acceptSuggestions(tx, {
+                  issueId: issue.id,
+                  documentId,
+                  suggestions: req.body.acceptedSuggestions,
+                  actor: annotationActorInput(req).annotationActor,
+                });
+            }
+          : undefined,
       });
       const doc = result.document;
       const redirectedFromLockedDocument =
@@ -13387,6 +13411,9 @@ export function issueRoutes(
           revisionId: doc.latestRevisionId,
           revisionNumber: doc.latestRevisionNumber,
           redirectedFromLockedDocument,
+          ...(acceptedSuggestions.length > 0
+            ? { acceptedSuggestionCount: acceptedSuggestions.length }
+            : {}),
           ...summarizeIssueReferenceActivityDetails({
             addedReferencedIssues: referenceDiff.addedReferencedIssues.map(
               summarizeIssueRelationForActivity,
@@ -13400,6 +13427,32 @@ export function issueRoutes(
           }),
         },
       });
+
+      if (acceptedSuggestions.length > 0) {
+        await logActivitiesBatch(
+          db,
+          acceptedSuggestions.map(({ id: threadId }) => ({
+            companyId: issue.companyId,
+            actorType: actor.actorType,
+            actorId: actor.actorId,
+            agentId: actor.agentId,
+            runId: actor.runId,
+            agentApiKeyId: actor.agentApiKeyId,
+            action: "issue.document_annotation_thread_resolved",
+            entityType: "issue",
+            entityId: issue.id,
+            details: {
+              key: doc.key,
+              documentKey: doc.key,
+              documentId: doc.id,
+              threadId,
+              status: "resolved",
+              suggestionOutcome: "accepted",
+              revisionNumber: doc.latestRevisionNumber,
+            },
+          })),
+        );
+      }
 
       for (const remap of remappedAnnotations) {
         await logActivity(db, {
@@ -22769,6 +22822,7 @@ export function issueRoutes(
         !isConversationReset(req.body.body) &&
         (req.body.attachmentIds?.length ?? 0) === 0 &&
         !req.body.replyToCommentId &&
+        !req.body.pageContext?.documentCommentId &&
         (req.body.schemaBlocks?.length ?? 0) === 0 &&
         scanSchemaFences(String(req.body.body ?? "")).length === 0;
 
@@ -22962,7 +23016,7 @@ export function issueRoutes(
           return;
         }
         const hasChatAttachments = (req.body.attachmentIds?.length ?? 0) > 0;
-        const hasChatReplyTarget = Boolean(req.body.replyToCommentId);
+        const hasChatReplyTarget = Boolean(req.body.replyToCommentId || req.body.pageContext?.documentCommentId);
         const actor = getActorInfo(req);
         const userId = req.actor.userId;
 

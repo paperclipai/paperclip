@@ -76,6 +76,7 @@ export async function githubResponseExecution(db: Db, input: GitHubResponseExecu
     : input.issueStatus === "blocked" && latestRun?.status !== "running";
   const presentationPending = !!run && answersRequest && run.nativePresentationPending && reply === "none";
   const passiveResponseWait = !!run && answersRequest && run.passiveResponseWait && reply === "none";
+  const governedResponseWait = !!run && answersRequest && run.governedResponseWait && reply === "none";
   const unanswered = !!run && !presentationPending && reply === "none" && !paused;
   const latestResponse = unanswered ? await latestResponseNotice(db, { companyId: input.companyId,
     endpointId: input.endpointId, issueId: input.issueId, since: input.deliveryCreatedAt, threadId: input.threadId })
@@ -91,13 +92,13 @@ export async function githubResponseExecution(db: Db, input: GitHubResponseExecu
     : reply === "confirmed" ? "handled"
     : paused ? "paused"
     : latestResponse ? "link"
-    : awaitingContinuation || (run.passiveResponseWait && !isMainPullThread(input.threadId) && !taskFinished) ? "waiting"
+    : awaitingContinuation || ((run.governedResponseWait || (run.passiveResponseWait && !isMainPullThread(input.threadId))) && !taskFinished) ? "waiting"
     : run.responsePublicationFailed ? "publish_failed"
     : run.status === "succeeded" ? "ended" : "stopped";
   const body = outcome === null || outcome === "waiting" ? undefined
     : outcome === "link" ? latestResponse! : STATUS_TEXT[outcome];
   return {
-    body, outcome, paused, reply, running: requestRunning, presentationPending, passiveResponseWait, awaitingContinuation,
+    body, outcome, paused, reply, running: requestRunning, presentationPending, passiveResponseWait, governedResponseWait, awaitingContinuation,
     continuationDeadline: outcome === "waiting" && awaitingContinuation && latestRun ? latestRun.updatedAt.getTime() + GITHUB_CONTINUATION_WAIT_MS : undefined,
     versionAt: run ? new Date(Math.max(run.updatedAt.getTime(), input.deliveryCreatedAt.getTime()))
       : paused ? input.deliveryCreatedAt : undefined,

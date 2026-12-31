@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
+  activityLog,
   agents,
   agentWakeupRequests,
   authUsers,
@@ -26,7 +27,9 @@ import {
 } from "./helpers/embedded-postgres.js";
 import { createHeartbeatQueueTestDependencies } from "./helpers/heartbeat-queue.js";
 import { documentAnnotationService } from "../services/document-annotations.js";
+import { withDocumentQuestions } from "../services/document-questions.js";
 import { documentService } from "../services/documents.js";
+import { issueService } from "../services/issues.js";
 import { buildPaperclipWakePayload } from "../services/heartbeat.js";
 import { createHeartbeatQueue } from "../services/heartbeat/queue.js";
 import { buildDocumentReviewContext, buildPlanReviewContext, PLAN_REVIEW_CONTEXT_LIMITS } from "../services/plan-review-context.js";
@@ -74,6 +77,7 @@ describeEmbeddedPostgres("documentAnnotationService", () => {
     await db.delete(documents);
     await db.delete(issueComments);
     await db.update(issues).set({ executionRunId: null });
+    await db.delete(activityLog);
     await db.delete(heartbeatRuns);
     await db.delete(agentWakeupRequests);
     await db.delete(issues);
@@ -275,6 +279,162 @@ describeEmbeddedPostgres("documentAnnotationService", () => {
     expect(cleanup).toEqual({ deletedCommentIds: [own.comments[0]!.id], resolvedThreadIds: [own.id] });
     const kept = await db.select({ id: documentAnnotationComments.id }).from(documentAnnotationComments);
     expect(kept).toEqual([{ id: others.comments[0]!.id }]);
+  });
+
+  const author = { actorType: "user" as const, actorId: "author", userId: "author" };
+  const reviewer = { actorType: "user" as const, actorId: "reviewer", userId: "reviewer" };
+
+  async function createSuggestion(original: string, replacement: string) {
+    const created = await createIssueWithDocument();
+    const { issueId, document } = created;
+    const base = { baseRevisionId: document.latestRevisionId!, baseRevisionNumber: document.latestRevisionNumber };
+    const thread = await annotations.createThread(issueId, "plan", {
+      ...base, kind: "suggestion", suggestion: { original, replacement },
+    }, author);
+    return { ...created, base, thread };
+  }
+
+  it("stores a suggestion without changing the document and lets only its author edit it", async () => {
+    const { issueId, thread } = await createSuggestion("selected", "chosen");
+
+    expect(thread).toMatchObject({
+      kind: "suggestion",
+      status: "open",
+      comments: [],
+      suggestion: { original: "selected", replacement: "chosen", prefix: "Alpha ", suffix: " text omega", start: 6 },
+    });
+    expect((await docs.getIssueDocumentByKey(issueId, "plan"))?.body).toBe("Alpha selected text omega");
+
+    const suggestion = { original: "selected text", replacement: "words" };
+    await expect(annotations.updateThread(issueId, "plan", thread.id, { suggestion }, reviewer))
+      .rejects.toMatchObject({ status: 403 });
+    await expect(annotations.updateThread(issueId, "plan", thread.id, { suggestionOutcome: "withdrawn" }, reviewer))
+      .rejects.toMatchObject({ status: 403 });
+    await expect(annotations.updateThread(issueId, "plan", thread.id, { suggestion }, author))
+      .resolves.toMatchObject({ suggestion, status: "open" });
+  });
+
+  it("refuses a suggestion change that adds a mention the author may not write", async () => {
+    const { companyId, issueId, base } = await createSuggestion("omega", "end");
+    const [agentId, mentionedId] = [randomUUID(), randomUUID()];
+    await db.insert(agents).values([
+      { id: agentId, companyId, name: "Writer", role: "worker", adapterType: "process", adapterConfig: {},
+        permissions: { interactions: { canMentionAgents: false } } },
+      { id: mentionedId, companyId, name: "Reviewer", role: "worker", adapterType: "process", adapterConfig: {} },
+    ]);
+    const writer = { actorType: "agent" as const, actorId: agentId, agentId };
+    const thread = await annotations.createThread(issueId, "plan", {
+      ...base, kind: "suggestion", suggestion: { original: "selected", replacement: "chosen" },
+    }, writer);
+    const change = (replacement: string) => annotations.updateThread(issueId, "plan", thread.id, {
+      suggestion: { original: "selected", replacement },
+    }, writer);
+
+    await expect(change(`[@Reviewer](agent://${mentionedId})`)).rejects.toMatchObject({ status: 403 });
+    await expect(change("picked")).resolves.toMatchObject({ suggestion: { replacement: "picked" } });
+  });
+
+  it("refuses a suggestion whose text is missing or found twice", async () => {
+    const { issueId, base } = await createSuggestion("selected", "chosen");
+    const suggest = (original: string) => annotations.createThread(issueId, "plan", {
+      ...base, kind: "suggestion", suggestion: { original, replacement: "x" },
+    }, author);
+
+    await expect(suggest("absent")).rejects.toMatchObject({ status: 422, details: { reason: "missing" } });
+    await expect(suggest("e")).rejects.toMatchObject({ status: 422, details: { reason: "ambiguous" } });
+  });
+
+  it("closes a decided suggestion once and can open a rejected one again", async () => {
+    const { issueId, thread } = await createSuggestion("selected", "chosen");
+
+    await expect(annotations.updateThread(issueId, "plan", thread.id, { suggestionOutcome: "rejected" }, reviewer))
+      .resolves.toMatchObject({ status: "resolved", suggestionOutcome: "rejected", resolvedByUserId: "reviewer" });
+    await expect(annotations.updateThread(issueId, "plan", thread.id, { suggestionOutcome: "rejected" }, reviewer))
+      .rejects.toMatchObject({ status: 409 });
+    await expect(annotations.updateThread(issueId, "plan", thread.id, { status: "open" }, reviewer))
+      .resolves.toMatchObject({ status: "open", suggestionOutcome: null, resolvedByUserId: null });
+  });
+
+  it("accepts suggestions in the save that applies them and refuses one that changed", async () => {
+    const { issueId, document, thread } = await createSuggestion("selected", "chosen");
+    const other = await createSuggestion("omega", "end");
+    const stale = { id: thread.id, original: "selected", replacement: "chosen", start: 6 };
+    const current = { ...stale, replacement: "picked" };
+    await annotations.updateThread(issueId, "plan", thread.id, {
+      suggestion: { original: "selected", replacement: "picked" },
+    }, author);
+    const save = (suggestions: Array<typeof stale>) => docs.upsertIssueDocument({
+      issueId, key: "plan", title: "Plan", format: "markdown", body: "Alpha picked text omega",
+      baseRevisionId: document.latestRevisionId,
+      beforeRevisionWrite: async (tx, documentId) => {
+        await annotations.acceptSuggestions(tx, { issueId, documentId, suggestions, actor: reviewer });
+      },
+    });
+
+    const foreign = { id: other.thread.id, original: "omega", replacement: "end", start: 20 };
+    for (const refused of [[stale], [{ ...current, start: 0 }], [current, foreign]]) {
+      await expect(save(refused)).rejects.toMatchObject({ status: 409 });
+    }
+    expect((await docs.getIssueDocumentByKey(issueId, "plan"))?.body).toBe("Alpha selected text omega");
+    await expect(annotations.getThreadForIssueDocument(issueId, "plan", thread.id))
+      .resolves.toMatchObject({ status: "open" });
+
+    await expect(save([current])).resolves.toMatchObject({ document: { body: "Alpha picked text omega" } });
+    await expect(annotations.getThreadForIssueDocument(issueId, "plan", thread.id))
+      .resolves.toMatchObject({ status: "resolved", suggestionOutcome: "accepted", resolvedByUserId: "reviewer" });
+    await expect(annotations.getThreadForIssueDocument(other.issueId, "plan", other.thread.id))
+      .resolves.toMatchObject({ status: "open" });
+  });
+
+  it("moves suggestions and document comments along with a new revision", async () => {
+    const { issueId, document, base, thread } = await createSuggestion("selected", "chosen");
+    const comment = await annotations.createThread(issueId, "plan", {
+      ...base, kind: "document", body: "Good overall",
+    }, reviewer);
+    const remap = async (body: string, baseRevisionId: string) => {
+      const { document: next } = await docs.upsertIssueDocument({
+        issueId, key: "plan", title: "Plan", format: "markdown", body, baseRevisionId,
+      });
+      await annotations.remapOpenThreadsForDocument({
+        issueId,
+        key: "plan",
+        documentId: document.id,
+        nextRevisionId: next.latestRevisionId!,
+        nextRevisionNumber: next.latestRevisionNumber,
+        nextBody: body,
+      });
+      return next.latestRevisionId!;
+    };
+
+    const second = await remap("Intro.\n\nAlpha selected text omega", document.latestRevisionId!);
+    await expect(annotations.getThreadForIssueDocument(issueId, "plan", thread.id))
+      .resolves.toMatchObject({ anchorState: "active", suggestion: { start: 14, original: "selected" } });
+
+    let release = () => {};
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    let locked = () => {};
+    const isLocked = new Promise<void>((resolve) => { locked = resolve; });
+    const edit = db.transaction(async (tx) => {
+      const [row] = await tx.select().from(documentAnnotationThreads).where(eq(documentAnnotationThreads.id, thread.id)).for("update");
+      locked();
+      await held;
+      await tx.update(documentAnnotationThreads).set({ suggestion: { ...row!.suggestion!, replacement: "picked" } })
+        .where(eq(documentAnnotationThreads.id, thread.id));
+    });
+    await isLocked;
+    const moving = remap("Intro.\n\nMore.\n\nAlpha selected text omega", second);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    release();
+    await edit;
+    const third = await moving;
+    await expect(annotations.getThreadForIssueDocument(issueId, "plan", thread.id))
+      .resolves.toMatchObject({ suggestion: { start: 21, replacement: "picked" } });
+
+    await remap("Intro.", third);
+    await expect(annotations.getThreadForIssueDocument(issueId, "plan", thread.id))
+      .resolves.toMatchObject({ anchorState: "orphaned", status: "open", suggestion: { original: "selected" } });
+    await expect(annotations.getThreadForIssueDocument(issueId, "plan", comment.id))
+      .resolves.toMatchObject({ kind: "document", anchorState: "active", comments: [{ body: "Good overall" }] });
   });
 
   it("rejects annotation comments linked to already-deleted issue comments", async () => {
@@ -967,6 +1127,106 @@ describeEmbeddedPostgres("documentAnnotationService", () => {
     expect(receipt).toMatchObject({ status: "coalesced", runId: run!.id });
     const allRuns = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
     expect(allRuns).toHaveLength(1);
+  });
+
+  it("gives the agent a question's context and brings its reply back into the comment once", async () => {
+    const { companyId, issueId, document, agentId, userId } = await setupAssignedAnnotatedIssue();
+    const person = { actorType: "user" as const, actorId: userId, userId };
+    const chatId = randomUUID();
+    await db.insert(issues).values({
+      id: chatId, companyId, title: "Chat", status: "in_progress", priority: "medium",
+      assigneeAgentId: agentId, conversationAgentId: agentId, conversationUserId: userId, conversationState: "waiting",
+    });
+    const service = issueService(db);
+    const thread = await annotations.createThread(issueId, "plan", {
+      kind: "comment",
+      baseRevisionId: document.latestRevisionId!,
+      baseRevisionNumber: document.latestRevisionNumber,
+      selector: {
+        quote: { exact: "selected text", prefix: "Alpha ", suffix: " omega" },
+        position: { normalizedStart: 6, normalizedEnd: 19, markdownStart: 6, markdownEnd: 19 },
+      },
+      body: "How much is this?",
+      askedAgentId: agentId,
+    }, person);
+    const question = thread.comments[0]!;
+    const readThread = async () => (await annotations.getThreadForIssueDocument(issueId, "plan", thread.id))!;
+    const send = (documentCommentId: string, body = "How much is this?") => service.addComment(chatId, body, { userId }, {
+      metadata: {
+        version: 1, sections: [],
+        pageContext: { kind: "document", kindLabel: "Document", entityTitle: "Plan", pageUrl: "/PAP/issues/PAP-1", params: [], documentCommentId },
+      },
+    });
+
+    expect((await readThread()).comments[0]!.question).toEqual({ agentId, state: "working" });
+    const old = new Date(Date.now() - 60_000);
+    await db.update(documentAnnotationComments).set({ createdAt: old }).where(eq(documentAnnotationComments.id, question.id));
+    expect((await readThread()).comments[0]!.question?.state).toBe("unsent");
+    await expect(send(randomUUID())).rejects.toMatchObject({ status: 422 });
+
+    const message = await send(question.id);
+    expect((await readThread()).comments[0]!.question?.state).toBe("working");
+    const [delivered] = await withDocumentQuestions(db, companyId, [{ id: message.id, body: message.body }]);
+    for (const part of ["selected text", "Alpha selected text omega", `document key "plan"`, thread.id, "Your final reply is also posted"]) {
+      expect(delivered!.body).toContain(part);
+    }
+    expect(delivered!.body.endsWith("How much is this?")).toBe(true);
+
+    await db.update(issueComments).set({ createdAt: old }).where(eq(issueComments.id, message.id));
+    expect((await readThread()).comments[0]!.question?.state).toBe("unanswered");
+
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: runId, companyId, agentId, issueId: chatId, status: "running", contextSnapshot: { issueId: chatId, wakeCommentId: message.id, conversationSessionGeneration: 0 },
+    });
+    const details = "The price list has more. ".repeat(60);
+    const answer = () => service.addComment(chatId, `It costs 20 euros.\n\n${details}`, { agentId, runId }, { completionReply: true });
+    const reply = await answer();
+    await answer();
+
+    const answered = await readThread();
+    expect(answered.comments).toHaveLength(2);
+    expect(answered.comments[0]).toMatchObject({ answerCommentId: answered.comments[1]!.id, question: { agentId, state: "answered" } });
+    expect(answered.comments[1]).toMatchObject({ body: "It costs 20 euros.", authorAgentId: agentId, chatCommentId: reply.id });
+
+    const second = await annotations.addComment(issueId, "plan", thread.id, { body: "And for children?", askedAgentId: agentId }, person);
+    const secondMessage = await send(second.id, "And for children?");
+    const other = await service.addComment(chatId, "What is the weather?", { userId });
+    const batch = await withDocumentQuestions(db, companyId, [secondMessage, other]);
+    expect(batch[0]!.body).toContain(`/annotations/${thread.id}/comments`);
+    expect(batch[0]!.body).not.toContain("Your final reply is also posted");
+    expect(batch[1]!.body).toBe("What is the weather?");
+    const sharedRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: sharedRunId, companyId, agentId, issueId: chatId, status: "running",
+      contextSnapshot: { issueId: chatId, wakeCommentId: other.id, wakeCommentIds: [secondMessage.id, other.id], conversationSessionGeneration: 0 },
+    });
+    await service.addComment(chatId, "It is sunny.", { agentId, runId: sharedRunId }, { completionReply: true });
+    const shared = await readThread();
+    expect(shared.comments.at(-1)!.body).toBe("I answered this in our chat, together with other messages.");
+    expect(shared.comments.find(({ id }) => id === second.id)?.question?.state).toBe("answered");
+
+    const quarantined = { preset: "low_trust_review", disposition: "quarantined" } as never;
+    await db.update(documents).set({ sourceTrust: quarantined }).where(eq(documents.id, document.id));
+    const [untrusted] = await withDocumentQuestions(db, companyId, [message]);
+    expect(untrusted!.body).toContain("comes from an untrusted source");
+    for (const part of ["selected text", "omega"]) expect(untrusted!.body).not.toContain(part);
+    await db.update(documents).set({ sourceTrust: null }).where(eq(documents.id, document.id));
+
+    const ownerId = randomUUID();
+    await db.update(issues).set({
+      visibility: "private", assigneeAgentId: null, createdByAgentId: null, createdByUserId: ownerId, responsibleUserId: ownerId, assigneeUserId: null,
+    }).where(eq(issues.id, issueId));
+    const [hidden] = await withDocumentQuestions(db, companyId, [message]);
+    expect(hidden!.body).toContain("do not have access");
+    for (const part of ["selected text", "omega", thread.id]) expect(hidden!.body).not.toContain(part);
+  });
+
+  it("does not let an agent ask another agent from a document comment", async () => {
+    const { issueId, thread, agentId } = await setupAssignedAnnotatedIssue();
+    await expect(annotations.addComment(issueId, "plan", thread.id, { body: "Can you check?", askedAgentId: agentId }, {
+      actorType: "agent", actorId: agentId, agentId,
+    })).rejects.toMatchObject({ status: 422 });
   });
 
   it("defers a question reaction behind a running turn without coalescing or duplicating the saved receipt", async () => {

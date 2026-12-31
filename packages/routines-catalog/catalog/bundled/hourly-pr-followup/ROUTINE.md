@@ -4,7 +4,8 @@ slug: hourly-pr-followup
 order: 2
 name: Hourly PR follow-up
 tagline: Fixes CI and review issues and automatically merges eligible GitHub PRs linked to your work.
-category: engineering
+category: coding
+featured: true
 icon: git-pull-request
 recommendedRole: engineer
 tags:

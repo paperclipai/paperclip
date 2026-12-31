@@ -550,7 +550,9 @@ export {
   SYSTEM_ISSUE_DOCUMENT_KEYS,
   isSystemIssueDocumentKey,
   ISSUE_REFERENCE_SOURCE_KINDS,
+  DOCUMENT_ANNOTATION_THREAD_KINDS,
   DOCUMENT_ANNOTATION_THREAD_STATUSES,
+  DOCUMENT_SUGGESTION_OUTCOMES,
   DOCUMENT_ANNOTATION_COMMENT_REACTIONS,
   DOCUMENT_ANNOTATION_ANCHOR_STATES,
   DOCUMENT_ANNOTATION_ANCHOR_CONFIDENCES,
@@ -780,7 +782,9 @@ export {
   type IssueTreeHoldStatus,
   type SystemIssueDocumentKey,
   type IssueReferenceSourceKind,
+  type DocumentAnnotationThreadKind,
   type DocumentAnnotationThreadStatus,
+  type DocumentSuggestionOutcome,
   type DocumentAnnotationCommentReactionName,
   type DocumentAnnotationAnchorState,
   type DocumentAnnotationAnchorConfidence,
@@ -1230,10 +1234,14 @@ export type {
   CreateDocumentAnnotationThreadRequest,
   DocumentAnnotationAnchorRemapSnapshot,
   DocumentAnnotationAnchorSelector,
+  DocumentSuggestionPatch,
+  AcceptedDocumentSuggestion,
+  DocumentSuggestionPatchInput,
   DocumentAnnotationAnchorSnapshot,
   DocumentAnnotationComment,
   DocumentAnnotationCommentReactionActor,
   DocumentAnnotationCommentReactionSummary,
+  DocumentQuestion,
   DocumentAnnotationTextPositionSelector,
   DocumentAnnotationTextQuoteSelector,
   DocumentAnnotationThread,
@@ -1992,6 +2000,14 @@ export {
   type VerifyDocumentAnchorSelectorInput,
   type VerifyDocumentAnchorSelectorResult,
 } from "./document-anchors.js";
+
+export {
+  applyDocumentSuggestion,
+  applyDocumentSuggestions,
+  createDocumentSuggestionPatch,
+  locateDocumentSuggestion,
+  type LocateDocumentSuggestionResult,
+} from "./document-suggestions.js";
 
 export {
   formatExternalObjectMentionSourceLabel,

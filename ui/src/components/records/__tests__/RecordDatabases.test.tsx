@@ -70,6 +70,10 @@ const mockInstanceSettingsApi = vi.hoisted(() => ({
   getExperimental: vi.fn(),
 }));
 
+vi.mock("@/hooks/useDocumentLinks", () => ({
+  useDocumentLinks: () => ({ openHref: vi.fn(), resolveHref: (href: string) => href }),
+}));
+
 vi.mock("@/api/records", () => ({
   recordsApi: mockRecordsApi,
   useRecordDetailMutations: () => ({
@@ -140,6 +144,11 @@ vi.mock("@/components/MarkdownBody", () => ({
     <div data-testid="markdown-body">{children}</div>
   ),
 }));
+
+vi.mock("@/components/document-editor/LazyDocumentEditor", async () => {
+  const { LazyMarkdownEditor } = await import("@/components/LazyMarkdownEditor");
+  return { LazyDocumentEditor: LazyMarkdownEditor };
+});
 
 vi.mock("@/components/MarkdownEditor", () => ({
   MarkdownEditor: forwardRef(function MockMarkdownEditor(
@@ -1367,7 +1376,7 @@ describe("Record Databases Web UI", () => {
     });
 
     const docTextarea = container.querySelector(
-      'textarea[aria-label="Record document Markdown body"]',
+      'textarea[aria-label="Record notes"]',
     ) as HTMLTextAreaElement;
     expect(docTextarea).not.toBeNull();
     expect(container.querySelector('input[aria-label="Document revision summary"]')).toBeNull();

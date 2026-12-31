@@ -343,6 +343,47 @@ fn the_provider_started_turn_reaches_the_controller_as_ordinary_turn_events() {
 }
 
 #[test]
+fn a_workflow_reports_between_turns_only_while_its_turn_is_awaited() {
+    for awaited in [true, false] {
+        let mut harness = Harness::new();
+        harness.fixture.background(if awaited {
+            "live provider-turn provider-turn-hold workflow-report"
+        } else {
+            "live provider-turn provider-arm-reject workflow-report"
+        });
+        let mut events = complete_turn_accepting_provider_turns(&mut harness, "first");
+        events.extend(drain_briefly(&mut harness));
+        let reported = events
+            .iter()
+            .position(|event| event["type"] == "delegation.updated");
+        let completed = events
+            .iter()
+            .position(|event| event["type"] == "turn.completed")
+            .unwrap();
+        if awaited {
+            let reported = reported.expect("the workflow report");
+            assert!(reported > completed);
+            let report = &events[reported]["payload"];
+            assert_eq!(
+                report["workflow"]["totalTokens"],
+                json!(5),
+                "redaction keeps the counts"
+            );
+            assert_eq!(
+                report["children"][0]["workflowAgent"]["totalTokens"],
+                json!(5)
+            );
+            assert_eq!(run_terminals(&events), 0);
+        } else {
+            assert_eq!(reported, None, "a report outside the wait is dropped");
+            assert_eq!(run_terminals(&events), 1);
+        }
+        assert!(!events.iter().any(|event| event["type"] == "turn.failed"));
+        harness.executor.shutdown().unwrap();
+    }
+}
+
+#[test]
 fn a_runner_restart_while_awaiting_resumes_like_today() {
     let mut harness = Harness::new();
     harness
