@@ -22,6 +22,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import {
   BLOCKED_INBOX_BLOCKER_ATTENTION_BATCH_SIZE,
@@ -637,7 +638,11 @@ describeEmbeddedPostgres("blocked inbox query scope and parity", () => {
 
     // Dedicated single-connection client so every measured query and `pg_stat_force_next_flush()`
     // execute on the exact same backend connection (without VACUUM, matching live dirty pages).
-    const singleConnDb = createDb(externalUrl ?? tempDb!.connectionString, { maxConnections: 1 });
+    // Install `meterDatabaseStatements` before the client's first statement to verify both
+    // total `statements` and overlapped `waits` on the Postgres wire.
+    const databaseUrl = externalUrl ?? tempDb!.connectionString;
+    const singleConnDb = createDb(databaseUrl, { maxConnections: 1 });
+    const meter = meterDatabaseStatements(singleConnDb, databaseUrl);
     try {
       await singleConnDb.$client.unsafe("ANALYZE issues, issue_relations, agent_wakeup_requests, heartbeat_runs, activity_log");
       const queries: RecordedQuery[] = [];
@@ -662,11 +667,46 @@ describeEmbeddedPostgres("blocked inbox query scope and parity", () => {
         return rows[0]?.blocks ?? 0;
       };
 
+      // Positive controls: verify on this exact connection that reading the seeded wide
+      // columns increments `pg_statio_user_tables` TOAST counters for every table before
+      // asserting zero/bounded TOAST reads on `singleSvc.count`.
+      const ctrlIssues0 = await readToastBlocks("issues");
+      const ctrlWake0 = await readToastBlocks("agent_wakeup_requests");
+      const ctrlRuns0 = await readToastBlocks("heartbeat_runs");
+      const ctrlActivity0 = await readToastBlocks("activity_log");
+      await singleConnDb.$client.unsafe(
+        `SELECT count(*) FROM issues WHERE company_id = $1 AND (execution_state ->> 'blob') IS NOT NULL AND length(description) > 0`,
+        [companyId],
+      );
+      await singleConnDb.$client.unsafe(
+        `SELECT count(*) FROM agent_wakeup_requests WHERE company_id = $1 AND (payload ->> 'blob') IS NOT NULL`,
+        [companyId],
+      );
+      await singleConnDb.$client.unsafe(
+        `SELECT count(*) FROM heartbeat_runs WHERE company_id = $1 AND (context_snapshot ->> 'blob') IS NOT NULL`,
+        [companyId],
+      );
+      await singleConnDb.$client.unsafe(
+        `SELECT count(*) FROM activity_log WHERE company_id = $1 AND (details ->> 'blob') IS NOT NULL`,
+        [companyId],
+      );
+      const ctrlIssuesDelta = (await readToastBlocks("issues")) - ctrlIssues0;
+      const ctrlWakeDelta = (await readToastBlocks("agent_wakeup_requests")) - ctrlWake0;
+      const ctrlRunsDelta = (await readToastBlocks("heartbeat_runs")) - ctrlRuns0;
+      const ctrlActivityDelta = (await readToastBlocks("activity_log")) - ctrlActivity0;
+      expect(ctrlIssuesDelta).toBeGreaterThan(2_000);
+      expect(ctrlWakeDelta).toBeGreaterThan(0);
+      expect(ctrlRunsDelta).toBeGreaterThan(0);
+      expect(ctrlActivityDelta).toBeGreaterThan(0);
+
+      // Fresh baselines immediately before `singleSvc.count`.
       const issuesToastBefore = await readToastBlocks("issues");
       const wakeToastBefore = await readToastBlocks("agent_wakeup_requests");
       const runsToastBefore = await readToastBlocks("heartbeat_runs");
       const activityToastBefore = await readToastBlocks("activity_log");
       const recordedPhases: string[] = [];
+      queries.length = 0;
+      const meterBefore = meter.read();
 
       const blockedCount = await singleSvc.count(
         companyId,
@@ -682,6 +722,9 @@ describeEmbeddedPostgres("blocked inbox query scope and parity", () => {
           },
         },
       );
+      const meterAfter = meter.read();
+      const meteredStatements = meterAfter.statements - meterBefore.statements;
+      const meteredWaits = meterAfter.waits - meterBefore.waits;
 
       const issuesToastDelta = (await readToastBlocks("issues")) - issuesToastBefore;
       const wakeToastDelta = (await readToastBlocks("agent_wakeup_requests")) - wakeToastBefore;
@@ -697,12 +740,16 @@ describeEmbeddedPostgres("blocked inbox query scope and parity", () => {
       expect(blockedCount).toBe(1_422);
       expect(recordedPhases).toEqual(["candidates", "liveness", "blocker_attention"]);
       // Only the 181 wake-covered unmonitored blocked rows inspect `description` for `'external'`
-      // (~362 TOAST blocks vs > 8,400 TOAST blocks when scanning all 2,800 issues' descriptions & execution_state).
+      // (~362 TOAST blocks vs > 2,000 TOAST blocks in `ctrlIssuesDelta`).
       expect(issuesToastDelta).toBeLessThan(500);
+      expect(issuesToastDelta).toBeLessThan(ctrlIssuesDelta / 4);
       expect(wakeToastDelta).toBe(0);
       expect(runsToastDelta).toBe(0);
       expect(activityToastDelta).toBe(0);
-      expect(queries.length).toBeLessThanOrEqual(16);
+      expect(meteredStatements).toBeLessThanOrEqual(16);
+      expect(meteredWaits).toBeLessThanOrEqual(7);
+      expect(meteredWaits).toBeLessThan(meteredStatements);
+      expect(queries.length).toBe(meteredStatements);
 
       const maxBindParams = Math.max(0, ...queries.map((q) => q.params.length));
       expect(maxBindParams).toBeLessThanOrEqual(10);
@@ -750,6 +797,7 @@ describeEmbeddedPostgres("blocked inbox query scope and parity", () => {
       expect(await singleSvc.count(companyId, { attention: "blocked", q: "SecretVendorToken" })).toBe(0);
       expect(await singleSvc.count(companyId, { attention: "blocked", q: "BIP-9001" })).toBe(1);
     } finally {
+      meter.uninstall();
       await singleConnDb.$client.end({ timeout: 1 });
     }
   });
