@@ -430,7 +430,18 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     ));
     await f.completion.failRunSetup(f.setup(err));
     const failed = await read(f.run.id);
-    expect(failed).toMatchObject({ status: "failed", errorCode: "github_auth_required" });
+    expect(failed).toMatchObject({
+      status: "failed",
+      errorCode: "github_auth_required",
+      resultJson: expect.objectContaining({
+        connectionFailure: {
+          schemaVersion: 1,
+          provider: "git",
+          operation: "clone",
+          reason: "authentication_failed",
+        },
+      }),
+    });
     expect(continuesAutomatically(failed!)).toBe(false);
     expect(agentRunFailureCause({ errorCode: failed!.errorCode, providerFailureCategory: null })).toBe("missing_access");
     expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
@@ -461,6 +472,18 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     await f.completion.failRunSetup(f.setup(err));
     const failed = await read(f.run.id);
     expect(failed).toMatchObject({ status: "failed", errorCode: "sandbox_disk_full" });
+    expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+  });
+
+  it("keeps sandbox disk-full precedence and omits connectionFailure when a RemoteWorkspaceOperationError reports both disk=full and git=auth_failed", async () => {
+    const f = await fixture();
+    const err = new RemoteWorkspaceOperationError(
+      "remote_workspace_operation_failed: operation=prepare exit=1; remote_workspace_prepare_failed: stage=clone disk=full git=auth_failed exit=128 program=git",
+    );
+    await f.completion.failRunSetup(f.setup(err));
+    const failed = await read(f.run.id);
+    expect(failed).toMatchObject({ status: "failed", errorCode: "sandbox_disk_full" });
+    expect((failed?.resultJson as Record<string, unknown> | null)?.connectionFailure).toBeUndefined();
     expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
   });
 

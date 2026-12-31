@@ -369,13 +369,20 @@ function findSecretProviderAccessDenied(error: unknown): boolean {
 }
 
 function findGitConnectionFailure(error: unknown) {
-  return mapErrorInCauseChain(error, (cause) => readGitConnectionFailure(cause));
+  const failure = mapErrorInCauseChain(error, (cause) => readGitConnectionFailure(cause));
+  if (failure) return failure;
+  if (!isRemoteWorkspaceSandboxDiskFullError(error) && isRemoteWorkspaceGitAuthFailedError(error)) {
+    return {
+      schemaVersion: 1 as const,
+      provider: "git" as const,
+      operation: "clone" as const,
+      reason: "authentication_failed" as const,
+    };
+  }
+  return null;
 }
 
 function findGitAuthenticationFailureCode(error: unknown): string | null {
-  if (isRemoteWorkspaceGitAuthFailedError(error)) {
-    return "github_auth_required";
-  }
   const failure = findGitConnectionFailure(error);
   return failure?.provider === "git" && failure.reason === "authentication_failed"
     ? "github_auth_required"

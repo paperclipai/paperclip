@@ -622,6 +622,20 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
       },
     };
   }
+  if (run.status === "failed" && run.agentId === issue.assigneeAgentId
+      && (run.errorCode === "github_auth_required" || run.errorCode === "github_repo_not_accessible")) {
+    return {
+      ...base,
+      state: "failed",
+      canRetry: true,
+      retryWait: {
+        reason: run.errorCode,
+        message: run.errorCode === "github_auth_required"
+          ? "GitHub refused repository access while preparing the workspace. Connect or authorize GitHub access for this project's repository, then retry."
+          : "The configured GitHub repository could not be accessed while preparing the workspace. Verify repository access on your GitHub connection, then retry.",
+      },
+    };
+  }
   if (run.status === "failed" && run.errorCode === WORKSPACE_PROVIDER_FAILED_CODE) {
     const workspaceProviderFailure = readWorkspaceProviderFailure(run.resultJson);
     const providerMessage = workspaceProviderFailureMessage(workspaceProviderFailure);

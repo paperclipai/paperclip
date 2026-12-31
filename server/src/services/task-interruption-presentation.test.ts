@@ -678,6 +678,50 @@ describe("task project-access interruption", () => {
     })).not.toHaveProperty("retryWait");
   });
 
+  it("explains github_auth_required and github_repo_not_accessible failures instead of showing a generic retry banner", () => {
+    const githubAuthRun = {
+      ...run,
+      errorCode: "github_auth_required",
+      error: "remote_workspace_operation_failed: operation=prepare exit=1; remote_workspace_prepare_failed: stage=clone git=auth_failed exit=128 program=git",
+      resultJson: {
+        executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+        connectionFailure: {
+          schemaVersion: 1,
+          provider: "git",
+          operation: "clone",
+          reason: "authentication_failed",
+        },
+      },
+    };
+    expect(projectTaskInterruption(issue, { run: githubAuthRun, agent, paused: false, approval: false }))
+      .toMatchObject({
+        state: "failed",
+        canRetry: true,
+        retryWait: {
+          reason: "github_auth_required",
+          message: expect.stringContaining("GitHub"),
+        },
+      });
+    const repoNotAccessibleRun = { ...githubAuthRun, errorCode: "github_repo_not_accessible" };
+    expect(projectTaskInterruption(issue, { run: repoNotAccessibleRun, agent, paused: false, approval: false }))
+      .toMatchObject({
+        state: "failed",
+        canRetry: true,
+        retryWait: {
+          reason: "github_repo_not_accessible",
+          message: expect.stringContaining("GitHub"),
+        },
+      });
+    // Old assignee failures do not blame the current assignee.
+    expect(projectTaskInterruption(issue, { run: { ...githubAuthRun, agentId: "previous-agent" }, agent, paused: false, approval: false }))
+      .not.toHaveProperty("retryWait");
+    // Higher-priority user gates still win over the failed run banner.
+    expect(projectTaskInterruption(issue, { run: githubAuthRun, agent, paused: false, approval: true }))
+      .toMatchObject({ userAction: "approval" });
+    expect(projectTaskInterruption(issue, { run: githubAuthRun, agent, paused: true, approval: false }))
+      .toMatchObject({ userAction: "resume" });
+  });
+
   it("keeps approval, pause, running and completed states authoritative", () => {
     expect(projectTaskInterruption(issue, { run, agent, paused: false, approval: true })).toMatchObject({ userAction: "approval" });
     expect(projectTaskInterruption(issue, { run, agent, paused: true, approval: false })).toMatchObject({ userAction: "resume" });
