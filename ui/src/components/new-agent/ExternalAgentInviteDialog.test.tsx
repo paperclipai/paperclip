@@ -766,6 +766,70 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     expect(replace).not.toHaveBeenCalled();
   });
 
+  it.each(["pending", "expired"])("recovers after consent with a %s Muse code without automatic repair", async credentialState => {
+    const agent = { id: "maia", name: "Maia", status: "idle" };
+    const binding = { id: "spent", generation: 1, revision: 2, status: "connected", paired: true, credentialState,
+      receiverDetected: false, backgroundReplyVerified: false };
+    mocks.resumeMuse.mockResolvedValue({ agent, binding });
+    mocks.getMuseConnection.mockResolvedValue({ enabled: true, publicOrigin: "https://paperclip.example",
+      canConfigureConnection: true, agentLifecycleState: "verifying", agentStatus: "idle", binding });
+    await renderDialog({ experimental: { enableMuse: true }, initialPreset: "muse" });
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Reconnect Muse"));
+    expect(document.body.textContent).toContain("v10");
+    expect(document.body.textContent).not.toContain("Copy v11 prompt");
+    expect(mocks.pairMuse).not.toHaveBeenCalled();
+    const reconnect = Array.from(document.querySelectorAll("button")).find(button => button.textContent === "Reconnect Muse");
+    if (credentialState === "pending") {
+      expect(reconnect).toBeUndefined();
+      return;
+    }
+    mocks.pairMuse.mockRejectedValueOnce(new Error("No automatic retry"));
+    act(() => reconnect!.click());
+    await vi.waitFor(() => expect(mocks.pairMuse).toHaveBeenCalledExactlyOnceWith("company-1", "maia",
+      { replaceBindingId: binding.id, expectedRevision: 2 }));
+  });
+
+  it("waits for an explicit choice on a configured fresh Muse agent and keeps v10 as the default", async () => {
+    const agent = { id: "maia", name: "Maia", status: "idle" };
+    const connection = { enabled: true, publicOrigin: "https://paperclip.example",
+      canConfigureConnection: true, agentLifecycleState: "preparing", agentStatus: "idle" };
+    const binding = { id: "standard", generation: 1, revision: 2, status: "pairing", paired: false, credentialState: "pending" };
+    mocks.resumeMuse.mockResolvedValue({ agent, binding: null });
+    mocks.getMuseConnection.mockImplementation(async () => mocks.pairMuse.mock.calls.length
+      ? { ...connection, binding }
+      : { ...connection, binding: null, freshSetup: { review: null, pending: false } });
+    mocks.pairMuse.mockResolvedValue({ bindingId: binding.id, generation: 1, revision: 2, assetVersion: 10,
+      setupInstruction: "standard setup", expiresAt: new Date(Date.now() + 600_000).toISOString() });
+    await renderDialog({ experimental: { enableMuse: true }, initialPreset: "muse" });
+    const standard = () => Array.from(document.querySelectorAll("button")).find(button => button.textContent === "Use v10");
+    await vi.waitFor(() => expect(standard()).toBeDefined());
+    expect(document.body.textContent).toContain("identify");
+    expect(document.body.textContent).not.toContain("Copy v11 prompt");
+    expect(mocks.pairMuse).not.toHaveBeenCalled();
+    act(() => standard()!.click());
+    await vi.waitFor(() => expect(document.querySelector('button[aria-label="Copy setup prompt"]')).not.toBeNull());
+    expect(mocks.pairMuse).toHaveBeenCalledExactlyOnceWith("company-1", "maia", {});
+    expect(standard()).toBeUndefined();
+  });
+
+  it("never renews an unused v11 prompt on resume and warns before explicitly switching to v10", async () => {
+    const agent = { id: "maia", name: "Maia", status: "idle" };
+    const binding = { id: "unused", generation: 1, revision: 2, status: "pairing", paired: false, credentialState: "expired" };
+    mocks.resumeMuse.mockResolvedValue({ agent, binding });
+    mocks.getMuseConnection.mockResolvedValue({ enabled: true, publicOrigin: "https://paperclip.example",
+      canConfigureConnection: true, agentLifecycleState: "preparing", agentStatus: "idle", binding,
+      freshSetup: { pending: true, review: null } });
+    mocks.pairMuse.mockRejectedValueOnce(new Error("Invitation changed"));
+    await renderDialog({ experimental: { enableMuse: true }, initialPreset: "muse" });
+    await vi.waitFor(() => expect(document.body.textContent).toContain("invalidates the previous unused prompt"));
+    expect(mocks.pairMuse).not.toHaveBeenCalled();
+    expect(document.body.textContent).not.toContain("Create a new prompt");
+    const standard = Array.from(document.querySelectorAll("button")).find(button => button.textContent === "Use v10");
+    await act(async () => { standard!.click(); });
+    expect(mocks.pairMuse).toHaveBeenCalledExactlyOnceWith("company-1", "maia", { replaceBindingId: "unused", expectedRevision: 2 });
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Invitation changed"));
+  });
+
   it("keeps the pending Muse prompt usable across a remount until the operator replaces it", async () => {
     const agent = { id: "maia", name: "Maia", status: "idle" };
     const connection = { enabled: true, publicOrigin: "https://paperclip.example",

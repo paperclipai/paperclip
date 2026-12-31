@@ -137,7 +137,7 @@ export function MuseConnectionChecks({ state }: { state: MuseConnectionState }) 
     : checksPassed && state.ready ? "Muse is connected. Check each task to see whether Muse has accepted it."
     : checksPassed ? "All connection checks passed. Paperclip is finishing agent setup."
     : !state.paired ? "Watching for Muse to pair. Copy the setup prompt into your current Muse conversation."
-    : state.waitingFor === "authorization" ? "Waiting for Muse to finish authorization. Leave the Connect window open."
+    : state.waitingFor === "authorization" ? "Waiting for Muse to finish authorization. Leave the Connect window open. If it fails, wait for the code to expire, then choose Reconnect Muse for a new v10 prompt."
     : state.waitingFor === "client" ? "Waiting for the Muse client to check in. If Muse reports a Secure Vault error, check Settings → Connectors → Connected in Muse. If this connection is missing, use Repair connection in the agent’s runtime settings for a fresh setup prompt."
     : !state.receiverDetected ? "Waiting for the first detector check. If setup has stopped, check the detector in Muse."
     : "Receiver detected. Waiting for Muse to reply to the background test.";
@@ -275,7 +275,7 @@ export function ExternalAgentInviteContent({
         </form>
         : muse && museConnection ? <>
           {(museConnection.problem === "disconnected" || museConnection.problem === "connection_expired") && museAgentName && <p className="text-sm text-muted-foreground">
-            Reconnect {museAgentName} in {companyName} to your personal Muse. This keeps the same Paperclip agent.
+            Reconnect {museAgentName} in {companyName} to your personal Muse. This keeps the same Paperclip agent. Reconnecting creates a new v10 prompt.
           </p>}
           <MuseConnectionChecks state={museConnection} />
           {museAgentId && !museConnection.problem && museConnection.waitingFor === "client" &&

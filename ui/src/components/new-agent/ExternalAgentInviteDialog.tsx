@@ -18,6 +18,7 @@ import { dotConnectionQuery } from "@/lib/dot-connection-query";
 import { buildDotSetupPrompt } from "@/lib/dot-setup-prompt";
 import { GrokBotSetup } from "./GrokBotSetup";
 import { DuetSetup } from "./DuetSetup";
+import { MuseFreshSetup } from "./MuseFreshSetup";
 import { AnimatedDialogContent } from "../AnimatedDialogContent";
 import { Dialog } from "../ui/dialog";
 import { ExternalAgentInviteContent, type DotConnectionState, type ExternalAgentPreset } from "./ExternalAgentInviteContent";
@@ -312,6 +313,7 @@ function MuseInvitationController({ companyId, companyName, onClose, onBack, ini
 }) {
   const cache = useQueryClient();
   const identity = useAccountIdentity();
+  const { selectedCompany } = useCompany();
   const scopeKey = `${companyId}:${identity.userId}`;
   const loadDraft = () => { const value = readMuseInvitationDraft(companyId, identity.userId); return { ...value, name: value.name || initialName }; };
   const [draftState, setDraftState] = useState(() => ({ scopeKey, value: loadDraft() }));
@@ -350,17 +352,19 @@ function MuseInvitationController({ companyId, companyName, onClose, onBack, ini
     // The creation receipt contains no ticket; pairing happens in the mounted connection hook.
   }, gcTime: 0 });
   const b = muse.binding;
+  const freshSetup = muse.state.data?.freshSetup;
   const stopProblem = museStopProblem(b);
   const pendingPrompt = b?.status === "pairing" && !b.paired && b.credentialState === "pending";
   const canPrepare = !stopProblem && !!invitation && !(muse.state.status === "error") && muse.state.data?.enabled && muse.state.data.canConfigureConnection
     && !!muse.state.data.publicOrigin && (!b || (b.status === "pairing" && !b.paired));
   useEffect(() => {
-    if (canPrepare && muse.state.isFetchedAfterMount && !muse.state.isFetching && !muse.pair.isPending
+    if (freshSetup) attemptedAutomaticPairing.current = true;
+    if (canPrepare && !freshSetup && muse.state.isFetchedAfterMount && !muse.state.isFetching && !muse.pair.isPending
       && !muse.pairing && !attemptedAutomaticPairing.current) {
       attemptedAutomaticPairing.current = true;
       if (!b || b.credentialState === "expired") muse.repair();
     }
-  }, [canPrepare, muse.state.isFetchedAfterMount, muse.state.isFetching, muse.pair.isPending, muse.pairing, b?.id, b?.revision, b?.credentialState]);
+  }, [canPrepare, freshSetup, muse.state.isFetchedAfterMount, muse.state.isFetching, muse.pair.isPending, muse.pairing, b?.id, b?.revision, b?.credentialState]);
   useEffect(() => {
     if (!stopProblem && !(muse.state.status === "error") && b?.paired && b.credentialState === "active" && b.receiverDetected && !b.backgroundReplyVerified && !b.challengeExpiresAt
       && muse.state.data?.enabled && muse.state.data.canConfigureConnection
@@ -375,7 +379,7 @@ function MuseInvitationController({ companyId, companyName, onClose, onBack, ini
   const pendingApproval = (muse.state.data?.agentStatus ?? invitation?.agent.status) === "pending_approval";
   const busy = create.isPending || muse.pair.isPending || muse.verify.isPending || (!invitation && (resume.isPending && !identity.failed || !identity.settled && !identity.failed))
     || (!!invitation && muse.state.isPending);
-  const promptUnavailable = canPrepare && pendingPrompt && muse.state.isFetchedAfterMount && !muse.pairing && !muse.pair.isPending;
+  const promptUnavailable = !freshSetup && canPrepare && pendingPrompt && muse.state.isFetchedAfterMount && !muse.pairing && !muse.pair.isPending;
   const connection = useMuseConnectionState(muse.state.data, { offline: (muse.state.status === "error"), promptUnavailable });
   const verifyError = muse.verify.error instanceof ApiError && muse.verify.error.status === 409 && b?.challengeExpiresAt
     && Date.parse(b.challengeExpiresAt) > Date.now() ? null : muse.verify.error;
@@ -384,6 +388,14 @@ function MuseInvitationController({ companyId, companyName, onClose, onBack, ini
     && !invitation;
   const missingPublicOrigin = !!invitation && muse.state.isSuccess && !muse.state.data.publicOrigin;
   const errorMessage = missingPublicOrigin ? "This instance has no public HTTPS URL for Muse. Ask your instance administrator to configure a stable public HTTPS address, then refresh setup. Muse cannot connect through a local-only address." : operatorRequired ? "Use an authenticated Paperclip instance with a public HTTPS URL and a company operator account. Local trusted access alone cannot connect Muse." : error?.message;
+  if (freshSetup && canPrepare && !pendingApproval && invitation && muse.state.data && muse.state.isFetchedAfterMount
+    && identity.current && identity.userId && selectedCompany?.id === companyId) {
+    return <MuseFreshSetup key={JSON.stringify([companyId, identity.userId, invitation.agent.id])}
+      companyId={companyId} companyName={companyName} operatorId={identity.userId} agentId={invitation.agent.id}
+      agentName={invitation.agent.name} connection={muse.state.data} busy={busy || muse.state.isFetching} error={errorMessage}
+      onRefresh={() => { void muse.state.refetch(); }} onBack={onBack} onClose={onClose}
+      onStandard={() => { attemptedAutomaticPairing.current = true; muse.repair(); }} />;
+  }
   return <ExternalAgentInviteContent preset="muse" companyName={companyName} museAgentName={invitation?.agent.name} museAgentId={invitation?.agent.id} prompt={muse.pairing?.setupInstruction ?? ""}
     connection={{ phase: "waiting" }} museConnection={invitation && !missingPublicOrigin && (muse.state.data || (muse.state.status === "error")) ? connection : undefined} busy={busy} error={identity.failed ? "Unable to confirm your account. Refresh to resume Muse setup." : errorMessage}
     approvalHref={pendingApproval && invitation?.approvalId ? `/approvals/${invitation.approvalId}` : undefined}
