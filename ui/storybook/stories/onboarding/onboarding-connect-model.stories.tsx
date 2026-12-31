@@ -1,6 +1,6 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
 
-import { ConnectModelPreview } from "@/components/onboarding/ConnectModelPreview";
+import { ConnectModelPreview } from "../../support/ConnectModelPreview";
 
 /**
  * The connect step's two credential states, from the PCLP-Onboarding file

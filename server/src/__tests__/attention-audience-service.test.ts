@@ -9,10 +9,14 @@ import {
   agents,
   approvals,
   authUsers,
+  chatTaskHandoffs,
   companies,
   companyMemberships,
   createDb,
+  decisions,
+  heartbeatRuns,
   inboxDismissals,
+  issueApprovals,
   issueThreadInteractions,
   issues,
 } from "@paperclipai/db";
@@ -576,5 +580,126 @@ describeEmbeddedPostgres("attention audience service (PAP-749 task 1a)", () => {
     expect(entries).toHaveLength(1);
     expect(entries[0]).toMatchObject({ actorType: "user", actorId: SCOTT, entityType: "issue", entityId: routineTask });
     expect(entries[0]?.details).toMatchObject({ sourceKind: "issue_thread_interaction", sourceId: poolCard, claimedByUserId: SCOTT });
+  });
+
+  // PAP-15194: a chat has one person and one agent. Its cards, and the cards of
+  // the tasks the agent started from it, belong to that person.
+  describe("chat cards (PAP-15194)", () => {
+    async function seedChat(prefix: string) {
+      const seeded = await seedCompany(prefix, true);
+      const chatId = await insertIssue({
+        companyId: seeded.companyId, status: "in_review", assigneeAgentId: seeded.workerId,
+        conversationAgentId: seeded.workerId, conversationUserId: SCOTT, conversationState: "waiting",
+      });
+      return { ...seeded, chatId };
+    }
+
+    async function handOff(companyId: string, chatId: string, workerId: string, input: { parentId?: string | null } = {}) {
+      const taskId = await insertIssue({
+        companyId, createdByAgentId: workerId, assigneeAgentId: workerId, originKind: "manual",
+        parentId: input.parentId ?? null, responsibleUserId: DOTTA,
+      });
+      if (!input.parentId) {
+        await db.insert(chatTaskHandoffs).values({ taskId, companyId, conversationId: chatId, agentId: workerId, sessionGeneration: 1 });
+      }
+      return taskId;
+    }
+
+    async function insertDecision(companyId: string, workerId: string, originIssueId: string) {
+      const runId = randomUUID();
+      await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: workerId, status: "succeeded", contextSnapshot: { issueId: originIssueId } });
+      const id = randomUUID();
+      await db.insert(decisions).values({
+        id, companyId, originAgentId: workerId, originIssueId, originRunId: runId, title: "Pick a vendor", body: "Pick one",
+        options: [], status: "open", expiresAt: new Date(Date.now() + 7 * 86_400_000), signedSpec: "test", targetSnapshots: {},
+      });
+      return id;
+    }
+
+    it("routes a card on a task handed off from a chat, and on its agent subtasks, to the chat person", async () => {
+      const { companyId, workerId, chatId } = await seedChat("HOF");
+      const handoffTask = await handOff(companyId, chatId, workerId);
+      const handoffCard = await insertConfirmation({ companyId, issueId: handoffTask, workerId });
+      const childTask = await handOff(companyId, chatId, workerId, { parentId: handoffTask });
+      const childCard = await insertConfirmation({ companyId, issueId: childTask, workerId });
+
+      const scottMine = await list(companyId, SCOTT, "mine");
+      expect(audienceOf(scottMine.items, handoffCard)).toEqual({ kind: "user", userId: SCOTT, reason: "chat_handoff" });
+      expect(audienceOf(scottMine.items, childCard)).toEqual({ kind: "user", userId: SCOTT, reason: "chat_handoff" });
+      expect(scottMine.deskBadgeCount).toBe(2);
+
+      // Other people do not see it as "No owner yet", and responsibleUserId (Dotta) is still no signal.
+      const dottaUnassigned = await list(companyId, DOTTA, "unassigned");
+      expect(dottaUnassigned.items.map((item) => item.subject.id)).not.toContain(handoffCard);
+      const dottaMine = await list(companyId, DOTTA, "mine");
+      expect(dottaMine.items.map((item) => item.subject.id)).not.toContain(handoffCard);
+
+      const summary = await attentionService(db).summary(companyId, { userId: SCOTT });
+      expect(summary.deskBadgeCount).toBe(2);
+      expect(summary.viewCounts.unassigned).toBe(0);
+    });
+
+    it("keeps explicit owners first and sends a handed-off card to the pool when the chat person left", async () => {
+      const { companyId, workerId, chatId } = await seedChat("HOX");
+      const handoffTask = await handOff(companyId, chatId, workerId);
+      const addressed = await insertConfirmation({ companyId, issueId: handoffTask, workerId, addresseeUserId: DOTTA });
+      const ownerless = await insertConfirmation({ companyId, issueId: handoffTask, workerId });
+
+      const dottaAll = await list(companyId, DOTTA, "all");
+      expect(audienceOf(dottaAll.items, addressed)).toEqual({ kind: "user", userId: DOTTA, reason: "addressee" });
+
+      await db.update(companyMemberships).set({ status: "suspended" })
+        .where(and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalId, SCOTT)));
+      const unassigned = await list(companyId, DOTTA, "unassigned");
+      expect(audienceOf(unassigned.items, ownerless)).toEqual({ kind: "pool", userId: null, reason: "none" });
+    });
+
+    it("shows decisions and approvals from a chat to the chat person and links them to the chat", async () => {
+      const { companyId, workerId, chatId, prefix } = await seedChat("CDA");
+      const decisionId = await insertDecision(companyId, workerId, chatId);
+      const approvalId = randomUUID();
+      await db.insert(approvals).values({
+        id: approvalId, companyId, type: "request_board_approval", status: "pending",
+        requestedByAgentId: workerId, payload: { title: "Ship it" },
+      });
+      await db.insert(issueApprovals).values({ companyId, issueId: chatId, approvalId });
+      const questionId = await insertConfirmation({ companyId, issueId: chatId, workerId });
+
+      const scottMine = await list(companyId, SCOTT, "mine");
+      expect(audienceOf(scottMine.items, decisionId)).toEqual({ kind: "user", userId: SCOTT, reason: "conversation" });
+      expect(audienceOf(scottMine.items, approvalId)).toEqual({ kind: "user", userId: SCOTT, reason: "conversation" });
+      expect(scottMine.deskBadgeCount).toBe(3);
+      const chatHref = `/${prefix}/chats/${workerId}`;
+      const byId = (id: string) => scottMine.items.find((item) => item.subject.id === id);
+      expect(byId(questionId)?.relatedIssue).toMatchObject({
+        id: chatId, href: `${chatHref}#interaction-${questionId}`,
+        metadata: { conversationAgentId: workerId, conversationAgentName: "Worker" },
+      });
+      expect(byId(decisionId)?.relatedIssue).toMatchObject({ id: chatId, href: `${chatHref}#decision-${decisionId}` });
+      expect(byId(approvalId)?.relatedIssue).toMatchObject({ id: chatId, href: chatHref });
+
+      const dottaAll = await list(companyId, DOTTA, "unassigned");
+      expect(dottaAll.items.map((item) => item.subject.id)).not.toContain(decisionId);
+      expect(dottaAll.items.map((item) => item.subject.id)).not.toContain(approvalId);
+      const summary = await attentionService(db).summary(companyId, { userId: SCOTT });
+      expect(summary.deskBadgeCount).toBe(3);
+
+      // An answer in the chat closes the Inbox card.
+      await db.update(decisions).set({ status: "decided", chosenOptionId: "dismissed" }).where(eq(decisions.id, decisionId));
+      await db.update(approvals).set({ status: "approved" }).where(eq(approvals.id, approvalId));
+      const after = await list(companyId, SCOTT, "mine");
+      expect(after.items.map((item) => item.subject.id)).not.toContain(decisionId);
+      expect(after.items.map((item) => item.subject.id)).not.toContain(approvalId);
+    });
+
+    it("keeps the task link on cards from a task", async () => {
+      const { companyId, workerId, prefix } = await seedChat("TSK");
+      const task = await insertIssue({ companyId, createdByUserId: SCOTT });
+      const card = await insertConfirmation({ companyId, issueId: task, workerId });
+      const feed = await list(companyId, SCOTT, "mine");
+      const item = feed.items.find((entry) => entry.subject.id === card);
+      expect(item?.relatedIssue?.href).toMatch(new RegExp(`^/${prefix}/issues/`));
+      expect(item?.relatedIssue?.metadata).not.toHaveProperty("conversationAgentId");
+    });
   });
 });

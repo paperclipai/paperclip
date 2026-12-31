@@ -2,7 +2,7 @@ import { HarnessStaleTurnError } from "./contracts/harness-driver.js";
 import type { NativeSession } from "./contracts/native-session-backend.js";
 import type { PrpEvent } from "./protocol/replay-contract.js";
 
-export const PROVIDER_TURN_WAIT_CAP_MS = 600_000;
+export const PROVIDER_TURN_WAIT_CAP_MS = 1_800_000;
 export const PROVIDER_TURN_WAIT_TIMEOUT_MARGIN_MS = 5_000;
 const MAX_TIMER_MS = 2_147_483_647;
 
@@ -40,6 +40,8 @@ export function createProviderTurnWait(input: {
   let awaited: PrpEvent | null = null;
   let idle = false;
   let startedAtMs: number | null = null;
+  let initialStartedAtMs: number | null = input.options?.startedAtMs ?? null;
+  let onWaitStarted = false;
   let ending: ProviderTurnWaitEnd | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let force!: () => void;
@@ -47,8 +49,10 @@ export function createProviderTurnWait(input: {
 
   const end = (reason: ProviderTurnWaitEnd) => {
     if (ending !== null || lifetime.signal.aborted) return;
+    if (reason === "cap" && !idle) return;
     ending = reason;
     clearTimeout(timer);
+    timer = undefined;
     if (!idle) return;
     const interrupt = input.session.interrupt;
     if (interrupt === undefined) {
@@ -93,14 +97,17 @@ export function createProviderTurnWait(input: {
       idle = true;
       if (ending !== null) return false;
       if (startedAtMs === null) {
-        startedAtMs = Math.min(now(), input.options?.startedAtMs ?? Number.POSITIVE_INFINITY);
+        const restoredStart = initialStartedAtMs;
+        initialStartedAtMs = null;
+        startedAtMs = Math.min(now(), restoredStart ?? Number.POSITIVE_INFINITY);
         schedule(providerTurnWaitDeadline({
           startedAtMs,
           capMs: input.options?.capMs ?? PROVIDER_TURN_WAIT_CAP_MS,
           overallDeadlineMs: input.overallDeadlineMs,
         }));
         const onWait = input.options?.onWait;
-        if (ending === null && onWait) {
+        if (ending === null && !onWaitStarted && onWait) {
+          onWaitStarted = true;
           void Promise.resolve()
             .then(() => onWait({ startedAtMs: startedAtMs!, signal: lifetime.signal }))
             .then(() => end("early"), () => undefined);
@@ -109,7 +116,13 @@ export function createProviderTurnWait(input: {
       return ending === null;
     },
     observe(event: PrpEvent) {
-      if (event.eventType === "turn.started" && event.payload.origin === "provider") idle = false;
+      if (event.eventType === "turn.started" && event.payload.origin === "provider") {
+        idle = false;
+        clearTimeout(timer);
+        timer = undefined;
+        startedAtMs = null;
+        initialStartedAtMs = null;
+      }
     },
     endedBy(event: PrpEvent): boolean {
       const ended = idle && event.eventType === "item.completed"

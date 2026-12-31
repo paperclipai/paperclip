@@ -9,7 +9,7 @@ import type { JourneyContext, JourneyEvidence, TargetSession } from "./types.js"
 
 // Browser rendering is covered by the real Routines component tests. This entry
 // control keeps the API reads and the production attribution grade intact.
-vi.mock("@playwright/test", () => ({ expect: Object.assign(() => ({ toBeVisible: async () => {} }), {
+vi.mock("@playwright/test", () => ({ expect: Object.assign(() => ({ toBeVisible: async () => {}, toBeHidden: async () => {} }), {
   poll: (load: () => Promise<unknown>) => ({ toBe: async (value: unknown) => expect(await load()).toBe(value) }),
 }) }));
 type Row = Record<string, any>;
@@ -37,12 +37,23 @@ async function fixture(fault: "body" | "document-author" | "revision-run" | "cre
   const reads: string[] = [];
   const visited: string[] = [];
   let instructions = "", pastes = 0, triggerCreated = false, responseResolver: ((value: unknown) => void) | undefined;
+  let fallback = true;
   const routine = () => ({ id: "routine", companyId: "company", title: `Journey QA scheduled routine ${campaignId}`,
     projectId: fault === "creation-project" ? "foreign-project" : project.id, assigneeAgentId: agent.id,
     createdByUserId: "user", createdByAgentId: null,
     description: fault === "creation-description" ? instructions.replaceAll("`", "\\`") : instructions,
     concurrencyPolicy: "always_enqueue", triggers: triggerCreated ? [trigger] : [] });
-  const locator = (name = ""): any => ({ first() { return this; }, getByRole: (_role: string, options: { name?: string } = {}) => locator(options.name),
+  const locator = (name = ""): any => ({ first() { return this; }, or() { return this; }, filter() { return this; },
+    isVisible: async () => name === "Select assignee",
+    getByText: () => locator(),
+    getByRole: (_role: string, options: { name?: string } = {}) => locator(options.name),
+    getByTestId: (id: string) => ({
+      waitFor: async ({ state }: { state: string }) => {
+        expect(id).toBe("lazy-markdown-editor-fallback");
+        expect(state).toBe("detached");
+        fallback = false;
+      },
+    }),
     getByPlaceholder: () => locator(), focus: async () => {}, locator: () => ({
       fill: async (value: string) => { instructions = value; }, focus: async () => {},
       // The real MDX browser discriminator covers serialization. Keep this unit
@@ -52,9 +63,13 @@ async function fixture(fault: "body" | "document-author" | "revision-run" | "cre
         pastes += 1; instructions = text;
       },
     }),
-    fill: async (value: string) => { if (name === "Instructions") instructions = value; },
+    fill: async (value: string) => { if (name === "Instructions") instructions = value.replaceAll("`", "\\`"); },
     evaluate: async (_action: unknown, text?: string) => {
-      if (text === undefined) return false;
+      if (text === undefined) {
+        const wasTextarea = fallback;
+        fallback = false;
+        return wasTextarea;
+      }
       pastes += 1; instructions = text;
     }, click: async () => {
       if (name === "Resume") { trigger.enabled = true; responseResolver?.({ status: () => 200, json: async () => ({ ...trigger }) }); }
@@ -89,7 +104,7 @@ async function fixture(fault: "body" | "document-author" | "revision-run" | "cre
         throw new Error("Stop the positive control before the real pause window");
       }
       return locator(options.name);
-    }, getByPlaceholder: () => locator(),
+    }, getByPlaceholder: () => locator(), getByText: () => locator(),
     async goto(url: string) { visited.push(url); }, async reload() {},
     waitForResponse: () => new Promise(resolve => { responseResolver = resolve; }) };
   const context = { api, page, company: { id: "company", issuePrefix: "QA" }, user: { id: "user" }, agent, environmentId: "environment" } as unknown as JourneyContext;

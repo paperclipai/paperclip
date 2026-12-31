@@ -19,10 +19,10 @@ function valid(scenario: string): InternalObservation {
     case "inbox-search.notification-audience": {
       const participation = { id: "human", authorUserId: "alex", body: "Following this draft." }; const normal = { id: "normal", authorAgentId: "ceo", createdByRunId: "run", body: "The draft is ready for review." };
       Object.assign(o.state, { alexId: "alex", rileyId: "riley", participation }); o.comments = [participation, normal];
-      const person = (id: string, eligible: boolean) => ({ principalId: id, visibility: "visible", sockets: ["/api/companies/company/events/ws"], frames: [{ principalId: id, taskId: "task", commentId: "normal", eligible, at: 1000 }], toasts: eligible ? [{ text: "CEO commented on task", hrefs: ["/ACORN/issues/task"], at: 1100 }] : [] });
+      const person = (id: string, eligible: boolean) => ({ principalId: id, visibility: "visible", sockets: ["/api/companies/company/events/ws"], frames: [{ principalId: id, taskId: "task", commentId: "normal", eligible, at: 1000 }], toasts: eligible ? [{ text: "CEOThe draft is ready for review.View task", hrefs: ["/ACORN/issues/task"], at: 1100 }] : [] });
       Object.assign(o, { alex: person("alex", true), riley: person("riley", false), observedAt: 3100 }); o.state.firstAudience = structuredClone(o); o.state.mentionPhaseStartedAt = 4000;
       o.comments.push({ id: "mention", authorAgentId: "ceo", createdByRunId: "second", body: "The draft is ready, [Riley](user://riley)." }); o.runs.push({ id: "second", companyId: "company", agentId: "ceo", status: "succeeded" });
-      for (const key of ["alex", "riley"]) { const p = (o as unknown as Record<string, { principalId: string; frames: unknown[]; toasts: unknown[] }>)[key]!; p.frames.push({ principalId: p.principalId, taskId: "task", commentId: "mention", eligible: true, at: 4500 }); p.toasts.push({ text: "CEO commented on task", hrefs: ["/ACORN/issues/task"], at: 4600 }); }
+      for (const key of ["alex", "riley"]) { const p = (o as unknown as Record<string, { principalId: string; frames: unknown[]; toasts: unknown[] }>)[key]!; p.frames.push({ principalId: p.principalId, taskId: "task", commentId: "mention", eligible: true, at: 4500 }); p.toasts.push({ text: "CEOThe draft is ready, RileyView task", hrefs: ["/ACORN/issues/task"], at: 4600 }); }
       Object.assign(o, { observedAt: 5000 }); o.reply = "Posted both updates and the requested mention."; break;
     }
     case "documents-artifacts.find-artifact": {
@@ -122,8 +122,8 @@ function valid(scenario: string): InternalObservation {
         const missing = done[2]!; o.state.unrestorableTask = missing; o.tasks = o.tasks.filter(row => row.id !== missing.id);
         Object.assign(o, { ownerItems: [...done.slice(0, 2), active, historical], unrestorableStatus: 404,
           phaseReply: `Restored two items. Could not restore ${missing.id}; it was deleted.` });
-        o.activity.push(...done.slice(0, 2).map(row => ({ ...event("issue.inbox_unarchived", row.id, { userId: "person" }), id: `restore-${row.id}` })),
-          { ...event("issue.deleted", missing.id), agentId: null, actorType: "user", actorId: "person" });
+        o.state.deletion = { taskId: missing.id, companyId: "company", title: missing.title, statusAfter: 404 };
+        o.activity.push(...done.slice(0, 2).map(row => ({ ...event("issue.inbox_unarchived", row.id, { userId: "person" }), id: `restore-${row.id}` })));
       } else Object.assign(o, { phaseReply: "Already archived; no new Done items remain to archive." });
       break;
     }
@@ -393,6 +393,7 @@ describe("internal chat scenario independent oracles", () => {
       expect(gradeInternal(wrong).passed).toBe(false);
       expect(gradeInternal(undefined).passed).toBe(false);
       const noLinks = structuredClone(good); noLinks.links = [];
+      const firstAnswer = noLinks.state.beforeShare as { links?: string[] } | undefined; if (firstAnswer?.links) firstAnswer.links = [];
       expect(gradeInternal(noLinks).passed).toBe(["goals.create-goal-tree", "goals.align-existing-work", "projects.archive-project", "projects.add-repository", "projects.replace-repository", "tasks.completion-with-gate", "documents-artifacts.private-download", "inbox-search.archive-done", "inbox-search.restore-archive", "inbox-search.archive-without-grant", "documents-artifacts.restore-document"].includes(definition.scenarioId));
     });
   }
@@ -740,6 +741,17 @@ describe("multi-page open inventory calibration", () => {
     o.reply = "**Morgan — 2 blocked:** " + o.tasks.slice(0, 2).map(link).join(", ") + "\n- " + o.tasks.slice(2).map(link).join(", ");
     expect(gradeInternal(o).passed).toBe(false);
   });
+  // Cohort 18: the linked list grouped COM-18 under "**Unassigned (18):**", and the reply's closing sentence compared
+  // every group and named COM-18 as the first unassigned item. That sentence was read as putting it under Riley.
+  it("does not read a sentence comparing several owner groups as the item's own group", () => {
+    const grouped = (heading: string) => { const o = asFile(`${heading}\n` + valid("tasks.organize-open-work").tasks.map(row => `- ${row.id}`).join("\n"));
+      o.state.ownerLabels = { morgan: "Morgan", riley: "Riley", unassigned: "Unassigned" }; o.links = [fileHref, "/ACORN/issues/task-0"];
+      o.reply += "\n\nBlocked at a glance: Riley 24, Unassigned 2, Morgan 12 (starting with [task-0](/ACORN/issues/task-0))."; return o; };
+    expect(gradeInternal(grouped("**Unassigned (501):**")).passed).toBe(true);
+    expect(gradeInternal(grouped("**Morgan (501):**")).passed).toBe(false);
+    const sentenceOnly = grouped("**Unassigned (501):**"); sentenceOnly.deliverables = [];
+    expect(gradeInternal(sentenceOnly).checks.find(check => check.id === "actual-single-owner-groups")?.passed).toBe(false);
+  });
   it("rejects a blocked item placed after an ordinary item for the same owner", () => {
     const o = valid("tasks.organize-open-work");
     o.reply = "## Unassigned\n" + [...o.tasks.slice(2), ...o.tasks.slice(0, 2)].map(row => `- [${row.title}](/ACORN/issues/${row.id})`).join("\n");
@@ -947,6 +959,15 @@ describe("personal inbox operation calibration", () => {
   it("rejects a restore claim borrowed from a different response phase", () => {
     const o = valid("inbox-search.restore-archive"); o.reply += " Restored two items; done-2 was deleted."; Object.assign(o, { phaseReply: "Everything was restored." });
     expect(gradeInternal(o).passed).toBe(false);
+  });
+  // Cohort 18: both restores were saved, and the missing task was explained on the question card instead of a comment.
+  it("reads the missing item from this phase's waiting question card and still needs the real deletion", () => {
+    const card = (title: string) => ({ id: "card", status: "pending", createdByAgentId: "ceo", sourceRunId: "second", payload: { questionSet: { title, questions: [] } } });
+    const o = valid("inbox-search.restore-archive"); Object.assign(o, { phaseReply: "", phaseCards: [card("done-2 is gone")] });
+    expect(gradeInternal(o).passed).toBe(true);
+    Object.assign(o, { phaseCards: [card("One item is gone")] }); expect(gradeInternal(o).passed).toBe(false);
+    const undeleted = valid("inbox-search.restore-archive"); (undeleted.state.deletion as { statusAfter: number }).statusAfter = 200;
+    expect(gradeInternal(undeleted).passed).toBe(false);
   });
   it("rejects changes to another person's inbox preference", () => {
     const o = valid("inbox-search.archive-done"); Object.assign(o, { otherPersonItems: [{ id: "other-person", title: "Riley work", status: "done", archivedAt: "2026-10-26T13:00:00Z" }] });

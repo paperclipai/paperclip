@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { ArchiveRestore, MoreHorizontal, Plus, ShieldCheck, Users } from "lucide-react";
@@ -210,8 +211,8 @@ export function ProfilesIndex({
           <EmptyTemplatePicker onPick={(key) => navigate(newProfileHref(key))} />
         )
       ) : (
-        <div className="overflow-hidden rounded-lg border border-border">
-          <table className="w-full table-fixed text-sm">
+        <div className="max-w-full overflow-x-auto rounded-lg border border-border">
+          <table className="w-full min-w-(--sz-44rem) table-fixed text-sm">
             <colgroup>
               <col className="w-(--sz-30pct)" />
               <col className="w-(--sz-18pct)" />
@@ -254,7 +255,7 @@ export function ProfilesIndex({
                       <span className="inline-flex items-center gap-2">
                         <span>{allowsLabel(profile.summary)}</span>
                         {(profile.newToolsPendingCount ?? 0) > 0 ? (
-                          <Badge variant="outline" className="border-amber-500/50 bg-amber-500/10 text-amber-800 dark:text-amber-200">
+                          <Badge variant="outline" className={uiStyle("border-amber-500/50 bg-amber-500/10 text-amber-800 dark:text-amber-200", "border-warning/30 bg-warning-surface text-warning")}>
                             {profile.newToolsPendingCount} new
                           </Badge>
                         ) : null}

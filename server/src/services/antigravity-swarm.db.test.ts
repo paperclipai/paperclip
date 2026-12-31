@@ -10,6 +10,7 @@ import { deliveredQueuedCommentIds } from "./queued-comment-delivery.js";
 import { queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
 import { mergeCoalescedContextSnapshot } from "./heartbeat/run-preparation.js";
 import { saveUndeliveredUserComments } from "./work-intent-outbox.js";
+import { uniqueIssuePrefix } from "../__tests__/helpers/issue-prefix.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const USER = "swarm-user";
@@ -25,7 +26,7 @@ describe.skipIf(!support.supported)("trusted /swarm run selection (database)", (
   afterAll(async () => { await db?.$client.end(); await database?.cleanup(); });
 
   async function seed(options: { author?: "user" | "agent"; record?: "match" | "none" | "other-actor" | "other-comment" } = {}) {
-    const [company] = await db.insert(companies).values({ name: "Swarm", issuePrefix: `S${randomUUID().slice(0, 4)}` }).returning();
+    const [company] = await db.insert(companies).values({ name: "Swarm", issuePrefix: uniqueIssuePrefix("S") }).returning();
     const [agent] = await db.insert(agents).values({ companyId: company!.id, name: "Gemma", adapterType: "paperclip_runner",
       adapterConfig: { provider: "acpx", acpxAgent: "antigravity", model: "gemini-3.8-flash-low" } }).returning();
     const [issue] = await db.insert(issues).values({ companyId: company!.id, title: "Swarm", status: "todo", assigneeAgentId: agent!.id }).returning();
@@ -573,11 +574,17 @@ describe.skipIf(!support.supported)("trusted /swarm run selection (database)", (
     expect((receipt!.payload as Record<string, unknown>)._paperclipWakeContext).toMatchObject({ antigravitySwarmCommentId: f.comment.id });
   });
 
-  it.each([
-    ["a remote environment", { remote: true }, /this computer/],
-    ["Plan mode", { planning: true }, /Plan mode/],
-  ])("refuses in plain language in %s instead of running an ordinary request", async (_name, overrides, message) => {
-    await expect(resolve(await seed(), overrides)).rejects.toMatchObject({ code: "antigravity_swarm_unavailable", message: expect.stringMatching(message) });
+  it("accepts a /swarm request in a remote environment", async () => {
+    const f = await seed();
+    const run = await insertRun(f, {});
+    expect(await resolve(f, { remote: true, runId: run.id })).toMatchObject({ request: "two helpers" });
+  });
+
+  it("refuses in plain language in Plan mode instead of running an ordinary request", async () => {
+    await expect(resolve(await seed(), { planning: true })).rejects.toMatchObject({
+      code: "antigravity_swarm_unavailable",
+      message: expect.stringMatching(/Plan mode/),
+    });
   });
 
   it.each([

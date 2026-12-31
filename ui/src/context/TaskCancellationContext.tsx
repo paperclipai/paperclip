@@ -5,7 +5,10 @@ import { bindAccount } from "@/lib/account-scope";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { StatusIcon } from "@/components/StatusIcon";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
+import { cn } from "@/lib/utils";
+import { subscribeToQueryState } from "@/lib/query-cache-events";
 
 export type SubtaskCancellationChoice = "task_only" | "subtasks" | "dismiss";
 type Subtask = Pick<Issue, "id" | "title" | "status" | "displayStatus" | "externalConversationState" | "blockerAttention">;
@@ -32,7 +35,7 @@ export function TaskCancellationProvider({ children }: { children: ReactNode }) 
   }, [client]);
   useEffect(() => {
     bindAccount(client);
-    const unsubscribe = client.getQueryCache().subscribe(() => {
+    const unsubscribe = subscribeToQueryState(client, () => {
       if (accountRef.current && !accountRef.current.isCurrentScope()) finish("dismiss");
     });
     return () => { unsubscribe(); resolveRef.current?.("dismiss"); };
@@ -47,7 +50,7 @@ export function TaskCancellationProvider({ children }: { children: ReactNode }) 
           sampleStalledBlockerIdentifier: null,
         } : null}
       />
-      <span className="min-w-0 break-words">{task.title}</span>
+      <span className={cn("min-w-0 break-words", ANALYTICS_WORK_CONTENT_CLASS)}>{task.title}</span>
     </li>
   )), [subtasks]);
 

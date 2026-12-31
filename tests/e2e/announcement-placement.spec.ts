@@ -56,7 +56,7 @@ async function box(locator: Locator, name: string): Promise<Box> {
 
 async function serveConnectorsAnnouncement(page: Page, announcement: object = CONNECTORS_ANNOUNCEMENT) {
   await seedReturningAnnouncementVisit(page);
-  await page.route("**/api/announcements/current", (route) =>
+  await page.route(url => url.pathname === "/api/announcements/current", (route) =>
     route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(announcement) }),
   );
   await page.route(`**/api/announcements/${CONNECTORS_ANNOUNCEMENT.id}/image`, (route) =>

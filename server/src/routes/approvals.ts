@@ -1,6 +1,6 @@
 import { Router, type Request } from "express";
-import { eq } from "drizzle-orm";
-import { heartbeatRuns, type Db } from "@paperclipai/db";
+import { and, eq } from "drizzle-orm";
+import { agents, heartbeatRuns, type Db } from "@paperclipai/db";
 import {
   addApprovalCommentSchema,
   cancelApprovalSchema,
@@ -198,7 +198,7 @@ export async function cancelApprovalAndNotify(input: {
   }
 
   const reviewPath = approvalReviewPathWakes(db, heartbeat);
-  const linkedIssues = await issueApprovalService(db).listIssuesForApproval(approval.id);
+  const linkedIssues = await issueApprovalService(db).listIssuesForApproval(approval.id, { companyId: approval.companyId });
   const linkedIssueIds = linkedIssues.map((issue) => issue.id);
   const primaryIssueId = linkedIssueIds[0] ?? null;
   const lostReviewIssueIds = await reviewPath.lostReviewPathIssueIds(approval.companyId, linkedIssues);
@@ -299,21 +299,23 @@ export function approvalRoutes(
   options: { pluginWorkerManager?: PluginWorkerManager } = {},
 ) {
   const router = Router();
-  router.param("id", async (req, res, next, id) => {
-    try {
-      if (!(await canActorReadApproval(db, req.actor, id))) {
-        res.status(404).json({ error: "Approval not found" });
-        return;
-      }
-      next();
-    } catch (error) { next(error); }
-  });
   const svc = approvalService(db);
   const access = accessService(db);
   const heartbeat = heartbeatService(db, {
     pluginWorkerManager: options.pluginWorkerManager,
   });
   const issueApprovalsSvc = issueApprovalService(db);
+
+  router.param("id", async (req, res, next, id) => {
+    try {
+      const readable = await canActorReadApproval(db, req.actor, id);
+      if (!readable) {
+        res.status(404).json({ error: "Approval not found" });
+        return;
+      }
+      next();
+    } catch (error) { next(error); }
+  });
   const secretsSvc = secretService(db);
   const strictSecretsMode = process.env.PAPERCLIP_SECRETS_STRICT_MODE === "true";
   const { approvalReviewPathContext, lostReviewPathIssueIds, queueAdditionalApprovalReviewPathWakes } =
@@ -380,10 +382,12 @@ export function approvalRoutes(
   router.get("/companies/:companyId/approvals", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
+    const readConditionPromise = approvalReadSqlCondition(db, req.actor);
+    readConditionPromise.catch(() => {});
     if (!(await assertApprovalAccessAllowed(req, res, companyId))) return;
     const status = req.query.status as string | undefined;
-    const result = await svc.list(companyId, status, await approvalReadSqlCondition(db, req.actor));
-    res.json(result.map((approval) => redactApprovalPayload(approval)));
+    const rows = await svc.list(companyId, status, await readConditionPromise);
+    res.json(rows.map((approval) => redactApprovalPayload(approval)));
   });
 
   router.get("/approvals/:id", async (req, res) => {
@@ -415,12 +419,43 @@ export function approvalRoutes(
         : approvalInput.payload;
 
     const actor = getActorInfo(req);
+    const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    if (approvalInput.type === "hire_agent" && typeof normalizedPayload?.agentId === "string" && normalizedPayload.agentId.trim().length > 0) {
+      const targetAgentId = normalizedPayload.agentId.trim();
+      if (!uuidRe.test(targetAgentId)) {
+        throw unprocessable("Target agent must belong to this company");
+      }
+      const [targetAgent] = await db
+        .select({ id: agents.id })
+        .from(agents)
+        .where(and(eq(agents.id, targetAgentId), eq(agents.companyId, companyId)))
+        .limit(1);
+      if (!targetAgent) {
+        throw unprocessable("Target agent must belong to this company");
+      }
+    }
+    const requestedByAgentId =
+      actor.actorType === "agent"
+        ? actor.actorId
+        : (approvalInput.requestedByAgentId ?? null);
+    if (requestedByAgentId && actor.actorType !== "agent") {
+      if (!uuidRe.test(requestedByAgentId.trim())) {
+        throw unprocessable("Requesting agent must belong to this company");
+      }
+      const [requestingAgent] = await db
+        .select({ id: agents.id })
+        .from(agents)
+        .where(and(eq(agents.id, requestedByAgentId), eq(agents.companyId, companyId)))
+        .limit(1);
+      if (!requestingAgent) {
+        throw unprocessable("Requesting agent must belong to this company");
+      }
+    }
     const approval = await svc.create(companyId, {
       ...approvalInput,
       payload: normalizedPayload,
       requestedByUserId: actor.actorType === "user" ? actor.actorId : null,
-      requestedByAgentId:
-        approvalInput.requestedByAgentId ?? (actor.actorType === "agent" ? actor.actorId : null),
+      requestedByAgentId,
       status: "pending",
       decisionNote: null,
       decidedByUserId: null,
@@ -454,7 +489,7 @@ export function approvalRoutes(
     const approval = await getAccessibleResource(req, res, svc.getById(id), "Approval not found");
     if (!approval) return;
     if (!(await assertApprovalAccessAllowed(req, res, approval.companyId))) return;
-    const issues = await issueApprovalsSvc.listIssuesForApproval(id);
+    const issues = await issueApprovalsSvc.listIssuesForApproval(id, { companyId: approval.companyId });
     res.json(issues);
   });
 
@@ -471,7 +506,7 @@ export function approvalRoutes(
     const { approval, applied } = await svc.approve(id, decidedByUserId, req.body.decisionNote);
 
     if (applied) {
-      const linkedIssues = await issueApprovalsSvc.listIssuesForApproval(approval.id);
+      const linkedIssues = await issueApprovalsSvc.listIssuesForApproval(approval.id, { companyId: approval.companyId });
       const linkedIssueIds = linkedIssues.map((issue) => issue.id);
       const primaryIssueId = linkedIssueIds[0] ?? null;
       const lostReviewIssueIds = await lostReviewPathIssueIds(approval.companyId, linkedIssues);
@@ -589,7 +624,7 @@ export function approvalRoutes(
     const { approval, applied } = await svc.reject(id, decidedByUserId, req.body.decisionNote);
 
     if (applied) {
-      const linkedIssues = await issueApprovalsSvc.listIssuesForApproval(approval.id);
+      const linkedIssues = await issueApprovalsSvc.listIssuesForApproval(approval.id, { companyId: approval.companyId });
       const lostReviewIssueIds = await lostReviewPathIssueIds(approval.companyId, linkedIssues);
       await logActivity(db, {
         companyId: approval.companyId,
@@ -654,7 +689,7 @@ export function approvalRoutes(
       return;
     }
     if (!req.actor.userId) {
-      res.status(403).json({ error: "Board user context required" });
+      res.status(403).json({ error: "User context required" });
       return;
     }
     const { approval } = await cancelApprovalAndNotify({
@@ -702,7 +737,7 @@ export function approvalRoutes(
     const id = req.params.id as string;
     const approval = await getAccessibleResource(req, res, svc.getById(id), "Approval not found");
     if (!approval) return;
-    const comments = await svc.listComments(id);
+    const comments = await svc.listComments(id, { companyId: approval.companyId });
     res.json(comments);
   });
 

@@ -1,6 +1,6 @@
 import { collectSecretRefPaths, isUuidSecretRef, parseSecretRefBindingObject, readConfigValueAtPath } from "./json-schema-secret-refs.js";
 import { createHash, randomUUID } from "node:crypto";
-import { and, eq, lte, ne, or, sql } from "drizzle-orm";
+import { and, eq, lte, or, sql } from "drizzle-orm";
 import { currentControllerProcess } from "./controller-process-identity.js";
 import { companies, environmentLeases, environments, heartbeatRuns, sandboxCreationOperations, type Db } from "@paperclipai/db";
 import { readEnvironmentCreationCleanupError, type PluginEnvironmentLease, type PluginEnvironmentLeaseObservation } from "@paperclipai/plugin-sdk";
@@ -91,7 +91,7 @@ export async function createOwnedSandbox(
     const [existing] = await tx.select().from(sandboxCreationOperations).where(and(
       eq(sandboxCreationOperations.companyId, owner.companyId), eq(sandboxCreationOperations.originalEnvironmentId, owner.environmentId),
       eq(sandboxCreationOperations.runId, runId), eq(sandboxCreationOperations.requestKey, owner.requestKey ?? "run"),
-      ne(sandboxCreationOperations.state, "resolved"),
+      sql`${sandboxCreationOperations.state} <> 'resolved'`,
     ));
     if (!existing) throw new Error("Sandbox creation ownership was not recorded");
     return existing;
@@ -99,11 +99,20 @@ export async function createOwnedSandbox(
   let operation = await admit();
   if (operation.id !== id && await createdSandboxStopped(db, operation)) operation = await admit(operation);
   if (operation.id !== id) {
-    if (operation.state !== "attached" || !operation.leaseId) throw new Error("Sandbox creation requires reconciliation before another attempt");
-    const existing = await environmentService(db).getLeaseById(operation.leaseId);
-    if (!existing || existing.status !== "active" || !existing.providerLeaseId) throw new Error("Sandbox creation has already transferred ownership");
-    return { providerLeaseId: existing.providerLeaseId, expiresAt: existing.expiresAt?.toISOString(),
-      metadata: { ...existing.metadata, creationOperationId: operation.id } };
+    if (operation.state !== "attached" || !operation.leaseId) throw Object.assign(new Error("Sandbox creation requires reconciliation before another attempt"), { code: "sandbox_creation_reconciliation_required" });
+    let existing = await environmentService(db).getLeaseById(operation.leaseId);
+    if (existing && existing.status !== "active" && await createdSandboxStopped(db, operation)) {
+      operation = await admit(operation);
+      if (operation.id !== id) {
+        if (operation.state !== "attached" || !operation.leaseId) throw Object.assign(new Error("Sandbox creation requires reconciliation before another attempt"), { code: "sandbox_creation_reconciliation_required" });
+        existing = await environmentService(db).getLeaseById(operation.leaseId);
+      }
+    }
+    if (operation.id !== id) {
+      if (!existing || existing.status !== "active" || !existing.providerLeaseId) throw Object.assign(new Error("Sandbox creation has already transferred ownership"), { code: "sandbox_creation_ownership_transferred" });
+      return { providerLeaseId: existing.providerLeaseId, expiresAt: existing.expiresAt?.toISOString(),
+        metadata: { ...existing.metadata, creationOperationId: operation.id } };
+    }
   }
   try {
     crashPoint("sandbox.create.after_intent_before_provider");

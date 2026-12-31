@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useMemo, useState } from "react";
 import { ChevronDown, ChevronRight, Plug, Plus, Search, X } from "lucide-react";
 import { Link } from "@/lib/router";
@@ -289,7 +290,7 @@ function NewToolsRadio({
                     Recommended
                   </Badge>
                 ) : (
-                  <span className="text-xs font-normal text-amber-600">(risky)</span>
+                  <span className={uiStyle("text-xs font-normal text-amber-600", "text-xs font-normal text-warning")}>(risky)</span>
                 )}
               </span>
               <span className="text-xs text-muted-foreground">{opt.hint}</span>

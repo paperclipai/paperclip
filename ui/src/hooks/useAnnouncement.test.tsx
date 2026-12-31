@@ -14,6 +14,12 @@ const connectors = {
   id: "2026-09-14-connectors",
   primaryAction: { kind: "route", path: "/apps", label: "Explore connectors" },
 };
+const slack = {
+  ...connectors,
+  id: "2026-12-17-slack",
+  title: "Chat with any agent in Slack",
+  primaryAction: { ...connectors.primaryAction, label: "Connect Slack" },
+};
 vi.mock("@/api/announcements", () => ({ announcementsApi: api }));
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -65,8 +71,8 @@ describe("announcement lifecycle", () => {
     root = createRoot(container);
   });
   afterEach(async () => { await act(async () => root.unmount()); container.remove(); vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
-  it("keeps the Connectors card out of chat until the user returns after 30 idle minutes", async () => {
-    api.current.mockResolvedValue(connectors);
+  it.each([connectors, slack])("keeps $id out of chat until the user returns after 30 idle minutes", async (promo) => {
+    api.current.mockResolvedValue(promo);
     await render();
     await settle();
     expect(container.textContent).toBe("");
@@ -90,7 +96,8 @@ describe("announcement lifecycle", () => {
     expect(container.textContent).toBe("");
     await event("pointerdown");
     await settle();
-    expect(container.textContent).toBe(connectors.id);
+    expect(container.textContent).toBe(promo.id);
+    expect(api.current).toHaveBeenLastCalledWith(expect.any(AbortSignal), companyId);
 
     userId = "another-first-time-user";
     await render();
@@ -136,9 +143,22 @@ describe("announcement lifecycle", () => {
     expect(container.textContent).toBe(announcementPreview.id);
     await act(async () => { await vi.advanceTimersByTimeAsync(3_600_000); });
     expect(api.current).toHaveBeenCalledTimes(1);
+  });
+  it("requests eligibility for the active company and ignores a late response from the prior company", async () => {
+    localStorage.setItem(`paperclip.board-visit.v1:${userId}:returned`, "1");
+    let finishPrior!: (value: unknown) => void;
+    api.current.mockImplementation((_signal, companyId) =>
+      companyId === "company-one" ? new Promise(resolve => { finishPrior = resolve; }) : Promise.resolve(null));
+    await render();
+    await settle();
+    expect(api.current).toHaveBeenLastCalledWith(expect.any(AbortSignal), "company-one");
+
     companyId = "company-two";
     await render();
-    expect(api.current).toHaveBeenCalledTimes(1);
+    await settle();
+    expect(api.current).toHaveBeenLastCalledWith(expect.any(AbortSignal), "company-two");
+    await act(async () => finishPrior(slack));
+    expect(container.textContent).toBe("");
   });
   it("keeps a visible card stable when page focus moves to browser chrome or another pane", async () => {
     await render(); await settle();

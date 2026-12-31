@@ -1,15 +1,18 @@
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { AcpxRuntimeHost as Base } from "./acpx-blocked-output-host.mjs";
 
 const root = () => process.env.PAPERCLIP_TEST_OUTPUT_ROOT;
 const script = () => JSON.parse(readFileSync(join(root(), "script.json"), "utf8"));
+let noteSeq = 0;
 const note = (key, value) => {
   const path = join(root(), "observed.json");
+  const tmp = join(root(), `observed.${process.pid}.${++noteSeq}.tmp`);
   const observed = existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : {};
   observed[key] = value;
-  writeFileSync(path, JSON.stringify(observed));
+  writeFileSync(tmp, JSON.stringify(observed));
+  renameSync(tmp, path);
 };
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const gate = async (name) => { while (!existsSync(join(root(), name))) await sleep(5); };

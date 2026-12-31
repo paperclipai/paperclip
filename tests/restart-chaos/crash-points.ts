@@ -23,7 +23,7 @@ import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import { CRASH_POINTS, type CrashPointDefinition, type CrashPointName } from "../../packages/shared/src/crash-point-registry.js";
+import { CRASH_POINTS, type CrashPointDefinition, type CrashPointEnvironment, type CrashPointName } from "../../packages/shared/src/crash-point-registry.js";
 import { knownSecretValues, redactKnownSecrets } from "./evidence.js";
 import { ADAPTER_IDS, WORKLOAD_IDS, type AdapterId, type WorkloadId } from "./types.js";
 
@@ -62,14 +62,19 @@ export function globToRegExp(glob: string): RegExp {
   return new RegExp(`^${escaped}$`);
 }
 
+function toCrashPointEnvironment(env: SuiteOptions["env"]): CrashPointEnvironment {
+  return env === "local" ? "local" : "sandbox";
+}
+
 /** Points matching any `--points` glob and any `--kinds` id, reachable in `env`. */
 export function selectPoints(registry: Record<string, CrashPointDefinition>, options: Pick<SuiteOptions, "points" | "kinds" | "env">): CrashPointName[] {
   const globs = options.points.length ? options.points.map(globToRegExp) : [/.*/];
+  const targetEnv = toCrashPointEnvironment(options.env);
   return (Object.keys(registry) as CrashPointName[]).filter(name => {
     const definition = registry[name]!;
     if (!globs.some(glob => glob.test(name))) return false;
     if (options.kinds.length && !definition.kinds.some(kind => options.kinds.includes(kind))) return false;
-    return definition.environments.includes(options.env);
+    return definition.environments.includes(targetEnv);
   });
 }
 

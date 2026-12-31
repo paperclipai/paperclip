@@ -17,13 +17,13 @@ fn codex_activity_grant_uses_only_its_own_private_channel_directory() {
         server.pipe.0.clone(),
     ];
     let profile = "paperclip-runner-workspace-read-only";
-    let args = vec![
+    let mut args = vec![
         "shell_environment_policy.include_only=[]".into(),
         format!("permissions.{profile}.filesystem={{\":root\"=\"none\"}}"),
     ];
-    let projected = crate::codex_provider::runtime_notification_codex_args(&args, profile, &paths);
+    crate::codex_provider::merge_runtime_notification_codex_args(&mut args, profile, &paths);
     let prefix = format!("permissions.{profile}.filesystem=");
-    let value = projected
+    let value = args
         .iter()
         .find_map(|arg| arg.strip_prefix(&prefix))
         .unwrap();
@@ -86,7 +86,7 @@ fn read_only_codex_opens_with_runtime_activity_without_widening_file_access() {
     let resources = std::env::var("CODEX_NOTIFICATION_SANDBOX_RESOURCES")
         .expect("set the source-pinned Codex executable resource directory");
     let resources = serde_json::to_string(&resources).unwrap();
-    let args = vec![
+    let mut args = vec![
         "-c".into(),
         "shell_environment_policy.include_only=[\"PATH\"]".into(),
         "-c".into(),
@@ -94,7 +94,7 @@ fn read_only_codex_opens_with_runtime_activity_without_widening_file_access() {
         "-c".into(),
         format!("permissions.{profile}.network.enabled=false"),
     ];
-    let extra = crate::codex_provider::runtime_notification_codex_args(&args, profile, &paths);
+    crate::codex_provider::merge_runtime_notification_codex_args(&mut args, profile, &paths);
     let script = r#"
 set -eu
 test -z "${UNRELATED_SECRET:-}"
@@ -109,8 +109,6 @@ cat "$2" >/dev/null
 cat "$3" >/dev/null
 printf 'synthetic notification frame\n' > "$5"
 "#;
-    let mut args = args;
-    args.extend(extra);
     args.extend(["sandbox", "-P", profile, "-C"].map(str::to_owned));
     args.push(workspace.to_string_lossy().into_owned());
     args.extend(["--", "/bin/sh", "-c", script, "notification-sandbox"].map(str::to_owned));

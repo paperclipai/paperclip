@@ -1,5 +1,5 @@
 import { useRef, useState } from "react";
-import DesignSandboxTaskThread from "@/components/design-sandbox/DesignSandboxTaskThread";
+import DesignSandboxTaskThread from "../design-sandbox/DesignSandboxTaskThread";
 import { Button } from "@/components/ui/button";
 import { storybookAgents } from "../../fixtures/paperclipData";
 
@@ -55,7 +55,7 @@ export function ConversationTypographyPreview({ playback = false }: { playback?:
               </tr>)}</tbody>
             </table>
           </div>
-          <p>{styles.length} observed styles. Shared source: ui/src/components/design-sandbox/DesignSandboxTaskThread.tsx and task-thread-fixtures.ts. These use production renderers with synthetic data; this is not verification of a deployed production version.</p>
+          <p>{styles.length} observed styles. Shared source: ui/storybook/support/design-sandbox/DesignSandboxTaskThread.tsx and task-thread-fixtures.ts. These use production renderers with synthetic data; this is not verification of a deployed production version.</p>
         </div>
       </details> : null}
     </header>

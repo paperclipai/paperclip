@@ -2,6 +2,7 @@ import { useCallback, useEffect } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Issue, IssueComment } from "@paperclipai/shared";
 import { getIssueRecentCommentsQueryOptions, mergeWindowComments } from "@/lib/issue-comment-window-query";
+import { ISSUE_CHAT_BOOTSTRAP_FRESH_MS } from "@/lib/issueChatBootstrapCache";
 import { queryKeys } from "@/lib/queryKeys";
 
 export { mergeWindowComments } from "@/lib/issue-comment-window-query";
@@ -35,6 +36,7 @@ export function useIssueHistoryWindow(
   const recent = useQuery({
     ...getIssueRecentCommentsQueryOptions(queryClient, issueRef ?? ""),
     enabled: Boolean(issueRef) && !historyExpanded,
+    staleTime: ISSUE_CHAT_BOOTSTRAP_FRESH_MS,
   });
   const { data: acknowledgedComments = [] } = useQuery<IssueComment[]>({
     queryKey: queryKeys.issues.acknowledgedComments(issueRef ?? ""),

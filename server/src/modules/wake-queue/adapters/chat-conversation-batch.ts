@@ -1,6 +1,7 @@
 import { and, eq, inArray, ne, sql, type SQL } from "drizzle-orm";
 import { agentWakeupRequests, chatMessageLinks, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
+import { attentionNeutralWakeupUpdate } from "../../../services/attention-live-invalidation.js";
 import { withQueuedCommentIdsInWakePayload } from "../../../services/issue-queued-comment-queue.js";
 
 // A reviewed chat run attests exactly one conversation. A wake records its
@@ -94,7 +95,7 @@ export async function splitOtherConversationMessages(
     return true;
   }
   const updated = await tx.update(agentWakeupRequests)
-    .set({ payload: withQueuedCommentIdsInWakePayload(input.payload, kept), updatedAt: now })
+    .set(attentionNeutralWakeupUpdate({ payload: withQueuedCommentIdsInWakePayload(input.payload, kept), updatedAt: now }))
     .where(deferred)
     .returning({ id: agentWakeupRequests.id });
   // Another writer already moved the wake on; its messages stay where they are.

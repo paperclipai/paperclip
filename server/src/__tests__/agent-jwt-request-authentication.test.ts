@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents,
@@ -77,8 +77,9 @@ const support = await getEmbeddedPostgresTestSupport();
   const get = (f: Fixture, token = f.token) => request(f.app).get("/actor").set("Authorization", `Bearer ${token}`);
   const patch = (f: Fixture, token = f.token) => request(f.app).patch("/actor").set("Authorization", `Bearer ${token}`);
 
-  it("authenticates a running agent with three statements and no transaction", async () => {
+  it("authenticates a running agent with three statements in two round trips and no transaction", async () => {
     const f = await seed();
+    await Promise.all([db.execute(sql`select 1`), db.execute(sql`select 1`)]);
     const before = meter.read();
     meter.startLog();
     const response = await get(f);
@@ -92,7 +93,7 @@ const support = await getEmbeddedPostgresTestSupport();
     });
     const statements = after.statements - before.statements;
     expect({ statements, transactions: after.transactions - before.transactions, waits: after.waits - before.waits },
-      log.map(entry => entry.sql).join("\n---\n")).toEqual({ statements: 3, transactions: 0, waits: 3 });
+      log.map(entry => entry.sql).join("\n---\n")).toEqual({ statements: 3, transactions: 0, waits: 2 });
     expect(after.bytesReceived - before.bytesReceived).toBeLessThan(8_192);
   });
 
@@ -200,9 +201,7 @@ const support = await getEmbeddedPostgresTestSupport();
     expect((await get(f, crossCompany)).status).toBe(401);
     const foreignRun = createLocalAgentJwt(f.agentId, f.companyId, "codex_local", other.runId, null)!;
     const foreign = await get(f, foreignRun);
-    expect(foreign.status).toBe(200);
-    expect(foreign.body).toMatchObject({ runId: other.runId, identityContextId: null, onBehalfOfUserId: null,
-      onBehalfOfMemberships: [] });
+    expect(foreign.status).toBe(401);
     await db.update(heartbeatRuns).set({ activeIdentityContextId: other.identity.id }).where(eq(heartbeatRuns.id, f.runId));
     const mismatched = await get(f);
     expect(mismatched.body).toMatchObject({ identityContextId: null, onBehalfOfUserId: "stale-claim-user" });

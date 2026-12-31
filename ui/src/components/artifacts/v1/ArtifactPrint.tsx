@@ -1,7 +1,9 @@
 import { Play } from "lucide-react";
-import { useCallback, useState, type CSSProperties, type SyntheticEvent } from "react";
-import { DEFAULT_ASPECT, PRINT_PLAY, SINGLE_BOX, type FitBox } from "./geometry";
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type RefObject, type SyntheticEvent } from "react";
+import { cn } from "@/lib/utils";
+import { DEFAULT_ASPECT, MIN_PRINT_ASPECT, PRINT_PLAY, SINGLE_BOX, type FitBox } from "./geometry";
 import type { ArtifactSubject } from "./kinds";
+import { withArtifactThumbnailSize, withVideoThumbnailFragment } from "../thumbnail-url";
 
 /**
  * A photo print: the picture inside a white border with a 6px radius and a
@@ -19,9 +21,9 @@ export interface PrintSize {
   border: number;
 }
 
-/** The largest print with the picture's ratio that fits the box, border included. */
+/** The largest print with the picture's ratio that fits the box, border included; a very tall picture is cropped from the top into a print 70% as wide as a sheet. */
 export function fitPrint(aspect: number | null | undefined, box: FitBox): PrintSize {
-  const ratio = aspect && aspect > 0 ? aspect : DEFAULT_ASPECT;
+  const ratio = Math.max(aspect && aspect > 0 ? aspect : DEFAULT_ASPECT, MIN_PRINT_ASPECT);
   const scale = Math.min(box.maxWidth / ratio, box.maxHeight);
   return { width: Math.round(scale * ratio * 100) / 100, height: Math.round(scale * 100) / 100, border: box.border };
 }
@@ -50,6 +52,37 @@ export function usePreviewFailure(source: string | null): [boolean, () => void] 
   return [source !== null && failedSource === source, onError];
 }
 
+const VIDEO_VIEWPORT_MARGIN = "200px";
+
+export function useNearViewport<T extends Element>(enabled = true): [RefObject<T | null>, boolean] {
+  const ref = useRef<T | null>(null);
+  const [near, setNear] = useState(() => typeof IntersectionObserver !== "function");
+
+  useEffect(() => {
+    if (!enabled || near) return;
+    if (typeof IntersectionObserver !== "function") {
+      setNear(true);
+      return;
+    }
+    const element = ref.current;
+    if (!element) return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setNear(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: VIDEO_VIEWPORT_MARGIN },
+    );
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [enabled, near]);
+
+  return [ref, !enabled || near];
+}
+
 export function ArtifactPrint({
   subject,
   size,
@@ -67,32 +100,61 @@ export function ArtifactPrint({
 }) {
   const [ownAspect, onOwnLoad] = useImageAspect(subject.aspect);
   const print = size ?? fitPrint(ownAspect, SINGLE_BOX);
+  const needsVideoPreview = subject.kind === "video" && !subject.thumbnailUrl;
+  const [printRef, videoNear] = useNearViewport<HTMLDivElement>(needsVideoPreview);
+  const [readySource, setReadySource] = useState<string | null>(null);
+  const videoSrc = needsVideoPreview && videoNear ? withVideoThumbnailFragment(subject.videoUrl) : undefined;
+  const frameReady = Boolean(videoSrc) && readySource === videoSrc;
+  const markFrameReady = () => {
+    if (videoSrc) setReadySource(videoSrc);
+  };
   return (
     <div
+      ref={printRef}
       data-artifact-print
       className="artifact-print relative shrink-0 overflow-hidden"
       style={{ width: print.width, height: print.height, borderWidth: print.border, ...style }}
     >
-      {subject.kind === "video" && !subject.thumbnailUrl ? (
-        // No poster: the print shows the video's own first frame, as the shipped video card does.
+      {needsVideoPreview ? (
         <video
-          src={subject.videoUrl ?? undefined}
-          className="absolute inset-0 h-full w-full object-cover"
+          src={videoSrc}
+          className={cn(
+            "absolute inset-0 h-full w-full object-cover object-top transition-opacity duration-(--motion-duration-fast) ease-(--motion-ease-standard) motion-reduce:transition-none",
+            frameReady ? "opacity-100" : "opacity-0",
+          )}
           muted
           playsInline
-          preload="metadata"
+          preload={videoNear ? "metadata" : "none"}
+          data-frame-ready={frameReady ? "true" : "false"}
           onLoadedMetadata={(event) => {
             onOwnLoad(event);
             onMediaLoad?.(event);
+            const video = event.currentTarget;
+            if (video.readyState >= 2) {
+              markFrameReady();
+            } else if (video.currentTime === 0 && Number.isFinite(video.duration) && video.duration > 0) {
+              const seekTarget = Math.min(0.1, video.duration / 4);
+              if (seekTarget > 0) {
+                try {
+                  video.currentTime = seekTarget;
+                } catch {
+                  // Wait for loadeddata if seeking is not yet permitted.
+                }
+              }
+            }
           }}
+          onLoadedData={videoNear ? markFrameReady : undefined}
+          onSeeked={videoNear ? markFrameReady : undefined}
           onError={onMediaError}
         />
       ) : (
         <img
-          src={subject.thumbnailUrl ?? undefined}
+          src={withArtifactThumbnailSize(subject.thumbnailUrl, 512) ?? undefined}
           alt=""
+          loading="lazy"
+          decoding="async"
           draggable={false}
-          className="absolute inset-0 h-full w-full object-cover"
+          className="absolute inset-0 h-full w-full object-cover object-top"
           onLoad={(event) => {
             onOwnLoad(event);
             onMediaLoad?.(event);

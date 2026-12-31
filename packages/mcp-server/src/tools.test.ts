@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { PaperclipApiClient } from "./client.js";
+import { readConfigFromEnv } from "./config.js";
+import { createPaperclipMcpServer, resolveEnableInteractiveDecisionViews } from "./index.js";
 import { createToolDefinitions } from "./tools.js";
 
 function makeClient() {
@@ -127,6 +129,8 @@ describe("paperclip MCP tools", () => {
       priority: "medium",
       assigneeAgentId: "22222222-2222-2222-2222-222222222222",
       requestDepth: 0,
+      allowDuplicate: false,
+      visibility: "open",
     });
   });
 
@@ -413,5 +417,41 @@ describe("paperclip MCP tools", () => {
     });
 
     expect(response.content[0]?.text).toContain("must not contain '..'");
+  });
+
+  it("always exposes paperclipRequestDecisionView", async () => {
+    const defaultTools = createToolDefinitions(makeClient());
+    expect(defaultTools.some((tool) => tool.name === "paperclipRequestDecisionView")).toBe(true);
+
+    const config = readConfigFromEnv({
+      PAPERCLIP_API_URL: "http://localhost:3100/api",
+      PAPERCLIP_API_KEY: "token-123",
+    });
+    const enabledTools = createPaperclipMcpServer(config).tools;
+    const decisionTool = enabledTools.find((tool) => tool.name === "paperclipRequestDecisionView");
+    expect(decisionTool).toBeDefined();
+    expect(decisionTool!.description.length).toBeLessThanOrEqual(450);
+
+    const fetchMock = vi.fn().mockResolvedValue(mockJsonResponse({ id: "dv-1", kind: "request_decision_view" }, 201));
+    vi.stubGlobal("fetch", fetchMock);
+    await decisionTool!.execute({
+      issueId: "PAP-123",
+      title: "Review copy",
+      resolverPolicy: "human_only",
+      payload: {
+        version: 1,
+        prompt: "Review Wave 1 copy",
+        html: "<div>Hello</div>",
+      },
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(String(url)).toBe("http://localhost:3100/api/issues/PAP-123/interactions");
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(String(init.body))).toMatchObject({
+      kind: "request_decision_view",
+      title: "Review copy",
+      resolverPolicy: "human_only",
+    });
   });
 });

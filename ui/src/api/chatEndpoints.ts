@@ -1,6 +1,7 @@
 import type { SlackSetupOptions, SlackManagedProvisionInput, SlackManagedResult } from "@paperclipai/shared";
 import { api } from "./client";
 import type {
+  MicrosoftTeamsAppConfiguration,
   SlackAppConfiguration,
   SlackRegistrationInput,
   SlackRegistrationState,
@@ -97,6 +98,7 @@ export interface ChatIdentityLinkPreview {
   provider: ChatProvider;
   providerAccountLabel?: string | null;
   botLabel?: string | null;
+  botUsername?: string | null;
   externalLabel: string;
   externalDetail?: string | null;
   expiresAt: string;
@@ -129,6 +131,7 @@ export interface ChatEndpoint {
   healthMessage?: string | null;
   lastError?: string | null;
   lastActivityAt?: string | null;
+  activatedAt?: string | null;
   resources?: ChatEndpointResource[];
   identityLinks?: ChatIdentityLink[];
   conversations?: ChatConversation[];
@@ -140,10 +143,13 @@ export interface ChatEndpoint {
     testSkipped?: boolean;
     authorizationUrl?: string | null;
     providerUrl?: string | null;
+    avatarSyncedAt?: string | null;
+    canReadAllGroupMessages?: boolean | null;
     webhookUrl?: string | null;
     messagingEndpoint?: string | null;
     command?: string | null;
     slackApp?: SlackAppConfiguration;
+    teamsApp?: MicrosoftTeamsAppConfiguration;
     slackSetupMethod?: "managed" | "automatic" | "manual" | "existing";
     slackManagerError?: string;
     slackRegistration?: SlackRegistrationState;
@@ -151,8 +157,10 @@ export interface ChatEndpoint {
     slackAccount?: SlackAccountState;
     slackOAuthCallbackUri?: string | null;
     webhookVerifiedAt?: string | null;
+    telegramTransport?: "webhook" | "long_polling" | null;
     credentialRotationId?: string | null;
     webhookSecretConfigured?: boolean;
+    botTokenConfigured?: boolean;
     callbackSurfaces?: {
       events: ChatCallbackSurfaceState;
       interactivity: ChatCallbackSurfaceState;
@@ -209,7 +217,13 @@ export const chatEndpointsApi = {
     api.get<ChatEndpoint>(`/chat-endpoints/${endpointId}`),
   create: (
     companyId: string,
-    input: { provider: ChatProvider; assignedAgentId: string; slackApp?: SlackAppConfiguration; slackSetupMethod?: "managed" | "automatic" | "manual" | "existing" },
+    input: {
+      provider: ChatProvider;
+      assignedAgentId: string;
+      slackApp?: SlackAppConfiguration;
+      slackSetupMethod?: "managed" | "automatic" | "manual" | "existing";
+      teamsApp?: MicrosoftTeamsAppConfiguration;
+    },
   ) => api.post<ChatEndpoint>(`/companies/${companyId}/chat-endpoints`, input),
   update: (
     endpointId: string,
@@ -225,6 +239,10 @@ export const chatEndpointsApi = {
   ) => api.post<ChatEndpoint>(`/chat-endpoints/${endpointId}/setup`, input),
   sendSlackTestMessage: (endpointId: string, input: import("@paperclipai/shared").SlackTestMessageInput) =>
     api.post<import("@paperclipai/shared").SlackTestMessageResult>(`/chat-endpoints/${endpointId}/slack/test-message`, input),
+  sendTelegramTestMessage: (endpointId: string, input: import("@paperclipai/shared").TelegramTestMessageInput) =>
+    api.post<import("@paperclipai/shared").TelegramTestMessageResult>(`/chat-endpoints/${endpointId}/telegram/test-message`, input),
+  syncTelegramAvatar: (endpointId: string) =>
+    api.post<import("@paperclipai/shared").TelegramSyncAvatarResult>(`/chat-endpoints/${endpointId}/telegram/sync-avatar`, {}),
   slackSetupOptions: (companyId: string) => api.get<SlackSetupOptions>(`/companies/${companyId}/chat-slack/setup-options`),
   authorizeSlackManager: (endpointId: string) => api.post<import("@paperclipai/shared").SlackManagerAuthorization>(`/chat-endpoints/${endpointId}/slack/managed/authorize`, {}),
   provisionManagedSlack: (endpointId: string, input: SlackManagedProvisionInput) => api.post<SlackManagedResult>(`/chat-endpoints/${endpointId}/slack/managed/provision`, input),
@@ -236,6 +254,15 @@ export const chatEndpointsApi = {
     api.post<ChatEndpoint>(`/chat-endpoints/${endpointId}/slack/resume`, {}),
   inspectPhoton: (endpointId: string, input: { projectId: string; projectSecret: string }) =>
     api.post<PhotonProjectInspection>(`/chat-endpoints/${endpointId}/photon/inspect`, input),
+  refreshDiscordChannels: (endpointId: string) =>
+    api.post<ChatEndpointResource[]>(
+      `/chat-endpoints/${endpointId}/discord/channels/refresh`,
+      {},
+    ),
+  syncDiscordAvatar: (endpointId: string) =>
+    api.post<ChatEndpoint>(`/chat-endpoints/${endpointId}/discord/avatar`, {}),
+  discordAvatarDownloadUrl: (endpointId: string) =>
+    `/api/chat-endpoints/${endpointId}/discord/avatar.png`,
   generateSetupSecret: (endpointId: string) =>
     api.post<ChatEndpointSetupSecret>(
       `/chat-endpoints/${endpointId}/setup-secret`,
@@ -244,6 +271,39 @@ export const chatEndpointsApi = {
   test: (endpointId: string) =>
     api.post<ChatEndpoint>(`/chat-endpoints/${endpointId}/test`, {}),
   finishSlackSetup: (endpointId: string) => api.post<ChatEndpoint>(`/chat-endpoints/${endpointId}/finish`, {}),
+  downloadMicrosoftTeamsAppPackage: async (
+    endpointId: string,
+  ): Promise<{ blob: Blob; filename: string }> => {
+    const response = await fetch(
+      `/api/chat-endpoints/${encodeURIComponent(endpointId)}/microsoft-teams/app-package`,
+      {
+        method: "GET",
+        credentials: "include",
+        headers: { Accept: "application/zip, application/json" },
+      },
+    );
+    if (!response.ok) {
+      let message = `Failed to download Teams app package (${response.status})`;
+      try {
+        const body = (await response.json()) as {
+          error?: unknown;
+          message?: unknown;
+        };
+        if (typeof body?.error === "string" && body.error.trim()) {
+          message = body.error;
+        } else if (typeof body?.message === "string" && body.message.trim()) {
+          message = body.message;
+        }
+      } catch {
+        // Retain generic HTTP status error when body is not JSON.
+      }
+      throw new Error(message);
+    }
+    const disposition = response.headers.get("content-disposition") ?? "";
+    const match = /filename="?([^";]+)"?/i.exec(disposition);
+    const filename = match?.[1]?.trim() || "paperclip-teams-app.zip";
+    return { blob: await response.blob(), filename };
+  },
   setupTestStatus: (endpointId: string) => api.get<{ messageReceivedAt: string | null }>(`/chat-endpoints/${endpointId}/test-status`),
   requestIdentityAccess: (token: string) => api.post<{ status: "member" | "pending_approval" }>("/chat-identity-links/request-access", { token }),
   listResources: async (endpointId: string) =>

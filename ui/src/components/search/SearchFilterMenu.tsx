@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { type ReactNode, useMemo, useState } from "react";
 import { Check, ChevronDown, Search } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -106,7 +107,7 @@ export function SearchFilterMenu(props: SearchFilterMenuProps) {
         >
           <span className="truncate">{summarizeTrigger(label, selected, options)}</span>
           {active ? (
-            <span className="ml-0.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-primary px-1 text-(length:--text-nano) font-semibold tabular-nums text-primary-foreground">
+            <span className={`ml-0.5 ${uiStyle("inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-primary px-1 text-(length:--text-nano) font-semibold tabular-nums text-primary-foreground", "count-badge count-compact count-filter")}`}>
               {selected.length}
             </span>
           ) : (
@@ -204,7 +205,7 @@ export function SearchFilterMenu(props: SearchFilterMenuProps) {
                   ) : null}
                   <span className="min-w-0 flex-1 truncate text-sm">{option.label}</span>
                   {typeof option.count === "number" ? (
-                    <span className="ml-1 text-xs tabular-nums text-muted-foreground">{option.count}</span>
+                    <span className="count-badge ml-1 text-xs tabular-nums text-muted-foreground">{option.count}</span>
                   ) : null}
                 </button>
               );

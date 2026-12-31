@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { UserPlus, Lightbulb, ShieldAlert, ShieldCheck } from "lucide-react";
 import { MarkdownBody } from "./MarkdownBody";
 import { formatCents } from "../lib/utils";
@@ -8,7 +9,7 @@ export const typeLabel: Record<string, string> = {
   hire_agent: "Hire Agent",
   approve_ceo_strategy: "CEO Strategy",
   budget_override_required: "Budget Override",
-  request_board_approval: "Board Approval",
+  request_board_approval: "Approval",
 };
 
 function firstNonEmptyString(...values: unknown[]): string | null {
@@ -200,8 +201,8 @@ function BoardApprovalPayloadContent({ payload }: { payload: Record<string, unkn
         </div>
       )}
       {recommendedAction && (
-        <div className="rounded-lg border border-amber-500/20 bg-amber-500/10 px-3.5 py-3">
-          <p className="text-(length:--text-micro) font-medium uppercase tracking-(--tracking-label) text-amber-700 dark:text-amber-300">
+        <div className={`rounded-lg border ${uiStyle("border-amber-500/20 bg-amber-500/10", "border-warning/30 bg-warning-surface")} px-3.5 py-3`}>
+          <p className={`text-(length:--text-micro) font-medium uppercase tracking-(--tracking-label) ${uiStyle("text-amber-700 dark:text-amber-300", "text-warning")}`}>
             Recommended action
           </p>
           <MarkdownBody className="mt-1 leading-6 text-foreground">{recommendedAction}</MarkdownBody>

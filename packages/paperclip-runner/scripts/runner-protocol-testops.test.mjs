@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { contract, selectCases, inspectSelection, filterCatalog, projectResults, verifyPublication, standingPlanCases, protocolTestOpsFailure,
-  captureManualJobRunContext, parseOfficialJobRunContext, payloadFromSanitizedRun } from "./runner-protocol-testops.mjs";
+  captureManualJobRunContext, parseOfficialJobRunContext, payloadFromSanitizedRun, protocolTestopsClient } from "./runner-protocol-testops.mjs";
 import { testopsClient } from "../../../tests/runner-e2e/chat-feature-testops-api.mjs";
 import { sanitizeProtocolEvalRuns } from "./runner-protocol-eval-campaign.mjs";
 
@@ -148,7 +148,7 @@ test("binds the selected TestOps job to this exact workflow run and standing pla
   assert.equal((await inspectSelection(api, env)).cases.length, 1);
   const manual = { version: "1.0", tests: planned.map(row => ({ ...row, id: String(row.id) })) };
   const manualEnv = await captureManualJobRunContext({ ...env, ALLURE_JOB_RUN_ID: "", RUNNER_TESTOPS_REQUESTED_JOB_RUN_ID: "",
-    ALLURE_ENDPOINT: "https://paperclip.testops.cloud", ALLURE_PROJECT_ID: "1" },
+    ALLURE_ENDPOINT: "https://testops.example.test", RUNNER_TESTOPS_EXPECTED_ENDPOINT: "https://testops.example.test", ALLURE_PROJECT_ID: "1" },
   async () => ({ stdout: "ALLURE_JOB_RUN_ID=7\nALLURE_LAUNCH_ID=11\n" }));
   const admittedManual = await inspectSelection(api, manualEnv, manual);
   assert.equal(admittedManual.fullPlan, false);
@@ -169,7 +169,7 @@ test("binds the selected TestOps job to this exact workflow run and standing pla
 
 test("captures only official numeric manual job context without evaluating or exposing its environment", async () => {
   const env = { RUNNER_TESTOPS_REQUESTED_JOB_RUN_ID: "", ALLURE_JOB_RUN_ID: "",
-    ALLURE_ENDPOINT: "https://paperclip.testops.cloud", ALLURE_PROJECT_ID: "1" };
+    ALLURE_ENDPOINT: "https://testops.example.test", ALLURE_PROJECT_ID: "1" };
   const captured = await captureManualJobRunContext(env, async (command, args, options) => {
     assert.equal(command, "allurectl");
     assert.deepEqual(args, ["job-run", "env"]);
@@ -189,6 +189,13 @@ test("captures only official numeric manual job context without evaluating or ex
   await assert.rejects(captureManualJobRunContext({ ...env, ALLURE_JOB_RUN_ID: "9" },
     async () => ({ stdout: "ALLURE_JOB_RUN_ID=7\nALLURE_LAUNCH_ID=11\n" })), /bootstrap_context/);
   await assert.rejects(captureManualJobRunContext({ ...env, RUNNER_TESTOPS_REQUESTED_JOB_RUN_ID: "7" },
+    async () => { throw new Error("must not execute"); }), /bootstrap_context/);
+  for (const badEndpoint of ["", "http://testops.example.test", "https://user:pass@testops.example.test",
+    "https://testops.example.test/path", "https://testops.example.test?a=1"]) {
+    await assert.rejects(captureManualJobRunContext({ ...env, ALLURE_ENDPOINT: badEndpoint },
+      async () => { throw new Error("must not execute"); }), /bootstrap_context/);
+  }
+  await assert.rejects(captureManualJobRunContext({ ...env, RUNNER_TESTOPS_EXPECTED_ENDPOINT: "https://other.example.test" },
     async () => { throw new Error("must not execute"); }), /bootstrap_context/);
   await assert.rejects(captureManualJobRunContext(env, async () => { throw new Error("PRIVATE-SECRET"); }), /bootstrap_context/);
 });
@@ -235,6 +242,42 @@ test("only current-run successful behavioral evidence becomes a pass", () => {
   cell.usage.inputTokens = 10;
   campaign.source.evals.sha = "c".repeat(40);
   assert.throws(() => projectResults({ selection: selected, campaign, payloads }), /campaign_binding/);
+});
+
+test("protocolTestopsClient targets the configured endpoint for auth and API reads and fails closed on bad endpoints", async () => {
+  const customEndpoint = "https://custom-testops.example.test";
+  const seenUrls = [];
+  const api = await protocolTestopsClient("private-token", customEndpoint, async (url, options) => {
+    seenUrls.push({ url, method: options.method, auth: options.headers?.Authorization ?? null });
+    assert.equal(options.redirect, "error");
+    if (url === `${customEndpoint}/api/uaa/oauth/token`) {
+      return new Response(JSON.stringify({ access_token: "bearer-123" }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ id: 7, stage: "in_progress" }), { status: 200 });
+  });
+  assert.deepEqual(await api("/api/jobrun/7"), { id: 7, stage: "in_progress" });
+  assert.deepEqual(seenUrls, [
+    { url: `${customEndpoint}/api/uaa/oauth/token`, method: "POST", auth: null },
+    { url: `${customEndpoint}/api/jobrun/7`, method: "GET", auth: "Bearer bearer-123" },
+  ]);
+  for (const badEndpoint of [undefined, "", "http://custom-testops.example.test", "https://custom-testops.example.test/prefix"]) {
+    await assert.rejects(protocolTestopsClient("private-token", badEndpoint, async () => assert.fail("must not fetch")), error => {
+      assert.deepEqual(protocolTestOpsFailure(error), { code: "runner_testops_endpoint_invalid", httpStatus: null });
+      return true;
+    });
+  }
+  await assert.rejects(protocolTestopsClient("", customEndpoint, async () => assert.fail("must not fetch")), error => {
+    assert.deepEqual(protocolTestOpsFailure(error), { code: "testops_token_missing", httpStatus: null });
+    return true;
+  });
+  await assert.rejects(protocolTestopsClient("private-token", customEndpoint, async () => new Response("private-body", { status: 401 })), error => {
+    assert.deepEqual(protocolTestOpsFailure(error), { code: "testops_auth_http", httpStatus: 401 });
+    return true;
+  });
+  await assert.rejects(api("https://evil.example/api/jobrun/7"), error => {
+    assert.deepEqual(protocolTestOpsFailure(error), { code: "testops_route_invalid", httpStatus: null });
+    return true;
+  });
 });
 
 test("retains closed API failure codes and status without raw messages or fabricated codes", async () => {

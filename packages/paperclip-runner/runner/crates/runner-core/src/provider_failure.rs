@@ -99,7 +99,18 @@ pub(crate) fn codex_startup_failure(error: &Value) -> Option<Value> {
             | "project_spend_limit_exceeded"
             | "organization_usage_limit_exceeded",
         ) => "quota_exhausted",
-        Some("rate_limit_exceeded" | "rate_limit_error" | "slow_down") => "rate_limit",
+        Some(
+            "rate_limit_exceeded"
+            | "rate_limit_error"
+            | "slow_down"
+            | "rateLimitExceeded"
+            | "RateLimitReached"
+            | "TooManyRequests"
+            | "TooManyRequestsException"
+            | "ThrottlingException"
+            | "throttlingException"
+            | "tokens_exceeded",
+        ) => "rate_limit",
         Some("serverOverloaded" | "server_is_overloaded") => "overloaded",
         Some("unauthorized" | "invalid_api_key") => "authentication",
         Some("model_not_found") => "model_unavailable",
@@ -112,10 +123,27 @@ pub(crate) fn codex_startup_failure(error: &Value) -> Option<Value> {
             _ => "unknown",
         },
     };
+    let typed_rate_limit = matches!(
+        code.as_deref(),
+        Some(
+            "rate_limit_exceeded"
+                | "rate_limit_error"
+                | "slow_down"
+                | "rateLimitExceeded"
+                | "RateLimitReached"
+                | "TooManyRequests"
+                | "TooManyRequestsException"
+                | "ThrottlingException"
+                | "throttlingException"
+                | "tokens_exceeded"
+        )
+    );
     let mut failure = json!({ "schema": "paperclip.provider-failure.v1", "provider": "openai", "phase": "startup",
         "category": category, "message": sanitize(detail.get("message").and_then(Value::as_str).unwrap_or(original)),
         "retryability": match category { "quota_exhausted" | "authentication" | "permission" | "model_unavailable" | "invalid_request" => "requires_action",
-            "overloaded" | "timeout" => "transient", _ => "unknown" } });
+            "overloaded" | "timeout" => "transient",
+            "rate_limit" if typed_rate_limit => "transient",
+            _ => "unknown" } });
     if let Some(code) = code {
         failure["providerCode"] = json!(code);
     }
@@ -156,5 +184,41 @@ mod tests {
                 .unwrap();
         assert_eq!(failure["category"], "unknown");
         assert_eq!(failure["message"].as_str().unwrap().chars().count(), 4000);
+    }
+
+    #[test]
+    fn classifies_azure_foundry_rate_limit_exceeded_as_transient_rate_limit() {
+        let error = json!({
+            "code": -32603,
+            "message": json!({
+                "type": "error",
+                "error": {
+                    "code": "rateLimitExceeded",
+                    "message": "Your requests to gpt-6-luna for gpt-6-luna in eastus2 have exceeded token rate limit."
+                }
+            }).to_string()
+        });
+        let failure = codex_startup_failure(&error).unwrap();
+        assert_eq!(failure["category"], "rate_limit");
+        assert_eq!(failure["providerCode"], "rateLimitExceeded");
+        assert_eq!(failure["retryability"], "transient");
+    }
+
+    #[test]
+    fn classifies_aws_throttling_exception_as_transient_rate_limit() {
+        let error = json!({
+            "code": -32603,
+            "message": json!({
+                "status": 429,
+                "error": {
+                    "code": "ThrottlingException",
+                    "message": "Rate exceeded for Bedrock AgentCore runtime invocation."
+                }
+            }).to_string()
+        });
+        let failure = codex_startup_failure(&error).unwrap();
+        assert_eq!(failure["category"], "rate_limit");
+        assert_eq!(failure["providerCode"], "ThrottlingException");
+        assert_eq!(failure["retryability"], "transient");
     }
 }

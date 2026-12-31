@@ -42,6 +42,7 @@ export function resolveCodexLocalCliPolicy(config: unknown, options: { networkAc
 }
 
 export const CODEX_LOCAL_FAST_MODE_SUPPORTED_MODELS = [
+  "gpt-6.3-astra",
   "gpt-6.2-sol",
   "gpt-6.2-astra",
   "gpt-6-astra",
@@ -102,6 +103,7 @@ export function codexLocalReasoningEffortsForModel(
 ): readonly CodexLocalReasoningEffort[] {
   const normalizedModel = normalizeCodexModel(model);
   switch (normalizedModel) {
+    case "gpt-6.3-astra":
     case "gpt-6.2-sol":
     case "gpt-6.2-astra":
     case "gpt-6-astra":
@@ -126,9 +128,9 @@ export function codexLocalReasoningEffortsForModel(
 // Test and the remote runner can name the actual gap. Omit models with no verified floor. A floor
 // above the runner's install pin keeps the model usable only where a newer CLI is installed.
 const CODEX_LOCAL_MODEL_MINIMUM_CLI_VERSIONS: Readonly<Record<string, string>> = {
+  "gpt-6.3-astra": "0.177.3",
   // 0.169.1 is the first release whose bundled catalog lists GPT-6.2 (0.169.0 does not), though
-  // the catalog entry declares minimal_client_version 0.166.0. The runner pin is still older, so
-  // remote runs fall back to gpt-6.1-sol / gpt-6-astra with a visible message until it moves.
+  // the catalog entry declares minimal_client_version 0.166.0.
   "gpt-6.2-sol": "0.169.1",
   "gpt-6.2-astra": "0.169.1",
   // 0.156.1 and older are rejected (openai/codex#49396); 0.159.0 and 0.159.2 are accepted
@@ -168,35 +170,36 @@ export function codexChatGptRetirementHint(model: string | null | undefined): st
   return `OpenAI retired ${normalizeCodexModel(model)} from Codex with ChatGPT sign-in on ${retirement.retiredOn}. Choose ${retirement.replacement}, or use an OpenAI API key; API-key sessions are not affected.`;
 }
 
-const STABLE_CODEX_CLI_VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+const CODEX_CLI_VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
 
-function stableCodexCliVersionParts(version: string): number[] | null {
-  const match = STABLE_CODEX_CLI_VERSION.exec(version.trim());
+function codexCliVersionParts(version: string): { release: number[]; prerelease: string | undefined } | null {
+  const match = CODEX_CLI_VERSION.exec(version.trim());
   if (!match) return null;
-  const parts = match.slice(1).map(Number);
-  return parts.every(Number.isSafeInteger) ? parts : null;
+  const release = match.slice(1, 4).map(Number);
+  const prerelease = match[4];
+  if (!release.every(Number.isSafeInteger) || prerelease?.split(".").some((part) => /^0\d+$/.test(part))) return null;
+  return { release, prerelease };
 }
 
-/** Read the version from `codex --version` output; prerelease or ambiguous output yields null. */
 export function parseCodexCliVersionOutput(output: string): string | null {
   const versions = output
     .split(/\r?\n/)
     .map((line) => /^codex-cli (\S+)$/.exec(line.trim())?.[1])
     .filter((version): version is string => version !== undefined);
-  if (versions.length !== 1 || !stableCodexCliVersionParts(versions[0]!)) return null;
+  if (versions.length !== 1 || !codexCliVersionParts(versions[0]!)) return null;
   return versions[0]!;
 }
 
 export function codexCliVersionAtLeast(version: string, minimum: string): boolean {
-  const parsedVersion = stableCodexCliVersionParts(version);
-  const parsedMinimum = stableCodexCliVersionParts(minimum);
-  if (!parsedVersion || !parsedMinimum) return false;
-  for (let index = 0; index < parsedMinimum.length; index += 1) {
-    if (parsedVersion[index] !== parsedMinimum[index]) {
-      return parsedVersion[index]! > parsedMinimum[index]!;
+  const parsedVersion = codexCliVersionParts(version);
+  const parsedMinimum = codexCliVersionParts(minimum);
+  if (!parsedVersion || !parsedMinimum || parsedMinimum.prerelease !== undefined) return false;
+  for (let index = 0; index < parsedMinimum.release.length; index += 1) {
+    if (parsedVersion.release[index] !== parsedMinimum.release[index]) {
+      return parsedVersion.release[index]! > parsedMinimum.release[index]!;
     }
   }
-  return true;
+  return parsedVersion.prerelease === undefined;
 }
 
 export const CODEX_CHATGPT_MODEL_REJECTION_RE =
@@ -229,6 +232,7 @@ export function isCodexLocalFastModeSupported(model: string | null | undefined):
 // then by decreasing capability inside each version, older models at the end. The server
 // returns this list as written and the model dropdown keeps its order.
 export const models = [
+  { id: "gpt-6.3-astra", label: "gpt-6.3-astra" },
   { id: "gpt-6.2-sol", label: "gpt-6.2-sol" },
   { id: "gpt-6.2-astra", label: "gpt-6.2-astra" },
   { id: "gpt-6.1-sol", label: "gpt-6.1-sol" },

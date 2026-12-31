@@ -68,7 +68,7 @@ export type LocalWorkspaceOwnerStop =
   | { status: "pending"; reason: "controller_live" | "group_members_live" }
   | { status: "unsupported"; reason: string };
 
-type ProcessRow = { pid: number; ppid: number; pgid: number; startedAt: number };
+type ProcessRow = { pid: number; ppid: number; pgid: number; startedAt: number; exited?: boolean };
 
 let currentGroup: Promise<number | null> | undefined;
 /** This controller's process group, recorded so a successor can find orphans. */
@@ -91,16 +91,42 @@ function run(command: string, args: string[]) {
 
 async function listProcesses(): Promise<ProcessRow[]> {
   const rows: ProcessRow[] = [];
-  for (const line of (await run("ps", ["-A", "-o", "pid=,ppid=,pgid=,lstart="])).split("\n")) {
-    const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(.+?)\s*$/.exec(line);
+  for (const line of (await run("ps", ["-A", "-o", "pid=,ppid=,pgid=,stat=,lstart="])).split("\n")) {
+    const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.+?)\s*$/.exec(line);
     if (!match) continue;
-    const startedAt = Date.parse(match[4]);
+    const startedAt = Date.parse(match[5]);
     // An unparseable start time cannot exclude a process from the group check.
     rows.push({ pid: Number(match[1]), ppid: Number(match[2]), pgid: Number(match[3]),
-      startedAt: Number.isFinite(startedAt) ? startedAt : Number.POSITIVE_INFINITY });
+      startedAt: Number.isFinite(startedAt) ? startedAt : Number.POSITIVE_INFINITY, exited: match[4]!.startsWith("Z") });
   }
   if (!rows.some(row => row.pid === process.pid)) throw new Error("process_table_incomplete");
   return rows;
+}
+
+export type LocalProcess = Pick<ProcessRow, "pid" | "pgid" | "startedAt">;
+
+export async function runningLocalProcessFamily(known: readonly LocalProcess[]): Promise<LocalProcess[]> {
+  if (known.length === 0) return [];
+  const rows = await listProcesses();
+  const own = rows.find(row => row.pid === process.pid)!;
+  const starts = new Map(known.map(({ pid, startedAt }) => [pid, startedAt]));
+  const groups = new Set(known.map(({ pgid }) => pgid).filter(pgid => pgid > 1 && pgid !== own.pgid));
+  const family = new Map<number, ProcessRow>();
+  for (let grew = true; grew;) {
+    grew = false;
+    for (const row of rows) {
+      if (row.pid === process.pid || family.has(row.pid)) continue;
+      if (starts.get(row.pid) !== row.startedAt && !groups.has(row.pgid) && !family.has(row.ppid)) continue;
+      family.set(row.pid, row);
+      grew = true;
+    }
+  }
+  return [...family.values()].filter(row => !row.exited).map(({ pid, pgid, startedAt }) => ({ pid, pgid, startedAt }));
+}
+
+export async function localProcessFamily(pid: number): Promise<LocalProcess[]> {
+  const root = (await listProcesses()).find(row => row.pid === pid);
+  return root ? runningLocalProcessFamily([root]) : [];
 }
 
 function groupAbsent(pgid: number): boolean {

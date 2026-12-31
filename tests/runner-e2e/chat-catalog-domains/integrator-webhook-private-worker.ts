@@ -3,7 +3,7 @@ import path from "node:path";
 import { createHmac } from "node:crypto";
 import { chromium, test, type Cookie } from "@playwright/test";
 import { recordPrivateChildFailure } from "./private-child-failure.js";
-import { WEBHOOK_PRIVATE_STEPS, type WebhookPrivateStep } from "./integrator-webhook-private-steps.js";
+import { finishWebhookSetup, replaceWebhookKey, WEBHOOK_PRIVATE_STEPS, type WebhookPrivateStep } from "./integrator-webhook-private-steps.js";
 interface Request { baseURL: string; route: string; routineId: string; triggerId: string; setupPending: boolean; signingMode: string; nonce: string; cookies: Cookie[]; executablePath?: string; channel?: string }
 let step: WebhookPrivateStep = WEBHOOK_PRIVATE_STEPS[0];
 async function main() {
@@ -13,19 +13,18 @@ async function main() {
   step = "launch"; const browser = await chromium.launch({ headless: true, ...(input.executablePath ? { executablePath: input.executablePath } : {}), ...(input.channel ? { channel: input.channel } : {}) });
   try {
     const context = await browser.newContext({ baseURL: base.origin }); await context.addCookies(input.cookies); const page = await context.newPage(); page.setDefaultTimeout(30_000);
-    // Triggers live in their own routine section; the overview has no trigger cards.
-    step = "open-triggers"; const url = new URL(`${input.route}/triggers`, base); if (input.setupPending) url.searchParams.set("triggerSetup", input.triggerId);
+    // The chat links the routine's older Triggers address, which opens the routine page.
+    step = "open-triggers"; const url = new URL(`${input.route}/triggers`, base);
     await page.goto(url.href, { waitUntil: "domcontentloaded" });
     const rotated = page.waitForResponse(response => new URL(response.url()).pathname === `/api/routine-triggers/${input.triggerId}/rotate-secret` && response.request().method() === "POST" && response.ok()); rotated.catch(() => undefined);
-    step = "reveal-key"; if (input.setupPending) await page.getByRole("button", { name: "Generate new key", exact: true }).click();
-    else { const card = page.getByRole("region", { name: "Webhook trigger", exact: true }); await card.getByRole("button", { name: "Edit webhook", exact: true }).click(); await card.getByRole("button", { name: "Replace key", exact: true }).click(); await page.getByRole("dialog").getByRole("button", { name: "Replace key", exact: true }).click(); }
+    step = "reveal-key"; await replaceWebhookKey(page);
     const material = await (await rotated).json() as { secretMaterial: { webhookSecret: string; webhookUrl: string } };
     const secret = material.secretMaterial.webhookSecret; const endpoint = new URL(material.secretMaterial.webhookUrl);
     if (!/^[a-f0-9]{48}$/i.test(secret) || endpoint.origin !== base.origin || !/^\/api\/routine-triggers\/public\/[^/]+\/fire$/.test(endpoint.pathname)) throw new Error("Unexpected one-time scoped webhook credential");
     await page.locator("code").filter({ hasText: secret }).first().waitFor({ state: "visible" });
-    step = "finish-setup"; if (input.setupPending) { await page.getByRole("button", { name: "Check connection", exact: true }).click();
+    step = "finish-setup"; if (input.setupPending) {
       const finished = page.waitForResponse(response => new URL(response.url()).pathname === `/api/routine-triggers/${input.triggerId}` && response.request().method() === "PATCH" && response.ok());
-      await page.getByRole("button", { name: /^Finish (?:setup|without checking)$/ }).click(); await finished; }
+      await finishWebhookSetup(page); await finished; }
     const cookie = input.cookies.map(value => `${value.name}=${value.value}`).join("; ");
     const readRuns = async () => { const response = await fetch(new URL(`/api/routines/${input.routineId}/runs`, base), { redirect: "error", headers: cookie ? { cookie } : {}, signal: AbortSignal.timeout(15_000) }); if (!response.ok) throw new Error("Invocation proof unavailable"); return await response.json() as Array<{ id: string }>; };
     step = "invalid-delivery"; const before = await readRuns(); const payload = JSON.stringify({ event: "synthetic.test-service", delivery: input.nonce });

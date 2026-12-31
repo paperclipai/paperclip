@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createDb, environments, companies, instanceSettings, type Db } from "@paperclipai/db";
 import { eq, sql } from "drizzle-orm";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -152,17 +152,47 @@ async function waitUntil(check: () => Promise<boolean>, timeoutMs: number) {
     const listener = await otherProcess.$client.listen(DATABASE_WORK_CHANNEL, payload => { payloads.push(payload); });
     enableDatabaseWorkNotifications(db);
     try {
-      await instanceSettingsService(db).updateExperimental({ enableStatusCards: true });
+      await instanceSettingsService(db).updateExperimental({ enableMcpTasks: true });
       await waitUntil(async () => payloads.length > 1, 5_000);
       const topics = payloads.map(payload => (JSON.parse(payload) as { topic: string }).topic);
       expect(topics[0]).toBe(INSTANCE_SETTINGS_CHANGED_TOPIC);
-      expect(topics).toContain("status-card-evaluation");
+      expect(topics).toContain("mcp-tasks");
       payloads.length = 0;
       await instanceSettingsService(db).updateGeneral({ censorUsernameInLogs: true });
       await waitUntil(async () => payloads.length > 0, 5_000);
       expect(payloads.map(payload => (JSON.parse(payload) as { topic: string }).topic)).toEqual([INSTANCE_SETTINGS_CHANGED_TOPIC]);
     } finally {
       await listener.unlisten();
+    }
+  });
+
+  it("avoids structuredClone on hot read views while preserving defensive cloning by default", async () => {
+    const settings = instanceSettingsService(db);
+    await settings.getGeneral();
+    const cloneSpy = vi.spyOn(globalThis, "structuredClone");
+    try {
+      const general = await settings.getGeneral();
+      const experimental = await settings.getExperimental();
+      const full = await settings.get();
+      const originalCreatedAt = full.createdAt.getTime();
+      const originalUpdatedAt = full.updatedAt.getTime();
+      full.createdAt.setTime(0);
+      full.updatedAt.setTime(0);
+      const secondFull = await settings.get();
+      expect(typeof general.censorUsernameInLogs).toBe("boolean");
+      expect(typeof experimental.enableIsolatedWorkspaces).toBe("boolean");
+      expect(secondFull.createdAt.getTime()).toBe(originalCreatedAt);
+      expect(secondFull.updatedAt.getTime()).toBe(originalUpdatedAt);
+      expect(cloneSpy).not.toHaveBeenCalled();
+
+      const owner = {};
+      const first = await readThroughInstanceSettings(owner, async () => ({ nested: { a: 1 } }));
+      first.nested.a = 99;
+      const second = await readThroughInstanceSettings(owner, async () => ({ nested: { a: 2 } }));
+      expect(second.nested.a).toBe(1);
+      expect(cloneSpy).toHaveBeenCalled();
+    } finally {
+      cloneSpy.mockRestore();
     }
   });
 });

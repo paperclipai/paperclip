@@ -115,3 +115,22 @@ it.each(["raw provider only", "wrong visible content", "wrong nested marker", "m
   expect(o.state.providerCalls).toHaveLength(1);
   expect(gradeAppTest(o).passed).toBe(false);
 });
+it("accepts the successor the server started when the repeated-call brake ended the request's first run, and no other second run", () => {
+  const continued = () => {
+    const o = authorizedTestObservation(), native = o.runs[0]!;
+    const successor = { ...native, contextSnapshot: { issueId: "source", livenessContinuationReason: "agent_tool_call_loop", livenessContinuationSourceRunId: "braked" } };
+    const braked = { ...native, id: "braked", startedAt: "2026-11-03T00:00:00.500Z", resultJson: { nativeResult: { continuation: { idempotencyKey: "agent_tool_call_loop:braked" } },
+      nativeTerminal: { runTerminalState: "succeeded", turnTerminalState: "completed", reportedWorkDisposition: "yielded" } } };
+    return { ...o, runs: [successor, braked] as Array<Record<string, unknown>> };
+  };
+  expect(gradeAppTest(continued()).passed).toBe(true);
+  const testedBy = (runId: string) => { const o = continued(), decision = o.state.decisions[0]!; decision.runId = decision.invocation.runId = decision.events[0]!.runId = runId; return o; };
+  const split = testedBy("braked"); split.runs[0]!.startedAt = "2026-11-03T00:00:03.500Z"; expect(gradeAppTest(split).passed).toBe(true);
+  expect(gradeAppTest(testedBy("unrelated")).passed).toBe(false);
+  const mixed = testedBy("braked"); mixed.state.decisions[0]!.events[0]!.runId = "native"; expect(gradeAppTest(mixed).passed).toBe(false);
+  const earlyReply = testedBy("braked"); earlyReply.phaseReplies[0]!.runId = "braked"; expect(gradeAppTest(earlyReply).passed).toBe(false);
+  const unlinked = continued(); unlinked.runs[0]!.contextSnapshot = { issueId: "source" }; expect(gradeAppTest(unlinked).passed).toBe(false);
+  const failed = continued(); failed.runs[0]!.status = "failed"; expect(gradeAppTest(failed).passed).toBe(false);
+  const foreign = continued(); foreign.runs[1]!.contextSnapshot = { issueId: "source", commentId: "unrelated" }; expect(gradeAppTest(foreign).passed).toBe(false);
+  const extra = continued(); extra.runs.push({ ...extra.runs[0]!, id: "extra", contextSnapshot: { issueId: "source" } }); expect(gradeAppTest(extra).passed).toBe(false);
+});

@@ -157,4 +157,22 @@ describe.skipIf(!["linux", "darwin"].includes(process.platform))("descriptor adm
       modifiedNanoseconds: metadata.mtimeNs.toString(), changedNanoseconds: metadata.ctimeNs.toString() }, f.digest);
     await (await openVerifiedRuntimeExecutable(f.path, f.digest, "fixture")).handle.close();
   });
+
+  it("hashes multi-chunk executables larger than 4 MiB with a short final chunk in exact byte order", async () => {
+    const f = await executable();
+    const totalBytes = 4 * 1024 * 1024 + 131_077;
+    const payload = Buffer.allocUnsafe(totalBytes);
+    for (let i = 0; i < totalBytes; i += 1) {
+      payload[i] = (i * 31 + (i >> 8)) & 0xff;
+    }
+    const expectedDigest = `sha256:${createHash("sha256").update(payload).digest("hex")}`;
+    await writeFile(f.path, payload);
+    const verified = await openVerifiedRuntimeExecutable(f.path, expectedDigest, "fixture");
+    await verified.handle.close();
+
+    // Flip 1 byte in the trailing short chunk to prove buffer-swap boundary integrity.
+    payload[totalBytes - 1] = payload[totalBytes - 1]! ^ 0xff;
+    await writeFile(f.path, payload);
+    await expect(openVerifiedRuntimeExecutable(f.path, expectedDigest, "fixture")).rejects.toThrow("digest mismatch");
+  });
 });

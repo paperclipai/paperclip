@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { RunnerApiHttpError } from "./api.js";
 import { renderChatCatalogQuery, resolveChatCatalogQuery } from "./chat-query-bindings.js";
 import type { ChatCatalogContext, ChatCatalogQueryBinding } from "./chat-catalog-contract.js";
 const original = "Open BIRCH-42 and copy its brief into our launch task.";
@@ -86,4 +87,20 @@ describe("one audited outbound-email synthetic recipient alias",()=>{
   ]){const {ctx}=context();mutate(ctx);await expect(resolveChatCatalogQuery(ctx,[spec],{authorizedRecipient:resource})).rejects.toThrow();}
   const {ctx}=context();await expect(resolveChatCatalogQuery(ctx,[spec],{authorizedRecipient:{...resource,email:"other@agentmail.to"}})).rejects.toThrow("authorized self-addressed");
  });
+});
+
+describe("removed-task link", () => {
+  const id = "11111111-1111-4111-8111-111111111111", query = "Open the task from this old link.";
+  const spec = { catalogToken: "this old link.", stateKey: "staleLink", resourceKind: "removed-issue-link", valueField: "url" } as const;
+  const link = { id, companyId: "company", identifier: "ACO-1", url: "http://127.0.0.1:3100/ACO/issues/ACO-1?tab=activity" };
+  const context = (get: () => Promise<unknown>) => ({ scenario: { id: "navigation-preferences.broken-link", query }, input: { fixtures: { company: { id: "company" } }, api: { get } } }) as unknown as ChatCatalogContext;
+  it("pastes the address into the person's own message", async () => {
+    await expect(resolveChatCatalogQuery(context(async () => { throw new RunnerApiHttpError(404, "Not found"); }), [spec], { staleLink: link }))
+      .resolves.toMatchObject({ originalQuery: query, renderedQuery: `Open the task from this old link: ${link.url}` });
+  });
+  it("refuses a task that still exists, an address for another task, and any other case", async () => {
+    await expect(resolveChatCatalogQuery(context(async () => ({ id })), [spec], { staleLink: link })).rejects.toThrow("still opens");
+    expect(() => renderChatCatalogQuery("navigation-preferences.broken-link", query, [spec], { staleLink: { ...link, identifier: "ACO-2" } })).toThrow("actual task");
+    expect(() => renderChatCatalogQuery("tasks.create-backlog", query, [spec], { staleLink: link })).toThrow("Undeclared");
+  });
 });

@@ -12,6 +12,24 @@ import { trustAuthorizationPolicySchema, trustPresetSchema } from "./trust-polic
 import { agentDesiredSkillSelectionSchema } from "./adapter-skills.js";
 import { objectWithoutDefaults } from "./partial.js";
 import { agentInteractionPermissionsSchema } from "../agent-interaction-permissions.js";
+import { AGENT_ACCESS_SUBJECT_TYPES, AGENT_VISIBILITIES } from "../types/agent.js";
+
+export const agentVisibilitySchema = z.enum(AGENT_VISIBILITIES);
+
+export const agentAccessMemberInputSchema = z.object({
+  subjectType: z.enum(AGENT_ACCESS_SUBJECT_TYPES),
+  subjectId: z.string().trim().min(1),
+}).strict();
+
+export const addAgentAccessMemberSchema = agentAccessMemberInputSchema;
+
+export const setAgentAccessMembersSchema = z.object({
+  visibility: agentVisibilitySchema.optional(),
+  accessMembers: z.array(agentAccessMemberInputSchema).max(200),
+}).strict();
+
+export type AddAgentAccessMember = z.infer<typeof addAgentAccessMemberSchema>;
+export type SetAgentAccessMembers = z.infer<typeof setAgentAccessMembersSchema>;
 
 export const agentPermissionsSchema = z.object({
   // No schema default: the server derives the default (enabled unless the
@@ -74,6 +92,7 @@ export const createAgentInstructionsBundleSchema = z.object({
 
 export const agentRuntimeConfigSchema = z.object({
   aiConnection: aiConnectionBindingSchema.optional(),
+  cloudTrialInference: z.boolean().optional(),
   debug: z.object({
     providerTrace: z.literal("raw").optional(),
   }).strict().optional(),
@@ -103,6 +122,9 @@ export const createAgentSchema = z.object({
   instructionsBundle: createAgentInstructionsBundleSchema.optional(),
   runtimeConfig: agentRuntimeConfigSchema.optional().default({}),
   defaultEnvironmentId: z.string().guid().optional().nullable(),
+  ownerTeamId: z.string().guid().optional().nullable(),
+  visibility: agentVisibilitySchema.optional(),
+  accessMembers: z.array(agentAccessMemberInputSchema).max(200).optional(),
   budgetMonthlyCents: z.number().int().nonnegative().optional().default(0),
   permissions: agentPermissionsSchema.optional(),
   metadata: z.record(z.string(), z.unknown()).optional().nullable(),
@@ -295,6 +317,7 @@ export const testAdapterEnvironmentSchema = z.object({
     OPENAI_API_KEY: z.string().max(16384),
     OPENROUTER_API_KEY: z.string().max(16384),
     GEMINI_API_KEY: z.string().max(16384),
+    GOOGLE_GENERATIVE_AI_API_KEY: z.string().max(16384),
     XAI_API_KEY: z.string().max(16384),
     GROQ_API_KEY: z.string().max(16384),
     OPENCODE_API_KEY: z.string().max(16384),

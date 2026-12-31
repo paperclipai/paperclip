@@ -119,4 +119,47 @@ describe("buildIssuePropertiesPanelKey", () => {
 
     expect(second).not.toBe(first);
   });
+
+  it("changes when executionState.currentStageId advances between stages of the same type", () => {
+    const sharedState = {
+      status: "pending" as const,
+      currentStageIndex: 0,
+      currentStageType: "approval" as const,
+      currentParticipant: { type: "user" as const, agentId: null, userId: "user-1" },
+      returnAssignee: { type: "agent" as const, agentId: "agent-1", userId: null },
+      reviewRequest: null,
+      completedStageIds: [],
+      lastDecisionId: null,
+      lastDecisionOutcome: null,
+    };
+    const first = buildIssuePropertiesPanelKey(
+      createIssue({
+        status: "in_review",
+        executionState: { ...sharedState, currentStageId: "11111111-1111-4111-8111-111111111111" },
+      }),
+      [],
+    );
+    const second = buildIssuePropertiesPanelKey(
+      createIssue({
+        status: "in_review",
+        executionState: { ...sharedState, currentStageId: "22222222-2222-4222-8222-222222222222" },
+      }),
+      [],
+    );
+
+    expect(second).not.toBe(first);
+
+    const third = buildIssuePropertiesPanelKey(
+      createIssue({
+        status: "in_review",
+        executionState: {
+          ...sharedState,
+          currentStageId: "11111111-1111-4111-8111-111111111111",
+          currentStageAttemptId: "33333333-3333-4333-8333-333333333333",
+        },
+      }),
+      [],
+    );
+    expect(third).not.toBe(first);
+  });
 });

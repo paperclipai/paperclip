@@ -1,4 +1,5 @@
 import express, { Router, type RequestHandler } from "express";
+import type { Db } from "@paperclipai/db";
 import { CLOUD_CONTROL_HEADER } from "../../services/cloud-runtime-identity.js";
 import {
   McpOAuthError,
@@ -8,9 +9,10 @@ import { readDotOriginalTokenPrincipal } from "./original-token-principal.js";
 import {
   dotPrincipalControlBodySchema,
   dotPrincipalControlPath,
-  readDotPrincipalControlAuthority,
+  resolveDotPrincipalControlAuthority,
   sameDotPrincipalControlAuthority,
   verifyDotPrincipalControl,
+  type DotPrincipalControlAuthority,
 } from "./cloud-principal-authority.js";
 
 const normalized = (path: string) =>
@@ -53,12 +55,13 @@ type DotPrincipalOAuth = Pick<
 export function dotPrincipalControlRoutes(
   oauth: DotPrincipalOAuth | null | (() => DotPrincipalOAuth | null),
   options: {
-    readAuthority?: typeof readDotPrincipalControlAuthority;
+    db?: Db;
+    readAuthority?: () => DotPrincipalControlAuthority | null | Promise<DotPrincipalControlAuthority | null>;
     now?: () => Date;
   } = {},
 ) {
   const router = Router(),
-    readAuthority = options.readAuthority ?? readDotPrincipalControlAuthority,
+    readAuthority = options.readAuthority ?? (() => resolveDotPrincipalControlAuthority(options.db)),
     now = options.now ?? (() => new Date());
   router.use(async (req, res, next) => {
     if (normalized(req.path) !== dotPrincipalControlPath) return next();
@@ -100,7 +103,7 @@ export function dotPrincipalControlRoutes(
       return;
     }
     try {
-      const before = readAuthority();
+      const before = await readAuthority();
       if (
         !before ||
         before.stackId !== claims.sub ||
@@ -111,7 +114,7 @@ export function dotPrincipalControlRoutes(
         throw new Error();
       const principal = await readDotOriginalTokenPrincipal(owner, body);
       if (
-        !sameDotPrincipalControlAuthority(before, readAuthority()) ||
+        !sameDotPrincipalControlAuthority(before, await readAuthority()) ||
         claims.exp * 1000 <= now().getTime()
       )
         throw new Error();

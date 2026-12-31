@@ -416,6 +416,7 @@ export interface PaperclipPluginManifestV1 {
       agentEnvironmentDriver?: string;
       taskSidePanel?: {
         availabilityPath: string;
+        closePath?: string;
         /** Match runtime.activity.recorded for automatic opening; manual views need no mapping. */
         activation?: { namespace: string; activityKey: string };
       };
@@ -433,6 +434,13 @@ An agent with no explicit environment inherits the instance default. Missing or
 unavailable configuration hides the restricted view. A transient connection
 failure preserves the last known configuration. Eligibility does not depend
 on runtime readiness, agent lifecycle state, or automatic panel activation.
+
+A task side panel can declare an optional `closePath` with the same path rules as
+`availabilityPath`. The host sends a POST to it when the person closes the panel
+tab, also when the tab is in the background. The host does not send it on a tab
+switch, when the person leaves the task, or when the host removes a panel that is
+no longer available. The manifest must declare the path as a board POST route
+scoped to agent `:entityId`.
 
 Rules:
 
@@ -621,6 +629,24 @@ The plugin worker is responsible for:
 - invoking host services through the SDK
 - reporting health information
 
+### 12.3.1 Invocation Scope And Work That Outlives A Handler
+
+A host→worker request or notification may carry an invocation. While its
+handler runs, the SDK stamps that invocation's id on every worker→host call,
+and the host resolves the call's company from the invocation.
+
+Node propagates the ambient context into a timer callback, so a `setTimeout`
+or `setInterval` armed inside a handler still sees the invocation after the
+handler has returned. The SDK drops the stamp at that point: a call made from
+work that outlives its handler goes out **unstamped**, because the host cannot
+resolve an invocation it has already finished and refuses the call rather than
+reading the company the call itself names.
+
+An unstamped call is a proactive call. It still requires its own capability and
+still passes the host's governed-access gate, and it resolves only against the
+companies the plugin is authorized to act on proactively — so a plugin that
+needs company-scoped work from a timer must be authorized for that company.
+
 ## 12.4 Failure Policy
 
 If a worker fails:
@@ -792,6 +818,7 @@ Required SDK clients:
 - `ctx.secrets`
 - `ctx.assets`
 - `ctx.activity`
+- `ctx.environmentTasks`
 - `ctx.state`
 - `ctx.entities`
 - `ctx.projects`
@@ -1205,7 +1232,7 @@ The SDK includes a `ui` subpath export that plugin frontends import. This subpat
 
 - **Bridge hooks**: `usePluginData(key, params)`, `usePluginAction(key)`, `useHostContext()`, `useHostNavigation()`
 - **Design tokens**: colors, spacing, typography, shadows matching the host theme
-- **Shared components**: `MetricCard`, `StatusBadge`, `DataTable`, `LogView`, `ActionBar`, `Spinner`, etc.
+- **Shared components**: `MetricCard`, `StatusBadge`, `DataTable`, `Spinner`, etc.
 - **Type definitions**: `PluginPageProps`, `PluginWidgetProps`, `PluginDetailTabProps`
 
 Plugins are encouraged but not required to use the shared components. A plugin may render entirely custom UI as long as it communicates through the bridge.
@@ -1308,16 +1335,15 @@ route-requested collapse (`RequestCollapsedSidebar`) > default expanded.
 
 The host SDK ships shared components that plugins can import to quickly build UIs that match the host's look and feel. These are convenience building blocks, not a requirement.
 
+The SDK also exports `ActionBar`, `LogView`, and `TimeseriesChart` as placeholders. The current host does not implement them. Rendering them throws an error.
+
 | Component | What it renders | Typical use |
 |---|---|---|
 | `MetricCard` | Single number with label, optional trend/sparkline | KPIs, counts, rates |
 | `StatusBadge` | Inline status indicator (ok/warning/error/info) | Sync health, connection status |
 | `DataTable` | Rows and columns with optional sorting and pagination | Issue lists, job history, process lists |
-| `TimeseriesChart` | Line or bar chart with timestamped data points | Revenue trends, sync volume, error rates |
 | `MarkdownBlock` | Rendered markdown text | Descriptions, help text, notes |
 | `KeyValueList` | Label/value pairs in a definition-list layout | Entity metadata, config summary |
-| `ActionBar` | Row of buttons wired to `usePluginAction` | Resync, create branch, restart process |
-| `LogView` | Scrollable log output with timestamps | Webhook deliveries, job output, process logs |
 | `JsonTree` | Collapsible JSON tree for debugging | Raw API responses, plugin state inspection |
 | `Spinner` | Loading indicator | Data fetch states |
 | `FileTree` | Host-styled file/directory tree | Wiki pages, workspace files, import previews |
@@ -1861,6 +1887,22 @@ This spec directly supports the following plugin types:
 3. Host rejects unsupported versions at install time.
 4. Plugin upgrades are explicit operator actions.
 5. Capability expansion requires explicit operator approval.
+
+Compatibility includes what a plugin can do with a value. For each host call,
+worker hook, notification, or UI export, specify who provides it, when it is
+available, which capabilities and company scope apply, and how absence or
+failure is reported. For references and stateful operations, include the
+lifetime, ownership, and behavior on retry or recovery.
+
+Keep those guarantees for existing plugins within an API version. Negotiate
+an incompatible behavior explicitly or introduce a new version. A change in
+host storage, routing, or execution location cannot opt a plugin into a new
+contract.
+
+Use the SDK method lists, host handlers, and UI exports for shared checks.
+When behavior changes, exercise the affected operation from the consumer's
+side in its existing suite. Check the observable result or refusal, including
+whether the consumer can use a returned reference within its promised scope.
 
 ### 29.2 SDK Versioning
 

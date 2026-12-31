@@ -31,6 +31,7 @@ interface ZipInput {
   path: string;
   bytes: Uint8Array;
   method?: 0 | 8;
+  crcOverride?: number;
 }
 
 function buildZip(entries: ZipInput[], rootPath: string): Uint8Array {
@@ -42,7 +43,7 @@ function buildZip(entries: ZipInput[], rootPath: string): Uint8Array {
   for (const entry of entries) {
     const method = entry.method ?? 0;
     const fileName = encoder.encode(`${rootPath}/${entry.path}`);
-    const checksum = crc32(entry.bytes);
+    const checksum = entry.crcOverride ?? crc32(entry.bytes);
     const body = method === 8 ? deflateRawSync(Buffer.from(entry.bytes)) : Buffer.from(entry.bytes);
 
     const localHeader = Buffer.alloc(30 + fileName.length);
@@ -286,5 +287,48 @@ describe("readZipArchive", () => {
     await expect(
       readZipArchive(archive, { maxEntryDecompressedBytes: 4096, maxTotalDecompressedBytes: 1000 }),
     ).rejects.toThrow(/exceed the 1000-byte limit/i);
+  });
+
+  it("rejects a stored entry whose contents fail the recorded CRC-32 checksum", async () => {
+    const archive = buildZip(
+      [{ path: "COMPANY.md", bytes: new TextEncoder().encode("name: Demo\n"), method: 0 }],
+      "paperclip-demo",
+    );
+    const corrupted = new Uint8Array(archive);
+    const marker = new TextEncoder().encode("Demo");
+    const index = Buffer.from(corrupted).indexOf(marker);
+    expect(index).toBeGreaterThan(-1);
+    corrupted[index] = "X".charCodeAt(0);
+
+    await expect(readZipArchive(corrupted)).rejects.toThrow(/CRC-32/i);
+  });
+
+  it("rejects a deflated entry whose decompressed contents fail the recorded CRC-32 checksum", async () => {
+    const original = new TextEncoder().encode("name: Demo\n");
+    const replacement = new TextEncoder().encode("name: Xemo\n");
+    const badCrc = (crc32(replacement) ^ 0x1) >>> 0;
+    const archive = buildZip(
+      [{ path: "COMPANY.md", bytes: original, method: 8, crcOverride: badCrc }],
+      "paperclip-demo",
+    );
+
+    await expect(readZipArchive(archive)).rejects.toThrow(/CRC-32 mismatch for/i);
+  });
+
+  it("rejects an archive when the local header CRC-32 and central directory CRC-32 disagree", async () => {
+    const payload = new TextEncoder().encode("name: Demo\n");
+    const tampered = new TextEncoder().encode("name: Xemo\n");
+    const archive = buildZip([{ path: "COMPANY.md", bytes: payload, method: 0 }], "paperclip-demo");
+    const corrupted = new Uint8Array(archive);
+    const index = Buffer.from(corrupted).indexOf(new TextEncoder().encode("Demo"));
+    expect(index).toBeGreaterThan(-1);
+    corrupted[index] = "X".charCodeAt(0);
+    const tamperedCrc = crc32(tampered);
+    corrupted[14] = tamperedCrc & 0xff;
+    corrupted[15] = (tamperedCrc >>> 8) & 0xff;
+    corrupted[16] = (tamperedCrc >>> 16) & 0xff;
+    corrupted[17] = (tamperedCrc >>> 24) & 0xff;
+
+    await expect(readZipArchive(corrupted)).rejects.toThrow(/CRC-32/i);
   });
 });

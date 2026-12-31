@@ -25,7 +25,7 @@ export async function openTaskPanelTab(page: Page, tabName: "Properties" | "Arti
     else {
       if (await toggle.isVisible()) await toggle.click();
       else await opener.click();
-      await expect.poll(() => anyVisible(ready, tab, option, newTab)).toBe(true);
+      await expect.poll(() => anyVisible(ready, tab, option, newTab, toggle)).toBe(true);
     }
   }
   await expect(ready).toBeVisible();

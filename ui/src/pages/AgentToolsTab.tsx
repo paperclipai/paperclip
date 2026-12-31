@@ -1,15 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { HelpCircle, PackageCheck } from "lucide-react";
-import type {
-  AgentDetail as AgentDetailRecord,
-  ConnectionGrant,
-  ToolCatalogEntry,
-  ToolConnection,
-  ToolPolicy,
+import {
+  policyGovernsAgent,
+  type AgentDetail as AgentDetailRecord,
+  type ConnectionGrant,
+  type ToolCatalogEntry,
+  type ToolConnectionPermissionsView,
 } from "@paperclipai/shared";
+
+export { policyGovernsAgent };
 import { Link } from "@/lib/router";
 import { queryKeys } from "../lib/queryKeys";
+import { toolCatalogQuery } from "../lib/tools-queries";
 import { toolsApi } from "../api/tools";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Button } from "@/components/ui/button";
@@ -26,29 +29,32 @@ import { cn } from "../lib/utils";
 import { brandChipBadge } from "../lib/status-colors";
 import { installPayload, installStateFrom, isAgentInstalled, INSTALLED_HINT } from "../lib/tool-installs";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { dedicatedGitHubIdentityFor } from "@/lib/dedicated-github-identity";
 
-function isGitHubConnection(connection: ToolConnection): boolean {
+function isGitHubConnection(connection: ToolConnectionPermissionsView): boolean {
   return (connection.config?.sourceTemplateKey ?? connection.transportConfig?.sourceTemplateKey) === "github";
 }
 
-function isEligibleGitHubIdentityConnection(connection: ToolConnection, agentId: string): boolean {
+function isEligibleGitHubIdentityConnection(connection: ToolConnectionPermissionsView, agentId: string): boolean {
   return isGitHubConnection(connection)
     && connection.enabled
     && connection.status === "active"
-    && isAgentInstalled(installStateFrom(connection.installs), agentId);
+    && (connection.credentialPolicy === "per_agent" || isAgentInstalled(installStateFrom(connection.installs), agentId));
 }
 
 function GitHubIdentitySection({
   agentName,
   dedicatedIdentity,
+  sharedIdentity = false,
   personalIdentity,
   loading,
   loadError,
   onRetry,
 }: {
   agentName: string;
-  dedicatedIdentity: { connection: ToolConnection; grant: ConnectionGrant } | null;
-  personalIdentity: { connection: ToolConnection; grant: ConnectionGrant } | null;
+  dedicatedIdentity: { connection: ToolConnectionPermissionsView; grant: ConnectionGrant } | null;
+  sharedIdentity?: boolean;
+  personalIdentity: { connection: ToolConnectionPermissionsView; grant: ConnectionGrant } | null;
   loading: boolean;
   loadError: boolean;
   onRetry: () => void;
@@ -80,7 +86,9 @@ function GitHubIdentitySection({
                   {dedicatedLogin ? `@${dedicatedLogin}` : "Dedicated GitHub account"}
                 </p>
                 <p className="mt-0.5 text-xs text-muted-foreground">
-                  Used only by {agentName}. This dedicated connection takes precedence over the responsible person&apos;s GitHub.
+                  {sharedIdentity
+                    ? `Shared by the agents picked for ${dedicatedIdentity.connection.name}.`
+                    : `Used only by ${agentName}.`} This dedicated connection takes precedence over the responsible person&apos;s GitHub.
                 </p>
               </>
             ) : (
@@ -130,35 +138,6 @@ function GitHubIdentitySection({
   );
 }
 
-/** Normalize a selector value (string or string[]) into a flat string list. */
-function selectorStringList(value: unknown): string[] {
-  if (typeof value === "string") return value.trim() ? [value.trim()] : [];
-  if (Array.isArray(value)) {
-    return value.filter((v): v is string => typeof v === "string" && v.trim().length > 0);
-  }
-  return [];
-}
-
-/**
- * A policy governs this agent's allow list when it either explicitly names the
- * agent, or carries no agent/actor restriction that would exclude agents. This
- * mirrors how the tool gateway evaluates selectors server-side.
- */
-export function policyGovernsAgent(policy: ToolPolicy, agentId: string): boolean {
-  const selectors = (policy.selectors ?? {}) as Record<string, unknown>;
-  const agentIds = [
-    ...selectorStringList(selectors.agentId),
-    ...selectorStringList(selectors.agentIds),
-  ];
-  if (agentIds.length > 0) return agentIds.includes(agentId);
-  const actorTypes = [
-    ...selectorStringList(selectors.actorType),
-    ...selectorStringList(selectors.actorTypes),
-  ];
-  if (actorTypes.length > 0 && !actorTypes.includes("agent")) return false;
-  return true;
-}
-
 export function mergeInstallDraft(
   serverDraft: Record<string, boolean>,
   currentDraft: Record<string, boolean>,
@@ -188,7 +167,7 @@ function InstalledAppsSection({
 }: {
   agentId: string;
   agentName: string;
-  connections: ToolConnection[];
+  connections: ToolConnectionPermissionsView[];
   draft: Record<string, boolean>;
   permittedConnectionIds: Set<string>;
   pendingConnectionId: string | null;
@@ -342,17 +321,23 @@ export function AgentToolsTab({ agent, companyId }: { agent: AgentDetailRecord; 
 
   const effective = useQuery({
     queryKey: queryKeys.tools.effectiveProfilesForAgent(companyId, agent.id),
-    queryFn: () => toolsApi.getEffectiveProfilesForAgent(companyId, agent.id),
+    queryFn: ({ signal }) => toolsApi.getEffectiveProfilesForAgent(companyId, agent.id, { signal }),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
 
   const connectionsQuery = useQuery({
-    queryKey: queryKeys.tools.connections(companyId),
-    queryFn: () => toolsApi.listConnections(companyId),
+    queryKey: [...queryKeys.tools.connections(companyId), "permissions"],
+    queryFn: ({ signal }) => toolsApi.listConnections(companyId, { view: "permissions", signal }),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
 
   const policiesQuery = useQuery({
-    queryKey: queryKeys.tools.policies(companyId),
-    queryFn: () => toolsApi.listPolicies(companyId),
+    queryKey: [...queryKeys.tools.policies(companyId), { agentId: agent.id }],
+    queryFn: ({ signal }) => toolsApi.listPolicies(companyId, { agentId: agent.id, signal }),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
 
   const connectionList = connectionsQuery.data?.connections ?? [];
@@ -363,8 +348,9 @@ export function AgentToolsTab({ agent, companyId }: { agent: AgentDetailRecord; 
   const githubGrantQueries = useQueries({
     queries: eligibleGitHubConnections.map((connection) => ({
       queryKey: queryKeys.tools.connectionGrants(connection.id),
-      queryFn: () => toolsApi.listConnectionGrants(connection.id),
-      staleTime: 30_000,
+      queryFn: ({ signal }) => toolsApi.listConnectionGrants(connection.id, { signal }),
+      staleTime: 60_000,
+      refetchOnWindowFocus: false,
     })),
   });
   const githubIdentityRows = eligibleGitHubConnections.flatMap((connection, index) =>
@@ -372,13 +358,10 @@ export function AgentToolsTab({ agent, companyId }: { agent: AgentDetailRecord; 
       connection,
       grant,
       currentUserId: githubGrantQueries[index]?.data?.currentUserId,
+      dedicatedAgentIds: githubGrantQueries[index]?.data?.dedicatedAgentIds ?? [],
     })),
   );
-  const dedicatedGitHubIdentity = githubIdentityRows.find(({ grant }) => (
-    grant.kind === "agent"
-    && grant.subjectAgentId === agent.id
-    && grant.status === "active"
-  )) ?? null;
+  const { row: dedicatedGitHubIdentity, shared: sharedGitHubIdentity } = dedicatedGitHubIdentityFor(githubIdentityRows, agent.id);
   const personalGitHubIdentity = githubIdentityRows.find(({ grant, currentUserId }) => (
     grant.kind === "user"
     && grant.subjectUserId === currentUserId
@@ -399,7 +382,7 @@ export function AgentToolsTab({ agent, companyId }: { agent: AgentDetailRecord; 
   );
 
   const syncInstall = useMutation({
-    mutationFn: ({ connection, installed }: { connection: ToolConnection; installed: boolean }) => {
+    mutationFn: ({ connection, installed }: { connection: ToolConnectionPermissionsView; installed: boolean }) => {
       const nextState = installStateFrom(connection.installs);
       if (!nextState.onAll) {
         if (installed) nextState.agentIds.add(agent.id);
@@ -485,11 +468,7 @@ export function AgentToolsTab({ agent, companyId }: { agent: AgentDetailRecord; 
   // "Denied tools (suppressed)" we need the full company catalog, which is only
   // exposed per-connection — same aggregation the Applications tab uses.
   const catalogQueries = useQueries({
-    queries: connectionList.map((connection) => ({
-      queryKey: queryKeys.tools.catalog(connection.id),
-      queryFn: () => toolsApi.listCatalog(connection.id),
-      staleTime: 60_000,
-    })),
+    queries: connectionList.map((connection) => toolCatalogQuery(connection.id)),
   });
 
   const connectionNameById = useMemo(() => {
@@ -546,7 +525,7 @@ export function AgentToolsTab({ agent, companyId }: { agent: AgentDetailRecord; 
   const governingPolicies = useMemo(() => {
     const policies = policiesQuery.data?.policies ?? [];
     return policies
-      .map((policy, index) => ({ policy, order: index + 1 }))
+      .map((policy, index) => ({ policy, order: policy.order ?? index + 1 }))
       .filter(({ policy }) => policy.enabled && policyGovernsAgent(policy, agent.id));
   }, [policiesQuery.data?.policies, agent.id]);
 
@@ -579,6 +558,7 @@ export function AgentToolsTab({ agent, companyId }: { agent: AgentDetailRecord; 
       <GitHubIdentitySection
         agentName={agent.name}
         dedicatedIdentity={dedicatedGitHubIdentity}
+        sharedIdentity={sharedGitHubIdentity}
         personalIdentity={personalGitHubIdentity}
         loading={connectionsQuery.isLoading || githubGrantQueries.some((query) => query.isLoading)}
         loadError={connectionsQuery.isError || githubGrantQueries.some((query) => query.isError)}
@@ -606,9 +586,9 @@ export function AgentToolsTab({ agent, companyId }: { agent: AgentDetailRecord; 
         }}
       />
 
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+      <div className="grid min-w-0 grid-cols-1 gap-4 lg:grid-cols-3">
         {/* Allowed tools table */}
-        <div className="lg:col-span-2">
+        <div className="min-w-0 lg:col-span-2">
           <div className="rounded-lg border border-border">
             <div className="flex items-center justify-between gap-2 border-b border-border px-3 py-2.5">
               <h3 className="text-sm font-semibold text-foreground">Allowed tools</h3>
@@ -621,7 +601,8 @@ export function AgentToolsTab({ agent, companyId }: { agent: AgentDetailRecord; 
                 No tools are allowed for this agent. Bind a tool profile to grant access.
               </p>
             ) : (
-              <table className="w-full text-sm">
+              <div className="max-w-full overflow-x-auto">
+                <table className="w-full text-sm">
                 <thead>
                   <tr className="border-b border-border text-left text-xs text-muted-foreground">
                     <th className="px-3 py-2 font-medium">Tool</th>
@@ -656,6 +637,7 @@ export function AgentToolsTab({ agent, companyId }: { agent: AgentDetailRecord; 
                   ))}
                 </tbody>
               </table>
+              </div>
             )}
           </div>
         </div>

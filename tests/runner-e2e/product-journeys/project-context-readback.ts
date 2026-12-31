@@ -19,7 +19,7 @@ export async function reopenProjectThroughList(input: { page: Page; origin: stri
     const link = page.locator("main#main-content").getByRole("link").filter({ hasText: projectName });
     await expect(link).toHaveCount(1);
     await link.click();
-    const expected = `${origin}/${issuePrefix}/projects/${encodeURIComponent(projectRef)}/issues`;
+    const expected = `${origin}/${issuePrefix}/projects/${encodeURIComponent(projectRef)}`;
     await expect.poll(() => { const url = new URL(page.url()); return `${url.origin}${url.pathname}`; }).toBe(expected);
     await page.reload();
     await expect(page.locator("main#main-content").getByRole("heading", { name: projectName, exact: true })).toBeVisible();

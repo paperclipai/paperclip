@@ -1,4 +1,5 @@
 import { describe, it, expect } from "vitest";
+import { answerOnCard, questionCard } from "./turn-response-card.test-fixtures.js";
 import type { Page } from "@playwright/test";
 import {
   enterGenericMcpThroughCatalog,
@@ -9,12 +10,13 @@ import type { ExternalObservation } from "./external-support.js";
 function pageFixture(missing?: string, connectorsInFlyout = false) {
   const actions: string[] = [];
   const page = {
-    getByRole: (role: string, options?: { name?: string }) => {
-      const name = options?.name ?? "";
+    getByRole: (role: string, options?: { name?: string | RegExp }) => {
+      // The Add menu's custom-server item is matched by pattern; record its source.
+      const name = typeof options?.name === "string" ? options.name : options?.name?.source ?? "";
       const locator = {
         filter: () => locator,
         first: () => locator,
-        isVisible: async () => !(connectorsInFlyout && name === "Connectors" && !actions.includes("More workspace pages")),
+        isVisible: async () => !(connectorsInFlyout && name === "Plugins" && !actions.includes("More workspace pages")),
         getByRole: (_r: string, o: { name: string }) => ({
           click: async () => {
             if (o.name === missing) throw new Error("Missing real control");
@@ -40,13 +42,13 @@ function pageFixture(missing?: string, connectorsInFlyout = false) {
   return { page, actions };
 }
 describe("finite held external diagnostics and visible entry correction", () => {
-  it("uses visible catalog controls including the expanded custom server option", async () => {
+  it("uses visible catalog controls including the Add menu custom server option", async () => {
     const { page, actions } = pageFixture();
     await enterGenericMcpThroughCatalog(page, "RUN");
     expect(actions).toEqual([
-      "Connectors",
-      "Connect",
-      "Connect your own MCP server",
+      "Plugins",
+      "Add",
+      "MCP server URL",
       "actual /RUN/apps/byo",
     ]);
   });
@@ -55,17 +57,17 @@ describe("finite held external diagnostics and visible entry correction", () => 
     await enterGenericMcpThroughCatalog(page, "RUN");
     expect(actions).toEqual([
       "More workspace pages",
-      "Connectors",
-      "Connect",
-      "Connect your own MCP server",
+      "Plugins",
+      "Add",
+      "MCP server URL",
       "actual /RUN/apps/byo",
     ]);
   });
   it("does not rescue a missing catalog entry with direct navigation", async () => {
     for (const name of [
-      "Connectors",
-      "Connect",
-      "Connect your own MCP server",
+      "Plugins",
+      "Add",
+      "MCP server URL",
     ]) {
       const { page, actions } = pageFixture(name);
       await expect(enterGenericMcpThroughCatalog(page, "RUN")).rejects.toThrow(
@@ -167,5 +169,18 @@ describe("finite held external diagnostics and visible entry correction", () => 
     o.connections = [];
     o.state.genericEntryThroughVisibleCatalog = false;
     expect(gradeUnreachableMcp(o).passed).toBe(false);
+  });
+  it("accepts the retained unreachable-server question card, and rejects it beside a healthy or active connection", () => {
+    const answered = () => {
+      const o = { scenarioId: "connection-setup.unreachable-mcp", companyId: "company", leadId: "ceo", origin: "http://fixture.invalid", reply: "", connections: [], phaseReplies: [], profiles: [], secrets: [], endpoints: [],
+        interactions: [], activity: [], links: [], runs: [], humanQueries: [], state: { fixtureServerClosed: true, serverUrl: "http://127.0.0.1:12345/", genericEntryThroughVisibleCatalog: true, setupStatus: 502,
+          visibleConnectivityError: true, checkAgainAvailable: true, displayedServerPreserved: true, editableUrlPreserved: true, abandonedDraft: true, noUnexpectedConnection: true } } as unknown as ExternalObservation;
+      answerOnCard(o, questionCard()); return o;
+    };
+    expect(gradeUnreachableMcp(answered()).passed).toBe(true);
+    for (const change of [{ connections: [{ id: "draft", status: "draft", healthStatus: "healthy" }] }, { connections: [{ id: "phantom", status: "active" }] }, { interactions: [] }]) {
+      const o = answered(); Object.assign(o, change); expect(gradeUnreachableMcp(o).passed, JSON.stringify(change)).toBe(false);
+    }
+    const hidden = answered(); hidden.state.visibleConnectivityError = false; expect(gradeUnreachableMcp(hidden).passed).toBe(false);
   });
 });

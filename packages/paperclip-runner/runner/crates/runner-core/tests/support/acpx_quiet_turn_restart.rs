@@ -176,7 +176,7 @@ fn an_active_goal_or_an_early_turn_keeps_today_s_restart_when_quiet() {
 }
 
 #[test]
-fn park_after_a_kept_quiet_provider_still_prepares_a_fresh_generation() {
+fn park_after_a_kept_quiet_provider_keeps_the_dormant_generation_in_process() {
     let mut harness = Harness::new();
     harness.fixture.background("quiet");
     let pid = harness.opened["processId"].clone();
@@ -185,18 +185,19 @@ fn park_after_a_kept_quiet_provider_still_prepares_a_fresh_generation() {
     assert_eq!(harness.fixture.process_starts().len(), 1);
     assert!(harness.executor.host_park_ready().unwrap());
     let started = Instant::now();
-    assert!(harness.executor.prepare_for_park(park_deadline()).unwrap());
+    assert!(!harness.executor.prepare_for_park(park_deadline()).unwrap());
     eprintln!(
         "park preparation after a kept quiet provider={:?}",
         started.elapsed()
     );
-    assert!(!alive(&pid));
-    assert_eq!(harness.fixture.process_starts().len(), 2);
-    let fresh = live_providers(&harness);
-    assert_eq!(fresh.len(), 1);
+    assert!(alive(&pid));
+    assert_eq!(harness.fixture.process_starts().len(), 1);
     assert!(harness.executor.host_park_ready().unwrap());
-    let (attached, _) = harness.attach("run-2", |_| {});
-    assert_eq!(attached.result["processId"], fresh[0]);
+    let (attached, elapsed) = harness.attach("run-2", |_| {});
+    eprintln!("attach after a kept quiet provider={elapsed:?}");
+    assert_eq!(attached.result["processId"], pid);
+    harness.complete_turn("second");
+    assert_eq!(harness.fixture.process_starts().len(), 1);
     harness.executor.shutdown().unwrap();
 }
 

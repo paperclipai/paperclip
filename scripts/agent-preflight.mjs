@@ -28,11 +28,14 @@
 // traceability and similar). They depend only on the same inputs, and CI runs
 // them; run `pnpm --filter @paperclipai/paperclip-runner build` for them locally.
 //
-// Usage: node scripts/agent-preflight.mjs [--no-cache] [--force-install] [--skip-rust-debug] [--explain]
+// Usage: node scripts/agent-preflight.mjs [--no-cache] [--force-install] [--deps-only] [--skip-rust-debug] [--explain]
 
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmdirSync, rmSync, statfsSync, statSync, writeFileSync,
+} from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -61,6 +64,102 @@ function exec(command, args, cwd, env = process.env) {
   return (Date.now() - started) / 1000;
 }
 
+const DEFAULT_DISK_LEASE_SOCKET = "/run/paperclip-disk/socket";
+export const FUSE_SUPER_MAGIC = 0x65735546;
+
+export function shouldAttemptDiskLease(cwd, env = process.env, {
+  platform = process.platform,
+  exists = existsSync,
+  statfs = statfsSync,
+} = {}) {
+  if (platform === "win32") return false;
+  const explicitSocket = env.PAPERCLIP_DISK_LEASE_SOCKET;
+  const socketPath = explicitSocket ?? DEFAULT_DISK_LEASE_SOCKET;
+  if (!socketPath || !exists(socketPath)) return false;
+  if (explicitSocket === undefined && platform === "linux") {
+    try {
+      if (statfs(cwd).type !== FUSE_SUPER_MAGIC) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+function prepareLeaseDirectory(cwd, relPath, markerSubdir) {
+  const dir = path.join(cwd, relPath);
+  const dirStat = lstatSync(dir, { throwIfNoEntry: false });
+  if (dirStat) {
+    if (!dirStat.isDirectory()) return { eligible: false, cleanup: null };
+    if (!markerSubdir) return { eligible: true, cleanup: null };
+    const markerPath = path.join(dir, markerSubdir);
+    const markerStat = lstatSync(markerPath, { throwIfNoEntry: false });
+    if (markerStat) return { eligible: markerStat.isDirectory(), cleanup: null };
+    // Skip existing non-empty trees without the marker (e.g. hoisted node_modules)
+    // so pnpm can purge and replace the root without hitting mount-pin EBUSY.
+    if (readdirSync(dir).length > 0) return { eligible: false, cleanup: null };
+    mkdirSync(markerPath, { recursive: true });
+    return {
+      eligible: true,
+      cleanup: () => {
+        try { rmdirSync(markerPath); } catch {}
+      },
+    };
+  }
+  const markerPath = markerSubdir ? path.join(dir, markerSubdir) : null;
+  mkdirSync(markerPath ?? dir, { recursive: true });
+  return {
+    eligible: true,
+    cleanup: () => {
+      if (markerPath) {
+        try { rmdirSync(markerPath); } catch {}
+      }
+      try { rmdirSync(dir); } catch {}
+    },
+  };
+}
+
+function execWithDiskLease(paths, command, args, cwd, env = process.env, { markerSubdir } = {}) {
+  if (!shouldAttemptDiskLease(cwd, env)) {
+    return exec(command, args, cwd, env);
+  }
+  const cleanups = [];
+  for (const relPath of paths) {
+    const prepared = prepareLeaseDirectory(cwd, relPath, markerSubdir);
+    if (!prepared.eligible) {
+      for (const cleanup of cleanups.reverse()) cleanup();
+      return exec(command, args, cwd, env);
+    }
+    if (prepared.cleanup) cleanups.push(prepared.cleanup);
+  }
+  const markerDir = mkdtempSync(path.join(os.tmpdir(), "paperclip-disk-lease-"));
+  const startedMarker = path.join(markerDir, "started");
+  try {
+    const started = Date.now();
+    // Run a single disk lease checkout and exec in-place through /bin/sh so Launcher's
+    // pidfd tracks the target process without a preliminary probe checkout/check-in race.
+    const leased = spawnSync(
+      "disk",
+      ["lease", ...paths, "--", "/bin/sh", "-c", ': > "$1"; shift; exec "$@"', "sh", startedMarker, command, ...args],
+      { cwd, env, stdio: "inherit" },
+    );
+    if (!existsSync(startedMarker)) {
+      for (const cleanup of cleanups.reverse()) cleanup();
+      if (leased.signal) {
+        throw new Error(`disk lease ${paths.join(" ")} terminated by ${leased.signal}`);
+      }
+      return exec(command, args, cwd, env);
+    }
+    if (leased.error) throw leased.error;
+    if (leased.status !== 0) {
+      throw new Error(`${command} ${args.join(" ")} failed with exit ${leased.status ?? leased.signal}`);
+    }
+    return (Date.now() - started) / 1000;
+  } finally {
+    rmSync(markerDir, { recursive: true, force: true });
+  }
+}
+
 function readJson(file) {
   try { return JSON.parse(readFileSync(file, "utf8")); } catch { return null; }
 }
@@ -76,27 +175,85 @@ function stateDirectory(root) {
 
 // --- install ---------------------------------------------------------------
 
-export function installKey(root, toolchain) {
+// Existing pnpm installations (including Corepack shims) keep precedence.
+function resolvePnpm(root, env) {
+  const version = () => execFileSync("pnpm", ["--version"], {
+    cwd: root, env, encoding: "utf8", stdio: "pipe",
+  }).trim();
+  let pnpmVersion;
+  try {
+    pnpmVersion = version();
+  } catch (probeError) {
+    // A shim can be on PATH before it has an active pnpm version.
+    const { packageManager } = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8"));
+    if (!/^pnpm@\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(packageManager)) {
+      throw new Error("Expected package.json to pin a pnpm release before using mise.");
+    }
+    const miseEnv = { ...env, MISE_SAFE: "1" };
+    let usedNpmFallback = false;
+    try {
+      exec("mise", ["install", packageManager], root, miseEnv);
+    } catch (installError) {
+      if (installError.code === "ENOENT") {
+        if (probeError.code !== "ENOENT") throw probeError;
+        throw new Error(`Install ${packageManager} or make mise available on PATH.`);
+      }
+      // mise downloads pnpm from GitHub Releases, which can fail transiently under
+      // sandbox HTTP/2 proxies; fall back to npm when available.
+      try {
+        exec("npm", ["install", "-g", packageManager], root, env);
+        usedNpmFallback = true;
+      } catch {
+        throw installError;
+      }
+    }
+    if (usedNpmFallback) {
+      const npmPrefix = execFileSync("npm", ["prefix", "-g"], {
+        cwd: root, env, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"],
+      }).trim();
+      if (npmPrefix) {
+        const npmBinDir = process.platform === "win32" ? npmPrefix : path.join(npmPrefix, "bin");
+        // Prepend npm's global bin dir ahead of any inactive mise shim on PATH.
+        env = { ...env, PATH: [npmBinDir, env.PATH].filter(Boolean).join(path.delimiter) };
+      }
+    } else {
+      const binary = execFileSync("mise", ["which", "pnpm", "--tool", packageManager], {
+        cwd: root, env: miseEnv, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"],
+      }).trim();
+      // Nested pnpm scripts need its bin directory; keep Node and Rust on their original PATH.
+      env = { ...env, PATH: [path.dirname(binary), env.PATH].filter(Boolean).join(path.delimiter) };
+    }
+    pnpmVersion = version();
+  }
+  return {
+    version: pnpmVersion,
+    run: args => exec("pnpm", args, root, env),
+    runWithDiskLease: (paths, args, options) => execWithDiskLease(paths, "pnpm", args, root, env, options),
+  };
+}
+
+export function installKey(root, pnpm) {
   // Untracked, non-ignored manifests count too: a new workspace package needs an install.
   const tracked = spawnSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "pnpm-lock.yaml", "pnpm-workspace.yaml", ".npmrc",
     ":(glob)**/package.json", "patches"], { cwd: root, encoding: "utf8" });
   if (tracked.status !== 0) return null;
   const files = tracked.stdout.split("\0").filter(Boolean);
-  const pnpm = spawnSync("pnpm", ["--version"], { cwd: root, encoding: "utf8" }).stdout?.trim();
-  return hashFiles(root, files).update(JSON.stringify({ node: toolchain.node, platform: toolchain.platform,
-    arch: toolchain.arch, pnpm })).digest("hex");
+  return hashFiles(root, files).update(JSON.stringify({ node: process.version, platform: process.platform,
+    arch: process.arch, pnpm })).digest("hex");
 }
 
-function installStep(root, options, toolchain) {
+function installStep(root, options, pnpm) {
   const stampFile = path.join(stateDirectory(root), "install.json");
-  const key = installKey(root, toolchain);
+  const key = installKey(root, pnpm.version);
   const modules = path.join(root, "node_modules", ".modules.yaml");
   const stamp = readJson(stampFile);
   if (!options.forceInstall && key && existsSync(modules) && stamp?.key === key
     && stamp.modulesMtimeMs === statSync(modules).mtimeMs) {
     return { step: "install", action: "skipped", reason: "lockfile, manifests and toolchain unchanged" };
   }
-  const seconds = exec("pnpm", ["install", "--frozen-lockfile", "--prefer-offline"], root);
+  const seconds = pnpm.runWithDiskLease(["node_modules"], ["install", "--frozen-lockfile", "--prefer-offline"], {
+    markerSubdir: ".pnpm",
+  });
   if (key) writeJson(stampFile, { key, modulesMtimeMs: statSync(modules).mtimeMs });
   return { step: "install", action: "ran", seconds };
 }
@@ -199,7 +356,7 @@ function stampRestoredBuild(root, packageRoot, inputs, entryKey) {
   return recordedAt;
 }
 
-function runnerBuildStep(root, cache, toolchain) {
+function runnerBuildStep(root, cache, toolchain, pnpm) {
   const packageRoot = path.join(root, RUNNER_PACKAGE);
   const assessment = assessRunnerBuild({ repoRoot: root, packageRoot });
   const inputs = assessment.inputs ?? computeBuildInputsDigest(root);
@@ -238,7 +395,7 @@ function runnerBuildStep(root, cache, toolchain) {
     for (const tree of DIST_TREES) removeTree(path.join(root, tree));
     log("cached Runner build did not match; building");
   }
-  const seconds = exec("pnpm", ["--filter", "@paperclipai/paperclip-runner", "build"], root);
+  const seconds = pnpm.run(["--filter", "@paperclipai/paperclip-runner", "build"]);
   const after = assessRunnerBuild({ repoRoot: root, packageRoot });
   if (!after.current || after.stamp.digest !== inputs.digest) return { step: "runner-build", action: "built", seconds };
   writeJson(keyFile, { key, recordedAt: after.stamp.recordedAt });
@@ -302,10 +459,11 @@ function debugBinsStep(root, cache, toolchain, bins) {
 // --- main ------------------------------------------------------------------
 
 export function parseArguments(argv) {
-  const options = { cache: true, forceInstall: false, rustDebug: true, explain: false };
+  const options = { cache: true, forceInstall: false, depsOnly: false, rustDebug: true, explain: false };
   for (const argument of argv) {
     if (argument === "--no-cache") options.cache = false;
     else if (argument === "--force-install") options.forceInstall = true;
+    else if (argument === "--deps-only") options.depsOnly = true;
     else if (argument === "--skip-rust-debug") options.rustDebug = false;
     else if (argument === "--explain") options.explain = true;
     else throw new Error(`unknown argument ${argument}`);
@@ -323,23 +481,29 @@ export function preflight({ root, options, env = process.env }) {
         + `${result.reason ? ` (${result.reason})` : ""}${result.published ? "; published to the shared cache" : ""}`);
     }
   };
-  // A custom target directory breaks the per-worktree layout the seed and
-  // binary steps assume; fall back to the plain build without the cache.
-  const cache = options.cache && !env.CARGO_TARGET_DIR && !env.CARGO_BUILD_TARGET_DIR ? cacheRoot(env) : null;
-  if (cache) mkdirSync(cache, { recursive: true });
-  log(cache ? `shared cache ${cache}` : "shared cache disabled");
-
-  const toolchain = toolchainIdentity(root, env);
-  record(installStep(root, options, toolchain));
+  const pnpm = resolvePnpm(root, env);
+  record(installStep(root, options, pnpm));
   record(pluginSdkBuildStep(root));
-  const bins = debugContract(root).bins;
-  record(restoreSeed(root, cache, toolchain));
-  record(runnerBuildStep(root, cache, toolchain));
-  if (options.rustDebug) record(debugBinsStep(root, cache, toolchain, bins));
-  record(publishSeed(root, cache, toolchain, bins));
+
+  let cache = null;
+  let toolchain;
+  if (!options.depsOnly) {
+    // A custom target directory breaks the per-worktree layout the seed and
+    // binary steps assume; fall back to the plain build without the cache.
+    cache = options.cache && !env.CARGO_TARGET_DIR && !env.CARGO_BUILD_TARGET_DIR ? cacheRoot(env) : null;
+    if (cache) mkdirSync(cache, { recursive: true });
+    log(cache ? `shared cache ${cache}` : "shared cache disabled");
+
+    toolchain = toolchainIdentity(root, env);
+    const bins = debugContract(root).bins;
+    record(restoreSeed(root, cache, toolchain));
+    record(runnerBuildStep(root, cache, toolchain, pnpm));
+    if (options.rustDebug) record(debugBinsStep(root, cache, toolchain, bins));
+    record(publishSeed(root, cache, toolchain, bins));
+  }
   const seconds = (Date.now() - started) / 1000;
   log(`done in ${seconds.toFixed(1)}s`);
-  if (options.explain) console.log(JSON.stringify({ cache, toolchain: createHash("sha256")
+  if (options.explain) console.log(JSON.stringify({ cache, toolchain: toolchain && createHash("sha256")
     .update(JSON.stringify(toolchain)).digest("hex").slice(0, 12), results, seconds }, null, 2));
   return { results, seconds };
 }

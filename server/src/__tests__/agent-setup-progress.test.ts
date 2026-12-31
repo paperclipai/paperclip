@@ -248,4 +248,71 @@ describe("agent setup progress", () => {
     // A malformed id is a clean not-found, never a server error.
     await request(app([org.id])).post(`/api/companies/${org.id}/agent-setup-progress`).send({ purpose: "aws_connection", subjectId: "abc" }).expect(404);
   });
+
+  it("encrypts and hands back Google OAuth client credentials only to the setup creator", async () => {
+    const org = await company();
+    const outsider = await company();
+    const server = app([org.id]);
+    const created = await request(server)
+      .post(`/api/companies/${org.id}/agent-setup-progress`)
+      .send({ purpose: "google_oauth_connection", subjectId: "google-workspace-closed-beta" })
+      .expect(201);
+    const handoff = created.body as AgentSetupProgressHandoff;
+    expect(handoff.urls.oauthClient).toContain(`/api/agent-setup-progress/${handoff.progress.id}/oauth-client`);
+    expect(handoff.progress.hasOAuthClient).toBe(false);
+
+    // Submitting credentials without the token is rejected.
+    await request(server)
+      .post(`/api/agent-setup-progress/${handoff.progress.id}/oauth-client`)
+      .send({ clientId: "123.apps.googleusercontent.com", clientSecret: "GOCSPX-secret" })
+      .expect(401);
+
+    // Submitting with the agent bearer token encrypts and stores the credentials.
+    const submitted = await request(server)
+      .post(`/api/agent-setup-progress/${handoff.progress.id}/oauth-client`)
+      .set("Authorization", `Bearer ${handoff.token}`)
+      .send({ clientId: "123.apps.googleusercontent.com", clientSecret: "GOCSPX-secret" })
+      .expect(200);
+    expect(submitted.body.hasOAuthClient).toBe(true);
+    expect(JSON.stringify(submitted.body)).not.toContain("GOCSPX-secret");
+
+    // Raw DB row does not store plaintext credentials.
+    const [rawRow] = await db.select().from(agentSetupProgress).where(eq(agentSetupProgress.id, handoff.progress.id));
+    expect(JSON.stringify(rawRow?.encryptedOauthClient)).not.toContain("GOCSPX-secret");
+    expect(JSON.stringify(rawRow?.encryptedOauthClient)).not.toContain("123.apps.googleusercontent.com");
+
+    // Creator retrieves decrypted credentials with no-store headers.
+    const fetched = await request(server)
+      .get(`/api/agent-setup-progress/${handoff.progress.id}/oauth-client`)
+      .expect(200);
+    expect(fetched.headers["cache-control"]).toBe("no-store");
+    expect(fetched.headers.pragma).toBe("no-cache");
+    expect(fetched.body).toEqual({
+      clientId: "123.apps.googleusercontent.com",
+      clientSecret: "GOCSPX-secret",
+    });
+
+    // Outsider company and another member in the same company cannot read the credentials.
+    await request(app([outsider.id]))
+      .get(`/api/agent-setup-progress/${handoff.progress.id}/oauth-client`)
+      .expect(404);
+    const otherUserId = `other-${randomUUID()}`;
+    await db.insert(companyMemberships).values({
+      companyId: org.id, principalType: "user", principalId: otherUserId, status: "active", membershipRole: "member",
+    });
+    await request(app([org.id], otherUserId))
+      .get(`/api/agent-setup-progress/${handoff.progress.id}/oauth-client`)
+      .expect(404);
+
+    // Non-Google purposes reject OAuth client submission.
+    const aws = (await request(server)
+      .post(`/api/companies/${org.id}/agent-setup-progress`)
+      .send({ purpose: "aws_connection", subjectId: org.connectionId })
+      .expect(201)).body as AgentSetupProgressHandoff;
+    await request(server)
+      .post(`/api/agent-setup-progress/${aws.progress.id}/oauth-client`)
+      .set("Authorization", `Bearer ${aws.token}`)
+      .send({ clientId: "123.apps.googleusercontent.com" })
+      .expect(422);
+  });
 });

@@ -47,8 +47,11 @@ run and atomically resolves the same per-agent/human conversation. This operatio
 is available independently of generic API tools, only to active standard task
 runs with standard credentials. Skill-test and task-bridge credentials, persisted
 skill-test runs, Ask/planning/review/watchdog, stale/stopped runs, revoked recipients and
-restricted source tasks are denied. The shared comment boundary rejects other
-agents and execution-task writes that bypass this path. Comment/audit persistence
+restricted source tasks are denied. The shared comment boundary rejects execution-task
+writes by the chat's own agent that bypass this path. Another agent may post in the
+chat through the ordinary comment route only from its own running, task-bound run while
+that run and its credential act for the chat's person and its source task has no private restriction;
+agent comment permissions apply and the chat's agent wakes to answer in its chat. Comment/audit persistence
 retains real agent/run attribution and server-owned source provenance.
 Credential scope, responsible human and external authorizer remain part of access
 checks. API keys are rechecked under a row lock before the delivery commits.
@@ -152,36 +155,3 @@ The [chat directive](../../server/src/services/agent-conversations.ts) tells age
 to use company-prefixed relative task links or platform-supplied absolute origins.
 This adds no permission and does not qualify the whole capability or its denied cases.
 
-## `conference-room`
-
-Capability ID: `agent-chat/conference-room`.
-
-Review: `baseline`.
-
-API: `present` — representative operation IDs:
-
-- `POST /api/board/chat/stream`.
-
-Agent access: `partial` — Existing SSE client in local_trusted mode with the
-experimental gate.
-
-Policy: Conversation discovery/creation requires a board user;
-task access follows task visibility.
-
-Evidence: `source-only` — [implementation](../../server/src/routes/issues.ts#L18077) at
-the reviewed commit above.
-
-Verification: `not-run` — exercise a listed permitted operation with actual agent
-credentials/run context; inspect its result and applicable persistence/attribution.
-Assert the relevant denied actor, owner, company or mode from Policy. Review the
-remaining operations before qualifying the whole capability.
-
-Gaps: Not callable through generic REST tooling: protocol and deployment constraints
-apply. This route is not guarded by assertBoard, so its intended agent policy needs
-clarification.
-
-### Required quality-review handoff
-
-`request_human_input` suggestions and native `create_task` accept the same optional `requiredQualityReview` contract; task creation persists it atomically. Execution uses existing confirmation/item-verdict interactions with explicit quality-review keys and exact document/attachment targets. The server stamps the current requirement fingerprint, forces human-only resolution, validates current targets, and independently prevents completion until every required output has human approval. Agents cannot remove or weaken an existing requirement. Existing task read/write company and actor checks remain authoritative. Publication/delivery authority is unchanged. Completion-only chat wakes receive bounded canonical decision references and guidance to reuse reviews, not start duplicate ones.
-
-An attachment target is an exact immutable identity, not a mutable latest-output label. Registering another attachment does not automatically replace that required slot; the agent must request a fresh bound review for the replacement. Deduplicated task creation rejects a mismatched requested review contract, and an already-completed task must reopen before taking an unsatisfied requirement.

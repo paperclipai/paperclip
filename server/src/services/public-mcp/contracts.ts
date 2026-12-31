@@ -4,7 +4,8 @@ import type { McpPrincipal } from "./oauth.js";
 
 export class McpApiError extends Error {
   constructor(readonly status: number, readonly details: Record<string, unknown> = {}) {
-    super(details.code === "MCP_ACTIVE_EXECUTION" ? "An agent currently owns execution. Wait for it to finish, or manage execution in Paperclip."
+    super(details.code === "MCP_DIRECT_WRITE_LIMIT" ? "Too many direct task changes. Wait one minute before submitting a new change."
+      : details.code === "MCP_ACTIVE_EXECUTION" ? "An agent currently owns execution. Wait for it to finish, or manage execution in Paperclip."
       : details.code === "MCP_REVIEW_REQUIRED" ? "A review is pending. Make the review decision in Paperclip before changing status or ownership."
       : status === 409 ? "The operation conflicts with current state. Read the latest revision, version, dependencies or task state before submitting a revised action."
       : status === 422 || status === 400 ? "Validation failed. Check the operation schema, dependency cycles, assignment and required blocker or revision fields."
@@ -24,8 +25,8 @@ export const boundedLimit = z.number().int().min(1).max(100).default(30);
 export const object = (v: unknown): Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : {};
 export const pick = (v: unknown, keys: string[]) => Object.fromEntries(keys.filter((k) => k in object(v)).map((k) => [k, object(v)[k]]));
 export const rows = (v: unknown) => Array.isArray(v) ? v : [];
-export const taskFields = ["id", "companyId", "identifier", "title", "description", "status", "priority", "assigneeAgentId", "assigneeUserId", "projectId", "parentId", "blockedByIssueIds", "unblockDescriptor", "executionState", "createdAt", "updatedAt", "completedAt"];
-export const commentFields = ["id", "issueId", "body", "authorUserId", "authorAgentId", "createdAt"];
+export const taskFields = ["id", "companyId", "identifier", "title", "description", "status", "priority", "assigneeAgentId", "assigneeUserId", "projectId", "channelId", "channelPath", "kvLabels", "resultSchemaRef", "schemaBlocks", "parentId", "blockedByIssueIds", "unblockDescriptor", "executionState", "createdAt", "updatedAt", "completedAt"];
+export const commentFields = ["id", "issueId", "body", "authorUserId", "authorAgentId", "actorProfile", "kvLabels", "schemaBlocks", "createdAt"];
 export const documentFields = ["id", "issueId", "key", "title", "format", "body", "latestRevisionId", "latestRevisionNumber", "updatedAt"];
 export const pathId = (id: unknown) => encodeURIComponent(String(id));
 export const stable = (v: unknown): string => JSON.stringify(v, (_k, value) => {

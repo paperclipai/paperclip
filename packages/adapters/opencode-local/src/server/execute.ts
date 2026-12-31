@@ -1,3 +1,4 @@
+import { readInstructionsFile } from "@paperclipai/adapter-utils/folder-files";
 import { createProviderStoppedBoundary } from "@paperclipai/adapter-utils/provider-stopped-boundary";
 import { createUsageCheckpointLog } from "@paperclipai/adapter-utils/usage-checkpoint";
 import fs from "node:fs/promises";
@@ -15,6 +16,7 @@ import {
   adapterExecutionTargetUsesManagedHome,
   adapterExecutionTargetUsesPaperclipBridge,
   describeAdapterExecutionTarget,
+  adapterExecutionTargetSetupEnv,
   ensureAdapterExecutionTargetCommandResolvable,
   ensureAdapterExecutionTargetLocalWorkspace,
   ensureAdapterExecutionTargetRuntimeCommandInstalled,
@@ -332,7 +334,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     env.PAPERCLIP_API_KEY = authToken;
   }
   const preparedRuntimeConfig = await prepareOpenCodeRuntimeConfig({
-    env, config,
+    env,
+    config,
+    useSourceGlobalPaths: !executionTargetIsRemote,
     sandboxToolOomPreference: executionTarget?.kind === "remote" && executionTarget.transport === "sandbox",
   });
   const localRuntimeConfigHome =
@@ -349,18 +353,19 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     );
     const timeoutSec = adapterExecutionTimeout.timeoutSec;
     const graceSec = asNumber(config.graceSec, 20);
+    const setupEnv = await adapterExecutionTargetSetupEnv(executionTarget, preparedRuntimeConfig.env, runtimeEnv);
     await ensureAdapterExecutionTargetRuntimeCommandInstalled({
       runId,
       target: executionTarget,
       installCommand: ctx.runtimeCommandSpec?.installCommand,
     detectCommand: ctx.runtimeCommandSpec?.detectCommand,
       cwd,
-      env: runtimeEnv,
+      env: setupEnv,
       timeoutSec,
       graceSec,
       onLog,
     });
-    await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, runtimeEnv, {
+    await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, setupEnv, {
       installCommand: SANDBOX_INSTALL_COMMAND,
       timeoutSec,
     });
@@ -539,7 +544,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       let instructionsPrefix = "";
       if (resolvedInstructionsFilePath) {
         try {
-          const instructionsContents = await fs.readFile(resolvedInstructionsFilePath, "utf8");
+          const instructionsContents = await readInstructionsFile(ctx, resolvedInstructionsFilePath);
           instructionsPrefix =
             `${instructionsContents}\n\n` +
             `The above agent instructions were loaded from ${resolvedInstructionsFilePath}. ` +
@@ -676,10 +681,15 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         });
         const proc = await runAdapterExecutionTargetProcess(runId, runtimeExecutionTarget, command, args, {
           onProcessStopped: providerStop.beginInvocation(),
-          // Keep a long sandbox run off the synchronous command HTTP request.
+          // Keep a long sandbox run off the synchronous command HTTP request
+          // when the provider grants persistent streaming sessions.
           // Probes and preparation keep their existing execution paths.
-          ...(runtimeExecutionTarget?.kind === "remote" && runtimeExecutionTarget.transport === "sandbox"
-            && runtimeExecutionTarget.providerKey === "daytona" ? { useSession: true } : {}),
+          ...(runtimeExecutionTarget?.kind === "remote"
+            && runtimeExecutionTarget.transport === "sandbox"
+            && runtimeExecutionTarget.effectiveCapabilities?.persistentProcessSessions === true
+            && runtimeExecutionTarget.effectiveCapabilities?.incrementalSessionOutput === true
+            ? { useSession: true }
+            : {}),
           cwd,
           env: preparedRuntimeConfig.env,
           stdin: prompt,
@@ -795,6 +805,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
             adapterExecutionTimeout,
             stdout: attempt.proc.stdout,
             stderr: attempt.proc.stderr,
+            ...(synthesizedExitCode === 0 && !attempt.proc.signal && attempt.parsed.finalResponseText
+              ? { finalResponse: { disposition: "final", text: attempt.parsed.finalResponseText } }
+              : {}),
           },
           summary: attempt.parsed.summary,
           clearSession: Boolean(clearSessionOnMissingSession && !attempt.parsed.sessionId),

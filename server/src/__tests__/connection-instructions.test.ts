@@ -1,3 +1,4 @@
+import { recordingDb } from "./helpers/tool-gateway-listing-fixture.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { nativeSystemInstructions } from "../../../packages/paperclip-runner/src/backends/runtime-context.js";
@@ -115,6 +116,22 @@ async function createRemoteMcpToolFixture(db: ReturnType<typeof createDb>, compa
     const binding = { companyId: run.company.id, agentId: run.agent.id, runId: run.run.id };
     return { ...run, ...connection, gateway, service, binding, resolve: () => gateway.resolveConnectionInstructionsForRun(binding) };
   }
+
+  it("loads guidance without schemas and requires current instructions before live dispatch", async () => {
+    const f = await fixture();
+    const recorder = recordingDb(db);
+    const gateway = createToolGatewayService(recorder.db, { toolActionSigningSecret: "fixture" });
+    const guidance = await gateway.resolveConnectionInstructionsForRun(f.binding);
+    expect(guidance?.text).toContain(paragraph);
+    expect(recorder.statements.filter(q => q.includes('from "tool_catalog_entries"') && q.includes('"input_schema"'))).toEqual([]);
+    const { token: sessionToken } = await gateway.createSession(f.binding);
+    const binding = { ...f.binding, issueId: f.issue.id };
+    const [tool] = await gateway.resolveRunTools({ ...binding, sessionToken, catalogEntryIds: [f.catalogEntry.id] });
+    const runTarget = { ...binding, ref: tool!.ref, deliveredInstructions: guidance!.text };
+    await f.service.updateConnection(f.connection.id, { agentInstructions: { enabled: true, text: "Read the new guide." } });
+    await expect(gateway.executeTool({ sessionToken, runTarget, parameters: {} }))
+      .rejects.toMatchObject({ reasonCode: "connection_instructions_changed" });
+  });
 
   it("keeps guidance stable and checks revocation even when the discovery queue is saturated", async () => {
     const f = await fixture();

@@ -34,7 +34,7 @@ import {
 
 import {
   isAllowedContentType,
-  MAX_ATTACHMENT_BYTES,
+  MAX_BUFFERED_ATTACHMENT_BYTES,
   normalizeContentType,
   normalizeUploadAttachmentContentType,
 } from "../../attachment-types.js";
@@ -44,13 +44,16 @@ import {
   identifyTelegramMedia,
   telegramMediaNeedsIdentification,
 } from "../chat-telegram-media-intake.js";
+import { isTelegramTransientMediaDownloadError } from "./telegram/attachment-failure.js";
 
 import {
+  HttpError,
   forbidden,
 } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
 
 import type { StorageService } from "../../storage/types.js";
+import type { createChatCredentials } from "./credentials.js";
 
 import { issueService } from "../issues.js";
 
@@ -61,6 +64,11 @@ import {
   GitHubAttachmentUnavailableError,
   prepareGitHubPublicAttachment,
 } from "../chat-github-attachments.js";
+import {
+  createSlackForwardedAttachmentBatch,
+  isSlackForwardedAttachment,
+  isSlackTransientLookupError,
+} from "./slack/forwarded-attachments.js";
 
 import type {
   Attachment,
@@ -76,10 +84,12 @@ type InboundAttachmentsOptions = {
   issuesSvc: Pick<ReturnType<typeof issueService>, "createAttachment">;
   isExternalActionAuthorizationChange: (error: unknown) => boolean;
   redactError: (error: unknown) => string;
+  resolveCredentials: ReturnType<typeof createChatCredentials>["resolveCredentials"];
+  fetchImpl: typeof fetch;
 };
 
 export function createInboundAttachments(db: Db, options: InboundAttachmentsOptions) {
-  const { authorizeInboundWakeup, lifecycleRuntimeFence, sanitizeFilename, issuesSvc, isExternalActionAuthorizationChange, redactError } = options;
+  const { authorizeInboundWakeup, lifecycleRuntimeFence, sanitizeFilename, issuesSvc, isExternalActionAuthorizationChange, redactError, resolveCredentials, fetchImpl } = options;
 
 
   async function ingestAttachments(input: {
@@ -166,7 +176,14 @@ export function createInboundAttachments(db: Db, options: InboundAttachmentsOpti
     }
     const storedIds: string[] = [];
     const withCurrentAttachmentAuthorization = async <T>(
-      work: (tx: DbTransaction) => Promise<T>,
+      work: (
+        tx: DbTransaction,
+        current: {
+          delivery: DeliveryRow;
+          conversation: typeof chatConversations.$inferSelect;
+          action: typeof chatActions.$inferSelect;
+        },
+      ) => Promise<T>,
       enforceUnchangedSource = false,
       telegramMedia?: Attachment,
     ): Promise<T> => {
@@ -359,7 +376,11 @@ export function createInboundAttachments(db: Db, options: InboundAttachmentsOpti
                   },
                 );
             }
-            return await work(tx);
+            return await work(tx, {
+              delivery: current.delivery,
+              conversation: current.conversation,
+              action: lockedAction,
+            });
           });
         } catch (error) {
           if (!isExternalChatWaitAuthorizationContention(error) || attempt >= 4)
@@ -384,6 +405,21 @@ export function createInboundAttachments(db: Db, options: InboundAttachmentsOpti
       input.endpoint.provider === "microsoft-teams"
         ? AbortSignal.timeout(10_000)
         : undefined;
+    const slackForwardedBatch =
+      input.endpoint.provider === "slack"
+        ? createSlackForwardedAttachmentBatch({
+            db,
+            endpoint: input.endpoint,
+            issueId: input.issueId,
+            resolveCredentials,
+            fetchImpl,
+            authorizeBatch: () =>
+              withCurrentAttachmentAuthorization(async (_tx, current) => ({
+                conversation: current.conversation,
+                principalId: current.action.principalId,
+              })),
+          })
+        : null;
     for (let attachment of boundedAttachments) {
       const teamsInlineImage =
         input.endpoint.provider === "microsoft-teams" &&
@@ -392,12 +428,18 @@ export function createInboundAttachments(db: Db, options: InboundAttachmentsOpti
       const telegramMedia =
         input.endpoint.provider === "telegram" &&
         hasTelegramMediaProvenance(attachment);
+      const slackForwardedFile =
+        input.endpoint.provider === "slack" &&
+        isSlackForwardedAttachment(attachment);
       const sourceBoundMedia =
         teamsInlineImage ||
         telegramMedia ||
         input.endpoint.provider === "imessage-photon";
       const requireCurrentAttachmentAuthorization =
-        input.endpoint.provider === "github" || sourceBoundMedia;
+        input.endpoint.provider === "github" ||
+        slackForwardedFile ||
+        sourceBoundMedia;
+      let commitAttachmentBoundary: ((tx?: DbOrTransaction) => Promise<void>) | null = null;
       try {
         if (teamsInlineImage && teamsInlineBatchSignal?.aborted) {
           omit("download_unavailable");
@@ -422,9 +464,15 @@ export function createInboundAttachments(db: Db, options: InboundAttachmentsOpti
             },
           );
         }
+        if (slackForwardedFile && slackForwardedBatch) {
+          const prepared = await slackForwardedBatch.prepareAttachment(attachment);
+          attachment = prepared.attachment;
+          commitAttachmentBoundary = prepared.commitBoundary;
+        }
         if (
           requireCurrentAttachmentAuthorization &&
-          input.endpoint.provider !== "github"
+          input.endpoint.provider !== "github" &&
+          !slackForwardedFile
         )
           await withCurrentAttachmentAuthorization(
             async () => {},
@@ -433,7 +481,7 @@ export function createInboundAttachments(db: Db, options: InboundAttachmentsOpti
           );
         if (
           attachment.size !== undefined &&
-          attachment.size > MAX_ATTACHMENT_BYTES
+          attachment.size > MAX_BUFFERED_ATTACHMENT_BYTES
         ) {
           omit("declared_too_large");
           continue;
@@ -476,7 +524,7 @@ export function createInboundAttachments(db: Db, options: InboundAttachmentsOpti
           omit("empty_download");
           continue;
         }
-        if (body.length > MAX_ATTACHMENT_BYTES) {
+        if (body.length > MAX_BUFFERED_ATTACHMENT_BYTES) {
           omit("downloaded_too_large");
           continue;
         }
@@ -569,6 +617,9 @@ export function createInboundAttachments(db: Db, options: InboundAttachmentsOpti
             .onConflictDoNothing();
         };
         if (existingId) {
+          if (commitAttachmentBoundary) {
+            await commitAttachmentBoundary(db);
+          }
           storedIds.push(existingId);
           await registerPhotonProvenance(existingId);
           continue;
@@ -595,10 +646,14 @@ export function createInboundAttachments(db: Db, options: InboundAttachmentsOpti
         try {
           row = requireCurrentAttachmentAuthorization
             ? await withCurrentAttachmentAuthorization(
-                (tx) =>
-                  issueService(tx as unknown as Db).createAttachment(
+                async (tx) => {
+                  if (commitAttachmentBoundary) {
+                    await commitAttachmentBoundary(tx);
+                  }
+                  return issueService(tx as unknown as Db).createAttachment(
                     registration,
-                  ),
+                  );
+                },
                 sourceBoundMedia,
                 telegramMedia ? attachment : undefined,
               )
@@ -626,10 +681,19 @@ export function createInboundAttachments(db: Db, options: InboundAttachmentsOpti
           )
         )
           throw error;
+        if (slackForwardedFile && isSlackTransientLookupError(error)) {
+          throw error;
+        }
+        if (input.endpoint.provider === "telegram" && isTelegramTransientMediaDownloadError(error)) {
+          throw error;
+        }
         // Use the closed current-input omission vocabulary consumed by native
         // prompts; provider-specific diagnostics remain redacted log codes.
         omit(
-          error instanceof GitHubAttachmentUnavailableError
+          error instanceof GitHubAttachmentUnavailableError ||
+            (slackForwardedFile &&
+              error instanceof HttpError &&
+              error.status === 403)
             ? "download_unavailable"
             : "processing_failed",
         );

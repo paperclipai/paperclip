@@ -24,16 +24,16 @@ export { ANTIGRAVITY_THINKING_LEVELS };
  * selected through exact-model admission and need a billed Gemini API plan.
  */
 const FAMILIES = ANTIGRAVITY_GENERATED_MODEL_CATALOG.families;
-export const ANTIGRAVITY_API_KEY_FAMILIES = FAMILIES.filter(family => !family.agentPlatformOnly).map(family => family.id);
-export const ANTIGRAVITY_GEMINI4_FAMILIES = FAMILIES.filter(family => family.agentPlatformOnly).map(family => family.id);
+export const ANTIGRAVITY_GEMINI4_FAMILIES = FAMILIES.filter(family => family.agentPlatformOnly || family.id.startsWith("gemini-4-")).map(family => family.id);
+export const ANTIGRAVITY_API_KEY_FAMILIES = FAMILIES.filter(family => !family.agentPlatformOnly && !family.id.startsWith("gemini-4-")).map(family => family.id);
 
 export function antigravityModelIds(families: readonly string[], levels?: readonly string[]): string[] {
   return families.flatMap(family => levels ? levels.map(level => `${family}-${level}`) : antigravityFamilyModelIds(family));
 }
-export const ANTIGRAVITY_API_KEY_LINEUP: readonly string[] = ANTIGRAVITY_GENERATED_MODEL_CATALOG.apiKey.models.map(model => model.id);
+export const ANTIGRAVITY_API_KEY_LINEUP: readonly string[] = ANTIGRAVITY_GENERATED_MODEL_CATALOG.apiKey.models.map(model => model.id).filter(id => !id.startsWith("gemini-4-"));
 export const ANTIGRAVITY_GEMINI4_LINEUP: readonly string[] = antigravityModelIds(ANTIGRAVITY_GEMINI4_FAMILIES);
 
-const MODEL_ID = /^gemini-[0-9][a-z0-9.-]*-(?:minimal|low|medium|high|extra_high)$/u;
+const MODEL_ID = /^gemini-[0-9][a-z0-9.-]*-(?:minimal|low|medium|high|extra_high|xhigh)$/u;
 /** Cell IDs split on dots, so the profile suffix replaces them. */
 export function antigravityLineupProfileId(model: string): string {
   if (!MODEL_ID.test(model)) throw new Error(`Invalid Antigravity model ID: ${model}`);

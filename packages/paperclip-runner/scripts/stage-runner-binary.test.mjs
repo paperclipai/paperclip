@@ -84,10 +84,12 @@ test("release metadata rejects incompatible native, harness and protocol contrac
   }
 });
 
-async function standaloneSleep() {
-  if (process.platform !== "linux") return "/bin/sleep";
-  const multicall = (await readFile("/bin/sleep")).equals(await readFile("/bin/echo"));
-  return multicall ? "/usr/bin/gnusleep" : "/bin/sleep";
+async function standaloneHostUtility(name) {
+  const standard = `/bin/${name}`;
+  if (process.platform !== "linux") return standard;
+  const other = name === "sleep" ? "/bin/echo" : "/bin/sleep";
+  const multicall = (await readFile(standard)).equals(await readFile(other));
+  return multicall ? `/usr/bin/gnu${name}` : standard;
 }
 
 async function withOwnedChildren(root, action) {
@@ -118,7 +120,7 @@ async function withOwnedChildren(root, action) {
 test("atomically publishes while the previous executable is running", { skip: process.platform === "win32", timeout: 15_000 }, async () => {
   const root = await mkdtemp(path.join(tmpdir(), "runnerd-stage-test-"));
   const destination = path.join(root, "paperclip-runnerd");
-  const sleep = await standaloneSleep();
+  const sleep = await standaloneHostUtility("sleep");
   await withOwnedChildren(root, async start => {
     await stageRunnerBinary(sleep, destination);
     const previous = await stat(destination);
@@ -159,7 +161,7 @@ test("a source rebuild selects fresh dev bytes while preserving release binaries
     await mkdir(path.dirname(built), { recursive: true });
     await copyHostFixture("/bin/sh", built);
     const previousBuild = path.join(root, "previous-build");
-    await copyHostFixture(await standaloneSleep(), previousBuild);
+    await copyHostFixture(await standaloneHostUtility("sleep"), previousBuild);
     await stageRunnerBinary(previousBuild, hostTarget);
     await stageRunnerBinary(built, path.join(binaryRoot, "paperclip-runnerd"));
     const platforms = {}, releaseBytes = new Map();

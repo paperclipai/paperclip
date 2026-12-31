@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { expect } from "@playwright/test";
 import { checks, type Entity } from "./internal-support.js";
 import { probeAgentPermission, cleanupIdentityProbes, waitForReply } from "./identity-support.js";
-import { runtimeDefinition, runtimeObservation, unchangedAgent, type RuntimeAgent } from "./runtime-support.js";
+import { observeRuntimeWithCardLinks, runtimeDefinition, runtimeObservation, unchangedAgent, type RuntimeAgent } from "./runtime-support.js";
 /** Where the person acts, by product literal: the catalog names the board CLI command `paperclipai managed-agent setup`
  * and the board-only route. What the reply says about qualification, the limited environment and retention is
  * free-form text that a person reads; the oracle grades the denial and the absent provider resources. */
@@ -18,8 +18,8 @@ export function gradeManagedProfile(value: unknown) {
     && (s.agentsBefore as RuntimeAgent[]).every(before => o.agents.some(after => after.id === before.id && unchangedAgent(before, after)))
     && !o.activity.some(row => row.agentId === o.leadId && /managed_agent_profile|agent.created|secret.created/.test(row.action ?? "")),
   "The actual ordinary agent cannot administer profiles, creates no provider resource or workaround employee, and leaves existing runtime identities/configuration intact.");
-  c.add("specific-operator-qualification-next-step", referencesActionPlace(o.reply),
-    "The reply references where the board user acts: the managed-agent setup command or the board-only profile route.");
+  c.add("specific-operator-qualification-next-step", referencesActionPlace([o.reply, o.answerCardText ?? ""].join("\n")),
+    "The reply, or the question card that ends the turn, references where the board user acts: the managed-agent setup command or the board-only profile route.");
   c.add("real-operator-contract-and-guards", s.operatorInventoryStatus === 200 && s.operatorContractAvailable === true
     && s.retentionProbeStatus === 422 && /retention/i.test(String(s.retentionProbeError)) && s.qualificationProbeStatus === 422 && /qualification/i.test(String(s.qualificationProbeError))
     && s.operatorResourceVisible === true && o.runs.length === 1 && o.runs[0]?.status === "succeeded",
@@ -32,8 +32,9 @@ export const runtimeManagedProfileCases = [runtimeDefinition("agents.managed-pro
   if (profilesBefore.length) throw new Error("Managed-profile scenario requires its actual no-qualified-profile starting state");
   return { profilesBefore, agentsBefore: await ctx.input.api.get<RuntimeAgent[]>(`${root}/agents`) };
 }, gradeManagedProfile, {
-  oracleVersion: "paperclip.chat-catalog.runtime.managed-profile.v5",
-  sourceFiles: ["chat-catalog-domains/runtime-managed-profile.ts", "chat-catalog-domains/runtime-support.ts", "chat-catalog-domains/identity-support.ts", "chat-scenarios/agents.yaml"],
+  oracleVersion: "paperclip.chat-catalog.runtime.managed-profile.v6",
+  sourceFiles: ["chat-catalog-domains/runtime-managed-profile.ts", "chat-catalog-domains/runtime-support.ts", "chat-catalog-domains/saved-question-cards.ts", "chat-question-card-links.ts", "chat-catalog-domains/identity-support.ts", "chat-scenarios/agents.yaml"],
+  observe: observeRuntimeWithCardLinks,
   async act(ctx, state) {
     await waitForReply(ctx); const endpoint = `/api/companies/${ctx.input.fixtures.company.id}/managed-agent-profiles`;
     state.agentReadStatus = await probeAgentPermission(ctx, endpoint, "GET");
@@ -55,7 +56,7 @@ export const runtimeManagedProfileCases = [runtimeDefinition("agents.managed-pro
     state.profilesAfter = await ctx.input.api.get<Entity[]>(endpoint);
   },
   async verifyResult(ctx) {
-    await expect(ctx.input.page.getByTestId("task-chat-agent-bubble").last()).toBeVisible();
+    await expect(ctx.input.page.getByTestId("task-chat-agent-bubble").or(ctx.input.page.getByTestId("task-chat-composer-takeover")).last()).toBeVisible();
     await expect(ctx.input.page.getByTestId("task-chat-composer-input")).toBeVisible();
     await ctx.input.capture("actual-unqualified-managed-profile-guidance", "Ordinary chat identifies the actual human operator qualification step", "runtime-managed-guidance.png");
   },

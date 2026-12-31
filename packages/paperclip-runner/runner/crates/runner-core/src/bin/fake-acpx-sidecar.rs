@@ -12,6 +12,7 @@ const PROJECTED_INPUT_PROVIDER_ID: &str = "input / réquest";
 static BACKGROUND_TASKS: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
 static PROVIDER_TURNS_STARTED: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
+static SNAPSHOT_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn background_tasks_mode(snapshot: bool) -> Option<String> {
     let path = BACKGROUND_TASKS.get()?.as_ref()?;
@@ -394,9 +395,31 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if command == "session.snapshot" && fault == "foreign-snapshot" {
                 response["result"]["identity"]["agentSessionId"] = json!("foreign-session");
             }
+            if let Some(reads) = fault
+                .strip_prefix("turn-changes=")
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|_| command == "session.snapshot")
+            {
+                if SNAPSHOT_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < reads {
+                    response["result"]["turnId"] = json!("changed-turn");
+                    write_json(
+                        &mut stdout,
+                        &json!({"protocolVersion":GENERATED_ACPX_SIDECAR_PROTOCOL_VERSION,"sequence":next_sequence,
+                            "eventType":"runtime.diagnostic","runId":null,"turnId":null,
+                            "payload":{"code":"TURN_CHANGED","message":"The turn changed."}}),
+                    )?;
+                    next_sequence += 1;
+                }
+            }
             if command == "session.goal.get" {
                 source_goal_revision += 1;
                 response["result"]["providerRevision"] = json!(source_goal_revision);
+                if let Some(delay_secs) = fault
+                    .strip_prefix("slow-goal=")
+                    .and_then(|value| value.parse::<u64>().ok())
+                {
+                    std::thread::sleep(std::time::Duration::from_secs(delay_secs));
+                }
             }
             if command == "session.goal.get"
                 && matches!(fault.as_str(), "read-diagnostic" | "read-burst")
@@ -423,8 +446,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 )?;
                 next_sequence += 1;
             }
-            if command == "session.snapshot" && fault == "slow-snapshot" {
-                std::thread::sleep(std::time::Duration::from_secs(1));
+            if command == "session.snapshot"
+                && (fault == "slow-snapshot" || fault.starts_with("slow-snapshot="))
+            {
+                let delay_secs = fault
+                    .strip_prefix("slow-snapshot=")
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or(1);
+                std::thread::sleep(std::time::Duration::from_secs(delay_secs));
                 write_json(
                     &mut stdout,
                     &json!({"protocolVersion":GENERATED_ACPX_SIDECAR_PROTOCOL_VERSION,
@@ -502,7 +531,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if command == "session.open" && fault == "slow-open" {
                 std::thread::sleep(std::time::Duration::from_secs(10));
             }
-            if command == "session.open" && fault == "reject-open" {
+            if (command == "session.open" && fault == "reject-open")
+                || (command == "session.close" && fault == "reject-close")
+            {
                 response = json!({"protocolVersion":GENERATED_ACPX_SIDECAR_PROTOCOL_VERSION,"id":id,"ok":false,
                     "error":{"code":"session_open_failed","message":"The replacement provider could not open.","retryable":false}});
             }
@@ -1988,7 +2019,8 @@ fn write_padded_event(output: &mut impl Write, sequence: u64, padding: usize) ->
 }
 
 fn write_json(output: &mut impl Write, value: &Value) -> io::Result<()> {
-    serde_json::to_writer(&mut *output, value)?;
-    output.write_all(b"\n")?;
+    let mut line = serde_json::to_vec(value)?;
+    line.push(b'\n');
+    output.write_all(&line)?;
     output.flush()
 }

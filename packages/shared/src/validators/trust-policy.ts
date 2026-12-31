@@ -53,7 +53,7 @@ export const trustAuthorizationPolicySchema = z.object({
   protectedAgent: protectedAgentAuthorizationPolicySchema.optional(),
 }).catchall(z.unknown());
 
-export const sourceTrustArtifactKindSchema = z.enum(["issue", "comment", "document", "work_product"]);
+export const sourceTrustArtifactKindSchema = z.enum(["issue", "comment", "document", "work_product", "record"]);
 
 export const sourceTrustMetadataSchema = z.object({
   preset: trustPresetSchema,

@@ -4,6 +4,7 @@ import type { chatDeliveries } from "@paperclipai/db";
 import type { ChatProvider } from "@paperclipai/shared";
 import { normalizeTelegramRichMessage } from "../../chat-telegram-rich-intake.js";
 import { MAX_INBOUND_TEXT, type LifecycleActor } from "../message-lifecycle.js";
+import { isTelegramUnwrappedTaskMessage, telegramCommandForThisBot } from "./commands.js";
 
 
 type TelegramLifecycleEvent = {
@@ -80,14 +81,15 @@ export function telegramLifecycleEventFromPayload(
     (typeof chatId !== "string" && typeof chatId !== "number") ||
     typeof messageId !== "number" ||
     !Number.isSafeInteger(messageId) ||
-    messageId < 0 ||
+    messageId <= 0 ||
     typeof editDate !== "number" ||
     !Number.isSafeInteger(editDate) ||
     editDate <= 0
   )
     return null;
-  const topicId = message.message_thread_id;
-  if (topicId !== undefined && typeof topicId !== "number") return null;
+  const rawTopicId = message.message_thread_id;
+  if (rawTopicId !== undefined && typeof rawTopicId !== "number") return null;
+  const topicId = rawTopicId === 1 ? undefined : rawTopicId;
   const rich = normalizeTelegramRichMessage(message);
   const body =
     rich?.text ??
@@ -223,6 +225,16 @@ export function telegramMessageSentAt(raw: unknown): Date | null {
   return Number.isFinite(sentAt.getTime()) ? sentAt : null;
 }
 
+export function telegramMessageMatchesThread(
+  threadId: string,
+  providerMessageId: string,
+): boolean {
+  const threadMatch = /^telegram:(-?\d+)(?::\d+)?$/.exec(threadId);
+  const messageMatch = /^(-?\d+):\d+$/.exec(providerMessageId);
+  if (!threadMatch || !messageMatch) return true;
+  return threadMatch[1] === messageMatch[1];
+}
+
 export function telegramMarkdownAttachment(text: string): Attachment {
     const data = Buffer.from(text, "utf8");
     return {
@@ -234,9 +246,153 @@ export function telegramMarkdownAttachment(text: string): Attachment {
     };
   }
 
+const TELEGRAM_SERVICE_MESSAGE_FIELDS = [
+  "pinned_message",
+  "message_auto_delete_timer_changed",
+  "chat_background_set",
+  "forum_topic_created",
+  "forum_topic_edited",
+  "forum_topic_closed",
+  "forum_topic_reopened",
+  "general_forum_topic_hidden",
+  "general_forum_topic_unhidden",
+  "video_chat_started",
+  "video_chat_ended",
+  "video_chat_scheduled",
+  "video_chat_participants_invited",
+  "new_chat_members",
+  "left_chat_member",
+  "new_chat_title",
+  "new_chat_photo",
+  "delete_chat_photo",
+  "group_chat_created",
+  "supergroup_chat_created",
+  "channel_chat_created",
+] as const;
+
+export function isTelegramServiceMessageRaw(raw: unknown): boolean {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+  const record = raw as Record<string, unknown>;
+  if (
+    typeof record.text === "string" && record.text.trim().length > 0 ||
+    typeof record.caption === "string" && record.caption.trim().length > 0
+  ) {
+    return false;
+  }
+  return TELEGRAM_SERVICE_MESSAGE_FIELDS.some(
+    (field) => record[field] !== undefined,
+  );
+}
+
 export function telegramIgnoresInboundMessage(message: { id: string; raw: unknown }): boolean {
   return telegramZeroMessageId(message.id) ||
     (message.raw !== null && typeof message.raw === "object" &&
       (message.raw as { message_id?: unknown }).message_id === 0) ||
-    isTelegramEditedMessageRaw(message.raw) || isTelegramMigrationRaw(message.raw);
+    isTelegramEditedMessageRaw(message.raw) ||
+    isTelegramMigrationRaw(message.raw) ||
+    isTelegramServiceMessageRaw(message.raw);
+}
+
+type TelegramEntity = {
+  type?: unknown;
+  offset?: unknown;
+  length?: unknown;
+};
+
+function telegramMentionEntities(raw: unknown): string[] | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const record = raw as {
+    text?: unknown;
+    caption?: unknown;
+    entities?: unknown;
+    caption_entities?: unknown;
+  };
+  const pairs: Array<[string, TelegramEntity[]]> = [];
+  if (typeof record.text === "string" && Array.isArray(record.entities)) {
+    pairs.push([record.text, record.entities as TelegramEntity[]]);
+  }
+  if (typeof record.caption === "string" && Array.isArray(record.caption_entities)) {
+    pairs.push([record.caption, record.caption_entities as TelegramEntity[]]);
+  }
+  if (pairs.length === 0) return null;
+  const mentions: string[] = [];
+  for (const [text, entities] of pairs) {
+    for (const entity of entities) {
+      if (
+        entity?.type === "mention" &&
+        typeof entity.offset === "number" &&
+        typeof entity.length === "number" &&
+        entity.offset >= 0 &&
+        entity.length > 1
+      ) {
+        const slice = text.slice(entity.offset, entity.offset + entity.length);
+        if (slice.startsWith("@")) {
+          mentions.push(slice.slice(1).toLowerCase());
+        }
+      }
+    }
+  }
+  return mentions.length > 0 ? mentions : null;
+}
+
+function isTelegramReplyToThisBot(
+  raw: unknown,
+  botExternalId: string | null | undefined,
+  botUsername: string,
+): boolean {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+  const reply = (raw as { reply_to_message?: unknown }).reply_to_message;
+  if (!reply || typeof reply !== "object" || Array.isArray(reply)) return false;
+  const from = (reply as { from?: unknown }).from;
+  if (!from || typeof from !== "object" || Array.isArray(from)) return false;
+  const sender = from as { id?: unknown; is_bot?: unknown; username?: unknown };
+  if (sender.is_bot !== true) return false;
+  if (botExternalId && sender.id !== undefined && String(sender.id) === botExternalId) {
+    return true;
+  }
+  if (typeof sender.username === "string" && sender.username.replace(/^@/, "").toLowerCase() === botUsername) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Determines whether a Telegram group message explicitly `@mentions` this bot.
+ * Returns `true` when `@<botUsername>` (case-insensitive) is mentioned or the
+ * message replies directly to this bot, `false` when another `@username` is
+ * mentioned instead of this bot, and `null` when mention detection should defer
+ * to the adapter's existing trigger/isMention classification.
+ */
+export function telegramMessageMentionedBot(
+  endpoint: { botUsername?: string | null; botExternalId?: string | null },
+  trigger: string,
+  message: { text?: string; raw?: unknown },
+): boolean | null {
+  if (trigger === "direct_message") return null;
+  const cleanBot = endpoint.botUsername?.replace(/^@/, "").trim().toLowerCase();
+  if (!cleanBot) return null;
+  if (isTelegramReplyToThisBot(message.raw, endpoint.botExternalId, cleanBot)) {
+    return null;
+  }
+  const text = typeof message.text === "string" ? message.text : "";
+  const trimmedText = text.trim();
+  if (
+    isTelegramUnwrappedTaskMessage({
+      text,
+      raw: message.raw,
+      botUsername: endpoint.botUsername,
+    }) ||
+    (trimmedText.startsWith("/") &&
+      telegramCommandForThisBot(trimmedText, endpoint.botUsername) !== null)
+  ) {
+    return null;
+  }
+  const entityMentions = telegramMentionEntities(message.raw);
+  if (entityMentions) {
+    return entityMentions.includes(cleanBot);
+  }
+  if (!text) return null;
+  const matches = [...text.matchAll(/(?:^|[^a-zA-Z0-9_])@([a-zA-Z0-9_]+)(?=$|[^a-zA-Z0-9_])/g)]
+    .map((m) => m[1]!.toLowerCase());
+  return matches.includes(cleanBot) ? true : null;
 }

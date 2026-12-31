@@ -391,7 +391,7 @@ import { recoveryPostgresSupport as support } from "./helpers/recovery-postgres.
     await server.db.update(issues).set({ assigneeAgentId: agent.id, executionRunId: runId }).where(eq(issues.id, f.issueId));
     const c = await send({ ...f, agentId: agent.id, runId });
     expect(new Set([a!.conversationId, b!.conversationId, c!.conversationId]).size).toBe(3);
-    await expect(issueService(server.db).addComment(a!.conversationId, "Wrong agent", { agentId: agent.id, runId })).rejects.toThrow(/Only this conversation/);
+    await expect(issueService(server.db).addComment(a!.conversationId, "Wrong person", { agentId: agent.id, runId })).rejects.toThrow(/person who owns that chat/);
     await expect(issueService(server.db).addComment(b!.conversationId, "Bypass", { agentId: f.agentId, runId: f.runId })).rejects.toThrow(/earlier session/);
   });
 
@@ -402,7 +402,8 @@ import { recoveryPostgresSupport as support } from "./helpers/recovery-postgres.
     const [coordinator] = await server.db.insert(agents).values({ companyId: f.companyId, name: "Coordinator", status: "active", adapterType: "process" }).returning();
     const origin = await svc.create(f.companyId, { title: "Origin chat", assigneeAgentId: coordinator.id,
       conversationAgentId: coordinator.id, conversationUserId: f.responsibleUserId!, conversationState: "waiting", status: "in_review" });
-    await recordAcceptedChatHandoff(server.db, (await svc.getById(f.issueId))!, origin);
+    const handedOff = (await svc.getById(f.issueId))!;
+    await server.db.transaction(tx => recordAcceptedChatHandoff(tx, handedOff, origin));
     const [question] = await server.db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: own.id,
       kind: "request_confirmation", status: "pending", payload: { version: 1, prompt: "Proceed?" } }).returning();
     expect(await send(f)).toMatchObject({ conversationId: own.id });

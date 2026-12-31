@@ -1,3 +1,4 @@
+import { sql, type SQL } from "drizzle-orm";
 import { AI_PROVIDERS, AI_CONNECTION_CAPABILITIES, isAiConnectionCompatible, readProviderFailure, type AiConnectionBinding, type AiProvider } from "@paperclipai/shared";
 
 type AuthenticationFailure = {
@@ -52,6 +53,8 @@ function authenticationProvider(run: AuthenticationFailure): AiProvider | undefi
 }
 
 export function isAiAuthenticationRepairable(run: AuthenticationFailure, provider?: AiProvider): boolean {
+  const failure = readProviderFailure(record(run.resultJson)?.providerFailure);
+  if (failure?.provider === "sandbox") return false;
   const failedProvider = authenticationProvider(run);
   if (provider && failedProvider && provider !== failedProvider) return false;
   return Boolean(failedProvider) || isAiAuthenticationFailure(run.errorCode) || isAiConnectionConfigurationFailure(run);
@@ -68,6 +71,37 @@ export function isAiAuthenticationFailure(code: string | null | undefined): bool
 /** Only a persisted blocked classification confirms that an inline repair owns recovery. */
 export function isAiAuthenticationBlocked(run: (AuthenticationFailure & { livenessState?: string | null }) | null | undefined): boolean {
   return run?.livenessState === "blocked" && isAiAuthenticationRepairable(run);
+}
+
+export const PROVIDER_ACCESS_FAILURE_CATEGORIES = ["authentication", "permission"] as const;
+
+/** Whether a failed run requires an AI account sign-in or reconnect (excludes sandbox and permission denials). */
+export function isAiAuthenticationActionRequired(run: AuthenticationFailure | null | undefined): boolean {
+  if (!run) return false;
+  const failure = readProviderFailure(record(run.resultJson)?.providerFailure);
+  if (failure?.provider === "sandbox") return false;
+  return isAiAuthenticationRepairable(run) || failure?.category === "authentication";
+}
+
+/** Any provider authentication or permission refusal requires user action before retrying. */
+export function isProviderAccessActionRequired(run: AuthenticationFailure | null | undefined): boolean {
+  if (!run) return false;
+  const failure = readProviderFailure(record(run.resultJson)?.providerFailure);
+  if (failure && (PROVIDER_ACCESS_FAILURE_CATEGORIES as readonly string[]).includes(failure.category)) return true;
+  return isAiAuthenticationRepairable(run);
+}
+
+/** SQL twin for `result_json.providerFailure.category` access refusals in automatic-continuation queries. */
+export function providerAccessFailureSql(alias: string): SQL {
+  const categories = sql.join(PROVIDER_ACCESS_FAILURE_CATEGORIES.map(value => sql`${value}`), sql`, `);
+  return sql`coalesce(${sql.raw(`${alias}.result_json`)}#>>'{providerFailure,category}', '') in (${categories})`;
+}
+
+/** Suppress immediate release-time recovery for blocked or failed provider access runs. */
+export function isProviderAccessRecoverySuppressed(
+  run: (AuthenticationFailure & { livenessState?: string | null }) | null | undefined,
+): boolean {
+  return (run?.livenessState === "blocked" || run?.livenessState === "failed") && isProviderAccessActionRequired(run);
 }
 
 export function aiBindingForAuthRecovery(

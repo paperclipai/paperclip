@@ -1,0 +1,74 @@
+{
+  "schemaVersion": 1,
+  "slug": "ipstack",
+  "name": "ipstack",
+  "description": "Look up real-time IPv4 and IPv6 geolocation, region, timezone, ISP, and threat intelligence data via the ipstack REST API.",
+  "categories": [
+    "data",
+    "developer"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/ipstack.png"
+  },
+  "urlPatterns": [
+    "https://api.ipstack.com/*",
+    "https://dashboard.ipstack.com/*"
+  ],
+  "docsUrl": "https://ipstack.com/documentation",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "ipstack_bulk_lookup",
+      "ipstack_lookup_ip",
+      "ipstack_lookup_requester"
+    ]
+  },
+  "agentInstructions": {
+    "id": "ipstack-default-v1",
+    "version": 1,
+    "text": "When working with ipstack: use ipstack_lookup_ip for single IPv4 or IPv6 geolocation lookups, ipstack_lookup_requester to inspect the caller's public IP location, and ipstack_bulk_lookup for up to 50 IPs at once on Standard or higher plans; all tools are strictly read-only. Avoid redundant lookups to conserve monthly API quota and respect per-second rate limits. Send only IP addresses and optional ipstack query flags—never private user data, credentials, or internal secrets. If a call returns 403 or 429 (plan restriction or rate limit), report the error clearly instead of retrying in a tight loop."
+  },
+  "methods": [
+    {
+      "key": "api-key",
+      "label": "API Key",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect using your ipstack API Access Key from the ipstack dashboard.",
+      "defaults": {
+        "serverUrl": "https://api.ipstack.com"
+      },
+      "credentialFields": [
+        {
+          "key": "apiKey",
+          "label": "API Access Key",
+          "type": "password",
+          "required": true,
+          "secret": true,
+          "placeholder": "Paste your ipstack API Access Key",
+          "helperMd": "Copy your API Access Key from the ipstack Dashboard. Paperclip stores it in the vault and sends it over HTTPS."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "guidanceMd": "Create or copy your API Access Key from the [ipstack Dashboard](https://dashboard.ipstack.com/). Paperclip connects over HTTPS to `https://api.ipstack.com` for read-only IP geolocation lookups.",
+      "riskTier": "S1",
+      "consoleLinks": {
+        "docs": "https://ipstack.com/documentation",
+        "keys": "https://dashboard.ipstack.com/"
+      }
+    }
+  ]
+}

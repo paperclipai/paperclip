@@ -4,7 +4,7 @@ import { routinesApi } from "@/api/routines";
 import { responsibilitiesApi } from "@/api/responsibilities";
 import { EMPTY_ROUTINE_FORM_DRAFT } from "./RoutineEditDialog";
 import { PartialRoutineSaveError, buildRoutineResponsibilityChoices, routineFieldsChanged, routineFieldsPayload, syncRoutineResponsibility, syncRoutineSchedule } from "./routine-form";
-import { resolveRoutineAddress, routinePath } from "./routine-routes";
+import { resolveRoutineAddress, routineEditPath, routinePath } from "./routine-routes";
 import { routinePausedNotice, routineStatusDetail, webhookHealth, webhookStatusKey } from "./routine-summary";
 
 vi.mock("@/api/routines", () => ({ routinesApi: { createTrigger: vi.fn(), updateTrigger: vi.fn() } }));
@@ -17,8 +17,32 @@ describe("routine form saving", () => {
 
   it("only sends the fields the form edits", () => {
     const payload = routineFieldsPayload({ ...EMPTY_ROUTINE_FORM_DRAFT, title: "  Digest  ", env: {} });
-    expect(payload).toEqual({ title: "Digest", description: null, projectId: null, assigneeAgentId: null, variables: [], env: null });
+    expect(payload).toEqual({
+      title: "Digest",
+      description: null,
+      projectId: null,
+      assigneeAgentId: null,
+      assigneeAdapterOverrides: null,
+      variables: [],
+      env: null,
+    });
     expect(routineFieldsChanged({ ...EMPTY_ROUTINE_FORM_DRAFT, title: "A" }, { ...EMPTY_ROUTINE_FORM_DRAFT, title: "A", schedule: null })).toBe(false);
+  });
+
+  it("preserves assigneeAdapterOverrides when an agent is chosen and clears them when unassigned", () => {
+    const overrides = { adapterConfig: { model: "gpt-5.4", modelReasoningEffort: "high" } };
+    expect(routineFieldsPayload({
+      ...EMPTY_ROUTINE_FORM_DRAFT,
+      title: "Digest",
+      assigneeAgentId: "agent-1",
+      assigneeAdapterOverrides: overrides,
+    }).assigneeAdapterOverrides).toEqual(overrides);
+    expect(routineFieldsPayload({
+      ...EMPTY_ROUTINE_FORM_DRAFT,
+      title: "Digest",
+      assigneeAgentId: "",
+      assigneeAdapterOverrides: overrides,
+    }).assigneeAdapterOverrides).toBeNull();
   });
 
   it("creates, changes and removes the schedule the form opened with", async () => {
@@ -59,6 +83,8 @@ describe("routine form saving", () => {
 describe("routine addresses", () => {
   it("sends old section links to the page and keeps the two sub-views", () => {
     expect(routinePath("r")).toBe("/routines/r");
+    expect(routineEditPath("r")).toBe("/routines/r?edit=1");
+    expect(resolveRoutineAddress({ routineId: "r" }).redirectTo).toBeNull();
     for (const section of ["overview", "triggers", "variables", "secrets", "delivery", "runs"]) {
       expect(resolveRoutineAddress({ routineId: "r", section })).toEqual({ view: "routine", redirectTo: "/routines/r" });
     }

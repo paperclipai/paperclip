@@ -979,7 +979,9 @@ control report dependencies. An already-reviewed output lock is used unchanged. 
 review the correction with dependency changes. The existing lockfile-refresh bot runs
 `prepare-report-lock.mjs --refresh` and includes the correction and hashes in its
 lockfile PR. The same commit resyncs `source-sdk-public-inputs.json`, whose
-`lockSha256` is copied from the committed `report-lock.json` output hash. The lockfile bot merges that PR without checks or code-owner review
+`lockSha256` is copied from the committed `report-lock.json` output hash. That
+registry pins the SDK build inputs and the compiler, parser and Zod packages. The
+hashes of the shared and SDK sources come from the Git commit. The lockfile bot merges that PR without checks or code-owner review
 when every added package version is at least 3 days old on npm; otherwise the PR
 waits for a maintainer (see `doc/RELEASE-AUTOMATION-SETUP.md` §8.1). The bot
 merges only the commit the workflow generated. It refuses to bless an

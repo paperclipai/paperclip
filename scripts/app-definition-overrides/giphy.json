@@ -1,0 +1,88 @@
+{
+  "schemaVersion": 1,
+  "slug": "giphy",
+  "name": "GIPHY",
+  "description": "Search and browse trending GIFs, stickers, categories, and trending search terms in GIPHY.",
+  "categories": [
+    "content"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/giphy.png"
+  },
+  "urlPatterns": [
+    "https://api.giphy.com/*",
+    "https://giphy.com/*",
+    "https://developers.giphy.com/*"
+  ],
+  "docsUrl": "https://developers.giphy.com/docs/api/endpoint/",
+  "redirectConstraints": "https-or-loopback-http",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://developers.giphy.com/docs/api/endpoint/",
+    "read": [
+      "giphy_search_gifs",
+      "giphy_trending_gifs",
+      "giphy_get_gif",
+      "giphy_search_stickers",
+      "giphy_trending_stickers",
+      "giphy_trending_searches",
+      "giphy_list_categories"
+    ],
+    "write": [],
+    "destructive": [],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "agentInstructions": {
+    "id": "giphy-default-v1",
+    "version": 1,
+    "text": "When using GIPHY, pass small limit values (for example 3-10) and an appropriate rating filter (defaulting to g or pg for workplace contexts) to keep responses concise and stay within GIPHY API rate limits. Reuse returned media URLs directly rather than re-fetching the same query, and stop and report cleanly on HTTP 429 rate limits."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Use a GIPHY API key",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect to GIPHY's REST API v1 with an API key from the GIPHY Developer Dashboard.",
+      "defaults": {
+        "serverUrl": "https://api.giphy.com/v1"
+      },
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "GIPHY API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your GIPHY API key",
+          "secret": true,
+          "helperMd": "Create an API app in the GIPHY Developer Dashboard (https://developers.giphy.com/dashboard/) and copy its API key. Paperclip stores it in the vault and authenticates requests to https://api.giphy.com/v1."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "guidanceMd": "Copy your API key from the GIPHY Developer Dashboard (https://developers.giphy.com/dashboard/), then paste it here. Paperclip stores it in the vault and sends requests to https://api.giphy.com/v1.",
+      "warnings": [
+        "Free Beta GIPHY API keys are rate-limited (typically 100 calls/hour).",
+        "Discovered read actions start Allowed; switch any action to Ask first or Off on the Permissions screen, and newly added tools are quarantined until reviewed."
+      ],
+      "consoleLinks": {
+        "keys": "https://developers.giphy.com/dashboard/",
+        "docs": "https://developers.giphy.com/docs/api/endpoint/"
+      },
+      "riskTier": "S1",
+      "capabilityProfile": {
+        "key": "read",
+        "label": "Search and browse GIFs and stickers",
+        "description": "Search and list trending GIFs, stickers, categories, and trending search terms."
+      }
+    }
+  ]
+}

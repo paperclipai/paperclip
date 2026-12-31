@@ -6,6 +6,8 @@ import {
   LOW_TRUST_REVIEW_PRESET,
 } from "@paperclipai/shared";
 import { normalizeIssueExecutionPolicy } from "../services/issue-execution-policy.js";
+import { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES } from "../services/heartbeat/run-lifecycle.js";
+import { PERMANENT_FAILURE_CODES } from "../services/continuation-cause.js";
 import {
   isIssueWithinLowTrustBoundary,
   resolveCoreTrustPreset,
@@ -231,5 +233,10 @@ describe("resolveCoreTrustPreset", () => {
         trustBoundary: { rootIssueId },
       },
     });
+  });
+
+  it("classifies missing_low_trust_boundary_scope as a non-retryable preflight and permanent failure", () => {
+    expect(NON_RETRYABLE_PREFLIGHT_FAILURE_CODES.has("missing_low_trust_boundary_scope")).toBe(true);
+    expect((PERMANENT_FAILURE_CODES as readonly string[]).includes("missing_low_trust_boundary_scope")).toBe(true);
   });
 });

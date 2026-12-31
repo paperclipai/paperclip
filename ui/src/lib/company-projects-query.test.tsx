@@ -72,4 +72,51 @@ describe("companyProjectsQuery", () => {
     await vi.waitFor(() => expect(seen.sidebar).toEqual(["p-active", "p-archived"]));
     expect(mocks.list).toHaveBeenCalledTimes(2);
   });
+
+  it("sets an explicit 2-minute staleTime so route mounts past 30s do not refetch while invalidation still refreshes immediately", async () => {
+    expect(companyProjectsQuery("company-1").staleTime).toBe(2 * 60_000);
+    expect(companyProjectsQuery("company-1", { includeArchived: true }).staleTime).toBe(2 * 60_000);
+
+    vi.useFakeTimers();
+    try {
+      const timedClient = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 30_000 } } });
+      function ProjectsObserver() {
+        useQuery(companyProjectsQuery("company-1"));
+        return null;
+      }
+
+      act(() => {
+        root.render(
+          <QueryClientProvider client={timedClient}>
+            <ProjectsObserver />
+          </QueryClientProvider>,
+        );
+      });
+      await act(async () => { await Promise.resolve(); });
+      expect(mocks.list).toHaveBeenCalledTimes(1);
+
+      // Remount a new observer 45s later (past global 30s default, within 2m root staleTime).
+      act(() => root.unmount());
+      vi.advanceTimersByTime(45_000);
+      root = createRoot(container);
+      act(() => {
+        root.render(
+          <QueryClientProvider client={timedClient}>
+            <ProjectsObserver />
+          </QueryClientProvider>,
+        );
+      });
+      await act(async () => { await Promise.resolve(); });
+      expect(mocks.list).toHaveBeenCalledTimes(1);
+
+      // Explicit invalidation still refetches immediately.
+      await act(async () => {
+        await timedClient.invalidateQueries({ queryKey: queryKeys.projects.all("company-1") });
+      });
+      expect(mocks.list).toHaveBeenCalledTimes(2);
+      timedClient.clear();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

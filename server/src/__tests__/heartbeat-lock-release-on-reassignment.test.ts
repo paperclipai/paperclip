@@ -1,3 +1,4 @@
+import { captureRunSpans } from "./helpers/capture-run-spans.js";
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -321,6 +322,7 @@ describeEmbeddedPostgres("heartbeat lock release on cross-agent reassignment", (
   });
 
   it("cancels a queued holder's run on reassignment and emits agent.task_run for it", async () => {
+    const spans = captureRunSpans();
     const { companyId, coderAgentId, reviewerAgentId, issueId, holderRunId } =
       await seedCrossAgentScenario({ holderStatus: "queued" });
 
@@ -383,5 +385,9 @@ describeEmbeddedPostgres("heartbeat lock release on cross-agent reassignment", (
         }),
       );
     });
+    const roots = spans().filter(span => span.name === "Process task run");
+    expect(roots).toHaveLength(1);
+    expect(roots[0].attributes["paperclip.task.run.outcome"]).toBe("cancelled");
+    expect(spans().filter(span => span.spanContext().traceId === roots[0].spanContext().traceId)).toHaveLength(1);
   });
 });

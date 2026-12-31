@@ -159,6 +159,26 @@ export interface HostServices {
     ): Promise<string>;
   };
 
+  /** Provides `storageBackends.get` and `storageBackends.prepareSnapshotTarget`. */
+  storageBackends?: {
+    get(
+      params: { companyId: string },
+    ): Promise<WorkerToHostMethods["storageBackends.get"][1]>;
+    prepareSnapshotTarget(
+      params: {
+        companyId: string;
+        snapshotKey: string;
+        contentType?: string;
+        expiresInSeconds?: number;
+      },
+    ): Promise<WorkerToHostMethods["storageBackends.prepareSnapshotTarget"][1]>;
+  };
+
+  /** Provides `environmentTasks.reportStartupStage`. */
+  environmentTasks: {
+    reportStartupStage(params: WorkerToHostMethods["environmentTasks.reportStartupStage"][0]): Promise<void>;
+  };
+
   /** Provides `activity.log`. */
   activity: {
     log(params: {
@@ -421,8 +441,15 @@ const METHOD_CAPABILITY_MAP: Record<WorkerToHostMethodName, PluginCapability | n
   // Secrets
   "secrets.resolve": "secrets.read-ref",
 
+  // Company BYO storage backends
+  "storageBackends.get": "storage.backends.provide",
+  "storageBackends.prepareSnapshotTarget": "storage.backends.provide",
+
   // Activity
   "activity.log": "activity.log.write",
+
+  // Environment tasks
+  "environmentTasks.reportStartupStage": "environment.drivers.register",
 
   // Metrics
   "metrics.write": "metrics.write",
@@ -797,9 +824,26 @@ export function createHostClientHandlers(
       return services.secrets.resolve({ ...params, companyId }, context);
     }),
 
+    // Company BYO storage backends
+    "storageBackends.get": gated("storageBackends.get", async (params, context) => {
+      const companyId = resolveRequiredCompanyId("storageBackends.get", params, context);
+      if (!services.storageBackends) throw new Error("Company storage backends service is unavailable");
+      return services.storageBackends.get({ companyId });
+    }),
+    "storageBackends.prepareSnapshotTarget": gated("storageBackends.prepareSnapshotTarget", async (params, context) => {
+      const companyId = resolveRequiredCompanyId("storageBackends.prepareSnapshotTarget", params, context);
+      if (!services.storageBackends) throw new Error("Company storage backends service is unavailable");
+      return services.storageBackends.prepareSnapshotTarget({ ...params, companyId });
+    }),
+
     // Activity
     "activity.log": gated("activity.log", async (params) => {
       return services.activity.log(params);
+    }),
+
+    // Environment tasks
+    "environmentTasks.reportStartupStage": gated("environmentTasks.reportStartupStage", async (params) => {
+      return services.environmentTasks.reportStartupStage(params);
     }),
 
     // Metrics

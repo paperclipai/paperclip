@@ -14,7 +14,7 @@ import { resolveExternalTestDatabaseUrl } from "../../../lib/dedicated-test-data
 import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { DELIVERY_QUEUES } from "../../delivery-work-notifications.js";
 import { chatCredentialMutationLease } from "../../chat-credential-mutation-lease.js";
-import { createPaperclipCloudConnector, paperclipCloudConnectorConfigFromEnv } from "../../paperclip-cloud-connector.js";
+import { createSlackCloudTestBrokerConnector, installSlackCloudTestBrokerConnector } from "../../../__tests__/helpers/slack-cloud/broker-test-connector.js";
 import { chatChannelService } from "../../chat-channels.js";
 import { ChatRuntime } from "../../chat-runtime.js";
 import { heartbeatService } from "../../heartbeat.js";
@@ -105,6 +105,7 @@ it.skipIf(!appUrl || !cloudUrl || !cloudDist)("signed Slack enrollment and actua
     vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_SEAL_PRIVATE_KEY", sealing.privateKey.export({ format: "jwk" }).d!);
     vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_ENVIRONMENT", "test");
     vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_BASE_URL", base);
+    installSlackCloudTestBrokerConnector();
     await db.insert(companies).values({ id: companyId, name: "Slack", issuePrefix: `S${id.slice(0, 7)}` });
     await db.insert(authUsers).values({ id: actorId, name: "Slack owner", email: `${id}@owner.example.test`, emailVerified: true, createdAt: now, updatedAt: now });
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: actorId, status: "active", membershipRole: "operator" });
@@ -133,7 +134,7 @@ it.skipIf(!appUrl || !cloudUrl || !cloudDist)("signed Slack enrollment and actua
     const request = { rawBody, timestamp, signature: `v0=${createHmac("sha256", signingSecret).update(`v0:${timestamp}:`).update(rawBody).digest("hex")}` };
     const current = await broker.slackEvents.current(instanceId, publicId);
     await expect(broker.slackEvents.receive(current, request)).rejects.toThrow("SLACK_DURABLE_WAKE_UNAVAILABLE");
-    const connector = createPaperclipCloudConnector({ config: paperclipCloudConnectorConfigFromEnv()! });
+    const connector = createSlackCloudTestBrokerConnector();
     expect(await connector.leaseEvents({ subject: actorId, companyId, eventWakeVersion: 1 })).toBeNull();
     expect(await broker.slackEvents.receive(current, request)).toEqual({ status: 200, duplicate: false });
     await vi.waitFor(() => expect(wake).toHaveBeenCalledOnce());
@@ -372,6 +373,7 @@ it.skipIf(!appUrl || !cloudUrl || !cloudDist)("signed Slack enrollment and actua
     await normalService.shutdown(); normalService = undefined;
     brokerUnavailable = false;
     vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_BASE_URL", base);
+    installSlackCloudTestBrokerConnector();
     normalService = chatChannelService(db, { heartbeat: normalHeartbeat, fetch: receiptFetch, publicBaseUrl: "https://tenant.example",
       scheduleDeferredWork: work => { deferred.push(work); } });
     const reconstructedOwner = githubConnectionEventService(db, { connector });
@@ -400,6 +402,7 @@ it.skipIf(!appUrl || !cloudUrl || !cloudDist)("signed Slack enrollment and actua
       await db.transaction(tx => stageSlackCloudEnrollmentIntent(tx as unknown as typeof db, pendingId, actorId));
     }
     vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_BASE_URL", base);
+    installSlackCloudTestBrokerConnector();
     await reconstructedOwner.pollOnce({ forDelivery: true });
     const remaining = await db.select().from(chatEndpoints).where(and(eq(chatEndpoints.companyId, companyId),
       sql`${chatEndpoints.setup}->'slackCloudIntent' is not null`));

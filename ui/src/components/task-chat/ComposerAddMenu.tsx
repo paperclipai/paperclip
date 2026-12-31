@@ -27,12 +27,17 @@ interface ComposerAddMenuProps {
   mobile?: boolean;
   triggerTestId?: string;
   menuTestId?: string;
+  onOpenChange?: (open: boolean) => void;
 }
 
 export function ComposerAddMenu({
-  mode, onModeChange, onAttachFile, attachDisabled, onGoal, privacy, disabled, mobile: mobileProp, triggerTestId, menuTestId,
+  mode, onModeChange, onAttachFile, attachDisabled, onGoal, privacy, disabled, mobile: mobileProp, triggerTestId, menuTestId, onOpenChange,
 }: ComposerAddMenuProps) {
   const [open, setOpen] = useState(false);
+  const handleOpenChange = (next: boolean) => {
+    setOpen(next);
+    onOpenChange?.(next);
+  };
   const mobileViewportStyle = useMobileEntityPickerViewportStyle();
   const goalFocusRef = useRef(false);
   const [narrow, setNarrow] = useState(() => typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia(MOBILE_SHELL_QUERY).matches);
@@ -64,7 +69,7 @@ export function ComposerAddMenu({
     <span className="flex min-w-0 flex-1 items-baseline gap-2"><span>{action.label}</span>{action.detail ? <span className="truncate text-xs text-muted-foreground">{action.detail}</span> : null}</span>
     {action.selected ? <Check className="size-4 shrink-0 text-muted-foreground" aria-hidden /> : null}
   </>;
-  if (mobile) return <Dialog open={open} onOpenChange={setOpen}>
+  if (mobile) return <Dialog open={open} onOpenChange={handleOpenChange}>
     <DialogTrigger asChild>{trigger}</DialogTrigger>
     <DialogContent aria-describedby={undefined} showCloseButton={false} data-testid={menuTestId} style={mobileViewportStyle}
       onCloseAutoFocus={(event) => { if (goalFocusRef.current) { event.preventDefault(); goalFocusRef.current = false; } }}
@@ -74,13 +79,13 @@ export function ComposerAddMenu({
         <DialogClose asChild><button type="button" aria-label="Close Add menu" className="grid size-11 place-items-center rounded-md text-muted-foreground hover:bg-accent"><X className="size-4" /></button></DialogClose>
       </div>
       <div className="min-h-0 overflow-y-auto overscroll-contain p-2 pt-0">{actions.map((action) => <button key={action.id} type="button" disabled={action.disabled} data-testid={action.id}
-        onClick={() => { goalFocusRef.current = action.id === "composer-add-goal"; action.select(); setOpen(false); }}
+        onClick={() => { goalFocusRef.current = action.id === "composer-add-goal"; action.select(); handleOpenChange(false); }}
         className="flex min-h-11 w-full items-center gap-3 rounded-md px-2 text-left text-sm hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50">
         {content(action)}
       </button>)}</div>
     </DialogContent>
   </Dialog>;
-  return <DropdownMenu>
+  return <DropdownMenu open={open} onOpenChange={handleOpenChange}>
     <DropdownMenuTrigger asChild>{trigger}</DropdownMenuTrigger>
     <DropdownMenuContent side="top" align="start" sideOffset={8} data-testid={menuTestId}
       className="w-(--sz-300px) rounded-xl p-1.5 shadow-sm">

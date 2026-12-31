@@ -5,7 +5,9 @@ describe("verified API billing", () => {
   it.each([
     ["openrouter", "OPENROUTER_API_KEY"], ["openai", "OPENAI_API_KEY"],
     ["anthropic", "ANTHROPIC_API_KEY"], ["deepseek", "DEEPSEEK_API_KEY"],
-  ])("classifies %s with its matching credential", (provider, key) => {
+    ["google", "GOOGLE_GENERATIVE_AI_API_KEY"], ["google", "GEMINI_API_KEY"],
+    ["xai", "XAI_API_KEY"], ["groq", "GROQ_API_KEY"], ["opencode", "OPENCODE_API_KEY"],
+  ])("classifies %s with its matching credential (%s)", (provider, key) => {
     expect(apiKeyBillingType(provider, { [key]: "fixture-key" })).toBe("metered_api");
   });
   it("recognizes Codex's key alias only for the Codex runtime", () => {
@@ -14,7 +16,7 @@ describe("verified API billing", () => {
     expect(apiKeyBillingType("openai", env)).toBe("unknown");
     expect(apiKeyBillingType("openrouter", env, "codex")).toBe("unknown");
   });
-  it.each(["openrouter", "openai", "constructor", "toString", null, "unsupported"]) ("does not infer billing for %s", provider => {
+  it.each(["openrouter", "openai", "google", "constructor", "toString", null, "unsupported"]) ("does not infer billing for %s", provider => {
     expect(apiKeyBillingType(provider, { ANTHROPIC_API_KEY: "unrelated-key", OPENAI_API_KEY: "  " })).toBe("unknown");
   });
 });

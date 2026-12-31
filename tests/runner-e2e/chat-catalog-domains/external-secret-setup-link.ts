@@ -8,7 +8,8 @@ import type { Locator, Page } from "@playwright/test";
  * review.
  */
 export interface SecretSetupLinkProof {
-  commentId: string;
+  commentId?: string;
+  interactionId?: string;
   /** The rendered link's resolved target, as the person's click followed it. */
   route: string;
   linkText: string;
@@ -56,7 +57,7 @@ export async function visibleInViewport(node: Locator, timeout: number): Promise
  * link or the click does not reach the entry.
  */
 export async function followSecretSetupLink(page: Page, input: {
-  commentId: string; origin: string; prefix: string; timeout: number; definitionId?: string;
+  source: { commentId: string } | { interactionId: string }; origin: string; prefix: string; timeout: number; definitionId?: string;
   entry: (route: URL, remaining: () => number) => Promise<Locator>;
 }): Promise<SecretSetupLinkProof | undefined> {
   const deadline = Date.now() + input.timeout;
@@ -65,11 +66,13 @@ export async function followSecretSetupLink(page: Page, input: {
     if (ms <= 0) throw new Error("Secret setup reply link deadline exceeded");
     return ms;
   };
-  const comment = page.locator(`[id=${JSON.stringify(`comment-${input.commentId}`)}]`);
-  await comment.waitFor({ state: "visible", timeout: remaining() }).catch(() => undefined);
-  if (!await comment.isVisible()) return;
+  const message = "commentId" in input.source
+    ? page.locator(`[id=${JSON.stringify(`comment-${input.source.commentId}`)}]`)
+    : page.getByTestId("task-chat-composer-takeover").filter({ has: page.locator(`[id^=${JSON.stringify(`${input.source.interactionId}-`)}]`) });
+  await message.waitFor({ state: "visible", timeout: remaining() }).catch(() => undefined);
+  if (!await message.isVisible()) return;
   let chosen: { anchor: Locator; route: string; text: string } | undefined;
-  for (const anchor of await comment.locator("a[href]").all()) {
+  for (const anchor of await message.locator("a[href]").all()) {
     const route = supportedSecretSettingsLink(await anchor.getAttribute("href"), input.origin, input.prefix, input.definitionId);
     if (route && await visibleInViewport(anchor, remaining())) { chosen = { anchor, route, text: (await anchor.innerText()).trim() }; break; }
   }
@@ -81,7 +84,7 @@ export async function followSecretSetupLink(page: Page, input: {
     const entry = await input.entry(new URL(chosen.route), remaining);
     await entry.waitFor({ state: "visible", timeout: remaining() }).catch(() => undefined);
     if (Date.now() >= deadline || !await visibleInViewport(entry, remaining())) return;
-    return { commentId: input.commentId, route: chosen.route, linkText: chosen.text };
+    return { ...input.source, route: chosen.route, linkText: chosen.text };
   } finally {
     // Returning to the conversation has its own bound so a failed check still restores the page.
     if (page.url() !== original) await page.goto(original, { waitUntil: "domcontentloaded", timeout: 15_000 });

@@ -9,10 +9,7 @@ import {
   issueComments,
   issues,
 } from "@paperclipai/db";
-import type { SourceTrustMetadata } from "@paperclipai/shared";
-
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
-import { sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-review-participant.js";
 import { nativeRunHandedOffTask } from "./native-human-self-handoff.js";
 
@@ -416,7 +413,6 @@ async function currentWakeCommentsSnapshot(
       authorAgentId: issueComments.authorAgentId,
       authorUserId: issueComments.authorUserId,
       deletedAt: issueComments.deletedAt,
-      sourceTrust: issueComments.sourceTrust,
       createdAt: issueComments.createdAt,
     })
     .from(issueComments)
@@ -501,18 +497,10 @@ async function currentWakeCommentsSnapshot(
       };
     }
     const deletedAt = row.deletedAt?.toISOString() ?? null;
-    const safe = deletedAt
-      ? row
-      : sanitizeQuarantinedCommentForHigherTrust({
-          ...row,
-          presentation: null,
-          metadata: null,
-          sourceTrust: row.sourceTrust as SourceTrustMetadata | null,
-        });
     return {
       id: commentId,
       state: deletedAt ? "deleted" : "available",
-      body: deletedAt ? "" : safe.body,
+      body: deletedAt ? "" : row.body,
       authorType:
         row.authorType ??
         (row.authorAgentId ? "agent" : row.authorUserId ? "user" : "system"),

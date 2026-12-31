@@ -8,6 +8,7 @@ import { forbidden } from "../errors.js";
 import { accessService } from "../services/access.js";
 import { companySkillPolicyService } from "../services/company-skill-policy.js";
 import { mcpSkillsService, toCompanyMcpSkill } from "../services/mcp-skills.js";
+import { emitSkillSourceAction, emitSkillUsed } from "../services/skill-telemetry.js";
 import { ToolGatewayHttpError, type ToolGatewayService } from "../services/tool-gateway.js";
 
 const uuidSchema = z.string().uuid();
@@ -93,6 +94,7 @@ export function mcpSkillsRoutes(db: Db, toolGateway: McpSkillsGateway) {
     const existing = await skills.get(companyId, req.params.skillId as string);
     await assertCanReview(req, companyId, existing.connectionId, existing.id);
     const updated = await skills.approve(companyId, existing.id, req.body, boardUserId(req));
+    emitSkillSourceAction({ companyId, actor: { actorType: "user" }, action: "mcp_approved" });
     res.json({ skill: toCompanyMcpSkill(updated, "", false) });
   });
 
@@ -105,6 +107,7 @@ export function mcpSkillsRoutes(db: Db, toolGateway: McpSkillsGateway) {
     const existing = await skills.get(companyId, req.params.skillId as string);
     await assertCanReview(req, companyId, existing.connectionId, existing.id);
     const updated = await skills.decline(companyId, existing.id, boardUserId(req));
+    emitSkillSourceAction({ companyId, actor: { actorType: "user" }, action: "mcp_declined" });
     res.json({ skill: toCompanyMcpSkill(updated, "", false) });
   });
 
@@ -128,6 +131,11 @@ export function mcpSkillsRoutes(db: Db, toolGateway: McpSkillsGateway) {
       const bytes = await toolGateway.readConnectionSkillFile({
         companyId: req.actor.companyId, agentId: req.actor.agentId, runId: req.actor.runId,
         skillId: req.params.skillId as string, path: query.data.path,
+      });
+      emitSkillUsed({
+        companyId: req.actor.companyId,
+        action: "read_mcp",
+        sourceTypeOverride: "mcp",
       });
       res.setHeader("Cache-Control", "no-store");
       res.setHeader("X-Content-Type-Options", "nosniff");

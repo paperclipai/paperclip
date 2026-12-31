@@ -53,6 +53,10 @@ import {
   incomingWakeWorkQuery,
 } from "../services/idle-incoming-wake.js";
 import { registerConnectionEventWake } from "../services/connection-event-wake.js";
+import { photonCoverageFingerprint } from "../services/chat-channels/imessage-photon/idle-coverage.js";
+import { slackConfiguredBindingsFingerprint } from "../services/chat-channels/slack/configured-coverage.js";
+import { invalidatePluginBrokerIdentityCache } from "../services/webhook-broker-identity.js";
+import { setupSlackAndPhotonBrokerFixture } from "./helpers/idle-incoming-wake-broker-fixtures.js";
 import { idleApiActivity } from "../services/idle-api-activity.js";
 import { startTaskDrain, stopTaskDrain } from "../services/task-admission.js";
 import {
@@ -694,6 +698,170 @@ function verified(incomingWake = capability): VerifiedIdleCapabilities {
           .where(eq(toolConnections.id, connectionId));
         expect((await read(verified())).backgroundWork).toBe("present");
       } finally {
+        stop();
+      }
+    });
+
+    it("resolves webhook broker identity per channel when a Slack-only broker is ordered before a Photon broker", async () => {
+      const f = await seed();
+      const stop = registerConnectionEventWake(db, () => {});
+      const fixture = await setupSlackAndPhotonBrokerFixture(db, {
+        companyId: f.companyId,
+        agentId: f.agentId,
+        userId: f.userId,
+      });
+      try {
+        const readWithPlugins = (incomingWake: VerifiedIdleCapabilities) =>
+          readIdleSleepSafety(
+            db,
+            hold,
+            () => now,
+            ownerId,
+            async () => "none",
+            async () => ({ backgroundWork: "none", pluginIds: fixture.pluginIds }),
+            undefined,
+            false,
+            false,
+            { incomingWake },
+          );
+
+        const photonCap: IdleIncomingWakeCapability = {
+          ...capability,
+          routes: ["photon-broker-events-v1", "tenant-api-http-v2"],
+          photonBroker: {
+            version: 1,
+            instanceId: "photon-instance",
+            generation: capability.generation,
+            count: 1,
+            bindingsFingerprint: photonCoverageFingerprint([
+              { binding: fixture.binding, handoffId: fixture.handoffId, subject: f.userId, deliveredThrough: 1 },
+            ]),
+          },
+        };
+        expect((await readWithPlugins(verified(photonCap))).backgroundWork).toBe("none");
+
+        // Also proves simultaneous Slack + Photon routes resolve each channel's own broker identity independently.
+        const bothCap: IdleIncomingWakeCapability = {
+          ...photonCap,
+          routes: ["photon-broker-events-v1", "slack-broker-events-v1", "tenant-api-http-v2"],
+          slackBroker: {
+            version: 1,
+            instanceId: "slack-only-instance",
+            generation: capability.generation,
+            bindingsFingerprint: slackConfiguredBindingsFingerprint([]),
+            entries: [],
+          },
+        };
+        expect((await readWithPlugins(verified(bothCap))).backgroundWork).toBe("none");
+
+        // Mismatched Photon instanceId (pointing at the Slack-only broker) still fails closed.
+        const wrongPhotonCap: IdleIncomingWakeCapability = {
+          ...photonCap,
+          photonBroker: {
+            ...photonCap.photonBroker!,
+            instanceId: "slack-only-instance",
+          },
+        };
+        expect((await readWithPlugins(verified(wrongPhotonCap))).backgroundWork).toBe("unknown");
+      } finally {
+        await fixture.cleanup();
+        stop();
+      }
+    });
+
+    it("reuses hold-scoped webhook broker identity across >60s sleep checks while plugin workers remain held", async () => {
+      const f = await seed();
+      const stop = registerConnectionEventWake(db, () => {});
+      let held = false;
+      let currentNow = now;
+      const fixture = await setupSlackAndPhotonBrokerFixture(db, {
+        companyId: f.companyId,
+        agentId: f.agentId,
+        userId: f.userId,
+        isHeld: () => held,
+      });
+      // Clear any host webhook broker identity env vars leaked by earlier tests (plugin-only deployment).
+      const hostEnvKeys = [
+        "PAPERCLIP_WEBHOOK_BROKER_INSTANCE_ID",
+        "PAPERCLIP_WEBHOOK_BROKER_ENVIRONMENT",
+        "PAPERCLIP_CLOUD_CONNECTOR_INSTANCE_ID",
+        "PAPERCLIP_CLOUD_CONNECTOR_ENVIRONMENT",
+      ] as const;
+      const savedHostEnv = new Map(hostEnvKeys.map((key) => [key, process.env[key]]));
+      for (const key of hostEnvKeys) delete process.env[key];
+      const holdOwner = randomUUID();
+      const holdStartedAt = new Date(now - 1_000);
+      const holdExpiresAt = new Date(now + 300_000);
+      const activeHold = () => ({
+        ownerId: holdOwner,
+        draining: true,
+        startedAt: holdStartedAt,
+        expiresAt: holdExpiresAt,
+        activeRuns: 0,
+        pendingWakes: 0,
+      });
+      const photonCap: IdleIncomingWakeCapability = {
+        ...capability,
+        ownerId: holdOwner,
+        routes: ["photon-broker-events-v1", "tenant-api-http-v2"],
+        photonBroker: {
+          version: 1,
+          instanceId: "photon-instance",
+          generation: capability.generation,
+          count: 1,
+          bindingsFingerprint: photonCoverageFingerprint([
+            { binding: fixture.binding, handoffId: fixture.handoffId, subject: f.userId, deliveredThrough: 1 },
+          ]),
+        },
+      };
+      const checkSleep = () =>
+        readIdleSleepSafety(
+          db,
+          activeHold,
+          () => currentNow,
+          holdOwner,
+          async () => "none",
+          async () => {
+            held = true;
+            return { backgroundWork: "none", pluginIds: fixture.pluginIds };
+          },
+          undefined,
+          false,
+          false,
+          { incomingWake: verified(photonCap) },
+        );
+      try {
+        // 1. First sleep check sees unrelated durable work ("present"), while capturing
+        //    the verified Photon identity and placing plugin workers into the idle hold.
+        const [blocker] = await db.insert(issues).values({
+          companyId: f.companyId,
+          title: "Pending work during first sleep check",
+          status: "todo",
+        }).returning({ id: issues.id });
+        expect((await checkSleep()).backgroundWork).toBe("present");
+        expect(held).toBe(true);
+        expect(fixture.getIdentityRpcCount()).toBe(1);
+        expect(fixture.getRpcCallsWhileHeld()).toBe(0);
+
+        // 2. Clear the durable blocker and advance >60s (past the 60s identity cache TTL)
+        //    while the plugin worker is STILL held under the same drain hold.
+        await db.update(issues).set({ status: "done" }).where(eq(issues.id, blocker!.id));
+        currentNow = now + 65_000;
+        expect((await checkSleep()).backgroundWork).toBe("none");
+        expect(fixture.getIdentityRpcCount()).toBe(1);
+        expect(fixture.getRpcCallsWhileHeld()).toBe(0);
+
+        // 3. Invalidating the broker identity cache bumps the cache epoch, forcing a
+        //    fresh probe that fails closed while the worker is still held.
+        invalidatePluginBrokerIdentityCache(fixture.workerManager);
+        expect((await checkSleep()).backgroundWork).toBe("unknown");
+        expect(fixture.getRpcCallsWhileHeld()).toBe(1);
+      } finally {
+        for (const [key, value] of savedHostEnv) {
+          if (value === undefined) delete process.env[key];
+          else process.env[key] = value;
+        }
+        await fixture.cleanup();
         stop();
       }
     });

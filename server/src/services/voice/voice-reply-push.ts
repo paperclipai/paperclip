@@ -8,7 +8,6 @@ import { readVoiceReplyState } from "./voice-reply-state.js";
 export { splitSpekoReplyText } from "./voice-reply-policy.js";
 import { and, asc, eq, gt, inArray, isNull } from "drizzle-orm";
 import { chatActions, chatEndpoints, chatVoiceReplies, chatVoiceSessions, type Db } from "@paperclipai/db";
-import { instanceSettingsService } from "../instance-settings.js";
 import { HttpError } from "../../errors.js";
 import { createSpekoProvider, SpekoProviderError } from "./speko-provider.js";
 import type { voiceSessionStore } from "./voice-session-store.js";
@@ -28,7 +27,6 @@ export async function pushVoiceReplies(db: Db, options: {
   sessionId?: string;
   recoverDispatches?: boolean;
 }) {
-  if (!(await instanceSettingsService(db).getExperimental()).enableChatConnectors) return;
   if (options.recoverDispatches !== false) await recoverVoiceReplyDispatches(db, options);
   const sessions = await db.select({id: chatVoiceSessions.id, companyId: chatVoiceSessions.companyId}).from(chatVoiceSessions)
     .where(and(options.sessionId ? eq(chatVoiceSessions.id, options.sessionId) : undefined, inArray(chatVoiceSessions.mode, ["inbound_phone", "outbound_phone"]), inArray(chatVoiceSessions.state, ["connecting", "active"]), gt(chatVoiceSessions.expiresAt, new Date()),

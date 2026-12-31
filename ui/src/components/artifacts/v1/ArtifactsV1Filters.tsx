@@ -10,12 +10,15 @@ export type ArtifactsV1View = "tasks" | Exclude<ArtifactKindFilter, never>;
 
 export const ARTIFACTS_V1_VIEWS: TabBarItem<ArtifactsV1View>[] = [
   { value: "tasks", label: "Tasks" },
-  { value: "all", label: "All files" },
+  { value: "all", label: "Everything" },
+  { value: "pull_request", label: "Pull requests" },
+  { value: "preview", label: "Previews" },
   { value: "image", label: "Images" },
   { value: "video", label: "Videos" },
   { value: "document", label: "Documents" },
   { value: "text", label: "Text" },
   { value: "file", label: "Files" },
+  { value: "upload", label: "Uploads" },
 ];
 
 /** Any grouping reads as the Tasks view; flat views are named by their kind. */

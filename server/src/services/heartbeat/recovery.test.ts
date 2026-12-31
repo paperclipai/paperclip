@@ -1,6 +1,9 @@
 import { retireInheritedRemoteRunnerIdentity } from "../native-runtime/native-inherited-runner-retry.js";
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { hostname, tmpdir } from "node:os";
+import { resolve } from "node:path";
 import { once } from "node:events";
 import { connect, createServer, type AddressInfo, type Socket } from "node:net";
 import type { Db } from "@paperclipai/db";
@@ -24,13 +27,14 @@ import { currentControllerProcessStamp, currentProcessSpaceHash, currentProcessS
 import { createOwnershipReportState, runOwnershipReconciliationPass } from "../recovery/ownership-invariant-report.js";
 import { OWNABLE_KINDS } from "../recovery/ownership-registry.js";
 import { logger } from "../../middleware/logger.js";
-import { listExpiredNativeRunnerAuthorities } from "../native-runtime/native-runner-checkpoint.js";
+import { insertMigratedNativeRunnerCheckpoint, listExpiredNativeRunnerAuthorities } from "../native-runtime/native-runner-checkpoint.js";
+import { DurablePrpControlPlane, type DurablePrpCheckpoint } from "../../vendor/paperclip-runner/index.js";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../delivery-work-notifications.js";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
 import { hasRemoteTerminationReceipt, remoteTerminationReceipt } from "../remote-execution-termination.js";
 import { persistHeartbeatRunProcessMetadata } from "./run-lifecycle.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
-import { hasNativeLocalProcessStop, PROCESS_START_REQUESTED, releaseSettledNativeRunProcess } from "../native-local-process-stop.js";
+import { hasNativeLocalProcessStop, PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, releaseSettledNativeRunProcess } from "../native-local-process-stop.js";
 import { legacyControllerBootId } from "../legacy-controller-lease.js";
 import { runBoundedShutdownStep } from "../../shutdown.js";
 import { registerRunStartHandover } from "../run-start-handover.js";
@@ -39,6 +43,7 @@ type Run = typeof heartbeatRuns.$inferSelect;
 
 const native = vi.hoisted(() => ({
   closeIdle: vi.fn(async () => ({ closed: 0, failed: 0 })),
+  parkIdle: vi.fn(async () => ({ closed: 0, failed: 0 })),
   detach: vi.fn(async () => 0),
   finalizations: vi.fn(async (_db: Db, _ids?: string[], _options?: unknown) => undefined),
   cleanups: vi.fn<() => Promise<void>>(async () => undefined),
@@ -57,6 +62,7 @@ vi.mock("../hot-restart.js", async (importOriginal) => ({
 vi.mock("../native-runtime/index.js", async (importOriginal) => ({
   ...await importOriginal<typeof import("../native-runtime/index.js")>(),
   closeIdleWarmNativeSessionsForRestart: native.closeIdle,
+  parkIdleWarmNativeSessionsForShutdown: native.parkIdle,
   detachNativeSessionsForRestart: native.detach,
   reconcileNativeFinalizations: native.finalizations,
   claimNativeRestartRecoveries: native.claims,
@@ -568,7 +574,49 @@ describePostgres("heartbeat recovery module ownership", () => {
   // provider pack, before it ever asked for a runner of its own. Its workspace
   // reference is saved and its own sandbox lease is still active.
   type InheritedCase = "staging" | "own_turn" | "own_launch" | "own_checkpoint" | "no_predecessor"
-    | "pending_side_effect" | "legacy_detail";
+    | "pending_side_effect" | "legacy_detail"
+    | "launch_never_authenticated" | "launch_rotated_attach_unauthenticated" | "launch_rotated_empty_unauthenticated"
+    | "launch_authenticated" | "launch_identity_recorded";
+
+  // The controller checkpoint of a runner this run asked for: run.prepare and
+  // session.open (or a rotated continuation run.attach / empty overlap) queued
+  // and a bootstrap ticket issued, all still unsent. An authenticated runner
+  // would have opened a connection.
+  async function saveLaunchedRunnerCheckpoint(runId: string, condition: InheritedCase) {
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "c".repeat(64));
+    const runnerInstanceId = randomUUID();
+    const [run] = await db.update(heartbeatRuns).set({ runnerInstanceId }).where(eq(heartbeatRuns.id, runId)).returning();
+    const root = mkdtempSync(resolve(tmpdir(), "inherited-runner-launch-"));
+    const core = new DurablePrpControlPlane({ stateDirectory: root, expectedRunnerVersion: "0.3.0",
+      expectedRunnerDigest: `sha256:${"a".repeat(64)}`, identity: { runnerInstanceId, environmentLeaseId: randomUUID(),
+        runId, normalizedSessionId: run.nativeSessionId!, turnId: `turn-${runId}`, itemId: `item-${runId}` } });
+    let checkpoint!: DurablePrpCheckpoint;
+    core.setCheckpointPersistence(async value => { checkpoint = value; });
+    try {
+      const template = { provider: { provider: "opencode", command: "fixture" }, authorizedTools: {} };
+      if (condition === "launch_rotated_attach_unauthenticated") {
+        core.persistRunAttachTemplate(template);
+        core.queueCommand("run.attach", template);
+        core.issueBootstrapTicket(60_000);
+      } else if (condition === "launch_rotated_empty_unauthenticated") {
+        core.issueBootstrapTicket(60_000);
+      } else {
+        core.persistRunAttachTemplate(template);
+        core.queueCommand("run.prepare", template);
+        core.queueCommand("session.open", { reuse: "same_session" });
+        core.issueBootstrapTicket(60_000);
+      }
+      await core.flushCheckpoint();
+    } finally { await core.stop(); rmSync(root, { recursive: true, force: true }); }
+    const records = new Map(checkpoint.records);
+    if (condition === "launch_authenticated") {
+      const header = JSON.parse(records.get("header")!);
+      header.state.connectionCount = 1;
+      records.set("header", JSON.stringify(header));
+    }
+    await db.transaction(tx => insertMigratedNativeRunnerCheckpoint(tx,
+      { companyId: run.companyId, issueId: run.nativeIssueId!, runId }, { ...checkpoint, records }));
+  }
   async function inheritedRunnerRetry(pid: number, condition: InheritedCase) {
     const f = await remoteRetryFixture(pid, "remote_workspace");
     const run = await f.current();
@@ -596,22 +644,44 @@ describePostgres("heartbeat recovery module ownership", () => {
       processStartedAt: run.processStartedAt });
     if (condition === "own_turn") await appendHeartbeatRunEvent(db, { companyId: f.run.companyId, runId: f.run.id,
       agentId: f.run.agentId, eventType: "turn.started", stream: "system", level: "info", message: "turn.started" });
-    if (condition === "own_launch") await appendHeartbeatRunEvent(db, { companyId: f.run.companyId, runId: f.run.id,
-      agentId: f.run.agentId, eventType: PROCESS_START_REQUESTED, stream: "system", level: "info" });
+    if (condition === "own_launch" || condition.startsWith("launch_")) await appendHeartbeatRunEvent(db, {
+      companyId: f.run.companyId, runId: f.run.id, agentId: f.run.agentId, eventType: PROCESS_START_REQUESTED,
+      stream: "system", level: "info" });
+    if (condition.startsWith("launch_")) await saveLaunchedRunnerCheckpoint(f.run.id, condition);
+    if (condition === "launch_identity_recorded") await appendHeartbeatRunEvent(db, { companyId: f.run.companyId,
+      runId: f.run.id, agentId: f.run.agentId, eventType: PROCESS_IDENTITY_RECORDED, stream: "system", level: "info" });
     return { ...f, predecessorId, async cleanupAll() {
-      try { await f.cleanup(); } finally { await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, predecessorId)); }
+      try { await f.cleanup(); } finally {
+        await db.delete(nativeRunnerCheckpoints).where(eq(nativeRunnerCheckpoints.runId, f.run.id));
+        await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, predecessorId));
+        vi.unstubAllEnvs();
+      }
     } };
   }
 
-  it("resumes a continuation that never launched its own runner in its retained sandbox, without reattaching", async () => {
+  // launch_never_authenticated is the staging shape where the runner was
+  // requested on a replacement sandbox, but staging it failed and no runner
+  // process ever connected; reattaching found no runner state.
+  it.each([
+    "staging",
+    "launch_never_authenticated",
+    "launch_rotated_attach_unauthenticated",
+    "launch_rotated_empty_unauthenticated",
+  ] as const)(
+    "resumes a continuation that never ran its own runner in its retained sandbox, without reattaching: %s", async condition => {
     const child = await ownedProcess();
-    const f = await inheritedRunnerRetry(child.pid, "staging");
+    const f = await inheritedRunnerRetry(child.pid, condition);
     try {
       native.claims.mockClear();
       await createHeartbeatRecovery(db, f.deps).resumeRetryableNativeProcessSessions({ runId: f.run.id });
       await Promise.all([...f.deps.activeRunExecutionPromises]);
       expect(native.claims.mock.calls.some(([input]) => input?.runIds?.includes(f.run.id))).toBe(false);
-      expect(f.deps.executeRun).toHaveBeenCalledExactlyOnceWith(f.run.id, { nativeLeaseOwner: expect.any(String) });
+      const leaseOwner = vi.mocked(f.deps.executeRun).mock.calls[0]?.[1]?.nativeLeaseOwner;
+      expect(leaseOwner).toEqual(expect.any(String));
+      const [coordinator] = await db.select({ attempt: nativeRunFinalizations.attempt }).from(nativeRunFinalizations)
+        .where(eq(nativeRunFinalizations.runId, f.run.id));
+      expect(f.deps.executeRun).toHaveBeenCalledExactlyOnceWith(f.run.id, { nativeLeaseOwner: leaseOwner,
+        nativeResumeClaim: { leaseOwner, attempt: coordinator!.attempt } });
       const current = await f.current();
       expect(current).toMatchObject({ processPid: null, processGroupId: null, processStartedAt: null });
       expect(current.runnerProfileJson?.nativeInheritedRunnerRetirement).toEqual({
@@ -677,7 +747,8 @@ describePostgres("heartbeat recovery module ownership", () => {
     expect(await retireInheritedRemoteRunnerIdentity(slow, randomUUID())).toBe("transient");
   });
 
-  it.each(["own_turn", "own_launch", "own_checkpoint", "no_predecessor", "pending_side_effect", "legacy_detail"] as const)(
+  it.each(["own_turn", "own_launch", "own_checkpoint", "no_predecessor", "pending_side_effect", "legacy_detail",
+    "launch_authenticated", "launch_identity_recorded"] as const)(
     "keeps verified reattachment when the run's own runner may hold work or the proof is incomplete: %s", async condition => {
       const child = await ownedProcess();
       const f = await inheritedRunnerRetry(child.pid, condition);
@@ -711,6 +782,73 @@ describePostgres("heartbeat recovery module ownership", () => {
     } finally {
       registerRunStartHandover(null);
       try { await f.cleanupAll(); } finally { await child.stop(); }
+    }
+  });
+
+  it.each(["stopped", "tool_alive", "alive", "remote_owner", "unknown_provider"] as const)("resumes a failed turn on a reused local runner only once that runner is gone: %s", async condition => {
+    const child = await ownedProcess();
+    const f = await nativeProcessFixture(child.pid, condition === "remote_owner" ? "remote" : "local", "failed");
+    const nativeSessionId = randomUUID(), runnerInstanceId = randomUUID(), ownerId = randomUUID();
+    const deferred = vi.fn();
+    const base = mkdtempSync(resolve(tmpdir(), "reused-runner-recovery-")), binary = resolve(base, "runnerd");
+    try {
+      const verified = condition !== "tool_alive";
+      writeFileSync(binary, `#!/bin/sh\necho '${JSON.stringify({ schema: "paperclip.runner.process-lineage-reap.v1", verified,
+        reason: verified ? null : "processes_remain", journals: 1, signalled: 0, remaining: verified ? [] : [4242] })}'\n`, { mode: 0o755 });
+      vi.stubEnv("PAPERCLIP_RUNNER_STATE_DIR", base);
+      vi.stubEnv("PAPERCLIP_RUNNER_BINARY", binary);
+      const nativeExecutionInput = {
+        schema: "paperclip.native-execution-input.v1", provider: { kind: "codex", model: null },
+        binding: { companyId: f.run.companyId, issueId: f.run.issueId, agentId: f.run.agentId, runId: f.run.id, executionWorkspaceId: "workspace" },
+        task: { identifier: "TEST", title: "Continue", description: null, prompt: "Continue", workMode: "standard" },
+        workspace: { cwd: base, repoUrl: null, repoRef: null, branchName: null },
+        session: { normalizedSessionId: nativeSessionId, driverKind: "codex_app_server", protocolVersion: 1,
+          lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } },
+        completionContract: { id: "contract", sha256: "sha", schemaVersion: "paperclip.completion-contract.v1",
+          contract: { revision: "1", objective: "Continue", criteria: [{ id: "objective", requirement: "Continue" }] } },
+        interactionResponses: [], credentialBindings: [],
+      };
+      if (condition === "unknown_provider") {
+        const environmentId = randomUUID();
+        await db.insert(environments).values({ id: environmentId, name: environmentId, driver: "plugin", config: {} });
+        await db.insert(environmentLeases).values({ companyId: f.run.companyId, environmentId, heartbeatRunId: f.run.id,
+          issueId: f.run.issueId, provider: null, status: "active" });
+      }
+      await db.update(agents).set({ adapterType: "paperclip_runner", status: "active" }).where(eq(agents.id, f.run.agentId));
+      await db.update(issues).set({ status: "in_progress", assigneeAgentId: f.run.agentId,
+        executionRunId: null, checkoutRunId: null }).where(eq(issues.id, f.run.issueId!));
+      await db.update(nativeRunFinalizations).set({ failureDetail: { recoveryMode: "exact_checkpoint_resume",
+        checkpointExists: true, providerSessionEstablished: true, providerEventsExist: false } })
+        .where(eq(nativeRunFinalizations.runId, f.run.id));
+      await db.update(heartbeatRuns).set({ nativeSessionId, runnerInstanceId, runnerProfileJson: {
+        nativeExecutionInput, sessionCheckpoint: { identity: { runId: f.run.id, companyId: f.run.companyId,
+          issueId: f.run.issueId, agentId: f.run.agentId, sessionId: nativeSessionId }, providerSessionId: "existing-provider",
+          activeTurnId: null, pendingRuntimeRequests: [] } } }).where(eq(heartbeatRuns.id, f.run.id));
+      await db.insert(nativeRunnerCheckpoints).values({ runId: f.run.id, companyId: f.run.companyId,
+        issueId: f.run.issueId!, part: "opaque-checkpoint-record", material: { fixture: true } });
+      const run = await f.current();
+      await db.insert(heartbeatRuns).values({ id: ownerId, companyId: run.companyId, agentId: run.agentId, status: "succeeded",
+        runtimeMode: "native", nativeSessionId, runnerInstanceId, createdAt: new Date(Date.now() - 600_000), finishedAt: new Date(),
+        processPid: run.processPid, processGroupId: run.processGroupId, processStartedAt: run.processStartedAt });
+      await db.update(heartbeatRunEvents).set({ runId: ownerId }).where(eq(heartbeatRunEvents.runId, run.id));
+      await appendHeartbeatRunEvent(db, { companyId: run.companyId, runId: run.id, agentId: run.agentId,
+        eventType: PROCESS_START_REQUESTED, stream: "system", level: "info", payload: { hostname: hostname() } });
+      if (condition !== "alive") await child.stop();
+      await createHeartbeatRecovery(db, f.deps).resumeRetryableNativeProcessSessions({ runId: run.id, onDeferredDeadline: deferred });
+      await Promise.all([...f.deps.activeRunExecutionPromises]);
+      const stopped = condition === "stopped";
+      expect(vi.mocked(f.deps.executeRun).mock.calls.map(([id]) => id)).toEqual(stopped ? [run.id] : []);
+      expect((await f.current()).processPid).toBe(stopped ? null : child.pid);
+      expect(await hasNativeLocalProcessStop(db, run.companyId, run.id)).toBe(stopped);
+      expect(deferred.mock.calls.length > 0).toBe(!stopped);
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(base, { recursive: true, force: true });
+      await child.stop();
+      await db.delete(nativeRunnerCheckpoints).where(eq(nativeRunnerCheckpoints.runId, f.run.id));
+      await db.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, ownerId));
+      await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, ownerId));
+      await f.cleanup();
     }
   });
 
@@ -1685,6 +1823,34 @@ describePostgres("heartbeat recovery module ownership", () => {
     }
   });
 
+  it.each(["drains", "skips the drain"])("parks idle runners at once at a shutdown that %s, and waits for them", async mode => {
+    const run = await seedOwnedNativeRun(), recovery = createHeartbeatRecovery(db, callbacks(db));
+    const drains = mode === "drains";
+    if (!drains) hotRestart.read.mockResolvedValue({ version: 1, requestedAt: new Date().toISOString(), previousServerPid: process.pid,
+      previousServerVersion: null, drainRequired: false, requestedByRunId: null, preflightActiveRunIds: [] });
+    let finishDetach!: () => void, finishPark!: () => void;
+    if (drains) native.detach.mockImplementationOnce(() => new Promise<number>(resolve => { finishDetach = () => resolve(0); }));
+    native.parkIdle.mockClear().mockImplementationOnce(() => new Promise(resolve => { finishPark = () => resolve({ closed: 1, failed: 0 }); }));
+    try {
+      let handedOff = false;
+      const early = recovery.handOffNativeRunsForShutdown("SIGTERM").finally(() => { handedOff = true; });
+      expect(native.parkIdle).toHaveBeenCalledTimes(1);
+      if (drains) {
+        await vi.waitFor(() => expect(native.detach).toHaveBeenCalledTimes(1));
+        finishDetach();
+      }
+      await drainHasStarted();
+      expect(handedOff).toBe(false);
+      finishPark();
+      expect(await early).toEqual(drains ? [run.id] : []);
+      expect(native.detach).toHaveBeenCalledTimes(drains ? 1 : 0);
+    } finally {
+      finishDetach?.();
+      finishPark?.();
+      await removeNativeRun(run.id);
+    }
+  });
+
   it("hands off a run at the shutdown drain when its pending early hand-off fails", async () => {
     const run = await seedOwnedNativeRun(), recovery = createHeartbeatRecovery(db, callbacks(db));
     let failDetach!: (error: Error) => void;
@@ -1850,6 +2016,29 @@ describePostgres("heartbeat recovery module ownership", () => {
     await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
   });
 
+  it("rearms interrupted bootstrap retries with the restart dispatch mode", async () => {
+    const run = await seedRun();
+    const nextAttemptAt = new Date(Date.now() + 60_000);
+    await db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: run.issueId, status: "failed" }).where(eq(heartbeatRuns.id, run.id));
+    await db.insert(nativeRunFinalizations).values({
+      runId: run.id,
+      companyId: run.companyId,
+      issueId: run.issueId!,
+      phase: "retryable_failure",
+      recoveryState: "bootstrap_incomplete",
+      failureCode: "agent_directory_busy",
+      nextAttemptAt,
+    });
+    const deps = callbacks(db);
+    const result = await createHeartbeatRecovery(db, deps).recoverNativeRunsAfterRestart();
+    expect(result.scheduledRetryRunIds).toEqual([run.id]);
+    expect(deps.scheduleNativeSessionResumeDispatch).toHaveBeenCalledWith(run.id, nextAttemptAt, "restart");
+    expect(deps.executeRun).not.toHaveBeenCalled();
+    await Promise.all([...deps.activeRunExecutionPromises]);
+    await db.delete(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id));
+    await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+  });
+
   it("schedules deferred remote retries without repeating unchanged transition events", async () => {
     const run = await seedRun();
     const deps = callbacks(db), retryAt = new Date(Date.now() + 30_000);
@@ -1917,5 +2106,167 @@ describePostgres("heartbeat recovery module ownership", () => {
     settle();
     await Promise.all([...deps.activeRunExecutionPromises]);
     await vi.waitFor(() => expect(deps.activeRunExecutionPromises.size).toBe(0));
+  });
+
+  it("sweeps fresh plugin task pending_cleanup leases ahead of older capped leases without waiting for backoff", async () => {
+    const run = await seedRun();
+    const envId = randomUUID();
+    await db.insert(environments).values({
+      id: envId,
+      name: `Sweep priority env ${envId}`,
+      driver: "plugin",
+      status: "active",
+      config: { pluginKey: "fixture.plugin", driverKey: "tasks", driverConfig: {} },
+    });
+    const staleAt = new Date(Date.now() - 2 * 60 * 60_000);
+    const cappedIds: string[] = [];
+    for (let i = 0; i < 22; i++) {
+      const id = randomUUID();
+      cappedIds.push(id);
+      await db.insert(environmentLeases).values({
+        id,
+        companyId: run.companyId,
+        environmentId: envId,
+        heartbeatRunId: run.id,
+        status: "pending_cleanup",
+        leasePolicy: "reuse_by_environment",
+        provider: "plugin:fixture.plugin:tasks",
+        providerLeaseId: `capped-${i}`,
+        failureReason: "plugin_runner_task_cleanup_unconfirmed",
+        cleanupStatus: "failed",
+        updatedAt: new Date(staleAt.getTime() + i * 1000),
+        metadata: {
+          driver: "plugin",
+          pluginLeaseCleanupMethod: "release",
+          pendingCleanupRetryAttempts: 5,
+          pendingCleanupRetryAfterMs: staleAt.getTime(),
+        },
+      });
+    }
+    const freshId = randomUUID();
+    await db.insert(environmentLeases).values({
+      id: freshId,
+      companyId: run.companyId,
+      environmentId: envId,
+      heartbeatRunId: run.id,
+      status: "pending_cleanup",
+      leasePolicy: "reuse_by_environment",
+      provider: "plugin:fixture.plugin:tasks",
+      providerLeaseId: "fresh-task-1",
+      failureReason: "plugin_runner_task_cleanup_unconfirmed",
+      cleanupStatus: "failed",
+      updatedAt: new Date(),
+      metadata: {
+        driver: "plugin",
+        pluginLeaseCleanupMethod: "release",
+      },
+    });
+    const retriedIds: string[] = [];
+    const deps = callbacks(db);
+    deps.environmentRuntime = {
+      ...deps.environmentRuntime,
+      isPendingCleanupWorkerReady: vi.fn(async () => true),
+      retryPendingSandboxTeardown: vi.fn(async ({ lease }) => {
+        retriedIds.push(lease.id);
+        if (lease.id === freshId) {
+          return { providerLeaseId: lease.providerLeaseId, state: "stopped" };
+        }
+        throw new Error("still unreachable");
+      }),
+    };
+    try {
+      await createHeartbeatRecovery(db, deps).sweepPendingCleanupLeases({ backoffMs: 5 * 60_000 });
+      expect(retriedIds[0]).toBe(freshId);
+      const [freshRow] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, freshId));
+      expect(freshRow?.status).toBe("expired");
+      expect(freshRow?.cleanupStatus).toBe("success");
+    } finally {
+      await db.delete(environmentLeases).where(eq(environmentLeases.environmentId, envId));
+      await db.delete(environments).where(eq(environments.id, envId));
+      await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+    }
+  });
+
+  it("defers unavailable fresh plugin pending_cleanup leases behind a retry deadline so ready higher-attempt leases take page slots", async () => {
+    const run = await seedRun();
+    const envId = randomUUID();
+    await db.insert(environments).values({
+      id: envId,
+      name: `Sweep defer env ${envId}`,
+      driver: "plugin",
+      status: "active",
+      config: { pluginKey: "fixture.plugin", driverKey: "tasks", driverConfig: {} },
+    });
+    const staleAt = new Date(Date.now() - 2 * 60 * 60_000);
+    const unavailableIds: string[] = [];
+    for (let i = 0; i < 22; i++) {
+      const id = randomUUID();
+      unavailableIds.push(id);
+      await db.insert(environmentLeases).values({
+        id,
+        companyId: run.companyId,
+        environmentId: envId,
+        heartbeatRunId: run.id,
+        status: "pending_cleanup",
+        leasePolicy: "reuse_by_environment",
+        provider: "plugin:fixture.unavailable:tasks",
+        providerLeaseId: `unavailable-${i}`,
+        failureReason: "plugin_runner_task_cleanup_unconfirmed",
+        cleanupStatus: "failed",
+        updatedAt: new Date(staleAt.getTime() + i * 1000),
+        metadata: {
+          driver: "plugin",
+          pluginLeaseCleanupMethod: "release",
+          pendingCleanupRetryAttempts: 0,
+        },
+      });
+    }
+    const readyRetriedId = randomUUID();
+    await db.insert(environmentLeases).values({
+      id: readyRetriedId,
+      companyId: run.companyId,
+      environmentId: envId,
+      heartbeatRunId: run.id,
+      status: "pending_cleanup",
+      leasePolicy: "reuse_by_environment",
+      provider: "plugin:fixture.healthy:tasks",
+      providerLeaseId: "healthy-retried",
+      failureReason: "plugin_runner_task_cleanup_unconfirmed",
+      cleanupStatus: "failed",
+      updatedAt: staleAt,
+      metadata: {
+        driver: "plugin",
+        pluginLeaseCleanupMethod: "release",
+        pendingCleanupRetryAttempts: 1,
+        pendingCleanupRetryAfterMs: staleAt.getTime(),
+      },
+    });
+    const retriedIds: string[] = [];
+    const deps = callbacks(db);
+    deps.environmentRuntime = {
+      ...deps.environmentRuntime,
+      isPendingCleanupWorkerReady: vi.fn(async ({ lease }) => lease.id === readyRetriedId),
+      retryPendingSandboxTeardown: vi.fn(async ({ lease }) => {
+        retriedIds.push(lease.id);
+        return { providerLeaseId: lease.providerLeaseId, state: "stopped" };
+      }),
+    };
+    try {
+      const before = Date.now();
+      await createHeartbeatRecovery(db, deps).sweepPendingCleanupLeases({ backoffMs: 5 * 60_000 });
+      await createHeartbeatRecovery(db, deps).sweepPendingCleanupLeases({ backoffMs: 5 * 60_000 });
+      expect(retriedIds).toEqual([readyRetriedId]);
+      const [readyRow] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, readyRetriedId));
+      expect(readyRow?.status).toBe("expired");
+      expect(readyRow?.cleanupStatus).toBe("success");
+      const [deferredRow] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, unavailableIds[0]!));
+      expect(deferredRow?.status).toBe("pending_cleanup");
+      expect(deferredRow?.metadata?.pendingCleanupRetryAttempts).toBe(0);
+      expect(Number(deferredRow?.metadata?.pendingCleanupRetryAfterMs)).toBeGreaterThan(before);
+    } finally {
+      await db.delete(environmentLeases).where(eq(environmentLeases.environmentId, envId));
+      await db.delete(environments).where(eq(environments.id, envId));
+      await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+    }
   });
 });

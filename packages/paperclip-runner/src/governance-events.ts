@@ -370,3 +370,9 @@ export function claudeHookCanonicalEvent(
   const { started, payload } = claudeHookPayload(hook);
   return { eventType: started ? "hook.started" : "hook.completed", payload, itemId: String(payload.hookId) };
 }
+
+export function claudeUserInputRead(event: unknown): boolean {
+  const runtime = record(event);
+  return runtime.type === "status" && runtime.tag === "session_info_update"
+    && (runtime.userInputRead === true || record(record(runtime._meta).claudeCode).userInputRead === true);
+}

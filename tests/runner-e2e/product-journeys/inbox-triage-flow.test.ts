@@ -9,11 +9,13 @@ vi.mock("@playwright/test", () => ({ expect: (probe: Probe) => ({
   toHaveValue: async (expected: string) => { if (probe.value?.() !== expected) throw new Error("private browser diagnostic"); },
 }) }));
 
-function fixture(options: { loading?: boolean; listVisible?: boolean; ignoreClear?: boolean } = {}) {
-  let query = "saved global search";
+function fixture(options: { collapsed?: boolean; loading?: boolean; listVisible?: boolean; ignoreClear?: boolean } = {}) {
+  let query = options.collapsed ? "" : "saved global search";
+  let expanded = !options.collapsed;
   const fills: string[] = [], visits: string[] = [];
   const search = {
-    visible: () => true, value: () => query,
+    focus: async () => { expanded = true; },
+    visible: () => expanded, value: () => query,
     fill: async (value: string) => { fills.push(value); if (!options.ignoreClear) query = value; },
   };
   const list = { visible: () => options.listVisible !== false };
@@ -33,6 +35,12 @@ function fixture(options: { loading?: boolean; listVisible?: boolean; ignoreClea
 }
 
 describe("personal inbox navigation", () => {
+  it.each(["mine", "unread"] as const)("expands the collapsed %s search before checking readiness", async view => {
+    const f = fixture({ collapsed: true });
+    await openPersonalInbox(f.context, view);
+    expect(f.fills).toEqual([""]);
+  });
+
   it.each(["mine", "unread"] as const)("clears global search before acting in the %s view", async view => {
     const f = fixture();
     expect(f.personalControlsAvailable()).toBe(false);

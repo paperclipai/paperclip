@@ -1,3 +1,4 @@
+import { discordRetainedControlCommandPattern } from "./chat-channels/discord/messages.js";
 import {
   and,
   desc,
@@ -78,7 +79,8 @@ export async function readChatControlChronology(
   endpoint: Pick<
     typeof chatEndpoints.$inferSelect,
     "companyId" | "id" | "provider"
-  >,
+  > &
+    Partial<Pick<typeof chatEndpoints.$inferSelect, "botUsername" | "botExternalId">>,
   thread: { id: string; channelId: string },
   delivery: Pick<
     typeof chatDeliveries.$inferSelect,
@@ -226,6 +228,37 @@ export async function readChatControlChronology(
               sql`${retainedControlText} ~ '^/([nN][eE][wW]|[cC][lL][oO][sS][eE])(@[A-Za-z0-9_.-]+)?$'`,
               sql`substring(lower(${retainedControlText}) from '^/(new|close)') = split_part(${chatPublications.idempotencyKey}, ':', 2)`,
             ),
+            ...(endpoint.provider === "microsoft-teams"
+              ? (() => {
+                  const teamsBotName =
+                    endpoint.botUsername?.replace(/^@/, "").trim() ?? "";
+                  const escapedTeamsBotName = teamsBotName.replace(
+                    /[.*+?^${}()|[\]\\]/g,
+                    "\\$&",
+                  );
+                  const teamsControlPattern = escapedTeamsBotName
+                    ? `^(?:(?:<at>${escapedTeamsBotName}</at>|@${escapedTeamsBotName})[[:space:]]+)*/?(new|close)(?:@[A-Za-z0-9_.-]+)?$`
+                    : `^(?:<at>[^<]+</at>[[:space:]]+)*/?(new|close)(?:@[A-Za-z0-9_.-]+)?$`;
+                  return [
+                    and(
+                      sql`${retainedControlText} ~* ${teamsControlPattern}`,
+                      sql`lower((regexp_match(${retainedControlText}, '/?(new|close)(?:@[A-Za-z0-9_.-]+)?$', 'i'))[1]) = split_part(${chatPublications.idempotencyKey}, ':', 2)`,
+                    ),
+                  ];
+                })()
+              : []),
+            ...(endpoint.provider === "discord"
+              ? (() => {
+                  const discordControlPattern =
+                    discordRetainedControlCommandPattern(endpoint);
+                  return [
+                    and(
+                      sql`${retainedControlText} ~* ${discordControlPattern}`,
+                      sql`lower((regexp_match(${retainedControlText}, '/?(new|close)(?:@[A-Za-z0-9_.-]+)?$', 'i'))[1]) = split_part(${chatPublications.idempotencyKey}, ':', 2)`,
+                    ),
+                  ];
+                })()
+              : []),
           ),
           sql`length(${chatDeliveries.normalizedEvent}->'message'->>'providerMessageId') > 0`,
         ),
@@ -359,6 +392,18 @@ export async function readChatControlChronology(
             interactionTime <= boundary.command.createdAt.getTime()
           )
             cutoff = interactionTime;
+        }
+      } else if (endpoint.provider === "discord" && original) {
+        discordControl = snowflake(originalMessage.providerMessageId);
+        if (discordControl !== null) {
+          const messageTime = Number(
+            (discordControl >> 22n) + 1420070400000n,
+          );
+          if (
+            Number.isSafeInteger(messageTime) &&
+            messageTime <= original.receivedAt.getTime()
+          )
+            cutoff = messageTime;
         }
       }
       if (sourceTime < cutoff) return "before_or_unproven";

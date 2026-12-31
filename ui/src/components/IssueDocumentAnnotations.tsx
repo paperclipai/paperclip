@@ -55,6 +55,8 @@ export interface IssueDocumentAnnotationsProps {
    */
   initialComposerAnchor?: PendingAnchor | null;
   onInitialComposerAnchorConsumed?: () => void;
+  /** Override the pathname used when copying an annotation deep link (e.g., right-panel tasks). */
+  annotationLinkPathname?: string;
 }
 
 export function IssueDocumentAnnotations({
@@ -75,6 +77,7 @@ export function IssueDocumentAnnotations({
   defaultFocusedThreadId,
   initialComposerAnchor,
   onInitialComposerAnchorConsumed,
+  annotationLinkPathname,
 }: IssueDocumentAnnotationsProps) {
   const selectionDebugEnabled = isSelectionDebugEnabled();
   if (selectionDebugEnabled) initializeSelectionDebug();
@@ -105,13 +108,12 @@ export function IssueDocumentAnnotations({
   const annotationsQuery = useQuery({
     queryKey: target?.kind === "routine"
       ? queryKeys.routines.documentAnnotations(target.routineId, target.documentKey, "all")
-      : target?.kind === "case"
-        ? queryKeys.cases.documentAnnotations(target.caseId, target.documentKey, "all")
       : queryKeys.issues.documentAnnotations(issueId, doc.key, "all"),
-    queryFn: () => target
-      ? documentAnnotationsApi.listForTarget(target, { status: "all", includeComments: true })
-      : documentAnnotationsApi.list(issueId, doc.key, { status: "all", includeComments: true }),
+    queryFn: ({ signal }) => target
+      ? documentAnnotationsApi.listForTarget(target, { status: "all", includeComments: true }, { signal })
+      : documentAnnotationsApi.list(issueId, doc.key, { status: "all", includeComments: true }, { signal }),
     staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const allThreads = annotationsQuery.data ?? [];
 
@@ -272,6 +274,7 @@ export function IssueDocumentAnnotations({
       desktopWidth={showDesktopGutter ? DESKTOP_ANNOTATION_PANEL_WIDTH : undefined}
       agentMap={agentMap}
       userProfileMap={userProfileMap}
+      annotationLinkPathname={annotationLinkPathname}
     />
   ) : null;
 
@@ -341,6 +344,7 @@ export function IssueDocumentAnnotations({
             newCommentDisabled={newCommentDisabled}
             agentMap={agentMap}
             userProfileMap={userProfileMap}
+            annotationLinkPathname={annotationLinkPathname}
           />
         ) : null}
       </section>
@@ -399,13 +403,12 @@ export function DocumentAnnotationsCountChip({
   const annotationsQuery = useQuery({
     queryKey: target?.kind === "routine"
       ? queryKeys.routines.documentAnnotations(target.routineId, target.documentKey, "all")
-      : target?.kind === "case"
-        ? queryKeys.cases.documentAnnotations(target.caseId, target.documentKey, "all")
       : queryKeys.issues.documentAnnotations(issueId, docKey, "all"),
-    queryFn: () => target
-      ? documentAnnotationsApi.listForTarget(target, { status: "all", includeComments: true })
-      : documentAnnotationsApi.list(issueId, docKey, { status: "all", includeComments: true }),
+    queryFn: ({ signal }) => target
+      ? documentAnnotationsApi.listForTarget(target, { status: "all", includeComments: true }, { signal })
+      : documentAnnotationsApi.list(issueId, docKey, { status: "all", includeComments: true }, { signal }),
     staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const threads = annotationsQuery.data ?? [];
   const openCount = useMemo(

@@ -1,4 +1,5 @@
 import { channel } from "node:diagnostics_channel";
+import { readFileSync } from "node:fs";
 import { mock } from "node:test";
 import type { Db } from "@paperclipai/db";
 import type { Socket } from "node:net";
@@ -19,12 +20,30 @@ if (fakeClock) {
 }
 
 if (process.env.PAPERCLIP_MAINTENANCE_GITHUB_ORIGIN) {
-  const fetch = globalThis.fetch;
+  const githubOrigin = process.env.PAPERCLIP_MAINTENANCE_GITHUB_ORIGIN;
+  const platformFetch = globalThis.fetch;
   globalThis.fetch = (input, init) => {
     const url = new URL(input instanceof Request ? input.url : input.toString());
-    return fetch(url.origin === "https://api.github.com"
-      ? new URL(url.pathname + url.search, process.env.PAPERCLIP_MAINTENANCE_GITHUB_ORIGIN) : input, init);
+    return platformFetch(url.origin === "https://api.github.com"
+      ? new URL(url.pathname + url.search, githubOrigin) : input, init);
   };
+  const actualRemoteHttpFetch = await import("../../../services/remote-http-fetch.js");
+  const wrappedGuardedRemoteHttpFetch: typeof actualRemoteHttpFetch.guardedRemoteHttpFetch = (url, init, options) => {
+    const endpoint = url instanceof URL ? url : new URL(url);
+    if (endpoint.origin === "https://api.github.com") {
+      return platformFetch(new URL(endpoint.pathname + endpoint.search, githubOrigin), {
+        ...init,
+        redirect: "manual",
+      });
+    }
+    return actualRemoteHttpFetch.guardedRemoteHttpFetch(url, init, options);
+  };
+  mock.module(new URL("../../../services/remote-http-fetch.ts", import.meta.url).href, {
+    namedExports: { ...actualRemoteHttpFetch, guardedRemoteHttpFetch: wrappedGuardedRemoteHttpFetch },
+  });
+  if ((await import("../../../services/remote-http-fetch.js")).guardedRemoteHttpFetch !== wrappedGuardedRemoteHttpFetch) {
+    throw new Error("Maintenance GitHub module boundary did not intercept remote-http-fetch");
+  }
 }
 
 const databaseStartup = trackDatabaseConnectionStartup(databasePort(process.env.DATABASE_URL!));
@@ -34,10 +53,32 @@ channel("net.client.socket").subscribe(message => {
   const socket = (message as { socket: Socket }).socket;
   socket.once("connect", () => sockets.push({ socket, database: socket.remotePort === databasePort(process.env.DATABASE_URL!) }));
 });
+function readConnectorWorkerNetwork(): { outgoingHttpRequests: number; nonDatabaseConnections: number; nonDatabaseBytesWritten: number } {
+  const statsPath = process.env.PAPERCLIP_MAINTENANCE_CONNECTOR_NETWORK_STATS;
+  if (!statsPath) return { outgoingHttpRequests: 0, nonDatabaseConnections: 0, nonDatabaseBytesWritten: 0 };
+  try {
+    const parsed = JSON.parse(readFileSync(statsPath, "utf8")) as Partial<{
+      outgoingHttpRequests: number;
+      nonDatabaseConnections: number;
+      nonDatabaseBytesWritten: number;
+    }>;
+    return {
+      outgoingHttpRequests: typeof parsed.outgoingHttpRequests === "number" ? parsed.outgoingHttpRequests : 0,
+      nonDatabaseConnections: typeof parsed.nonDatabaseConnections === "number" ? parsed.nonDatabaseConnections : 0,
+      nonDatabaseBytesWritten: typeof parsed.nonDatabaseBytesWritten === "number" ? parsed.nonDatabaseBytesWritten : 0,
+    };
+  } catch {
+    return { outgoingHttpRequests: 0, nonDatabaseConnections: 0, nonDatabaseBytesWritten: 0 };
+  }
+}
 function network() {
-  return { nonDatabaseConnections: sockets.filter(entry => !entry.database).length,
+  const worker = readConnectorWorkerNetwork();
+  return { nonDatabaseConnections: sockets.filter(entry => !entry.database).length + worker.nonDatabaseConnections,
     databaseConnections: sockets.filter(entry => entry.database).length,
-    nonDatabaseBytesWritten: sockets.filter(entry => !entry.database).reduce((sum, entry) => sum + entry.socket.bytesWritten, 0) };
+    nonDatabaseBytesWritten: sockets.filter(entry => !entry.database).reduce((sum, entry) => sum + entry.socket.bytesWritten, 0) + worker.nonDatabaseBytesWritten };
+}
+function totalOutgoingHttpRequests() {
+  return outgoingHttpRequests + readConnectorWorkerNetwork().outgoingHttpRequests;
 }
 const observeRequest = () => { outgoingHttpRequests++; };
 channel("undici:request:create").subscribe(observeRequest);
@@ -90,11 +131,15 @@ try {
         if (message.command === "drain") startTaskDrain({ purpose: "idle" });
         if (message.command === "resume") stopTaskDrain();
         if (fakeClock) mock.timers.tick(0);
-        process.send?.({ id: message.id, kind: "snapshot", idle: idleWorkSnapshot(), startup: getStartupRecoveryState(), outgoingHttpRequests, network: network(), incomingHttp: incomingHttp?.snapshot(), now: Date.now(), announcement: announcement?.snapshot(), managed: managedObservation?.(), workCapture: workCapture?.snapshot() });
+        process.send?.({ id: message.id, kind: "snapshot", idle: idleWorkSnapshot(), startup: getStartupRecoveryState(), outgoingHttpRequests: totalOutgoingHttpRequests(), network: network(), incomingHttp: incomingHttp?.snapshot(), now: Date.now(), announcement: announcement?.snapshot(), managed: managedObservation?.(), workCapture: workCapture?.snapshot() });
       } else if (message.command === "prepareGitHub" || message.command === "settleGitHub") {
         const { prepareGitHubConfiguration, settleGitHubConfiguration } = await import("./github-configuration-producer.js");
         const input = message.github;
         if (!input) throw new Error("Missing GitHub fixture identity");
+        const bundledPluginsStartup = (app.locals as { bundledPluginsStartup?: Promise<void> }).bundledPluginsStartup;
+        if (message.command === "settleGitHub" && bundledPluginsStartup) {
+          await bundledPluginsStartup;
+        }
         const result = message.command === "prepareGitHub"
           ? await prepareGitHubConfiguration(app.locals.paperclipDb, input.companyId!)
           : await settleGitHubConfiguration(app.locals.paperclipDb, { connectionId: input.connectionId!, grantId: input.grantId! });
@@ -145,7 +190,7 @@ try {
           if (failures.length) throw failures[0];
         } else await shutdownServer();
         if (bootClock) { clearRealInterval(bootClock); bootClock = undefined; }
-        process.send?.({ id: message.id, kind: "stopped", outgoingHttpRequests });
+        process.send?.({ id: message.id, kind: "stopped", outgoingHttpRequests: totalOutgoingHttpRequests() });
         if (fakeClock) mock.timers.reset();
         await new Promise(resolve => realTimeout(resolve, 20));
         process.exit(0);
