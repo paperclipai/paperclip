@@ -685,14 +685,13 @@ export function toolAccessRoutes(
       visibility: agents.visibility,
       privacyOwnerUserId: agents.privacyOwnerUserId,
       ownerTeamId: agents.ownerTeamId,
-      createdByUserId: agents.createdByUserId,
       reportsTo: agents.reportsTo,
     }).from(agents).where(and(eq(agents.id, agentId), eq(agents.companyId, companyId))).limit(1);
     return agent;
   }
 
   async function assertCanReadAgentEffectiveProfile(req: Request, companyId: string, agentId: string) {
-    if (!isUuidLike(agentId)) throw badRequest("Expected a resource identifier");
+    if (agentId !== agentId.trim() || !isUuidLike(agentId)) throw badRequest("Expected a resource identifier");
     const agent = await loadEffectiveProfileTarget(companyId, agentId);
     if (!agent) throw notFound("Agent not found");
     if (agent.visibility === "private" && !(await canActorReadPrivateAgent(db, req.actor, agent))) {
@@ -708,7 +707,7 @@ export function toolAccessRoutes(
   }
 
   async function assertBoardCanReadEffectiveProfile(req: Request, companyId: string, agentId: string) {
-    if (!isUuidLike(agentId)) throw badRequest("Expected a resource identifier");
+    if (agentId !== agentId.trim() || !isUuidLike(agentId)) throw badRequest("Expected a resource identifier");
     const agent = await loadEffectiveProfileTarget(companyId, agentId);
     if (agent?.visibility === "private" && !(await canActorReadPrivateAgent(db, req.actor, agent))) {
       throw notFound("Agent not found");

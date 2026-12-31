@@ -789,6 +789,7 @@ describe("connection management with production default agents", () => {
     expect(peerRead.status, JSON.stringify(peerRead.body)).toBe(200);
     expect(peerRead.body.installedConnections).toEqual([expectedConnectionMetadata(seeded.connectionId)]);
     expect(await f.request("GET", `/companies/${f.companyId}/tools/profiles/effective/agents/not-a-uuid`, undefined, auditor.token)).toMatchObject({ status: 400 });
+    expect(await f.request("GET", `/companies/${f.companyId}/tools/profiles/effective/agents/${encodeURIComponent(` ${f.agentId}`)}`, undefined, auditor.token)).toMatchObject({ status: 400 });
     expect(await f.request("PATCH", `/tool-profiles/${seeded.profileId}`, { name: "Peer denied" }, auditor.token)).toMatchObject({ status: 403 });
     expect(await f.request("GET", `/agents/${f.agentId}/configuration`, undefined, legacy.token)).toMatchObject({ status: 403 });
     expect(await f.request("GET", effectivePath, undefined, legacy.token)).toMatchObject({ status: 403 });
