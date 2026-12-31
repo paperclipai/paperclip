@@ -44,6 +44,8 @@ import { resolveHeartbeatNativeRuntimeMode, resolveNativeRuntimeMode } from "../
 import { heartbeatService } from "../services/heartbeat.js";
 import { requestedRunCancellation } from "../services/run-cancellation.js";
 import { currentProcessSpaceHash } from "../services/controller-process-identity.js";
+import { currentNativeControllerIdentity } from "../services/native-runtime/native-restart-recovery.js";
+import { setNativeExecutionActive } from "../services/native-runtime/native-active-runs.js";
 import { consumeDotHistoryReceipt, publishActiveDotComment } from "../services/dot-assignment-follow-up.js";
 import { createPostgresWakeQueueAdapter } from "../modules/wake-queue/adapters/postgres.js";
 import { createReleaseIssueExecution } from "../modules/wake-queue/application/use-cases.js";
@@ -2024,7 +2026,8 @@ describe("durable Dot Runner integration", () => {
     } finally { await f.events.stop(); }
   });
 
-  it.each(["restart", "acknowledged", "board retry", "late receipt", "before audit", "first fence", "correlated"] as const)(
+  it.each(["restart", "acknowledged", "board retry", "late receipt", "before audit", "first fence", "correlated",
+    "detached restart", "detached board", "recycled controller", "recycled Runner"] as const)(
     "settles an interrupted local Duet Stop without claiming external termination (%s)", async route => {
     const f = await fixture({ provider: "claude_duet" });
     const companyId = f.company.id, agentId = f.agent.id;
@@ -2078,7 +2081,52 @@ describe("durable Dot Runner integration", () => {
           digest: "test", command: { action: "progress" }, status: "admitted" });
         await port.settle({ sourceEventId: randomUUID(), payload: { requestId, binding, outcome: { status: "completed" } } });
       }
-      if (beforeIntent) {
+      if (route === "recycled controller" || route === "recycled Runner") {
+        const controller = await currentNativeControllerIdentity();
+        const older = new Date(controller.processStartedAt.getTime() - 60_000);
+        if (route === "recycled controller") {
+          await db.update(nativeRunFinalizations).set({ controllerPid: process.pid, controllerProcessStartedAt: older })
+            .where(eq(nativeRunFinalizations.runId, run.id));
+        } else {
+          await db.update(heartbeatRuns).set({ processPid: process.pid, processGroupId: process.pid, processStartedAt: older })
+            .where(eq(heartbeatRuns.id, run.id));
+        }
+        expect((await recover()).claims).toHaveLength(0);
+      } else if (route === "detached restart" || route === "detached board") {
+        const controller = await currentNativeControllerIdentity();
+        const retry = () => heartbeat.cancelRun(run.id, cancellation.reason, { resultJson: operator });
+        await db.update(nativeRunFinalizations).set({ controllerBootId: controller.bootId, controllerPid: controller.pid,
+          controllerProcessStartedAt: controller.processStartedAt }).where(eq(nativeRunFinalizations.runId, run.id));
+        await expect(retry()).rejects.toThrow(/Stop is recorded/);
+        await db.update(nativeRunFinalizations).set({ leaseExpiresAt: new Date(now.getTime() - 1_000) })
+          .where(eq(nativeRunFinalizations.runId, run.id));
+        setNativeExecutionActive(run.id, true);
+        try {
+          expect((await recover()).claims).toHaveLength(0);
+          await expect(retry()).rejects.toThrow(/Stop is recorded/);
+          expect((await readAssignment())?.status).toBe("accepted");
+        } finally { setNativeExecutionActive(run.id, false); }
+        await db.update(nativeRunFinalizations).set({ recoveryHistory: sql`'[{"disposition":"restart_suspended"}]'::jsonb` })
+          .where(eq(nativeRunFinalizations.runId, run.id));
+        await expect(retry()).rejects.toThrow(/Stop is recorded/);
+        await db.update(nativeRunFinalizations).set({ recoveryHistory: [] }).where(eq(nativeRunFinalizations.runId, run.id));
+        if (route === "detached restart") expect((await recover()).claims).toHaveLength(0);
+        else await retry();
+      } else if (beforeIntent) {
+        if (route === "first fence") {
+          const expired = new Date(now.getTime() - 180_000);
+          await db.update(nativeRunFinalizations).set({ controllerHostHash: "another-host", leaseExpiresAt: expired })
+            .where(eq(nativeRunFinalizations.runId, run.id));
+          const otherHost = await recover();
+          expect(otherHost.claims).toHaveLength(0);
+          expect((await heartbeat.getRun(run.id))?.status).toBe("running");
+          const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
+          expect(task).toMatchObject({ executionRunId: run.id, checkoutRunId: run.id });
+          expect(await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+            eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
+          ))).toHaveLength(0);
+          await db.update(nativeRunFinalizations).set({ controllerHostHash: host }).where(eq(nativeRunFinalizations.runId, run.id));
+        }
         if (route === "correlated") {
           const setOperator = (userId: string) => db.update(heartbeatRuns).set({
             resultJson: sql`jsonb_set(${heartbeatRuns.resultJson}, '{startupCancellation,requestedBy,userId}', to_jsonb(${userId}::text))`,
@@ -2119,10 +2167,13 @@ describe("durable Dot Runner integration", () => {
           expect((await heartbeat.getRun(run.id))?.status).toBe("running");
           expect((await readAssignment())?.status).toBe("accepted");
           await db.update(heartbeatRuns).set({ processPid: deadPid, processGroupId: deadPid }).where(eq(heartbeatRuns.id, run.id));
-          await db.update(nativeRunFinalizations).set({ controllerPid: process.pid }).where(eq(nativeRunFinalizations.runId, run.id));
+          const controller = await currentNativeControllerIdentity();
+          await db.update(nativeRunFinalizations).set({ controllerPid: process.pid, controllerProcessStartedAt: controller.processStartedAt })
+            .where(eq(nativeRunFinalizations.runId, run.id));
           await expect(heartbeat.cancelRun(run.id, cancellation.reason, { resultJson: operator })).rejects.toThrow(/Stop is recorded/);
           expect((await readAssignment())?.status).toBe("accepted");
-          await db.update(nativeRunFinalizations).set({ controllerPid: deadPid + 1 }).where(eq(nativeRunFinalizations.runId, run.id));
+          await db.update(nativeRunFinalizations).set({ controllerProcessStartedAt: new Date(controller.processStartedAt.getTime() - 60_000) })
+            .where(eq(nativeRunFinalizations.runId, run.id));
         }
         await heartbeat.cancelRun(run.id, cancellation.reason, { resultJson: operator });
       }
