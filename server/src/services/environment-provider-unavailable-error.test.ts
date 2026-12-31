@@ -8,6 +8,7 @@ import {
   findTransientEnvironmentRpcUnavailableError,
   readTransientEnvironmentProviderFailure,
   readTransientLeaseAcquisitionFailure,
+  readTransientSandboxCreationRefusal,
 } from "./environment-provider-unavailable-error.js";
 
 function withStatus(status: number, key: "status" | "statusCode" = "status") {
@@ -346,5 +347,20 @@ describe("findTransientEnvironmentRpcUnavailableError", () => {
       category: "timeout",
       retryability: "transient",
     });
+  });
+});
+
+describe("a sandbox creation refused for lack of capacity", () => {
+  const refusal = new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "private quota text",
+    data: { schema: "paperclip/workspace-operation-error/v1", reason: "capacity_unavailable" } });
+
+  it("leaves a run's lease acquisition to the capacity wait instead of the provider wait", () => {
+    expect(readTransientLeaseAcquisitionFailure(refusal, { id: "run", companyId: "company" })).toBeNull();
+    expect(findTransientEnvironmentRpcUnavailableError(refusal)).toBeNull();
+  });
+
+  it("tells a person who started the sandbox directly to try again", () => {
+    expect(readTransientSandboxCreationRefusal(refusal)).toEqual({
+      message: "The sandbox provider has no free capacity right now. Try again in a few minutes." });
   });
 });

@@ -147,6 +147,7 @@ export interface TaskChatMessageItem {
   reactions?: import("@paperclipai/shared").CommentReaction[];
   referencedAttachments?: readonly import("@paperclipai/shared").IssueCommentReferencedAttachment[];
   questionReceipt?: import("@paperclipai/shared").AskUserQuestionsInteraction;
+  deliveryFailed?: boolean;
   origin?: "comment" | "fast_response";
   hasContinuation?: boolean;
   isTailOpening?: boolean;
@@ -352,6 +353,8 @@ export interface TaskChatMarkerItem {
   createdAtIso?: string;
   runHref?: string;
   planHref?: string;
+  /** A missed pickup needs a fresh prompt or a connection check, never a direct retry. */
+  expiredPickup?: { providerName: string; runtimeHref: string | null };
   /** An actionable credential denial is always expanded in the task conversation. */
   credentialAccess?: {
     agentName: string;

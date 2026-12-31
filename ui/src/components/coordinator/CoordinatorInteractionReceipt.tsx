@@ -1,4 +1,4 @@
-import { ArrowUpRight, Check, ChevronRight, MessageSquare, X } from "lucide-react";
+import { ArrowUpRight, Check, ChevronRight, X } from "lucide-react";
 import { useTaskPanelPeek } from "@/context/TaskPanelPeekContext";
 import type { IssueThreadInteraction } from "@/lib/issue-thread-interactions";
 import { Link } from "@/lib/router";
@@ -16,7 +16,7 @@ export function CoordinatorInteractionReceipt({ interaction }: { interaction: Is
   const answered = interaction.status === "answered";
   const celebrating = useInteractionCelebration(interaction.id, accepted || answered);
   const label = answered ? "Answers recorded" : accepted ? "Approved" : interaction.status === "rejected" ? "Changes requested" : interaction.status.replaceAll("_", " ");
-  const Icon = answered ? MessageSquare : accepted ? Check : X;
+  const Icon = accepted || answered ? Check : X;
   const answerAnchor = `comment-interaction-response:${interaction.id}`;
   const href = answered ? `#${answerAnchor}` : decisionReceiptHref({ issueHref: `/issues/${interaction.issueId}`, interactionId: interaction.id, target });
   const opensInSidePanel = !answered && Boolean(peek?.opensOnClick && !peek.currentTaskRefs.includes(interaction.issueId));

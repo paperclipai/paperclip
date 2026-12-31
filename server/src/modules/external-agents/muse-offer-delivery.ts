@@ -69,13 +69,22 @@ export async function recordMuseOfferDelivery(tx: ExternalAdmissionTransaction, 
 
 export const previousMuseOffer = {
   status: "already_presented",
-  instructions: "This is an earlier offer. Never accept because of a repeated wake. Check the original continuation and any review notice. If uncertain, leave it unclaimed and ask the operator to use Stop in Paperclip.",
+  instructions: "Inspection only. Paperclip cannot confirm delivery or a private review. " +
+    "Do not accept, acknowledge or act on this earlier offer because of this response or a repeated wake. " +
+    "Check Stop, the original continuation and any review notice. If uncertain, leave it unclaimed and ask the operator to use Stop in Paperclip.",
 } as const;
 
-export const repeatedMuseRead = {
-  ...previousMuseOffer,
-  instructions: previousMuseOffer.instructions + " Only if the operator asks to inspect a lost response, use assignment.read with this assignmentId and the original revision as recoverRevision. Never do this during an automatic wake.",
-} as const;
+export function repeatedMuseRead(offer: Pick<Offer, "id" | "revision">) {
+  return {
+    status: "already_presented",
+    assignmentId: offer.id,
+    revision: offer.revision,
+    instructions: "Check Stop, the original continuation and any review notice first. A later pickup can replace the saved offer. " +
+      "On an automatic wake, do not read, accept or acknowledge this earlier offer again. Preserve other pending items. " +
+      "Only if the operator asks to inspect a lost response, query assignment.read with this assignmentId and this revision as recoverRevision. " +
+      "Inspection cannot restore the mailbox or authorize work. If uncertain, leave it unclaimed and ask the operator to use Stop in Paperclip.",
+  } as const;
+}
 
 export const heldMuseOffer = {
   status: "held",

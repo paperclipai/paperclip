@@ -12,7 +12,7 @@ const meta = {
   component: RecordsStorybookHost,
   parameters: {
     layout: "fullscreen",
-    initialEntries: ["/PAP/records/aeo/blog-posts"],
+    initialEntries: ["/PAP/databases/aeo/blog-posts"],
     recordsFixture: {
       defaultViewByDatabase: {
         "aeo/blog-posts": "board",

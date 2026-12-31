@@ -207,10 +207,14 @@ function buildWorkPreviewsForRunsQuery(db: Db, scopeWhere: SQL) {
     .where(sql`true`);
 }
 
+// Fence `ev.company_id` so multi-tenant `force_generic_plan` always probes the
+// partial `heartbeat_run_events_work_preview_run_idx` `(run_id, event_type)`
+// instead of choosing or BitmapAnd-ing `heartbeat_run_events_company_run_idx`
+// across tens of thousands of `item.delta` rows.
 const workPreviewsForRunsStatement = preparedStatement((db: Db) =>
   buildWorkPreviewsForRunsQuery(
     db,
-    sql`ev.company_id = ${sql.placeholder("companyId")}::uuid and ev.run_id = any(${sql.placeholder("runIds")}::uuid[])`,
+    sql`coalesce(ev.company_id, ev.company_id) = ${sql.placeholder("companyId")}::uuid and ev.run_id = any(${sql.placeholder("runIds")}::uuid[])`,
   ).prepare("activity_run_work_previews_for_runs"),
 );
 
@@ -225,7 +229,7 @@ export async function queryWorkPreviewsForRuns(
     ? await workPreviewsForRunsStatement(db).execute({ companyId, runIds: [...runIds] })
     : await buildWorkPreviewsForRunsQuery(
         db,
-        sql`ev.company_id = ${companyId}::uuid and ev.run_id = any(${[...runIds]}::uuid[])`,
+        sql`coalesce(ev.company_id, ev.company_id) = ${companyId}::uuid and ev.run_id = any(${[...runIds]}::uuid[])`,
       );
   for (const row of rows) {
     result.set(row.runId, compactMarks(Array.isArray(row.facts) ? row.facts : []));

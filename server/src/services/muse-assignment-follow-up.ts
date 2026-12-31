@@ -5,12 +5,35 @@ import { museAgentBindings, museMailboxItems, museRunnerAssignments, museRunnerO
 import { MUSE_TASK_ACCESS_CLIENT_VERSION, type MuseCommand } from "@paperclipai/shared";
 import { inUuidArray, isCanonicalUuid, textAsUuid, uuidArrayParam } from "../database-id-filter.js";
 import { conflict, forbidden } from "../errors.js";
+import { DEFERRED_WAKE_CONTEXT_KEY, queuedCommentIdsFromRunContext } from "../lib/queued-comment-context.js";
 import { externalOperationDigest } from "../vendor/paperclip-runner/index.js";
+import { beforePendingChatResetCondition, currentChatMessageCondition } from "./current-chat-message.js";
+import { directHumanCommentCondition } from "./issue-participation.js";
 import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
 
 export const MUSE_CHAT_FOLLOW_UP_RUN_KEY = "museChatFollowUpRunId";
 export const MUSE_FEEDBACK_REQUIRED = "muse_feedback_required";
 const MUSE_FEEDBACK_BATCH_LIMIT = 50;
+
+function museCommentBy(owner: string | typeof issues.conversationUserId) {
+  return and(eq(issueComments.authorUserId, owner), isNull(issueComments.authorAgentId),
+    eq(issueComments.origin, "comment"), isNull(issueComments.derivedCreatedByRunId), isNull(issueComments.onBehalfOfUserId));
+}
+
+function museChatSession(generation: number | typeof issues.conversationSessionGeneration, run?: { id: string; createdAt: Date }) {
+  return and(directHumanCommentCondition(), currentChatMessageCondition(generation),
+    beforePendingChatResetCondition(run?.createdAt ?? heartbeatRuns.createdAt, run ? sql`${run.id}::uuid` : heartbeatRuns.id));
+}
+
+function matchingChatTurn(generation: number | typeof issues.conversationSessionGeneration = issues.conversationSessionGeneration) {
+  return sql`${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration' = to_jsonb(${generation}::integer)`;
+}
+
+function currentMuseFeedback() {
+  return or(isNull(issues.conversationAgentId), and(
+    eq(issues.conversationAgentId, heartbeatRuns.agentId), matchingChatTurn(),
+    museCommentBy(issues.conversationUserId), museChatSession(issues.conversationSessionGeneration)));
+}
 
 /** Call inside the issue admission transaction, while its execution lock is held.
  * The caller preserves explicit fresh-session and durable actor receipt policy.
@@ -33,8 +56,10 @@ export async function publishActiveMuseComment(db: Db, input: {
       eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
       eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.status, "running"),
       eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.nativeSessionId, textAsUuid(museRunnerAssignments.normalizedSessionId))))
+    .innerJoin(issues, and(eq(issues.id, heartbeatRuns.nativeIssueId), eq(issues.companyId, input.companyId)))
     .innerJoin(issueComments, and(eq(issueComments.id, input.commentId),
       eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId), isNull(issueComments.deletedAt),
+      currentMuseFeedback(),
       gte(issueComments.createdAt, museRunnerAssignments.createdAt),
       sql`(${issueComments.authorAgentId} is null or ${issueComments.authorAgentId} <> ${input.agentId})`))
     .where(and(eq(museRunnerAssignments.companyId, input.companyId), eq(museRunnerAssignments.agentId, input.agentId),
@@ -102,12 +127,9 @@ export async function findReleasedMuseCorrection(db: Pick<Db, "select">, input: 
       eq(nativeRunResults.issueId, input.issueId), eq(nativeRunResults.turnId, museRunnerAssignments.turnId),
       eq(nativeRunResults.schemaStatus, "accepted"), gt(nativeRunResults.createdAt, consumedAt)))
     .where(and(eq(issueComments.id, input.commentId), eq(issueComments.companyId, input.companyId),
-      eq(issueComments.issueId, input.issueId), eq(issueComments.authorUserId, input.authorId),
-      isNull(issueComments.authorAgentId), isNull(issueComments.deletedAt), eq(issueComments.origin, "comment"),
-      isNull(issueComments.derivedCreatedByRunId), isNull(issueComments.onBehalfOfUserId),
-      input.conversationGeneration === undefined ? undefined : input.conversationGeneration === 0
-        ? or(eq(issueComments.conversationSessionGeneration, 0), isNull(issueComments.conversationSessionGeneration))
-        : eq(issueComments.conversationSessionGeneration, input.conversationGeneration),
+      eq(issueComments.issueId, input.issueId), isNull(issueComments.deletedAt), museCommentBy(input.authorId),
+      input.conversationGeneration === undefined ? undefined : and(
+        matchingChatTurn(input.conversationGeneration), museChatSession(input.conversationGeneration)),
       eq(issueComments.id, textAsUuid(sql`${refs}->>'commentId'`)),
       sql`${refs}->>'consumed' = 'true'`,
       sql`(${refs}->>'consumedCommentUpdatedAt')::timestamptz = date_trunc('milliseconds', ${issueComments.updatedAt})`,
@@ -123,7 +145,10 @@ export async function findReleasedMuseCorrection(db: Pick<Db, "select">, input: 
 export async function publishDeferredMuseChatFeedback(db: Pick<Db, "select" | "execute" | "update">,
   binding: Pick<typeof museAgentBindings.$inferSelect, "id" | "companyId" | "agentId" | "generation" | "operatorId">,
   assignment: Pick<typeof museRunnerAssignments.$inferSelect, "id" | "runId">) {
-  const [issue] = await db.select({ id: issues.id, generation: issues.conversationSessionGeneration }).from(issues)
+  const [issue] = await db.select({ id: issues.id, generation: issues.conversationSessionGeneration,
+    runCreatedAt: heartbeatRuns.createdAt, snapshot: heartbeatRuns.contextSnapshot }).from(issues)
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, issues.executionRunId), eq(heartbeatRuns.companyId, issues.companyId),
+      eq(heartbeatRuns.nativeIssueId, issues.id), eq(heartbeatRuns.agentId, binding.agentId), matchingChatTurn()))
     .where(and(eq(issues.companyId, binding.companyId), eq(issues.executionRunId, assignment.runId),
       eq(issues.conversationAgentId, binding.agentId), eq(issues.conversationUserId, binding.operatorId)));
   if (!issue) return;
@@ -137,18 +162,20 @@ export async function publishDeferredMuseChatFeedback(db: Pick<Db, "select" | "e
   const wakes = await db.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload,
     idempotencyKey: agentWakeupRequests.idempotencyKey }).from(agentWakeupRequests).where(pending)
     .orderBy(asc(agentWakeupRequests.createdAt), asc(agentWakeupRequests.id)).for("update");
+  const sourceIds = new Set([...queuedCommentIdsFromRunContext(issue.snapshot),
+    issue.snapshot?.wakeCommentId, issue.snapshot?.commentId]);
   const byComment = new Map(wakes.flatMap(wake => {
     const [id, ...others] = queuedCommentIdsFromWakePayload(wake.payload);
-    return id && isCanonicalUuid(id) && !others.length && wake.idempotencyKey === `conversation-comment:${id}` ? [[id, wake.id] as const] : [];
+    const context = wake.payload?.[DEFERRED_WAKE_CONTEXT_KEY] as Record<string, unknown> | undefined;
+    return id && isCanonicalUuid(id) && !others.length && !sourceIds.has(id) && wake.idempotencyKey === `conversation-comment:${id}` &&
+      (context?.conversationSessionGeneration === undefined || context.conversationSessionGeneration === issue.generation) &&
+      !context?.conversationReset && !context?.forceFreshSession ? [[id, wake.id] as const] : [];
   }));
   if (!byComment.size) return;
   const comments = await db.select({ id: issueComments.id, updatedAt: issueComments.updatedAt }).from(issueComments)
     .where(and(eq(issueComments.companyId, binding.companyId), eq(issueComments.issueId, issue.id),
-      inUuidArray(issueComments.id, [...byComment.keys()]), eq(issueComments.authorUserId, binding.operatorId),
-      eq(issueComments.origin, "comment"), isNull(issueComments.deletedAt), isNull(issueComments.derivedCreatedByRunId),
-      isNull(issueComments.onBehalfOfUserId), issue.generation === 0
-        ? or(eq(issueComments.conversationSessionGeneration, 0), isNull(issueComments.conversationSessionGeneration))
-        : eq(issueComments.conversationSessionGeneration, issue.generation)))
+      inUuidArray(issueComments.id, [...byComment.keys()]), isNull(issueComments.deletedAt),
+      museCommentBy(binding.operatorId), museChatSession(issue.generation, { id: assignment.runId, createdAt: issue.runCreatedAt })))
     .orderBy(asc(issueComments.createdAt), asc(issueComments.id));
   if (!comments.length) return;
   await db.execute(sql`
@@ -171,12 +198,14 @@ export async function unreadMuseFeedback(db: Pick<Db, "select">, assignment: Pic
   "id" | "companyId" | "bindingId" | "bindingGeneration" | "runId">) {
   const rows = await db.select({ commentId: issueComments.id, updatedAt: issueComments.updatedAt }).from(museMailboxItems)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, assignment.runId), eq(heartbeatRuns.companyId, assignment.companyId)))
+    .innerJoin(issues, and(eq(issues.id, heartbeatRuns.nativeIssueId), eq(issues.companyId, assignment.companyId)))
     .innerJoin(issueComments, and(eq(issueComments.companyId, assignment.companyId),
       eq(issueComments.issueId, heartbeatRuns.nativeIssueId), isNull(issueComments.deletedAt),
       eq(issueComments.id, textAsUuid(sql`${museMailboxItems.references}->>'commentId'`))))
     .where(and(eq(museMailboxItems.companyId, assignment.companyId), eq(museMailboxItems.bindingId, assignment.bindingId),
       eq(museMailboxItems.bindingGeneration, assignment.bindingGeneration), eq(museMailboxItems.assignmentId, assignment.id),
       eq(museMailboxItems.kind, "follow_up"),
+      or(sql`(${matchingChatTurn()}) is not true`, currentMuseFeedback()),
       sql`case when ${museMailboxItems.references}->>'consumedCommentUpdatedAt' is not null
         then (${museMailboxItems.references}->>'consumedCommentUpdatedAt')::timestamptz is distinct from date_trunc('milliseconds', ${issueComments.updatedAt})
           or (${museMailboxItems.references}->>'consumedCommentBodySha256' is not null
@@ -285,8 +314,11 @@ async function applyFeedbackConsumption(tx: ExternalAdmissionTransaction, { bind
     eq(museMailboxItems.kind, "follow_up"), eq(issueComments.id, textAsUuid(sql`${museMailboxItems.references}->>'commentId'`))));
   const rows = await tx.select({ id: issueComments.id, body: issueComments.body, updatedAt: issueComments.updatedAt }).from(issueComments)
     .innerJoin(museRunnerAssignments, eq(museRunnerAssignments.id, assignment.id))
+    .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, museRunnerAssignments.runId))
+    .innerJoin(issues, and(eq(issues.id, issueComments.issueId), eq(issues.companyId, issueComments.companyId)))
     .where(and(eq(issueComments.companyId, assignment.companyId), eq(issueComments.issueId, issueId),
       inUuidArray(issueComments.id, ids), isNull(issueComments.deletedAt),
+      currentMuseFeedback(),
       or(gte(issueComments.createdAt, museRunnerAssignments.createdAt), exists(published)),
       sql`(${issueComments.authorAgentId} is null or ${issueComments.authorAgentId} <> ${assignment.agentId})`))
     .for("update", { of: issueComments });

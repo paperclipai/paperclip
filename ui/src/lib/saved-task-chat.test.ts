@@ -118,6 +118,35 @@ describe("saved first chat frame of a recently opened task", () => {
     }
   });
 
+  it("retains settled history and retry details while waiting for current run presence", () => {
+    const liveKey = queryKeys.issues.liveRuns("ABC-1");
+    const activeKey = queryKeys.issues.activeRun("ABC-1");
+    const historyKey = recentIssueRunWindowQueryKey("ABC-1");
+    const done = { runId: "done", status: "succeeded" };
+    const retry = { runId: "retry", status: "scheduled_retry" };
+    const queued = { runId: "queued", status: "queued" };
+    const running = { id: "current", status: "running" };
+    const storage = savedPage((client) => {
+      openTask(client, 1);
+      client.setQueryData(liveKey, [running]);
+      client.setQueryData(activeKey, running);
+      client.setQueryData(historyKey, {
+        runs: [{ runId: running.id, status: running.status }, done],
+        omittedRecentRuns: [queued, retry], hasEarlierRuns: true, earlierRun: queued,
+      });
+    });
+    const { client } = page(storage);
+    expect(client.getQueryData(liveKey)).toEqual([]);
+    expect(client.getQueryData(activeKey)).toBeNull();
+    expect(client.getQueryData(historyKey)).toEqual({
+      runs: [done], omittedRecentRuns: [retry], hasEarlierRuns: true, earlierRun: null,
+    });
+    for (const key of [liveKey, activeKey, historyKey]) {
+      expect(isRestoredSavedRead(client, key)).toBe(true);
+      expect(client.getQueryState(key)?.isInvalidated).toBe(true);
+    }
+  });
+
   it("recognises exactly the first-frame reads", () => {
     expect(taskChatFirstFrameRef(commentsKey("ABC-1"))).toBe("ABC-1");
     expect(taskChatFirstFrameRef([...issueCommentInputFactsQueryKey("ABC-1"), "batch", ["c"]])).toBe("ABC-1");

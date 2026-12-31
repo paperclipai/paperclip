@@ -12,7 +12,7 @@ const meta = {
   component: RecordsStorybookHost,
   parameters: {
     layout: "fullscreen",
-    initialEntries: ["/PAP/records/aeo/search-queries"],
+    initialEntries: ["/PAP/databases/aeo/search-queries"],
     paperclip: {
       capabilities: ["records/table-and-board-views", "records/schema-and-relations"],
       status: "current",

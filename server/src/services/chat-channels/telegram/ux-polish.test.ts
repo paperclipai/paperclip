@@ -1,9 +1,15 @@
+import express from "express";
 import { describe, expect, it, vi } from "vitest";
+import { errorHandler } from "../../../middleware/error-handler.js";
+import { telegramToolRoutes } from "../../../routes/telegram-tools.js";
 import { chatProviderConversationUrl } from "../../chat-provider-links.js";
+import * as connectorRuntimeModule from "../../connector-runtime.js";
+import * as instanceSettingsModule from "../../instance-settings.js";
 import { telegramGuidanceResponse } from "./commands.js";
 import { TELEGRAM_COMMANDS } from "./maintenance.js";
 import { telegramMessageMentionedBot } from "./messages.js";
 import { syncTelegramBotAvatar, trySyncTelegramBotAvatar } from "./profile-avatar.js";
+import { telegramTestMessageService } from "./test-message.js";
 
 describe("Telegram UX polish helpers", () => {
   it("registers /stop in TELEGRAM_COMMANDS and mentions it in guidance copy", () => {
@@ -229,5 +235,128 @@ describe("Telegram UX polish helpers", () => {
       renderAvatar,
     });
     expect(fallback).toBeNull();
+  });
+
+  it("checks isChatProviderEnabled('telegram') in telegramTestMessageService when enableTelegramBot is true and enableChatConnectors is false", async () => {
+    const getExperimental = vi.fn().mockResolvedValue({
+      enableChatConnectors: false,
+      enableTelegramBot: true,
+    });
+    const spy = vi
+      .spyOn(instanceSettingsModule, "instanceSettingsService")
+      .mockReturnValue({ getExperimental } as never);
+
+    try {
+      const withLock = vi.fn(async (_endpointId: string, fn: (lease: unknown) => Promise<unknown>) =>
+        fn({ assertOwned: vi.fn().mockResolvedValue(undefined) }),
+      );
+      // Returning an empty select after entering withLock proves the experimental gate passed
+      // (and throws 404 Not Found rather than 403 Forbidden).
+      const fakeDb = {
+        select: () => ({
+          from: () => ({
+            innerJoin: () => ({
+              innerJoin: () => ({
+                where: () => Promise.resolve([]),
+              }),
+            }),
+          }),
+        }),
+      } as never;
+
+      const sendTestMessage = telegramTestMessageService(fakeDb, {
+        fetchImpl: vi.fn() as never,
+        timeoutMs: 5000,
+        withLock: withLock as never,
+        runtimeBotToken: vi.fn().mockResolvedValue("123:secret"),
+      });
+
+      await expect(
+        sendTestMessage(
+          "11111111-1111-4111-8111-111111111111",
+          { userId: "user-1" },
+          { requestId: "22222222-2222-4222-8222-222222222222" },
+        ),
+      ).rejects.toThrow("Active Telegram connection not found");
+      expect(withLock).toHaveBeenCalledTimes(1);
+
+      getExperimental.mockResolvedValueOnce({
+        enableChatConnectors: false,
+        enableTelegramBot: false,
+      });
+      await expect(
+        sendTestMessage(
+          "11111111-1111-4111-8111-111111111111",
+          { userId: "user-1" },
+          { requestId: "33333333-3333-4333-8333-333333333333" },
+        ),
+      ).rejects.toThrow("Telegram bot connector is disabled");
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("gates telegramToolRoutes on isChatProviderEnabled('telegram') instead of enableChatConnectors", async () => {
+    const getExperimental = vi.fn().mockResolvedValue({
+      enableChatConnectors: false,
+      enableTelegramBot: false,
+    });
+    const settingsSpy = vi
+      .spyOn(instanceSettingsModule, "instanceSettingsService")
+      .mockReturnValue({ getExperimental } as never);
+    const execSpy = vi
+      .spyOn(connectorRuntimeModule, "executeConnectorTool")
+      .mockResolvedValue({ chats: [], nextCursor: null } as never);
+
+    const companyId = "11111111-1111-4111-8111-111111111111";
+    const issueId = "22222222-2222-4222-8222-222222222222";
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = {
+        type: "agent",
+        companyId,
+        agentId: "33333333-3333-4333-8333-333333333333",
+        runId: "44444444-4444-4444-8444-444444444444",
+        source: "agent_key",
+      };
+      next();
+    });
+    app.use("/api", telegramToolRoutes({} as never));
+    app.use(errorHandler);
+
+    const server = app.listen(0);
+    const address = server.address();
+    const port = typeof address === "object" && address ? address.port : 0;
+    const url = `http://127.0.0.1:${port}/api/companies/${companyId}/telegram/tasks/${issueId}/tools`;
+
+    try {
+      const blockedRes = await fetch(url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ tool: "telegram_chats", arguments: {} }),
+      });
+      expect(blockedRes.status).toBe(403);
+      expect(await blockedRes.json()).toMatchObject({
+        error: "Telegram bot connector is disabled",
+      });
+      expect(execSpy).not.toHaveBeenCalled();
+
+      getExperimental.mockResolvedValueOnce({
+        enableChatConnectors: false,
+        enableTelegramBot: true,
+      });
+      const allowedRes = await fetch(url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ tool: "telegram_chats", arguments: {} }),
+      });
+      expect(allowedRes.status).toBe(200);
+      expect(execSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      execSpy.mockRestore();
+      settingsSpy.mockRestore();
+    }
   });
 });

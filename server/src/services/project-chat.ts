@@ -22,6 +22,7 @@ import { persistActivity, publishActivity } from "./activity-log.js";
 import { isConversationReset } from "./agent-conversations.js";
 import { filterReadableAgentsForPrivacy } from "./agent-privacy.js";
 import { authorizationService, issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
+import { taskAskedPersonCondition } from "./task-groups.js";
 import { createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
 
 export type ProjectChatCursor = { at: string; id: string };
@@ -101,14 +102,23 @@ async function loadLanes(db: Db, input: {
     .map(({ agentPrivacy: _agentPrivacy, ...lane }) => lane);
 }
 
-/** Tasks that the visible chats of this project started, reopened or sent work to, whichever project they are in. */
+/** Tasks that the visible chats of this project started, reopened or sent work to, whichever project they are in,
+ * and their subtasks that asked the reader something here. */
 export async function listProjectChatLinkedTaskIds(db: Db, input: { companyId: string; projectId: string; actor: AuthorizationActor }) {
   const laneIds = (await loadLanes(db, input)).map((lane) => lane.issueId);
   if (!laneIds.length) return [];
   const [created, followed] = await Promise.all([chatTaskHandoffs, chatTaskFollows].map((links) =>
     db.select({ taskId: links.taskId }).from(links)
       .where(and(eq(links.companyId, input.companyId), inUuidArray(links.conversationId, laneIds)))));
-  return [...new Set([...created!, ...followed!].map((link) => link.taskId))];
+  const linked = [...new Set([...created!, ...followed!].map((link) => link.taskId))];
+  if (!linked.length || !input.actor.userId) return linked;
+  const subtasks = await db.select({ id: issues.id }).from(issues).where(and(
+    eq(issues.companyId, input.companyId),
+    inUuidArray(issues.parentId, linked),
+    sql`not exists (select 1 from ${chatTaskHandoffs} where ${chatTaskHandoffs.taskId} = ${issues.id})`,
+    taskAskedPersonCondition(input.companyId, input.actor.userId),
+  ));
+  return [...new Set([...linked, ...subtasks.map((task) => task.id)])];
 }
 
 async function loadRawEntries(db: Db, input: {

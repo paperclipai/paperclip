@@ -27,19 +27,13 @@ requiredConnections:
 optionalConnections: []
 recommendedSkills:
   - paperclipai/bundled/quality/qa-acceptance
-setupFields:
-  - key: staging_url
-    label: Staging URL
-    type: text
-    placeholder: "https://staging.example.com"
-    hint: "Base URL of the staging environment to smoke-test each morning."
-    required: true
+setupFields: []
 ---
 
-Each morning before the team comes online, verify core user journeys on `{{staging_url}}`.
+Each morning before the team comes online, verify core user journeys on the selected project's staging environment.
 
 ## Morning smoke checklist
-1. Inspect the latest staging deploy SHA and verify health endpoints respond cleanly on `{{staging_url}}`.
+1. Inspect the latest staging deploy SHA and verify health endpoints respond cleanly on the project's staging environment.
 2. Exercise core read/write user journeys end to end and capture concrete failure evidence (status codes, console errors, or failing trace IDs) if anything regresses.
 3. **When healthy:** Record a quiet confirmation note on the routine run and finish without pinging chat.
 4. **When a journey fails:**

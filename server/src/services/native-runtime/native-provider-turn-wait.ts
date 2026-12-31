@@ -7,7 +7,7 @@ import type { NativeExecutionInput, ProviderTurnWaitOptions } from "../../vendor
 
 type NativeRunScope = { companyId: string; runId: string; issueId: string; agentId: string };
 
-export async function nativeProviderTurnWaitStartedAt(db: Db, scope: Pick<NativeRunScope, "companyId" | "runId">) {
+export async function nativeProviderTurnWaitStartedAt(db: Pick<Db, "select">, scope: Pick<NativeRunScope, "companyId" | "runId">) {
   const [latest] = await db.select({
     eventType: heartbeatRunEvents.eventType,
     awaitingProviderTurn: sql<string | null>`${heartbeatRunEvents.payload} -> 'prpEvent' -> 'payload' ->> 'awaitingProviderTurn'`,
