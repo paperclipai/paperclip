@@ -3,6 +3,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { MUSE_TASK_ACCESS_ASSET_VERSION, type MuseConnection, type MusePairing } from "@paperclipai/shared";
 import { museInvitationsApi } from "@/api/museInvitations";
 import { museStopProblem } from "@/hooks/useMuseConnection";
+import { copyPrivateTextToClipboard } from "@/lib/clipboard";
 import { bindAccount } from "@/lib/account-scope";
 import { verifyMuseRelease } from "@/lib/muse-release-check";
 import { queryKeys } from "@/lib/queryKeys";
@@ -20,6 +21,7 @@ interface Props {
   connection: MuseConnection;
   busy: boolean;
   error?: string;
+  onCopyingChange?: (active: boolean) => void;
   onStandard: () => void;
   onRefresh: () => void;
   onBack: () => void;
@@ -51,6 +53,12 @@ export function MuseFreshSetup(props: Props) {
   const [receipt, setReceipt] = useState<Receipt | null>(null);
   const [copying, setCopying] = useState(false);
   const active = useRef<AbortController | null>(null);
+  const { onCopyingChange } = props;
+  useLayoutEffect(() => {
+    if (!copying) return;
+    onCopyingChange?.(true);
+    return () => onCopyingChange?.(false);
+  }, [copying, onCopyingChange]);
   const busy = props.busy || copying;
   const reviewing = !!review && reviewed === reviewKey;
   const { binding } = connection;
@@ -92,36 +100,45 @@ export function MuseFreshSetup(props: Props) {
       && !client.getQueryState(queryKeys.auth.session)?.isInvalidated && Date.parse(review.expiresAt) > Date.now();
     setCopying(true);
     setError(null);
-    let failure = "Paperclip couldn’t verify this release and connection. Refresh before reviewing v11 again.";
+    const copyFailure = "Copy couldn’t be confirmed. Check clipboard permissions and review setup again to replace any unused prompt.";
+    let failure = copyFailure;
+    let issued: Receipt | undefined;
     try {
-      if (!current() || !navigator.clipboard?.writeText || window.isSecureContext === false) {
-        setError("Check your account and allow clipboard access in this browser before reviewing v11 again.");
-        return;
-      }
-      await verifyMuseRelease(review.origin);
       if (!current()) return;
-      const fresh = await museInvitationsApi.checkFreshSetup(companyId, agentId, signal);
-      if (!current() || JSON.stringify(currentReview(fresh, props)) !== reviewKey) {
-        setError("The setup changed. Review the latest access before copying.");
-        return;
-      }
-      failure = "Paperclip couldn’t confirm a new prompt. Refresh and review the current access before trying again.";
-      const result = await museInvitationsApi.pairFresh(review, signal);
-      const { bindingId, generation, revision, expiresAt } = result;
-      if (!current() || result.assetVersion !== MUSE_TASK_ACCESS_ASSET_VERSION || !(Date.parse(expiresAt) > Date.now())
-        || Date.parse(expiresAt) > Date.parse(review.expiresAt) || generation !== 1
-        || revision !== (review.pendingRevision ?? 0) + 1 || (review.pendingBindingId && review.pendingBindingId !== bindingId)
-        || !result.setupInstruction.trim()) {
-        setError("The prompt is no longer current. Review setup again.");
-        return;
-      }
-      failure = "Copy couldn’t be confirmed. Check clipboard permissions and review setup again to replace any unused prompt.";
-      await navigator.clipboard.writeText(result.setupInstruction);
-      if (current()) setReceipt({ bindingId, generation, revision, expiresAt, reviewId: review.id });
+      await copyPrivateTextToClipboard(async () => {
+        try {
+          await verifyMuseRelease(review.origin);
+          if (!current()) throw new Error();
+          const fresh = await museInvitationsApi.checkFreshSetup(companyId, agentId, signal);
+          if (!current() || JSON.stringify(currentReview(fresh, props)) !== reviewKey) {
+            failure = "The setup changed. Review the latest access before copying.";
+            throw new Error();
+          }
+        } catch (error) {
+          if (failure === copyFailure) failure = "Paperclip couldn’t verify this release and connection. Refresh before reviewing v11 again.";
+          throw error;
+        }
+        const result = await museInvitationsApi.pairFresh(review, signal).catch(error => {
+          failure = "Paperclip couldn’t confirm a new prompt. Refresh and review the current access before trying again.";
+          throw error;
+        });
+        const { bindingId, generation, revision, expiresAt } = result;
+        if (!current() || result.assetVersion !== MUSE_TASK_ACCESS_ASSET_VERSION || !(Date.parse(expiresAt) > Date.now())
+          || Date.parse(expiresAt) > Date.parse(review.expiresAt) || generation !== 1
+          || revision !== (review.pendingRevision ?? 0) + 1 || (review.pendingBindingId && review.pendingBindingId !== bindingId)
+          || !result.setupInstruction.trim()) {
+          failure = "The prompt is no longer current. Review setup again.";
+          throw new Error();
+        }
+        issued = { bindingId, generation, revision, expiresAt, reviewId: review.id };
+        return result.setupInstruction;
+      });
+      if (current() && issued) setReceipt(issued);
     } catch {
       if (!signal.aborted) setError(failure);
     } finally {
       if (!signal.aborted) {
+        request.abort();
         active.current = null;
         setCopying(false);
         setReviewed(null);
@@ -150,14 +167,22 @@ export function MuseFreshSetup(props: Props) {
         <a className="inline-flex text-sm underline underline-offset-4" href="https://muse.ai" target="_blank" rel="noopener noreferrer">Open Muse</a>
         {binding && <div><Button type="button" variant="outline" disabled={busy} onClick={() => setReceipt(null)}>Review replacement options</Button></div>}
       </> : <>
-        <p className="text-sm">v10 is the default. This test agent can also try v11 for additional task controls.</p>
+        <p className="text-sm">{connection.freshSetup
+          ? "v10 is the default. This agent can also use v11 for additional task controls."
+          : "The v11 option is no longer available. You can still set up this agent with v10."}</p>
         {review ? <Button type="button" variant="outline" disabled={busy} onClick={() => {
           setReviewed(reviewKey);
           setError(null);
-        }}>Review v11 access</Button> : connection.freshSetup?.unavailable ? (
-          <p role="status" className="text-sm">The approved v11 test is unavailable on this release. Check the server configuration before continuing.</p>
+        }}>Review v11 access</Button> : !connection.freshSetup ? null : connection.freshSetup.unavailable ? (
+          <>
+            <p role="status" className="text-sm">v11 setup is unavailable. Check the approved release, owner and source connection.
+              The destination must be an approved agent with no previous work or connection.</p>
+            <Button type="button" variant="outline" disabled={busy} onClick={onRefresh}>Refresh setup</Button>
+          </>
         ) : <>
-          <p className="text-sm">To verify this release, ask the designated v10 test worker to run <code>identify</code> without a client version, then refresh.</p>
+          {connection.freshSetup.review
+            ? <p role="status" className="text-sm">The setup details changed or expired. Refresh setup and check the agent and company before continuing.</p>
+            : <p className="text-sm">To verify this release, ask the designated v10 test worker to run <code>identify</code> without a client version, then refresh.</p>}
           <Button type="button" variant="outline" disabled={busy} onClick={onRefresh}>Refresh setup</Button>
         </>}
       </>}
@@ -165,9 +190,9 @@ export function MuseFreshSetup(props: Props) {
     </div>
     <div className="flex items-center justify-between gap-2 border-t px-4 py-4 sm:px-8">
       <Button type="button" variant="ghost" disabled={copying} onClick={reviewing ? () => setReviewed(null) : props.onBack}>Back</Button>
-      {reviewing ? <Button type="button" disabled={busy} onClick={copy}>{copying ? "Checking…" : "Copy v11 prompt"}</Button>
-        : copied ? <Button type="button" onClick={props.onClose}>Save &amp; exit</Button>
-        : <Button type="button" disabled={busy} onClick={props.onStandard}>Use v10</Button>}
+      {reviewing ? <Button key="copy" type="button" disabled={busy} onClick={copy}>{copying ? "Checking…" : "Copy v11 prompt"}</Button>
+        : copied ? <Button key="saved" type="button" onClick={props.onClose}>Save &amp; exit</Button>
+        : <Button key="standard" type="button" disabled={busy} onClick={props.onStandard}>Use v10</Button>}
     </div>
   </>;
 }

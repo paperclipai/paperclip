@@ -31,7 +31,7 @@ export function readMuseFreshSetupConfig(): MuseFreshSetupConfig | undefined {
   try {
     return configSchema.parse(JSON.parse(raw));
   } catch {
-    throw new Error("Invalid PAPERCLIP_MUSE_FRESH_SETUP. Supply a single scoped QA configuration or remove it.");
+    throw new Error("Invalid PAPERCLIP_MUSE_FRESH_SETUP. Supply one approved Muse installation or remove it.");
   }
 }
 
@@ -115,7 +115,8 @@ async function readScope(db: Db, config: MuseFreshSetupConfig, source?: Operator
   ));
   if (work) throw unavailable();
   const { museBindingId, ...adapter } = agent.adapterConfig;
-  const scope = createHash("sha256").update(JSON.stringify([owner.id, owner.updatedAt, member.id, member.updatedAt, worker.revision, grant.revocationRevision,
+  const scope = createHash("sha256").update(JSON.stringify([owner.id, owner.updatedAt, member.id, member.updatedAt, worker.revision,
+    grant.id, grant.clientId, grant.scopes,
     company.name, agent.name, agent.role, agent.permissions, adapter])).digest("hex");
   return { scope, companyName: company.name, agentName: agent.name, museBindingId };
 }
@@ -123,9 +124,10 @@ async function readScope(db: Db, config: MuseFreshSetupConfig, source?: Operator
 export function createMuseFreshSetup(input: MuseFreshSetupConfig, build: () => string | null = readBuildCommit) {
   const config = configSchema.parse(input);
   const { companyId, agentId, operatorId, commit, origin } = config;
-  let proof: Proof | undefined;
+  let proof: Proof | "unavailable" | undefined;
 
   function current(base: string) {
+    if (proof === "unavailable") return undefined;
     if (base !== origin || build() !== commit || !proof || proof.expiresAt <= Date.now()) {
       proof = undefined;
       return undefined;
@@ -143,7 +145,7 @@ export function createMuseFreshSetup(input: MuseFreshSetupConfig, build: () => s
       if (expected !== current(base) || scope.scope !== expected.scope) throw unavailable();
       return { ...scope, proof: expected };
     } catch (error) {
-      if (proof === expected) proof = undefined;
+      if (proof === expected && error instanceof HttpError && error.status < 500) proof = "unavailable";
       throw error;
     }
   }
@@ -171,7 +173,9 @@ export function createMuseFreshSetup(input: MuseFreshSetupConfig, build: () => s
       };
       return { review, pending };
     } catch (error) {
-      if (error instanceof HttpError && [401, 403, 409].includes(error.status)) return { review: null, pending };
+      if (error instanceof HttpError && [401, 403, 409].includes(error.status)) {
+        return { review: null, pending, unavailable: proof === "unavailable" };
+      }
       throw error;
     }
   }
@@ -188,11 +192,15 @@ export function createMuseFreshSetup(input: MuseFreshSetupConfig, build: () => s
         proof = undefined;
         return;
       }
-      const observed = await db.transaction(tx => readScope(tx as unknown as Db, config));
+      const previous = proof;
+      const observed = await db.transaction(tx => readScope(tx as unknown as Db, config)).catch(error => {
+        if (proof === previous && error instanceof HttpError && error.status < 500) proof = "unavailable";
+        return null;
+      });
+      if (!observed || previous !== proof || build() !== commit || Date.parse(config.expiresAt) <= Date.now()) return;
       if (current(base)?.scope === observed.scope) return;
       proof = { id: randomUUID(), scope: observed.scope, expiresAt: Math.min(Date.parse(config.expiresAt), Date.now() + MUSE_TICKET_TTL_MS) };
     },
-    clear() { proof = undefined; },
     matches,
     review,
     async checkReview(db: Db, operator: Operator, base: string, selected: MuseFreshSetupReview) {
@@ -201,8 +209,13 @@ export function createMuseFreshSetup(input: MuseFreshSetupConfig, build: () => s
     },
     async permits(db: Db, base: string, binding: Binding, marked: string, stage: "authorize" | "exchange") {
       const [, id, source, revision] = marked.split(".");
+      const consentRevision = Number(revision) + 1;
+      const challengeIssued = binding.status === "connected" && binding.pairedAt && binding.receiverContactAt &&
+        binding.challengeHash && binding.challengeExpiresAt && binding.challengeExpiresAt > new Date() &&
+        !binding.verifiedReplyAt && !binding.clientVersion;
+      const expectedRevision = stage === "authorize" ? Number(revision) : consentRevision + (challengeIssued ? 1 : 0);
       if (id !== current(base)?.id || (source !== "session" && source !== "cloud_tenant") ||
-          binding.generation !== 1 || binding.revision !== Number(revision) + (stage === "exchange" ? 1 : 0) ||
+          binding.generation !== 1 || binding.revision !== expectedRevision ||
           binding.operatorId !== operatorId || binding.agentId !== agentId || binding.companyId !== companyId) return false;
       try {
         const scope = await validate(db, base, source);

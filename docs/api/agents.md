@@ -422,7 +422,7 @@ Manually triggers a wakeup or heartbeat for the agent.
 `GET /api/companies/{companyId}/agents/{agentId}/muse-binding` reads connection
 status. The standard POST to that path issues a single-use v10 setup prompt.
 Only a signed-in owner on a server explicitly configured for a
-[local v11 test](../../doc/muse-personal-agent.md#single-process-board-test)
+[self-hosted v11 installation](../../doc/muse-personal-agent.md#self-hosted-board-installation)
 can use the optional fresh setup review. The board verifies the release and
 submits the current review with explicit confirmation. The response contains
 the private prompt. Do not persist it or retry automatically.

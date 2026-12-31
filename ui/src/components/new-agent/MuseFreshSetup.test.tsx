@@ -34,6 +34,7 @@ describe("Muse fresh setup", () => {
     host.remove();
     client.clear();
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
     if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard);
     else Reflect.deleteProperty(navigator, "clipboard");
   });
@@ -88,6 +89,40 @@ describe("Muse fresh setup", () => {
     expect(post).not.toHaveBeenCalled();
     expect(writeText).not.toHaveBeenCalled();
     expect(button("Copy v11 prompt")).toBeUndefined();
+  });
+
+  it("starts the clipboard write during the click and supplies the checked prompt only after issuance", async () => {
+    const { post, result } = setup();
+    let duringClick = false;
+    let startedDuringClick = false;
+    vi.stubGlobal("ClipboardItem", class {
+      constructor(public data: Record<string, Promise<Blob>>) {}
+    });
+    const write = vi.fn(async ([item]: Array<{ data: Record<string, Promise<Blob>> }>) => {
+      startedDuringClick = duringClick && post.mock.calls.length === 0;
+      const blob = await item.data["text/plain"];
+      expect(blob.type).toBe("text/plain");
+      expect(blob.size).toBe(result.setupInstruction.length);
+    });
+    Object.assign(navigator.clipboard, { write });
+    await act(async () => {
+      duringClick = true;
+      button("Copy v11 prompt")!.click();
+      duringClick = false;
+    });
+    expect(startedDuringClick).toBe(true);
+    expect(write).toHaveBeenCalledOnce();
+    expect(writeText).not.toHaveBeenCalled();
+    expect(post).toHaveBeenCalledOnce();
+    expect(document.body.textContent).toContain("v11 prompt copied");
+  });
+
+  it("discards the copy button on a hidden review instead of turning it into a v10 action", () => {
+    setup();
+    const copy = button("Copy v11 prompt")!;
+    act(() => window.dispatchEvent(new Event("pagehide")));
+    expect(copy.isConnected).toBe(false);
+    expect(button("Use v10")).toBeDefined();
   });
 
   it("requires verified release files and a fresh review after a pin failure", async () => {

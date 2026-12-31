@@ -20,6 +20,7 @@ import { boardAuthService } from "../services/board-auth.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import type { LiveOrigin } from "../services/live-origin.js";
 import { createMuseFreshSetup, readMuseFreshSetupConfig } from "../services/muse-fresh-setup.js";
+import * as museIdentityServices from "../services/muse-identity.js";
 import { museReceiver } from "../services/muse-receiver.js";
 import { ensureHumanRoleDefaultGrants } from "../services/principal-access-compatibility.js";
 import { startEmbeddedPostgresTestDatabase, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "./helpers/embedded-postgres.js";
@@ -152,13 +153,15 @@ describe("fresh Muse setup", () => {
       request(server).post(target).send({ freshSetup: selection, confirm: true });
     const issue = async (): Promise<MusePairing> => (await confirm(await review()).expect(201)).body;
     const invalidate = async (change: "release" | "origin" | "source" | "owner" | "review" | "source revision"
-      | "target hold" | "target name") => {
+      | "target hold" | "target name" | "target revision") => {
       if (change === "release") runtime.release = "b".repeat(40);
       if (change === "origin") runtime.origin = "https://other.example";
       if (change === "source") await db.update(mcpOauthGrants).set({ revokedAt: new Date() })
         .where(eq(mcpOauthGrants.id, config.sourceGrantId));
       if (change === "source revision") await db.update(bindings).set({ revision: binding.revision + 1 })
         .where(eq(bindings.id, binding.id));
+      if (change === "target revision") await db.update(bindings).set({ revision: sql`${bindings.revision} + 1` })
+        .where(and(eq(bindings.companyId, companyId), eq(bindings.agentId, agentId)));
       if (change === "target hold") await db.update(agents).set({ lifecycleHolds: ["manual"] })
         .where(eq(agents.id, agentId));
       if (change === "target name") await db.update(agents).set({ name: "Renamed after review" })
@@ -172,7 +175,7 @@ describe("fresh Muse setup", () => {
         bindingId: randomUUID(), bindingGeneration: 1, workerUnknown: true,
       });
     };
-    return { app, ordinary, config, freshSetup, target, invitations, probe, state, review, confirm, issue, replica, sourceClient, invalidate, addSource };
+    return { app, ordinary, config, freshSetup, target, invitations, probe, state, review, confirm, issue, replica, sourceClient, sourceTokens, invalidate, addSource };
   }
 
   it("requires an explicit server configuration for separate agents and an exact build", async () => {
@@ -221,6 +224,30 @@ describe("fresh Muse setup", () => {
     await identify(f.app, refreshed.body.access_token, "11").expect(200);
   });
 
+  it("keeps a pending code valid when detector contact arrives before the token exchange", async () => {
+    const f = await fixture();
+    await f.probe().expect(200);
+    const pair = await f.issue();
+    const client = await oauthClient(f.app);
+    const code = await client.code(pair.ticket);
+    const receiver = museReceiver(db);
+    expect((await receiver.signal(pair.bindingId, origin + MUSE_RESOURCE_PATH)).signal).toBeNull();
+    await receiver.flush();
+    expect((await f.state()).binding).toMatchObject({ credentialState: "pending", backgroundReplyVerified: false });
+    await client.exchange(code).expect(200);
+    expect((await f.state()).binding).toMatchObject({ credentialState: "active", backgroundReplyVerified: false });
+  });
+
+  it("keeps a pending code valid across a normal refresh of the same source grant", async () => {
+    const f = await fixture();
+    await f.probe().expect(200);
+    const pair = await f.issue();
+    const client = await oauthClient(f.app);
+    const code = await client.code(pair.ticket);
+    await f.sourceClient.refresh(f.sourceTokens.refresh_token).expect(200);
+    await client.exchange(code).expect(200);
+  });
+
   it("keeps ordinary invitations on v10 without an opt-in or a release observation", async () => {
     const f = await fixture();
     expect((await f.state(f.ordinary)).freshSetup).toBeUndefined();
@@ -252,9 +279,10 @@ describe("fresh Muse setup", () => {
     const [issue] = await db.insert(issues).values({ companyId: f.config.companyId, title: "Existing assignment",
       status: "todo", assigneeAgentId: f.config.agentId, createdByUserId: f.config.operatorId }).returning();
     expect((await f.confirm(selection)).status).toBeOneOf([403, 409]);
+    expect((await f.state()).freshSetup).toMatchObject({ review: null, unavailable: true });
     await f.probe().expect(200);
     const state = await f.state();
-    expect(state.freshSetup?.review).toBeFalsy();
+    expect(state.freshSetup).toMatchObject({ review: null, unavailable: true });
     expect(state.binding).toBeNull();
     expect(await db.select().from(issues).where(eq(issues.id, issue.id))).toMatchObject([
       { status: "todo", assigneeAgentId: f.config.agentId },
@@ -337,6 +365,24 @@ describe("fresh Muse setup", () => {
     const code = await client.code(second.ticket);
     await client.authorize(second.ticket).expect(400);
     await client.exchange(code).expect(200);
+  });
+
+  it("keeps the original prompt after a transient source read failure during replacement", async () => {
+    const f = await fixture();
+    await f.probe().expect(200);
+    const original = await f.issue();
+    const selection = await f.review();
+    const read = vi.spyOn(museIdentityServices, "inspectMuseConnectionCredential")
+      .mockRejectedValueOnce(new Error("Source read failed"));
+    try {
+      const failure = await f.confirm(selection).expect(500);
+      expect(failure.body.ticket).toBeUndefined();
+      expect(read).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ id: f.config.sourceBindingId }),
+        origin + MUSE_RESOURCE_PATH);
+    } finally {
+      read.mockRestore();
+    }
+    await (await oauthClient(f.app)).tokens(original.ticket);
   });
 
   it("keeps the original prompt redeemable when a replacement rolls back at commit", async () => {
@@ -440,7 +486,7 @@ describe("fresh Muse setup", () => {
 
   it.each([
     ["ticket", "owner"], ["ticket", "source"], ["ticket", "origin"], ["ticket", "release"], ["ticket", "replica"], ["ticket", "unconfigured"],
-    ["ticket", "target hold"], ["ticket", "target name"], ["code", "target hold"], ["code", "target name"],
+    ["ticket", "target hold"], ["ticket", "target name"], ["code", "target hold"], ["code", "target name"], ["code", "target revision"],
     ["code", "owner"], ["code", "source"], ["code", "release"], ["code", "review"], ["code", "unconfigured"],
   ] as const)("rejects a %s after a change to %s without minting credentials", async (phase, change) => {
     const f = await fixture();

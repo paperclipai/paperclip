@@ -812,6 +812,75 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     expect(standard()).toBeUndefined();
   });
 
+  const museButton = (label: string) => Array.from(document.querySelectorAll("button")).find(button => button.textContent === label);
+
+  async function renderFreshMuseReview() {
+    const agent = { id: "maia", name: "Maia", status: "idle" };
+    const connection = { enabled: true, publicOrigin: "https://paperclip.example", binding: null,
+      canConfigureConnection: true, agentLifecycleState: "preparing", agentStatus: agent.status };
+    const review = { id: "proof", companyId: "company-1", companyName: "Acme", operatorId: "user-1",
+      agentId: agent.id, agentName: agent.name, origin: connection.publicOrigin, commit: "a".repeat(40),
+      expiresAt: new Date(Date.now() + 60_000).toISOString(), pendingBindingId: null, pendingRevision: null };
+    mocks.resumeMuse.mockResolvedValue({ agent, binding: null });
+    mocks.getMuseConnection.mockResolvedValue({ ...connection, freshSetup: { review, pending: false } });
+    const client = await renderDialog({ experimental: { enableMuse: true }, initialPreset: "muse" });
+    await vi.waitFor(() => expect(museButton("Review v11 access")?.disabled).toBe(false));
+    act(() => museButton("Review v11 access")!.click());
+    expect(museButton("Copy v11 prompt")?.disabled).toBe(false);
+    const refetchBinding = () => client.invalidateQueries({ queryKey: ["muse-binding", "company-1", "user-1", agent.id] });
+    return { agent, connection, review, refetchBinding };
+  }
+
+  it("keeps v10 an explicit, usable choice when the fresh Muse trial disappears before pairing", async () => {
+    const { connection, review, refetchBinding } = await renderFreshMuseReview();
+    mocks.getMuseConnection.mockResolvedValue(connection);
+    await refetchBinding();
+    await vi.waitFor(() => expect(museButton("Copy v11 prompt")).toBeUndefined());
+    expect(museButton("Review v11 access")).toBeUndefined();
+    expect(museButton("Use v10")?.disabled).toBe(false);
+    expect(mocks.pairMuse).not.toHaveBeenCalled();
+
+    const binding = { id: "standard", generation: 1, revision: 1, status: "pairing", paired: false, credentialState: "pending" };
+    mocks.getMuseConnection.mockResolvedValue({ ...connection, binding });
+    mocks.pairMuse.mockResolvedValueOnce({ bindingId: binding.id, generation: 1, revision: 1, assetVersion: 10,
+      setupInstruction: "standard setup", expiresAt: review.expiresAt });
+    act(() => museButton("Use v10")!.click());
+    await vi.waitFor(() => expect(document.querySelector('button[aria-label="Copy setup prompt"]')).not.toBeNull());
+    expect(mocks.pairMuse).toHaveBeenCalledExactlyOnceWith("company-1", "maia", {});
+  });
+
+  it("explains changed Muse eligibility before asking the owner for another release check", async () => {
+    const { connection, refetchBinding } = await renderFreshMuseReview();
+    mocks.getMuseConnection.mockResolvedValue({ ...connection, freshSetup: { review: null, pending: false, unavailable: true } });
+    await refetchBinding();
+    await vi.waitFor(() => expect(document.body.textContent).toContain("no previous work or connection"));
+    expect(document.body.textContent).not.toContain("run identify");
+    expect(museButton("Refresh setup")).toBeDefined();
+    expect(museButton("Copy v11 prompt")).toBeUndefined();
+    expect(mocks.pairMuse).not.toHaveBeenCalled();
+  });
+
+  it("requires a fresh invitation and review after identify reports a renamed Muse agent", async () => {
+    const { agent, connection, review, refetchBinding } = await renderFreshMuseReview();
+    const renamed = { ...agent, name: "Vega" };
+    const updated = { ...review, id: "new-proof", agentName: renamed.name };
+    mocks.getMuseConnection.mockResolvedValue({ ...connection, freshSetup: { review: updated, pending: false } });
+    await refetchBinding();
+    await vi.waitFor(() => expect(museButton("Refresh setup")?.disabled).toBe(false));
+    expect(museButton("Copy v11 prompt")).toBeUndefined();
+    expect(museButton("Review v11 access")).toBeUndefined();
+
+    mocks.resumeMuse.mockClear().mockResolvedValue({ agent: renamed, binding: null });
+    act(() => museButton("Refresh setup")!.click());
+    await vi.waitFor(() => expect(museButton("Review v11 access")?.disabled).toBe(false));
+    expect(mocks.resumeMuse).toHaveBeenCalledWith("company-1", expect.any(AbortSignal));
+    expect(museButton("Copy v11 prompt")).toBeUndefined();
+    act(() => museButton("Review v11 access")!.click());
+    expect(document.body.textContent).toContain(renamed.name);
+    expect(museButton("Copy v11 prompt")?.disabled).toBe(false);
+    expect(mocks.pairMuse).not.toHaveBeenCalled();
+  });
+
   it("never renews an unused v11 prompt on resume and warns before explicitly switching to v10", async () => {
     const agent = { id: "maia", name: "Maia", status: "idle" };
     const binding = { id: "unused", generation: 1, revision: 2, status: "pairing", paired: false, credentialState: "expired" };

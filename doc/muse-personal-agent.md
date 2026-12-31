@@ -207,16 +207,26 @@ response must include `"11"` in `supportedClientVersions`. Check that capability
 separately on the same release. The v11 CLI declares its version even for
 `query` with `{"query":"identify"}`. Stop if this release evidence is missing.
 
-#### Single-process board test
+#### Self-hosted board installation
 
-This procedure is for a dedicated test instance. It is off by default. A
-server administrator must approve two distinct test agents on one HTTPS
-origin for one company owner. Use an existing, idle, verified v10 source
+A self-hosted administrator can let one company owner try the v11 candidate
+on an approved fresh agent. This is off by default. Use a dedicated test
+instance and two distinct test agents on one HTTPS origin. The administrator
+selects the release, expiry and agents. Paperclip checks those selections
+against the existing Muse connection and hire permissions.
+
+Use an existing, idle, verified v10 source
 outside any 24-hour trial. Create the destination with the existing
 `POST /api/companies/{companyId}/muse-invitations` name and role request.
 Complete any required hire approval. Check that the returned agent is fresh
 and has no binding, work or outstanding review. New Agent can resume an
 earlier hire. Do not reuse an existing connection.
+
+Use the destination ID in the invitation response. A self-hosted database
+administrator can read the source identifiers from `muse_agent_bindings`.
+Filter by the approved `company_id`, `agent_id` and `operator_id` with
+`revoked_at IS NULL`. Read only `id`, `generation` and `grant_id` for that
+one binding. Stop if the result is ambiguous or the grant is missing.
 
 At server startup, set `PAPERCLIP_MUSE_FRESH_SETUP` to one JSON object with
 the following fields. Only the trusted server administrator supplies these

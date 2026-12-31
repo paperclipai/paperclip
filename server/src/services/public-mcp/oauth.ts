@@ -20,7 +20,7 @@ import {
 import { DOT_RUNNER_MCP_PATH, DOT_RUNNER_MCP_SCOPES, PUBLIC_MCP_PATH, PUBLIC_MCP_SCOPES, MUSE_RESOURCE_PATH, MUSE_OAUTH_PATH, MUSE_OAUTH_SCOPES, type McpConnectionRequest, type McpDotPairingPreview } from "@paperclipai/shared";
 import { HttpError } from "../../errors.js";
 import { connectionActivity, withExternalAdmissionGuard } from "../../modules/external-agents/index.js";
-import { freshMuseMarker, isFreshMuseSecret, type MuseFreshSetup } from "../muse-fresh-setup.js";
+import type { MuseAuthorizationCodes } from "../muse-oauth.js";
 import { assertMuseCurrentAuthority, revokeMuseOAuthGrant } from "../muse-identity.js";
 import { boardAuthService } from "../board-auth.js";
 import { isDatabaseTransaction } from "../membership-read-cache.js";
@@ -106,12 +106,12 @@ const authorizeSchema = z.object({
 }).strip();
 
 export type McpOAuthMode = "personal" | "openai_dot_agent" | "muse_agent";
-export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: { metadataFetch?: MetadataFetch; mode?: McpOAuthMode; freshSetup?: MuseFreshSetup } = {}) {
+export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: { metadataFetch?: MetadataFetch; mode?: McpOAuthMode; museCodes?: MuseAuthorizationCodes } = {}) {
   const mode = options.mode ?? (new URL(config.resource).pathname === DOT_RUNNER_MCP_PATH ? "openai_dot_agent" : "personal");
   const museAgentConnection = mode === "muse_agent", dotAgentConnection = mode === "openai_dot_agent";
   const agentConnection = museAgentConnection || dotAgentConnection;
-  const scopedHash = (value: string) => museAgentConnection && isFreshMuseSecret(value)
-    ? freshMuseMarker(value, hashMcpSecret(value)) : hashMcpSecret(value);
+  const museCodes = museAgentConnection ? options.museCodes : undefined;
+  const scopedHash = (value: string) => museCodes ? museCodes.lookup(value, hashMcpSecret(value)) : hashMcpSecret(value);
   if (museAgentConnection && config.resource !== config.origin + MUSE_RESOURCE_PATH) throw new McpOAuthError("invalid_target", "Muse has one fixed agent resource.");
   const scopesSupported = museAgentConnection ? MUSE_OAUTH_SCOPES : dotAgentConnection ? DOT_RUNNER_MCP_SCOPES : PUBLIC_MCP_SCOPES;
   const requiredScope = agentConnection ? "paperclip:agent" : "paperclip:read";
@@ -444,8 +444,7 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
       if(!binding){decideMuseCodeExchange(observation,["binding_unavailable"]);throw invalidGrant();}
       try { await assertMuseCurrentAuthority(tx,binding,true,true); }
       catch(error){if(error instanceof HttpError&&error.status===403){decideMuseCodeExchange(observation,["current_authority_unavailable"]);throw invalidGrant();}throw error;}
-      if (kind === "code" && isFreshMuseSecret(hash) &&
-          !await options.freshSetup?.permits(tx as unknown as Db, config.origin, binding, hash, "exchange")) {
+      if (kind === "code" && museCodes && !await museCodes.canExchange(tx as unknown as Db, config.origin, binding, hash)) {
         decideMuseCodeExchange(observation, ["current_authority_unavailable"]);
         throw invalidGrant();
       }
@@ -636,9 +635,10 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
             isNull(museAgentBindings.grantId), isNull(museAgentBindings.revokedAt), gt(museAgentBindings.ticketExpiresAt, new Date()))).for("update");
           if (!binding || (p.company_id && p.company_id !== binding.companyId)) throw invalidGrant();
           await assertMuseCurrentAuthority(tx, binding, true);
-          const fresh = isFreshMuseSecret(p.pairing_ticket!);
-          if (fresh && !await options.freshSetup?.permits(tx as unknown as Db, config.origin, binding, p.pairing_ticket!, "authorize")) throw invalidGrant();
-          const now = new Date(), code = fresh ? freshMuseMarker(p.pairing_ticket!, secret("pcmcp_code_")) : secret("pcmcp_code_");
+          const nonce = secret("pcmcp_code_");
+          const code = museCodes ? await museCodes.authorize(tx as unknown as Db, config.origin, binding, p.pairing_ticket!, nonce) : nonce;
+          if (!code) throw invalidGrant();
+          const now = new Date();
           const [grant] = await tx.insert(mcpOauthGrants).values({ companyId: binding.companyId, agentId: binding.agentId,
             userId: binding.operatorId, clientId: client.id, resource: config.resource, scopes, purpose: "agent" }).returning();
           await tx.insert(mcpOauthRequests).values({ id, clientId: client.id, redirectUri: p.redirect_uri, resource: config.resource,

@@ -87,7 +87,7 @@ export function museTransportRoutes(db:Db,publicOrigin?: LiveOrigin<string | und
         const result = await broker.inspect(subject, input);
         const trial = options.freshSetup;
         if (trial && input.query === "identify" && !input.clientVersion) {
-          await trial.observe(db, musePublicOrigin(publicOrigin), subject, result).catch(() => trial.clear());
+          await trial.observe(db, musePublicOrigin(publicOrigin), subject, result);
         }
         res.json(result);
       }
@@ -149,18 +149,18 @@ export function museBoardRoutes(db:Db,publicOrigin?: LiveOrigin<string | undefin
     assertSupportSessionMayMintCredentials(req.actor);
     const s = await scope(req, true);
     const input = musePairingInputSchema.parse(req.body ?? {});
-    const operator = { ...s, agentId: s.agentId! };
+    const pairing: Parameters<typeof broker.createPairing>[0] = { ...s, agentId: s.agentId! };
     res.set("Cache-Control", "no-store");
     if ("freshSetup" in input) {
       assertNotSupportSession(req.actor);
       const source = req.actor.source;
-      if (!options.freshSetup || (source !== "session" && source !== "cloud_tenant")) throw forbidden("Muse test setup is unavailable.");
-      res.status(201).json(await broker.createPairing({ ...operator, fresh: {
-        service: options.freshSetup, selected: input.freshSetup, source, origin: musePublicOrigin(publicOrigin),
-      } }));
-      return;
+      if (!options.freshSetup || (source !== "session" && source !== "cloud_tenant")) throw forbidden("Muse v11 setup is unavailable.");
+      pairing.fresh = { service: options.freshSetup, selected: input.freshSetup, source, origin: musePublicOrigin(publicOrigin) };
+    } else {
+      pairing.replaceBindingId = input.replaceBindingId;
+      pairing.expectedRevision = input.expectedRevision;
     }
-    res.status(201).json(await broker.createPairing({ ...operator, ...input }));
+    res.status(201).json(await broker.createPairing(pairing));
   });
   router.post(path+"/verify",async(req,res)=>{const s=await scope(req,true);res.json(await broker.verify(s.companyId,s.agentId!,identitySchema.parse(req.body),s.operatorId));});
   router.post(path+"/revoke",async(req,res)=>{const s=await scope(req,true);await broker.revoke(s.companyId,s.agentId!,s.operatorId,identitySchema.parse(req.body));res.status(204).end();});
