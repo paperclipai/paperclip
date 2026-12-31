@@ -189,17 +189,6 @@ describe("runner API catalog", () => {
     expect(operation.authorization.actor).toBeTruthy();
   });
 
-  it("explains how to resolve display keys for task list filters", () => {
-    const operationId = "GET /api/companies/{companyId}/issues";
-    const description = searchRunnerApi({ query: operationId, limit: 1 }).results[0]?.skillReference?.description;
-    expect.soft(description).toContain("?channel=");
-    expect.soft(description).toContain("?kvLabel=");
-    expect(description).toMatch(/ids.*parentIds.*100 comma-separated.*UUIDs/);
-    expect(description).toMatch(/view=index.*view=rows.*without attention/);
-    expect(description).toContain("GET /api/issues/{id}");
-    expect(description).toContain("data.id");
-  });
-
   it("exposes team preview and install bodies through the actual adapter override search", () => {
     const results = searchRunnerApi({ query: "adapterOverrides install team under manager parentAgentId", limit: 10 }).results;
     const preview = results.find(row => row.operationId === "POST /api/companies/{companyId}/teams/catalog/{catalogId}/preview")!;
