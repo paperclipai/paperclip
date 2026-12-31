@@ -23,11 +23,15 @@ function fixture(options: { advancesMissing?: boolean; missingValidation?: boole
         else { if (page !== 2 || !answers.headline) throw new Error("Cannot submit incomplete questions"); submitted = true; }
       },
     }),
-    getByTestId: () => ({ isVisible: async () => page === 2, locator: () => ({ first: () => ({ waitFor: async () => {}, fill: async (value: string) => { answers.headline = value; } }) }) }),
+    getByTestId: () => {
+      const field: any = { isVisible: async () => page === 2, last: () => field, or: () => field, waitFor: async () => {}, click: async () => {},
+        locator: () => ({ first: () => ({ waitFor: async () => {}, fill: async (value: string) => { answers.headline = value; } }) }) };
+      return field;
+    },
   };
   const query = "Help me choose the details for the launch page before you build it.";
   const ctx = { observationDeadlineAt: Date.now() + 300_000, scenario: { query }, issue: () => ({ id: "source", conversationState: "waiting" }), refreshIssue: async () => {}, allRuns: async () => [{ id: "native", companyId: "company", agentId: "ceo", contextSnapshot: { issueId: "source", commentId: "human" }, status: "succeeded" }, ...(options.resumesWork && attemptedMissing ? [{ id: "forbidden-continuation", status: "running" }] : [])],
-    input: { fixtures: { company: { id: "company" }, agent: { id: "ceo" } }, page: { locator: () => ({ click: async () => {} }), getByTestId: () => form }, api: { get: async (url: string) => {
+    input: { fixtures: { company: { id: "company" }, agent: { id: "ceo" } }, page: { locator: (selector: string) => selector.includes("task-chat-composer-takeover") ? form : { click: async () => {} } }, api: { get: async (url: string) => {
       if (url.endsWith("comments?order=asc")) return [{ id: "human", issueId: "source", authorUserId: "person", body: query }];
       if (url.endsWith("interactions")) { reads++; return [{ ...original, status: options.prematurelyResolved ? "resolved" : "pending", payload: options.changedPayload && reads >= 2 ? { replaced: true } : original.payload }]; }
       return options.createsWork && attemptedMissing && url.includes("/issues?") ? [{ id: "forbidden-work" }] : [];

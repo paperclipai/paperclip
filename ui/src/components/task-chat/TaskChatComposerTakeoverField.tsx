@@ -30,6 +30,7 @@ export function TaskChatComposerTakeoverField({
   backDisabled = false,
   onSubmit,
   onBack,
+  onSkip,
   input,
 }: {
   /** Changes when the open field starts to edit something else. */
@@ -45,6 +46,8 @@ export function TaskChatComposerTakeoverField({
   onSubmit: () => void;
   /** Closes the field. The caller keeps the text. */
   onBack: () => void;
+  /** Leaves an optional answer empty and moves on. */
+  onSkip?: () => void;
   input: Omit<ComponentProps<typeof TaskChatRichInput>, "autoFocus" | "footer" | "onSubmit">;
 }) {
   const takeover = useTaskChatComposerTakeoverActions();
@@ -112,21 +115,36 @@ export function TaskChatComposerTakeoverField({
               className={cn("-ml-2 text-muted-foreground hover:text-foreground", mobile && "h-11")}
               disabled={backDisabled || submitting}
               onClick={back}
+              aria-label="Back to message"
             >
               <ChevronLeft aria-hidden />
-              Back to message
+              {/* With Skip in the row, the full label does not fit on a phone. */}
+              {mobile && onSkip ? "Message" : "Back to message"}
             </Button>
-            <Button
-              type="button"
-              size="sm"
-              data-wrap-label
-              className={cn("ml-auto", mobile && "min-h-11")}
-              disabled={submitDisabled || submitting}
-              onClick={submit}
-            >
-              {submitting ? <Loader2 aria-hidden className="size-4 animate-spin" /> : null}
-              {submitLabel}
-            </Button>
+            <div className="ml-auto flex min-w-0 max-w-full items-center gap-1">
+              {onSkip ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className={cn(mobile && "h-11")}
+                  disabled={backDisabled || submitting}
+                  onClick={onSkip}
+                >
+                  Skip
+                </Button>
+              ) : null}
+              <Button
+                type="button"
+                size="sm"
+                className={cn(mobile && "h-auto min-h-11 max-w-full shrink py-1 whitespace-normal")}
+                disabled={submitDisabled || submitting}
+                onClick={submit}
+              >
+                {submitting ? <Loader2 aria-hidden className="size-4 animate-spin" /> : null}
+                {submitLabel}
+              </Button>
+            </div>
           </>
         }
         error={error}

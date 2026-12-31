@@ -169,7 +169,8 @@ async function flow(failure?: "replaced" | "wrong-file" | "missing-resolution" |
   Object.assign(f.state.issue, { identifier: "RUN-1" });
   let answer = "", restarts = 0, submissions = 0, proof: unknown, resolvePost: ((value: unknown) => void) | undefined;
   let postPredicate: ((value: any) => boolean) | undefined;
-  const composer: any = { count: () => 1, filter: () => composer, locator: () => composer, first: () => composer,
+  const composer: any = { count: () => 1, filter: () => composer, locator: () => composer, first: () => composer, last: () => composer,
+    or: () => composer, waitFor: async () => {}, isVisible: async () => true, click: async () => {},
     fill: async (value: string) => { expect(restarts).toBe(1); answer = value; } };
   const button: any = { count: () => 1, filter: () => button, click: async () => {
     expect(restarts).toBe(1); expect(answer).toMatch(/^PI-RESTART-[a-f0-9]{32}$/); submissions++;

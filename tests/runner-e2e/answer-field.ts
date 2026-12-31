@@ -1,11 +1,12 @@
 import type { Locator, Page } from "@playwright/test";
 
 /**
- * The composer card together with its text field. An open field has the message
- * box's place, outside the card, and then also holds the card's submit button.
+ * The one element that holds the composer card and its text field. An open field
+ * has the message box's place, outside the card, and then also holds the card's
+ * submit button.
  */
 export const answerForm = (page: Page): Locator =>
-  page.locator('[data-testid="task-chat-composer-takeover"], [data-testid="task-chat-composer-takeover-field"]');
+  page.locator('div:has(> [data-testid="task-chat-composer-takeover"])');
 
 /** Opens a text question's field, as a tap on the card does, and returns it. */
 export async function openTextAnswer(form: Pick<Locator, "getByTestId">, timeout?: number): Promise<Locator> {

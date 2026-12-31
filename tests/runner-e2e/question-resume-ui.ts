@@ -20,7 +20,7 @@ export async function answerResumeQuestionThroughUi(page: Page, interaction: Row
         && field.customAnswer?.enabled === true, "the canonical provider form must explicitly permit a written reference").toBeTruthy();
       await page.getByRole("radio", { name: field!.customAnswer?.label ?? "Other", exact: true }).last().click();
     }
-    const composer = custom ? page.getByTestId("question-other-answer-composer").last() : await openTextAnswer(page.locator("body"));
+    const composer = custom ? page.getByTestId("question-other-answer-composer").last() : await openTextAnswer(page);
     const plainText = composer.and(page.locator("textarea"));
     const nestedEditor = composer.locator('[contenteditable="true"],textarea');
     await plainText.or(nestedEditor).first().fill(input.text);

@@ -877,7 +877,7 @@ export async function runChatFlow(input: ChatFlowInput) {
         if (pendingQuestions?.length) {
           for (const [index, question] of pendingQuestions.entries()) {
             if (question.answerMode === "text") {
-              await (await openTextAnswer(page.locator("body")))
+              await (await openTextAnswer(page))
                 .locator('[contenteditable="true"],textarea')
                 .first()
                 .fill(clarification);

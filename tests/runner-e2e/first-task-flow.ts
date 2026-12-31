@@ -765,7 +765,7 @@ export async function runFirstTaskFlow(input: {
           const before = new Set((await allRuns()).map((r) => r.id));
           for (const [index, question] of set.questions.entries()) {
             if (question.answerMode === "text")
-              await (await openTextAnswer(page.locator("body")))
+              await (await openTextAnswer(page))
                 .locator('[contenteditable="true"],textarea')
                 .first()
                 .fill(facts);

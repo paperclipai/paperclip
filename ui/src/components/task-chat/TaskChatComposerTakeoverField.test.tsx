@@ -156,6 +156,29 @@ describe("a card's text field in the message box's place", () => {
     });
   });
 
+  it("skips an optional written answer from the open field", async () => {
+    const onSubmit = vi.fn();
+    const [, why, who, parts] = questionSet.questions;
+    await showQuestions({ onSubmit, questionSet: { ...questionSet, questions: [why!, { ...who!, required: false }, { ...why!, id: "more" }, { ...parts!, required: false }] } });
+    await click(button("Write your answer", card()));
+    expect(button("Skip", field()!)).toBeUndefined();
+    await type(fieldInput(), "People asked");
+    await click(button("Next", field()!));
+    await type(fieldInput(), "Not sure yet");
+    // The next question is a written one, so the field and a phone's keyboard stay.
+    await click(button("Skip", field()!));
+    expect(card().textContent).toContain("3 of 4");
+    expect(document.activeElement).toBe(fieldInput());
+    await type(fieldInput(), "They asked twice");
+    await click(button("Next", field()!));
+    await click(option("Another part"));
+    await click(button("Skip", field()!));
+    expect(onSubmit).toHaveBeenCalledWith({
+      schema: "paperclip.question_response.v1",
+      answers: { why: { text: "People asked" }, more: { text: "They asked twice" } },
+    });
+  });
+
   it("shows a written answer in the card and opens it on a tap", async () => {
     await showQuestions({ questionSet: { ...questionSet, questions: [questionSet.questions[1]!] } });
     expect(field()).toBeNull();
@@ -223,11 +246,17 @@ describe("a card's text field in the message box's place", () => {
       ...pendingRequestItemVerdictsInteraction,
       payload: { ...payload, items: payload.items.map(({ id, label }) => ({ id, label })) },
     } as IssueThreadInteraction;
-    await show(<TaskChatCompactInteractionCard interaction={interaction} presentation="takeover" onSubmitInteractionVerdicts={vi.fn()} />);
+    const showVerdicts = () => show(<TaskChatCompactInteractionCard interaction={interaction} presentation="takeover" draftKey="verdicts" onSubmitInteractionVerdicts={vi.fn()} />);
+    await showVerdicts();
     await click(button("reject", card()));
     await type(fieldInput(), "Off brand");
     await click(button("Back to message"));
     expect(button("reject", card()).getAttribute("aria-pressed")).toBe("false");
+    expect(card().textContent).toContain("Unsent note: Off brand");
+    // Another card or a reload takes the card away; the note comes back with it.
+    await show(null);
+    await showVerdicts();
+    expect(card().textContent).toContain("0 decided");
     expect(card().textContent).toContain("Unsent note: Off brand");
     await click(button("reject", card()));
     expect(fieldInput().value).toBe("Off brand");

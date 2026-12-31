@@ -19,7 +19,7 @@ export async function answerBlockerThroughUi(page: Page, interaction: Record<str
           name: question.customAnswer?.label ?? "Other", exact: true,
         }).last().click();
       }
-      const editor = (text ? await openTextAnswer(page.locator("body")) : page.getByTestId("question-other-answer-composer").last())
+      const editor = (text ? await openTextAnswer(page) : page.getByTestId("question-other-answer-composer").last())
         .locator('[contenteditable="true"],textarea').first();
       await expect(editor).toBeVisible();
       await editor.fill(answer);

@@ -586,7 +586,8 @@ function QuestionFormForRequest({
   function skipQuestion() {
     if (busy) return;
     if (!isLastPage) setPageDirection("next");
-    setFieldOpen(false);
+    // As in setPage, a next written answer keeps an open field.
+    if (questionSet.questions[page + 1]?.answerMode !== "text") setFieldOpen(false);
     const next = update(current => {
       const { [question.id]: _skipped, ...remaining } = current.answers;
       return {
@@ -970,6 +971,7 @@ function QuestionFormForRequest({
           backDisabled={busy}
           onSubmit={progressOrSubmit}
           onBack={closeField}
+          onSkip={question.required ? undefined : skipQuestion}
           input={inputProps}
         />
       ) : null}

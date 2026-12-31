@@ -80,7 +80,7 @@ export async function runAccountingFlow(input: {
           const presentation = chatQuestionPresentation(pending[0].payload);
           expect(presentation.questions).toHaveLength(1);
           expect(presentation.questions[0].answerMode).toBe("text");
-          await (await openTextAnswer(page.locator("body"))).locator('[contenteditable="true"],textarea').first().fill(`VALUE${nonce}N${step + 1}`);
+          await (await openTextAnswer(page)).locator('[contenteditable="true"],textarea').first().fill(`VALUE${nonce}N${step + 1}`);
           await page.getByRole("button", { name: presentation.submitLabel ?? "Submit answers", exact: true }).last().click();
           await pollUntil({ label: "matching answer committed", deadlineAt: input.deadlineAt, load,
             accept: s => s.interactions.some(i => i.id === pending[0].id && i.status === "answered") });

@@ -178,7 +178,7 @@ export function TaskChatRichInput({
   const errorNotice = error ? (
     <p className="mt-1 text-xs text-destructive" role="alert">{error}</p>
   ) : null;
-  const footerRowClass = cn("flex min-w-0 items-center gap-1", mobile ? "mt-1" : "mt-2");
+  const footerRowClass = cn("flex min-w-0 flex-wrap items-center gap-1", mobile ? "mt-1" : "mt-2");
 
   if (plainText) {
     const field = <Textarea id={id} aria-labelledby={ariaLabelledBy} data-testid={testId} value={value}

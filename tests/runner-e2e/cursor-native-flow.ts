@@ -318,7 +318,7 @@ export async function runCursorNativeFlow(input: {
         await sampleWorkspace(`plan-${decision}-pending`);
         await page.getByRole("radio", { name: decision === "accept" ? "Accept plan" : decision === "reject" ? "Reject plan" : "Cancel plan request", exact: true }).last().click();
         await page.getByRole("button", { name: "Next", exact: true }).last().click();
-        if (decision === "reject") await (await openTextAnswer(page.locator("body"))).locator('[contenteditable="true"],textarea').first().fill(feedback);
+        if (decision === "reject") await (await openTextAnswer(page)).locator('[contenteditable="true"],textarea').first().fill(feedback);
         const response = cursorNativePlanResponse(plan.id, decision, feedback);
         check("revision-bound-decision", hasCursorPlanDecision(set, response, decision), "Decision addresses precisely the displayed native plan revision");
         await page.getByRole("button", { name: set.submitLabel ?? "Submit answers", exact: true }).last().click();

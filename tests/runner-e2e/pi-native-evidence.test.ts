@@ -67,11 +67,23 @@ async function fixture(options: { failComments?: boolean; remote?: boolean; inco
       throw new Error(`Unexpected fixture API path ${path}`);
     },
   };
+  // A text question's field opens on a tap and is then the only one of the two on the page.
+  let fieldOpen = false;
+  const answerControl = (id: string) => {
+    const shown = () => (id === "question-text-answer-composer") === fieldOpen;
+    const control = {
+      last: () => control, or: () => ({ waitFor: async () => {} }), isVisible: async () => shown(),
+      click: async () => { expect(shown()).toBe(true); fieldOpen = true; },
+      waitFor: async () => { expect(shown()).toBe(true); },
+      locator: () => ({ first: () => ({ fill: async (value: string) => { expect(shown()).toBe(true); typed.push(value); fieldOpen = false; } }) }),
+    };
+    return control;
+  };
   const page = {
     goto: async () => {}, reload: async () => {},
     getByTestId: (id: string) => id === "issue-detail-header"
       ? { getByRole: () => ({ visible: true }) }
-      : { last: () => ({ locator: () => ({ first: () => ({ fill: async (value: string) => { typed.push(value); } }) }) }) },
+      : answerControl(id),
     getByRole: (role: string) => ({ last: () => ({ click: async () => {
       if (role !== "button") return;
       answered += 1;

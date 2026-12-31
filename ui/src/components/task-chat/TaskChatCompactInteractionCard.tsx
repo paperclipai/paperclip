@@ -1826,6 +1826,7 @@ function ItemVerdictsCard({
     ? loadStructuredDraft<{
         page: number;
         drafts: Array<[string, VerdictDraft]>;
+        unsentReasons?: Array<[string, VerdictDraft]>;
       }>(draftKey, { page: firstPendingIndex, drafts: [] })
     : null;
   const [page, setPage] = useState(restored?.page ?? firstPendingIndex);
@@ -1833,7 +1834,9 @@ function ItemVerdictsCard({
     () => new Map(restored?.drafts ?? []),
   );
   // Reasons whose verdict was taken back with Back to message.
-  const [unsentReasons, setUnsentReasons] = useState<ReadonlyMap<string, VerdictDraft>>(new Map());
+  const [unsentReasons, setUnsentReasons] = useState<ReadonlyMap<string, VerdictDraft>>(
+    () => new Map(restored?.unsentReasons ?? []),
+  );
   const itemLabelRef = useRef<HTMLParagraphElement>(null);
   const [working, setWorking] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -1862,8 +1865,8 @@ function ItemVerdictsCard({
     if (nextPending >= 0) setPage(nextPending);
   }, [items, resolvedById]);
   useEffect(() => {
-    if (draftKey) saveStructuredDraft(draftKey, { page, drafts: [...drafts] });
-  }, [draftKey, drafts, page]);
+    if (draftKey) saveStructuredDraft(draftKey, { page, drafts: [...drafts], unsentReasons: [...unsentReasons] });
+  }, [draftKey, drafts, page, unsentReasons]);
   const item = items[page];
   if (!item)
     return (

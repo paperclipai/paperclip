@@ -161,7 +161,7 @@ export async function runPiPendingControllerRestart(input: {
       "The original durable runner PID, process group and start identity survived the controller restart");
     await expect(pendingAnswer()).toHaveCount(1);
     await input.capture("pi-restart-reconnected", "Same Pi question after controller restart", "pi-restart-reconnected.png");
-    await (await openTextAnswer(input.page.locator("body"))).locator('[contenteditable="true"],textarea').first().fill(answer);
+    await (await openTextAnswer(input.page)).locator('[contenteditable="true"],textarea').first().fill(answer);
     const issueRefs = [pending.issueId, after.state.issue.identifier].filter(id);
     const routes = new Set(issueRefs.map(issueRef => `/api/issues/${encodeURIComponent(issueRef)}/interactions/${pending.interactionId}/respond`));
     const submitted = input.page.waitForRequest(request => routes.has(new URL(request.url()).pathname) && request.method() === "POST",

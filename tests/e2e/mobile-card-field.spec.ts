@@ -1,4 +1,5 @@
 import { expect, test, type APIRequestContext, type APIResponse, type Page } from "@playwright/test";
+import { answerForm } from "../runner-e2e/answer-field.js";
 
 test.use({ viewport: { width: 390, height: 664 }, isMobile: true, hasTouch: true });
 
@@ -102,4 +103,32 @@ test("a question set moves between its written answers and the message box", asy
   await card.getByRole("button", { name: "Send answers", exact: true }).tap();
   await expect.poll(async () => (await saved()).status).toBe("answered");
   await expect(page.getByTestId("task-chat-composer-takeover")).toHaveCount(0);
+});
+
+test("an optional written answer can be skipped above the phone keyboard", async ({ page, request }) => {
+  const saved = await openCard(page, request, {
+    kind: "ask_user_questions", title: "Two questions",
+    payload: { version: 1, questionSet: { schema: "paperclip.question_set.v1", submitLabel: "Send answers", questions: [
+      { id: "why", prompt: "Why now?", required: true, answerMode: "text" },
+      { id: "who", prompt: "Who is it for?", required: false, answerMode: "text" },
+    ] } },
+  });
+  const field = page.getByTestId("task-chat-composer-takeover-field");
+  await page.getByTestId("question-text-answer-open").tap();
+  await openKeyboard(page);
+  // The Runner journeys look for the card and its open field in this one element.
+  await expect(answerForm(page)).toBeVisible();
+  await expect(answerForm(page).getByTestId("task-chat-composer-takeover-field")).toBeVisible();
+  await field.getByRole("textbox").fill("People asked");
+  await field.getByRole("button", { name: "Next", exact: true }).tap();
+  const actions = ["Back to message", "Skip", "Send answers"].map(name => field.getByRole("button", { name, exact: true }));
+  for (const width of [390, 320]) {
+    await page.setViewportSize({ width, height: 340 });
+    for (const action of actions) await expect(action).toBeInViewport({ ratio: 1 });
+    expect(await field.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+    // A second row would cover the question on a common phone.
+    if (width === 390) expect((await actions[0]!.boundingBox())!.y).toBe((await actions[2]!.boundingBox())!.y);
+  }
+  await actions[1]!.tap();
+  await expect.poll(async () => (await saved()).status).toBe("answered");
 });
