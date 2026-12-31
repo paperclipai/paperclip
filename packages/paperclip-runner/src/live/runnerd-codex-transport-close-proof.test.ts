@@ -749,3 +749,176 @@ it("does not miss completion or stall retries behind pre-completion slow remote 
     vi.useRealTimers();
   }
 });
+
+it("settles remote close when a slow close runner.drain completes with retainedEventsDrained before runner.suspend", async () => {
+  const stateDirectory = await mkdtemp(join(tmpdir(), "runnerd-close-late-drain-"));
+  const identity = identityFor("close-late-drain");
+  const diagnostics: string[] = [];
+  const checkpoints: Array<"settled" | "unsettled"> = [];
+  const binary = defaultCapabilityRunnerdBinary();
+  let delayCloseDrain = false;
+  let activeDelayedCommandType: "runner.drain" | null = null;
+  const delayedDrainCommands: string[] = [];
+  let sendChain = Promise.resolve();
+  const originalAttach = DurablePrpControlPlane.prototype.attachWireConnection;
+  const attachSpy = vi.spyOn(DurablePrpControlPlane.prototype, "attachWireConnection").mockImplementation(function (
+    this: DurablePrpControlPlane,
+    wire,
+  ) {
+    const wrapped: typeof wire = {
+      sendJson: (value) => {
+        if (activeDelayedCommandType === "runner.drain") {
+          delayedDrainCommands.push(activeDelayedCommandType);
+          const targetMs = Date.now() + 2_800;
+          sendChain = sendChain.then(async () => {
+            const remaining = targetMs - Date.now();
+            if (remaining > 0) await pause(remaining);
+            wire.sendJson(value);
+          });
+          return;
+        }
+        sendChain = sendChain.then(() => {
+          wire.sendJson(value);
+        });
+      },
+      close: () => wire.close(),
+      onJson: (receive) => wire.onJson(receive),
+      onClose: (listener) => wire.onClose(listener),
+    };
+    return originalAttach.call(this, wrapped);
+  });
+  const originalQueueCommand = DurablePrpControlPlane.prototype.queueCommand;
+  const queueSpy = vi.spyOn(DurablePrpControlPlane.prototype, "queueCommand").mockImplementation(function (
+    this: DurablePrpControlPlane,
+    type,
+    ...rest
+  ) {
+    if (delayCloseDrain && type === "runner.drain") {
+      activeDelayedCommandType = "runner.drain";
+    }
+    try {
+      return originalQueueCommand.call(this, type, ...rest);
+    } finally {
+      activeDelayedCommandType = null;
+    }
+  });
+  const bundle = createCapabilityRunnerdCodexTransport({
+    runnerBinary: binary,
+    codexCommand: fakeCodex,
+    codexArgs: fakeCodexArgs(stateDirectory),
+    stateDirectory,
+    externallySandboxed: true,
+    closeGraceMs: 5_000,
+    lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null },
+    prpIdentity: identity,
+    controlPlaneRegistration: async (authority) => {
+      const server = createServer();
+      server.on("upgrade", (req, socket, head) => authority.handleUpgrade(req, socket, "/runner", head));
+      await new Promise<void>((resolveListen) => server.listen(0, "127.0.0.1", resolveListen));
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("Expected test server address");
+      return {
+        connectUrl: `ws://127.0.0.1:${address.port}/runner`,
+        checkpoint: async (settlement) => { checkpoints.push(settlement); },
+        release: async () => {
+          server.closeAllConnections();
+          if (server.listening) await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+        },
+      };
+    },
+    onDiagnostic: message => diagnostics.push(message),
+  });
+  bundle.transport.setServerRequestHandler(async () => ({ success: true, contentItems: [] }));
+  try {
+    await bundle.transport.request("thread/start", { cwd: tmpdir(), dynamicTools: [] });
+    await bundle.transport.request("thread/read", {});
+    const providerStatePath = join(stateDirectory, "runner", "codex-provider-state.json");
+    const settleDeadline = Date.now() + 5_000;
+    while (Date.now() < settleDeadline) {
+      try {
+        const providerState = JSON.parse(await readFile(providerStatePath, "utf8")) as { pendingEvents?: unknown[] };
+        if (Array.isArray(providerState.pendingEvents) && providerState.pendingEvents.length === 0) break;
+      } catch {
+      }
+      await pause(25);
+    }
+    delayCloseDrain = true;
+    await expect(bundle.transport.close("recovered warm session requires current process configuration")).resolves.toBeUndefined();
+    expect(delayedDrainCommands).toEqual(["runner.drain"]);
+    expect(checkpoints).toEqual(["settled"]);
+    expect(settlementOf(diagnostics)).toBeNull();
+    expect(diagnostics).toContain("close drain proof completed before runner suspension");
+    const runnerState = JSON.parse(await readFile(join(stateDirectory, "runner", "runner-state.json"), "utf8")) as {
+      lifecycle: string;
+      outbox: unknown[];
+    };
+    expect(runnerState.lifecycle).toBe("suspended");
+    expect(runnerState.outbox).toEqual([]);
+  } finally {
+    queueSpy.mockRestore();
+    attachSpy.mockRestore();
+    await bundle.transport.close().catch(() => undefined);
+    await rm(stateDirectory, { recursive: true, force: true });
+  }
+}, 30_000);
+
+it("only accepts a late close drain proof when the exact close drain returned retainedEventsDrained=true strictly before suspend", () => {
+  const drainedResult = { result: { retainedEventsDrained: true, status: "completed" } };
+  const undrainedResult = { result: { retainedEventsDrained: false, status: "completed" } };
+
+  expect(runnerdRecoveryInternals.closeDrainCompletedBeforeSuspend({
+    commands: [
+      { commandId: "close-drain-1", controllerSeq: 10, type: "runner.drain", status: "completed", result: drainedResult },
+      { commandId: "close-suspend-1", controllerSeq: 11, type: "runner.suspend", status: "failed" },
+      { commandId: "close-suspend-2", controllerSeq: 12, type: "runner.suspend", status: "completed" },
+    ],
+    drainCommandId: "close-drain-1",
+    suspendCommandId: "close-suspend-2",
+  })).toBe(true);
+
+  expect(runnerdRecoveryInternals.closeDrainCompletedBeforeSuspend({
+    commands: [
+      { commandId: "close-drain-1", controllerSeq: 10, type: "runner.drain", status: "completed", result: undrainedResult },
+      { commandId: "close-suspend-1", controllerSeq: 11, type: "runner.suspend", status: "completed" },
+    ],
+    drainCommandId: "close-drain-1",
+    suspendCommandId: "close-suspend-1",
+  })).toBe(false);
+
+  expect(runnerdRecoveryInternals.closeDrainCompletedBeforeSuspend({
+    commands: [
+      { commandId: "close-drain-1", controllerSeq: 10, type: "runner.drain", status: "pending" },
+      { commandId: "close-suspend-1", controllerSeq: 11, type: "runner.suspend", status: "completed" },
+    ],
+    drainCommandId: "close-drain-1",
+    suspendCommandId: "close-suspend-1",
+  })).toBe(false);
+
+  expect(runnerdRecoveryInternals.closeDrainCompletedBeforeSuspend({
+    commands: [
+      { commandId: "recovery-probe-drain", controllerSeq: 3, type: "runner.drain", status: "completed", result: drainedResult },
+      { commandId: "close-suspend-1", controllerSeq: 11, type: "runner.suspend", status: "completed" },
+    ],
+    drainCommandId: null,
+    suspendCommandId: "close-suspend-1",
+  })).toBe(false);
+
+  expect(runnerdRecoveryInternals.closeDrainCompletedBeforeSuspend({
+    commands: [
+      { commandId: "close-drain-1", controllerSeq: 10, type: "runner.drain", status: "completed", result: drainedResult },
+      { commandId: "tool-result-1", controllerSeq: 11, type: "semantic_tool.result", status: "completed" },
+      { commandId: "close-suspend-1", controllerSeq: 12, type: "runner.suspend", status: "completed" },
+    ],
+    drainCommandId: "close-drain-1",
+    suspendCommandId: "close-suspend-1",
+  })).toBe(false);
+
+  expect(runnerdRecoveryInternals.closeDrainCompletedBeforeSuspend({
+    commands: [
+      { commandId: "close-drain-1", controllerSeq: 10, type: "runner.drain", status: "completed", result: drainedResult },
+      { commandId: "close-suspend-1", controllerSeq: 11, type: "runner.suspend", status: "pending" },
+    ],
+    drainCommandId: "close-drain-1",
+    suspendCommandId: "close-suspend-1",
+  })).toBe(false);
+});
