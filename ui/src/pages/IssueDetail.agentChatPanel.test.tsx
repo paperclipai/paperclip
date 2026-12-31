@@ -586,6 +586,23 @@ describe("AgentChat desktop side panel toggle", () => {
     expect(container.textContent).toContain("Collect Duet turn 2.");
   });
 
+  it.each([["queued", "both"], ["running", "both"], ["queued", "active"], ["queued", "live"]])(
+    "shows a recorded Duet Stop on reload while the run is still %s (%s)", async (status, source) => {
+    const { agent, first } = duetQueue();
+    testState.issue = { ...CHAT_ISSUE, executionRunId: first.id };
+    testState.activeRun = { ...first, status, startedAt: status === "running" ? first.createdAt : null, execution: {
+      phase: "finishing", label: "Stopping in Paperclip", canStop: false, cause: "duet_stopping",
+      nextAction: "Paperclip is stopping this run. Check Claude Duet for work that may still be running.",
+    } };
+    testState.liveRuns = [source === "active" ? first : testState.activeRun];
+    if (source === "live") testState.activeRun = first;
+    await renderChat(testState.issue, { agent });
+    await vi.waitFor(() => expect(container.textContent).toContain("Stopping in Paperclip"));
+    expect(container.querySelector('button[aria-label="Copy pickup prompt"]')).toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-composer-stop"]')).toBeNull();
+    expect(container.textContent).not.toContain("Working");
+  });
+
   it("hides only the stopping Duet pickup and its open preview during native stop verification", async ({ onTestFinished }) => {
     const { agent, first, second } = duetQueue();
     testState.issue = CHAT_ISSUE;

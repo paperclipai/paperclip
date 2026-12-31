@@ -3929,7 +3929,8 @@ export function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterC
                 requested={runRequestedProviderTrace(run.contextSnapshot)}
                 showOff
               />
-              {(run.status === "running" || run.status === "queued" || (run.status === "failed" && run.driverKind !== "grok_bot_mcp" && run.execution?.canStop === true)) && (
+              {(((run.status === "running" || run.status === "queued") && run.execution?.canStop !== false) ||
+                (run.status === "failed" && run.driverKind !== "grok_bot_mcp" && run.execution?.canStop === true)) && (
                 <Button
                   variant="ghost"
                   size="sm"
