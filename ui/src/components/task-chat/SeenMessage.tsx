@@ -4,7 +4,7 @@ import type { TaskChatItem, TaskChatMessageItem } from "./task-chat-model";
 
 export const SEEN_DELAY_MS = 2_000;
 
-const QUIET_KINDS = new Set<TaskChatItem["kind"]>(["thinking", "tool", "status", "marker", "usage", "activity_phase", "protocol", "subagent_group", "timer"]);
+const QUIET_KINDS = new Set<TaskChatItem["kind"]>(["thinking", "tool", "status", "marker", "usage", "activity_phase", "protocol", "subagent_group", "workflow", "timer"]);
 
 function hasAgentReaction(reactions: readonly CommentReaction[] | undefined) {
   return reactions?.some((reaction) => reaction.actors.some((actor) => actor.type === "agent")) ?? false;
