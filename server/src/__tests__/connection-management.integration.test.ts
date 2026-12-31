@@ -425,6 +425,10 @@ describe("connection management with production default agents", () => {
       } };
     });
     try {
+      const positive = await f.request("GET", `/companies/${f.companyId}/tools/connections`);
+      expect(positive, JSON.stringify(positive)).toMatchObject({ status: 200 });
+      expect(connectionChecks).toBeGreaterThan(0);
+      connectionChecks = 0;
       const effective = await f.request("GET", `/companies/${f.companyId}/tools/profiles/effective/agents/${f.agentId}`);
       expect(effective, JSON.stringify(effective)).toMatchObject({ status: 200 });
       expect(effective.body.allowedTools).toHaveLength(200);
@@ -434,7 +438,7 @@ describe("connection management with production default agents", () => {
     } finally { factory.mockRestore(); }
   });
 
-  it("checks every saved profile selector against personal account visibility while agent effective reads stay metadata-only", async () => {
+  it("checks every saved profile selector and effective projection against personal account visibility", async () => {
     const f = await fixture();
     const first = await f.request("POST", `/companies/${f.companyId}/tools/connections`, { name: "Owned profile account", transport: "mcp_remote", authKind: "none", config: { url: "https://1.1.1.1/mcp" } });
     expect(first).toMatchObject({ status: 201 });
@@ -477,24 +481,14 @@ describe("connection management with production default agents", () => {
       for (const id of profileIds) expect(await f.request("GET", `/tool-profiles/${id}/new-tools`, undefined, token)).toMatchObject({ status: 403 });
       expect((await f.request("GET", profileListPath, undefined, token)).body.profiles).toEqual([]);
       expect(await f.request("GET", summaryPath, undefined, token)).toEqual({ status: 200, body: { profiles: [] } });
-      const effective = await f.request("GET", effectivePath, undefined, token);
-      expect(effective.status, JSON.stringify(effective.body)).toBe(200);
-      expect(effective.body.installedConnections).toHaveLength(1);
-      expect(effective.body.installedConnections[0]).toMatchObject({ id: second.body.id, name: "Private profile account" });
-      expect(Object.keys(effective.body.installedConnections[0]).sort()).toEqual(["connector", "enabled", "id", "method", "name", "status"]);
+      expect(await f.request("GET", effectivePath, undefined, token)).toMatchObject({ status: 403 });
     }
     for (const [index, entry] of selectors.entries()) expect(await f.request("POST", `/companies/${f.companyId}/tools/profiles`, { profileKey: `private-attempt-${index}`, name: `Private attempt ${index}`, entries: [entry] })).toMatchObject({ status: 403 });
     expect(await f.request("POST", `/companies/${f.companyId}/tools/profiles`, { profileKey: "private-attempt-all", name: "Private all", defaultAction: "allow", entries: [] })).toMatchObject({ status: 403 });
     await server.db.delete(toolProfileBindings).where(and(eq(toolProfileBindings.companyId, f.companyId), eq(toolProfileBindings.targetType, "agent"), eq(toolProfileBindings.targetId, f.agentId)));
-    const withoutBindings = await f.request("GET", effectivePath);
-    expect(withoutBindings.status, JSON.stringify(withoutBindings.body)).toBe(200);
-    expect(withoutBindings.body.profiles).toEqual([]);
-    expect(withoutBindings.body.allowedTools).toEqual([]);
-    expect(withoutBindings.body.installedConnections.map((connection: { id: string }) => connection.id)).toEqual([second.body.id]);
+    expect(await f.request("GET", effectivePath)).toMatchObject({ status: 403 });
     await server.db.update(toolConnections).set({ createdByUserId: f.userId }).where(eq(toolConnections.id, second.body.id));
-    const owned = await f.request("GET", effectivePath);
-    expect(owned.status, JSON.stringify(owned.body)).toBe(200);
-    expect(owned.body.installedConnections.map((connection: { id: string }) => connection.id)).toEqual([second.body.id]);
+    expect(await f.request("GET", effectivePath)).toMatchObject({ status: 200 });
     await server.db.update(principalPermissionGrants).set({ scope: { connectionIds: [first.body.id] } }).where(and(eq(principalPermissionGrants.principalId, f.agentId), eq(principalPermissionGrants.permissionKey, "tools:manage_profiles")));
     for (const id of profileIds) expect(await f.request("GET", `/tool-profiles/${id}/new-tools?connectionId=${first.body.id}`)).toMatchObject({ status: 403 });
     await server.db.update(principalPermissionGrants).set({ scope: { connectionIds: [first.body.id, second.body.id] } }).where(and(eq(principalPermissionGrants.principalId, f.agentId), eq(principalPermissionGrants.permissionKey, "tools:manage_profiles")));
@@ -760,6 +754,10 @@ describe("connection management with production default agents", () => {
     expect(await f.request("POST", `/companies/${f.companyId}/tools/profiles/${seeded.profileId}/bind`, {
       targetType: "agent", targetId: f.agentId,
     })).toMatchObject({ status: 403 });
+    await server.db.update(toolConnections).set({ credentialPolicy: "per_user", createdByUserId: randomUUID() }).where(eq(toolConnections.id, seeded.connectionId));
+    expect(await f.request("GET", `/companies/${f.companyId}/tools/profiles/effective/agents/${f.agentId}`)).toMatchObject({ status: 403 });
+    await server.db.update(toolConnections).set({ createdByUserId: f.userId }).where(eq(toolConnections.id, seeded.connectionId));
+    expect(await f.request("GET", `/companies/${f.companyId}/tools/profiles/effective/agents/${f.agentId}`)).toMatchObject({ status: 200 });
   });
 
   it("keeps agent effective-profile reads behind agent_config:read across peers, low trust, privacy, companies, and responsible users", async () => {

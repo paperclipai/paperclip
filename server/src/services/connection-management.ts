@@ -90,6 +90,38 @@ export async function assertAgentToolAssignmentInteractions(db: Db, actorAgentId
   }
 }
 
+export async function hiddenPersonalConnectionIdsForAgent(
+  db: Db,
+  actor: AuthorizationActor,
+  companyId: string,
+  connectionIds: readonly string[],
+): Promise<Set<string>> {
+  if (actor.type !== "agent") return new Set();
+  const uniqueIds = [...new Set(connectionIds)];
+  if (uniqueIds.length === 0) return new Set();
+  const responsibleUserId = responsibleConnectionUser(actor);
+  const rows = await db.select({
+    id: toolConnections.id,
+    credentialPolicy: toolConnections.credentialPolicy,
+    createdByUserId: toolConnections.createdByUserId,
+  }).from(toolConnections).where(and(
+    eq(toolConnections.companyId, companyId),
+    inArray(toolConnections.id, uniqueIds),
+  ));
+  const personal = rows.filter(row => row.credentialPolicy === "per_user" && row.createdByUserId !== responsibleUserId);
+  if (personal.length === 0) return new Set();
+  if (!responsibleUserId) return new Set(personal.map(row => row.id));
+  const grants = await db.select({ connectionId: connectionGrants.connectionId }).from(connectionGrants).where(and(
+    eq(connectionGrants.companyId, companyId),
+    eq(connectionGrants.kind, "user"),
+    eq(connectionGrants.status, "active"),
+    eq(connectionGrants.subjectUserId, responsibleUserId),
+    inArray(connectionGrants.connectionId, personal.map(row => row.id)),
+  ));
+  const granted = new Set(grants.map(row => row.connectionId));
+  return new Set(personal.filter(row => !granted.has(row.id)).map(row => row.id));
+}
+
 /** Used at HTTP and service boundaries; capability probes call the same evaluator. */
 export function connectionManagementService(db: Db) {
   const authorization = authorizationService(db);

@@ -91,7 +91,7 @@ import {
   resolveAuthorizedConnectionRef,
   type ConcurrencyScheduler,
 } from "./tool-access-read-helpers.js";
-import { assertAgentConnectionInstallAccess, connectionManagementService } from "../services/connection-management.js";
+import { assertAgentConnectionInstallAccess, connectionManagementService, hiddenPersonalConnectionIdsForAgent } from "../services/connection-management.js";
 import { validate } from "../middleware/validate.js";
 import { getActorInfo, assertBoard, assertBoardOrAgent, assertCompanyAccess, getAccessibleResource, hasCompanyAccess } from "./authz.js";
 import { badRequest, forbidden, HttpError, notFound, tooManyRequests, unprocessable } from "../errors.js";
@@ -3262,6 +3262,22 @@ export function toolAccessRoutes(
     }
     const effective = await svc.getEffectiveProfilesForAgent(companyId, agentId, { view });
     if (req.actor.type === "agent") {
+      const connectionIds = new Set<string>();
+      if ("profileIds" in effective) {
+        effective.allowedConnectionIds.forEach(connectionId => connectionIds.add(connectionId));
+        effective.installedConnections.forEach(connection => connectionIds.add(connection.id));
+      } else {
+        effective.allowedTools.forEach(tool => connectionIds.add(tool.connectionId));
+        effective.installedConnections.forEach(connection => connectionIds.add(connection.id));
+        effective.entries.forEach(entry => {
+          if (entry.connectionId) connectionIds.add(entry.connectionId);
+        });
+        effective.profiles.forEach(profile => profile.entries.forEach(entry => {
+          if (entry.connectionId) connectionIds.add(entry.connectionId);
+        }));
+      }
+      const hiddenConnections = await hiddenPersonalConnectionIdsForAgent(db, req.actor, companyId, [...connectionIds]);
+      if (hiddenConnections.size > 0) throw forbidden("Effective profile resources are unavailable to this delegated principal");
       res.json({ ...effective, installedConnections: effective.installedConnections.map(projectEffectiveConnectionMetadata) });
       return;
     }
