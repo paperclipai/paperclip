@@ -199,6 +199,8 @@ vi.mock("../services/instance-settings.js", () => ({
 vi.mock("../middleware/logger.js", () => ({
   logger: mockLogger,
   httpLogger: (_req: unknown, _res: unknown, next: () => void) => next(),
+  recordHttpRefusal: vi.fn(),
+  recordVerifiedHttpCaller: vi.fn(),
 }));
 
 // Retain the production readiness helper while making the promotion decision
