@@ -14,6 +14,44 @@ const toolFamilies = new Set([
   "request_turn", "request_work", "progress", "control_ack", "capabilities",
 ]);
 
+type DotOutcome = "completed" | "pending" | "rejected" | "unknown" | "failed";
+const dotAssignmentTools = new Set([
+  "paperclip_dot_read", "paperclip_dot_accept", "paperclip_dot_tool", "paperclip_dot_finish",
+  "paperclip_dot_operation_status", "paperclip_dot_renew", "paperclip_dot_read_feedback",
+]);
+const authorizedRun = new AsyncLocalStorage<{ hash?: string }>();
+
+function hashId(value: string) {
+  return createHash("sha256").update(value).digest("hex").slice(0, 12);
+}
+
+export function recordAuthorizedAgentMcpRun(runId: string) {
+  const observation = authorizedRun.getStore();
+  if (observation) observation.hash ??= hashId(runId);
+}
+
+function record(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === "object" ? value as Record<string, unknown> : {};
+}
+
+function dotOutcome(value: unknown): DotOutcome | undefined {
+  const response = record(value);
+  const outer = response.outcome;
+  if (outer === "rejected" || outer === "unknown" || outer === "pending" || outer === "failed") return outer;
+  if (outer !== "completed") return undefined;
+  const receipt = record(response.result);
+  const status = receipt.status;
+  if (status === "rejected" || status === "unknown" || status === "failed" || status === "pending") return status;
+  if (status === "feedback_required" || status === "follow_up_pending") return "pending";
+  if (receipt.isError === true || (status === "completed" && record(receipt.result).ok === false)) return "failed";
+  return "completed";
+}
+
+function thrownOutcome(error: unknown): DotOutcome {
+  const { name, status } = record(error);
+  return name === "ZodError" || (typeof status === "number" && status >= 400 && status < 500) ? "rejected" : "failed";
+}
+
 function knownToolName(tool: string | undefined) {
   const match = /^paperclip_(grok|dot)_([a-z_]+)$/.exec(tool ?? "");
   return match && toolFamilies.has(match[2]!) ? match[0] : undefined;
@@ -46,15 +84,38 @@ export function withAgentMcpSpan<T>(phase: Phase, work: () => Promise<T>, agentI
   const authenticatedCall = phase === "call" && Boolean(agentId);
   const grokDurations: GrokPhaseDurations | undefined =
     authenticatedCall && toolName?.startsWith("paperclip_grok_") ? new Map() : undefined;
+  const observeDot = authenticatedCall && toolName !== undefined && toolName.startsWith("paperclip_dot_");
+  const assignment: { hash?: string } | undefined = observeDot && dotAssignmentTools.has(toolName) ? {} : undefined;
+  const attributes = {
+    ...(agentId ? { "paperclip.mcp.agent_hash": hashId(agentId) } : {}),
+    ...(toolName ? { "paperclip.mcp.tool": toolName } : {}),
+  };
+  let outcome: DotOutcome | undefined;
+  let failed = false;
+  const finish = (span: Span, endTime?: number) => {
+    addGrokPhaseAttributes(span, grokDurations);
+    try {
+      const runHash = assignment?.hash;
+      if (runHash) span.setAttribute("paperclip.task.run.run_id", runHash);
+      if (outcome) span.setAttribute("paperclip.mcp.outcome", outcome);
+      if (failed || outcome === "rejected" || outcome === "failed" || outcome === "unknown") {
+        span.setStatus({ code: SpanStatusCode.ERROR });
+      }
+      span.end(endTime);
+    } catch {}
+  };
   const run = (span?: Span) => operation ??= Promise.resolve().then(async () => {
     try {
-      return await (grokDurations ? grokPhaseDurations.run(grokDurations, work) : work());
+      const result = await (grokDurations ? grokPhaseDurations.run(grokDurations, work)
+        : assignment ? authorizedRun.run(assignment, work) : work());
+      if (observeDot) outcome = dotOutcome(result);
+      return result;
     } catch (error) {
-      try { span?.setStatus({ code: SpanStatusCode.ERROR }); } catch {}
+      failed = true;
+      if (observeDot) outcome = thrownOutcome(error);
       throw error;
     } finally {
-      addGrokPhaseAttributes(span, grokDurations);
-      try { span?.end(); } catch {}
+      if (span) finish(span);
     }
   });
   try {
@@ -66,31 +127,16 @@ export function withAgentMcpSpan<T>(phase: Phase, work: () => Promise<T>, agentI
       const parent = trace.getActiveSpan()?.spanContext();
       if (parent && isSpanContextValid(parent) && !(parent.traceFlags & TraceFlags.SAMPLED)) {
         const startTime = performance.timeOrigin + performance.now();
-        const finishTiming = (failed: boolean) => {
+        return run().finally(() => {
           const endTime = performance.timeOrigin + performance.now();
           try {
-            const span = tracer.startSpan(name, {
-              startTime,
-              attributes: { "paperclip.mcp.tool": toolName },
-            }, ROOT_CONTEXT);
-            addGrokPhaseAttributes(span, grokDurations);
-            if (failed) span.setStatus({ code: SpanStatusCode.ERROR });
-            span.end(endTime);
+            const span = tracer.startSpan(name, { startTime, attributes }, ROOT_CONTEXT);
+            finish(span, endTime);
           } catch {}
-        };
-        return run().then(value => {
-          finishTiming(false);
-          return value;
-        }, error => {
-          finishTiming(true);
-          throw error;
         });
       }
     }
-    const traced = tracer.startActiveSpan(name, { attributes: {
-      ...(agentId ? { "paperclip.mcp.agent_hash": createHash("sha256").update(agentId).digest("hex").slice(0, 12) } : {}),
-      ...(toolName ? { "paperclip.mcp.tool": toolName } : {}),
-    } }, span => run(span));
+    const traced = tracer.startActiveSpan(name, { attributes }, span => run(span));
     void Promise.resolve(traced).catch(() => undefined);
   } catch {}
   return operation ?? run();
