@@ -545,7 +545,6 @@ describe("Dot onboarding with an operator-issued pairing capability", () => {
     const other = createDb(temp.connectionString);
     try {
       await f.oauth.authenticate(tokens.access_token);
-      // Simulate a committed settings update before the notification reaches this server.
       await other.update(instanceSettings).set({
         experimental: sql`${instanceSettings.experimental} || '{"enableGrokBot":false}'::jsonb`,
       }).where(eq(instanceSettings.singletonKey, "default"));
@@ -616,8 +615,6 @@ describe("Dot onboarding with an operator-issued pairing capability", () => {
       eq(companyMemberships.principalId, f.userId));
     const denied = { code: "invalid_token", status: 401 };
 
-    // Before pairing saved dotBindingId in the adapter config, the binding
-    // table still connected the grant to the agent and identified Dot.
     await db.update(agents).set({ adapterConfig: f.agent.adapterConfig }).where(eq(agents.id, f.agent.id));
     await expect(auth()).resolves.toMatchObject({ actor: { type: "agent", agentId: f.agent.id } });
     await db.update(agents).set({ adapterConfig: { provider: "grok_bot" } }).where(eq(agents.id, f.agent.id));

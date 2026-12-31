@@ -112,8 +112,6 @@ export function dotPrincipalControlRoutes(
           before.canonicalOrigin + "/mcp/runner"
       )
         throw new Error();
-      // A denial can trigger reconnection. Verify the same authority and
-      // assertion lifetime before reporting either result.
       const principal = await readDotOriginalTokenPrincipal(owner, body).catch((error: unknown) => {
         if (error instanceof McpOAuthError) return error;
         throw error;
@@ -124,8 +122,6 @@ export function dotPrincipalControlRoutes(
       )
         throw new Error();
       if (principal instanceof McpOAuthError) {
-        // A broker can distinguish a confirmed denial from an older server
-        // that also returned invalid_token on a failed database read.
         if (
           (principal.status === 401 && principal.code === "invalid_token") ||
           (principal.status === 400 && principal.code === "invalid_grant")

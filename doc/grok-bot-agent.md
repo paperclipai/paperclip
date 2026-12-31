@@ -20,8 +20,13 @@ disable access across the instance, stop open work first, then turn off
 exchange or renewal of paired Grok credentials. Grok Bot and Dot share
 the hosted `/mcp/runner` endpoint. Turning off either provider leaves the
 other provider's connections usable. You can still revoke a disabled
-provider's connection.
-To end a single pairing, use the agent's Runtime controls instead.
+provider's connection. To end a single pairing, use the agent's Runtime
+controls instead.
+
+[Claude Duet](public-mcp.md#connect-an-existing-claude-duet) uses the
+same endpoint. Claude's OAuth metadata client keeps its own callback
+and receives tokens directly from Paperclip. Duet can renew and revoke
+those tokens even when both Grok Bot and Dot are off.
 
 Use **Agents → New agent → Invite external agent → Grok Bot** to set up the Bot.
 The first-company dashboard model wizard does not offer external agents. Name the agent

@@ -178,8 +178,6 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
         ? readConnection()
         : retryIdempotentDatabaseOperation(readConnection));
       if (!connection || connection.company.status === "archived" || connection.membershipRole === "viewer") throw invalidGrant();
-      // A sibling provider can keep the issuer online. Check every binding's
-      // own flag, reading inside the transaction for exchange and rotation.
       const provider = connection.bindingProvider;
       if (provider !== null && !externalBotEnabledIn(runnerSettings ?? await settings.getExperimentalReadOnly(queryDb), provider)) throw invalidGrant();
       if (!agentId) {
@@ -192,7 +190,8 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
       if (!connection.agent || ["terminated", "pending_approval"].includes(connection.agent.status)) throw invalidGrant();
       const actor: Request["actor"] = { type: "agent", source: "mcp_oauth", agentId: connection.agent.id, companyId: grant.companyId };
       if (provider === "claude_duet") {
-        // Duet also requires the original operator's current authority.
+        // The shared issuer can still be active after Duet is disabled. Check
+        // the original operator and binding at exchange, refresh and discovery.
         try {
           await authorizeExternalBotBinding(queryDb, { grant, actor, company: connection.company },
             { provider: "claude_duet", requireReady: false, allowPaused: true });
@@ -505,8 +504,6 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
   }
 
   async function authenticateToken(token: string, museStopControl = false): Promise<McpPrincipal & { accessTokenId: string }> {
-      // A different server can disable a provider before its cache invalidation
-      // arrives. Use one fresh read for both issuer and paired-provider checks.
       const runnerSettings = dotAgentConnection ? await settings.getExperimentalReadOnly() : undefined;
       if (runnerSettings) {
         if (!runnerEnabled(runnerSettings)) throw new PublicMcpDisabledError();
@@ -519,7 +516,6 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
       if (!row) throw new McpOAuthError("invalid_token", "Connect Paperclip again.", 401);
       try { return { grant: row.grant, company: row.company, actor: await actorForGrant(row.grant, db, runnerSettings), accessTokenId: row.token.id }; }
       catch (error) {
-        // A failed authority lookup must not tell an agent to reconnect.
         if (agentConnection && !(error instanceof McpOAuthError)
           && !(error instanceof HttpError && [401, 403, 404, 410].includes(error.status))) throw error;
         throw new McpOAuthError("invalid_token", "Paperclip access is no longer available.", 401);
