@@ -88,8 +88,13 @@ recovery tiers. The provenance check is in `queued-run-provenance.ts`. The
 dispatch query and the place-in-line query both read its
 `QUEUED_RUN_ORDER_CONTEXT_KEYS`, so they see the same context fields.
 
-Within a tier, runs are ordered by readiness (in progress first), then task
-priority, then age, oldest first. A newer run on a person's tree never passes
+Within a tier, runs a person asked for directly start first: an assignment,
+comment or Retry by a board user, or a chat message from a guest, whose request
+is attached to the run itself. A person's request that a run only inherits
+through its source chain or task tree does not count, and neither do automatic
+GitHub events. A dependency-blocked run stays behind ready work either way.
+Runs are then ordered by readiness (in progress first), then task priority,
+then age, oldest first. A newer run on a person's tree never passes
 another person's equally ranked task that has waited longer.
 
 Fairness bounds:

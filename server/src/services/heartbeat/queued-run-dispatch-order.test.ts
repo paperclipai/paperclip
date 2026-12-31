@@ -210,7 +210,7 @@ describe("queued run dispatch order", () => {
 
 describe("work on a task tree a person created", () => {
   const newAssignment = (createdMinutesAgo: number) => run({ wakeReason: "issue_assigned", requestedByUser: true,
-    readinessRank: 1, createdAt: minutesAgo(createdMinutesAgo) });
+    askedDirectly: true, readinessRank: 1, createdAt: minutesAgo(createdMinutesAgo) });
   const first = (queue: QueuedRunDispatchFacts[]) => {
     const input = { now, startsSinceRecovery: 0, startsSinceOldest: 0 };
     const [next] = orderQueuedRunsForDispatch(queue, input);
@@ -218,17 +218,21 @@ describe("work on a task tree a person created", () => {
     return next!;
   };
 
-  it("starts the parent's resume after its children complete ahead of a newer assignment by a person", () => {
+  it("starts the parent's resume after its children complete behind a direct assignment by a person, ahead of agent work", () => {
     const resume = run({ wakeReason: "issue_children_completed", personTask: true, readinessRank: 1, createdAt: minutesAgo(20) });
     const assignment = newAssignment(10);
     expect(queuedRunDispatchClass(resume, now)).toBe("person");
-    expect(first([assignment, resume]).id).toBe(resume.id);
+    const work = run({ wakeReason: "issue_assigned", readinessRank: 0, createdAt: minutesAgo(30) });
+    expect(first([work, resume, assignment]).id).toBe(assignment.id);
+    expect(first([work, resume]).id).toBe(resume.id);
   });
 
-  it("starts a subtask of a person's task ahead of a newer assignment by a person", () => {
+  it("starts a subtask of a person's task behind a direct assignment by a person, ahead of agent work", () => {
     const subtask = run({ wakeReason: "issue_assigned", personTask: true, readinessRank: 1, createdAt: minutesAgo(20) });
     const assignment = newAssignment(10);
-    expect(first([assignment, subtask]).id).toBe(subtask.id);
+    const work = run({ wakeReason: "issue_assigned", readinessRank: 0, createdAt: minutesAgo(30) });
+    expect(first([work, subtask, assignment]).id).toBe(assignment.id);
+    expect(first([work, subtask]).id).toBe(subtask.id);
   });
 
   it("keeps work on a tree an agent started in the work tier, behind a newer assignment by a person", () => {
@@ -244,20 +248,21 @@ describe("work on a task tree a person created", () => {
     expect(queuedRunDispatchClass(recovery, now)).toBe("recovery");
   });
 
-  it("starts a person's task continuing after the tool-call loop limit with that person's work, not after the aging bound", () => {
+  it("starts a person's task continuing after the tool-call loop limit right after waiting direct requests, not after the aging bound", () => {
     const continuation = run({ wakeReason: "issue_continuation_needed", cleanContinuation: true, personTask: true,
       readinessRank: 0, createdAt: minutesAgo(5) });
     expect(queuedRunDispatchClass(continuation, now)).toBe("person");
     const started: QueuedRunDispatchFacts[] = [];
-    let pending: QueuedRunDispatchFacts[] = [continuation, newAssignment(8), newAssignment(6)];
+    const direct = [newAssignment(8), newAssignment(6)];
+    let pending: QueuedRunDispatchFacts[] = [continuation, ...direct];
     for (let step = 0; step < 2 * OLDEST_DISPATCH_SHARE && !started.includes(continuation); step += 1) {
-      pending.push(newAssignment(0), run({ wakeReason: "issue_assigned", createdAt: minutesAgo(0) }));
+      pending.push(run({ wakeReason: "issue_assigned", createdAt: minutesAgo(0) }));
       const history = [...started].reverse().map(entry => queuedRunStartOf(entry, now));
       const [next] = orderQueuedRunsForDispatch(pending, { now, ...dispatchCountersFromStarts(pending, history, now) });
       started.push(next!);
       pending = pending.filter(entry => entry.id !== next!.id);
     }
-    expect(started[0]!.id).toBe(continuation.id);
+    expect(started.map(entry => entry.id)).toEqual([...direct, continuation].map(entry => entry.id));
   });
 
   it("keeps a failure retry of a person's task in the recovery tier while people wait", () => {
@@ -289,7 +294,8 @@ describe("work on a task tree a person created", () => {
     let id = 0;
     const treeRun = (minutes: number) => ({ id: `tree-${++id}`, wakeReason: "issue_commented", requestedByUser: false,
       personTask: true, sourceEndedAt: null, readinessRank: 0, priorityRank: 1, createdAt: at(minutes) });
-    const otherPerson = { ...newAssignment(0), createdAt: at(0) };
+    // A follow-up of another person's request, so only the share can bring it forward.
+    const otherPerson = { ...newAssignment(0), askedDirectly: false, createdAt: at(0) };
     let pending: QueuedRunDispatchFacts[] = [otherPerson, ...Array.from({ length: 10 }, () => treeRun(0))];
     const started: QueuedRunDispatchFacts[] = [];
     // One start a minute, and the tree adds two higher-ranked runs for every one that starts.
@@ -307,7 +313,7 @@ describe("work on a task tree a person created", () => {
   });
 
   it("never lets newer tree work pass another person's waiting task of the same rank", () => {
-    const otherPerson = newAssignment(5);
+    const otherPerson = { ...newAssignment(5), askedDirectly: false };
     const tree = Array.from({ length: 20 }, (_, index) => run({ wakeReason: "issue_assigned", personTask: true, readinessRank: 1,
       createdAt: minutesAgo(4 - index * 0.1) }));
     expect(first([...tree, otherPerson]).id).toBe(otherPerson.id);

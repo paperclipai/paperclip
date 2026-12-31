@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { agentWakeupRequests, agents, companies, createDb, heartbeatRuns, issues } from "@paperclipai/db";
+import { agentWakeupRequests, agents, chatActions, chatDeliveries, chatEndpoints, companies, createDb, heartbeatRuns, issues, toolApplications, toolConnections } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { executionProjectionsForRuns } from "./execution-projection.js";
 import { agentQueuedRunLine, clearAgentQueueLineCache, queuedRunDispatchFacts, worktreeExecutionCutoff } from "./heartbeat/queued-run-line.js";
@@ -269,4 +269,42 @@ const minutesAgo = (minutes: number) => new Date(now.getTime() - minutes * 60_00
     expect(projections.get(background)?.agentQueue?.position).toBe(2);
   });
 
+  it.each([
+    { message: "a guest's chat message", kind: "inbound_wakeup", event: {}, actor: "system", joined: false, first: true },
+    { message: "a guest's chat message that joined a queued run", kind: "inbound_wakeup", event: {}, actor: "system", joined: true, first: true },
+    { message: "a retry of a guest's chat run", kind: "failed_run_retry", event: {}, actor: "system", joined: false, first: false },
+    { message: "a member's GitHub mention", kind: "inbound_wakeup", event: { githubManual: {} }, actor: "user", joined: false, first: true },
+    { message: "a guest's GitHub mention", kind: "inbound_wakeup", event: { githubManual: {} }, actor: "system", joined: false, first: true },
+    ...["githubAutomatic", "githubIssue"].flatMap(marker => ["system", "user"].flatMap(actor => [false, true].map(joined => ({
+      message: `a ${marker} event saved under a ${actor} actor${joined ? " that joined a queued run" : ""}`,
+      kind: "inbound_wakeup", event: { [marker]: {} }, actor, joined, first: false })))),
+  ])("counts $message as a direct request: $first", async ({ kind, event, actor, joined, first }) => {
+    const f = await fixture({ maxConcurrentRuns: 1, running: 1 });
+    const chat = await f.queue({ priority: "high", createdMinutesAgo: 10, wakeReason: "External chat message received" });
+    const assignment = await f.queue({ priority: "low", createdMinutesAgo: 5, wakeReason: "issue_assigned" });
+    await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId, runId: assignment,
+      source: "assignment", status: "queued", requestedByActorType: "user", requestedByActorId: "board-user" });
+    const [application] = await db.insert(toolApplications).values({ companyId: f.companyId, name: "Chat", type: "chat" }).returning();
+    const [connection] = await db.insert(toolConnections).values({ companyId: f.companyId, applicationId: application!.id,
+      name: "Chat", uid: randomUUID(), transport: "chat_sdk", connectionPurpose: "channel" }).returning();
+    const [endpoint] = await db.insert(chatEndpoints).values({ companyId: f.companyId, connectionId: connection!.id,
+      assignedAgentId: f.agentId, provider: "slack", publicId: randomUUID(), status: "active" }).returning();
+    const [delivery] = await db.insert(chatDeliveries).values({ companyId: f.companyId, endpointId: endpoint!.id,
+      providerEventId: chat, deduplicationKey: chat, eventKind: "message", normalizedEvent: event, state: "processed" }).returning();
+    const [action] = await db.insert(chatActions).values({ companyId: f.companyId, endpointId: endpoint!.id,
+      deliveryId: delivery!.id, kind, providerActionId: chat, status: "processed" }).returning();
+    await db.insert(agentWakeupRequests).values({ id: action!.id, companyId: f.companyId, agentId: f.agentId,
+      runId: joined ? chat : null, source: "assignment", status: joined ? "coalesced" : "queued",
+      requestedByActorType: actor, requestedByActorId: "chat-author" });
+    if (!joined) await db.update(heartbeatRuns).set({ wakeupRequestId: action!.id }).where(eq(heartbeatRuns.id, chat));
+
+    const expected = first ? [chat, assignment] : [assignment, chat];
+    const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
+    expect(await agentQueuedRunLine(db, issueService(db), agent!, now)).toEqual(expected);
+    const projections = await executionProjectionsForRuns(db, f.companyId, [chat, assignment], now);
+    expect(expected.map(id => projections.get(id)?.agentQueue?.position)).toEqual([1, 2]);
+    const queuedRuns = await db.select().from(heartbeatRuns).where(inArray(heartbeatRuns.id, [chat, assignment]));
+    const { facts } = await queuedRunDispatchFacts(db, { agent: agent!, queuedRuns, dependencyReadiness: new Map(), issueById: new Map(), now });
+    expect(new Map(facts.map(fact => [fact.id, fact.askedDirectly]))).toEqual(new Map([[chat, first], [assignment, true]]));
+  });
 });

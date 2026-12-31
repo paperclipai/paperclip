@@ -1,6 +1,6 @@
-import { and, asc, desc, eq, gte, isNotNull, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, gte, isNotNull, or, sql, type SQL } from "drizzle-orm";
 import { inUuidArray } from "../../database-id-filter.js";
-import { agentWakeupRequests, agents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, agents, chatActions, chatDeliveries, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import type { ExecutionAgentQueue } from "@paperclipai/shared";
 import { parseObject } from "../../adapters/utils.js";
 import {
@@ -225,6 +225,40 @@ export async function listPersonTreeIssueIds(db: Db, companyId: string, issueIds
   return new Set([...result].map((row) => String(row.issue_id)));
 }
 
+/** Queued runs with a person's own request attached. A guest's chat message is saved
+ * under a system actor. GitHub's automatic events were not written to the agent, and
+ * are saved under the linked member or sponsor when there is one. */
+async function listDirectRequestRunIds(db: Db, companyId: string, runs: ReadonlyArray<QueuedRunDispatchRun & { agentId: string }>) {
+  const requestIds = runs.flatMap((run) => (run.wakeupRequestId ? [run.wakeupRequestId] : []));
+  const rows = await db.select({ id: agentWakeupRequests.id, runId: agentWakeupRequests.runId, agentId: agentWakeupRequests.agentId })
+    .from(agentWakeupRequests)
+    .leftJoin(chatActions, and(
+      eq(chatActions.id, agentWakeupRequests.id),
+      eq(chatActions.companyId, agentWakeupRequests.companyId),
+      eq(chatActions.kind, "inbound_wakeup"),
+    ))
+    .leftJoin(chatDeliveries, and(
+      eq(chatDeliveries.id, chatActions.deliveryId),
+      eq(chatDeliveries.companyId, chatActions.companyId),
+    ))
+    .where(and(
+      eq(agentWakeupRequests.companyId, companyId),
+      or(
+        eq(agentWakeupRequests.requestedByActorType, "user"),
+        and(eq(agentWakeupRequests.requestedByActorType, "system"), isNotNull(chatActions.id)),
+      ),
+      or(
+        inUuidArray(agentWakeupRequests.id, requestIds),
+        and(isNotNull(agentWakeupRequests.runId), inUuidArray(agentWakeupRequests.runId, runs.map((run) => run.id))),
+      ),
+      sql`not coalesce(${chatDeliveries.normalizedEvent} ?| array['githubAutomatic', 'githubIssue'], false)`,
+    ));
+  const own = new Set(rows.map((row) => row.id));
+  const joined = new Set(rows.map((row) => `${row.agentId}:${row.runId}`));
+  return new Set(runs.flatMap((run) =>
+    (run.wakeupRequestId && own.has(run.wakeupRequestId)) || joined.has(`${run.agentId}:${run.id}`) ? [run.id] : []));
+}
+
 export async function queuedRunDispatchFacts<R extends QueuedRunDispatchRun>(
   db: Db,
   input: {
@@ -266,6 +300,7 @@ export async function queuedRunDispatchFacts<R extends QueuedRunDispatchRun>(
     personSourceRunIdList,
     personTreeIssueIds,
     cleanSources,
+    directRequestRunIds,
   ] = await Promise.all([
     requestIds.length
       ? db.select({ id: agentWakeupRequests.id })
@@ -300,6 +335,9 @@ export async function queuedRunDispatchFacts<R extends QueuedRunDispatchRun>(
     cleanSourceCandidates.length
       ? listCleanContinuationSourceRunIds(db, agent.companyId, cleanSourceCandidates)
       : Promise.resolve(new Set<string>()),
+    personOriginChecked
+      ? listDirectRequestRunIds(db, agent.companyId, queuedRuns.map((run) => ({ ...run, agentId: agent.id })))
+      : Promise.resolve(new Set<string>()),
   ]);
 
   const userRequestIds = new Set(userRequests.map((row) => row.id));
@@ -324,7 +362,7 @@ export async function queuedRunDispatchFacts<R extends QueuedRunDispatchRun>(
       createdAt: run.createdAt,
       wakeReason: wakeReasonOf(run),
       requestedByUser: joined || Boolean(sourceRunId && personSourceRunIds.has(sourceRunId)),
-      askedDirectly: joined,
+      askedDirectly: directRequestRunIds.has(run.id),
       sourceEndedAt: !joined && sourceRunId ? sourceEndedAt.get(sourceRunId) ?? null : null,
       readinessRank: issueId ? (ready ? (issue?.status === "in_progress" ? 0 : 1) : 3) : 2,
       priorityRank: issueRunPriorityRank(issue?.priority),
@@ -446,6 +484,7 @@ async function batchAgentQueuedRunLines(
     personSourceRunIdList,
     personTreeIssueIds,
     cleanSources,
+    directRequestRunIds,
   ] = await Promise.all([
     allIssueIds.length
       ? issuesSvc.listDependencyReadiness(companyId, allIssueIds)
@@ -491,6 +530,7 @@ async function batchAgentQueuedRunLines(
     allCleanSourceRunIds.length
       ? listCleanContinuationSourceRunIds(db, companyId, allCleanSourceRunIds)
       : Promise.resolve(new Set<string>()),
+    listDirectRequestRunIds(db, companyId, multiRuns),
   ]);
 
   const issueById = new Map(issueRows.map((row) => [row.id, row]));
@@ -519,7 +559,7 @@ async function batchAgentQueuedRunLines(
         createdAt: run.createdAt,
         wakeReason: wakeReasonOf(run),
         requestedByUser: joined || Boolean(sourceRunId && personSourceRunIds.has(sourceRunId)),
-        askedDirectly: joined,
+        askedDirectly: directRequestRunIds.has(run.id),
         sourceEndedAt: !joined && sourceRunId ? sourceEndedAt.get(sourceRunId) ?? null : null,
         readinessRank: issueId ? (ready ? (issue?.status === "in_progress" ? 0 : 1) : 3) : 2,
         priorityRank: issueRunPriorityRank(issue?.priority),
