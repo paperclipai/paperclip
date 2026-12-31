@@ -5,6 +5,20 @@ import { hasRequiredWorkspaceRecovery, nativeRunHasNoWorkspaceAccess } from "../
 import { preserveNativeFailedWorkspace } from "./native-failed-workspace-recovery.js";
 import { readNativeWorkspaceSyncReference } from "./native-workspace-sync.js";
 
+/** A completed user retry takes precedence over automatic recovery of its exact source. */
+export async function completedTaskRetry(db: Pick<Db, "select">, run: typeof heartbeatRuns.$inferSelect, issueId: string) {
+  if (!run.finishedAt || run.runtimeMode !== "native" || run.nativeIssueId !== issueId) return null;
+  const [successor] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.nativeIssueId, issueId),
+    eq(heartbeatRuns.agentId, run.agentId), eq(heartbeatRuns.runtimeMode, "native"),
+    eq(heartbeatRuns.status, "succeeded"), eq(heartbeatRuns.nativePhase, "committed"),
+    gt(heartbeatRuns.startedAt, run.finishedAt), isNotNull(heartbeatRuns.finishedAt),
+    sql`${heartbeatRuns.contextSnapshot}->>'previousRunId' = ${run.id}`,
+    sql`nullif(${heartbeatRuns.contextSnapshot}->>'taskRetryRequestId', '') is not null`,
+  )).orderBy(desc(heartbeatRuns.startedAt)).limit(1);
+  return successor ?? null;
+}
+
 export async function retireSupersededNativeRetry(db: Db, input: {
   run: typeof heartbeatRuns.$inferSelect;
   coordinator: typeof nativeRunFinalizations.$inferSelect;
@@ -21,14 +35,7 @@ export async function retireSupersededNativeRetry(db: Db, input: {
   const reference = readNativeWorkspaceSyncReference(run.runnerProfileJson?.nativeWorkspaceSync);
   if (reference?.state !== "prepared") return null;
 
-  const [successor] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.nativeIssueId, coordinator.issueId),
-    eq(heartbeatRuns.agentId, run.agentId), eq(heartbeatRuns.runtimeMode, "native"),
-    eq(heartbeatRuns.status, "succeeded"), eq(heartbeatRuns.nativePhase, "committed"),
-    gt(heartbeatRuns.startedAt, run.finishedAt), isNotNull(heartbeatRuns.finishedAt),
-    sql`${heartbeatRuns.contextSnapshot}->>'previousRunId' = ${run.id}`,
-    sql`nullif(${heartbeatRuns.contextSnapshot}->>'taskRetryRequestId', '') is not null`,
-  )).orderBy(desc(heartbeatRuns.startedAt)).limit(1);
+  const successor = await completedTaskRetry(db, run, coordinator.issueId);
   if (!successor) return null;
   const [source] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
     eq(environmentLeases.id, reference.leaseId), eq(environmentLeases.companyId, run.companyId),

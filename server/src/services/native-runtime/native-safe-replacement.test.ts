@@ -226,6 +226,45 @@ const support = externalDatabaseUrl
         }
       },
     );
+    it.each(["denied", "allowed", "unrelated", "uncommitted"] as const)(
+      "checks for a completed task retry before a late replacement decision (%s)", async mode => {
+        const source = await seed();
+        const finishedAt = new Date(Date.now() - 60_000);
+        await db.update(heartbeatRuns).set({ finishedAt, errorCode: "provider_transport_failed" })
+          .where(eq(heartbeatRuns.id, source.runId));
+        await db.update(nativeRunFinalizations).set({ failureCode: "provider_transport_failed", failureDetail: {} })
+          .where(eq(nativeRunFinalizations.runId, source.runId));
+        if (mode !== "allowed") await db.insert(environmentLeases).values({ companyId: source.companyId,
+          issueId: source.issueId, heartbeatRunId: source.runId, provider: "fake-sandbox", providerLeaseId: "sandbox-1",
+          status: "released", releasedAt: finishedAt, cleanupStatus: "success" });
+        const retryId = randomUUID();
+        const retire = vi.fn(() => true);
+        // The retry completes after discovery, before the sweeper locks the task.
+        const verifyStoppedSession = async () => {
+          await db.insert(heartbeatRuns).values({ id: retryId, companyId: source.companyId, agentId: source.agentId,
+            nativeIssueId: source.issueId, runtimeMode: "native", status: "succeeded",
+            nativePhase: mode === "uncommitted" ? "applied" : "committed",
+            startedAt: new Date(finishedAt.getTime() + 1000), finishedAt: new Date(),
+            contextSnapshot: { issueId: source.issueId, taskRetryRequestId: randomUUID(),
+              previousRunId: mode === "unrelated" ? randomUUID() : source.runId } });
+          return mode === "allowed" ? { evidence: {}, retire } : null;
+        };
+        invalidateNativeReplacementDiscovery(db);
+        await reconcileSafeNativeReplacements(db, new Date(), { verifyStoppedSession });
+        const [decision] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, source.runId));
+        if (mode === "unrelated" || mode === "uncommitted") {
+          expect(decision!.failureDetail?.replacementDenied).toBe("provider_failure_meaning_unverified");
+          expect(await getExecutionBlocker(db, source.companyId, source.issueId)).not.toBeNull();
+          return;
+        }
+        expect(decision!.failureDetail).toMatchObject({ successorRunId: retryId, reason: "completed_explicit_retry" });
+        invalidateNativeReplacementDiscovery(db);
+        await reconcileSafeNativeReplacements(db);
+        expect(retire).not.toHaveBeenCalled();
+        expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, source.runId))).toHaveLength(0);
+        expect(await getExecutionBlocker(db, source.companyId, source.issueId)).toBeNull();
+      },
+    );
     it.each(["remote_sandbox", "remote_unconfirmed_action", "remote_completed_action", "remote_started_only_action",
       "remote_failed_exit_action", "local_codex", "unknown_provider"] as const)(
       "continues a transport failure whose stop can never be proven locally without waiting for a person (%s)",
