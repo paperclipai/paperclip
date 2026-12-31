@@ -2,7 +2,9 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Loader2 } from "lucide-react";
 import { isAgentStatusInvokable } from "@paperclipai/shared";
+import { agentSetupProgressApi } from "@/api/agentSetupProgress";
 import { agentsApi } from "@/api/agents";
+import { useAccountIdentity } from "@/api/companies-query";
 import { authApi } from "@/api/auth";
 import { healthApi } from "@/api/health";
 import {
@@ -12,7 +14,9 @@ import {
 } from "@/api/chatEndpoints";
 import { describeError } from "@/api/errors";
 import { AgentSelect } from "@/components/AgentMultiSelect";
+import { consumeAgentSetupHandoff } from "@/components/AgentSetupProgress";
 import { ChatSetupNavigation } from "@/components/chat/ChatSetupNavigation";
+import { InlineBanner } from "@/components/InlineBanner";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { SetupWizardFooter } from "@/components/SetupWizard";
 import { Button } from "@/components/ui/button";
@@ -38,7 +42,8 @@ export function DiscordSetup() {
   const [params, setParams] = useSearchParams();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const { selectedCompanyId } = useCompany();
+  const { selectedCompanyId, selectedCompany } = useCompany();
+  const accountIdentity = useAccountIdentity();
   const { setBreadcrumbs } = useBreadcrumbs();
   const { pushToast } = useToast();
 
@@ -55,6 +60,18 @@ export function DiscordSetup() {
   const [viewedStep, setViewedStep] = useState<number | null>(null);
   const [identityReady, setIdentityReady] = useState(false);
   const [channelsVisited, setChannelsVisited] = useState(false);
+  const [agentSetupActive, setAgentSetupActive] = useState(false);
+  const [cleanupFailure, setCleanupFailure] = useState<{
+    progressId: string;
+    companyId: string;
+    endpointId: string;
+    accountId: string;
+    message: string;
+  } | null>(null);
+  const activeSetupProgressRef = useRef<{
+    progressId: string | null;
+    hasDiscordBot: boolean;
+  }>({ progressId: null, hasDiscordBot: false });
 
   useEffect(() => {
     setBreadcrumbs([
@@ -69,9 +86,11 @@ export function DiscordSetup() {
     queryFn: () => agentsApi.list(selectedCompanyId!),
     enabled: Boolean(selectedCompanyId),
   });
+  const activeEndpointId = resumeEndpointId || endpoint?.id || "";
   const resumeQuery = useQuery(
-    chatEndpointSetupResumeQuery(resumeEndpointId, {
-      enabled: Boolean(resumeEndpointId),
+    chatEndpointSetupResumeQuery(activeEndpointId, {
+      enabled: Boolean(resumeEndpointId || (agentSetupActive && endpoint?.id)),
+      pollUntilProviderConfigured: agentSetupActive,
     }),
   );
   const resumeView = useQueryView(resumeQuery);
@@ -85,6 +104,7 @@ export function DiscordSetup() {
     setChannelsVisited(false);
     setBotToken("");
     setSetupError(null);
+    setCleanupFailure(null);
     if (!resumeEndpointId) {
       setEndpoint(null);
       setAgentId(preselectedAgent);
@@ -177,6 +197,48 @@ export function DiscordSetup() {
       }),
   });
 
+  const cleanupSetupHandoff = useMutation({
+    mutationFn: async (target: {
+      progressId: string;
+      companyId: string;
+      endpointId: string;
+      accountId: string;
+      hasDiscordBot: boolean;
+    }) => {
+      if (target.hasDiscordBot) {
+        await agentSetupProgressApi.consumeDiscordBot(target.progressId);
+      }
+      return target;
+    },
+    onSuccess: (target) => {
+      setCleanupFailure((prev) =>
+        prev?.progressId === target.progressId ? null : prev,
+      );
+      consumeAgentSetupHandoff(queryClient, {
+        accountId: target.accountId,
+        companyId: target.companyId,
+        purpose: "discord_bot_connection",
+        subjectId: target.endpointId,
+        progressId: target.progressId,
+      });
+    },
+    onError: (error, target) => {
+      const message = describeError(error).body;
+      setCleanupFailure({
+        progressId: target.progressId,
+        companyId: target.companyId,
+        endpointId: target.endpointId,
+        accountId: target.accountId,
+        message,
+      });
+      pushToast({
+        title: "Couldn't clear temporary setup handoff",
+        body: message,
+        tone: "error",
+      });
+    },
+  });
+
   const setupAction = useMutation({
     mutationFn: ({
       action,
@@ -193,6 +255,20 @@ export function DiscordSetup() {
     onSuccess: (next) => {
       setSetupError(null);
       setBotToken("");
+      const activeProgress = activeSetupProgressRef.current;
+      activeSetupProgressRef.current = {
+        progressId: null,
+        hasDiscordBot: false,
+      };
+      if (activeProgress.progressId) {
+        cleanupSetupHandoff.mutate({
+          progressId: activeProgress.progressId,
+          companyId: next.companyId,
+          endpointId: next.id,
+          accountId: accountIdentity.userId ?? "anonymous",
+          hasDiscordBot: activeProgress.hasDiscordBot,
+        });
+      }
       syncEndpointSnapshot(next);
       setViewedStep(null);
     },
@@ -336,6 +412,37 @@ export function DiscordSetup() {
         }}
       />
 
+      {cleanupFailure ? (
+        <InlineBanner
+          tone="warning"
+          data-testid="discord-handoff-cleanup-warning"
+          title="Couldn’t clear temporary setup handoff"
+          actions={
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={cleanupSetupHandoff.isPending}
+              onClick={() =>
+                cleanupSetupHandoff.mutate({
+                  ...cleanupFailure,
+                  hasDiscordBot: true,
+                })
+              }
+            >
+              {cleanupSetupHandoff.isPending && (
+                <Loader2 className="size-3.5 animate-spin" />
+              )}
+              Retry cleanup
+            </Button>
+          }
+        >
+          Your Discord bot is connected, but Paperclip couldn’t delete the
+          temporary agent setup credentials ({cleanupFailure.message}). Retry
+          cleanup to remove them.
+        </InlineBanner>
+      ) : null}
+
       {step === 0 && (
         <div className="space-y-5">
           <div>
@@ -385,6 +492,7 @@ export function DiscordSetup() {
       {step === 1 && endpoint && (
         <DiscordCredentialsStep
           endpoint={endpoint}
+          companyPrefix={selectedCompany?.issuePrefix ?? null}
           agentName={agentName}
           repairing={repairing}
           applicationId={applicationId}
@@ -392,6 +500,13 @@ export function DiscordSetup() {
           guildId={guildId}
           setupError={setupError}
           submitting={setupAction.isPending}
+          onAgentProgressIdChange={(state) => {
+            activeSetupProgressRef.current = state;
+          }}
+          onAgentProgressActiveChange={setAgentSetupActive}
+          onAgentProgressFinished={() => {
+            if (activeEndpointId) void resumeQuery.refetch();
+          }}
           onApplicationIdChange={setApplicationId}
           onBotTokenChange={setBotToken}
           onGuildIdChange={setGuildId}
