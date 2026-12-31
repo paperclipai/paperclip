@@ -2443,8 +2443,6 @@ async function startServerWithDatabaseTeardown(
       closeProcessRunAdmission();
       runStartRelease = runStartHandover?.release();
     },
-      // A warm local runner that moves to its next run reconnects through this
-      // listener. Let it arrive, so the next server can adopt the run.
       beforeListenerClose: async () => {
         if (!await closeNativeRunAttachmentsForShutdown(NATIVE_ATTACHMENT_SHUTDOWN_WAIT_MS))
           logger.warn({ signal }, "a warm native run did not finish its attachment before shutdown");

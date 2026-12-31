@@ -1,10 +1,5 @@
 import type { NativeSession } from "../../vendor/paperclip-runner/index.js";
 
-/**
- * Warm sessions that are moving to their next run. The move ends with a new
- * connection of the runner to this server. A server that stops in between
- * leaves an identity change that no later server can adopt.
- */
 const attachments = new Map<string, Set<Promise<void>>>();
 const trackedSessions = new WeakSet<NativeSession>();
 let closedForShutdown = false;
@@ -28,7 +23,6 @@ export function trackNativeRunAttachments(session: NativeSession, options: { nee
   };
 }
 
-/** Waits, for at most `timeoutMs`, until no attachment of the run (or of any run) is in progress. */
 export async function settleNativeRunAttachments(timeoutMs: number, runId?: string): Promise<boolean> {
   const pending = () => runId === undefined ? [...attachments.values()].flatMap(running => [...running]) : [...attachments.get(runId) ?? []];
   if (pending().length === 0) return true;
@@ -43,11 +37,8 @@ export async function settleNativeRunAttachments(timeoutMs: number, runId?: stri
   return pending().length === 0;
 }
 
-/** Call before the HTTP listener closes: a local runner cannot reconnect after that. */
 export async function closeNativeRunAttachmentsForShutdown(timeoutMs: number): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
-  // An attachment can start between the end of a wait and this check. Close
-  // only in the same step that sees none, so none is left without the listener.
   while (await settleNativeRunAttachments(Math.max(0, deadline - Date.now())) && attachments.size > 0);
   closedForShutdown = true;
   return attachments.size === 0;

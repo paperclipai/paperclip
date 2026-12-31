@@ -7124,11 +7124,6 @@ function readWarmTransitionSnapshot(root: string) {
   }
 }
 
-/**
- * A run gets no turn before its warm transition completes. When the transition
- * cannot be adopted, its surviving local runner only waits for a server that
- * will not come, and the fresh run would wait for it to exit.
- */
 async function stopRunnerOfRefusedWarmTransition(input: {
   execution: NativeExecutionInput;
   restartRecovery?: NativeRestartRecoveryClaim;
@@ -10218,8 +10213,6 @@ function durableIdentityMatchesSession(
   );
 }
 
-/** A warm attachment gives a run opaque turn and item IDs, so a run's own saved
- * authority wins over the IDs that a cold start derives from the run ID. */
 function sameRunDurableItem(identity: Record<string, unknown> | null, execution: NativeExecutionInput) {
   const { runId } = execution.binding;
   return durableIdentityMatchesExecution(identity, execution) &&

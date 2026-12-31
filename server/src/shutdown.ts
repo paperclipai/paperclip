@@ -166,7 +166,6 @@ export async function closeHttpListenerForShutdown(input: {
   timeoutMs?: number;
   drainRequests?: (signal: AbortSignal) => Promise<void>;
   closeRunAdmission?: () => void;
-  /** Work that still needs new connections. It must bound its own wait. */
   beforeListenerClose?: () => Promise<void>;
   log: ShutdownLogger;
 }): Promise<"closed" | "timed_out" | "not_listening"> {
