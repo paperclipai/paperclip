@@ -26,8 +26,11 @@ import { taskBrowsersQueryKey } from "../lib/task-browsers-refresh";
 import { taskBrowsersRefetchInterval } from "../hooks/useTaskBrowsers";
 import { useRunnerSubmission } from "../hooks/useRunnerSubmission";
 import { resolveInterruptibleIssueRun } from "../hooks/useStopStartingRun";
+import type { Issue } from "@paperclipai/shared";
 import type { LiveRunForIssue } from "../api/heartbeats";
+import { issuesApi } from "../api/issues";
 import { recentIssueRunWindowQueryKey } from "../lib/issue-chat-history-queries";
+import { readFromIssueChatBootstrap, startIssueChatBootstrap } from "../lib/issue-chat-bootstrap";
 import { createAppQueryClient } from "../lib/query-client";
 import { createConnectivityStore } from "../lib/connectivity";
 
@@ -654,13 +657,13 @@ describe("LiveUpdatesProvider connection recovery", () => {
     }
   });
 
-  it.each(["present", "empty", "missing", "newer run"] as const)(
+  it.each(["present", "empty", "missing", "newer run", "pending bootstrap"] as const)(
     "clears a finished run in an unfocused chat before an older read settles (live cache %s)",
     async liveCache => {
       vi.stubGlobal("WebSocket", Socket);
       vi.spyOn(document, "hasFocus").mockReturnValue(false);
       routeSelection.pathname = "/DEMO/chats/agent-1";
-      const chat = { id: "chat-1", companyId: "company-1", assigneeAgentId: "agent-1", conversationAgentId: "agent-1" };
+      const chat = { id: liveCache === "pending bootstrap" ? "chat-bootstrap" : "chat-1", companyId: "company-1", assigneeAgentId: "agent-1", conversationAgentId: "agent-1" };
       const run: LiveRunForIssue = {
         id: "run-1", issueId: chat.id, agentId: chat.assigneeAgentId, agentName: "Dot",
         adapterType: "paperclip_runner", runtimeMode: "native", status: "running",
@@ -673,21 +676,38 @@ describe("LiveUpdatesProvider connection recovery", () => {
       client.setQueryData(queryKeys.agents.list(chat.companyId), [{ id: chat.assigneeAgentId }]);
       client.setQueryData(queryKeys.agentChats.detail(chat.companyId, "viewer", chat.assigneeAgentId), chat);
       client.setQueryData(runKeys.detail, { ...chat, executionRunId: liveCache === "present" ? run.id : null });
-      if (liveCache !== "missing") client.setQueryData(runKeys.live, liveCache === "present" ? [run] : []);
+      const bootstrapPending = liveCache === "pending bootstrap";
+      if (liveCache !== "missing" && !bootstrapPending) {
+        client.setQueryData(runKeys.live, liveCache === "present" ? [run] : []);
+      }
       client.setQueryData(runKeys.active, run);
       let resolveOldRead!: (value: LiveRunForIssue[]) => void;
       const oldRead = new Promise<LiveRunForIssue[]>(resolve => { resolveOldRead = resolve; });
       let resolveFreshRead!: (value: LiveRunForIssue[]) => void;
       const freshRead = new Promise<LiveRunForIssue[]>(resolve => { resolveFreshRead = resolve; });
-      const liveRead = vi.fn<() => Promise<LiveRunForIssue[]>>()
-        .mockReturnValueOnce(oldRead)
-        .mockReturnValueOnce(freshRead)
+      const liveRead = vi.fn<(options?: { signal?: AbortSignal }) => Promise<LiveRunForIssue[]>>()
         .mockImplementation(() => new Promise(() => {}));
+      type BootstrapResponse = Awaited<ReturnType<typeof issuesApi.chatBootstrap>>;
+      let resolveBootstrap!: (value: BootstrapResponse) => void;
+      const bootstrap = new Promise<BootstrapResponse>(resolve => { resolveBootstrap = resolve; });
+      if (bootstrapPending) {
+        vi.spyOn(issuesApi, "chatBootstrap").mockReturnValueOnce(bootstrap);
+        void startIssueChatBootstrap(client, chat.companyId, chat.id);
+      } else {
+        liveRead.mockReturnValueOnce(oldRead);
+      }
+      liveRead.mockReturnValueOnce(freshRead);
       const activeRead = vi.fn<() => Promise<LiveRunForIssue | null>>().mockImplementation(() => new Promise(() => {}));
       function Chat() {
         useTaskRunLiveUpdates({ ...chat, issueId: chat.id, issueQueryRef: chat.id });
-        const { data: live } = useQuery({ queryKey: runKeys.live, queryFn: liveRead });
-        const { data: active } = useQuery({ queryKey: runKeys.active, queryFn: activeRead });
+        const { data: live } = useQuery({
+          queryKey: runKeys.live,
+          queryFn: ({ signal }) => readFromIssueChatBootstrap(client, runKeys.live, chat.id, item => item.liveRuns, liveRead, { signal }),
+        });
+        const { data: active } = useQuery({
+          queryKey: runKeys.active,
+          queryFn: ({ signal }) => readFromIssueChatBootstrap(client, runKeys.active, chat.id, item => item.activeRun, activeRead, { signal }),
+        });
         const selected = resolveInterruptibleIssueRun(active, live);
         return selected ? <span>Working <button data-testid="stop" data-run={selected.id}>Stop</button></span> : <span>Idle</span>;
       }
@@ -697,9 +717,11 @@ describe("LiveUpdatesProvider connection recovery", () => {
       await act(async () => socket.onopen?.());
       await act(async () => vi.advanceTimersByTimeAsync(305));
       expect(container.querySelector('[data-testid="stop"]')?.getAttribute("data-run")).toBe(run.id);
-      const fetchOldRun = () => client.invalidateQueries({ queryKey: runKeys.live, exact: true }, { cancelRefetch: false });
-      await act(async () => { void fetchOldRun(); await vi.advanceTimersByTimeAsync(5); });
-      expect(liveRead).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        void client.invalidateQueries({ queryKey: runKeys.live, exact: true }, { cancelRefetch: false });
+        await vi.advanceTimersByTimeAsync(5);
+      });
+      expect(liveRead).toHaveBeenCalledTimes(bootstrapPending ? 0 : 1);
       const nextRun = { ...run, id: "run-2" };
       const nextRunInCache = liveCache === "newer run";
       if (nextRunInCache) {
@@ -720,11 +742,29 @@ describe("LiveUpdatesProvider connection recovery", () => {
       expect(client.getQueryData(runKeys.detail)).toMatchObject({ executionRunId: null });
       expect(Object.values(runKeys).map(key => client.getQueryState(key)?.error ?? null)).toEqual([null, null, null]);
 
-      await act(async () => resolveOldRead([run]));
+      await act(async () => {
+        if (bootstrapPending) {
+          resolveBootstrap({ items: [{
+            ref: chat.id,
+            issue: chat as Issue,
+            recentComments: { comments: [], hasMore: false, latestCommentId: null },
+            commentInputFacts: [],
+            recentActivity: [],
+            recentRuns: [],
+            interactions: [],
+            attachments: [],
+            liveRuns: [run],
+            activeRun: run,
+          }] });
+        } else {
+          resolveOldRead([run]);
+        }
+      });
       await act(async () => vi.advanceTimersByTimeAsync(5));
       expect(displayedRunId()).toBe(nextRunInCache ? nextRun.id : null);
 
-      expect(liveRead).toHaveBeenCalledTimes(2);
+      expect(liveRead).toHaveBeenCalledTimes(bootstrapPending ? 1 : 2);
+      if (!bootstrapPending) expect(liveRead.mock.calls[0]?.[0]?.signal?.aborted).toBe(true);
       await act(async () => resolveFreshRead([nextRun]));
       await act(async () => vi.advanceTimersByTimeAsync(5));
       expect(container.querySelector('[data-testid="stop"]')?.getAttribute("data-run")).toBe(nextRun.id);

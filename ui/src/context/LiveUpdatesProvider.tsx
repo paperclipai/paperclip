@@ -780,14 +780,19 @@ function clearSettledIssueRunCache(queryClient: QueryClient, issueRef: string, r
   const nextIssue = clearIssueExecutionRun(issue, runId);
   if (nextLive === liveRuns && nextActive === activeRun && nextIssue === issue) return;
 
-  const keys = nextIssue === issue ? [liveKey, activeKey] : [liveKey, activeKey, detailKey];
-  for (const queryKey of keys) {
-    if (queryClient.getQueryState(queryKey)?.fetchStatus === "fetching") {
-      void queryClient.cancelQueries({ queryKey, exact: true });
-    }
+  const liveFetching = queryClient.getQueryState(liveKey)?.fetchStatus === "fetching";
+  const activeFetching = queryClient.getQueryState(activeKey)?.fetchStatus === "fetching";
+  if (liveFetching) void queryClient.cancelQueries({ queryKey: liveKey, exact: true });
+  if (activeFetching) void queryClient.cancelQueries({ queryKey: activeKey, exact: true });
+  if (nextIssue !== issue && queryClient.getQueryState(detailKey)?.fetchStatus === "fetching") {
+    void queryClient.cancelQueries({ queryKey: detailKey, exact: true });
   }
-  if (nextLive !== liveRuns) queryClient.setQueryData(liveKey, nextLive);
-  if (nextActive !== activeRun) queryClient.setQueryData(activeKey, nextActive);
+  if (nextLive !== liveRuns || (liveFetching && nextLive === undefined)) {
+    queryClient.setQueryData(liveKey, nextLive ?? []);
+  }
+  if (nextActive !== activeRun || (activeFetching && nextActive === undefined)) {
+    queryClient.setQueryData(activeKey, nextActive ?? null);
+  }
   if (nextIssue !== issue) queryClient.setQueryData(detailKey, nextIssue);
 }
 
