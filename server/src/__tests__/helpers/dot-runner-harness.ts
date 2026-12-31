@@ -300,14 +300,15 @@ export function grokTestClient(f: Awaited<ReturnType<typeof fixture>>, app = exp
   return Object.assign(call, { send });
 }
 
-export function holdGrokOperation(requestId: string) {
+export function holdGrokOperation(requestId: string | (() => string)) {
+  const target = () => typeof requestId === "string" ? requestId : requestId();
   let disconnected = false;
   const forwarded = Promise.withResolvers<boolean>();
   const release = Promise.withResolvers<void>();
   const wrapPort = (port: ReturnType<DotBroker["port"]>): ReturnType<DotBroker["port"]> => ({
     ...port,
     attach: async (send, revoke, checkpoint, isRunnerConnected) => port.attach(async operation => {
-      if (operation.requestId === requestId) {
+      if (operation.requestId === target()) {
         forwarded.resolve(true);
         await release.promise;
       }
@@ -331,7 +332,7 @@ export function holdGrokOperation(requestId: string) {
       const timer = new AbortController();
       try {
         const reached = await Promise.race([forwarded.promise, delay(timeout, false, { signal: timer.signal })]);
-        expect(reached, `Runner did not reach operation ${requestId}`).toBe(true);
+        expect(reached, `Runner did not reach operation ${target()}`).toBe(true);
       } finally {
         timer.abort();
       }
