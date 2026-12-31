@@ -3748,6 +3748,75 @@ describe("personal Muse control plane",()=>{
     } finally { await f.detach(); }
   });
 
+  it("honors a v11 hold committed after the duplicate mailbox snapshot and before the pending offer check", async () => {
+    const f = await active();
+    const offer = offerControls(f);
+    try {
+      await offer.identify();
+      await offer.pickup();
+      const transact = db.transaction.bind(db);
+      const snapshot = vi.spyOn(db, "transaction").mockImplementationOnce(async (fn, config) => {
+        const page = await transact(fn, config);
+        await offer.hold();
+        return page;
+      });
+      const duplicate = await offer.pickup().finally(() => snapshot.mockRestore());
+      expect(duplicate).toMatchObject({ status: "held" });
+      expect(duplicate.instructions).not.toContain("recoverRevision");
+      await expect(offer.recover()).rejects.toThrow();
+      expect(f.sent).toHaveLength(0);
+    } finally { await f.detach(); }
+  });
+
+  it("guides v11 operator inspection after duplicate pickup without restoring the offer or advancing the cursor", async () => {
+    const f = await active(await oauthFixture(true));
+    const offer = offerControls(f);
+    try {
+      await offer.identify();
+      const pages = await Promise.all([offer.pickup(), offer.pickup()]);
+      const first = pages.find(page => page.offer);
+      const duplicate = pages.find(page => page.status === "already_presented");
+      expect(first).toBeDefined();
+      expect(duplicate).toBeDefined();
+      await offer.followUp();
+      const mixed = await offer.pickup();
+      expect(mixed.items).toMatchObject([{ kind: "assignment" }, { kind: "follow_up" }]);
+      const recovered = await offer.recover();
+      expect(recovered).not.toHaveProperty("original.directChatReply");
+      expect(recovered.instructions).not.toContain("recoverRevision");
+      const [delivery] = await db.select().from(mailbox).where(and(eq(mailbox.assignmentId, f.assignment.id), eq(mailbox.kind, "assignment")));
+      await db.update(mailbox).set({ references: { ...delivery.references, revision: f.assignment.revision + 1 } }).where(eq(mailbox.id, delivery.id));
+      const stale = await offer.pickup();
+      expect(stale).toMatchObject({ status: "already_presented" });
+      expect(stale).not.toHaveProperty("assignmentId");
+      expect(stale.instructions).not.toContain("recoverRevision");
+      await db.update(mailbox).set({ references: delivery.references }).where(eq(mailbox.id, delivery.id));
+      await offer.hold();
+      const held = await offer.pickup();
+      expect(held).toMatchObject({ status: "held" });
+      await expect(offer.recover()).rejects.toThrow();
+      await f.port.dispatch({ sourceEventId: randomUUID(), payload: { kind: "authority_revoked", binding: f.ref } });
+      const stopped = await offer.pickup();
+      expect(stopped.items).toContainEqual(expect.objectContaining({ kind: "authority_revoked" }));
+      await expect(offer.recover()).rejects.toThrow();
+      const empty = { bindingId: f.binding.id, generation: f.binding.generation, items: [], nextCursor: 0 };
+      execFileSync("python3", [
+        fileURLToPath(new URL("./fixtures/muse-client-contract.py", import.meta.url)),
+        fileURLToPath(new URL("../services/scripts/v11/client.py", import.meta.url)), "--pickup-recovery",
+      ], { input: JSON.stringify({ first, duplicate, mixed, empty, recovered, held, stopped,
+        scope: { companyId: f.company.id, companyName: f.company.name, agentId: f.agent.id, agentName: f.agent.name } }),
+        stdio: ["pipe", "pipe", "pipe"], timeout: 10000 });
+      for (const page of [duplicate, mixed]) {
+        expect(page).toMatchObject({ status: "already_presented", assignmentId: f.assignment.id, revision: f.assignment.revision,
+          instructions: expect.stringContaining("recoverRevision") });
+        expect(page?.instructions).toContain("automatic wake");
+        expect(page?.instructions).toContain("operator");
+      }
+      expect(f.sent).toHaveLength(0);
+      expect((await db.select().from(bindings).where(eq(bindings.id, f.binding.id)))[0].workerCursor).toBe(0);
+    } finally { await f.detach(); }
+  });
+
   it("keeps an oversized v11 assignment unread after the explicit fallback and still delivers Stop", async () => {
     const f = await active();
     const offer = offerControls(f);
