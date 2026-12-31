@@ -23,6 +23,7 @@ export function ContextKindIcon({
   className?: string;
 }) {
   switch (kind) {
+    case "document":
     case "record":
       return <FileText className={className} aria-hidden="true" />;
     case "database":

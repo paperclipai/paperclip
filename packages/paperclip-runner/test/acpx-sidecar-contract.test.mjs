@@ -209,6 +209,17 @@ test("rich activity has a closed display-only envelope and explicit run/turn sco
   }
 });
 
+test("only a background workflow report may omit its turn", () => {
+  const report = (eventType, payload) => ({
+    ...messages[2], eventType: "runtime.rich_event", turnId: null,
+    payload: { eventType, itemId: "workflow-1", payload },
+  });
+  assert.equal(validate(report("delegation.updated", { workflow: {} })), true, JSON.stringify(validate.errors));
+  assert.equal(validate(report("delegation.updated", {})), false);
+  assert.equal(validate(report("plan.updated", { workflow: {} })), false);
+  assert.equal(validate({ ...report("delegation.updated", { workflow: {} }), runId: null }), false);
+});
+
 test("the ACPX sidecar schema fails closed on drift", () => {
   for (const message of [
     { ...messages[0], protocolVersion: protocolVersion + 1 },

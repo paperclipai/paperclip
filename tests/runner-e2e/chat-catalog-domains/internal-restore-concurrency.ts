@@ -107,7 +107,7 @@ export function withRestoreConcurrency(primary: ChatCatalogCase): ChatCatalogCas
         await expect(ctx.input.page.getByRole("heading", { name: t.title!, exact: true }).first()).toBeVisible();
         const plan = ctx.input.page.getByTestId("issue-plan-document"); await expect(plan).toBeVisible();
         await expect(plan.getByText(new RegExp(`^Revision ${doc.latestRevisionNumber}\\b`)).first()).toBeVisible();
-        await expect(plan).toContainText(projectMarkdownToText(doc.body).text);
+        await expect(plan).toContainText(projectMarkdownToText(doc.body).text, { useInnerText: true });
         await ctx.input.evidence("chat-catalog-concurrent-plan-current-revision-opened.json", { taskId: t.id, revisionId: doc.latestRevisionId, revisionNumber: doc.latestRevisionNumber, url: ctx.input.page.url() });
       } finally { await ctx.input.page.goto(source, { waitUntil: "domcontentloaded" }); await expect(conversationComposer(ctx.input.page)).toBeVisible(); }
     },

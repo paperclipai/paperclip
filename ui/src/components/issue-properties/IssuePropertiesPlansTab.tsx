@@ -1,21 +1,12 @@
-import { useEffect, useMemo, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { DocumentRevision, Issue, IssueThreadInteraction } from "@paperclipai/shared";
-import { describeError } from "@/api/errors";
+import type { ComponentProps } from "react";
+import { useQuery } from "@tanstack/react-query";
+import type { Issue, IssueThreadInteraction } from "@paperclipai/shared";
 import { issuesApi } from "@/api/issues";
-import { DocumentDiffModal } from "@/components/DocumentDiffModal";
-import {
-  DocumentHistoricalPreviewBanner,
-  DocumentRevisionPicker,
-  type DocumentRevisionActorMaps,
-} from "@/components/DocumentRevisionControls";
-import { queryKeys } from "@/lib/queryKeys";
-import { deriveDocumentRevisionState } from "@/lib/document-revisions";
+import type { DocumentRevisionActorMaps } from "@/components/DocumentRevisionControls";
 import { IssuePlanDecompositionsSection } from "@/components/IssuePlanDecompositionsSection";
-import { MarkdownBody } from "@/components/MarkdownBody";
-import { DocumentAnnotationsCountChip, IssueDocumentAnnotations } from "@/components/IssueDocumentAnnotations";
+import { TaskDocumentPanel } from "@/components/task-side-panel/TaskDocumentPanel";
 import { useIssuePlanDocument } from "@/hooks/useIssuePlanDocument";
-import { useLocation } from "@/lib/router";
+import { queryKeys } from "@/lib/queryKeys";
 
 interface IssuePropertiesPlansTabProps {
   issue: Issue;
@@ -30,7 +21,12 @@ interface IssuePropertiesPlansTabProps {
   locationHash?: string;
   /** Owning task route pathname for copying annotation links when embedded in a right panel. */
   annotationLinkPathname?: string;
+  mentions?: TaskDocumentPanelProps["mentions"];
+  documents?: TaskDocumentPanelProps["documents"];
+  onOpenDocument?: TaskDocumentPanelProps["onOpenDocument"];
 }
+
+type TaskDocumentPanelProps = ComponentProps<typeof TaskDocumentPanel>;
 
 function hasPendingPlanConfirmation(interactions: IssueThreadInteraction[] | undefined): boolean {
   return (interactions ?? []).some(
@@ -56,22 +52,13 @@ export function IssuePropertiesPlansTab({
   agentMap,
   userProfileMap,
   isolateUrl = false,
-  locationHash: locationHashOverride,
+  locationHash,
   annotationLinkPathname,
+  mentions,
+  documents,
+  onOpenDocument,
 }: IssuePropertiesPlansTabProps) {
-  const queryClient = useQueryClient();
   const { data: planDocument, isLoading: planDocumentLoading } = useIssuePlanDocument(issue.id);
-  const location = useLocation();
-  const [annotationPanelOpen, setAnnotationPanelOpen] = useState(false);
-  const [revisionMenuOpen, setRevisionMenuOpen] = useState(false);
-  const [selectedRevisionId, setSelectedRevisionId] = useState<string | null>(null);
-  const [diffModalOpen, setDiffModalOpen] = useState(false);
-  const [restoreError, setRestoreError] = useState<string | null>(null);
-
-  useEffect(() => {
-    setSelectedRevisionId(null);
-    setRestoreError(null);
-  }, [issue.id]);
 
   const { data } = useQuery({
     queryKey: queryKeys.issues.acceptedPlanDecompositions(issue.id),
@@ -81,44 +68,6 @@ export function IssuePropertiesPlansTab({
     queryKey: queryKeys.issues.interactions(issue.id),
     queryFn: () => issuesApi.listInteractions(issue.id),
   });
-  const revisionsQuery = useQuery<DocumentRevision[]>({
-    queryKey: queryKeys.issues.documentRevisions(issue.id, "plan"),
-    queryFn: () => issuesApi.listDocumentRevisions(issue.id, "plan"),
-    enabled: Boolean(planDocument) && (revisionMenuOpen || Boolean(selectedRevisionId)),
-  });
-
-  const restoreMutation = useMutation({
-    mutationFn: (targetRevisionId: string) =>
-      issuesApi.restoreDocumentRevision(issue.id, "plan", targetRevisionId),
-    onSuccess: () => {
-      setRestoreError(null);
-      setSelectedRevisionId(null);
-      void queryClient.invalidateQueries({ queryKey: queryKeys.issues.documents(issue.id) });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.issues.detail(issue.id) });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.issues.documentRevisions(issue.id, "plan") });
-    },
-    onError: (error) => {
-      setRestoreError(describeError(error, { action: "restore the plan revision" }).body);
-    },
-  });
-
-  const revisionState = useMemo(
-    () => (planDocument ? deriveDocumentRevisionState(planDocument, revisionsQuery.data ?? []) : null),
-    [planDocument, revisionsQuery.data],
-  );
-
-  const selectedHistoricalRevision = useMemo(() => {
-    if (!selectedRevisionId || !revisionState) return null;
-    const match = revisionState.revisions.find((r) => r.id === selectedRevisionId) ?? null;
-    if (!match || match.id === revisionState.currentRevision.id) return null;
-    return match;
-  }, [revisionState, selectedRevisionId]);
-
-  const isHistoricalPreview = Boolean(selectedHistoricalRevision);
-  const displayedBody = selectedHistoricalRevision?.body ?? planDocument?.body ?? "";
-  const displayedRevisionNumber = selectedHistoricalRevision?.revisionNumber ?? planDocument?.latestRevisionNumber ?? 1;
-  const displayedUpdatedAt = selectedHistoricalRevision?.createdAt ?? planDocument?.updatedAt ?? null;
-
   const hasPlans = (data?.length ?? 0) > 0;
   const pendingPlanConfirmation = hasPendingPlanConfirmation(interactions);
 
@@ -151,88 +100,20 @@ export function IssuePropertiesPlansTab({
           approve from. */}
       {planDocument ? (
         <section data-testid="issue-plan-document" className="space-y-3">
-          <div className="flex flex-wrap items-center gap-1 text-xs text-muted-foreground">
-            <DocumentRevisionPicker
-              currentDocument={planDocument}
-              revisions={revisionsQuery.data ?? []}
-              loading={revisionsQuery.isFetching}
-              error={revisionsQuery.error}
-              onRetry={() => void revisionsQuery.refetch()}
-              open={revisionMenuOpen}
-              onOpenChange={setRevisionMenuOpen}
-              displayedRevisionNumber={displayedRevisionNumber}
-              selectedRevisionId={selectedHistoricalRevision?.id ?? null}
-              historicalPreview={isHistoricalPreview}
-              onSelectRevision={(revision, isCurrentRevision) => {
-                setRestoreError(null);
-                setSelectedRevisionId(isCurrentRevision ? null : revision.id);
-              }}
-              onOpenDiff={() => setDiffModalOpen(true)}
-              agentMap={agentMap}
-              userProfileMap={userProfileMap}
-            />
-            {displayedUpdatedAt ? (
-              <>
-                <span aria-hidden>·</span>
-                <span>
-                  {`updated ${new Date(displayedUpdatedAt).toLocaleString([], {
-                    month: "short",
-                    day: "numeric",
-                    hour: "numeric",
-                    minute: "2-digit",
-                  })}`}
-                </span>
-              </>
-            ) : null}
-            {!isHistoricalPreview ? (
-              <DocumentAnnotationsCountChip
-                issueId={issue.id}
-                docKey="plan"
-                panelOpen={annotationPanelOpen}
-                onToggle={() => setAnnotationPanelOpen((open) => !open)}
-              />
-            ) : null}
-          </div>
-          {isHistoricalPreview && selectedHistoricalRevision ? (
-            <DocumentHistoricalPreviewBanner
-              revisionNumber={selectedHistoricalRevision.revisionNumber}
-              onReturnToLatest={() => {
-                setRestoreError(null);
-                setSelectedRevisionId(null);
-              }}
-              canRestore={!planDocument.lockedAt}
-              onRestore={() => restoreMutation.mutate(selectedHistoricalRevision.id)}
-              restoring={restoreMutation.isPending}
-              restoreError={restoreError}
-            />
-          ) : null}
-          <IssueDocumentAnnotations
-            issueId={issue.id}
-            doc={{
-              key: "plan",
-              latestRevisionId: selectedHistoricalRevision?.id ?? planDocument.latestRevisionId,
-              latestRevisionNumber: displayedRevisionNumber,
-            }}
-            bodyMarkdown={displayedBody}
-            draftDirty={false}
-            draftConflicted={false}
-            historicalPreview={isHistoricalPreview}
-            locationHash={locationHashOverride ?? (isolateUrl ? "" : location.hash)}
-            annotationLinkPathname={annotationLinkPathname}
-            panelOpen={annotationPanelOpen}
-            onPanelOpenChange={setAnnotationPanelOpen}
-            panelPlacement="popover"
-          >
-            <MarkdownBody>{displayedBody}</MarkdownBody>
-          </IssueDocumentAnnotations>
-          <DocumentDiffModal
+          <TaskDocumentPanel
+            companyId={issue.companyId}
             issueId={issue.id}
             documentKey="plan"
-            latestRevisionNumber={planDocument.latestRevisionNumber}
-            open={diffModalOpen}
-            onOpenChange={setDiffModalOpen}
-            initialLeftRevisionNumber={isHistoricalPreview ? displayedRevisionNumber : undefined}
-            initialRightRevisionNumber={isHistoricalPreview ? planDocument.latestRevisionNumber : undefined}
+            initialDocument={planDocument}
+            agentMap={agentMap}
+            userProfileMap={userProfileMap}
+            isolateUrl={isolateUrl}
+            locationHash={locationHash}
+            annotationLinkPathname={annotationLinkPathname}
+            mentions={mentions}
+            documents={documents}
+            onOpenDocument={onOpenDocument}
+            defaultMode={pendingPlanConfirmation ? "suggesting" : "editing"}
           />
         </section>
       ) : null}

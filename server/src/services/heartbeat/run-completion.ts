@@ -1,4 +1,5 @@
 import { preserveAcceptedRunUsageProjectionSql } from "../usage-receipts.js";
+import { answerDocumentQuestions } from "../document-questions.js";
 import { isContextCompactionRun } from "../context-compaction.js";
 import { isProviderInputLimitError, PROVIDER_INPUT_LIMIT_ERROR_CODE } from "../provider-input-limit.js";
 import { providerFailureFromError } from "../../vendor/paperclip-runner/index.js";
@@ -1324,6 +1325,13 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
                 : "run_has_no_issue",
             ],
           };
+        }
+
+        if (existingRunComment && isConversation(issueContext) && livenessRun.status === "succeeded") {
+          await db.transaction((tx) => answerDocumentQuestions(tx, {
+            id: existingRunComment.id, body: existingRunComment.body, companyId: livenessRun.companyId,
+            agentId: agent.id, runId: livenessRun.id,
+          }));
         }
 
         await recordRunPresentationDecision(db, { companyId: livenessRun.companyId,

@@ -76,12 +76,12 @@ export function useDocumentAnnotationMutations(options: MutationOptions) {
   });
 
   const addReply = useMutation({
-    mutationFn: ({ threadId, body }: { threadId: string; body: string }) => documentAnnotationsApi.addCommentForTarget(options.target, threadId, { body }),
-    onMutate: async ({ threadId, body }) => {
+    mutationFn: ({ threadId, body, askedAgentId }: { threadId: string; body: string; askedAgentId?: string }) => documentAnnotationsApi.addCommentForTarget(options.target, threadId, { body, askedAgentId }),
+    onMutate: async ({ threadId, body, askedAgentId }) => {
       setMutationError(null);
       await queryClient.cancelQueries({ queryKey });
       const previous = queryClient.getQueryData<DocumentAnnotationThreadWithComments[]>(queryKey);
-      const optimistic = buildOptimisticComment(body, threadId, options.target, currentUser.id);
+      const optimistic = { ...buildOptimisticComment(body, threadId, options.target, currentUser.id), ...(askedAgentId ? { askedAgentId } : {}) };
       queryClient.setQueryData<DocumentAnnotationThreadWithComments[]>(queryKey, (current) => (current ?? []).map((thread) =>
         thread.id === threadId ? { ...thread, comments: [...thread.comments, optimistic], updatedAt: optimistic.createdAt } : thread));
       return { previous };
