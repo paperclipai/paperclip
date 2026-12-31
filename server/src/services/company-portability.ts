@@ -4352,8 +4352,14 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
           warnings.push(`Agent ${slug} command ${commandValue} was omitted from export because it is system-dependent.`);
           delete portableAdapterConfig.command;
         }
+        let skippedBackup = false;
         for (const [relativePath, content] of Object.entries(exportedInstructions.files)) {
           const targetPath = `agents/${slug}/${relativePath}`;
+          if (relativePath !== exportedInstructions.entryFile && /(?:~|\.bak(?:[-.]\d+)?)$/i.test(relativePath)) {
+            if (!skippedBackup) warnings.push(`Skipped instruction backup for agent ${slug}.`);
+            skippedBackup = true;
+            continue;
+          }
           if (relativePath === exportedInstructions.entryFile) {
             files[targetPath] = buildMarkdown(
               stripEmptyValues({
