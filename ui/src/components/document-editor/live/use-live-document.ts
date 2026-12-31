@@ -1,4 +1,4 @@
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useSyncExternalStore } from "react";
 import type { Editor } from "@tiptap/core";
 import type { DocumentEditorMode } from "../review/types";
 import {
@@ -38,6 +38,9 @@ export function useLiveDocument({ session, binding, editor, host, mode }: {
 }
 
 export function useLiveSession(binding: LiveDocumentBinding | undefined): LiveDocumentSession | null {
-  const [session] = useState(() => binding ? new LiveDocumentSession(documentLiveSocket(binding.companyId, binding.documentId)) : null);
-  return session;
+  const { companyId, documentId } = binding ?? {};
+  return useMemo(
+    () => (companyId && documentId ? new LiveDocumentSession(documentLiveSocket(companyId, documentId)) : null),
+    [companyId, documentId],
+  );
 }

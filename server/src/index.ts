@@ -1202,11 +1202,11 @@ async function startServerWithDatabaseTeardown(
       return { userId: actor.userId, companyIds: actor.companyIds, ...(actor.supportSession ? { supportSession: true } : {}) };
     },
   };
+  const documentLiveWebSocketServer = setupDocumentLiveWebSocketServer(server, db as any, webSocketAuthentication);
   const liveEventsWebSocketServer = setupLiveEventsWebSocketServer(server, db as any, {
     ...webSocketAuthentication,
     subscribeInvalidation: deploymentHints?.subscribeCompany,
   });
-  const documentLiveWebSocketServer = setupDocumentLiveWebSocketServer(server, db as any, webSocketAuthentication);
 
   setStartupRecoveryPhase("recovering");
   // Bind the shared HTTP/PRP listener before native startup recovery. A

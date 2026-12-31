@@ -480,6 +480,7 @@ export function recordsService(db: Db) {
             actor: { agentId: actor?.agentId, userId: actor?.userId },
           });
         }
+        const contributorUserIds = liveSave ? documentLiveRooms.contributorsOf(liveSave) : [];
         const { documentId, document, revisionId, revisionNumber, changed } = await upsertRecordDocumentInTx({
           tx,
           companyId,
@@ -487,7 +488,7 @@ export function recordsService(db: Db) {
           title: recordRow.title,
           body: input.body,
           changeSummary: input.changeSummary ?? null,
-          contributorUserIds: liveSave ? documentLiveRooms.contributorsOf(liveSave) : undefined,
+          contributorUserIds,
           actor,
         });
 
@@ -541,6 +542,7 @@ export function recordsService(db: Db) {
                 fromRevisionNumber: beforeDocMeta?.latestRevisionNumber ?? null,
                 toRevisionNumber: revisionNumber,
                 ...(input.changeSummary ? { changeSummary: input.changeSummary } : {}),
+                ...(contributorUserIds.length > 0 ? { contributorUserIds } : {}),
               },
             ],
             actor,

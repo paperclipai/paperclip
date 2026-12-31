@@ -10,6 +10,7 @@ import {
   DropdownMenuContent,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { editorIdsOf, groupDocumentRevisions, joinNames } from "@/lib/document-revisions";
 import { queryKeys } from "@/lib/queryKeys";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn, relativeTime } from "@/lib/utils";
@@ -21,17 +22,13 @@ export interface RecordDocumentDiffRequest {
 }
 
 function resolveRevisionAuthor(
-  revision: RecordDocumentRevisionSummary,
+  revisions: readonly RecordDocumentRevisionSummary[],
   userLabels?: ReadonlyMap<string, string>,
   agentLabels?: ReadonlyMap<string, string>,
 ): string {
-  if (revision.createdByAgentId) {
-    return agentLabels?.get(revision.createdByAgentId) ?? "Agent";
-  }
-  if (revision.createdByUserId) {
-    return userLabels?.get(revision.createdByUserId) ?? "User";
-  }
-  return "System";
+  const agentId = revisions[0]?.createdByAgentId;
+  if (agentId) return agentLabels?.get(agentId) ?? "Agent";
+  return joinNames(editorIdsOf(revisions).map((userId) => userLabels?.get(userId) ?? "User")) || "System";
 }
 
 function toDocumentDiffRevisions(
@@ -52,6 +49,7 @@ function toDocumentDiffRevisions(
     createdByAgentId: rev.createdByAgentId,
     createdByUserId: rev.createdByUserId,
     createdByRunId: rev.createdByRunId,
+    contributorUserIds: rev.contributorUserIds,
     createdAt: new Date(rev.createdAt),
   }));
 }
@@ -100,8 +98,8 @@ export function RecordDocumentHistoryMenu({
     enabled: historyOpen,
   });
 
-  const revisions = useMemo(
-    () => revisionsQuery.data?.pages.flatMap((page) => page.revisions) ?? [],
+  const groups = useMemo(
+    () => groupDocumentRevisions(revisionsQuery.data?.pages.flatMap((page) => page.revisions) ?? []),
     [revisionsQuery.data],
   );
 
@@ -166,11 +164,12 @@ export function RecordDocumentHistoryMenu({
           </div>
 
           <div className="max-h-72 overflow-y-auto py-1">
-            {revisions.length > 0 ? (
+            {groups.length > 0 ? (
               <>
                 <ul className="space-y-0.5">
-                  {revisions.map((rev) => {
-                    const author = resolveRevisionAuthor(rev, userLabels, agentLabels);
+                  {groups.map(({ latest: rev, revisions }) => {
+                    const author = resolveRevisionAuthor(revisions, userLabels, agentLabels);
+                    const beforeNumber = revisions.at(-1)!.revisionNumber - 1;
                     const isRestoringThis = restoringRevisionId === rev.id;
                     return (
                       <li
@@ -202,14 +201,14 @@ export function RecordDocumentHistoryMenu({
                         </div>
 
                         <div className="flex shrink-0 items-center gap-1">
-                          {rev.revisionNumber > 1 ? (
+                          {beforeNumber >= 1 ? (
                             <Button
                               type="button"
                               variant="ghost"
                               size="xs"
                               aria-label={`Diff revision v${rev.revisionNumber}`}
                               onClick={() =>
-                                handleOpenDiff(rev.revisionNumber - 1, rev.revisionNumber)
+                                handleOpenDiff(beforeNumber, rev.revisionNumber)
                               }
                               className="h-6 px-1.5 text-xs text-muted-foreground hover:text-foreground"
                             >

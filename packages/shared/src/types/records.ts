@@ -839,6 +839,7 @@ export type RecordChangeEntryDiff =
       toRevisionNumber: number;
       restoredFromRevisionNumber?: number | null;
       changeSummary?: string | null;
+      contributorUserIds?: string[];
     };
 
 export interface RecordDocumentRevisionSummary {

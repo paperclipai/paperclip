@@ -1,5 +1,6 @@
 import type { Editor } from "@tiptap/core";
 import type { DocumentLivePeer } from "@paperclipai/shared/document-live";
+import { deriveInitials } from "@/components/Identity";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { scrollToPosition } from "../ui/HeadingRail";
@@ -37,7 +38,7 @@ export function LivePeople({ editor, live }: { editor: Editor; live: DocumentLiv
                 >
                   <Avatar size="xs">
                     {peer.imageUrl ? <AvatarImage src={peer.imageUrl} alt="" /> : null}
-                    <AvatarFallback>{peer.name}</AvatarFallback>
+                    <AvatarFallback>{deriveInitials(peer.name)}</AvatarFallback>
                   </Avatar>
                 </button>
               </TooltipTrigger>
