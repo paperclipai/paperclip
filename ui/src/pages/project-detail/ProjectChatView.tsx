@@ -148,9 +148,17 @@ export function ProjectChatView({
     [roster],
   );
   const prefScopeKey = `${companyId}:${userId ?? "__local_board__"}:${project.id}`;
+  const location = useLocation();
   const linkedAgentId = searchParams.get("chat");
-  const selfLinkedAgentRef = useRef<string | null>(null);
+  const selfLinkedSearchRef = useRef<string | null>(null);
+  const [lastSearch, setLastSearch] = useState(location.search);
   const [lastLinkedAgentId, setLastLinkedAgentId] = useState<string | null>(linkedAgentId);
+  const [pendingLinkedAgentId, setPendingLinkedAgentId] = useState<string | null>(null);
+  useEffect(() => {
+    if (selfLinkedSearchRef.current === location.search) {
+      selfLinkedSearchRef.current = null;
+    }
+  }, [location.search]);
   const [chosenRecipient, setChosenRecipient] = useState<{
     scopeKey: string;
     agentId: string | null;
@@ -315,10 +323,11 @@ export function ProjectChatView({
     setChosenRecipient({ scopeKey: prefScopeKey, agentId, peopleOnly: value === PROJECT_CHAT_PEOPLE });
     saveProjectChatPreference(companyId, userId, project.id, { agentId, peopleOnly: value === PROJECT_CHAT_PEOPLE });
     if (linkedAgentId && agentId && linkedAgentId !== agentId) {
-      selfLinkedAgentRef.current = agentId;
       setSearchParams((current) => {
         const params = new URLSearchParams(current);
         params.set("chat", agentId);
+        const serialized = params.toString();
+        selfLinkedSearchRef.current = serialized ? `?${serialized}` : "";
         return params;
       }, { replace: true });
     }
@@ -445,29 +454,49 @@ export function ProjectChatView({
     return () => window.clearTimeout(timer);
   }, [nextLaneAgentId, openLanesReady]);
 
-  const location = useLocation();
   const hasChatTabDeepLink = readChatPanelTabFromSearch(location.search) !== null;
   const [pageAgentId, setPageAgentId] = useState<string | null>(null);
-  const externalLinkedAgentChanged =
-    linkedAgentId !== lastLinkedAgentId &&
+  const externalSearchChange =
+    location.search !== lastSearch && selfLinkedSearchRef.current !== location.search;
+  const externalLinkedNavigation =
+    externalSearchChange &&
     linkedAgentId !== null &&
-    selfLinkedAgentRef.current !== linkedAgentId;
-  if (linkedAgentId !== lastLinkedAgentId) {
-    setLastLinkedAgentId(linkedAgentId);
-    if (selfLinkedAgentRef.current === linkedAgentId) {
-      selfLinkedAgentRef.current = null;
-    } else if (linkedAgentId && linkedAgentId !== pageAgentId && currentChoice && currentChoice.agentId !== linkedAgentId) {
-      setChosenRecipient(null);
-    }
-  }
+    (linkedAgentId !== lastLinkedAgentId || hasChatTabDeepLink || Boolean(location.hash));
+  const requestedLinkedAgentId = externalLinkedNavigation ? linkedAgentId : pendingLinkedAgentId;
+  const resolvedLinkedPageAgentId =
+    requestedLinkedAgentId &&
+    linkedAgentId === requestedLinkedAgentId &&
+    activeAgentById.has(requestedLinkedAgentId)
+      ? requestedLinkedAgentId
+      : null;
   const pageAgentOpen = pageAgentId !== null && activeAgentById.has(pageAgentId) && openAgentIds.includes(pageAgentId);
-  const linkedAgentRequestsPage =
-    externalLinkedAgentChanged && linkedAgentId !== null && activeAgentById.has(linkedAgentId);
-  const pageMayMove = !pageAgentOpen || linkedAgentRequestsPage || (!panelVisible && !location.hash && !hasChatTabDeepLink);
-  if (linkedAgentRequestsPage && pageAgentId !== linkedAgentId) {
-    setPageAgentId(linkedAgentId);
-  } else if (activeAgent && pageMayMove && pageAgentId !== activeAgent.id) {
-    setPageAgentId(activeAgent.id);
+  const pageMayMove =
+    !pageAgentOpen ||
+    resolvedLinkedPageAgentId !== null ||
+    (!panelVisible && !location.hash && !hasChatTabDeepLink);
+  const effectivePageAgentId =
+    resolvedLinkedPageAgentId ??
+    (activeAgent && pageMayMove ? activeAgent.id : pageAgentId);
+
+  if (location.search !== lastSearch) {
+    setLastSearch(location.search);
+    setLastLinkedAgentId(linkedAgentId);
+    if (externalLinkedNavigation && linkedAgentId) {
+      setPendingLinkedAgentId(resolvedLinkedPageAgentId ? null : linkedAgentId);
+      if (linkedAgentId !== pageAgentId && currentChoice && currentChoice.agentId !== linkedAgentId) {
+        setChosenRecipient(null);
+      }
+    } else if (!linkedAgentId && pendingLinkedAgentId !== null) {
+      setPendingLinkedAgentId(null);
+    }
+  } else if (pendingLinkedAgentId && (resolvedLinkedPageAgentId || linkedAgentId !== pendingLinkedAgentId)) {
+    setPendingLinkedAgentId(null);
+  }
+  if (effectivePageAgentId && effectivePageAgentId !== pageAgentId) {
+    setPageAgentId(effectivePageAgentId);
+  }
+  if (effectivePageAgentId && activeAgentById.has(effectivePageAgentId) && !openAgentIds.includes(effectivePageAgentId)) {
+    setOpenAgentIds([...openAgentIds, effectivePageAgentId]);
   }
 
   const laneTaskOpeners = useRef(new Map<string, (target: TaskPanelPeekTarget) => void>());
@@ -477,8 +506,8 @@ export function ProjectChatView({
     else laneTaskOpeners.current.delete(agentId);
     setTaskPeekCount(laneTaskOpeners.current.size);
   }, []);
-  const pageAgentIdRef = useRef(pageAgentId);
-  pageAgentIdRef.current = pageAgentId;
+  const pageAgentIdRef = useRef(effectivePageAgentId);
+  pageAgentIdRef.current = effectivePageAgentId;
   const activeAgentIdRef = useRef(activeAgent?.id ?? null);
   activeAgentIdRef.current = activeAgent?.id ?? null;
   const openProjectTaskInPanel = useCallback((target: TaskPanelPeekTarget) => {
@@ -573,7 +602,7 @@ export function ProjectChatView({
                   active={value === recipientValue}
                   docked={value === dockedValue}
                   dockReady={value === recipientValue && activeDockReady}
-                  ownsPage={id === pageAgentId}
+                  ownsPage={id === effectivePageAgentId}
                   pageContext={projectPageContext}
                   onTakePage={setPageAgentId}
                   onFocusComposer={focusComposer}

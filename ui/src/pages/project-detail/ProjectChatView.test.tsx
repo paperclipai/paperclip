@@ -865,7 +865,7 @@ describe("ProjectChatView", () => {
       nextCursor: null,
       entries: [entry("mayer-1", lanes[0]!.issueId, 1), entry("alpha-2", lanes[1]!.issueId, 2)],
     });
-    renderProject(PROJECT_A, "agent-mayer", "/");
+    renderProject(PROJECT_A, "agent-mayer", "/?chat=agent-mayer");
     await vi.waitFor(() => expect(laneMounts).toHaveBeenCalledTimes(2));
 
     const pageOwner = () =>
@@ -874,7 +874,13 @@ describe("ProjectChatView", () => {
         .map(([id]) => id);
     expect(pageOwner()).toEqual(["agent-mayer"]);
 
-    // Navigate in-place to another agent's deep-linked tab
+    // Switching composer to Alpha while panel is open keeps Mayer as page owner (even though ?chat= becomes agent-alpha)
+    await pick("Alpha");
+    await vi.waitFor(() => expect(picker()?.textContent).toContain("Alpha"));
+    expect(pageOwner()).toEqual(["agent-mayer"]);
+
+    // Navigate in-place to Alpha's deep-linked tab: Alpha must immediately take page ownership without Mayer ever rendering ownsPage=true for the new URL
+    surfaceSpy.mockClear();
     act(() => {
       navigateProject!("/?chat=agent-alpha&tab=document:bugbot-report");
     });
@@ -882,5 +888,10 @@ describe("ProjectChatView", () => {
 
     expect(surfaceAgent()).toBe("agent-alpha");
     expect(pageOwner()).toEqual(["agent-alpha"]);
+    expect(
+      surfaceSpy.mock.calls.some(
+        ([props]) => props.conversation.agent.id === "agent-mayer" && props.conversation.ownsPage,
+      ),
+    ).toBe(false);
   });
 });
