@@ -7,7 +7,7 @@ export interface IdleIncomingWakeCapability {
   generation: string;
   routes: ("tenant-api-http-v2" | "github-broker-events-v1" | "slack-broker-events-v1" | "mcp-oauth-http-v1" | "photon-broker-events-v1" | "telegram-webhook-http-v1")[];
   apiKeyProof?: { version: 1; challenge: string };
-  mcpOAuthProof?: { version: 1; challenge: string };
+  mcpOAuthProof?: { version: 1; challenge: string; grokBot?: "runner-access-refresh-v1" };
   telegramWebhookProof?: { version: 1; challenge: string };
   githubBroker?: { instanceId: string; bindingsFingerprint: string };
   slackBroker?: SlackConfiguredCoverage;
@@ -74,7 +74,9 @@ export function parseIdleCapabilities(value: unknown): IdleCapabilities {
     } else if (v.apiKeyProof !== undefined) throw new Error("Unexpected API wake challenge");
     if (v.routes.includes("mcp-oauth-http-v1")) {
       const proof = v.mcpOAuthProof;
-      if (!object(proof) || Object.keys(proof).length !== 2 || !exact(proof, ["version", "challenge"])
+      if (!object(proof) || !exact(proof, ["version", "challenge", "grokBot"])
+        || Object.keys(proof).length !== ("grokBot" in proof ? 3 : 2)
+        || ("grokBot" in proof && proof.grokBot !== "runner-access-refresh-v1")
         || proof.version !== 1 || !digest(proof.challenge)) throw new Error("Invalid MCP OAuth wake challenge");
     } else if (v.mcpOAuthProof !== undefined) throw new Error("Unexpected MCP OAuth wake challenge");
     if (v.routes.includes("telegram-webhook-http-v1")) {
