@@ -410,6 +410,7 @@ export async function selectPriorityCandidatePage(
               FROM recent_bucket rb
               WHERE (SELECT count(*) FROM bucket_probe) > ${sparseBucketProbeCapSql}
                 AND (SELECT count(*) FROM recent_bucket) >= ${pageWindowSql}
+              ORDER BY rb.updated_at DESC, rb.id DESC
               LIMIT ${pageWindowSql}
             )
             UNION ALL
