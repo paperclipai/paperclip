@@ -7,6 +7,7 @@ import type { AgentSetupProgress, AgentSetupProgressHandoff } from "@paperclipai
 import {
   AgentSetupProgressPanel,
   agentSetupProgressInstructions,
+  consumeAgentSetupHandoff,
   useAgentSetupProgress,
   type AgentSetupProgressClient,
 } from "./AgentSetupProgress";
@@ -387,5 +388,28 @@ describe("agent setup progress", () => {
     });
     await flush();
     expect(window.sessionStorage.getItem("paperclip:agent-setup-progress:user-1:company-1:aws_connection:conn-1")).toBeNull();
+  });
+
+  it("consumeAgentSetupHandoff does not erase a newer checklist stored under the same subject key", () => {
+    const newerHandoff: AgentSetupProgressHandoff = {
+      ...HANDOFF,
+      token: "pcsp_newer",
+      progress: { ...WAITING, id: "99999999-9999-4999-8999-999999999999" },
+    };
+    const storageKey = "paperclip:agent-setup-progress:user-1:company-1:aws_connection:conn-1";
+    window.sessionStorage.setItem(storageKey, JSON.stringify(newerHandoff));
+    const handoffKey = ["agent-setup-progress-handoff", "user-1", "company-1", "aws_connection", "conn-1"] as const;
+    queryClient.setQueryData(handoffKey, { handoff: newerHandoff, fromEarlierVisit: false });
+
+    consumeAgentSetupHandoff(queryClient, {
+      accountId: "user-1",
+      companyId: "company-1",
+      purpose: "aws_connection",
+      subjectId: "conn-1",
+      progressId: ID,
+    });
+
+    expect(window.sessionStorage.getItem(storageKey)).toContain("99999999-9999-4999-8999-999999999999");
+    expect(queryClient.getQueryData(handoffKey)).toBeDefined();
   });
 });

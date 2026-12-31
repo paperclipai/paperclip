@@ -59,17 +59,30 @@ export function consumeAgentSetupHandoff(
     input.purpose,
     input.subjectId ?? undefined,
   );
-  storeAgentSetupHandoff(storageKey, null);
-  queryClient.removeQueries({
-    queryKey: [
-      "agent-setup-progress-handoff",
-      input.accountId,
-      input.companyId ?? null,
-      input.purpose,
-      input.subjectId ?? null,
-    ] as const,
-    exact: true,
-  });
+  const stored = storedAgentSetupHandoff(storageKey);
+  if (!input.progressId || !stored || stored.progress.id === input.progressId) {
+    storeAgentSetupHandoff(storageKey, null);
+  }
+  const handoffQueryKey = [
+    "agent-setup-progress-handoff",
+    input.accountId,
+    input.companyId ?? null,
+    input.purpose,
+    input.subjectId ?? null,
+  ] as const;
+  const cached = queryClient.getQueryData<{ handoff: AgentSetupProgressHandoff }>(
+    handoffQueryKey,
+  );
+  if (
+    !input.progressId ||
+    !cached ||
+    cached.handoff.progress.id === input.progressId
+  ) {
+    queryClient.removeQueries({
+      queryKey: handoffQueryKey,
+      exact: true,
+    });
+  }
   if (input.progressId) {
     queryClient.removeQueries({
       queryKey: queryKeys.agentSetupProgress(input.progressId),
