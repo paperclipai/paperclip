@@ -58,6 +58,7 @@ async function makeTempDir(prefix: string) {
 }
 
 afterEach(async () => {
+  vi.useRealTimers();
   vi.resetAllMocks();
   await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
@@ -170,5 +171,81 @@ describe("SSH directory sync keepalives and inactivity timeout", () => {
     expect(Buffer.concat(received).toString("utf8")).toBe("chunk-1;chunk-2;chunk-3;chunk-4;");
     expect(tarChild.kill).not.toHaveBeenCalled();
     expect(sshChild.kill).not.toHaveBeenCalled();
+  });
+
+  it("escalates to SIGKILL after the grace window only for surviving children that ignore SIGTERM", async () => {
+    const localDir = await makeTempDir("paperclip-ssh-sigkill-surviving-");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+
+    const tarChild = createFakeChild(true);
+    const sshChild = createFakeChild(false);
+    vi.mocked(spawn).mockImplementation(((command: string) => {
+      return (command === "tar" ? tarChild : sshChild) as unknown as ReturnType<typeof spawn>;
+    }) as typeof spawn);
+
+    const outcomePromise = syncDirectoryToSsh({
+      spec,
+      localDir,
+      remoteDir: "/srv/work",
+      inactivityTimeoutMs: 50,
+    }).then(
+      () => null,
+      (err: unknown) => err,
+    );
+
+    await vi.advanceTimersByTimeAsync(50);
+    const error = await outcomePromise;
+    expect(error).toBeInstanceOf(Error);
+    expect(tarChild.kill).toHaveBeenCalledWith("SIGTERM");
+    expect(sshChild.kill).toHaveBeenCalledWith("SIGTERM");
+    expect(sshChild.kill).not.toHaveBeenCalledWith("SIGKILL");
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(sshChild.kill).toHaveBeenCalledWith("SIGKILL");
+    expect(tarChild.kill).not.toHaveBeenCalledWith("SIGKILL");
+  });
+
+  it("cancels SIGKILL escalation once both children exit during the grace window", async () => {
+    const localDir = await makeTempDir("paperclip-ssh-sigkill-cancelled-");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+
+    const sshChild = createFakeChild(false);
+    const tarChild = createFakeChild(false);
+    let resolveSpawned!: () => void;
+    const bothSpawned = new Promise<void>((resolve) => {
+      resolveSpawned = resolve;
+    });
+    let spawnCalls = 0;
+    vi.mocked(spawn).mockImplementation(((command: string) => {
+      spawnCalls += 1;
+      if (spawnCalls === 2) {
+        resolveSpawned();
+      }
+      return (command === "ssh" ? sshChild : tarChild) as unknown as ReturnType<typeof spawn>;
+    }) as typeof spawn);
+
+    const outcomePromise = syncDirectoryFromSsh({
+      spec,
+      remoteDir: "/srv/work",
+      localDir,
+      inactivityTimeoutMs: 50,
+    }).then(
+      () => null,
+      (err: unknown) => err,
+    );
+
+    await bothSpawned;
+    await vi.advanceTimersByTimeAsync(50);
+    expect(await outcomePromise).toBeInstanceOf(Error);
+    expect(sshChild.kill).toHaveBeenCalledWith("SIGTERM");
+    expect(tarChild.kill).toHaveBeenCalledWith("SIGTERM");
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    sshChild.emit("close", null);
+    tarChild.emit("close", null);
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(sshChild.kill).not.toHaveBeenCalledWith("SIGKILL");
+    expect(tarChild.kill).not.toHaveBeenCalledWith("SIGKILL");
   });
 });
