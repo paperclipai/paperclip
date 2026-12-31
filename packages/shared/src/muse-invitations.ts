@@ -31,6 +31,22 @@ export interface MusePairingInput { replaceBindingId?: string; expectedRevision?
 export interface MuseVerifyInput { bindingId: string; generation: number; expectedRevision: number }
 export interface MuseRevokeInput extends MuseVerifyInput {}
 
+export const musePickupTargetSchema = z.object({ issueId: z.uuid(), runId: z.uuid() }).strict();
+export const musePickupSchema = musePickupTargetSchema.extend({
+  bindingId: z.uuid(),
+  generation: z.number().int().positive(),
+  expectedRevision: z.number().int().positive(),
+  expectedIssueUpdatedAt: z.iso.datetime(),
+  expectedRunUpdatedAt: z.iso.datetime(),
+  confirm: z.literal(true),
+});
+export type MusePickupInput = z.infer<typeof musePickupSchema>;
+export type MusePickupSelection = Omit<MusePickupInput, "confirm">;
+export type MusePickupEligibility =
+  | { selection: null }
+  | { selection: MusePickupSelection; taskTitle: string; taskIdentifier: string | null };
+export type MusePickupReceipt = { runId: string; status: "submitted" };
+
 /** Muse may copy a registered wrapper to a numbered sibling. Match the client's exact filename rules. */
 export function isMuseDetectorHookScript(bindingId: string, value: unknown): value is string {
   const prefix = `~/hooks/scripts/paperclip-muse-${bindingId}`;

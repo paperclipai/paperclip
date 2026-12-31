@@ -38,6 +38,7 @@ import type {
 } from "@paperclipai/shared";
 import { heartbeatsApi } from "@/api/heartbeats";
 import { dotInvitationsApi, type DotConnection } from "@/api/dotInvitations";
+import { museInvitationsApi } from "@/api/museInvitations";
 import * as companiesQuery from "@/api/companies-query";
 import * as nativeTranscripts from "./transcript/useNativeRunTranscripts";
 import { nativeRunEventsToTranscript } from "./transcript/native-run-events";
@@ -2609,6 +2610,139 @@ describe("TaskChatThread runtime transcript selection", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  describe("Muse supervised pickup", () => {
+    function setup() {
+      const session = vi.spyOn(companiesQuery, "useAccountIdentity").mockReturnValue({
+        userId: "operator", current: true, settled: true, failed: false, updatedAt: 1, bootstrap: undefined,
+      });
+      const run = { ...nativeRunningRun(), status: "queued", startedAt: null, issueId: "task", adapterType: "",
+        invocationSource: "assignment", runtimeMode: "legacy" as const };
+      const agent: Agent = { ...museRunnerAgent(run.agentId), status: "idle" };
+      const execution: ExecutionProjection = {
+        phase: "queued", label: "No recent Muse detector check", cause: "muse_receiver_wait", museDetectorOverdue: true,
+        canStop: true, lastConfirmedActivityAt: null, retryAt: null, attempt: 0, maxAttempts: 3, recoveryOwner: null,
+        nextAction: null, permittedActions: [], predecessorRunId: null, successorRunId: null,
+      };
+      const props = { comments: [], onAdd: vi.fn(), onCancelRun: vi.fn(), issueStatus: "todo", currentUserId: "operator",
+        issueId: run.issueId, companyId: agent.companyId, issueAssigneeAgentId: agent.id, conversationMode: false,
+        agentMap: new Map([[agent.id, agent]]), activeRun: { ...run, execution } };
+      const selection = { issueId: run.issueId, runId: run.id, bindingId: "private-binding", generation: 1,
+        expectedRevision: 3, expectedIssueUpdatedAt: run.createdAt, expectedRunUpdatedAt: run.createdAt };
+      const read = vi.spyOn(museInvitationsApi, "pickupEligibility").mockResolvedValue({
+        selection, taskIdentifier: "PC-1", taskTitle: "Review monthly totals",
+      });
+      const send = vi.spyOn(museInvitationsApi, "requestPickup").mockResolvedValue({ runId: run.id, status: "submitted" });
+      const button = (label: string) => Array.from(document.querySelectorAll("button")).find(node => node.textContent === label);
+      const review = async () => {
+        renderThread(props);
+        await vi.waitFor(() => expect(button("Offer task in Muse")).toBeDefined());
+        act(() => button("Offer task in Muse")!.click());
+        expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Review monthly totals");
+        expect(document.body.textContent).toContain("PC-1");
+        expect(document.body.textContent).not.toContain(selection.bindingId);
+        expect(send).not.toHaveBeenCalled();
+      };
+      return { props, agent, selection, read, send, session, button, review };
+    }
+
+    it("makes a queued Todo available when its busy agent becomes idle in the open thread", async () => {
+      const { props, agent, read, send, button } = setup();
+      read.mockResolvedValueOnce({ selection: null });
+      const busy: Agent = { ...agent, status: "running" };
+      renderThread({ ...props, agentMap: new Map([[busy.id, busy]]) });
+      await vi.waitFor(() => {
+        expect(read).toHaveBeenCalledOnce();
+        expect(queryClient.isFetching({ queryKey: ["muse-run-pickup"] })).toBe(0);
+      });
+      expect(button("Offer task in Muse")).toBeUndefined();
+      renderThread(props);
+      await vi.waitFor(() => expect(button("Offer task in Muse")).toBeDefined());
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(send).not.toHaveBeenCalled();
+    });
+
+    it("requires a new review after a queued task changes and keeps a submitted receipt on refresh", async () => {
+      const { props, selection, read, send, button, review } = setup();
+      await review();
+      const issueUpdatedAt = "2026-08-25T18:01:00.000Z";
+      const updated = { ...selection, expectedIssueUpdatedAt: issueUpdatedAt };
+      read.mockResolvedValue({ selection: updated, taskTitle: "Review revised totals", taskIdentifier: "PC-1" });
+      renderThread({ ...props, issueUpdatedAt });
+      await vi.waitFor(() => {
+        expect(button("Offer task")).toBeUndefined();
+        expect(button("Offer task in Muse")?.disabled).toBe(false);
+      });
+      expect(send).not.toHaveBeenCalled();
+      act(() => button("Offer task in Muse")!.click());
+      expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Review revised totals");
+      await act(async () => { button("Offer task")!.click(); });
+      await vi.waitFor(() => expect(container.textContent).toContain("Offer requested"));
+      renderThread({ ...props, issueUpdatedAt: "2026-08-25T18:02:00.000Z" });
+      expect(container.textContent).toContain("Offer requested");
+      expect(send).toHaveBeenCalledOnce();
+      expect(send.mock.calls[0]?.[2]).toEqual({ ...updated, confirm: true });
+    });
+
+    it("submits the reviewed task once and only advises pickup during an open offer", async () => {
+      const { props, agent, selection, send, button, review } = setup();
+      await review();
+      const confirm = button("Offer task")!;
+      await act(async () => { confirm.click(); confirm.click(); });
+      await vi.waitFor(() => expect(container.textContent).toContain("Offer requested"));
+      expect(send).toHaveBeenCalledOnce();
+      expect(send).toHaveBeenCalledWith(agent.companyId, agent.id, { ...selection, confirm: true }, expect.any(AbortSignal));
+      expect(container.textContent).not.toContain("pickup --brief");
+      const offered = { ...props.activeRun, status: "running", startedAt: new Date().toISOString(),
+        execution: { ...props.activeRun.execution, phase: "waiting_for_provider" as const, museDetectorOverdue: undefined } };
+      renderThread({ ...props, activeRun: offered });
+      expect(container.textContent).toContain("pickup --brief");
+      expect(button("Offer task in Muse")).toBeUndefined();
+      for (const cause of ["muse_offer_held", "muse_offer_expiring", null]) {
+        renderThread({ ...props, activeRun: { ...offered, execution: { ...offered.execution, cause } } });
+        expect(container.textContent).not.toContain("pickup --brief");
+      }
+      renderThread({ ...props, activeRun: offered, stopPending: true });
+      expect(container.textContent).not.toContain("pickup --brief");
+      expect(props.onAdd).not.toHaveBeenCalled();
+      expect(send).toHaveBeenCalledOnce();
+    });
+
+    it("skips other queues and removes confirmation when the account or selection changes", async () => {
+      const { props, session, read, send, button, review } = setup();
+      const run = props.activeRun;
+      renderThread({ ...props, conversationMode: true });
+      renderThread({ ...props, stopPending: true });
+      renderThread({ ...props, activeRun: { ...run, issueId: "other" } });
+      renderThread({ ...props, activeRun: { ...run, execution: { ...run.execution, museDetectorOverdue: undefined } } });
+      renderThread({ ...props, activeRun: { ...run, execution: { ...run.execution, cause: "muse_stop_wait" } } });
+      expect(read).not.toHaveBeenCalled();
+      await review();
+      read.mockResolvedValue({ selection: null });
+      await act(async () => { await queryClient.invalidateQueries({ queryKey: ["muse-run-pickup"] }); });
+      await vi.waitFor(() => expect(button("Offer task")).toBeUndefined());
+      expect(button("Offer task in Muse")).toBeUndefined();
+      session.mockReturnValue({ userId: "other", current: true, settled: true, failed: false, updatedAt: 2, bootstrap: undefined });
+      renderThread(props);
+      expect(document.body.textContent).not.toContain("Review monthly totals");
+      expect(send).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      [new ApiError("stale", 409, null), "Review the latest task"],
+      [new DOMException("timeout", "TimeoutError"), "couldn’t confirm"],
+    ] as const)("requires a fresh review after %s", async (error, message) => {
+      const { send, button, review } = setup();
+      send.mockRejectedValue(error);
+      await review();
+      await act(async () => { button("Offer task")!.click(); });
+      await vi.waitFor(() => expect(container.textContent).toContain(message));
+      expect(button("Offer task in Muse")).toBeUndefined();
+      await act(async () => { button("Refresh status")!.click(); });
+      await vi.waitFor(() => expect(button("Offer task in Muse")).toBeDefined());
+      expect(send).toHaveBeenCalledOnce();
+    });
   });
 
   it.each([
