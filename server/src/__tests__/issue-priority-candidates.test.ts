@@ -864,4 +864,132 @@ describeEmbeddedPostgres("issue priority candidates fast path", () => {
     });
     expect(topOne.map((row) => row.id)).toEqual([realActivityId]);
   });
+
+  it("bounds sparse upper priority buckets without walking the full company updated index on 16k+ issues", async () => {
+    const companyId = randomUUID();
+    const userId = `prio-large-sparse-${randomUUID()}`;
+    await ctx.db.insert(companies).values({
+      id: companyId,
+      name: "Large Sparse Upper Bucket Co",
+      issuePrefix: `LS${companyId.slice(0, 5).toUpperCase()}`,
+    });
+
+    await ctx.db.execute(sql`
+      INSERT INTO issues (
+        id, company_id, title, description, status, priority, scope, visibility,
+        created_by_user_id, created_at, updated_at
+      )
+      SELECT
+        gen_random_uuid(),
+        ${companyId}::uuid,
+        'Large #' || g,
+        repeat('d', 400),
+        CASE
+          WHEN g BETWEEN 3306 AND 5505 THEN 'blocked'
+          ELSE 'done'
+        END,
+        CASE
+          WHEN g <= 5 THEN 'critical'
+          WHEN g BETWEEN 6 AND 3305 THEN 'high'
+          WHEN g BETWEEN 3306 AND 3311 THEN 'high'
+          WHEN g % 2 = 0 THEN 'medium'
+          ELSE 'low'
+        END,
+        'board',
+        'open',
+        ${userId},
+        TIMESTAMP WITH TIME ZONE '2026-09-01T00:00:00Z' + (g * interval '1 minute'),
+        CASE
+          WHEN g BETWEEN 6 AND 3305 THEN TIMESTAMP WITH TIME ZONE '2026-09-01T00:00:00Z' + (g * interval '1 minute')
+          ELSE TIMESTAMP WITH TIME ZONE '2026-10-01T00:00:00Z' + (g * interval '1 minute')
+        END
+      FROM generate_series(1, 16000) AS g
+    `);
+
+    const [boostedBlockedMedium] = await ctx.db
+      .select({ id: issues.id })
+      .from(issues)
+      .where(sql`${issues.companyId} = ${companyId} AND ${issues.status} = 'blocked' AND ${issues.priority} = 'medium'`)
+      .orderBy(issues.updatedAt)
+      .limit(1);
+    await ctx.db.insert(issueComments).values({
+      companyId,
+      issueId: boostedBlockedMedium!.id,
+      authorUserId: userId,
+      authorType: "user",
+      body: "boost blocked medium task",
+      createdAt: new Date("2026-11-01T00:00:00Z"),
+    });
+    await ctx.db.execute(sql`
+      WITH noisy_low AS MATERIALIZED (
+        SELECT array_agg(id::text) AS ids
+        FROM (
+          SELECT id FROM issues
+          WHERE company_id = ${companyId}::uuid AND status = 'done' AND priority = 'low'
+          ORDER BY updated_at DESC LIMIT 150
+        ) s
+      )
+      INSERT INTO activity_log (id, company_id, entity_type, entity_id, actor_type, actor_id, action, created_at)
+      SELECT gen_random_uuid(), ${companyId}::uuid, 'issue', n.ids[1 + (g % 150)], 'system', 'system', 'issue.updated',
+        TIMESTAMP WITH TIME ZONE '2026-10-15T00:00:00Z' + (g * interval '10 seconds')
+      FROM noisy_low n, generate_series(1, 30000) AS g
+    `);
+    await ctx.db.execute(sql`ANALYZE issues, issue_comments, activity_log`);
+
+    const planDb = createDb(ctx.connectionString, { maxConnections: 1 });
+    try {
+      const readCondition = sql<boolean>`true`;
+      const svc = issueService(planDb);
+      const blockedOracle = await svc.list(companyId, {
+        readCondition,
+        status: "blocked",
+        listProjection: "index",
+        includeRoutineExecutions: true,
+      });
+
+      const blockedCaptured = await captureClientQueries(planDb, () =>
+        selectPriorityCandidatePage(planDb, {
+          companyId,
+          baseConditions: [
+            sql`${issues.companyId} = ${companyId}`,
+            sql`${issues.status} = 'blocked'`,
+          ],
+          limit: 50,
+          offset: 0,
+        }),
+      );
+      expect(blockedCaptured.result.map((r) => r.id)).toEqual(blockedOracle.slice(0, 50).map((r) => r.id));
+      expect(blockedCaptured.result.map((r) => r.id)).toContain(boostedBlockedMedium!.id);
+
+      const blockedSeedQ = blockedCaptured.queries.find((q) => q.query.includes("seed_top"))!;
+      const blockedGenericTree = await explainGenericPlanTree(planDb, blockedSeedQ);
+      const blockedGenericBuffers =
+        Number(blockedGenericTree["Shared Hit Blocks"] ?? 0) +
+        Number(blockedGenericTree["Shared Read Blocks"] ?? 0);
+      // Sparse critical (0 rows) and high (6 rows) buckets must not walk all 16k company issues (~9,000+ buffers).
+      expect(blockedGenericBuffers).toBeLessThan(2_500);
+
+      const unfilteredCaptured = await captureClientQueries(planDb, () =>
+        selectPriorityCandidatePage(planDb, {
+          companyId,
+          baseConditions: [sql`${issues.companyId} = ${companyId}`],
+          limit: 50,
+          offset: 0,
+        }),
+      );
+      const unfilteredCandidateQs = unfilteredCaptured.queries.filter(
+        (q) => q.query.includes("seed_top") || q.query.includes("recent_log_issues"),
+      );
+      let unfilteredTotalBuffers = 0;
+      for (const q of unfilteredCandidateQs) {
+        const tree = await explainGenericPlanTree(planDb, q);
+        unfilteredTotalBuffers +=
+          Number(tree["Shared Hit Blocks"] ?? 0) + Number(tree["Shared Read Blocks"] ?? 0);
+      }
+      // Unfiltered limit=50 must neither scan all 16k issues backward for critical nor scan 30k unrelated low-priority logs (~15,000+ buffers before fix).
+      expect(unfilteredTotalBuffers).toBeLessThan(3_600);
+    } finally {
+      await planDb.$client.end({ timeout: 1 });
+    }
+  }, 120_000);
 });

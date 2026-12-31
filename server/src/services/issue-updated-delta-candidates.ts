@@ -11,6 +11,183 @@ import {
   supportsPgInputIsValid,
 } from "./issue-participation-candidates.js";
 import { parseSqlTimestamp, toArray } from "./issue-comment-stats.js";
+import { positiveIntSqlLiteral } from "./issue-participation-cutoff.js";
+
+const DELTA_DIRECT_SCAN_CAP = 500;
+const DELTA_DIRECT_SCAN_CAP_SQL = positiveIntSqlLiteral(DELTA_DIRECT_SCAN_CAP);
+const DELTA_DIRECT_SCAN_PROBE_LIMIT_SQL = positiveIntSqlLiteral(DELTA_DIRECT_SCAN_CAP + 1);
+
+function buildAdaptiveRecentCommentIssuesCtes(
+  companyId: string,
+  commentCutoffCond: SQL,
+  skipDirectScanProbe: boolean,
+): SQL {
+  const directGuard = skipDirectScanProbe ? sql`FALSE AND ` : sql``;
+  return sql`
+        bounded_comment_scan AS MATERIALIZED (
+          SELECT
+            ${issueComments.issueId} AS id,
+            ${issueComments.createdAt} AS created_at
+          FROM ${issueComments}
+          WHERE ${directGuard}${issueComments.companyId} = ${companyId}
+            AND ${commentCutoffCond}
+          ORDER BY ${issueComments.createdAt} DESC
+          LIMIT ${DELTA_DIRECT_SCAN_PROBE_LIMIT_SQL}
+        ),
+        comment_issue_skip AS (
+          (
+            SELECT
+              first_ic.issue_id,
+              latest_ic.latest_comment_at
+            FROM (
+              SELECT ${issueComments.issueId} AS issue_id
+              FROM ${issueComments}
+              WHERE (${skipDirectScanProbe ? sql`TRUE` : sql`(SELECT count(*) FROM bounded_comment_scan) > ${DELTA_DIRECT_SCAN_CAP_SQL}`})
+                AND ${issueComments.companyId} = ${companyId}
+              ORDER BY ${issueComments.issueId} ASC
+              LIMIT 1
+            ) first_ic
+            LEFT JOIN LATERAL (
+              SELECT ${issueComments.createdAt} AS latest_comment_at
+              FROM ${issueComments}
+              WHERE ${issueComments.companyId} = ${companyId}
+                AND ${issueComments.issueId} = first_ic.issue_id
+                AND ${commentCutoffCond}
+              ORDER BY ${issueComments.createdAt} DESC
+              LIMIT 1
+            ) latest_ic ON TRUE
+          )
+          UNION ALL
+          (
+            SELECT
+              next_ic.issue_id,
+              latest_ic.latest_comment_at
+            FROM comment_issue_skip prev
+            CROSS JOIN LATERAL (
+              SELECT ${issueComments.issueId} AS issue_id
+              FROM ${issueComments}
+              WHERE ${issueComments.companyId} = ${companyId}
+                AND ${issueComments.issueId} > prev.issue_id
+              ORDER BY ${issueComments.issueId} ASC
+              LIMIT 1
+            ) next_ic
+            LEFT JOIN LATERAL (
+              SELECT ${issueComments.createdAt} AS latest_comment_at
+              FROM ${issueComments}
+              WHERE ${issueComments.companyId} = ${companyId}
+                AND ${issueComments.issueId} = next_ic.issue_id
+                AND ${commentCutoffCond}
+              ORDER BY ${issueComments.createdAt} DESC
+              LIMIT 1
+            ) latest_ic ON TRUE
+          )
+        ),
+        recent_comment_issues AS MATERIALIZED (
+          SELECT id, MAX(created_at) AS latest_comment_at
+          FROM bounded_comment_scan
+          WHERE NOT (${skipDirectScanProbe ? sql`TRUE` : sql`FALSE`})
+            AND (SELECT count(*) FROM bounded_comment_scan) <= ${DELTA_DIRECT_SCAN_CAP_SQL}
+          GROUP BY id
+          UNION ALL
+          SELECT issue_id AS id, latest_comment_at
+          FROM comment_issue_skip
+          WHERE latest_comment_at IS NOT NULL
+        )`;
+}
+
+function buildAdaptiveRecentLogIssuesCtes(
+  companyId: string,
+  indexedLogFilter: SQL,
+  logCutoffCond: SQL,
+  skipDirectScanProbe: boolean,
+): SQL {
+  const directGuard = skipDirectScanProbe ? sql`FALSE AND ` : sql``;
+  return sql`
+        bounded_log_scan AS MATERIALIZED (
+          SELECT
+            ${activityLog.entityId} AS entity_id,
+            ${activityLog.action} AS action,
+            ${activityLog.createdAt} AS created_at
+          FROM ${activityLog}
+          WHERE ${directGuard}${indexedLogFilter}
+            AND ${logCutoffCond}
+          ORDER BY ${activityLog.createdAt} DESC
+          LIMIT ${DELTA_DIRECT_SCAN_PROBE_LIMIT_SQL}
+        ),
+        log_entity_skip AS (
+          (
+            SELECT
+              first_al.entity_id,
+              latest_al.raw_latest_log_at,
+              COALESCE(latest_al.action = 'issue.recovery_action_resolved', false) AS has_recovery_action
+            FROM (
+              SELECT ${activityLog.entityId} AS entity_id
+              FROM ${activityLog}
+              WHERE (${skipDirectScanProbe ? sql`TRUE` : sql`(SELECT count(*) FROM bounded_log_scan) > ${DELTA_DIRECT_SCAN_CAP_SQL}`})
+                AND ${activityLog.companyId} = ${companyId}
+                AND ${activityLog.entityType} = 'issue'
+              ORDER BY ${activityLog.entityId} ASC
+              LIMIT 1
+            ) first_al
+            LEFT JOIN LATERAL (
+              SELECT
+                ${activityLog.createdAt} AS raw_latest_log_at,
+                ${activityLog.action} AS action
+              FROM ${activityLog}
+              WHERE ${indexedLogFilter}
+                AND ${activityLog.entityId} = first_al.entity_id
+                AND ${logCutoffCond}
+              ORDER BY ${activityLog.createdAt} DESC
+              LIMIT 1
+            ) latest_al ON TRUE
+          )
+          UNION ALL
+          (
+            SELECT
+              next_al.entity_id,
+              latest_al.raw_latest_log_at,
+              COALESCE(latest_al.action = 'issue.recovery_action_resolved', false) AS has_recovery_action
+            FROM log_entity_skip prev
+            CROSS JOIN LATERAL (
+              SELECT ${activityLog.entityId} AS entity_id
+              FROM ${activityLog}
+              WHERE ${activityLog.companyId} = ${companyId}
+                AND ${activityLog.entityType} = 'issue'
+                AND ${activityLog.entityId} > prev.entity_id
+              ORDER BY ${activityLog.entityId} ASC
+              LIMIT 1
+            ) next_al
+            LEFT JOIN LATERAL (
+              SELECT
+                ${activityLog.createdAt} AS raw_latest_log_at,
+                ${activityLog.action} AS action
+              FROM ${activityLog}
+              WHERE ${indexedLogFilter}
+                AND ${activityLog.entityId} = next_al.entity_id
+                AND ${logCutoffCond}
+              ORDER BY ${activityLog.createdAt} DESC
+              LIMIT 1
+            ) latest_al ON TRUE
+          )
+        ),
+        recent_log_issues AS MATERIALIZED (
+          SELECT
+            entity_id,
+            MAX(created_at) AS raw_latest_log_at,
+            bool_or(action = 'issue.recovery_action_resolved') AS has_recovery_action
+          FROM bounded_log_scan
+          WHERE NOT (${skipDirectScanProbe ? sql`TRUE` : sql`FALSE`})
+            AND (SELECT count(*) FROM bounded_log_scan) <= ${DELTA_DIRECT_SCAN_CAP_SQL}
+          GROUP BY entity_id
+          UNION ALL
+          SELECT
+            entity_id,
+            raw_latest_log_at,
+            has_recovery_action
+          FROM log_entity_skip
+          WHERE raw_latest_log_at IS NOT NULL
+        )`;
+}
 
 export type RankedCandidateRow = {
   id: string;
@@ -20,6 +197,39 @@ export type RankedCandidateRow = {
   latestCommentAt: Date | null;
   latestLogAt: Date | null;
 };
+
+export type PriorityRankedRow = RankedCandidateRow & {
+  priorityRank: number;
+};
+
+export type PrioritySeedRaw = {
+  row_kind: "seed" | "inline" | "overflow";
+  seed_cnt: number;
+  max_rank: number;
+  remaining_cnt: number;
+  comments_complete: boolean;
+  logs_complete: boolean;
+  comment_watermark_us: string | bigint | null;
+  log_watermark_us: string | bigint | null;
+  priority_rank: number;
+  id: string;
+  updated_at_us: string | bigint;
+  canonical_at_us: string | bigint;
+  canonical_at_iso: string;
+  latest_comment_at: Date | string | null;
+  latest_log_at: Date | string | null;
+};
+
+export function compareDescCandidate(a: RankedCandidateRow, b: RankedCandidateRow): number {
+  if (a.canonicalAtUs !== b.canonicalAtUs) return a.canonicalAtUs > b.canonicalAtUs ? -1 : 1;
+  if (a.updatedAtUs !== b.updatedAtUs) return a.updatedAtUs > b.updatedAtUs ? -1 : 1;
+  return a.id > b.id ? -1 : a.id < b.id ? 1 : 0;
+}
+
+export function comparePriorityCandidate(a: PriorityRankedRow, b: PriorityRankedRow): number {
+  if (a.priorityRank !== b.priorityRank) return a.priorityRank - b.priorityRank;
+  return compareDescCandidate(a, b);
+}
 
 export type CandidateRowRaw = {
   total_cnt?: number;
@@ -58,6 +268,8 @@ export async function fetchUpdatedDeltaCandidates(
     includeComments?: boolean;
     includeLogs?: boolean;
     inclusiveCutoff?: boolean;
+    skipDirectCommentProbe?: boolean;
+    skipDirectLogProbe?: boolean;
   },
 ): Promise<RankedCandidateRow[]> {
   const {
@@ -70,6 +282,8 @@ export async function fetchUpdatedDeltaCandidates(
     includeComments = true,
     includeLogs = true,
     inclusiveCutoff = false,
+    skipDirectCommentProbe = false,
+    skipDirectLogProbe = false,
   } = params;
 
   if (!includeComments && !includeLogs) return [];
@@ -85,16 +299,8 @@ export async function fetchUpdatedDeltaCandidates(
   if (includeComments && !includeLogs) {
     const extraMatched = toArray<CandidateRowRaw>(
       await db.execute(sql`
-        WITH
-          recent_comment_issues AS MATERIALIZED (
-            SELECT
-              ${issueComments.issueId} AS id,
-              MAX(${issueComments.createdAt}) AS latest_comment_at
-            FROM ${issueComments}
-            WHERE ${issueComments.companyId} = ${companyId}
-              AND ${commentCutoffCond}
-            GROUP BY ${issueComments.issueId}
-          ),
+        WITH RECURSIVE
+          ${buildAdaptiveRecentCommentIssuesCtes(companyId, commentCutoffCond, skipDirectCommentProbe)},
           extra_ranked AS MATERIALIZED (
             SELECT
               rc.id,
@@ -156,17 +362,8 @@ export async function fetchUpdatedDeltaCandidates(
   if (!includeComments && includeLogs) {
     const extraMatched = toArray<CandidateRowRaw>(
       await db.execute(sql`
-        WITH
-          recent_log_issues AS MATERIALIZED (
-            SELECT
-              ${activityLog.entityId} AS entity_id,
-              MAX(${activityLog.createdAt}) AS raw_latest_log_at,
-              bool_or(${activityLog.action} = 'issue.recovery_action_resolved') AS has_recovery_action
-            FROM ${activityLog}
-            WHERE ${indexedLogFilter}
-              AND ${logCutoffCond}
-            GROUP BY ${activityLog.entityId}
-          ),
+        WITH RECURSIVE
+          ${buildAdaptiveRecentLogIssuesCtes(companyId, indexedLogFilter, logCutoffCond, skipDirectLogProbe)},
           recent_log_uuids AS MATERIALIZED (
             SELECT
               entity_id::uuid AS id,
@@ -245,26 +442,9 @@ export async function fetchUpdatedDeltaCandidates(
 
   const extraMatched = toArray<CandidateRowRaw>(
     await db.execute(sql`
-      WITH
-        recent_comment_issues AS MATERIALIZED (
-          SELECT
-            ${issueComments.issueId} AS id,
-            MAX(${issueComments.createdAt}) AS latest_comment_at
-          FROM ${issueComments}
-          WHERE ${issueComments.companyId} = ${companyId}
-            AND ${commentCutoffCond}
-          GROUP BY ${issueComments.issueId}
-        ),
-        recent_log_issues AS MATERIALIZED (
-          SELECT
-            ${activityLog.entityId} AS entity_id,
-            MAX(${activityLog.createdAt}) AS raw_latest_log_at,
-            bool_or(${activityLog.action} = 'issue.recovery_action_resolved') AS has_recovery_action
-          FROM ${activityLog}
-          WHERE ${indexedLogFilter}
-            AND ${logCutoffCond}
-          GROUP BY ${activityLog.entityId}
-        ),
+      WITH RECURSIVE
+        ${buildAdaptiveRecentCommentIssuesCtes(companyId, commentCutoffCond, skipDirectCommentProbe)},
+        ${buildAdaptiveRecentLogIssuesCtes(companyId, indexedLogFilter, logCutoffCond, skipDirectLogProbe)},
         recent_log_uuids AS MATERIALIZED (
           SELECT
             entity_id::uuid AS id,
