@@ -14,6 +14,7 @@ const mockIssuesApi = vi.hoisted(() => ({
   getDocumentRevision: vi.fn(),
   listDocumentRevisions: vi.fn(),
   restoreDocumentRevision: vi.fn(),
+  upsertDocument: vi.fn(),
 }));
 
 vi.mock("@/api/issues", () => ({
@@ -27,6 +28,35 @@ vi.mock("@/components/IssueDocumentAnnotations", () => ({
 
 vi.mock("@/components/DocumentMarkdownBody", () => ({
   DocumentMarkdownBody: ({ children }: { children: string }) => <div data-testid="doc-body">{children}</div>,
+}));
+
+vi.mock("@/components/LazyMarkdownEditor", () => ({
+  loadMarkdownEditor: vi.fn(() => Promise.resolve(() => null)),
+  LazyMarkdownEditor: ({
+    value,
+    onChange,
+    ariaLabel,
+    bordered,
+    className,
+    contentClassName,
+  }: {
+    value: string;
+    onChange: (value: string) => void;
+    ariaLabel?: string;
+    bordered?: boolean;
+    className?: string;
+    contentClassName?: string;
+  }) => (
+    <textarea
+      data-testid="doc-editor"
+      data-bordered={String(Boolean(bordered))}
+      data-class-name={className ?? ""}
+      data-content-class-name={contentClassName ?? ""}
+      aria-label={ariaLabel}
+      value={value}
+      onChange={(event) => onChange(event.target.value)}
+    />
+  ),
 }));
 
 vi.mock("@/components/DocumentDiffModal", () => ({
@@ -99,12 +129,15 @@ describe("TaskDocumentPanel", () => {
   let container: HTMLDivElement;
   let root: Root;
 
+  let serverDoc: IssueDocument;
+
   beforeEach(() => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
-    mockIssuesApi.getDocument.mockResolvedValue(currentDoc);
+    serverDoc = { ...currentDoc };
+    mockIssuesApi.getDocument.mockImplementation(async () => serverDoc);
     mockIssuesApi.listDocumentRevisions.mockResolvedValue([rev2, rev1]);
     mockIssuesApi.getDocumentRevision.mockResolvedValue({
       ...rev1,
@@ -119,6 +152,17 @@ describe("TaskDocumentPanel", () => {
       body: rev1.body,
       latestRevisionId: "rev-3",
       latestRevisionNumber: 3,
+    });
+    mockIssuesApi.upsertDocument.mockImplementation(async (_issueId, _key, data) => {
+      serverDoc = {
+        ...serverDoc,
+        title: data.title ?? serverDoc.title,
+        body: data.body,
+        latestRevisionId: `rev-${serverDoc.latestRevisionNumber + 1}`,
+        latestRevisionNumber: serverDoc.latestRevisionNumber + 1,
+        updatedAt: new Date("2026-12-23T17:00:00.000Z"),
+      };
+      return serverDoc;
     });
   });
 
@@ -255,5 +299,227 @@ describe("TaskDocumentPanel", () => {
     await flushTicks();
 
     expect(document.body.textContent).toContain("Revision 1");
+  });
+
+  async function openModeMenu() {
+    const modeTrigger = container.querySelector('[data-testid="document-mode-trigger"]') as HTMLButtonElement;
+    expect(modeTrigger).toBeTruthy();
+    await act(async () => {
+      modeTrigger.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+      modeTrigger.click();
+    });
+    await flushTicks();
+    return modeTrigger;
+  }
+
+  it("defaults to Viewing mode and lets users switch to Editing, save a new revision, and return to Viewing", async () => {
+    renderPanel();
+    await flushTicks();
+
+    const modeTrigger = container.querySelector('[data-testid="document-mode-trigger"]') as HTMLButtonElement;
+    expect(modeTrigger).toBeTruthy();
+    expect(modeTrigger.getAttribute("data-mode")).toBe("viewing");
+    expect(modeTrigger.textContent).toContain("Viewing");
+    expect(container.querySelector('[data-testid="doc-body"]')?.textContent).toBe("Overwritten v2 content");
+    expect(container.querySelector('[data-testid="doc-editor"]')).toBeNull();
+
+    // Open mode dropdown and switch to Editing
+    await openModeMenu();
+    const editingOption = document.body.querySelector('[data-testid="document-mode-option-editing"]') as HTMLElement;
+    const viewingOption = document.body.querySelector('[data-testid="document-mode-option-viewing"]') as HTMLElement;
+    expect(editingOption?.textContent).toContain("Change the text directly");
+    expect(viewingOption?.textContent).toContain("Read without editing");
+    expect(viewingOption?.getAttribute("data-state")).toBe("checked");
+
+    await act(async () => {
+      editingOption.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await flushTicks();
+
+    expect(modeTrigger.getAttribute("data-mode")).toBe("editing");
+    expect(modeTrigger.textContent).toContain("Editing");
+    const editor = container.querySelector('[data-testid="doc-editor"]') as HTMLTextAreaElement;
+    expect(editor).toBeTruthy();
+    expect(editor.value).toBe("Overwritten v2 content");
+    expect(editor.getAttribute("data-bordered")).toBe("false");
+    expect(editor.getAttribute("data-class-name")).toContain("paperclip-document-editor");
+    expect(editor.getAttribute("data-content-class-name")).toContain("paperclip-document-editor-content");
+
+    // Edit the document body
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+      setter?.call(editor, "Edited v3 content");
+      editor.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flushTicks();
+
+    // Save button appears in the header bar
+    const saveBtn = container.querySelector('[data-testid="document-save-button"]') as HTMLButtonElement;
+    expect(saveBtn).toBeTruthy();
+    await act(async () => {
+      saveBtn.click();
+    });
+    await flushTicks();
+
+    expect(mockIssuesApi.upsertDocument).toHaveBeenCalledWith("issue-1", "teams-design-v1", {
+      title: rev2.title,
+      format: "markdown",
+      body: "Edited v3 content",
+      baseRevisionId: "rev-2",
+    });
+    expect(container.querySelector('[data-testid="document-save-status"]')?.textContent).toBe("Saved");
+    expect(container.querySelector('[data-testid="document-revision-trigger"]')?.textContent).toContain("Revision 3");
+
+    // Switch back to Viewing
+    await openModeMenu();
+    const viewingOptionAfter = document.body.querySelector('[data-testid="document-mode-option-viewing"]') as HTMLElement;
+    await act(async () => {
+      viewingOptionAfter.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await flushTicks();
+
+    expect(modeTrigger.getAttribute("data-mode")).toBe("viewing");
+    expect(container.querySelector('[data-testid="doc-body"]')?.textContent).toBe("Edited v3 content");
+  });
+
+  it("flushes unsaved edits when switching from Editing back to Viewing", async () => {
+    renderPanel();
+    await flushTicks();
+
+    await openModeMenu();
+    const editingOption = document.body.querySelector('[data-testid="document-mode-option-editing"]') as HTMLElement;
+    await act(async () => {
+      editingOption.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await flushTicks();
+
+    const editor = container.querySelector('[data-testid="doc-editor"]') as HTMLTextAreaElement;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+      setter?.call(editor, "Unsaved flush content");
+      editor.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flushTicks();
+
+    await openModeMenu();
+    const viewingOption = document.body.querySelector('[data-testid="document-mode-option-viewing"]') as HTMLElement;
+    await act(async () => {
+      viewingOption.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await flushTicks();
+
+    expect(mockIssuesApi.upsertDocument).toHaveBeenCalledWith("issue-1", "teams-design-v1", {
+      title: rev2.title,
+      format: "markdown",
+      body: "Unsaved flush content",
+      baseRevisionId: "rev-2",
+    });
+    expect(container.querySelector('[data-testid="doc-body"]')?.textContent).toBe("Unsaved flush content");
+  });
+
+  it("handles 409 optimistic revision conflicts with Reload latest and Overwrite options", async () => {
+    const remoteDoc: IssueDocument = {
+      ...currentDoc,
+      body: "Remote v3 content",
+      latestRevisionId: "rev-remote-3",
+      latestRevisionNumber: 3,
+    };
+    mockIssuesApi.upsertDocument
+      .mockRejectedValueOnce(new ApiError("Document changed", 409, null))
+      .mockResolvedValueOnce({
+        ...remoteDoc,
+        body: "Local conflicted content",
+        latestRevisionId: "rev-4",
+        latestRevisionNumber: 4,
+      });
+    mockIssuesApi.getDocument
+      .mockResolvedValueOnce(currentDoc)
+      .mockResolvedValueOnce(remoteDoc);
+
+    renderPanel();
+    await flushTicks();
+
+    await openModeMenu();
+    const editingOption = document.body.querySelector('[data-testid="document-mode-option-editing"]') as HTMLElement;
+    await act(async () => {
+      editingOption.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await flushTicks();
+
+    const editor = container.querySelector('[data-testid="doc-editor"]') as HTMLTextAreaElement;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+      setter?.call(editor, "Local conflicted content");
+      editor.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flushTicks();
+
+    const saveBtn = container.querySelector('[data-testid="document-save-button"]') as HTMLButtonElement;
+    await act(async () => {
+      saveBtn.click();
+    });
+    await flushTicks();
+
+    const conflictBanner = container.querySelector('[data-testid="document-edit-conflict-banner"]');
+    expect(conflictBanner).toBeTruthy();
+    expect(conflictBanner?.textContent).toContain("Document changed elsewhere");
+
+    // Click Overwrite to save against remoteDoc.latestRevisionId
+    const overwriteBtn = Array.from(conflictBanner!.querySelectorAll("button")).find((btn) =>
+      btn.textContent?.includes("Overwrite"),
+    );
+    expect(overwriteBtn).toBeTruthy();
+    await act(async () => {
+      overwriteBtn!.click();
+    });
+    await flushTicks();
+
+    expect(mockIssuesApi.upsertDocument).toHaveBeenLastCalledWith("issue-1", "teams-design-v1", {
+      title: rev2.title,
+      format: "markdown",
+      body: "Local conflicted content",
+      baseRevisionId: "rev-remote-3",
+    });
+    expect(container.querySelector('[data-testid="document-edit-conflict-banner"]')).toBeNull();
+  });
+
+  it("disables Editing in the mode dropdown when viewing a historical revision or locked document", async () => {
+    renderPanel({ revisionNumber: 1 });
+    await flushTicks();
+
+    await openModeMenu();
+    const editingOption = document.body.querySelector('[data-testid="document-mode-option-editing"]') as HTMLElement;
+    expect(editingOption?.getAttribute("aria-disabled")).toBe("true");
+    expect(editingOption?.textContent).toContain("Return to latest revision to edit");
+  });
+
+  it("preserves scroll position of the side-panel viewport when toggling between Viewing and Editing", async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <div data-side-panel-content-viewport="true" style={{ overflowY: "auto", height: 200 }}>
+              <TaskDocumentPanel companyId="company-1" issueId="issue-1" documentKey="teams-design-v1" />
+            </div>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flushTicks();
+
+    const viewport = container.querySelector('[data-side-panel-content-viewport="true"]') as HTMLDivElement;
+    viewport.scrollTop = 140;
+
+    await openModeMenu();
+    const editingOption = document.body.querySelector('[data-testid="document-mode-option-editing"]') as HTMLElement;
+    await act(async () => {
+      editingOption.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await flushTicks();
+
+    expect(viewport.scrollTop).toBe(140);
   });
 });
