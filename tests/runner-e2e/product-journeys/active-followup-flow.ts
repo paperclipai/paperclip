@@ -105,6 +105,8 @@ export async function runActiveFollowup(context: JourneyContext, session: Target
   await retain("followup-final.json", { before, after, runIds: final.state.taskRuns.map(run => run.id), reply });
   check("followup-final-answer-persisted", reply.observedAfterReload === true);
   check("followup-one-or-two-native-runs", final.state.taskRuns.length >= 1 && final.state.taskRuns.length <= 2);
-  await expect(context.page.getByText(story.expectedReply, { exact: true }).last()).toBeVisible();
+  await expect(context.page.getByText(story.expectedReply, { exact: true }).last()).toBeVisible({
+    timeout: Math.min(30_000, Math.max(1, options.deadlineAt - Date.now())),
+  });
   check("configured-model-and-environment", true);
 }

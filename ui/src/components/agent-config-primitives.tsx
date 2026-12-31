@@ -73,11 +73,11 @@ export const roleLabels = AGENT_ROLE_LABELS as Record<string, string>;
 
 /* ---- Primitive components ---- */
 
-export function HintIcon({ text }: { text: string }) {
+export function HintIcon({ text, ariaLabel }: { text: string; ariaLabel?: string }) {
   return (
     <Tooltip>
       <TooltipTrigger asChild>
-        <button type="button" aria-label={uiRefresh ? text : undefined} className={uiStyle("inline-flex text-muted-foreground/50 hover:text-muted-foreground transition-colors", "inline-flex rounded-sm text-muted-foreground hover:text-foreground transition-colors")}>
+        <button type="button" aria-label={ariaLabel ?? (uiRefresh ? text : undefined)} className={uiStyle("inline-flex text-muted-foreground/50 hover:text-muted-foreground transition-colors", "inline-flex rounded-sm text-muted-foreground hover:text-foreground transition-colors")}>
           <HelpCircle className="h-3 w-3" />
         </button>
       </TooltipTrigger>
@@ -88,11 +88,11 @@ export function HintIcon({ text }: { text: string }) {
   );
 }
 
-export function Field({ label, hint, children }: { label: string; hint?: string; children: React.ReactNode; configSection?: import("../adapters/types").AdapterConfigSection }) {
+export function Field({ label, hint, htmlFor, children }: { label: string; hint?: string; htmlFor?: string; children: React.ReactNode; configSection?: import("../adapters/types").AdapterConfigSection }) {
   return (
     <div>
       <div className="flex items-center gap-1.5 mb-1">
-        <label className="text-xs text-muted-foreground">{label}</label>
+        <label htmlFor={htmlFor} className="text-xs text-muted-foreground">{label}</label>
         {hint && <HintIcon text={hint} />}
       </div>
       {children}
@@ -106,12 +106,14 @@ export function ToggleField({
   checked,
   onChange,
   toggleTestId,
+  disabled,
 }: {
   label: string;
   hint?: string;
   checked: boolean;
   onChange: (v: boolean) => void;
   toggleTestId?: string;
+  disabled?: boolean;
 }) {
   return (
     <div className="flex items-center justify-between">
@@ -127,6 +129,7 @@ export function ToggleField({
         aria-label={label}
         checked={checked}
         onCheckedChange={onChange}
+        disabled={disabled}
       />
     </div>
   );

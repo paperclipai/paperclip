@@ -21,7 +21,7 @@ import {
   help,
 } from "@/components/agent-config-primitives";
 import { AgentIcon, AgentIconPicker } from "@/components/AgentIconPicker";
-import { AgentProperties } from "@/components/AgentProperties";
+import { AgentProperties } from "../../support/AgentProperties";
 import { RunButton, PauseResumeButton } from "@/components/AgentActionButtons";
 import type { LiveRunForIssue } from "@/api/heartbeats";
 import type { AdapterInfo } from "@/api/adapters";

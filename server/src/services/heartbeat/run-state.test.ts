@@ -469,6 +469,20 @@ describePostgres("heartbeat run state database wiring", () => {
     }
   });
 
+  it("names the answered question, not the original request, as the input of an answer run", async () => {
+    const { companyId, agent, issue, state } = await fixture();
+    const summarize = async (context: Record<string, unknown>) => {
+      const [run] = await db.insert(heartbeatRuns).values({
+        companyId, agentId: agent.id, issueId: issue.id, status: "running", startedAt: new Date(),
+        contextSnapshot: { issueId: issue.id, commentId: "request", wakeCommentId: "request", ...context },
+      }).returning({ id: heartbeatRuns.id });
+      return (await state.getRunIssueSummary(run.id))?.triggeringChatInputId;
+    };
+    expect(await summarize({ wakeReason: "issue_commented", interactionId: "question" })).toBe("question");
+    expect(await summarize({ wakeReason: "issue_commented" })).toBe("request");
+    expect(await summarize({ wakeReason: "issue_assigned" })).toBeNull();
+  });
+
   it("bounds history at the service boundary and keeps company and agent scope", async () => {
     const { companyId, agent, state } = await fixture();
     await db.execute(sql`insert into heartbeat_runs (company_id, agent_id, created_at)

@@ -128,6 +128,11 @@ GET /api/issues/{issueId}
 
 Returns the issue with `project`, `goal`, and `ancestors` (parent chain with their projects and goals).
 
+Set `includeCommentCount=true` to get `commentCount` on a full issue read or
+with `view=core`. This total includes all posted comments on the issue and
+excludes deleted comments. It is zero when no posted comments remain. The
+response omits `commentCount` by default.
+
 The response also includes:
 
 - `planDocument`: the full text of the issue document with key `plan`, when present
@@ -205,6 +210,8 @@ When submitting a review or approval stage decision (`status: "done"` to approve
 - Returns `409` with `{ code: "execution_stage_participant_mismatch", expectedExecutionStageId, expectedExecutionStageAttemptId? }` when the caller is no longer the active reviewer or approver for that stage.
 - Sending `expectedExecutionStageAttemptId` without `expectedExecutionStageId` returns `422`.
 - Neither `expectedExecutionStageId` nor `expectedExecutionStageAttemptId` may be combined with `expectedStatusVersion`, which is restricted to status-only `backlog` → `todo` promotions (`422`).
+
+**Board status changes while a native run is active:** When a board user changes a task's status out of `in_progress` (to `done`, `cancelled`, `in_review`, `todo`, `blocked`, or `backlog`) while a native run holds `executionRunId`, the route pauses any active Runner goal and cancels the native run before clearing `executionRunId`. If the native stop cannot be confirmed, `PATCH /api/issues/{issueId}` returns `409` (`runner_goal_terminalization_stop_unconfirmed` for `done`/`cancelled`, or `runner_status_change_stop_unconfirmed` for `in_review`/`todo`/`blocked`/`backlog`) and leaves the task status unchanged.
 
 ### Update Response
 
@@ -350,6 +357,28 @@ Refusals:
 GET /api/issues/{issueId}/comments
 ```
 
+Comments returned by comment-read endpoints (`GET /api/issues/{issueId}/comments`, `GET /api/issues/{issueId}/recent-comments`, `GET /api/issues/{ref}/chat-bootstrap`, `GET /api/companies/{companyId}/agent-chats/bootstrap`, and `GET /api/companies/by-prefix/{prefix}/agent-chats/{agentRef}/bootstrap`) may include an optional `referencedAttachments` array when the comment body links to `/api/attachments/{attachmentId}/content` URLs (including attachments owned by other readable tasks in the same company):
+
+```json
+{
+  "referencedAttachments": [
+    {
+      "id": "2db7d97b-23ba-4015-a714-ef6881bc9926",
+      "contentType": "image/png",
+      "byteSize": 2048,
+      "originalFilename": "dark-mode.png",
+      "contentPath": "/api/attachments/2db7d97b-23ba-4015-a714-ef6881bc9926/content",
+      "openPath": "/api/attachments/2db7d97b-23ba-4015-a714-ef6881bc9926/content",
+      "downloadPath": "/api/attachments/2db7d97b-23ba-4015-a714-ef6881bc9926/content?download=1"
+    }
+  ]
+}
+```
+
+- Entries preserve first-seen document order in the comment body and are deduplicated by attachment ID.
+- Attachments that do not exist, belong to another company, or belong to a task the caller cannot read (`issue:read`) are omitted.
+- When a comment has no readable referenced attachments, the `referencedAttachments` field is omitted.
+
 ### Add Comment
 
 ```
@@ -364,6 +393,15 @@ POST /api/issues/{issueId}/comments
 ```
 
 Optional `kvLabels` (`Record<string, string>`, max 64 keys, `paperclip.*` reserved) and `schemaBlocks` (combined and deduplicated with any fenced ```` ```json schema=<name>@<version> ```` blocks in `body`, validated against registered schemas) are stored on the created comment.
+
+#### Attach Minichat page context
+
+Board users can include an optional `pageContext` object on `POST /api/issues/{issueId}/comments` (for both standing 1:1 chats and ordinary tasks) to record the workspace page from which the message was sent:
+
+- **Authorization**: Board users only. Agent callers supplying `pageContext` receive `403`.
+- **Payload limits**: `kind` (known Minichat context kind), `kindLabel` (1–40 chars), `entityTitle` (1–160 chars), optional `entityId` (1–120 chars), `pageUrl` (1–512 chars, single-line app-relative path starting with `/` and not `//`), and `params` (at most 8 `{ label (1–40), value (1–160), mono?: boolean }` entries).
+- **Storage & response**: Persisted under `comment.metadata.pageContext` on the returned comment object (no separate table or migration).
+- **Agent delivery**: Included in wake and continuation payloads tagged with `trust: "untrusted_ui_context"` (informational navigation context only; never elevates permissions or overrides authorization).
 
 `GET /api/issues/{issueId}/heartbeat-context` also includes `channelId`, privacy-checked `channelPath` (`null` when unset or inaccessible), `kvLabels`, `resultSchemaRef`, and `schemaBlocks` on `issue`.
 
@@ -415,6 +453,46 @@ Agents cancel their own queued comments through
 The discard removes the pending comment and its queue linkage. Removing the last
 entry also cancels its queued continuation. A changed queue or a message that is
 already being sent returns `409`; read the queue again before retrying.
+
+`{commentId}` must be the queued comment's UUID from the queue response. The
+board steer, edit and discard routes return `400` with
+`Invalid queued message reference` when it is not a UUID:
+
+```
+POST /api/issues/{issueId}/queued-comments/{commentId}/steer
+PATCH /api/issues/{issueId}/queued-comments/{commentId}
+DELETE /api/issues/{issueId}/queued-comments/{commentId}
+```
+
+The `targetRunId` body field of `POST .../queued-comments/{commentId}/steer` and
+`POST /api/issues/{issueId}/queued-comments/interrupt` must be a run UUID
+(interrupt also accepts `null`). Any other value returns `400` before the queue
+is read or changed.
+
+### Undo Your Last Message
+
+```
+POST /api/issues/{issueId}/comments/{commentId}/undo
+```
+
+Board users can undo the last message they sent on a task or in an agent chat.
+Paperclip removes the message and the agent's replies to it from the
+conversation, withdraws questions the agent asked in that turn, and returns the
+message `body` and `attachments` so they can be sent again. The agent's next run
+starts from the conversation without that turn.
+
+Undo does not revert anything else. Files, tasks, documents and other changes
+the agent made stay as they are, and its runs stay in the run history.
+
+Stop the agent first. While a run on the task is queued, running or waiting to
+retry, the request returns `409` with `code: "undo_run_active"` and the `runIds`
+to cancel. Other `409` codes are `not_last_message`, `answered_since` (you have
+answered a question since the message), `message_deleted` and
+`message_not_undoable` (a `/new` command, or a message that also went to a chat
+channel). Undoing a message twice returns `200` with a null `body`.
+
+Each undo is recorded in the task's activity as `issue.message_undone`, with the
+message, reply, run and attachment IDs.
 
 ## Issue-Thread Interactions
 
@@ -572,9 +650,41 @@ DELETE /api/issues/{issueId}/documents/{key}
 
 Delete is user-only in the current implementation.
 
+### Suggestions
+
+A suggestion is an annotation thread that proposes one text change. Nothing changes in the document until someone accepts it.
+
+```
+POST /api/issues/{issueId}/documents/{key}/annotations
+{
+  "kind": "suggestion",
+  "baseRevisionId": "{latestRevisionId}",
+  "baseRevisionNumber": 4,
+  "suggestion": {
+    "original": "Ship on Monday",
+    "replacement": "Ship on Tuesday",
+    "prefix": "",
+    "suffix": ""
+  },
+  "body": "Monday is a holiday."
+}
+```
+
+Rules:
+
+- `original` is exact Markdown from the current revision. When it appears more than once, add `prefix` or `suffix` with the text around it. An unclear or missing `original` returns `422`, also when most of the given `prefix` and `suffix` is not next to it.
+- To insert text, leave `original` empty and send the text before the insertion point as `prefix`. To delete text, leave `replacement` empty.
+- `body` is an optional first comment.
+- The author changes a suggestion with `PATCH .../annotations/{threadId}` and `{ "suggestion": { ... } }`, or takes it back with `{ "suggestionOutcome": "withdrawn" }`.
+- Anyone who can edit the document rejects it with `{ "suggestionOutcome": "rejected" }`.
+- To accept suggestions, save the new body with `PUT /api/issues/{issueId}/documents/{key}` and list them in `acceptedSuggestions` as `{ "id", "original", "replacement", "start" }`, with the values of each `suggestion`. When one of them was changed, moved or decided in the meantime, the call returns `409` and saves nothing.
+- When a later revision no longer has the original text, the thread gets `anchorState: "orphaned"`.
+
+A thread with `"kind": "document"` and a `body` comments on the whole document. It takes no `selector`.
+
 ### Comment Reactions
 
-Each annotation comment on a document can carry four fixed reactions: `done`, `check`, `thumbs_up` and `question`. Each person or agent can add each reaction once per comment.
+Each annotation comment on a document can carry these fixed reactions: `done`, `check`, `thumbs_up`, `question`, `plus`, `heart`, `tada`, `eyes`, `smile` and `rocket`. Each person or agent can add each reaction once per comment.
 
 ```
 PUT    /api/issues/{issueId}/documents/{key}/annotations/{threadId}/comments/{commentId}/reactions/{reaction}
@@ -587,7 +697,7 @@ Rules:
 - An unknown reaction name returns `400`. A thread or comment that is not on this document returns `404`.
 - The response is the comment with its `reactions` array.
 - Annotation comments returned by the annotation list, thread read and document read (`includeAnnotationComments=true`) include the same `reactions` array.
-- A `question` reaction that a person adds wakes the issue assignee once, in its own follow-up run, to answer in that annotation thread. It does not wake an agent on a `done` or `cancelled` issue, or on another person's agent chat. Only the first `question` from each person on a comment wakes the assignee (removing it and adding it again does not), at most one annotation question wake is queued per issue at a time, and each person is capped at 3 question wakes per issue per 10-minute window. `done`, `check` and `thumbs_up`, agent reactions and repeated calls start no agent work.
+- A `question` reaction that a person adds wakes the issue assignee once, in its own follow-up run, to answer in that annotation thread. It does not wake an agent on a `done` or `cancelled` issue, or on another person's agent chat. Only the first `question` from each person on a comment wakes the assignee (removing it and adding it again does not), at most one annotation question wake is queued per issue at a time, and each person is capped at 3 question wakes per issue per 10-minute window. All other reactions, agent reactions and repeated calls start no agent work.
 - Resolving a thread stays a separate action. A `done` reaction does not resolve the thread.
 
 Each entry in `reactions`:
@@ -604,7 +714,7 @@ Each entry in `reactions`:
 }
 ```
 
-`reactedByMe` is true when the caller added that reaction. Entries with a zero count are omitted, and entries come in the order `done`, `check`, `thumbs_up`, `question`.
+`reactedByMe` is true when the caller added that reaction. Entries with a zero count are omitted, and entries come in the order of the list above.
 
 Routine descriptions use the same contract at this path. These reactions do not wake an agent:
 
@@ -628,8 +738,8 @@ Multipart form fields:
 
 Content-type validation and SVG sanitization:
 
-- Allowed MIME types are governed by `PAPERCLIP_ALLOWED_ATTACHMENT_TYPES` (comma-separated exact MIME types or `*` / `type/*` / `prefix.*` wildcards; defaults to `image/png`, `image/jpeg`, `image/jpg`, `image/webp`, `image/gif`, `application/pdf`, `text/plain`, `text/csv`, `application/json`, common Office/OpenDocument types, common chat audio types, and common video types including `video/mp4`, `video/webm`, `video/quicktime`, `video/x-m4v`, and `video/3gpp`), plus `image/svg+xml`.
-- Generic binary uploads (`application/octet-stream` or `binary/octet-stream`) infer known MIME types from the uploaded filename extension when that inferred type is permitted.
+- Allowed MIME types are governed by `PAPERCLIP_ALLOWED_ATTACHMENT_TYPES` (comma-separated exact MIME types or `*` / `type/*` / `prefix.*` wildcards; defaults to `*`, allowing arbitrary valid MIME types including `text/vtt` and binary files). Operators can set `PAPERCLIP_ALLOWED_ATTACHMENT_TYPES` to restrict uploads to an explicit allowlist; `image/svg+xml` remains accepted on issue, asset, and record attachment routes and is always sanitized before storage.
+- Empty or generic binary uploads (`application/octet-stream`, `binary/octet-stream`, or `application/x-binary`) infer known MIME types from the uploaded filename extension (including `.vtt` → `text/vtt`, Office/OpenDocument types, text/data formats, images, audio, and video) when the inferred type is permitted; unknown extensions remain `application/octet-stream`.
 - Disallowed content types return `422` (`{ "error": "Unsupported file type: <contentType>" }`).
 - `image/svg+xml` uploads are sanitized before storage (removing `<script>`, event-handler attributes, `<foreignObject>`, external references, and unsafe URLs), so stored SVG bytes and `byteSize` may differ from the raw uploaded input. Malformed or unsanitizable SVGs return `422` (`{ "error": "SVG could not be sanitized" }`).
 
@@ -645,7 +755,7 @@ GET /api/issues/{issueId}/attachments
 GET /api/attachments/{attachmentId}/content
 ```
 
-Active content types (`image/svg+xml` and `text/html`) and non-inline binary types are always served with `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, and `Content-Security-Policy: sandbox; default-src 'none'`. Approved passive inline types (such as raster images, PDF, plain text, and video) default to `Content-Disposition: inline` unless `download=1` is passed.
+Active web types (`text/html`, `image/svg+xml`, `image/x-svg+xml`, `application/javascript`, `application/xhtml+xml`, `text/xml`), `text/vtt`, and all other non-inline types are always served with `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, and `Content-Security-Policy: sandbox; default-src 'none'`. Approved passive inline types (safe raster images such as PNG/JPEG/WebP/GIF/AVIF/BMP/ICO/HEIC/HEIF, PDF, plain text, Markdown, JSON, CSV, and common video types) default to `Content-Disposition: inline` with `X-Content-Type-Options: nosniff` unless `download=1` is passed.
 
 Optional query parameters:
 
@@ -684,6 +794,53 @@ Each item:
 | `done` | boolean | `true` once the call has finished. |
 
 See `doc/connections/MCP-PROGRESS.md`.
+
+## Task & Chat Timers
+
+One-shot, non-blocking future wakes scoped to an issue or agent chat. Multiple timers may be scheduled concurrently on the same task without modifying `issue.status` or `executionPolicy.monitor`.
+
+### `GET /api/issues/:id/timers`
+
+List timers for an issue or chat, ordered by `fireAt` ascending (at most 100 rows).
+
+- **Query parameters**:
+  - `includeCompleted` (`"true"` | `"false"`, default `"true"`): pass `"false"` to return only `scheduled` timers.
+- **Permissions**: Company membership + `issue:read`.
+- **Response (`200`)**: `IssueTimer[]`.
+
+### `POST /api/issues/:id/timers`
+
+Schedule a new one-shot timer.
+
+- **Body**:
+  - `fireAt` (string, required): ISO-8601 UTC timestamp in the future (unless replaying an existing `idempotencyKey`).
+  - `label` (string, required, max 200 chars): Short human-readable summary.
+  - `prompt` (string, required, max 2000 chars): Instruction delivered to the agent in `## Scheduled Timer Due` when the timer fires.
+  - `timezone` (string | null, optional, max 100 chars): Optional IANA timezone for display.
+  - `idempotencyKey` (string | null, optional, max 240 chars): Stable caller retry key scoped to `(companyId, issueId)`.
+- **Permissions**: Company membership + `issue:read` + issue mutation access (`board` or authorized agent within trust boundary).
+- **Responses**: `201` with created `IssueTimer`, `200` on exact idempotent replay, `409` on conflicting `idempotencyKey`, `422` on invalid/past `fireAt` or cancelled task.
+
+### `PATCH /api/issues/:id/timers/:timerId`
+
+Reschedule or update a `scheduled` timer (at least one of `fireAt`, `label`, `prompt`, `timezone`).
+
+- **Permissions**: Same as `POST /api/issues/:id/timers`.
+- **Responses**: `200` with updated `IssueTimer`, `404` if not found, `409` if currently dispatching, `422` if not `scheduled` or `fireAt` is not in the future.
+
+### `POST /api/issues/:id/timers/:timerId/cancel`
+
+Cancel a `scheduled` timer (idempotent if already `cancelled`).
+
+- **Permissions**: Same as `POST /api/issues/:id/timers`.
+- **Responses**: `200` with `IssueTimer`, `404` if not found, `409` if currently dispatching, `422` if already `fired`.
+
+### `POST /api/issues/:id/timers/:timerId/run-now`
+
+Trigger a `scheduled` timer immediately, enqueueing an `issue_timer_due` wake for the task's assigned agent.
+
+- **Permissions**: Same as `POST /api/issues/:id/timers`.
+- **Responses**: `200` with fired `IssueTimer`, `404` if not found, `409` if already dispatching or wake could not be admitted, `422` if not `scheduled`, task is cancelled, or task has no agent assignee.
 
 ## Issue Lifecycle
 

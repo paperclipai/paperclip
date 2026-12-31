@@ -33,6 +33,7 @@ import {
   type ExecutionReconciliation,
 } from "@paperclipai/shared";
 import { parseIssueExecutionState } from "./issue-execution-policy.js";
+import { ACPX_STALLED_TOOL_ERROR_CODE } from "./native-runtime/native-provider-failure.js";
 import { isSupersededConversationRun } from "./agent-conversations.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
@@ -40,6 +41,8 @@ import { readSystemRecovery } from "./system-recovery-state.js";
 import { isReattachPhaseActive } from "./heartbeat/run-admission.js";
 import { provenGoneLegacyControllerBootId } from "./legacy-controller-lease.js";
 import { reserveAutomaticRunCreation } from "./recovery/automatic-run-brake.js";
+import { continuedDispositionEpisode } from "./recovery/legacy-continuation.js";
+import { recoveryRunContextColumn } from "./recovery/run-context-read.js";
 import { automaticFollowUpPacing } from "./recovery/automatic-follow-up-pacing.js";
 import { personInputAwaitsContinuation } from "./recovery/person-input-awaiting-continuation.js";
 import { continuationDeliveryDue, deferContinuationDelivery, deferForUnwakeableAssignee, followsFailedSameRunRetry, recordContinuationDeliveryAttempt } from "./recovery/continuation-delivery-attempt.js";
@@ -693,6 +696,8 @@ export async function deliverReconciledExecutions(
         releasePace = pace?.release ?? null;
         const slot = await reserveAutomaticRunCreation(db, action.companyId, { issueId: task.id, sourceRunId: decision.runId });
         if (slot.heldUntil) { releasePace?.(); await deferRefusedContinuation(action); continue; }
+        const [sourceRun] = await db.select({ contextSnapshot: recoveryRunContextColumn }).from(heartbeatRuns)
+          .where(and(eq(heartbeatRuns.companyId, action.companyId), eq(heartbeatRuns.id, decision.runId)));
         const run = await wake(action.returnOwnerAgentId, {
           source: "automation",
           triggerDetail: "system",
@@ -710,6 +715,7 @@ export async function deliverReconciledExecutions(
             forceFreshSession: true,
             wakeReason: "issue_recovery_action_restored",
             source: "execution.reconciled",
+            ...continuedDispositionEpisode(sourceRun?.contextSnapshot),
             ...((action.evidence.freshContinuation as { isolation?: unknown } | undefined)?.isolation === "fresh_isolated_workspace"
               ? { freshContinuationIsolation: action.id } : {}),
           },
@@ -844,7 +850,7 @@ export function unresolvedExecutionDispositions(db: Db, limit: number) {
           eq(nativeRunFinalizations.phase, "terminal_failure"),
         ),
         sql`coalesce(${nativeRunFinalizations.failureDetail}->>'successorRunId', '') = ''`,
-        sql`(${heartbeatRuns.runtimeMode} <> 'native' or coalesce(${nativeRunFinalizations.failureCode}, '') <> 'native_provider_terminal_failed'
+        sql`(${heartbeatRuns.runtimeMode} <> 'native' or coalesce(${nativeRunFinalizations.failureCode}, '') not in ('native_provider_terminal_failed', ${ACPX_STALLED_TOOL_ERROR_CODE})
         or coalesce(${nativeRunFinalizations.failureDetail}->>'replacementDenied', '') <> '')`,
       ),
     )
@@ -1013,7 +1019,8 @@ export async function settleUnrecoverableExecutions(
           coordinator?.failureDetail?.successorRunId ||
           (coordinator && coordinator.phase !== "terminal_failure") ||
           (run.runtimeMode === "native" &&
-            coordinator?.failureCode === "native_provider_terminal_failed" &&
+            (coordinator?.failureCode === "native_provider_terminal_failed" ||
+              coordinator?.failureCode === ACPX_STALLED_TOOL_ERROR_CODE) &&
             !coordinator.failureDetail?.replacementDenied)
         )
           return;

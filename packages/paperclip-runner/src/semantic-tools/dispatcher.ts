@@ -227,6 +227,7 @@ export class CapabilitySemanticDispatcher {
             "search_routine_templates" as const,
             "get_routine_template" as const,
             "recommend_routine_template" as const,
+            "create_routine_template" as const,
             "update_skill_details" as const,
             "list_record_databases" as const,
             "get_record_database" as const,

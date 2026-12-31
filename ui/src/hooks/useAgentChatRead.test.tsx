@@ -54,6 +54,15 @@ it("reads only visible foreground messages at the bottom, including arrivals sha
   await render([first, second]); expect(markRead).toHaveBeenLastCalledWith("chat-1", second);
   await render([first, second]); expect(markRead).toHaveBeenCalledTimes(2);
 });
+it("does not measure a message inside a row that is far from the viewport", async () => {
+  focused = false; await render();
+  const row = container.querySelector(".task-chat-scroll-viewport > div")!;
+  const measure = vi.spyOn(row, "getBoundingClientRect");
+  row.setAttribute("data-offscreen-row", "");
+  focused = true; await render(); expect(measure).not.toHaveBeenCalled(); expect(markRead).not.toHaveBeenCalled();
+  row.removeAttribute("data-offscreen-row");
+  await render(); expect(markRead).toHaveBeenLastCalledWith("chat-1", first);
+});
 it("does not clear concurrent unseen arrivals while a read request is pending", async () => {
   let finish!: () => void;
   markRead.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));

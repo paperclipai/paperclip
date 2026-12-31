@@ -24,6 +24,7 @@ import {
   RECORD_ISSUE_LINK_RELATIONSHIPS,
   type CompanyRecord,
   type CompanyRecordDetail,
+  type RecordAttachmentMetadata,
   type RecordColumn,
   type RecordDatabase,
   type RecordHydratedAttachment,
@@ -55,7 +56,8 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
 import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { queryKeys } from "@/lib/queryKeys";
-import { Link } from "@/lib/router";
+import { Link, useLocation } from "@/lib/router";
+import { MinichatTrigger } from "@/components/minichat/MinichatTrigger";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
 import { RecordDocumentSection, type RecordDocumentDiffRequest } from "./RecordDocumentSection";
@@ -113,7 +115,7 @@ export function RecordLinkedTasksSection({
         <span className="truncate">Tasks</span>
       </div>
 
-      <div className="w-full min-w-0 space-y-1 py-0.5 sm:flex-1">
+      <div className="w-full min-w-0 space-y-1 sm:flex-1">
         {linkedTasks.length > 0 ? (
           <ul className="space-y-0.5">
             {linkedTasks.map((task) => {
@@ -173,7 +175,7 @@ export function RecordLinkedTasksSection({
         ) : adding ? (
           <form
             onSubmit={handleSubmit}
-            className="flex flex-wrap items-center gap-1.5 px-1 pt-0.5"
+            className="flex flex-wrap items-center gap-1.5"
           >
             <Input
               value={taskRef}
@@ -228,7 +230,7 @@ export function RecordLinkedTasksSection({
             type="button"
             disabled={pending}
             onClick={() => setAdding(true)}
-            className="inline-flex min-h-6 items-center gap-1 rounded px-1.5 py-0.5 text-xs text-muted-foreground/70 transition-colors hover:bg-muted/50 hover:text-foreground disabled:opacity-50"
+            className="inline-flex min-h-7 items-center gap-1 rounded-md border border-transparent px-1.5 py-0.5 text-xs text-muted-foreground/70 transition-colors hover:bg-muted/50 hover:text-foreground disabled:opacity-50"
           >
             <Plus className="size-3" />
             <span>Link task</span>
@@ -270,6 +272,13 @@ export interface RecordDetailContentProps {
     columnKey: string,
     assetId: string,
   ) => void | Promise<void>;
+  onUpdatePropertyAttachmentMetadata?: (
+    record: CompanyRecord,
+    columnKey: string,
+    attachmentId: string,
+    metadata: RecordAttachmentMetadata,
+    expectedGeneration?: number,
+  ) => void | Promise<void>;
   onUploadInlineAttachment?: (file: File) => Promise<RecordHydratedAttachment>;
   onRemoveInlineAttachment?: (assetId: string) => void | Promise<void>;
   onLinkRelation: (columnKey: string, targetRecordId: string) => void;
@@ -300,6 +309,7 @@ export function RecordDetailContent({
   onUpdateProperty,
   onUploadPropertyFiles,
   onRemovePropertyAttachment,
+  onUpdatePropertyAttachmentMetadata,
   onUploadInlineAttachment,
   onRemoveInlineAttachment,
   onLinkRelation,
@@ -449,20 +459,46 @@ export function RecordDetailContent({
     </DropdownMenu>
   ) : null;
 
+  const location = useLocation();
+  const minichatContext = useMemo(() => {
+    const params: Array<{ label: string; value: string; mono?: boolean }> = [];
+    if (databasePath) {
+      params.push({ label: "Database", value: databasePath, mono: true });
+    }
+    params.push({ label: "Record", value: record.title });
+    params.push({ label: "Record ID", value: record.id, mono: true });
+    for (const column of columns) {
+      if (params.length >= 6) break;
+      const raw = record.properties?.[column.key];
+      if (raw === null || raw === undefined || raw === "") continue;
+      if (typeof raw === "string" || typeof raw === "number" || typeof raw === "boolean") {
+        params.push({ label: column.name, value: String(raw) });
+      }
+    }
+    return {
+      kind: "record" as const,
+      kindLabel: "Record",
+      entityTitle: record.title,
+      entityId: record.id,
+      pageUrl: `${location.pathname}${location.search}`,
+      params,
+    };
+  }, [columns, databasePath, location.pathname, location.search, record.id, record.properties, record.title]);
+
   return (
     <div className={cn("space-y-5", mode === "page" && "record-page-layout", ANALYTICS_WORK_CONTENT_CLASS)}>
       {mode === "drawer" ? (
         <div className="flex items-center justify-between gap-2 pr-8">
           <div className="flex min-w-0 flex-1 items-center gap-1">
             <Button asChild variant="ghost" size="xs" className="text-muted-foreground hover:text-foreground">
-              <Link to={`/records/item/${record.id}`} aria-label="Open full page">
+              <Link to={`/databases/item/${record.id}`} aria-label="Open full page">
                 <Maximize2 className="size-3.5" />
                 <span>Open full page</span>
               </Link>
             </Button>
             {databasePath && databaseLabel ? (
               <Link
-                to={`/records/${databasePath}`}
+                to={`/databases/${databasePath}`}
                 className="truncate rounded px-1.5 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
               >
                 {databaseLabel}
@@ -470,7 +506,10 @@ export function RecordDetailContent({
             ) : null}
           </div>
 
-          {actionsMenu}
+          <div className="flex shrink-0 items-center gap-1">
+            <MinichatTrigger context={minichatContext} />
+            {actionsMenu}
+          </div>
         </div>
       ) : null}
 
@@ -497,7 +536,7 @@ export function RecordDetailContent({
                   aria-label="Edit record title"
                   autoFocus
                   className={cn(
-                    "px-1.5",
+                    "px-1.5 py-0.5",
                     mode === "page" ? "h-10" : "h-9",
                     detailTitleClassName(mode, { input: true }),
                   )}
@@ -509,7 +548,8 @@ export function RecordDetailContent({
                   type="button"
                   onClick={() => setEditingTitle(true)}
                   className={cn(
-                    "block w-full rounded-md px-1.5 py-0.5 text-left transition-colors hover:bg-muted/40",
+                    "block w-full rounded-md border border-transparent px-1.5 py-0.5 text-left transition-colors hover:bg-muted/40",
+                    mode === "page" ? "min-h-10" : "min-h-9",
                     detailTitleClassName(mode),
                   )}
                 >
@@ -519,8 +559,11 @@ export function RecordDetailContent({
             )}
           </div>
 
-          {mode === "page" && actionsMenu ? (
-            <div className="shrink-0 pt-1">{actionsMenu}</div>
+          {mode === "page" ? (
+            <div className="flex shrink-0 items-center gap-1 pt-1">
+              <MinichatTrigger context={minichatContext} />
+              {actionsMenu}
+            </div>
           ) : null}
         </div>
 
@@ -587,7 +630,7 @@ export function RecordDetailContent({
               </span>
             </div>
 
-            <div className="w-full min-w-0 py-0.5 sm:flex-1">
+            <div className="w-full min-w-0 sm:flex-1">
               <RecordPropertyCell
                 record={record}
                 column={col}
@@ -603,6 +646,7 @@ export function RecordDetailContent({
                 onCommit={onUpdateProperty}
                 onUploadFiles={onUploadPropertyFiles}
                 onRemoveAttachment={onRemovePropertyAttachment}
+                onUpdateAttachmentMetadata={onUpdatePropertyAttachmentMetadata}
               />
             </div>
           </div>
@@ -1003,7 +1047,7 @@ export function RecordDetailDrawer({
           <SheetTitle>{recordQuery.data?.title ?? "Record"}</SheetTitle>
         </SheetHeader>
 
-        <div className="min-h-0 flex-1 overflow-y-auto p-3.5 pt-3 sm:p-5 sm:pt-3.5">
+        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-3.5 pt-3 pb-(--sz-calc-19) sm:p-5 sm:pt-3.5">
           {recordQuery.isLoading || queryView.kind === "reconnecting" ? (
             <div className="space-y-4">
               <Skeleton className="h-8 w-2/3" />
@@ -1044,6 +1088,9 @@ export function RecordDetailDrawer({
               }
               onRemovePropertyAttachment={(_rec, colKey, assetId) =>
                 mutations.removePropertyAttachment(colKey, assetId)
+              }
+              onUpdatePropertyAttachmentMetadata={(_rec, colKey, attachmentId, metadata, expectedGeneration) =>
+                mutations.updatePropertyAttachmentMetadata(colKey, attachmentId, metadata, expectedGeneration)
               }
               onUploadInlineAttachment={mutations.uploadInlineAttachment}
               onRemoveInlineAttachment={mutations.removeInlineAttachment}

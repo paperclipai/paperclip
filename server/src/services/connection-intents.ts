@@ -1,7 +1,8 @@
 import { canActorReadIssuePrivacy } from "./authorization.js";
+import { getActorTeamIds } from "./authorization-read-scope.js";
 import { lockAgentRuntimeEvents } from "./agent-runtime-locks.js";
 import { isAgentAwaitingSetup } from "../modules/agent-lifecycle/index.js";
-import { readAiConnectionConfigurationFailure } from "./ai-connection-configuration-failure.js";
+import { readAiConnectionConfigurationFailure, readAiCredentialAccessFailure } from "./ai-connection-configuration-failure.js";
 import { assertAgentConnectionInstallAccess, connectionManagementService, createCapabilityProbeScope } from "./connection-management.js";
 import { CHAT_HUMAN_CREDENTIAL_FIELDS, chatCredentialEntryGenerations } from "./chat-channels/credentials.js";
 import { updateAgentConfigurationInTransaction } from "./agent-configuration-transaction.js";
@@ -20,6 +21,7 @@ import {
   aiConnectionSourceSlug,
   getCatalogAppStoreDefinition,
   isAgentUsingCloudTrialInference,
+  isAiConnectionCompatible,
   isChatProviderEnabled,
   normalizeCatalogAppSlug,
 } from "@paperclipai/shared";
@@ -199,7 +201,10 @@ export function savedChatSetupPath(prefix: string, endpoint: { id: string; provi
 }
 
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
-type DiscoveryGrant = Pick<typeof connectionGrants.$inferSelect, "kind" | "status" | "subjectUserId" | "subjectAgentId">;
+type DiscoveryGrant = Pick<
+  typeof connectionGrants.$inferSelect,
+  "kind" | "status" | "subjectUserId" | "subjectAgentId" | "subjectTeamId"
+>;
 type DiscoveryCatalogEntry = Pick<typeof toolCatalogEntries.$inferSelect, "toolName" | "description" | "lastSeenAt">;
 type PendingManagement = Map<
   ConnectionSearchResultItem,
@@ -227,9 +232,18 @@ function isStatementTimeoutError(error: unknown): boolean {
   return false;
 }
 
-function grantMatchesAudience(grant: DiscoveryGrant, userId: string, agentId: string) {
-  return grant.kind === "organization" || (grant.kind === "user" && grant.subjectUserId === userId)
-    || (grant.kind === "agent" && grant.subjectAgentId === agentId);
+function grantMatchesAudience(
+  grant: DiscoveryGrant,
+  userId: string,
+  agentId: string,
+  agentTeamIds?: ReadonlySet<string>,
+) {
+  return (
+    grant.kind === "organization"
+    || (grant.kind === "user" && grant.subjectUserId === userId)
+    || (grant.kind === "agent" && grant.subjectAgentId === agentId)
+    || (grant.kind === "team" && Boolean(grant.subjectTeamId) && Boolean(agentTeamIds?.has(grant.subjectTeamId!)))
+  );
 }
 
 function record(value: unknown): Record<string, unknown> | null {
@@ -528,12 +542,13 @@ function createConnectionIntentService(db: Db) {
     discovery?: {
       matching: readonly ToolConnection[];
       grantsByConnection: ReadonlyMap<string, DiscoveryGrant[]>;
+      agentTeamIds?: ReadonlySet<string>;
     };
   }) {
     const managed = input.purpose === "ai" ? await managedAgent(input.companyId, input.agentId, input.serviceSlug, { sourceRunId: input.sourceRunId, agentSetup: input.agentSetup, agentSetupOperationId: input.agentSetupOperationId, agentRow: input.agentRow }) : null;
     if (managed) {
       try {
-        const selected = await aiConnectionService(db).select({ companyId: input.companyId, agentId: input.agentId, userId: input.responsibleUserId, adapterType: managed.agent.adapterType, model: managed.adapterConfig.model, runnerProvider: managed.adapterConfig.provider, acpxAgent: managed.adapterConfig.acpxAgent, binding: managed.binding });
+        const selected = await aiConnectionService(db).select({ companyId: input.companyId, agentId: input.agentId, userId: input.responsibleUserId, adapterType: managed.agent.adapterType, model: managed.adapterConfig.model, runnerProvider: managed.adapterConfig.provider, acpxAgent: managed.adapterConfig.acpxAgent, binding: managed.binding, allowPersonalDefaultFallback: true });
         return access.getConnection(selected.connection.id, input.companyId);
       } catch (error) { if ([403, 404, 422].includes((error as { status?: number }).status ?? 0)) return null; throw error; }
     }
@@ -589,6 +604,21 @@ function createConnectionIntentService(db: Db) {
       return active.length === 1 ? usable(active[0]!.connection) : null;
     }
 
+    const hasTeamGrants = grantsByConnection.some(({ grants }) =>
+      grants.some((grant) => grant.kind === "team" && Boolean(grant.subjectTeamId)),
+    );
+    if (hasTeamGrants) {
+      const agentTeamIds = input.discovery?.agentTeamIds
+        ?? new Set(await getEffectiveAgentTeamIds(db, input.companyId, input.responsibleUserId, input.agentId));
+      const teamGrants = grantsByConnection.flatMap(({ connection, grants }) => grants
+        .filter((grant) => grant.kind === "team" && Boolean(grant.subjectTeamId) && agentTeamIds.has(grant.subjectTeamId!))
+        .map((grant) => ({ connection, grant })));
+      if (teamGrants.length > 0) {
+        const active = teamGrants.filter(({ grant }) => grant.status === "active");
+        return active.length === 1 ? usable(active[0]!.connection) : null;
+      }
+    }
+
     const personal = grantsByConnection.flatMap(({ connection, grants }) => grants
       .filter((grant) => grant.kind === "user" && grant.subjectUserId === input.responsibleUserId)
       .map((grant) => ({ connection, grant })));
@@ -628,10 +658,28 @@ function createConnectionIntentService(db: Db) {
     ));
   }
 
+  async function getEffectiveAgentTeamIds(
+    database: Db,
+    companyId: string,
+    userId: string,
+    agentId: string,
+  ): Promise<string[]> {
+    const [rawAgentTeamIds, userTeamIds] = await Promise.all([
+      getActorTeamIds(database, companyId, "agent", agentId),
+      getActorTeamIds(database, companyId, "user", userId),
+    ]);
+    const userTeamIdSet = new Set(userTeamIds);
+    return rawAgentTeamIds.filter((teamId) => userTeamIdSet.has(teamId));
+  }
+
   async function loadDiscoveryIndex(companyId: string, userId: string, agentId: string, connectionIds: string[]) {
     const grantsByConnection = new Map<string, DiscoveryGrant[]>();
     const catalogsByConnection = new Map<string, DiscoveryCatalogEntry[]>();
-    if (!connectionIds.length) return { grantsByConnection, catalogsByConnection };
+    const agentTeamIds = new Set<string>();
+    if (!connectionIds.length) return { grantsByConnection, catalogsByConnection, agentTeamIds };
+
+    const teamIds = await getEffectiveAgentTeamIds(db, companyId, userId, agentId);
+    for (const teamId of teamIds) agentTeamIds.add(teamId);
 
     const grants = await db.select({
       connectionId: connectionGrants.connectionId,
@@ -639,12 +687,16 @@ function createConnectionIntentService(db: Db) {
       status: connectionGrants.status,
       subjectUserId: connectionGrants.subjectUserId,
       subjectAgentId: connectionGrants.subjectAgentId,
+      subjectTeamId: connectionGrants.subjectTeamId,
     }).from(connectionGrants).where(and(
       eq(connectionGrants.companyId, companyId), inArray(connectionGrants.connectionId, connectionIds),
       or(
         eq(connectionGrants.kind, "organization"),
         and(eq(connectionGrants.kind, "user"), eq(connectionGrants.subjectUserId, userId)),
         and(eq(connectionGrants.kind, "agent"), eq(connectionGrants.subjectAgentId, agentId)),
+        ...(teamIds.length > 0
+          ? [and(eq(connectionGrants.kind, "team"), inUuidArray(connectionGrants.subjectTeamId, teamIds))]
+          : []),
       ),
     ));
     for (const grant of grants) {
@@ -670,7 +722,7 @@ function createConnectionIntentService(db: Db) {
         else catalogsByConnection.set(entry.connectionId, [entry]);
       }
     }
-    return { grantsByConnection, catalogsByConnection };
+    return { grantsByConnection, catalogsByConnection, agentTeamIds };
   }
 
   // Readiness uses the same credential, feature and assignment checks as the
@@ -684,6 +736,7 @@ function createConnectionIntentService(db: Db) {
   async function resolveService(service: string, companyId: string, userId: string, agentId: string, purpose?: "ai" | "channel", discovery?: {
     settings: Awaited<ReturnType<ReturnType<typeof instanceSettingsService>["getExperimental"]>>;
     configured?: { connection: ToolConnection; application?: ToolApplication; grants: DiscoveryGrant[] };
+    agentTeamIds?: ReadonlySet<string>;
   }) {
     if (!service.startsWith("connection:")) {
       const catalogSlug =
@@ -720,7 +773,11 @@ function createConnectionIntentService(db: Db) {
     const connection = configured?.connection ?? await access.getConnection(id, companyId);
     if (connection.connectionPurpose === "ai" && purpose !== "ai") throw notFound("AI authentication is not a tool connection");
     const grants = configured?.grants ?? (await access.listConnectionGrants(id, companyId)).grants;
-    if (connection.status === "archived" || !grants.some(grant => grant.status === "active" && grantMatchesAudience(grant, userId, agentId))) {
+    const resolvedAgentTeamIds = discovery?.agentTeamIds
+      ?? (grants.some(grant => grant.status === "active" && grant.kind === "team" && Boolean(grant.subjectTeamId))
+        ? new Set(await getEffectiveAgentTeamIds(db, companyId, userId, agentId))
+        : undefined);
+    if (connection.status === "archived" || !grants.some(grant => grant.status === "active" && grantMatchesAudience(grant, userId, agentId, resolvedAgentTeamIds))) {
       throw notFound("Configured connection was not found");
     }
     const application = configured?.application ?? await access.getApplication(connection.applicationId, companyId);
@@ -880,7 +937,7 @@ function createConnectionIntentService(db: Db) {
         aiOnly ? connection.connectionPurpose === "ai" : connection.connectionPurpose !== "ai");
       return [service, { definition, methods, aiOnly, matching }] as const;
     }));
-    const { grantsByConnection, catalogsByConnection: authorizedCatalogs } = await loadDiscoveryIndex(
+    const { grantsByConnection, catalogsByConnection: authorizedCatalogs, agentTeamIds } = await loadDiscoveryIndex(
       run.companyId, userId, agent.id, [...serviceConnections.values()].flatMap(({ matching }) => matching.map(connection => connection.id)),
     );
     // Deferred management enrichment for catalog and configured results, and
@@ -988,6 +1045,7 @@ function createConnectionIntentService(db: Db) {
       try {
         app = await resolveService(service, run.companyId, userId, agent.id, undefined, {
           settings,
+          agentTeamIds,
           configured: connection ? {
             connection,
             application: inventory.applicationsById.get(connection.applicationId),
@@ -1025,7 +1083,7 @@ function createConnectionIntentService(db: Db) {
       if (definition && !matching.length && yieldsToAggregators(definition)) yieldingServices.add(service);
       const ready = await usableConnectionForAgent({ companyId: run.companyId, agentId: agent.id,
         responsibleUserId: userId, serviceSlug: service, purpose: aiOnly ? "ai" : service === "agentmail" ? "channel" : undefined,
-        lowTrust, discovery: { matching, grantsByConnection }, agentRow: discoveryAgentRow });
+        lowTrust, discovery: { matching, grantsByConnection, agentTeamIds }, agentRow: discoveryAgentRow });
       const denied = !aiOnly && !ready && matching.length > 0 && await deniedForService(service);
       // Management capability and tool-access summaries cost several
       // authorization reads per method. Only returned results need them, so
@@ -1562,7 +1620,7 @@ function createConnectionIntentService(db: Db) {
     return { interactionId: interaction.id, previousRotationId: connectionIntentPayloadSchema.parse(interaction.payload).savedSetup?.credentialRotation?.previousId ?? null };
   }
 
-  async function setupOptions(interactionId: string, options: { canManageOrganizationGrant?: boolean } = {}): Promise<ConnectionIntentSetupOptions> {
+  async function setupOptions(interactionId: string, options: { canManageOrganizationGrant?: boolean; canUpdateAgentConfig?: boolean } = {}): Promise<ConnectionIntentSetupOptions> {
     const loaded = await loadIntent(interactionId);
     const payload = connectionIntentPayloadSchema.parse(loaded.interaction.payload);
     if (payload.savedSetup) {
@@ -1655,8 +1713,11 @@ function createConnectionIntentService(db: Db) {
       && (managed.binding.mode === "responsible_user" ? account.isDefault
         : account.id === managed.binding.connectionId && account.grantId === managed.binding.grantId)
     ) : undefined;
-    const selectUsableAiConnectionId = async () => {
-      if (!managed) return null;
+    const selectUsableAiConnection = async (): Promise<{
+      connectionId: string | null;
+      credentialNotShared: { connectionName?: string; hasRouting?: boolean } | null;
+    }> => {
+      if (!managed) return { connectionId: null, credentialNotShared: null };
       try {
         const selected = await aiConnectionService(db).select({
           companyId: loaded.issue.companyId,
@@ -1667,16 +1728,29 @@ function createConnectionIntentService(db: Db) {
           runnerProvider: managed.adapterConfig.provider,
           acpxAgent: managed.adapterConfig.acpxAgent,
           binding: managed.binding,
+          allowPersonalDefaultFallback: true,
           ...(managed.requiresAdoption ? { allowUninstalledPersonal: true } : {}),
         });
-        return selected.connection.id;
+        return { connectionId: selected.connection.id, credentialNotShared: null };
       } catch (error) {
-        if ([403, 404, 422].includes((error as { status?: number }).status ?? 0)) return null;
+        if (readAiConnectionConfigurationFailure(error) === "ai_connection_credential_not_shared") {
+          const detail = readAiCredentialAccessFailure(error);
+          return {
+            connectionId: null,
+            credentialNotShared: {
+              connectionName: detail?.connectionName,
+              hasRouting: detail?.hasRouting,
+            },
+          };
+        }
+        if ([403, 404, 422].includes((error as { status?: number }).status ?? 0)) {
+          return { connectionId: null, credentialNotShared: null };
+        }
         throw error;
       }
     };
-    const [usableAiConnectionId, selectedAiGrant] = await Promise.all([
-      selectUsableAiConnectionId(),
+    const [usableAiResult, selectedAiGrant] = await Promise.all([
+      selectUsableAiConnection(),
       selectedAiAccount
         ? db
             .select({
@@ -1692,6 +1766,36 @@ function createConnectionIntentService(db: Db) {
             .then((rows) => rows[0])
         : Promise.resolve(undefined),
     ]);
+    const usableAiConnectionId = usableAiResult.connectionId;
+    const aiAccessMismatch =
+      managed && !usableAiConnectionId && usableAiResult.credentialNotShared && !usableAiResult.credentialNotShared.hasRouting
+        ? {
+            ...(usableAiResult.credentialNotShared.connectionName
+              ? { configuredConnectionName: usableAiResult.credentialNotShared.connectionName }
+              : {}),
+            availableConnections: aiAccounts
+              .filter(
+                (account) =>
+                  account.provider === managed.binding.provider
+                  && account.status === "connected"
+                  && !account.routing
+                  && isAiConnectionCompatible(
+                    account,
+                    managed.agent.adapterType,
+                    managed.adapterConfig.model,
+                    managed.adapterConfig.provider,
+                    managed.adapterConfig.acpxAgent,
+                  ),
+              )
+              .sort(
+                (a, b) =>
+                  Number(b.ownership === "personal" && b.isDefault) - Number(a.ownership === "personal" && a.isDefault)
+                  || Number(b.ownership === "personal") - Number(a.ownership === "personal")
+                  || a.name.localeCompare(b.name),
+              ),
+            canSwitchToResponsibleUserDefault: options.canUpdateAgentConfig === true,
+          }
+        : undefined;
     const matchingConnections = inventory.connections.filter((connection) =>
       sourceSlugForConnection(connection, inventory.applicationsById) === app.slug
       && connection.status === "active"
@@ -1762,6 +1866,7 @@ function createConnectionIntentService(db: Db) {
             ? selectedAiAccount.ownerUserId === loaded.interaction.addresseeUserId
             : options.canManageOrganizationGrant === true),
       } : undefined,
+      ...(aiAccessMismatch ? { aiAccessMismatch } : {}),
     };
   }
 
@@ -1901,8 +2006,28 @@ function createConnectionIntentService(db: Db) {
           if (selected.connection.id !== selectedConnection.id) throw conflict("Choose this account as your personal default in Connections first");
           const installs = await txAccess.listConnectionInstalls(selectedConnection.id, loaded.issue.companyId);
           await txAccess.putConnectionInstalls(selectedConnection.id, { installs: [...installs, { targetType: "agent", targetId: payload.requestingAgentId }] }, { actorType: "user", actorId: userId });
+        } else {
+          // When the agent's pinned connection isn't shared with the addressed
+          // user, allow installing the requesting agent on their personal default
+          // so runtime fallback can use it without mutating the agent's config.
+          try {
+            await service.select({ companyId: loaded.issue.companyId, agentId: payload.requestingAgentId, userId, adapterType: managed.agent.adapterType, model: managed.adapterConfig.model, runnerProvider: managed.adapterConfig.provider, acpxAgent: managed.adapterConfig.acpxAgent, binding: managed.binding, allowPersonalDefaultFallback: true });
+          } catch (error) {
+            if (readAiConnectionConfigurationFailure(error) === "ai_connection_credential_not_shared") {
+              const fallbackSelected = await service.select({
+                companyId: loaded.issue.companyId, agentId: payload.requestingAgentId, userId,
+                adapterType: managed.agent.adapterType, model: managed.adapterConfig.model,
+                runnerProvider: managed.adapterConfig.provider, acpxAgent: managed.adapterConfig.acpxAgent,
+                binding: managed.binding, allowPersonalDefaultFallback: true, allowUninstalledPersonal: true,
+              }).catch(() => null);
+              if (fallbackSelected && fallbackSelected.attribution.mode === "responsible_user" && fallbackSelected.connection.id === selectedConnection.id) {
+                const installs = await txAccess.listConnectionInstalls(selectedConnection.id, loaded.issue.companyId);
+                await txAccess.putConnectionInstalls(selectedConnection.id, { installs: [...installs, { targetType: "agent", targetId: payload.requestingAgentId }] }, { actorType: "user", actorId: userId });
+              }
+            }
+          }
         }
-        const selected = await service.select({ companyId: loaded.issue.companyId, agentId: payload.requestingAgentId, userId, adapterType: managed.agent.adapterType, model: managed.adapterConfig.model, runnerProvider: managed.adapterConfig.provider, acpxAgent: managed.adapterConfig.acpxAgent, binding: managed.binding });
+        const selected = await service.select({ companyId: loaded.issue.companyId, agentId: payload.requestingAgentId, userId, adapterType: managed.agent.adapterType, model: managed.adapterConfig.model, runnerProvider: managed.adapterConfig.provider, acpxAgent: managed.adapterConfig.acpxAgent, binding: managed.binding, allowPersonalDefaultFallback: true });
         if (selected.connection.id !== selectedConnection.id) throw conflict("This is not the account selected for the agent");
         return txInteractions.resolveConnectionIntent(loaded.issue, interactionId, { version: 1, outcome: "connected", connectionId: selected.connection.id }, { userId });
       }
@@ -1963,10 +2088,17 @@ function createConnectionIntentService(db: Db) {
         grant.kind === "organization" && grant.status === "active"
       );
       const dedicatedGrant = grants.find((grant) => grant.kind === "agent" && grant.status === "active" && grant.subjectAgentId === payload.requestingAgentId);
-      if (!personalGrant && !organizationGrant && !dedicatedGrant) {
+      const hasTeamGrantCandidate = grants.some((grant) => grant.kind === "team" && grant.status === "active" && Boolean(grant.subjectTeamId));
+      const teamGrant = hasTeamGrantCandidate
+        ? await (async () => {
+            const agentTeamIds = new Set(await getEffectiveAgentTeamIds(tx as unknown as Db, loaded.issue.companyId, userId, payload.requestingAgentId));
+            return grants.find((grant) => grant.kind === "team" && grant.status === "active" && Boolean(grant.subjectTeamId) && agentTeamIds.has(grant.subjectTeamId!));
+          })()
+        : undefined;
+      if (!personalGrant && !organizationGrant && !dedicatedGrant && !teamGrant) {
         throw conflict("This connection has no usable identity grant");
       }
-      if (!personalGrant && !dedicatedGrant && !options.canManageOrganizationGrant) {
+      if (!personalGrant && !dedicatedGrant && !teamGrant && !options.canManageOrganizationGrant) {
         throw forbidden("Sharing a company connection requires connection-management authority");
       }
 
@@ -2094,7 +2226,8 @@ function createConnectionIntentService(db: Db) {
         try {
           await aiConnectionService(db).select({ companyId, agentId, userId: verificationUserId,
             adapterType: agent.adapterType, runnerProvider: adapterConfig.provider,
-            acpxAgent: adapterConfig.acpxAgent, model: adapterConfig.model, binding });
+            acpxAgent: adapterConfig.acpxAgent, model: adapterConfig.model, binding,
+            allowPersonalDefaultFallback: true });
         } catch (error) {
           if (!readAiConnectionConfigurationFailure(error)) throw error;
           // This context selects the card recipient only. Do not rewrite the

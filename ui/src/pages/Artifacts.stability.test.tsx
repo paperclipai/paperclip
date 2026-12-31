@@ -5,8 +5,10 @@ import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { focusManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Project } from "@paperclipai/shared";
 import { api } from "@/api/client";
 import type { CompanyArtifact } from "@/api/artifacts";
+import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { ConnectivityProvider, createConnectivityStore, type ConnectivityStore } from "@/lib/connectivity";
 import { Artifacts } from "./Artifacts";
 
@@ -167,7 +169,7 @@ describe("Artifacts infinite query stability", () => {
 
     expect(getSpy).toHaveBeenCalledTimes(1);
     const [firstPath, firstOptions] = getSpy.mock.calls[0]!;
-    expect(firstPath).toBe("/companies/company-1/artifacts?limit=30");
+    expect(firstPath).toBe("/companies/company-1/artifacts?scope=library&limit=30");
     expect(firstOptions?.signal).toBeInstanceOf(AbortSignal);
     expect(firstOptions?.signal?.aborted).toBe(false);
 
@@ -185,7 +187,7 @@ describe("Artifacts infinite query stability", () => {
     expect(firstOptions?.signal?.aborted).toBe(true);
     expect(getSpy).toHaveBeenCalledTimes(2);
     const [secondPath, secondOptions] = getSpy.mock.calls[1]!;
-    expect(secondPath).toBe("/companies/company-1/artifacts?kind=image&limit=30");
+    expect(secondPath).toBe("/companies/company-1/artifacts?kind=image&scope=library&limit=30");
     expect(secondOptions?.signal).toBeInstanceOf(AbortSignal);
     expect(secondOptions?.signal?.aborted).toBe(false);
   });
@@ -241,7 +243,7 @@ describe("Artifacts infinite query stability", () => {
     });
     await flushReact();
     expect(getSpy).toHaveBeenCalledTimes(2);
-    expect(getSpy.mock.calls[1]![0]).toBe("/companies/company-1/artifacts?limit=30&cursor=cursor-2");
+    expect(getSpy.mock.calls[1]![0]).toBe("/companies/company-1/artifacts?scope=library&limit=30&cursor=cursor-2");
 
     // Trigger an active refetch (isFetching: true, isFetchingNextPage: false).
     void client.invalidateQueries({ queryKey: ["artifacts", "company-1"] });
@@ -275,7 +277,7 @@ describe("Artifacts infinite query stability", () => {
 
     const client = await renderArtifacts();
     expect(getSpy).toHaveBeenCalledTimes(1);
-    expect(getSpy.mock.calls[0]![0]).toBe("/companies/company-1/artifacts?limit=30");
+    expect(getSpy.mock.calls[0]![0]).toBe("/companies/company-1/artifacts?scope=library&limit=30");
 
     const imagesButton = Array.from(container.querySelectorAll("button")).find(
       (button) => button.textContent?.trim() === "Images",
@@ -289,7 +291,7 @@ describe("Artifacts infinite query stability", () => {
 
     expect(getSpy).toHaveBeenCalledTimes(2);
     const [imagesPath, imagesOptions] = getSpy.mock.calls[1]!;
-    expect(imagesPath).toBe("/companies/company-1/artifacts?kind=image&limit=30");
+    expect(imagesPath).toBe("/companies/company-1/artifacts?kind=image&scope=library&limit=30");
     expect(imagesOptions?.signal?.aborted).toBe(false);
 
     void client.invalidateQueries({ queryKey: ["artifacts", "company-1"] }, { cancelRefetch: false });
@@ -316,14 +318,14 @@ describe("Artifacts infinite query stability", () => {
 
     await renderArtifacts();
     expect(getSpy).toHaveBeenCalledTimes(1);
-    expect(getSpy.mock.calls[0]![0]).toBe("/companies/company-1/artifacts?limit=30");
+    expect(getSpy.mock.calls[0]![0]).toBe("/companies/company-1/artifacts?scope=library&limit=30");
 
     const tabs = [
-      { label: "Images", expectedPath: "/companies/company-1/artifacts?kind=image&limit=30" },
-      { label: "Videos", expectedPath: "/companies/company-1/artifacts?kind=video&limit=30" },
-      { label: "Text", expectedPath: "/companies/company-1/artifacts?kind=text&limit=30" },
-      { label: "Files", expectedPath: "/companies/company-1/artifacts?kind=file&limit=30" },
-      { label: "Documents", expectedPath: "/companies/company-1/artifacts?kind=document&limit=30" },
+      { label: "Images", expectedPath: "/companies/company-1/artifacts?kind=image&scope=library&limit=30" },
+      { label: "Videos", expectedPath: "/companies/company-1/artifacts?kind=video&scope=library&limit=30" },
+      { label: "Text", expectedPath: "/companies/company-1/artifacts?kind=text&scope=library&limit=30" },
+      { label: "Files", expectedPath: "/companies/company-1/artifacts?kind=file&scope=library&limit=30" },
+      { label: "Documents", expectedPath: "/companies/company-1/artifacts?kind=document&scope=library&limit=30" },
     ];
 
     for (let i = 0; i < tabs.length; i += 1) {
@@ -385,5 +387,155 @@ describe("Artifacts infinite query stability", () => {
     });
     await flushReact();
     expect(setSearchParamsCalls.length).toBe(callsBeforeRepeat);
+  });
+
+  it("lazily loads filter options on popover open and filters artifacts by project and agent", async () => {
+    v1Enabled = true;
+    const getSpy = vi.spyOn(api, "get").mockImplementation((path: string) => {
+      if (path === "/companies/company-1/projects?includeArchived=true") {
+        return Promise.resolve([
+          { id: "proj-1", name: "Alpha Project", archivedAt: null },
+          { id: "proj-archived", name: "Archived Project", archivedAt: "2026-01-01T00:00:00.000Z" },
+        ]);
+      }
+      if (path === "/companies/company-1/agents") {
+        return Promise.resolve([
+          { id: "agent-1", name: "Builder", status: "idle" },
+          { id: "agent-old", name: "Retired", status: "terminated" },
+        ]);
+      }
+      return Promise.resolve({
+        artifacts: [sampleArtifact("filtered-1")],
+        nextCursor: null,
+      });
+    });
+
+    await renderArtifacts();
+    // Cold load must not eagerly fetch projects or agents before the filter popover opens.
+    expect(getSpy).toHaveBeenCalledTimes(1);
+    expect(getSpy.mock.calls[0]![0]).toBe("/companies/company-1/artifacts?scope=library&limit=30");
+
+    const filterTrigger = container.querySelector<HTMLButtonElement>("[data-artifacts-filter]");
+    expect(filterTrigger).not.toBeNull();
+    await act(async () => {
+      filterTrigger!.click();
+    });
+    await flushReact();
+
+    expect(getSpy.mock.calls.map((call) => call[0])).toContain("/companies/company-1/projects?includeArchived=true");
+    expect(getSpy.mock.calls.map((call) => call[0])).toContain("/companies/company-1/agents");
+    expect(document.body.querySelector('button[role="checkbox"][aria-label="Archived Project"]')).toBeNull();
+    expect(document.body.querySelector('button[role="checkbox"][aria-label="Retired"]')).toBeNull();
+
+    const projectCheckbox = document.body.querySelector<HTMLButtonElement>('button[role="checkbox"][aria-label="Alpha Project"]');
+    expect(projectCheckbox).not.toBeNull();
+    await act(async () => {
+      projectCheckbox!.click();
+    });
+    await flushReact();
+
+    expect(getSpy.mock.calls.at(-1)![0]).toBe(
+      "/companies/company-1/artifacts?scope=library&projectId=proj-1&limit=30",
+    );
+
+    const agentCheckbox = document.body.querySelector<HTMLButtonElement>('button[role="checkbox"][aria-label="Builder"]');
+    expect(agentCheckbox).not.toBeNull();
+    await act(async () => {
+      agentCheckbox!.click();
+    });
+    await flushReact();
+
+    expect(getSpy.mock.calls.at(-1)![0]).toBe(
+      "/companies/company-1/artifacts?scope=library&projectId=proj-1&agentId=agent-1&limit=30",
+    );
+    expect(filterTrigger!.getAttribute("aria-label")).toBe("Filter artifacts (2)");
+
+    const clearButton = Array.from(document.body.querySelectorAll<HTMLButtonElement>("button")).find(
+      (button) => button.textContent?.trim() === "Clear",
+    );
+    expect(clearButton).toBeTruthy();
+    await act(async () => {
+      clearButton!.click();
+    });
+    await flushReact();
+
+    expect(filterTrigger!.dataset.active).toBe("false");
+  });
+
+  it("reuses warm companyProjectsQuery cache without refetching when opening the filter popover", async () => {
+    v1Enabled = true;
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client.setQueryData(companyProjectsQuery("company-1", { includeArchived: true }).queryKey, [
+      { id: "proj-warm", name: "Warm Sidebar Project", archivedAt: null } as Project,
+    ]);
+
+    const getSpy = vi.spyOn(api, "get").mockImplementation((path: string) => {
+      if (path === "/companies/company-1/agents") {
+        return Promise.resolve([{ id: "agent-1", name: "Builder", status: "idle" }]);
+      }
+      return Promise.resolve({
+        artifacts: [sampleArtifact("warm-1")],
+        nextCursor: null,
+      });
+    });
+
+    await renderArtifacts(client);
+    const filterTrigger = container.querySelector<HTMLButtonElement>("[data-artifacts-filter]");
+    await act(async () => {
+      filterTrigger!.click();
+    });
+    await flushReact();
+
+    expect(getSpy.mock.calls.map((call) => call[0])).not.toContain("/companies/company-1/projects?includeArchived=true");
+    expect(getSpy.mock.calls.map((call) => call[0])).not.toContain("/companies/company-1/projects");
+    expect(
+      document.body.querySelector('button[role="checkbox"][aria-label="Warm Sidebar Project"]'),
+    ).not.toBeNull();
+  });
+
+  it("shows an error and retries when loading filter options fails", async () => {
+    v1Enabled = true;
+    let projectAttempts = 0;
+    vi.spyOn(api, "get").mockImplementation((path: string) => {
+      if (path === "/companies/company-1/projects?includeArchived=true") {
+        projectAttempts += 1;
+        if (projectAttempts === 1) {
+          return Promise.reject(new Error("Project service unavailable"));
+        }
+        return Promise.resolve([{ id: "proj-1", name: "Recovered Project", archivedAt: null }]);
+      }
+      if (path === "/companies/company-1/agents") {
+        return Promise.resolve([{ id: "agent-1", name: "Builder", status: "idle" }]);
+      }
+      return Promise.resolve({
+        artifacts: [sampleArtifact("err-1")],
+        nextCursor: null,
+      });
+    });
+
+    await renderArtifacts();
+    const filterTrigger = container.querySelector<HTMLButtonElement>("[data-artifacts-filter]");
+    await act(async () => {
+      filterTrigger!.click();
+    });
+    await flushReact();
+
+    const projectsOptions = document.body.querySelector('[data-filter-options="projects"]')!;
+    expect(projectsOptions.textContent).toContain("Failed to load projects.");
+    expect(projectsOptions.textContent).not.toContain("No projects");
+
+    const retryButton = Array.from(projectsOptions.querySelectorAll<HTMLButtonElement>("button")).find(
+      (button) => button.textContent?.trim() === "Retry",
+    );
+    expect(retryButton).toBeTruthy();
+
+    await act(async () => {
+      retryButton!.click();
+    });
+    await flushReact();
+
+    expect(
+      document.body.querySelector('button[role="checkbox"][aria-label="Recovered Project"]'),
+    ).not.toBeNull();
   });
 });

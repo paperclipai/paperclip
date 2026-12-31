@@ -1,4 +1,4 @@
-import { ArrowUpRight, Check, Hand } from "lucide-react";
+import { ArrowUpRight, Check, Hand, MessageSquare } from "lucide-react";
 import { type Agent, type AttentionItem, type AttentionReceipt, type AttentionSubject } from "@paperclipai/shared";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { deriveInitials } from "@/components/Identity";
@@ -96,10 +96,19 @@ export function needsYouTaskRef(item: AttentionItem): AttentionSubject | null {
   return item.relatedIssue ?? (item.subject.kind === "issue" ? item.subject : null);
 }
 
+/** The agent of the 1:1 chat a card came from, when it came from one (PAP-15194). */
+function chatOfTask(task: AttentionSubject): { agentId: string; agentName: string | null } | null {
+  const agentId = task.metadata?.conversationAgentId;
+  if (typeof agentId !== "string" || !agentId) return null;
+  const agentName = task.metadata?.conversationAgentName;
+  return { agentId, agentName: typeof agentName === "string" && agentName ? agentName : null };
+}
+
 /**
  * The footer's task link (PAP-775, UI4, UI5): the task's standard status icon,
  * then its ID, then (when there is room) its title. Opens the exact spot in
- * the task (IA5).
+ * the task (IA5). A card from a chat reads "Chat with <agent>" and opens the
+ * chat at the card (PAP-15194).
  */
 export function NeedsYouTaskLink({ task, short = false, insideStrictMask = false, onOpen }: {
   task: AttentionSubject | null;
@@ -110,6 +119,17 @@ export function NeedsYouTaskLink({ task, short = false, insideStrictMask = false
 }) {
   if (!task?.href) return null;
   const href = task.href;
+  const chat = chatOfTask(task);
+  if (chat) {
+    const label = chat.agentName ? `Chat with ${chat.agentName}` : "Open chat";
+    return <NeedsYouAnchor href={href} data-attention-task-link data-attention-chat-link={chat.agentId} title={label}
+      onPlainClick={onOpen ? (event) => { event.preventDefault(); onOpen(href); } : undefined}
+      className={cn("flex min-w-0 items-center gap-1.5 text-left text-(length:--text-compact) leading-5 text-muted-foreground hover:text-foreground", short ? "shrink-0" : "max-w-full")}>
+      <MessageSquare className="size-4 shrink-0" aria-hidden="true" />
+      <span className="min-w-0 truncate">{label}</span>
+      <ArrowUpRight className="size-4 shrink-0" aria-hidden="true" />
+    </NeedsYouAnchor>;
+  }
   return <NeedsYouAnchor href={href} data-attention-task-link title={task.title ?? undefined}
     onPlainClick={onOpen ? (event) => { event.preventDefault(); onOpen(href); } : undefined}
     className={cn("flex min-w-0 items-center gap-1.5 text-left text-(length:--text-compact) leading-5 text-muted-foreground hover:text-foreground", short ? "shrink-0" : "max-w-full")}>

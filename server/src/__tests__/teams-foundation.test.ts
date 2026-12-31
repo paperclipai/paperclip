@@ -412,13 +412,19 @@ describeEmbeddedPostgres("teams foundation (Phase 1)", { concurrent: false }, ()
       .send({ subjectType: "agent", subjectId: lowTrustAgent.id });
     expect(secondAdd.status).toBe(409);
 
-    // 3. Standard agent can join 2 active teams
+    // 3. Standard agent can join 2 active teams (separate from low-trust teams)
+    const teamStdA = (
+      await request(ownerApp).post(`/api/companies/${company.id}/teams`).send({ name: "Std Team A" })
+    ).body;
+    const teamStdB = (
+      await request(ownerApp).post(`/api/companies/${company.id}/teams`).send({ name: "Std Team B" })
+    ).body;
     const stdA = await request(ownerApp)
-      .post(`/api/companies/${company.id}/teams/${teamA.id}/members`)
+      .post(`/api/companies/${company.id}/teams/${teamStdA.id}/members`)
       .send({ subjectType: "agent", subjectId: standardAgent.id });
     expect(stdA.status).toBe(201);
     const stdB = await request(ownerApp)
-      .post(`/api/companies/${company.id}/teams/${teamB.id}/members`)
+      .post(`/api/companies/${company.id}/teams/${teamStdB.id}/members`)
       .send({ subjectType: "agent", subjectId: standardAgent.id });
     expect(stdB.status).toBe(201);
 
@@ -432,9 +438,9 @@ describeEmbeddedPostgres("teams foundation (Phase 1)", { concurrent: false }, ()
       }),
     ).rejects.toMatchObject({ status: 409 });
 
-    // 5. After removing standardAgent from teamB, switching to low_trust_review succeeds
+    // 5. After removing standardAgent from teamStdB, switching to low_trust_review succeeds
     const removeStdB = await request(ownerApp)
-      .delete(`/api/companies/${company.id}/teams/${teamB.id}/members/${stdB.body.id}`);
+      .delete(`/api/companies/${company.id}/teams/${teamStdB.id}/members/${stdB.body.id}`);
     expect(removeStdB.status).toBe(200);
 
     const updatedAgent = await agentsSvc.updatePermissions(standardAgent.id, {
@@ -525,7 +531,7 @@ describeEmbeddedPostgres("teams foundation (Phase 1)", { concurrent: false }, ()
     expect(sqlAfter).toHaveLength(0);
   });
 
-  it("does not silently grant admins access to team_private teams and audits ?breakGlass=true with lead notification", async () => {
+  it("does not grant non-member admins access to team_private teams even with ?breakGlass=true", async () => {
     const company = await seedCompany();
     const ownerId = await seedUserMember(company.id, "owner");
     const leadId = await seedUserMember(company.id, "operator");
@@ -541,22 +547,25 @@ describeEmbeddedPostgres("teams foundation (Phase 1)", { concurrent: false }, ()
         .send({ name: "Security Incident", defaultResourceVisibility: "team_private" })
     ).body;
 
-    // Owner does NOT silently inherit access to private team
+    // Owner does NOT inherit access to private team, with or without ?breakGlass=true
     const ownerList = await request(ownerApp)
       .get(`/api/companies/${company.id}/teams`);
     expect(ownerList.status).toBe(200);
     expect(ownerList.body.map((t: any) => t.id)).not.toContain(privateTeam.id);
 
+    const ownerListBreakGlass = await request(ownerApp)
+      .get(`/api/companies/${company.id}/teams?breakGlass=true`);
+    expect(ownerListBreakGlass.status).toBe(200);
+    expect(ownerListBreakGlass.body.map((t: any) => t.id)).not.toContain(privateTeam.id);
+
     const ownerReadWithoutBreakGlass = await request(ownerApp)
       .get(`/api/companies/${company.id}/teams/${privateTeam.id}`);
     expect(ownerReadWithoutBreakGlass.status).toBe(403);
 
-    // Non-admin cannot use ?breakGlass=true
     const outsiderBreakGlass = await request(outsiderApp)
       .get(`/api/companies/${company.id}/teams/${privateTeam.id}?breakGlass=true`);
     expect(outsiderBreakGlass.status).toBe(403);
 
-    // Subscribe to live events to verify visible notice to team leads
     const events: LiveEvent[] = [];
     const unsubscribe = subscribeCompanyLiveEvents(company.id, (event) => {
       events.push(event);
@@ -565,14 +574,15 @@ describeEmbeddedPostgres("teams foundation (Phase 1)", { concurrent: false }, ()
     try {
       const ownerBreakGlass = await request(ownerApp)
         .get(`/api/companies/${company.id}/teams/${privateTeam.id}?breakGlass=true`);
-      expect(ownerBreakGlass.status).toBe(200);
-      expect(ownerBreakGlass.body.id).toBe(privateTeam.id);
-      expect(ownerBreakGlass.body.breakGlass).toBe(true);
+      expect(ownerBreakGlass.status).toBe(403);
+
+      const ownerMembersBreakGlass = await request(ownerApp)
+        .get(`/api/companies/${company.id}/teams/${privateTeam.id}/members?breakGlass=true`);
+      expect(ownerMembersBreakGlass.status).toBe(403);
     } finally {
       unsubscribe();
     }
 
-    // Verify activity log audit entry
     const auditLogs = await db
       .select()
       .from(activityLog)
@@ -582,16 +592,8 @@ describeEmbeddedPostgres("teams foundation (Phase 1)", { concurrent: false }, ()
           eq(activityLog.action, "team.break_glass_read"),
         ),
       );
-    expect(auditLogs).toHaveLength(1);
-    expect(auditLogs[0]?.actorId).toBe(ownerId);
-    expect(auditLogs[0]?.entityId).toBe(privateTeam.id);
-    expect((auditLogs[0]?.details as any)?.teamLeadUserIds).toEqual([leadId]);
-
-    // Verify live event emitted to notify team leads
-    const breakGlassEvent = events.find((e) => e.type === "team.break_glass_read");
-    expect(breakGlassEvent).toBeDefined();
-    expect(breakGlassEvent?.payload?.teamId).toBe(privateTeam.id);
-    expect(breakGlassEvent?.payload?.teamLeadUserIds).toEqual([leadId]);
+    expect(auditLogs).toHaveLength(0);
+    expect(events.find((e) => e.type === "team.break_glass_read")).toBeUndefined();
   });
 
   it("blocks agent team-lead mutations when responsible user is not a team lead or admin, and runs registered TeamPolicyHook automatically", async () => {
@@ -669,5 +671,232 @@ describeEmbeddedPostgres("teams foundation (Phase 1)", { concurrent: false }, ()
     } finally {
       registerTeamPolicyHook(db, null);
     }
+  });
+
+  it("blocks mixed-trust agent teams (including concurrent races), blocks low-trust leads, enforces preset transitions, and reports agentTrustPosture (TS1-TS4)", async () => {
+    const company = await seedCompany();
+    const adminId = await seedUserMember(company.id, "admin");
+    const adminActor = boardActor(company.id, adminId, "admin");
+    const adminApp = createApp(db, adminActor);
+    const svc = teamService(db);
+    const agentsSvc = agentService(db);
+
+    const stdAgentA = await seedAgent(company.id, { trustPreset: "standard" });
+    const stdAgentB = await seedAgent(company.id, { trustPreset: "standard" });
+    const lowAgentA = await seedAgent(company.id, { trustPreset: "low_trust_review" });
+    const lowAgentB = await seedAgent(company.id, { trustPreset: "low_trust_review" });
+
+    // Empty team reports agentTrustPosture: "empty"
+    const emptyTeam = await svc.createTeam(company.id, { name: "Race Team" }, adminActor);
+    expect(emptyTeam.agentTrustPosture).toBe("empty");
+    expect(emptyTeam.standardTrustAgentCount).toBe(0);
+    expect(emptyTeam.lowTrustAgentCount).toBe(0);
+
+    // TS1: Concurrent mixed-trust addTeamMember into the same empty team serializes via FOR UPDATE
+    const raceResults = await Promise.allSettled([
+      svc.addTeamMember(
+        company.id,
+        emptyTeam.id,
+        { subjectType: "agent", subjectId: stdAgentA.id, role: "member" },
+        adminActor,
+      ),
+      svc.addTeamMember(
+        company.id,
+        emptyTeam.id,
+        { subjectType: "agent", subjectId: lowAgentA.id, role: "member" },
+        adminActor,
+      ),
+    ]);
+    const fulfilled = raceResults.filter((r) => r.status === "fulfilled");
+    const rejected = raceResults.filter(
+      (r): r is PromiseRejectedResult => r.status === "rejected",
+    );
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect((rejected[0]!.reason as { status?: number; details?: { code?: string } }).status).toBe(409);
+    expect((rejected[0]!.reason as { details?: { code?: string } }).details?.code).toBe(
+      "low_trust_team_mixed_trust_conflict",
+    );
+
+    // Clean up Race Team membership and create separate standard and low-trust teams
+    const stdTeam = await svc.createTeam(company.id, { name: "Engineering" }, adminActor);
+    const lowTeam = await svc.createTeam(company.id, { name: "PR Triage" }, adminActor);
+
+    // TS4: Low-trust agent cannot be added as team lead
+    const badLeadRes = await request(adminApp)
+      .post(`/api/companies/${company.id}/teams/${lowTeam.id}/members`)
+      .send({ subjectType: "agent", subjectId: lowAgentB.id, role: "lead" });
+    expect(badLeadRes.status).toBe(403);
+    expect(badLeadRes.body.details?.code).toBe("low_trust_team_lead_forbidden");
+
+    // Low-trust actor cannot create a team
+    const lowActorApp = createApp(db, {
+      type: "agent",
+      companyId: company.id,
+      agentId: lowAgentB.id,
+      source: "agent_key",
+      onBehalfOfUserId: adminId,
+      onBehalfOfMemberships: [{ companyId: company.id, membershipRole: "admin", status: "active" }],
+    });
+    const lowCreateRes = await request(lowActorApp)
+      .post(`/api/companies/${company.id}/teams`)
+      .send({ name: "Unauthorized Team" });
+    expect(lowCreateRes.status).toBe(403);
+    expect(lowCreateRes.body.details?.code).toBe("low_trust_team_lead_forbidden");
+
+    // Add lowAgentB as member to lowTeam, then attempt promotion to lead -> 403
+    const lowMember = await svc.addTeamMember(
+      company.id,
+      lowTeam.id,
+      { subjectType: "agent", subjectId: lowAgentB.id, role: "member" },
+      adminActor,
+    );
+    const promoteRes = await request(adminApp)
+      .patch(`/api/companies/${company.id}/teams/${lowTeam.id}/members/${lowMember.id}`)
+      .send({ role: "lead" });
+    expect(promoteRes.status).toBe(403);
+    expect(promoteRes.body.details?.code).toBe("low_trust_team_lead_forbidden");
+
+    // Adding standard agent to lowTeam fails with 409
+    const mixStdIntoLow = await request(adminApp)
+      .post(`/api/companies/${company.id}/teams/${lowTeam.id}/members`)
+      .send({ subjectType: "agent", subjectId: stdAgentB.id, role: "member" });
+    expect(mixStdIntoLow.status).toBe(409);
+    expect(mixStdIntoLow.body.details?.code).toBe("low_trust_team_mixed_trust_conflict");
+
+    // Add stdAgentB + a second standard agent to stdTeam; check posture
+    const stdAgentC = await seedAgent(company.id, { trustPreset: "standard" });
+    await svc.addTeamMember(
+      company.id,
+      stdTeam.id,
+      { subjectType: "agent", subjectId: stdAgentB.id, role: "member" },
+      adminActor,
+    );
+    await svc.addTeamMember(
+      company.id,
+      stdTeam.id,
+      { subjectType: "agent", subjectId: stdAgentC.id, role: "member" },
+      adminActor,
+    );
+    const enrichedStd = await svc.getTeam(company.id, stdTeam.id, adminActor);
+    expect(enrichedStd.agentTrustPosture).toBe("standard");
+    expect(enrichedStd.standardTrustAgentCount).toBe(2);
+    expect(enrichedStd.lowTrustAgentCount).toBe(0);
+
+    // Adding low-trust agent to stdTeam fails with 409
+    const lowAgentC = await seedAgent(company.id, { trustPreset: "low_trust_review" });
+    const mixLowIntoStd = await request(adminApp)
+      .post(`/api/companies/${company.id}/teams/${stdTeam.id}/members`)
+      .send({ subjectType: "agent", subjectId: lowAgentC.id, role: "member" });
+    expect(mixLowIntoStd.status).toBe(409);
+    expect(mixLowIntoStd.body.details?.code).toBe("low_trust_team_mixed_trust_conflict");
+
+    // Add lowAgentC to lowTeam -> two low-trust agents in same team succeeds
+    await svc.addTeamMember(
+      company.id,
+      lowTeam.id,
+      { subjectType: "agent", subjectId: lowAgentC.id, role: "member" },
+      adminActor,
+    );
+    const enrichedLow = await svc.getTeam(company.id, lowTeam.id, adminActor);
+    expect(enrichedLow.agentTrustPosture).toBe("low_trust");
+    expect(enrichedLow.standardTrustAgentCount).toBe(0);
+    expect(enrichedLow.lowTrustAgentCount).toBe(2);
+
+    // TS2: Upgrading lowAgentB -> standard while lowAgentC is in lowTeam -> 409
+    await expect(
+      agentsSvc.updatePermissions(lowAgentB.id, { canCreateAgents: false, trustPreset: "standard" }),
+    ).rejects.toMatchObject({
+      status: 409,
+      details: { code: "low_trust_team_mixed_trust_conflict" },
+    });
+
+    // TS3: Downgrading stdAgentB -> low_trust_review while stdAgentC is in stdTeam -> 409
+    await expect(
+      agentsSvc.updatePermissions(stdAgentB.id, {
+        canCreateAgents: false,
+        trustPreset: LOW_TRUST_REVIEW_PRESET,
+      }),
+    ).rejects.toMatchObject({
+      status: 409,
+      details: { code: "low_trust_team_mixed_trust_conflict" },
+    });
+
+    // Solo standard lead downgraded to low_trust_review succeeds and auto-demotes lead -> member
+    const soloTeam = await svc.createTeam(company.id, { name: "Solo Team" }, adminActor);
+    const soloAgent = await seedAgent(company.id, { trustPreset: "standard" });
+    const soloMember = await svc.addTeamMember(
+      company.id,
+      soloTeam.id,
+      { subjectType: "agent", subjectId: soloAgent.id, role: "lead" },
+      adminActor,
+    );
+    await agentsSvc.updatePermissions(soloAgent.id, {
+      canCreateAgents: false,
+      trustPreset: LOW_TRUST_REVIEW_PRESET,
+    });
+    const [demotedRow] = await db
+      .select({ role: teamMembers.role })
+      .from(teamMembers)
+      .where(eq(teamMembers.id, soloMember.id));
+    expect(demotedRow?.role).toBe("member");
+  });
+
+  it("lets standard-trust user-directed agents discover private teams their responsible user belongs to, without exposing unrelated or low-trust private teams", async () => {
+    const company = await seedCompany();
+    const ownerId = await seedUserMember(company.id, "owner");
+    const otherUserId = await seedUserMember(company.id, "operator");
+    const ownerActor = boardActor(company.id, ownerId, "owner");
+    const otherActor = boardActor(company.id, otherUserId, "operator");
+
+    const svc = teamService(db);
+    const foundersTeam = await svc.createTeam(
+      company.id,
+      { name: "Founders", defaultResourceVisibility: "team_private" },
+      ownerActor,
+    );
+    const otherPrivateTeam = await svc.createTeam(
+      company.id,
+      { name: "Other Private", defaultResourceVisibility: "team_private" },
+      otherActor,
+    );
+    const openTeam = await svc.createTeam(
+      company.id,
+      { name: "Company Open", defaultResourceVisibility: "company_open" },
+      ownerActor,
+    );
+
+    const stdAgent = await seedAgent(company.id, { trustPreset: "standard" });
+    const lowAgent = await seedAgent(company.id, { trustPreset: "low_trust_review" });
+
+    const stdApp = createApp(db, {
+      type: "agent",
+      agentId: stdAgent.id,
+      companyId: company.id,
+      onBehalfOfUserId: ownerId,
+      onBehalfOfMemberships: [{ companyId: company.id, membershipRole: "owner", status: "active" }],
+      source: "agent_jwt",
+    });
+    const stdRes = await request(stdApp).get(`/api/companies/${company.id}/teams`);
+    expect(stdRes.status).toBe(200);
+    const stdTeamIds = (stdRes.body as Array<{ id: string }>).map((t) => t.id);
+    expect(stdTeamIds).toContain(foundersTeam.id);
+    expect(stdTeamIds).toContain(openTeam.id);
+    expect(stdTeamIds).not.toContain(otherPrivateTeam.id);
+
+    const lowApp = createApp(db, {
+      type: "agent",
+      agentId: lowAgent.id,
+      companyId: company.id,
+      onBehalfOfUserId: ownerId,
+      onBehalfOfMemberships: [{ companyId: company.id, membershipRole: "owner", status: "active" }],
+      source: "agent_jwt",
+    });
+    const lowRes = await request(lowApp).get(`/api/companies/${company.id}/teams`);
+    expect(lowRes.status).toBe(200);
+    const lowTeamIds = (lowRes.body as Array<{ id: string }>).map((t) => t.id);
+    expect(lowTeamIds).toContain(openTeam.id);
+    expect(lowTeamIds).not.toContain(foundersTeam.id);
+    expect(lowTeamIds).not.toContain(otherPrivateTeam.id);
   });
 });

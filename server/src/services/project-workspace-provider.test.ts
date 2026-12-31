@@ -96,7 +96,7 @@ describe("evaluateRetainedPluginTaskWorkspaceOwnership", () => {
     ).toBe("detach_and_replace");
   });
 
-  it("rejects with mismatch when a different agent runs in a different environment", () => {
+  it("detaches and replaces a projectless fresh task directory when reassigned to a different agent on another environment of the same plugin", () => {
     const { issueId, workspaceId, workspace } = makeFreshWorkspaceFixture();
     const otherAgentId = randomUUID();
     const nextEnvironment = makeEnvironment({
@@ -115,7 +115,7 @@ describe("evaluateRetainedPluginTaskWorkspaceOwnership", () => {
         issueId,
         issueExecutionWorkspaceId: workspaceId,
       }),
-    ).toBe("mismatch");
+    ).toBe("detach_and_replace");
   });
 
   it("rejects with mismatch when the target environment uses a different plugin", () => {

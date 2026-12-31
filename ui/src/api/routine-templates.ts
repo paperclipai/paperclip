@@ -11,6 +11,7 @@ export interface ListRoutineTemplatesParams {
   category?: string;
   connection?: string;
   role?: string;
+  creator?: string;
 }
 
 export const routineTemplatesApi = {
@@ -24,6 +25,7 @@ export const routineTemplatesApi = {
     if (params?.category?.trim()) search.set("category", params.category.trim());
     if (params?.connection?.trim()) search.set("connection", params.connection.trim());
     if (params?.role?.trim()) search.set("role", params.role.trim());
+    if (params?.creator?.trim()) search.set("creator", params.creator.trim());
     const qs = search.toString();
     const path = `/companies/${companyId}/routine-templates${qs ? `?${qs}` : ""}`;
     return options

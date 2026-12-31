@@ -389,6 +389,22 @@ notice asks the owner to assign the task to an agent that can use the saved
 workspace, or to change the agent's environment. Run-failure reporting skips
 this pre-dispatch outcome.
 
+A plugin task workspace (for example, on an agent computer) records the agent
+and environment that own it. Another agent in the same environment gets a new
+workspace. A projectless task directory also moves to a new workspace when any
+agent runs it in another environment of the same plugin. Any other run in a
+different environment, such as a task in a project, cannot use the saved files. A board user
+can still assign the task to such an agent. An ordinary run on the task's saved
+workspace then stops before any workspace or environment work and ends
+`configuration_incomplete` (reason `retained_workspace_environment_incompatible`).
+The saved workspace and the task's binding to it are unchanged. To continue the
+saved work, the task notice asks the owner to assign the task back to the agent
+that keeps the workspace. When that agent itself changed environment, the notice
+asks the owner to change it back. Another agent in the saved environment starts
+in a new workspace. Run-failure reporting skips
+this pre-dispatch outcome. An explicit workspace choice, a saved Retry, and a
+recovery bound to that workspace still fail with `plugin_workspace_owner_mismatch`.
+
 A replacement controller reconstructs an active remote agent-directory cache
 from the registered sandbox, including unsaved files. The remote directory,
 lease and save baseline remain unchanged; current canonical files are never

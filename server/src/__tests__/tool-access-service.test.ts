@@ -2,8 +2,7 @@ import { withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-lo
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../services/delivery-work-notifications.js";
 import { UNSUPPORTED_TOOL_CONNECTION_TRANSPORT_MESSAGE } from "../services/tool-access/catalog/failures.js";
 import { repairUnsupportedVoiceConnectionHealth } from "../services/tool-access/catalog/health.js";
-const googleSignIn = vi.hoisted(() => ({ cloudHosted: true }));
-vi.mock("../services/google-sign-in-availability.js", () => ({ paperclipGoogleSignInAvailable: () => googleSignIn.cloudHosted }));
+import { pluginOAuthBrokerId } from "../services/oauth-broker-plugin.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import * as fs from "node:fs/promises";
 import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
@@ -116,7 +115,7 @@ import {
 } from "../services/tool-gateway.js";
 import { toolAccessRoutes } from "../routes/tool-access.js";
 import { errorHandler } from "../middleware/index.js";
-import * as sentry from "../sentry.js";
+import * as errorReporter from "../error-reporter.js";
 import { HttpError } from "../errors.js";
 import { githubConnectionEventService } from "../services/github-connection-events.js";
 import type { VercelConnectClient } from "../services/vercel-connect.js";
@@ -179,6 +178,7 @@ function fakeGoogleWorkspaceConnector(
   companyId: string,
   userId: string,
   profile: GoogleWorkspaceConnectorProfileId = "gmail.draft",
+  options: { brokerId?: string | null } = {},
 ): PaperclipCloudConnector {
   const profileDefinition = GOOGLE_WORKSPACE_CONNECTOR_PROFILES[profile];
   const tokenPrefix = profile.split(".")[0]!;
@@ -197,7 +197,9 @@ function fakeGoogleWorkspaceConnector(
     provider: "google" as const,
     profile,
   };
+  const brokerId = options.brokerId === undefined ? pluginOAuthBrokerId("paperclip.cloud-connectors") : options.brokerId ?? undefined;
   return {
+    ...(brokerId ? { brokerId } : {}),
     getCapabilities: vi.fn(async () => [profile]),
     startAuthorization: vi.fn(async ({ returnState }) => ({
       authorizationUrl: `https://accounts.google.com/o/oauth2/v2/auth?state=${encodeURIComponent(returnState)}`,
@@ -3733,7 +3735,7 @@ describeEmbeddedPostgres("tool access service", () => {
       transportConfig: { url: "https://audit-failure.example.test/mcp" },
     }).returning();
     vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(null, { status: 503 }));
-    const capture = vi.spyOn(sentry, "captureException").mockImplementation(() => {});
+    const capture = vi.spyOn(errorReporter, "reportServerError").mockImplementation(() => {});
     await db.execute(sql`CREATE FUNCTION test_mcp_audit_failure() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN RAISE EXCEPTION 'synthetic MCP audit write failure'; END $$`);
     await db.execute(sql`CREATE TRIGGER test_mcp_audit_failure BEFORE INSERT ON tool_access_audit_events
@@ -6117,6 +6119,7 @@ describeEmbeddedPostgres("tool access service", () => {
       company.id,
       userId,
       "gmail.archive",
+      { brokerId: null },
     );
     const archivePilot = await request(
       createRouteApp(
@@ -8210,7 +8213,7 @@ describeEmbeddedPostgres("tool access service", () => {
       const company = await createCompany(db);
       const userId = "board-user";
       await grantBoardUser(db, company.id, userId, [], "owner");
-      const connector = fakeGoogleWorkspaceConnector(company.id, userId, profile);
+      const connector = fakeGoogleWorkspaceConnector(company.id, userId, profile, { brokerId: null });
       const app = createRouteApp(db, boardSessionActor(company.id, "owner", userId), undefined, { paperclipCloudConnector: connector });
       const gallery = await request(app).get(`/api/companies/${company.id}/tools/gallery`);
       expect(gallery.body.apps.find((entry: { slug: string }) => entry.slug === slug)?.methods
@@ -8247,6 +8250,7 @@ describeEmbeddedPostgres("tool access service", () => {
     await db.update(toolConnections).set({ config, transportConfig: config }).where(eq(toolConnections.id, row.id));
     const [grant] = await db.select().from(connectionGrants).where(eq(connectionGrants.connectionId, row.id));
     vi.mocked(connector.startAuthorization).mockClear();
+    (connector as { brokerId?: string }).brokerId = undefined;
 
     await service.refreshOAuthGrantCredentials({ companyId: company.id, connectionId: row.id, grantId: grant.id, forceRefresh: true, actor });
     expect(connector.refresh).toHaveBeenCalledWith(expect.objectContaining({ profile: "gmail.archive" }));
@@ -8274,35 +8278,31 @@ describeEmbeddedPostgres("tool access service", () => {
     });
     const [grant] = await db.select().from(connectionGrants).where(eq(connectionGrants.connectionId, connected.connectionId));
     vi.mocked(connector.startAuthorization).mockClear();
-    googleSignIn.cloudHosted = false;
-    try {
-      await service.refreshOAuthGrantCredentials({ companyId: company.id, connectionId: connected.connectionId, grantId: grant.id, forceRefresh: true, actor });
-      expect(connector.refresh).toHaveBeenCalledWith(expect.objectContaining({ profile: "gmail.draft" }));
+    (connector as { brokerId?: string }).brokerId = undefined;
+    await service.refreshOAuthGrantCredentials({ companyId: company.id, connectionId: connected.connectionId, grantId: grant.id, forceRefresh: true, actor });
+    expect(connector.refresh).toHaveBeenCalledWith(expect.objectContaining({ profile: "gmail.draft" }));
 
-      await expect(service.startOAuth(company.id, connected.connectionId, { redirectUri, actor })).rejects.toMatchObject({
-        status: 422, message: GOOGLE_SIGN_IN_CLOUD_ONLY_MESSAGE, details: { code: "google_sign_in_cloud_only" },
-      });
-      await expect(service.connectGalleryApp(company.id, {
-        galleryKey: "gmail", connectionMethodKey: "paperclip-draft", grantKind: "user", name: "New Gmail",
-      }, actor)).rejects.toMatchObject({ status: 422 });
-      expect(connector.startAuthorization).not.toHaveBeenCalled();
+    await expect(service.startOAuth(company.id, connected.connectionId, { redirectUri, actor })).rejects.toMatchObject({
+      status: 422, message: GOOGLE_SIGN_IN_CLOUD_ONLY_MESSAGE, details: { code: "google_sign_in_cloud_only" },
+    });
+    await expect(service.connectGalleryApp(company.id, {
+      galleryKey: "gmail", connectionMethodKey: "paperclip-draft", grantKind: "user", name: "New Gmail",
+    }, actor)).rejects.toMatchObject({ status: 422 });
+    expect(connector.startAuthorization).not.toHaveBeenCalled();
 
-      for (const status of [409, 403]) {
-        await db.update(connectionGrants).set({ status: "active" }).where(eq(connectionGrants.id, grant.id));
-        vi.mocked(connector.refresh).mockRejectedValueOnce(new PaperclipCloudConnectorError(
-          `Paperclip Cloud connector rejected the request (operation=refresh, status=${status}, reason=PROVIDER_CLOUD_ONLY)`,
-          status === 409 ? "REAUTHORIZATION_REQUIRED" : "CONNECTOR_REQUEST_FAILED", status, undefined, "PROVIDER_CLOUD_ONLY",
-        ));
-        await expect(service.refreshOAuthGrantCredentials({ companyId: company.id, connectionId: connected.connectionId, grantId: grant.id, forceRefresh: true, actor }))
-          .rejects.toMatchObject({
-            status: 422,
-            message: `Reconnect required. ${GOOGLE_SIGN_IN_CLOUD_ONLY_MESSAGE}`,
-            details: { code: "oauth_reauthorization_required", reason: "google_sign_in_cloud_only" },
-          });
-        expect((await db.select().from(connectionGrants).where(eq(connectionGrants.id, grant.id)))[0].status).toBe("needs_reauthorization");
-      }
-    } finally {
-      googleSignIn.cloudHosted = true;
+    for (const status of [409, 403]) {
+      await db.update(connectionGrants).set({ status: "active" }).where(eq(connectionGrants.id, grant.id));
+      vi.mocked(connector.refresh).mockRejectedValueOnce(new PaperclipCloudConnectorError(
+        `Paperclip Cloud connector rejected the request (operation=refresh, status=${status}, reason=PROVIDER_CLOUD_ONLY)`,
+        status === 409 ? "REAUTHORIZATION_REQUIRED" : "CONNECTOR_REQUEST_FAILED", status, undefined, "PROVIDER_CLOUD_ONLY",
+      ));
+      await expect(service.refreshOAuthGrantCredentials({ companyId: company.id, connectionId: connected.connectionId, grantId: grant.id, forceRefresh: true, actor }))
+        .rejects.toMatchObject({
+          status: 422,
+          message: `Reconnect required. ${GOOGLE_SIGN_IN_CLOUD_ONLY_MESSAGE}`,
+          details: { code: "oauth_reauthorization_required", reason: "google_sign_in_cloud_only" },
+        });
+      expect((await db.select().from(connectionGrants).where(eq(connectionGrants.id, grant.id)))[0].status).toBe("needs_reauthorization");
     }
   });
 
@@ -9116,7 +9116,6 @@ describeEmbeddedPostgres("tool access service", () => {
     const githubDefinition = getConnectableAppDefinition("github")!;
     const previousOwnershipAvailability = githubDefinition.ownershipAvailability;
     githubDefinition.ownershipAvailability = { ...previousOwnershipAvailability, platform_shared: true };
-    googleSignIn.cloudHosted = false;
     try {
       const app = createRouteApp(db, boardSessionActor(company.id, "owner", userId), undefined, { paperclipCloudConnector: connector });
       const connected = await request(app)
@@ -9126,7 +9125,6 @@ describeEmbeddedPostgres("tool access service", () => {
       expect(connected.body.code).not.toBe("google_sign_in_cloud_only");
       expect(JSON.stringify(connected.body)).not.toContain(GOOGLE_SIGN_IN_CLOUD_ONLY_MESSAGE);
     } finally {
-      googleSignIn.cloudHosted = true;
       githubDefinition.ownershipAvailability = previousOwnershipAvailability;
     }
   });
@@ -15879,7 +15877,7 @@ describeEmbeddedPostgres("tool access service", () => {
       }),
     });
     await db.delete(toolCatalogEntries).where(eq(toolCatalogEntries.connectionId, connect.connectionId));
-    const capture = vi.spyOn(sentry, "captureException").mockImplementation(() => {});
+    const capture = vi.spyOn(errorReporter, "reportServerError").mockImplementation(() => {});
     const app = createRouteApp(db, boardSessionActor(company.id, "owner", "board"));
     const url = `/api/tool-connections/${connect.connectionId}/${path}`;
     const response = await (path === "catalog" ? request(app).get(url) : request(app).post(url));
@@ -17442,7 +17440,7 @@ describeEmbeddedPostgres("tool access service", () => {
         } }),
         { status: 400, headers: { "content-type": "application/json" } },
       ));
-      const capture = vi.spyOn(sentry, "captureException").mockImplementation(() => {});
+      const capture = vi.spyOn(errorReporter, "reportServerError").mockImplementation(() => {});
       const app = createRouteApp(db);
       const url = `/api/tool-connections/${connection!.id}/${path}`;
       const response = await (path === "catalog" ? request(app).get(url) : request(app).post(url));
@@ -17492,7 +17490,7 @@ describeEmbeddedPostgres("tool access service", () => {
         JSON.stringify({ error: "private provider details" }),
         { status: upstreamStatus, headers: { "www-authenticate": 'Bearer error="insufficient_scope", scope="tools:read"' } },
       ));
-      const capture = vi.spyOn(sentry, "captureException").mockImplementation(() => {});
+      const capture = vi.spyOn(errorReporter, "reportServerError").mockImplementation(() => {});
       const app = createRouteApp(db);
       const url = `/api/tool-connections/${connection!.id}/${path}`;
       const response = await (path === "catalog" ? request(app).get(url) : request(app).post(url));
@@ -17571,7 +17569,7 @@ describeEmbeddedPostgres("tool access service", () => {
         }),
       );
       const capture = vi
-        .spyOn(sentry, "captureException")
+        .spyOn(errorReporter, "reportServerError")
         .mockImplementation(() => {});
       const app = createRouteApp(db);
       const url = `/api/tool-connections/${connection!.id}/${path}`;
@@ -17635,7 +17633,7 @@ describeEmbeddedPostgres("tool access service", () => {
       }
       return new Response(JSON.stringify({ jsonrpc: "2.0", id: request.id, result: { protocolVersion: "2025-06-18" } }));
     });
-    const capture = vi.spyOn(sentry, "captureException").mockImplementation(() => {});
+    const capture = vi.spyOn(errorReporter, "reportServerError").mockImplementation(() => {});
     const response = await request(createRouteApp(db)).post(`/api/tool-connections/${connection!.id}/catalog/refresh`);
     expect(response.status).toBe(502);
     expect(response.body.error).toBeTruthy();
@@ -17672,7 +17670,7 @@ describeEmbeddedPostgres("tool access service", () => {
         transportConfig: { url: "https://transport-status.example.test/mcp" },
       }).returning();
       vi.spyOn(globalThis, "fetch").mockImplementation(async () => reply());
-      const capture = vi.spyOn(sentry, "captureException").mockImplementation(() => {});
+      const capture = vi.spyOn(errorReporter, "reportServerError").mockImplementation(() => {});
       const response = await request(createRouteApp(db)).post(`/api/tool-connections/${connection!.id}/catalog/refresh`);
 
       expect(response.status).toBe(502);

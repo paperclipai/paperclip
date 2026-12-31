@@ -15,7 +15,6 @@ import {
   ExternalLink,
   Loader2,
   RefreshCw,
-  Wrench,
 } from "lucide-react";
 import { Link } from "@/lib/router";
 import { agentsApi } from "@/api/agents";
@@ -41,7 +40,6 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { ToggleSwitch } from "@/components/ui/toggle-switch";
 
 const NO_MANAGER_VALUE = "__none__";
 
@@ -127,7 +125,6 @@ export function HireFromFoundryDialog({
   const [role, setRole] = useState<string>("engineer");
   const [reportsTo, setReportsTo] = useState<string>("");
   const [protocol, setProtocol] = useState<MicrosoftFoundryProtocol>("responses");
-  const [enablePaperclipMcp, setEnablePaperclipMcp] = useState(true);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
   const selectDiscoveredAgent = (item: MicrosoftFoundryDiscoveredAgent) => {
@@ -141,9 +138,6 @@ export function HireFromFoundryDialog({
     setCapabilities(combinedCapabilities);
     const defaultProto = item.protocols.includes("responses") ? "responses" : "a2a";
     setProtocol(defaultProto);
-    if (defaultProto === "a2a") {
-      setEnablePaperclipMcp(false);
-    }
     setSubmitError(null);
   };
 
@@ -179,7 +173,7 @@ export function HireFromFoundryDialog({
             ? { foundryAgentVersion: selectedFoundryAgent.activeVersion }
             : {}),
           foundryProtocol: protocol,
-          enablePaperclipMcp: protocol === "responses" ? enablePaperclipMcp : false,
+          enablePaperclipMcp: protocol === "responses",
           foundryPortalUrl: portalUrl,
           maxEstimatedSessionCostUsd: 5,
         },
@@ -484,11 +478,7 @@ export function HireFromFoundryDialog({
                       <Select
                         value={protocol}
                         onValueChange={(val) => {
-                          const nextProto = val as MicrosoftFoundryProtocol;
-                          setProtocol(nextProto);
-                          if (nextProto === "a2a") {
-                            setEnablePaperclipMcp(false);
-                          }
+                          setProtocol(val as MicrosoftFoundryProtocol);
                         }}
                       >
                         <SelectTrigger id="foundry-hire-protocol" className="w-full min-w-0">
@@ -502,26 +492,6 @@ export function HireFromFoundryDialog({
                         </SelectContent>
                       </Select>
                     </div>
-                  </div>
-
-                  <div className="flex items-start justify-between gap-4 rounded-md border border-border bg-card px-3 py-2.5">
-                    <div className="space-y-0.5">
-                      <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
-                        <Wrench className="size-3.5 text-muted-foreground" />
-                        Enable Paperclip MCP Tools
-                      </div>
-                      <p className="text-xs text-muted-foreground">
-                        {protocol === "a2a"
-                          ? "Paperclip MCP tools require the Responses protocol."
-                          : "Mints a run-scoped MCP endpoint so this Foundry agent can comment on tasks, create subtasks, update status, and query company Record Databases."}
-                      </p>
-                    </div>
-                    <ToggleSwitch
-                      aria-label="Enable Paperclip MCP Tools"
-                      disabled={protocol === "a2a"}
-                      checked={protocol === "responses" && enablePaperclipMcp}
-                      onCheckedChange={setEnablePaperclipMcp}
-                    />
                   </div>
                 </div>
               )}

@@ -224,3 +224,33 @@ it("uses the next local weekday and the viewer's 24-hour clock in Tokyo", () => 
   const result = localizeResetTime({ message }, now, "Asia/Tokyo", "en-GB");
   expect(result).toMatch(/Weekly limit · resets Tue,? 00:00/);
 });
+
+it("always styles top-of-task ExecutionBlockerNotice error and taking-longer banners with padding and background", () => {
+  const errorHtml = renderToStaticMarkup(
+    <MemoryRouter>
+      <ExecutionBlockerNotice
+        presentation={null}
+        canRetry
+        onRetry={() => {}}
+        error={new Error("Retry could not be started.")}
+      />
+    </MemoryRouter>,
+  );
+  expect(errorHtml).toContain("Retry could not be started.");
+  expect(errorHtml).toMatch(/class="[^"]*\bpt-4\b/);
+  expect(errorHtml).toMatch(/role="alert"[^>]*class="[^"]*\brounded-lg\b[^"]*\bbg-destructive\/10\b[^"]*\bp-4\b/);
+
+  const takingLongerHtml = renderToStaticMarkup(
+    <MemoryRouter>
+      <ExecutionBlockerNotice
+        presentation={null}
+        canRetry
+        onRetry={() => {}}
+        takingLonger
+      />
+    </MemoryRouter>,
+  );
+  expect(takingLongerHtml).toContain("Taking longer than usual…");
+  expect(takingLongerHtml).toMatch(/class="[^"]*\bpt-4\b/);
+  expect(takingLongerHtml).toMatch(/role="status"[^>]*class="[^"]*\brounded-lg\b[^"]*\bbg-muted\/50\b/);
+});

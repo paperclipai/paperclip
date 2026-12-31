@@ -24,13 +24,13 @@ const MODEL_ADAPTERS = new Set([
 
 export function supportsComposerModel(agent: Agent | undefined): boolean {
   return Boolean(agent && MODEL_ADAPTERS.has(agent.adapterType)
-    && !(agent.adapterType === "paperclip_runner" && agent.adapterConfig.provider === "muse"));
+    && !(agent.adapterType === "paperclip_runner" && (agent.adapterConfig.provider === "muse" || agent.adapterConfig.provider === "claude_duet")));
 }
 
 /** Resolve visible defaults; host environment and a local CLI's own config are unknown. */
 export function composerDefaultModel(agent: Agent | undefined): string {
   if (!agent) return "";
-  const config = agent.adapterConfig;
+  const config = agent.adapterConfig ?? {};
   const configured = typeof config.model === "string" ? config.model.trim() : "";
   if (configured) return configured;
   if (agent.adapterType === "claude_local") {

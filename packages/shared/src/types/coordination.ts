@@ -484,12 +484,17 @@ export interface ResponsibilityCoordinationOverview {
       health: "on_track" | "at_risk" | "behind" | "not_measured";
       updatedAt: string | null;
       metricSummary?: ResponsibilityMetricSummary | null;
+      source?: "bar" | "metric";
     } | null;
     permissions?: ResponsibilityPermissionDto[];
     effectivePermissions: {
       read: boolean;
       edit: boolean;
       manage: boolean;
+    };
+    detailPermissions?: {
+      edit: boolean;
+      delete: boolean;
     };
   };
   routines: ResponsibilityCoordinationRoutineSummary[];

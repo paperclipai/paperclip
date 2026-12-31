@@ -22,15 +22,15 @@ Controls are listed alphabetically within each section. Hosting operators can hi
 controls they manage; empty developer and legacy sections are omitted. Hidden
 controls retain their configured values.
 
-On Paperclip Cloud staging (`*.staging.paperclip.app`), instance admins can
-view and change experimental settings that Cloud has not enabled. A feature
-enabled by Cloud stays on for every managed stack, including staging, even when
-an older saved tenant value is false. Its control is locked, and attempts to
-disable it through the settings API return `403`. Cloud-disabled experiments
-can still be changed on staging, and saved choices survive reloads. Production Cloud
-keeps its managed values and hosting restrictions. Staging only permits changes
-to an explicit list of feature controls. Cloud access and execution policies,
-including managed-sandbox-only execution, remain managed on staging.
+Hosting operators can expose a subset of experimental controls via
+`PAPERCLIP_VISIBLE_EXPERIMENTAL_SETTINGS` (or `visibleExperimentalSettings` in
+`PAPERCLIP_MANAGED_CONFIG`) while keeping other controls hidden under
+`PAPERCLIP_HIDDEN_SETTINGS`. A feature enabled by `PAPERCLIP_MANAGED_CONFIG`
+stays on even when an older saved value is false; its control is locked, and
+attempts to disable it through the settings API return `403`. Disabled managed
+defaults listed in `PAPERCLIP_VISIBLE_EXPERIMENTAL_SETTINGS` can still be
+changed by instance admins, and saved choices survive reloads. Features not
+listed remain locked to their managed values.
 
 The CLI exposes the same surface:
 

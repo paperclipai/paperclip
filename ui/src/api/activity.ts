@@ -32,6 +32,7 @@ export interface RunForIssue {
   usageJson: Record<string, unknown> | null;
   resultJson: Record<string, unknown> | null;
   logBytes?: number | null;
+  hasLog?: boolean;
   retryOfRunId?: string | null;
   scheduledRetryAt?: string | null;
   scheduledRetryAttempt?: number;
@@ -46,6 +47,7 @@ export interface RunForIssue {
   nextAction?: string | null;
   triggeringChatInputId?: string | null;
   wakeCommentIds?: string[] | null;
+  undoneFrom?: string | null;
   /** Queued messages this run's first provider turn took while it was starting. */
   firstTurnCommentIds?: string[] | null;
   wakeCommentId?: string | null;

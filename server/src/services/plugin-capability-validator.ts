@@ -131,6 +131,8 @@ const OPERATION_CAPABILITIES: Record<string, readonly PluginCapability[]> = {
   "webhooks.receive": ["webhooks.receive"],
   "http.request": ["http.outbound"],
   "secrets.resolve": ["secrets.read-ref"],
+  "storageBackends.get": ["storage.backends.provide"],
+  "storageBackends.prepareSnapshotTarget": ["storage.backends.provide"],
 
   // Agent tools
   "agent.tools.register": ["agent.tools.register"],

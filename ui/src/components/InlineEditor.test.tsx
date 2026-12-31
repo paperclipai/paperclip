@@ -94,6 +94,37 @@ describe("InlineEditor restoring a draft after a reload", () => {
     expect(container.textContent).toBe("Their title");
   });
 
+  it("reports the conflict when the page already shows the changed title", async () => {
+    serverTitle = "Their title";
+    await render("Their title");
+    await settle();
+    expect(onSave).not.toHaveBeenCalled();
+    expect(textarea()?.value).toBe("My title");
+    expect(textarea()?.getAttribute("aria-invalid")).toBe("true");
+    expect(localStorage.getItem(STORAGE_KEY)).not.toBeNull();
+    await type("My title after review");
+    await act(async () => {
+      textarea()!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    await settle();
+    expect(serverTitle).toBe("My title after review");
+    expect(textarea()).toBeNull();
+  });
+
+  it("reports the conflict from the shown title when there is no fresh read", async () => {
+    await act(async () => {
+      root.render(
+        <ConnectivityProvider store={store}>
+          <InlineEditor value="Their title" onSave={onSave} draftKey="title" />
+        </ConnectivityProvider>,
+      );
+    });
+    await settle();
+    expect(onSave).not.toHaveBeenCalled();
+    expect(textarea()?.value).toBe("My title");
+    expect(textarea()?.getAttribute("aria-invalid")).toBe("true");
+  });
+
   it("keeps an offline draft open until it can be saved", async () => {
     serverTitle = "Old title";
     let offline = true;

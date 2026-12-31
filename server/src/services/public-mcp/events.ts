@@ -1,10 +1,12 @@
+import { performance } from "node:perf_hooks";
 import { authorizeDotCloudEvent, currentDotEventNamespace } from "./dot-cloud-event-authority.js";
 import {cloudEventAuthoritySchema,cloudEventValidationOrigin,currentTenantEventOrigin,type CloudEventAuthority} from "./cloud-event-authority.js";
 import { createHash, randomUUID } from "node:crypto";
-import { and, asc, count, inArray, eq, gt, gte, isNotNull, isNull, lt, lte, or, sql } from "drizzle-orm";
+import { and, asc, count, getTableColumns, inArray, eq, gt, gte, isNotNull, isNull, lt, lte, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { companies, activityLog, issueComments, heartbeatRuns, dotMailboxItems, dotAgentBindings, dotRunnerAssignments, mcpEventAdmissions as admissions, mcpEventDeliveries as deliveries, mcpEventSubscriptions as subscriptions, type Db } from "@paperclipai/db";
 import { dotRunnerBroker } from "../dot-runner-broker.js";
+import { beforePendingChatResetCondition } from "../current-chat-message.js";
 import { ISSUE_STATUSES } from "@paperclipai/shared";
 import { createLocalEncryptedCipher, localEncryptedProvider } from "../../secrets/local-encrypted-provider.js";
 import { logActivity } from "../activity-log.js";
@@ -15,6 +17,7 @@ import { type ApiDispatch } from "./capabilities.js";
 import { PublicMcpDisabledError, type McpPrincipal, type PublicMcpOAuth } from "./oauth.js";
 import { boundedJson, callbackUrl, eventFetch, McpEventError, postEvent, signingKey, verifyCallback, type EventFetch } from "./event-webhooks.js";
 import { waitingForDotPickup } from "./idle-event-schedule.js";
+import { dotCallbackTracingEnabled, traceDotCallback, type DotCallbackTrace } from "./dot-callback-timing.js";
 
 const names = ["paperclip.task.status_changed", "paperclip.task.comment_created", "paperclip.task.document_updated", "paperclip.dot.work_available", "paperclip.dot.mailbox_updated"] as const;
 const filters = z.object({ companyId: z.uuid(), taskId: z.uuid(), statuses: z.array(z.enum(ISSUE_STATUSES)).min(1).max(ISSUE_STATUSES.length).optional() }).strict();
@@ -31,6 +34,7 @@ const dotPickupSourcePrefix = "dot-pickup-reminder:";
 const dotPickupEventPrefix = "evt_dot_pickup_";
 type Subscription = typeof subscriptions.$inferSelect;
 export type {CloudEventAuthority} from "./cloud-event-authority.js";
+type DotCallbackOffer = { runId: string; assignmentCreatedAtMs: number; mailboxCreatedAtMs: number };
 type Destination = { url: string; secret: string; previousSecret?: string; previousUntil?: number; cloud?: CloudEventAuthority };
 
 export const publicMcpEventDefinitions = names.slice(0, 3).map((name, index) => ({
@@ -77,7 +81,7 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
   async function authorize(principal: McpPrincipal, args: z.infer<typeof resourceFilters>) {
     if (args.bindingId) {
       if (!options.enableDotRunner) throw new McpEventError(-32602, "Dot requires the dedicated agent endpoint.");
-      await dotRunnerBroker(db).authorizeBinding(principal, args.companyId, args.bindingId); return;
+      return dotRunnerBroker(db).authorizeBinding(principal, args.companyId, args.bindingId);
     }
     if (args.companyId !== principal.grant.companyId || !principal.grant.scopes.includes("paperclip:read")) throw new McpEventError(-32602, "This task is outside the authorized company.");
     await api(principal, "GET", `/issues/${args.taskId}`);
@@ -290,13 +294,13 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
   async function enqueue(s: Subscription) {
     if (s.bindingId) {
       if (!options.enableDotRunner) return;
-      const [binding] = await db.select().from(dotAgentBindings).where(and(eq(dotAgentBindings.id, s.bindingId), eq(dotAgentBindings.companyId, s.companyId), isNull(dotAgentBindings.revokedAt)));
-      if (!binding) return;
-      // SQL idempotency makes this safe across restarts, replicas and callback
-      // renewals. Reload before filtering delivery against the newly issued test.
-      await dotRunnerBroker(db).challenge(binding.companyId, binding.agentId, { automatic: true, bindingId: binding.id });
-      const [b] = await db.select().from(dotAgentBindings).where(and(eq(dotAgentBindings.id, binding.id), isNull(dotAgentBindings.revokedAt)));
+      const [b] = await db.select().from(dotAgentBindings).where(and(eq(dotAgentBindings.id, s.bindingId), eq(dotAgentBindings.companyId, s.companyId), isNull(dotAgentBindings.revokedAt)));
       if (!b) return;
+      // A ready binding needs no automatic test. The broker rechecks under
+      // lock before issuing a challenge during initial setup.
+      if (!b.readyAt && !b.challengeHash) {
+        await dotRunnerBroker(db).challenge(b.companyId, b.agentId, { automatic: true, bindingId: b.id });
+      }
       // Materialize only references to newly recorded task input. This does not steer
       // an external provider or create execution authority; the current run reads its history.
       await db.transaction(async tx => {
@@ -307,19 +311,26 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
           .innerJoin(issueComments, and(eq(issueComments.issueId, heartbeatRuns.nativeIssueId), eq(issueComments.companyId, b.companyId)))
           .where(and(eq(dotRunnerAssignments.companyId, b.companyId), eq(dotRunnerAssignments.bindingId, b.id), eq(dotRunnerAssignments.bindingGeneration, b.generation),
             eq(dotRunnerAssignments.status, "accepted"), gt(dotRunnerAssignments.expiresAt, new Date(now())),
+            beforePendingChatResetCondition(heartbeatRuns.createdAt, heartbeatRuns.id),
             gte(issueComments.createdAt, dotRunnerAssignments.createdAt), sql`not exists (select 1 from ${dotMailboxItems} previous where previous.source_event_id = 'dot-follow-up:' || ${dotRunnerAssignments.id}::text || ':' || ${issueComments.id}::text)`, sql`(${issueComments.authorAgentId} is null or ${issueComments.authorAgentId} <> ${b.agentId})`)).limit(100);
         if (incoming.length === 100) moreSources = true;
         for (const input of incoming) await tx.insert(dotMailboxItems).values({ companyId: b.companyId, bindingId: b.id, bindingGeneration: b.generation,
           assignmentId: input.assignmentId, kind: "follow_up", sourceEventId: `dot-follow-up:${input.assignmentId}:${input.commentId}`, references: { assignmentId: input.assignmentId, commentId: input.commentId } }).onConflictDoNothing();
       });
-      const rows = await db.select({ item: dotMailboxItems, assignment: dotRunnerAssignments })
-        .from(dotMailboxItems).leftJoin(dotRunnerAssignments, eq(dotRunnerAssignments.id, dotMailboxItems.assignmentId))
+      // Read the test and mailbox together. A manual test can commit during
+      // the scan and a filtered delivery is never reconsidered.
+      const rows = await db.select({ item: dotMailboxItems, assignment: dotRunnerAssignments,
+        challengeHash: dotAgentBindings.challengeHash, challengeExpiresAt: dotAgentBindings.challengeExpiresAt })
+        .from(dotMailboxItems)
+        .innerJoin(dotAgentBindings, and(eq(dotAgentBindings.id, dotMailboxItems.bindingId), eq(dotAgentBindings.companyId, s.companyId),
+          eq(dotAgentBindings.generation, dotMailboxItems.bindingGeneration), eq(dotAgentBindings.grantId, s.grantId), isNull(dotAgentBindings.revokedAt)))
+        .leftJoin(dotRunnerAssignments, eq(dotRunnerAssignments.id, dotMailboxItems.assignmentId))
         .leftJoin(deliveries, and(eq(deliveries.subscriptionId, s.id), eq(deliveries.mailboxItemId, dotMailboxItems.id)))
-        .where(and(eq(dotMailboxItems.bindingId, b.id), eq(dotMailboxItems.bindingGeneration, b.generation), isNull(deliveries.id)))
+        .where(and(eq(dotMailboxItems.companyId, s.companyId), eq(dotMailboxItems.bindingId, b.id), eq(dotMailboxItems.bindingGeneration, b.generation), isNull(deliveries.id)))
         .orderBy(asc(dotMailboxItems.id)).limit(100);
       if (rows.length === 100) moreSources = true;
-      for (const { item, assignment } of rows) {
-        const wanted = item.kind === "readiness_challenge" ? !!b.challengeHash && !!b.challengeExpiresAt && b.challengeExpiresAt > new Date(now())
+      for (const { item, assignment, challengeHash, challengeExpiresAt } of rows) {
+        const wanted = item.kind === "readiness_challenge" ? dotRunnerBroker(db).isCurrentChallenge(item.references.challenge, challengeHash, challengeExpiresAt, now())
           : item.kind === "authority_revoked" || (item.kind !== "follow_up" || item.references.consumed !== true)
             && !!assignment && ["offered", "accepted"].includes(assignment.status) && assignment.expiresAt > new Date(now());
         await db.insert(deliveries).values({ subscriptionId: s.id, mailboxItemId: item.id, nextAttemptAt: new Date(now()),
@@ -367,35 +378,68 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
       if (!row) return null;
       if (row.outcome === waitingForDotPickup) {
         await tx.update(deliveries).set({ nextAttemptAt: new Date(now() + 30_000) }).where(eq(deliveries.id, row.id));
-        return row;
+        return { ...row, timing: null };
       }
       if (row.attempts >= 6) {
         await tx.update(deliveries).set({ finishedAt: new Date(now()), outcome: "delivery_exhausted" }).where(eq(deliveries.id, row.id));
-        return { ...row, attempts: 7 };
+        return { ...row, attempts: 7, timing: null };
       }
-      await tx.update(deliveries).set({ attempts: row.attempts + 1, nextAttemptAt: new Date(now() + 30_000) }).where(eq(deliveries.id, row.id));
-      return { ...row, attempts: row.attempts + 1 };
+      const claimedAtMs = now();
+      const timing = options.enableDotRunner && row.mailboxItemId !== null && dotCallbackTracingEnabled()
+        ? { claimedAtMs, claimStartedAt: performance.now() }
+        : null;
+      await tx.update(deliveries).set({ attempts: row.attempts + 1, nextAttemptAt: new Date(claimedAtMs + 30_000) }).where(eq(deliveries.id, row.id));
+      return { ...row, attempts: row.attempts + 1, timing };
     });
     if (!claim) return false;
     if (claim.attempts > 6) return true;
     const finish = (outcome: string) => db.update(deliveries).set({ finishedAt: new Date(now()), outcome }).where(eq(deliveries.id, claim.id));
-    const [s] = await db.select().from(subscriptions).where(eq(subscriptions.id, claim.subscriptionId));
+    const eventData = claim.event.data as { kind?: string; bindingGeneration?: number } | undefined;
+    const assignmentItemId = eventData?.kind === "assignment" ? claim.mailboxItemId : null;
+    const callbackOffer = claim.timing && assignmentItemId !== null
+      ? db.select({ offer: sql<DotCallbackOffer>`json_build_object(
+          'runId', ${dotRunnerAssignments.runId},
+          'assignmentCreatedAtMs', floor(extract(epoch from ${dotRunnerAssignments.createdAt}) * 1000),
+          'mailboxCreatedAtMs', floor(extract(epoch from ${dotMailboxItems.createdAt}) * 1000)
+        )` }).from(dotMailboxItems)
+        .innerJoin(dotRunnerAssignments, and(eq(dotRunnerAssignments.id, dotMailboxItems.assignmentId),
+          eq(dotRunnerAssignments.companyId, dotMailboxItems.companyId), eq(dotRunnerAssignments.bindingId, dotMailboxItems.bindingId),
+          eq(dotRunnerAssignments.bindingGeneration, dotMailboxItems.bindingGeneration)))
+        .where(and(eq(dotMailboxItems.id, assignmentItemId), eq(dotMailboxItems.kind, "assignment"),
+          eq(dotMailboxItems.companyId, subscriptions.companyId), eq(dotMailboxItems.bindingId, subscriptions.bindingId),
+          eq(dotMailboxItems.bindingGeneration, eventData?.bindingGeneration ?? 0)))
+      : null;
+    const [s] = await db.select({
+      ...getTableColumns(subscriptions),
+      callbackOffer: callbackOffer ? sql<DotCallbackOffer | null>`(${callbackOffer})` : sql<null>`null`,
+    }).from(subscriptions).where(eq(subscriptions.id, claim.subscriptionId));
     if (!s || s.stoppedAt || s.expiresAt.getTime() <= now()) { await finish(claim.outcome === waitingForDotPickup ? "delivered" : "inactive"); return true; }
     if (claim.outcome === waitingForDotPickup && s.bindingId && claim.mailboxItemId !== null) {
       await enqueueDotPickupReminder(s, claim.id, s.bindingId, claim.mailboxItemId);
       return true;
     }
     if (s.name === names[3] && !options.enableDotPrototype) { await finish("dot_prototype_disabled"); return true; }
-    const dotAssignmentItemId = s.bindingId && claim.mailboxItemId !== null
-      && (claim.event.data as { kind?: string } | undefined)?.kind === "assignment" ? claim.mailboxItemId : null;
+    const dotAssignmentItemId = s.bindingId ? assignmentItemId : null;
     const isPickupReminder = String(claim.event.eventId).startsWith(dotPickupEventPrefix);
     if (dotAssignmentItemId !== null && isPickupReminder && !await readOpenDotOffer(db, s, dotAssignmentItemId, now())) { await finish("filtered"); return true; }
     let destination: Destination;
+    let callbackTrace: DotCallbackTrace | undefined;
     try {
       const principal = await oauth.authorizeGrant(s.grantId);
-      await authorize(principal, resourceFilters.parse(s.arguments));
+      const binding = await authorize(principal, resourceFilters.parse(s.arguments));
       destination = await decrypt(s);
+      const hostedStartedAt = s.callbackOffer && destination.cloud ? performance.now() : undefined;
       await authorizeCloud(principal, destination.cloud);
+      const hostedAuthorityMs = hostedStartedAt === undefined ? undefined : performance.now() - hostedStartedAt;
+      if (claim.timing && s.callbackOffer && binding && binding.generation === eventData?.bindingGeneration) {
+        callbackTrace = {
+          ...s.callbackOffer, ...claim.timing, agentId: binding.agentId, deliveryId: claim.id,
+          kind: isPickupReminder ? "pickup_reminder" : "assignment", attempt: claim.attempts,
+          deliveryMaterializedAtMs: typeof claim.event.timestamp === "string" ? Date.parse(claim.event.timestamp) : undefined,
+          dueAtMs: claim.nextAttemptAt.getTime(),
+          hostedAuthorityMs,
+        };
+      }
     } catch (error) {
       if (error instanceof PublicMcpDisabledError) {
         // A live disable pauses the claimed delivery without spending a retry.
@@ -411,7 +455,11 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
     let status = 0;
     try {
       const secrets = [destination.secret, ...(destination.previousSecret && (destination.previousUntil ?? 0) > now() ? [destination.previousSecret] : [])];
-      const response = await postEvent(fetcher, s.id, destination.url, secrets, String(claim.event.eventId), claim.event, now());
+      const observation = callbackTrace;
+      const transport: EventFetch = observation
+        ? (url, init) => traceDotCallback(observation, () => fetcher(url, init))
+        : fetcher;
+      const response = await postEvent(transport, s.id, destination.url, secrets, String(claim.event.eventId), claim.event, now());
       status = response.status;
       await response.body?.cancel();
     } catch { /* bounded retries; response details and callback secrets are never logged */ }
@@ -432,7 +480,10 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
   }
   let running: Promise<void> | null = null;
   type Scan = { after: string | null; ids: string[] | null };
-  const tick = (scan: Scan | null = { after: null, ids: null }) => running ?? (running = (async () => {
+  const tick = (
+    scan: Scan | null = { after: null, ids: null },
+    needsNewScan?: () => boolean,
+  ) => running ?? (running = (async () => {
     if (stopped || options.isBackgroundWorkEnabled?.() === false) return;
     more = false; moreSources = false; nextPage = null;
     enabled = await oauth.isEnabled();
@@ -458,6 +509,7 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
     for (let i = 0; i < 20; i++) {
       if (stopped || options.isBackgroundWorkEnabled?.() === false || !await deliverOne()) break;
       if (i === 19) more = true;
+      if (needsNewScan?.()) break;
     }
   })().finally(() => { running = null; }));
   function start(coordinator: Pick<ReturnType<typeof createDeliveryWorkCoordinator>, "register">) {
@@ -467,6 +519,9 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
     let scan: (Scan & { generation: number }) | null = null;
     return coordinator.register(queue, {
       retryMs: 2_000,
+      // Dot offers have an acceptance deadline. Keep one serialized worker
+      // available even while unrelated delivery queues occupy every shared slot.
+      bypassConcurrencyLimit: options.enableDotRunner === true,
       pausePassiveMaintenance: true,
       onStop: invalidate,
       onSettled: hints => {
@@ -483,7 +538,8 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
           scan = { generation: requested, after: null, ids: requestedIds ? [...requestedIds] : null };
           requestedIds = new Set();
         }
-        await tick(scan);
+        const scanGeneration = scan?.generation ?? generation;
+        await tick(scan, options.enableDotRunner ? () => requested !== scanGeneration : undefined);
         if (stopped || options.isBackgroundWorkEnabled?.() === false) return;
         nextDeadline = null;
         if (enabled) {
@@ -542,6 +598,14 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
   }
   const inspectIdleDestination = (s: Subscription) => createIdleDestinationInspector()(s);
   return { subscribe, unsubscribe, tick, inspectIdleDestination, createIdleDestinationInspector,
+    async availableTo(principal: McpPrincipal) {
+      if (!options.enableDotRunner || !principal.grant.agentId) return true;
+      const [binding] = await db.select({ provider: dotAgentBindings.providerKind }).from(dotAgentBindings).where(and(
+        eq(dotAgentBindings.grantId, principal.grant.id), eq(dotAgentBindings.companyId, principal.grant.companyId),
+        eq(dotAgentBindings.agentId, principal.grant.agentId), isNull(dotAgentBindings.revokedAt),
+      ));
+      return binding?.provider === "openai_dot" || binding?.provider === "grok_bot";
+    },
     definitions: options.enableDotRunner ? [{ name: names[4], description: "The bound Dot mailbox changed. Drain paperclip_dot_inbox, read and accept current work. Duplicate/out-of-order events do not imply new assignments. Readiness challenges require paperclip_dot_confirm_event.", delivery: ["webhook"],
       inputSchema: z.toJSONSchema(z.object({ companyId: z.uuid(), bindingId: z.uuid() }).strict()),
       payloadSchema: z.toJSONSchema(z.object({ companyId: z.uuid(), bindingId: z.uuid(), bindingGeneration: z.number().int(), mailboxItemId: z.number().int(), kind: z.string() }).passthrough()),

@@ -1,3 +1,4 @@
+import { captureRunSpans } from "../helpers/capture-run-spans.js";
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -223,7 +224,7 @@ pgSuite("stopActiveConversationWork message ordering and privacy (Postgres)", ()
     return { companyId, agentId, issueId, endpoint: endpoint!, conversationId };
   }
 
-  it("cancels earlier message work created after /stop while preserving later messages", async () => {
+  it.each([true, false])("cancels earlier message work created after /stop while preserving later messages (hook %s)", async hook => {
     const f = await seedConversation("company");
     const tBefore = new Date("2026-12-12T20:00:00Z");
     const tStop = new Date("2026-12-12T20:00:10Z");
@@ -363,6 +364,7 @@ pgSuite("stopActiveConversationWork message ordering and privacy (Postgres)", ()
         .where(eq(heartbeatRuns.id, runId));
     });
 
+    const spans = captureRunSpans();
     const result = await stopActiveConversationWork(db, {
       endpoint: f.endpoint,
       conversationId: f.conversationId,
@@ -374,7 +376,7 @@ pgSuite("stopActiveConversationWork message ordering and privacy (Postgres)", ()
         allowed: true,
         userId: "user-owner",
       }),
-      heartbeat: { cancelRun },
+      heartbeat: hook ? { cancelRun } : undefined,
     });
 
     expect(result).toEqual({
@@ -383,8 +385,9 @@ pgSuite("stopActiveConversationWork message ordering and privacy (Postgres)", ()
       cancelledWakeups: 1,
       cancelledInboundActions: 1,
     });
-    expect(cancelRun).toHaveBeenCalledTimes(1);
-    expect(cancelRun).toHaveBeenCalledWith(runBeforeId, "Stopped from iMessage", {
+    expect(spans().filter(span => span.name === "Process task run")).toHaveLength(hook ? 0 : 1);
+    expect(cancelRun).toHaveBeenCalledTimes(hook ? 1 : 0);
+    if (hook) expect(cancelRun).toHaveBeenCalledWith(runBeforeId, "Stopped from iMessage", {
       errorCode: "cancelled",
     });
 

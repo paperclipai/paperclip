@@ -15,6 +15,7 @@ let detachedClient: QueryClient | null = null;
 export function useChatConnectorsEnabled(): {
   enabled: boolean;
   microsoftTeamsBotEnabled: boolean;
+  telegramBotEnabled: boolean;
   loaded: boolean;
 } {
   const contextClient = useContext(QueryClientContext);
@@ -32,12 +33,14 @@ export function useChatConnectorsEnabled(): {
     return {
       enabled: false,
       microsoftTeamsBotEnabled: false,
+      telegramBotEnabled: false,
       loaded: true,
     };
   }
   return {
     enabled: view.kind !== "error" && data?.enableChatConnectors === true,
     microsoftTeamsBotEnabled: view.kind !== "error" && data?.enableMicrosoftTeamsBot === true,
+    telegramBotEnabled: view.kind !== "error" && data?.enableTelegramBot === true,
     loaded: isFetched,
   };
 }
@@ -47,9 +50,11 @@ export function chatProviderVisible(
   provider: string | null | undefined,
   chatEnabled: boolean,
   microsoftTeamsBotEnabled = false,
+  telegramBotEnabled?: boolean,
 ) {
   return isChatProviderEnabled(provider, {
     enableChatConnectors: chatEnabled,
     enableMicrosoftTeamsBot: microsoftTeamsBotEnabled,
+    ...(telegramBotEnabled !== undefined ? { enableTelegramBot: telegramBotEnabled } : {}),
   });
 }

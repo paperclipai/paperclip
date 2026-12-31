@@ -8,6 +8,26 @@ import {
 } from "./activity-format";
 
 describe("activity formatting", () => {
+  it.each([
+    ["duet", "claude_duet", "Claude Duet"],
+    ["grok", "grok_bot", "Grok Bot"],
+    ["dot", "openai_dot", "Dot"],
+    ["dot", undefined, undefined],
+  ] as const)("attributes a %s Stop acknowledgement only with known provider evidence (%s)", (key, provider, name) => {
+    const action = `${key}.authority_fence_acknowledged`;
+    const details = { assignmentId: "assignment", externalStopConfirmed: false, ...(provider && { provider }) };
+    const expected = name ? `acknowledged that ${name} lost Paperclip access to an assignment for`
+      : "acknowledged the end of Paperclip access to an assignment for";
+    expect(formatActivityVerb(action, details)).toBe(expected);
+    expect(formatIssueActivityAction(action, details)).toBe(expected);
+    for (const event of ["pairing_created", "paired", "intake_created", "assignment_fenced", "binding_revoked"]) {
+      const verb = formatActivityVerb(`${key}.${event}`, details);
+      expect(formatIssueActivityAction(`${key}.${event}`, details)).toBe(verb);
+      if (name) expect(verb).toContain(name);
+      else expect(verb).not.toMatch(/dot|grok|duet/i);
+    }
+  });
+
   const agentMap = new Map<string, Agent>([
     ["agent-reviewer", { id: "agent-reviewer", name: "Reviewer Bot" } as Agent],
     ["agent-approver", { id: "agent-approver", name: "Approver Bot" } as Agent],
@@ -81,6 +101,15 @@ describe("activity formatting", () => {
     expect(formatIssueActivityAction("issue.monitor_triggered")).toBe("triggered a monitor");
     expect(formatIssueActivityAction("issue.monitor_cleared")).toBe("cleared a monitor");
     expect(formatIssueActivityAction("issue.monitor_recovery_issue_created")).toBe("created a monitor recovery issue");
+  });
+
+  it("formats timer activity with direct verbs", () => {
+    expect(formatActivityVerb("issue.timer_scheduled")).toBe("scheduled timer on");
+    expect(formatActivityVerb("issue.timer_rescheduled")).toBe("rescheduled timer on");
+    expect(formatActivityVerb("issue.timer_cancelled")).toBe("cancelled timer on");
+    expect(formatActivityVerb("issue.timer_triggered")).toBe("triggered timer for");
+    expect(formatIssueActivityAction("issue.timer_scheduled")).toBe("scheduled a timer");
+    expect(formatIssueActivityAction("issue.timer_cancelled")).toBe("cancelled a timer");
   });
 
   it("labels each queued-comment queue mutation", () => {

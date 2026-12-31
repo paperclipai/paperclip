@@ -62,7 +62,7 @@ for (const bootstrap of ["embedded", "absent", "wrong-user"] as const) {
       await held;
       await route.fulfill({ json: {
         user: { id: userId, name: "Local operator", email: "operator@example.test", image: null },
-        session: { id: "simulated-local-session", userId }, sentryDsn: null,
+        session: { id: "simulated-local-session", userId },
         ...(bootstrap === "absent" ? {} : { boardBootstrap: {
           userId: bootstrap === "wrong-user" ? "previous-user" : userId,
           companies: bootstrap === "wrong-user" ? [otherCompany] : [company],

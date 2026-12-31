@@ -168,10 +168,6 @@ vi.mock("../hooks/useStreamlinedUiEnabled", () => ({
   useStreamlinedUiEnabled: () => ({ enabled: true, loaded: true }),
 }));
 
-vi.mock("../hooks/useClassicTaskInterfaceEnabled", () => ({
-  useClassicTaskInterfaceEnabled: () => ({ enabled: false, loaded: true }),
-}));
-
 vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({
   useCoordinatorWorkspaceEnabled: () => ({ enabled: true, loaded: true, userId: "user-1" }),
 }));
@@ -318,7 +314,6 @@ describe("IssueDetail conversationMode secondary query gating and post-paint def
         return json({
           session: { id: "s1", userId: "user-1" },
           user: { id: "user-1", email: "user@example.test", name: "User", image: null },
-          sentryDsn: null,
         });
       }
       if (pathname === "/api/cli-auth/me") {
@@ -406,7 +401,6 @@ describe("IssueDetail conversationMode secondary query gating and post-paint def
     client.setQueryData(queryKeys.auth.session, {
       session: { id: "s1", userId: "user-1" },
       user: { id: "user-1", email: "user@example.test", name: "User", image: null },
-      sentryDsn: null,
     });
     client.setQueryData(queryKeys.access.currentBoardAccess, {
       source: "session",
@@ -418,7 +412,6 @@ describe("IssueDetail conversationMode secondary query gating and post-paint def
     client.setQueryData(queryKeys.instance.experimentalSettings, {
       enableAgentChat: true,
       enableExternalObjects: true,
-      enableClassicTaskInterface: false,
     });
     seedBootstrap(chatIssue.id, chatIssue, {
       recentComments: {
@@ -547,7 +540,6 @@ describe("IssueDetail conversationMode secondary query gating and post-paint def
     client.setQueryData(queryKeys.auth.session, {
       session: { id: "s1", userId: "user-1" },
       user: { id: "user-1", email: "user@example.test", name: "User", image: null },
-      sentryDsn: null,
     });
     seedBootstrap(chatIssue.id, chatIssue, {
       liveRuns: liveState.liveRuns as never,
@@ -603,7 +595,6 @@ describe("IssueDetail conversationMode secondary query gating and post-paint def
     client.setQueryData(queryKeys.auth.session, {
       session: { id: "s1", userId: "user-1" },
       user: { id: "user-1", email: "user@example.test", name: "User", image: null },
-      sentryDsn: null,
     });
     client.setQueryData(queryKeys.access.currentBoardAccess, {
       source: "session",

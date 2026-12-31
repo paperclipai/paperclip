@@ -8,7 +8,8 @@ import { groupImageResources } from "./image-resources";
 import type { TaskChatActivityPhaseItem, TaskChatTurnChildItem, TaskChatTurnItem } from "./task-chat-model";
 
 function isRunnerWorkRow(row: TaskChatTurnChildItem) {
-  return row.kind === "activity_phase" || row.kind === "subagent_group";
+  // A workflow that is still running stays in view below the reply's fold.
+  return row.kind === "activity_phase" || row.kind === "subagent_group" || (row.kind === "workflow" && row.status !== "running");
 }
 
 type Activity = TaskChatActivityPhaseItem["items"][number];
@@ -37,10 +38,12 @@ export function compactWorkLabel(marks: readonly import("@/api/activity").RunWor
 }
 
 /** Live and saved replies share one fold. Plans, files and requests keep their slots. */
-export function TaskChatRunnerTimeline({ turnId, rows, completed, history, renderChild }: {
+export function TaskChatRunnerTimeline({ turnId, rows, completed, keepText = false, history, renderChild }: {
   turnId: string;
   rows: readonly TaskChatTurnChildItem[];
   completed: boolean;
+  /** Text after a steered message can answer it, so the fold hides only the work. */
+  keepText?: boolean;
   history?: TaskChatTurnItem["workHistory"];
   renderChild: (row: TaskChatTurnChildItem) => ReactNode;
 }) {
@@ -50,7 +53,7 @@ export function TaskChatRunnerTimeline({ turnId, rows, completed, history, rende
   const activities = phases.flatMap(phase => phase.items);
   const names = activities.map(callName).filter((name): name is string => Boolean(name));
   const checks = activities.some(item => item.kind === "protocol" && item.surface === "provider_activity" && item.family === "verification");
-  const localLabel = phases.some(phase => phase.interstitial || phase.items.length) || rows.some(row => row.kind === "subagent_group")
+  const localLabel = phases.some(phase => (phase.interstitial && !keepText) || phase.items.length) || rows.some(row => row.kind !== "activity_phase" && isRunnerWorkRow(row))
     ? commandLabel(names.length, names[0], checks) : null;
   const label = history?.label ?? localLabel;
   const fold = completed && Boolean(label);
@@ -67,15 +70,15 @@ export function TaskChatRunnerTimeline({ turnId, rows, completed, history, rende
       </ActivityDisclosureButton>}
       <div id={controls} className="contents">
         {expanded && historyMessage && <div role="status" className="text-xs text-muted-foreground">{historyMessage}</div>}
-        {groupImageResources(rows).map(row => fold && !expanded && isRunnerWorkRow(row) ? null : (
+        {groupImageResources(rows).map(row => fold && !expanded && isRunnerWorkRow(row) && !(keepText && row.kind === "activity_phase" && row.interstitial) ? null : (
           <div key={row.id} className="min-w-0" data-testid="task-chat-turn-timeline-row"
             data-timeline-row-id={row.id} data-thread-anchor={row.id}>
             {fold && row.kind === "activity_phase" ? <>
               {row.interstitial && <TaskChatMessageBody item={row.interstitial} testId="task-chat-phase-interstitial" />}
-              <ol className="flex min-w-0 flex-col gap-1 pl-2" aria-label="Activity history">
+              {expanded && <ol className="flex min-w-0 flex-col gap-1 pl-2" aria-label="Activity history">
                 {row.items.map(item => <ExpandedActivity key={item.id} item={item} active={false}
                   showDetails={single && (Boolean(callName(item)) || activities.length === 1)} />)}
-              </ol>
+              </ol>}
             </> : renderChild(row)}
           </div>
         ))}

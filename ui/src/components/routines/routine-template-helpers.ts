@@ -1,6 +1,8 @@
 import type {
+  AgentAppearance,
   RoutineTemplateCategory,
   RoutineTemplateConnectionStatus,
+  RoutineTemplateCreator,
   RoutineTemplateDetail,
   RoutineTemplateSchedule,
   RoutineTemplateSetupField,
@@ -14,11 +16,27 @@ export interface RoutineTemplateAgentOption {
   title?: string | null;
   icon?: string | null;
   avatarUrl?: string | null;
+  appearance?: AgentAppearance | null;
 }
 
 export interface RoutineTemplateProjectOption {
   id: string;
   name: string;
+  color?: string | null;
+}
+
+export const DEFAULT_PAPERCLIP_CREATOR: RoutineTemplateCreator = {
+  kind: "paperclip",
+  id: "paperclip",
+  name: "Paperclip",
+  avatarUrl: null,
+  icon: null,
+};
+
+export function resolveTemplateCreator(
+  template: Pick<RoutineTemplateSummary, "creator">,
+): RoutineTemplateCreator {
+  return template.creator ?? DEFAULT_PAPERCLIP_CREATOR;
 }
 
 export interface RoutineTemplateSchedulePreset {
@@ -31,6 +49,8 @@ export const ROUTINE_TEMPLATE_CATEGORY_OPTIONS: ReadonlyArray<{
   id: RoutineTemplateCategory;
   label: string;
 }> = [
+  { id: "management", label: "Management" },
+  { id: "coding", label: "Coding" },
   { id: "chief-of-staff", label: "Chief of Staff" },
   { id: "engineering", label: "Engineering" },
   { id: "quality-ops", label: "Quality & Ops" },
@@ -38,11 +58,57 @@ export const ROUTINE_TEMPLATE_CATEGORY_OPTIONS: ReadonlyArray<{
   { id: "community", label: "Community" },
 ];
 
-export function formatCategoryLabel(category: RoutineTemplateCategory): string {
+export function formatCategoryLabel(category: RoutineTemplateCategory | string): string {
   return (
     ROUTINE_TEMPLATE_CATEGORY_OPTIONS.find((item) => item.id === category)?.label ??
     category
   );
+}
+
+export interface RoutineTemplateCategorySection<T> {
+  id: string;
+  label: string;
+  templates: T[];
+}
+
+export function groupRoutineTemplatesBySection<
+  T extends Pick<RoutineTemplateSummary, "category" | "featured">,
+>(templates: readonly T[]): {
+  mostUsed: T[];
+  categories: RoutineTemplateCategorySection<T>[];
+} {
+  const mostUsed: T[] = [];
+  const byCategory = new Map<string, T[]>();
+
+  for (const template of templates) {
+    if (template.featured) {
+      mostUsed.push(template);
+    }
+    const list = byCategory.get(template.category) ?? [];
+    list.push(template);
+    byCategory.set(template.category, list);
+  }
+
+  const categories: RoutineTemplateCategorySection<T>[] = [];
+  const seen = new Set<string>();
+
+  for (const option of ROUTINE_TEMPLATE_CATEGORY_OPTIONS) {
+    const items = byCategory.get(option.id);
+    if (!items || items.length === 0) continue;
+    seen.add(option.id);
+    categories.push({ id: option.id, label: option.label, templates: items });
+  }
+
+  for (const [categoryId, items] of byCategory.entries()) {
+    if (seen.has(categoryId) || items.length === 0) continue;
+    categories.push({
+      id: categoryId,
+      label: formatCategoryLabel(categoryId),
+      templates: items,
+    });
+  }
+
+  return { mostUsed, categories };
 }
 
 const KNOWN_SERVICE_LABELS: Record<string, string> = {
@@ -182,7 +248,7 @@ export function renderTemplateInstructions(
     (setupFields ?? []).map((field) => [field.key, field] as const),
   );
 
-  return markdown.replace(/\{\{([a-zA-Z0-9_]+)\}\}/g, (_match, rawKey: string) => {
+  return markdown.replace(/\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}/g, (_match, rawKey: string) => {
     const direct = setupValues[rawKey]?.trim();
     if (direct) return direct;
 

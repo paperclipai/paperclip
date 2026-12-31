@@ -10,7 +10,6 @@ import type { AuditActionRecord } from "@/api/audit";
 import { ConnectivityProvider, createConnectivityStore, type ConnectivityStore } from "@/lib/connectivity";
 import { queryKeys } from "@/lib/queryKeys";
 import { AuditFeed } from "./AuditFeed";
-import { AuditFeed as ProductionAuditFeed } from "./AuditFeed.production";
 
 const getCurrentBoardAccessMock = vi.hoisted(() => vi.fn());
 const listUserDirectoryMock = vi.hoisted(() => vi.fn());
@@ -341,40 +340,5 @@ describe("AuditFeed infinite query stability", () => {
     expect(getSpy.mock.calls[2]?.[0]).toBe(
       "/companies/company-1/audit/agent-actions?actorScope=all&cursor=cursor-2&limit=50",
     );
-  });
-
-  it("keeps AuditFeed.production on a single cached fetch with AbortSignal forwarding and refetchOnWindowFocus disabled", async () => {
-    const getSpy = vi.spyOn(api, "get").mockResolvedValue({
-      items: [],
-      nextCursor: null,
-      accessTier: "full",
-    });
-
-    const client = await renderFeed(<ProductionAuditFeed companyId="company-1" mode="all" hideHeader />);
-    expect(getSpy).toHaveBeenCalledTimes(1);
-    expect(getSpy.mock.calls[0]?.[0]).toBe(
-      "/companies/company-1/audit/agent-actions?actorScope=all&limit=50",
-    );
-    expect(getSpy.mock.calls[0]?.[1]?.signal).toBeInstanceOf(AbortSignal);
-    expect(listAgentsMock).toHaveBeenCalledWith(
-      "company-1",
-      expect.objectContaining({ signal: expect.any(AbortSignal) }),
-    );
-    expect(listUserDirectoryMock).toHaveBeenCalledWith(
-      "company-1",
-      expect.objectContaining({ signal: expect.any(AbortSignal) }),
-    );
-
-    const feedQuery = client.getQueryCache().find({
-      queryKey: queryKeys.audit.agentActions("company-1", { actorScope: "all" }),
-    });
-    expect(feedQuery?.observers[0]?.options.staleTime).toBe(30_000);
-    expect(feedQuery?.observers[0]?.options.refetchOnWindowFocus).toBe(false);
-
-    await act(() => {
-      root.unmount();
-    });
-    await renderFeed(<ProductionAuditFeed companyId="company-1" mode="all" hideHeader />, client);
-    expect(getSpy).toHaveBeenCalledTimes(1);
   });
 });

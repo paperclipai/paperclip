@@ -20,7 +20,6 @@ import { NavLink } from "@/lib/router";
 import { INSTANCE_SETTINGS_PATH_PREFIX } from "@/lib/instance-settings";
 import { SIDEBAR_SCROLL_RESET_STATE } from "@/lib/navigation-scroll";
 import { useCompany } from "@/context/CompanyContext";
-import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { useHiddenSettings } from "@/hooks/useHiddenSettings";
 import { useTeamsEnabled } from "@/hooks/useTeamsEnabled";
 import { usePluginSlots } from "@/plugins/slots";
@@ -50,9 +49,6 @@ export function CompanySettingsSidebar() {
   const { enabled: teamsEnabled } = useTeamsEnabled();
   const showPage = (pageKey: string) => !hiddenSettings.has(pageKey);
   const showPlugins = showPage("instance.plugins");
-  // Import is floored server-side on cloud-managed instances (403 cloud_managed), so the
-  // nav entry is hidden rather than dead-ending. Export stays available.
-  const isCloud = Boolean(useCloudInstance());
   const { slots: companySettingsPluginSlots } = usePluginSlots({
     slotTypes: ["companySettingsPage"],
     companyId: selectedCompanyId,
@@ -142,7 +138,7 @@ export function CompanySettingsSidebar() {
           {showPage("company.export") && (
             <SidebarNavItem to="/company/export" label="Export" icon={Download} />
           )}
-          {!isCloud && showPage("company.import") && (
+          {showPage("company.import") && (
             <SidebarNavItem to="/company/import" label="Import" icon={Upload} end />
           )}
           {showPage("instance.experimental") && (

@@ -772,6 +772,22 @@ export interface PluginSecretsClient {
 }
 
 /**
+ * `ctx.storageBackends` — inspect company BYO object storage metadata and mint
+ * company-scoped presigned snapshot targets (for `$HOME` computer snapshots).
+ *
+ * Requires `storage.backends.provide` capability.
+ */
+export interface PluginStorageBackendsClient {
+  get(companyId?: string): Promise<import("@paperclipai/shared").CompanyStorageBackendStatusResponse>;
+  prepareSnapshotTarget(input: {
+    companyId?: string;
+    snapshotKey: string;
+    contentType?: string;
+    expiresInSeconds?: number;
+  }): Promise<import("@paperclipai/shared").CompanyStorageSnapshotTarget>;
+}
+
+/**
  * Input for writing a plugin activity log entry.
  *
  * @see PLUGIN_SPEC.md §21.4 — Activity Log Changes
@@ -2379,6 +2395,9 @@ export interface PluginContext {
 
   /** Write activity log entries. Requires `activity.log.write`. */
   activity: PluginActivityClient;
+
+  /** Inspect company BYO storage metadata and mint snapshot upload/download targets. Requires `storage.backends.provide`. */
+  storageBackends: PluginStorageBackendsClient;
 
   /** Report Runner task startup stages. Requires `environment.drivers.register`. */
   environmentTasks: PluginEnvironmentTasksClient;

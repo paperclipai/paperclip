@@ -2,7 +2,8 @@ import type { Meta, StoryObj } from "@storybook/react-vite";
 import { expect, userEvent, within } from "storybook/test";
 import type { ResponsibilityOverview } from "@paperclipai/shared";
 import { PrimaryAgentPresentationProvider } from "@/components/primary-agent/PrimaryAgentPresentation";
-import { Route, Routes } from "@/lib/router";
+import { Route, Routes, useParams } from "@/lib/router";
+import { useCompany } from "@/context/CompanyContext";
 import { Responsibilities } from "@/pages/Responsibilities";
 import {
   DASHBOARD_VIEW_STORAGE_KEY,
@@ -11,7 +12,7 @@ import {
   type ResponsibilityPageView,
 } from "@/lib/responsibility-views";
 import { OUTLINE_V2_COLLAPSED_STORAGE_KEY } from "@/lib/responsibility-outline-v2";
-import { ResponsibilityDetail } from "@/pages/ResponsibilityDetail";
+import { LegacyResponsibilityDetail } from "@/pages/ResponsibilityDetail";
 import { storybookAgents } from "../../fixtures/paperclipData";
 import {
   ALL_FIXTURE_AREAS,
@@ -129,6 +130,13 @@ function chooseOutlineV2(collapsed: readonly string[] = []) {
 
 const primaryAgent = storybookAgents[0]!;
 
+function LegacyResponsibilityDetailRoute() {
+  const { responsibilityId } = useParams<{ responsibilityId: string }>();
+  const { selectedCompanyId } = useCompany();
+  if (!selectedCompanyId || !responsibilityId) return null;
+  return <LegacyResponsibilityDetail responsibilityId={responsibilityId} selectedCompanyId={selectedCompanyId} />;
+}
+
 function ResponsibilitiesSurface() {
   return (
     <PrimaryAgentPresentationProvider
@@ -136,7 +144,7 @@ function ResponsibilitiesSurface() {
     >
       <Routes>
         <Route path="/PAP/responsibilities" element={<Responsibilities />} />
-        <Route path="/PAP/responsibilities/:responsibilityId" element={<ResponsibilityDetail />} />
+        <Route path="/PAP/responsibilities/:responsibilityId" element={<LegacyResponsibilityDetailRoute />} />
         {/* Where the Dashboard's composer lands; the Chat page itself has its own stories. */}
         <Route path="/PAP/chats/:agentRef" element={<p data-story-chat-landing="">Opened the chat.</p>} />
       </Routes>

@@ -26,7 +26,6 @@ import {
 import {
   GMAIL_CONNECTOR_SCOPES,
   PaperclipCloudConnectorError,
-  type PaperclipCloudConnector,
 } from "../services/oauth-broker-types.js";
 import {
   isSensitivePluginRpcMethod,
@@ -151,113 +150,6 @@ function createFakeWorkerManager(
   return { manager, calls };
 }
 
-function createLegacySpyConnector(): {
-  connector: PaperclipCloudConnector;
-  called: string[];
-} {
-  const called: string[] = [];
-  const connector = {
-    getCapabilities: async () => {
-      called.push("getCapabilities");
-      return ["gmail.draft"];
-    },
-    getSlackManagerAppId: async () => {
-      called.push("getSlackManagerAppId");
-      return "ALEGACY01";
-    },
-    getInstanceStatus: async () => {
-      called.push("getInstanceStatus");
-      return "active";
-    },
-    getConfirmedInstanceStatus: async () => {
-      called.push("getConfirmedInstanceStatus");
-      return "active";
-    },
-    startAuthorization: async () => {
-      called.push("startAuthorization");
-      return {
-        authorizationUrl: "https://accounts.google.com/o/oauth2/v2/auth?legacy=1",
-        expiresAt: "2099-01-01T00:10:00.000Z",
-      };
-    },
-    claim: async () => {
-      called.push("claim");
-      return {
-        v: 1 as const,
-        accessToken: "legacy-access",
-        refreshToken: "legacy-refresh",
-        tokenType: "Bearer",
-        accessTokenExpiresAt: "2099-01-01T01:00:00.000Z",
-        refreshTokenExpiresAt: null,
-        scopes: [...GMAIL_CONNECTOR_SCOPES],
-        subject: "user-1",
-        companyId: COMPANY_A,
-        instanceId: "inst-legacy",
-        environment: "production" as const,
-        provider: "google" as const,
-        profile: "gmail.draft",
-      };
-    },
-    refresh: async () => {
-      called.push("refresh");
-      return {
-        v: 1 as const,
-        accessToken: "legacy-refreshed",
-        refreshToken: null,
-        tokenType: "Bearer",
-        accessTokenExpiresAt: "2099-01-01T02:00:00.000Z",
-        refreshTokenExpiresAt: null,
-        scopes: [...GMAIL_CONNECTOR_SCOPES],
-        subject: "user-1",
-        companyId: COMPANY_A,
-        instanceId: "inst-legacy",
-        environment: "production" as const,
-        provider: "google" as const,
-        profile: "gmail.draft",
-      };
-    },
-    revoke: async () => {
-      called.push("revoke");
-      return { outcome: "revoked" as const };
-    },
-    mcpOAuthRelay: {
-      getConfig: async () => {
-        called.push("mcpOAuthRelay.getConfig");
-        return {
-          version: 1 as const,
-          callbackUrl: "https://my.paperclip.app/v1/connector/oauth/mcp/callback",
-          clientMetadataUrl: null,
-        };
-      },
-      startSession: async () => {
-        called.push("mcpOAuthRelay.startSession");
-        return {
-          state: "legacy_relay_state_12345678",
-          callbackUrl: "https://my.paperclip.app/v1/connector/oauth/mcp/callback",
-          expiresAt: "2099-01-01T00:10:00.000Z",
-        };
-      },
-      claim: async () => {
-        called.push("mcpOAuthRelay.claim");
-        return {
-          v: 1 as const,
-          kind: "mcp_oauth_callback" as const,
-          redirectUri: "https://my.paperclip.app/v1/connector/oauth/mcp/callback",
-          code: "legacy-code",
-          subject: "user-1",
-          companyId: COMPANY_A,
-          instanceId: "inst-legacy",
-          environment: "production",
-          provider: "mcp" as const,
-          profile: "mcp.oauth_relay" as const,
-          scopes: [],
-        };
-      },
-    },
-  } as unknown as PaperclipCloudConnector;
-  return { connector, called };
-}
-
 function defaultBrokerHandler(method: HostToWorkerMethodName, params: unknown) {
   switch (method) {
     case "getOAuthBrokerStatus":
@@ -365,12 +257,10 @@ describe("oauth-broker-plugin resolution and adapter", () => {
       configs: [{ id: "cfg-1", pluginId: PLUGIN_ID, companyId: COMPANY_A }],
     });
     const { manager, calls } = createFakeWorkerManager(PLUGIN_ID, defaultBrokerHandler);
-    const legacy = createLegacySpyConnector();
 
     const connector = await resolveOAuthBrokerConnector(db, {
       companyId: COMPANY_A,
       pluginWorkerManager: manager,
-      legacyConnector: legacy.connector,
       env: {},
     });
     expect(connector).not.toBeNull();
@@ -442,14 +332,13 @@ describe("oauth-broker-plugin resolution and adapter", () => {
     });
     expect(revoked).toEqual({ outcome: "revoked" });
 
-    expect(legacy.called).toEqual([]);
     expect(calls.map((c) => c.method)).toContain("startBrokerAuthorization");
     expect(calls.map((c) => c.method)).toContain("claimBrokerCredentials");
     expect(calls.map((c) => c.method)).toContain("refreshBrokerCredentials");
     expect(calls.map((c) => c.method)).toContain("revokeBrokerToken");
   });
 
-  it("fails closed to legacy when pluginCompanySettings.enabled is false or third-party plugin has no company config", async () => {
+  it("fails closed to null when pluginCompanySettings.enabled is false or third-party plugin has no company config", async () => {
     const dbDisabled = createFakeDb({
       plugins: [{
         id: PLUGIN_ID,
@@ -463,15 +352,13 @@ describe("oauth-broker-plugin resolution and adapter", () => {
       configs: [{ id: "cfg-1", pluginId: PLUGIN_ID, companyId: COMPANY_A }],
     });
     const { manager, calls } = createFakeWorkerManager(PLUGIN_ID, defaultBrokerHandler);
-    const legacy = createLegacySpyConnector();
 
     const disabledConnector = await resolveOAuthBrokerConnector(dbDisabled, {
       companyId: COMPANY_A,
       pluginWorkerManager: manager,
-      legacyConnector: legacy.connector,
       env: {},
     });
-    expect(disabledConnector).toBe(legacy.connector);
+    expect(disabledConnector).toBeNull();
     expect(calls).toEqual([]);
 
     // Unconfigured third-party plugin (no pluginConfig for COMPANY_A, no PAPERCLIP_MANAGED_CONFIG)
@@ -490,14 +377,13 @@ describe("oauth-broker-plugin resolution and adapter", () => {
     const fallbackConnector = await resolveOAuthBrokerConnector(dbUnconfiguredThirdParty, {
       companyId: COMPANY_A,
       pluginWorkerManager: manager,
-      legacyConnector: legacy.connector,
       env: {},
     });
-    expect(fallbackConnector).toBe(legacy.connector);
+    expect(fallbackConnector).toBeNull();
     expect(calls).toEqual([]);
   });
 
-  it("honors PAPERCLIP_MANAGED_CONFIG enabledCompanies via verified distribution catalog and falls back when unconfigured", async () => {
+  it("honors PAPERCLIP_MANAGED_CONFIG enabledCompanies via verified distribution catalog and returns null when unconfigured", async () => {
     const db = createFakeDb({
       plugins: [{
         id: PLUGIN_ID, pluginKey: PLUGIN_KEY, status: "ready", installOrder: 1,
@@ -525,7 +411,6 @@ describe("oauth-broker-plugin resolution and adapter", () => {
         }),
       };
       const { manager } = createFakeWorkerManager(PLUGIN_ID, defaultBrokerHandler);
-      const legacy = createLegacySpyConnector();
 
       // Allowed company uses plugin
       const capsA = await resolveOAuthBrokerCapabilities(db, { companyId: COMPANY_A, pluginWorkerManager: manager, env: managedEnv });
@@ -533,14 +418,14 @@ describe("oauth-broker-plugin resolution and adapter", () => {
       const relayA = await resolveOAuthBrokerMcpRelayConfig(db, { companyId: COMPANY_A, pluginWorkerManager: manager, env: managedEnv });
       expect(relayA?.callbackUrl).toBe(`${BROKER_BASE_URL}/v1/connector/oauth/mcp/callback`);
 
-      // Disallowed company fails closed to legacy
-      const connB = await resolveOAuthBrokerConnector(db, { companyId: COMPANY_B, pluginWorkerManager: manager, legacyConnector: legacy.connector, env: managedEnv });
-      expect(connB).toBe(legacy.connector);
+      // Disallowed company fails closed to null
+      const connB = await resolveOAuthBrokerConnector(db, { companyId: COMPANY_B, pluginWorkerManager: manager, env: managedEnv });
+      expect(connB).toBeNull();
 
-      // Plugin returning configured=false falls back to legacy for rolling upgrades
+      // Plugin returning configured=false returns null
       const unconfiguredWorker = createFakeWorkerManager(PLUGIN_ID, async () => ({ configured: false, status: "unconfigured", capabilities: [] }));
-      const rollingFallback = await resolveOAuthBrokerConnector(db, { companyId: COMPANY_A, pluginWorkerManager: unconfiguredWorker.manager, legacyConnector: legacy.connector, env: managedEnv });
-      expect(rollingFallback).toBe(legacy.connector);
+      const unconfiguredResult = await resolveOAuthBrokerConnector(db, { companyId: COMPANY_A, pluginWorkerManager: unconfiguredWorker.manager, env: managedEnv });
+      expect(unconfiguredResult).toBeNull();
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -598,7 +483,6 @@ describe("oauth-broker-plugin resolution and adapter", () => {
     const connector = await resolveOAuthBrokerConnector(db, {
       companyId: COMPANY_A,
       pluginWorkerManager: badUrlWorker.manager,
-      legacyConnector: null,
       env: {},
     });
     expect(connector).not.toBeNull();
@@ -666,7 +550,6 @@ describe("oauth-broker-plugin resolution and adapter", () => {
     const connector = await resolveOAuthBrokerConnector(db, {
       companyId: COMPANY_A,
       pluginWorkerManager: errorWorker.manager,
-      legacyConnector: null,
       env: {},
     });
     let caught: unknown;
@@ -791,7 +674,6 @@ describe("oauth-broker-plugin resolution and adapter", () => {
     const connector = await resolveOAuthBrokerConnector(db, {
       companyId: COMPANY_A,
       pluginWorkerManager: customWorker.manager,
-      legacyConnector: null,
       env: {},
     });
     expect(connector).not.toBeNull();
@@ -884,13 +766,11 @@ describe("oauth-broker-plugin resolution and adapter", () => {
         return defaultBrokerHandler(method, params);
       },
     } as unknown as PluginWorkerManager;
-    const legacy = createLegacySpyConnector();
 
     // 1. Primary plugin starts OAuth and pins its brokerId into saved state
     const initial = await resolveOAuthBrokerConnector(db, {
       companyId: COMPANY_A,
       pluginWorkerManager: manager,
-      legacyConnector: legacy.connector,
       env: {},
     });
     expect(initial?.brokerId).toBe(pluginOAuthBrokerId(PLUGIN_KEY));
@@ -920,18 +800,16 @@ describe("oauth-broker-plugin resolution and adapter", () => {
           companyId: COMPANY_A,
           pinnedBrokerId,
           pluginWorkerManager: manager,
-          legacyConnector: legacy.connector,
           env: {},
         }),
         `pinned ${op} must fail closed when originating worker is stopped`,
       ).rejects.toMatchObject({ code: "CONNECTOR_UNAVAILABLE" });
     }
 
-    // Unpinned resolution must also refuse to silently switch to secondary plugin or legacy
+    // Unpinned resolution must also refuse to silently switch to secondary plugin
     const unpinnedWhileDown = await resolveOAuthBrokerConnector(db, {
       companyId: COMPANY_A,
       pluginWorkerManager: manager,
-      legacyConnector: legacy.connector,
       env: {},
     });
     expect(unpinnedWhileDown?.brokerId).toBe(pluginOAuthBrokerId(PLUGIN_KEY));
@@ -962,18 +840,17 @@ describe("oauth-broker-plugin resolution and adapter", () => {
     ).rejects.toMatchObject({ code: "CONNECTOR_UNAVAILABLE" });
 
     expect(secondaryCalls).toEqual([]);
-    expect(legacy.called).toEqual([]);
 
-    // 3. A grant pinned to "legacy" continues routing to legacy even when primary plugin recovers
+    // 3. A historical grant pinned to "legacy" fails closed even when primary plugin recovers
     primaryRunning = true;
-    const pinnedLegacy = await resolveOAuthBrokerConnector(db, {
-      companyId: COMPANY_A,
-      pinnedBrokerId: LEGACY_OAUTH_BROKER_ID,
-      pluginWorkerManager: manager,
-      legacyConnector: legacy.connector,
-      env: {},
-    });
-    expect(pinnedLegacy).toBe(legacy.connector);
+    await expect(
+      resolveOAuthBrokerConnector(db, {
+        companyId: COMPANY_A,
+        pinnedBrokerId: LEGACY_OAUTH_BROKER_ID,
+        pluginWorkerManager: manager,
+        env: {},
+      }),
+    ).rejects.toMatchObject({ code: "CONNECTOR_UNAVAILABLE" });
     expect(secondaryCalls).toEqual([]);
   });
 });

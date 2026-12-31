@@ -19,6 +19,10 @@ on:
 # packages:write).
 permissions: {}
 
+env:
+  GIT_HTTP_LOW_SPEED_LIMIT: "1024"
+  GIT_HTTP_LOW_SPEED_TIME: "25"
+
 # On master pushes, allow up to 6 staggered builds in flight without cancelling
 # an active build: each master SHA gets its own workflow concurrency group, and
 # the lightweight `admit` job shares `docker-master-admit` (cancel-in-progress)

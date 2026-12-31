@@ -1,3 +1,6 @@
+import { context, ROOT_CONTEXT, SpanStatusCode, trace, TraceFlags } from "@opentelemetry/api";
+import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
+import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { guardedRemoteHttpFetch } from "../remote-http-fetch.js";
 import { deliverGrokRoutineWake, type GrokRoutineWake } from "./webhook.js";
@@ -80,4 +83,66 @@ it.each([undefined, null, 12, {}, { webhookUrl: "not a URL", webhookKey: "key" }
   const fetcher = vi.fn();
   expect(await deliverGrokRoutineWake(malformed as typeof secret, wake, fetcher)).toEqual({ delivery: "rejected", httpStatus: null });
   expect(fetcher).not.toHaveBeenCalled();
+});
+
+describe("Grok routine HTTP timing", () => {
+  let provider: TracerProvider;
+  let manager: AsyncLocalStorageContextManager;
+
+  function setupTracing() {
+    vi.stubEnv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector.test");
+    const exporter = new InMemorySpanExporter();
+    provider = new TracerProvider({ spanProcessors: [new SimpleSpanProcessor({ exporter })] });
+    manager = new AsyncLocalStorageContextManager().enable();
+    expect(context.setGlobalContextManager(manager)).toBe(true);
+    expect(trace.setGlobalTracerProvider(provider)).toBe(true);
+    return exporter;
+  }
+
+  afterEach(async () => {
+    trace.disable();
+    context.disable();
+    manager.disable();
+    await provider.shutdown();
+    vi.unstubAllEnvs();
+  });
+
+  it("exports a receipt span even under an unsampled parent and ends it before body cleanup", async () => {
+    const exporter = setupTracing();
+    const parent = { traceId: "1".repeat(32), spanId: "2".repeat(16), traceFlags: TraceFlags.NONE, isRemote: true };
+    let spansAtCleanup: number | undefined;
+    const cancel = vi.fn(async () => {
+      spansAtCleanup = exporter.getFinishedSpans().length;
+    });
+    const fetcher = vi.fn(async () => ({ status: 200, body: { cancel } }) as unknown as Response);
+
+    await context.with(trace.setSpanContext(ROOT_CONTEXT, parent), async () => {
+      expect(await deliverGrokRoutineWake(secret, wake, fetcher)).toEqual({ delivery: "accepted", httpStatus: 200 });
+    });
+
+    expect(fetcher).toHaveBeenCalledOnce();
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(spansAtCleanup).toBe(1);
+    const spans = exporter.getFinishedSpans();
+    expect(spans).toHaveLength(1);
+    const [span] = spans;
+    expect(span!.name).toBe("grok.webhook.http");
+    expect(span!.parentSpanContext).toBeUndefined();
+    expect(span!.duration[0] * 1e9 + span!.duration[1]).toBeGreaterThan(0);
+    expect(span!.attributes).toEqual({ "paperclip.grok.wake_kind": "verify", "http.response.status_code": 200 });
+    expect(span!.events).toEqual([]);
+  });
+
+  it("reports a failed request without attaching exception or wake details", async () => {
+    const exporter = setupTracing();
+    const fetcher = vi.fn().mockRejectedValue(new Error(`${secret.webhookUrl} ${secret.webhookKey}`));
+
+    expect(await deliverGrokRoutineWake(secret, wake, fetcher)).toEqual({ delivery: "unknown", httpStatus: null });
+    expect(fetcher).toHaveBeenCalledOnce();
+    const spans = exporter.getFinishedSpans();
+    expect(spans).toHaveLength(1);
+    expect(spans[0]!.attributes).toEqual({ "paperclip.grok.wake_kind": "verify" });
+    expect(spans[0]!.status).toEqual({ code: SpanStatusCode.ERROR });
+    expect(spans[0]!.events).toEqual([]);
+  });
 });

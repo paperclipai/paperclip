@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { ArrowLeft, ArrowRight, Check, FolderOpen, Loader2, Plus, ShieldCheck, ShieldX, X } from "lucide-react";
 import { AgentAvatar } from "@/components/AgentAvatar";
-import { DesignPageShell } from "@/components/DesignPageShell";
+import { DesignPageShell } from "../DesignPageShell";
 import { DesignSidebar } from "@/components/DesignSidebar";
 import { IssueStatusBadge } from "@/components/StatusBadge";
 import { TaskChatBubble } from "@/components/task-chat/TaskChatBubble";

@@ -8,7 +8,7 @@ import {
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
 
 export type ActiveInterruptionContextAndGates = {
-  agentRows: Array<{ id: string; status: string; pauseReason: string | null; adapterType: string }>;
+  agentRows: Array<{ id: string; status: string; pauseReason: string | null; adapterType: string; aiConnectionId: string | null }>;
   projectRows: Array<{ id: string; pausedAt: Date | null; pauseReason: string | null }>;
   pausedIssueIds: string[];
   approvalIssueIds: string[];
@@ -36,18 +36,19 @@ export async function loadActiveInterruptionContextAndGates(
     };
   }
   const agentsSubquery = params.agentIds.length
-    ? sql<Array<{ id: string; status: string; pauseReason: string | null; adapterType: string }>>`coalesce((
+    ? sql<Array<{ id: string; status: string; pauseReason: string | null; adapterType: string; aiConnectionId: string | null }>>`coalesce((
         select jsonb_agg(jsonb_build_object(
           'id', "agents"."id",
           'status', "agents"."status",
           'pauseReason', "agents"."pause_reason",
-          'adapterType', "agents"."adapter_type"
+          'adapterType', "agents"."adapter_type",
+          'aiConnectionId', "agents"."runtime_config"->'aiConnection'->>'connectionId'
         ))
         from "agents"
         where "agents"."company_id" = "companies"."id"
           and "agents"."id" = any(${sql.param([...params.agentIds])}::uuid[])
       ), '[]'::jsonb)`
-    : sql<Array<{ id: string; status: string; pauseReason: string | null; adapterType: string }>>`'[]'::jsonb`;
+    : sql<Array<{ id: string; status: string; pauseReason: string | null; adapterType: string; aiConnectionId: string | null }>>`'[]'::jsonb`;
 
   const projectsSubquery = params.projectIds.length
     ? sql<Array<{ id: string; pausedAt: string | null; pauseReason: string | null }>>`coalesce((

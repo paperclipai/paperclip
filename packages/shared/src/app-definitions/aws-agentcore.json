@@ -1,0 +1,56 @@
+{
+  "schemaVersion": 1,
+  "experimentalFeatureKey": "enableAwsAgentcore",
+  "slug": "aws-agentcore",
+  "name": "AWS Bedrock & AgentCore",
+  "description": "Connect an AWS account via Workload Identity OIDC or IAM credentials for Amazon Bedrock inference, Bedrock AgentCore Runtime sandboxes (and BYO EKS + EFS), and discovering deployed AgentCore runtimes.",
+  "categories": [
+    "ai"
+  ],
+  "branding": {
+    "logoUrl": "/brands/apps/bedrock.svg"
+  },
+  "urlPatterns": [
+    "https://bedrock-agentcore.*.amazonaws.com/*"
+  ],
+  "methods": [
+    {
+      "key": "ai-api_key",
+      "label": "AWS Bedrock & AgentCore credentials",
+      "purpose": "ai",
+      "transport": "runtime_auth",
+      "auth": "api_key",
+      "ai": {
+        "provider": "openai",
+        "method": "api_key"
+      },
+      "grantKinds": [
+        "user",
+        "organization"
+      ],
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect an AWS account with Workload Identity OIDC (no stored keys) or IAM access keys for Bedrock inference and AgentCore runtimes.",
+      "guidanceMd": "Prefer an IAM role trusting this company's Workload Identity OIDC issuer, or use a dedicated IAM access key.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "apiKey",
+          "label": "IAM role OIDC or secret access key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Enter IAM secret access key (or use IAM Role OIDC setup)",
+          "secret": true
+        }
+      ],
+      "keyPlacement": {
+        "location": "env",
+        "name": "PAPERCLIP_AI_PROVIDER_KEY"
+      }
+    }
+  ],
+  "tags": [
+    "model-provider"
+  ]
+}

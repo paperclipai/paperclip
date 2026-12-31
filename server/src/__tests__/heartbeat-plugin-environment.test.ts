@@ -291,9 +291,11 @@ describeEmbeddedPostgres("heartbeat plugin environments", () => {
       const preparedRuntime = await prepareSpy.mock.results[0]!.value;
       expect(preparedRuntime.env).toMatchObject({
         OPENROUTER_API_KEY: "",
-        PAPERCLIP_OPENROUTER_PROXY_URL: "http://127.0.0.1:3100/api/internal/cloud-inference/v1",
-        PAPERCLIP_OPENROUTER_PROXY_TOKEN: expect.stringMatching(/^pctrial_/),
+        PAPERCLIP_AI_PROXY_BASE_URL: "http://127.0.0.1:3100/api/internal/cloud-inference/v1",
+        PAPERCLIP_AI_PROXY_TOKEN: expect.stringMatching(/^pctrial_/),
       });
+      expect(preparedRuntime.env.PAPERCLIP_OPENROUTER_PROXY_URL).toBeUndefined();
+      expect(preparedRuntime.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN).toBeUndefined();
       expect(enteredEligible).toHaveBeenCalled();
 
       // 2. Preconfigured home on a plugin Runner environment STILL fails before any plugin call.

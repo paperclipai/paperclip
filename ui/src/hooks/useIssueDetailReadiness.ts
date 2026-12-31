@@ -7,7 +7,10 @@ import {
 } from "@/lib/issue-detail-performance";
 import { usePageContentReady } from "./usePageContentReady";
 
-export function useIssueDetailNavigationPaint(issueId: string | undefined): {
+export function useIssueDetailNavigationPaint(
+  issueId: string | undefined,
+  enabled = true,
+): {
   contentPaintedAt: number | null;
   navigationGeneration: number;
 } {
@@ -17,10 +20,18 @@ export function useIssueDetailNavigationPaint(issueId: string | undefined): {
   const committedGenerationRef = useRef<number>(0);
 
   useLayoutEffect(() => {
+    if (!enabled) return;
     beginIssueDetailNavigation();
     committedIssueIdRef.current = issueId;
     committedGenerationRef.current = getIssueDetailNavigationGeneration();
-  }, [issueId]);
+  }, [enabled, issueId]);
+
+  if (!enabled) {
+    return {
+      contentPaintedAt: null,
+      navigationGeneration: 0,
+    };
+  }
 
   const isCurrentIssue = committedIssueIdRef.current === issueId;
   const contentPaintedAt =
@@ -42,18 +53,20 @@ export function useIssueDetailPageReadiness(params: {
   navigationGeneration: number;
   fallbackReady?: boolean;
   onReady?: () => void;
+  enabled?: boolean;
 }): void {
-  const { issueId, contentPaintedAt, navigationGeneration, fallbackReady = false, onReady } = params;
+  const { issueId, contentPaintedAt, navigationGeneration, fallbackReady = false, onReady, enabled = true } = params;
   const lastNotifiedGenerationRef = useRef<number>(0);
 
   usePageContentReady(contentPaintedAt !== null || fallbackReady, contentPaintedAt, {
-    enabled: Boolean(issueId),
+    enabled: enabled && Boolean(issueId),
   });
 
   useEffect(() => {
+    if (!enabled) return;
     if (contentPaintedAt === null || navigationGeneration === 0) return;
     if (lastNotifiedGenerationRef.current === navigationGeneration) return;
     lastNotifiedGenerationRef.current = navigationGeneration;
     onReady?.();
-  }, [contentPaintedAt, navigationGeneration, onReady]);
+  }, [enabled, contentPaintedAt, navigationGeneration, onReady]);
 }

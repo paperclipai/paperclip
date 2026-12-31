@@ -158,7 +158,9 @@ The dedicated `paperclip-cloud-migrator-github` OIDC role trusts only
 listing and conditional `PutObject` calls in this one prefix. It permits no
 object deletion or overwrite. PRs, including allowlisted PRs, cannot assume it.
 
-The deploy policies are checked in under `.github/cloud-migrator-deploy/`:
+The deploy policy templates are checked in under `.github/cloud-migrator-deploy/`
+(substitute `<AWS_ACCOUNT_ID>`, `<S3_BUCKET>`, and `<CLOUDFRONT_DISTRIBUTION_ID>`
+before applying them):
 
 - `trust-policy.json`: the role trust policy.
 - `upload-policy.json`: the role's inline permission policy.

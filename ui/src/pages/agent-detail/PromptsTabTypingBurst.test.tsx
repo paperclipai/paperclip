@@ -8,7 +8,7 @@ import {
   makeFileDetail,
   agent,
   waitForCondition,
-} from "./prompts-tab-test-fixtures";
+} from "@/test-support/prompts-tab-test-fixtures";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";

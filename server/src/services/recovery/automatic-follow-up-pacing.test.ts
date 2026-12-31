@@ -16,6 +16,7 @@ import { sameRunResumeClaimEntry } from "../native-runtime/scheduled-resume-cont
 import { AUTOMATIC_FOLLOW_UPS_PER_MINUTE, automaticFollowUpPacing, createAutomaticFollowUpPacing } from "./automatic-follow-up-pacing.js";
 import { automaticRunBrake } from "./automatic-run-brake.js";
 import { requestTaskRetry } from "../task-retry.js";
+import { resetTables } from "../../__tests__/helpers/reset-tables.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const suite = support.supported ? describe : describe.skip;
@@ -73,7 +74,7 @@ suite("pacing of the first follow-up after a failed same-run retry", () => {
     vi.useRealTimers();
     automaticRunBrake.reset();
     await Promise.all(servers.splice(0).map(server => server.$client.end()));
-    await db.execute(sql`truncate table issue_recovery_actions, native_run_finalizations, activity_log, agent_wakeup_requests, heartbeat_runs, issues cascade`);
+    await resetTables(db, "issue_recovery_actions", "native_run_finalizations", "activity_log", "agent_wakeup_requests", "heartbeat_runs", "issues");
   });
 
   afterAll(async () => { await db?.$client.end(); await temporary?.cleanup(); });

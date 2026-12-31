@@ -36,8 +36,8 @@ vi.mock("@/context/BreadcrumbContext", () => ({
 vi.mock("@/context/ToastContext", () => ({
   useToast: () => ({ pushToast: fixture.pushToast }),
 }));
-vi.mock("@/hooks/useCloudInstance", () => ({
-  useCloudInstance: () => false,
+vi.mock("@/hooks/useDeploymentHealth", () => ({
+  useDeploymentHealth: () => null,
 }));
 vi.mock("@/hooks/useChatConnectorsEnabled", () => ({
   useChatConnectorsEnabled: () => ({ enabled: false }),

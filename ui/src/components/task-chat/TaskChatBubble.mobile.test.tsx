@@ -6,7 +6,7 @@ import type { IssueAttachment, IssueWorkProduct } from "@paperclipai/shared";
 import { ThemeProvider } from "@/context/ThemeContext";
 import { IssueOutputSection } from "../issue-output/IssueOutputSection";
 import { IssueAttachmentsSection } from "../IssueAttachmentsSection";
-import { TaskChatBubble } from "./TaskChatBubble";
+import { SteeringReceiptLabels, TaskChatBubble } from "./TaskChatBubble";
 
 vi.mock("@/lib/router", () => ({
   Link: ({ to, children, ...props }: { to: string; children: React.ReactNode } & React.ComponentProps<"a">) => (
@@ -108,6 +108,21 @@ describe("Responsive media grids and chat bubble table containment", () => {
 
     expect(html).toContain("grid grid-cols-2 gap-2 sm:grid-cols-4");
     expect(html).not.toContain('class="grid grid-cols-4 gap-2"');
+  });
+
+  it("shows the steering receipt beside the time of the message it belongs to", () => {
+    const render = (id: string) => renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <ThemeProvider>
+          <SteeringReceiptLabels.Provider value={new Map([["sent-mid-turn", "Seen by Carl"]])}>
+            <TaskChatBubble item={{ kind: "message", id, author: "human", isCurrentUser: true, text: "actually alligator", timestamp: "Just now" }} />
+          </SteeringReceiptLabels.Provider>
+        </ThemeProvider>
+      </QueryClientProvider>,
+    ).replace(/<[^>]+>/g, "");
+
+    expect(render("sent-mid-turn")).toContain("Seen by Carl · Just now");
+    expect(render("other")).not.toContain("Seen by");
   });
 
   it("keeps TaskChatBubble flex containers min-w-0 max-w-full and uses responsive 2-to-4 column media grids", () => {

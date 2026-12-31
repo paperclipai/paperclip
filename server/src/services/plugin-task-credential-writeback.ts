@@ -270,6 +270,29 @@ export function canReadStoppedPluginTaskCredential(metadata: Record<string, unkn
     handoff.data.state === "pending" && handoff.data.accountIdentity === accountIdentity;
 }
 
+export function hasMatchingPendingPluginTaskCredentialHandoff(
+  metadata: Record<string, unknown> | null | undefined,
+  accountIdentity: string,
+  binding: ManagedAiCredentialWritebackBinding,
+  provider: PluginEnvironmentTaskAuthFileProvider = "codex",
+): boolean {
+  if (!metadata) return false;
+  const saved = handoffSchema.safeParse(metadata[key]);
+  if (!saved.success || saved.data.state !== "pending") return false;
+  const expected = handoffSchema.safeParse({
+    accountIdentity,
+    binding,
+    state: "pending",
+    ...(provider === "codex" ? {} : { provider }),
+  });
+  if (!expected.success) return false;
+  return (
+    saved.data.accountIdentity === accountIdentity &&
+    (saved.data.provider ?? "codex") === provider &&
+    isDeepStrictEqual(saved.data.binding, expected.data.binding)
+  );
+}
+
 /** Save authority, never credential bytes or a controller-local temporary path. */
 export async function registerPluginTaskCredentialHandoff(
   db: Db,

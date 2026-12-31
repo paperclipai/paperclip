@@ -4,8 +4,8 @@ import type { Agent, DocumentAnnotationThreadWithComments, IssueDocument } from 
 import { MessageSquare } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
-import { documentAnnotationsApi, type DocumentAnnotationTarget } from "@/api/document-annotations";
-import { queryKeys } from "@/lib/queryKeys";
+import type { DocumentAnnotationTarget } from "@/api/document-annotations";
+import { documentAnnotationsQuery } from "@/lib/document-annotations-query";
 import { parseDocumentAnnotationHash } from "@/lib/document-annotation-hash";
 import {
   initializeSelectionDebug,
@@ -21,6 +21,10 @@ import type { CompanyUserProfile } from "@/lib/company-members";
 // in-flow flex column beside the document, so it scrolls with the doc instead
 // of floating over the viewport (PAP-504).
 const DESKTOP_ANNOTATION_PANEL_WIDTH = 360;
+
+function isPassageThread(thread: DocumentAnnotationThreadWithComments): boolean {
+  return (thread.kind ?? "comment") === "comment";
+}
 
 type AnnotationDocument = Pick<IssueDocument, "key" | "latestRevisionId" | "latestRevisionNumber">;
 
@@ -55,6 +59,8 @@ export interface IssueDocumentAnnotationsProps {
    */
   initialComposerAnchor?: PendingAnchor | null;
   onInitialComposerAnchorConsumed?: () => void;
+  /** Override the pathname used when copying an annotation deep link (e.g., right-panel tasks). */
+  annotationLinkPathname?: string;
 }
 
 export function IssueDocumentAnnotations({
@@ -75,6 +81,7 @@ export function IssueDocumentAnnotations({
   defaultFocusedThreadId,
   initialComposerAnchor,
   onInitialComposerAnchorConsumed,
+  annotationLinkPathname,
 }: IssueDocumentAnnotationsProps) {
   const selectionDebugEnabled = isSelectionDebugEnabled();
   if (selectionDebugEnabled) initializeSelectionDebug();
@@ -102,17 +109,8 @@ export function IssueDocumentAnnotations({
     return undefined;
   }, []);
 
-  const annotationsQuery = useQuery({
-    queryKey: target?.kind === "routine"
-      ? queryKeys.routines.documentAnnotations(target.routineId, target.documentKey, "all")
-      : queryKeys.issues.documentAnnotations(issueId, doc.key, "all"),
-    queryFn: ({ signal }) => target
-      ? documentAnnotationsApi.listForTarget(target, { status: "all", includeComments: true }, { signal })
-      : documentAnnotationsApi.list(issueId, doc.key, { status: "all", includeComments: true }, { signal }),
-    staleTime: 30_000,
-    refetchOnWindowFocus: false,
-  });
-  const allThreads = annotationsQuery.data ?? [];
+  const annotationsQuery = useQuery(documentAnnotationsQuery(target ?? { kind: "issue", issueId, documentKey: doc.key }));
+  const allThreads = useMemo(() => (annotationsQuery.data ?? []).filter(isPassageThread), [annotationsQuery.data]);
 
   // Resolve deep link `#document-<key>&thread=...&comment=...` once per change.
   useEffect(() => {
@@ -271,6 +269,7 @@ export function IssueDocumentAnnotations({
       desktopWidth={showDesktopGutter ? DESKTOP_ANNOTATION_PANEL_WIDTH : undefined}
       agentMap={agentMap}
       userProfileMap={userProfileMap}
+      annotationLinkPathname={annotationLinkPathname}
     />
   ) : null;
 
@@ -340,6 +339,7 @@ export function IssueDocumentAnnotations({
             newCommentDisabled={newCommentDisabled}
             agentMap={agentMap}
             userProfileMap={userProfileMap}
+            annotationLinkPathname={annotationLinkPathname}
           />
         ) : null}
       </section>
@@ -395,17 +395,8 @@ export function DocumentAnnotationsCountChip({
   panelOpen,
   onToggle,
 }: DocumentAnnotationsCountChipProps) {
-  const annotationsQuery = useQuery({
-    queryKey: target?.kind === "routine"
-      ? queryKeys.routines.documentAnnotations(target.routineId, target.documentKey, "all")
-      : queryKeys.issues.documentAnnotations(issueId, docKey, "all"),
-    queryFn: ({ signal }) => target
-      ? documentAnnotationsApi.listForTarget(target, { status: "all", includeComments: true }, { signal })
-      : documentAnnotationsApi.list(issueId, docKey, { status: "all", includeComments: true }, { signal }),
-    staleTime: 30_000,
-    refetchOnWindowFocus: false,
-  });
-  const threads = annotationsQuery.data ?? [];
+  const annotationsQuery = useQuery(documentAnnotationsQuery(target ?? { kind: "issue", issueId, documentKey: docKey }));
+  const threads = useMemo(() => (annotationsQuery.data ?? []).filter(isPassageThread), [annotationsQuery.data]);
   const openCount = useMemo(
     () => threads.filter((thread) => thread.status === "open" && thread.anchorState !== "orphaned").length,
     [threads],

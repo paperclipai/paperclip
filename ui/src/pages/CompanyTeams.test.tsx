@@ -542,4 +542,62 @@ describe("Live Teams UI integration", () => {
     expect(document.body.textContent).toContain("Team visibility:");
     expect(document.body.textContent).toContain("Default for new resources:");
   });
+
+  it("uses the same left-aligned max-w-6xl container as Members on both list and detail routes", async () => {
+    root = createRoot(container);
+
+    await act(async () => {
+      root!.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter key="list" initialEntries={["/PAP/company/settings/teams"]}>
+            <Routes>
+              <Route path="/PAP/company/settings/teams" element={<CompanyTeams />} />
+              <Route path="/PAP/company/settings/teams/:teamId" element={<CompanyTeams />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flushUi();
+
+    expect(container.querySelector("h1")?.textContent).toBe("Teams");
+    const listContainer = container.firstElementChild as HTMLElement | null;
+    expect(listContainer).not.toBeNull();
+    expect(listContainer!.classList.contains("max-w-6xl")).toBe(true);
+    expect(listContainer!.classList.contains("min-w-0")).toBe(true);
+    expect(listContainer!.classList.contains("max-w-3xl")).toBe(false);
+    expect(listContainer!.classList.contains("mx-auto")).toBe(false);
+
+    await act(async () => {
+      root!.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter key="detail" initialEntries={["/PAP/company/settings/teams/team-sales"]}>
+            <Routes>
+              <Route path="/PAP/company/settings/teams" element={<CompanyTeams />} />
+              <Route path="/PAP/company/settings/teams/:teamId" element={<CompanyTeams />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flushUi();
+
+    const detailHeading = container.querySelector("h1");
+    expect(detailHeading?.textContent).toBe("Sales");
+
+    const detailWrapper = container.firstElementChild as HTMLElement | null;
+    expect(detailWrapper).not.toBeNull();
+    expect(detailWrapper!.classList.contains("max-w-6xl")).toBe(true);
+    expect(detailWrapper!.classList.contains("min-w-0")).toBe(true);
+    expect(detailWrapper!.classList.contains("max-w-3xl")).toBe(false);
+    expect(detailWrapper!.classList.contains("mx-auto")).toBe(false);
+
+    const detailPanel = detailHeading?.closest("div.flex.w-full") as HTMLElement | null;
+    expect(detailPanel).not.toBeNull();
+    expect(detailPanel).not.toBe(detailWrapper);
+    expect(detailPanel!.classList.contains("max-w-6xl")).toBe(true);
+    expect(detailPanel!.classList.contains("min-w-0")).toBe(true);
+    expect(detailPanel!.classList.contains("max-w-3xl")).toBe(false);
+    expect(detailPanel!.classList.contains("mx-auto")).toBe(false);
+  });
 });

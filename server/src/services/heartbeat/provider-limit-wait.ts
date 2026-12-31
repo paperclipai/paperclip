@@ -73,6 +73,8 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
       resumingAdmittedRun: boolean; conversation: boolean;
       /** Set once dispatch has chosen the run's environment. */
       sshAuthentication?: SshAuthentication;
+      /** Optional preloaded result of agentHasProviderLimitEvidence from an earlier read wave. */
+      preloadedHasLimitEvidence?: boolean;
     },
   ): Promise<boolean> {
     if (options.resumingAdmittedRun || options.conversation) return false;
@@ -83,9 +85,13 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
     // use another account, or whose limited account was revoked, is not held.
     // Most agents have no live limit, so resolving the account waits for one.
     let quotaScope: string | null = null;
-    const cooldown = await agentHasProviderLimitEvidence(db, {
-      companyId: run.companyId, agentId: run.agentId, runId: run.id, now,
-    }).then(async limited => {
+    const hasLimitEvidencePromise =
+      options.preloadedHasLimitEvidence !== undefined
+        ? Promise.resolve(options.preloadedHasLimitEvidence)
+        : agentHasProviderLimitEvidence(db, {
+            companyId: run.companyId, agentId: run.agentId, runId: run.id, now,
+          });
+    const cooldown = await hasLimitEvidencePromise.then(async limited => {
       if (!limited) return null;
       quotaScope = deps.providerQuotaScope ? await deps.providerQuotaScope(agent, run) : runProviderQuotaScope(run.contextSnapshot, run.runnerProfileJson);
       const ssh = options.sshAuthentication !== undefined ? options.sshAuthentication
@@ -190,6 +196,7 @@ async function agentProviderLimitCredential(
     const selection = await aiConnectionService(db).select({
       companyId: agent.companyId, agentId: agent.id, userId: responsibleUserId, adapterType: agent.adapterType,
       model: config.model, runnerProvider: config.provider, acpxAgent: config.acpxAgent, binding,
+      allowPersonalDefaultFallback: true,
     });
     return { kind: "grants", grantIds: [selection.grant.id] };
   } catch {

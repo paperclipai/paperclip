@@ -610,6 +610,52 @@ describeEmbeddedPostgres("atomic ordinary run events", () => {
     } finally { unsubscribe(); }
   });
 
+  it("appends a batch of tool progress in one statement and wakes progress once", async () => {
+    const runId = await nativeTaskRun("Progress batch");
+    const wakes: string[] = [];
+    const unsubscribe = subscribeDatabaseWork(db, DELIVERY_QUEUES.chatNativeProgress, event => { wakes.push(event); });
+    try {
+      const batch = [nativeEvent(runId, 1, "tool.execution.started"), nativeEvent(runId, 2), nativeEvent(runId, 3, "tool.execution.completed")];
+      const appended = await sentStatements(runEventsDb(db).$client, () => appendHeartbeatRunEventBatch(db, batch));
+      expect(appended.statements).toHaveLength(1);
+      expect(appended.result.map(receipt => [receipt.disposition, receipt.highestContiguousSourceSeq]))
+        .toEqual([["committed", 1], ["committed", 2], ["committed", 3]]);
+      expect(wakes).toEqual(["settled"]);
+    } finally { unsubscribe(); }
+  });
+
+  it.each([
+    ["a batch with a final answer", true, true],
+    ["a batch of only progress", true, false],
+    ["a final answer", false, true],
+    ["a progress event", false, false],
+  ] as const)("runs %s again when it loses a deadlock against a writer that holds its agent and wants its run", async (_name, batched, answered) => {
+    const runId = await nativeTaskRun("Deadlock victim");
+    let locked!: () => void;
+    const agentLocked = new Promise<void>(resolve => { locked = resolve; });
+    const writer = otherDb.transaction(async tx => {
+      await tx.execute(sql`set local deadlock_timeout = '30s'`);
+      await tx.execute(sql`select id from agents where id = ${agentId} for update`);
+      const [{ pid }] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+      locked();
+      await expect.poll(async () => (await db.execute<{ blocked: boolean }>(sql`select exists (select 1 from pg_stat_activity
+        where ${pid} = any(pg_blocking_pids(pid))) as blocked`))[0]!.blocked, { timeout: 10_000, interval: 10 }).toBe(true);
+      await tx.update(heartbeatRuns).set({ updatedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+    });
+    await Promise.race([agentLocked, writer]);
+    const last = batched ? 2 : 1;
+    const final = answered ? finalMessage(runId, last) : nativeEvent(runId, last, "tool.execution.progressed");
+    const append = batched
+      ? appendHeartbeatRunEventBatch(db, [nativeEvent(runId, 1, "tool.execution.started"), final])
+      : appendHeartbeatRunEvent(db, final);
+    const [appended, written] = await Promise.allSettled([append, writer]);
+    expect(written).toMatchObject({ status: "fulfilled" });
+    expect(appended).toMatchObject({ status: "fulfilled" });
+    expect((await readEvents(runId)).map(row => [row.seq, row.sourceSeq])).toEqual(batched ? [[1, 1], [2, 2]] : [[1, 1]]);
+    await reconcileDatabaseWork(db, DELIVERY_QUEUES.chatNativeProgress);
+    expect(databaseWorkPending(db, DELIVERY_QUEUES.chatNativeProgress)).toBe(false);
+  }, 30_000);
+
   it("keeps a progress-only event inside a caller's transaction on the locked path, and settles its wake only when that transaction ends", async () => {
     const runId = await nativeTaskRun("Progress in a caller transaction");
     const wakes: string[] = [];

@@ -60,6 +60,37 @@ access to a standard-trust agent blocks low-trust writes
 (`403 low_trust_mixed_trust_db_write_blocked`), surfaced with a warning banner in
 the Database Share dialog before saving.
 
+## Teams and low-trust agents
+
+Teams compose directly with privacy-as-quarantine under the same **no mixed-trust
+write rooms** rule:
+
+- **No mixed-trust agent teams:** A team holds either humans and standard-trust
+  agents, humans and `low_trust_review` agents, or humans only — never both agent
+  trust tiers (`409 low_trust_team_mixed_trust_conflict`). Humans can belong to
+  both teams to bridge handoffs.
+- **No low-trust Team Leads:** `low_trust_review` agents cannot be assigned
+  `role: "lead"` or perform team-management mutations
+  (`403 low_trust_team_lead_forbidden`), and are automatically demoted to
+  `member` if switched to `low_trust_review`.
+- **Single active team & dynamic boundary:** A `low_trust_review` agent can
+  belong to at most one active team (`409 low_trust_agent_single_team_limit`).
+  Its team-derived boundary includes projects owned by or shared with the team,
+  private tasks (and private subtasks) shared with the team, peer low-trust
+  teammates, and team-scoped secrets and connections. Archiving the team
+  immediately clears the team-derived boundary (fail-closed) until the agent is
+  moved to another active team or given an explicit boundary.
+- **Normal team collaboration:** Two or more `low_trust_review` agents on the
+  same team collaborate normally on team-owned/shared private projects, private
+  tasks, private channels, and restricted record databases. Private tasks
+  created by a low-trust agent are automatically shared with its team when the
+  team has zero standard-trust agents.
+- **Cross-team handoff:** Sharing a private task, private project, private
+  channel, or restricted database with a team that includes standard-trust
+  agents automatically unassigns any low-trust assignees in the same transaction
+  and blocks further low-trust writes on that container, while leaving the
+  low-trust team's other tasks, projects, and databases unaffected.
+
 ## Related documentation
 
 - [Low-Trust Presets](LOW-TRUST-PRESETS.md): presets, boundary resolution,

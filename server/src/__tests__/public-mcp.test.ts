@@ -1,5 +1,6 @@
 import { applyPendingMigrations } from "@paperclipai/db";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
+import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -9,6 +10,7 @@ import { agentRoutes } from "../routes/agents.js";
 import { companySkillRoutes } from "../routes/company-skills.js";
 import { MAX_ATTACHMENT_BYTES } from "../attachment-types.js";
 import { mcpAttachmentUploads, mcpFileTickets, principalPermissionGrants, heartbeatRuns, issueAccessGrants } from "@paperclipai/db";
+import { approvals, issueApprovals, issueThreadInteractions } from "@paperclipai/db";
 import { createHmac, createHash, randomBytes, randomUUID } from "node:crypto";
 import express, { type Request } from "express";
 import request from "supertest";
@@ -807,6 +809,62 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
     } finally { await f.cleanup(); }
   });
 
+  it("preserves governed approvals and private chat when an MCP agent updates a task", async () => {
+    const f = await expandedFixture(true);
+    try {
+      const human = await oauth.authenticate(f.tokens.access_token);
+      const [agent] = await db.insert(agents).values({ companyId: f.company.id, name: "External collaborator", status: "idle" }).returning();
+      const [grant] = await db.insert(mcpOauthGrants).values({
+        companyId: f.company.id, userId: human.grant.userId, clientId: human.grant.clientId,
+        purpose: "agent", agentId: agent!.id, scopes: ["paperclip:agent"], resource: `${config.origin}/mcp/runner`,
+      }).returning();
+      const principal = { ...human, grant: grant!, actor: {
+        type: "agent", source: "mcp_oauth", companyId: f.company.id, agentId: agent!.id, authorizingUserId: grant!.userId,
+      } } as const;
+      async function reserve(operation: string) {
+        const [receipt] = await db.insert(mcpMutationReceipts).values({
+          companyId: f.company.id, grantId: grant!.id, userId: grant!.userId,
+          operation: `${operation}:${agent!.id}`, requestId: randomUUID(), argumentsHash: hashMcpSecret(operation),
+        }).returning({ id: mcpMutationReceipts.id });
+        return { ...principal, actor: { ...principal.actor, mcpMutationReceiptId: receipt!.id } };
+      }
+      const path = `/issues/${f.issue.id}`;
+      await expect(f.dispatch(principal, "PATCH", path, { title: "Unreserved edit" })).rejects.toMatchObject({ status: 403 });
+      const absentReceipt = { ...principal, actor: { ...principal.actor, mcpMutationReceiptId: randomUUID() } };
+      await expect(f.dispatch(absentReceipt, "POST", `${path}/comments`, { body: "Unreserved comment" })).rejects.toMatchObject({ status: 403 });
+      const comment = await reserve("paperclip_grok_comment_task");
+      await expect(f.dispatch(comment, "PATCH", path, { title: "Mismatched reservation" })).rejects.toMatchObject({ status: 403 });
+      expect(await f.dispatch(comment, "POST", `${path}/comments`, { body: "Ordinary feedback" })).toMatchObject({ authorAgentId: agent!.id });
+      expect((await db.select().from(issues).where(eq(issues.id, f.issue.id)))[0]?.title).toBe(f.issue.title);
+      expect(await db.select({ body: issueComments.body }).from(issueComments).where(eq(issueComments.issueId, f.issue.id))).toEqual([
+        { body: "Ordinary feedback" },
+      ]);
+      const [approval] = await db.insert(approvals).values({ companyId: f.company.id, type: "approve_ceo_strategy", status: "revision_requested", payload: {} }).returning();
+      await db.insert(issueApprovals).values({ companyId: f.company.id, issueId: f.issue.id, approvalId: approval!.id });
+      const complete = async () => f.dispatch(await reserve("paperclip_grok_update_task"), "PATCH", path, { status: "done" });
+      await expect(complete()).rejects.toMatchObject({ status: 403, details: { code: "MCP_REVIEW_REQUIRED" } });
+
+      await db.update(approvals).set({ status: "approved" }).where(eq(approvals.id, approval!.id));
+      const [confirmation] = await db.insert(issueThreadInteractions).values({
+        companyId: f.company.id, issueId: f.issue.id, kind: "request_confirmation", payload: { version: 1, prompt: "Approve the change?" },
+      }).returning();
+      await expect(complete()).rejects.toMatchObject({ status: 403, details: { code: "MCP_REVIEW_REQUIRED" } });
+      expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, confirmation!.id)))[0]?.status).toBe("pending");
+
+      await db.update(issueThreadInteractions).set({ status: "accepted" }).where(eq(issueThreadInteractions.id, confirmation!.id));
+      expect(await complete()).toMatchObject({ id: f.issue.id, status: "done" });
+
+      const [chat] = await db.insert(issues).values({
+        companyId: f.company.id, title: "Private agent chat", scope: "chat", status: "todo",
+        conversationState: "active", conversationAgentId: agent!.id, conversationUserId: f.actor.userId!,
+        assigneeAgentId: agent!.id, responsibleUserId: f.actor.userId!,
+      }).returning();
+      await expect(f.dispatch(await reserve("paperclip_grok_update_task"), "PATCH", `/issues/${chat!.id}`, { title: "Unexpected rename" })).rejects.toMatchObject({ status: 404 });
+      await expect(f.dispatch(await reserve("paperclip_grok_comment_task"), "POST", `/issues/${chat!.id}/comments`, { body: "Unexpected message" })).rejects.toMatchObject({ status: 404 });
+      expect((await db.select().from(issues).where(eq(issues.id, chat!.id)))[0]?.title).toBe("Private agent chat");
+    } finally { await f.cleanup(); }
+  });
+
   it.each([
     ["codex_local", "gpt-5.4", "modelReasoningEffort"],
     ["claude_local", "claude-sonnet-4-6", "effort"],
@@ -1018,7 +1076,16 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
       const prepared = await f.call("paperclip_get_upload_url", args);
       const failure = kind === "oauth_shaped_storage" ? new McpOAuthError("access_denied", "SYNTHETIC_STORAGE_FAILURE_CANARY", 409)
         : new Error("SYNTHETIC_STORAGE_FAILURE_CANARY");
-      const putSpy = vi.spyOn(f.storage, "putFile").mockRejectedValueOnce(failure);
+      let closedBeforeCleanup: string | undefined;
+      const putSpy = vi.spyOn(f.storage, "putFile").mockImplementationOnce(async input => {
+        if ("sourceFile" in input && input.sourceFile) {
+          const { body, sourceFile } = input;
+          body.once("close", () => {
+            if (existsSync(sourceFile)) closedBeforeCleanup = sourceFile;
+          });
+        }
+        throw failure;
+      });
       restoreStorage = () => { putSpy.mockRestore(); };
       const app = express(); app.use(f.transfers.router);
       const url = new URL(prepared.url as string);
@@ -1027,6 +1094,8 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
       expect(response.status).toBe(503);
       expect(response.body).toEqual({ error: "transfer_unavailable", message: "Transfer could not be confirmed. Retry the same upload identity, or request another download link." });
       expect(JSON.stringify(response.body)).not.toContain("SYNTHETIC_STORAGE_FAILURE_CANARY");
+      expect(closedBeforeCleanup).toBeDefined();
+      expect(existsSync(closedBeforeCleanup!)).toBe(false);
       const [upload] = await db.select().from(mcpAttachmentUploads).where(eq(mcpAttachmentUploads.id, prepared.uploadId as string));
       expect(upload!.attachmentId).toBeNull();
       expect((await f.call("paperclip_list_deliverables", { taskId: f.issue.id })).attachments).toHaveLength(0);

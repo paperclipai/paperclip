@@ -43,7 +43,7 @@ function control() {
 beforeEach(() => {
   person.id = "riley"; person.request.mockReset(); person.dispose.mockClear();
   vi.stubGlobal("fetch", vi.fn(async (url: URL, options: RequestInit) => {
-    expect(url.href).toBe("https://fixture.test/api/companies/company/attention?all=true");
+    expect(url.href).toBe("https://fixture.test/api/companies/company/attention?all=true&userId=riley");
     expect(options.headers).toEqual({ Authorization: "Bearer synthetic-attempt-private-probe" });
     return new Response(null, { status: 403 });
   }));

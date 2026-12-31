@@ -39,9 +39,6 @@ impl Fixture {
         let directory = std::env::temp_dir().join(format!("acpx-{label}-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&directory).unwrap();
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
-        let native = directory.join("native-sidecar");
-        fs::copy(env!("CARGO_BIN_EXE_fake-acpx-sidecar"), &native).unwrap();
-        fs::set_permissions(&native, fs::Permissions::from_mode(0o700)).unwrap();
         // The launch profile authenticates every absolute argument, so the
         // rejection file is named inside the authenticated wrapper.
         let sidecar = directory.join("sidecar");
@@ -49,7 +46,7 @@ impl Fixture {
             &sidecar,
             format!(
                 "#!/bin/sh\nexec '{}' --open-rejection '{}' \"$@\"\n",
-                native.display(),
+                env!("CARGO_BIN_EXE_fake-acpx-sidecar"),
                 directory.join("open-rejection").display()
             ),
         )

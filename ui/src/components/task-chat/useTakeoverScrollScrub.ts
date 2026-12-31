@@ -454,7 +454,8 @@ export function useTakeoverScrollScrub({
         if (!expanded && otherHeight === lastOtherHeight) return;
         lastOtherHeight = otherHeight;
 
-        const room = scroller.clientHeight - otherHeight;
+        const dockBottom = Number.parseFloat(getComputedStyle(dock).bottom) || 0;
+        const room = Math.max(0, scroller.clientHeight - otherHeight - dockBottom);
         const roomChanged = availableRoom !== room;
         if (roomChanged) {
           availableRoom = room;

@@ -894,6 +894,16 @@ fn measurement(value: &Value) -> Value {
 /// Codex sizes the live context by the most recent request's total tokens.
 pub(crate) fn codex_context_usage(params: &Value) -> Option<Value> {
     let usage = params.get("tokenUsage").unwrap_or(params);
+    if let Some(context) = usage.get("context") {
+        let window = context
+            .get("windowTokens")
+            .and_then(Value::as_u64)
+            .filter(|value| *value > 0);
+        let used = context.get("usedTokens").and_then(Value::as_u64);
+        if let (Some(used), Some(window)) = (used, window) {
+            return Some(json!({"usedTokens": used, "windowTokens": window}));
+        }
+    }
     let window = usage
         .get("modelContextWindow")
         .and_then(Value::as_u64)
@@ -2727,6 +2737,19 @@ fn normalize_acpx_status(
             }),
         }];
     }
+    if tag == "session_info_update"
+        && payload.get("userInputRead").and_then(Value::as_bool) == Some(true)
+    {
+        return vec![NormalizedProviderEvent {
+            event_type: "item.started".to_owned(),
+            priority: EventPriority::P1,
+            payload: json!({
+                "provider": "acpx",
+                "itemId": format!("{item_id}:user-input"),
+                "kind": "userMessage",
+            }),
+        }];
+    }
     if matches!(
         tag,
         "available_commands_update" | "config_option_update" | "session_info_update"
@@ -2797,10 +2820,14 @@ fn normalize_acpx_tool_call(
     let raw_title = detail_text("toolName").unwrap_or_else(|| string(payload.get("title")).trim());
     let mcp = acpx_mcp_tool_identity(raw_title);
     let name = bounded_text(mcp.map_or(raw_title, |(_, name)| name), 240);
-    let output = match payload.get("rawOutput").or_else(|| payload.get("output")) {
+    let output = match payload
+        .get("rawOutput")
+        .filter(|value| !value.is_null())
+        .or_else(|| payload.get("output"))
+    {
+        None | Some(Value::Null) => String::new(),
         Some(Value::String(value)) => value.clone(),
         Some(value) => serde_json::to_string(value).unwrap_or_default(),
-        None => String::new(),
     };
     let mut normalized = json!({
         "schema": "paperclip.tool.execution.v1",
@@ -3274,6 +3301,13 @@ mod tests {
         assert_eq!(
             codex_context_usage(&json!({"tokenUsage": {"last": {"totalTokens": 5}}})),
             None
+        );
+        assert_eq!(
+            codex_context_usage(&json!({"tokenUsage": {
+                "context": {"usedTokens": 57_012, "windowTokens": 1_048_576},
+                "last": {"inputTokens": 200_000, "outputTokens": 5_000}
+            }})),
+            Some(json!({"usedTokens": 57_012, "windowTokens": 1_048_576}))
         );
     }
 

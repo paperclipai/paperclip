@@ -1,17 +1,12 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  AlertTriangle,
   ArrowUpRight,
-  CalendarClock,
   Check,
   CheckCircle2,
-  Code2,
-  Eye,
   Loader2,
   Play,
   Plug,
   Repeat,
-  SlidersHorizontal,
 } from "lucide-react";
 import type {
   InstallRoutineTemplateInput,
@@ -20,7 +15,11 @@ import type {
   RoutineTemplateSummary,
 } from "@paperclipai/shared";
 import { AgentAvatar } from "@/components/AgentAvatar";
-import { MarkdownBody } from "@/components/MarkdownBody";
+import { InlineEntitySelector } from "@/components/InlineEntitySelector";
+import {
+  LazyMarkdownEditor as MarkdownEditor,
+  type MarkdownEditorRef,
+} from "@/components/LazyMarkdownEditor";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -33,13 +32,12 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Link } from "@/lib/router";
-import { cn } from "@/lib/utils";
+import { AppLogo } from "@/pages/apps/AppLogo";
 import { TemplateIcon } from "./TemplateIcon";
 import {
   buildAppsConnectHref,
   buildInitialSetupValues,
   buildSchedulePresetsForTemplate,
-  formatCategoryLabel,
   formatServiceLabel,
   formatTimezoneShort,
   isRoutineTemplateDetail,
@@ -58,6 +56,7 @@ export interface RoutineTemplateInspectorBodyProps {
   onRetryDetail?: () => void;
   agents?: readonly RoutineTemplateAgentOption[];
   projects?: readonly RoutineTemplateProjectOption[];
+  primaryAgentId?: string | null;
   timezone?: string;
   onInstall: (input: InstallRoutineTemplateInput) => Promise<InstallRoutineTemplateResult>;
   onCancel?: () => void;
@@ -70,7 +69,7 @@ export interface RoutineTemplateInspectorBodyProps {
   routineHref?: (routineId: string) => string;
 }
 
-/** Detail drawer body (or standalone panel for component stories) for inspecting and installing a template. */
+/** Modal body for configuring and installing a routine template. */
 export function RoutineTemplateInspectorBody({
   template,
   detail: detailProp,
@@ -79,6 +78,7 @@ export function RoutineTemplateInspectorBody({
   onRetryDetail,
   agents = [],
   projects = [],
+  primaryAgentId = null,
   timezone = localTimeZone(),
   onInstall,
   onCancel,
@@ -90,27 +90,55 @@ export function RoutineTemplateInspectorBody({
 }: RoutineTemplateInspectorBodyProps) {
   const resolvedDetail = detailProp ?? (isRoutineTemplateDetail(template) ? template : null);
   const setupFields = resolvedDetail?.setupFields ?? [];
+  const editorRef = useRef<MarkdownEditorRef>(null);
 
   const { presets, defaultPresetId } = useMemo(
     () => buildSchedulePresetsForTemplate(template.defaultSchedule, template.defaultCadenceLabel),
     [template.defaultSchedule, template.defaultCadenceLabel],
   );
 
-  const [activeTab, setActiveTab] = useState<"instructions" | "sample">("instructions");
-  const [showRaw, setShowRaw] = useState(false);
+  const agentChoices = useMemo(() => {
+    const list = [...agents];
+    if (
+      template.suggestedAgent &&
+      !list.some((agent) => agent.id === template.suggestedAgent!.id)
+    ) {
+      list.unshift({
+        id: template.suggestedAgent.id,
+        name: template.suggestedAgent.name,
+        title: template.suggestedAgent.title,
+        icon: template.suggestedAgent.icon,
+        avatarUrl: template.suggestedAgent.avatarUrl,
+        appearance: template.suggestedAgent.appearance,
+      });
+    }
+    return list;
+  }, [agents, template.suggestedAgent]);
+
+  const defaultAgentId = useMemo(() => {
+    if (primaryAgentId && agentChoices.some((agent) => agent.id === primaryAgentId)) {
+      return primaryAgentId;
+    }
+    return template.suggestedAgent?.id ?? agentChoices[0]?.id ?? "";
+  }, [primaryAgentId, agentChoices, template.suggestedAgent]);
+
   const [connectedServices, setConnectedServices] = useState<Record<string, boolean>>({});
   const [justInstalled, setJustInstalled] = useState<InstallRoutineTemplateResult | null>(null);
   const [installing, setInstalling] = useState(false);
   const [installError, setInstallError] = useState<string | null>(null);
 
-  const [title, setTitle] = useState(template.name);
-  const [agentId, setAgentId] = useState<string>(
-    template.suggestedAgent?.id ?? agents[0]?.id ?? "__unassigned__",
-  );
-  const [projectId, setProjectId] = useState<string>("__none__");
+  const [agentId, setAgentId] = useState<string>(defaultAgentId);
+  const [agentTouched, setAgentTouched] = useState(false);
+  const [projectId, setProjectId] = useState<string>("");
   const [cadenceId, setCadenceId] = useState(defaultPresetId);
-  const [showMoreOptions, setShowMoreOptions] = useState(false);
   const [setupValueOverrides, setSetupValueOverrides] = useState<Record<string, string>>({});
+  const [editedInstructions, setEditedInstructions] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!agentTouched && defaultAgentId && agentId !== defaultAgentId) {
+      setAgentId(defaultAgentId);
+    }
+  }, [agentTouched, defaultAgentId, agentId]);
 
   const effectiveSetupValues = useMemo(() => {
     const base = buildInitialSetupValues(setupFields);
@@ -132,42 +160,22 @@ export function RoutineTemplateInspectorBody({
       schedule: template.defaultSchedule,
     };
 
-  const agentChoices = useMemo(() => {
-    const list = [...agents];
-    if (
-      template.suggestedAgent &&
-      !list.some((agent) => agent.id === template.suggestedAgent!.id)
-    ) {
-      list.unshift({
-        id: template.suggestedAgent.id,
-        name: template.suggestedAgent.name,
-        title: template.suggestedAgent.title,
-        icon: template.suggestedAgent.icon,
-        avatarUrl: template.suggestedAgent.avatarUrl,
-      });
-    }
-    return list;
-  }, [agents, template.suggestedAgent]);
+  const agentById = useMemo(
+    () => new Map(agentChoices.map((agent) => [agent.id, agent])),
+    [agentChoices],
+  );
+  const projectById = useMemo(
+    () => new Map(projects.map((project) => [project.id, project])),
+    [projects],
+  );
 
   const selectedAgent = useMemo(() => {
-    if (agentId === "__unassigned__") return null;
-    return (
-      agentChoices.find((agent) => agent.id === agentId) ??
-      (template.suggestedAgent && template.suggestedAgent.id === agentId
-        ? {
-            id: template.suggestedAgent.id,
-            name: template.suggestedAgent.name,
-            title: template.suggestedAgent.title,
-            icon: template.suggestedAgent.icon,
-            avatarUrl: template.suggestedAgent.avatarUrl,
-          }
-        : null)
-    );
-  }, [agentChoices, agentId, template.suggestedAgent]);
+    if (!agentId) return null;
+    return agentById.get(agentId) ?? null;
+  }, [agentById, agentId]);
 
   const existingRoutine = template.installedRoutines[0] ?? null;
-
-  const renderedMarkdown = useMemo(
+  const baseInstructions = useMemo(
     () =>
       resolvedDetail
         ? renderTemplateInstructions(
@@ -178,21 +186,35 @@ export function RoutineTemplateInspectorBody({
         : "",
     [resolvedDetail, effectiveSetupValues, setupFields],
   );
-
-  const rawMarkdown = resolvedDetail?.rawMarkdown ?? renderedMarkdown;
+  const hasCustomInstructions = editedInstructions !== null;
+  const instructionsEmpty = hasCustomInstructions && editedInstructions.trim().length === 0;
+  const editorValue = editedInstructions ?? baseInstructions;
 
   async function handleConfirmInstall(paused: boolean) {
     if (installing) return;
+    if (instructionsEmpty) {
+      setInstallError("Instructions cannot be empty.");
+      return;
+    }
     setInstalling(true);
     setInstallError(null);
     try {
+      const explicitInstructions =
+        editedInstructions !== null
+          ? renderTemplateInstructions(editedInstructions, effectiveSetupValues, setupFields).trim()
+          : undefined;
+      if (editedInstructions !== null && !explicitInstructions) {
+        setInstallError("Instructions cannot be empty.");
+        return;
+      }
       const payload: InstallRoutineTemplateInput = {
-        title: title.trim() || template.name,
-        assigneeAgentId: agentId && agentId !== "__unassigned__" ? agentId : null,
-        projectId: projectId === "__none__" ? null : projectId,
+        title: template.name,
+        assigneeAgentId: agentId || null,
+        projectId: projectId || null,
         schedule: selectedCadence.schedule,
         timezone,
         setupValues: effectiveSetupValues,
+        ...(explicitInstructions ? { instructions: explicitInstructions } : {}),
         startPaused: paused,
       };
       const result = await onInstall(payload);
@@ -201,7 +223,7 @@ export function RoutineTemplateInspectorBody({
       setInstallError(
         cause instanceof Error
           ? cause.message
-          : "Could not install this routine. Your settings are still here — try again.",
+          : "Could not install this routine. Try again.",
       );
     } finally {
       setInstalling(false);
@@ -283,252 +305,302 @@ export function RoutineTemplateInspectorBody({
   }
 
   return (
-    <div className="flex h-full min-h-0 flex-col bg-background text-foreground">
-      {/* Scrollable body */}
-      <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-5 py-5">
-        {/* Header */}
-        <div className="space-y-2.5">
-          <div className="flex items-start gap-3 pr-6">
-            <TemplateIcon icon={template.icon} />
-            <div className="min-w-0 flex-1 space-y-1">
-              <div className="flex flex-wrap items-center gap-2">
-                <h2 className="text-base font-semibold text-foreground">{template.name}</h2>
-                {(template.alreadyInstalled || existingRoutine) && !justInstalled ? (
-                  <Badge variant="secondary" className="gap-1 text-xs">
-                    <Check className="size-3 text-success" aria-hidden="true" />
-                    Installed
-                  </Badge>
-                ) : null}
-              </div>
-              <p className="text-xs text-muted-foreground">
-                {formatCategoryLabel(template.category)} · {selectedCadence.label}
-              </p>
-            </div>
-          </div>
-          <p className="text-sm leading-5 text-muted-foreground">{template.tagline}</p>
-        </div>
-
-        {/* Post-install success state */}
-        {justInstalled ? (
-          <div
-            data-testid="template-inspector-installed-banner"
-            className="space-y-3 rounded-lg border border-border bg-success-surface/60 p-4"
-          >
-            <div className="flex items-start gap-2.5">
-              <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-success" aria-hidden="true" />
-              <div className="min-w-0 space-y-1">
-                <p className="text-sm font-semibold text-foreground">
-                  {justInstalled.startPaused || justInstalled.routine.status === "paused"
-                    ? "Installed as a paused routine"
-                    : "Routine installed"}
-                </p>
-                <p className="text-xs text-muted-foreground">
-                  <span className="font-medium text-foreground">{justInstalled.routine.title}</span>{" "}
-                  {selectedAgent
-                    ? `runs ${justInstalled.cadenceLabel.toLowerCase()} with ${selectedAgent.name}.`
-                    : `is saved as an unassigned draft (${justInstalled.cadenceLabel.toLowerCase()} once assigned).`}{" "}
-                  It is now your own copy — edit the instructions, triggers, or schedule anytime.
-                </p>
-              </div>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              {renderRoutineLink(justInstalled.routine.id, "Open & edit routine", {
-                variant: "default",
-                icon: "arrow",
-              })}
-              {onRunRoutine
-                ? renderRoutineLink(justInstalled.routine.id, "Run now", {
-                    variant: "outline",
-                    icon: "play",
-                  })
-                : null}
-            </div>
-          </div>
-        ) : null}
-
-        {/* Existing copy banner */}
-        {existingRoutine && !justInstalled ? (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/40 px-3.5 py-2.5 text-xs">
-            <span className="text-muted-foreground">
-              {existingRoutine.status === "paused" ? "Paused copy: " : "Active copy: "}
-              <span className="font-medium text-foreground">{existingRoutine.title}</span>
-              {template.installedRoutines.length > 1
-                ? ` (+${template.installedRoutines.length - 1} more)`
-                : ""}
-            </span>
-            {renderRoutineLink(existingRoutine.id, "Open routine")}
-          </div>
-        ) : null}
-
-        {/* Setup & readiness card */}
-        {!justInstalled ? (
-          <section className="space-y-3 rounded-lg border border-border bg-muted/25 p-3.5">
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div className="space-y-1">
-                <Label htmlFor="inspector-agent" className="text-xs text-muted-foreground">
-                  Runs as
-                </Label>
-                <Select value={agentId} onValueChange={setAgentId}>
-                  <SelectTrigger id="inspector-agent" className="h-8 w-full bg-background text-xs">
-                    <SelectValue placeholder="Choose an agent" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="__unassigned__">Unassigned (draft)</SelectItem>
-                    {agentChoices.map((agent) => (
-                      <SelectItem key={agent.id} value={agent.id}>
-                        {agent.name}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-
-              <div className="space-y-1">
-                <Label htmlFor="inspector-schedule" className="text-xs text-muted-foreground">
-                  Schedule ({formatTimezoneShort(timezone)})
-                </Label>
-                <Select value={cadenceId} onValueChange={setCadenceId}>
-                  <SelectTrigger id="inspector-schedule" className="h-8 w-full bg-background text-xs">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {presets.map((preset) => (
-                      <SelectItem key={preset.id} value={preset.id}>
-                        {preset.label}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-
-              {setupFields.map((field) => (
-                <div key={field.key} className="space-y-1 sm:col-span-2">
-                  <Label
-                    htmlFor={`inspector-field-${field.key}`}
-                    className="text-xs text-muted-foreground"
-                  >
-                    {field.label}
-                  </Label>
-                  {field.type === "select" && field.options ? (
-                    <Select
-                      value={effectiveSetupValues[field.key] ?? ""}
-                      onValueChange={(value) =>
-                        setSetupValueOverrides((prev) => ({ ...prev, [field.key]: value }))
-                      }
-                    >
-                      <SelectTrigger
-                        id={`inspector-field-${field.key}`}
-                        className="h-8 w-full bg-background text-xs"
-                      >
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        {field.options.map((opt) => (
-                          <SelectItem key={opt.value} value={opt.value}>
-                            {opt.label}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  ) : (
-                    <Input
-                      id={`inspector-field-${field.key}`}
-                      value={effectiveSetupValues[field.key] ?? ""}
-                      placeholder={field.placeholder}
-                      onChange={(event) =>
-                        setSetupValueOverrides((prev) => ({
-                          ...prev,
-                          [field.key]: event.target.value,
-                        }))
-                      }
-                      className="h-8 bg-background text-xs"
-                    />
-                  )}
-                  {field.hint ? (
-                    <p className="text-xs text-muted-foreground">{field.hint}</p>
+    <div className="flex min-h-0 flex-1 flex-col bg-background text-foreground">
+      {/* Scrollable body — installed-routine-style responsive two-column layout */}
+      <div className="min-h-0 flex-1 overflow-y-auto px-6 py-6">
+        <div
+          data-testid="template-inspector-layout"
+          className="grid grid-cols-1 gap-x-10 gap-y-6 md:grid-cols-5"
+        >
+          {/* Left column: title, configuration (Agent, Schedule, Project), and Required connections */}
+          <div className="flex min-w-0 flex-col gap-5 md:col-span-2">
+            {/* Header */}
+            <div className="flex items-start gap-3 pr-6 md:pr-0">
+              <TemplateIcon icon={template.icon} />
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-lg font-semibold leading-snug text-foreground">
+                    {template.name}
+                  </h2>
+                  {(template.alreadyInstalled || existingRoutine) && !justInstalled ? (
+                    <Badge variant="secondary" className="gap-1 text-xs">
+                      <Check className="size-3 text-success" aria-hidden="true" />
+                      Installed
+                    </Badge>
                   ) : null}
                 </div>
-              ))}
+                <p className="text-sm leading-5 text-muted-foreground">{template.tagline}</p>
+              </div>
             </div>
 
-            {/* Quiet disclosure for title/project */}
-            <div>
-              <button
-                type="button"
-                onClick={() => setShowMoreOptions((prev) => !prev)}
-                className="inline-flex items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground"
+            {/* Post-install success state */}
+            {justInstalled ? (
+              <div
+                data-testid="template-inspector-installed-banner"
+                className="space-y-3 rounded-lg border border-border bg-success-surface/60 p-4"
               >
-                <SlidersHorizontal className="size-3" aria-hidden="true" />
-                {showMoreOptions ? "Hide name & project" : "Rename or pick project"}
-              </button>
-              {showMoreOptions ? (
-                <div className="mt-2.5 grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <div className="space-y-1">
-                    <Label htmlFor="inspector-title" className="text-xs text-muted-foreground">
-                      Routine name
-                    </Label>
-                    <Input
-                      id="inspector-title"
-                      value={title}
-                      onChange={(event) => setTitle(event.target.value)}
-                      className="h-8 bg-background text-xs"
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <Label htmlFor="inspector-project" className="text-xs text-muted-foreground">
-                      Project
-                    </Label>
-                    <Select value={projectId} onValueChange={setProjectId}>
-                      <SelectTrigger id="inspector-project" className="h-8 w-full bg-background text-xs">
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="__none__">No project</SelectItem>
-                        {projects.map((project) => (
-                          <SelectItem key={project.id} value={project.id}>
-                            {project.name}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
+                <div className="flex items-start gap-2.5">
+                  <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-success" aria-hidden="true" />
+                  <div className="min-w-0 space-y-1">
+                    <p className="text-sm font-semibold text-foreground">
+                      {justInstalled.startPaused || justInstalled.routine.status === "paused"
+                        ? "Installed as a paused routine"
+                        : "Routine installed"}
+                    </p>
+                    <p className="text-xs text-muted-foreground">
+                      <span className="font-medium text-foreground">
+                        {justInstalled.routine.title}
+                      </span>{" "}
+                      {selectedAgent
+                        ? `runs ${justInstalled.cadenceLabel.toLowerCase()} with ${selectedAgent.name}.`
+                        : `saved as an unassigned draft (${justInstalled.cadenceLabel.toLowerCase()} once assigned).`}
+                    </p>
                   </div>
                 </div>
-              ) : null}
-            </div>
-
-            {/* Connections readiness */}
-            {resolvedConnections.length > 0 ? (
-              <div className="space-y-2 border-t border-border/70 pt-3">
-                <p className="text-xs font-medium text-muted-foreground">Required connections</p>
                 <div className="flex flex-wrap items-center gap-2">
+                  {renderRoutineLink(justInstalled.routine.id, "Open routine", {
+                    variant: "default",
+                    icon: "arrow",
+                  })}
+                  {onRunRoutine
+                    ? renderRoutineLink(justInstalled.routine.id, "Run now", {
+                        variant: "outline",
+                        icon: "play",
+                      })
+                    : null}
+                </div>
+              </div>
+            ) : null}
+
+            {/* Existing copy banner */}
+            {existingRoutine && !justInstalled ? (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/40 px-3.5 py-2.5 text-xs">
+                <span className="text-muted-foreground">
+                  {existingRoutine.status === "paused" ? "Paused copy: " : "Active copy: "}
+                  <span className="font-medium text-foreground">{existingRoutine.title}</span>
+                  {template.installedRoutines.length > 1
+                    ? ` (+${template.installedRoutines.length - 1} more)`
+                    : ""}
+                </span>
+                {renderRoutineLink(existingRoutine.id, "Open routine")}
+              </div>
+            ) : null}
+
+            {/* Configuration: Agent, Schedule, and Project only */}
+            {!justInstalled ? (
+              <section className="flex flex-col gap-4">
+                <div className="space-y-1.5">
+                  <Label className="text-xs font-medium text-muted-foreground">Agent</Label>
+                  <InlineEntitySelector
+                    value={agentId}
+                    options={agentChoices.map((agent) => ({ id: agent.id, label: agent.name }))}
+                    placeholder="Choose an agent"
+                    noneLabel="Unassigned (draft)"
+                    searchPlaceholder="Search agents…"
+                    emptyMessage="No agents found."
+                    disablePortal
+                    className="h-9 w-full justify-start bg-background text-sm"
+                    onChange={(next) => {
+                      setAgentTouched(true);
+                      setAgentId(next);
+                    }}
+                    renderTriggerValue={(option) => {
+                      const agent = option ? agentById.get(option.id) : null;
+                      return agent ? (
+                        <>
+                          <AgentAvatar agent={agent} name={agent.name} size={20} className="shrink-0" />
+                          <span className="truncate">{agent.name}</span>
+                        </>
+                      ) : (
+                        <span className="text-muted-foreground">Unassigned (draft)</span>
+                      );
+                    }}
+                    renderOption={(option) => {
+                      const agent = agentById.get(option.id);
+                      return (
+                        <>
+                          {agent ? (
+                            <AgentAvatar agent={agent} name={agent.name} size={20} className="shrink-0" />
+                          ) : null}
+                          <span className="truncate">{option.label}</span>
+                        </>
+                      );
+                    }}
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label htmlFor="inspector-schedule" className="text-xs font-medium text-muted-foreground">
+                    Schedule ({formatTimezoneShort(timezone)})
+                  </Label>
+                  <Select value={cadenceId} onValueChange={setCadenceId}>
+                    <SelectTrigger id="inspector-schedule" className="h-9 w-full bg-background text-sm">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {presets.map((preset) => (
+                        <SelectItem key={preset.id} value={preset.id}>
+                          {preset.label}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label className="text-xs font-medium text-muted-foreground">Project</Label>
+                  <InlineEntitySelector
+                    value={projectId}
+                    options={projects.map((project) => ({ id: project.id, label: project.name }))}
+                    placeholder="No project"
+                    noneLabel="No project"
+                    searchPlaceholder="Search projects…"
+                    emptyMessage="No projects found."
+                    disablePortal
+                    className="h-9 w-full justify-start bg-background text-sm"
+                    onChange={setProjectId}
+                    renderTriggerValue={(option) => {
+                      const project = option ? projectById.get(option.id) : null;
+                      return project ? (
+                        <>
+                          <span
+                            className="size-3 shrink-0 rounded-sm"
+                            style={{ backgroundColor: project.color ?? "var(--project-none)" }}
+                          />
+                          <span className="truncate">{project.name}</span>
+                        </>
+                      ) : (
+                        <span className="text-muted-foreground">No project</span>
+                      );
+                    }}
+                    renderOption={(option) => {
+                      const project = projectById.get(option.id);
+                      return (
+                        <>
+                          <span
+                            className="size-3 shrink-0 rounded-sm"
+                            style={{ backgroundColor: project?.color ?? "var(--project-none)" }}
+                          />
+                          <span className="truncate">{option.label}</span>
+                        </>
+                      );
+                    }}
+                  />
+                </div>
+
+                {setupFields.map((field) => (
+                  <div key={field.key} className="space-y-1.5">
+                    <Label
+                      htmlFor={`inspector-field-${field.key}`}
+                      className="text-xs font-medium text-muted-foreground"
+                    >
+                      {field.label}
+                    </Label>
+                    {field.type === "select" && field.options ? (
+                      <Select
+                        value={effectiveSetupValues[field.key] ?? ""}
+                        disabled={hasCustomInstructions}
+                        onValueChange={(value) =>
+                          setSetupValueOverrides((prev) => ({ ...prev, [field.key]: value }))
+                        }
+                      >
+                        <SelectTrigger
+                          id={`inspector-field-${field.key}`}
+                          className="h-9 w-full bg-background text-sm"
+                        >
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {field.options.map((opt) => (
+                            <SelectItem key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    ) : (
+                      <Input
+                        id={`inspector-field-${field.key}`}
+                        value={effectiveSetupValues[field.key] ?? ""}
+                        disabled={hasCustomInstructions}
+                        placeholder={field.placeholder}
+                        onChange={(event) =>
+                          setSetupValueOverrides((prev) => ({
+                            ...prev,
+                            [field.key]: event.target.value,
+                          }))
+                        }
+                        className="h-9 bg-background text-sm"
+                      />
+                    )}
+                    {field.hint ? (
+                      <p className="text-xs text-muted-foreground">{field.hint}</p>
+                    ) : null}
+                  </div>
+                ))}
+                {hasCustomInstructions && setupFields.length > 0 ? (
+                  <p className="text-xs text-muted-foreground">
+                    Instructions were edited directly. Reset instructions to re-enable setup fields.
+                  </p>
+                ) : null}
+              </section>
+            ) : null}
+
+            {/* Required connections with service logos and direct connect action */}
+            {!justInstalled && resolvedConnections.length > 0 ? (
+              <section className="space-y-2 border-t border-border/70 pt-4">
+                <p className="text-xs font-medium text-muted-foreground">Required connections</p>
+                <div className="flex flex-col gap-2">
                   {resolvedConnections.map((conn) => {
                     const label = formatServiceLabel(conn.service);
                     return conn.status === "connected" ? (
-                      <span
+                      <div
                         key={conn.service}
-                        className="inline-flex items-center gap-1.5 rounded-md border border-border bg-background px-2.5 py-1 text-xs text-foreground"
+                        data-testid={`required-connection-${conn.service}`}
+                        className="flex items-center justify-between gap-2.5 rounded-md border border-border bg-muted/20 px-3 py-2 text-xs text-foreground"
                       >
-                        <CheckCircle2 className="size-3.5 text-success" aria-hidden="true" />
-                        <span>{label}</span>
-                        {conn.accountLabel ? (
-                          <span className="text-muted-foreground">· {conn.accountLabel}</span>
-                        ) : null}
-                      </span>
+                        <span className="flex min-w-0 items-center gap-2">
+                          <AppLogo
+                            name={label}
+                            brandKey={conn.service}
+                            size={20}
+                            compact
+                            className="rounded-sm"
+                          />
+                          <span className="truncate font-medium">{label}</span>
+                          {conn.accountLabel ? (
+                            <span className="truncate text-muted-foreground">
+                              · {conn.accountLabel}
+                            </span>
+                          ) : null}
+                        </span>
+                        <span className="inline-flex shrink-0 items-center gap-1 text-success">
+                          <CheckCircle2 className="size-3.5" aria-hidden="true" />
+                          <span className="sr-only">Connected</span>
+                        </span>
+                      </div>
                     ) : (
                       <div
                         key={conn.service}
-                        className="flex w-full flex-wrap items-center justify-between gap-2 rounded-md border border-warning/30 bg-warning-surface px-3 py-2 text-xs text-warning"
+                        data-testid={`required-connection-${conn.service}`}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-warning/30 bg-warning-surface px-3 py-2 text-xs text-warning"
                       >
-                        <span className="inline-flex items-center gap-1.5 font-medium">
-                          <AlertTriangle className="size-3.5" aria-hidden="true" />
-                          {label} is not connected yet
+                        <span className="flex min-w-0 items-center gap-2 font-medium">
+                          <AppLogo
+                            name={label}
+                            brandKey={conn.service}
+                            size={20}
+                            compact
+                            className="rounded-sm"
+                          />
+                          <span className="truncate">{label} is not connected yet</span>
                         </span>
                         {onConnectService ? (
                           <Button
                             type="button"
                             size="sm"
                             variant="outline"
-                            className="h-7 border-warning/40 bg-background px-2.5 text-xs text-foreground"
+                            className="h-7 shrink-0 border-warning/40 bg-background px-2.5 text-xs text-foreground"
                             onClick={() => {
                               setConnectedServices((prev) => ({ ...prev, [conn.service]: true }));
                               onConnectService(conn.service);
@@ -542,7 +614,7 @@ export function RoutineTemplateInspectorBody({
                             asChild
                             size="sm"
                             variant="outline"
-                            className="h-7 border-warning/40 bg-background px-2.5 text-xs text-foreground"
+                            className="h-7 shrink-0 border-warning/40 bg-background px-2.5 text-xs text-foreground"
                           >
                             <Link to={connectHrefForService(conn.service)}>
                               <Plug className="size-3" aria-hidden="true" />
@@ -554,7 +626,7 @@ export function RoutineTemplateInspectorBody({
                     );
                   })}
                 </div>
-              </div>
+              </section>
             ) : null}
 
             {/* Inline install error */}
@@ -576,128 +648,94 @@ export function RoutineTemplateInspectorBody({
                 </Button>
               </div>
             ) : null}
-          </section>
-        ) : null}
-
-        {/* Instructions / Sample output tabs */}
-        <section className="space-y-2.5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div
-              role="tablist"
-              aria-label="Routine preview"
-              className="inline-flex items-center gap-1 rounded-md border border-border bg-muted/40 p-0.5 text-xs"
-            >
-              <button
-                type="button"
-                role="tab"
-                aria-selected={activeTab === "instructions"}
-                onClick={() => setActiveTab("instructions")}
-                className={cn(
-                  "rounded px-2.5 py-1 transition-colors",
-                  activeTab === "instructions"
-                    ? "bg-selected font-medium text-foreground"
-                    : "text-muted-foreground hover:text-foreground",
-                )}
-              >
-                Instructions
-              </button>
-              {resolvedDetail?.sampleOutput ? (
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={activeTab === "sample"}
-                  onClick={() => setActiveTab("sample")}
-                  className={cn(
-                    "rounded px-2.5 py-1 transition-colors",
-                    activeTab === "sample"
-                      ? "bg-selected font-medium text-foreground"
-                      : "text-muted-foreground hover:text-foreground",
-                  )}
-                >
-                  Sample output
-                </button>
-              ) : null}
-            </div>
-
-            {activeTab === "instructions" && resolvedDetail ? (
-              <button
-                type="button"
-                onClick={() => setShowRaw((prev) => !prev)}
-                className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
-              >
-                {showRaw ? (
-                  <>
-                    <Eye className="size-3.5" aria-hidden="true" />
-                    Formatted
-                  </>
-                ) : (
-                  <>
-                    <Code2 className="size-3.5" aria-hidden="true" />
-                    Raw Markdown
-                  </>
-                )}
-              </button>
-            ) : null}
           </div>
 
-          <div className="rounded-lg border border-border bg-card p-4">
+          {/* Right column: Instructions markdown editor */}
+          <section className="flex min-w-0 flex-col gap-2 md:col-span-3 md:pr-4">
+            <div className="flex items-center justify-between gap-2">
+              <Label className="text-xs font-medium text-muted-foreground">Instructions</Label>
+              {hasCustomInstructions ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  onClick={() => {
+                    setEditedInstructions(null);
+                    if (installError === "Instructions cannot be empty.") {
+                      setInstallError(null);
+                    }
+                  }}
+                >
+                  Reset instructions
+                </Button>
+              ) : null}
+            </div>
             {detailLoading && !resolvedDetail ? (
-              <div className="flex items-center gap-2 py-4 text-xs text-muted-foreground">
+              <div className="flex flex-1 items-center gap-2 rounded-md border border-border bg-card px-4 py-6 text-xs text-muted-foreground">
                 <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
                 Loading template instructions…
               </div>
             ) : detailError && !resolvedDetail ? (
-              <div role="alert" className="flex flex-wrap items-center justify-between gap-2 text-xs text-destructive">
+              <div
+                role="alert"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-card px-4 py-4 text-xs text-destructive"
+              >
                 <span>{detailError}</span>
                 {onRetryDetail ? (
-                  <Button type="button" size="sm" variant="outline" className="h-7 text-xs" onClick={onRetryDetail}>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-7 text-xs"
+                    onClick={onRetryDetail}
+                  >
                     Retry
                   </Button>
                 ) : null}
               </div>
-            ) : activeTab === "instructions" ? (
-              showRaw ? (
-                <pre
-                  data-testid="template-inspector-raw-markdown"
-                  className="overflow-x-auto whitespace-pre-wrap font-mono text-xs leading-5 text-foreground"
-                >
-                  {rawMarkdown}
-                </pre>
-              ) : (
-                <MarkdownBody className="text-sm">{renderedMarkdown}</MarkdownBody>
-              )
             ) : (
-              <div className="space-y-2.5">
-                {selectedAgent ? (
-                  <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                    <AgentAvatar agent={selectedAgent} name={selectedAgent.name} size={20} />
-                    <span className="font-medium text-foreground">{selectedAgent.name}</span>
-                    <span>· Example message delivered to chat</span>
-                  </div>
-                ) : null}
-                <div className="rounded-md border border-border/70 bg-muted/25 p-3">
-                  <MarkdownBody className="text-sm">
-                    {resolvedDetail?.sampleOutput ?? ""}
-                  </MarkdownBody>
+              <div className="flex flex-1 flex-col gap-1.5">
+                <div
+                  className="min-h-64 flex-1 overflow-y-auto rounded-md border border-border bg-card px-3.5 py-2.5 focus-within:border-ring md:min-h-96"
+                  onClick={(event) => {
+                    if (event.target === event.currentTarget) editorRef.current?.focus();
+                  }}
+                >
+                  <MarkdownEditor
+                    ref={editorRef}
+                    bordered={false}
+                    ariaLabel="Instructions"
+                    value={editorValue}
+                    onChange={(next) => {
+                      setEditedInstructions(next === baseInstructions ? null : next);
+                      if (next.trim().length > 0 && installError === "Instructions cannot be empty.") {
+                        setInstallError(null);
+                      }
+                    }}
+                    placeholder="What should the agent do each time?"
+                    contentClassName="text-sm leading-6"
+                  />
                 </div>
+                {instructionsEmpty ? (
+                  <p role="alert" className="text-xs text-destructive">
+                    Instructions cannot be empty.
+                  </p>
+                ) : null}
               </div>
             )}
-          </div>
-          <p className="text-xs text-muted-foreground">
-            Starting template — installing creates an independent copy in your routines that you can freely edit.
-          </p>
-        </section>
+          </section>
+        </div>
       </div>
 
       {/* Shared aligned footer per DESIGN.md */}
       {!justInstalled ? (
-        <footer className="flex items-center justify-between gap-3 border-t border-border bg-background px-5 py-3.5">
+        <footer className="flex items-center justify-between gap-3 border-t border-border bg-background px-6 py-3.5">
           {onCancel ? (
             <Button type="button" variant="ghost" size="sm" disabled={installing} onClick={onCancel}>
               Cancel
             </Button>
           ) : (
-            <span className="text-xs text-muted-foreground">Editable after install</span>
+            <span />
           )}
           <Button
             type="button"

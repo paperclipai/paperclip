@@ -32,6 +32,7 @@ export type IssueListCandidateSelection = {
 const MAX_TWO_PHASE_WINDOW = 5000;
 
 export type IssueListCandidateNarrowFilters = {
+  status?: string | readonly string[];
   projectId?: string;
   parentId?: string;
   parentIds?: string[];
@@ -54,8 +55,18 @@ export type IssueListCandidateNarrowFilters = {
   sortDir?: "asc" | "desc";
 };
 
+function hasSelectiveStatusFilter(status?: string | readonly string[]): boolean {
+  if (!status) return false;
+  const rawParts = typeof status === "string" ? status.split(",") : status.flatMap((entry) => entry.split(","));
+  const parts = rawParts
+    .map((part) => part.trim().toLowerCase())
+    .filter(Boolean);
+  return parts.length > 0 && !parts.includes("done");
+}
+
 function hasNarrowUpdatedFilter(filters?: IssueListCandidateNarrowFilters): boolean {
   return Boolean(
+    hasSelectiveStatusFilter(filters?.status) ||
     filters?.projectId ||
     filters?.parentId ||
     filters?.parentIds?.length ||

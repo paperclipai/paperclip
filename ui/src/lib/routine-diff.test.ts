@@ -226,4 +226,82 @@ describe("routine-diff", () => {
     expect(warnings[0]).toContain('Webhook trigger "GitHub PR hook"');
     expect(warnings[1]).toContain("1 key added");
   });
+
+  it("diffs model and thinking effort overrides between revisions", () => {
+    const before = makeRevision(1, { assigneeAdapterOverrides: null }, []);
+    const after = makeRevision(
+      2,
+      {
+        assigneeAdapterOverrides: {
+          adapterConfig: {
+            model: "gpt-5.4",
+            modelReasoningEffort: "high",
+          },
+        },
+      },
+      [],
+    );
+    const changes = computeRoutineHistoryFieldChanges(before, after, {});
+    expect(changes).toContainEqual({
+      field: "Model & effort",
+      oldValue: "Agent default",
+      newValue: "gpt-5.4 · effort: high",
+    });
+    const structured = computeRoutineFieldChanges(before, after, {});
+    expect(structured).toContainEqual({
+      key: "assigneeAdapterOverrides",
+      label: "Model & effort",
+      kind: "assignee",
+      before: "Agent default",
+      after: "gpt-5.4 · effort: high",
+    });
+  });
+
+  it("reports override diffs when useProjectWorkspace or custom adapterConfig keys change", () => {
+    const rev1 = makeRevision(
+      1,
+      {
+        assigneeAdapterOverrides: {
+          useProjectWorkspace: true,
+          adapterConfig: { model: "gpt-5.4", maxTurns: 10 },
+        },
+      },
+      [],
+    );
+    const rev2 = makeRevision(
+      2,
+      {
+        assigneeAdapterOverrides: {
+          useProjectWorkspace: false,
+          adapterConfig: { model: "gpt-5.4", maxTurns: 25 },
+        },
+      },
+      [],
+    );
+    const historyChanges = computeRoutineHistoryFieldChanges(rev1, rev2, {});
+    expect(historyChanges).toContainEqual({
+      field: "Model & effort",
+      oldValue: "gpt-5.4 · +1 custom setting · project workspace",
+      newValue: "gpt-5.4 · +1 custom setting · no project workspace",
+    });
+
+    const rev3 = makeRevision(
+      3,
+      {
+        assigneeAdapterOverrides: {
+          useProjectWorkspace: false,
+          adapterConfig: { model: "gpt-5.4", maxTurns: 50 },
+        },
+      },
+      [],
+    );
+    const customOnlyChanges = computeRoutineFieldChanges(rev2, rev3, {});
+    expect(customOnlyChanges).toContainEqual({
+      key: "assigneeAdapterOverrides",
+      label: "Model & effort",
+      kind: "assignee",
+      before: "gpt-5.4 · +1 custom setting · no project workspace",
+      after: "gpt-5.4 · +1 custom setting · no project workspace (updated)",
+    });
+  });
 });

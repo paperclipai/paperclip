@@ -153,7 +153,8 @@ export function runnerdStateHasNoProviderTurn(state: Record<string, unknown>): b
   return controlPlaneMatchesPreTurnShape(state, {
     commandAllowed: command => RUNNER_MAINTENANCE_COMMAND_TYPES.has(String(command.type)) ||
       (RUNNERD_BOOTSTRAP_COMMAND_TYPES.has(String(command.type)) &&
-        (command.status === "pending" || command.status === "completed")),
+        (command.status === "pending" || command.status === "completed")) ||
+      (command.type === "session.open" && command.status === "failed"),
     allowedEventTypes: SESSION_OPEN_EVENT_TYPES,
   });
 }

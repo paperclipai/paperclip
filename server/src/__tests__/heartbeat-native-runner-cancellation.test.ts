@@ -48,6 +48,17 @@ describe("native heartbeat cancellation authority", () => {
     expect(cancel).toHaveBeenCalledWith("run", "Stop", { db, scope: "run", cancellationRequestId });
   });
 
+  it("tells the native boundary only when this process's stopped startup exited before any provider turn", async () => {
+    const cancel = vi.fn(async () => ({ decision: {}, auditId: "audit" }));
+    const db = {} as Db;
+    await cancelHeartbeatNativeRun({ db, runId: "run", reason: "Recovered durable native run cancellation",
+      runtimeMode: "native", localExecutorExitedBeforeProviderTurn: true, cancel });
+    expect(cancel).toHaveBeenLastCalledWith("run", "Recovered durable native run cancellation",
+      { db, scope: "run", localExecutorExitedBeforeProviderTurn: true });
+    await cancelHeartbeatNativeRun({ db, runId: "run", reason: "Stop", runtimeMode: "native", cancel });
+    expect(cancel).toHaveBeenLastCalledWith("run", "Stop", { db, scope: "run" });
+  });
+
   it("fails closed when a native cancellation lacks its decision audit", async () => {
     const cancel = vi.fn(async () => ({
       decision: null,

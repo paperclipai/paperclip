@@ -111,10 +111,11 @@ export const documentAnnotationsApi = {
     threadId: string,
     status: DocumentAnnotationThreadStatus,
   ) => {
-    const payload: UpdateDocumentAnnotationThreadRequest = { status };
-    return api.patch<DocumentAnnotationThread>(
-      `${targetBasePath(target)}/${threadId}`,
-      payload,
-    );
+    return documentAnnotationsApi.updateThreadForTarget(target, threadId, { status });
   },
+  updateThreadForTarget: (
+    target: DocumentAnnotationTarget,
+    threadId: string,
+    payload: UpdateDocumentAnnotationThreadRequest,
+  ) => api.patch<DocumentAnnotationThread>(`${targetBasePath(target)}/${threadId}`, payload),
 };

@@ -116,8 +116,12 @@ it("fetches normally for list-only snapshots and responses without a plan projec
   expect(host.firstElementChild?.getAttribute("data-loading")).toBe("true");
 });
 it.each([null, { ...plan, body: "Newer revision", latestRevisionId: "revision-2" }])("does not overwrite a separately fetched plan when task detail finishes later: %s", async (newerPlan) => {
+  let finishDetail!: (value: Issue) => void;
+  vi.mocked(issuesApi.get).mockReturnValue(new Promise<Issue>((resolve) => { finishDetail = resolve; }));
+  const detail = fetchIssueDetail(client, issue.identifier!);
   client.setQueryData(planKey, newerPlan);
-  await fetchDetail(plan);
+  finishDetail({ ...issue, planDocument: plan });
+  await detail;
   await mount();
   expect(client.getQueryData(planKey)).toEqual(newerPlan);
   expect(host.textContent).toBe(newerPlan?.body ?? "No plan");

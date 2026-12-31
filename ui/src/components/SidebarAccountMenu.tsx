@@ -12,7 +12,6 @@ import { hidesCompanyPage, type DeploymentMode } from "@paperclipai/shared";
 import { Link } from "@/lib/router";
 import { authApi } from "@/api/auth";
 import { queryKeys } from "@/lib/queryKeys";
-import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { useCanInviteCompanyMembers } from "@/hooks/useCompanyInviteAccess";
 import { useHiddenSettings } from "@/hooks/useHiddenSettings";
 import { useSignOut } from "@/hooks/useSignOut";
@@ -76,7 +75,7 @@ function MenuAction({
 
   const content = (
     <>
-      <span className="flex size-5 shrink-0 items-center justify-center text-muted-foreground">
+      <span className="flex size-4 shrink-0 items-center justify-center text-muted-foreground">
         <Icon className="size-4" />
       </span>
       <TruncatedText className="min-w-0 flex-1 truncate">{label}</TruncatedText>
@@ -120,8 +119,6 @@ export function SidebarAccountMenu({
   onOpenChange,
   shadow,
 }: SidebarAccountMenuProps) {
-  const cloud = useCloudInstance();
-  const isCloud = Boolean(cloud);
   const { selectedCompany, selectedCompanyId } = useCompany();
   // Invites live on the Members page (or in Cloud's People settings). Hide the
   // shortcut when the hosting operator hides either surface, and until the
@@ -148,16 +145,15 @@ export function SidebarAccountMenu({
   const hasPluginFooterAction = !footerActionError && footerActionSlots.length > 0;
   const hasPluginAccountMenuAction = !accountMenuActionError && accountMenuActionSlots.length > 0;
   const hasPluginHeaderMeta = !headerMetaError && headerMetaSlots.length > 0;
-  // Self-hosted invites need the `users:invite` grant. Offer the shortcut only
-  // to boards with role-default access (company owner/admin/operator,
-  // instance admins, local boards). The server checks the actual grants.
-  const canInviteMembers = useCanInviteCompanyMembers(!isCloud);
-  const inviteHref = !isCloud && canInviteMembers ? INVITES_PATH : null;
-  const showInvite =
+  // Invites need the `users:invite` grant. Skip the access check and hide the
+  // shortcut when the hosting operator hides either Members or Invites.
+  const inviteSurfaceVisible =
     hiddenSettingsLoaded &&
-    inviteHref !== null &&
     !hidesCompanyPage(hiddenSettings, "company.members") &&
     !hidesCompanyPage(hiddenSettings, "company.invites");
+  const canInviteMembers = useCanInviteCompanyMembers(inviteSurfaceVisible);
+  const inviteHref = canInviteMembers ? INVITES_PATH : null;
+  const showInvite = inviteSurfaceVisible && inviteHref !== null;
   const showStandaloneInvite = !hasPluginAccountMenuAction && showInvite;
   const [internalOpen, setInternalOpen] = useState(false);
   const { isMobile, setSidebarOpen } = useSidebar();
@@ -184,6 +180,23 @@ export function SidebarAccountMenu({
   function handleSignOut() {
     signOutMutation.mutate();
   }
+
+  const standaloneFeedbackAction = (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <a
+          href={FEEDBACK_URL}
+          target="_blank"
+          rel="noreferrer"
+          aria-label="Share feedback"
+          className="flex size-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground/50 transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          <Flag className="h-4 w-4" aria-hidden="true" />
+        </a>
+      </TooltipTrigger>
+      <TooltipContent side="top">Share feedback</TooltipContent>
+    </Tooltip>
+  );
 
   return (
     <div data-sidebar-account="" className="bg-border/50 px-3 py-2 dark:bg-muted">
@@ -315,7 +328,7 @@ export function SidebarAccountMenu({
                   onClick={handleSignOut}
                   disabled={signOutMutation.isPending}
                 >
-                  <span className="flex size-5 shrink-0 items-center justify-center text-muted-foreground">
+                  <span className="flex size-4 shrink-0 items-center justify-center text-muted-foreground">
                     <LogOut className="size-4" />
                   </span>
                   <TruncatedText className="min-w-0 flex-1 truncate">
@@ -328,7 +341,7 @@ export function SidebarAccountMenu({
           </FlyoutContent>
         </Popover>
         {hasPluginFooterAction
-          ? footerActionSlots.map((slot) => (
+          ? footerActionSlots.map((slot, index) => (
             <PluginSlotMount
               key={`${slot.pluginId}:${slot.pluginVersion}:${slot.id}`}
               slot={slot}
@@ -339,25 +352,10 @@ export function SidebarAccountMenu({
               componentProps={{
                 sidebarFooterAction: { variant: "sidebar" },
               }}
+              fallback={index === 0 ? standaloneFeedbackAction : null}
             />
           ))
-          : null}
-        {!isCloud ? (
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <a
-                href={FEEDBACK_URL}
-                target="_blank"
-                rel="noreferrer"
-                aria-label="Share feedback"
-                className="flex size-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground/50 transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              >
-                <Flag className="h-4 w-4" aria-hidden="true" />
-              </a>
-            </TooltipTrigger>
-            <TooltipContent side="top">Share feedback</TooltipContent>
-          </Tooltip>
-        ) : null}
+          : standaloneFeedbackAction}
       </div>
     </div>
   );

@@ -1,4 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { executePaperclipScript } from "./run-paperclip-script.js";
+import { runInNewContext } from "node:vm";
 import { createHash, randomUUID } from "node:crypto";
 import {
   companies,
@@ -9,6 +11,8 @@ import {
 import { startRecoveryPostgres } from "../../__tests__/helpers/recovery-postgres.js";
 import type { AuthorizationActor } from "../authorization.js";
 import {
+  SKILL_LIBRARY_SCHEMAS,
+  SKILL_LIBRARY_TOOL_DEFINITIONS,
   SkillLibraryReadCache,
   executeSkillLibraryTool,
 } from "./native-skill-library-tools.js";
@@ -34,6 +38,7 @@ describe("native-skill-library-tools", () => {
     categories?: string[];
     installCount?: number;
     markdown?: string;
+    appendix?: string;
   }) {
     const skillId = input.id ?? randomUUID();
     const versionId = randomUUID();
@@ -57,6 +62,7 @@ describe("native-skill-library-tools", () => {
       companySkillId: skillId,
       revisionNumber: 1,
       fileInventory: [
+        ...(input.appendix ? [{ path: "guide.md", kind: "markdown", content: input.appendix, encoding: "utf8" } as const] : []),
         {
           path: "SKILL.md",
           kind: "skill",
@@ -285,6 +291,79 @@ describe("native-skill-library-tools", () => {
     expect(oversized).toMatchObject({
       outcome: "failed",
       code: "runner_skill_invalid_arguments",
+    });
+  });
+
+  it("advertises valid initial and pinned load requests", () => {
+    const load = SKILL_LIBRARY_TOOL_DEFINITIONS.find(tool => tool.name === "load_skill")!;
+    const examples = load.description.split("\n")[0]!.match(/\{[^{}]+\}/g) ?? [];
+    expect(examples).toHaveLength(2);
+    const [first, next] = examples.map(example => JSON.parse(example));
+    for (const args of [first, next]) {
+      expect(SKILL_LIBRARY_SCHEMAS.get("load_skill")!.parse(args)).toEqual(args);
+    }
+    expect(next).toMatchObject({ skill: first.skill, versionId: expect.any(String) });
+  });
+
+  it("runs the advertised script against serialized skill pages", async () => {
+    const markdown = "A".repeat(23_999) + "🌱 across pages\nlast line";
+    const { skillId } = await seedSkill({ key: "company/script", slug: "script", name: "Script", markdown });
+    const load = SKILL_LIBRARY_TOOL_DEFINITIONS.find(tool => tool.name === "load_skill")!;
+    const example = load.description.match(/```js\n([^]+?)\n```/)?.[1];
+    expect(example).toBeDefined();
+    const cache = new SkillLibraryReadCache();
+    const calls: unknown[] = [];
+    const tools = {
+      async load_skill(args: unknown) {
+        calls.push(args);
+        return JSON.stringify(await executeSkillLibraryTool({
+          db, companyId, tool: "load_skill", arguments: args, cache, authorize: async () => actor,
+        }));
+      },
+    };
+    const run = (skill: string) => runInNewContext(`(async () => { ${example} return lines; })()`, { tools, skill });
+    expect(await run(skillId)).toEqual(markdown.split("\n"));
+    expect(calls).toHaveLength(2);
+    expect(calls[1]).toMatchObject({ skill: skillId, versionId: expect.any(String), offset: 23_999 });
+    await expect(run(randomUUID())).rejects.toThrow();
+  });
+
+  it("runs the Code Mode example with decoded skill pages", async () => {
+    const markdown = "A".repeat(24_001) + "\nlast line";
+    const { skillId } = await seedSkill({ key: "company/code", slug: "code", name: "Code", markdown });
+    const load = SKILL_LIBRARY_TOOL_DEFINITIONS.find(tool => tool.name === "load_skill")!;
+    const code = load.description.match(/In run_paperclip_script[^\n]*\n```js\n([^]+?)\n```/)?.[1];
+    if (!code) throw Error("Missing Code Mode example");
+    const cache = new SkillLibraryReadCache();
+    const envelope = await executePaperclipScript({
+      tools: [{ name: load.name, description: load.description, readOnly: true }],
+      input: { code, args: { skill: skillId }, readOnly: true, timeoutMs: 10000 },
+      dispatchToolCall: ({ arguments: args }) => executeSkillLibraryTool({
+        db, companyId, tool: "load_skill", arguments: args, cache, authorize: async () => actor,
+      }),
+    });
+    expect(envelope.result).toEqual(markdown.split("\n"));
+  }, 15000);
+
+  it("keeps the skill and version when following a reference and paging its text", async () => {
+    const appendix = "A".repeat(25_000);
+    const { skillId } = await seedSkill({ key: "company/manual", slug: "manual", name: "Manual", appendix });
+    const cache = new SkillLibraryReadCache();
+    const read = (args: unknown) => executeSkillLibraryTool({
+      db, companyId, tool: "load_skill", arguments: args, cache, authorize: async () => actor,
+    });
+    const file = { path: "guide.md", offset: 0, fileOffset: 0 };
+    expect(await read(file)).toMatchObject({ code: "runner_skill_invalid_arguments" });
+    type Page = { readArgs: typeof file & { skill: string; versionId: string }; text: string; nextOffset: number };
+    const start = await read({ skill: "manual" }) as Page;
+    expect(start.readArgs).toMatchObject({ skill: skillId, path: "SKILL.md", versionId: expect.any(String) });
+    const page = await read({ ...start.readArgs, path: file.path }) as Page;
+    expect(page.readArgs).toEqual({ ...start.readArgs, ...file });
+    expect(page.nextOffset).toBe(24_000);
+    const end = await read({ ...page.readArgs, offset: page.nextOffset }) as Page;
+    expect(page.text + end.text).toBe(appendix);
+    expect(await read({ ...page.readArgs, versionId: randomUUID() })).toMatchObject({
+      code: "runner_skill_version_not_found",
     });
   });
 

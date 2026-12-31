@@ -2,7 +2,6 @@ import { Router } from "express";
 import type { Db } from "@paperclipai/db";
 import {
   addTeamMemberSchema,
-  breakGlassQuerySchema,
   createTeamSchema,
   listTeamsQuerySchema,
   updateTeamMemberSchema,
@@ -67,12 +66,7 @@ export function teamRoutes(db: Db, options: TeamServiceOptions = {}) {
     assertCompanyAccess(req, companyId);
     assertBoardOrAgent(req);
 
-    const parsedQuery = breakGlassQuerySchema.safeParse(req.query);
-    if (!parsedQuery.success) {
-      throw badRequest("Invalid query parameters", parsedQuery.error.issues);
-    }
-
-    const team = await svc.getTeam(companyId, teamId, req.actor, parsedQuery.data);
+    const team = await svc.getTeam(companyId, teamId, req.actor);
     res.json(team);
   });
 
@@ -141,12 +135,7 @@ export function teamRoutes(db: Db, options: TeamServiceOptions = {}) {
     assertCompanyAccess(req, companyId);
     assertBoardOrAgent(req);
 
-    const parsedQuery = breakGlassQuerySchema.safeParse(req.query);
-    if (!parsedQuery.success) {
-      throw badRequest("Invalid query parameters", parsedQuery.error.issues);
-    }
-
-    const members = await svc.listTeamMembers(companyId, teamId, req.actor, parsedQuery.data);
+    const members = await svc.listTeamMembers(companyId, teamId, req.actor);
     res.json(members);
   });
 

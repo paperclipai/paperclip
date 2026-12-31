@@ -144,6 +144,7 @@ export function TaskList({ items, allItems = items, initialColumns = defaultTask
     const branch = issue.currentExecutionWorkspace?.branchName;
     const assigneeName = item.assignee ?? (issue.assigneeAgentId ? "Unknown agent" : issue.assigneeUserId ? "User" : "Unassigned");
     const assigneeUserAvatarUrl = paperclipHumanAvatarUrl(item.assigneeUserAvatarUrl);
+    const updatedAgo = timeAgo(issueUpdatedTime(issue));
     return (
       <Fragment key={issue.id}>
         <IssueRow
@@ -151,6 +152,7 @@ export function TaskList({ items, allItems = items, initialColumns = defaultTask
           archiveAction={getArchiveAction?.(issue)}
           unreadState={item.unread ? "visible" : "hidden"}
           treeGuides={depth} chevronInGuide={depth > 0 && children.length > 0}
+          mobileTitleMeta={updatedAgo}
           leadingControl={children.length ? (
             <Button variant="ghost" size="icon-xs" className="task-row-disclosure" aria-label={`${expanded ? "Collapse" : "Expand"} ${issue.title}`} aria-expanded={expanded} onClick={() => {
               const next = new Set(collapsed);
@@ -173,7 +175,7 @@ export function TaskList({ items, allItems = items, initialColumns = defaultTask
             parentTask: parent ? <span><span className="font-mono">{parent.identifier}</span> <span className={ANALYTICS_WORK_CONTENT_CLASS}>{parent.title}</span></span> : undefined,
             tags: <UnifiedRowLabelsCell issue={issue} catalogIndex={companyLabelCatalogIndex} />,
             worktree: branch ? <span className="inline-flex items-center gap-1.5"><GitBranch className="size-3 shrink-0" aria-hidden />{branch}</span> : undefined,
-            lastUpdated: timeAgo(issueUpdatedTime(issue)),
+            lastUpdated: updatedAgo,
           }}
         />
         {expanded ? children.map(child => renderBranch(child, depth + 1)) : null}

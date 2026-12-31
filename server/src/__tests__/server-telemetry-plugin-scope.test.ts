@@ -44,7 +44,11 @@ import {
   type ServerTelemetryPluginDispatchOutcome,
 } from "../telemetry.js";
 import { createPluginWorkerManager, type PluginWorkerHandle } from "../services/plugin-worker-manager.js";
-import { captureTelemetryEventContext } from "../telemetry-request-context.js";
+import {
+  captureTelemetryEventContext,
+  TELEMETRY_SESSION_ID_HEADER,
+  TELEMETRY_WINDOW_ID_HEADER,
+} from "../telemetry-request-context.js";
 
 const COMPANY_A = "11111111-1111-4111-8111-111111111111";
 const COMPANY_B = "22222222-2222-4222-8222-222222222222";
@@ -244,7 +248,7 @@ describe("server telemetry plugin scope, request context, and shutdown regressio
 
     await request(app)
       .post("/onboarding/telemetry")
-      .set("X-POSTHOG-SESSION-ID", "sess-companyless")
+      .set(TELEMETRY_SESSION_ID_HEADER, "sess-companyless")
       .expect(204);
 
     // Third-party plugin configured for COMPANY_A must NOT receive the explicit companyId: null event.
@@ -254,7 +258,7 @@ describe("server telemetry plugin scope, request context, and shutdown regressio
     // Omitted companyId (undefined) STILL inherits COMPANY_A and reaches the third-party plugin.
     await request(app)
       .post("/company-implicit")
-      .set("X-POSTHOG-SESSION-ID", "sess-implicit")
+      .set(TELEMETRY_SESSION_ID_HEADER, "sess-implicit")
       .expect(204);
 
     expect(implicitOutcome).toBe("accepted");
@@ -417,8 +421,8 @@ describe("server telemetry plugin scope, request context, and shutdown regressio
     // Without any active telemetry plugin subscriber, tracing headers are ignored.
     await request(app)
       .post("/companies/status")
-      .set("X-POSTHOG-SESSION-ID", "sess-ignored")
-      .set("X-POSTHOG-WINDOW-ID", "win-ignored")
+      .set(TELEMETRY_SESSION_ID_HEADER, "sess-ignored")
+      .set(TELEMETRY_WINDOW_ID_HEADER, "win-ignored")
       .expect(204);
     expect(observedWhenInactive).toBeUndefined();
 
@@ -440,8 +444,8 @@ describe("server telemetry plugin scope, request context, and shutdown regressio
 
     await request(app)
       .post("/companies/status")
-      .set("X-POSTHOG-SESSION-ID", "sess-plugin-1")
-      .set("X-POSTHOG-WINDOW-ID", "win-plugin-1")
+      .set(TELEMETRY_SESSION_ID_HEADER, "sess-plugin-1")
+      .set(TELEMETRY_WINDOW_ID_HEADER, "win-plugin-1")
       .expect(204);
 
     expect(received).toHaveLength(1);
@@ -458,6 +462,16 @@ describe("server telemetry plugin scope, request context, and shutdown regressio
       },
     });
 
+    // Legacy PostHog tracing headers are ignored.
+    await request(app)
+      .post("/companies/status")
+      .set("X-PostHog-Session-Id", "sess-legacy-ignored")
+      .set("X-PostHog-Window-Id", "win-legacy-ignored")
+      .expect(204);
+    expect(received).toHaveLength(2);
+    expect(received[1]?.properties?.$session_id).toBeUndefined();
+    expect(received[1]?.properties?.$window_id).toBeUndefined();
+
     // When telemetry is opted out, the middleware stops capturing request context.
     vi.stubEnv("PAPERCLIP_TELEMETRY_DISABLED", "1");
     resetTelemetryForTests();
@@ -473,10 +487,10 @@ describe("server telemetry plugin scope, request context, and shutdown regressio
     );
     await request(app)
       .post("/companies/status")
-      .set("X-POSTHOG-SESSION-ID", "sess-optout")
+      .set(TELEMETRY_SESSION_ID_HEADER, "sess-optout")
       .expect(204);
     expect(observedWhenInactive).toBeUndefined();
-    expect(received).toHaveLength(1);
+    expect(received).toHaveLength(2);
   });
 
   it("shutdownTelemetry awaits in-flight fire-and-forget plugin dispatches before completing shutdown", async () => {

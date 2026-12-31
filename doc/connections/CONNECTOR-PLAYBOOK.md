@@ -4,6 +4,19 @@ Audience: agents and engineers researching, designing, implementing, testing, an
 
 Status: canonical router and universal contract for all Paperclip connectors (Apps v2 tool connections, reviewed REST adapters, managed OAuth suites, connector-provided skills, and chat channels).
 
+If the user wants to hire their existing Dot, Grok Bot or Muse to act as a
+named Paperclip agent, start with the [personal agent playbook](../PERSONAL-AGENT-PLAYBOOK.md).
+Use the tracks below when an app supplies capabilities to Paperclip agents.
+
+If the integration is a **full cloud agent platform** spanning model inference,
+remote or bring-your-own-cloud (BYOC) execution environments, hired
+provider-hosted agents, or customer object storage, pair the connector track
+below with [AI-CONNECTIONS.md](./AI-CONNECTIONS.md),
+[PLUGIN_ENVIRONMENT_TASKS.md](../plugins/PLUGIN_ENVIRONMENT_TASKS.md),
+[AWS.md](./AWS.md) (when reusing company Workload Identity OIDC
+`AssumeRoleWithWebIdentity`), and
+[external-provider-and-environment-boundaries.mdc](../../rules/external-provider-and-environment-boundaries.mdc).
+
 > **How to use this playbook:** Start with **Phase 0 (Research-First, Then Interview)** to establish what users actually expect and choose the right **Track** before writing any code. Then load **only** the track guide(s) that match your connector.
 >
 > For one-command agent execution, invoke the [`create-connector`](../../.agents/skills/create-connector/SKILL.md) skill.
@@ -105,6 +118,10 @@ Every connector is a **plane P2** resource credential governed by the Paperclip 
 ## Setup & Ongoing UX Contract
 
 - **Keep setup to one screen.** Collect only what proves identity or enforces a real tenant boundary (provider sign-in, key, or endpoint). State default access in one line with a collapsed **Change** disclosure for custom human/agent access — do not add a separate Access wizard step, a Connection Name input, a tool-permissions step, or an onboarding Test step.
+- **Default complicated multi-step / key-pasting setups to a "Copy prompt" desktop-agent handoff (`AgentSetupPrompt`).** Whenever a bot, app, custom OAuth client, or cloud-role connection cannot complete via 1-click sign-in or a single API-key paste and instead requires multi-screen developer-portal configuration plus copying/pasting multiple IDs, tokens, or PEM keys (for example, Discord bots, Microsoft Teams Entra + Azure Bot registrations, customer-owned GitHub Apps, self-hosted Google OAuth clients, AWS IAM roles, or manual Slack own-app setups):
+  - **Lead with `AgentSetupPrompt` (`label="Copy prompt"` / `"Set it up with your agent"`):** Make the desktop-agent prompt the default primary surface on the credential/registration step, paired with `useAgentSetupProgress` + `AgentSetupProgressPanel` for live step reporting and encrypted credential delivery back to Paperclip (`POST /api/agent-setup-progress/:id/<purpose-target>`, `Cache-Control: no-store`, never exposing secrets in progress responses).
+  - **Tuck manual fields under `Advanced`:** Place the step-by-step manual console instructions and raw credential inputs inside a collapsible **Advanced** disclosure (`Collapsible`), auto-expanded on reconnect, validation/connection errors, or manual fallback.
+  - **Prompt hygiene:** Bind the prompt to the current Paperclip instance URL, exact draft `?resume=` URL, and chosen agent/subject. Instruct the user's browser-capable desktop agent (Claude Code, Codex, OpenCode, ChatGPT, etc.) to drive the external developer portal directly, pausing **only** for human login, 2FA, CAPTCHA (never clicking, solving, or bypassing CAPTCHAs), or admin consent, and never printing, logging, saving to disk, or screenshotting secret values.
 - **Gallery verb & defaults:** `connectionSetupStateForMethod` in `packages/shared` classifies each method (`instant`, `authorize`, `paste`, `register`). Pick the ranked default method instead of asking up front; put optional narrowing and "use your own OAuth app" under **Advanced**.
 - **Shared setup controller:** Inline task connection cards and Apps setup must share the same controller, fields, validation, OAuth popup + native sign-in link fallback, and recovery. New tool connections default to all agents (subject to the human's authority); task OAuth saves audience before sign-in and applies it atomically on completion.
 - **Permissions tab owns ongoing control:** Successful auth + catalog discovery finishes setup and lands on the standard **Permissions** page (searchable Actions list, Read/Write filters, Allowed / Ask first / Off controls, and per-action **Test** dialog). All discovered tools start Allowed under the central `recommendedDefaultsForApp` policy; reconnect and refresh preserve existing restrictions.
@@ -157,6 +174,7 @@ A connector PR is ready only when every applicable item is true:
 - [ ] **Branding passes** (`node scripts/check-app-brand-assets.mjs` + light/dark visual check).
 - [ ] **Permission review & generated catalog in sync** (`tool-method-permission-reviews.json`, `pnpm connections:ingest-app-definitions` or `--definitions-only`, clean diff).
 - [ ] **Credentials & grants sound** (encrypted/external refs only via `writeConnectionCredential`; personal/org/agent ownership verified; zero secrets in API/logs/evidence).
+- [ ] **Agent-assisted setup prompt on complicated flows** (any multi-screen developer-portal / multi-credential bot or app setup leads with `AgentSetupPrompt` / "Copy prompt" + live `useAgentSetupProgress` where applicable, with manual credential inputs tucked under **Advanced**).
 - [ ] **Deterministic tests pass** (manifest, server/gateway/auth/SSRF/company-isolation, UI, and track-specific adapter/skill/channel tests).
 - [ ] **Verification ladder green** (`pnpm check:token-gates`, focused Vitest, `pnpm verify`, and `pnpm test:e2e` if routing/setup/OAuth UI changed).
 - [ ] **Live-provider proof recorded** in the PR (all applicable matrix rows + any human-gated or cross-repo `paperclip-cloud` rollout steps clearly documented).

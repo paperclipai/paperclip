@@ -22,8 +22,6 @@ import { mcpCompanyDeletion } from "../services/public-mcp/company-deletion.js";
 import { secretService } from "../services/secrets.js";
 import { revokeGoogleAccessForRemovedInstanceDetailed } from "../services/tool-access/connections/google-pending-revocation.js";
 
-vi.mock("../services/google-sign-in-availability.js", () => ({ paperclipGoogleSignInAvailable: () => true }));
-
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 

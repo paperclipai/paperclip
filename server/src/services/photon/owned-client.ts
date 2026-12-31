@@ -7,9 +7,9 @@ import { PhotonTransportResources } from "./transport-resources.js";
 const require = createRequire(import.meta.url);
 const deliveredGrpc = {
   "build/src/http_proxy.js": "56e1e38a2e933025212512edfebde611c80471e6b27b0570b29f1275fab46c85",
-  "build/src/transport.js": "9b142290b2bcdf9eb4e75e70adbe6301689ff31e8f2e8bc957d22a6590e4be8c",
+  "build/src/transport.js": "dec96a1995674ae8d70cdeaf42c90991f7b2763523e7aacfdd3c27276d06e4af",
   "build/src/channel-options.js": "3d83c36164c8b0499ba39da0864b5a3e12a77c6f455ad7cfed55e942dbf8d4f0",
-  "build/src/channel-credentials.js": "553fff7957c883c85925fe8fec9d912e02ddc29d073419747ed1737a00b66bc0"
+  "build/src/channel-credentials.js": "d48820df138a404eae7c1907d765ad881b2a14591795cc1f9e4593cf3c19796c"
 };
 const inspectedSdk = {
   "dist/chunk-5WYZRCOS.js": "f26e3ed5d8a076f0bb214fe05680c317d7c1123fb29f7dc727e3dd1ac54a0c69",
@@ -32,7 +32,7 @@ function installedRoot(name: string, version: string): string {
 // package identities on each call; reuse only a complete successful hash join.
 const validatedTransportJoins = new Set<string>();
 export function assertInstalledPhotonTransportJoin(): void {
-  const roots = [installedRoot("@grpc/grpc-js", "1.14.5"),
+  const roots = [installedRoot("@grpc/grpc-js", "1.14.6"),
     installedRoot("@photon-ai/advanced-imessage", "2.2.0")] as const;
   const key = JSON.stringify(roots);
   if (validatedTransportJoins.has(key)) return;

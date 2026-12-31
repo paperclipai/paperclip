@@ -825,7 +825,7 @@ export async function listExecutionBlockersForIssues(
     const rawRunId = action.evidence.runId ?? action.evidence.sourceRunId;
     const runId = isGuid(rawRunId) ? rawRunId : null;
     const run = runId ? runById.get(runId) : undefined;
-    const withoutWorkspace = Boolean(run?.driverKind === "grok_bot_mcp" && nativeRunHasNoWorkspaceAccess(run));
+    const withoutWorkspace = Boolean((run?.driverKind === "grok_bot_mcp" || run?.driverKind === "claude_duet_mcp") && nativeRunHasNoWorkspaceAccess(run));
     const exportSource = NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSE_SET.has(action.cause)
       ? readNativeWorkspaceSyncReference(run?.runnerProfileJson?.nativeWorkspaceSync) : null;
     const workspaceRecoveryState = workspaceRecoveryDisplay(action.evidence, runId);

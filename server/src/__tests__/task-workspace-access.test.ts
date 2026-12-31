@@ -144,7 +144,7 @@ const support = hasExternalTestDatabase ? { supported: true } : await getEmbedde
         errorCode,
         providerFailureCategory: null,
       }),
-    ).toBe("platform_error");
+    ).toBe("missing_access");
   });
 
   it("preserves typed trust-preset denial codes when issue authorization rejects a missing low-trust boundary scope", async () => {

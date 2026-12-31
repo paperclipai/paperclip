@@ -116,6 +116,12 @@ export function isGenericToolName(name: string | undefined | null): boolean {
   return !raw || GENERIC_TOOL_NAMES.has(raw);
 }
 
+export function meaningfulProviderToolSummary(value: string | undefined): boolean {
+  return Boolean(
+    value && !isGenericToolName(value) && !/^tool(?:\s+|_)call\b/i.test(value),
+  );
+}
+
 interface McpIdentity {
   namespace: string;
   name: string;

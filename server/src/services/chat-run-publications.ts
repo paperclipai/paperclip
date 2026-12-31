@@ -4,7 +4,7 @@ import { enqueueSafeNativeChatProgress } from "./chat-native-progress.js";
 export { enqueueSafeNativeChatProgress } from "./chat-native-progress.js";
 import type { ChatRunMilestoneScope } from "./chat-run-milestone-notifications.js";
 import { notifyChatPublicationWork } from "./chat-work-notifications.js";
-import { and, asc, eq, gt, gte, inArray, isNull, ne, notExists, or, sql, desc } from "drizzle-orm";
+import { and, asc, eq, exists, gt, gte, inArray, isNull, ne, notExists, or, sql, desc } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -63,11 +63,18 @@ export async function resolveChatRunPresentationAuthorizationReason(
       and(
         eq(heartbeatRuns.id, input.runId),
         eq(heartbeatRuns.companyId, input.companyId),
+        exists(
+          db.select({ id: chatConversations.id }).from(chatConversations).where(and(
+            eq(chatConversations.companyId, input.companyId),
+            eq(chatConversations.issueId, input.issueId),
+          )),
+        ),
       ),
     )
     .limit(1);
+  if (!run) return "internal_agent_write";
   if (
-    run?.resultJson?.finalizationReasonCode === "governed_response_waiting" &&
+    run.resultJson?.finalizationReasonCode === "governed_response_waiting" &&
     !(await authorizeNativeChatReviewPresentation(db, {
       ...input,
       resultJson: run.resultJson,
@@ -152,7 +159,9 @@ export async function githubLatestTaskResponseUrl(
 /** A missing receipt is not proof that a provider write never arrived. */
 export async function githubRunReplyState(
   db: Db,
-  input: { companyId: string; issueId: string; runId: string; endpointId: string; sourceCommentId?: string; requireSettled?: boolean },
+  input: { companyId: string; issueId: string; runId: string; endpointId: string; sourceCommentId?: string; requireSettled?: boolean;
+    /** Count only replies published in this conversation thread. */
+    threadId?: string },
 ): Promise<"none" | "unsettled" | "confirmed"> {
   const actions = await db
     .select({
@@ -171,6 +180,7 @@ export async function githubRunReplyState(
       eq(chatConversations.companyId, input.companyId),
       eq(chatConversations.endpointId, input.endpointId),
       eq(chatConversations.issueId, input.issueId),
+      input.threadId === undefined ? undefined : eq(chatConversations.externalThreadId, input.threadId),
     ))
     .innerJoin(chatEndpoints, and(
       eq(chatEndpoints.id, input.endpointId),

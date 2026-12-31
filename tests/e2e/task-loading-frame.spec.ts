@@ -93,41 +93,6 @@ for (const mobile of [false, true]) test(`a rich task uses one stable loading fr
   }
 });
 
-test("Classic startup does not guess a chat layout while personal preferences are pending", async ({ page, request }) => {
-  const fixture = await createTask(request);
-  let release!: () => void;
-  const preferenceReady = new Promise<void>(resolve => { release = resolve; });
-  try {
-    await page.route("**/api/instance/settings/experimental", async route => {
-      const response = await route.fetch();
-      await route.fulfill({ json: { ...await response.json(), enableClassicTaskInterface: true } });
-    });
-    await page.route("**/api/workspace-preferences/me", async route => {
-      await preferenceReady;
-      const response = await route.fetch();
-      await route.fulfill({ json: { ...await response.json(), coordinatorWorkspaceEnabled: false } });
-    });
-    await page.goto(fixture.route);
-    await expect(page.getByTestId("shell-configuration-loading")).toBeVisible();
-    await expect(page.locator("[data-task-chat-shell]")).toHaveCount(0);
-    const preparedOutlet = page.getByTestId("shell-prepared-outlet");
-    await expect(preparedOutlet).toHaveAttribute("hidden", "");
-    await expect(preparedOutlet).toHaveAttribute("inert", "");
-    await expect(preparedOutlet).toHaveAttribute("aria-hidden", "true");
-    await expect(page.getByTestId("issue-detail-header")).toBeHidden();
-    await expect(page.getByRole("heading", { name: fixture.title, exact: true })).toHaveCount(0);
-    release();
-    await expect(page.getByTestId("issue-detail-header").getByRole("heading", { name: fixture.title, exact: true })).toBeVisible();
-    await expect(preparedOutlet).not.toHaveAttribute("hidden", "");
-    await expect(preparedOutlet).not.toHaveAttribute("inert", "");
-    await expect(preparedOutlet).not.toHaveAttribute("aria-hidden", "true");
-    await expect(page.locator("[data-task-chat-shell]")).toHaveCount(0);
-  } finally {
-    release();
-    await request.patch(`/api/companies/${fixture.company.id}`, { data: { status: "archived" } });
-  }
-});
-
 test.describe(() => {
   test.use({ serviceWorkers: "block" });
   test("a stalled web font does not hide an otherwise prepared conversation indefinitely", async ({ page, request }) => {
@@ -172,10 +137,6 @@ for (const coordinator of [false, true]) test(`mobile chrome stays fixed when pe
     requestAnimationFrame(sample);
   });
   try {
-    await page.route("**/api/instance/settings/experimental", async route => {
-      const response = await route.fetch();
-      await route.fulfill({ json: { ...await response.json(), enableClassicTaskInterface: true } });
-    });
     await page.route("**/api/workspace-preferences/me", async route => {
       await preferenceReady;
       const response = await route.fetch();
@@ -186,8 +147,7 @@ for (const coordinator of [false, true]) test(`mobile chrome stays fixed when pe
     await expect(page.locator(".paperclip-app-shell")).toBeHidden();
     expect(await page.evaluate(() => (window as unknown as { mobileShellFrames: number[][] }).mobileShellFrames)).toEqual([]);
     release();
-    if (coordinator) await expect(page.getByTestId("task-chat-thread").locator(':scope > [aria-busy="false"]')).toBeVisible();
-    else await expect(page.getByTestId("issue-detail-header").getByRole("heading", { name: fixture.title, exact: true })).toBeVisible();
+    await expect(page.getByTestId("task-chat-thread").locator(':scope > [aria-busy="false"]')).toBeVisible();
     const ready = await page.evaluate(() => ({
       count: (window as unknown as { mobileShellFrames: number[][] }).mobileShellFrames.length,
       at: performance.now(),
@@ -214,42 +174,6 @@ for (const coordinator of [false, true]) test(`mobile chrome stays fixed when pe
       const values = frames.map(frame => frame[dimension]);
       expect(Math.max(...values) - Math.min(...values)).toBeLessThanOrEqual(2);
     }
-  } finally {
-    release();
-    await request.patch(`/api/companies/${fixture.company.id}`, { data: { status: "archived" } });
-  }
-});
-
-test("a seeded Classic loading title uses the resolved title typography", async ({ page, request }) => {
-  const fixture = await createTask(request);
-  let release!: () => void;
-  const coreReady = new Promise<void>(resolve => { release = resolve; });
-  try {
-    await page.route("**/api/instance/settings/experimental", async route => {
-      const response = await route.fetch();
-      await route.fulfill({ json: { ...await response.json(), enableClassicTaskInterface: true } });
-    });
-    await page.route("**/api/workspace-preferences/me", async route => {
-      const response = await route.fetch();
-      await route.fulfill({ json: { ...await response.json(), coordinatorWorkspaceEnabled: false } });
-    });
-    await page.goto(`/${fixture.company.issuePrefix}/issues`);
-    await page.getByRole("link").filter({ hasText: fixture.title }).first().click();
-    await expect(page.getByTestId("issue-detail-header").getByRole("heading", { name: fixture.title, exact: true })).toBeVisible();
-    // Also hold the hard load's early chat bootstrap: it carries the task too.
-    await page.route(/\/api\/issues\/[^/?]+(?:\/chat-bootstrap)?(?:\?|$)/, async route => { await coreReady; await route.continue(); });
-    // Keep the recent-task title seed, but exercise the loading frame without
-    // a persisted full task that would correctly reveal the resolved header.
-    await page.addInitScript(() => Object.keys(localStorage).filter(key => key.startsWith("paperclip:query-cache:v1:")).forEach(key => localStorage.removeItem(key)));
-    await page.reload({ waitUntil: "domcontentloaded" });
-    const loadingTitle = page.getByRole("heading", { name: fixture.title, exact: true });
-    await expect(loadingTitle).toBeVisible();
-    await expect(page.getByTestId("issue-detail-header")).toHaveCount(0);
-    const font = await loadingTitle.evaluate(element => getComputedStyle(element).font);
-    release();
-    const title = page.getByTestId("issue-detail-header").getByRole("heading", { name: fixture.title, exact: true });
-    await expect(title).toBeVisible();
-    expect(await title.evaluate(element => getComputedStyle(element).font)).toBe(font);
   } finally {
     release();
     await request.patch(`/api/companies/${fixture.company.id}`, { data: { status: "archived" } });

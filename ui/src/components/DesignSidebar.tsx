@@ -36,9 +36,9 @@ export function DesignSidebar({ onNewTask, recentTasks = [], open = true }: { on
           </div>
           <SidebarSection label="Work">
             <SidebarNavItem className="design-sidebar-item" to={`${root}/issues`} label="Tasks" icon={CircleCheck} />
-            <SidebarNavItem className="design-sidebar-item" to={`${root}/projects`} label="Projects" icon={FolderOpen} />
+            <SidebarNavItem className="design-sidebar-item" to={`${root}/projects`} label="Projects" icon={FolderOpen} end />
             <SidebarNavItem className="design-sidebar-item" to={`${root}/routines`} label="Routines" icon={Repeat} />
-            <SidebarNavItem className="design-sidebar-item" to={`${root}/artifacts`} label="Artifacts" icon={Package} />
+            <SidebarNavItem className="design-sidebar-item" to={`${root}/artifacts`} label="Library" icon={Package} />
           </SidebarSection>
           <SidebarSection label="Org">
             <SidebarNavItem className="design-sidebar-item" to={`${root}/agents`} label="Agents" icon={Users} />

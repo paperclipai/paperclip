@@ -16,7 +16,7 @@ import {
 } from "lucide-react";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { agentIdentityChipClass } from "@/components/agents/AgentIdentityChip";
-import { DesignPageShell } from "@/components/DesignPageShell";
+import { DesignPageShell } from "../DesignPageShell";
 import { DesignSidebar } from "@/components/DesignSidebar";
 import { IssueStatusBadge } from "@/components/StatusBadge";
 import {
