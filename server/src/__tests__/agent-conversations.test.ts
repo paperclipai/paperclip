@@ -11,7 +11,8 @@ import { issueRoutes } from "../routes/issues.js";
 import { errorHandler } from "../middleware/index.js";
 import { actorMiddleware } from "../middleware/auth.js";
 import { randomUUID } from "node:crypto";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   activityLog,
@@ -406,6 +407,102 @@ import {
           { clientRequestId },
         ),
       ).rejects.toThrow(/different content/);
+    });
+    it("loads fresh handoff scope and both comment bounds in one read before any history", async () => {
+      const chat = await create();
+      const other = await create();
+      const [reset, current, foreign] = await db.insert(issueComments).values([
+        { companyId, issueId: chat.id, body: "/new", createdAt: new Date(1000) },
+        { companyId, issueId: chat.id, body: "Current question", createdAt: new Date(2000) },
+        { companyId, issueId: other.id, body: "Other thread", createdAt: new Date(3000) },
+      ]).returning();
+      const reader = createDb(database.connectionString);
+      const run = await runFor(chat.id, current!.id);
+      const input = { db: reader, companyId, issueId: chat.id, agentId, before: { runId: run.id }, throughCommentId: current!.id };
+      const meter = meterDatabaseStatements(reader, database.connectionString);
+      try {
+        const check = async (boundaryId: string | null) => {
+          await db.update(issues).set({ conversationBoundaryCommentId: boundaryId }).where(eq(issues.id, chat.id));
+          const before = meter.read();
+          const history = await buildNativeSessionHandoff(input);
+          const after = meter.read();
+          expect(history).toContain("Current question");
+          expect(after.statements - before.statements).toBeLessThanOrEqual(8);
+          expect(after.waits - before.waits).toBeLessThanOrEqual(3);
+        };
+        await check(null);
+        await check(reset!.id);
+        for (const invalid of [{ throughCommentId: foreign!.id }, { throughCommentId: randomUUID() },
+          { companyId: randomUUID() }, { agentId: randomUUID() }]) {
+          const before = meter.read();
+          expect(await buildNativeSessionHandoff({ ...input, ...invalid })).toBeNull();
+          expect(meter.read().statements - before.statements).toBe(1);
+        }
+        await db.update(issues).set({ conversationBoundaryCommentId: foreign!.id }).where(eq(issues.id, chat.id));
+        expect(await buildNativeSessionHandoff(input)).toBeNull();
+      } finally {
+        meter.uninstall();
+        await reader.$client.end({ timeout: 0 });
+      }
+    });
+    it("keeps fresh handoff history strictly after reset and through the wake within one millisecond", async () => {
+      const chat = await create();
+      const [oldId, reset, earlier, wake, later] = Array.from({ length: 5 }, () => randomUUID()).sort();
+      const row = { companyId, issueId: chat.id, createdAt: sql`'2026-01-01T00:00:00.000456Z'::timestamptz` };
+      await db.insert(issueComments).values([
+        { ...row, id: oldId, body: "Old session" },
+        { ...row, id: reset, body: "/new" },
+        { ...row, id: earlier, body: "Keep this context" },
+        { ...row, id: wake, body: "Current question" },
+        { ...row, id: later, body: "Later correction" },
+      ]);
+      await db.update(issues).set({ conversationBoundaryCommentId: reset, conversationSessionGeneration: 1 })
+        .where(eq(issues.id, chat.id));
+      const input = { db, companyId, issueId: chat.id, agentId, before: new Date("2026-01-01T00:00:01Z") };
+      const open = await buildNativeSessionHandoff(input);
+      expect(open).toContain("Later correction");
+      expect(open).not.toContain("Old session");
+      expect(open).not.toContain("/new");
+      const history = await buildNativeSessionHandoff({ ...input, throughCommentId: wake });
+      expect(history).toContain("Keep this context");
+      expect(history).toContain("Current question");
+      expect(history).not.toContain("Later correction");
+    });
+    it("uses the stored run ceiling and excludes only an identical complete wake from fresh handoff history", async () => {
+      const chat = await create();
+      const other = await create();
+      const [oldId, reset, earlier, wake] = Array.from({ length: 4 }, () => randomUUID()).sort();
+      const row = { companyId, issueId: chat.id, authorType: "user" as const, createdAt: sql`'2026-01-01T00:00:00.000456Z'::timestamptz` };
+      await db.insert(issueComments).values([
+        { ...row, id: oldId, body: "Old session" },
+        { ...row, id: reset, body: "/new" },
+        { ...row, id: earlier, body: "Earlier context" },
+        { ...row, id: wake, body: "Current question" },
+        { ...row, body: "After run", createdAt: sql`'2026-01-01T00:00:00.000801Z'::timestamptz` },
+      ]);
+      const run = await runFor(chat.id, wake!);
+      const [stored] = await db.update(heartbeatRuns).set({ createdAt: sql`'2026-01-01T00:00:00.000800Z'::timestamptz` })
+        .where(eq(heartbeatRuns.id, run.id)).returning();
+      expect(stored!.createdAt.toISOString()).toBe("2026-01-01T00:00:00.000Z");
+      const input = { db, companyId, issueId: chat.id, agentId, before: { runId: run.id } };
+      const currentWake = { id: wake!, body: "Current question" };
+      for (const boundary of [null, reset!]) {
+        await db.update(issues).set({ conversationBoundaryCommentId: boundary }).where(eq(issues.id, chat.id));
+        const all = await buildNativeSessionHandoff(input);
+        expect(all).toContain("Current question");
+        expect(all).not.toContain("After run");
+        const through = { ...input, throughCommentId: wake };
+        const history = await buildNativeSessionHandoff({ ...through, currentWake });
+        expect(history).toContain("Earlier context");
+        expect(history).not.toContain("Current question");
+        expect(history?.includes("Old session")).toBe(!boundary);
+        expect(await buildNativeSessionHandoff(through)).toContain("Current question");
+        expect(await buildNativeSessionHandoff({ ...through, currentWake: { ...currentWake, body: "Edited" } }))
+          .toContain("Current question");
+      }
+      const foreign = await runFor(other.id, randomUUID());
+      expect(await buildNativeSessionHandoff({ ...input, before: { runId: foreign.id } })).toBeNull();
+      expect(await buildNativeSessionHandoff({ ...input, before: { runId: randomUUID() } })).toBeNull();
     });
     it("recognizes the pairing operator's first ordinary chat message after /new", async () => {
       const operatorId = randomUUID();

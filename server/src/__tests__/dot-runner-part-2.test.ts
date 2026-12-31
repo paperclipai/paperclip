@@ -1045,6 +1045,7 @@ describe("durable Dot Runner integration (part 2)", () => {
       expect(full.instructions).toEqual(assignment.projection.instructions);
       expect(full.instructions).toContain("then submit the same structured result with paperclip_grok_finish");
       expect(JSON.parse(work.text).completionContract).toEqual(JSON.parse(String(assignment.projection.text)).completionContract);
+      expect(JSON.parse(work.text).task.prompt.split(prompt)).toHaveLength(2);
       expect(Buffer.byteLength(JSON.stringify(work))).toBeLessThan(13_000);
       expect(work.completionInstructions).toContain("paperclip_grok_accept_and_reply");
       expect(work.completionInstructions).toContain("no other actions");
