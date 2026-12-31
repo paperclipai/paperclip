@@ -848,12 +848,36 @@ function riskRank(value: ToolRiskLevel | null): number {
   return 0;
 }
 
+const LOW_TRUST_ALLOWED_GITHUB_CHAT_TOOLS = new Set([
+  "begin_review",
+  "submit_review",
+  "comment",
+  "update_comment",
+  "publish_artifact",
+]);
+
 function isLowTrustReadOnlyTool(
   riskLevel: ToolRiskLevel | null,
   sideEffecting?: boolean,
 ): boolean {
   if (sideEffecting === true) return false;
   return riskLevel === "read" || riskLevel === "low";
+}
+
+function isLowTrustAutoAllowedTool(
+  ctx: Pick<ToolAccessContext, "riskLevel" | "providerType" | "upstreamToolName">,
+  sideEffecting?: boolean,
+): boolean {
+  if (isLowTrustReadOnlyTool(ctx.riskLevel, sideEffecting)) return true;
+  // Task-scoped GitHub review/comment/artifact tools run under the bot App's
+  // own publication policy and cannot merge PRs, approve PRs, or mutate
+  // repository state. Keep `formal_review` (APPROVE / REQUEST_CHANGES) gated.
+  return (
+    ctx.providerType === "paperclip_github_chat"
+    && ctx.riskLevel === "write"
+    && typeof ctx.upstreamToolName === "string"
+    && LOW_TRUST_ALLOWED_GITHUB_CHAT_TOOLS.has(ctx.upstreamToolName)
+  );
 }
 
 function boolCondition(value: unknown): boolean | null {
@@ -3165,7 +3189,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
               { redactionPlan: redaction.redactionPlan, policyExplanation },
             );
           }
-          if (ctx.lowTrust && !isLowTrustReadOnlyTool(ctx.riskLevel, input.request.sideEffecting)) {
+          if (ctx.lowTrust && !isLowTrustAutoAllowedTool(ctx, input.request.sideEffecting)) {
             return decision(
               "require_approval",
               "requires_approval_policy",
@@ -3210,7 +3234,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         }
         if (policy.policyType === "allow") {
           if (ctx.lowTrust && blockedByConnectionInstall) continue;
-          if (ctx.lowTrust && !isLowTrustReadOnlyTool(ctx.riskLevel, input.request.sideEffecting)) {
+          if (ctx.lowTrust && !isLowTrustAutoAllowedTool(ctx, input.request.sideEffecting)) {
             return decision(
               "require_approval",
               "requires_approval_policy",
@@ -3272,7 +3296,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       }
     }
     if (grantedExplicitly) {
-      if (ctx.lowTrust && !isLowTrustReadOnlyTool(ctx.riskLevel, input.request.sideEffecting)) {
+      if (ctx.lowTrust && !isLowTrustAutoAllowedTool(ctx, input.request.sideEffecting)) {
         return decision(
           "require_approval",
           "requires_approval_policy",
@@ -3293,7 +3317,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       ? selectPermittingProfiles(profileState.profiles, profileState.entriesByProfile, ctx).length > 0
       : permittedByProfile;
     if (allowedByProfile) {
-      if (ctx.lowTrust && !isLowTrustReadOnlyTool(ctx.riskLevel, input.request.sideEffecting)) {
+      if (ctx.lowTrust && !isLowTrustAutoAllowedTool(ctx, input.request.sideEffecting)) {
         return decision(
           "require_approval",
           "requires_approval_policy",

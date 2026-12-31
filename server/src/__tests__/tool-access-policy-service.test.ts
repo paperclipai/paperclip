@@ -2959,4 +2959,127 @@ describeEmbeddedPostgres("tool access policy service", () => {
       reasonCode: "deny_connection_not_installed",
     });
   });
+
+  it("allows task-scoped paperclip_github_chat review/comment tools for low_trust_review agents while keeping formal_review and generic write tools gated", async () => {
+    const company = await createCompany(db);
+    const lowTrustAgent = await createAgent(db, company.id, {
+      trustPreset: "low_trust_review",
+      authorizationPolicy: {
+        trustPreset: "low_trust_review",
+        reviewPreset: {
+          id: "low_trust_review",
+          version: 1,
+          rawOutputDisposition: "quarantine",
+        },
+        trustBoundary: {
+          mode: "low_trust_review",
+          companyId: company.id,
+          projectIds: [randomUUID()],
+        },
+      },
+    });
+    const allowedToolNames = [
+      "begin_review",
+      "submit_review",
+      "comment",
+      "update_comment",
+      "publish_artifact",
+    ] as const;
+    const allowedGitHubTools = await Promise.all(
+      allowedToolNames.map((toolName) => createTool(db, company.id, { toolName, riskLevel: "write" })),
+    );
+    const formalReviewTool = await createTool(db, company.id, { toolName: "formal_review", riskLevel: "write" });
+    const uninstalledGitHubTool = await createTool(db, company.id, { toolName: "begin_review", riskLevel: "write" });
+    const externalMcpCommentTool = await createTool(db, company.id, { toolName: "comment", riskLevel: "write" });
+
+    const accessSvc = toolAccessService(db);
+    const policySvc = toolAccessPolicyService(db);
+
+    for (const tool of [...allowedGitHubTools, formalReviewTool, externalMcpCommentTool]) {
+      await accessSvc.finishGalleryAppConnection(company.id, tool.connection.id, {
+        enabledCatalogEntryIds: [tool.catalogEntry.id],
+        askFirstCatalogEntryIds: [],
+        access: { agentIds: [lowTrustAgent.id] },
+      });
+    }
+    await accessSvc.finishGalleryAppConnection(company.id, uninstalledGitHubTool.connection.id, {
+      enabledCatalogEntryIds: [uninstalledGitHubTool.catalogEntry.id],
+      askFirstCatalogEntryIds: [],
+      access: "all_agents",
+    });
+
+    for (const tool of allowedGitHubTools) {
+      expect(await policySvc.decide({
+        companyId: company.id,
+        actor: { actorType: "agent", actorId: lowTrustAgent.id, agentId: lowTrustAgent.id },
+        request: {
+          connectionId: tool.connection.id,
+          catalogEntryId: tool.catalogEntry.id,
+          toolName: `github_bot:${tool.catalogEntry.toolName}`,
+          upstreamToolName: tool.catalogEntry.toolName,
+          providerType: "paperclip_github_chat",
+          riskLevel: "write",
+          sideEffecting: true,
+        },
+      })).toMatchObject({
+        allowed: true,
+        decision: "allow",
+        reasonCode: "allow_profile",
+      });
+    }
+
+    expect(await policySvc.decide({
+      companyId: company.id,
+      actor: { actorType: "agent", actorId: lowTrustAgent.id, agentId: lowTrustAgent.id },
+      request: {
+        connectionId: formalReviewTool.connection.id,
+        catalogEntryId: formalReviewTool.catalogEntry.id,
+        toolName: "github_bot:formal_review",
+        upstreamToolName: "formal_review",
+        providerType: "paperclip_github_chat",
+        riskLevel: "write",
+        sideEffecting: true,
+      },
+    })).toMatchObject({
+      allowed: false,
+      decision: "require_approval",
+      reasonCode: "requires_approval_policy",
+    });
+
+    expect(await policySvc.decide({
+      companyId: company.id,
+      actor: { actorType: "agent", actorId: lowTrustAgent.id, agentId: lowTrustAgent.id },
+      request: {
+        connectionId: externalMcpCommentTool.connection.id,
+        catalogEntryId: externalMcpCommentTool.catalogEntry.id,
+        toolName: "comment",
+        upstreamToolName: "comment",
+        providerType: "mcp_remote_http",
+        riskLevel: "write",
+        sideEffecting: true,
+      },
+    })).toMatchObject({
+      allowed: false,
+      decision: "require_approval",
+      reasonCode: "requires_approval_policy",
+    });
+
+    expect(await policySvc.decide({
+      companyId: company.id,
+      actor: { actorType: "agent", actorId: lowTrustAgent.id, agentId: lowTrustAgent.id },
+      request: {
+        connectionId: uninstalledGitHubTool.connection.id,
+        catalogEntryId: uninstalledGitHubTool.catalogEntry.id,
+        toolName: "github_bot:begin_review",
+        upstreamToolName: "begin_review",
+        providerType: "paperclip_github_chat",
+        riskLevel: "write",
+        sideEffecting: true,
+      },
+    })).toMatchObject({
+      allowed: false,
+      decision: "deny",
+      reasonCode: "deny_connection_not_installed",
+    });
+  });
 });
