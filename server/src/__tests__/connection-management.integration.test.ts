@@ -758,6 +758,15 @@ describe("connection management with production default agents", () => {
     expect(await f.request("GET", `/companies/${f.companyId}/tools/profiles/effective/agents/${f.agentId}`)).toMatchObject({ status: 403 });
     await server.db.update(toolConnections).set({ createdByUserId: f.userId }).where(eq(toolConnections.id, seeded.connectionId));
     expect(await f.request("GET", `/companies/${f.companyId}/tools/profiles/effective/agents/${f.agentId}`)).toMatchObject({ status: 200 });
+    const otherUserId = randomUUID();
+    await server.db.update(toolConnections).set({ createdByUserId: otherUserId }).where(eq(toolConnections.id, seeded.connectionId));
+    const [delegatedGrant] = await server.db.insert(connectionGrants).values({
+      companyId: f.companyId, connectionId: seeded.connectionId, kind: "user", subjectUserId: otherUserId, status: "active",
+    }).returning();
+    await server.db.insert(connectionGrantDelegations).values({
+      companyId: f.companyId, grantId: delegatedGrant!.id, agentId: f.agentId, createdByUserId: otherUserId,
+    });
+    expect(await f.request("GET", `/companies/${f.companyId}/tools/profiles/effective/agents/${f.agentId}`)).toMatchObject({ status: 200 });
   });
 
   it("keeps agent effective-profile reads behind agent_config:read across peers, low trust, privacy, companies, and responsible users", async () => {

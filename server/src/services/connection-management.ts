@@ -4,7 +4,7 @@ import { authorizationCheckScopeActive, withFreshAuthorizationReads } from "./au
 import { inUuidArray } from "../database-id-filter.js";
 import { and, eq, inArray, or } from "drizzle-orm";
 import { isUuidLike } from "@paperclipai/shared";
-import { agents, agentApiKeys, companyMemberships, heartbeatRuns, runIdentityContexts, issues, projects, toolApplications, toolCatalogEntries, toolConnections, toolConnectionInstalls, toolProfiles, toolProfileEntries, toolProfileBindings, toolMcpGateways, aiConnectionPools, connectionGrants, routines, type Db } from "@paperclipai/db";
+import { agents, agentApiKeys, companyMemberships, heartbeatRuns, runIdentityContexts, issues, projects, toolApplications, toolCatalogEntries, toolConnections, toolConnectionInstalls, toolProfiles, toolProfileEntries, toolProfileBindings, toolMcpGateways, aiConnectionPools, connectionGrants, connectionGrantDelegations, routines, type Db } from "@paperclipai/db";
 import { forbidden } from "../errors.js";
 import { authorizationService, authorizationDeniedDetails, canActorReadIssuePrivacy, canActorReadProjectPrivacy, type AuthorizationActor, type AuthorizationDecision } from "./authorization.js";
 import { captureRunIdentity, runIdentityTaskFields, type RunIdentityCapture } from "./run-identity.js";
@@ -111,14 +111,31 @@ export async function hiddenPersonalConnectionIdsForAgent(
   const personal = rows.filter(row => row.credentialPolicy === "per_user" && row.createdByUserId !== responsibleUserId);
   if (personal.length === 0) return new Set();
   if (!responsibleUserId) return new Set(personal.map(row => row.id));
-  const grants = await db.select({ connectionId: connectionGrants.connectionId }).from(connectionGrants).where(and(
-    eq(connectionGrants.companyId, companyId),
-    eq(connectionGrants.kind, "user"),
-    eq(connectionGrants.status, "active"),
-    eq(connectionGrants.subjectUserId, responsibleUserId),
-    inUuidArray(connectionGrants.connectionId, personal.map(row => row.id)),
-  ));
-  const granted = new Set(grants.map(row => row.connectionId));
+  const personalIds = personal.map(row => row.id);
+  const [grants, delegated] = await Promise.all([
+    db.select({ connectionId: connectionGrants.connectionId }).from(connectionGrants).where(and(
+      eq(connectionGrants.companyId, companyId),
+      eq(connectionGrants.kind, "user"),
+      eq(connectionGrants.status, "active"),
+      eq(connectionGrants.subjectUserId, responsibleUserId),
+      inUuidArray(connectionGrants.connectionId, personalIds),
+    )),
+    actor.agentId
+      ? db.select({ connectionId: connectionGrants.connectionId }).from(connectionGrantDelegations)
+          .innerJoin(connectionGrants, and(
+            eq(connectionGrants.id, connectionGrantDelegations.grantId),
+            eq(connectionGrants.companyId, connectionGrantDelegations.companyId),
+          ))
+          .where(and(
+            eq(connectionGrantDelegations.companyId, companyId),
+            eq(connectionGrantDelegations.agentId, actor.agentId),
+            eq(connectionGrants.kind, "user"),
+            eq(connectionGrants.status, "active"),
+            inUuidArray(connectionGrants.connectionId, personalIds),
+          ))
+      : Promise.resolve([]),
+  ]);
+  const granted = new Set([...grants, ...delegated].map(row => row.connectionId));
   return new Set(personal.filter(row => !granted.has(row.id)).map(row => row.id));
 }
 
