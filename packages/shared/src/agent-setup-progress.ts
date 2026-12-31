@@ -14,7 +14,12 @@ export const AGENT_SETUP_PROGRESS_ITEM_STATUSES = ["pending", "in_progress", "do
 export type AgentSetupProgressItemStatus = (typeof AGENT_SETUP_PROGRESS_ITEM_STATUSES)[number];
 
 /** What can be set up with progress; each page that offers agent setup adds its own. */
-export const AGENT_SETUP_PROGRESS_PURPOSES = ["aws_connection", "google_oauth_connection", "github_app_connection"] as const;
+export const AGENT_SETUP_PROGRESS_PURPOSES = [
+  "aws_connection",
+  "google_oauth_connection",
+  "github_app_connection",
+  "discord_bot_connection",
+] as const;
 export type AgentSetupProgressPurpose = (typeof AGENT_SETUP_PROGRESS_PURPOSES)[number];
 
 export const AGENT_SETUP_PROGRESS_LIMITS = {
@@ -46,6 +51,8 @@ export interface AgentSetupProgress {
   hasOAuthClient?: boolean;
   /** True once the agent has submitted GitHub App credentials for this setup (never exposes private keys). */
   hasGitHubApp?: boolean;
+  /** True once the agent has submitted Discord bot credentials for this setup (never exposes bot tokens). */
+  hasDiscordBot?: boolean;
   expiresAt: string;
   createdAt: string;
   updatedAt: string;
@@ -67,6 +74,8 @@ export interface AgentSetupProgressHandoff {
     oauthClient?: string;
     /** POST: submit GitHub App credentials (appId + optional installationId + privateKey) for github_app_connection. */
     githubApp?: string;
+    /** POST: submit Discord bot credentials (applicationId + guildId + botToken) for discord_bot_connection. */
+    discordBot?: string;
   };
 }
 
@@ -127,4 +136,17 @@ export interface AgentSetupGitHubAppResult {
   appId: string;
   installationId: string | null;
   privateKey: string;
+}
+
+export const submitAgentSetupDiscordBotSchema = z.object({
+  applicationId: z.string().trim().regex(/^[1-9][0-9]{16,19}$/, "Application ID must be a 17–20 digit numeric Discord ID"),
+  guildId: z.string().trim().regex(/^[1-9][0-9]{16,19}$/, "Server ID must be a 17–20 digit numeric Discord ID"),
+  botToken: z.string().trim().regex(/^[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{20,}$/, "Bot Token must have three dot-separated segments").max(1000),
+}).strict();
+export type SubmitAgentSetupDiscordBot = z.infer<typeof submitAgentSetupDiscordBotSchema>;
+
+export interface AgentSetupDiscordBotResult {
+  applicationId: string;
+  guildId: string;
+  botToken: string;
 }

@@ -2789,7 +2789,7 @@ describe("durable Dot Runner integration", () => {
         });
         const inbox = () => broker.mailbox(principal, 0);
         expect(await inbox()).toMatchObject({ pendingPickup: null });
-        await expect(broker.collectDuetWork(principal, reset!.id)).rejects.toThrow("Check the current Claude Duet inbox");
+        await expect(broker.collectDuetWork(principal, reset!.id)).rejects.toThrow("This run is unavailable");
         const next = await send("What is six plus two?");
         if (busy) {
           await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, busy.id));
@@ -3154,6 +3154,32 @@ describe("durable Dot Runner integration", () => {
       expect(await issueService(db).getById(issueId)).toMatchObject({ status: "in_review", assigneeAgentId: f.agent.id });
       const projections = await executionProjectionsForRuns(db, f.company.id, [assignment.runId]);
       expect(projections.get(assignment.runId)).toMatchObject({ phase: "waiting_for_answer" });
+
+      await boardChat(f, issueId).respond(interactionId, [{ questionId: question.id, optionIds: ["defer"] }]);
+      const { pendingPickup } = await call("paperclip_duet_inbox", {});
+      expect(pendingPickup).toEqual({ runId: expect.any(String) });
+      expect(pendingPickup.runId).not.toBe(assignment.runId);
+      const old = await call("paperclip_duet_pick_up", { runId: assignment.runId });
+      expect(old).toMatchObject({ runId: assignment.runId, status: "succeeded", assignment: null });
+      const unavailable = await call.send("paperclip_duet_pick_up", { runId: randomUUID() });
+      expect(unavailable.body.result.content[0].text).toMatch(/original task or chat/i);
+      expect(unavailable.body.result.content[0].text).not.toMatch(/inbox/i);
+      expect(old.instruction).toContain("its own pickup prompt");
+      expect((await call("paperclip_duet_inbox", {})).pendingPickup).toEqual(pendingPickup);
+      expect(await heartbeat.getRun(pendingPickup.runId)).toMatchObject({ status: "queued", startedAt: null });
+      const updates: unknown[] = [];
+      const unsubscribe = subscribeCompanyLiveEvents(f.company.id, event => {
+        if (event.type === "heartbeat.run.progress" && event.payload.executionProjectionChanged) updates.push(event.payload);
+      });
+      try {
+        await db.transaction(async tx => {
+          const receipt = await pickUpDuetRun(tx as unknown as typeof db, f.principal, pendingPickup.runId);
+          expect(receipt.newlyCollected).toBe(true);
+          expect(updates).toHaveLength(0);
+        });
+        expect(await pickUpDuetRun(db, f.principal, pendingPickup.runId)).toMatchObject({ newlyCollected: false });
+        expect(updates).toEqual([{ issueId, agentId: f.agent.id, runId: pendingPickup.runId, executionProjectionChanged: true }]);
+      } finally { unsubscribe(); }
     } finally { await close(); }
   }, 70_000);
 
@@ -3228,6 +3254,10 @@ describe("durable Dot Runner integration", () => {
             { ...task, id: privateTaskId, identifier: `${identifier}1`, visibility: "private", title: "Private arithmetic",
               privacyRootIssueId: privateTaskId, createdByUserId: privateOwnerId, responsibleUserId: privateOwnerId },
             { id: foreignTaskId, companyId: foreignCompanyId, identifier: `${foreignPrefix}-42`, title: "Foreign arithmetic" },
+          ]);
+          await db.insert(issueComments).values([
+            ...Array.from({ length: 12 }, (_, i) => ({ companyId: company.id, issueId: taskId, authorUserId: userId, body: `Reply ${i}` })),
+            { companyId: company.id, issueId: taskId, authorUserId: userId, body: "", deletedAt: new Date() },
           ]);
           for (const [reportTaskId, body, createdByUserId] of [
             [taskId, "Eleven.", userId], [privateTaskId, "Private report.", privateOwnerId], [foreignTaskId, "Foreign report.", null],
@@ -3397,7 +3427,7 @@ describe("durable Dot Runner integration", () => {
           const documentBefore = await sourceDocument();
           const lookupId = randomUUID();
           const lookup = await invoke("get_task", { taskId: identifier }, lookupId);
-          expect(lookup).toMatchObject({ ok: true, data: { id: taskId, identifier, status: "done" } });
+          expect(lookup).toMatchObject({ ok: true, data: { id: taskId, identifier, status: "done", commentCount: 12 } });
           expect(await invoke("read_task_document", { taskId: identifier, key: "report" }))
             .toMatchObject({ ok: true, data: { key: "report", body: "Eleven.", latestRevisionId: documentBefore?.latestRevisionId } });
           expect(await invoke("get_task", { taskId: identifier }, lookupId)).toEqual(lookup);
@@ -3413,7 +3443,7 @@ describe("durable Dot Runner integration", () => {
           expect(await invoke("get_task", { taskId })).toEqual(lookup);
           expect(await sourceTask()).toEqual(taskBefore);
           expect(await sourceDocument()).toEqual(documentBefore);
-          expect(await db.select().from(issueComments).where(eq(issueComments.issueId, taskId))).toHaveLength(0);
+          expect(await db.select().from(issueComments).where(eq(issueComments.issueId, taskId))).toHaveLength(13);
           expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.nativeIssueId, taskId))).toHaveLength(0);
           const full = await call.send("paperclip_dot_read", { assignmentId });
           const read = full.body.result;

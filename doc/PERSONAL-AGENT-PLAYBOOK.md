@@ -25,6 +25,12 @@ caller can recover it after a lost response.
 | “Research the discrepancy and write a report.” | Request a managed turn for the agent. | One assigned intake, normal admission and a saved report with a final disposition. |
 | “Do the work already assigned to you on ENG-42.” | Request work on that eligible task. | Reuse ENG-42. No second intake. |
 
+When asked how many comments a task has, use `task.commentCount` from the
+direct task lookup in Dot, Grok Bot or Claude Duet. The recent comments are a
+limited preview. Dot and Grok Bot can also read `data.commentCount` from a
+successful `get_task` in an accepted assignment. The count excludes deleted
+comments. If the field is missing or null, report that the total is unavailable.
+
 For a mixed request, separate the effects. “Look up ENG-42 and comment if it
 is blocked” needs a read and, only if the condition holds, one authorized
 comment. A missing capability, denied action or uncertain write is never a
@@ -103,6 +109,12 @@ copy the full prompt in the preview or choose **Try copying again**. Select
 [claude.ai/duet](https://claude.ai/duet) manually. Paste the prompt and send
 it. Return to the original Paperclip chat or task for updates. Copying alone
 does not start work.
+
+When you answer a saved question that resumes the task, the answer starts a
+new turn. Use that turn's pickup prompt. The old prompt still refers to the
+run that asked the question. If Duet is busy with another assignment, wait
+for it to finish. Return to the task and check the queue position before
+sending the prompt. Duet receives no automatic notification.
 
 If the offer expires, changes or stays pending, refresh Paperclip. Copy a
 prompt again only if the original turn still shows **Copy pickup prompt**.
