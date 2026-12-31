@@ -292,8 +292,8 @@ describe("ProjectDetail project-scoped budget overview", () => {
   });
 
   it("does not fetch budget overview while on a non-budget tab", async () => {
-    route.params = { companyPrefix: "ACME", projectId: "platform-core", tab: "issues" };
-    route.pathname = "/ACME/projects/platform-core/issues";
+    route.params = { companyPrefix: "ACME", projectId: "platform-core", tab: "configuration" };
+    route.pathname = "/ACME/projects/platform-core/configuration";
 
     root = createRoot(container);
     await act(async () => {
@@ -305,6 +305,7 @@ describe("ProjectDetail project-scoped budget overview", () => {
     });
     await flush();
 
+    expect(container.querySelector("[data-project-config]")).not.toBeNull();
     expect(api.budgetsOverview).not.toHaveBeenCalled();
   });
 });
