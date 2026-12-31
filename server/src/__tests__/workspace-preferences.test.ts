@@ -40,7 +40,7 @@ if (!support.supported) console.warn(`Workspace preference database tests unavai
 
   it("defaults to Coordinator without creating a row", async () => {
     const userId = randomUUID();
-    expect(await workspacePreferenceService(db).get(userId)).toEqual({ userId, coordinatorWorkspaceEnabled: true, timeZone: null, updatedAt: null });
+    expect(await workspacePreferenceService(db).get(userId)).toEqual({ userId, coordinatorWorkspaceEnabled: true, timeZone: null, submitWithModEnter: null, updatedAt: null });
     expect(await db.select().from(userWorkspacePreferences).where(eq(userWorkspacePreferences.userId, userId))).toHaveLength(0);
   });
 
@@ -98,6 +98,21 @@ if (!support.supported) console.warn(`Workspace preference database tests unavai
     expect(events).toHaveLength(3);
   });
 
+  it("saves the send shortcut per person, keeps an explicit off, and leaves the other choices alone", async () => {
+    const companyId = await company(), userId = randomUUID(), otherUser = randomUUID();
+    const save = (body: object) => request(app(actor(companyId, userId))).put(url(companyId)).send(body);
+    await save({ coordinatorWorkspaceEnabled: false, timeZone: "America/Chicago" }).expect(200);
+    expect((await save({ submitWithModEnter: true }).expect(200)).body).toMatchObject({
+      userId, submitWithModEnter: true, coordinatorWorkspaceEnabled: false, timeZone: "America/Chicago",
+    });
+    await save({ timeZone: "Europe/Paris" }).expect(200);
+    expect((await workspacePreferenceService(db).get(userId)).submitWithModEnter).toBe(true);
+    expect((await workspacePreferenceService(db).get(otherUser)).submitWithModEnter).toBeNull();
+    await save({ submitWithModEnter: false }).expect(200);
+    expect((await workspacePreferenceService(db).get(userId)).submitWithModEnter).toBe(false);
+    for (const value of ["true", null, 1]) await save({ submitWithModEnter: value }).expect(400);
+  });
+
   it("uses the explicit local board principal without creating a signed-in user's setting", async () => {
     const companyId = await company();
     const local: Express.Request["actor"] = { type: "board", source: "local_implicit", userId: "local-board", isInstanceAdmin: true };
@@ -109,6 +124,6 @@ if (!support.supported) console.warn(`Workspace preference database tests unavai
   it("rolls the preference back when the audit cannot be persisted", async () => {
     const userId = randomUUID();
     await expect(workspacePreferenceService(db).set(randomUUID(), userId, { coordinatorWorkspaceEnabled: true })).rejects.toThrow();
-    expect(await workspacePreferenceService(db).get(userId)).toEqual({ userId, coordinatorWorkspaceEnabled: true, timeZone: null, updatedAt: null });
+    expect(await workspacePreferenceService(db).get(userId)).toEqual({ userId, coordinatorWorkspaceEnabled: true, timeZone: null, submitWithModEnter: null, updatedAt: null });
   });
 });

@@ -70,7 +70,11 @@ A successful background check confirms setup. If Muse’s background detector mi
 
 For an agent assigned directly to Muse, Paperclip keeps new tasks and chats queued once the last saved check is more than 90 seconds old. This allows one minute of silence and 30 seconds for reporting. The queue keeps the original run and wake request without starting a Runner or spending its acceptance window.
 
-When a task or chat says **Waiting for Muse connection**, choose **View Muse connection** to check the last contact on the agent’s Runtime page. If the grant is active but checks have stopped, open Muse and check the registered hook’s last execution and any errors. Leave the original message in place. Sending it again creates another request. Use **Stop** if you no longer want the work to start.
+If checks stop while a task or chat is queued or the offer is still open, the next run status refresh shows **No recent Muse detector check**. A fresh check clears that warning on refresh. It cannot confirm that Muse picked up the assignment. A review hold still takes priority.
+
+If the acceptance deadline or assignment expiry passes before Muse claims the offer, the next refresh shows **Waiting for Runner to confirm Muse offer expiry**. A new detector check cannot reopen the offer. Wait for Runner to record the outcome or use **Stop**. Check the original run before sending another request.
+
+For that warning or **Waiting for Muse connection**, choose **View Muse connection** to check the last contact on the agent’s Runtime page. If the grant is active but checks have stopped, open Muse and check the registered hook’s last execution and any errors. Leave the original message in place. Sending it again creates another request. Use **Stop** if you no longer want the work to start.
 
 The first eligible check after a gap saves contact immediately and asks the queue to recheck the waiting work. During pairing or repair the queue waits for the authenticated background reply. All normal permission, capacity and budget checks still apply. A temporary loss of operator or agent access with otherwise active credentials returns HTTP 403, so the detector can retry after access is restored. A revoked binding, expired credential or elapsed qualification deadline still returns HTTP 410. Reconnect an expired connection from the agent’s settings.
 
@@ -86,7 +90,7 @@ Paperclip cannot restart a suspended detector. A public check alone cannot accep
 
 Approve Paperclip's hostname through Muse's permission UI. Read the permission scope shown by Muse. Its standing approval may cover a parent domain and all its subdomains. Paperclip cannot grant this permission on Muse's behalf.
 
-The authenticated `status` command reports two separate checks. `backgroundReplyVerified` confirms the worker answered the challenge. `setupComplete` also requires a ready connection and an agent that has finished setup with no lifecycle holds. Wait for both before creating a task. Each command still checks permissions. If the server lacks these fields, check the connection and agent status in Paperclip.
+The authenticated `status` command reports two separate checks. `backgroundReplyVerified` confirms the worker answered the challenge. `setupComplete` also requires a ready connection and an agent that has finished setup with no lifecycle holds. An unresolved worker stop or uncertain changes from a stopped assignment keep `setupComplete` false, even after reconnecting the same agent. Check the original run in Runtime settings. An ordinary active assignment does not undo setup. Wait for both checks before creating a task. Each command still checks permissions. If the server lacks these fields, check the connection and agent status in Paperclip.
 
 After receiver contact has committed to Paperclip, a temporary failure to create the readiness challenge is retried automatically, including after a server restart. Paperclip saves the first eligible public check immediately when the connection has active credentials. Later checks can take up to thirty seconds to appear. Only committed contact counts toward recovery. You do not need to repeat contact or select Verify to repair an ordinary transient server failure.
 

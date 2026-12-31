@@ -107,7 +107,7 @@ Let rows share hairlines. Reserve `--shadow-segment` for the active segment, `--
 
 Give each inbox decision one raised surface. Apply `--shadow-decision` to the outer card only. In dark mode, `--decision-surface` is a step lighter than the page and a fine edge replaces the shadow. Use `--decision-inset` for supporting questions and documents. Selected answers use `--selected` and a filled marker.
 
-Task and chat composers keep the production 16px corner, padding and light shadow. The dark composer uses a borderless `--composer-surface` one step above decisions. Keep the send action neutral.
+Task and chat composers keep the production 16px corner, padding and light shadow. The dark composer uses a borderless `--composer-surface` one step above decisions. Keep the send action neutral. A multiline input that sends on Enter uses `useComposerSubmit` or `useComposerSubmitKey`, so it follows the person's send shortcut and adds a line on mobile Return. Text that names a key uses `enterKeyLabel()` (Return on Apple devices, Enter elsewhere) and `commandKeyLabel()`.
 
 ## Shapes
 

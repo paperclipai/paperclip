@@ -322,7 +322,7 @@ describe("claude remote execution", () => {
     else expect(path.posix.relative(remoteCwd, providerCall[3].env.CLAUDE_CONFIG_DIR!)).toMatch(/^\.paperclip-runtime\/claude\/conversations\/[a-f0-9]+\/[a-f0-9]+$/);
     const materialize = runSshCommand.mock.calls.find(call => call[1].includes("config-seed"));
     expect(materialize?.[1]).not.toContain(".claude/\u0024{file}");
-    expect(runSshCommand).toHaveBeenCalledWith(expect.anything(), "rm -rf -- '/tmp/paperclip-ssh-runtime.claude'", expect.anything());
+    expect(runSshCommand).toHaveBeenCalledWith(expect.anything(), expect.stringContaining("rm -rf -- '/tmp/paperclip-ssh-runtime.claude'"), expect.anything());
     expect(logs.join("")).not.toContain("selected-agent-token");
     if (mode === "in_place") {
       expect(providerCall[3].cwd).toBe(remoteCwd);
@@ -346,7 +346,7 @@ describe("claude remote execution", () => {
       executionTransport: { remoteExecution: { useHostAuth: false, host: "127.0.0.1", port: 2222, username: "fixture", remoteCwd: "/workspace", remoteWorkspacePath: "/workspace", privateKey: null, knownHosts: null, strictHostKeyChecking: true } }, onLog: async () => {},
     })).rejects.toThrow("fixture materialization failure");
     expect(runChildProcess).not.toHaveBeenCalled();
-    expect(runSshCommand).toHaveBeenCalledWith(expect.anything(), "rm -rf -- '/tmp/paperclip-ssh-runtime.failed'", expect.anything());
+    expect(runSshCommand).toHaveBeenCalledWith(expect.anything(), expect.stringContaining("rm -rf -- '/tmp/paperclip-ssh-runtime.failed'"), expect.anything());
   });
 
   it("prepares the workspace, syncs Claude runtime assets, and restores workspace changes for remote SSH execution", async () => {

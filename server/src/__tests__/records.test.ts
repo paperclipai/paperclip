@@ -473,6 +473,109 @@ describeEmbeddedPostgres("Record Databases service, REST API, and Runner catalog
     ).toHaveLength(1);
   });
 
+  it("defaults auto-seeded and newly created board views to cardPreview: files when database has an image files column", async () => {
+    const app = createTestApp();
+    const imageDbRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        path: "marketing/youtube-videos",
+        name: "YouTube Videos",
+        columns: [
+          {
+            key: "status",
+            name: "Status",
+            kind: "status",
+            config: {
+              options: [
+                { key: "idea", label: "Idea", group: "not_started" },
+                { key: "published", label: "Published", group: "done" },
+              ],
+            },
+          },
+          {
+            key: "thumbnail",
+            name: "Thumbnail",
+            kind: "files",
+            config: { accept: "images", multiple: false },
+          },
+        ],
+      })
+      .expect(201);
+
+    const byStatusView = imageDbRes.body.views.find(
+      (v: { name: string; layout: string }) => v.name === "By Status" && v.layout === "board",
+    );
+    expect(byStatusView).toBeDefined();
+    expect(byStatusView.settings).toMatchObject({ cardPreview: "files" });
+
+    // New board view without explicit cardPreview defaults to "files"
+    const defaultBoardRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${imageDbRes.body.id}/views`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        name: "Editorial Board",
+        layout: "board",
+      })
+      .expect(201);
+    expect(defaultBoardRes.body.settings).toMatchObject({ cardPreview: "files" });
+
+    // Explicit cardPreview: "none" and "document" are preserved
+    const noneBoardRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${imageDbRes.body.id}/views`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        name: "Compact Board",
+        layout: "board",
+        settings: { cardPreview: "none" },
+      })
+      .expect(201);
+    expect(noneBoardRes.body.settings).toMatchObject({ cardPreview: "none" });
+
+    const docBoardRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${imageDbRes.body.id}/views`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        name: "Script Board",
+        layout: "board",
+        settings: { cardPreview: "document" },
+      })
+      .expect(201);
+    expect(docBoardRes.body.settings).toMatchObject({ cardPreview: "document" });
+
+    // Documents-only files column does not default By Status to cardPreview: "files"
+    const docsDbRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        path: "legal/contracts",
+        name: "Contracts",
+        columns: [
+          {
+            key: "status",
+            name: "Status",
+            kind: "status",
+            config: {
+              options: [{ key: "draft", label: "Draft", group: "not_started" }],
+            },
+          },
+          {
+            key: "contract_pdf",
+            name: "Contract PDF",
+            kind: "files",
+            config: { accept: "documents", multiple: true },
+          },
+        ],
+      })
+      .expect(201);
+
+    const docsByStatus = docsDbRes.body.views.find(
+      (v: { name: string; layout: string }) => v.name === "By Status" && v.layout === "board",
+    );
+    expect(docsByStatus).toBeDefined();
+    expect(docsByStatus.settings?.cardPreview).toBeUndefined();
+  });
+
   it("preserves existing row values across live column/option renames and validates company principals", async () => {
     const app = createTestApp();
 

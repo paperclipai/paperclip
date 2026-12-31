@@ -1,4 +1,4 @@
-import { assertSupportSessionMayMintCredentials } from "../services/cloud-support-session.js";
+import { assertSupportSessionMayMintCredentials, isCloudSupportSession } from "../services/cloud-support-session.js";
 import { Router, type Request } from "express";
 import { z } from "zod";
 import type { Db } from "@paperclipai/db";
@@ -56,8 +56,14 @@ export function dotRunnerRoutes(db: Db, resourceUrl?: LiveOrigin<string | undefi
     const { agent, ...input } = await scope(req);
     const resolvedResourceUrl = resolveLiveOrigin(resourceUrl);
     const config = resolvedResourceUrl ? null : publicMcpConfig(process.env);
-    const binding = await broker.bindingForAgent(input.companyId, input.agentId);
-    res.json({
+    const pickupBindingId = agent.adapterConfig.dotBindingId;
+    const pickupViewer = typeof pickupBindingId === "string" && agent.lifecycleState === "ready" && agent.status !== "paused"
+      && req.actor.userId && ["session", "cloud_tenant"].includes(req.actor.source ?? "")
+      && !isCloudSupportSession(req.actor)
+      && req.actor.memberships?.find(m => m.companyId === input.companyId)?.membershipRole !== "viewer"
+      ? { operatorId: req.actor.userId, bindingId: pickupBindingId } : undefined;
+    const binding = await broker.bindingForAgent(input.companyId, input.agentId, pickupViewer);
+    res.set("Cache-Control", "no-store").json({
       agentStatus: agent.status,
       agentLifecycleState: agent.lifecycleState,
       canConfigureConnection: canConfigureAgentConnection(agent),

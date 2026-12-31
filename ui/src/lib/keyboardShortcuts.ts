@@ -1,3 +1,5 @@
+import { isChromelessDisplayMode } from "./pwa-display-mode";
+
 export const KEYBOARD_SHORTCUT_TEXT_INPUT_SELECTOR = [
   "input",
   "textarea",
@@ -52,18 +54,42 @@ export function isMacPlatform(): boolean {
   return /mac|iphone|ipad|ipod/i.test(navigator.platform || navigator.userAgent || "");
 }
 
+/** How this platform labels the main shortcut modifier. */
+export function commandKeyLabel(): string {
+  return isMacPlatform() ? "⌘" : "Ctrl";
+}
+
+/** What this platform calls the Enter key. Use it wherever the UI names that key. */
+export function enterKeyLabel(): string {
+  return isMacPlatform() ? "Return" : "Enter";
+}
+
 export const MAX_SIDEBAR_SHORTCUTS = 9;
 
-/**
- * Zero-based position for Cmd+1 … Cmd+9, or null when the event is another
- * key. Command only: Ctrl+number and Alt+number switch browser tabs on Windows
- * and Linux. `code` covers layouts such as AZERTY, where the unshifted number
- * row types punctuation.
- */
+export type ShortcutModifier = "Meta" | "Control";
+
+const MAC_SIDEBAR_MODIFIERS: readonly ShortcutModifier[] = ["Meta"];
+const IPAD_BROWSER_SIDEBAR_MODIFIERS: readonly ShortcutModifier[] = ["Control", "Meta"];
+const IPAD_HOME_SCREEN_SIDEBAR_MODIFIERS: readonly ShortcutModifier[] = ["Meta", "Control"];
+const NO_SIDEBAR_MODIFIERS: readonly ShortcutModifier[] = [];
+
+export function sidebarShortcutModifiers(): readonly ShortcutModifier[] {
+  if (!isMacPlatform()) return NO_SIDEBAR_MODIFIERS;
+  const isIPad = typeof navigator !== "undefined" && navigator.maxTouchPoints > 1;
+  if (!isIPad) return MAC_SIDEBAR_MODIFIERS;
+  return isChromelessDisplayMode() ? IPAD_HOME_SCREEN_SIDEBAR_MODIFIERS : IPAD_BROWSER_SIDEBAR_MODIFIERS;
+}
+
+export function sidebarShortcutSymbol(): string {
+  return sidebarShortcutModifiers()[0] === "Control" ? "⌃" : "⌘";
+}
+
 export function resolveSidebarShortcutIndex(
   event: Pick<KeyboardEvent, "key" | "code" | "metaKey" | "ctrlKey" | "altKey" | "shiftKey">,
+  modifiers: readonly ShortcutModifier[],
 ): number | null {
-  if (!event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return null;
+  if (event.metaKey === event.ctrlKey || event.altKey || event.shiftKey) return null;
+  if (!modifiers.includes(event.metaKey ? "Meta" : "Control")) return null;
   const digit = /^[0-9]$/.test(event.key)
     ? event.key
     : /^(?:Digit|Numpad)([1-9])$/.exec(event.code)?.[1];
@@ -257,6 +283,7 @@ export function resolveCoordinatorDecisionKeyAction({
 
   // Cmd+Enter (Mac) / Ctrl+Enter triggers the selected card's primary action,
   // including when focus is inside a field within that selected card.
+  // composer-submit-ok: list shortcut, always needs the modifier.
   if ((metaKey || ctrlKey) && !shiftKey && key === "Enter") {
     return hasSelection && !repeat ? "primary_action" : "ignore";
   }

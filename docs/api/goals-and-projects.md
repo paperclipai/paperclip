@@ -243,6 +243,29 @@ PATCH /api/projects/{projectId}/workspaces/{workspaceId}
 DELETE /api/projects/{projectId}/workspaces/{workspaceId}
 ```
 
+### List Execution Workspaces
+
+```text
+GET /api/companies/{companyId}/execution-workspaces
+GET /api/companies/{companyId}/execution-workspaces?projectId={projectId}&summary=true&excludeArchived=true&includeRuntimeServices=true
+```
+
+Lists readable execution workspaces in the company, ordered by `lastUsedAt` descending (`id` ascending when cursor-paginated).
+
+Query parameters:
+
+- `projectId` — filter to a single project UUID.
+- `projectWorkspaceId` — filter to execution workspaces linked to a specific project workspace UUID.
+- `issueId` — filter by `sourceIssueId`.
+- `status` — comma-separated status filter (`active`, `idle`, `in_review`, `archived`, `cleanup_failed`).
+- `excludeArchived` — boolean (`true` / `false`, default `false`). Excludes `archived` execution workspaces in SQL before JSONB projection.
+- `summary` — boolean (`true` / `false`, default `false`). Returns lightweight `ExecutionWorkspaceSummary` objects (`id`, `name`, `mode`, `status`, `cwd`, `branchName`, `projectWorkspaceId`, `lastUsedAt`) instead of full `ExecutionWorkspace` records and omits `metadata`.
+- `includeRuntimeServices` — boolean (`true` / `false`, default `false`; applies when `summary=true`). Enriches each summary row with `baseRef` (`string | null`), `updatedAt` (`string`), `hasRuntimeConfig` (`boolean`), and effective `runtimeServices` (`WorkspaceRuntimeService[]`) while continuing to omit `metadata`.
+- `reuseEligible` — boolean (`true` / `false`, default `false`). Filters to open, non-archived isolated/branch/sandbox workspaces eligible for reuse.
+- `selectableForTask` — boolean (`true` / `false`, default `false`). Filters to workspaces selectable for a new task.
+- `ids` — comma-separated list of up to `100` canonical workspace UUIDs (requires `summary=true`).
+- `limit` and `cursor` — optional cursor pagination (`limit` `1`–`200`, `cursor` workspace UUID; requires `summary=true`).
+
 ## Project Context
 
 Projects can attach shared reference context alongside repositories: uploaded

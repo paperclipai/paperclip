@@ -4219,8 +4219,15 @@
     {
       "idx": 604,
       "version": "7",
-      "when": 1798654190628,
-      "tag": "0604_uneven_lady_bullseye",
+      "when": 1798653520019,
+      "tag": "0604_giant_namorita",
+      "breakpoints": true
+    },
+    {
+      "idx": 605,
+      "version": "7",
+      "when": 1798683622351,
+      "tag": "0605_condemned_skrulls",
       "breakpoints": true
     }
   ]

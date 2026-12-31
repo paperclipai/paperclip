@@ -26,8 +26,13 @@ Approve the fixed Paperclip company and agent in the browser. Grok Bot needs
 ongoing access for future assignments. If the preview says the connection
 lasts only 15 minutes, restart OAuth in Grok Bot with both `paperclip:agent`
 and `offline_access`. Paperclip cannot extend an existing short-lived grant.
-Copy the one-use
-pairing code with **Copy code**; enter it only on the authorization page.
+Select **Copy code** and enter the one-use code only on the authorization page.
+Opening setup in another tab keeps the original code valid. If you closed
+the original tab or lost the code, select **Replace pairing code**. This
+invalidates the previous code. Only the tab that issued the current code
+can copy it or renew it automatically when it expires.
+If a new code already appears expired, setup pauses automatic renewal.
+Check your device clock, then select **Replace pairing code**.
 Grok plugins are account-wide, so connecting a Bot does not isolate credentials
 between Bots on that Grok account.
 
@@ -78,6 +83,11 @@ queued without a specific reason. A queue behind other work shows a place in lin
 In task or personal chat, **Waiting for Grok Bot** without a place in line means
 Paperclip offered the assignment and Grok has yet to accept it. A prolonged
 pickup wait adds **View Grok Bot connection**, which also opens Runtime.
+Runtime shows the last connection check, mailbox update or revocation notice
+separately from the current assignment. Acknowledging a mailbox update confirms
+that the bot checked in. It can still be waiting to accept the assignment.
+Check the chat for the saved answer.
+
 Refreshing the chat restores the wait from the saved offer. Acceptance clears
 the pickup status. If the run is still **Working** a minute after it started,
 Paperclip shows the connection link. Personal chats and turns with a queued

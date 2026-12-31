@@ -1,5 +1,5 @@
 {
-  "id": "93bccece-d784-4e47-a78d-916c47ec8e59",
+  "id": "3a5cc43d-fe45-43be-819d-54e9e08e0195",
   "prevId": "a558fe3b-1222-42a4-9772-a72e28717ec6",
   "version": "7",
   "dialect": "postgresql",
@@ -44722,28 +44722,6 @@
           "method": "btree",
           "with": {}
         },
-        "heartbeat_runs_company_retry_of_idx": {
-          "name": "heartbeat_runs_company_retry_of_idx",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "retry_of_run_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"heartbeat_runs\".\"retry_of_run_id\" IS NOT NULL",
-          "concurrently": true,
-          "method": "btree",
-          "with": {}
-        },
         "heartbeat_runs_company_retry_of_active_idx": {
           "name": "heartbeat_runs_company_retry_of_active_idx",
           "columns": [
@@ -78148,6 +78126,12 @@
         "time_zone": {
           "name": "time_zone",
           "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "submit_with_mod_enter": {
+          "name": "submit_with_mod_enter",
+          "type": "boolean",
           "primaryKey": false,
           "notNull": false
         },

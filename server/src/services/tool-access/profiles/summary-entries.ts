@@ -94,3 +94,52 @@ export async function readGroupedIndexedProfileSummaryEntries(
   `);
   return Array.from(rows);
 }
+
+/**
+ * Builds the `tool_profile_entries` revision subquery for connector authorization
+ * digests (`slack-revision`, `microsoft-teams-revision`) using a fenced
+ * `CROSS JOIN LATERAL (... OFFSET 0)` probe over `relevant_profiles` so PostgreSQL
+ * always uses `tool_profile_entries_company_profile_idx` under both `auto` and
+ * `force_generic_plan`, even when native runner snapshot profiles dominate table volume.
+ */
+export function buildConnectorRelevantProfileEntriesSql(
+  companyId: string,
+  connectionId: string,
+) {
+  return sql`
+    select
+      tpe.id,
+      tpe.profile_id,
+      tpe.selector_type,
+      tpe.effect,
+      tpe.application_id,
+      tpe.connection_id,
+      tpe.catalog_entry_id,
+      tpe.tool_name,
+      tpe.risk_level,
+      tpe.conditions
+    from relevant_profiles rp
+    cross join lateral (
+      select
+        ${toolProfileEntries.id} as id,
+        ${toolProfileEntries.profileId} as profile_id,
+        ${toolProfileEntries.selectorType} as selector_type,
+        ${toolProfileEntries.effect} as effect,
+        ${toolProfileEntries.applicationId} as application_id,
+        ${toolProfileEntries.connectionId} as connection_id,
+        ${toolProfileEntries.catalogEntryId} as catalog_entry_id,
+        ${toolProfileEntries.toolName} as tool_name,
+        ${toolProfileEntries.riskLevel} as risk_level,
+        ${toolProfileEntries.conditions} as conditions
+      from ${toolProfileEntries}
+      where ${toolProfileEntries.companyId} = ${companyId}
+        and ${toolProfileEntries.profileId} = rp.id
+        and (
+          ${toolProfileEntries.selectorType} <> 'connection'
+          or ${toolProfileEntries.connectionId} is null
+          or ${toolProfileEntries.connectionId} = ${connectionId}
+        )
+      offset 0
+    ) as tpe
+  `;
+}

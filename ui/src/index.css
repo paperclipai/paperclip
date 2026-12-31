@@ -605,6 +605,12 @@
   --artifact-row-radius: 6.4px;
   --artifact-row-gap: 12px;
   --artifact-play-scrim: rgba(0, 0, 0, 0.55);
+  --artifact-row-play-overlay-inset: 9px;
+  --artifact-row-play-overlay-size: 22px;
+  --artifact-row-play-overlay-icon: 10px;
+  --artifact-row-play-overlay-small-inset: 7px;
+  --artifact-row-play-overlay-small-size: 18px;
+  --artifact-row-play-overlay-small-icon: 9px;
   --artifact-hover-ease: 300ms cubic-bezier(0.3, 0, 0.1, 1);
   --tc-interaction-card-max-h: 72dvh;
   --tc-mobile-interaction-card-max-h: var(--tc-interaction-card-max-h);
@@ -1621,10 +1627,17 @@ html[data-fixed-task-viewport] #root {
   );
 }
 
-:where([data-ui-refresh]) .paperclip-app-shell[data-mobile="true"] [data-takeover-scroll-scrub="true"] [data-testid="task-chat-composer-takeover"] {
+:where([data-ui-refresh]) :is(.paperclip-app-shell, .mobile-task-side-panel)[data-mobile="true"] [data-takeover-scroll-scrub="true"] [data-testid="task-chat-composer-takeover"] {
   max-height: min(
     var(--tc-mobile-interaction-card-max-h),
     max(calc(var(--spacing) * 36), calc(var(--tc-takeover-room, 100dvh) - var(--spacing) * 22))
+  );
+}
+
+:where([data-ui-refresh]) :is(.paperclip-app-shell, .mobile-task-side-panel)[data-mobile="true"][data-keyboard-open="true"] [data-takeover-scroll-scrub="true"] [data-testid="task-chat-composer-takeover"] {
+  max-height: min(
+    var(--tc-mobile-interaction-card-max-h),
+    var(--tc-takeover-room, var(--tc-mobile-interaction-card-max-h))
   );
 }
 
@@ -2354,7 +2367,15 @@ html[data-fixed-task-viewport] #root {
 .tc-enter-marker { animation: tc-fade-in var(--motion-marker-enter) var(--motion-ease-out) both; }
 .tc-enter-tool { animation: tc-fade-rise var(--motion-tool-enter) var(--motion-ease-out-expo) both; }
 .tc-enter-status { animation: tc-status-in var(--motion-status-enter) var(--motion-ease-out-expo) both; }
-.mobile-task-side-panel { animation-duration: var(--motion-duration-fast); }
+.mobile-task-side-panel {
+  --tc-mobile-interaction-card-max-h: calc(var(--mobile-chat-viewport-height) * 0.5);
+  animation-duration: var(--motion-duration-fast);
+  height: var(--mobile-chat-viewport-height);
+  max-height: var(--mobile-chat-viewport-height);
+}
+.mobile-task-side-panel[data-keyboard-open="true"] {
+  padding-bottom: 0;
+}
 .tc-enter-cot-line { animation: tc-fade-rise var(--motion-duration-fast) var(--motion-ease-standard) both; }
 .tc-notice-chevron { transition-duration: var(--motion-duration-fast); }
 .tc-reveal-diff { animation: tc-fade-in var(--motion-diff-reveal) var(--motion-ease-standard) both; }
@@ -3935,6 +3956,9 @@ a.paperclip-mention-chip[data-mention-kind="skill"]::before {
   --question-markdown-image-margin-y: calc(var(--spacing) * 1.5);
   --question-markdown-inline-image-max-h: calc(var(--spacing) * 16);
   --question-markdown-inline-image-margin-y: calc(var(--spacing) * 0.5);
+  --thread-inline-image-max-h: min(33vh, 22.5rem);
+  --thread-inline-image-row-max-h: min(26vh, 15rem);
+  --thread-inline-image-row-gap: calc(var(--spacing) * 2);
 }
 :root:where([data-ui-refresh]) {
   --link-preview-conflicts: var(--priority-high);
@@ -4011,6 +4035,44 @@ a.paperclip-mention-chip[data-mention-kind="skill"]::before {
 .paperclip-markdown img {
   border-radius: calc(var(--radius) + 2px);
   box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--foreground) 10%, transparent);
+}
+
+.paperclip-markdown-thread-images img {
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  max-height: var(--thread-inline-image-max-h);
+  object-fit: contain;
+  margin-block: calc(var(--spacing) * 2);
+}
+
+.paperclip-markdown-thread-images img[role="button"]:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+.paperclip-markdown-image-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--thread-inline-image-row-gap);
+  margin-block: calc(var(--spacing) * 2.5);
+}
+
+.paperclip-markdown-image-row > a {
+  display: inline-flex;
+  max-width: 100%;
+}
+
+.paperclip-markdown-thread-images .paperclip-markdown-image-row img,
+.paperclip-markdown-image-row img {
+  display: block;
+  margin: 0;
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  max-height: var(--thread-inline-image-row-max-h);
+  object-fit: contain;
 }
 
 .paperclip-markdown-table-scroll {
@@ -9074,10 +9136,36 @@ html[data-design-proposal] .agent-markdown-name-field [data-slot="input"],
   animation: pinned-agent-tile-settle var(--motion-duration-slow) var(--motion-ease-out-expo) var(--motion-duration-instant) both;
 }
 
-/* Opaque, so the hover-only Pin button in the same corner does not show through. */
 .sidebar-shortcut-hint {
   border-color: color-mix(in oklab, var(--foreground) 28%, var(--sidebar));
   background: color-mix(in oklab, var(--foreground) 14%, var(--sidebar));
+}
+
+@keyframes pinned-agent-picked-hop {
+  0%, 100% { transform: none; }
+  16% { transform: scale(1.07, 0.9); }
+  42% { transform: translateY(calc(var(--spacing) * -1.5)) scale(0.96, 1.06); }
+  66% { transform: scale(1.05, 0.94); }
+  82% { transform: translateY(calc(var(--spacing) * -0.5)); }
+}
+
+/* The same hop under a second name: a new name is what restarts it when the
+   same agent is picked again. */
+@keyframes pinned-agent-picked-hop-again {
+  0%, 100% { transform: none; }
+  16% { transform: scale(1.07, 0.9); }
+  42% { transform: translateY(calc(var(--spacing) * -1.5)) scale(0.96, 1.06); }
+  66% { transform: scale(1.05, 0.94); }
+  82% { transform: translateY(calc(var(--spacing) * -0.5)); }
+}
+
+.pinned-agent-picked-hop {
+  transform-origin: bottom;
+  animation: pinned-agent-picked-hop var(--motion-sidebar-agent-hop) var(--motion-ease-standard);
+}
+
+.pinned-agent-picked-hop-again {
+  animation-name: pinned-agent-picked-hop-again;
 }
 
 @keyframes pinned-agent-working-glow-pulse {
@@ -9091,7 +9179,8 @@ html[data-design-proposal] .agent-markdown-name-field [data-slot="input"],
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .pinned-agent-tile-settle {
+  .pinned-agent-tile-settle,
+  .pinned-agent-picked-hop {
     animation: none;
   }
 

@@ -3,6 +3,7 @@ import { useProjectChatLaneSlot } from "@/components/project-chat/project-chat-f
 import { useProjectChatRecipient } from "@/components/project-chat/project-chat-room";
 import { isReplyResult } from "@/lib/reply-result";
 import { DuetRunPickup } from "./DuetRunPickup";
+import { DotRunPickup } from "./DotRunPickup";
 import { compactWorkLabel } from "./task-chat/TaskChatRunnerTimeline";
 import {
   hasIndexedVisibleRunAnswer,
@@ -3215,7 +3216,9 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
   const externalProvider = tailAgent?.adapterType === "paperclip_runner"
     && (provider === "grok_bot" || provider === "muse" || provider === "openai_dot")
     ? provider : null;
-  const delayedExternalPickup = tailStatus === "running" && liveRun?.execution?.phase === "waiting_for_provider" && !!externalProvider;
+  const waitingForProvider = tailStatus === "running" && liveRun?.execution?.phase === "waiting_for_provider";
+  const museOfferExpiring = waitingForProvider && liveRun?.execution?.cause === "muse_offer_expiring";
+  const delayedExternalPickup = waitingForProvider && !!externalProvider && !museOfferExpiring;
   const museOfferHeld = delayedExternalPickup && externalProvider === "muse" && liveRun?.execution?.cause === "muse_offer_held";
   const workingGrok = externalProvider === "grok_bot" && tailStatus === "running" && liveRun?.execution?.phase === "working";
   const queuedMuseConnection = tailStatus === "queued" && externalProvider === "muse"
@@ -3245,6 +3248,11 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
             </a>
             {museOfferHeld ? ". To cancel this assignment, use Stop in Paperclip." : " for a request or safety notice."}
           </span>
+        )}
+        {externalProvider === "openai_dot" && delayedExternalPickup && conversationMode && connectionStatus === "online" && !stopPending
+          && companyId && issueId && currentUserId && liveRun?.agentId === tailAgent.id
+          && tailAgent.companyId === companyId && liveRun.adapterType === "paperclip_runner" && (
+          <DotRunPickup companyId={companyId} issueId={issueId} agentId={tailAgent.id} runId={liveRun.id} userId={currentUserId} />
         )}
         <Link to={agentDetailHref(agentRouteRef(tailAgent), "runtime")} className="text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground">
           {queuedExternalChat && externalProvider === "grok_bot" ? "Check Grok Bot connection" : `View ${providerLabel} connection`}
@@ -3624,6 +3632,8 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
           item.author === "human" &&
           item.optimistic === "pending",
       ));
+  const showLiveRunPill = tailRunSource?.adapterType !== "paperclip_runner" && !optimisticRunnerStartup
+    && !museOfferExpiring && !(waitingForProvider && externalProvider === "muse");
   const renderRunnerTurn = tailRunSource?.adapterType === "paperclip_runner" ||
     optimisticRunnerStartup ||
     (tailOpening && tailItems.some(item => item.kind === "message" && item.channel === "final" && item.text.trim()));
@@ -3684,7 +3694,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
             turnStartedAtMs={turnStartedAtMs}
             finishedAtMs={tailFinishedAtMs}
             continuedAfterSteering={paperclipRunnerTail && tailTimelineAnchors.length > 0}
-            statusContent={tailRunSource?.adapterType !== "paperclip_runner" && !optimisticRunnerStartup ? (
+            statusContent={showLiveRunPill ? (
               <TaskChatLiveRunPill status={tailStatus} execution={liveRun?.id === tailRunId ? liveRun.execution : null}
                 startedAtMs={tailStartedAtMs} finishedAtMs={tailFinishedAtMs} toolSummary={tailToolSummary} />
             ) : undefined}
@@ -3713,7 +3723,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     tailFinishedAtMs,
     paperclipRunnerTail,
     tailTimelineAnchors.length,
-    tailRunSource?.adapterType,
+    showLiveRunPill,
     tailToolSummary,
   ]);
   const awaitsFirstSign = conversationMode === true && (Boolean(liveRun) || optimisticRunnerStartup)
@@ -4565,7 +4575,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
                                     turnStartedAtMs={turnStartedAtMs}
                                     finishedAtMs={tailFinishedAtMs}
                                     continuedAfterSteering={paperclipRunnerTail && tailTimelineAnchors.length > 0}
-                                    statusContent={tailRunSource?.adapterType !== "paperclip_runner" && !optimisticRunnerStartup ? (
+                                    statusContent={showLiveRunPill ? (
                                       <TaskChatLiveRunPill status={tailStatus} execution={liveRun?.id === tailRunId ? liveRun.execution : null}
                                         startedAtMs={tailStartedAtMs} finishedAtMs={tailFinishedAtMs} toolSummary={tailToolSummary} />
                                     ) : undefined}

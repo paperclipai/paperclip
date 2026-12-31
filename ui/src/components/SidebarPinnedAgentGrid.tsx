@@ -43,7 +43,7 @@ import {
 import { agentRouteRef, agentUrl, cn } from "@/lib/utils";
 import { uiRefresh } from "@/lib/ui-refresh";
 import { AgentAvatar } from "./AgentAvatar";
-import { SidebarShortcutHint, sidebarShortcutLinkProps, useSidebarShortcutNumber } from "./SidebarNumberShortcuts";
+import { SidebarShortcutHint, sidebarShortcutLinkProps, useSidebarShortcutNumber, useSidebarShortcutPick } from "./SidebarNumberShortcuts";
 import { AgentCharacter } from "./AgentCharacter";
 import { agentChatPinKey } from "./AgentChatPin";
 import { CliptoonAddSilhouette } from "./CliptoonAddSilhouette";
@@ -403,6 +403,8 @@ function SortableAgentGridTile({
   const itemNumber = useSidebarShortcutNumber(item.key);
   // A tile that is animating out no longer holds its number.
   const shortcutNumber = isPresent ? itemNumber : null;
+  const pick = useSidebarShortcutPick(item.key);
+  const picked = pick > 0 && isPresent && !prefersReducedMotion;
   const canDrag = canPin && item.isPinned && isPresent && (!touchMode || editMode);
   const [menuOpen, setMenuOpen] = useState(false);
   const longPress = useTouchLongPress({
@@ -528,7 +530,11 @@ function SortableAgentGridTile({
           )}
         >
           <span
-            className="relative inline-flex items-center justify-center"
+            className={cn(
+              "relative inline-flex items-center justify-center",
+              picked && "pinned-agent-picked-hop",
+              picked && pick % 2 === 0 && "pinned-agent-picked-hop-again",
+            )}
             data-working-animated={useLiveWorkingCharacter ? "true" : undefined}
           >
             <span
@@ -542,7 +548,7 @@ function SortableAgentGridTile({
                 <AgentCharacter
                   agent={item.agent}
                   size={48}
-                  state={item.isRunning ? "working" : "idle"}
+                  state={picked ? "success" : item.isRunning ? "working" : "idle"}
                   workingSeed={item.agent.id}
                   animationGroup="sidebar-grid"
                   facing="right"
@@ -551,7 +557,7 @@ function SortableAgentGridTile({
                   followRotation={false}
                 />
               ) : (
-                <AgentAvatar agent={item.agent} size={48} />
+                <AgentAvatar agent={item.agent} size={48} pose={picked ? "success" : "rest"} />
               )}
             </span>
             <AgentTileStatusDot item={item} />
@@ -561,7 +567,7 @@ function SortableAgentGridTile({
           </span>
         </NavLink>
 
-      {!isAnyDragging && <SidebarShortcutHint number={shortcutNumber} className="absolute left-0.5 top-0.5 z-10" />}
+      {!isAnyDragging && <SidebarShortcutHint number={shortcutNumber} className="peer absolute right-0.5 top-0.5 z-10" />}
 
       {!isAnyDragging && isPresent && (
         <DropdownMenu open={menuOpen} onOpenChange={setMenuOpen}>
@@ -576,7 +582,7 @@ function SortableAgentGridTile({
               onMouseDown={(event) => event.stopPropagation()}
               onClick={(event) => event.stopPropagation()}
               className={cn(
-                "absolute right-0.5 top-0.5 flex size-5 items-center justify-center rounded-full bg-sidebar/90 text-muted-foreground transition-opacity hover:bg-sidebar-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring data-[state=open]:opacity-100 data-[state=open]:pointer-events-auto",
+                "absolute right-0.5 top-0.5 flex size-5 items-center justify-center rounded-full bg-sidebar/90 text-muted-foreground transition-opacity hover:bg-sidebar-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring data-[state=open]:opacity-100 data-[state=open]:pointer-events-auto peer-data-[slot=sidebar-shortcut-hint]:invisible",
                 touchMode
                   ? editMode
                     ? "opacity-100 pointer-events-auto"

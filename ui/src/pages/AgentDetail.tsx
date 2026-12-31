@@ -1946,6 +1946,28 @@ export function ConfigurationTab({
     enabled: Boolean(companyId && lowTrustSelected) && content === "permissions",
   });
 
+  const boundaryProjectCandidates = useMemo(
+    () =>
+      (boundaryProjects ?? []).map((project) => ({
+        id: project.id,
+        label: project.name,
+        description: project.description,
+        icon: project.icon,
+        color: project.color,
+        visibility: project.visibility,
+      })),
+    [boundaryProjects],
+  );
+
+  const boundaryIssueCandidates = useMemo(
+    () =>
+      (boundaryIssues ?? []).map((issue) => ({
+        id: issue.id,
+        label: `${issue.identifier ?? issue.id.slice(0, 8)} · ${issue.title}`,
+      })),
+    [boundaryIssues],
+  );
+
   const updateAgent = useMutation({
     mutationFn: ({ target, patch }: { target: AgentDetailRecord; patch: Record<string, unknown> }) =>
       agentsApi.update(target.id, patch, target.companyId),
@@ -2042,14 +2064,8 @@ export function ConfigurationTab({
         permissions={agent.permissions}
         disabled={updatePermissions.isPending}
         companyId={companyId}
-        projectCandidates={(boundaryProjects ?? []).map((project) => ({
-          id: project.id,
-          label: project.name,
-        }))}
-        issueCandidates={(boundaryIssues ?? []).map((issue) => ({
-          id: issue.id,
-          label: `${issue.identifier ?? issue.id.slice(0, 8)} · ${issue.title}`,
-        }))}
+        projectCandidates={boundaryProjectCandidates}
+        issueCandidates={boundaryIssueCandidates}
         candidatesLoading={boundaryProjectsLoading || boundaryIssuesLoading}
         onChange={(nextPermissions) =>
           updatePermissions.mutate({

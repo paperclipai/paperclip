@@ -245,12 +245,336 @@ describe("Records image thumbnail sizing", () => {
     expect(coverImg?.getAttribute("loading")).toBe("lazy");
     expect(coverImg?.getAttribute("decoding")).toBe("async");
 
+    // Cover image is not duplicated as an inline filename chip; remaining image still renders a ?size=32 chip
     const chipImgs = Array.from(container.querySelectorAll<HTMLImageElement>('img[alt=""]'));
-    expect(chipImgs).toHaveLength(2);
-    expect(chipImgs[0]?.getAttribute("src")).toBe("/api/assets/asset-1/content?size=32");
+    expect(chipImgs).toHaveLength(1);
+    expect(chipImgs[0]?.getAttribute("src")).toBe("/api/attachments/asset-2/content?size=32");
     expect(chipImgs[0]?.getAttribute("loading")).toBe("lazy");
     expect(chipImgs[0]?.getAttribute("decoding")).toBe("async");
-    expect(chipImgs[1]?.getAttribute("src")).toBe("/api/attachments/asset-2/content?size=32");
+  });
+
+  it("defaults board cards to large top cover image when cardPreview is omitted on image columns without duplicating a single image filename pill", async () => {
+    const thumbnailCol: RecordColumn = {
+      ...FILES_COLUMN,
+      id: "col-thumb",
+      key: "thumbnail",
+      name: "Thumbnail",
+      config: { accept: "images", multiple: false },
+    };
+    const thumbImg: RecordHydratedAttachment = {
+      ...LOCAL_IMG_1,
+      columnId: "col-thumb",
+      filename: "UlzNMgPqhmM.jpg",
+    };
+    const record: CompanyRecord = {
+      ...buildRecord([thumbImg]),
+      properties: { thumbnail: [thumbImg], status: "open" },
+      rawValues: { "col-thumb": [thumbImg.assetId], "col-status": "open" },
+      attachmentsByColumnId: { "col-thumb": [thumbImg] },
+    };
+
+    // Case 1: Default board view (thumbnail column not in visibleColumns, viewSettings empty)
+    await act(async () => {
+      root!.render(
+        <MemoryRouter>
+          <RecordBoardView
+            records={[record]}
+            columns={[]}
+            allColumns={[thumbnailCol, STATUS_COLUMN]}
+            groupByColumn={STATUS_COLUMN}
+            viewSettings={{}}
+            onOpenRecord={vi.fn()}
+            onMoveRecord={vi.fn()}
+          />
+        </MemoryRouter>,
+      );
+    });
+
+    const defaultCoverImg = container.querySelector<HTMLImageElement>('img[alt="UlzNMgPqhmM.jpg"]');
+    expect(defaultCoverImg).not.toBeNull();
+    expect(defaultCoverImg?.getAttribute("src")).toBe("/api/assets/asset-1/content?size=512");
+    expect(container.textContent).not.toContain("UlzNMgPqhmM.jpg");
+
+    // Case 2: User turns on Thumbnail in visibleColumns; still renders large cover and suppresses redundant filename pill
+    await act(async () => {
+      root!.render(
+        <MemoryRouter>
+          <RecordBoardView
+            records={[record]}
+            columns={[thumbnailCol]}
+            allColumns={[thumbnailCol, STATUS_COLUMN]}
+            groupByColumn={STATUS_COLUMN}
+            viewSettings={{}}
+            onOpenRecord={vi.fn()}
+            onMoveRecord={vi.fn()}
+          />
+        </MemoryRouter>,
+      );
+    });
+
+    expect(container.querySelector<HTMLImageElement>('img[alt="UlzNMgPqhmM.jpg"]')).not.toBeNull();
+    expect(container.querySelectorAll('img[alt=""]')).toHaveLength(0);
+    expect(container.textContent).not.toContain("UlzNMgPqhmM.jpg");
+
+    // Case 3: Explicit cardPreview: "none" hides top cover and shows inline chip when column is visible
+    await act(async () => {
+      root!.render(
+        <MemoryRouter>
+          <RecordBoardView
+            records={[record]}
+            columns={[thumbnailCol]}
+            allColumns={[thumbnailCol, STATUS_COLUMN]}
+            groupByColumn={STATUS_COLUMN}
+            viewSettings={{ cardPreview: "none" }}
+            onOpenRecord={vi.fn()}
+            onMoveRecord={vi.fn()}
+          />
+        </MemoryRouter>,
+      );
+    });
+
+    expect(container.querySelector<HTMLImageElement>('img[alt="UlzNMgPqhmM.jpg"]')).toBeNull();
+    const noneChipImgs = Array.from(container.querySelectorAll<HTMLImageElement>('img[alt=""]'));
+    expect(noneChipImgs).toHaveLength(1);
+    expect(noneChipImgs[0]?.getAttribute("src")).toBe("/api/assets/asset-1/content?size=32");
+    expect(container.textContent).toContain("UlzNMgPqhmM.jpg");
+
+    // Case 4: Explicit cardPreview: "document" shows document snippet instead of cover image
+    const docRecord: CompanyRecord = {
+      ...record,
+      hasBody: true,
+      body: "# Script outline\nIntro hook and demo walkthrough",
+    };
+    await act(async () => {
+      root!.render(
+        <MemoryRouter>
+          <RecordBoardView
+            records={[docRecord]}
+            columns={[]}
+            allColumns={[thumbnailCol, STATUS_COLUMN]}
+            groupByColumn={STATUS_COLUMN}
+            viewSettings={{ cardPreview: "document" }}
+            onOpenRecord={vi.fn()}
+            onMoveRecord={vi.fn()}
+          />
+        </MemoryRouter>,
+      );
+    });
+
+    expect(container.querySelector<HTMLImageElement>('img[alt="UlzNMgPqhmM.jpg"]')).toBeNull();
+    expect(container.textContent).toContain("Intro hook and demo walkthrough");
+  });
+
+  it("defaults board card cover preview for general files columns containing images, but not for documents-only columns", async () => {
+    const imgRecord = buildRecord([LOCAL_IMG_1]);
+
+    await act(async () => {
+      root!.render(
+        <MemoryRouter>
+          <RecordBoardView
+            records={[imgRecord]}
+            columns={[FILES_COLUMN]}
+            allColumns={[FILES_COLUMN, STATUS_COLUMN]}
+            groupByColumn={STATUS_COLUMN}
+            viewSettings={{}}
+            onOpenRecord={vi.fn()}
+            onMoveRecord={vi.fn()}
+          />
+        </MemoryRouter>,
+      );
+    });
+
+    expect(container.querySelector<HTMLImageElement>('img[alt="hero-banner.png"]')).not.toBeNull();
+    expect(container.textContent).not.toContain("hero-banner.png");
+
+    // Documents-only files column with PDFs should stay cardPreview: "none" by default
+    const docsCol: RecordColumn = {
+      ...FILES_COLUMN,
+      id: "col-docs",
+      key: "docs",
+      name: "Docs",
+      config: { accept: "documents", multiple: true },
+    };
+    const pdfAtt: RecordHydratedAttachment = {
+      id: "att-pdf",
+      assetId: "asset-pdf",
+      columnId: "col-docs",
+      filename: "contract.pdf",
+      contentType: "application/pdf",
+      byteSize: 98_000,
+      mediaKind: "document",
+      contentPath: "/api/assets/asset-pdf/content",
+      createdAt: "2026-12-16T00:00:00.000Z",
+    };
+    const pdfRecord: CompanyRecord = {
+      ...buildRecord([pdfAtt]),
+      properties: { docs: [pdfAtt], status: "open" },
+      rawValues: { "col-docs": [pdfAtt.assetId], "col-status": "open" },
+      attachmentsByColumnId: { "col-docs": [pdfAtt] },
+    };
+
+    await act(async () => {
+      root!.render(
+        <MemoryRouter>
+          <RecordBoardView
+            records={[pdfRecord]}
+            columns={[]}
+            allColumns={[docsCol, STATUS_COLUMN]}
+            groupByColumn={STATUS_COLUMN}
+            viewSettings={{}}
+            onOpenRecord={vi.fn()}
+            onMoveRecord={vi.fn()}
+          />
+        </MemoryRouter>,
+      );
+    });
+
+    expect(container.textContent).not.toContain("contract.pdf");
+  });
+
+  it("bounds attachment reads linearly on a large board with general files columns and skips rescanning on unchanged rerenders", async () => {
+    const RECORD_COUNT = 300;
+    const generalFilesColA: RecordColumn = {
+      ...FILES_COLUMN,
+      id: "col-files-a",
+      key: "files_a",
+      name: "Files A",
+      config: { multiple: true },
+    };
+    const generalFilesColB: RecordColumn = {
+      ...FILES_COLUMN,
+      id: "col-files-b",
+      key: "files_b",
+      name: "Files B",
+      config: { multiple: true },
+    };
+    const docAttA: RecordHydratedAttachment = {
+      id: "att-doc-a",
+      assetId: "asset-doc-a",
+      columnId: generalFilesColA.id,
+      filename: "spec.pdf",
+      contentType: "application/pdf",
+      byteSize: 42_000,
+      mediaKind: "document",
+      contentPath: "/api/assets/asset-doc-a/content",
+      createdAt: "2026-12-16T00:00:00.000Z",
+    };
+    const docAttB: RecordHydratedAttachment = {
+      id: "att-doc-b",
+      assetId: "asset-doc-b",
+      columnId: generalFilesColB.id,
+      filename: "notes.pdf",
+      contentType: "application/pdf",
+      byteSize: 28_000,
+      mediaKind: "document",
+      contentPath: "/api/assets/asset-doc-b/content",
+      createdAt: "2026-12-16T00:00:00.000Z",
+    };
+
+    // Strict linear budget: at most 1 read per (record x general files column) for the full no-image scan.
+    const MAX_ATTACHMENT_READS = RECORD_COUNT * 2;
+    let attachmentReads = 0;
+
+    const buildMeteredRecords = (): CompanyRecord[] =>
+      Array.from({ length: RECORD_COUNT }, (_, idx) => {
+        const backingAttachments: Record<string, RecordHydratedAttachment[]> = {
+          [generalFilesColA.id]: [docAttA],
+          [generalFilesColB.id]: [docAttB],
+        };
+        const record: CompanyRecord = {
+          ...buildRecord([]),
+          id: `rec-${idx}`,
+          recordKey: `record-${idx}`,
+          title: `Record ${idx}`,
+          properties: { status: "open" },
+          rawValues: { "col-status": "open" },
+          position: idx,
+        };
+        Object.defineProperty(record, "attachmentsByColumnId", {
+          enumerable: true,
+          configurable: true,
+          get() {
+            attachmentReads += 1;
+            if (attachmentReads > MAX_ATTACHMENT_READS) {
+              throw new Error(
+                `Attachment read budget exceeded: ${attachmentReads} > ${MAX_ATTACHMENT_READS}`,
+              );
+            }
+            return backingAttachments;
+          },
+        });
+        return record;
+      });
+
+    const records = buildMeteredRecords();
+    const visibleCols: RecordColumn[] = [];
+    const allCols: RecordColumn[] = [generalFilesColA, generalFilesColB, STATUS_COLUMN];
+    const emptySettings = {};
+    const onOpenRecord = vi.fn();
+    const onMoveRecord = vi.fn();
+
+    // 1. Full scan with no images: reads each (record, general files column) once and resolves cardPreview: "none"
+    await act(async () => {
+      root!.render(
+        <MemoryRouter>
+          <RecordBoardView
+            records={records}
+            columns={visibleCols}
+            allColumns={allCols}
+            groupByColumn={STATUS_COLUMN}
+            viewSettings={emptySettings}
+            loadingMore={false}
+            onOpenRecord={onOpenRecord}
+            onMoveRecord={onMoveRecord}
+          />
+        </MemoryRouter>,
+      );
+    });
+
+    expect(attachmentReads).toBe(RECORD_COUNT * 2);
+    expect(container.querySelectorAll("img")).toHaveLength(0);
+
+    // 2. Rerendering with unchanged records/columns/viewSettings must hit useMemo and perform 0 additional reads
+    await act(async () => {
+      root!.render(
+        <MemoryRouter>
+          <RecordBoardView
+            records={records}
+            columns={visibleCols}
+            allColumns={allCols}
+            groupByColumn={STATUS_COLUMN}
+            viewSettings={emptySettings}
+            loadingMore={true}
+            onOpenRecord={onOpenRecord}
+            onMoveRecord={onMoveRecord}
+          />
+        </MemoryRouter>,
+      );
+    });
+
+    expect(attachmentReads).toBe(RECORD_COUNT * 2);
+
+    // 3. Explicit cardPreview skips the default-preview scan entirely (0 attachment reads)
+    attachmentReads = 0;
+    const explicitNoneSettings = { cardPreview: "none" as const };
+    await act(async () => {
+      root!.render(
+        <MemoryRouter>
+          <RecordBoardView
+            records={records}
+            columns={visibleCols}
+            allColumns={allCols}
+            groupByColumn={STATUS_COLUMN}
+            viewSettings={explicitNoneSettings}
+            loadingMore={true}
+            onOpenRecord={onOpenRecord}
+            onMoveRecord={onMoveRecord}
+          />
+        </MemoryRouter>,
+      );
+    });
+
+    expect(attachmentReads).toBe(0);
   });
 
   it("uses ?size=512 for RecordDocumentSection inline & markdown images while keeping downloads and lightbox full-res", async () => {

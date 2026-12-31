@@ -557,6 +557,35 @@ describe("Dot onboarding with an operator-issued pairing capability", () => {
     await expect(auth()).rejects.toMatchObject(denied);
   });
 
+  it("reports the remaining lifetime of the last active Dot subscription", async () => {
+    const f = await fixture();
+    const principal = await f.oauth.authenticate((await connect(f)).access_token);
+    const broker = dotRunnerBroker(db);
+    const now = Date.now();
+    const bindingId = f.pairing.bindingId;
+    await db.update(dotAgentBindings).set({ status: "ready", readyAt: new Date(now) }).where(eq(dotAgentBindings.id, bindingId));
+    const subscription = { companyId: f.company.id, grantId: principal.grant.id, name: "paperclip.dot.mailbox_updated",
+      bindingId, arguments: {}, deliveryMaterial: {}, verifiedAt: new Date(now) };
+    await db.insert(mcpEventSubscriptions).values([
+      { ...subscription, id: randomUUID(), expiresAt: new Date(now + 30_000) },
+      { ...subscription, id: randomUUID(), expiresAt: new Date(now + 60_000) },
+      { ...subscription, id: randomUUID(), expiresAt: new Date(now + 90_000), stoppedAt: new Date(now) },
+    ]);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(now);
+      expect(await broker.bindingForAgent(f.company.id, f.agent.id)).toMatchObject({
+        subscriptionVerified: true, subscriptionExpiresInMs: 60_000, subscriptionExpired: false, wakeVerified: true,
+      });
+      vi.setSystemTime(now + 60_000);
+      expect(await broker.bindingForAgent(f.company.id, f.agent.id)).toMatchObject({
+        subscriptionVerified: false, subscriptionExpiresInMs: null, subscriptionExpired: true, wakeVerified: false,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("continues to issue explicitly time-limited credentials for Dot", async () => {
     const f = await fixture();
     const id = await f.begin({ scope: "paperclip:agent" });
@@ -609,6 +638,19 @@ describe("Dot onboarding with an operator-issued pairing capability", () => {
     }
   });
 
+  it("directs Dot to the inbox after OAuth consumes the one-use pairing code", async () => {
+    const f = await fixture();
+    const principal = await f.oauth.authenticate((await connect(f)).access_token);
+    const broker = dotRunnerBroker(db);
+    const { bindingId, pairingCode, instructions } = f.pairing;
+    await expect(broker.mailbox(principal, 0)).resolves.toMatchObject({ bindingId });
+    await expect(broker.pair(principal, pairingCode)).rejects.toThrow("Pairing code expired or was consumed");
+    expect(instructions).not.toContain(pairingCode);
+    expect(instructions).toContain("Approval completes pairing");
+    expect(instructions).toMatch(/paperclip_dot_pair only with an unpaired dedicated agent grant and an unused code/);
+    expect(instructions).toMatch(/paperclip_dot_inbox.*paperclip\.dot\.mailbox_updated.*companyId.*bindingId.*paperclip_dot_confirm_event/);
+  });
+
   it("invalidates setup when a broker pairing is applied or revoked", async () => {
     const f = await fixture(undefined, "verifying");
     const consent = await f.oauth.consent(f.id, { type: "board", source: "session", userId: f.userId },
@@ -617,7 +659,10 @@ describe("Dot onboarding with an operator-issued pairing capability", () => {
       redirect_uri: callback, resource: config.resource, code: new URL(consent.redirectUrl).searchParams.get("code"), code_verifier: f.verifier });
     const principal = await f.oauth.authenticate(tokens.access_token);
     const broker = dotRunnerBroker(db);
-    await broker.pair(principal, f.pairing.pairingCode);
+    expect(principal.grant.agentId).toBeNull();
+    await expect(broker.pair(principal, f.pairing.pairingCode)).resolves.toMatchObject({ bindingId: f.pairing.bindingId });
+    const connected = await f.oauth.authenticate(tokens.access_token);
+    await expect(broker.mailbox(connected, 0)).resolves.toMatchObject({ bindingId: f.pairing.bindingId });
     const [paired] = await db.select().from(agents).where(eq(agents.id, f.agent.id));
     expect(paired.adapterConfig.dotBindingId).toBe(f.pairing.bindingId);
     expect(paired.lifecycleVersion).toBe(f.agent.lifecycleVersion + 1);

@@ -19,7 +19,7 @@ function waitingForReceiver(now: number) {
   );
 }
 
-function stopHold() {
+export function museStopHold() {
   return and(
     eq(holds.companyId, bindings.companyId), eq(holds.agentId, bindings.agentId), eq(holds.provider, "muse"),
     isNull(holds.releasedAt), isNotNull(holds.stopBoundary),
@@ -33,14 +33,18 @@ function waitingForMuse(now: number) {
 
 export async function museDispatchMustWait(db: Db, companyId: string, agentId: string, bindingId: unknown) {
   if (typeof bindingId !== "string" || !isCanonicalUuid(bindingId)) return false;
-  const [held] = await db.select({ id: bindings.id }).from(bindings).leftJoin(holds, stopHold()).where(and(
+  const [held] = await db.select({ id: bindings.id }).from(bindings).leftJoin(holds, museStopHold()).where(and(
     eq(bindings.id, bindingId), eq(bindings.companyId, companyId), eq(bindings.agentId, agentId),
     waitingForMuse(Date.now()),
   ));
   return !!held;
 }
 
-export type MuseQueueWait = "receiver" | "worker" | "effects";
+export function museDetectorCheckOverdue(contact: Date | null | undefined, now: number) {
+  return !!contact && now - contact.getTime() > silenceLimitMs;
+}
+
+export type MuseQueueWait = "receiver" | "silent" | "worker" | "effects";
 
 export async function museQueueWaitsByAgent(
   db: Pick<Db, "select">,
@@ -60,20 +64,22 @@ export async function museQueueWaitsByAgent(
   if (!bindingByAgent.size) return waits;
   const rows = await db.select({
     id: bindings.id, agentId: bindings.agentId, holdId: holds.id, effectsUnknown: holds.nativeEffectsUnknown,
-  }).from(bindings).leftJoin(holds, stopHold()).where(and(
+    status: bindings.status,
+  }).from(bindings).leftJoin(holds, museStopHold()).where(and(
     eq(bindings.companyId, companyId), inUuidArray(bindings.id, [...new Set(bindingByAgent.values())]),
     waitingForMuse(now.getTime()),
   ));
   for (const row of rows) {
     if (bindingByAgent.get(row.agentId) !== row.id || waits.get(row.agentId) === "effects") continue;
-    waits.set(row.agentId, row.effectsUnknown ? "effects" : row.holdId ? "worker" : "receiver");
+    waits.set(row.agentId, row.effectsUnknown ? "effects" : row.holdId ? "worker"
+      : row.status === "ready" ? "silent" : "receiver");
   }
   return waits;
 }
 
 export function excludeWaitingMuseRuns(db: Db) {
   const bindingId = textAsUuid(sql`${agents.adapterConfig}->>'museBindingId'`);
-  const held = db.select({ id: bindings.id }).from(bindings).leftJoin(holds, stopHold()).where(and(
+  const held = db.select({ id: bindings.id }).from(bindings).leftJoin(holds, museStopHold()).where(and(
     eq(bindings.companyId, heartbeatRuns.companyId), eq(bindings.agentId, heartbeatRuns.agentId),
     eq(bindings.id, bindingId), waitingForMuse(Date.now()),
   ));
@@ -84,10 +90,10 @@ export function excludeWaitingMuseRuns(db: Db) {
 }
 
 export function isReturningMuseReceiver(binding: Binding, now: number, contact?: Date) {
-  return binding.status === "ready" && !!binding.verifiedReplyAt && !!binding.receiverContactAt
+  return binding.status === "ready" && !!binding.verifiedReplyAt
     && (!contact || now - contact.getTime() <= silenceLimitMs)
     && (!binding.qualificationExpiresAt || binding.qualificationExpiresAt.getTime() > now)
-    && now - binding.receiverContactAt.getTime() > silenceLimitMs;
+    && museDetectorCheckOverdue(binding.receiverContactAt, now);
 }
 
 /** Caller holds the current binding lock. A contact can only request a normal

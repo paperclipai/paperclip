@@ -583,6 +583,25 @@ describe("AgentChat desktop side panel toggle", () => {
     expect(container.textContent).toContain("Collect Duet turn 2.");
   });
 
+  it("copies the same Duet run as Stop when the active run refreshes before the live list", async ({ onTestFinished }) => {
+    const { agent, first, second } = duetQueue();
+    const execution = { ...first.execution, cause: "manual_pickup", agentQueue: undefined, nextAction: null };
+    testState.issue = { ...CHAT_ISSUE, executionRunId: second.id };
+    testState.activeRun = { ...second, execution };
+    testState.liveRuns = [{ ...first, execution }];
+    const write = vi.spyOn(await import("../lib/clipboard"), "copyTextToClipboard").mockResolvedValue(undefined);
+    onTestFinished(() => write.mockRestore());
+    await renderChat(testState.issue, { agent });
+    const copy = () => container.querySelectorAll<HTMLButtonElement>('button[aria-label="Copy pickup prompt"]');
+    await vi.waitFor(() => expect(copy()).toHaveLength(2));
+    await act(async () => copy()[0]!.click());
+    testState.liveRuns = [testState.activeRun];
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]')!.click());
+    await flush();
+    expect(testState.cancelledRunIds).toEqual([second.id]);
+    expect(write).toHaveBeenCalledWith(expect.stringContaining(`Only work on run ${second.id}`));
+  });
+
   it("keeps the front Duet turn ahead of an unranked task-access warning", async () => {
     const { agent, first, second } = duetQueue();
     testState.issue = CHAT_ISSUE;
