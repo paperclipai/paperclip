@@ -53,6 +53,7 @@ import type {
 import {
   loadActiveInterruptionContextAndGates,
   loadAdmissionWaits,
+  loadDeferredInterruptionWaits,
   loadInterruptWaits,
   loadPersonRequestedRunIds,
   loadWaitingOnOpenSubtasks,
@@ -955,7 +956,6 @@ export async function taskInterruptionPresentations(
   const terminalIssueIds = new Set(selected.filter(isTerminalIssue).map(issue => issue.id));
   const blockedIssueIds = new Set(activeIssues.filter(issue => issue.status === "blocked").map(issue => issue.id));
   const wakeIssue = sql<string>`${agentWakeupRequests.payload}->>'issueId'`;
-  const isRetryWait = sql<boolean>`coalesce(jsonb_typeof(${agentWakeupRequests.payload}#>'{taskRetry,sourceRunId}') = 'string', false)`;
   const agentIds = [...new Set(activeIssues.flatMap(issue => issue.assigneeAgentId ? [issue.assigneeAgentId] : []))];
   const projectIds = [...new Set(activeIssues.flatMap(issue => issue.projectId ? [issue.projectId] : []))];
   const [runs, waits, activeContext] = await Promise.all([
@@ -964,27 +964,7 @@ export async function taskInterruptionPresentations(
       () => loadLatestInterruptionRuns(db, companyId, ids, { terminalIssueIds, blockedIssueIds }),
       { "paperclip.issue_list.issue_count": ids.length },
     ),
-    observe("wave1_waits", () => db.selectDistinctOn([wakeIssue, isRetryWait], { issueId: wakeIssue, id: agentWakeupRequests.id, requestedAt: agentWakeupRequests.requestedAt,
-      requestedByActorId: agentWakeupRequests.requestedByActorId,
-      sourceRunId: boundedJsonString(sql`${agentWakeupRequests.payload}#>'{taskRetry,sourceRunId}'`, 160),
-      executionWaitReason: boundedJsonString(sql`to_jsonb(${unpricedUsageWait(sql`${agentWakeupRequests.payload}#>>'{executionWait,reason}'`,
-        sql`${agentWakeupRequests.payload}#>>'{executionWait,message}'`)})`, 80),
-      preparationStatus: chatActions.status, preparationRetryAt: chatActionDeadline("failed_run_retry"),
-      preparationUpdatedAt: chatActions.updatedAt,
-      queuedComment: sql<boolean>`coalesce(jsonb_typeof(${agentWakeupRequests.payload}->'commentId') = 'string'
-        or jsonb_array_length(case when jsonb_typeof(${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}') = 'array'
-          then ${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}' end) > 0, false)` })
-      .from(agentWakeupRequests).leftJoin(chatActions, and(eq(chatActions.companyId, agentWakeupRequests.companyId),
-        eq(chatActions.id, canonicalExecutionUuid(sql`${agentWakeupRequests.payload}#>>'{taskRetry,chatActionId}'`)),
-        sql`${chatActions.kind} = 'failed_run_retry'`, sql`${chatActions.payload}->>'taskRetryIntentId' = ${agentWakeupRequests.id}::text`,
-        sql`${chatActions.payload}->>'issueId' = ${wakeIssue}`,
-        sql`${chatActions.payload}->>'agentId' = ${agentWakeupRequests.agentId}::text`,
-        sql`${chatActions.payload}->>'failedRunId' = ${agentWakeupRequests.payload}#>>'{taskRetry,sourceRunId}'`,
-        sql`${chatActions.status} in ('issued', 'processing', 'failed', 'cancelled')`))
-      .where(and(eq(agentWakeupRequests.companyId, companyId), inArray(wakeIssue, ids),
-        sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`,
-        sql`${agentWakeupRequests.requestedByActorType} = 'user'`))
-      .orderBy(wakeIssue, isRetryWait, desc(agentWakeupRequests.requestedAt), desc(agentWakeupRequests.id))),
+    observe("wave1_waits", () => loadDeferredInterruptionWaits(db, companyId, ids, unpricedUsageWait)),
     observe("wave1_gates", () => loadActiveInterruptionContextAndGates(db, companyId, { activeIds, agentIds, projectIds })),
   ]);
   const agentRows = activeContext.agentRows;

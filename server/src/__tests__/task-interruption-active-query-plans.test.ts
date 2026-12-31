@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
+  agentWakeupRequests,
   agents,
   applyPendingMigrations,
   companies,
@@ -16,7 +17,7 @@ import { createRunSecretRedactionRegistry } from "../services/run-secret-redacti
 import { taskInterruptionPresentations } from "../services/task-interruption-presentation.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
-import { captureClientQueries, explainGenericPlan } from "./helpers/query-plan.js";
+import { captureClientQueries, explainGenericPlan, explainGenericPlanTree } from "./helpers/query-plan.js";
 
 const externalDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_TASK_INTERRUPTION_TEST_DATABASE_URL");
 const support = externalDatabaseUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
@@ -343,6 +344,231 @@ describe.skipIf(!support.supported)("active task interruption query plans", () =
       expect(queuedRecoveryQ).toBeDefined();
       const queuedRecoveryNodes = await explainGenericPlan(planDb, queuedRecoveryQ!);
       expect(queuedRecoveryNodes.some((n) => n.type === "Seq Scan" && n.relation === "issue_recovery_actions")).toBe(false);
+    } finally {
+      await planDb.$client.end({ timeout: 1 });
+    }
+  });
+
+  it("skips context_snapshot TOAST reads on non-disclosure terminal runs, detoasts deferred wake payloads once, and avoids O(K^2) recovery pair probes", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const replacedAgentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Toast fast path", issuePrefix: `TF${companyId.slice(0, 5)}` });
+    await db.insert(agents).values([
+      {
+        id: agentId,
+        companyId,
+        name: "Primary agent",
+        adapterType: "paperclip_runner",
+        runtimeConfig: { aiConnection: { connectionId: "conn-current" } },
+      },
+      {
+        id: replacedAgentId,
+        companyId,
+        name: "Replaced agent",
+        adapterType: "paperclip_runner",
+        runtimeConfig: { aiConnection: { connectionId: "conn-new" } },
+      },
+    ]);
+
+    const largePrompt = Array.from(
+      { length: 8_000 },
+      (_, i) => ((i * 2654435761) >>> 0).toString(16).padStart(8, "0"),
+    ).join("");
+    const nonDisclosureCount = 40;
+    const insertedNonDisclosure = await db
+      .insert(issues)
+      .values(
+        Array.from({ length: nonDisclosureCount }, (_, idx) => ({
+          companyId,
+          title: `Blocked interrupted ${idx}`,
+          status: "blocked" as const,
+          assigneeAgentId: agentId,
+        })),
+      )
+      .returning();
+    const nonDisclosureRunIds = insertedNonDisclosure.map(() => randomUUID());
+
+    const [supersededAuthIssue] = await db
+      .insert(issues)
+      .values({
+        companyId,
+        title: "Superseded AI connection failure",
+        status: "blocked",
+        assigneeAgentId: replacedAgentId,
+      })
+      .returning();
+
+    await db.insert(heartbeatRuns).values([
+      ...insertedNonDisclosure.map((issue, idx) => ({
+        id: nonDisclosureRunIds[idx]!,
+        companyId,
+        agentId,
+        nativeIssueId: issue.id,
+        issueId: issue.id,
+        scopeKind: "issue" as const,
+        runtimeMode: "native" as const,
+        status: idx % 3 === 0 ? "cancelled" : idx % 3 === 1 ? "timed_out" : "failed",
+        errorCode: idx % 3 === 2 ? "native_session_interrupted" : null,
+        createdAt: new Date(Date.now() - 30_000 - idx * 100),
+        finishedAt: new Date(Date.now() - 20_000 - idx * 100),
+        contextSnapshot: {
+          issueId: issue.id,
+          aiConnection: { connectionId: "conn-current" },
+          largePrompt,
+        },
+        resultJson: idx % 3 === 0 ? { cancelledByActorType: "user" } : {},
+      })),
+      {
+        id: randomUUID(),
+        companyId,
+        agentId: replacedAgentId,
+        nativeIssueId: supersededAuthIssue!.id,
+        issueId: supersededAuthIssue!.id,
+        scopeKind: "issue" as const,
+        runtimeMode: "native" as const,
+        status: "failed",
+        errorCode: "claude_auth_required",
+        livenessState: "blocked",
+        createdAt: new Date(Date.now() - 15_000),
+        finishedAt: new Date(Date.now() - 10_000),
+        contextSnapshot: {
+          issueId: supersededAuthIssue!.id,
+          aiConnection: { connectionId: "conn-old" },
+          largePrompt,
+        },
+        resultJson: {},
+      },
+    ]);
+
+    const deferredWakeIssues = insertedNonDisclosure.slice(0, 12);
+    await db.insert(agentWakeupRequests).values(
+      deferredWakeIssues.flatMap((issue, idx) => [
+        {
+          companyId,
+          agentId,
+          source: "on_demand",
+          status: "deferred_issue_execution",
+          requestedByActorType: "user",
+          requestedByActorId: "user-1",
+          requestedAt: new Date(Date.now() - 5_000 + idx * 10),
+          payload: {
+            issueId: issue.id,
+            commentId: `comment-${idx}`,
+            taskRetry: { sourceRunId: nonDisclosureRunIds[idx]! },
+            executionWait: {
+              reason: "budget.blocked",
+              message: "held while recorded usage has no reliable price",
+            },
+            largePrompt,
+          },
+        },
+        {
+          companyId,
+          agentId,
+          source: "on_demand",
+          status: "deferred_issue_execution",
+          requestedByActorType: "user",
+          requestedByActorId: "user-1",
+          requestedAt: new Date(Date.now() - 15_000 + idx * 10),
+          payload: {
+            issueId: issue.id,
+            taskRetry: { sourceRunId: nonDisclosureRunIds[idx]! },
+            largePrompt,
+          },
+        },
+      ]),
+    );
+    await db.insert(agentWakeupRequests).values(
+      Array.from({ length: 200 }, (_, idx) => ({
+        companyId,
+        agentId,
+        source: "automation" as const,
+        status: "completed" as const,
+        requestedByActorType: "system" as const,
+        requestedByActorId: "system",
+        requestedAt: new Date(Date.now() - 120_000 - idx * 100),
+        payload: {
+          issueId: randomUUID(),
+          note: "x".repeat(400),
+        },
+      })),
+    );
+    await db.$client`
+      insert into issue_recovery_actions (
+        company_id, source_issue_id, kind, status, owner_type, cause, fingerprint, next_action, evidence, created_at, updated_at
+      )
+      select
+        ${companyId},
+        ${insertedNonDisclosure[0]!.id},
+        'active_run_watchdog',
+        'resolved',
+        'system',
+        'native_restart_recovery_blocked',
+        'hist-batch-' || g,
+        'Done',
+        jsonb_build_object('runId', gen_random_uuid()::text),
+        now() - (g * interval '1 minute'),
+        now() - (g * interval '1 minute')
+      from generate_series(1, 500) g
+    `;
+
+    await db.$client`analyze heartbeat_runs, agent_wakeup_requests, issue_recovery_actions, issues`;
+
+    const planDb = createDb(database.connectionString, { maxConnections: 1 });
+    try {
+      const readToastBlocks = async (tableName: string) => {
+        await planDb.$client`select pg_stat_force_next_flush()`;
+        const [row] = await planDb.$client<{ blocks: number }[]>`
+          select coalesce(sum(t.heap_blks_hit + t.heap_blks_read), 0)::int as blocks
+          from pg_class c
+          join pg_statio_all_tables t on t.relid = c.reltoastrelid
+          where c.relname = ${tableName}
+        `;
+        return row?.blocks ?? 0;
+      };
+
+      const runsToastBefore = await readToastBlocks("heartbeat_runs");
+      const wakesToastBefore = await readToastBlocks("agent_wakeup_requests");
+
+      const captured = await captureClientQueries(planDb, () =>
+        taskInterruptionPresentations(planDb, companyId, insertedNonDisclosure),
+      );
+
+      const runsToastDelta = (await readToastBlocks("heartbeat_runs")) - runsToastBefore;
+      const wakesToastDelta = (await readToastBlocks("agent_wakeup_requests")) - wakesToastBefore;
+
+      // 40 non-disclosure terminal runs should read 0 heartbeat_runs TOAST blocks
+      // (previously ~40 runs * 3 detoasts * ~9 blocks = ~1,080 blocks).
+      expect(runsToastDelta).toBe(0);
+
+      // 24 matched deferred wakes (64 KB each, ~9 TOAST blocks per detoast) should
+      // detoast each payload once (~216 blocks), well below multi-field detoasting (>800 blocks).
+      expect(wakesToastDelta).toBeLessThan(320);
+
+      for (const issue of deferredWakeIssues) {
+        expect(captured.result.get(issue.id)).toMatchObject({
+          retryWait: { reason: "accounting.unpriced_usage" },
+        });
+      }
+
+      // Batched recovery lookup for 40 (issueId, runId) pairs must probe O(K) pairs,
+      // not an O(K^2) = 1,600-pair cross-product.
+      const recoveryQ = captured.queries.find((q) => q.query.includes("matched_recovery_actions"));
+      expect(recoveryQ).toBeDefined();
+      const recoveryPlan = await explainGenericPlanTree(planDb, recoveryQ!);
+      const planJson = JSON.stringify(recoveryPlan);
+      expect(planJson).toContain("issue_recovery_actions_source_run_idx");
+      const totalBuffers =
+        Number(recoveryPlan["Shared Hit Blocks"] ?? 0) +
+        Number(recoveryPlan["Shared Read Blocks"] ?? 0);
+      expect(totalBuffers).toBeLessThan(400);
+
+      // Superseded AI connection on an auth-failed run must still be detected so it does not ask to reconnect.
+      const supersededPresentation = (
+        await taskInterruptionPresentations(planDb, companyId, [supersededAuthIssue!])
+      ).get(supersededAuthIssue!.id);
+      expect(supersededPresentation?.userAction).not.toBe("reconnect");
     } finally {
       await planDb.$client.end({ timeout: 1 });
     }
