@@ -117,7 +117,9 @@ describe("actionable cost notices", () => {
     expect(codieItems[0].textContent).toContain("Ready to record");
     expect(codieItems[1].textContent).toContain("Cost unavailable");
     expect(groups[1].querySelectorAll("li")).toHaveLength(1);
-    expect(groups[0].querySelector("img")?.getAttribute("src")).toBe(agentAvatarUrl(appearance, 20));
+    expect(groups[0].querySelector("img")?.getAttribute("src")).toBe(
+      agentAvatarUrl(appearance, 48, 1, "rest", false, "transparent", "portrait"),
+    );
     expect(groups[4].querySelector("a")).toBeNull();
   });
 
