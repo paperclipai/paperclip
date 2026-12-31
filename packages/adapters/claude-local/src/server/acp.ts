@@ -197,7 +197,7 @@ export function resolveClaudeAcpBillingIdentity(
   const considerHostEnv = target?.kind !== "remote" && !config.managedAiConnection;
   const readEnvValue = (key: string): string => {
     const fromConfig = envConfig[key];
-    if (typeof fromConfig === "string" && fromConfig.trim()) return fromConfig.trim();
+    if (typeof fromConfig === "string") return fromConfig.trim();
     const fromHost = considerHostEnv ? process.env[key] : undefined;
     return typeof fromHost === "string" ? fromHost.trim() : "";
   };

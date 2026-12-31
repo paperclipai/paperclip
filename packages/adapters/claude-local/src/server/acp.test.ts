@@ -1985,6 +1985,20 @@ describe("resolveClaudeAcpBillingIdentity", () => {
     ).toEqual({ provider: "anthropic", biller: "anthropic", billingType: "api" });
   });
 
+  it("honors explicit empty config.env overrides over host billing credentials", () => {
+    process.env.ANTHROPIC_AUTH_TOKEN = "tok-host";
+    expect(
+      resolveClaudeAcpBillingIdentity({ config: { env: { ANTHROPIC_AUTH_TOKEN: "" } } }),
+    ).toEqual({ provider: "anthropic", biller: "anthropic", billingType: "subscription" });
+
+    process.env.ANTHROPIC_API_KEY = "sk-ant-host";
+    expect(
+      resolveClaudeAcpBillingIdentity({
+        config: { env: { ANTHROPIC_AUTH_TOKEN: "", ANTHROPIC_API_KEY: "   " } },
+      }),
+    ).toEqual({ provider: "anthropic", biller: "anthropic", billingType: "subscription" });
+  });
+
   it("classifies Bedrock auth as metered_api billed to aws_bedrock", () => {
     expect(
       resolveClaudeAcpBillingIdentity({ config: { env: { CLAUDE_CODE_USE_BEDROCK: "1" } } }),
