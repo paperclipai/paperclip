@@ -3095,6 +3095,7 @@ describe("durable Dot Runner integration", () => {
           expect(modern.body.result).toMatchObject({ resultType: "complete", isError: false });
           expect(modern.body.result.structuredContent).toEqual(offered.body.result.structuredContent);
           expect(modern.body.result.content).toEqual(offered.body.result.content);
+          expect((await heartbeat.getRun(assignment.runId))?.runnerProfileJson).toMatchObject({ dotTaskIdentifierReads: 1 });
           const currentQuestion = `Read the saved report on task ${f.company.issuePrefix}-42 and reply with its result.`;
           expect(work.currentMessage).toEqual({
             id: (await heartbeat.getRun(assignment.runId))?.contextSnapshot?.wakeCommentId, text: currentQuestion,

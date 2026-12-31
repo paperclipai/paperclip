@@ -64,6 +64,13 @@ const dotTaskReads = new Map<string, { description: string; schema: z.ZodType }>
   ["get_task", { description: getTaskDescription(dotTaskIdUsage), schema: z.object({ taskId: dotTaskId }).strict() }],
   ["read_task_document", { description: readTaskDocumentDescription(dotTaskIdUsage), schema: z.object({ taskId: dotTaskId, key: documentKey }).strict() }],
 ]);
+export const DOT_TASK_IDENTIFIER_READS_VERSION = 1;
+
+export function dotTaskIdentifiersForRun(profile: Record<string, unknown> | null | undefined, freshClaim: boolean) {
+  const version = profile?.dotTaskIdentifierReads;
+  return version === undefined ? freshClaim : version === DOT_TASK_IDENTIFIER_READS_VERSION;
+}
+
 export function runnerBridgeSchema(tool: string, dotTaskIdentifiers?: boolean) {
   return (dotTaskIdentifiers ? dotTaskReads.get(tool)?.schema : undefined) ?? RUNNER_BRIDGE_SCHEMAS.get(tool);
 }
