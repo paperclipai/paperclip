@@ -149,6 +149,7 @@ import { projectGitAuthorizationService } from "../project-git-authorization.js"
 import { forbidden, notFound } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
 import { proveRunProcessGone } from "../run-process-owner.js";
+import { settleOwnableKind } from "./ownership-invariant-report.js";
 import { LEGACY_HOST_FALLBACK_EVENT } from "../native-runtime/native-restart-recovery.js";
 import { redactSensitiveText } from "../../redaction.js";
 import { isUniqueViolation } from "../../db-errors.js";
@@ -7745,6 +7746,23 @@ export function recoveryService(
       });
       runStatusById.set(row.id, outcome.status);
       if (outcome.terminalized) result.terminalizedRunIds.push(row.id);
+    }
+
+    const terminalReferencedRunIds = referencedRunIds.filter((runId) => {
+      const status = runStatusById.get(runId);
+      return status !== undefined && TERMINAL_HEARTBEAT_RUN_STATUSES.has(status);
+    });
+    if (terminalReferencedRunIds.length > 0) {
+      await settleOwnableKind(db, "environment_run_lease_active", {
+        runIds: terminalReferencedRunIds,
+        skipRunIds: deps.liveRunExecutions ?? runningProcesses,
+        ...(deps.liveRunExecutions ? { currentProcessIdle: true } : {}),
+      }).catch((error) => {
+        logger.warn(
+          { err: error, runIds: terminalReferencedRunIds },
+          "failed to settle orphaned active environment leases in stale-lock sweep",
+        );
+      });
     }
 
     const isCleanable = (runId: string | null) => {
