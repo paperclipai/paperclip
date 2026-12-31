@@ -194,7 +194,9 @@ async function verifyRemoteClaudeSignIn(
     || ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"].some(key => typeof env?.[key] === "string" && env[key]);
   if (!signsIn || config.managedAiConnection || config.managedAiRouting || result.status === "fail"
     || result.checks.some(check => check.code === "ai_connection_api_key_reverified")) return result;
-  const probe = await requireServerAdapter("claude_local").testEnvironment({ ...context, adapterType: "claude_local", config: { ...config, engine: "cli" } });
+  // The Runner drops these too: a path from the controller cannot select the remote account's login.
+  const { HOME: _home, CLAUDE_CONFIG_DIR: _claude, XDG_CONFIG_HOME: _config, XDG_DATA_HOME: _data, XDG_CACHE_HOME: _cache, ...probeEnv } = env ?? {};
+  const probe = await requireServerAdapter("claude_local").testEnvironment({ ...context, adapterType: "claude_local", config: { ...config, env: probeEnv, engine: "cli" } });
   return { ...result, status: probe.status === "fail" ? "fail" : result.status, checks: [...result.checks, ...probe.checks] };
 }
 
