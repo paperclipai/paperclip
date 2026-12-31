@@ -196,7 +196,7 @@ export function readChatPanelTabFromSearch(search: string): ParsedChatPanelTab |
 export function writeChatPanelTabToSearch(
   currentSearch: string,
   tabParam: string | null,
-  options?: { clearFileViewerParams?: boolean },
+  options?: { clearFileViewerParams?: boolean; chatAgentId?: string | null },
 ): string {
   const params = new URLSearchParams(currentSearch);
   if (options?.clearFileViewerParams) {
@@ -206,6 +206,9 @@ export function writeChatPanelTabToSearch(
   }
   if (tabParam) {
     params.set(CHAT_PANEL_TAB_QUERY_PARAM, tabParam);
+    if (options?.chatAgentId) {
+      params.set("chat", options.chatAgentId);
+    }
   } else {
     params.delete(CHAT_PANEL_TAB_QUERY_PARAM);
   }

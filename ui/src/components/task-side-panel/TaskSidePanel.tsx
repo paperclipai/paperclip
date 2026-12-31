@@ -502,14 +502,25 @@ function TaskSidePanelForScope({
   const baseTabIdRef = useRef<string | null>(initialUrlTabRef.current ? null : initialState.activeTabId);
   const wasUrlDrivenRef = useRef<boolean>(Boolean(initialUrlTabRef.current));
   const lastWrittenSearchRef = useRef<string | null>(null);
+  const pendingPluginTabRef = useRef<ParsedChatPanelTab | null>(
+    syncTabToUrl && !initialUrlTabRef.current
+      ? (() => {
+          const parsed = readChatPanelTabFromSearch(location.search);
+          return parsed?.kind === "plugin-panel" ? parsed : null;
+        })()
+      : null,
+  );
+  const projectChatAgentId = projectId ? (issue.conversationAgentId ?? null) : null;
   const syncTabUrl = useCallback((
     payload: TaskSidePanelTabPayload | null,
     options?: { replace?: boolean; clearFileViewerParams?: boolean },
   ) => {
     if (!syncTabToUrl) return;
+    pendingPluginTabRef.current = null;
     const tabParam = payload ? serializeChatPanelTabParam(payload) : null;
     const nextSearch = writeChatPanelTabToSearch(location.search, tabParam, {
       clearFileViewerParams: options?.clearFileViewerParams,
+      chatAgentId: projectChatAgentId,
     });
     const nextHash = resolveHashForChatPanelTab(location.hash, payload);
     if (nextSearch === location.search && nextHash === location.hash) return;
@@ -519,7 +530,7 @@ function TaskSidePanelForScope({
       { pathname: location.pathname, search: nextSearch, hash: nextHash },
       { replace: options?.replace ?? false, preventScrollReset: true, state: location.state },
     );
-  }, [syncTabToUrl, location.pathname, location.search, location.hash, location.state, navigate]);
+  }, [syncTabToUrl, projectChatAgentId, location.pathname, location.search, location.hash, location.state, navigate]);
   const syncTabUrlRef = useRef(syncTabUrl);
   syncTabUrlRef.current = syncTabUrl;
   useEffect(() => {
@@ -614,11 +625,40 @@ function TaskSidePanelForScope({
   useEffect(() => {
     if (!closePluginPanelRequest || handledClosePluginPanelRequestRef.current === closePluginPanelRequest.requestId) return;
     handledClosePluginPanelRequestRef.current = closePluginPanelRequest.requestId;
-    if (controller.tabs.some((tab) => tab.id === closePluginPanelRequest.panelId)) {
+    const closedIndex = controller.tabs.findIndex((tab) => tab.id === closePluginPanelRequest.panelId);
+    if (closedIndex >= 0) {
+      const closingActive = closePluginPanelRequest.panelId === controller.activeTabId;
+      const remaining = closingActive
+        ? controller.tabs.filter((tab) => tab.id !== closePluginPanelRequest.panelId)
+        : null;
+      const nextActive = remaining ? (remaining[closedIndex] ?? remaining[closedIndex - 1] ?? null) : null;
       controller.closeTab(closePluginPanelRequest.panelId);
+      if (closingActive && syncTabToUrl) {
+        if (nextActive?.payload.kind === "workspace-file") {
+          viewer.open(nextActive.payload);
+        } else if (nextActive?.payload.kind === "files-browser") {
+          viewer.openBrowse({ q: nextActive.payload.query ?? undefined });
+        } else {
+          syncTabUrlRef.current(nextActive?.payload ?? null, {
+            replace: true,
+            clearFileViewerParams: Boolean(viewer.state || viewer.browse),
+          });
+        }
+      }
     }
     onClosePluginPanelRequestHandled?.(closePluginPanelRequest.requestId);
-  }, [closePluginPanelRequest, controller.tabs, controller.closeTab, onClosePluginPanelRequestHandled]);
+  }, [
+    closePluginPanelRequest,
+    controller.activeTabId,
+    controller.tabs,
+    controller.closeTab,
+    onClosePluginPanelRequestHandled,
+    syncTabToUrl,
+    viewer.browse,
+    viewer.open,
+    viewer.openBrowse,
+    viewer.state,
+  ]);
   const showsArtifact = activeKind === "artifacts" || activeKind === "issue-document"
     || activeKind === "attachment" || activeKind === "workspace-file" || activeKind === "skill";
   useLayoutEffect(() => {
@@ -801,14 +841,6 @@ function TaskSidePanelForScope({
   }, [controller.openTab, openTask, onTaskOpened]);
 
   const prevSearchRef = useRef(location.search);
-  const pendingPluginTabRef = useRef<ParsedChatPanelTab | null>(
-    syncTabToUrl && !initialUrlTabRef.current
-      ? (() => {
-          const parsed = readChatPanelTabFromSearch(location.search);
-          return parsed?.kind === "plugin-panel" ? parsed : null;
-        })()
-      : null,
-  );
   useEffect(() => {
     if (!syncTabToUrl) return;
     const searchChanged = prevSearchRef.current !== location.search;
@@ -816,6 +848,7 @@ function TaskSidePanelForScope({
 
     if (searchChanged && lastWrittenSearchRef.current === location.search) {
       lastWrittenSearchRef.current = null;
+      pendingPluginTabRef.current = null;
       return;
     }
 
@@ -931,6 +964,7 @@ function TaskSidePanelForScope({
 
   function markInteracted() {
     userInteractedRef.current = true;
+    pendingPluginTabRef.current = null;
   }
 
   const activeChatTask = activeTab?.payload.kind === "agent-tasks" && coordinatorChat && activeTab.payload.taskRef

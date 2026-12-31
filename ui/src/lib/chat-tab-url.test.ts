@@ -159,6 +159,24 @@ describe("chat-tab-url", () => {
       ).toBe("?chat=agent-1&tab=artifacts");
     });
 
+    it("includes the owning chatAgentId in ?chat= for project chat tab links", () => {
+      expect(
+        writeChatPanelTabToSearch("", "document:bugbot-report", {
+          chatAgentId: "agent-mayer",
+        }),
+      ).toBe("?tab=document%3Abugbot-report&chat=agent-mayer");
+      expect(
+        writeChatPanelTabToSearch("?chat=other-agent", "artifacts", {
+          chatAgentId: "agent-mayer",
+        }),
+      ).toBe("?chat=agent-mayer&tab=artifacts");
+      expect(
+        writeChatPanelTabToSearch("?tab=artifacts", null, {
+          chatAgentId: "agent-mayer",
+        }),
+      ).toBe("");
+    });
+
     it("clears mismatched document hashes and preserves matching or non-document hashes", () => {
       expect(resolveHashForChatPanelTab("#document-bugbot-report", { kind: "artifacts" })).toBe("");
       expect(

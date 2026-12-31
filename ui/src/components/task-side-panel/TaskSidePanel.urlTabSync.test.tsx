@@ -13,6 +13,7 @@ import {
   taskPanelDocumentTab,
   writeTaskSidePanelState,
 } from "@/lib/task-side-panel-state";
+import type { TaskPluginPanel } from "@/hooks/useTaskPluginPanels";
 import { TaskSidePanel, type TaskSidePanelProps } from "./TaskSidePanel";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -351,5 +352,106 @@ describe("TaskSidePanel chat tab URL deep-linking", () => {
     await flush();
     expect(latestLocation.search).toBe("?chat=agent-mayer&tab=artifacts");
     expect(latestLocation.hash).toBe("");
+  });
+
+  it("writes the owning agent into ?chat= when selecting a project chat tab without ?chat= in the URL", async () => {
+    seedTabs([
+      taskPanelAgentTasksTab(),
+      taskPanelDocumentTab("bugbot-report", "Bugbot Report"),
+    ]);
+    await renderPanel(["/PAP/projects/demo"], { projectId: "project-1" });
+
+    await act(async () => {
+      [...container.querySelectorAll<HTMLButtonElement>('[role="tab"]')]
+        .find((tab) => tab.textContent === "Bugbot Report")!
+        .click();
+    });
+    await flush();
+
+    const params = new URLSearchParams(latestLocation.search);
+    expect(params.get("tab")).toBe("document:bugbot-report");
+    expect(params.get("chat")).toBe("agent-mayer");
+  });
+
+  it("cancels a pending plugin tab deep-link when the user selects another tab while plugins are loading", async () => {
+    const pluginPanel: TaskPluginPanel = {
+      slot: {
+        id: "inspector",
+        type: "detailTab",
+        displayName: "Inspector",
+        exportName: "Inspector",
+        entityTypes: ["agent"],
+        pluginId: "plugin-1",
+        pluginKey: "demo-plugin",
+        pluginDisplayName: "Demo Plugin",
+        pluginVersion: "1.0.0",
+      },
+      entityId: "entity-1",
+      autoOpen: false,
+    };
+
+    seedTabs([taskPanelAgentTasksTab(), taskPanelArtifactsTab()]);
+    await renderPanel(
+      ["/PAP/chats/mayer?tab=plugin:demo-plugin:inspector:entity-1"],
+      { pluginPanels: [], pluginPanelsLoading: true },
+    );
+
+    // User clicks Artifacts while plugin panels are still loading
+    await act(async () => {
+      [...container.querySelectorAll<HTMLButtonElement>('[role="tab"]')]
+        .find((tab) => tab.textContent === "Artifacts")!
+        .click();
+    });
+    await flush();
+    expect(latestLocation.search).toBe("?tab=artifacts");
+    expect(getTabs()).toEqual(["Tasks", "Artifacts*"]);
+
+    // Plugin panels finish loading — must NOT override the user's Artifacts selection
+    await renderPanel(
+      ["/PAP/chats/mayer?tab=plugin:demo-plugin:inspector:entity-1"],
+      { pluginPanels: [pluginPanel], pluginPanelsLoading: false },
+    );
+    expect(latestLocation.search).toBe("?tab=artifacts");
+    expect(getTabs()).toEqual(["Tasks", "Artifacts*"]);
+  });
+
+  it("updates ?tab= to the next active tab when a docked plugin panel is returned to chat", async () => {
+    const pluginPanel: TaskPluginPanel = {
+      slot: {
+        id: "inspector",
+        type: "detailTab",
+        displayName: "Inspector",
+        exportName: "Inspector",
+        entityTypes: ["agent"],
+        pluginId: "plugin-1",
+        pluginKey: "demo-plugin",
+        pluginDisplayName: "Demo Plugin",
+        pluginVersion: "1.0.0",
+      },
+      entityId: "entity-1",
+      autoOpen: false,
+    };
+    const panelId = "plugin:demo-plugin:inspector:entity-1";
+
+    seedTabs([taskPanelAgentTasksTab()]);
+    await renderPanel(["/PAP/chats/mayer"], {
+      pluginPanels: [pluginPanel],
+      pluginPanelsLoading: false,
+      openPluginPanelRequest: { panelId, requestId: 1 },
+    });
+
+    expect(getTabs()).toEqual(["Tasks", "Inspector*"]);
+    expect(new URLSearchParams(latestLocation.search).get("tab")).toBe(panelId);
+
+    // Returning the plugin panel to chat closes the tab and updates ?tab=tasks
+    await renderPanel(["/PAP/chats/mayer"], {
+      pluginPanels: [pluginPanel],
+      pluginPanelsLoading: false,
+      openPluginPanelRequest: null,
+      closePluginPanelRequest: { panelId, requestId: 2 },
+    });
+
+    expect(getTabs()).toEqual(["Tasks*"]);
+    expect(latestLocation.search).toBe("?tab=tasks");
   });
 });
