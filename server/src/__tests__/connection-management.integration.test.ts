@@ -788,6 +788,7 @@ describe("connection management with production default agents", () => {
     const peerRead = await f.request("GET", effectivePath, undefined, auditor.token);
     expect(peerRead.status, JSON.stringify(peerRead.body)).toBe(200);
     expect(peerRead.body.installedConnections).toEqual([expectedConnectionMetadata(seeded.connectionId)]);
+    expect(await f.request("GET", `/companies/${f.companyId}/tools/profiles/effective/agents/not-a-uuid`, undefined, auditor.token)).toMatchObject({ status: 400 });
     expect(await f.request("PATCH", `/tool-profiles/${seeded.profileId}`, { name: "Peer denied" }, auditor.token)).toMatchObject({ status: 403 });
     expect(await f.request("GET", `/agents/${f.agentId}/configuration`, undefined, legacy.token)).toMatchObject({ status: 403 });
     expect(await f.request("GET", effectivePath, undefined, legacy.token)).toMatchObject({ status: 403 });
@@ -800,6 +801,12 @@ describe("connection management with production default agents", () => {
     expect(await f.request("GET", `/companies/${f.companyId}/tools/profiles/effective/agents/${foreignAgent!.id}`, undefined, auditor.token)).toMatchObject({ status: 404, body: { error: "Agent not found" } });
     expect(await f.request("GET", `/companies/${f.foreignCompanyId}/tools/profiles/effective/agents/${f.agentId}`, undefined, auditor.token)).toMatchObject({ status: 403 });
     await server.db.update(agents).set({ visibility: "private", privacyOwnerUserId: f.userId }).where(eq(agents.id, f.agentId));
+    const otherBoardUserId = randomUUID();
+    await server.db.insert(authUsers).values({ id: otherBoardUserId, name: "Other board operator", email: `other-${otherBoardUserId}@fixture.invalid`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+    await server.db.insert(companyMemberships).values({ companyId: f.companyId, principalType: "user", principalId: otherBoardUserId, membershipRole: "operator", status: "active" });
+    const boardRead = async (cookie: string) => fetch(`${server.apiUrl}/api/companies/${f.companyId}/tools/profiles/effective/agents/${f.agentId}`, { headers: { cookie, origin: server.apiUrl } });
+    expect((await boardRead(await server.humanSession(otherBoardUserId))).status).toBe(404);
+    expect((await boardRead(await server.humanSession(f.userId))).status).toBe(200);
     expect(await f.request("GET", effectivePath, undefined, auditor.token)).toMatchObject({ status: 404, body: { error: "Agent not found" } });
     expect(await f.request("GET", `/agents/${f.agentId}/configuration`, undefined, auditor.token)).toMatchObject({ status: 404 });
     const selfRead = await f.request("GET", effectivePath, undefined, f.key.token);

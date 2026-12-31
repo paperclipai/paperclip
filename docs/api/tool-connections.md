@@ -208,7 +208,7 @@ A board caller needs company access and `connections:profiles`. An agent caller 
 
 Agent responses replace each `installedConnections` entry with metadata only: `id`, `name`, `connector` (the connection's `sourceTemplateKey`), `method` (its `connectionMethodKey`), `status`, and `enabled`. Agent responses never contain connection `config`, `transportConfig`, credential or secret references, instructions, or health details. Board responses keep the full management projection. The metadata comes from the installed connections returned by the effective read, so `connector` and `method` are `null` when the connection records none or when the compact `view=connections` projection does not keep them.
 
-Agent errors: `403` when `agent_config:read` is denied, including low-trust agents; `404` when `agentId` is missing, belongs to another company, or is private and unreadable by the caller. Profile and policy writes keep their existing `connections:profiles` rules.
+Agent errors: `403` when `agent_config:read` is denied, including low-trust agents; `404` when `agentId` is missing, belongs to another company, or is private and unreadable by the caller. Board callers also receive `404` for a private target they cannot read. Profile and policy writes keep their existing `connections:profiles` rules.
 
 `view` is optional (`full`, `summary`, or `connections`, default `full`):
 
