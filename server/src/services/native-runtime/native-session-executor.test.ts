@@ -539,6 +539,7 @@ import {
   captureClaimTimeRemoteBootstrapProof,
   restoreRemoteSuspendedRunnerCheckpoint,
   retireAndRelaunchSettledWarmPluginTask,
+  migrateRunnerdStateRootForExecution,
 } from "./native-session-executor.js";
 import { sameRunResumeClaimEntry } from "./scheduled-resume-continuation.js";
 import { onNativeRunnerEvidence } from "./native-runner-evidence-signal.js";
@@ -24360,6 +24361,57 @@ describe("runnerd provider runtime wiring", () => {
     await expect(options.prepareExternalRunnerState()).resolves.toBeUndefined();
     expect(execute.mock.calls.some(([request]) => request.args.includes("paperclip-runner-launch")
       || request.args.includes("paperclip-runner-claim-unstarted-session"))).toBe(false);
+  });
+
+  it.each(["codex", "claude"] as const)("reattaches a local %s follow-up with the turn and item it had before the restart", async provider => {
+    const base = scopedNativeExecution(`local-follow-up-${provider}`);
+    const current = { ...base,
+      provider: provider === "codex" ? base.provider : { kind: "acpx", agent: provider, model: null },
+      session: { ...base.session, driverKind: provider === "codex" ? "codex_app_server" : "acpx_runtime" },
+    } as NativeExecutionInputV1;
+    const identity = { runId: current.binding.runId, normalizedSessionId: current.session.normalizedSessionId!,
+      runnerInstanceId: `local-${provider}`, environmentLeaseId: "local-lease",
+      turnId: `turn_attachment_${randomUUID()}`, itemId: `item_attachment_${randomUUID()}` };
+    const root = await initializeScopedRunnerRoot(current, identity.runnerInstanceId);
+    await mkdir(join(root, "control-plane"), { recursive: true });
+    await mkdir(join(root, "runner"), { recursive: true });
+    await writeFile(join(root, "control-plane", "control-plane-state.json"), JSON.stringify(durableControlPlaneState(identity)));
+    await writeFile(join(root, "runner", "runner-state.json"), JSON.stringify(durableRunnerState(identity, "ready")));
+    state.createBackend.mockClear(); state.createTransport.mockClear();
+    await createRunnerdBackend({ db: leaseDb(current), execution: current, runnerInstanceId: identity.runnerInstanceId,
+      restartRecovery: { kind: "reattach_existing_runner", runId: current.binding.runId, leaseOwner: "controller",
+        controllerGeneration: 2, providerAttempt: 1, restartKind: "graceful", recoveryRequestId: null,
+        process: { pid: process.pid, processGroupId: null, startedAt: new Date((await observedProcessStartedAt(process.pid))!).toISOString() } } });
+    state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
+    expect(state.createTransport.mock.calls.at(-1)![0]).toMatchObject({ prpIdentity: identity, adoptExistingRunner: { pid: process.pid } });
+  });
+
+  it.each([
+    ["stops", "the recorded runner", 0],
+    ["leaves alone", "a later process with the runner's PID", -3_600_000],
+  ] as const)("%s %s when the server stopped before the runner had moved to the run", async (outcome, _process, startOffsetMs) => {
+    const current = scopedNativeExecution(`halfway-attachment-${startOffsetMs}`);
+    const identity = { runId: "previous-run", normalizedSessionId: current.session.normalizedSessionId!,
+      runnerInstanceId: "halfway-runner", environmentLeaseId: "halfway-lease", turnId: "previous-turn", itemId: "previous-item" };
+    const root = await initializeScopedRunnerRoot(current, identity.runnerInstanceId);
+    await mkdir(join(root, "control-plane"), { recursive: true });
+    await writeFile(join(root, "control-plane", "control-plane-state.json"), JSON.stringify({ ...durableControlPlaneState(identity),
+      schema: "paperclip.runner.durable.control-plane-state.warm-transition.v1", warmTransition: { receipt: {} } }));
+    const runner = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
+    const exited = new Promise<void>(resolve => runner.once("exit", () => resolve()));
+    try {
+      const startedAt = new Date((await observedProcessStartedAt(runner.pid!))! + startOffsetMs).toISOString();
+      await expect(migrateRunnerdStateRootForExecution({ db: leaseDb(current), execution: current, allowVerifiedBackup: true,
+        allowLocalRecovery: true, restartRecovery: { kind: "reattach_existing_runner", runId: current.binding.runId,
+          leaseOwner: "controller", controllerGeneration: 2, providerAttempt: 1, restartKind: "hard", recoveryRequestId: null,
+          process: { pid: runner.pid!, processGroupId: runner.pid!, startedAt } },
+      })).rejects.toThrow("native_runner_warm_transition_recovery_unproven");
+      if (outcome === "stops") await exited;
+      else expect(runner.exitCode ?? runner.signalCode).toBeNull();
+    } finally {
+      runner.kill("SIGKILL");
+      await exited;
+    }
   });
 
   it.each([

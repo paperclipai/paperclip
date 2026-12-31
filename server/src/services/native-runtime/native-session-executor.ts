@@ -209,6 +209,7 @@ import type { ManagedAiCredentialWritebackBinding } from "../managed-ai-credenti
 import { prepareNativeCredentialWriteback } from "./native-credential-writeback.js";
 import { createNativeCredentialStore } from "./native-credential-store.js";
 import { completeManagedNativeCredentialTurn, removeLaunchCredentialsOnClose } from "./managed-native-credentials.js";
+import { trackNativeRunAttachments } from "./native-run-attachments.js";
 import { createLocalNativeQuestionBridge } from "./local-native-question-bridge.js";
 import { createArtifactInstaller, createPluginArtifactInstaller } from "./artifact-transfer.js";
 import { imageGenerationBindingForRun } from "./generate-image-tool.js";
@@ -7123,6 +7124,27 @@ function readWarmTransitionSnapshot(root: string) {
   }
 }
 
+/**
+ * A run gets no turn before its warm transition completes. When the transition
+ * cannot be adopted, its surviving local runner only waits for a server that
+ * will not come, and the fresh run would wait for it to exit.
+ */
+async function stopRunnerOfRefusedWarmTransition(input: {
+  execution: NativeExecutionInput;
+  restartRecovery?: NativeRestartRecoveryClaim;
+  runnerExecutionTarget?: AdapterExecutionTarget | null;
+  onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
+}): Promise<void> {
+  const claim = input.restartRecovery;
+  if (claim?.kind !== "reattach_existing_runner" || claim.runId !== input.execution.binding.runId
+    || input.runnerExecutionTarget?.kind === "remote"
+    || (await proveRecoveryProcess(claim.process)).verdict !== "alive") return;
+  const { pid, processGroupId } = claim.process;
+  const stopped = await terminateLocalService({ pid, processGroupId: processGroupId === pid ? pid : null })
+    .then(() => true, () => false);
+  await input.onLog?.("stderr", `[paperclip-runner] ${stopped ? "Stopped" : "Could not stop"} the runner ${pid}: the server stopped before the runner had moved to this run.\n`);
+}
+
 /** Forward receipts select a protocol boundary, never a process owner. */
 async function verifyWarmTransitionRestart(input: {
   db: Db;
@@ -8779,8 +8801,12 @@ async function migrateRunnerdStateRoot(input: {
       // A copied receipt is not restart/process authority. Keep both valid
       // unsupported and invalid forward evidence out of destructive legacy
       // migration until the exact transition admission path proves its owner.
-      const verified = await verifyWarmTransitionRestart(input);
-      return verified;
+      try {
+        return await verifyWarmTransitionRestart(input);
+      } catch (error) {
+        await stopRunnerOfRefusedWarmTransition(input);
+        throw error;
+      }
     }
     await assertCleanupActivationCommitted(input.db, scoped, input.execution);
     if (input.restartRecovery?.kind === "resume_dead_runner" && input.restartRecovery.runId === input.execution.binding.runId
@@ -10190,6 +10216,16 @@ function durableIdentityMatchesSession(
     typeof identity.environmentLeaseId === "string" &&
     identity.environmentLeaseId.length > 0,
   );
+}
+
+/** A warm attachment gives a run opaque turn and item IDs, so a run's own saved
+ * authority wins over the IDs that a cold start derives from the run ID. */
+function sameRunDurableItem(identity: Record<string, unknown> | null, execution: NativeExecutionInput) {
+  const { runId } = execution.binding;
+  return durableIdentityMatchesExecution(identity, execution) &&
+    typeof identity?.turnId === "string" && identity.turnId && typeof identity.itemId === "string" && identity.itemId
+    ? { turnId: identity.turnId, itemId: identity.itemId }
+    : { turnId: `turn-${runId}`, itemId: `item-${runId}` };
 }
 
 /**
@@ -27629,8 +27665,7 @@ async function createRunnerdBackendWithinSessionClaim(
           normalizedSessionId:
             input.execution.session.normalizedSessionId ??
             `session-${input.execution.binding.runId}`,
-          turnId: `turn-${input.execution.binding.runId}`,
-          itemId: `item-${input.execution.binding.runId}`,
+          ...sameRunDurableItem(durableIdentity, input.execution),
         },
         warmTransitionRegistrationMode: stagedRecovery && remoteTarget?.transport === "sandbox" &&
           remoteTarget.effectiveCapabilities?.runnerWebSocketIngress === true
@@ -27760,6 +27795,8 @@ async function createRunnerdBackendWithinSessionClaim(
   const boundManagedSessions = new WeakSet<NativeSession>();
   const wrapManagedSession = (session: NativeSession): NativeSession => {
     credentialUpdates?.bindSession(session);
+    trackNativeRunAttachments(session, { needsServerListener: target.kind === "local",
+      refused: () => new NativeControllerDetachedForRestartError() });
     if (cursorCloudRuntime && !boundManagedSessions.has(session)) {
       boundManagedSessions.add(session);
       const close = session.close.bind(session);
