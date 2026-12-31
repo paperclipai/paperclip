@@ -104,6 +104,14 @@ export type MuseConnectionState = {
     | "worker_stop_pending" | "effects_unresolved";
 };
 
+export function MuseSetupScope() {
+  return <span className="block space-y-2">
+    <span className="block">After setup, Muse can accept tasks assigned to this agent in this company without asking again. Muse tool permissions and Paperclip approvals still apply.</span>
+    <span className="block">Review any site access request in Muse. <strong className="font-medium text-foreground">Always allow</strong> may cover a parent domain and all its subdomains.</span>
+    <span className="block">Paste the prompt into Muse and choose Connect Paperclip if asked. Muse stores the credential in its secure vault.</span>
+  </span>;
+}
+
 /** Receiver contact is separate from an authenticated, independent worker reply. */
 export function MuseConnectionChecks({ state }: { state: MuseConnectionState }) {
   const milestones = [
@@ -120,7 +128,7 @@ export function MuseConnectionChecks({ state }: { state: MuseConnectionState }) 
     : state.problem === "disabled" ? "Muse is disabled. These are the last observed connection checks; new work cannot start."
     : state.problem === "prompt_unavailable" ? "If you started setup in another tab, continue there. Creating a new prompt invalidates the previous one."
     : state.problem === "agent_unavailable" ? "Connection checks passed. Resolve this agent’s setup or approval blocker before assigning tasks."
-    : state.problem === "no_recent_response" ? "No recent response. Open Muse to check the current conversation and hostname permission, then test again. Silence does not identify a permission problem."
+    : state.problem === "no_recent_response" ? "No recent response. Open Muse to check the current conversation and site permissions, then test again. Silence does not identify a permission problem."
     : state.testing ? "Waiting for Muse to reply to the current background test."
     : state.receiverContactStale ? null
     : checksPassed && state.ready ? "Muse is connected. Check each task to see whether Muse has accepted it."
@@ -221,7 +229,7 @@ export function ExternalAgentInviteContent({
               : museConnection?.problem === "prompt_unavailable" ? `Setup for ${museAgentName ?? "your Muse"} in ${companyName} is already in progress.`
               : museConnection?.paired ? `Check the connection between Muse and ${companyName}.`
               : !prompt ? "We’re checking whether this instance can prepare Muse setup."
-              : "Paste the setup prompt into your current Muse conversation. Complete Connect Paperclip if Muse asks, then approve this Paperclip hostname. Muse keeps the connection credential in its secure vault. The hostname permission applies to future requests."
+              : <MuseSetupScope />
               : expired ? "Your Dot is still paired. It cannot start new work until it renews its event subscription."
               : ready ? `Your Dot can now receive assignments from ${companyName}. Dot may ask for approval in ChatGPT before reading a task or document.`
               : connection.problem === "agent_unavailable" ? "Your Dot is connected. This agent must be available in Paperclip before it can receive assignments."
