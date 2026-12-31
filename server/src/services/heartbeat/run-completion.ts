@@ -70,7 +70,7 @@ import { ChatControlRecoveryUnresolvedError } from "./queue.js";
 import { readTransientRecoveryContractFromRun, readHeartbeatRunErrorFamily, isTransientWorkspacePreparationCode } from "./retries.js";
 import { isInteractionOwnedTransientSetupCode } from "../failed-preparation-retry.js";
 import { hasPendingChatCompletionOutboxRetry } from "../chat-completion-delivery.js";
-import { RemoteWorkspacePreparationTimeoutError, REMOTE_WORKSPACE_RESTORE_FAILED_CODE, findRemoteWorkspaceRestoreError, isRemoteWorkspaceGitAuthFailedError, isRemoteWorkspaceGitNetworkFailedError, isRemoteWorkspaceSandboxDiskFullError } from "../remote-workspace-transport.js";
+import { RemoteWorkspacePreparationTimeoutError, REMOTE_WORKSPACE_RESTORE_FAILED_CODE, findRemoteWorkspaceRestoreError, isRemoteWorkspaceGitAuthFailedError, isRemoteWorkspaceGitNetworkFailedError, isRemoteWorkspaceSandboxDiskFullError, readRemoteWorkspaceGitAuthRepoUrl } from "../remote-workspace-transport.js";
 import { isPluginWorkspaceLifecycleChangedError, PLUGIN_WORKSPACE_LIFECYCLE_CHANGED_CODE } from "../plugin-workspace-lifecycle-error.js";
 import { isRemoteWorkspaceAuthorityChangedError, REMOTE_WORKSPACE_AUTHORITY_CHANGED_CODE } from "../remote-workspace-authority-error.js";
 import { escalateRemoteWorkspaceRestoreFailure } from "../remote-workspace-restore-recovery.js";
@@ -2646,6 +2646,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           )
         : null);
     const connectionFailure = findGitConnectionFailure(outerErr);
+    const connectionFailureRepoUrl = connectionFailure
+      ? readRemoteWorkspaceGitAuthRepoUrl(outerErr)
+      : null;
     const setupFailureResultJson = {
       ...setupFailureDetails,
       ...(isAiProviderBudgetExhaustedError(outerErr)
@@ -2663,6 +2666,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ...(effectiveProviderFailure ? { providerFailure: { ...effectiveProviderFailure,
         message: redactCurrentUserText(identityRedactor.redact(effectiveProviderFailure.message), currentUserRedactionOptions) } } : {}),
       ...(connectionFailure ? { connectionFailure } : {}),
+      ...(connectionFailureRepoUrl ? { repoUrl: connectionFailureRepoUrl } : {}),
       ...(pluginTaskError ? { pluginTaskError } : {}),
       ...(resolvedEnvironmentProviderUnavailable?.environmentId ? { environmentProvider: {
         environmentId: resolvedEnvironmentProviderUnavailable.environmentId,

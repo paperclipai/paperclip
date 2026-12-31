@@ -42,6 +42,7 @@ import { STORAGE_CREDENTIALS_REJECTED_HELD_MESSAGE, STORAGE_UNAVAILABLE_CODE, ST
 import { withS3FailureDiagnostics } from "../../storage/s3-failure.js";
 import { WORKSPACE_RUNTIME_UPDATING_RETRY, WorkspaceProviderFailureError, workspaceProviderCallFailure } from "../workspace-provider-failure.js";
 import { GitConnectionFailureError } from "../git-connection-failure.js";
+import { isGitHubWorkspaceCloneAuthFailure } from "../git-auth-connection-detection.js";
 import { SecretProviderClientError } from "../../secrets/types.js";
 import { agentRunFailureCause } from "../agent-task-run-telemetry.js";
 import { logger } from "../../middleware/logger.js";
@@ -427,6 +428,7 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     const f = await fixture();
     const err = wrap(new RemoteWorkspaceOperationError(
       "remote_workspace_operation_failed: operation=prepare exit=1; remote_workspace_prepare_failed: stage=clone git=auth_failed exit=128 program=git",
+      { repoUrl: "https://user:secret@github.com/acme/private-repo.git?ref=main#frag" },
     ));
     await f.completion.failRunSetup(f.setup(err));
     const failed = await read(f.run.id);
@@ -440,8 +442,13 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
           operation: "clone",
           reason: "authentication_failed",
         },
+        repoUrl: "https://github.com/acme/private-repo.git",
       }),
     });
+    expect(isGitHubWorkspaceCloneAuthFailure({
+      resultJson: failed!.resultJson as Record<string, unknown>,
+      contextSnapshot: failed!.contextSnapshot as Record<string, unknown>,
+    })).toBe(true);
     expect(continuesAutomatically(failed!)).toBe(false);
     expect(agentRunFailureCause({ errorCode: failed!.errorCode, providerFailureCategory: null })).toBe("missing_access");
     expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
@@ -479,11 +486,17 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     const f = await fixture();
     const err = new RemoteWorkspaceOperationError(
       "remote_workspace_operation_failed: operation=prepare exit=1; remote_workspace_prepare_failed: stage=clone disk=full git=auth_failed exit=128 program=git",
+      { repoUrl: "https://github.com/acme/private-repo.git" },
     );
     await f.completion.failRunSetup(f.setup(err));
     const failed = await read(f.run.id);
     expect(failed).toMatchObject({ status: "failed", errorCode: "sandbox_disk_full" });
     expect((failed?.resultJson as Record<string, unknown> | null)?.connectionFailure).toBeUndefined();
+    expect((failed?.resultJson as Record<string, unknown> | null)?.repoUrl).toBeUndefined();
+    expect(isGitHubWorkspaceCloneAuthFailure({
+      resultJson: failed!.resultJson as Record<string, unknown>,
+      contextSnapshot: failed!.contextSnapshot as Record<string, unknown>,
+    })).toBe(false);
     expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
   });
 
