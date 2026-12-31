@@ -383,18 +383,24 @@ describe("usePinnedNavigation", () => {
     }
   });
 
-  it("ignores and prunes deleted or terminated agent pins when counting and saving against the 9-agent limit", async () => {
+  it("refetches authoritative server pins when a pinned agent is absent from activeAgentIds without destructively pruning on the client", async () => {
     const activeEight = Array.from({ length: 8 }, (_, i) => `agent-chat:${COMPANY}:agent-${i}`);
     const deletedPin = `agent-chat:${COMPANY}:deleted-agent`;
     const replacementPin = `agent-chat:${COMPANY}:agent-replacement`;
-    let serverPins = [...activeEight, deletedPin, "/apps"];
+    // Seed a cached pin list containing a deleted agent (as if it was deleted after initial load).
+    client.setQueryData(queryKeys.sidebarPreferences.pinnedNavigation(COMPANY, USER), {
+      pins: [...activeEight, deletedPin, "/apps"],
+      updatedAt: new Date(1_000),
+    });
+    // The server authoritatively returns only active agents on refetch.
+    let serverPins = [...activeEight, "/apps"];
     api.getPinnedNavigation.mockImplementation(async () => ({
       pins: serverPins,
-      updatedAt: new Date(1_000),
+      updatedAt: new Date(2_000),
     }));
     api.updatePinnedNavigation.mockImplementation(async (_companyId, body) => {
       serverPins = body.pins;
-      return { pins: body.pins, updatedAt: new Date(2_000) };
+      return { pins: body.pins, updatedAt: new Date(3_000) };
     });
 
     const activeAgentIds = new Set([
@@ -406,24 +412,53 @@ describe("usePinnedNavigation", () => {
       await view.render();
       await flush();
 
+      // The hook reconciled via server refetch instead of mutating from the client roster.
+      expect(api.getPinnedNavigation).toHaveBeenCalledTimes(1);
+      expect(api.updatePinnedNavigation).not.toHaveBeenCalled();
       expect(view.ref.current!.pinnedAgentCount).toBe(8);
       expect(view.ref.current!.canPinAgent).toBe(true);
 
-      // Non-agent pins and reorders do not destructively drop pins missing from a stale client roster.
-      await act(async () => view.ref.current!.toggle("/skills"));
-      await flush();
-      expect(api.updatePinnedNavigation).toHaveBeenLastCalledWith(COMPANY, {
-        pins: [...activeEight, deletedPin, "/apps", "/skills"],
-      });
-
-      // Adding a replacement agent at the 9-agent cap frees the stale slot and saves 9 active agents.
+      // Pinning a replacement agent now succeeds cleanly with 9 active agents.
       await act(async () => view.ref.current!.toggle(replacementPin));
       await flush();
       expect(api.updatePinnedNavigation).toHaveBeenLastCalledWith(COMPANY, {
-        pins: [...activeEight, "/apps", "/skills", replacementPin],
+        pins: [...activeEight, "/apps", replacementPin],
       });
       expect(view.ref.current!.pinnedAgentCount).toBe(9);
       expect(view.ref.current!.canPinAgent).toBe(false);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("never drops a valid agent pin missing from a stale client roster when toggling at the 9-agent limit", async () => {
+    const nineAgents = Array.from({ length: 9 }, (_, i) => `agent-chat:${COMPANY}:agent-${i}`);
+    const tenthAgent = `agent-chat:${COMPANY}:agent-9`;
+    // Server still has all 9 agents (agent-8 was newly created on another device).
+    api.getPinnedNavigation.mockResolvedValue({
+      pins: nineAgents,
+      updatedAt: new Date(1_000),
+    });
+    api.updatePinnedNavigation.mockImplementation(async (_companyId, body) => ({
+      pins: body.pins,
+      updatedAt: new Date(2_000),
+    }));
+
+    // Client roster is stale and does not include agent-8 yet.
+    const staleActiveAgentIds = new Set(Array.from({ length: 8 }, (_, i) => `agent-${i}`));
+    const view = mount(client, { activeAgentIds: staleActiveAgentIds });
+    try {
+      await view.render();
+      await flush();
+
+      expect(view.ref.current!.pinnedAgentCount).toBe(9);
+      expect(view.ref.current!.canPinAgent).toBe(false);
+
+      // Attempting to pin a 10th agent does not overwrite or remove agent-8.
+      await act(async () => view.ref.current!.toggle(tenthAgent));
+      await flush();
+      expect(api.updatePinnedNavigation).not.toHaveBeenCalled();
+      expect(view.ref.current!.pins).toEqual(nineAgents);
     } finally {
       await view.unmount();
     }

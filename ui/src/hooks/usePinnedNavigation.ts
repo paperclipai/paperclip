@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import {
   SIDEBAR_PINNED_AGENTS_MAX,
@@ -6,7 +6,7 @@ import {
   countAgentChatPins,
   isAgentChatPinKey,
   isSidebarPinKeyForCompany,
-  pruneStaleAgentChatPins,
+  parseAgentChatPinKey,
   type SidebarPinnedNavigationPreference,
 } from "@paperclipai/shared";
 import { sidebarPreferencesApi } from "@/api/sidebarPreferences";
@@ -138,7 +138,7 @@ function pinsOf(preference: SidebarPinnedNavigationPreference | undefined): read
 }
 
 export interface UsePinnedNavigationOptions {
-  /** Active (non-terminated) agent IDs for this company; when provided, stale agent pins are pruned from counts and saves. */
+  /** Active (non-terminated) agent IDs for this company; when a pinned agent is absent, triggers an authoritative server refetch rather than destructively pruning on the client. */
   activeAgentIds?: ReadonlySet<string> | null;
 }
 
@@ -186,11 +186,31 @@ export function usePinnedNavigation(
   const pins = enabled ? pinsOf(query.data) : NO_PINS;
   const keys = useMemo(() => new Set(pins), [pins]);
   const canPin = enabled && query.data !== undefined;
-  const pinnedAgentCount = useMemo(
-    () => countAgentChatPins(activeAgentIds ? pruneStaleAgentChatPins(pins, activeAgentIds) : pins),
-    [pins, activeAgentIds],
-  );
+  const pinnedAgentCount = useMemo(() => countAgentChatPins(pins), [pins]);
   const canPinAgent = canPin && pinnedAgentCount < SIDEBAR_PINNED_AGENTS_MAX;
+
+  // If a pinned agent is no longer in the active roster (e.g. deleted or terminated),
+  // ask the server for the authoritative pruned pin list instead of destructively
+  // dropping keys from a potentially stale client cache.
+  const lastReconciledSignatureRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!enabled || !activeAgentIds || query.data === undefined || query.isFetching) return;
+    const missingAgentKeys: string[] = [];
+    for (const pin of pins) {
+      const parsed = parseAgentChatPinKey(pin);
+      if (parsed && !activeAgentIds.has(parsed.agentId)) {
+        missingAgentKeys.push(pin);
+      }
+    }
+    if (missingAgentKeys.length === 0) {
+      lastReconciledSignatureRef.current = null;
+      return;
+    }
+    const signature = `${scopeId}:${missingAgentKeys.join(",")}`;
+    if (lastReconciledSignatureRef.current === signature) return;
+    lastReconciledSignatureRef.current = signature;
+    void queryClient.invalidateQueries({ queryKey });
+  }, [activeAgentIds, enabled, pins, query.data, query.isFetching, queryClient, queryKey, scopeId]);
 
   const save = useCallback((next: string[]) => {
     // A read already in flight would replace this change with the old list.
@@ -217,14 +237,10 @@ export function usePinnedNavigation(
       return;
     }
     if (isAgentChatPinKey(to) && countAgentChatPins(list) >= SIDEBAR_PINNED_AGENTS_MAX) {
-      if (!activeAgentIds) return;
-      const pruned = pruneStaleAgentChatPins(list, activeAgentIds);
-      if (countAgentChatPins(pruned) >= SIDEBAR_PINNED_AGENTS_MAX) return;
-      save([...pruned, to]);
       return;
     }
     save([...list, to]);
-  }, [activeAgentIds, current, enabled, save]);
+  }, [current, enabled, save]);
 
   const reorder = useCallback((visibleOrder: string[]) => {
     if (!enabled) return;
