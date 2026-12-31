@@ -66,7 +66,7 @@ async function startRemoteRun(home: string, script: string) {
   const pidFile = remoteScript.match(/paperclip_pgid_file=("[^"]+")/)?.[1];
   expect(pidFile).toMatch(/paperclip-run-[0-9a-f-]+\.pgid"$/);
   expect(remoteScript).toContain("setsid");
-  const env = { ...process.env, HOME: home, TMPDIR: home };
+  const env = { ...process.env, HOME: home };
   const child = spawn("sh", ["-c", SSH_STDIN_COMMAND], { env, stdio: ["pipe", "pipe", "inherit"] });
   let out = "";
   child.stdout.on("data", (chunk) => { out += String(chunk); });
@@ -74,7 +74,7 @@ async function startRemoteRun(home: string, script: string) {
   return {
     target,
     pidFile: pidFile!,
-    pidFilePath: pidFile!.slice(1, -1).replace("${TMPDIR:-/tmp}", home),
+    pidFilePath: pidFile!.slice(1, -1),
     env,
     child,
     exited,
@@ -97,7 +97,32 @@ describe.skipIf(process.platform === "win32")("SSH remote process-group stop", (
     await vi.waitFor(() => expect(isAlive(bgPid)).toBe(false), { timeout: 5_000 });
     await expect(stat(run.pidFilePath)).rejects.toThrow();
     expect(spawnSync("sh", ["-c", buildSshRemoteStopScript(run.pidFile, "SIGKILL", 0)], { env: run.env }).status).toBe(0);
+    await rm(run.pidFilePath, { force: true });
     await run.target.cleanup();
+  });
+
+  it("stops the remote command when a login profile sets TMPDIR without exporting it", async () => {
+    const home = await tempDir("pc-ssh-stop-");
+    const bin = await tempDir("pc-fake-ssh-");
+    const profileTmp = await tempDir("pc-profile-tmp-");
+    await writeFile(path.join(home, ".profile"), `TMPDIR=${profileTmp}\n`);
+    await writeFile(path.join(bin, "ssh"), FAKE_SSH);
+    await chmod(path.join(bin, "ssh"), 0o755);
+    process.env.PATH = `${bin}:${process.env.PATH ?? ""}`;
+    process.env.HOME = home;
+    delete process.env.TMPDIR;
+    const run = await startRemoteRun(home, "echo \"pid:$$\"; exec sleep 300");
+    run.child.stdin.end(run.target.stdinPrefix);
+    await vi.waitFor(() => expect(run.output()).toContain("pid:"), { timeout: 5_000 });
+    const pid = Number(run.output().match(/pid:(\d+)/)?.[1]);
+    try {
+      await expect(run.target.remoteStop("SIGTERM", 1_000)).resolves.toBe(true);
+      await vi.waitFor(() => expect(isAlive(pid)).toBe(false), { timeout: 5_000 });
+      expect(await run.exited).toBe(143);
+    } finally {
+      if (isAlive(pid)) process.kill(pid, "SIGKILL");
+      await run.target.cleanup();
+    }
   });
 
   it("never starts the remote command when the stop arrives before it registers its group", async () => {
@@ -130,7 +155,6 @@ describe.skipIf(process.platform === "win32")("SSH remote process-group stop", (
 
     process.env.PATH = `${bin}:${process.env.PATH ?? ""}`;
     process.env.HOME = home;
-    process.env.TMPDIR = home;
     const startedAt = Date.now();
     await expect(run.target.remoteStop("SIGTERM", 1_000)).resolves.toBe(true);
     expect(Date.now() - startedAt).toBeGreaterThanOrEqual(900);
@@ -150,7 +174,6 @@ describe.skipIf(process.platform === "win32")("SSH remote process-group stop", (
     expect(await run.exited).toBe(0);
     process.env.PATH = `${bin}:${process.env.PATH ?? ""}`;
     process.env.HOME = home;
-    process.env.TMPDIR = home;
 
     await expect(run.target.remoteStop("SIGTERM", 1_000)).resolves.toBe(true);
     await expect(readFile(run.pidFilePath, "utf8")).resolves.toBe("stopped\n");
@@ -174,7 +197,6 @@ describe.skipIf(process.platform === "win32")("SSH remote process-group stop", (
     expect(await run.exited).toBe(0);
     process.env.PATH = `${bin}:${process.env.PATH ?? ""}`;
     process.env.HOME = home;
-    process.env.TMPDIR = home;
 
     const stop = run.target.remoteStop("SIGTERM", 1_000);
     await run.target.cleanup();

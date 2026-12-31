@@ -1769,7 +1769,9 @@ export async function buildSshSpawnTarget(input: {
     .filter((entry): entry is [string, string] => typeof entry[1] === "string")
     .map(([key, value]) => `${key}=${shellQuote(value)}`);
   const remoteCommandParts = [shellQuote(input.command), ...input.args.map((arg) => shellQuote(arg))].join(" ");
-  const pidFile = `"\${TMPDIR:-/tmp}/paperclip-run-${randomUUID()}.pgid"`;
+  // A fixed directory: launch, stop and cleanup run in separate remote shells,
+  // which can disagree on TMPDIR when a login profile sets it without exporting it.
+  const pidFile = `"/tmp/paperclip-run-${randomUUID()}.pgid"`;
   const stops: Promise<boolean>[] = [];
   let stopRan = false;
   let closed = false;
