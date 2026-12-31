@@ -586,21 +586,31 @@ describeAttentionEmbeddedPostgres("attention exhausted runs: zero-TOAST bound lo
         compact: true,
       }),
     );
+    // The two open-issue runs share one (issue key, agent) pair — A through
+    // issueId, B through nativeIssueId — so the collapse keeps only the newer
+    // card (B). The unkeyed company run sorts last under the null issue key.
     expect(activeRows.map((row) => row.id)).toEqual([
-      unkeyedExhaustedId,
       openExhaustedIdB,
-      openExhaustedIdA,
+      unkeyedExhaustedId,
     ]);
+    expect(activeRows[0]?.failedAttemptCount).toBe(2);
 
     const fullHistoryRows = await listAttentionExhaustedRuns(db, companyId, {
       excludeClosedIssues: false,
       compact: false,
     });
-    expect(fullHistoryRows).toHaveLength(243);
+    // The 240 closed-issue runs collapse to their newest run; ordering follows
+    // the issue-key text sort with the null key last.
+    const latestClosedRunId = closedExhaustedIds[closedExhaustedIds.length - 1];
+    const keyedIds = closedIssueId < openIssueId
+      ? [latestClosedRunId, openExhaustedIdB]
+      : [openExhaustedIdB, latestClosedRunId];
+    expect(fullHistoryRows.map((row) => row.id)).toEqual([...keyedIds, unkeyedExhaustedId]);
     expect(fullHistoryRows.some((row) => row.id === terminatedExhaustedId)).toBe(false);
-    expect(fullHistoryRows[0]?.id).toBe(unkeyedExhaustedId);
-    expect(fullHistoryRows[0]?.error).toBe("company run failure");
-    expect(fullHistoryRows[0]?.exhaustionMessage).toBe("Bounded retry exhausted after 4 scheduled attempts");
+    const unkeyedRow = fullHistoryRows.find((row) => row.id === unkeyedExhaustedId);
+    expect(unkeyedRow?.error).toBe("company run failure");
+    expect(unkeyedRow?.exhaustionMessage).toBe("Bounded retry exhausted after 4 scheduled attempts");
+    expect(fullHistoryRows.find((row) => row.id === latestClosedRunId)?.failedAttemptCount).toBe(240);
 
     const collectNodes = (node: Record<string, unknown>): Array<Record<string, unknown>> => {
       const children = Array.isArray(node.Plans) ? (node.Plans as Array<Record<string, unknown>>) : [];
@@ -617,9 +627,22 @@ describeAttentionEmbeddedPostgres("attention exhausted runs: zero-TOAST bound lo
     });
     const autoNodes = collectNodes(autoTree);
     const autoBuffers = Number(autoTree["Shared Hit Blocks"] ?? 0) + Number(autoTree["Shared Read Blocks"] ?? 0);
-    expect(autoNodes.filter((n) => n["Node Type"] === "Seq Scan" && n["Relation Name"] === "heartbeat_runs")).toEqual([]);
+    // candidate_runs reads the company's failed/timed-out runs exactly once
+    // (seq or bitmap scan for the status filter); the lateral fetch must probe
+    // heartbeat_runs_pkey once per collapsed card — never rescan history per
+    // card or walk the attention-history index.
+    const autoSeqScansOnRuns = autoNodes.filter(
+      (n) => n["Node Type"] === "Seq Scan" && n["Relation Name"] === "heartbeat_runs",
+    );
+    expect(autoSeqScansOnRuns.every((n) => Number(n["Actual Loops"] ?? 0) === 1)).toBe(true);
     expect(autoNodes.filter((n) => n["Index Name"] === "heartbeat_runs_attention_history_idx")).toEqual([]);
-    expect(autoNodes.some((n) => n["Index Name"] === "heartbeat_runs_pkey")).toBe(true);
+    const autoPkeyScans = autoNodes.filter((n) => n["Index Name"] === "heartbeat_runs_pkey");
+    const autoRunRowsTouched = autoPkeyScans.reduce(
+      (sum, n) => sum + Number(n["Actual Rows"] ?? 0) * Number(n["Actual Loops"] ?? 1),
+      0,
+    );
+    expect(autoPkeyScans.length).toBeGreaterThanOrEqual(1);
+    expect(autoRunRowsTouched).toBeLessThanOrEqual(8);
 
     const genericTree = await explainGenericPlanTree(db, activeQueries[0]!);
     const genericNodes = collectNodes(genericTree);
@@ -638,10 +661,10 @@ describeAttentionEmbeddedPostgres("attention exhausted runs: zero-TOAST bound lo
       0,
     );
 
-    expect(genericSeqScansOnRuns).toEqual([]);
+    expect(genericSeqScansOnRuns.every((n) => Number(n["Actual Loops"] ?? 0) === 1)).toBe(true);
     expect(genericHistoryIdxScans).toEqual([]);
-    expect(genericPkeyScans.length).toBeGreaterThanOrEqual(2);
-    expect(totalGenericRunRowsTouched).toBeLessThanOrEqual(250);
+    expect(genericPkeyScans.length).toBeGreaterThanOrEqual(1);
+    expect(totalGenericRunRowsTouched).toBeLessThanOrEqual(8);
     expect(autoBuffers).toBeLessThan(1_500);
     expect(genericBuffers).toBeLessThan(1_500);
   });
