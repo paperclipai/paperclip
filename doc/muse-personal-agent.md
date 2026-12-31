@@ -70,7 +70,9 @@ A successful background check confirms setup. If Muse’s background detector mi
 
 For an agent assigned directly to Muse, Paperclip keeps new tasks and chats queued once the last saved check is more than 90 seconds old. This allows one minute of silence and 30 seconds for reporting. The queue keeps the original run and wake request without starting a Runner or spending its acceptance window.
 
-If checks stop while a task or chat is queued or waiting for Muse to accept it, the next run status refresh shows **No recent Muse detector check**. A fresh check clears that warning on refresh. It cannot confirm that Muse picked up the assignment. A review hold still takes priority.
+If checks stop while a task or chat is queued or the offer is still open, the next run status refresh shows **No recent Muse detector check**. A fresh check clears that warning on refresh. It cannot confirm that Muse picked up the assignment. A review hold still takes priority.
+
+If the acceptance deadline or assignment expiry passes before Muse claims the offer, the next refresh shows **Waiting for Runner to confirm Muse offer expiry**. A new detector check cannot reopen the offer. Wait for Runner to record the outcome or use **Stop**. Check the original run before sending another request.
 
 For that warning or **Waiting for Muse connection**, choose **View Muse connection** to check the last contact on the agent’s Runtime page. If the grant is active but checks have stopped, open Muse and check the registered hook’s last execution and any errors. Leave the original message in place. Sending it again creates another request. Use **Stop** if you no longer want the work to start.
 
