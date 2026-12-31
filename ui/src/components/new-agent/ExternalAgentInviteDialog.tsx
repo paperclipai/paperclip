@@ -51,11 +51,17 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
   const { selectedCompany } = useCompany();
   const [preset, setPreset] = useState<ExternalAgentPreset | null>(initialPreset);
   const identity = useAccountIdentity();
-  const dotScope = JSON.stringify([companyId, identity.current ? identity.userId : null]);
-  const dotStorageKey = identity.current && identity.userId ? `paperclip:dot-invitation:${dotScope}` : null;
+  const [lastConfirmedDotUser, setLastConfirmedDotUser] = useState(identity.current ? identity.userId : null);
+  const dotUserId = identity.current ? identity.userId : lastConfirmedDotUser;
+  if (identity.current && lastConfirmedDotUser !== dotUserId) setLastConfirmedDotUser(dotUserId);
+  const dotIdentityReady = identity.current && !!dotUserId;
+  const dotScope = JSON.stringify([companyId, dotUserId]);
+  const dotStorageKey = dotUserId ? `paperclip:dot-invitation:${dotScope}` : null;
   const currentDotScope = useRef(dotScope);
+  const currentDotIdentityReady = useRef(dotIdentityReady);
   const dotAttempt = useRef(0);
   currentDotScope.current = dotScope;
+  currentDotIdentityReady.current = dotIdentityReady;
   const [dotInvitation, setDotInvitation] = useState<{ scope: string; receipt: DotInvitationReceipt; restored: boolean } | null>(null);
   const invitation = dotInvitation?.scope === dotScope ? dotInvitation.receipt : null;
   const [pairing, setPairing] = useState<DotPairing | null>(null);
@@ -109,7 +115,7 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
   const generate = useMutation({
     mutationFn: async (kind: ExternalAgentPreset) => {
       if (kind === "dot") {
-        if (!dotStorageKey) return;
+        if (!dotIdentityReady || !dotStorageKey) return;
         const attempt = dotAttempt.current;
         const isCurrentDotAttempt = () => currentDotScope.current === dotScope && dotAttempt.current === attempt;
         const storedAgentId = readDotInvitationAgent(dotStorageKey);
@@ -129,6 +135,7 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
             return;
           }
         }
+        if (!currentDotIdentityReady.current) { setPreset(null); return; }
         const receipt = await dotInvitationsApi.create(companyId);
         if (!isCurrentDotAttempt()) return;
         storeDotInvitationAgent(dotStorageKey, receipt.agent.id);
@@ -178,7 +185,7 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
   const pendingBinding = binding?.status === "pairing" ? binding : null;
   const hasCurrentPrompt = !!pairing && pairing.bindingId === pendingBinding?.id
     && Date.parse(pendingBinding.pairingExpiresAt ?? "") === Date.parse(pairing.expiresAt);
-  const canPreparePairing = preset === "dot" && state.data?.enabled && !!state.data.resourceUrl
+  const canPreparePairing = preset === "dot" && dotIdentityReady && state.data?.enabled && !!state.data.resourceUrl
     && state.data.canConfigureConnection
     && (binding === null || !!pendingBinding);
   const pairError = canPreparePairing && pair.variables === binding?.id ? pair.error : null;
@@ -236,17 +243,18 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
   const busy = generate.isPending || pair.isPending || refreshApproval.isPending || test.isPending || preparePairing
     || (preset === "dot" && !!invitation && (state.isPending || (!state.isFetchedAfterMount && state.isFetching)));
   const validateDotPrompt = async () => {
-    if (!pairing || !hasCurrentPrompt) return false;
+    if (!dotIdentityReady || !pairing || !hasCurrentPrompt) return false;
     const attempt = dotAttempt.current;
     const expiresAt = Date.parse(pairing.expiresAt);
     const { data, isSuccess } = await state.refetch({ cancelRefetch: true });
-    return currentDotScope.current === dotScope && dotAttempt.current === attempt && isSuccess && data?.enabled === true
+    return currentDotIdentityReady.current && currentDotScope.current === dotScope && dotAttempt.current === attempt && isSuccess && data?.enabled === true
       && data.canConfigureConnection && data.resourceUrl === state.data?.resourceUrl
       && data.binding?.status === "pairing" && data.binding.id === pairing.bindingId
       && Date.parse(data.binding.pairingExpiresAt ?? "") === expiresAt && expiresAt > Date.now();
   };
   const retry = () => {
     if (preset === "muse" || preset === "claude_duet") { void experimental.refetch(); return; }
+    if (preset === "dot" && !dotIdentityReady) { void cache.invalidateQueries({ queryKey: queryKeys.auth.session }); return; }
     if (pendingApproval && !invitation?.approvalId) { refreshApproval.mutate(); return; }
     if (unavailable || connectionUnavailable) { void state.refetch(); return; }
     if (state.error) { void state.refetch(); return; }
@@ -287,6 +295,7 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
           : preset === "muse" ? experimental.isPending ? undefined : museDisabledReason : (error ? describeError(error).body : undefined) ?? (unavailable ? state.data?.agentLifecycleState === "terminated" ? "This agent was terminated. Invite another agent to connect Dot." : "Resume this agent before connecting Dot." : undefined)}
         approvalHref={pendingApproval && invitation?.approvalId ? `/approvals/${invitation.approvalId}` : undefined}
         dotApprovalPending={preset === "dot" && pendingApproval && !invitation?.approvalId}
+        dotAccountPending={preset === "dot" && !dotIdentityReady}
         onSelect={kind => { if (kind === "dot" && dotDisabledReason) return; setPreset(kind); if (kind !== "muse" && kind !== "grok_bot" && kind !== "claude_duet" && (kind === "dot" ? !invitation : !genericPrompt)) generate.mutate(kind); }}
         onBack={backFromInvite} onClose={preset ? () => {
           if (preset === "dot" && connection.phase === "ready" && !connection.problem) storeDotInvitationAgent(dotStorageKey, null);

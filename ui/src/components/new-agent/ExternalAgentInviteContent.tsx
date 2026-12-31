@@ -167,7 +167,7 @@ export function MuseConnectionChecks({ state }: { state: MuseConnectionState }) 
 /** Shared presentation for the invitation flow. The caller owns invitations and watching. */
 export function ExternalAgentInviteContent({
   preset, prompt, companyName, museAgentName, museAgentId, connection, onSelect, onBack, onClose, onCopied, validateDotPrompt, onRetry, onNewPrompt,
-  dotDisabledReason, dotResourceUrl, dotApprovalPending, grokDisabledReason, busy = false, error, approvalHref, museEnabled = false, duetEnabled = false, museConnection, museDraft, onMuseDraftChange, onMuseContinue,
+  dotDisabledReason, dotResourceUrl, dotApprovalPending, dotAccountPending, grokDisabledReason, busy = false, error, approvalHref, museEnabled = false, duetEnabled = false, museConnection, museDraft, onMuseDraftChange, onMuseContinue,
 }: {
   museEnabled?: boolean;
   duetEnabled?: boolean;
@@ -193,6 +193,7 @@ export function ExternalAgentInviteContent({
   onCopied?: () => void;
   validateDotPrompt?: () => Promise<boolean>;
   dotApprovalPending?: boolean;
+  dotAccountPending?: boolean;
   onRetry: () => void;
   onNewPrompt: () => void;
 }) {
@@ -297,7 +298,7 @@ export function ExternalAgentInviteContent({
       {provider && (approvalHref ? <Button asChild><Link to={approvalHref} onClick={onClose}>Review approval</Link></Button>
         : dotApprovalPending ? <Button disabled={busy} onClick={onRetry}>Refresh approval</Button>
         : museDetails ? <Button type="submit" form={detailsId} disabled={busy || !museDraft.name.trim()}>{busy ? "Preparing…" : "Continue"}</Button>
-        : ready ? <Button onClick={onClose}>Done</Button>
+        : ready ? <Button disabled={dotAccountPending} onClick={onClose}>Done</Button>
         : museAwaitingInvitation ? <Button disabled={busy} onClick={onRetry}>{busy ? "Loading setup…" : "Refresh setup"}</Button>
         : museStopPending && museAgentId ? <Button asChild><Link to={agentDetailHref(museAgentId, "runtime")} onClick={onClose}>Review in Runtime settings</Link></Button>
         : muse ? museConnection?.problem === "disconnected" || museConnection?.problem === "connection_expired" ? <Button disabled={busy} onClick={onNewPrompt}>Reconnect Muse</Button>
@@ -310,7 +311,7 @@ export function ExternalAgentInviteContent({
           {!connection.problem && <Loader2 className="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />}
           {progressLabel}
         </Button>
-        : dotNeedsPrompt ? <Button disabled={busy} onClick={onNewPrompt}>Create a new prompt</Button>
+        : dotNeedsPrompt ? <Button disabled={busy || dotAccountPending} onClick={onNewPrompt}>Create a new prompt</Button>
         : !prompt || busy ? <Button disabled>{busy ? "Preparing…" : "Waiting for Dot…"}</Button>
         : <AgentSetupPrompt
           key={preset}
@@ -323,6 +324,7 @@ export function ExternalAgentInviteContent({
           className="min-w-0 shrink"
           onCopied={onCopied}
           validatePrompt={dot ? validateDotPrompt : undefined}
+          promptPending={dot && dotAccountPending}
         />)}
     </div>
   </>;

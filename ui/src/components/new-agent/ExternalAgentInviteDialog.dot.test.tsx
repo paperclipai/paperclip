@@ -239,6 +239,35 @@ describe("Dot invitation", () => {
     expect(mocks.pairDot).not.toHaveBeenCalled();
   });
 
+  it("preserves the current Dot prompt when the same account is checked on focus", async () => {
+    const pairing = mockDotPairing();
+    const client = await renderDialog();
+    dotButton()!.click();
+    await vi.waitFor(() => expect(dotCopyPrompt()).not.toBeNull());
+    const rerender = async (current: boolean) => {
+      mocks.accountIdentity.mockReturnValue({ userId: "user-1", current, settled: true, failed: false });
+      flushSync(() => root!.render(
+        <QueryClientProvider client={client}>
+          <ExternalAgentInviteDialog companyId="company-1" onClose={vi.fn()} onBack={vi.fn()} />
+        </QueryClientProvider>,
+      ));
+      await flushReact();
+    };
+
+    await rerender(false);
+    expect(document.body.textContent).toContain("Connect your Dot");
+    expect(dotCopyPrompt()?.getAttribute("aria-disabled")).toBe("true");
+    expect(copyTextToClipboard).not.toHaveBeenCalled();
+
+    await rerender(true);
+    expect(dotCopyPrompt()?.getAttribute("aria-disabled")).toBeNull();
+    dotCopyPrompt()!.click();
+    await vi.waitFor(() => expect(copyTextToClipboard).toHaveBeenCalledOnce());
+    expect(copyTextToClipboard).toHaveBeenCalledWith(expect.stringContaining(pairing.first.pairingCode));
+    expect(mocks.createDotInvite).toHaveBeenCalledOnce();
+    expect(mocks.pairDot).toHaveBeenCalledOnce();
+  });
+
   it.each(["account", "company"] as const)("does not use a late Dot invite after the %s changes", async changed => {
     mocks.accountIdentity.mockReturnValue({ userId: null, current: false, settled: false, failed: false });
     const client = await renderDialog();
