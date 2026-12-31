@@ -1,0 +1,43 @@
+import { useEffect, useState, useSyncExternalStore } from "react";
+import type { Editor } from "@tiptap/core";
+import type { DocumentEditorMode } from "../review/types";
+import {
+  documentLiveSocket,
+  LiveDocumentSession,
+  NOT_LIVE,
+  type DocumentLiveSnapshot,
+  type LiveContentHost,
+  type LiveDocumentBinding,
+} from "./live-document-session";
+
+const subscribeToNothing = () => () => undefined;
+
+export function useLiveDocument({ session, binding, editor, host, mode }: {
+  session: LiveDocumentSession | null;
+  binding: LiveDocumentBinding | undefined;
+  editor: Editor | null;
+  host: LiveContentHost | null;
+  mode: DocumentEditorMode;
+}): DocumentLiveSnapshot {
+  const isSuggesting = mode === "suggesting";
+  useEffect(() => {
+    if (!session || !binding || !editor || !host) return;
+    session.setOwner(binding.attach(session));
+    if (isSuggesting) session.observe(editor);
+    else session.bind(host, mode === "viewing" ? "viewing" : "editing");
+    return () => {
+      session.unbind();
+      binding.attach(null);
+      session.setOwner(null);
+    };
+  }, [binding, editor, host, isSuggesting, session]);
+  useEffect(() => {
+    if (session && mode !== "suggesting") session.setMode(mode);
+  }, [mode, session]);
+  return useSyncExternalStore(session?.subscribe ?? subscribeToNothing, () => session?.getSnapshot() ?? NOT_LIVE);
+}
+
+export function useLiveSession(binding: LiveDocumentBinding | undefined): LiveDocumentSession | null {
+  const [session] = useState(() => binding ? new LiveDocumentSession(documentLiveSocket(binding.companyId, binding.documentId)) : null);
+  return session;
+}

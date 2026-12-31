@@ -1,0 +1,151 @@
+// @vitest-environment jsdom
+import { TextSelection } from "@tiptap/pm/state";
+import { undo } from "@tiptap/pm/history";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { TestClient, TestServer } from "./live-test-harness";
+import { remoteCursors } from "./remote-cursors";
+
+let clients: TestClient[] = [];
+beforeEach(() => void vi.useFakeTimers());
+afterEach(() => {
+  for (const client of clients) client.leave();
+  clients = [];
+  vi.useRealTimers();
+});
+
+function open(server: TestServer, user: string, options?: ConstructorParameters<typeof TestClient>[2]) {
+  const client = new TestClient(server, user, options);
+  clients.push(client);
+  return client;
+}
+
+const run = (ms = 1_000) => vi.advanceTimersByTimeAsync(ms);
+
+describe("live documents", () => {
+  it("bring two writers in one paragraph to the same text", async () => {
+    const server = new TestServer("Hello world");
+    server.delay = () => 30;
+    const [ann, ben] = [open(server, "Ann"), open(server, "Ben")];
+    await run();
+    ann.typeAt(" big", "Hello");
+    ben.typeAt("!", "world");
+    await run();
+    expect(ann.text).toBe("Hello big world!");
+    expect(ben.text).toBe("Hello big world!");
+  });
+
+  it("undo only the person's own change", async () => {
+    const server = new TestServer("One\n\nTwo");
+    const [ann, ben] = [open(server, "Ann"), open(server, "Ben")];
+    await run();
+    ann.typeAt(" a", "One");
+    await run();
+    ben.typeAt(" b", "Two");
+    await run();
+    undo(ann.editor.state, ann.editor.view.dispatch);
+    await run();
+    expect(ben.text).toBe("One\n\nTwo b");
+  });
+
+  it("show the other person's cursor and keep it in place", async () => {
+    const server = new TestServer("One\n\nTwo");
+    const [ann, ben] = [open(server, "Ann"), open(server, "Ben")];
+    await run();
+    ben.editor.view.focus();
+    ben.editor.emit("focus", { editor: ben.editor, event: new FocusEvent("focus"), transaction: ben.editor.state.tr });
+    ben.editor.view.dispatch(ben.editor.state.tr.setSelection(TextSelection.create(ben.editor.state.doc, 7)));
+    await run();
+    expect([...remoteCursors(ann.editor.state).values()]).toMatchObject([{ label: "Ben", head: 7 }]);
+    ann.typeAt("+++", "One");
+    await run();
+    expect([...remoteCursors(ann.editor.state).values()]).toMatchObject([{ head: 10 }]);
+    ben.leave();
+    await run();
+    expect(remoteCursors(ann.editor.state).size).toBe(0);
+  });
+
+  it("keep what was typed while the connection was gone", async () => {
+    const server = new TestServer("One\n\nTwo");
+    const [ann, ben] = [open(server, "Ann"), open(server, "Ben")];
+    await run();
+    ann.isOffline = true;
+    ann.socket!.drop();
+    ann.typeAt(" offline", "One");
+    ben.typeAt(" online", "Two");
+    await run(5_000);
+    ann.isOffline = false;
+    window.dispatchEvent(new Event("online"));
+    await run();
+    expect(ann.text).toBe("One offline\n\nTwo online");
+    expect(ben.text).toBe(ann.text);
+  });
+
+  it("go on after the server restarts, also with unsaved text", async () => {
+    const server = new TestServer("One\n\nTwo");
+    const [ann, ben] = [open(server, "Ann"), open(server, "Ben")];
+    await run();
+    ann.typeAt(" a", "One");
+    await run();
+    server.restart();
+    ben.typeAt(" b", "Two");
+    await run(5_000);
+    expect(ann.text).toBe("One a\n\nTwo b");
+    expect(ben.text).toBe(ann.text);
+    expect(ann.session.isLive && ben.session.isLive).toBe(true);
+  });
+
+  it("merge a revision that an agent saved, once", async () => {
+    const server = new TestServer("One\n\nTwo");
+    const [ann, ben] = [open(server, "Ann"), open(server, "Ben")];
+    await run();
+    ben.typeAt(" typed", "Two");
+    await run();
+    server.saveOutside("One from the agent\n\nTwo");
+    await run();
+    expect(ann.text).toBe("One from the agent\n\nTwo typed");
+    expect(ben.text).toBe(ann.text);
+    expect(ann.base.revisionId).toBe(server.latest.id);
+  });
+
+  it("let one person save for everyone and credit all writers", async () => {
+    const server = new TestServer("One\n\nTwo");
+    const [ann, ben] = [open(server, "Ann"), open(server, "Ben")];
+    await run();
+    ann.typeAt(" a", "One");
+    ben.typeAt(" b", "Two");
+    await run();
+    expect([ann, ben].filter(({ session }) => session.getSnapshot().isSaver)).toEqual([ann]);
+    expect(server.room.contributorsOf(ann.session.confirmed()!.stamp)).toEqual(["Ann", "Ben"]);
+    server.save(ann);
+    await run();
+    expect(ben.base).toEqual({ body: "One a\n\nTwo b", revisionId: server.latest.id });
+    expect(server.room.contributorsOf(ann.session.confirmed()!.stamp)).toEqual([]);
+    ann.leave();
+    await run();
+    expect(ben.session.getSnapshot()).toMatchObject({ isSaver: true, peers: [] });
+  });
+
+  it("add an unsaved draft to the live text", async () => {
+    const server = new TestServer("One\n\nTwo");
+    const ann = open(server, "Ann");
+    await run();
+    ann.typeAt(" a", "One");
+    await run();
+    const ben = open(server, "Ben", { draft: "One\n\nTwo\n\nDraft" });
+    await run();
+    expect(ann.text).toBe("One a\n\nTwo\n\nDraft");
+    expect(ben.text).toBe(ann.text);
+  });
+
+  it("never take steps from someone who can only read", async () => {
+    const server = new TestServer("One");
+    const ann = open(server, "Ann");
+    await run();
+    const ben = open(server, "Ben", { canWrite: false, mode: "viewing" });
+    await run();
+    ben.typeAt(" no", "One");
+    ann.typeAt("!", "One");
+    await run();
+    expect(ann.text).toBe("One!");
+  });
+});

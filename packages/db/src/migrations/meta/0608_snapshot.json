@@ -1,6 +1,6 @@
 {
-  "id": "a558fe3b-1222-42a4-9772-a72e28717ec6",
-  "prevId": "d512b8ef-f290-4f13-8674-46ebfff590d1",
+  "id": "4d12c0fc-6bbf-4d1a-b188-d5541f889877",
+  "prevId": "6f702034-d402-443d-b553-75054e036239",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -32597,7 +32597,7 @@
       "checkConstraints": {
         "document_annotation_comment_reactions_reaction_chk": {
           "name": "document_annotation_comment_reactions_reaction_chk",
-          "value": "\"document_annotation_comment_reactions\".\"reaction\" in ('done', 'check', 'thumbs_up', 'question')"
+          "value": "\"document_annotation_comment_reactions\".\"reaction\" in ('done', 'check', 'thumbs_up', 'question', 'plus', 'heart', 'tada', 'eyes', 'smile', 'rocket')"
         },
         "document_annotation_comment_reactions_actor_type_chk": {
           "name": "document_annotation_comment_reactions_actor_type_chk",
@@ -32647,6 +32647,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "record_id": {
+          "name": "record_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
         "document_id": {
           "name": "document_id",
           "type": "uuid",
@@ -32685,6 +32691,24 @@
         },
         "issue_comment_id": {
           "name": "issue_comment_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "asked_agent_id": {
+          "name": "asked_agent_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "chat_comment_id": {
+          "name": "chat_comment_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "answer_comment_id": {
+          "name": "answer_comment_id",
           "type": "uuid",
           "primaryKey": false,
           "notNull": false
@@ -32861,6 +32885,21 @@
           "method": "btree",
           "with": {}
         },
+        "document_annotation_comments_chat_comment_idx": {
+          "name": "document_annotation_comments_chat_comment_idx",
+          "columns": [
+            {
+              "expression": "chat_comment_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
         "document_annotation_comments_body_search_idx": {
           "name": "document_annotation_comments_body_search_idx",
           "columns": [
@@ -32875,6 +32914,21 @@
           "isUnique": false,
           "concurrently": false,
           "method": "gin",
+          "with": {}
+        },
+        "document_annotation_comments_record_idx": {
+          "name": "document_annotation_comments_record_idx",
+          "columns": [
+            {
+              "expression": "record_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
           "with": {}
         }
       },
@@ -32944,6 +32998,19 @@
           "onDelete": "cascade",
           "onUpdate": "no action"
         },
+        "document_annotation_comments_record_id_records_id_fk": {
+          "name": "document_annotation_comments_record_id_records_id_fk",
+          "tableFrom": "document_annotation_comments",
+          "tableTo": "records",
+          "columnsFrom": [
+            "record_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
         "document_annotation_comments_document_id_documents_id_fk": {
           "name": "document_annotation_comments_document_id_documents_id_fk",
           "tableFrom": "document_annotation_comments",
@@ -32995,6 +33062,45 @@
           ],
           "onDelete": "set null",
           "onUpdate": "no action"
+        },
+        "document_annotation_comments_asked_agent_id_agents_id_fk": {
+          "name": "document_annotation_comments_asked_agent_id_agents_id_fk",
+          "tableFrom": "document_annotation_comments",
+          "tableTo": "agents",
+          "columnsFrom": [
+            "asked_agent_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        },
+        "document_annotation_comments_chat_comment_id_issue_comments_id_fk": {
+          "name": "document_annotation_comments_chat_comment_id_issue_comments_id_fk",
+          "tableFrom": "document_annotation_comments",
+          "tableTo": "issue_comments",
+          "columnsFrom": [
+            "chat_comment_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        },
+        "document_annotation_comments_answer_comment_id_document_annotation_comments_id_fk": {
+          "name": "document_annotation_comments_answer_comment_id_document_annotation_comments_id_fk",
+          "tableFrom": "document_annotation_comments",
+          "tableTo": "document_annotation_comments",
+          "columnsFrom": [
+            "answer_comment_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {},
@@ -33003,7 +33109,7 @@
       "checkConstraints": {
         "document_annotation_comments_exactly_one_owner_chk": {
           "name": "document_annotation_comments_exactly_one_owner_chk",
-          "value": "num_nonnulls(\"document_annotation_comments\".\"issue_id\", \"document_annotation_comments\".\"routine_id\", \"document_annotation_comments\".\"case_id\") = 1"
+          "value": "num_nonnulls(\"document_annotation_comments\".\"issue_id\", \"document_annotation_comments\".\"routine_id\", \"document_annotation_comments\".\"case_id\", \"document_annotation_comments\".\"record_id\") = 1"
         }
       },
       "isRLSEnabled": false
@@ -33043,6 +33149,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "record_id": {
+          "name": "record_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
         "document_id": {
           "name": "document_id",
           "type": "uuid",
@@ -33054,6 +33166,25 @@
           "type": "text",
           "primaryKey": false,
           "notNull": true
+        },
+        "kind": {
+          "name": "kind",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'comment'"
+        },
+        "suggestion": {
+          "name": "suggestion",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "suggestion_outcome": {
+          "name": "suggestion_outcome",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
         },
         "status": {
           "name": "status",
@@ -33357,6 +33488,21 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
+        },
+        "document_annotation_threads_record_idx": {
+          "name": "document_annotation_threads_record_idx",
+          "columns": [
+            {
+              "expression": "record_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -33405,6 +33551,19 @@
           "tableTo": "cases",
           "columnsFrom": [
             "case_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "document_annotation_threads_record_id_records_id_fk": {
+          "name": "document_annotation_threads_record_id_records_id_fk",
+          "tableFrom": "document_annotation_threads",
+          "tableTo": "records",
+          "columnsFrom": [
+            "record_id"
           ],
           "columnsTo": [
             "id"
@@ -33484,7 +33643,7 @@
       "checkConstraints": {
         "document_annotation_threads_exactly_one_owner_chk": {
           "name": "document_annotation_threads_exactly_one_owner_chk",
-          "value": "num_nonnulls(\"document_annotation_threads\".\"issue_id\", \"document_annotation_threads\".\"routine_id\", \"document_annotation_threads\".\"case_id\") = 1"
+          "value": "num_nonnulls(\"document_annotation_threads\".\"issue_id\", \"document_annotation_threads\".\"routine_id\", \"document_annotation_threads\".\"case_id\", \"document_annotation_threads\".\"record_id\") = 1"
         }
       },
       "isRLSEnabled": false
@@ -33711,6 +33870,12 @@
         "created_by_user_id": {
           "name": "created_by_user_id",
           "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "contributor_user_ids": {
+          "name": "contributor_user_ids",
+          "type": "jsonb",
           "primaryKey": false,
           "notNull": false
         },
@@ -60905,6 +61070,13 @@
           "notNull": true,
           "default": 0
         },
+        "metadata": {
+          "name": "metadata",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'{}'::jsonb"
+        },
         "created_by_user_id": {
           "name": "created_by_user_id",
           "type": "text",
@@ -78126,6 +78298,12 @@
         "time_zone": {
           "name": "time_zone",
           "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "submit_with_mod_enter": {
+          "name": "submit_with_mod_enter",
+          "type": "boolean",
           "primaryKey": false,
           "notNull": false
         },

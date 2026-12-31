@@ -404,6 +404,15 @@
   --status-task-icon-in_queue: var(--status-task-icon-in_progress); /* blocked shape, same mode-aware blue */
   /* Inline edit diffs (task chat edit rows and the turn changes card). Line
      tints derive from the status icon hues so both modes stay in step. */
+  --presence-1: #2563eb;
+  --presence-2: #be185d;
+  --presence-3: #15803d;
+  --presence-4: #7c3aed;
+  --presence-5: #b45309;
+  --presence-6: #0f766e;
+  --presence-7: #b91c1c;
+  --presence-8: #4d7c0f;
+  --presence-foreground: #ffffff;
   --diff-add-fg: var(--status-task-icon-done);
   --diff-remove-fg: var(--status-task-icon-blocked);
   --diff-add-bg: color-mix(in oklab, var(--status-task-icon-done) 12%, transparent);

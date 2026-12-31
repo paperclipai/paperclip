@@ -1,0 +1,206 @@
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import { randomUUID } from "node:crypto";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { WebSocket } from "ws";
+import type { DocumentLiveServerMessage } from "@paperclipai/shared/document-live";
+import { DocumentLiveRoom, type DocumentLiveMember } from "../realtime/document-live-room.js";
+import { setupDocumentLiveWebSocketServer } from "../realtime/document-live-ws.js";
+import { publishLiveEvent } from "../services/live-events.js";
+
+const access = vi.hoisted(() => ({ readAccess: vi.fn(), readRevision: vi.fn(), readHead: vi.fn(), readPerson: vi.fn() }));
+const authorizeUpgrade = vi.hoisted(() => vi.fn());
+vi.mock("../services/document-live-access.js", () => ({ documentLiveAccessService: () => access }));
+vi.mock("../realtime/live-events-ws.js", () => ({ authorizeUpgrade }));
+
+const step = { stepType: "replace" };
+const revision = (number: number) => ({ id: `revision-${number}`, number, body: `Body ${number}` });
+
+function member(name: string, options: Partial<DocumentLiveMember> = {}) {
+  const received: DocumentLiveServerMessage[] = [];
+  return Object.assign({
+    peer: { id: name, userId: name, name, imageUrl: null, color: 0, mode: "editing" as const },
+    schema: "1",
+    canWrite: true,
+    at: null,
+    isWaiting: true,
+    selection: null,
+    lastStepAt: 0,
+    send: (text: string) => void received.push(JSON.parse(text)),
+    close: vi.fn(),
+  } satisfies DocumentLiveMember, options, {
+    received,
+    of: <Type extends DocumentLiveServerMessage["type"]>(type: Type) =>
+      received.filter((message): message is Extract<DocumentLiveServerMessage, { type: Type }> => message.type === type),
+  });
+}
+
+describe("a live document room", () => {
+  let now = 0;
+  beforeEach(() => {
+    now = 1_000;
+    vi.useFakeTimers();
+  });
+  afterEach(() => void vi.useRealTimers());
+
+  function openRoom() {
+    const room = new DocumentLiveRoom(() => now);
+    const ann = member("Ann");
+    room.join(ann);
+    expect(ann.of("seed")).toHaveLength(1);
+    room.seed(ann, { at: null, lineage: [], doc: { type: "doc" } }, revision(1));
+    const ben = member("Ben");
+    room.join(ben);
+    return { room, ann, ben };
+  }
+  const type = (room: DocumentLiveRoom, who: DocumentLiveMember, version: number, isMerge = false) =>
+    room.receiveSteps(who, { type: "steps", version, steps: [step], selection: null, isMerge });
+
+  it("orders steps and refuses those made on an older version", () => {
+    const { room, ann, ben } = openRoom();
+    type(room, ann, 0);
+    type(room, ben, 0);
+    expect(ben.of("rejected")).toEqual([{ type: "rejected", version: 1, reason: "behind" }]);
+    type(room, ben, 1);
+    expect(ann.of("steps")).toMatchObject([{ version: 2, from: "Ben" }]);
+    const cat = member("Cat");
+    room.join(cat);
+    expect(cat.of("state")).toMatchObject([{ version: 2, doc: { type: "doc" }, clientIds: ["Ann", "Ben"], saverId: "Ann" }]);
+  });
+
+  it("takes no steps from readers or on a locked document", () => {
+    const { room, ann, ben } = openRoom();
+    room.setCanWrite(ben, false);
+    type(room, ben, 0);
+    room.noteDocument({ revisionNumber: 1, isLocked: true });
+    type(room, ann, 0);
+    expect([ann, ben].map((who) => who.of("rejected")[0]?.reason)).toEqual(["read_only", "read_only"]);
+  });
+
+  it("moves saving to the person who types when the saver is idle or leaves, but not during a merge", () => {
+    const { room, ann, ben } = openRoom();
+    type(room, ann, 0);
+    type(room, ben, 1);
+    expect(ben.of("saver")).toEqual([]);
+    now += 5_000;
+    room.noteDocument({ revisionNumber: 2, isLocked: false });
+    type(room, ben, 2);
+    expect(ben.of("saver")).toEqual([]);
+    room.include(ann, 3, revision(2));
+    type(room, ben, 3);
+    expect(ann.of("saver")).toEqual([{ type: "saver", id: "Ben" }]);
+    room.leave(ben);
+    expect(ann.of("saver").at(-1)).toEqual({ type: "saver", id: "Ann" });
+  });
+
+  it("credits people for what they typed since the last save, not for merges", () => {
+    const { room, ann, ben } = openRoom();
+    const { epoch } = ann.of("state")[0]!;
+    type(room, ann, 0);
+    type(room, ben, 1, true);
+    expect(room.contributorsOf({ epoch, version: 2 })).toEqual(["Ann"]);
+    room.include(null, 2, revision(2));
+    type(room, ben, 2);
+    expect(room.contributorsOf({ epoch, version: 3 })).toEqual(["Ben"]);
+    expect(room.contributorsOf({ epoch: randomUUID(), version: 3 })).toBeNull();
+  });
+
+  it("goes on from the most advanced window after a restart", () => {
+    const epoch = randomUUID();
+    const room = new DocumentLiveRoom(() => now);
+    const [ann, ben, reader] = [member("Ann", { at: { epoch, version: 4 } }), member("Ben", { at: { epoch, version: 7 } }), member("Reader", { canWrite: false, at: { epoch, version: 9 } })];
+    for (const who of [ann, ben, reader]) room.join(who);
+    vi.advanceTimersByTime(2_000);
+    expect([ann, ben, reader].map((who) => who.of("seed").length)).toEqual([0, 1, 0]);
+    room.seed(ben, { at: ben.at, lineage: [], doc: { type: "doc" } }, revision(1));
+    expect(ben.of("state")[0]).toMatchObject({ version: 7, doc: null, lineage: [{ epoch, version: 7 }] });
+    expect(ann.of("state")[0]).toMatchObject({ version: 7, doc: { type: "doc" } });
+  });
+
+  it("asks someone else when the first window does not answer", () => {
+    const room = new DocumentLiveRoom(() => now);
+    const [ann, ben] = [member("Ann"), member("Ben")];
+    room.join(ann);
+    room.join(ben);
+    vi.advanceTimersByTime(11_000);
+    expect(ann.close).toHaveBeenCalled();
+    expect(ben.of("seed")).toHaveLength(1);
+  });
+});
+
+describe("the live document socket", () => {
+  const [companyId, documentId, ownerId] = [randomUUID(), randomUUID(), randomUUID()];
+  let server: http.Server;
+  let live: ReturnType<typeof setupDocumentLiveWebSocketServer>;
+
+  beforeEach(async () => {
+    authorizeUpgrade.mockResolvedValue({ companyId, actorId: "ann", actor: { type: "board", userId: "ann" } });
+    access.readAccess.mockResolvedValue({ owner: { kind: "issue", id: ownerId }, canWrite: true });
+    access.readHead.mockResolvedValue({ revisionNumber: 1, isLocked: false });
+    access.readRevision.mockResolvedValue(revision(1));
+    access.readPerson.mockResolvedValue({ name: "Ann", imageUrl: null });
+    server = http.createServer();
+    live = setupDocumentLiveWebSocketServer(server, {} as never, { deploymentMode: "local_trusted" });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  });
+  afterEach(async () => {
+    live.close();
+    await new Promise((resolve) => server.close(resolve));
+  });
+
+  function connect(id = documentId) {
+    const socket = new WebSocket(`ws://127.0.0.1:${(server.address() as AddressInfo).port}/api/companies/${companyId}/documents/${id}/live`);
+    const received: DocumentLiveServerMessage[] = [];
+    socket.on("message", (data) => received.push(JSON.parse(data.toString())));
+    const opened = new Promise((resolve) => socket.on("open", resolve));
+    const closed = new Promise<number>((resolve) => socket.on("close", resolve));
+    const refused = new Promise<number | undefined>((resolve) => {
+      socket.on("unexpected-response", (_request, response) => resolve(response.statusCode));
+    });
+    socket.on("error", () => undefined);
+    const waitFor = (type: DocumentLiveServerMessage["type"]) =>
+      vi.waitFor(() => expect(received.map((message) => message.type)).toContain(type), 3_000);
+    const send = (message: object) => socket.send(JSON.stringify(message));
+    const join = async () => {
+      await opened;
+      send({ type: "join", clientId: randomUUID(), schema: "1", mode: "editing", at: null });
+    };
+    return { received, closed, refused, waitFor, send, join };
+  }
+
+  it("refuses people without access and closes when access ends", async () => {
+    access.readAccess.mockResolvedValueOnce(null);
+    expect(await connect().refused).toBe(403);
+    authorizeUpgrade.mockResolvedValueOnce(null);
+    expect(await connect().refused).toBe(403);
+
+    const ann = connect();
+    await ann.join();
+    await ann.waitFor("seed");
+    access.readAccess.mockResolvedValue(null);
+    publishLiveEvent({ companyId, type: "activity.logged", payload: { entityId: ownerId } });
+    ann.send({ type: "presence", version: 0, selection: null, mode: "editing" });
+    expect(await ann.closed).toBe(1008);
+  });
+
+  it("connects two windows, announces other saves and refuses broken messages", async () => {
+    const id = randomUUID();
+    const [ann, ben] = [connect(id), connect(id)];
+    await ann.join();
+    await ann.waitFor("seed");
+    ann.send({ type: "seed", at: null, lineage: [], doc: { type: "doc" }, revisionId: randomUUID() });
+    await ann.waitFor("state");
+    await ben.join();
+    await ben.waitFor("state");
+    ann.send({ type: "steps", version: 0, steps: [step], selection: { anchor: 2, head: 2 }, isMerge: false });
+    await ben.waitFor("steps");
+    expect(ben.received.find(({ type }) => type === "steps")).toMatchObject({ version: 1, steps: [step], selection: { anchor: 2, head: 2 } });
+
+    access.readHead.mockResolvedValue({ revisionNumber: 2, isLocked: false });
+    publishLiveEvent({ companyId, type: "activity.logged", payload: { entityId: ownerId } });
+    await ben.waitFor("changed");
+    ben.send({ type: "steps", version: -1, steps: "no" });
+    expect(await ben.closed).toBe(1007);
+    await ann.waitFor("left");
+  });
+});

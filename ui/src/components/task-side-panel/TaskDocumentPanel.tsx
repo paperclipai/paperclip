@@ -587,6 +587,7 @@ export function TaskDocumentPanel({
           ariaLabel={`Edit ${title}`}
           onFlush={editor.flush}
           acceptSuggestions={editor.acceptSuggestions}
+          live={editor.live}
           mentions={mentions}
           agentMap={agentMap}
           userProfileMap={userProfileMap}

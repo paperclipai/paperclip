@@ -1,0 +1,700 @@
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { AcceptedDocumentSuggestion } from "@paperclipai/shared";
+import type { DocumentLiveRevision, DocumentLiveStamp } from "@paperclipai/shared/document-live";
+import { ApiError } from "@/api/client";
+import { describeError } from "@/api/errors";
+import type { DocumentLiveStatus, LiveDocumentBinding, LiveDocumentOwner, LiveDocumentSession } from "@/components/document-editor/live/live-document-session";
+import { mergeRemoteMarkdown } from "@/components/document-editor/review/suggestion-patches";
+import type { DocumentEditorMode } from "@/components/document-editor/review/types";
+
+const AUTOSAVE_DEBOUNCE_MS = 1200;
+const MAX_SAVE_WAIT_MS = 8_000;
+const MAX_SAVE_ATTEMPTS = 3;
+const MAX_LIVE_SAVE_ATTEMPTS = 6;
+const RETRY_DELAYS_MS = [2_000, 5_000, 10_000, 30_000];
+const LOCKED_MESSAGE = "Document is locked. Unlock it before editing.";
+
+export interface EditableDocument {
+  id: string;
+  companyId: string;
+  body: string;
+  title: string | null;
+  latestRevisionId: string | null;
+  latestRevisionNumber: number;
+  lockedAt?: Date | string | null;
+}
+
+export interface DocumentSaveInput<T extends EditableDocument> {
+  document: T;
+  title: string | null;
+  body: string;
+  baseRevisionId: string | null;
+  acceptedSuggestions?: AcceptedDocumentSuggestion[];
+  live?: DocumentLiveStamp;
+}
+
+export interface DocumentStore<T extends EditableDocument> {
+  draftKey: string;
+  load: () => Promise<T>;
+  save: (input: DocumentSaveInput<T>) => Promise<T>;
+  cache: (document: T) => void;
+  refresh: () => void;
+  onSaved: () => void;
+  onSuggestionsAccepted: (ids: readonly string[]) => void;
+  onSuggestionsRefused: () => void;
+}
+
+function withRevision<T extends EditableDocument>(document: T, { id, number, body }: DocumentLiveRevision): T {
+  return document.latestRevisionId === id ? document : { ...document, body, latestRevisionId: id, latestRevisionNumber: number };
+}
+
+function revisionOf({ latestRevisionId, latestRevisionNumber, body }: EditableDocument): DocumentLiveRevision {
+  return { id: latestRevisionId!, number: latestRevisionNumber, body };
+}
+
+let nextEditorInstanceSeq = 1;
+function createEditorInstanceId(): string {
+  const id = `doc-tab-editor-${nextEditorInstanceSeq}`;
+  nextEditorInstanceSeq += 1;
+  return id;
+}
+
+type StoredDocumentTabDraft = {
+  body: string;
+  baseRevisionId: string | null;
+  baseBody?: string;
+  ownerId?: string;
+};
+
+export function loadStoredTabDraft(draftKey: string): StoredDocumentTabDraft | null {
+  try {
+    const raw = window.localStorage.getItem(draftKey);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<StoredDocumentTabDraft>;
+    if (typeof parsed.body !== "string") return null;
+    return {
+      body: parsed.body,
+      baseRevisionId: typeof parsed.baseRevisionId === "string" ? parsed.baseRevisionId : null,
+      baseBody: typeof parsed.baseBody === "string" ? parsed.baseBody : undefined,
+      ownerId: typeof parsed.ownerId === "string" ? parsed.ownerId : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function saveStoredTabDraft(draftKey: string, draft: StoredDocumentTabDraft): void {
+  try {
+    window.localStorage.setItem(draftKey, JSON.stringify(draft));
+  } catch {
+    // Ignore storage quota or private-mode errors.
+  }
+}
+
+export function clearStoredTabDraft(draftKey: string): void {
+  try {
+    window.localStorage.removeItem(draftKey);
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+function isStoredDraftOwnedBy(stored: StoredDocumentTabDraft | null, ownerId: string): boolean {
+  return !stored || !stored.ownerId || stored.ownerId === ownerId;
+}
+
+function clearStoredTabDraftIfMatches(
+  draftKey: string,
+  options: { ownerId: string; expectedBody?: string },
+): void {
+  const stored = loadStoredTabDraft(draftKey);
+  if (!stored) return;
+  if (stored.ownerId && stored.ownerId !== options.ownerId) return;
+  if (options.expectedBody !== undefined && stored.body !== options.expectedBody) return;
+  clearStoredTabDraft(draftKey);
+}
+
+function isLockedDocumentApiError(error: unknown): boolean {
+  return (
+    error instanceof ApiError &&
+    (error.status === 423 || (error.status === 409 && /\blocked\b/i.test(error.message)))
+  );
+}
+
+interface DocumentDraft {
+  body: string;
+  baseBody: string;
+  baseRevisionId: string | null;
+}
+
+interface SaveOptions {
+  overrideBaseRevisionId?: string | null;
+  acceptedSuggestions?: AcceptedDocumentSuggestion[];
+  body?: string;
+  title?: string;
+}
+
+export function useEditableDocument<T extends EditableDocument>({
+  store,
+  currentDoc,
+  isHistoricalPreview = false,
+  isReadOnly = false,
+  defaultMode = "editing",
+}: {
+  store: DocumentStore<T>;
+  currentDoc: T | null;
+  isHistoricalPreview?: boolean;
+  isReadOnly?: boolean;
+  defaultMode?: DocumentEditorMode;
+}) {
+  const { draftKey } = store;
+  const [chosenMode, setChosenMode] = useState<DocumentEditorMode | null>(null);
+  const [draft, setDraftState] = useState<DocumentDraft | null>(null);
+  const [saveStatus, setSaveStatus] = useState<"idle" | "saving" | "saved" | "error">("idle");
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [failedSaves, setFailedSaves] = useState(0);
+  const [conflictDoc, setConflictDocState] = useState<T | null>(null);
+
+  const [instanceId] = useState(createEditorInstanceId);
+  const draftRef = useRef(draft);
+  const conflictDocRef = useRef(conflictDoc);
+  const saveErrorRef = useRef(saveError);
+  saveErrorRef.current = saveError;
+  const currentDocRef = useRef(currentDoc);
+  const savingRef = useRef<Promise<boolean> | null>(null);
+  const isMountedRef = useRef(true);
+  const liveRef = useRef<LiveDocumentSession | null>(null);
+  const [live, setLive] = useState<{ status: DocumentLiveStatus; isSaver: boolean }>({ status: "off", isSaver: false });
+  const latestDocRef = useRef(currentDoc);
+  const dirtySinceRef = useRef<number | null>(null);
+  const liveSession = () => (liveRef.current?.isLive ? liveRef.current : null);
+
+  const olderBaseRevisionIdRef = useRef<string | null>(null);
+  const setDraft = useCallback((next: DocumentDraft | null) => {
+    const previous = draftRef.current;
+    if (previous && previous.baseRevisionId !== next?.baseRevisionId) olderBaseRevisionIdRef.current = previous.baseRevisionId;
+    draftRef.current = next;
+    if (!next || next.body === next.baseBody) dirtySinceRef.current = null;
+    else if (previous?.baseRevisionId !== next.baseRevisionId) dirtySinceRef.current = Date.now();
+    else dirtySinceRef.current ??= Date.now();
+    setDraftState(next);
+  }, []);
+  const setConflictDoc = useCallback((next: T | null) => {
+    conflictDocRef.current = next;
+    setConflictDocState(next);
+  }, []);
+
+  const storeDraft = useCallback((next: DocumentDraft) => {
+    if (next.body === next.baseBody) {
+      clearStoredTabDraftIfMatches(draftKey, { ownerId: instanceId });
+      return;
+    }
+    saveStoredTabDraft(draftKey, { ...next, ownerId: instanceId });
+  }, [draftKey, instanceId]);
+
+  const adoptRemote = useCallback((remote: T): boolean => {
+    const local = draftRef.current;
+    if (!local) return true;
+    if (local.baseRevisionId === remote.latestRevisionId) return true;
+    const merged = mergeRemoteMarkdown(local.baseBody, local.body, remote.body);
+    if (merged === null) {
+      setConflictDoc(remote);
+      setSaveStatus("error");
+      return false;
+    }
+    const next = { body: merged, baseBody: remote.body, baseRevisionId: remote.latestRevisionId };
+    setDraft(next);
+    if (local.body !== local.baseBody) storeDraft(next);
+    if (conflictDocRef.current) {
+      setConflictDoc(null);
+      setSaveStatus("idle");
+    }
+    return true;
+  }, [setConflictDoc, setDraft, storeDraft]);
+
+  useLayoutEffect(() => {
+    latestDocRef.current = currentDoc;
+    const included = liveSession()?.includedRevision;
+    if (included && currentDoc) {
+      currentDocRef.current = withRevision(currentDoc, included);
+      return;
+    }
+    const previous = currentDocRef.current;
+    currentDocRef.current = currentDoc;
+    if (!currentDoc) return;
+    if (draftRef.current) {
+      const isOlder = previous !== null && currentDoc.latestRevisionNumber < previous.latestRevisionNumber;
+      if (!savingRef.current && !conflictDocRef.current && !isOlder) adoptRemote(currentDoc);
+      return;
+    }
+    const stored = loadStoredTabDraft(draftKey);
+    if (!stored || stored.body === currentDoc.body) {
+      setDraft({ body: currentDoc.body, baseBody: currentDoc.body, baseRevisionId: currentDoc.latestRevisionId });
+      return;
+    }
+    const isCurrentBase = !stored.baseRevisionId || stored.baseRevisionId === currentDoc.latestRevisionId;
+    const next = {
+      body: stored.body,
+      baseBody: isCurrentBase ? currentDoc.body : stored.baseBody ?? "",
+      baseRevisionId: stored.baseRevisionId ?? currentDoc.latestRevisionId,
+    };
+    saveStoredTabDraft(draftKey, { ...next, ownerId: instanceId });
+    setDraft(next);
+    if (isCurrentBase) return;
+    if (stored.baseBody === undefined) {
+      setConflictDoc(currentDoc);
+      setSaveStatus("error");
+    } else {
+      adoptRemote(currentDoc);
+    }
+  }, [adoptRemote, currentDoc, draftKey, instanceId, setConflictDoc, setDraft]);
+
+  const [isSaving, setIsSaving] = useState(false);
+  const save = useCallback(async (input: DocumentSaveInput<T>) => {
+    setIsSaving(true);
+    try {
+      return await store.save(input);
+    } finally {
+      if (isMountedRef.current) setIsSaving(false);
+    }
+  }, [store]);
+
+  const finishSave = useCallback((saved: T, sentFrom: string, acceptedSuggestionIds: string[] = []) => {
+    const local = draftRef.current;
+    clearStoredTabDraftIfMatches(draftKey, { ownerId: instanceId, expectedBody: sentFrom });
+    if (acceptedSuggestionIds.length > 0) store.onSuggestionsAccepted(acceptedSuggestionIds);
+    if (local && isMountedRef.current) {
+      const body = local.body === sentFrom ? saved.body : mergeRemoteMarkdown(sentFrom, local.body, saved.body);
+      setSaveError(null);
+      setFailedSaves(0);
+      if (body === null) {
+        storeDraft(local);
+        setSaveStatus("error");
+        setConflictDoc(saved);
+      } else {
+        const next = { body, baseBody: saved.body, baseRevisionId: saved.latestRevisionId };
+        setDraft(next);
+        if (body !== saved.body) storeDraft(next);
+        setSaveStatus(body === saved.body ? "saved" : "idle");
+        setConflictDoc(null);
+      }
+    }
+    if (saved.latestRevisionNumber >= (currentDocRef.current?.latestRevisionNumber ?? 0)) {
+      currentDocRef.current = saved;
+      store.cache(saved);
+    }
+    store.onSaved();
+  }, [draftKey, instanceId, setConflictDoc, setDraft, store, storeDraft]);
+
+  const showIncluded = useCallback((revision: DocumentLiveRevision) => {
+    const local = draftRef.current;
+    const document = latestDocRef.current ?? currentDocRef.current;
+    if (!local || !document) return;
+    const wasDirty = local.body !== local.baseBody;
+    const next = { body: local.body, baseBody: revision.body, baseRevisionId: revision.id };
+    setDraft(next);
+    const isSaved = next.body === next.baseBody;
+    if (isSaved || !liveRef.current?.getSnapshot().isSaver) clearStoredTabDraftIfMatches(draftKey, { ownerId: instanceId });
+    else storeDraft(next);
+    currentDocRef.current = withRevision(document, revision);
+    if (document.latestRevisionNumber < revision.number) {
+      latestDocRef.current = currentDocRef.current;
+      store.cache(currentDocRef.current);
+    }
+    if (conflictDocRef.current && conflictDocRef.current.latestRevisionNumber <= revision.number) {
+      setConflictDoc(null);
+      setSaveStatus("idle");
+    }
+    if (isSaved && wasDirty) setSaveStatus((status) => (status === "error" ? status : "saved"));
+  }, [draftKey, instanceId, setConflictDoc, setDraft, store, storeDraft]);
+
+  const mergeLatest = useCallback(async (revisionNumber: number) => {
+    const session = liveSession();
+    if (!session?.getSnapshot().isSaver || conflictDocRef.current) return;
+    try {
+      const known = latestDocRef.current;
+      const remote = known && known.latestRevisionNumber >= revisionNumber ? known : await store.load();
+      if (liveSession() !== session || !session.getSnapshot().isSaver || conflictDocRef.current) return;
+      if (!remote.latestRevisionId || session.mergeRevision(revisionOf(remote))) return;
+      setConflictDoc(remote);
+      setSaveStatus("error");
+    } catch {
+      if (isMountedRef.current) setFailedSaves((count) => count + 1);
+    }
+  }, [setConflictDoc, store]);
+
+  const attach = useCallback((session: LiveDocumentSession | null): LiveDocumentOwner | null => {
+    liveRef.current = session;
+    if (!session) return null;
+    let wasLive = false;
+    return {
+      getBase: () => draftRef.current && { body: draftRef.current.baseBody, revisionId: draftRef.current.baseRevisionId },
+      onState: ({ status, isSaver }) => {
+        setLive((current) => (current.status === status && current.isSaver === isSaver ? current : { status, isSaver }));
+        if (status === "live") wasLive = true;
+        if (status !== "off" || !wasLive) return;
+        wasLive = false;
+        const local = draftRef.current;
+        const latest = latestDocRef.current;
+        if (local) storeDraft(local);
+        if (!latest || latest.latestRevisionNumber < (currentDocRef.current?.latestRevisionNumber ?? 0)) return;
+        currentDocRef.current = latest;
+        adoptRemote(latest);
+      },
+      onIncluded: showIncluded,
+      onChanged: (revisionNumber) => void mergeLatest(revisionNumber),
+      onConflict: () => {
+        void store.load().then((remote) => {
+          if (!isMountedRef.current) return;
+          currentDocRef.current = remote;
+          store.cache(remote);
+          adoptRemote(remote);
+        }).catch(() => undefined);
+      },
+    };
+  }, [adoptRemote, mergeLatest, showIncluded, store, storeDraft]);
+
+  const runLiveSave = useCallback(async (session: LiveDocumentSession, options: SaveOptions): Promise<boolean> => {
+    let isApplied = options.body === undefined;
+    setSaveStatus("saving");
+    for (let attempt = 0; attempt < MAX_LIVE_SAVE_ATTEMPTS; attempt += 1) {
+      await session.settle();
+      if (!isApplied && session.isLive) {
+        const merged = mergeRemoteMarkdown(draftRef.current!.baseBody, draftRef.current!.body, options.body!);
+        if (merged === null) break;
+        session.changeText(merged);
+        isApplied = true;
+        await session.settle();
+      }
+      const confirmed = session.confirmed();
+      const local = draftRef.current;
+      const document = currentDocRef.current;
+      if (!confirmed || !local || !document) {
+        if (!isMountedRef.current) return false;
+        return runSoloSaveRef.current(options);
+      }
+      if (confirmed.body === local.baseBody && options.title === undefined && !options.acceptedSuggestions) {
+        setSaveError(null);
+        setSaveStatus(local.body === local.baseBody ? "saved" : "idle");
+        return true;
+      }
+      try {
+        const saved = await save({
+          document,
+          title: options.title ?? document.title ?? null,
+          body: confirmed.body,
+          baseRevisionId: local.baseRevisionId,
+          acceptedSuggestions: options.acceptedSuggestions,
+          live: confirmed.stamp,
+        });
+        if (options.acceptedSuggestions?.length) store.onSuggestionsAccepted(options.acceptedSuggestions.map(({ id }) => id));
+        if (saved.latestRevisionNumber > (latestDocRef.current?.latestRevisionNumber ?? 0) || options.title !== undefined) {
+          latestDocRef.current = saved;
+          store.cache(saved);
+        }
+        store.onSaved();
+        if (saved.latestRevisionId !== local.baseRevisionId) await session.waitForIncluded(local.baseRevisionId);
+        if (!isMountedRef.current) return true;
+        setSaveError(null);
+        setFailedSaves(0);
+        setSaveStatus(draftRef.current?.body === draftRef.current?.baseBody ? "saved" : "idle");
+        return true;
+      } catch (error) {
+        if (!isMountedRef.current) return false;
+        if (isLockedDocumentApiError(error)) {
+          setSaveStatus("error");
+          setSaveError(LOCKED_MESSAGE);
+          store.refresh();
+          return false;
+        }
+        if (!(error instanceof ApiError) || error.status !== 409) {
+          setSaveStatus("error");
+          setSaveError(describeError(error, { action: "save the document" }).body);
+          if (!(error instanceof ApiError) || error.status >= 500 || error.status === 429) setFailedSaves((count) => count + 1);
+          return false;
+        }
+        await session.waitForIncluded(local.baseRevisionId);
+        if (conflictDocRef.current) return false;
+        if (options.acceptedSuggestions) {
+          store.onSuggestionsRefused();
+          break;
+        }
+      }
+    }
+    if (options.acceptedSuggestions) {
+      setSaveStatus("idle");
+      return false;
+    }
+    setSaveStatus("error");
+    setSaveError("Document keeps changing elsewhere. Trying again.");
+    setFailedSaves((count) => count + 1);
+    return false;
+  }, [save, store]);
+
+  const runSoloSave = useCallback(async (options: SaveOptions): Promise<boolean> => {
+    for (let attempt = 0; attempt < MAX_SAVE_ATTEMPTS; attempt += 1) {
+      const local = draftRef.current;
+      const document = currentDocRef.current;
+      if (!local || !document) return false;
+      const isAccepting = options.body !== undefined;
+      if (!isAccepting && local.body === local.baseBody && !options.overrideBaseRevisionId && options.title === undefined) {
+        clearStoredTabDraftIfMatches(draftKey, { ownerId: instanceId, expectedBody: local.body });
+        setSaveError(null);
+        return true;
+      }
+      setSaveStatus("saving");
+      try {
+        const saved = await save({
+          title: options.title ?? document.title ?? null,
+          document,
+          body: options.body ?? local.body,
+          baseRevisionId: options.overrideBaseRevisionId ?? local.baseRevisionId,
+          acceptedSuggestions: options.acceptedSuggestions,
+        });
+        finishSave(saved, local.body, options.acceptedSuggestions?.map(({ id }) => id));
+        return true;
+      } catch (error) {
+        if (!isMountedRef.current) return false;
+        if (isLockedDocumentApiError(error)) {
+          setConflictDoc(null);
+          setSaveStatus("error");
+          setSaveError(LOCKED_MESSAGE);
+          store.refresh();
+          return false;
+        }
+        if (!(error instanceof ApiError) || error.status !== 409) {
+          setSaveStatus("error");
+          setSaveError(describeError(error, { action: "save the document" }).body);
+          if (!(error instanceof ApiError) || error.status >= 500 || error.status === 429) setFailedSaves((count) => count + 1);
+          return false;
+        }
+        let remote: T;
+        try {
+          remote = await store.load();
+        } catch {
+          if (!isMountedRef.current) return false;
+          setSaveStatus("error");
+          setSaveError("Document changed elsewhere and the latest version could not be loaded.");
+          setFailedSaves((count) => count + 1);
+          return false;
+        }
+        if (!isMountedRef.current) return false;
+        const hasMerged = adoptRemote(remote);
+        currentDocRef.current = remote;
+        store.cache(remote);
+        if (remote.lockedAt) {
+          setConflictDoc(null);
+          setSaveStatus("error");
+          setSaveError(LOCKED_MESSAGE);
+          return false;
+        }
+        if (!hasMerged) return false;
+        if (isAccepting) {
+          store.onSuggestionsRefused();
+          setSaveStatus("idle");
+          return false;
+        }
+        if (options.title === undefined && draftRef.current?.body === draftRef.current?.baseBody) {
+          setSaveStatus("saved");
+          return true;
+        }
+      }
+    }
+    setSaveStatus("error");
+    setSaveError("Document keeps changing elsewhere. Trying again.");
+    setFailedSaves((count) => count + 1);
+    return false;
+  }, [adoptRemote, draftKey, finishSave, instanceId, save, setConflictDoc, store]);
+
+  const runSoloSaveRef = useRef(runSoloSave);
+  runSoloSaveRef.current = runSoloSave;
+
+  const runSave = useCallback(async ({ overrideBaseRevisionId, ...options }: SaveOptions): Promise<boolean> => {
+    const session = liveSession();
+    if (!session) return runSoloSave({ overrideBaseRevisionId, ...options });
+    const conflicting = conflictDocRef.current;
+    if (conflicting?.latestRevisionId && overrideBaseRevisionId) {
+      const base = draftRef.current?.baseRevisionId ?? null;
+      session.keepOver(revisionOf(conflicting));
+      setConflictDoc(null);
+      await session.waitForIncluded(base);
+    }
+    return runLiveSave(session, options);
+  }, [runLiveSave, runSoloSave, setConflictDoc]);
+
+  const saveDraft = useCallback(async (options: SaveOptions = {}): Promise<boolean> => {
+    while (savingRef.current) await savingRef.current;
+    const running = runSave(options);
+    savingRef.current = running;
+    try {
+      return await running;
+    } finally {
+      savingRef.current = null;
+    }
+  }, [runSave]);
+
+  const flush = useCallback(async (): Promise<boolean> => {
+    if (conflictDocRef.current) return false;
+    if (!(await saveDraft())) return false;
+    if (liveSession()) return true;
+    const local = draftRef.current;
+    return local === null || local.body === local.baseBody ? true : saveDraft();
+  }, [saveDraft]);
+
+  const acceptSuggestions = useCallback(
+    (acceptedSuggestions: AcceptedDocumentSuggestion[], body: string) => saveDraft({ acceptedSuggestions, body }),
+    [saveDraft],
+  );
+
+  const renameDocument = useCallback((title: string) => saveDraft({ title }), [saveDraft]);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      const local = draftRef.current;
+      const document = currentDocRef.current;
+      if (!local || !document || local.body === local.baseBody) return;
+      const session = liveSession();
+      const confirmed = session && !session.hasPendingSteps ? session.confirmed() : null;
+      if (session && confirmed && !session.getSnapshot().isSaver && session.hasOtherWriters) {
+        clearStoredTabDraftIfMatches(draftKey, { ownerId: instanceId });
+        return;
+      }
+      if (isStoredDraftOwnedBy(loadStoredTabDraft(draftKey), instanceId)) storeDraft(local);
+      if (conflictDocRef.current || saveErrorRef.current || savingRef.current || document.lockedAt) return;
+      const saving = store
+        .save({
+          document,
+          title: document.title ?? null,
+          body: confirmed?.body ?? local.body,
+          baseRevisionId: local.baseRevisionId,
+          ...(confirmed ? { live: confirmed.stamp } : {}),
+        })
+        .then((saved) => finishSave(saved, local.body))
+        .catch(() => undefined);
+      session?.closeAfter(saving);
+    };
+  }, [draftKey, finishSave, instanceId, store, storeDraft]);
+
+  const isDirty = draft !== null && draft.body !== draft.baseBody;
+  const isLocked = Boolean(currentDoc?.lockedAt);
+
+  useEffect(() => {
+    if (!isLocked) return;
+    return () => {
+      setSaveStatus((status) => (status === "error" ? "idle" : status));
+      setSaveError((error) => (error === LOCKED_MESSAGE ? null : error));
+    };
+  }, [isLocked]);
+
+  useEffect(() => {
+    if (!isLocked || !isDirty) return;
+    setConflictDoc(null);
+    setSaveStatus("error");
+    setSaveError(LOCKED_MESSAGE);
+  }, [isDirty, isLocked, setConflictDoc]);
+
+  const savesHere = live.status === "off" || (live.status === "live" && live.isSaver);
+  useEffect(() => {
+    if (!isDirty || !savesHere || isLocked || conflictDoc || saveStatus === "error" || isSaving) return;
+    const latest = live.isSaver ? (dirtySinceRef.current ?? Date.now()) + MAX_SAVE_WAIT_MS - Date.now() : AUTOSAVE_DEBOUNCE_MS;
+    const timer = setTimeout(() => void saveDraft(), Math.max(0, Math.min(AUTOSAVE_DEBOUNCE_MS, latest)));
+    return () => clearTimeout(timer);
+  }, [conflictDoc, draft?.body, isDirty, isLocked, isSaving, live.isSaver, saveDraft, saveStatus, savesHere]);
+
+  useEffect(() => {
+    if (failedSaves === 0 || !isDirty || !savesHere || isLocked || conflictDoc || saveStatus !== "error") return;
+    const retry = () => void saveDraft();
+    const timer = setTimeout(retry, RETRY_DELAYS_MS[Math.min(failedSaves, RETRY_DELAYS_MS.length) - 1]);
+    window.addEventListener("online", retry);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener("online", retry);
+    };
+  }, [conflictDoc, failedSaves, isDirty, isLocked, saveDraft, saveStatus, savesHere]);
+
+  const updateDraftBody = useCallback((edited: string, previous?: string) => {
+    const local = draftRef.current;
+    if (!local) return;
+    const session = liveSession();
+    if (session) {
+      const next = { ...local, body: edited };
+      setDraft(next);
+      if (session.getSnapshot().isSaver) storeDraft(next);
+      if (!conflictDocRef.current) setSaveStatus((status) => (status === "saving" ? status : "idle"));
+      return;
+    }
+    const merged = previous === undefined || previous === local.body
+      ? edited
+      : mergeRemoteMarkdown(previous, edited, local.body);
+    const next = merged === null
+      ? { body: edited, baseBody: previous!, baseRevisionId: olderBaseRevisionIdRef.current ?? local.baseRevisionId }
+      : { ...local, body: merged };
+    setDraft(next);
+    storeDraft(next);
+    if (merged === null && !conflictDocRef.current) {
+      setConflictDoc(currentDocRef.current);
+      setSaveStatus("error");
+    }
+    if (conflictDocRef.current) return;
+    setSaveStatus((status) => (status === "saving" ? status : "idle"));
+    setSaveError(null);
+  }, [setConflictDoc, setDraft, storeDraft]);
+
+  const reloadLatestFromConflict = useCallback(() => {
+    const remote = conflictDocRef.current;
+    if (!remote) return;
+    const session = liveSession();
+    if (session && remote.latestRevisionId) {
+      session.replaceWith(revisionOf(remote));
+      return;
+    }
+    clearStoredTabDraftIfMatches(draftKey, { ownerId: instanceId });
+    setDraft({ body: remote.body, baseBody: remote.body, baseRevisionId: remote.latestRevisionId });
+    currentDocRef.current = remote;
+    store.cache(remote);
+    setConflictDoc(null);
+    setSaveError(null);
+    setSaveStatus("idle");
+  }, [draftKey, instanceId, setConflictDoc, setDraft, store]);
+
+  const changeMode = useCallback(async (next: DocumentEditorMode): Promise<boolean> => {
+    if (next !== "editing" && !(await flush())) return false;
+    setChosenMode(next);
+    return true;
+  }, [flush]);
+
+  const canEdit = !isLocked && !isHistoricalPreview && !isReadOnly;
+  const mode: DocumentEditorMode = canEdit || isDirty ? chosenMode ?? defaultMode : "viewing";
+
+  const { companyId, id: documentId } = currentDoc ?? { companyId: null, id: null };
+  const hasRevision = Boolean(currentDoc?.latestRevisionId);
+  const liveBinding = useMemo<LiveDocumentBinding | undefined>(
+    () => (companyId && documentId && hasRevision ? { companyId, documentId, attach } : undefined),
+    [attach, companyId, documentId, hasRevision],
+  );
+  useEffect(() => {
+    if (!conflictDoc && live.status === "off") liveRef.current?.retry();
+  }, [conflictDoc, live.status]);
+
+  return {
+    live: liveBinding,
+    mode,
+    canEdit,
+    draftBody: draft?.body ?? currentDoc?.body ?? "",
+    isDirty,
+    saveStatus,
+    saveError,
+    conflictDoc,
+    isSaving,
+    getDocument: useCallback(() => currentDocRef.current!, []),
+    saveDraft,
+    flush,
+    acceptSuggestions,
+    renameDocument,
+    changeMode,
+    updateDraftBody,
+    reloadLatestFromConflict,
+  };
+}

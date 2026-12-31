@@ -847,6 +847,7 @@ export interface RecordDocumentRevisionSummary {
   changeSummary: string | null;
   createdByAgentId: string | null;
   createdByUserId: string | null;
+  contributorUserIds?: string[] | null;
   createdByRunId: string | null;
   createdAt: string;
   isLatest: boolean;

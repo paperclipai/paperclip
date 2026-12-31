@@ -1,7 +1,9 @@
 import type { Editor } from "@tiptap/core";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
-import { TextSelection } from "@tiptap/pm/state";
-import { diffDocuments, mapThroughChanges } from "./review/diff-documents";
+import { TextSelection, type Transaction } from "@tiptap/pm/state";
+import { Transform, type Step } from "@tiptap/pm/transform";
+import { DocumentSource } from "./markdown/document-source";
+import { changedBlocks, diffBlocks, diffDocuments, mapThroughChanges, withUnchangedBlocks } from "./review/diff-documents";
 
 export const REMOTE_UPDATE = "documentRemoteUpdate";
 
@@ -11,19 +13,41 @@ export function readPendingInput(editor: Editor) {
   domObserver?.flush();
 }
 
-export function replaceDocument(editor: Editor, next: ProseMirrorNode, options: { isUndoable?: boolean } = {}) {
+function replaceText(tr: Transform, before: ProseMirrorNode, after: ProseMirrorNode, start: number): boolean {
+  const trial = new Transform(tr.doc);
+  for (const { fromA, toA, fromB, toB } of [...diffBlocks(before.children, after.children, before)].reverse()) {
+    trial.replace(start + fromA, start + toA, after.slice(fromB, toB));
+  }
+  if (!trial.doc.resolve(start).parent.content.eq(after.content)) return false;
+  for (const step of trial.steps) tr.step(step);
+  return true;
+}
+
+function replaceChildren(tr: Transform, before: ProseMirrorNode, after: ProseMirrorNode, start: number) {
+  for (const { before: old, after: next, from, to } of changedBlocks(before, after).reverse()) {
+    const [a, b] = [old[0], next[0]];
+    const isSameNode = old.length === 1 && next.length === 1 && a!.sameMarkup(b!) && !a!.isLeaf;
+    if (isSameNode && !a!.isTextblock) replaceChildren(tr, a!, b!, start + from + 1);
+    else if (!isSameNode || !replaceText(tr, a!, b!, start + from + 1)) tr.replaceWith(start + from, start + to, next);
+  }
+}
+
+export function stepsBetween(before: ProseMirrorNode, after: ProseMirrorNode): Step[] {
+  const transform = new Transform(before);
+  replaceChildren(transform, before, after, 0);
+  return transform.steps;
+}
+
+export function replaceDocument(
+  editor: Editor,
+  next: ProseMirrorNode,
+  options: { isUndoable?: boolean; prepare?: (transaction: Transaction) => void } = {},
+) {
   readPendingInput(editor);
   const { doc, tr, selection } = editor.state;
   const changes = diffDocuments(doc, next);
-  const start = doc.content.findDiffStart(next.content);
-  if (start !== null) {
-    let { a: endA, b: endB } = doc.content.findDiffEnd(next.content)!;
-    const overlap = start - Math.min(endA, endB);
-    if (overlap > 0) {
-      endA += overlap;
-      endB += overlap;
-    }
-    tr.replace(start, endA, next.slice(start, endB));
+  if (!doc.content.eq(next.content)) {
+    replaceChildren(tr, doc, next, 0);
     if (!tr.doc.content.eq(next.content)) tr.replaceWith(0, tr.doc.content.size, next.content);
     if (selection instanceof TextSelection) {
       const resolve = (position: number) =>
@@ -32,8 +56,14 @@ export function replaceDocument(editor: Editor, next: ProseMirrorNode, options: 
     }
   }
   if (JSON.stringify(doc.attrs.page) !== JSON.stringify(next.attrs.page)) tr.setDocAttribute("page", next.attrs.page);
-  if (!tr.docChanged) return;
+  options.prepare?.(tr);
+  if (!tr.docChanged && !options.prepare) return;
   tr.setMeta(REMOTE_UPDATE, true);
   if (!options.isUndoable) tr.setMeta("addToHistory", false);
   editor.view.dispatch(tr);
+}
+
+export function changeMarkdown(editor: Editor, before: string, after: string) {
+  const [parsed, next] = [before, after].map((markdown) => new DocumentSource(editor.schema, markdown).doc) as [ProseMirrorNode, ProseMirrorNode];
+  replaceDocument(editor, withUnchangedBlocks(editor.state.doc, parsed, next));
 }

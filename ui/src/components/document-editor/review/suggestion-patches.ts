@@ -139,14 +139,20 @@ function isRewritten(before: string, after: string): boolean {
   return (words - removed) / words < MIN_KEPT_WORDS;
 }
 
+function isWithin(part: string, whole: string): boolean {
+  const [words, all] = [part, whole].map((text) => splitWords(text).filter((token) => token.trim())) as [string[], string[]];
+  if (words.length === 0) return part === "" || whole.includes(part);
+  return all.some((_, start) => words.every((word, index) => all[start + index] === word));
+}
+
 function mergeWords(base: string, local: string, remote: string): string {
   return diff3Merge(splitWords(local), splitWords(base), splitWords(remote), { excludeFalseConflicts: true })
     .map(({ ok, conflict }) => {
       if (!conflict) return ok!.join("");
       const mine = conflict.a.join("");
       const theirs = conflict.b.join("");
-      if (theirs.startsWith(mine)) return theirs;
-      return mine.startsWith(theirs) ? mine : joinBoth(theirs, mine);
+      if (isWithin(mine, theirs)) return theirs;
+      return isWithin(theirs, mine) ? mine : joinBoth(theirs, mine);
     })
     .join("");
 }

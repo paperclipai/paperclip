@@ -327,6 +327,7 @@ export function documentService(db: Db) {
         storageMode: documentRevisions.storageMode, baseRevisionNumber: documentRevisions.baseRevisionNumber,
         changeSummary: documentRevisions.changeSummary,
         createdByAgentId: documentRevisions.createdByAgentId, createdByUserId: documentRevisions.createdByUserId,
+        contributorUserIds: documentRevisions.contributorUserIds,
         createdByRunId: documentRevisions.createdByRunId, createdAt: documentRevisions.createdAt,
         latestRevisionId: documents.latestRevisionId, latestRevisionNumber: documents.latestRevisionNumber,
         sourceTrust: documents.sourceTrust,
@@ -358,6 +359,7 @@ export function documentService(db: Db) {
           changeSummary: documentRevisions.changeSummary,
           createdByAgentId: documentRevisions.createdByAgentId,
           createdByUserId: documentRevisions.createdByUserId,
+          contributorUserIds: documentRevisions.contributorUserIds,
           createdByRunId: documentRevisions.createdByRunId,
           createdAt: documentRevisions.createdAt,
           sourceTrust: documents.sourceTrust,
@@ -391,6 +393,7 @@ export function documentService(db: Db) {
       baseRevisionId?: string | null;
       createdByAgentId?: string | null;
       createdByUserId?: string | null;
+      contributorUserIds?: string[];
       createdByRunId?: string | null;
       sourceTrust?: typeof documents.$inferInsert.sourceTrust;
       lockedDocumentStrategy?: "conflict" | "create_new_document";
@@ -599,6 +602,7 @@ export function documentService(db: Db) {
                 changeSummary: input.changeSummary ?? null,
                 createdByAgentId: input.createdByAgentId ?? null,
                 createdByUserId: input.createdByUserId ?? null,
+                contributorUserIds: input.contributorUserIds?.length ? input.contributorUserIds : null,
                 createdByRunId,
                 createdAt: now,
               })

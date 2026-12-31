@@ -64,7 +64,8 @@ export async function changeSuggestion(
 export async function acceptSuggestions(
   tx: any,
   input: {
-    issueId: string;
+    issueId?: string;
+    recordId?: string;
     documentId: string;
     suggestions: readonly AcceptedDocumentSuggestion[];
     actor: SuggestionActor;
@@ -78,7 +79,7 @@ export async function acceptSuggestions(
     .from(documentAnnotationThreads)
     .where(and(
       inUuidArray(documentAnnotationThreads.id, ids),
-      eq(documentAnnotationThreads.issueId, input.issueId),
+      input.recordId ? eq(documentAnnotationThreads.recordId, input.recordId) : eq(documentAnnotationThreads.issueId, input.issueId!),
       eq(documentAnnotationThreads.documentId, input.documentId),
       eq(documentAnnotationThreads.kind, "suggestion"),
       eq(documentAnnotationThreads.status, "open"),

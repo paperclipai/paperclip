@@ -53,6 +53,7 @@ export interface DocumentEditorChrome {
   canSuggest: boolean;
   editDisabledReason?: string | null;
   status?: ReactNode;
+  people?: ReactNode;
   onCopyLink?: () => void;
   menuItems?: ReactNode;
 }
@@ -254,6 +255,7 @@ export function DocumentTopBar({
     <div className="document-top-bar" data-testid="document-top-bar">
       <TabsMenu editor={editor} chrome={chrome} isOutlinePinned={isOutlinePinned} onOutlinePinnedChange={onOutlinePinnedChange} />
       <div className="ml-auto flex shrink-0 items-center gap-0.5">
+        {chrome.people}
         {chrome.status}
         <ModeMenu mode={mode} chrome={chrome} />
         {commentCount !== null ? (

@@ -1206,6 +1206,20 @@ describeEmbeddedPostgres("documentAnnotationService", () => {
     expect(shared.comments.at(-1)!.body).toBe("I answered this in our chat, together with other messages.");
     expect(shared.comments.find(({ id }) => id === second.id)?.question?.state).toBe("answered");
 
+    const third = await annotations.addComment(issueId, "plan", thread.id, { body: "And for groups?", askedAgentId: agentId }, person);
+    const thirdMessage = await send(third.id, "And for groups?");
+    const [failedRunId, retryRunId] = [randomUUID(), randomUUID()];
+    await db.insert(heartbeatRuns).values({
+      id: failedRunId, companyId, agentId, issueId: chatId, status: "failed",
+      contextSnapshot: { issueId: chatId, wakeCommentId: thirdMessage.id, conversationSessionGeneration: 0 },
+    });
+    await db.insert(heartbeatRuns).values({
+      id: retryRunId, companyId, agentId, issueId: chatId, status: "running",
+      contextSnapshot: { issueId: chatId, retryOfRunId: failedRunId, conversationSessionGeneration: 0 },
+    });
+    await service.addComment(chatId, "Groups pay 15 euros.", { agentId, runId: retryRunId }, { completionReply: true });
+    expect((await readThread()).comments.at(-1)!.body).toBe("Groups pay 15 euros.");
+
     const quarantined = { preset: "low_trust_review", disposition: "quarantined" } as never;
     await db.update(documents).set({ sourceTrust: quarantined }).where(eq(documents.id, document.id));
     const [untrusted] = await withDocumentQuestions(db, companyId, [message]);

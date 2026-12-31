@@ -1,3 +1,4 @@
+import { documentLiveRooms } from "../services/document-live-rooms.js";
 import { changeCommentReactionSchema, updateChatSettingsSchema } from "@paperclipai/shared";
 import { changeCommentReaction, withCommentReactions } from "../services/comment-reactions.js";
 import { filterActorReadableAssetIds } from "../services/asset-content-access.js";
@@ -13338,6 +13339,14 @@ export function issueRoutes(
       let acceptedSuggestions: Awaited<
         ReturnType<typeof documentAnnotationsSvc.acceptSuggestions>
       > = [];
+      const { live } = req.body;
+      const liveDocument = live && req.actor.type === "board"
+        ? await documentsSvc.getIssueDocumentByKey(issue.id, keyParsed.data)
+        : null;
+      const liveSave = liveDocument
+        ? { companyId: issue.companyId, documentId: liveDocument.id, stamp: live }
+        : null;
+      const contributorUserIds = liveSave ? documentLiveRooms.contributorsOf(liveSave) : [];
       const result = await documentsSvc.upsertIssueDocument({
         issueId: issue.id,
         key: keyParsed.data,
@@ -13352,6 +13361,7 @@ export function issueRoutes(
         baseRevisionId: req.body.baseRevisionId ?? null,
         createdByAgentId: actor.agentId ?? null,
         createdByUserId: actor.actorType === "user" ? actor.actorId : null,
+        contributorUserIds,
         createdByRunId: actor.runId ?? null,
         lockedDocumentStrategy:
           req.actor.type === "agent" ? "create_new_document" : "conflict",
@@ -13368,6 +13378,9 @@ export function issueRoutes(
           : undefined,
       });
       const doc = result.document;
+      if (liveSave && doc.latestRevisionId) {
+        documentLiveRooms.recordSave(liveSave, { id: doc.latestRevisionId, number: doc.latestRevisionNumber, body: doc.body });
+      }
       const redirectedFromLockedDocument =
         "redirectedFromLockedDocument" in result
           ? result.redirectedFromLockedDocument
@@ -13411,6 +13424,7 @@ export function issueRoutes(
           revisionId: doc.latestRevisionId,
           revisionNumber: doc.latestRevisionNumber,
           redirectedFromLockedDocument,
+          ...(contributorUserIds.length > 0 ? { contributorUserIds } : {}),
           ...(acceptedSuggestions.length > 0
             ? { acceptedSuggestionCount: acceptedSuggestions.length }
             : {}),
