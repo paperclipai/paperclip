@@ -41,6 +41,24 @@ describe("warm run attachments at shutdown", () => {
     expect(await settleNativeRunAttachments(5, "run-1")).toBe(true);
   });
 
+  it.each([0, 1, 2, 3, 4, 5, 6, 7, 8])("waits for or refuses an attachment that starts %i steps after the last one ended", async steps => {
+    const first = warmSession(true), late = warmSession(true);
+    const attached = first.attach("run-1");
+    let closed = false;
+    const closing = closeNativeRunAttachmentsForShutdown(10_000).then(() => { closed = true; });
+    first.pending[0]!.resolve();
+    await attached;
+    for (let step = 0; step < steps; step += 1) await Promise.resolve();
+    const outcome = late.attach("run-2").then(() => "attached", () => "refused");
+    await new Promise(resolve => setImmediate(resolve));
+    if (late.attachRun.mock.calls.length > 0) {
+      expect(closed).toBe(false);
+      late.pending[0]!.resolve();
+    }
+    expect(await outcome).toBe(late.attachRun.mock.calls.length > 0 ? "attached" : "refused");
+    await closing;
+  });
+
   it("starts no attachment that needs the closed listener, but still starts a remote one", async () => {
     await closeNativeRunAttachmentsForShutdown(10_000);
     const local = warmSession(true), remote = warmSession(false);

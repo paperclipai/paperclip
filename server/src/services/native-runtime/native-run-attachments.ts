@@ -45,9 +45,12 @@ export async function settleNativeRunAttachments(timeoutMs: number, runId?: stri
 
 /** Call before the HTTP listener closes: a local runner cannot reconnect after that. */
 export async function closeNativeRunAttachmentsForShutdown(timeoutMs: number): Promise<boolean> {
-  const settled = await settleNativeRunAttachments(timeoutMs);
+  const deadline = Date.now() + timeoutMs;
+  // An attachment can start between the end of a wait and this check. Close
+  // only in the same step that sees none, so none is left without the listener.
+  while (await settleNativeRunAttachments(Math.max(0, deadline - Date.now())) && attachments.size > 0);
   closedForShutdown = true;
-  return settled;
+  return attachments.size === 0;
 }
 
 export function resetNativeRunAttachmentsForTests(): void {
