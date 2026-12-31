@@ -244,6 +244,8 @@ export function Artifacts() {
     ...companyAgentsQuery(selectedCompanyId!),
     enabled: shouldLoadFilterOptions,
   });
+  const projectsView = useQueryView(projectsQuery);
+  const agentsView = useQueryView(agentsQuery);
   const projectFilterOptions = useMemo(
     () =>
       (projectsQuery.data ?? [])
@@ -378,26 +380,22 @@ export function Artifacts() {
           onAgentIdChange: selectAgentId,
           projects: projectFilterOptions,
           agents: agentFilterOptions,
-          loadingProjects: projectsQuery.isLoading,
-          loadingAgents: agentsQuery.isLoading,
+          loadingProjects: projectsView.kind === "loading" || projectsView.kind === "reconnecting",
+          loadingAgents: agentsView.kind === "loading" || agentsView.kind === "reconnecting",
           projectsError:
-            !projectsQuery.data && projectsQuery.isError
-              ? projectsQuery.error instanceof Error
-                ? projectsQuery.error
+            projectsView.kind === "error"
+              ? projectsView.error instanceof Error
+                ? projectsView.error
                 : new Error("Failed to load projects")
               : null,
           agentsError:
-            !agentsQuery.data && agentsQuery.isError
-              ? agentsQuery.error instanceof Error
-                ? agentsQuery.error
+            agentsView.kind === "error"
+              ? agentsView.error instanceof Error
+                ? agentsView.error
                 : new Error("Failed to load agents")
               : null,
-          onRetryProjects: () => {
-            void projectsQuery.refetch();
-          },
-          onRetryAgents: () => {
-            void agentsQuery.refetch();
-          },
+          onRetryProjects: projectsView.retry,
+          onRetryAgents: agentsView.retry,
           onClear: clearFilters,
           onOpenChange: setFilterOpen,
         }}
