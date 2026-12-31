@@ -138,7 +138,9 @@ export function startMcpClientMirrorSync(db: Db, coordinator: Pick<ReturnType<ty
         activeInstanceId = instanceId;
         enabled=true;
         const feature = await instanceSettingsService(db).getExperimentalReadOnly();
-        const dotProfile = feature.enableOpenAiDot ? "hosted-dot-v1" as const : undefined;
+        // Dot and Grok share the hosted /mcp/runner transport. OAuth checks
+        // each binding's own provider independently of this routing profile.
+        const dotProfile = feature.enableOpenAiDot || feature.enableGrokBot ? "hosted-dot-v1" as const : undefined;
         const assertCurrentAuthority=()=>{
           const identity=getCloudRuntimeIdentity();
           if(!identity||identity.stackId!==managedIdentity.stackId||boundStackId!==undefined&&identity.stackId!==boundStackId

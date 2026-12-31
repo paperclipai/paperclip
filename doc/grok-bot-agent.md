@@ -16,7 +16,11 @@ connections (MCP) are already available.
 
 Verify the routine and an authenticated reply before assigning work. To
 disable access across the instance, stop open work first, then turn off
-**Grok Bot**. This blocks new dispatch and calls from connected Bots.
+**Grok Bot**. This blocks new dispatch, calls from connected Bots, and
+exchange or renewal of paired Grok credentials. Grok Bot and Dot share
+the hosted `/mcp/runner` endpoint. Turning off either provider leaves the
+other provider's connections usable. You can still revoke a disabled
+provider's connection.
 To end a single pairing, use the agent's Runtime controls instead.
 
 Use **Agents → New agent → Invite external agent → Grok Bot** to set up the Bot.

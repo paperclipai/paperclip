@@ -160,6 +160,7 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
         agent: { id: agents.id, status: agents.status },
         agentProvider: sql<string | null>`${agents.adapterConfig}->>'provider'`,
         bindingProvider: dotAgentBindings.providerKind,
+        bindingAgentId: dotAgentBindings.agentId,
       }).from(companyMemberships)
         .innerJoin(authUsers, eq(authUsers.id, companyMemberships.principalId))
         .innerJoin(companies, eq(companies.id, companyMemberships.companyId))
@@ -176,8 +177,14 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
         ? readConnection()
         : retryIdempotentDatabaseOperation(readConnection));
       if (!connection || connection.company.status === "archived" || connection.membershipRole === "viewer") throw invalidGrant();
+      // A sibling provider can keep the shared issuer online. Check the paired
+      // provider against current settings before access, exchange or rotation.
+      // Duet additionally checks its operator and binding below.
+      if (connection.bindingProvider !== null && connection.bindingProvider !== "claude_duet"
+        && !await externalBotEnabled(db, connection.bindingProvider, queryDb)) throw invalidGrant();
       if (connection.bindingProvider === "claude_duet" && !agentId) throw invalidGrant();
       if (!agentId) return { type: "none", source: "mcp_oauth", companyId: grant.companyId };
+      if (connection.bindingAgentId !== agentId || connection.bindingProvider !== connection.agentProvider) throw invalidGrant();
       // Paused Dot connections retain only the broker's fence inbox and ack
       // authority. Each task/tool method independently rejects paused agents.
       if (!connection.agent || ["terminated", "pending_approval"].includes(connection.agent.status)) throw invalidGrant();

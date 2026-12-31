@@ -497,6 +497,47 @@ describe("Dot onboarding with an operator-issued pairing capability", () => {
     ))).toMatchObject([{ action: "grok.paired", details: { provider: "grok_bot", bindingId: f.pairing.bindingId } }]);
   });
 
+  it.each(["openai_dot", "grok_bot"] as const)("blocks %s grants independently while the other Runner provider stays enabled", async provider => {
+    const disabled = await fixture(undefined, "ready", provider);
+    const active = await fixture(undefined, "ready", provider === "openai_dot" ? "grok_bot" : "openai_dot");
+    const tokens = await connect(disabled);
+    const live = await connect(active);
+    const { grant } = await disabled.oauth.authenticate(tokens.access_token);
+    const pending = await fixture(undefined, "ready", provider);
+    const consent = await pending.oauth.consentDotPairing(pending.id, pending.pairing.pairingCode);
+    const refresh = (f: typeof active, refresh_token: string) => f.oauth.token({
+      grant_type: "refresh_token", client_id: f.client.client_id, resource: config.resource, refresh_token,
+    });
+
+    await instanceSettingsService(db).updateExperimental({ enableOpenAiDot: provider !== "openai_dot", enableGrokBot: provider !== "grok_bot" });
+    await expect(disabled.oauth.authenticate(tokens.access_token)).rejects.toMatchObject({ code: "invalid_token", status: 401 });
+    await expect(disabled.oauth.authorizeGrant(grant.id)).rejects.toMatchObject({ code: "invalid_grant" });
+    await expect(exchange(pending, consent)).rejects.toMatchObject({ code: "invalid_grant" });
+    await expect(refresh(disabled, tokens.refresh_token!)).rejects.toMatchObject({ code: "invalid_grant" });
+    await disabled.oauth.revokeToken(tokens.refresh_token!, disabled.client.client_id);
+    const actor = { type: "agent", agentId: active.agent.id, companyId: active.company.id };
+    expect((await active.oauth.authenticate(live.access_token)).actor).toMatchObject(actor);
+    const renewed = await refresh(active, live.refresh_token!);
+    expect((await active.oauth.authenticate(renewed.access_token)).actor).toMatchObject(actor);
+
+    await instanceSettingsService(db).updateExperimental({ enableOpenAiDot: true, enableGrokBot: true });
+    await expect(disabled.oauth.authenticate(tokens.access_token)).rejects.toMatchObject({ code: "invalid_token" });
+    await expect(refresh(disabled, tokens.refresh_token!)).rejects.toMatchObject({ code: "invalid_grant" });
+  });
+
+  it.each(["openai_dot", "grok_bot"] as const)("keeps an unpaired Runner grant unprivileged when %s is off", async provider => {
+    const f = await fixture(undefined, "ready", provider);
+    await instanceSettingsService(db).updateExperimental({ enableOpenAiDot: provider !== "openai_dot", enableGrokBot: provider !== "grok_bot" });
+    await expect(f.oauth.consentDotPairing(f.id, f.pairing.pairingCode)).rejects.toMatchObject({ code: "invalid_grant" });
+    const consent = await f.oauth.consent(f.id, { type: "board", source: "session", userId: f.userId },
+      { decision: "approve", companyId: f.company.id, allowWrites: false });
+    const unpaired = await f.oauth.authenticate((await exchange(f, consent)).access_token);
+    expect(unpaired.actor).toMatchObject({ type: "none" });
+    const broker = dotRunnerBroker(db);
+    await expect(broker.mailbox(unpaired)).rejects.toMatchObject({ code: "access_denied" });
+    await expect(broker.pair(unpaired, f.pairing.pairingCode)).rejects.toMatchObject({ code: "access_denied" });
+  });
+
   it.each(["openai_dot", "grok_bot"] as const)("authenticates a warm %s token within three database statements", async (provider) => {
     const f = await fixture(undefined, "ready", provider);
     const tokens = await connect(f);
@@ -533,6 +574,17 @@ describe("Dot onboarding with an operator-issued pairing capability", () => {
     const membership = and(eq(companyMemberships.companyId, f.company.id), eq(companyMemberships.principalType, "user"),
       eq(companyMemberships.principalId, f.userId));
     const denied = { code: "invalid_token", status: 401 };
+
+    // Before pairing saved dotBindingId in the adapter config, the binding
+    // table still connected the grant to the agent and identified Dot.
+    await db.update(agents).set({ adapterConfig: f.agent.adapterConfig }).where(eq(agents.id, f.agent.id));
+    await expect(auth()).resolves.toMatchObject({ actor: { type: "agent", agentId: f.agent.id } });
+    await db.update(agents).set({ adapterConfig: { provider: "grok_bot" } }).where(eq(agents.id, f.agent.id));
+    await expect(auth()).rejects.toMatchObject(denied);
+    await db.update(agents).set({ adapterConfig: f.agent.adapterConfig }).where(eq(agents.id, f.agent.id));
+    await db.update(dotAgentBindings).set({ revokedAt: new Date() }).where(eq(dotAgentBindings.id, f.pairing.bindingId));
+    await expect(auth()).rejects.toMatchObject(denied);
+    await db.update(dotAgentBindings).set({ revokedAt: null }).where(eq(dotAgentBindings.id, f.pairing.bindingId));
 
     await db.update(companyMemberships).set({ status: "inactive" }).where(membership);
     await expect(auth()).rejects.toMatchObject(denied);
