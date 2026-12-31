@@ -2011,6 +2011,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     interactions,
     documents,
     props.creationActivity,
+    userProfileMap,
     workProducts,
     attachments,
     timelineEvents,

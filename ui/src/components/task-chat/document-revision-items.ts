@@ -69,7 +69,11 @@ interface DocumentEditingSession {
   editorIds: string[];
 }
 
-function groupIntoSessions(events: DocumentRevisionEvent[]): DocumentEditingSession[] {
+function wasAskedBetween(askedAt: readonly number[], earlier: DocumentRevisionEvent, laterMs: number): boolean {
+  return askedAt.some((ms) => ms >= earlier.timestampMs && ms < laterMs);
+}
+
+function groupIntoSessions(events: DocumentRevisionEvent[], askedAt: readonly number[]): DocumentEditingSession[] {
   const sorted = [...events].sort(
     (a, b) => a.timestampMs - b.timestampMs || a.revisionNumber - b.revisionNumber || a.eventId.localeCompare(b.eventId),
   );
@@ -79,7 +83,7 @@ function groupIntoSessions(events: DocumentRevisionEvent[]): DocumentEditingSess
     const isSameRun = Boolean(session?.latest.runId) && session!.latest.runId === event.runId;
     if (session && isSameRun) {
       session.latest = event;
-    } else if (session?.latest.editorId && event.editorId && isSameEditingSession(session.latest.createdAt, event.createdAt)) {
+    } else if (session?.latest.editorId && event.editorId && !wasAskedBetween(askedAt, session.latest, event.timestampMs) && isSameEditingSession(session.latest.createdAt, event.createdAt)) {
       session.latest = event;
       if (!session.editorIds.includes(event.editorId)) session.editorIds.push(event.editorId);
     } else {
@@ -103,7 +107,10 @@ export function buildDocumentThreadEntries(
   }
 
   const eventsByDocId = new Map<string, DocumentRevisionEvent[]>();
+  const askedAtByKey = new Map<string, number[]>();
   for (const event of creationActivity) {
+    const askedKey = readString(event.details, "askedAgentId") && readString(event.details, "documentKey");
+    if (askedKey) askedAtByKey.set(askedKey, [...(askedAtByKey.get(askedKey) ?? []), toMs(event.createdAt)]);
     if (!DOCUMENT_ACTIVITY_ACTIONS.has(event.action)) continue;
     const details = event.details ?? null;
     const key = readString(details, "key");
@@ -166,12 +173,14 @@ export function buildDocumentThreadEntries(
       continue;
     }
 
-    const sessions = groupIntoSessions(rawEvents);
+    const askedAt = askedAtByKey.get(document.key) ?? [];
+    const sessions = groupIntoSessions(rawEvents, askedAt);
     const newest = sessions.at(-1)!;
     const isNewestUnreported = document.latestRevisionNumber > newest.latest.revisionNumber;
     if (
       isNewestUnreported && newest.latest.editorId && document.updatedByUserId && !document.updatedByAgentId
       && isSameEditingSession(newest.latest.createdAt, document.updatedAt)
+      && !wasAskedBetween(askedAt, newest.latest, toMs(document.updatedAt))
     ) {
       newest.latest = {
         ...newest.latest,

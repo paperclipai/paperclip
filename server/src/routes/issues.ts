@@ -12975,6 +12975,7 @@ export function issueRoutes(
           ...(thread.kind === "suggestion" ? { kind: thread.kind } : {}),
           commentId: firstComment?.id ?? null,
           revisionNumber: thread.currentRevisionNumber,
+          ...(firstComment?.askedAgentId ? { askedAgentId: firstComment.askedAgentId } : {}),
           quote: thread.selectedText.slice(0, 240),
           ...summarizeIssueReferenceActivityDetails({
             addedReferencedIssues: referenceDiff.addedReferencedIssues.map(
@@ -13092,6 +13093,7 @@ export function issueRoutes(
           threadId: comment.threadId,
           commentId: comment.id,
           bodySnippet: comment.body.slice(0, 120),
+          ...(comment.askedAgentId ? { askedAgentId: comment.askedAgentId } : {}),
           ...summarizeIssueReferenceActivityDetails({
             addedReferencedIssues: referenceDiff.addedReferencedIssues.map(
               summarizeIssueRelationForActivity,

@@ -43,6 +43,7 @@ vi.mock("@/components/IssueDocumentEditor", () => ({
       ))}
       {chrome?.onCreateTab ? <button type="button" data-testid="new-tab" onClick={() => void chrome.onCreateTab?.("Launch Notes!")} /> : null}
       <button type="button" data-testid="accept" onClick={() => void acceptSuggestions?.([{ id: "thread-1", original: "old", replacement: "new", start: 0 }], "Accepted text")} />
+      <button type="button" data-testid="late-edit" onClick={() => onChange("Typed on the old text", "Text before the update")} />
       <textarea data-testid="doc-editor" readOnly={readOnly} value={value} onChange={(event) => onChange(event.target.value)} />
     </div>
   ),
@@ -272,6 +273,15 @@ describe("TaskDocumentPanel", () => {
     expect(editorValue()).toBe("Newer text");
   });
 
+  it("shows the linked revision when the cached document is older than the saved one", async () => {
+    mockIssuesApi.getDocumentRevision.mockResolvedValue(rev2);
+    serverDoc = { ...currentDoc, body: "Remote v3 content", latestRevisionId: "rev-remote-3", latestRevisionNumber: 3 };
+    renderPanel({ revisionId: currentDoc.latestRevisionId!, initialDocument: currentDoc });
+    await flushTicks();
+    expect(container.querySelector('[data-testid="document-historical-preview-banner"]')).not.toBeNull();
+    expect(container.textContent).not.toContain("Remote v3 content");
+  });
+
   it("stays fail-closed when a pinned revisionId returns 404", async () => {
     mockIssuesApi.getDocumentRevision.mockRejectedValue(new ApiError("Not found", 404, null));
     renderPanel({ revisionId: "missing-rev" });
@@ -423,6 +433,25 @@ describe("TaskDocumentPanel", () => {
     await flushTicks();
     expect(mockIssuesApi.upsertDocument).toHaveBeenLastCalledWith(...savedCall("Local conflicted content", "rev-remote-3"));
     expect(container.querySelector('[data-testid="document-edit-conflict-banner"]')).toBeNull();
+  });
+
+  it("asks before an edit that was typed on older text replaces a remote change", async () => {
+    renderPanel();
+    await flushTicks();
+    serverDoc = remoteDoc;
+    await act(async () => queryClient.invalidateQueries());
+    await flushTicks();
+    expect(editorValue()).toBe("Remote v3 content");
+    await click("late-edit");
+    mockIssuesApi.upsertDocument.mockRejectedValueOnce(new ApiError("Document changed", 409, null));
+    await save();
+    expect(mockIssuesApi.upsertDocument).toHaveBeenLastCalledWith(...savedCall("Typed on the old text", "rev-2"));
+    expect(editorValue()).toBe("Typed on the old text");
+    const banner = container.querySelector('[data-testid="document-edit-conflict-banner"]');
+    const overwrite = Array.from(banner!.querySelectorAll("button")).find((button) => button.textContent?.includes("Overwrite"));
+    await act(async () => overwrite!.click());
+    await flushTicks();
+    expect(mockIssuesApi.upsertDocument).toHaveBeenLastCalledWith(...savedCall("Typed on the old text", "rev-remote-3"));
   });
 
   it("accepts suggestions with the save that applies them", async () => {

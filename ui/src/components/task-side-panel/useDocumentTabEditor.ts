@@ -144,7 +144,10 @@ export function useDocumentTabEditor({
     [companyId, documentIssueId, documentKey, issueId],
   );
 
+  const olderBaseRevisionIdRef = useRef<string | null>(null);
   const setDraft = useCallback((next: DocumentDraft | null) => {
+    const previous = draftRef.current;
+    if (previous && previous.baseRevisionId !== next?.baseRevisionId) olderBaseRevisionIdRef.current = previous.baseRevisionId;
     draftRef.current = next;
     setDraftState(next);
   }, []);
@@ -427,16 +430,22 @@ export function useDocumentTabEditor({
   const updateDraftBody = useCallback((edited: string, previous?: string) => {
     const local = draftRef.current;
     if (!local) return;
-    const body = previous === undefined || previous === local.body
+    const merged = previous === undefined || previous === local.body
       ? edited
-      : mergeRemoteMarkdown(previous, edited, local.body) ?? edited;
-    const next = { ...local, body };
+      : mergeRemoteMarkdown(previous, edited, local.body);
+    const next = merged === null
+      ? { body: edited, baseBody: previous!, baseRevisionId: olderBaseRevisionIdRef.current ?? local.baseRevisionId }
+      : { ...local, body: merged };
     setDraft(next);
     storeDraft(next);
+    if (merged === null && !conflictDocRef.current) {
+      setConflictDoc(currentDocRef.current);
+      setSaveStatus("error");
+    }
     if (conflictDocRef.current) return;
     setSaveStatus((status) => (status === "saving" ? status : "idle"));
     setSaveError(null);
-  }, [setDraft, storeDraft]);
+  }, [setConflictDoc, setDraft, storeDraft]);
 
   const reloadLatestFromConflict = useCallback(() => {
     const remote = conflictDocRef.current;

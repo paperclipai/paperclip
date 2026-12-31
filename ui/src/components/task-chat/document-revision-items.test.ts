@@ -296,5 +296,20 @@ describe("buildDocumentThreadEntries", () => {
       ["resource:document:doc-1:rev:4", "#document-teams-design-v1&revision=rev-4"],
       ["resource:document:doc-1:rev:5", "#document-teams-design-v1"],
     ]);
+
+    const asked = makeEvent({
+      id: "evt-asked",
+      action: "issue.document_annotation_comment_added",
+      actorType: "user",
+      actorId: "sam",
+      createdAt: new Date("2026-12-23T10:10:00.000Z"),
+      details: { key: "teams-design-v1", documentKey: "teams-design-v1", threadId: "thread-1", askedAgentId: "agent-1" },
+    });
+    expect(buildDocumentThreadEntries([saved], [...edits, asked], names).map(({ id }) => id)).toEqual([
+      "resource:document:doc-1:rev:1",
+      "resource:document:doc-1:rev:3",
+    ]);
+    const afterQuestion = makeDoc({ ...saved, latestRevisionId: "rev-3", latestRevisionNumber: 3 });
+    expect(buildDocumentThreadEntries([afterQuestion], [edits[0]!, edits[1]!, asked], names)).toHaveLength(2);
   });
 });

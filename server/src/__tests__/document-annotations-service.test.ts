@@ -1168,6 +1168,38 @@ describeEmbeddedPostgres("documentAnnotationService", () => {
     expect(answered.comments).toHaveLength(2);
     expect(answered.comments[0]).toMatchObject({ answerCommentId: answered.comments[1]!.id, question: { agentId, state: "answered" } });
     expect(answered.comments[1]).toMatchObject({ body: "It costs 20 euros.", authorAgentId: agentId, chatCommentId: reply.id });
+
+    const second = await annotations.addComment(issueId, "plan", thread.id, { body: "And for children?", askedAgentId: agentId }, person);
+    const secondMessage = await send(second.id, "And for children?");
+    const other = await service.addComment(chatId, "What is the weather?", { userId });
+    const batch = await withDocumentQuestions(db, companyId, [secondMessage, other]);
+    expect(batch[0]!.body).toContain(`/annotations/${thread.id}/comments`);
+    expect(batch[0]!.body).not.toContain("Your final reply is also posted");
+    expect(batch[1]!.body).toBe("What is the weather?");
+    const sharedRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: sharedRunId, companyId, agentId, issueId: chatId, status: "running",
+      contextSnapshot: { issueId: chatId, wakeCommentId: other.id, wakeCommentIds: [secondMessage.id, other.id], conversationSessionGeneration: 0 },
+    });
+    await service.addComment(chatId, "It is sunny.", { agentId, runId: sharedRunId }, { completionReply: true });
+    const shared = await readThread();
+    expect(shared.comments.at(-1)!.body).toBe("I answered this in our chat, together with other messages.");
+    expect(shared.comments.find(({ id }) => id === second.id)?.question?.state).toBe("answered");
+
+    const quarantined = { preset: "low_trust_review", disposition: "quarantined" } as never;
+    await db.update(documents).set({ sourceTrust: quarantined }).where(eq(documents.id, document.id));
+    const [untrusted] = await withDocumentQuestions(db, companyId, [message]);
+    expect(untrusted!.body).toContain("comes from an untrusted source");
+    for (const part of ["selected text", "omega"]) expect(untrusted!.body).not.toContain(part);
+    await db.update(documents).set({ sourceTrust: null }).where(eq(documents.id, document.id));
+
+    const ownerId = randomUUID();
+    await db.update(issues).set({
+      visibility: "private", assigneeAgentId: null, createdByAgentId: null, createdByUserId: ownerId, responsibleUserId: ownerId, assigneeUserId: null,
+    }).where(eq(issues.id, issueId));
+    const [hidden] = await withDocumentQuestions(db, companyId, [message]);
+    expect(hidden!.body).toContain("do not have access");
+    for (const part of ["selected text", "omega", thread.id]) expect(hidden!.body).not.toContain(part);
   });
 
   it("does not let an agent ask another agent from a document comment", async () => {

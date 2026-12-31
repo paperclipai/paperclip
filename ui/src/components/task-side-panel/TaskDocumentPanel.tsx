@@ -155,6 +155,7 @@ export function TaskDocumentPanel({
       }
     },
     initialData: initialDocument,
+    refetchOnMount: revisionId || revisionNumber ? "always" : true,
   });
 
   const needsPinnedRevision = selection.mode === "initial" && Boolean(revisionId);
@@ -283,7 +284,7 @@ export function TaskDocumentPanel({
   }, [currentDoc, revisionState, selectedHistoricalRevision]);
 
   const isHistoricalPreview = Boolean(selectedHistoricalRevision);
-  const opensLatest = selection.mode === "initial" && currentDoc !== null && (
+  const opensLatest = selection.mode === "initial" && currentDoc !== null && currentDocQuery.isFetchedAfterMount && !currentDocQuery.isFetching && (
     revisionId ? revisionId === currentDoc.latestRevisionId : revisionNumber === currentDoc.latestRevisionNumber
   );
   useEffect(() => {
