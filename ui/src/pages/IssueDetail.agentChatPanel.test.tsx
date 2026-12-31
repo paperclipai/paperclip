@@ -485,6 +485,7 @@ describe("AgentChat desktop side panel toggle", () => {
       reload?: boolean;
       projectId?: string | null;
       pageContext?: MinichatPageContextPayload | null;
+      initialEntry?: string;
     },
   ) {
     const targetAgent = options?.agent ?? AGENT;
@@ -497,7 +498,7 @@ describe("AgentChat desktop side panel toggle", () => {
     }
     await act(async () => {
       root.render(
-        <Harness initialEntry={`/PAP/chats/${targetAgent.urlKey}`}>
+        <Harness initialEntry={options?.initialEntry ?? `/PAP/chats/${targetAgent.urlKey}`}>
           <BreadcrumbBar showPropertiesToggle />
           <TaskDetailSurface
             key={`${targetAgent.id}:${targetUserId ?? ""}`}
@@ -1047,5 +1048,26 @@ describe("AgentChat desktop side panel toggle", () => {
         pageContext: projectContext,
       }),
     );
+  });
+
+  it("opens the chat side panel automatically when navigating directly to a ?tab= deep link even if saved closed", async () => {
+    testState.coordinator = true;
+    testState.issue = CHAT_ISSUE;
+    testState.isMobile = false;
+
+    // First verify the panel starts closed by default in coordinator chat.
+    await renderChat(CHAT_ISSUE, { agent: AGENT, userId: "user-1" });
+    expect(container.querySelector("aside")?.getAttribute("aria-hidden")).toBe("true");
+
+    // Direct navigation to ?tab=artifacts opens the side panel with Artifacts active.
+    await renderChat(CHAT_ISSUE, {
+      agent: AGENT,
+      userId: "user-1",
+      reload: true,
+      initialEntry: `/PAP/chats/${AGENT.urlKey}?tab=artifacts`,
+    });
+    expect(container.querySelector("aside")?.getAttribute("aria-hidden")).not.toBe("true");
+    const activeTab = container.querySelector('[role="tab"][aria-selected="true"]');
+    expect(activeTab?.textContent).toBe("Artifacts");
   });
 });

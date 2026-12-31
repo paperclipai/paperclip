@@ -758,4 +758,82 @@ describe("projects list performance and fail-closed authorization", () => {
       await provider.shutdown();
     }
   });
+
+  it("skips per-project decideReads for open projects on ?view=summary for board actors, checks private projects, and strips internal visibility from response", async () => {
+    mocks.projectDiscoveryCandidateIds.mockResolvedValue(null);
+    mocks.decide.mockResolvedValue({
+      allowed: true,
+      reason: "allow_simple_company_member",
+      action: "project:read",
+      explanation: "Allowed",
+    });
+    mocks.listSummaries.mockResolvedValue([
+      {
+        id: projectAId,
+        name: "Open Summary A",
+        status: "in_progress",
+        description: "Summary A",
+        descriptionTruncated: false,
+        visibility: "open",
+      },
+      {
+        id: projectBId,
+        name: "Private Summary B",
+        status: "in_progress",
+        description: "Summary B",
+        descriptionTruncated: false,
+        visibility: "private",
+      },
+    ]);
+    mocks.decideReads.mockResolvedValue([{ allowed: false }]);
+
+    const app = createRouteApp({
+      type: "board",
+      userId: "user-1",
+      source: "session",
+      isInstanceAdmin: false,
+      companyIds: [companyId],
+      memberships: [{ companyId, membershipRole: "member", status: "active" }],
+    });
+
+    const res = await request(app)
+      .get(`/api/companies/${companyId}/projects?view=summary&limit=50`)
+      .expect(200);
+    expect(res.body).toEqual({
+      projects: [
+        {
+          id: projectAId,
+          name: "Open Summary A",
+          status: "in_progress",
+          description: "Summary A",
+          descriptionTruncated: false,
+        },
+      ],
+      nextCursor: null,
+    });
+    expect(res.body.projects[0]).not.toHaveProperty("visibility");
+    expect(mocks.decideReads).toHaveBeenCalledTimes(1);
+    expect(mocks.decideReads).toHaveBeenCalledWith(
+      expect.objectContaining({ type: "board", userId: "user-1" }),
+      [{ type: "project", companyId, projectId: projectBId }],
+    );
+
+    mocks.decideReads.mockReset();
+    mocks.listSummaries.mockResolvedValue([
+      {
+        id: projectAId,
+        name: "Open Summary A",
+        status: "in_progress",
+        description: null,
+        descriptionTruncated: false,
+        visibility: "open",
+      },
+    ]);
+    const allOpenRes = await request(app)
+      .get(`/api/companies/${companyId}/projects?view=summary&limit=50`)
+      .expect(200);
+    expect(allOpenRes.body.projects).toHaveLength(1);
+    expect(allOpenRes.body.projects[0]).not.toHaveProperty("visibility");
+    expect(mocks.decideReads).not.toHaveBeenCalled();
+  });
 });

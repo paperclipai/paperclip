@@ -395,6 +395,7 @@ export function documentService(db: Db) {
       sourceTrust?: typeof documents.$inferInsert.sourceTrust;
       lockedDocumentStrategy?: "conflict" | "create_new_document";
       beforeLockedWrite?: (tx: Db) => Promise<void>;
+      beforeRevisionWrite?: (tx: Db, documentId: string) => Promise<void>;
     }, options: { initialTaskCreation?: boolean } = {}) => {
       const key = normalizeDocumentKey(input.key);
       const issue = await db
@@ -583,6 +584,7 @@ export function documentService(db: Db) {
               });
             }
 
+            await input.beforeRevisionWrite?.(tx as unknown as Db, existing.id);
             await notifyIssueGraphRecovery(tx, { companyId: issue.companyId, issueId: issue.id });
             const nextRevisionNumber = existing.latestRevisionNumber + 1;
             const [revision] = await tx

@@ -33,6 +33,7 @@ import {
   nativeRetryCancellationCommitCondition,
   nativeRetryCancellationEligible,
   claimCancellationRequest,
+  interruptedDuetStop,
   rethrowNativeCancellationLockConflict,
 } from "../native-runtime/native-cancellation-request.js";
 import {
@@ -2078,7 +2079,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       return run;
     }
     let errorCode = options.errorCode ?? "cancelled";
-    let cancellation = ((options.expectedStatus || committedBudgetCancellation) && run.resultJson?.startupCancellation
+    let cancellation = (options.nativeStopRecovery ? interruptedDuetStop(run) : null) ?? ((options.expectedStatus || committedBudgetCancellation) && run.resultJson?.startupCancellation
       ? readRunCancellation(run.resultJson) : null) ?? requestedRunCancellation(options.resultJson ?? {}, reason);
 
     const pendingProcessCancellation = processRunCancellationSettlements.get(

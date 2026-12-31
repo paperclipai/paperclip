@@ -43,6 +43,9 @@ import { deliverConversationComments } from "../services/agent-conversations.js"
 import { resolveHeartbeatNativeRuntimeMode, resolveNativeRuntimeMode } from "../services/native-runtime/runtime-mode.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { requestedRunCancellation } from "../services/run-cancellation.js";
+import { currentProcessSpaceHash } from "../services/controller-process-identity.js";
+import { currentNativeControllerIdentity } from "../services/native-runtime/native-restart-recovery.js";
+import { setNativeExecutionActive } from "../services/native-runtime/native-active-runs.js";
 import { consumeDotHistoryReceipt, publishActiveDotComment } from "../services/dot-assignment-follow-up.js";
 import { createPostgresWakeQueueAdapter } from "../modules/wake-queue/adapters/postgres.js";
 import { createReleaseIssueExecution } from "../modules/wake-queue/application/use-cases.js";
@@ -89,6 +92,11 @@ describe("durable Dot Runner integration", () => {
       const unboundId = randomUUID();
       const denied = await client.send("paperclip_dot_accept", { assignmentId: unboundId, requestId: randomUUID() });
       expect(denied.body.result).toMatchObject({ isError: true });
+      const page = await client("paperclip_dot_inbox", { after: 0 });
+      expect(page.pendingOffer).toMatchObject({ assignmentId });
+      expect(page.pendingOffer).not.toHaveProperty("assignment");
+      const retry = await client("paperclip_dot_inbox", { after: page.nextCursor, includeAssignment: true });
+      expect(retry).toMatchObject({ items: [], pendingOffer: { assignment: { assignmentId, status: "offered" } } });
       expect(await client("paperclip_dot_read", { assignmentId })).toMatchObject({ status: "offered" });
 
       const observe = async (requestId: string, state: Record<string, unknown>) => vi.waitFor(async () => {
@@ -99,6 +107,7 @@ describe("durable Dot Runner integration", () => {
       const acceptId = randomUUID();
       const accepted = await client("paperclip_dot_accept", { assignmentId, requestId: acceptId });
       if (accepted.status !== "accepted") await observe(acceptId, { status: "accepted" });
+      expect(await client("paperclip_dot_read", { assignmentId })).toMatchObject({ status: "accepted" });
       const reading = client("paperclip_dot_tool", { assignmentId, requestId: readId, name: "get_task", arguments: { taskId } });
       try {
         await heldRead.waitForForward();
@@ -116,12 +125,13 @@ describe("durable Dot Runner integration", () => {
 
       const spans = exporter.getFinishedSpans().filter(span => span.name === "mcp.agent.call");
       const entries = (tool: string) => spans.filter(span => span.attributes["paperclip.mcp.tool"] === `paperclip_dot_${tool}`);
-      expect(entries("read").map(span => span.attributes)).toEqual([{
+      expect(entries("read").map(span => span.attributes)).toEqual(["offered", "accepted"].map(status => ({
         "paperclip.mcp.tool": "paperclip_dot_read",
         "paperclip.mcp.agent_hash": agentHash,
         "paperclip.task.run.run_id": runHash,
         "paperclip.mcp.outcome": "completed",
-      }]);
+        "paperclip.mcp.read_status": status,
+      })));
       expect(entries("accept")).toMatchObject([
         { attributes: {
           "paperclip.mcp.tool": "paperclip_dot_accept", "paperclip.mcp.agent_hash": agentHash, "paperclip.mcp.outcome": "rejected",
@@ -142,7 +152,12 @@ describe("durable Dot Runner integration", () => {
         }),
         status: { code: 0 },
       })]));
-      expect(entries("inbox")[0]?.attributes["paperclip.task.run.run_id"]).toBeUndefined();
+      const inbox = { "paperclip.mcp.tool": "paperclip_dot_inbox", "paperclip.mcp.agent_hash": agentHash, "paperclip.mcp.outcome": "completed" };
+      expect(entries("inbox").map(span => span.attributes)).toEqual([
+        { ...inbox, "paperclip.task.run.run_id": runHash, "paperclip.mcp.include_assignment": false, "paperclip.mcp.inbox_offer": "reference" },
+        { ...inbox, "paperclip.task.run.run_id": runHash, "paperclip.mcp.include_assignment": true, "paperclip.mcp.inbox_offer": "inline" },
+        { ...inbox, "paperclip.mcp.include_assignment": false, "paperclip.mcp.inbox_offer": "none" },
+      ]);
       expect(spans.every(span => !span.parentSpanContext && !span.events.length)).toBe(true);
       expect(JSON.stringify(spans.map(span => span.attributes))).not.toContain(unboundId);
 
@@ -675,14 +690,37 @@ describe("durable Dot Runner integration", () => {
     try {
       const read = () => f.broker.read(f.principal, assignment.id);
       const direct = await read();
+      const inbox = (after = 0, includeAssignment = true) =>
+        grokTestClient(f)("paperclip_dot_inbox", { after, includeAssignment });
+      const expectReferenceOnly = async () => {
+        const page = await inbox();
+        expect(page.pendingOffer).toMatchObject({ assignmentId: assignment.id });
+        expect(page.pendingOffer).not.toHaveProperty("assignment");
+        expect(JSON.stringify(page)).not.toContain(message!.body);
+      };
       expect(direct).toMatchObject({
         requestOrigin: "paperclip",
         directChatReply: { sender: "pairing_operator", destination: "same_paperclip_chat" },
         assignmentInstructions: expect.stringContaining("without asking the sender again"),
       });
+      const toolPrefix = provider === "grok_bot" ? "paperclip_grok" : "paperclip_dot";
+      const inboxTool = (await createDotRunnerMcpTools(db).listTools(f.principal))
+        .find(tool => tool.name === `${toolPrefix}_inbox`);
       if (provider === "grok_bot") {
+        expect(inboxTool?.inputSchema.properties).not.toHaveProperty("includeAssignment");
         expect(direct.assignmentInstructions).toContain("Do not post a separate reply");
       } else {
+        expect(inboxTool?.inputSchema.properties).toHaveProperty("includeAssignment.type", "boolean");
+        const legacy = await grokTestClient(f)("paperclip_dot_inbox", { after: 0 });
+        expect(await inbox(0, false)).toEqual(legacy);
+        expect(legacy.pendingOffer).not.toHaveProperty("assignment");
+        const first = await inbox();
+        const retry = await inbox(first.nextCursor);
+        expect(first.items).toEqual(legacy.items);
+        expect(JSON.stringify(first.items)).not.toContain(message!.body);
+        expect(first.pendingOffer.assignment).toEqual(JSON.parse(JSON.stringify(direct)));
+        expect(retry).toMatchObject({ items: [], nextCursor: first.nextCursor, pendingOffer: first.pendingOffer });
+        expect(await db.select().from(dotRunnerOperations).where(eq(dotRunnerOperations.assignmentId, assignment.id))).toEqual([]);
         expect(direct.assignmentInstructions).not.toMatch(/read_current_wake_comments|get_task_history/);
         expect(direct).toMatchObject({
           currentMessage: { id: message!.id, text: message!.body }, tools: immediate, deferredToolIds: deferred,
@@ -737,6 +775,7 @@ describe("durable Dot Runner integration", () => {
         expect(redacted).not.toHaveProperty("deferredToolIds");
         expect(redacted).not.toHaveProperty("currentMessage");
         expect(JSON.stringify(redacted)).not.toContain(message!.body);
+        await expectReferenceOnly();
         await setProjection({ ...projection, tools: exactTools });
         for (const extra of [{ fallbackFetchNeeded: true }, { recovery: { attemptCount: 1 } }, { commentIds: [randomUUID()] }]) {
           await db.update(heartbeatRuns).set({ contextSnapshot: { ...context, paperclipWake: { ...context.paperclipWake, ...extra } } })
@@ -745,18 +784,22 @@ describe("durable Dot Runner integration", () => {
           expect(fallback.tools).toEqual(exactTools);
           expect(fallback).not.toHaveProperty("toolUsageInstructions");
           expect(fallback).not.toHaveProperty("currentMessage");
+          await expectReferenceOnly();
         }
         await setProjection(projection);
         await db.update(heartbeatRuns).set({ contextSnapshot: context }).where(eq(heartbeatRuns.id, run.id));
         await db.update(issues).set({ reviewPolicy: "human_only" }).where(eq(issues.id, chat!.id));
         expect((await read()).tools).toEqual(tools);
+        await expectReferenceOnly();
         await db.update(issues).set({ reviewPolicy: chat!.reviewPolicy }).where(eq(issues.id, chat!.id));
         await db.update(issueComments).set({ kvLabels: { mode: "structured" } }).where(eq(issueComments.id, message!.id));
         expect((await read()).tools).toEqual(tools);
+        await expectReferenceOnly();
         await db.update(issueComments).set({ kvLabels: {} }).where(eq(issueComments.id, message!.id));
       }
       await db.update(issueComments).set({ authorUserId: randomUUID() }).where(eq(issueComments.id, message!.id));
       const otherSender = await read();
+      if (provider === "openai_dot") await expectReferenceOnly();
       expect(otherSender).not.toHaveProperty("directChatReply");
       expect(otherSender).not.toHaveProperty("deferredToolIds");
       expect(otherSender).not.toHaveProperty("currentMessage");
@@ -779,6 +822,7 @@ describe("durable Dot Runner integration", () => {
         companyId: f.company.id, issueId: chat!.id, assetId: asset!.id, issueCommentId: message!.id,
       });
       expect(await read()).not.toHaveProperty("directChatReply");
+      if (provider === "openai_dot") await expectReferenceOnly();
     } finally { if (provider === "openai_dot") await f.events.unsubscribe(f.principal, f.subscription); await f.events.stop(); }
   }, 30000);
 
@@ -1441,7 +1485,7 @@ describe("durable Dot Runner integration", () => {
     let now = Date.now();
     const { f, run, assignment, issueId } = await liveOffer({ now: () => now });
     const call = grokTestClient(f);
-    const drain = (after = 0) => call("paperclip_dot_inbox", { after });
+    const drain = (after = 0) => call("paperclip_dot_inbox", { after, includeAssignment: true });
     const assignmentId = assignment.id;
     await f.tickDotEvents();
     const first = await drain();
@@ -1493,7 +1537,7 @@ describe("durable Dot Runner integration", () => {
   it("drains Dot correction pages before surfacing the current offer and preserves the cursor on pause", async () => {
     const { f, assignment } = await liveOffer();
     const first = await f.broker.mailbox(f.principal);
-    const drain = (after: number) => f.broker.mailbox(f.principal, after);
+    const drain = (after: number) => f.broker.mailbox(f.principal, after, true);
     const corrections = await db.insert(dotMailboxItems).values(Array.from({ length: 51 }, () => ({
       companyId: f.company.id, bindingId: f.snapshot.bindingId, bindingGeneration: f.snapshot.bindingGeneration,
       assignmentId: assignment.id, kind: "follow_up" as const, sourceEventId: randomUUID(), references: { commentId: randomUUID() },
@@ -1514,7 +1558,7 @@ describe("durable Dot Runner integration", () => {
   it("hides a Dot offer when task, run, grant, generation or deadline authority changes", async () => {
     const { f, assignment, run, issueId } = await liveOffer();
     const { nextCursor } = await f.broker.mailbox(f.principal);
-    const drain = () => f.broker.mailbox(f.principal, nextCursor);
+    const drain = () => f.broker.mailbox(f.principal, nextCursor, true);
     const hidden = async () => expect(await drain()).not.toHaveProperty("pendingOffer");
     const target = eq(dotRunnerAssignments.id, assignment.id);
     expect(await drain()).toMatchObject({ pendingOffer: { assignmentId: assignment.id } });
@@ -1954,6 +1998,211 @@ describe("durable Dot Runner integration", () => {
       .toBe(action === "accept" ? "accepted" : "settled");
     await f.events.unsubscribe(f.principal, f.subscription); await f.events.stop();
   }, 30000);
+
+  it.each(["failed", "timed_out"])("keeps the Duet revocation after late progress fences a %s run", async status => {
+    const f = await fixture({ provider: "claude_duet" });
+    const { run, assignment } = await offeredWork(f);
+    const companyId = f.company.id, agentId = f.agent.id;
+    const port = f.broker.port({ binding: { companyId, agentId, runId: run.id }, provider: { kind: "claude_duet", binding: f.snapshot } });
+    const binding = { ...f.snapshot, runId: run.id, normalizedSessionId: assignment.normalizedSessionId,
+      turnId: assignment.turnId, assignmentRevision: assignment.revision };
+    try {
+      const issueId = randomUUID();
+      await db.insert(issues).values({ id: issueId, companyId, title: "Late progress", status: "blocked", assigneeAgentId: agentId });
+      await db.update(heartbeatRuns).set({ status, issueId, nativeIssueId: issueId, resultJson: {} }).where(eq(heartbeatRuns.id, run.id));
+      const requestId = randomUUID();
+      await db.insert(dotRunnerOperations).values({ companyId, assignmentId: assignment.id, requestId,
+        digest: "test", command: { action: "progress" }, status: "admitted" });
+      await port.settle({ sourceEventId: randomUUID(), payload: { requestId, binding, outcome: { status: "completed" } } });
+      const [row] = await db.select().from(dotRunnerAssignments).where(eq(dotRunnerAssignments.id, assignment.id));
+      expect(row?.status).toBe("fenced");
+      const event = { sourceEventId: randomUUID(), payload: { kind: "authority_revoked", binding } };
+      await port.dispatch(event);
+      await port.dispatch(event);
+      await port.dispatch({ ...event, sourceEventId: randomUUID() });
+      const items = (await f.broker.mailbox(f.principal)).items.filter(item => item.kind === "authority_revoked");
+      expect(items).toHaveLength(1);
+      expect(items[0]?.references).toMatchObject({ assignmentId: assignment.id, runId: run.id, externalStopConfirmed: false });
+    } finally { await f.events.stop(); }
+  });
+
+  it.each(["restart", "acknowledged", "board retry", "late receipt", "before audit", "first fence", "correlated",
+    "detached restart", "detached board", "recycled controller", "recycled Runner"] as const)(
+    "settles an interrupted local Duet Stop without claiming external termination (%s)", async route => {
+    const f = await fixture({ provider: "claude_duet" });
+    const companyId = f.company.id, agentId = f.agent.id;
+    const { run, assignment } = await offeredWork(f);
+    const issueId = randomUUID(), intentAuditId = randomUUID();
+    const operator = { cancelledByActorType: "user", cancelledByUserId: f.userId };
+    const cancellation = requestedRunCancellation(operator, "Cancelled by a user");
+    const intent = { schema: "paperclip.native-cancellation.v1", runId: run.id, companyId, issueId,
+      scope: "run", reasonCode: "cancellation_run_only", effects: ["release_run_resources"], intentId: "native-cancellation:" + randomUUID(),
+      intentAuditId, dispatchState: "pending", dispatched: false };
+    const acknowledgementAuditId = randomUUID();
+    const beforeIntent = route === "before audit" || route === "first fence" || route === "correlated";
+    const cancellationRequestId = randomUUID();
+    const startupCancellation = { requestedAt: cancellation.recordedAt, beforeNativeSelection: false };
+    const nativeCancellation = beforeIntent ? undefined : route === "acknowledged" ? { ...intent, dispatchState: "acknowledged", acknowledgementAuditId } : intent;
+    const host = currentProcessSpaceHash();
+    const deadPid = 2_000_000_001;
+    const now = new Date();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Await an operator decision", status: "in_progress",
+      assigneeAgentId: agentId, executionRunId: run.id, checkoutRunId: run.id });
+    await db.update(dotRunnerAssignments).set({ status: "accepted", acceptedAt: now }).where(eq(dotRunnerAssignments.id, assignment.id));
+    await db.update(heartbeatRuns).set({ status: "running", startedAt: now, runtimeMode: "native", nativeIssueId: issueId,
+      issueId, driverKind: "claude_duet_mcp", nativeSessionId: assignment.normalizedSessionId, responsibleUserId: f.userId,
+      contextSnapshot: { issueId }, processPid: deadPid, processGroupId: deadPid, processStartedAt: now, processHostHash: host,
+      resultJson: { ...operator, nativeCancellation, executionCancellation: { state: "requested", requestedAt: cancellation.recordedAt },
+        ...(route === "first fence" ? {} : route === "correlated"
+          ? { startupCancellation: { ...startupCancellation, cancellationRequestId, requestedBy: { type: "board", userId: f.userId } } }
+          : { cancellation, startupCancellation: { ...startupCancellation, errorCode: "cancelled" } }) },
+    }).where(eq(heartbeatRuns.id, run.id));
+    await db.insert(nativeRunFinalizations).values({ runId: run.id, companyId, issueId, phase: "observed", attempt: 1,
+      controllerGeneration: 1, controllerBootId: randomUUID(), controllerHostHash: host, controllerPid: deadPid + 1,
+      controllerProcessStartedAt: now, leaseOwner: randomUUID(), leaseExpiresAt: new Date(Date.now() + 600_000) });
+    if (!beforeIntent) await db.insert(activityLog).values({ id: intentAuditId, companyId, actorType: "system", actorId: "native-session-cancellation",
+      action: "native.cancellation_intent_recorded", entityType: "heartbeat_run", entityId: run.id, runId: run.id, agentId,
+      details: { intentId: intent.intentId, scope: "run", reasonCode: intent.reasonCode, effects: intent.effects } });
+    if (route === "acknowledged") {
+      await db.insert(activityLog).values({ id: acknowledgementAuditId, companyId, actorType: "system", actorId: "native-session-cancellation",
+        action: "native.cancellation_dispatch_acknowledged", entityType: "heartbeat_run", entityId: run.id, runId: run.id, agentId,
+        details: { intentId: intent.intentId, intentAuditId, dispatched: false } });
+    }
+    const port = f.broker.port({ binding: { companyId, agentId, runId: run.id }, provider: { kind: "claude_duet", binding: f.snapshot } });
+    const binding = { ...f.snapshot, runId: run.id, normalizedSessionId: assignment.normalizedSessionId,
+      turnId: assignment.turnId, assignmentRevision: assignment.revision };
+    const heartbeat = heartbeatService(db);
+    const recover = () => heartbeat.recoverNativeRunsAfterRestart(new Date(), [run.id]);
+    const readAssignment = async () => (await db.select().from(dotRunnerAssignments).where(eq(dotRunnerAssignments.id, assignment.id)))[0];
+    try {
+      if (route === "late receipt") {
+        const requestId = randomUUID();
+        await db.insert(dotRunnerOperations).values({ companyId, assignmentId: assignment.id, requestId,
+          digest: "test", command: { action: "progress" }, status: "admitted" });
+        await port.settle({ sourceEventId: randomUUID(), payload: { requestId, binding, outcome: { status: "completed" } } });
+      }
+      if (route === "recycled controller" || route === "recycled Runner") {
+        const controller = await currentNativeControllerIdentity();
+        const older = new Date(controller.processStartedAt.getTime() - 60_000);
+        if (route === "recycled controller") {
+          await db.update(nativeRunFinalizations).set({ controllerPid: process.pid, controllerProcessStartedAt: older })
+            .where(eq(nativeRunFinalizations.runId, run.id));
+        } else {
+          await db.update(heartbeatRuns).set({ processPid: process.pid, processGroupId: process.pid, processStartedAt: older })
+            .where(eq(heartbeatRuns.id, run.id));
+        }
+        expect((await recover()).claims).toHaveLength(0);
+      } else if (route === "detached restart" || route === "detached board") {
+        const controller = await currentNativeControllerIdentity();
+        const retry = () => heartbeat.cancelRun(run.id, cancellation.reason, { resultJson: operator });
+        await db.update(nativeRunFinalizations).set({ controllerBootId: controller.bootId, controllerPid: controller.pid,
+          controllerProcessStartedAt: controller.processStartedAt }).where(eq(nativeRunFinalizations.runId, run.id));
+        await expect(retry()).rejects.toThrow(/Stop is recorded/);
+        await db.update(nativeRunFinalizations).set({ leaseExpiresAt: new Date(now.getTime() - 1_000) })
+          .where(eq(nativeRunFinalizations.runId, run.id));
+        setNativeExecutionActive(run.id, true);
+        try {
+          expect((await recover()).claims).toHaveLength(0);
+          await expect(retry()).rejects.toThrow(/Stop is recorded/);
+          expect((await readAssignment())?.status).toBe("accepted");
+        } finally { setNativeExecutionActive(run.id, false); }
+        await db.update(nativeRunFinalizations).set({ recoveryHistory: sql`'[{"disposition":"restart_suspended"}]'::jsonb` })
+          .where(eq(nativeRunFinalizations.runId, run.id));
+        await expect(retry()).rejects.toThrow(/Stop is recorded/);
+        await db.update(nativeRunFinalizations).set({ recoveryHistory: [] }).where(eq(nativeRunFinalizations.runId, run.id));
+        if (route === "detached restart") expect((await recover()).claims).toHaveLength(0);
+        else await retry();
+      } else if (beforeIntent) {
+        if (route === "first fence") {
+          const expired = new Date(now.getTime() - 180_000);
+          await db.update(nativeRunFinalizations).set({ controllerHostHash: "another-host", leaseExpiresAt: expired })
+            .where(eq(nativeRunFinalizations.runId, run.id));
+          const otherHost = await recover();
+          expect(otherHost.claims).toHaveLength(0);
+          expect((await heartbeat.getRun(run.id))?.status).toBe("running");
+          const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
+          expect(task).toMatchObject({ executionRunId: run.id, checkoutRunId: run.id });
+          expect(await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+            eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
+          ))).toHaveLength(0);
+          await db.update(nativeRunFinalizations).set({ controllerHostHash: host }).where(eq(nativeRunFinalizations.runId, run.id));
+        }
+        if (route === "correlated") {
+          const setOperator = (userId: string) => db.update(heartbeatRuns).set({
+            resultJson: sql`jsonb_set(${heartbeatRuns.resultJson}, '{startupCancellation,requestedBy,userId}', to_jsonb(${userId}::text))`,
+          }).where(eq(heartbeatRuns.id, run.id));
+          await setOperator(randomUUID());
+          expect((await recover()).claims).toHaveLength(0);
+          expect((await heartbeat.getRun(run.id))?.status).toBe("running");
+          await setOperator(f.userId);
+        }
+        expect((await recover()).claims).toHaveLength(0);
+      } else if (route === "restart" || route === "acknowledged") {
+        await db.update(heartbeatRuns).set({ processPid: process.pid, processGroupId: process.pid }).where(eq(heartbeatRuns.id, run.id));
+        const waiting = await recover();
+        expect(waiting.claims).toHaveLength(0);
+        expect(waiting.dispositions).toContainEqual(expect.objectContaining({ runId: run.id, reason: "local_stop_awaiting_exit", retryAt: expect.any(Date) }));
+        if (route === "restart") {
+          const expired = new Date(now.getTime() - 180_000);
+          await db.update(nativeRunFinalizations).set({ leaseExpiresAt: expired, failureDetail: { restartEvidenceWaitSince: expired.toISOString() } })
+            .where(eq(nativeRunFinalizations.runId, run.id));
+          const later = await heartbeat.recoverNativeRunsAfterRestart(new Date(now.getTime() + 180_000), [run.id]);
+          expect((await heartbeat.getRun(run.id))?.status).toBe("running");
+          expect(later.dispositions[0]).toMatchObject({ kind: "blocked", reason: "local_stop_awaiting_exit" });
+          expect(later.dispositions[0]).not.toHaveProperty("retryAt", expect.any(Date));
+          expect(await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+            eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
+          ))).toHaveLength(0);
+        }
+        await db.update(heartbeatRuns).set({ processPid: deadPid, processGroupId: deadPid, processHostHash: "another-host" }).where(eq(heartbeatRuns.id, run.id));
+        expect((await recover()).claims).toHaveLength(0);
+        expect((await heartbeat.getRun(run.id))?.status).toBe("running");
+        expect((await readAssignment())?.status).toBe("accepted");
+        await db.update(heartbeatRuns).set({ processHostHash: host }).where(eq(heartbeatRuns.id, run.id));
+        expect((await recover()).claims).toHaveLength(0);
+      } else {
+        if (route === "board retry") {
+          await db.update(heartbeatRuns).set({ processPid: process.pid, processGroupId: process.pid }).where(eq(heartbeatRuns.id, run.id));
+          await expect(heartbeat.cancelRun(run.id, cancellation.reason, { resultJson: operator })).rejects.toThrow(/Stop is recorded/);
+          expect((await heartbeat.getRun(run.id))?.status).toBe("running");
+          expect((await readAssignment())?.status).toBe("accepted");
+          await db.update(heartbeatRuns).set({ processPid: deadPid, processGroupId: deadPid }).where(eq(heartbeatRuns.id, run.id));
+          const controller = await currentNativeControllerIdentity();
+          await db.update(nativeRunFinalizations).set({ controllerPid: process.pid, controllerProcessStartedAt: controller.processStartedAt })
+            .where(eq(nativeRunFinalizations.runId, run.id));
+          await expect(heartbeat.cancelRun(run.id, cancellation.reason, { resultJson: operator })).rejects.toThrow(/Stop is recorded/);
+          expect((await readAssignment())?.status).toBe("accepted");
+          await db.update(nativeRunFinalizations).set({ controllerProcessStartedAt: new Date(controller.processStartedAt.getTime() - 60_000) })
+            .where(eq(nativeRunFinalizations.runId, run.id));
+        }
+        await heartbeat.cancelRun(run.id, cancellation.reason, { resultJson: operator });
+      }
+      expect(await heartbeat.getRun(run.id)).toMatchObject({ status: "cancelled", resultJson: {
+        nativeCancellation: { ...(!beforeIntent ? { intentId: intent.intentId, intentAuditId } : {}), dispatchState: "acknowledged", dispatched: false },
+        cancellation: route === "restart" || route === "acknowledged" || route === "before audit"
+          ? cancellation : { initiator: cancellation.initiator, source: "operator" },
+      } });
+      expect((await readAssignment())?.status).toBe("fenced");
+      expect((await f.broker.mailbox(f.principal)).items.filter(item => item.kind === "authority_revoked")).toHaveLength(1);
+      await port.dispatch({ sourceEventId: randomUUID(), payload: { kind: "authority_revoked", binding } });
+      await heartbeat.cancelRun(run.id, cancellation.reason, { resultJson: operator,
+        ...(route === "correlated" ? { cancellationRequestId, cancellationRequestedByUserId: f.userId } : {}) });
+      if (route === "correlated") expect((await heartbeat.getRun(run.id))?.resultJson?.nativeCancellation).toMatchObject({
+        intentId: "native-cancellation:" + cancellationRequestId,
+      });
+      expect((await recover()).claims).toHaveLength(0);
+      const fences = (await f.broker.mailbox(f.principal)).items.filter(item => item.kind === "authority_revoked");
+      expect(fences).toHaveLength(1);
+      expect(fences[0]?.references).toMatchObject({ assignmentId: assignment.id, runId: run.id, externalStopConfirmed: false });
+      const call = grokTestClient(f);
+      const ack = { assignmentId: assignment.id, requestId: randomUUID() };
+      const receipt = await call("paperclip_duet_control_ack", ack);
+      expect(receipt).toMatchObject({ status: "acknowledged", externalStopConfirmed: false });
+      expect(await call("paperclip_duet_control_ack", ack)).toEqual(receipt);
+      expect((await call.send("paperclip_duet_progress", { assignmentId: assignment.id, requestId: randomUUID(), text: "Late" })).body.result.isError).toBe(true);
+      expect(await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId))).toEqual([{ id: run.id }]);
+    } finally { await f.events.stop(); }
+  }, 30_000);
 
   it.each(["succeeded", "failed", "cancelled", "timed_out"] as const)("fences a stranded %s assignment before new admission without claiming external stop", async status => {
     const f = await fixture();
@@ -3226,7 +3475,7 @@ describe("durable Dot Runner integration", () => {
     } finally { await close(); }
   }, 70_000);
 
-  it.each(["one call", "pending with correction", "late correction", "lost response", "Stop", "managed task"] as const)(
+  it.each(["one call", "inbox offer", "pending with correction", "late correction", "lost response", "Stop", "managed task"] as const)(
     "handles an inline Dot reply through MCP and Runner (%s)",
     async scenario => {
       const reportRequestId = randomUUID();
@@ -3268,7 +3517,7 @@ describe("durable Dot Runner integration", () => {
           }
           return `Read the saved report on task ${identifier} and reply with its result.`;
         } : "Reply with ten plus one.", scenario === "managed task" ? "task" : "paperclip",
-          undefined, false, false, 25_000, holdReport ? held.install : undefined);
+          undefined, scenario === "inbox offer", false, 25_000, holdReport ? held.install : undefined);
       const requestId = randomUUID();
       const input = (summary: string, feedbackReceipts?: string[]) => ({
         assignmentId, requestId, reportRequestId, feedbackReceipts,
@@ -3389,6 +3638,7 @@ describe("durable Dot Runner integration", () => {
         const acceptRequestId = randomUUID();
         const accepted = await call("paperclip_dot_accept", { assignmentId, requestId: acceptRequestId });
         if (accepted.status !== "accepted") await receipt(acceptRequestId, { status: "accepted" });
+        if (scenario === "inbox offer") expect(await call("paperclip_dot_inbox", { after: 0, includeAssignment: true })).not.toHaveProperty("pendingOffer");
         const projected = assignment.projection.tools as Array<{ operationId: string }>;
         expect(projected).toContainEqual(expect.objectContaining({ operationId: "read_current_wake_comments" }));
         const catalog = projected.filter(tool => tool.operationId !== "read_current_wake_comments");

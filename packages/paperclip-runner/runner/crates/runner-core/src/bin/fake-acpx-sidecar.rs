@@ -331,6 +331,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 )?;
                 next_sequence += 1;
             }
+            // Without an armed wait this models an update that crossed a disarm.
+            if tokens.iter().any(|token| token == "workflow-report") {
+                write_json(
+                    &mut stdout,
+                    &json!({"protocolVersion":GENERATED_ACPX_SIDECAR_PROTOCOL_VERSION,"sequence":next_sequence,
+                        "eventType":"runtime.rich_event","runId":source_run,"turnId":null,
+                        "payload":{"eventType":"delegation.updated","itemId":"workflow-1","payload":{
+                            "schema":"paperclip.delegation.v1","delegationId":"workflow-1","action":"spawn",
+                            "status":"running","children":[{"childId":"agent-1","role":null,"model":null,
+                                "status":"running","summary":"build-a","activitySummary":null,
+                                "workflowAgent":{"phase":1,"startedAtMs":1,"durationMs":null,"totalTokens":5,"toolCalls":1}}],"workflow":{"name":"review","description":null,
+                                "startedAtMs":1,"phases":[],"agents":{"total":0,"running":0,"completed":0,"failed":0},
+                                "totalTokens":5,"toolCalls":1}}}}),
+                )?;
+                next_sequence += 1;
+            }
             if armed
                 && tokens.iter().any(|token| {
                     token == "provider-turn-hold" || token == "provider-turn-after-snapshot"

@@ -1,4 +1,4 @@
-import type { Db } from "@paperclipai/db";
+import type { Db, heartbeatRuns } from "@paperclipai/db";
 import { createPostgresRunDispatchAdapter } from "./adapters/postgres.js";
 import {
   createCancelStaleQueuedRun,
@@ -69,6 +69,10 @@ export type RunDispatchDeps = {
   /** Overrides the Postgres adapter; a test builds its module against a fake instead. */
   adapter?: ScheduledRetryReader & RunDispatchWriter;
 };
+
+export function canClaimLockedAssignment(tx: Db, run: typeof heartbeatRuns.$inferSelect) {
+  return createPostgresRunDispatchAdapter(tx).canClaimLockedAssignment(run);
+}
 
 /**
  * Composes the run-dispatch module: the Postgres adapter and its semantic

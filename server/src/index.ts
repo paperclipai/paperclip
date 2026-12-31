@@ -12,6 +12,7 @@ import { registerOwnershipReconciliationWork } from "./services/native-runtime/n
 import { registerPersonCommentWaitWork } from "./services/native-runtime/native-provider-turn-wait.js";
 import { bindIdleDeadlineOwner } from "./services/idle-deadline-owner.js";
 import { readIdleRetrySchedule } from "./services/heartbeat/idle-retry-schedule.js";
+import { readMuseFreshSetupConfig } from "./services/muse-fresh-setup.js";
 import { readIdleQuotaSchedule } from "./services/heartbeat/idle-quota-schedule.js";
 import { readIdleCoordinationSchedule } from "./services/coordination/event-triggers.js";
 import { readIdleSkillSourceSchedule } from "./services/skill-source-idle-schedule.js";
@@ -1073,6 +1074,7 @@ async function startServerWithDatabaseTeardown(
   await installManagedSandboxFloor(db as any);
   await finishServerReplacements().catch((err) => { logger.warn({ err }, "could not complete the replacement of a Git repository"); });
   const app = await createApp(db as any, {
+    museFreshSetup: readMuseFreshSetupConfig(),
     idleDeadlineOwners,
     budgetResumeDelivery,
     prepareIdleDatabaseBackup: idleDatabaseBackupEnabled

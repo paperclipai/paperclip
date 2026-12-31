@@ -162,4 +162,11 @@ describe("buildIssuePropertiesPanelKey", () => {
     );
     expect(third).not.toBe(first);
   });
+
+  it("changes when a document is added, renamed or removed", () => {
+    const keyOf = (documents: Array<{ key: string; title: string }>) =>
+      buildIssuePropertiesPanelKey(createIssue({ documentSummaries: documents as Issue["documentSummaries"] }), []);
+    const keys = [[], [{ key: "brief", title: "Brief" }], [{ key: "brief", title: "Launch brief" }]].map(keyOf);
+    expect(new Set(keys).size).toBe(3);
+  });
 });

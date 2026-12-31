@@ -2430,6 +2430,162 @@ export const providerEventSchema = {
       },
       "additionalProperties": false
     },
+    "workflowAgent": {
+      "description": "One agent of a background workflow. `phase` is the index of a phase in the delegation's `workflow.phases`. `totalTokens` is absent when unknown: the Runner's redaction keeps a count under that name only while it is a number.",
+      "type": "object",
+      "required": [
+        "phase",
+        "startedAtMs",
+        "durationMs",
+        "toolCalls"
+      ],
+      "properties": {
+        "phase": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "startedAtMs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "durationMs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "totalTokens": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "toolCalls": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "additionalProperties": false
+    },
+    "workflow": {
+      "description": "Present when the delegation is a background workflow (Claude Code's Workflow tool). `children` then holds its agents, at most 64; the counts cover every agent, so a reader can tell when rows were left out.",
+      "type": "object",
+      "required": [
+        "name",
+        "description",
+        "startedAtMs",
+        "phases",
+        "agents",
+        "totalTokens",
+        "toolCalls"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400
+        },
+        "description": {
+          "$ref": "#/$defs/nullableShortText"
+        },
+        "startedAtMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "phases": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "object",
+            "required": [
+              "index",
+              "title",
+              "total",
+              "done"
+            ],
+            "properties": {
+              "index": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "title": {
+                "type": "string",
+                "maxLength": 400
+              },
+              "total": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "done": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "agents": {
+          "type": "object",
+          "required": [
+            "total",
+            "running",
+            "completed",
+            "failed"
+          ],
+          "properties": {
+            "total": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "running": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "completed": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "failed": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            }
+          },
+          "additionalProperties": false
+        },
+        "totalTokens": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "toolCalls": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "additionalProperties": false
+    },
     "delegation": {
       "type": "object",
       "required": [
@@ -2517,10 +2673,16 @@ export const providerEventSchema = {
               },
               "result": {
                 "$ref": "#/$defs/nullableShortText"
+              },
+              "workflowAgent": {
+                "$ref": "#/$defs/workflowAgent"
               }
             },
             "additionalProperties": false
           }
+        },
+        "workflow": {
+          "$ref": "#/$defs/workflow"
         }
       },
       "additionalProperties": false

@@ -530,6 +530,7 @@ import {
   recordLegacyHostFallbackProof,
   type NativeControllerTakeoverDecision,
   proveNativeLocalRunnerStopped,
+  localDuetCancellationPending,
   nativeProviderProcessIdentities,
   NATIVE_PROVIDER_PROCESS_EVENT_TYPES,
   type NativeLocalRunnerStopProof,
@@ -14190,6 +14191,7 @@ async function performNativeCancellation(
   let decisionContext: {
     companyId: string;
     issueId: string;
+    driverKind: string | null;
     assessmentId: string | null;
     priorStatus: string;
     priorStatusVersion: number;
@@ -14203,6 +14205,7 @@ async function performNativeCancellation(
         agentId: heartbeatRuns.agentId,
         companyId: heartbeatRuns.companyId,
         nativeIssueId: heartbeatRuns.nativeIssueId,
+        driverKind: heartbeatRuns.driverKind,
         runtimeMode: heartbeatRuns.runtimeMode,
         status: heartbeatRuns.status,
         nativePhase: heartbeatRuns.nativePhase,
@@ -14254,6 +14257,7 @@ async function performNativeCancellation(
       decisionContext = {
         companyId: run.companyId,
         issueId,
+        driverKind: run.driverKind,
         assessmentId: coordinator.assessmentId ?? null,
         priorStatus: issue.status,
         priorStatusVersion: Number(issue.statusVersion),
@@ -14480,6 +14484,11 @@ async function performNativeCancellation(
     decisionId = intent.decisionId;
     recoveringCancellationIntent = intent.existing;
     priorCoordinatorDecisionIdAtIntent = intent.priorCoordinatorDecisionId;
+    if (runStop && cancellationContext.driverKind === "claude_duet_mcp" && !options.localExecutorExitedBeforeDispatch
+      && !options.localExecutorExitedBeforeProviderTurn && !activeNativeSessions.has(runId) && !nativeSessionStartups.has(runId)
+      && await localDuetCancellationPending(options.db, cancellationContext.companyId, runId)) {
+      throw new NativeCancellationPendingRecoveryError();
+    }
     // The unsettled owner is another server, or this one after a restart
     // detach. A fresh executor that exited here before dispatch cannot
     // acknowledge itself, and no provider work exists to stop. Neither can
