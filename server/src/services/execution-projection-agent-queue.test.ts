@@ -273,6 +273,8 @@ const minutesAgo = (minutes: number) => new Date(now.getTime() - minutes * 60_00
     { message: "a guest's chat message", kind: "inbound_wakeup", event: {}, actor: "system", joined: false, first: true },
     { message: "a guest's chat message that joined a queued run", kind: "inbound_wakeup", event: {}, actor: "system", joined: true, first: true },
     { message: "a retry of a guest's chat run", kind: "failed_run_retry", event: {}, actor: "system", joined: false, first: false },
+    { message: "a chat message saved without an actor", kind: "inbound_wakeup", event: {}, actor: null, joined: false, first: false },
+    { message: "a joined chat message saved under an agent actor", kind: "inbound_wakeup", event: {}, actor: "agent", joined: true, first: false },
     { message: "a member's GitHub mention", kind: "inbound_wakeup", event: { githubManual: {} }, actor: "user", joined: false, first: true },
     { message: "a guest's GitHub mention", kind: "inbound_wakeup", event: { githubManual: {} }, actor: "system", joined: false, first: true },
     ...["githubAutomatic", "githubIssue"].flatMap(marker => ["system", "user"].flatMap(actor => [false, true].map(joined => ({

@@ -1,8 +1,9 @@
 import { and, asc, desc, eq, gte, isNotNull, or, sql, type SQL } from "drizzle-orm";
 import { inUuidArray } from "../../database-id-filter.js";
-import { agentWakeupRequests, agents, chatActions, chatDeliveries, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, agents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import type { ExecutionAgentQueue } from "@paperclipai/shared";
 import { parseObject } from "../../adapters/utils.js";
+import { wakeupFromChatPerson } from "../chat-channels/inbound/person-receipt.js";
 import {
   OLDEST_DISPATCH_SHARE,
   PERSON_WAKE_REASONS,
@@ -225,33 +226,18 @@ export async function listPersonTreeIssueIds(db: Db, companyId: string, issueIds
   return new Set([...result].map((row) => String(row.issue_id)));
 }
 
-/** Queued runs with a person's own request attached. A guest's chat message is saved
- * under a system actor. GitHub's automatic events were not written to the agent, and
- * are saved under the linked member or sponsor when there is one. */
+/** Queued runs with a person's own request attached. Chat decides for its own messages. */
 async function listDirectRequestRunIds(db: Db, companyId: string, runs: ReadonlyArray<QueuedRunDispatchRun & { agentId: string }>) {
   const requestIds = runs.flatMap((run) => (run.wakeupRequestId ? [run.wakeupRequestId] : []));
   const rows = await db.select({ id: agentWakeupRequests.id, runId: agentWakeupRequests.runId, agentId: agentWakeupRequests.agentId })
     .from(agentWakeupRequests)
-    .leftJoin(chatActions, and(
-      eq(chatActions.id, agentWakeupRequests.id),
-      eq(chatActions.companyId, agentWakeupRequests.companyId),
-      eq(chatActions.kind, "inbound_wakeup"),
-    ))
-    .leftJoin(chatDeliveries, and(
-      eq(chatDeliveries.id, chatActions.deliveryId),
-      eq(chatDeliveries.companyId, chatActions.companyId),
-    ))
     .where(and(
       eq(agentWakeupRequests.companyId, companyId),
-      or(
-        eq(agentWakeupRequests.requestedByActorType, "user"),
-        and(eq(agentWakeupRequests.requestedByActorType, "system"), isNotNull(chatActions.id)),
-      ),
       or(
         inUuidArray(agentWakeupRequests.id, requestIds),
         and(isNotNull(agentWakeupRequests.runId), inUuidArray(agentWakeupRequests.runId, runs.map((run) => run.id))),
       ),
-      sql`not coalesce(${chatDeliveries.normalizedEvent} ?| array['githubAutomatic', 'githubIssue'], false)`,
+      sql`coalesce(${wakeupFromChatPerson}, ${agentWakeupRequests.requestedByActorType} = 'user')`,
     ));
   const own = new Set(rows.map((row) => row.id));
   const joined = new Set(rows.map((row) => `${row.agentId}:${row.runId}`));
