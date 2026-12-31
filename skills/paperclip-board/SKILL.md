@@ -562,7 +562,7 @@ curl -sS -X PUT "$PAPERCLIP_API_URL/api/issues/{boardIssueId}/documents/decision
 Use **Record Databases** whenever the user or agents need durable, structured tables of company nouns (competitors, leads, content pipelines, hiring candidates, search queries) with typed columns, two-way relations, file/media attachments, linked tasks, and Markdown notes.
 
 - **Always available via API & CLI:** Record Databases endpoints (`/api/companies/$PAPERCLIP_COMPANY_ID/record-databases` and `/api/companies/$PAPERCLIP_COMPANY_ID/records`) work even when the experimental Web UI toggle is off.
-- **Browser UI:** Web UI pages (`/{prefix}/records` and `/{prefix}/records/item/{recordId}`) are always available under **Databases** for visual Table, Board, and Record pages.
+- **Browser UI:** Web UI pages (`/{prefix}/databases` and `/{prefix}/databases/item/{recordId}`) are always available under **Databases** for visual Table, Board, and Record pages.
 
 ```bash
 # List databases (optionally filter to a lazy slash-path folder like ?prefix=aeo/)
@@ -609,7 +609,7 @@ All web UI links must include the company prefix:
 - Approvals: `/{prefix}/approvals/{approval-id}`
 - Projects: `/{prefix}/projects/{project-url-key}`
 - Documents: `/{prefix}/issues/{identifier}#document-{key}`
-- Record databases: `/{prefix}/records/{database-path}` and `/{prefix}/records/item/{record-id}`
+- Record databases: `/{prefix}/databases/{database-path}` and `/{prefix}/databases/item/{record-id}`
 
 ## Key Endpoints Reference
 

@@ -405,7 +405,8 @@ export function routineTemplateOfferService(
           }
           const rawCustomInstructions =
             overrides.instructions ??
-            (payload.customized ? (payload.instructionTemplate ?? payload.instructions) : undefined);
+            payload.instructionTemplate ??
+            payload.instructions;
           let renderedCustomInstructions: string | undefined;
           if (rawCustomInstructions !== undefined) {
             const rendered = renderRoutineTemplateInstructions(
@@ -420,10 +421,21 @@ export function routineTemplateOfferService(
               .map(([key, value]) => [key.trim(), value.trim()] as const)
               .filter(([key, value]) => requiredKeys.has(key) && value.length === 0)
               .map(([key]) => key);
+            const missingSavedRequired =
+              overrides.instructions === undefined && !payload.customized
+                ? payload.setupFields
+                    .filter((field) => field.required)
+                    .filter((field) => {
+                      const value = mergedSetupValues[field.key];
+                      return typeof value !== "string" || value.trim().length === 0;
+                    })
+                    .map((field) => field.key)
+                : [];
             const missingRequired = Array.from(
               new Set([
                 ...rendered.unresolvedKeys.filter((key) => requiredKeys.has(key)),
                 ...explicitlyClearedRequired,
+                ...missingSavedRequired,
               ]),
             );
             if (missingRequired.length > 0) {

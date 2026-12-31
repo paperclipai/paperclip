@@ -30,7 +30,6 @@ export interface RightTaskPanelHeaderProps {
   parentCrumb?: { label: string; onSelect: () => void };
   activeTaskCtx: EmbeddedTaskSubPanelContext | null;
   openTaskPathId: string;
-  onPopOne: () => void;
   onPopTo: (index: number) => void;
   onOpenQuickSubView: (kind: QuickSubViewKind) => void;
 }
@@ -42,20 +41,12 @@ export function RightTaskPanelHeader({
   parentCrumb,
   activeTaskCtx,
   openTaskPathId,
-  onPopOne,
   onPopTo,
   onOpenQuickSubView,
 }: RightTaskPanelHeaderProps) {
   const topEntry = stack[stack.length - 1]!;
-  const isDrilled = stack.length > 1;
   const topIsTask = topEntry.view.kind === "task";
-  const previousEntry = isDrilled ? stack[stack.length - 2]! : null;
-  const ancestorCount = (parentCrumb ? 1 : 0) + (stack.length - 1);
-  const hasTrail = ancestorCount > 0;
-  const hasMultiStepTrail = ancestorCount > 1;
-  const previousLabel = previousEntry
-    ? rightTaskBreadcrumbLabel(previousEntry, resolvedIssuesByRef)
-    : parentCrumb?.label ?? "";
+  const hasTrail = Boolean(parentCrumb) || stack.length > 1;
   const activeTaskIssue = activeTaskCtx?.issue ?? null;
   const activeOwnerView = stack[activeOwnerIndex]?.view;
   const activeTaskHash = activeOwnerView?.kind === "task" ? activeOwnerView.hash ?? "" : "";
@@ -85,53 +76,30 @@ export function RightTaskPanelHeader({
     >
       {hasTrail ? (
         <div className="flex min-w-0 flex-1 items-center gap-1">
-          {hasMultiStepTrail ? (
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-xs"
-              className="size-7 shrink-0 text-muted-foreground hover:text-foreground"
-              aria-label={`Back to ${previousLabel}`}
-              title={`Back to ${previousLabel}`}
-              onClick={onPopOne}
-            >
-              <ArrowLeft className="size-3.5" aria-hidden />
-            </Button>
-          ) : null}
           <nav
             aria-label="Right panel breadcrumb"
             data-testid="right-task-breadcrumb"
             className="-mx-1 flex min-w-0 flex-1 items-center gap-1 overflow-x-auto px-1 py-1 text-xs [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
           >
             {parentCrumb ? (
-              hasMultiStepTrail ? (
-                <button
-                  type="button"
-                  onClick={parentCrumb.onSelect}
-                  className="shrink-0 rounded px-1 py-0.5 text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                >
-                  {parentCrumb.label}
-                </button>
-              ) : (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="xs"
-                  className="h-7 shrink-0 gap-1.5 px-1.5 text-xs font-normal text-muted-foreground hover:text-foreground"
-                  aria-label={`Back to ${parentCrumb.label}`}
-                  title={`Back to ${parentCrumb.label}`}
-                  onClick={parentCrumb.onSelect}
-                >
-                  <ArrowLeft className="size-3.5 shrink-0" aria-hidden />
-                  <span>{parentCrumb.label}</span>
-                </Button>
-              )
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                className="h-7 shrink-0 gap-1.5 px-1.5 text-xs font-normal text-muted-foreground hover:text-foreground"
+                aria-label={`Back to ${parentCrumb.label}`}
+                title={`Back to ${parentCrumb.label}`}
+                onClick={parentCrumb.onSelect}
+              >
+                <ArrowLeft className="size-3.5 shrink-0" aria-hidden />
+                <span>{parentCrumb.label}</span>
+              </Button>
             ) : null}
             {stack.map((entry, index) => {
               const label = rightTaskBreadcrumbLabel(entry, resolvedIssuesByRef);
               const isLast = index === stack.length - 1;
               const isTaskCrumb = entry.view.kind === "task";
-              const isCombinedSingleBack = !hasMultiStepTrail && !parentCrumb && index === 0;
+              const isCombinedRootBack = !parentCrumb && index === 0;
               return (
                 <Fragment key={entry.id}>
                   {index > 0 || parentCrumb ? (
@@ -148,7 +116,7 @@ export function RightTaskPanelHeader({
                     >
                       {label}
                     </span>
-                  ) : isCombinedSingleBack ? (
+                  ) : isCombinedRootBack ? (
                     <Button
                       type="button"
                       variant="ghost"

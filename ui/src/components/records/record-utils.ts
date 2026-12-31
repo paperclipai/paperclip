@@ -107,15 +107,58 @@ export interface NormalizedRecordViewSettings {
   hideEmptyGroups: boolean;
 }
 
+export function isImageFilesColumn(
+  column: Pick<RecordColumn, "kind" | "config" | "archivedAt">,
+): boolean {
+  return (
+    column.archivedAt == null &&
+    column.kind === "files" &&
+    column.config?.accept === "images"
+  );
+}
+
+/**
+ * Resolves the default `cardPreview` mode for a Board view when `settings.cardPreview` is unset:
+ * - `"files"` if the database has an active image `files` column (`config.accept === "images"`),
+ *   or if any active non-documents `files` column has an image attachment on the loaded records.
+ * - `"none"` otherwise.
+ */
+export function resolveDefaultBoardCardPreview(options?: {
+  columns?: readonly RecordColumn[] | null;
+  records?: readonly CompanyRecord[] | null;
+}): RecordViewCardPreview {
+  const fileCols = (options?.columns ?? []).filter(
+    (col) => col.archivedAt == null && col.kind === "files",
+  );
+  if (fileCols.length === 0) return "none";
+  if (fileCols.some((col) => isImageFilesColumn(col))) {
+    return "files";
+  }
+  const records = options?.records;
+  if (!records || records.length === 0) return "none";
+  const visualCandidateCols = fileCols.filter((col) => col.config?.accept !== "documents");
+  if (visualCandidateCols.length === 0) return "none";
+  for (const record of records) {
+    for (const col of visualCandidateCols) {
+      const items = getRecordAttachmentItems(record, col);
+      if (items.some((item) => item.mediaKind === "image")) {
+        return "files";
+      }
+    }
+  }
+  return "none";
+}
+
 export function normalizeRecordViewSettings(
   settings?: RecordViewSettings | null,
+  options?: { defaultCardPreview?: RecordViewCardPreview },
 ): NormalizedRecordViewSettings {
   return {
     showDatabaseTitle: settings?.showDatabaseTitle ?? true,
     wrapContent: settings?.wrapContent ?? false,
     colorColumns: settings?.colorColumns ?? false,
     openMode: settings?.openMode ?? "side_peek",
-    cardPreview: settings?.cardPreview ?? "none",
+    cardPreview: settings?.cardPreview ?? options?.defaultCardPreview ?? "none",
     cardSize: settings?.cardSize ?? "medium",
     cardLayout: settings?.cardLayout ?? "list",
     hideEmptyGroups: settings?.hideEmptyGroups ?? false,
@@ -373,7 +416,7 @@ export function buildRecordBreadcrumbs(options: {
 }): Breadcrumb[] {
   const crumbs: Breadcrumb[] = [];
   const hasDeeper = Boolean(options.folderPrefix || options.database || options.recordTitle);
-  crumbs.push(hasDeeper ? { label: "Databases", href: "/records" } : { label: "Databases" });
+  crumbs.push(hasDeeper ? { label: "Databases", href: "/databases" } : { label: "Databases" });
 
   if (options.database) {
     const segments = options.database.path.split("/").filter(Boolean);
@@ -382,13 +425,13 @@ export function buildRecordBreadcrumbs(options: {
       const prefix = folderSegments.slice(0, i + 1).join("/");
       crumbs.push({
         label: folderSegments[i]!,
-        href: `/records/${prefix}`,
+        href: `/databases/${prefix}`,
       });
     }
     if (options.recordTitle) {
       crumbs.push({
         label: options.database.name,
-        href: `/records/${options.database.path}`,
+        href: `/databases/${options.database.path}`,
       });
       crumbs.push({ label: options.recordTitle });
     } else {
@@ -405,7 +448,7 @@ export function buildRecordBreadcrumbs(options: {
       crumbs.push(
         isLast
           ? { label: segments[i]! }
-          : { label: segments[i]!, href: `/records/${prefix}` },
+          : { label: segments[i]!, href: `/databases/${prefix}` },
       );
     }
   }
@@ -890,5 +933,5 @@ export function buildRecordDatabaseHref(
     params.set(RECORD_URL_FILTER_OVERRIDE_PARAM, "1");
   }
   const qs = params.toString();
-  return `/records/${normalizedPath}${qs ? `?${qs}` : ""}`;
+  return `/databases/${normalizedPath}${qs ? `?${qs}` : ""}`;
 }

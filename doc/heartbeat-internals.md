@@ -418,6 +418,16 @@ reporting and forwarding callbacks preserve construction order for the other
 heartbeat modules. Existing public helpers remain re-exported by `heartbeat.ts`.
 Keep lifecycle policy changes separate from this extraction and adapter execution.
 
+For each liveness classification, `run-liveness-facts.ts` reads the task and
+run evidence in a single PostgreSQL statement. Each evidence source returns
+one aggregate row, including when it has no matches. This avoids multiplying
+counts across independent sources. The classifier counts non-deleted comments
+and separately reads the last five run-authored bodies in chronological order,
+including deleted entries as before. The continuation summary uses the existing
+undo-aware lookup only after the task matches the run's company. Runs without
+a task read only run-level evidence. These facts describe progress and grant
+no authority to publish a reply.
+
 Run cancellation and cleanup are in `server/src/services/heartbeat/run-control.ts`.
 It owns Stop, agent and budget cancellation, environment lease release, and
 resumption of saved comments after execution stops. `createHeartbeatRunControl`

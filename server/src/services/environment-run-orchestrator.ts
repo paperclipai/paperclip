@@ -44,6 +44,7 @@ import {
   readPluginTaskError,
 } from "./plugin-task-error.js";
 import { ConfigurationIncompleteFailure } from "./configuration-incomplete.js";
+import { isManagedEnvironmentArchivedForUnavailableProvider } from "./managed-environment-archive.js";
 import { SSH_WORKSPACE_PATH_UNAVAILABLE, SshWorkspacePathUnavailableError } from "./ssh-workspace-path-reason.js";
 import { newTaskHostRunHarness } from "./native-runtime/native-warm-capability.js";
 import type {
@@ -311,10 +312,27 @@ export function environmentRunOrchestrator(
       });
     }
     if (environment.status !== "active") {
-      throw new EnvironmentRunError("environment_inactive", `Environment "${environment.name}" is not active (status: ${environment.status}).`, {
+      const inactive = new EnvironmentRunError("environment_inactive", `Environment "${environment.name}" is not active (status: ${environment.status}).`, {
         environmentId: environment.id,
         driver: environment.driver,
       });
+      // The managed-environment reconciler archives a platform-managed row
+      // while its provider plugin is not running and reactivates it when the
+      // provider is back. Before any lease or agent work, that is a provider
+      // outage: retry it with the bounded bootstrap budget. Every other
+      // inactive environment needs its owner to reactivate it or choose
+      // another environment, so it stays a permanent failure.
+      if (isManagedEnvironmentArchivedForUnavailableProvider(environment)) {
+        if (bindingResult.status === "rejected") throw bindingResult.reason;
+        throw new EnvironmentProviderUnavailableError({
+          environmentId: environment.id,
+          environmentName: environment.name,
+          driver: environment.driver,
+          evidence: { reason: "provider_unavailable_archived" },
+          cause: inactive,
+        });
+      }
+      throw inactive;
     }
     if (bindingResult.status === "rejected") throw bindingResult.reason;
     return environment;

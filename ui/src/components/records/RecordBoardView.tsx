@@ -37,6 +37,7 @@ import {
   recordBoardGroupPillStyle,
   recordBoardLaneSurfaceStyle,
   recordOptionCssVar,
+  resolveDefaultBoardCardPreview,
   resolveIndexedOption,
   type ColumnOptionsMap,
   type IndexedRecordOption,
@@ -81,13 +82,25 @@ function renderCardPropertyValue(params: {
   col: RecordColumn;
   optionsByColumnId: ColumnOptionsMap;
   wrapContent: boolean;
+  coverAttachment?: RecordHydratedAttachment | null;
   userLabels?: ReadonlyMap<string, string>;
   agentLabels?: ReadonlyMap<string, string>;
 }) {
-  const { record, col, optionsByColumnId, wrapContent, userLabels, agentLabels } = params;
+  const {
+    record,
+    col,
+    optionsByColumnId,
+    wrapContent,
+    coverAttachment,
+    userLabels,
+    agentLabels,
+  } = params;
 
   if (col.kind === "files") {
-    const attachments = getRecordAttachmentItems(record, col);
+    const rawAttachments = getRecordAttachmentItems(record, col);
+    const attachments = coverAttachment
+      ? rawAttachments.filter((att) => att.assetId !== coverAttachment.assetId)
+      : rawAttachments;
     if (attachments.length === 0) return null;
     const shown = wrapContent ? attachments : attachments.slice(0, 2);
     const overflow = attachments.length - shown.length;
@@ -156,7 +169,7 @@ function renderCardPropertyValue(params: {
           ) : (
             <Link
               key={`${col.id}-${item.id}`}
-              to={`/records/item/${item.id}`}
+              to={`/databases/item/${item.id}`}
               onClick={(e) => e.stopPropagation()}
               className="inline-flex min-w-0 max-w-full items-center gap-1 truncate rounded px-1 py-0.5 text-xs text-foreground/90 transition-colors hover:bg-accent"
             >
@@ -352,6 +365,7 @@ const RecordBoardCard = memo(function RecordBoardCard({
         col,
         optionsByColumnId,
         wrapContent: settings.wrapContent,
+        coverAttachment,
         userLabels,
         agentLabels,
       }),
@@ -433,11 +447,6 @@ export function RecordBoardView({
   onOpenRecord,
   onMoveRecord,
 }: RecordBoardViewProps) {
-  const settings = useMemo(
-    () => normalizeRecordViewSettings(viewSettings),
-    [viewSettings],
-  );
-
   const [dragOverLaneId, setDragOverLaneId] = useState<string | null>(null);
 
   const visibleColumns = useMemo(
@@ -450,6 +459,19 @@ export function RecordBoardView({
     const seen = new Set(visibleColumns.map((c) => c.id));
     return [...visibleColumns, ...activeAll.filter((c) => !seen.has(c.id))];
   }, [allColumns, columns, visibleColumns]);
+
+  const defaultCardPreview = useMemo(
+    () =>
+      viewSettings?.cardPreview !== undefined
+        ? viewSettings.cardPreview
+        : resolveDefaultBoardCardPreview({ columns: previewColumns, records }),
+    [previewColumns, records, viewSettings?.cardPreview],
+  );
+
+  const settings = useMemo(
+    () => normalizeRecordViewSettings(viewSettings, { defaultCardPreview }),
+    [defaultCardPreview, viewSettings],
+  );
 
   const allColumnsForIndex = useMemo(
     () =>

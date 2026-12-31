@@ -3,6 +3,8 @@ import { and, desc, eq } from "drizzle-orm";
 import { agentConfigRevisions, type Db, type agents, type agentTaskSessions, type heartbeatRuns, type issues, type projects } from "@paperclipai/db";
 import type { AiConnectionBinding, AiRuntimeConnectionBinding } from "@paperclipai/shared";
 import { getServerAdapter } from "../../adapters/index.js";
+import { paperclipWakeCommentsArePromptOwned } from "@paperclipai/adapter-utils/server-utils";
+import { hasGrokChatOfferMarkdown } from "../../lib/task-markdown-context.js";
 import { parseObject } from "../../adapters/utils.js";
 import type { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
 import { aiConnectionSessionCompatibilityInputs, managedAiSessionIdentityCompatible } from "../ai-connection-session.js";
@@ -80,6 +82,21 @@ export interface HeartbeatSessionPreparationInput {
 
 function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
+}
+
+function completePromptWake(context: Record<string, unknown>, wakeCommentId: string | null) {
+  if (!wakeCommentId || context.interactionKind || context.conversationReplayThroughCommentId ||
+    !hasGrokChatOfferMarkdown(context) || !paperclipWakeCommentsArePromptOwned(context)) return;
+  const wake = parseObject(context.paperclipWake);
+  const events = parseObject(parseObject(context.paperclipTurnContext).events);
+  if (wake.fallbackFetchNeeded !== false || wake.truncated !== false || wake.latestCommentId !== wakeCommentId ||
+    !Array.isArray(wake.comments) || wake.comments.length !== 1 ||
+    !Array.isArray(events.comments) || events.comments.length !== 1 || parseObject(events.comments[0]).id !== wakeCommentId) return;
+  const comment = parseObject(wake.comments[0]);
+  if (comment.id === wakeCommentId && comment.authorType === "user" && comment.deletedAt === null &&
+    comment.bodyTruncated === false && typeof comment.body === "string" && comment.body.trim()) {
+    return { id: wakeCommentId, body: comment.body };
+  }
 }
 
 /** Selects a resumable session before workspace preparation; acquires no runtime resources. */
@@ -259,7 +276,8 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const taskResumeSessionId = taskSessionCredentialCompatible && taskSessionForRun?.lastRunId &&
     taskSessionForRun.lastRunId !== run.id && isNativeSessionId(taskSessionId) ? taskSessionId : null;
   const getFreshSessionHandoff = issueRef ? createNativeSessionHandoffLoader({
-    db, companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, before: run.createdAt,
+    db, companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, before: { runId: run.id },
+    currentWake: agent.adapterType === "paperclip_runner" ? completePromptWake(context, wakeCommentId) : undefined,
     throughCommentId: readNonEmptyString(context.conversationReplayThroughCommentId) ?? (context.interactionKind ? null : wakeCommentId),
   }) : undefined;
   const previousSessionParams =

@@ -8,6 +8,8 @@ import { and, eq, sql } from "drizzle-orm";
 import { agentFileRoots, agents, authUsers, closeFileStorageDb, companies, companyMemberships, createDb, fileStorageDb, principalPermissionGrants } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { agentFileStore, fileHash } from "../services/agent-file-store.js";
+import { removeRuntimeAssetTree } from "../services/native-runtime/runtime-asset-retention.js";
+import { buildNativeRuntimeContext } from "../services/native-runtime/runtime-context.js";
 import { agentInstructionRevisionService } from "../services/agent-instruction-revisions.js";
 import { agentInstructionsService, resolveManagedInstructionsRoot } from "../services/agent-instructions.js";
 
@@ -70,6 +72,20 @@ describe("agent file restore locking", () => {
     await fs.rm(root, { recursive: true, force: true });
     await fs.rm(path.join(path.dirname(root), "file-sync", "durable-generation"), { force: true });
   }
+  async function nativeInstructions(file?: string, workingCopy?: { rootPath: string; entryPath: string }) {
+    const [agent] = await db.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+    const context = await buildNativeRuntimeContext({
+      db, agent: { ...agent!, adapterType: "paperclip_runner" }, runId: randomUUID(),
+      runtimeConfig: {}, runtimeSkillEntries: [], appTools: "disabled", instructionWorkingCopy: workingCopy,
+    });
+    const { bundle, entryPath } = context.instructions;
+    try {
+      return await fs.readFile(path.join(bundle.rootPath, file ?? entryPath), "utf8");
+    } finally {
+      await removeRuntimeAssetTree(bundle.rootPath);
+    }
+  }
+
   async function stagingLeftovers() {
     return (await fs.readdir(path.dirname(root))).filter(name => name.startsWith(".agent-files-"));
   }
@@ -121,6 +137,48 @@ describe("agent file restore locking", () => {
     try { await check(); } finally { release(); }
     await holder;
   }
+
+  it("downloads a cold single-file managed native instruction bundle once", async () => {
+    await loseLocalProjection();
+    objects.probe = agentRowLocked;
+    expect(await nativeInstructions()).toBe("# Policy\n");
+    expect(objects.downloads).toEqual([{ objectKey: expect.any(String), agentRowLocked: false }]);
+    expect(await stagingLeftovers()).toEqual([]);
+  });
+
+  it("discards the cold bundle when its agent configuration changes during download", async () => {
+    await loseLocalProjection();
+    const [agent] = await db.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+    objects.probe = async () => {
+      await db.update(agents).set({ adapterConfig: { ...agent!.adapterConfig, instructionsRootPath: null } })
+        .where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+      return false;
+    };
+    expect(await agentInstructionsService(db).readColdManagedRuntimeBundle(agent!)).toBeNull();
+    expect(objects.downloads).toHaveLength(1);
+  });
+
+  it("rejects a corrupted managed entry before publishing native instructions", async () => {
+    await loseLocalProjection();
+    const entry = (await head()).entries[0];
+    if (entry?.kind !== "file" || !entry.objectKey) throw new Error("Missing fixture object");
+    objects.bytes.set(entry.objectKey, Buffer.from("# Defect\n"));
+    await expect(nativeInstructions()).rejects.toThrow("does not match its committed digest");
+    expect(objects.downloads).toHaveLength(1);
+  });
+
+  it("still restores the managed projection for an editable working copy", async () => {
+    await loseLocalProjection();
+    expect(await nativeInstructions(entryFile, { rootPath: root, entryPath: entryFile })).toBe("# Policy\n");
+    expect(await fs.readFile(path.join(root, entryFile), "utf8")).toBe("# Policy\n");
+  });
+
+  it("keeps siblings in a cold multi-file native bundle", async () => {
+    await agentFileStore(db).write({ ...target(), path: "notes.md", bytes: Buffer.from("Notes\n"), baseHash: null }, board());
+    await loseLocalProjection();
+    expect(await nativeInstructions("notes.md")).toBe("Notes\n");
+    expect(await fs.readFile(path.join(root, entryFile), "utf8")).toBe("# Policy\n");
+  });
 
   it("a lock check does not block another lock check", async () => {
     await whileHolding(tx => tx.execute(lockCheckQuery()), async () => {
@@ -185,26 +243,33 @@ describe("agent file restore locking", () => {
     expect(await stagingLeftovers()).toEqual([]);
   });
 
-  it("lets a writer commit during the download and then serves the writer's head, not the stale download", async () => {
+  it.each(["revision", "native bundle"] as const)("serves the latest %s when a writer commits during the download", async (source) => {
     await loseLocalProjection();
     let open!: () => void, reached!: () => void;
     const opened = new Promise<void>(resolve => { open = resolve; });
     const reachedPromise = new Promise<void>(resolve => { reached = resolve; });
     objects.gate = { opened, reached };
     const before = (await head()).generation;
-    const reader = agentInstructionRevisionService(db).readCommittedForRuntime(target());
-    await reachedPromise;
+    const reader = source === "native bundle" ? nativeInstructions()
+      : agentInstructionRevisionService(db).readCommittedForRuntime(target()).then(snapshot => snapshot?.content);
+    await Promise.race([reachedPromise, reader.then(() => { throw new Error("Missing instruction download"); })]);
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const written = await Promise.race([
         agentFileStore(db).write({ companyId, agentId, path: entryFile, bytes: Buffer.from("# Policy v2\n"), baseHash: fileHash(Buffer.from("# Policy\n")) }, board()),
-        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("the writer waited for the reader's download")), 5_000)),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("the writer waited for the reader's download")), 5_000);
+        }),
       ]);
       expect(written).toMatchObject({ changed: true });
-    } finally { open(); }
+    } finally {
+      clearTimeout(timer);
+      open();
+    }
     const current = await reader;
     const after = await head();
     expect(after.generation).not.toBe(before);
-    expect(current?.content).toBe("# Policy v2\n");
+    expect(current).toBe("# Policy v2\n");
     expect(await fs.readFile(path.join(root, entryFile), "utf8")).toBe("# Policy v2\n");
     expect(await fs.readFile(path.join(path.dirname(root), "file-sync", "durable-generation"), "utf8")).toBe(after.generation);
     expect(await stagingLeftovers()).toEqual([]);

@@ -3496,6 +3496,59 @@ describe("plugin runner task error cause preservation", () => {
     }
   });
 
+  it("preserves submitError without waiting for status deadline when status confirms resource_not_found", async () => {
+    const { task } = provider();
+    const perform = task.getMockImplementation()!;
+    const submitError = Object.assign(
+      new Error("Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying"),
+      {
+        pluginTaskError: {
+          operation: "submit" as const,
+          rpcErrorCode: "worker_error" as const,
+          cause: "worker_exception" as const,
+          retryable: true,
+        },
+      },
+    );
+    const notFoundStatusError = Object.assign(
+      new Error('Plugin-provided Runner execution operation "status" failed (resource_not_found); automatic retry is disabled'),
+      {
+        pluginTaskError: {
+          operation: "status" as const,
+          rpcErrorCode: "worker_error" as const,
+          cause: "resource_not_found" as const,
+          retryable: false,
+        },
+      },
+    );
+    task.mockImplementation(async operation => {
+      if (operation.kind === "submit") throw submitError;
+      if (operation.kind === "status") throw notFoundStatusError;
+      return perform(operation);
+    });
+    const owner = createPluginRunnerTaskOwner({
+      taskId: "task",
+      projectAuthCheckVersion: 1,
+      task,
+      projectIds: [],
+      harness: "codex",
+      pollMs: 1,
+    });
+    await prepare(owner);
+    const registration = await owner.registration({} as never, "run");
+    owner.launcher(launchSpec());
+    registration.activate();
+
+    const readyError = await registration.ready().catch(error => error);
+    const failureError = await registration.failure.catch(error => error);
+    expect(readyError).toBe(submitError);
+    expect((failureError as Error).cause).toBe(submitError);
+    expect(readPluginTaskError(failureError)).toEqual(submitError.pluginTaskError);
+    expect(task.mock.calls.filter(([op]) => op.kind === "status")).toHaveLength(1);
+    expect(owner.isRetired()).toBe(false);
+    await registration.release("detach");
+  });
+
   it("includes plain transport cause message in registration.failure when startup fails without pluginTaskError", async () => {
     const { task } = provider();
     const transportError = new Error("provider_transport_failed: submit rpc closed");
