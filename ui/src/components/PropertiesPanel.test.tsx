@@ -276,6 +276,47 @@ describe("PropertiesPanel layout row fitting", () => {
     expect(aside.style.width).toBe("344px");
   });
 
+  it("keeps a deep-link maximize request until the hidden layout row has a width", async () => {
+    const geometry = { visible: false };
+    vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
+      if (!geometry.visible) return new DOMRect();
+      if (this.id === "main-content") return new DOMRect(236, 0, 610, 800);
+      if (this.getAttribute("data-testid") === "layout-row") return new DOMRect(236, 0, 1044, 800);
+      if (this.tagName === "ASIDE") return new DOMRect(846, 0, 434, 800);
+      return new DOMRect();
+    });
+    const callbacks = new Set<() => void>();
+    globalThis.ResizeObserver = class {
+      private readonly callback: () => void;
+      constructor(callback: ResizeObserverCallback) {
+        this.callback = () => callback([], this as unknown as ResizeObserver);
+      }
+      observe() {
+        callbacks.add(this.callback);
+      }
+      unobserve() {}
+      disconnect() {
+        callbacks.delete(this.callback);
+      }
+    } as unknown as typeof ResizeObserver;
+    const notifyResize = () => act(async () => {
+      for (const callback of [...callbacks]) callback();
+    });
+
+    mockPanelState.panelMaximizeRequested = true;
+    await renderPanel();
+    await notifyResize();
+    const aside = container.querySelector("aside")!;
+    expect(aside.classList.contains("fixed")).toBe(false);
+    expect(mockClearPanelMaximizeRequest).not.toHaveBeenCalled();
+
+    geometry.visible = true;
+    await notifyResize();
+    expect(aside.classList.contains("fixed")).toBe(true);
+    expect(aside.style.right).toBe("0px");
+    expect(mockClearPanelMaximizeRequest).toHaveBeenCalled();
+  });
+
   it("renders a bottom separator line on the right-pane tab header matching the left header", async () => {
     for (const taskDetailLayout of [true, false]) {
       await renderPanel({ taskDetailLayout, inLayoutRow: true });
