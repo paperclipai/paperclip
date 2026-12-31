@@ -584,6 +584,7 @@ export function isRoutineTriggerableForTrust(
     projectId?: string | null;
     executionWorkspaceId?: string | null;
     projectWorkspaceId?: string | null;
+    executionWorkspacePreference?: string | null;
     executionWorkspaceSettings?: unknown;
   },
 ): boolean {
@@ -597,6 +598,7 @@ export function isRoutineTriggerableForTrust(
   if (
     overrides?.executionWorkspaceId != null ||
     overrides?.projectWorkspaceId != null ||
+    overrides?.executionWorkspacePreference != null ||
     overrides?.executionWorkspaceSettings != null
   ) {
     return false;

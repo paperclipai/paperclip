@@ -2404,7 +2404,6 @@ describeEmbeddedPostgres(
           companyId: fixture.company.id,
           name: "Low-Trust Support Team",
           slug: `low-trust-support-${randomUUID().slice(0, 8)}`,
-          status: "active",
         })
         .returning();
       const [teamLowTrustAgent] = await db

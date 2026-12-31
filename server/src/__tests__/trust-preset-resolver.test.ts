@@ -327,6 +327,14 @@ describe("resolveCoreTrustPreset", () => {
         lowTrust,
         agentA,
         { assigneeAgentId: agentA, projectId: projectA },
+        { executionWorkspacePreference: "shared_workspace" },
+      ),
+    ).toBe(false);
+    expect(
+      isRoutineTriggerableForTrust(
+        lowTrust,
+        agentA,
+        { assigneeAgentId: agentA, projectId: projectA },
         { executionWorkspaceSettings: { mode: "isolated_workspace" } },
       ),
     ).toBe(false);

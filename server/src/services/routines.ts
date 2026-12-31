@@ -2016,6 +2016,7 @@ export function routineService(
         projectId: input.projectId,
         executionWorkspaceId: input.executionWorkspaceId,
         projectWorkspaceId: input.projectWorkspaceId,
+        executionWorkspacePreference: input.executionWorkspacePreference,
         executionWorkspaceSettings: input.executionWorkspaceSettings,
       })
     ) {
