@@ -578,7 +578,8 @@ that classification finishes.
 - After a hard kill in the middle of such a move, the next server cannot adopt
   the runner. The run has no turn yet. Paperclip stops that exact runner process,
   so the fresh run that continues the task does not wait for it to exit. It proves
-  the process identity again before each signal.
+  the process identity again before each signal, and also stops children that
+  remain in the runner's process group.
 - A verified dead runner starts a replacement from the same durable root and
   resumes the same provider checkpoint. Only the operating-system PID changes.
 - A prepared remote workspace interrupted before the executor's first claim

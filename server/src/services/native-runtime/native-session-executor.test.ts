@@ -1,3 +1,4 @@
+import { isProcessGroupAlive } from "../local-service-supervisor.js";
 import { runnerDialsServerListener } from "./native-runner-execution-driver.js";
 import { localProcessFamily, runningLocalProcessFamily } from "./native-workspace-owner-stop-proof.js";
 import { setHostProcessRestriction } from "@paperclipai/adapter-utils/host-process-policy";
@@ -24399,6 +24400,9 @@ describe("runnerd provider runtime wiring", () => {
 
   it.each([
     ["stops", "the recorded runner", 0, ""],
+    ["stops", "a recorded runner whose child ignores SIGTERM", 0, `const child = require("node:child_process").spawn(process.execPath,
+      ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000); console.log('ready')"], { stdio: ["ignore", "pipe", "ignore"] });
+      child.stdout.once("data", () => console.log("child ready"));`],
     ["stops", "a recorded runner that ignores SIGTERM", 0, "process.on('SIGTERM', () => {});"],
     ["leaves alone", "a later process with the runner's PID", -3_600_000, ""],
   ] as const)("%s %s when the server stopped before the runner had moved to the run", async (outcome, _process, startOffsetMs, onTerm) => {
@@ -24413,7 +24417,9 @@ describe("runnerd provider runtime wiring", () => {
       { detached: true, stdio: ["ignore", "pipe", "ignore"] });
     const exited = new Promise<void>(resolve => runner.once("exit", () => resolve()));
     try {
-      await new Promise<void>(resolve => runner.stdout!.once("data", () => resolve()));
+      await new Promise<void>(resolve => runner.stdout!.on("data", chunk => {
+        if (!onTerm.includes("child") || String(chunk).includes("child ready")) resolve();
+      }));
       const startedAt = new Date((await observedProcessStartedAt(runner.pid!))! + startOffsetMs).toISOString();
       await expect(migrateRunnerdStateRootForExecution({ db: leaseDb(current), execution: current, allowVerifiedBackup: true,
         allowLocalRecovery: true, restartRecovery: { kind: "reattach_existing_runner", runId: current.binding.runId,
@@ -24421,10 +24427,13 @@ describe("runnerd provider runtime wiring", () => {
           process: { pid: runner.pid!, processGroupId: runner.pid!, startedAt } },
         onLog: async () => { throw new Error("run log unavailable"); },
       })).rejects.toThrow("native_runner_warm_transition_recovery_unproven");
-      if (outcome === "stops") await exited;
+      if (outcome === "stops") {
+        await exited;
+        await vi.waitFor(() => expect(isProcessGroupAlive(runner.pid!)).toBe(false));
+      }
       else expect(runner.exitCode ?? runner.signalCode).toBeNull();
     } finally {
-      runner.kill("SIGKILL");
+      try { process.kill(-runner.pid!, "SIGKILL"); } catch { runner.kill("SIGKILL"); }
       await exited;
     }
   });

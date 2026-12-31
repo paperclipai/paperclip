@@ -524,7 +524,7 @@ import {
   NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE,
   NATIVE_ADOPTED_RUNNER_AUTHENTICATION_TIMEOUT,
 } from "./native-runner-ownership.js";
-import { localProcessFamily, runningLocalProcessFamily, type LocalProcess } from "./native-workspace-owner-stop-proof.js";
+import { localProcessFamily, runningLocalProcessFamily, runningLocalProcessGroup, type LocalProcess } from "./native-workspace-owner-stop-proof.js";
 import {
   currentNativeControllerIdentity,
   evaluateNativeControllerTakeover,
@@ -7136,14 +7136,25 @@ async function stopRunnerOfRefusedWarmTransition(input: {
     || input.runnerExecutionTarget?.kind === "remote") return;
   const { pid, processGroupId } = claim.process;
   const ownsGroup = process.platform !== "win32" && processGroupId === pid;
-  let stopped = false;
-  for (const signal of ["SIGTERM", "SIGKILL"] as const) {
-    if (!await signalVerifiedRecoveryProcess(claim.process, signal, ownsGroup)) break;
+  let group = ownsGroup ? (await localProcessFamily(pid).catch(() => [])).filter(member => member.pgid === pid) : [];
+  if (!await signalVerifiedRecoveryProcess(claim.process, "SIGTERM", ownsGroup)) return;
+  const waitUntilStopped = async () => {
     const deadline = Date.now() + 2_000;
-    while (!(stopped = !await recoveryProcessMayBeAlive(claim.process)) && Date.now() < deadline) await delay(100);
-    if (stopped) break;
+    for (;;) {
+      group = await runningLocalProcessGroup(pid, group).catch(() => group);
+      if (group.length === 0 && !await recoveryProcessMayBeAlive(claim.process)) return true;
+      if (Date.now() >= deadline) return false;
+      await delay(100);
+    }
+  };
+  let stopped = await waitUntilStopped();
+  if (!stopped) {
+    await signalVerifiedRecoveryProcess(claim.process, "SIGKILL");
+    for (const member of await runningLocalProcessGroup(pid, group).catch(() => [])) {
+      try { process.kill(member.pid, "SIGKILL"); } catch { continue; }
+    }
+    stopped = await waitUntilStopped();
   }
-  if (!stopped && (await proveRecoveryProcess(claim.process)).verdict !== "alive") return;
   await input.onLog?.("stderr", `[paperclip-runner] ${stopped ? "Stopped" : "Could not stop"} the runner ${pid}: the server stopped before the runner had moved to this run.\n`)
     .catch(() => undefined);
 }
