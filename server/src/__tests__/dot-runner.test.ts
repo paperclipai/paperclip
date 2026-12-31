@@ -374,6 +374,9 @@ describe("durable Dot Runner integration", () => {
 
     const ids = Array.from({ length: 21 }, () => randomUUID());
     const inconsistent = { ...firstSubscription, id: randomUUID(), grantId: live.principal.grant.id };
+    onTestFinished(async () => {
+      await db.delete(mcpEventSubscriptions).where(eq(mcpEventSubscriptions.id, inconsistent.id));
+    });
     await db.insert(mcpEventSubscriptions).values([
       ...ids.map((id, index) => ({ ...(index < 11 ? firstSubscription : secondSubscription), id })),
       inconsistent,
