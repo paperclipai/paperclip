@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  assertIssueEffortOverrideSupported,
   resolveTaskAssigneeAdapterOverrides,
   summarizeAgentModelRuntime,
 } from "./task-model-override.js";
@@ -422,5 +423,35 @@ describe("resolveTaskAssigneeAdapterOverrides", () => {
   it("returns null when no override or modelTier=default is requested", async () => {
     expect(await resolveTaskAssigneeAdapterOverrides(null, {})).toBeNull();
     expect(await resolveTaskAssigneeAdapterOverrides(null, { modelTier: "default" })).toBeNull();
+  });
+});
+
+describe("assertIssueEffortOverrideSupported", () => {
+  it("refuses an effort value the assignee model does not support", () => {
+    expect(() => assertIssueEffortOverrideSupported(
+      { adapterType: "claude_local", adapterConfig: { model: "claude-haiku-4-5" } },
+      { adapterConfig: { effort: "high" } },
+    )).toThrowError(expect.objectContaining({ status: 422 }));
+  });
+
+  it("refuses an effort key the assignee harness does not read", () => {
+    expect(() => assertIssueEffortOverrideSupported(
+      { adapterType: "codex_local", adapterConfig: { model: "gpt-6-luna", modelReasoningEffort: "medium" } },
+      { adapterConfig: { effort: "low" } },
+    )).toThrowError(expect.objectContaining({ status: 422 }));
+  });
+
+  it("accepts the canonical key with a supported value for the override model", () => {
+    expect(() => assertIssueEffortOverrideSupported(
+      { adapterType: "claude_local", adapterConfig: { model: "claude-haiku-4-5" } },
+      { adapterConfig: { model: "claude-sonnet-4-6", effort: "max" } },
+    )).not.toThrow();
+  });
+
+  it("does not check adapters that publish no effort list", () => {
+    expect(() => assertIssueEffortOverrideSupported(
+      { adapterType: "process", adapterConfig: {} },
+      { adapterConfig: { effort: "high" } },
+    )).not.toThrow();
   });
 });

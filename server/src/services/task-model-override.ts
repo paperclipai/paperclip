@@ -10,10 +10,11 @@ import {
   type TaskModelOverrideInput,
   type TaskReasoningEffort,
 } from "@paperclipai/shared";
-import { codexLocalReasoningEffortsForModel } from "@paperclipai/adapter-codex-local";
-import { claudeLocalReasoningEffortsForModel } from "@paperclipai/adapter-claude-local";
-import { grokLocalReasoningEffortsForModel } from "@paperclipai/adapter-grok-local";
+import { codexLocalReasoningEffortsForModel, DEFAULT_CODEX_LOCAL_MODEL } from "@paperclipai/adapter-codex-local";
+import { claudeLocalReasoningEffortsForModel, DEFAULT_CLAUDE_LOCAL_MODEL } from "@paperclipai/adapter-claude-local";
+import { grokLocalReasoningEffortsForModel, DEFAULT_GROK_LOCAL_MODEL } from "@paperclipai/adapter-grok-local";
 import { listAdapterModels } from "../adapters/registry.js";
+import { unprocessable } from "../errors.js";
 
 export interface AgentModelRuntimeTarget {
   adapterType: string;
@@ -122,6 +123,66 @@ function supportedEffortsForCatalogAdapter(
   if (catalogAdapter === "claude_local") return claudeLocalReasoningEffortsForModel(model);
   if (catalogAdapter === "grok_local") return grokLocalReasoningEffortsForModel(model);
   return null;
+}
+
+const ISSUE_EFFORT_OVERRIDE_KEYS = ["modelReasoningEffort", "reasoningEffort", "thinkingEffort", "effort"] as const;
+
+/**
+ * Refuse an issue effort override that the assignee's harness does not read,
+ * or whose value the run model does not support. Without this check the
+ * override is stored and the error, or the silent ignore, shows only at run
+ * time. Adapters that publish no effort list keep the current behavior.
+ */
+export function assertIssueEffortOverrideSupported(
+  agent: AgentModelRuntimeTarget,
+  overrides: unknown,
+): void {
+  const overrideConfig = asConfigRecord(
+    asConfigRecord(overrides as Record<string, unknown> | null).adapterConfig as Record<string, unknown> | null,
+  );
+  const presentKeys = ISSUE_EFFORT_OVERRIDE_KEYS.filter((key) => {
+    const value = overrideConfig[key];
+    return value !== undefined && value !== null && value !== "";
+  });
+  if (presentKeys.length === 0) return;
+
+  const agentConfig = asConfigRecord(agent.adapterConfig);
+  const mergedConfig = { ...agentConfig, ...overrideConfig };
+  const catalogAdapter = resolveCatalogAdapterType(agent.adapterType, mergedConfig);
+  if (!["codex_local", "claude_local", "grok_local"].includes(catalogAdapter)) return;
+
+  const acceptedKey = resolveEffortConfigKey(agent.adapterType, mergedConfig);
+  const model = readTrimmedString(overrideConfig.model)
+    ?? readTrimmedString(agentConfig.model)
+    ?? (catalogAdapter === "claude_local" ? DEFAULT_CLAUDE_LOCAL_MODEL
+      : catalogAdapter === "grok_local" ? DEFAULT_GROK_LOCAL_MODEL
+      : DEFAULT_CODEX_LOCAL_MODEL);
+  const supported = supportedEffortsForCatalogAdapter(catalogAdapter, model, acceptedKey) ?? [];
+
+  const wrongKeys = presentKeys.filter((key) => key !== acceptedKey);
+  if (wrongKeys.length > 0) {
+    throw unprocessable(
+      `assigneeAdapterOverrides.adapterConfig.${wrongKeys[0]} is not read by the assignee's ${catalogAdapter} harness; use ${acceptedKey} with one of: ${supported.join(", ") || "(no supported effort for this model)"}`,
+      {
+        code: "issue_effort_override_unsupported",
+        acceptedEffortKey: acceptedKey,
+        supportedReasoningEfforts: supported,
+        model,
+      },
+    );
+  }
+  const value = overrideConfig[acceptedKey as string];
+  if (typeof value !== "string" || !supported.includes(value.trim())) {
+    throw unprocessable(
+      `assigneeAdapterOverrides.adapterConfig.${acceptedKey} value ${JSON.stringify(value)} is not supported for model ${model}; accepted values: ${supported.join(", ") || "(none)"}`,
+      {
+        code: "issue_effort_override_unsupported",
+        acceptedEffortKey: acceptedKey,
+        supportedReasoningEfforts: supported,
+        model,
+      },
+    );
+  }
 }
 
 async function listCatalogModelsForAgent(

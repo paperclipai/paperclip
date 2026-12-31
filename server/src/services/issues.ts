@@ -1,4 +1,5 @@
 import { recordMcpAttachmentCleanup, type McpAttachmentCleanup } from "./public-mcp/upload-cleanup.js";
+import { assertIssueEffortOverrideSupported } from "./task-model-override.js";
 import { assertAgentBatchEditInteraction, assertAgentInteraction } from "./agent-interaction-policy.js";
 import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "./agent-invented-host-links.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
@@ -8555,6 +8556,27 @@ export interface IssueServiceOptions {
   onBeforeAdoptUnownedCheckoutUpdate?: () => Promise<void> | void;
 }
 
+
+/**
+ * Check an effort override in the request against the assignee it will run
+ * under. Only a request that sets `assigneeAdapterOverrides` is checked, so a
+ * stored value never fails an unrelated update.
+ */
+async function assertIssueEffortOverrideForAssignee(
+  dbOrTx: any,
+  companyId: string,
+  assigneeAgentId: string | null | undefined,
+  overrides: unknown,
+): Promise<void> {
+  if (!assigneeAgentId || overrides === undefined || overrides === null) return;
+  const [agent] = await dbOrTx
+    .select({ adapterType: agents.adapterType, adapterConfig: agents.adapterConfig })
+    .from(agents)
+    .where(and(eq(agents.companyId, companyId), eq(agents.id, assigneeAgentId)));
+  if (!agent) return;
+  assertIssueEffortOverrideSupported(agent, overrides);
+}
+
 export function issueService(db: Db, options?: IssueServiceOptions) {
   const instanceSettings = instanceSettingsService(db);
   const treeControlSvc = issueTreeControlService(db);
@@ -12659,6 +12681,9 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           kind: "work",
         });
       }
+      await assertIssueEffortOverrideForAssignee(
+        dbOrTx, companyId, data.assigneeAgentId, data.assigneeAdapterOverrides,
+      );
       if (data.assigneeUserId) {
         await assertAssignableUser(companyId, data.assigneeUserId, dbOrTx);
       }
@@ -14105,6 +14130,19 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           { kind: "work" },
         );
       }
+      // Check before the row lock. Under the lock, a changed assignee that
+      // this request did not set is a conflict, because the check above ran
+      // against the earlier assignee.
+      const effortOverrideCheckedAssigneeId =
+        issueData.assigneeAdapterOverrides !== undefined && nextAssigneeAgentId
+          ? nextAssigneeAgentId
+          : null;
+      if (effortOverrideCheckedAssigneeId) {
+        await assertIssueEffortOverrideForAssignee(
+          dbOrTx, existing.companyId, effortOverrideCheckedAssigneeId,
+          issueData.assigneeAdapterOverrides,
+        );
+      }
       if (issueData.assigneeUserId) {
         await assertAssignableUser(
           existing.companyId,
@@ -14205,6 +14243,13 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           .for("update")
           .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
         if (!receiptExisting) return null;
+        if (effortOverrideCheckedAssigneeId
+          && issueData.assigneeAgentId === undefined
+          && receiptExisting.assigneeAgentId !== effortOverrideCheckedAssigneeId) {
+          throw conflict("The task assignee changed while the effort override was checked. Read the task again and retry.", {
+            code: "issue_assignee_changed",
+          });
+        }
         if (Object.keys(issueData).length || nextLabelIds !== undefined || blockedByIssueIds !== undefined) await assertAgentInteraction(tx as unknown as Db, {
           companyId: receiptExisting.companyId, actorAgentId, operation: "edit", issueId: id,
           texts: [
