@@ -27,7 +27,7 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
-import { assets, authUsers, budgetPolicies, costEvents, grokBotRoutines, grokBotDispatches, agents, companies, companyMemberships, createDb, dotAgentBindings, dotMailboxItems, dotRunnerAssignments, dotRunnerOperations, heartbeatRuns, mcpOauthGrants, mcpOauthTokens, issueAttachments, activityLog, agentWakeupRequests, issueComments, issueRecoveryActions, issues, nativeRunResults, nativeRunFinalizations, completionContracts, mcpEventDeliveries, mcpEventSubscriptions, workAssessments, statusDecisions, issueThreadInteractions } from "@paperclipai/db";
+import { assets, authUsers, budgetPolicies, costEvents, grokBotRoutines, grokBotDispatches, agents, companies, companyMemberships, principalPermissionGrants, createDb, dotAgentBindings, dotMailboxItems, dotRunnerAssignments, dotRunnerOperations, heartbeatRuns, mcpOauthGrants, mcpOauthTokens, issueAttachments, activityLog, agentWakeupRequests, issueComments, issueRecoveryActions, issues, nativeRunResults, nativeRunFinalizations, completionContracts, mcpEventDeliveries, mcpEventSubscriptions, workAssessments, statusDecisions, issueThreadInteractions } from "@paperclipai/db";
 import { createPublicMcpOAuth, DEVICE_GRANT } from "../services/public-mcp/oauth.js";
 import { createPublicMcpEvents } from "../services/public-mcp/events.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
@@ -2084,7 +2084,7 @@ describe("durable Dot Runner integration", () => {
     }
   }, 30_000);
 
-  it("checks the Grok controller in one read and rechecks the lease after waiting for the issue lock", async () => {
+  async function grokAdmissionFixture() {
     const f = await fixture({ provider: "grok_bot" }), { run, assignment } = await offeredWork(f);
     const [issue] = await db.insert(issues).values({ companyId: f.company.id, title: "Current controller task",
       assigneeAgentId: f.agent.id, executionRunId: run.id, status: "in_progress" }).returning({ id: issues.id });
@@ -2093,6 +2093,72 @@ describe("durable Dot Runner integration", () => {
       nativeSessionId: assignment.normalizedSessionId }).where(eq(heartbeatRuns.id, run.id));
     await db.insert(nativeRunFinalizations).values({ runId: run.id, companyId: f.company.id, issueId,
       phase: "observed", controllerGeneration: assignment.controllerGeneration, leaseExpiresAt: new Date(Date.now() + 60_000) });
+    onTestFinished(() => f.events.stop());
+    return { f, run, assignment, issueId };
+  }
+
+  async function admitWhileLocked(
+    { f, assignment, issueId }: Awaited<ReturnType<typeof grokAdmissionFixture>>,
+    change: (tx: Parameters<Parameters<typeof db.transaction>[0]>[0]) => Promise<void>,
+  ) {
+    const requestId = randomUUID();
+    let attempt: Promise<unknown> | undefined;
+    await db.transaction(async tx => {
+      await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, issueId)).for("update");
+      const [holder] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+      attempt = f.broker.operation(f.principal, assignment.id, requestId, "accept", {})
+        .then(result => ({ result }), error => ({ error }));
+      await vi.waitFor(async () => {
+        const [state] = await db.execute<{ waiting: boolean }>(sql`select exists (
+          select 1 from pg_stat_activity where datname=current_database() and wait_event_type='Lock'
+            and query ilike '%issues%' and ${holder!.pid}=any(pg_blocking_pids(pid))
+        ) as waiting`);
+        expect(state?.waiting).toBe(true);
+      }, { timeout: 5_000, interval: 20 });
+      await change(tx);
+    });
+    return attempt;
+  }
+
+  it.each(["grant", "permission", "membership", "agent scope", "agent purpose", "legacy access"] as const)(
+    "refuses Grok admission when the operator loses %s during the issue lock wait", async loss => {
+      const state = await grokAdmissionFixture();
+      const { f, assignment } = state;
+      if (loss === "legacy access") {
+        await db.update(mcpOauthGrants).set({ scopes: ["paperclip:agent"] }).where(eq(mcpOauthGrants.id, f.principal.grant.id));
+      }
+      const result = await admitWhileLocked(state, async tx => {
+        if (loss === "grant") {
+          await tx.update(mcpOauthGrants).set({ revokedAt: new Date() }).where(eq(mcpOauthGrants.id, f.principal.grant.id));
+        } else if (loss === "agent scope") {
+          await tx.update(mcpOauthGrants).set({ scopes: ["offline_access"] }).where(eq(mcpOauthGrants.id, f.principal.grant.id));
+        } else if (loss === "agent purpose") {
+          await tx.update(mcpOauthGrants).set({ purpose: "personal" }).where(eq(mcpOauthGrants.id, f.principal.grant.id));
+        } else if (loss === "legacy access") {
+          await tx.update(mcpOauthTokens).set({ expiresAt: new Date(0) }).where(and(
+            eq(mcpOauthTokens.grantId, f.principal.grant.id), eq(mcpOauthTokens.kind, "access"),
+          ));
+        } else if (loss === "permission") {
+          await tx.delete(principalPermissionGrants).where(and(
+            eq(principalPermissionGrants.companyId, f.company.id), eq(principalPermissionGrants.principalType, "user"),
+            eq(principalPermissionGrants.principalId, f.userId), eq(principalPermissionGrants.permissionKey, "agents:create"),
+          ));
+        } else {
+          await tx.update(companyMemberships).set({ membershipRole: "viewer" }).where(and(
+            eq(companyMemberships.companyId, f.company.id), eq(companyMemberships.principalType, "user"),
+            eq(companyMemberships.principalId, f.userId),
+          ));
+        }
+      });
+      expect(result).toMatchObject({ error: { status: 403 } });
+      expect(await db.select({ id: dotRunnerOperations.id }).from(dotRunnerOperations)
+        .where(eq(dotRunnerOperations.assignmentId, assignment.id))).toEqual([]);
+    }, 30_000,
+  );
+
+  it("checks the Grok controller in one read and rechecks the lease after waiting for the issue lock", async () => {
+    const state = await grokAdmissionFixture();
+    const { f, run, assignment } = state;
     const databaseUrl = externalUrl ?? temporary.connectionString;
     const meteredDb = createDb(databaseUrl);
     const meter = meterDatabaseStatements(meteredDb, databaseUrl);
@@ -2103,28 +2169,18 @@ describe("durable Dot Runner integration", () => {
         .resolves.toMatchObject({ status: "pending", requestId });
       const admission = meter.stopLog().filter(statement => statement.inTransaction);
 
-      const expiredRequestId = randomUUID();
-      let expiredOperation: Promise<unknown> | undefined;
-      await db.transaction(async tx => {
-        await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, issueId)).for("update");
-        const [holder] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
-        expiredOperation = f.broker.operation(f.principal, assignment.id, expiredRequestId, "accept", {})
-          .then(result => ({ result }), error => ({ error }));
-        await vi.waitFor(async () => {
-          const [state] = await db.execute<{ waiting: boolean }>(sql`select exists (
-            select 1 from pg_stat_activity where datname=current_database() and wait_event_type='Lock'
-              and query ilike '%issues%' and ${holder!.pid}=any(pg_blocking_pids(pid))
-          ) as waiting`);
-          expect(state?.waiting).toBe(true);
-        }, { timeout: 5_000, interval: 20 });
+      const expiredOperation = await admitWhileLocked(state, async tx => {
         await tx.update(nativeRunFinalizations).set({ leaseExpiresAt: new Date(0) }).where(eq(nativeRunFinalizations.runId, run.id));
       });
-      expect(await expiredOperation).toMatchObject({ error: { message: "Native controller no longer owns this exact assignment." } });
+      expect(expiredOperation).toMatchObject({ error: { message: "Native controller no longer owns this exact assignment." } });
       expect(await db.select({ requestId: dotRunnerOperations.requestId }).from(dotRunnerOperations)
         .where(eq(dotRunnerOperations.assignmentId, assignment.id))).toEqual([{ requestId }]);
 
       const assignmentLock = admission.findIndex(statement => /from "?dot_runner_assignments"?\s+where.*for update/i.test(statement.sql));
       expect(assignmentLock).toBeGreaterThanOrEqual(0);
+      const authorityReads = admission.slice(0, assignmentLock).filter(statement =>
+        /"(company_memberships|mcp_oauth_grants|principal_permission_grants)"/.test(statement.sql));
+      expect(authorityReads).toHaveLength(1);
       const receiptLookup = admission.findIndex(statement => /from "?dot_runner_operations"?\s+where.*request_id/i.test(statement.sql));
       expect(receiptLookup).toBeGreaterThan(assignmentLock);
       const controllerReads = admission.slice(assignmentLock + 1, receiptLookup).map(statement => statement.sql);
@@ -2133,7 +2189,6 @@ describe("durable Dot Runner integration", () => {
     } finally {
       meter.uninstall();
       await meteredDb.$client.end({ timeout: 1 });
-      await f.events.stop();
     }
   }, 30_000);
 
