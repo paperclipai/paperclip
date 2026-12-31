@@ -291,13 +291,13 @@ const state = vi.hoisted(() => ({
 
 vi.mock("../../runtime-api.js", async importOriginal => ({ ...await importOriginal<typeof import("../../runtime-api.js")>(), resolveLocalRuntimeApiUrl: state.localRuntimeApiUrl }));
 
-const accountingEvents = vi.hoisted(() => ({ committed: undefined as undefined | ((event: PrpEvent) => Promise<void>), duplicate: undefined as undefined | ((event: PrpEvent) => Promise<void>), secrets: undefined as undefined | readonly string[] }));
+const accountingEvents = vi.hoisted(() => ({ committed: undefined as undefined | ((event: PrpEvent, appendMs?: number) => Promise<void>), duplicate: undefined as undefined | ((event: PrpEvent) => Promise<void>), secrets: undefined as undefined | readonly string[] }));
 vi.mock("./paperclip-control-plane-port.js", async importOriginal => {
   const original = await importOriginal<typeof import("./paperclip-control-plane-port.js")>();
   return { ...original, PaperclipControlPlanePort: class extends original.PaperclipControlPlanePort {
     constructor(...args: ConstructorParameters<typeof original.PaperclipControlPlanePort>) {
       super(...args);
-      accountingEvents.committed = args[2]?.onCommittedEvent ? event => args[2]!.onCommittedEvent!(event, 1) : undefined;
+      accountingEvents.committed = args[2]?.onCommittedEvent ? (event, appendMs = 0) => args[2]!.onCommittedEvent!(event, 1, appendMs) : undefined;
       accountingEvents.duplicate = args[2]?.onDuplicateEvent ? event => args[2]!.onDuplicateEvent!(event, 1) : undefined;
       accountingEvents.secrets = args[2]?.secrets;
     }
@@ -11584,24 +11584,27 @@ describe("native resumed preparation timing", () => {
       workspace: { access: "none", cwd: null, repoUrl: null, repoRef: null, branchName: null },
       executionMode: "default", planningContext: null, runtimeContext: nativeRuntimeContextFixture(),
     });
-    const emit = (eventType: string, offset: number, payload: Record<string, unknown> = {}) =>
+    const emit = (eventType: string, offset: number, appendMs: number, payload: Record<string, unknown> = {}) =>
       accountingEvents.committed!({
         eventType, payload, turnId: "turn", emittedAt: new Date(startedAtMs + offset).toISOString(),
-      } as PrpEvent);
+      } as PrpEvent, appendMs);
     state.execute.mockReset().mockImplementationOnce(async () => {
-      await emit("session.started", 0);
-      await emit("external_provider.dispatch_requested", 150, { kind: "authority_revoked" });
-      await emit("external_provider.dispatch_requested", 300, { text: "Reply briefly." });
+      await emit("session.started", 0, 17.6);
+      await emit("external_provider.dispatch_requested", 150, 29, { kind: "authority_revoked" });
+      await emit("external_provider.dispatch_requested", 300, 55, { text: "Reply briefly." });
+      await emit("external_provider.dispatch_requested", 320, 95, { text: "Repeated offer." });
       await emit("turn.started", 1_250);
       return { result: { summary: "cancelled" }, terminal: { runTerminalState: "cancelled" },
         turnId: "turn", normalizedSessionId: grokExecution.session.normalizedSessionId, providerSessionId: null,
-        driverKind: "grok_bot_mcp", driverVersion: "1", nativeEventCount: 4, highestContiguousSourceSeq: 4 };
+        driverKind: "grok_bot_mcp", driverVersion: "1", nativeEventCount: 5, highestContiguousSourceSeq: 5 };
     });
     await executePaperclipNativeSession({
       db: leaseDb(grokExecution), execution: grokExecution, runnerInstanceId: "runner",
       preparationSpans: [{ name: "heartbeat.queue", startedAtMs, endedAtMs: startedAtMs }],
       onEvent: async (event) => { events.push(event); },
     });
+    expect(events.filter((event) => event.payload?.span === "runner.turn.submit"))
+      .toMatchObject([{ payload: { durationMs: 300, sessionAppendMs: 18, dispatchAppendMs: 55 } }]);
     expect(events.filter((event) => event.payload?.span === "runner.turn.submitted_to_started"))
       .toMatchObject([{ payload: { parentSpan: "agent.turn", durationMs: 950 } }]);
   });
