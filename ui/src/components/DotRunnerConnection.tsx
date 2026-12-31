@@ -46,11 +46,12 @@ export function DotRunnerConnection({ companyId, agentId }: {
   });
   const test = useMutation({ mutationFn: () => api.post(path + "/event-test", {}),
     onSuccess: () => { void client.invalidateQueries({ queryKey: key }); } });
-  const revoke = useMutation({ mutationFn: () => api.delete(path),
-    onSuccess: async () => {
+  const revoke = useMutation({ mutationFn: (expectedBindingId: string) => api.delete(`${path}?${new URLSearchParams({ expectedBindingId })}`),
+    onError: () => client.invalidateQueries({ queryKey: key }),
+    onSuccess: async (_result, expectedBindingId) => {
       await client.cancelQueries({ queryKey: key });
-      client.setQueryData(key, previous => previous ? { ...previous, binding: null } : previous);
-      setPairing(null);
+      client.setQueryData(key, previous => previous?.binding?.id === expectedBindingId ? { ...previous, binding: null } : previous);
+      setPairing(current => current?.bindingId === expectedBindingId ? null : current);
       await client.invalidateQueries({ queryKey: key });
     } });
   useEffect(() => {
@@ -125,7 +126,7 @@ export function DotRunnerConnection({ companyId, agentId }: {
       {pending && !setupPrompt && <Button type="button" variant="outline" disabled={cannotPair} onClick={() => pair.mutate(b.id)}>Create a new prompt</Button>}
       {b?.subscriptionVerified && !updatesPaused && <Button type="button" variant="outline" disabled={test.isPending || b.hasPendingChallenge} onClick={() => test.mutate()}>Test event delivery</Button>}
       <Button type="button" variant="outline" onClick={() => { setCopyBlockedFor(undefined); void state.refetch(); }}>Refresh connection</Button>
-      {b && <Button type="button" variant="outline" disabled={revoke.isPending || pair.isPending} onClick={() => revoke.mutate()}>Revoke connection</Button>}
+      {b && <Button type="button" variant="outline" disabled={revoke.isPending || pair.isPending} onClick={() => revoke.mutate(b.id)}>Revoke connection</Button>}
     </div>
     {b?.hasPendingChallenge && !b.subscriptionExpired && <p className="text-sm text-muted-foreground">Waiting for Dot to read and confirm the harmless mailbox challenge.</p>}
     {stateView.kind === "error" && (

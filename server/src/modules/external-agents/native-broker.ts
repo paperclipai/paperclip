@@ -9,7 +9,7 @@ import { recordMuseHandoff } from "../../services/muse-handoff-timing.js";
 import { publishDatabaseWorkSettled, subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { budgetServiceInTransaction } from "../../services/budgets.js";
 import { notifyExternalAgentSettlement } from "./muse-terminal-settlement.js";
-import { recordMuseOfferDelivery, type MuseOfferAction } from "./muse-offer-delivery.js";
+import { permitsMuseOfferAction, recordMuseOfferDelivery, type MuseOfferAction } from "./muse-offer-delivery.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../services/delivery-work-notifications.js";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
@@ -153,6 +153,9 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
         ));
         const [candidate] = await database.select().from(heartbeatRuns).where(activeRun);
         const run = requireCurrentRun(owner ? candidate : undefined);
+        if (provider === "muse" && assignmentStopRequested(run.resultJson)) {
+          throw forbidden("Native controller no longer owns this exact assignment.");
+        }
         if (binding.providerKind === "claude_duet" && !await duetCanReadRun(database, binding, run)) {
           throw forbidden("Claude Duet no longer has authority for this task.");
         }
@@ -205,7 +208,7 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
     const verifyCredential = identity.assertSubjectCredential;
     return db.transaction(tx => withExecutionAdmission(tx, expected.companyId, expected.agentId, expected.runId, async () => {
       const binding = await currentBinding(tx, expected.bindingId, expected.bindingGeneration);
-      if (binding.clientVersion !== MUSE_TASK_ACCESS_CLIENT_VERSION || binding.companyId !== expected.companyId ||
+      if (!permitsMuseOfferAction(binding.clientVersion, action) || binding.companyId !== expected.companyId ||
           binding.agentId !== expected.agentId) throw forbidden("The current Muse client must be registered.");
       await assertCurrentAuthority(tx, binding);
       const [offer] = await tx.execute<Assignment>(sql`select ${assignmentColumns} from ${assignmentTable}

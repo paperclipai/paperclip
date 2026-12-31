@@ -294,6 +294,30 @@ describe("sidebar preference routes", () => {
     expect(mockSidebarPreferenceService.upsertPinnedNavigation).not.toHaveBeenCalled();
   });
 
+  it("rejects saving more than 9 pinned agents while allowing 9 pinned agents plus other pins", async () => {
+    const app = await createApp(BOARD_USER);
+    const nineAgents = Array.from({ length: 9 }, (_, i) => `agent-chat:company-1:agent-${i}`);
+    const tenAgents = Array.from({ length: 10 }, (_, i) => `agent-chat:company-1:agent-${i}`);
+
+    const rejected = await request(app)
+      .put("/api/companies/company-1/sidebar-preferences/me/pins")
+      .send({ pins: tenAgents });
+
+    expect(rejected.status).toBe(400);
+    expect(mockSidebarPreferenceService.upsertPinnedNavigation).not.toHaveBeenCalled();
+
+    const accepted = await request(app)
+      .put("/api/companies/company-1/sidebar-preferences/me/pins")
+      .send({ pins: [...nineAgents, "/apps", "task:company-1:task-1"] });
+
+    expect(accepted.status).toBe(200);
+    expect(mockSidebarPreferenceService.upsertPinnedNavigation).toHaveBeenCalledWith(
+      "company-1",
+      "user-1",
+      [...nineAgents, "/apps", "task:company-1:task-1"],
+    );
+  });
+
   it("records presence for a member and for nobody else", async () => {
     const member = { type: "board", source: "session", userId: "user-1", companyIds: ["company-1"],
       memberships: [{ companyId: "company-1", status: "active", membershipRole: "viewer" }] };

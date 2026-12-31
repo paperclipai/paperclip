@@ -5,8 +5,10 @@ import { browserUseApi } from "@/api/browser-use";
 import { QueryErrorState, QueryStaleHint } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
 import { Globe, LoaderCircle } from "lucide-react";
+import { useBrowserIframeFocusGuard } from "@/hooks/useBrowserIframeFocusGuard";
 import { useBrowserViewport } from "@/hooks/useBrowserViewport";
 import { useResilientFetch } from "@/hooks/useResilientFetch";
+import { cn } from "@/lib/utils";
 import { TaskBrowserFooter } from "./TaskBrowserFooter";
 
 /** Revalidate the viewer credential this often, even while the panel is hidden. */
@@ -38,6 +40,7 @@ export function TaskBrowserPanel({
   >("loading");
   const [now, setNow] = useState(Date.now());
   const frameRef = useRef<HTMLIFrameElement>(null);
+  const viewportContainerRef = useRef<HTMLDivElement>(null);
   const viewable = Boolean(
     browser && ["running", "idle"].includes(browser.status) && !accessError,
   );
@@ -111,6 +114,18 @@ export function TaskBrowserPanel({
     }, 15_000);
     return () => clearTimeout(timer);
   }, [active, url, refresh, viewerLoad]);
+  const {
+    iframeInert,
+    viewportTabIndex,
+    handleViewportPointerDownCapture,
+    handleViewportFocus,
+  } = useBrowserIframeFocusGuard({
+    active,
+    enabled: Boolean(viewable && url),
+    loaded: viewerLoad === "loaded",
+    frameRef,
+    viewportContainerRef,
+  });
   const [presenceError, setPresenceError] = useState(false);
   useEffect(() => {
     if (!active || !viewable || !url || !browser || browser.status !== "idle")
@@ -194,16 +209,26 @@ export function TaskBrowserPanel({
           />
         </div>
       ) : viewable && url ? (
-        <div className="relative min-h-0 flex-1">
+        <div
+          ref={viewportContainerRef}
+          tabIndex={viewportTabIndex}
+          onPointerDownCapture={handleViewportPointerDownCapture}
+          onFocus={handleViewportFocus}
+          className="relative min-h-0 flex-1 outline-none"
+        >
           <iframe
             ref={frameRef}
             key={refresh}
             title="Live Browser Use browser"
             src={url}
+            inert={iframeInert}
             onLoad={() => setViewerLoad("loaded")}
             referrerPolicy="no-referrer"
             allow="autoplay; clipboard-write"
-            className="absolute inset-0 h-full w-full border-0"
+            className={cn(
+              "absolute inset-0 h-full w-full border-0",
+              iframeInert && "pointer-events-none",
+            )}
           />
           {viewerLoad !== "loaded" && (
             <div
