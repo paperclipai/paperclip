@@ -30,7 +30,7 @@ Expires: ${expiresAt}
 
 Use OAuth with CIMD for a private plugin, separate from any existing agent’s plugin. Enter the code only on Paperclip’s authorization page. Verify the company and agent in the scope preview. OAuth completes pairing.
 
-Call paperclip_dot_inbox with {"after":0} for the binding ID. Subscribe to paperclip.dot.mailbox_updated with the company and binding ID and verify the callback. The subscription lasts at most 24 hours and gives a refreshBefore time. Subscribe again with the same arguments before then or after expiry to recover without a new pairing. Drain the inbox after your last cursor when events arrive.
+Call paperclip_dot_inbox with {"after":0} for the binding ID. Subscribe to paperclip.dot.mailbox_updated with the company and binding ID and verify the callback. Request ttlMs: null if supported. If refreshBefore is a timestamp, subscribe again with the same arguments before then. After expiry, resubscribe without a new pairing. Drain the inbox after your last cursor when events arrive.
 
 Confirm the automatic test with paperclip_dot_confirm_event. Follow avatarSetupInstructions and call paperclip_dot_set_avatar with your real profile image. Keep the current Paperclip avatar if the import fails. Tell me when the connection is ready and whether the picture was imported.
 

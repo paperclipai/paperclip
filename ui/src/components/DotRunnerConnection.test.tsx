@@ -276,8 +276,8 @@ describe("DotRunnerConnection", () => {
     });
     expect(prompt.length).toBeLessThan(2_000);
     expect(prompt.split("\n\n")[0]).toMatch(/I authorize you to .*copy your current Dot profile picture to this agent during setup/);
-    expect(prompt).toContain("refreshBefore");
-    expect(prompt).toContain("Subscribe again with the same arguments before then");
+    expect(prompt).toContain("ttlMs: null");
+    expect(prompt).toContain("If refreshBefore is a timestamp, subscribe again with the same arguments before then");
     expect(prompt).toContain("without a new pairing");
     expect(prompt.indexOf("paperclip_dot_set_avatar")).toBeGreaterThan(prompt.lastIndexOf("paperclip_dot_confirm_event"));
     expect(prompt).toContain("I authorize routine text-only replies in the same Paperclip chat where I send you requests directly.");

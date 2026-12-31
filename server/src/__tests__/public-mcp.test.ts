@@ -1732,9 +1732,9 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
     ]);
     const [stored] = await db.select().from(mcpEventSubscriptions).where(eq(mcpEventSubscriptions.id, first.id));
     expect(stored!.expiresAt.getTime()).toBe(f.now() + 3600_000);
-    expect(refreshed.every(r => Date.parse(r.refreshBefore) <= stored!.expiresAt.getTime())).toBe(true);
+    expect(refreshed.every(r => r.refreshBefore !== null && Date.parse(r.refreshBefore) <= stored!.expiresAt.getTime())).toBe(true);
     const shorter = await replica.subscribe(f.principal, { ...f.input, ttlMs: 30_000 });
-    expect(Date.parse(shorter.refreshBefore)).toBe(stored!.expiresAt.getTime());
+    expect(shorter.refreshBefore).toBe(stored!.expiresAt.toISOString());
     expect(f.received).toHaveLength(1);
     await f.service.unsubscribe(f.principal, f.input);
   });
@@ -1875,9 +1875,9 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
   it("bounds lifetimes and retries without claiming unsupported replay", async () => {
     const f = await eventFixture();
     const short = await f.service.subscribe(f.principal, { ...f.input, ttlMs: 1 });
-    expect(Date.parse(short.refreshBefore)).toBe(f.now() + 30_000);
+    expect(short.refreshBefore).toBe(new Date(f.now() + 30_000).toISOString());
     const unlimited = await f.service.subscribe(f.principal, { ...f.input, ttlMs: null });
-    expect(Date.parse(unlimited.refreshBefore)).toBe(f.now() + 24 * 3600_000);
+    expect(unlimited.refreshBefore).toBe(new Date(f.now() + 24 * 3600_000).toISOString());
     expect(unlimited.cursor).toBeNull();
     await expect(f.service.subscribe(f.principal, { ...f.input, cursor: "pretend-replay" })).rejects.toThrow();
     await f.activity(); f.setStatus(503);
@@ -1912,7 +1912,7 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
     const authority = { token: "fixture-cloud-proof", expiresAt: f.now() + 60_000 };
     await expect(f.service.subscribe(f.principal, f.input)).rejects.toThrow();
     const subscription = await f.service.subscribe(f.principal, f.input, authority);
-    expect(new Date(subscription.refreshBefore).getTime()).toBe(authority.expiresAt);
+    expect(subscription.refreshBefore).toBe(new Date(authority.expiresAt).toISOString());
     await f.activity(); f.denyCloud(); await f.service.tick();
     expect(f.received.filter(r => r.body.eventId)).toHaveLength(0);
     await f.service.unsubscribe(f.principal, f.input);

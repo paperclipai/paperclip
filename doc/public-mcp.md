@@ -478,8 +478,15 @@ the existing instance secrets master key. Back up that key with the database.
 Callback bodies contain bounded references, not comment/document text; clients
 must read current authorized state before responding or taking an action.
 
-Subscriptions last at most 24 hours (default), with a 30-second minimum. Hosted
-subscriptions last at most five minutes and never outlive the broker access
+Personal task subscriptions last at most 24 hours. The minimum is 30 seconds.
+A self-hosted `paperclip.dot.mailbox_updated` subscription can exceed 24 hours.
+For this mailbox, an explicit `ttlMs: null` returns `refreshBefore: null`.
+An omitted TTL uses the same long-lived storage deadline (end of year 9999)
+and returns that timestamp. A refresh preserves a longer existing deadline.
+To shorten it, unsubscribe before subscribing again. Delivery still requires a
+valid grant and binding. This does not extend an assignment lease.
+
+Hosted subscriptions last at most five minutes and never outlive the broker access
 proof: refresh the OAuth token before refreshing a subscription when necessary.
 The tenant verifies that proof through the fixed `PAPERCLIP_CLOUD_API_ORIGIN`
 broker before each delivery, checking current Cloud membership as well as local

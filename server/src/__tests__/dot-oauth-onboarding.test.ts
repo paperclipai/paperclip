@@ -566,6 +566,47 @@ describe("Dot onboarding with an operator-issued pairing capability", () => {
     await expect(auth()).rejects.toMatchObject(denied);
   });
 
+  it("keeps a self-hosted Dot mailbox subscribed beyond one day until the client unsubscribes", async () => {
+    const f = await fixture();
+    const principal = await f.oauth.authenticate((await connect(f)).access_token);
+    const now = Date.now();
+    let duringVerification: (() => Promise<unknown>) | undefined;
+    const events = createPublicMcpEvents(db, f.oauth, async () => { throw new Error("Unexpected task access"); }, {
+      enableDotRunner: true, now: () => now,
+      fetch: async (_url, init) => {
+        await duringVerification?.();
+        return Response.json({ challenge: JSON.parse(String(init.body)).challenge });
+      },
+    });
+    const input = {
+      name: "paperclip.dot.mailbox_updated", arguments: { companyId: f.company.id, bindingId: f.pairing.bindingId },
+      delivery: { mode: "webhook", url: "https://example.com/mailbox", secret: "whsec_" + randomBytes(32).toString("base64") },
+    };
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", randomBytes(32).toString("base64"));
+    try {
+      const twoDays = 48 * 3600_000;
+      const finite = await events.subscribe(principal, { ...input, ttlMs: twoDays });
+      expect(finite.refreshBefore).toBe(new Date(now + twoDays).toISOString());
+      const implicit = await events.subscribe(principal, input);
+      expect(implicit.refreshBefore).toBe("9999-12-31T23:59:59.999Z");
+      await events.unsubscribe(principal, input);
+      const broker = dotRunnerBroker(db);
+      expect(await broker.bindingForAgent(f.company.id, f.agent.id)).toMatchObject({ subscriptionVerified: false });
+      const permanent = await events.subscribe(principal, { ...input, ttlMs: null });
+      expect(permanent).toMatchObject({ id: finite.id, refreshBefore: null });
+      const rows = await db.select({ expiresAt: mcpEventSubscriptions.expiresAt }).from(mcpEventSubscriptions)
+        .where(eq(mcpEventSubscriptions.bindingId, f.pairing.bindingId));
+      expect(rows.map(row => row.expiresAt.toISOString())).toEqual([implicit.refreshBefore]);
+      duringVerification = () => broker.revoke(f.company.id, f.agent.id, f.userId);
+      await expect(events.subscribe(principal, input)).rejects.toThrow();
+      expect(await db.select({ id: mcpEventSubscriptions.id }).from(mcpEventSubscriptions)
+        .where(eq(mcpEventSubscriptions.bindingId, f.pairing.bindingId))).toEqual([]);
+    } finally {
+      vi.unstubAllEnvs();
+      await events.stop();
+    }
+  });
+
   it("reports the remaining lifetime of the last active Dot subscription", async () => {
     const f = await fixture();
     const principal = await f.oauth.authenticate((await connect(f)).access_token);
