@@ -672,6 +672,231 @@ describe("Record Databases Web UI", () => {
     });
   });
 
+  it("groups databases by folder with indented rows, lock indicators, collapse/expand, search auto-expand, and sorting", async () => {
+    const response: ListRecordDatabasesResponse = {
+      databases: [
+        makeDatabase({
+          id: "db-queries",
+          path: "aeo/search-queries",
+          name: "Search Queries",
+          description: "Target search intent terms",
+          recordCount: 48,
+          createdAt: "2026-12-01T10:00:00Z",
+          updatedAt: "2026-12-08T10:00:00Z",
+        }),
+        makeDatabase({
+          id: "db-competitors",
+          path: "aeo/competitors",
+          name: "Competitors",
+          description: "AI orchestration competitors",
+          recordCount: 12,
+          createdAt: "2026-12-02T10:00:00Z",
+          updatedAt: "2026-12-09T10:00:00Z",
+        }),
+        makeDatabase({
+          id: "db-backlinks",
+          path: "aeo/research/backlinks",
+          name: "Backlink Targets",
+          recordCount: 9,
+          createdAt: "2026-12-03T10:00:00Z",
+          updatedAt: "2026-12-07T10:00:00Z",
+        }),
+        makeDatabase({
+          id: "db-f500",
+          path: "f500/accounts",
+          name: "Enterprise Accounts",
+          accessMode: "restricted",
+          recordCount: 25,
+          createdAt: "2026-12-06T10:00:00Z",
+          updatedAt: "2026-12-10T12:00:00Z",
+        }),
+        makeDatabase({
+          id: "db-glossary",
+          path: "company-glossary",
+          name: "Company Glossary",
+          recordCount: 15,
+          createdAt: "2026-12-04T10:00:00Z",
+          updatedAt: "2026-12-05T10:00:00Z",
+        }),
+      ],
+      folders: [
+        {
+          path: "aeo",
+          name: "aeo",
+          parentPath: null,
+          depth: 1,
+          directDatabaseCount: 2,
+          databaseCount: 3,
+          recordCount: 69,
+          accessMode: "company_open",
+          children: [
+            {
+              path: "aeo/research",
+              name: "research",
+              parentPath: "aeo",
+              depth: 2,
+              directDatabaseCount: 1,
+              databaseCount: 1,
+              recordCount: 9,
+              accessMode: "company_open",
+              children: [],
+            },
+          ],
+        },
+        {
+          path: "f500",
+          name: "f500",
+          parentPath: null,
+          depth: 1,
+          directDatabaseCount: 1,
+          databaseCount: 1,
+          recordCount: 25,
+          accessMode: "restricted",
+          children: [],
+        },
+      ],
+    };
+    mockRecordsApi.listDatabases.mockResolvedValue(response);
+
+    await renderWithProviders(<RecordDatabases />, "/records");
+
+    const groupRows = () =>
+      Array.from(container.querySelectorAll('tbody tr[data-row-kind="folder-group"]'));
+    const dbRows = () =>
+      Array.from(container.querySelectorAll('tbody tr[data-row-kind="database"]'));
+    const dbNames = () =>
+      dbRows().map((row) => row.querySelector("td:first-child a")?.textContent?.trim());
+
+    // Alphabetical group order: aeo, aeo/research, f500, then Ungrouped at the end
+    expect(groupRows().map((row) => row.textContent?.trim())).toEqual([
+      "aeo",
+      "aeo/research",
+      "f500",
+      "Ungrouped",
+    ]);
+    // Databases are sorted alphabetically within each group and indented under their header
+    expect(dbNames()).toEqual([
+      "Competitors",
+      "Search Queries",
+      "Backlink Targets",
+      "Enterprise Accounts",
+      "Company Glossary",
+    ]);
+    for (const row of dbRows()) {
+      expect(row.querySelector("td:first-child")?.className).toContain("pl-10");
+    }
+
+    // Restricted folder group shows Private namespace lock indicator
+    const f500GroupRow = container.querySelector('tr[data-folder-path="f500"]');
+    expect(
+      f500GroupRow?.querySelector('[role="img"][aria-label="Private namespace"]'),
+    ).not.toBeNull();
+
+    // Collapsing a group hides only its databases
+    const collapseAeoBtn = container.querySelector(
+      'button[aria-label="Collapse aeo group"]',
+    ) as HTMLButtonElement | null;
+    expect(collapseAeoBtn).not.toBeNull();
+    expect(collapseAeoBtn?.getAttribute("aria-expanded")).toBe("true");
+    await act(async () => {
+      collapseAeoBtn!.click();
+    });
+    expect(dbNames()).toEqual([
+      "Backlink Targets",
+      "Enterprise Accounts",
+      "Company Glossary",
+    ]);
+
+    // Searching auto-expands collapsed groups and hides non-matching groups
+    const searchInput = container.querySelector(
+      'input[aria-label="Search databases"]',
+    ) as HTMLInputElement;
+    await act(async () => {
+      setNativeInputValue(searchInput, "competitor");
+    });
+    expect(groupRows().map((row) => row.textContent?.trim())).toEqual(["aeo"]);
+    expect(dbNames()).toEqual(["Competitors"]);
+
+    // Clearing search restores collapsed state for aeo
+    await act(async () => {
+      setNativeInputValue(searchInput, "");
+    });
+    expect(dbNames()).toEqual([
+      "Backlink Targets",
+      "Enterprise Accounts",
+      "Company Glossary",
+    ]);
+
+    // Re-expand aeo and switch sort to Recently updated -> f500 moves to top
+    const expandAeoBtn = container.querySelector(
+      'button[aria-label="Expand aeo group"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      expandAeoBtn.click();
+    });
+
+    const sortBtn = container.querySelector(
+      'button[aria-label="Sort databases"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      sortBtn.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+      sortBtn.click();
+    });
+    const updatedItem = Array.from(document.body.querySelectorAll('[role="menuitem"]')).find(
+      (el) => el.textContent?.includes("Recently updated"),
+    ) as HTMLElement;
+    await act(async () => {
+      updatedItem.click();
+    });
+
+    expect(groupRows().map((row) => row.textContent?.trim())).toEqual([
+      "f500",
+      "aeo",
+      "aeo/research",
+      "Ungrouped",
+    ]);
+    expect(dbNames()).toEqual([
+      "Enterprise Accounts",
+      "Competitors",
+      "Search Queries",
+      "Backlink Targets",
+      "Company Glossary",
+    ]);
+  });
+
+  it("shows direct databases unindented and subfolders as collapsible groups in a scoped folder view", async () => {
+    mockRecordsApi.listDatabases.mockResolvedValue({
+      databases: [
+        makeDatabase({
+          id: "db-competitors",
+          path: "aeo/competitors",
+          name: "Competitors",
+        }),
+        makeDatabase({
+          id: "db-backlinks",
+          path: "aeo/research/backlinks",
+          name: "Backlink Targets",
+        }),
+      ],
+      folders: [],
+    } satisfies ListRecordDatabasesResponse);
+
+    await renderWithProviders(<RecordDatabases folderPrefix="aeo" />, "/records/aeo");
+
+    const groupRows = Array.from(
+      container.querySelectorAll('tbody tr[data-row-kind="folder-group"]'),
+    );
+    expect(groupRows.map((row) => row.textContent?.trim())).toEqual(["research"]);
+
+    const dbRows = Array.from(
+      container.querySelectorAll('tbody tr[data-row-kind="database"]'),
+    );
+    expect(dbRows).toHaveLength(2);
+    // Direct child is unindented; subfolder child is indented
+    expect(dbRows[0]?.querySelector("td:first-child")?.className).toContain("pl-3.5");
+    expect(dbRows[1]?.querySelector("td:first-child")?.className).toContain("pl-10");
+  });
+
   it("renders Table view typed cells and invokes open and inline edit callbacks", async () => {
     const onOpenRecord = vi.fn();
     const onUpdateProperty = vi.fn();
