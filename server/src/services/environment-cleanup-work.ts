@@ -4,6 +4,39 @@ import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.
 import { DELIVERY_QUEUES, type DeliveryQueue } from "./delivery-work-notifications.js";
 import { subscribeDeferredEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 
+export type EnvironmentCleanupSuppressionReason =
+  | "worktree_instance" | "database_restore_in_progress" | "task_drain" | null;
+
+/**
+ * One cleanup sweep. An active lease of an ended run moves to cleanup first,
+ * so this sweep can stop its sandbox. This runs while scheduling is
+ * suppressed or the scheduler is disabled. It starts no run. A worktree
+ * instance keeps its suppression: its database can be a copy of another
+ * instance, so its leases can belong to that instance. A failure of the
+ * orphan sweep never stops the pending cleanup sweep.
+ */
+export async function runEnvironmentLeaseCleanupSweep(input: {
+  backoffMs: number;
+  suppressionReason: () => Promise<EnvironmentCleanupSuppressionReason>;
+  /** The sandbox provider plugin must answer before a lease is recovered. */
+  pluginsReady: () => Promise<unknown>;
+  sweepOrphanedActiveLeases: (opts: { backoffMs: number }) => Promise<{ recovered: number }>;
+  sweepPendingCleanupLeases: (opts: { backoffMs: number }) => Promise<{ swept: number; destroyed: number; capped: number }>;
+  onOrphanError?: (error: unknown) => void;
+}): Promise<{ recovered: number; swept: number; destroyed: number; capped: number }> {
+  let recovered = 0;
+  if (await input.suppressionReason() !== "worktree_instance") {
+    try {
+      await input.pluginsReady();
+      recovered = (await input.sweepOrphanedActiveLeases({ backoffMs: input.backoffMs })).recovered;
+    } catch (error) {
+      input.onOrphanError?.(error);
+    }
+  }
+  const pending = await input.sweepPendingCleanupLeases({ backoffMs: input.backoffMs });
+  return { recovered, ...pending };
+}
+
 export function registerEnvironmentCleanupWork(
   db: Db,
   coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
