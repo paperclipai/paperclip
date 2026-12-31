@@ -33,6 +33,7 @@ import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceE
 import { resourceMembershipState, useResourceMemberships } from "@/hooks/useResourceMemberships";
 import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { loadDraft, saveDraft } from "@/lib/composer-draft";
+import { readChatPanelTabFromSearch } from "@/lib/chat-tab-url";
 import { setVisibleProjectChatLanes } from "@/lib/project-chat-active-lane";
 import {
   isSelectableChatAgent,
@@ -442,9 +443,10 @@ export function ProjectChatView({
   }, [nextLaneAgentId, openLanesReady]);
 
   const location = useLocation();
+  const hasChatTabDeepLink = readChatPanelTabFromSearch(location.search) !== null;
   const [pageAgentId, setPageAgentId] = useState<string | null>(null);
   const pageAgentOpen = pageAgentId !== null && activeAgentById.has(pageAgentId) && openAgentIds.includes(pageAgentId);
-  const pageMayMove = !pageAgentOpen || (!panelVisible && !location.hash);
+  const pageMayMove = !pageAgentOpen || (!panelVisible && !location.hash && !hasChatTabDeepLink);
   if (activeAgent && pageMayMove && pageAgentId !== activeAgent.id) setPageAgentId(activeAgent.id);
 
   const laneTaskOpeners = useRef(new Map<string, (target: TaskPanelPeekTarget) => void>());
