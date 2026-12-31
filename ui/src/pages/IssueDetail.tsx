@@ -5605,6 +5605,11 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
         resolveMutationActivityTarget(interaction.issueId, context?.targetIssue),
       );
       refreshAfterInteractionResponse();
+      if (interaction.continuationPolicy === "wake_assignee") {
+        for (const ref of issueCacheRefs) {
+          void queryClient.invalidateQueries({ queryKey: queryKeys.issues.liveRuns(ref) });
+        }
+      }
       invalidateIssueCollections();
       pushToast({
         title: "Answers submitted",

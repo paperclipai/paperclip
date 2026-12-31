@@ -301,7 +301,26 @@ export function useTaskRunLiveUpdates(scope: {
     const matches = issueId
       ? issueId === scope.issueId || issueId === scope.issueQueryRef
       : true;
-    if (!matches) return;
+    if (!matches) {
+      if (event.type !== "heartbeat.run.status" || !scope.assigneeAgentId ||
+        readString(event.payload.agentId) !== scope.assigneeAgentId ||
+        !TERMINAL_RUN_STATUSES.has(readString(event.payload.status) ?? "")) return;
+      const owner = refreshOwner.current;
+      const queryKey = queryKeys.issues.liveRuns(scope.issueQueryRef);
+      const refreshWaitingPickup = () => {
+        if (!owner?.active) return;
+        const runs = queryClient.getQueryData<LiveRunForIssue[]>(queryKey);
+        if (runs?.some(run => run.agentId === scope.assigneeAgentId && run.status === "queued" &&
+          run.execution?.manualPickup && run.execution.agentQueue)) refreshRuns();
+      };
+      const query = queryClient.getQueryCache().find({ queryKey });
+      if (query?.state.fetchStatus === "fetching" && query.promise) {
+        void query.promise.catch(() => undefined).then(refreshWaitingPickup);
+      } else {
+        refreshWaitingPickup();
+      }
+      return;
+    }
     const visible = resolveVisibleIssueRouteContext(queryClient, location.pathname);
     refreshRuns(Boolean(visible?.issueRefs.has(scope.issueQueryRef) && runEventMatchesVisibleIssue(visible, event.payload)));
   });
