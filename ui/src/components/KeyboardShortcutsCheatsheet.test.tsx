@@ -26,6 +26,14 @@ describe("KeyboardShortcutsCheatsheet", () => {
     expect(footer).toContain("Shortcuts are disabled in text fields, except ⌘+1–9");
   });
 
+  it("names Ctrl+number on an iPad, where Safari keeps Cmd+number", () => {
+    Object.defineProperty(navigator, "maxTouchPoints", { value: 5, configurable: true });
+    const { text, footer } = renderHelp("MacIntel");
+    Reflect.deleteProperty(navigator, "maxTouchPoints");
+    expect(text).toContain(`${SHORTCUT_LABEL}⌃+1–9`);
+    expect(footer).toContain("except ⌃+1–9");
+  });
+
   it.each([
     ["on other platforms", "Win32", true],
     ["in the classic workspace, which has no numbered pins", "MacIntel", false],
