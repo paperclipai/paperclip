@@ -728,6 +728,14 @@ export function invalidatePermissionGrantReadCache(
   publishTableKindInvalidation("grants", scope);
 }
 
+export function dropLocalMembershipAndGrantReadCache(db: object, scope: MembershipCacheInvalidationScope): void {
+  if (!db || typeof db !== "object" || isDatabaseTransaction(db)) return;
+  const store = stores.get(db);
+  if (!store) return;
+  applyLocalMembershipInvalidation(store, scope);
+  applyLocalPermissionGrantInvalidation(store, scope);
+}
+
 function applyLocalInstanceAdminInvalidation(
   store: MembershipReadCacheStore,
   userId?: string,

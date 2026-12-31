@@ -1,18 +1,32 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { queryKeys } from "@/lib/queryKeys";
+import { api } from "@/api/client";
+import { copyTextToClipboard } from "@/lib/clipboard";
+import { createConnectivityStore } from "@/lib/connectivity";
+import { createAppQueryClient } from "@/lib/query-client";
+import type { ExternalAgentPreset } from "./ExternalAgentInviteContent";
 import { ExternalAgentInviteDialog } from "./ExternalAgentInviteDialog";
 import { ExternalAgentInviteContent, MuseConnectionChecks } from "./ExternalAgentInviteContent";
 import { Dialog } from "../ui/dialog";
+import { DuetRunnerConnection } from "../DuetConnectionPanel";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
 const mocks = vi.hoisted(() => ({
   getExperimental: vi.fn(),
+  createDotInvite: vi.fn(),
+  getDotConnection: vi.fn(),
+  pairDot: vi.fn(),
+  resumeMuse: vi.fn(),
+  getMuseConnection: vi.fn(),
+  pairMuse: vi.fn(),
+  verifyMuse: vi.fn(),
 }));
 
 vi.mock("@/context/CompanyContext", () => ({
@@ -27,16 +41,19 @@ vi.mock("@/api/instanceSettings", () => ({
 
 vi.mock("@/api/dotInvitations", () => ({
   dotInvitationsApi: {
-    create: vi.fn(),
-    connection: vi.fn(),
-    pair: vi.fn(),
+    create: mocks.createDotInvite,
+    connection: mocks.getDotConnection,
+    pair: mocks.pairDot,
     retry: vi.fn(),
   },
 }));
 
 vi.mock("@/api/museInvitations", () => ({
   museInvitationsApi: {
-    resume: vi.fn(),
+    resume: mocks.resumeMuse,
+    connection: mocks.getMuseConnection,
+    pair: mocks.pairMuse,
+    verify: mocks.verifyMuse,
     create: vi.fn(),
   },
 }));
@@ -48,8 +65,11 @@ vi.mock("@/api/access", () => ({
   },
 }));
 
-vi.mock("@/api/companies-query", () => ({
-  useAccountIdentity: () => ({ userId: "user-1", settled: true, failed: false }),
+vi.mock("@/lib/clipboard", () => ({ copyTextToClipboard: vi.fn(async () => {}) }));
+
+vi.mock("@/api/companies-query", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/api/companies-query")>(),
+  useAccountIdentity: () => ({ userId: "user-1", current: true, settled: true, failed: false }),
 }));
 
 vi.mock("@/lib/router", () => ({
@@ -72,12 +92,15 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    sessionStorage.clear();
     host = document.createElement("div");
     document.body.appendChild(host);
   });
 
   afterEach(() => {
     flushSync(() => root?.unmount());
+    vi.useRealTimers();
+    vi.restoreAllMocks();
     root = null;
     host.remove();
   });
@@ -86,13 +109,16 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     experimental,
     hiddenSettings,
     initialPreset = null,
+    initialDuetName,
+    client = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
   }: {
     experimental: Record<string, unknown>;
     hiddenSettings?: string[];
-    initialPreset?: "dot" | "grok_bot" | "muse" | "hermes" | "other" | null;
+    initialPreset?: ExternalAgentPreset | null;
+    initialDuetName?: string;
+    client?: QueryClient;
   }) {
     mocks.getExperimental.mockResolvedValue(experimental);
-    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     if (hiddenSettings !== undefined) {
       client.setQueryData(queryKeys.health, { status: "ok", hiddenSettings });
     }
@@ -103,6 +129,7 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
           <ExternalAgentInviteDialog
             companyId="company-1"
             initialPreset={initialPreset}
+            initialDuetName={initialDuetName}
             onClose={vi.fn()}
             onBack={vi.fn()}
           />
@@ -110,7 +137,497 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
       );
     });
     await flushReact();
+    return client;
   }
+
+  const dotButton = () => Array.from(document.querySelectorAll("button")).find(button => button.textContent?.includes("Your Dot in ChatGPT"));
+  const dotCopyPrompt = () => document.querySelector<HTMLButtonElement>('button[aria-label="Copy setup prompt"]');
+  const replaceDotPrompt = () => Array.from(document.querySelectorAll("button")).find(button => button.textContent === "Create a new prompt");
+  const advancePairingClock = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+
+  function mockDotPairing(firstExpiry = new Date(Date.now() + 30_000).toISOString()) {
+    const first = { bindingId: "pending-1", pairingCode: "first-code", expiresAt: firstExpiry };
+    const next = { bindingId: "pending-2", pairingCode: "second-code", expiresAt: new Date(Date.now() + 300_000).toISOString() };
+    let activePrompt: typeof first | null = null;
+    mocks.createDotInvite.mockResolvedValue({ agent: { id: "agent-1" } });
+    mocks.getDotConnection.mockImplementation(async () => ({
+      enabled: true,
+      resourceUrl: "https://paperclip.example/mcp/runner",
+      canConfigureConnection: true,
+      binding: activePrompt && { id: activePrompt.bindingId, status: "pairing", pairingExpiresAt: activePrompt.expiresAt },
+    }));
+    mocks.pairDot.mockImplementation(async (_companyId, _agentId, replaceBindingId) => {
+      expect(replaceBindingId).toBe(activePrompt?.bindingId);
+      activePrompt = activePrompt ? next : first;
+      return activePrompt;
+    });
+    return { first, next, active: () => activePrompt, setActive: (prompt: typeof first | null) => { activePrompt = prompt; } };
+  }
+
+  it("preserves a live Dot prompt across a remount until replacement is requested", async () => {
+    const pairing = mockDotPairing();
+    const chooseDot = async () => {
+      await renderDialog({ experimental: { enableOpenAiDot: true } });
+      dotButton()!.click();
+      await flushReact();
+    };
+
+    await chooseDot();
+    expect(dotCopyPrompt()).not.toBeNull();
+    expect(pairing.active()).toEqual(pairing.first);
+    flushSync(() => root?.unmount());
+    root = null;
+
+    await chooseDot();
+    expect(pairing.active()).toEqual(pairing.first);
+    expect(dotCopyPrompt()).toBeNull();
+    const replace = replaceDotPrompt();
+    expect(replace?.disabled).toBe(false);
+    replace!.click();
+    await flushReact();
+
+    expect(pairing.active()).toEqual(pairing.next);
+    expect(dotCopyPrompt()).not.toBeNull();
+  });
+
+  it.each(["current", "replaced"] as const)("handles local expiry when the Dot prompt is %s", async (status) => {
+    const client = await renderDialog({ experimental: { enableOpenAiDot: true } });
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const pairing = mockDotPairing();
+    flushSync(() => dotButton()!.click());
+    await advancePairingClock(100);
+    await advancePairingClock(100);
+    expect(dotCopyPrompt()).not.toBeNull();
+
+    if (status === "replaced") {
+      pairing.setActive(pairing.next);
+      await act(async () => { await client.invalidateQueries({ queryKey: ["dot-binding", "company-1", "agent-1"] }); });
+      await advancePairingClock(100);
+      expect(dotCopyPrompt()).toBeNull();
+    }
+    await advancePairingClock(30_000);
+    await advancePairingClock(100);
+    await advancePairingClock(100);
+
+    expect(pairing.active()).toEqual(pairing.next);
+    expect(mocks.pairDot).toHaveBeenCalledTimes(status === "current" ? 2 : 1);
+    if (status === "current") {
+      expect(mocks.pairDot).toHaveBeenLastCalledWith("company-1", "agent-1", pairing.first.bindingId);
+      expect(dotCopyPrompt()).not.toBeNull();
+    } else {
+      expect(dotCopyPrompt()).toBeNull();
+      expect(replaceDotPrompt()?.disabled).toBe(false);
+    }
+  });
+
+  it.each(["expired", "invalid"] as const)("requires explicit recovery when a new Dot code's expiry is %s", async (expiry) => {
+    await renderDialog({ experimental: { enableOpenAiDot: true } });
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const pairing = mockDotPairing(expiry === "expired" ? new Date(Date.now() - 2_500).toISOString() : "invalid");
+    flushSync(() => dotButton()!.click());
+    await advancePairingClock(100);
+    await advancePairingClock(100);
+    await advancePairingClock(100);
+
+    expect(pairing.active()).toEqual(pairing.first);
+    expect(mocks.pairDot).toHaveBeenCalledTimes(1);
+    expect(dotCopyPrompt()).toBeNull();
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain("Check your device’s date and time");
+    const replace = replaceDotPrompt();
+    expect(replace?.disabled).toBe(false);
+    flushSync(() => replace!.click());
+    await advancePairingClock(100);
+    await advancePairingClock(100);
+
+    expect(pairing.active()).toEqual(pairing.next);
+    expect(mocks.pairDot).toHaveBeenLastCalledWith("company-1", "agent-1", pairing.first.bindingId);
+    expect(dotCopyPrompt()).not.toBeNull();
+  });
+
+  it("can create a fresh Dot prompt after another tab revokes the pending code during replacement", async () => {
+    const pairing = mockDotPairing();
+    pairing.setActive(pairing.first);
+    mocks.pairDot.mockImplementationOnce(async () => {
+      pairing.setActive(null);
+      throw new Error("This invitation changed. Refresh before creating a new prompt.");
+    }).mockImplementationOnce(async () => {
+      pairing.setActive(pairing.next);
+      return pairing.next;
+    });
+    await renderDialog({ experimental: { enableOpenAiDot: true } });
+    dotButton()!.click();
+    await flushReact();
+
+    replaceDotPrompt()!.click();
+    await flushReact();
+    expect(pairing.active()).toBeNull();
+    expect(mocks.pairDot).toHaveBeenCalledTimes(1);
+    expect(mocks.pairDot).toHaveBeenLastCalledWith("company-1", "agent-1", pairing.first.bindingId);
+    expect(replaceDotPrompt()?.disabled).toBe(false);
+
+    replaceDotPrompt()!.click();
+    await flushReact();
+    expect(pairing.active()).toEqual(pairing.next);
+    expect(mocks.pairDot).toHaveBeenLastCalledWith("company-1", "agent-1", undefined);
+    expect(dotCopyPrompt()).not.toBeNull();
+  });
+
+  it("replaces Done with resubscription guidance if Dot expires in the open invitation", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "performance", "setInterval", "clearInterval"] });
+    const connection = { enabled: true, resourceUrl: "https://paperclip.example/mcp/runner",
+      agentLifecycleState: "ready", canConfigureConnection: true };
+    const binding = { id: "paired-1", status: "ready", connected: true };
+    const ready = { ...connection, binding: { ...binding, subscriptionVerified: true, subscriptionExpiresInMs: 60_000 } };
+    mocks.createDotInvite.mockResolvedValue({ agent: { id: "agent-1" } });
+    mocks.getDotConnection.mockResolvedValueOnce(ready)
+      .mockResolvedValueOnce({ ...connection, binding: { ...binding, subscriptionVerified: false, subscriptionExpired: true, hasPendingChallenge: true } })
+      .mockResolvedValue(ready);
+    await renderDialog({ experimental: { enableOpenAiDot: true } });
+    Array.from(document.querySelectorAll("button")).find(button => button.textContent?.includes("Your Dot in ChatGPT"))!.click();
+    await flushReact();
+    expect(document.body.textContent).toContain("Done");
+    const approvalNotice = "Dot may ask for approval in ChatGPT before reading a task or document.";
+    expect(document.body.textContent).toContain(approvalNotice);
+    await vi.advanceTimersByTimeAsync(59_999);
+    expect(mocks.getDotConnection).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    await flushReact();
+    expect(document.body.textContent).toContain("paperclip.dot.mailbox_updated");
+    expect(document.body.textContent).toContain("Task updates enabled: needs attention");
+    expect(document.body.textContent).toContain("You do not need to pair it again");
+    expect(document.body.textContent).not.toContain(approvalNotice);
+    expect(document.body.textContent).not.toContain("Done");
+    expect(document.body.textContent).not.toContain("Set up the plugin manually");
+    await vi.advanceTimersByTimeAsync(2500);
+    await flushReact();
+    expect(document.body.textContent).toContain("Done");
+    expect(document.body.textContent).toContain(approvalNotice);
+    expect(mocks.pairDot).not.toHaveBeenCalled();
+  });
+
+  it("gives a new Dot user the manual plugin path next to the setup prompt", async () => {
+    const resourceUrl = "https://paperclip.example/mcp/runner";
+    mocks.createDotInvite.mockResolvedValue({ agent: { id: "agent-1" } });
+    mocks.getDotConnection.mockResolvedValueOnce({ enabled: true, resourceUrl, canConfigureConnection: true, binding: null });
+    const expiresAt = new Date(Date.now() + 300_000).toISOString();
+    mocks.getDotConnection.mockResolvedValue({ enabled: true, resourceUrl, canConfigureConnection: true,
+      binding: { id: "pending-1", status: "pairing", pairingExpiresAt: expiresAt } });
+    mocks.pairDot.mockResolvedValue({ bindingId: "pending-1", pairingCode: "fake-code", expiresAt });
+    const client = await renderDialog({ experimental: { enableOpenAiDot: true } });
+    Array.from(document.querySelectorAll("button")).find(button => button.textContent?.includes("Your Dot in ChatGPT"))!.click();
+    await flushReact();
+
+    expect(document.querySelector('button[aria-label="Copy setup prompt"]')).not.toBeNull();
+    const guide = document.querySelector<HTMLDetailsElement>("[role=dialog] details");
+    expect(guide?.querySelector("summary")?.textContent).toBe("Set up the plugin manually");
+    expect(guide?.querySelector("a")?.href).toBe("https://chatgpt.com/plugins");
+    expect(guide?.textContent).toContain("Add custom MCP server");
+    expect(guide?.textContent).toContain(resourceUrl);
+    expect(guide?.textContent).toContain("OAuth");
+    expect(guide?.textContent).toContain("CIMD");
+    expect(guide?.textContent).toContain("reuse it");
+    expect(guide?.textContent).not.toContain("fake-code");
+
+    guide!.open = true;
+    mocks.getDotConnection.mockResolvedValue({ enabled: true, resourceUrl, canConfigureConnection: true,
+      binding: { id: "pending-1", status: "connected", connected: true } });
+    await client.invalidateQueries({ queryKey: ["dot-binding", "company-1", "agent-1"] });
+    await flushReact();
+
+    const finishingGuide = document.querySelector<HTMLDetailsElement>("[role=dialog] details");
+    expect(finishingGuide?.open).toBe(true);
+    expect(finishingGuide?.textContent).toContain("attach the plugin if needed");
+    expect(finishingGuide?.textContent).not.toContain("Enter the one-use code");
+    expect(document.querySelector('button[aria-label="Copy setup prompt"]')).toBeNull();
+  });
+
+  const duetSettings = { enableClaudeDuet: true, enableNativeRunner: true };
+  const duetApi = "/companies/company-1/duet-invitations";
+  const bindingApi = "/companies/company-1/agents/leo/duet-binding";
+  const agent = { id: "leo", name: "Leo", status: "idle" };
+  const binding = { id: "first", providerKind: "claude_duet", connected: false, status: "pairing", wakeVerified: false };
+  const connection = { enabled: true, resourceUrl: "https://qa.example/mcp/runner", agentStatus: "idle",
+    agentLifecycleState: "verifying", canConfigureConnection: true, canManageBinding: true };
+  const button = (text: string) => [...document.body.querySelectorAll("button")].find(el =>
+    el.getAttribute("aria-label") === text || el.textContent?.startsWith(text));
+
+  it.each([
+    { enableClaudeDuet: false, enableNativeRunner: true },
+    { enableClaudeDuet: true, enableNativeRunner: false },
+  ])("withholds Duet invites without both prerequisites (%o)", async experimental => {
+    await renderDialog({ experimental, hiddenSettings: [] });
+    expect(button("Hermes")).toBeDefined();
+    expect(button("Claude Duet")).toBeUndefined();
+  });
+
+  it("invites a named Duet, separates consent from the chat prompt and waits for a verified, ready binding", async () => {
+    const code = "d".repeat(32);
+    let status = "none";
+    let bindingId = binding.id;
+    let ready = false;
+    vi.spyOn(api, "get").mockImplementation(async path => {
+      if (path === duetApi) return null;
+      if (path !== bindingApi) throw Error("Unexpected read");
+      return { ...connection, agentLifecycleState: ready ? "ready" : "verifying",
+        binding: status === "none" ? null : { ...binding, id: bindingId, status, connected: status !== "pairing" } };
+    });
+    const post = vi.spyOn(api, "post").mockImplementation(async path => {
+      if (path === duetApi) return { agent, approvalId: null, binding: null };
+      if (path !== bindingApi) throw Error("Unexpected write");
+      status = "pairing";
+      return { bindingId: binding.id, pairingCode: code, expiresAt: new Date(Date.now() + 60_000).toISOString() };
+    });
+    const client = await renderDialog({ experimental: duetSettings, hiddenSettings: [] });
+    expect(button("Claude Duet")).toBeDefined();
+    flushSync(() => button("Claude Duet")!.click());
+    await vi.waitFor(() => expect(document.querySelector("input")).not.toBeNull());
+    expect(document.body.textContent).toContain("one connector per server URL");
+    expect(document.body.textContent).toContain("separate Claude account");
+    expect(document.body.textContent).toContain("other members can see the connector");
+    expect(document.body.textContent).toContain("Each member signs in separately");
+    expect(document.querySelector('a[href="https://claude.ai/customize/connectors"]')).not.toBeNull();
+    const input = document.querySelector("input")!;
+    flushSync(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "Leo");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    flushSync(() => button("Continue")!.click());
+    await vi.waitFor(() => expect(button("Copy pairing code")).toBeDefined());
+    expect(post).toHaveBeenCalledWith(duetApi, { name: "Leo" });
+    expect(post).toHaveBeenCalledWith(bindingApi, { replaceBindingId: undefined });
+    expect(document.querySelector('a[href="https://claude.ai/customize/connectors"]')).not.toBeNull();
+    expect(document.body.textContent).toContain("leave it connected");
+    expect(document.body.textContent).toContain("Claude’s OAuth client");
+    expect(document.body.textContent).toContain("shared credentials");
+    expect(document.querySelector<HTMLInputElement>('input[type="password"]')?.value).toBe(code);
+    expect(JSON.stringify(client.getQueryCache().getAll().map(q => q.state.data))).not.toContain(code);
+    expect(JSON.stringify(client.getMutationCache().getAll().map(m => m.state))).not.toContain(code);
+    expect(button("Done")).toBeUndefined();
+    // Another tab replaced the pending code. Do not invalidate its new code on the next refresh.
+    bindingId = "second";
+    await client.invalidateQueries();
+    await vi.waitFor(() => expect(button("Create new code")).toBeDefined());
+    expect(document.body.textContent).toContain("another tab");
+    expect(document.body.textContent).not.toContain("Your code was replaced or expired");
+    expect(button("Copy pairing code")).toBeUndefined();
+    expect(post).toHaveBeenCalledTimes(2);
+    status = "connected";
+    await client.invalidateQueries();
+    await vi.waitFor(() => expect(button("Copy verification prompt")).toBeDefined());
+    expect(button("Copy pairing code")).toBeUndefined();
+    expect(document.querySelector('a[href="https://claude.ai/duet"]')).not.toBeNull();
+    flushSync(() => button("Copy verification prompt")!.click());
+    const prompt = vi.mocked(copyTextToClipboard).mock.calls.at(-1)?.[0];
+    expect(prompt).toContain("paperclip_duet_capabilities");
+    expect(prompt).toContain('paperclip_duet_connect with {"companyId":"company-1","agentId":"leo"}');
+    expect(prompt!.indexOf("paperclip_duet_capabilities")).toBeLessThan(prompt!.indexOf("paperclip_duet_connect"));
+    expect(document.querySelector('a[href="/agents/leo/runtime"]')?.textContent).toBe("Runtime settings");
+    expect(prompt).not.toContain(code);
+    expect(button("Done")).toBeUndefined();
+    status = "ready";
+    await client.invalidateQueries();
+    await vi.waitFor(() => expect(button("Copy verification prompt")).toBeUndefined());
+    expect(button("Copy recheck prompt")).toBeDefined();
+    expect(button("Done")).toBeUndefined();
+    ready = true;
+    await client.invalidateQueries();
+    await vi.waitFor(() => expect(button("Done")?.disabled).toBe(false));
+    expect(button("Copy pickup prompt")).toBeDefined();
+    flushSync(() => button("Copy pickup prompt")!.click());
+    const pickup = vi.mocked(copyTextToClipboard).mock.calls.at(-1)?.[0];
+    expect(pickup).toContain("paperclip_duet_pick_up");
+    expect(pickup).toContain("paperclip_duet_inbox");
+    expect(pickup).toContain("pendingPickup.runId");
+    expect(pickup).toContain("ready is true");
+    expect(pickup).toContain(agent.id);
+    expect(pickup).not.toContain(code);
+    expect(post).toHaveBeenCalledTimes(2);
+  });
+
+  const openDuet = () => renderDialog({
+    experimental: duetSettings, initialPreset: "claude_duet", initialDuetName: agent.name, hiddenSettings: [],
+    client: createAppQueryClient({ connectivity: createConnectivityStore({ browserOnline: true }) }),
+  });
+
+  function mockDuetPairing(lifetime = 900_000) {
+    let current: (typeof binding & { pairingExpiresAt: string }) | null = null;
+    const get = vi.spyOn(api, "get").mockImplementation(async path => {
+      if (path === duetApi) return current && { agent, approvalId: null, binding: current };
+      if (path !== bindingApi) throw Error("Unexpected read");
+      return { ...connection, binding: current };
+    });
+    const post = vi.spyOn(api, "post").mockImplementation(async path => {
+      if (path === duetApi) return { agent, approvalId: null, binding: null };
+      if (path !== bindingApi) throw Error("Unexpected write");
+      const expiresAt = new Date(Date.now() + lifetime).toISOString();
+      current = { ...binding, id: current ? "replacement" : "first", pairingExpiresAt: expiresAt };
+      return { bindingId: current.id, pairingCode: current.id.repeat(4), expiresAt };
+    });
+    function holdStatusCheck() {
+      let finishCheck!: () => void;
+      get.mockImplementationOnce(() => new Promise(resolve => {
+        finishCheck = () => {
+          current = { ...binding, id: "other-tab", pairingExpiresAt: new Date(Date.now() + 900_000).toISOString() };
+          resolve({ ...connection, binding: current });
+        };
+      }));
+      flushSync(() => button("Check status")!.click());
+      return () => finishCheck();
+    }
+    return { post, holdStatusCheck };
+  }
+
+  it("keeps a pending Duet code across remount and replaces only the latest binding on request", async () => {
+    const { post, holdStatusCheck } = mockDuetPairing();
+    await openDuet();
+    await vi.waitFor(() => expect(button("Continue")?.disabled).toBe(false));
+    flushSync(() => button("Continue")!.click());
+    await vi.waitFor(() => expect(button("Copy pairing code")).toBeDefined());
+    expect(post).toHaveBeenCalledTimes(2);
+    expect(post).toHaveBeenLastCalledWith(bindingApi, { replaceBindingId: undefined });
+    flushSync(() => root!.unmount());
+
+    const client = await openDuet();
+    await vi.waitFor(() => expect(button("Check status")?.disabled).toBe(false));
+    expect(post).toHaveBeenCalledTimes(2);
+    expect(button("Create new code")?.disabled).toBe(false);
+    expect(document.querySelector('input[type="password"]')).toBeNull();
+    const finishCheck = holdStatusCheck();
+    await vi.waitFor(() => expect(button("Create new code")?.disabled).toBe(true));
+    finishCheck();
+    await vi.waitFor(() => expect(button("Create new code")?.disabled).toBe(false));
+    expect(post).toHaveBeenCalledTimes(2);
+    flushSync(() => button("Create new code")!.click());
+    await vi.waitFor(() => expect(button("Copy pairing code")).toBeDefined());
+    expect(post).toHaveBeenCalledTimes(3);
+    expect(post).toHaveBeenLastCalledWith(bindingApi, { replaceBindingId: "other-tab" });
+    const code = "replacement".repeat(4);
+    expect(document.querySelector<HTMLInputElement>('input[type="password"]')?.value).toBe(code);
+    expect(JSON.stringify(client.getQueryCache().getAll().map(q => q.state.data))).not.toContain(code);
+    expect(JSON.stringify(client.getMutationCache().getAll().map(m => m.state))).not.toContain(code);
+  });
+
+  it("renews an expired local Duet code but leaves another tab's binding alone during a refresh", async () => {
+    const { post, holdStatusCheck } = mockDuetPairing(1_000);
+    await openDuet();
+    await vi.waitFor(() => expect(button("Continue")?.disabled).toBe(false));
+    vi.useFakeTimers();
+    flushSync(() => button("Continue")!.click());
+    await vi.waitFor(() => expect(button("Copy pairing code")).toBeDefined());
+    await vi.advanceTimersByTimeAsync(1_000);
+    await vi.waitFor(() => expect(document.querySelector<HTMLInputElement>('input[type="password"]')?.value).toBe("replacement".repeat(4)));
+    expect(post).toHaveBeenLastCalledWith(bindingApi, { replaceBindingId: "first" });
+    await vi.waitFor(() => expect(button("Check status")?.disabled).toBe(false));
+    const finishCheck = holdStatusCheck();
+    await vi.waitFor(() => expect(button("Check status")?.disabled).toBe(true));
+    await vi.advanceTimersByTimeAsync(1_000);
+    await vi.waitFor(() => expect(button("Copy pairing code")).toBeUndefined());
+    expect(document.querySelector('input[type="password"]')).toBeNull();
+    finishCheck();
+    await vi.waitFor(() => expect(button("Create new code")?.disabled).toBe(false));
+    expect(button("Copy pairing code")).toBeUndefined();
+    expect(post).toHaveBeenCalledTimes(3);
+  });
+
+  it("stops automatic Duet renewal if a new code already looks expired", async () => {
+    const { post } = mockDuetPairing(-1_000);
+    await openDuet();
+    await vi.waitFor(() => expect(button("Continue")?.disabled).toBe(false));
+    vi.useFakeTimers();
+    flushSync(() => button("Continue")!.click());
+    await vi.waitFor(() => expect(button("Create new code")?.disabled).toBe(false));
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(post).toHaveBeenCalledTimes(2);
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain("clock");
+    expect(button("Copy pairing code")).toBeUndefined();
+  });
+
+  it("does not reconnect a verified Duet when a status check observes revocation", async () => {
+    const verified = { ...binding, status: "ready", connected: true };
+    let current: typeof verified | null = verified;
+    vi.spyOn(api, "get").mockImplementation(async path => {
+      if (path === duetApi) return { agent, approvalId: null, binding: current };
+      if (path !== bindingApi) throw Error("Unexpected read");
+      return { ...connection, agentLifecycleState: "ready", binding: current };
+    });
+    const post = vi.spyOn(api, "post").mockRejectedValue(Error("Unexpected write"));
+    const client = await openDuet();
+    await vi.waitFor(() => expect(button("Done")?.disabled).toBe(false));
+    expect(button("Create new code")).toBeUndefined();
+    current = null;
+    await client.invalidateQueries({ queryKey: ["duet-binding"] });
+    await vi.waitFor(() => expect(button("Reconnect Claude Duet")?.disabled).toBe(false));
+    expect(button("Done")).toBeUndefined();
+    flushSync(() => root!.unmount());
+    await openDuet();
+    await vi.waitFor(() => expect(button("Reconnect Claude Duet")?.disabled).toBe(false));
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it("does not request a Duet code for an operator without configuration permission", async () => {
+    vi.spyOn(api, "get").mockImplementation(async path => {
+      if (path === duetApi) return { agent, approvalId: null, binding };
+      if (path !== bindingApi) throw Error("Unexpected read");
+      return { ...connection, canManageBinding: false, binding };
+    });
+    const post = vi.spyOn(api, "post").mockRejectedValue(Error("Unexpected write"));
+    await renderDialog({ experimental: duetSettings, initialPreset: "claude_duet", hiddenSettings: [] });
+    await vi.waitFor(() => expect(document.body.textContent).toContain("permission to configure this agent"));
+    expect(button("Copy pairing code")).toBeUndefined();
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it("resumes a pending Duet hire and never rotates an authorized connection", async () => {
+    let blocked = true;
+    vi.spyOn(api, "get").mockImplementation(async path => {
+      if (path === duetApi) return { agent, approvalId: "approval-1", binding };
+      if (path !== bindingApi) throw Error("Unexpected read");
+      return { ...connection, canConfigureConnection: !blocked, agentStatus: blocked ? "pending_approval" : "idle",
+        binding: blocked ? null : { ...binding, connected: true, status: "connected" } };
+    });
+    const post = vi.spyOn(api, "post").mockRejectedValue(Error("Unexpected write"));
+    const client = await renderDialog({ experimental: duetSettings, initialPreset: "claude_duet", hiddenSettings: [] });
+    await vi.waitFor(() => expect(document.querySelector('a[href="/approvals/approval-1"]')).not.toBeNull());
+    blocked = false;
+    await client.invalidateQueries();
+    await vi.waitFor(() => expect(button("Copy verification prompt")).toBeDefined());
+    expect(document.querySelector('a[href="/approvals/approval-1"]')).toBeNull();
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it("requires explicit revocation in Runtime settings and reconnects the same agent", async () => {
+    let status: "ready" | "pairing" | null = "ready";
+    vi.spyOn(api, "get").mockImplementation(async path => {
+      if (path !== bindingApi) throw Error("Unexpected read");
+      return { ...connection, agentLifecycleState: "ready",
+        binding: status && { ...binding, connected: status === "ready", id: status === "ready" ? "first" : "next", status } };
+    });
+    const revoke = vi.spyOn(api, "delete").mockImplementation(async () => {
+      status = null;
+      return { ok: true };
+    });
+    const pair = vi.spyOn(api, "post").mockImplementation(async () => {
+      status = "pairing";
+      return { bindingId: "next", pairingCode: "n".repeat(32), expiresAt: new Date(Date.now() + 60_000).toISOString() };
+    });
+    const client = new QueryClient();
+    root = createRoot(host);
+    flushSync(() => root!.render(<QueryClientProvider client={client}>
+      <DuetRunnerConnection companyId="company-1" agentId="leo" />
+    </QueryClientProvider>));
+    await vi.waitFor(() => expect(button("Revoke access")).toBeDefined());
+    expect(button("Reconnect Claude Duet")).toBeUndefined();
+    flushSync(() => button("Revoke access")!.click());
+    expect(revoke).not.toHaveBeenCalled();
+    flushSync(() => button("Confirm revoke")!.click());
+    await vi.waitFor(() => expect(button("Reconnect Claude Duet")).toBeDefined());
+    expect(revoke).toHaveBeenCalledWith(bindingApi, { bindingId: "first" });
+    expect(pair).not.toHaveBeenCalled();
+    flushSync(() => button("Reconnect Claude Duet")!.click());
+    await vi.waitFor(() => expect(button("Copy pairing code")).toBeDefined());
+    expect(pair).toHaveBeenCalledWith(bindingApi, { replaceBindingId: undefined });
+    expect(pair).toHaveBeenCalledTimes(1);
+  });
 
   it("shows operator-managed copy for OpenAI Dot when instance.experimental.enableOpenAiDot is hidden", async () => {
     await renderDialog({
@@ -232,5 +749,171 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
 
     expect(document.body.textContent).toContain("Reconnect Maia in Acme to your personal Muse. This keeps the same Paperclip agent.");
     expect(Array.from(document.body.querySelectorAll("button")).some(button => button.textContent === "Reconnect Muse")).toBe(true);
+  });
+
+  it("links an authorized Muse invitation to its own runtime without reusing the spent prompt", () => {
+    root = createRoot(host);
+    const replace = vi.fn();
+    flushSync(() => root!.render(<Dialog open onOpenChange={vi.fn()}>
+      <ExternalAgentInviteContent preset="muse" prompt="" companyName="Acme" museAgentId="maia"
+        museConnection={{ paired: true, waitingFor: "client", receiverDetected: false, backgroundReplyVerified: false, ready: false }}
+        connection={{ phase: "waiting" }} onSelect={vi.fn()} onBack={vi.fn()} onClose={vi.fn()}
+        onCopied={vi.fn()} onRetry={vi.fn()} onNewPrompt={replace} />
+    </Dialog>));
+    expect(document.querySelector('a[href="/agents/maia/runtime"]')?.textContent).toBe("Runtime settings");
+    expect(document.body.textContent).not.toContain("Paste the setup prompt");
+    expect(document.body.textContent).not.toContain("Muse is connected");
+    expect(replace).not.toHaveBeenCalled();
+  });
+
+  it("keeps the pending Muse prompt usable across a remount until the operator replaces it", async () => {
+    const agent = { id: "maia", name: "Maia", status: "idle" };
+    const connection = { enabled: true, publicOrigin: "https://paperclip.example",
+      canConfigureConnection: true, agentLifecycleState: "preparing", agentStatus: "idle" };
+    const binding = { id: "initial", generation: 1, revision: 2, status: "pairing", paired: false, credentialState: "pending" };
+    const options = { experimental: { enableMuse: true }, initialPreset: "muse" } as const;
+    const copy = () => document.querySelector('button[aria-label="Copy setup prompt"]');
+    const replace = () => Array.from(document.querySelectorAll("button")).find(button => button.textContent === "Create a new prompt");
+    const pairing = (id: string, generation: number) => ({ bindingId: id, generation, revision: 2,
+      setupInstruction: "setup-" + id, expiresAt: new Date(Date.now() + 600_000).toISOString() });
+    mocks.resumeMuse.mockResolvedValue({ agent, binding: null });
+    mocks.getMuseConnection.mockResolvedValueOnce({ ...connection, binding: null }).mockResolvedValue({ ...connection, binding });
+    mocks.pairMuse.mockResolvedValueOnce(pairing("initial", 1)).mockResolvedValueOnce(pairing("replacement", 2));
+    await renderDialog(options);
+    await vi.waitFor(() => expect(copy()).not.toBeNull());
+    const scope = Array.from(document.querySelectorAll("p")).find(p => p.textContent?.includes("Always allow"));
+    expect(scope?.textContent).toMatch(/may cover a parent domain and all its subdomains/);
+    expect(scope?.textContent).toMatch(/accept tasks assigned to this agent in this company without asking again/);
+    expect(scope?.textContent).toContain("Muse tool permissions and Paperclip approvals still apply");
+    expect(scope?.compareDocumentPosition(copy()!)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(mocks.pairMuse).toHaveBeenCalledExactlyOnceWith("company-1", "maia", {});
+    flushSync(() => root!.unmount());
+
+    mocks.resumeMuse.mockResolvedValue({ agent, binding });
+    const client = await renderDialog(options);
+    await vi.waitFor(() => expect(replace()).toBeDefined());
+    expect(mocks.pairMuse).toHaveBeenCalledTimes(1);
+    expect(copy()).toBeNull();
+    expect(document.body.textContent).not.toContain("Always allow");
+    expect(document.body.textContent).toContain("another tab");
+    const next = { ...binding, id: "replacement", generation: 2 };
+    mocks.getMuseConnection.mockResolvedValue({ ...connection, binding: next });
+    replace()!.click();
+    await vi.waitFor(() => expect(copy()).not.toBeNull());
+    expect(mocks.pairMuse).toHaveBeenLastCalledWith("company-1", "maia", { replaceBindingId: "initial", expectedRevision: 2 });
+
+    mocks.getMuseConnection.mockResolvedValue({ ...connection, binding: { ...next, id: "other-tab", generation: 3 } });
+    await client.invalidateQueries({ queryKey: ["muse-binding", "company-1", "user-1", "maia"] });
+    await vi.waitFor(() => expect(replace()).toBeDefined());
+    expect(copy()).toBeNull();
+    expect(mocks.pairMuse).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["approval", "expiry"])("prepares one Muse prompt after %s", async (reason) => {
+    const approval = reason === "approval";
+    const old = { id: "expired", generation: 1, revision: 2, status: "pairing", paired: false, credentialState: "expired" };
+    const agent = { id: "maia", name: "Maia", status: approval ? "pending_approval" : "idle" };
+    const connection = { enabled: true, publicOrigin: "https://paperclip.example", agentLifecycleState: "preparing" };
+    const eligible = { ...connection, agentStatus: "idle", canConfigureConnection: true };
+    mocks.resumeMuse.mockResolvedValue({ agent, approvalId: approval ? "approval" : null, binding: approval ? null : old });
+    if (approval) mocks.getMuseConnection.mockResolvedValueOnce({ ...connection,
+      agentStatus: "pending_approval", canConfigureConnection: false, binding: null });
+    mocks.getMuseConnection.mockResolvedValueOnce({ ...eligible, binding: approval ? null : old })
+      .mockResolvedValue({ ...eligible, binding: { ...old, id: "fresh", generation: 2, credentialState: "pending" } });
+    mocks.pairMuse.mockResolvedValueOnce({ bindingId: "fresh", generation: 2, revision: 2,
+      setupInstruction: "setup-fresh", expiresAt: new Date(Date.now() + 600_000).toISOString() });
+    const client = await renderDialog({ experimental: { enableMuse: true }, initialPreset: "muse" });
+    if (approval) {
+      await vi.waitFor(() => expect(document.body.textContent).toContain("Review approval"));
+      expect(mocks.pairMuse).not.toHaveBeenCalled();
+      await client.invalidateQueries({ queryKey: ["muse-binding", "company-1", "user-1", "maia"] });
+    }
+    await vi.waitFor(() => expect(document.querySelector('button[aria-label="Copy setup prompt"]')).not.toBeNull());
+    expect(mocks.pairMuse).toHaveBeenCalledExactlyOnceWith("company-1", "maia",
+      approval ? {} : { replaceBindingId: old.id, expectedRevision: old.revision });
+  });
+
+  it("refreshes a failed Muse pairing without replacing a prompt created in another tab", async () => {
+    const connection = { enabled: true, publicOrigin: "https://paperclip.example",
+      canConfigureConnection: true, agentLifecycleState: "preparing", agentStatus: "idle" };
+    const binding = { id: "other-tab", generation: 1, revision: 2, status: "pairing", paired: false, credentialState: "pending" };
+    mocks.resumeMuse.mockResolvedValue({ agent: { id: "maia", name: "Maia", status: "idle" }, binding: null });
+    mocks.getMuseConnection.mockResolvedValueOnce({ ...connection, binding: null }).mockResolvedValue({ ...connection, binding });
+    mocks.pairMuse.mockRejectedValueOnce(new Error("Invitation changed"));
+    await renderDialog({ experimental: { enableMuse: true }, initialPreset: "muse" });
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Create a new prompt"));
+    expect(document.body.textContent).toContain("Invitation changed");
+    Array.from(document.querySelectorAll("button")).find(button => button.textContent === "Try again")!.click();
+    await vi.waitFor(() => expect(document.body.textContent).not.toContain("Invitation changed"));
+    expect(document.body.textContent).toContain("Create a new prompt");
+    expect(mocks.pairMuse).toHaveBeenCalledExactlyOnceWith("company-1", "maia", {});
+  });
+
+  it.each([
+    ["revoked", "revoked", "worker_reported", false, "Verify that the earlier Muse worker stopped"],
+    ["ready", "expired", "operator_attested", true, "check which changes were saved"],
+    ["ready", "active", "cannot_confirm", false, "Verify that the earlier Muse worker stopped"],
+    ["pairing", "pending", "worker_reported", false, "Verify that the earlier Muse worker stopped"],
+    ["connected", "active", "operator_attested", true, "check which changes were saved"],
+  ] as const)("routes a %s Muse invitation with %s credentials and a Stop hold to the existing agent", async (status, credentialState, stop, nativeEffectsUnknown, message) => {
+    const binding = {
+      id: "binding", generation: 1, revision: 2, status, paired: status !== "pairing",
+      credentialState,
+      receiverDetected: status !== "pairing", backgroundReplyVerified: status === "ready" || status === "revoked",
+      stop: { status: stop, nativeEffectsUnknown },
+    };
+    mocks.resumeMuse.mockResolvedValue({ agent: { id: "maia", name: "Maia", status: "idle" }, binding });
+    const connection = { enabled: true, publicOrigin: "https://paperclip.example",
+      canConfigureConnection: true, agentLifecycleState: "ready", agentStatus: "idle", binding };
+    mocks.getMuseConnection.mockResolvedValue(connection);
+    const client = await renderDialog({ experimental: { enableMuse: true }, initialPreset: "muse" });
+    await vi.waitFor(() => expect(document.body.textContent).toContain(message));
+    expect(document.body.textContent).toContain("Reconnecting Maia in Acme won’t clear the earlier Stop");
+    const checks = document.querySelector('[aria-label="Muse connection checks"]')!;
+    if (credentialState === "revoked" || credentialState === "expired") {
+      const reason = credentialState === "revoked" ? "Muse is disconnected." : "This Muse connection expired.";
+      expect(checks.firstElementChild?.textContent).toBe(reason + " These checks show the last recorded setup results.");
+      expect(checks.querySelectorAll("ol li")).toHaveLength(3);
+      expect(checks.textContent).toContain("Background reply verified: complete");
+    } else {
+      expect(checks.textContent).not.toContain("last recorded setup results");
+    }
+    expect(document.querySelector('a[href="/agents/maia/runtime"]')?.textContent).toBe("Review in Runtime settings");
+    expect(document.body.textContent).not.toContain("Muse can receive assignments");
+    expect(document.body.textContent).not.toContain("Reconnect Muse");
+    expect(document.querySelector('button[aria-label="Copy setup prompt"]')).toBeNull();
+    expect(mocks.pairMuse).not.toHaveBeenCalled();
+    expect(mocks.verifyMuse).not.toHaveBeenCalled();
+
+    mocks.getMuseConnection.mockResolvedValue({ ...connection,
+      binding: { ...binding, stop: { status: "none", nativeEffectsUnknown: false } } });
+    await client.invalidateQueries({ queryKey: ["muse-binding", "company-1", "user-1", "maia"] });
+    if (status === "pairing") {
+      await vi.waitFor(() => expect(document.body.textContent).toContain("Create a new prompt"));
+      expect(mocks.pairMuse).not.toHaveBeenCalled();
+    } else if (status === "connected") {
+      await vi.waitFor(() => expect(mocks.verifyMuse).toHaveBeenCalledExactlyOnceWith(
+        "company-1", "maia", { bindingId: binding.id, generation: binding.generation, expectedRevision: binding.revision },
+      ));
+    } else {
+      await vi.waitFor(() => expect(document.body.textContent).toContain(credentialState === "active" ? "Muse is connected" : "Reconnect Muse"));
+      expect(document.body.textContent).not.toContain("last recorded setup results");
+    }
+    client.clear();
+  });
+
+  it("shows receiver recovery in an otherwise completed Muse invitation", () => {
+    root = createRoot(host);
+    flushSync(() => root!.render(<Dialog open onOpenChange={vi.fn()}>
+      <ExternalAgentInviteContent preset="muse" prompt="" companyName="Acme"
+        museConnection={{ paired: true, receiverDetected: true, backgroundReplyVerified: true, ready: true, receiverContactStale: true }}
+        connection={{ phase: "waiting" }} onSelect={vi.fn()} onBack={vi.fn()} onClose={vi.fn()}
+        onCopied={vi.fn()} onRetry={vi.fn()} onNewPrompt={vi.fn()} />
+    </Dialog>));
+
+    expect(document.body.textContent).toContain("Check your Muse connection");
+    expect(document.body.textContent).not.toContain("Muse is connected");
+    expect(document.body.textContent).not.toContain("Paste the setup prompt");
+    expect(document.querySelector('a[href="https://muse.ai"]')?.textContent).toBe("Open Muse");
   });
 });

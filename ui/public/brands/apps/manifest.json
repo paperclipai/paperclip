@@ -167,6 +167,12 @@
       "darkAsset": "/brands/apps/aws-dark.svg"
     },
     {
+      "slug": "aws-agentcore",
+      "provider": "AWS Bedrock & AgentCore",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/bedrock.svg"
+    },
+    {
       "slug": "axiom",
       "provider": "Axiom",
       "catalogVisible": true,

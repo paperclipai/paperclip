@@ -41,7 +41,7 @@ import {
 import { GithubIcon } from "../components/icons/github-icon";
 import { Field, adapterLabels } from "../components/agent-config-primitives";
 import { getAdapterLabel } from "../adapters/adapter-display-registry";
-import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
+import { useHarnessPolicy } from "@/hooks/useHarnessPolicy";
 import { defaultCreateValues } from "../components/agent-config-defaults";
 import { getUIAdapter, listUIAdapters } from "../adapters";
 import { isPaperclipRunnerProvider, PAPERCLIP_RUNNER_PERMISSION_CAPABILITIES, type CreateConfigValues } from "@paperclipai/adapter-utils";
@@ -665,7 +665,7 @@ function AdapterPickerList({
   onToggleExpand: (slug: string) => void;
   onChangeConfig: (slug: string, patch: Partial<CreateConfigValues>) => void;
 }) {
-  const harnessPolicy = useCloudHarnessPolicy();
+  const harnessPolicy = useHarnessPolicy();
   if (agents.length === 0) return null;
 
   return (
@@ -1116,7 +1116,7 @@ export function CompanyImport() {
   const nativeRunnerAvailable = runnerInstalled;
   const dotAvailable = runnerInstalled && experimentalSettings?.enableOpenAiDot === true;
   const museAvailable = nativeRunnerAvailable && experimentalSettings?.enableMuse === true;
-  const harnessPolicy = useCloudHarnessPolicy();
+  const harnessPolicy = useHarnessPolicy();
   const importAdapterOptions = useMemo(
     () => IMPORT_ADAPTER_OPTIONS.filter((option) =>
       harnessPolicy.isCloudHarnessAllowed(option.value) && (option.value === "paperclip_runner" ? nativeRunnerAvailable

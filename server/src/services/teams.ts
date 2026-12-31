@@ -23,11 +23,9 @@ import {
 } from "@paperclipai/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
-import { logActivity } from "./activity-log.js";
 import { authorizationService, type AuthorizationActor } from "./authorization.js";
-import { getEffectiveActorTeamIds, resolveActorResponsibleUserIds } from "./authorization-read-scope.js";
+import { getActorTeamIds, getEffectiveActorTeamIds, resolveActorResponsibleUserIds } from "./authorization-read-scope.js";
 import { reconcileAgentsBudgetHolds, reconcileProjectsBudgetHolds } from "./budgets.js";
-import { publishLiveEvent } from "./live-events.js";
 import {
   areAgentsPositivelyLowTrust,
   autoUnassignLowTrustAssignees,
@@ -297,81 +295,10 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
     throw forbidden("Team lead or company admin access is required");
   }
 
-  async function recordBreakGlassRead(
-    companyId: string,
-    team: typeof teams.$inferSelect,
-    actor: AuthorizationActor,
-    resourceType: "team" | "team_members",
-    resourceId: string,
-  ): Promise<void> {
-    if (!(await isCompanyAdmin(actor, companyId))) {
-      throw forbidden("Break-glass access requires company owner or admin role");
-    }
-
-    const leadRows = await db
-      .select({
-        subjectType: teamMembers.subjectType,
-        subjectId: teamMembers.subjectId,
-      })
-      .from(teamMembers)
-      .where(
-        and(
-          eq(teamMembers.companyId, companyId),
-          eq(teamMembers.teamId, team.id),
-          eq(teamMembers.role, "lead"),
-        ),
-      );
-    const teamLeadUserIds = leadRows
-      .filter((row) => row.subjectType === "user")
-      .map((row) => row.subjectId);
-
-    const actorType = actor.type === "agent" ? "agent" : "user";
-    const actorId =
-      actor.type === "agent"
-        ? actor.agentId ?? "unknown-agent"
-        : actor.userId ?? "board";
-
-    await logActivity(db, {
-      companyId,
-      actorType,
-      actorId,
-      agentId: actor.type === "agent" ? actor.agentId ?? null : null,
-      runId: actor.runId ?? null,
-      action: "team.break_glass_read",
-      entityType: "team",
-      entityId: team.id,
-      details: {
-        teamId: team.id,
-        teamSlug: team.slug,
-        teamName: team.name,
-        resourceType,
-        resourceId,
-        teamLeadUserIds,
-      },
-    });
-
-    publishLiveEvent({
-      companyId,
-      type: "team.break_glass_read",
-      payload: {
-        teamId: team.id,
-        teamSlug: team.slug,
-        teamName: team.name,
-        resourceType,
-        resourceId,
-        actorType,
-        actorId,
-        teamLeadUserIds,
-        occurredAt: new Date().toISOString(),
-      },
-    });
-  }
-
   async function enrichTeams(
     companyId: string,
     rows: Array<typeof teams.$inferSelect>,
     actor: AuthorizationActor,
-    breakGlassIds?: ReadonlySet<string>,
   ): Promise<Team[]> {
     if (rows.length === 0) return [];
     const teamIds = rows.map((row) => row.id);
@@ -459,7 +386,6 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
         standardTrustAgentCount: trustCounts.standard,
         lowTrustAgentCount: trustCounts.lowTrust,
         currentActorRole: roleByTeam.get(row.id) ?? null,
-        ...(breakGlassIds?.has(row.id) ? { breakGlass: true } : {}),
       };
     });
   }
@@ -470,13 +396,11 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
       actor: AuthorizationActor,
       opts?: {
         includeArchived?: boolean;
-        breakGlass?: boolean;
         subjectType?: TeamMemberSubjectType;
         subjectId?: string;
       },
     ): Promise<Team[]> {
       const includeArchived = opts?.includeArchived === true;
-      const breakGlass = opts?.breakGlass === true;
       const rows = await db
         .select()
         .from(teams)
@@ -490,6 +414,25 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
       if (rows.length === 0) return [];
 
       const activeTeamIdSet = new Set(await getEffectiveActorTeamIds(db, companyId, actor));
+      if (actor.type === "agent" && actor.agentId) {
+        const responsibleUserIds = resolveActorResponsibleUserIds(actor);
+        if (
+          responsibleUserIds.length > 0 &&
+          !(await isActorLowTrustReview(db, companyId, actor))
+        ) {
+          const userTeamSets = await Promise.all(
+            responsibleUserIds.map(async (uid) => new Set(await getActorTeamIds(db, companyId, "user", uid))),
+          );
+          const [first, ...rest] = userTeamSets;
+          if (first) {
+            for (const teamId of first) {
+              if (rest.every((set) => set.has(teamId))) {
+                activeTeamIdSet.add(teamId);
+              }
+            }
+          }
+        }
+      }
       const archivedIds = includeArchived
         ? rows.filter((row) => row.archivedAt !== null).map((row) => row.id)
         : [];
@@ -499,7 +442,6 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
           : new Set<string>();
 
       const visibleRows: Array<typeof teams.$inferSelect> = [];
-      const breakGlassRows: Array<typeof teams.$inferSelect> = [];
 
       for (const row of rows) {
         const isMember = row.archivedAt
@@ -507,20 +449,6 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
           : activeTeamIdSet.has(row.id);
         if (row.defaultResourceVisibility === "company_open" || isMember) {
           visibleRows.push(row);
-        } else if (breakGlass) {
-          breakGlassRows.push(row);
-        }
-      }
-
-      const breakGlassIds = new Set<string>();
-      if (breakGlass) {
-        if (!(await isCompanyAdmin(actor, companyId))) {
-          throw forbidden("Break-glass access requires company owner or admin role");
-        }
-        for (const row of breakGlassRows) {
-          await recordBreakGlassRead(companyId, row, actor, "team", row.id);
-          visibleRows.push(row);
-          breakGlassIds.add(row.id);
         }
       }
 
@@ -548,7 +476,7 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
         filteredRows = filteredRows.filter((row) => subjectRoleByTeam!.has(row.id));
       }
 
-      const enriched = await enrichTeams(companyId, filteredRows, actor, breakGlassIds);
+      const enriched = await enrichTeams(companyId, filteredRows, actor);
       if (!subjectRoleByTeam) return enriched;
       return enriched.map((team) => ({
         ...team,
@@ -560,7 +488,6 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
       companyId: string,
       teamId: string,
       actor: AuthorizationActor,
-      opts?: { breakGlass?: boolean },
     ): Promise<Team> {
       const [team] = await db
         .select()
@@ -572,17 +499,11 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
       }
 
       const isMember = await isActorTeamMember(companyId, team, actor);
-      const breakGlassIds = new Set<string>();
       if (team.defaultResourceVisibility === "team_private" && !isMember) {
-        if (opts?.breakGlass === true) {
-          await recordBreakGlassRead(companyId, team, actor, "team", team.id);
-          breakGlassIds.add(team.id);
-        } else {
-          throw forbidden("Team is private; membership or audited break-glass access is required");
-        }
+        throw forbidden("Team is private; membership is required");
       }
 
-      const [enriched] = await enrichTeams(companyId, [team], actor, breakGlassIds);
+      const [enriched] = await enrichTeams(companyId, [team], actor);
       return enriched!;
     },
 
@@ -768,11 +689,9 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
       const affectedAgentIds = [
         ...new Set([...memberAgents.map((row) => row.subjectId), ...ownedAgents.map((row) => row.id)]),
       ];
-      if (affectedAgentIds.length > 0) {
-        await reconcileAgentsBudgetHolds(db, companyId, affectedAgentIds).catch((err) => {
-          logger.warn({ err, companyId, teamId }, "failed to reconcile agent budget holds after team archive");
-        });
-      }
+      await reconcileAgentsBudgetHolds(db, companyId, affectedAgentIds).catch((err) => {
+        logger.warn({ err, companyId, teamId }, "failed to reconcile agent budget holds after team archive");
+      });
       const affectedProjectIds = [...new Set(ownedProjects.map((row) => row.id))];
       if (affectedProjectIds.length > 0) {
         await reconcileProjectsBudgetHolds(db, companyId, affectedProjectIds).catch((err) => {
@@ -788,7 +707,6 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
       companyId: string,
       teamId: string,
       actor: AuthorizationActor,
-      opts?: { breakGlass?: boolean },
     ): Promise<TeamMember[]> {
       const [team] = await db
         .select()
@@ -801,11 +719,7 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
 
       const isMember = await isActorTeamMember(companyId, team, actor);
       if (team.defaultResourceVisibility === "team_private" && !isMember) {
-        if (opts?.breakGlass === true) {
-          await recordBreakGlassRead(companyId, team, actor, "team_members", team.id);
-        } else {
-          throw forbidden("Team is private; membership or audited break-glass access is required");
-        }
+        throw forbidden("Team is private; membership is required");
       }
 
       return db

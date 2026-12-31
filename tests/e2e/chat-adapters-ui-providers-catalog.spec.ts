@@ -200,7 +200,9 @@ test.describe("native chat adapter UI catalog and management", () => {
               ? "Choose an agent for Telegram"
               : provider.provider === "microsoft-teams"
                 ? "Choose an agent for Microsoft Teams"
-                : "Which agent do you want to chat with?",
+                : provider.provider === "discord"
+                  ? "Choose an agent for Discord"
+                  : "Which agent do you want to chat with?",
         }),
       ).toBeVisible();
       await expectSetupRail(page, true);
@@ -313,6 +315,22 @@ test.describe("native chat adapter UI catalog and management", () => {
           .click();
       }
 
+      if (provider.provider === "discord") {
+        await expect(
+          page.getByRole("heading", { name: "Connect your Discord account" }),
+        ).toBeVisible();
+        await expect(
+          page.getByText("/paperclip connect", { exact: true }).first(),
+        ).toBeVisible();
+        await page
+          .getByRole("button", { name: "This is my Discord account" })
+          .click();
+        await expect(
+          page.getByRole("heading", { name: "Choose allowed channels" }),
+        ).toBeVisible();
+        await page.getByRole("button", { name: "Continue", exact: true }).click();
+      }
+
       if (provider.provider === "slack") {
         await expect(page.getByRole("heading", { name: "Verify Slack connection" })).toBeVisible();
         await expect(page.getByText("Slack needs to confirm that it can reach your Paperclip instance.")).toBeVisible();
@@ -327,7 +345,7 @@ test.describe("native chat adapter UI catalog and management", () => {
         page.getByRole("heading", { name: `Try Maya in ${provider.name}` }),
       ).toBeVisible();
       const finishButtonName =
-        provider.provider === "slack"
+        provider.provider === "slack" || provider.provider === "discord"
           ? "Done"
           : provider.provider === "telegram" ||
               provider.provider === "microsoft-teams"
@@ -339,7 +357,8 @@ test.describe("native chat adapter UI catalog and management", () => {
       if (
         provider.provider !== "slack" &&
         provider.provider !== "telegram" &&
-        provider.provider !== "microsoft-teams"
+        provider.provider !== "microsoft-teams" &&
+        provider.provider !== "discord"
       ) {
         await expect(
           page.getByRole("heading", {
@@ -412,13 +431,22 @@ test.describe("native chat adapter UI catalog and management", () => {
         page.getByRole("heading", {
           name:
             provider.provider === "slack" ||
-            provider.provider === "microsoft-teams"
+            provider.provider === "microsoft-teams" ||
+            provider.provider === "discord"
               ? "Allowed Channels"
               : provider.provider === "telegram"
                 ? "Allowed Chats & Groups"
                 : "Destinations",
         }),
       ).toBeVisible();
+      if (provider.provider === "discord") {
+        await expect(
+          page.getByRole("link", { name: "Open Discord", exact: true }),
+        ).toBeVisible();
+        await expect(
+          page.getByText("Agent avatar", { exact: true }),
+        ).toBeVisible();
+      }
       if (provider.provider === "microsoft-teams") {
         await expect(
           page.getByRole("link", { name: "Open Microsoft Teams", exact: true }),
@@ -506,7 +534,8 @@ test.describe("native chat adapter UI catalog and management", () => {
       if (
         provider.provider === "slack" ||
         provider.provider === "telegram" ||
-        provider.provider === "microsoft-teams"
+        provider.provider === "microsoft-teams" ||
+        provider.provider === "discord"
       ) {
         await page.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin: new URL(page.url()).origin });
         await page.getByRole("button", { name: "Invite people", exact: true }).click();
@@ -682,7 +711,9 @@ test.describe("native chat adapter UI catalog and management", () => {
                 ? "Reconnect Maya in Telegram"
                 : provider.provider === "microsoft-teams"
                   ? "Reconnect Maya in Microsoft Teams"
-                  : provider.setupHeading,
+                  : provider.provider === "discord"
+                    ? "Reconnect Maya in Discord"
+                    : provider.setupHeading,
         }),
       ).toBeVisible();
       await expect(

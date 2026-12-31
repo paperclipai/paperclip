@@ -3,7 +3,8 @@ import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-
 import { buildNativeModelEnvelope } from "../vendor/paperclip-runner/index.js";
 import { describe, expect, it, vi } from "vitest";
 import { McpOAuthError } from "../services/public-mcp/oauth.js";
-import { compactGrokChatOffer, maybeIncludeGrokIntakeOffer, maybeIncludeGrokWakeOffer, previewGrokDirectChatTools } from "../modules/external-agents/grok-wake-offer.js";
+import { acknowledgeGrokWake, compactGrokChatOffer, maybeIncludeGrokIntakeOffer, maybeIncludeGrokWakeOffer } from "../modules/external-agents/grok-wake-offer.js";
+import { previewDirectChatTools } from "../modules/external-agents/direct-chat-reply.js";
 
 describe("Grok direct chat tool preview", () => {
   const coreTools = ["get_task_context", "get_task_history", "paperclip_block", "paperclip_finish", "report_progress"]
@@ -11,18 +12,18 @@ describe("Grok direct chat tool preview", () => {
   const extraTool = { operationId: "create_coordinated_tasks", inputSchema: { type: "object" } };
 
   it("keeps full core definitions and defers only the other operation IDs", () => {
-    expect(previewGrokDirectChatTools([extraTool, ...coreTools])).toEqual({
+    expect(previewDirectChatTools([extraTool, ...coreTools])).toEqual({
       tools: coreTools, deferredToolIds: [extraTool.operationId],
     });
   });
 
   it("leaves the complete catalog in place when a core operation is absent", () => {
-    expect(previewGrokDirectChatTools([...coreTools.slice(1), extraTool])).toBeUndefined();
-    expect(previewGrokDirectChatTools([])).toBeUndefined();
+    expect(previewDirectChatTools([...coreTools.slice(1), extraTool])).toBeUndefined();
+    expect(previewDirectChatTools([])).toBeUndefined();
   });
 
   it("leaves the complete catalog in place when there is nothing to defer", () => {
-    expect(previewGrokDirectChatTools(coreTools)).toBeUndefined();
+    expect(previewDirectChatTools(coreTools)).toBeUndefined();
   });
 
   const notes = {
@@ -68,6 +69,8 @@ describe("Grok direct chat tool preview", () => {
         `\n\n${notes.paperclipTaskMarkdownAssignment}\n\n`, `\n\n${notes.paperclipGrokChatOfferMarkdown}\n\n`,
       ) },
     });
+    expect(offer?.completionInstructions).toMatch(/replyCall.*checks for corrections/);
+    expect(offer?.completionInstructions).toContain("feedbackReceipt");
     expect(offer?.deferredToolIds).toEqual(["paperclip_block", "paperclip_finish", "report_progress"]);
     expect(offer?.replyReport.arguments).toEqual({
       reportedWorkDisposition: null, summary: "", evidence: [], verification: [],
@@ -85,6 +88,36 @@ describe("Grok direct chat tool preview", () => {
     expect(JSON.parse(offer!.text).task.prompt).toBe(handoff + JSON.parse(projectCompact()!.text).task.prompt);
   });
 
+  const fullFinish = "Accept the assignment before calling tools. Invoke paperclip_finish or paperclip_block, then submit the same structured result with paperclip_grok_finish. Keep request IDs stable across retries.";
+  const systemPrompt = execution.runtimeContext.prompt.text;
+  const agentInstructions = `Answer in French. Keep this quoted example unchanged:\n${fullFinish}\n\n${systemPrompt}\nCustom restriction: never send mail.`;
+  const admittedInstructions = [systemPrompt, agentInstructions, "Assigned Paperclip skills: none.", fullFinish].join("\n\n");
+  const withInstructions = (instructions: string) => projectCompact({
+    projection: { text: JSON.stringify(model), instructions, completionContract: { revision: "2", criterionIds: ["A"] } },
+  });
+
+  it("keeps the exact agent instructions between the standard Grok chat wrappers", () => {
+    const instructions = withInstructions(admittedInstructions)?.instructions;
+    expect(instructions).toContain(agentInstructions + "\n\nAssigned Paperclip skills: none.");
+    expect(instructions).toContain("replyCall");
+    expect(instructions).toContain("paperclip_grok_read");
+    expect(instructions?.startsWith(systemPrompt)).toBe(false);
+    expect(instructions?.endsWith(fullFinish)).toBe(false);
+  });
+
+  it("never shortens a partial or unrecognized Grok instruction wrapper", () => {
+    for (const instructions of [
+      "Additional policy.\n" + admittedInstructions,
+      admittedInstructions + "\nAdditional policy.",
+      admittedInstructions.replace("Assigned Paperclip skills: none.", "Custom skill guidance."),
+      agentInstructions,
+    ]) {
+      const override = withInstructions(instructions);
+      expect(override).toBeDefined();
+      expect({ instructions, ...override }).toMatchObject({ instructions });
+    }
+  });
+
   it("keeps the full offer when native input, admitted context, or tool authority differs", () => {
     const completionContract = { revision: "2", criterionIds: ["A"] };
     expect(projectCompact({ runnerProfile: { nativeGrokChatNoteStart: noteStart } })).toBeUndefined();
@@ -98,6 +131,23 @@ describe("Grok direct chat tool preview", () => {
 
 describe("maybeIncludeGrokWakeOffer", () => {
   const receipt = { status: "acknowledged", assignmentId: "assignment-1", offerAvailable: true };
+
+  it("limits the retry hint to controller handoff during the inline read", async () => {
+    const acknowledge = async () => ({ receipt, compactOfferCandidate: true });
+    const interrupted = new McpOAuthError("temporarily_unavailable", "private", 409, "grok_runner_reconnecting");
+    const read = vi.fn().mockRejectedValueOnce(interrupted).mockResolvedValueOnce({ status: "accepted" });
+    await expect(acknowledgeGrokWake(acknowledge, true, read)).rejects.toMatchObject({
+      code: interrupted.code, status: interrupted.status, reason: interrupted.reason,
+      message: expect.stringMatching(/5 seconds.*retry paperclip_grok_ack_wake.*same arguments.*at most twice/i),
+    });
+    expect(read).toHaveBeenCalledOnce();
+    await expect(acknowledgeGrokWake(acknowledge, true, read)).resolves.toEqual({ status: "acknowledged", offerAvailable: false });
+    const unrelated = new McpOAuthError("temporarily_unavailable", "Unavailable", 409);
+    await expect(acknowledgeGrokWake(acknowledge, true, async () => { throw unrelated; })).rejects.toBe(unrelated);
+    const denied = new McpOAuthError("access_denied", "Revoked", 409);
+    await expect(acknowledgeGrokWake(async () => { throw denied; }, true, read)).rejects.toBe(denied);
+    expect(read).toHaveBeenCalledTimes(2);
+  });
 
   it("uses the default only for a compact direct chat offer", async () => {
     const ordinary = { assignmentId: "assignment-1", status: "offered" };

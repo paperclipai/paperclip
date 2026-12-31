@@ -29,11 +29,6 @@ test.describe("Onboarding wizard", () => {
       return route.fulfill({ status: 400, json: { error: "Unexpected hire while login is pending." } });
     });
 
-    const flagRes = await page.request.patch("/api/instance/settings/experimental", {
-      data: { enableConferenceRoomChat: true },
-    });
-    expect(flagRes.ok()).toBe(true);
-
     const FAKE_SANDBOX_ENVIRONMENT_ID = "a6d2e530-1e8b-4f0b-9c94-42f1d23e8750";
     const FAKE_SANDBOX_PROVIDER = "e2e-fake-provider-reload";
 
@@ -281,11 +276,6 @@ test.describe("Onboarding wizard", () => {
     await mockOnboardingLocalAiConnection(page);
     const pageErrors: string[] = [];
     page.on("pageerror", (err) => pageErrors.push(err.message));
-
-    const flagRes = await page.request.patch("/api/instance/settings/experimental", {
-      data: { enableConferenceRoomChat: true },
-    });
-    expect(flagRes.ok()).toBe(true);
 
     await page.route("**/test-environment", (route) =>
       route.fulfill({

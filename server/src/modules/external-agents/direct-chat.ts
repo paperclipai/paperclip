@@ -1,7 +1,7 @@
 import { issueComments, type Db, type heartbeatRuns, type issues } from "@paperclipai/db";
-import { and, eq } from "drizzle-orm";
+import { and, inArray } from "drizzle-orm";
 import { z } from "zod";
-import { directChatCommentCondition } from "../../services/dot-assignment-follow-up.js";
+import { directChatCommentCondition, plainTextChatComment } from "../../services/dot-assignment-follow-up.js";
 import { deriveCommentId, extractWakeCommentIds } from "../run-dispatch/index.js";
 
 export const DIRECT_CHAT_INSTRUCTIONS =
@@ -16,16 +16,39 @@ export async function isDirectOperatorChatMessage(
   issue: typeof issues.$inferSelect | null | undefined,
   run: Pick<typeof heartbeatRuns.$inferSelect, "invocationSource" | "contextSnapshot"> | null | undefined,
 ) {
+  if (extractWakeCommentIds(run?.contextSnapshot).length > 1) return false;
+  return isOperatorChatTurn(db, binding, issue, run);
+}
+
+function operatorChatComments(
+  binding: { companyId: string; agentId: string; operatorId: string },
+  issue: typeof issues.$inferSelect | null | undefined,
+  run: Pick<typeof heartbeatRuns.$inferSelect, "invocationSource" | "contextSnapshot"> | null | undefined,
+) {
   const context = run?.contextSnapshot;
   if (!issue || run?.invocationSource !== "on_demand" || context?.conversationMode !== true
     || issue.conversationAgentId !== binding.agentId || issue.conversationUserId !== binding.operatorId
-    || context.conversationSessionGeneration !== issue.conversationSessionGeneration
-    || extractWakeCommentIds(context).length > 1) return false;
-  const commentId = z.uuid().safeParse(deriveCommentId(context));
-  if (!commentId.success) return false;
-  const [message] = await db.select({ id: issueComments.id }).from(issueComments).where(and(
-    eq(issueComments.id, commentId.data),
+    || context.conversationSessionGeneration !== issue.conversationSessionGeneration) return;
+  const ids = extractWakeCommentIds(context);
+  const latest = deriveCommentId(context);
+  if (!ids.length && latest) ids.push(latest);
+  if (!ids.length || !ids.every(id => z.uuid().safeParse(id).success)) return;
+  return { count: ids.length, condition: and(
+    inArray(issueComments.id, ids),
     directChatCommentCondition(binding, issue.id, issue.conversationSessionGeneration),
-  ));
-  return Boolean(message);
+  ) };
+}
+
+export async function readDirectOperatorChatMessage(db: Db, ...input: Parameters<typeof operatorChatComments>) {
+  const source = operatorChatComments(...input);
+  if (source?.count !== 1) return;
+  const [message] = await db.select({ id: issueComments.id, plainText: plainTextChatComment() }).from(issueComments).where(source.condition);
+  return message;
+}
+
+export async function isOperatorChatTurn(db: Db, ...input: Parameters<typeof operatorChatComments>) {
+  const source = operatorChatComments(...input);
+  if (!source) return false;
+  const messages = await db.select({ id: issueComments.id }).from(issueComments).where(source.condition);
+  return messages.length === source.count;
 }

@@ -18,6 +18,7 @@ export function chatEndpointSetupResumeQuery(
   options?: {
     enabled?: boolean;
     pollUntilWebhookVerified?: boolean;
+    pollUntilProviderConfigured?: boolean;
   },
 ) {
   return queryOptions({
@@ -27,7 +28,18 @@ export function chatEndpointSetupResumeQuery(
     refetchIntervalInBackground: false,
     refetchInterval: options?.pollUntilWebhookVerified
       ? (query) => (query.state.data?.setup?.webhookVerifiedAt ? false : 1_500)
-      : false,
+      : options?.pollUntilProviderConfigured
+        ? (query) => {
+            const data = query.state.data;
+            const configured = Boolean(
+              data?.botExternalId &&
+                data?.providerAccountId &&
+                (data?.setup?.step === "test" ||
+                  data?.setup?.step === "complete"),
+            );
+            return configured ? false : 2_500;
+          }
+        : false,
   });
 }
 
@@ -50,6 +62,23 @@ export function chatEndpointSetupPrincipalsQuery(
             ? false
             : 1_500
       : false,
+  });
+}
+
+export function chatEndpointResourcesQuery(
+  endpointId: string,
+  options?: {
+    enabled?: boolean;
+    live?: boolean;
+  },
+) {
+  return queryOptions({
+    queryKey: queryKeys.chatEndpoints.resources(endpointId),
+    queryFn: () => chatEndpointsApi.listResources(endpointId),
+    enabled: options?.enabled ?? Boolean(endpointId),
+    staleTime: 0,
+    refetchInterval: options?.live ? 5_000 : false,
+    refetchIntervalInBackground: false,
   });
 }
 

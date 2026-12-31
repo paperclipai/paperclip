@@ -16,15 +16,18 @@ import type {
   ListRecordDocumentRevisionsResponse,
   ListRecordHistoryResponse,
   ModifyRecordRelationsDto,
+  PutRecordDatabaseFolderPermissionsDto,
   PutRecordDatabasePermissionsDto,
   PutRecordDocumentBodyDto,
   PutRecordDocumentBodyResponse,
   QueryCompanyRecordsDto,
   QueryCompanyRecordsResponse,
+  RecordAttachmentMetadata,
   RecordChangeActorType,
   RecordChangeEventKind,
   RecordColumn,
   RecordDatabaseDetail,
+  RecordDatabaseFolderPermissionsResponse,
   RecordDatabasePermissionsResponse,
   RecordDocumentRevisionSummary,
   RecordHydratedAttachment,
@@ -35,6 +38,8 @@ import type {
   RestoreRecordDocumentRevisionDto,
   RestoreRecordDocumentRevisionResponse,
   UpdateCompanyRecordDto,
+  UpdateRecordAttachmentMetadataDto,
+  UpdateRecordAttachmentMetadataResponse,
   UpdateRecordColumnDto,
   UpdateRecordDatabaseDto,
   UpdateRecordViewDto,
@@ -113,7 +118,7 @@ function pickRequestOptions(options?: RequestOptions): RequestOptions | undefine
 }
 
 /**
- * REST client for Paperclip Record Databases & Records (Web UI routes gated by `enableRecords`;
+ * REST client for Paperclip Record Databases & Records.
  * backend REST APIs remain active for agents even when the experimental UI toggle is off).
  * Always encodes `dbRef`, `colRef`, and `recordId` path segments so slash-path
  * database identifiers like `aeo/competitors` travel safely in URL segments.
@@ -142,6 +147,20 @@ export const recordsApi = {
   renameFolder: (companyId: string, body: RenameRecordDatabaseFolderDto) =>
     api.post<RenameRecordDatabaseFolderResponse>(
       `/companies/${encodeURIComponent(companyId)}/record-databases/folders/rename`,
+      body,
+    ),
+
+  getFolderPermissions: (companyId: string, prefix: string) =>
+    api.get<RecordDatabaseFolderPermissionsResponse>(
+      `/companies/${encodeURIComponent(companyId)}/record-databases/folders/permissions${buildQueryString([["prefix", prefix]])}`,
+    ),
+
+  putFolderPermissions: (
+    companyId: string,
+    body: PutRecordDatabaseFolderPermissionsDto,
+  ) =>
+    api.put<RecordDatabaseFolderPermissionsResponse>(
+      `/companies/${encodeURIComponent(companyId)}/record-databases/folders/permissions`,
       body,
     ),
 
@@ -440,6 +459,7 @@ export const recordsApi = {
     file: File,
     opts?: {
       column?: string;
+      metadata?: RecordAttachmentMetadata;
       expectedGeneration?: number;
     },
   ) => {
@@ -450,6 +470,9 @@ export const recordsApi = {
     if (opts?.column && opts.column.trim().length > 0) {
       form.append("column", opts.column.trim());
     }
+    if (opts?.metadata !== undefined) {
+      form.append("metadata", JSON.stringify(opts.metadata));
+    }
     if (opts?.expectedGeneration !== undefined) {
       form.append("expectedGeneration", String(opts.expectedGeneration));
     }
@@ -458,6 +481,17 @@ export const recordsApi = {
       form,
     );
   },
+
+  updateAttachmentMetadata: (
+    companyId: string,
+    recordId: string,
+    attachmentId: string,
+    body: UpdateRecordAttachmentMetadataDto,
+  ) =>
+    api.patch<UpdateRecordAttachmentMetadataResponse>(
+      `/companies/${encodeURIComponent(companyId)}/records/${encodeURIComponent(recordId)}/attachments/${encodeURIComponent(attachmentId)}`,
+      body,
+    ),
 
   removeAttachment: (
     companyId: string,
@@ -664,6 +698,32 @@ export function useRecordDetailMutations({
     onError: handleMutationError,
   });
 
+  const updateAttachmentMetadataMutation = useMutation({
+    mutationFn: ({
+      attachmentId,
+      columnKey,
+      metadata,
+      merge,
+      expectedGeneration,
+    }: {
+      attachmentId: string;
+      columnKey?: string;
+      metadata: RecordAttachmentMetadata;
+      merge?: boolean;
+      expectedGeneration?: number;
+    }) =>
+      recordsApi.updateAttachmentMetadata(companyId, record!.id, attachmentId, {
+        metadata,
+        ...(merge !== undefined ? { merge } : {}),
+        ...(columnKey ? { column: columnKey } : {}),
+        expectedGeneration: expectedGeneration ?? record?.generation,
+      }),
+    onSuccess: async (result) => {
+      await syncUpdatedRecord(result.record);
+    },
+    onError: handleMutationError,
+  });
+
   const uploadInlineAttachmentMutation = useMutation({
     mutationFn: async (file: File): Promise<RecordHydratedAttachment> => {
       const res = await recordsApi.uploadAttachment(companyId, record!.id, file);
@@ -694,7 +754,8 @@ export function useRecordDetailMutations({
     putDocumentMutation.isPending ||
     restoreDocumentRevisionMutation.isPending ||
     uploadPropertyFilesMutation.isPending ||
-    removeAttachmentMutation.isPending;
+    removeAttachmentMutation.isPending ||
+    updateAttachmentMetadataMutation.isPending;
 
   return {
     pending,
@@ -712,6 +773,15 @@ export function useRecordDetailMutations({
       uploadPropertyFilesMutation.mutateAsync({ columnKey, files }).then(() => undefined),
     removePropertyAttachment: (columnKey: string, assetId: string) =>
       removeAttachmentMutation.mutateAsync({ columnKey, assetId }).then(() => undefined),
+    updatePropertyAttachmentMetadata: (
+      columnKey: string,
+      attachmentId: string,
+      metadata: RecordAttachmentMetadata,
+      expectedGeneration?: number,
+    ) =>
+      updateAttachmentMetadataMutation
+        .mutateAsync({ columnKey, attachmentId, metadata, expectedGeneration })
+        .then(() => undefined),
     uploadInlineAttachment: (file: File) =>
       uploadInlineAttachmentMutation.mutateAsync(file),
     removeInlineAttachment: (assetId: string) =>

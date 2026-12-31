@@ -38,6 +38,30 @@ export interface AcpxStalledToolWatchdog {
 interface PendingToolRecord {
   kind: string;
   lastUpdateAt: number;
+  childSessionId?: string;
+}
+
+const MAX_SETTLED_TOOL_IDS = 512;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function readGrokSubagentMeta(event: Record<string, unknown>): {
+  childSessionId?: string;
+  event?: string;
+  status?: unknown;
+} | null {
+  const meta = isRecord(event._meta) ? event._meta : null;
+  const subagent = meta && isRecord(meta.paperclipGrokSubagent) ? meta.paperclipGrokSubagent : null;
+  if (!subagent) return null;
+  return {
+    childSessionId: typeof subagent.childSessionId === "string" && subagent.childSessionId.length > 0
+      ? subagent.childSessionId
+      : undefined,
+    event: typeof subagent.event === "string" && subagent.event.length > 0 ? subagent.event : undefined,
+    status: subagent.status,
+  };
 }
 
 function isPendingToolStatus(status: unknown): boolean {
@@ -81,10 +105,20 @@ export function createAcpxStalledToolWatchdog(options: {
   const now = options.now ?? (() => Date.now());
   const isWaitingForUser = options.isWaitingForUser ?? (() => false);
   const pendingTools = new Map<string, PendingToolRecord>();
+  const settledToolIds = new Set<string>();
   let lastActivityAt = now();
   let timer: ReturnType<typeof setTimeout> | null = null;
   let tripped: AcpxStalledToolTrip | null = null;
   let disposed = false;
+
+  const rememberSettledTool = (toolCallId: string): void => {
+    settledToolIds.delete(toolCallId);
+    if (settledToolIds.size >= MAX_SETTLED_TOOL_IDS) {
+      const oldest = settledToolIds.values().next().value;
+      if (oldest !== undefined) settledToolIds.delete(oldest);
+    }
+    settledToolIds.add(toolCallId);
+  };
 
   const clearTimer = (): void => {
     if (timer !== null) {
@@ -143,14 +177,45 @@ export function createAcpxStalledToolWatchdog(options: {
       const observedAt = now();
       lastActivityAt = observedAt;
       if (event.type === "tool_call" && typeof event.toolCallId === "string" && event.toolCallId.length > 0) {
-        if (isPendingToolStatus(event.status)) {
-          const previous = pendingTools.get(event.toolCallId);
-          pendingTools.set(event.toolCallId, {
-            kind: event.kind !== undefined ? normalizeToolKind(event.kind) : (previous?.kind ?? "unknown"),
-            lastUpdateAt: observedAt,
-          });
+        const grokSubagent = readGrokSubagentMeta(event);
+        if (grokSubagent && typeof grokSubagent.event === "string") {
+          // Synthetic _x.ai/session_notification lifecycle carriers lack top-level
+          // tool status; never let them register or re-open parent pending tools.
+          if (grokSubagent.event === "finished") {
+            if (grokSubagent.childSessionId) {
+              for (const [pendingId, record] of pendingTools) {
+                if (record.childSessionId === grokSubagent.childSessionId) {
+                  pendingTools.delete(pendingId);
+                  rememberSettledTool(pendingId);
+                }
+              }
+            }
+            if (grokSubagent.status !== undefined && !isPendingToolStatus(grokSubagent.status)) {
+              pendingTools.delete(event.toolCallId);
+              rememberSettledTool(event.toolCallId);
+            }
+          }
+          const activeParent = pendingTools.get(event.toolCallId);
+          if (activeParent) {
+            activeParent.lastUpdateAt = observedAt;
+          }
+        } else if (isPendingToolStatus(event.status)) {
+          // Trailing status-less updates must not re-open an already settled tool call.
+          const isTrailingStatuslessUpdate =
+            (event.status === undefined || event.status === null) && settledToolIds.has(event.toolCallId);
+          if (!isTrailingStatuslessUpdate) {
+            settledToolIds.delete(event.toolCallId);
+            const previous = pendingTools.get(event.toolCallId);
+            const childSessionId = grokSubagent?.childSessionId ?? previous?.childSessionId;
+            pendingTools.set(event.toolCallId, {
+              kind: event.kind !== undefined ? normalizeToolKind(event.kind) : (previous?.kind ?? "unknown"),
+              lastUpdateAt: observedAt,
+              ...(childSessionId ? { childSessionId } : {}),
+            });
+          }
         } else {
           pendingTools.delete(event.toolCallId);
+          rememberSettledTool(event.toolCallId);
         }
       }
       if (pendingTools.size > 0) arm();

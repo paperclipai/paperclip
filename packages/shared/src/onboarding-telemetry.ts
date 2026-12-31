@@ -296,10 +296,10 @@ export type OnboardingTelemetryEventInput = z.infer<typeof onboardingTelemetryEv
 
 /**
  * Converts a validated onboarding telemetry payload into flat snake_case
- * PostHog event properties (excluding `event` and `companyId`, which belong
+ * analytics event properties (excluding `event` and `companyId`, which belong
  * to the event name and context respectively).
  */
-export function onboardingTelemetryEventToPostHogProperties(
+export function onboardingTelemetryEventToAnalyticsProperties(
   input: OnboardingTelemetryEventInput,
 ): Record<string, string | number | boolean> {
   const props: Record<string, string | number | boolean> = {};

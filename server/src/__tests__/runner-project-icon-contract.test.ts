@@ -19,7 +19,7 @@ describe("runner project icon contract", () => {
       const input = { name: "Onboarding", idempotencyKey: "onboarding" };
       expect(schema).toMatchObject({ properties: { icon: { enum: [...PROJECT_ICON_NAMES, null] } } });
       for (const icon of [...PROJECT_ICON_NAMES, null]) expect(validate({ ...input, icon }), String(icon)).toBe(true);
-      expect(validate({ ...input, icon: "users" })).toBe(false);
+      expect(validate({ ...input, icon: "not-a-project-icon" })).toBe(false);
     }
   });
 });

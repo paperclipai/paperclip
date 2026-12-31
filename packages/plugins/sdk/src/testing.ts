@@ -979,6 +979,16 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
         return `resolved:${secretRef}`;
       },
     },
+    storageBackends: {
+      async get() {
+        requireCapability(manifest, capabilitySet, "storage.backends.provide");
+        return { enabled: false, effectiveProvider: "local_disk", backend: null };
+      },
+      async prepareSnapshotTarget(input) {
+        requireCapability(manifest, capabilitySet, "storage.backends.provide");
+        throw new Error(`Company BYO storage is not configured in test harness (${input.snapshotKey})`);
+      },
+    },
     activity: {
       async log(entry) {
         requireCapability(manifest, capabilitySet, "activity.log.write");

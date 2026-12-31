@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
 import {
   DEFAULT_GITHUB_REVIEW_CHECK_NAME,
   defaultGitHubReviewPolicy,
@@ -13,6 +14,7 @@ import {
 import {
   githubCompleteCoverageGap,
   githubManualMessagePrompt,
+  githubCommentGuidanceBoundaries,
   githubConfiguredInstructionSources,
   GITHUB_CONFIGURED_SKILL_GUIDANCE,
   githubReviewPrompt,
@@ -367,6 +369,43 @@ describe("GitHub score validation", () => {
 
 
 describe("GitHub task message guidance", () => {
+  it.each([
+    ["user", {}],
+    ["system", {}],
+    ["user", { boundContinuationForRunnerTurn: true }],
+    ["system", { boundContinuationForRunnerTurn: true }],
+  ] as const)("keeps all %s requests in a review that fits the provider (%j)", (authorType, promptOptions) => {
+    const policy = defaultGitHubReviewPolicy();
+    policy.instructions = "Verify every finding against the change. ".repeat(1_050);
+    const requests = Array.from({ length: 32 }, (_, index) => `Please examine review area [area-${index}].`);
+    const messages = requests.map((message, index) => ({
+      id: `request-${index}`,
+      authorType,
+      authorId: authorType === "user" ? "linked-user" : null,
+      body: githubManualMessagePrompt({
+        event: index % 2 ? "mention" : "comment",
+        policy,
+        repository: "fixture/project",
+        thread: "fixture/project#48",
+        sender: { id: "23", login: "reviewer" },
+        message,
+      }),
+    }));
+    const current = messages.at(-1)!;
+    const prompt = renderPaperclipWakePrompt({
+      reason: "issue_commented",
+      externalChatProvider: "github",
+      issue: { id: "review-issue" },
+      commentIds: [current.id],
+      comments: [current],
+      commentGuidanceBoundaries: githubCommentGuidanceBoundaries(messages),
+      executionContinuation: { version: 1, issueId: "review-issue", originCommentIds: [current.id], messages },
+    }, promptOptions);
+    expect(prompt.length).toBeLessThanOrEqual(1_048_576);
+    for (const request of requests) expect(prompt).toContain(request);
+    expect(prompt).toContain(policy.instructions.trim());
+  });
+
   const input = () => ({ event: "mention" as const, policy: defaultGitHubReviewPolicy(), repository: "test/repo",
     thread: "github:test/repo:issue:5", sender: { id: "42", login: "octocat" }, message: "@maya u there?" });
   it.each(["mention", "comment"] as const)("keeps author-facing %s feedback on GitHub alongside custom guidance", (event) => {

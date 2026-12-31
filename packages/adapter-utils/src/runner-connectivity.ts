@@ -123,7 +123,8 @@ export function resolveConfiguredRunnerPublicUrl(input: {
   if (
     input.target?.kind !== "remote" ||
     input.target.transport !== "sandbox" ||
-    input.target.effectiveCapabilities?.runnerWebSocketIngress === true
+    input.target.effectiveCapabilities?.runnerWebSocketIngress === true ||
+    input.target.requireRunnerWebSocketIngress === true
   ) {
     return null;
   }
@@ -210,12 +211,12 @@ export async function resolvePaperclipRunnerTransport(input: {
 
   if (
     input.target.transport === "sandbox" &&
-    input.target.providerKey === "daytona" &&
+    input.target.requireRunnerWebSocketIngress === true &&
     input.target.effectiveCapabilities?.runnerWebSocketIngress !== true
   ) {
     throw new PaperclipRunnerTransportError(
       "runner_ingress_unavailable",
-      "Daytona runner execution requires provider WebSocket ingress capability.",
+      "Sandbox runner execution requires provider WebSocket ingress capability.",
     );
   }
 

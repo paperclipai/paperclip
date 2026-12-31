@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useInfiniteQuery } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { ArrowLeft, Layers, Package } from "lucide-react";
 import type { To } from "react-router-dom";
 import {
@@ -9,7 +9,10 @@ import {
 } from "../api/artifacts";
 import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
+import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { queryKeys } from "../lib/queryKeys";
+import { EMPTY_GRAPHIC_KIND, sourceLabel } from "@/components/artifacts/v1/kinds";
 import { ArtifactEmptyGraphic } from "@/components/artifacts/v1/ArtifactEmptyGraphic";
 import { EmptyState } from "../components/EmptyState";
 import { PageSkeleton } from "../components/PageSkeleton";
@@ -61,10 +64,13 @@ export function Artifacts() {
   const { enabled: v1 } = useArtifactsV1Enabled();
   const kind = parseKind(searchParams.get("kind"));
   const query = searchParams.get("q") ?? "";
+  const projectId = searchParams.get("projectId") ?? undefined;
+  const agentId = searchParams.get("agentId") ?? undefined;
   const urlGroupBy = parseGroupBy(searchParams.get("groupBy"));
   // Artifacts V1 has one row of views: a kind is always a flat view, so a kind in the URL
   // overrides a grouping there — the view row then says what the page shows.
   const groupBy: ArtifactGroupBy = !v1 ? urlGroupBy : kind !== "all" || urlGroupBy === "none" ? "none" : "task";
+  const [filterOpen, setFilterOpen] = useState(false);
   const [layout, setLayout] = useState<ArtifactsLayout>(readStoredLayout);
   const selectLayout = useCallback((next: ArtifactsLayout) => {
     setLayout(next);
@@ -109,14 +115,19 @@ export function Artifacts() {
     return () => window.clearTimeout(handle);
   }, [draftQuery, query, setSearchParams]);
 
+  const searchParamsRef = useRef(searchParams);
+  searchParamsRef.current = searchParams;
+
   const updateParams = useCallback(
     (mutate: (next: URLSearchParams) => void) => {
-      const next = new URLSearchParams(searchParams);
+      const current = searchParamsRef.current;
+      const next = new URLSearchParams(current);
       mutate(next);
-      if (next.toString() === searchParams.toString()) return;
+      if (next.toString() === current.toString()) return;
+      searchParamsRef.current = next;
       setSearchParams(next);
     },
-    [searchParams, setSearchParams],
+    [setSearchParams],
   );
 
   const selectKind = useCallback(
@@ -162,6 +173,36 @@ export function Artifacts() {
     [updateParams, v1],
   );
 
+  const selectProjectId = useCallback(
+    (value: string | undefined) => {
+      updateParams((next) => {
+        next.delete("groupIssueId");
+        if (value) next.set("projectId", value);
+        else next.delete("projectId");
+      });
+    },
+    [updateParams],
+  );
+
+  const selectAgentId = useCallback(
+    (value: string | undefined) => {
+      updateParams((next) => {
+        next.delete("groupIssueId");
+        if (value) next.set("agentId", value);
+        else next.delete("agentId");
+      });
+    },
+    [updateParams],
+  );
+
+  const clearFilters = useCallback(() => {
+    updateParams((next) => {
+      next.delete("groupIssueId");
+      next.delete("projectId");
+      next.delete("agentId");
+    });
+  }, [updateParams]);
+
   // Build a relative `To` that preserves the active filters/search while
   // changing only the grouping selection. A bare query string keeps the current
   // pathname (the company-prefixed /artifacts route) and stays linkable.
@@ -194,14 +235,45 @@ export function Artifacts() {
     [buildTo, groupBy],
   );
 
+  const shouldLoadFilterOptions = Boolean(selectedCompanyId) && (filterOpen || Boolean(projectId) || Boolean(agentId));
+  const projectsQuery = useQuery({
+    ...companyProjectsQuery(selectedCompanyId!, { includeArchived: true }),
+    enabled: shouldLoadFilterOptions,
+  });
+  const agentsQuery = useQuery({
+    ...companyAgentsQuery(selectedCompanyId!),
+    enabled: shouldLoadFilterOptions,
+  });
+  const projectsView = useQueryView(projectsQuery);
+  const agentsView = useQueryView(agentsQuery);
+  const projectFilterOptions = useMemo(
+    () =>
+      (projectsQuery.data ?? [])
+        .filter((project) => !project.archivedAt || project.id === projectId)
+        .sort((a, b) => a.name.localeCompare(b.name))
+        .map((project) => ({ id: project.id, name: project.name })),
+    [projectsQuery.data, projectId],
+  );
+  const agentFilterOptions = useMemo(
+    () =>
+      (agentsQuery.data ?? [])
+        .filter((agent) => agent.status !== "terminated" || agent.id === agentId)
+        .sort((a, b) => a.name.localeCompare(b.name))
+        .map((agent) => ({ id: agent.id, name: agent.name })),
+    [agentsQuery.data, agentId],
+  );
+
   const artifactsQuery = useInfiniteQuery({
-    queryKey: queryKeys.artifacts.list(selectedCompanyId!, kind, query, groupBy, groupIssueId),
+    queryKey: queryKeys.artifacts.list(selectedCompanyId!, kind, query, groupBy, groupIssueId, projectId, agentId),
     queryFn: ({ pageParam, signal }) =>
       artifactsApi.list(
         selectedCompanyId!,
         {
+          scope: "library",
           kind,
           q: query || undefined,
+          projectId,
+          agentId,
           groupBy,
           groupIssueId,
           limit: ARTIFACTS_PAGE_SIZE,
@@ -257,33 +329,38 @@ export function Artifacts() {
   useEffect(() => {
     if (viewingSelectedStack && selectedGroup) {
       setBreadcrumbs([
-        { label: "Artifacts", href: "/artifacts" },
-        { label: `${selectedGroup.issue.identifier} · ${selectedGroup.title}` },
+        { label: "Library", href: "/artifacts" },
+        { label: `${sourceLabel(selectedGroup.issue.identifier)} · ${selectedGroup.title}` },
       ]);
     } else {
-      setBreadcrumbs([{ label: "Artifacts" }]);
+      setBreadcrumbs([{ label: "Library" }]);
     }
   }, [setBreadcrumbs, viewingSelectedStack, selectedGroup]);
 
   if (!selectedCompanyId) {
-    return <EmptyState icon={Package} message="Select an organization to view artifacts." />;
+    return <EmptyState icon={Package} message="Select an organization to view its library." />;
   }
 
   const showGroupCards = viewingStackList;
   const items = showGroupCards ? groups : artifacts;
   const singleArtifacts = showGroupCards ? groups.flatMap((group) => (group.count === 1 && group.previewArtifacts[0] ? [group.previewArtifacts[0]] : [])) : artifacts;
 
+  const hasPopoverFilters = Boolean(projectId) || Boolean(agentId);
   const emptyMessage = showGroupCards
-    ? searching
-      ? "No artifact stacks match this search."
-      : "No artifact stacks yet."
-    : searching
-      ? "No artifacts match this search."
-      : viewingSelectedStack
-        ? "No artifacts in this stack match the current filters."
-        : kind === "all"
-          ? "No artifacts yet. Outputs attached to tasks will appear here."
-          : "No artifacts of this type yet.";
+    ? hasPopoverFilters
+      ? "No tasks match the current filters."
+      : searching
+        ? "No tasks match this search."
+        : "Nothing here yet. Files, pull requests and previews from your tasks will appear here."
+    : hasPopoverFilters
+      ? "Nothing matches the current filters."
+      : searching
+        ? "Nothing matches this search."
+        : viewingSelectedStack
+          ? "Nothing in this task matches the current filters."
+          : kind === "all"
+            ? "Nothing here yet. Files, pull requests and previews from your tasks will appear here."
+            : "Nothing of this type yet.";
 
   return (
     <div className="w-full max-w-6xl space-y-5">
@@ -296,6 +373,32 @@ export function Artifacts() {
         onKindChange={selectKind}
         filters={v1 ? <ArtifactsV1Filters view={artifactsV1View(groupBy, kind)} onViewChange={selectV1View} /> : undefined}
         viewControls={v1 ? <ArtifactLayoutToggle layout={layout} onLayoutChange={selectLayout} /> : undefined}
+        filterPopover={{
+          projectId,
+          onProjectIdChange: selectProjectId,
+          agentId,
+          onAgentIdChange: selectAgentId,
+          projects: projectFilterOptions,
+          agents: agentFilterOptions,
+          loadingProjects: projectsView.kind === "loading" || projectsView.kind === "reconnecting",
+          loadingAgents: agentsView.kind === "loading" || agentsView.kind === "reconnecting",
+          projectsError:
+            projectsView.kind === "error"
+              ? projectsView.error instanceof Error
+                ? projectsView.error
+                : new Error("Failed to load projects")
+              : null,
+          agentsError:
+            agentsView.kind === "error"
+              ? agentsView.error instanceof Error
+                ? agentsView.error
+                : new Error("Failed to load agents")
+              : null,
+          onRetryProjects: projectsView.retry,
+          onRetryAgents: agentsView.retry,
+          onClear: clearFilters,
+          onOpenChange: setFilterOpen,
+        }}
       />
 
       {viewingSelectedStack ? (
@@ -306,11 +409,11 @@ export function Artifacts() {
             className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground"
           >
             <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
-            All stacks
+            All tasks
           </Link>
           {selectedGroup ? (
             <span className="truncate text-muted-foreground">
-              <span className="text-foreground/80">{selectedGroup.issue.identifier}</span>{" "}
+              <span className="text-foreground/80">{sourceLabel(selectedGroup.issue.identifier)}</span>{" "}
               {selectedGroup.title}
             </span>
           ) : null}
@@ -324,19 +427,19 @@ export function Artifacts() {
       ) : artifactsView.kind === "error" ? (
         <QueryErrorState
           error={artifactsView.error}
-          action="load artifacts"
+          action="load the library"
           onRetry={artifactsView.retry}
           retrying={artifactsView.isFetching}
         />
       ) : items.length === 0 ? (
         <EmptyState icon={showGroupCards ? Layers : Package} message={emptyMessage}
-          graphic={<ArtifactEmptyGraphic stack={showGroupCards} kind={kind === "all" ? "file" : kind === "text" ? "code" : kind} />} />
+          graphic={<ArtifactEmptyGraphic stack={showGroupCards} kind={EMPTY_GRAPHIC_KIND[kind]} />} />
       ) : v1 ? (
         <>
           {/* Artifacts V1 (doc/plans/2026-10-22-artifacts-mvp-v1.md): a task with several artifacts is a stack
               whose newest artifact is the first page; a task with one, and every flat view, is a single tile. */}
           {layout === "list" ? (
-            <ArtifactsListView companyId={selectedCompanyId} groups={showGroupCards ? groups : null} artifacts={artifacts} kind={kind} query={query} openTarget={preview.openTarget} />
+            <ArtifactsListView companyId={selectedCompanyId} groups={showGroupCards ? groups : null} artifacts={artifacts} kind={kind} query={query} projectId={projectId} agentId={agentId} openTarget={preview.openTarget} />
           ) : (
             <ArtifactTileGrid layout={layout}>
               {showGroupCards
@@ -364,7 +467,7 @@ export function Artifacts() {
           )}
           {preview.modal}
           <div ref={loadMoreRef} className="flex min-h-10 items-center justify-center pb-2 text-xs text-muted-foreground">
-            {isFetchingNextPage ? "Loading more artifacts..." : hasNextPage ? null : isFetching ? "Updating artifacts..." : null}
+            {isFetchingNextPage ? "Loading more..." : hasNextPage ? null : isFetching ? "Updating..." : null}
           </div>
         </>
       ) : (
@@ -380,11 +483,11 @@ export function Artifacts() {
           </div>
           <div ref={loadMoreRef} className="flex min-h-10 items-center justify-center pb-2 text-xs text-muted-foreground">
             {isFetchingNextPage
-              ? "Loading more artifacts..."
+              ? "Loading more..."
               : hasNextPage
                 ? null
                 : isFetching
-                  ? "Updating artifacts..."
+                  ? "Updating..."
                   : null}
           </div>
         </>

@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Agent, Environment } from "@paperclipai/shared";
 import { getEnvironmentCapabilities } from "@paperclipai/shared";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { api } from "../api/client";
 import { queryKeys } from "../lib/queryKeys";
 import { ToastProvider } from "../context/ToastContext";
 import { AgentConfigForm } from "./AgentConfigForm";
@@ -209,6 +210,100 @@ describe("AgentConfigForm Dot workspace access draft environment", () => {
     vi.clearAllMocks();
   });
 
+  async function renderInvitedDot() {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client.setQueryData(queryKeys.health, { status: "ok", features: { managedRuntime: true } });
+    const key = ["dot-binding", "company-1", "agent-1"];
+    client.setQueryDefaults(key, { staleTime: Infinity });
+    const binding = { id: "binding-1", status: "pairing", connected: false, subscriptionVerified: false };
+    client.setQueryData(key, { enabled: true, binding });
+    const agent = makeAgent({
+      status: "paused",
+      lifecycleState: "preparing",
+      defaultEnvironmentId: "sandbox-1",
+      adapterConfig: {
+        provider: "openai_dot", lifecycleMode: "per_turn", allowUnmeteredProvider: true,
+        dotWorkspaceAccess: false, dotAttachmentAccess: false,
+      },
+      runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } },
+    });
+    const onDirtyChange = vi.fn();
+    const onSave = vi.fn();
+    const onSaveActionChange = vi.fn();
+    async function render(current: Agent, isSaving = false) {
+      await act(() => root.render(
+        <QueryClientProvider client={client}>
+          <TooltipProvider>
+            <ToastProvider>
+              <AgentConfigForm mode="edit" agent={current} adapterModels={[]} content="configuration"
+                hideInlineSave hidePromptTemplate hideInstructionsFile onDirtyChange={onDirtyChange} isSaving={isSaving}
+                onSaveActionChange={onSaveActionChange} onSave={onSave} />
+            </ToastProvider>
+          </TooltipProvider>
+        </QueryClientProvider>,
+      ));
+      await flushReact();
+    }
+    await render(agent);
+    expect(container.textContent).toContain("Connection: pairing");
+    return { container, client, key, binding, agent, render, onDirtyChange, onSave,
+      save: () => onSaveActionChange.mock.lastCall![0]() };
+  }
+
+  it("keeps an invited Dot's runtime clean while the connection loads and pairs", async () => {
+    const form = await renderInvitedDot();
+    expect(form.onDirtyChange).not.toHaveBeenCalledWith(true);
+    await form.save();
+    expect(form.onSave).not.toHaveBeenCalled();
+    form.client.setQueryData(form.key, {
+      enabled: true, binding: { ...form.binding, status: "connected", connected: true },
+    });
+    await flushReact();
+    expect(form.container.textContent).toContain("Connection: connected");
+    await form.render({ ...form.agent, adapterConfig: { ...form.agent.adapterConfig, dotBindingId: form.binding.id } });
+    vi.spyOn(api, "get").mockResolvedValue({ enabled: true, binding: null });
+    const revoke = vi.spyOn(api, "delete").mockResolvedValue(undefined);
+    const button = Array.from(form.container.querySelectorAll("button")).find(b => b.textContent === "Revoke connection");
+    await act(() => button!.click());
+    await flushReact();
+    expect(revoke).toHaveBeenCalledWith("/companies/company-1/agents/agent-1/dot-binding");
+    expect(form.container.textContent).toContain("Pair Dot");
+    expect(form.onDirtyChange).not.toHaveBeenCalledWith(true);
+  });
+
+  it("keeps a real Dot permission edit dirty through a pairing refresh and saves only the edit", async () => {
+    const form = await renderInvitedDot();
+    const attachment = () => form.container.querySelector<HTMLButtonElement>('[aria-label="Read task attachments"]')!;
+    await act(() => attachment().click());
+    await flushReact();
+    expect(form.onDirtyChange).toHaveBeenLastCalledWith(true);
+    await form.render({ ...form.agent, lifecycleState: "verifying" });
+    expect(form.onDirtyChange).toHaveBeenLastCalledWith(true);
+    await form.render({ ...form.agent, lifecycleState: "verifying",
+      adapterConfig: { ...form.agent.adapterConfig, dotBindingId: form.binding.id } });
+    expect(form.onDirtyChange).toHaveBeenLastCalledWith(true);
+    expect(attachment().getAttribute("aria-checked")).toBe("true");
+    await form.save();
+    expect(form.onSave).toHaveBeenCalledWith({ adapterConfig: { dotAttachmentAccess: true } });
+    await act(() => attachment().click());
+    await flushReact();
+    expect(form.onDirtyChange).toHaveBeenLastCalledWith(false);
+  });
+
+  it("clears the draft on the refresh after an explicit save even if settings were normalized", async () => {
+    const form = await renderInvitedDot();
+    await act(() => form.container.querySelector<HTMLButtonElement>('[aria-label="Read task attachments"]')!.click());
+    await flushReact();
+    await form.save();
+    expect(form.onDirtyChange).toHaveBeenLastCalledWith(true);
+    await form.render({ ...form.agent }, true);
+    expect(form.onDirtyChange).toHaveBeenLastCalledWith(false);
+  });
+
   it("updates Dot workspace access visibility immediately when the draft environment changes", async () => {
     const container = document.createElement("div");
     document.body.appendChild(container);
@@ -403,11 +498,11 @@ describe("AgentConfigForm Dot workspace access draft environment", () => {
     });
     expect(errorText).not.toContain("Workspace files and commands");
 
-    // 3. Cloud deployment hides the toggle even when settings are otherwise local.
+    // 3. Managed runtime deployment hides the toggle even when settings are otherwise local.
     const cloudText = await renderForm((client) => {
       client.setQueryData(queryKeys.health, {
         status: "ok",
-        cloud: { managed: true, managedBy: "paperclip-cloud", stackSlug: "demo", cloudBaseUrl: null },
+        features: { managedRuntime: true },
       });
     });
     expect(cloudText).not.toContain("Workspace files and commands");

@@ -15,7 +15,6 @@ import {
   ChevronDown,
   Clock,
   ListFilter,
-  Search,
   X,
 } from "lucide-react";
 import {
@@ -31,6 +30,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { selectTriggerClassName } from "@/components/ui/select";
+import { ToolbarSearch } from "@/components/ToolbarSearch";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
 import { RecordColumnIcon } from "./RecordPrimitives";
@@ -263,8 +263,6 @@ export function RecordViewToolbarActions({
 }: RecordFilterSortToolbarProps) {
   const [uncontrolledFilterOpen, setUncontrolledFilterOpen] = useState(false);
   const [uncontrolledSortOpen, setUncontrolledSortOpen] = useState(false);
-  const [searchExpanded, setSearchExpanded] = useState(Boolean(search));
-  const searchInputRef = useRef<HTMLInputElement | null>(null);
   const sortOptionRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   const filterOpen = controlledFilterOpen ?? uncontrolledFilterOpen;
@@ -276,10 +274,6 @@ export function RecordViewToolbarActions({
   const [draftOperator, setDraftOperator] = useState<RecordFilterOperator>("contains");
   const [draftValue, setDraftValue] = useState("");
   const [openFilterPicker, setOpenFilterPicker] = useState<"field" | "op" | "val" | null>(null);
-
-  useEffect(() => {
-    if (search) setSearchExpanded(true);
-  }, [search]);
 
   useEffect(() => {
     if (!filterOpen) setOpenFilterPicker(null);
@@ -441,6 +435,14 @@ export function RecordViewToolbarActions({
 
   return (
     <div className="flex items-center gap-1">
+      <ToolbarSearch
+        expandable
+        size="compact"
+        query={search}
+        onQueryChange={onSearchChange}
+        label="Search records"
+        placeholder="Type to search…"
+      />
       <Popover open={filterOpen} onOpenChange={setFilterOpen}>
         <PopoverTrigger asChild>
           <Button
@@ -682,60 +684,6 @@ export function RecordViewToolbarActions({
           ) : null}
         </PopoverContent>
       </Popover>
-
-      {searchExpanded ? (
-        <div className="relative flex items-center">
-          <Search
-            className="pointer-events-none absolute left-2 size-3.5 text-muted-foreground"
-            aria-hidden="true"
-          />
-          <Input
-            ref={searchInputRef}
-            value={search}
-            onChange={(e) => onSearchChange(e.target.value)}
-            onBlur={() => {
-              if (!search.trim()) setSearchExpanded(false);
-            }}
-            onKeyDown={(e) => {
-              if (e.key === "Escape") {
-                onSearchChange("");
-                setSearchExpanded(false);
-              }
-            }}
-            placeholder="Type to search…"
-            aria-label="Search records"
-            className="h-7 w-36 pr-6 pl-7 text-base sm:w-44 md:text-xs"
-          />
-          {search ? (
-            <button
-              type="button"
-              aria-label="Clear search"
-              onClick={() => {
-                onSearchChange("");
-                searchInputRef.current?.focus();
-              }}
-              className="absolute right-1.5 inline-flex size-4 items-center justify-center rounded text-muted-foreground hover:text-foreground"
-            >
-              <X className="size-3" />
-            </button>
-          ) : null}
-        </div>
-      ) : (
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon-xs"
-          aria-label="Toggle search records"
-          title="Search"
-          onClick={() => {
-            setSearchExpanded(true);
-            requestAnimationFrame(() => searchInputRef.current?.focus());
-          }}
-          className="text-muted-foreground hover:text-foreground"
-        >
-          <Search className="size-3.5" />
-        </Button>
-      )}
     </div>
   );
 }

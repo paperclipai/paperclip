@@ -283,25 +283,35 @@ export function connectionManagementGuard(db: Db, purpose: "tool" | "chat" | "ai
         connectionId = endpoint.connectionId; resource.provider = endpoint.provider;
         targets.add(endpoint.assignedAgentId);
       }
+      const allowsPreallocatedConnectionId =
+        operation === "POST /companies/:companyId/aws-agentcore/connections/role-setup" ||
+        (operation === "POST /companies/:companyId/aws-agentcore/connections/preflight" &&
+          Boolean(body.config) &&
+          typeof body.config === "object") ||
+        (operation === "POST /companies/:companyId/ai-connections" &&
+          body.routing?.kind === "aws-agentcore" &&
+          body.routing?.awsAgentcore?.authMode === "iam_role_oidc");
       if (connectionId) {
         const [connection] = await db.select().from(toolConnections).where((isUuidLike(connectionId) ? eq(toolConnections.id, connectionId) : eq(toolConnections.uid, connectionId)));
-        bindCompany(connection); resource.connectionId = connection.id;
-        resource.purpose = connection.connectionPurpose === "ai" ? "ai" : connection.connectionPurpose === "channel" ? "chat" : "tool";
-        resource.provider ??= text(connection.config.sourceTemplateKey) ?? text(connection.config.provider) ?? text((connection.config.ai as Record<string, unknown> | undefined)?.provider) ?? text(connection.transportConfig.sourceTemplateKey);
-        resource.selfServiceUserId = connection.createdByUserId;
-        if (req.method !== "GET") {
-          const installs = await db.select().from(toolConnectionInstalls).where(eq(toolConnectionInstalls.connectionId, connection.id));
-          addSelectors(installs);
-          if (operation === "PUT /tool-connections/:connectionId/installs" && Array.isArray(body.installs)) {
-            const keys = (rows: Array<{ targetType: string; targetId: string }>) => new Set(rows.filter(row => row.targetType === "company").map(row => row.targetId));
-            const existingCompanies = keys(installs), requestedCompanies = keys(body.installs);
-            resource.requestedInstallCompanyIds = [...requestedCompanies];
-            resource.selfServiceAgentInstalls = existingCompanies.size === requestedCompanies.size && [...existingCompanies].every(id => requestedCompanies.has(id));
+        if (connection || !allowsPreallocatedConnectionId) {
+          bindCompany(connection); resource.connectionId = connection.id;
+          resource.purpose = connection.connectionPurpose === "ai" ? "ai" : connection.connectionPurpose === "channel" ? "chat" : "tool";
+          resource.provider ??= text(connection.config.sourceTemplateKey) ?? text(connection.config.provider) ?? text((connection.config.ai as Record<string, unknown> | undefined)?.provider) ?? text(connection.transportConfig.sourceTemplateKey);
+          resource.selfServiceUserId = connection.createdByUserId;
+          if (req.method !== "GET") {
+            const installs = await db.select().from(toolConnectionInstalls).where(eq(toolConnectionInstalls.connectionId, connection.id));
+            addSelectors(installs);
+            if (operation === "PUT /tool-connections/:connectionId/installs" && Array.isArray(body.installs)) {
+              const keys = (rows: Array<{ targetType: string; targetId: string }>) => new Set(rows.filter(row => row.targetType === "company").map(row => row.targetId));
+              const existingCompanies = keys(installs), requestedCompanies = keys(body.installs);
+              resource.requestedInstallCompanyIds = [...requestedCompanies];
+              resource.selfServiceAgentInstalls = existingCompanies.size === requestedCompanies.size && [...existingCompanies].every(id => requestedCompanies.has(id));
+            }
           }
-        }
-        if (req.actor.type === "agent" && connection.credentialPolicy === "per_user") {
-          const grants = await db.select().from(connectionGrants).where(and(eq(connectionGrants.connectionId, connection.id), eq(connectionGrants.kind, "user"), eq(connectionGrants.status, "active")));
-          if (!grants.some(grant => grant.subjectUserId === userId) && connection.createdByUserId !== userId) throw forbidden("Another user's personal account is not available for delegated management");
+          if (req.actor.type === "agent" && connection.credentialPolicy === "per_user") {
+            const grants = await db.select().from(connectionGrants).where(and(eq(connectionGrants.connectionId, connection.id), eq(connectionGrants.kind, "user"), eq(connectionGrants.status, "active")));
+            if (!grants.some(grant => grant.subjectUserId === userId) && connection.createdByUserId !== userId) throw forbidden("Another user's personal account is not available for delegated management");
+          }
         }
       }
       if (connectionId && operation === "POST /companies/:companyId/tools/apps/:connectionId/finish") {

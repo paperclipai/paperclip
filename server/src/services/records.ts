@@ -26,6 +26,7 @@ import type {
   ListRecordHistoryQueryInput,
   ModifyRecordRelationsInput,
   PromoteCompanyRecordInput,
+  PutRecordDatabaseFolderPermissionsInput,
   PutRecordDatabasePermissionsInput,
   PutRecordDocumentBodyInput,
   PutRecordDocumentBodyResponse,
@@ -74,6 +75,7 @@ import {
   updateColumnOnDatabase,
   updateDatabase,
 } from "./records/databases.js";
+import { getFolderPermissions, putFolderPermissions } from "./records/namespaces.js";
 import {
   createRecord,
   findRecordWithDatabaseByIdOrThrow,
@@ -97,6 +99,7 @@ import {
   assertCanUploadToRecord,
   attachUploadedAssetToRecord,
   removeAttachmentFromRecord,
+  updateAttachmentMetadata,
 } from "./records/records-attachments.js";
 import {
   appendRecordChangeInTx,
@@ -211,6 +214,18 @@ export function recordsService(db: Db) {
       input: RenameRecordDatabaseFolderInput,
       actor?: RecordServiceActor,
     ) => renameFolder(db, companyId, input, actor),
+
+    getFolderPermissions: (
+      companyId: string,
+      prefix: string,
+      actor?: RecordServiceActor,
+    ) => getFolderPermissions(db, companyId, prefix, actor),
+
+    putFolderPermissions: (
+      companyId: string,
+      input: PutRecordDatabaseFolderPermissionsInput,
+      actor?: RecordServiceActor,
+    ) => putFolderPermissions(db, companyId, input, actor),
 
     // Live Schema Evolution & Bidirectional Relations
     addColumn: (
@@ -581,9 +596,21 @@ export function recordsService(db: Db) {
       recordId: string;
       assetRow: Parameters<typeof attachUploadedAssetToRecord>[0]["assetRow"];
       columnRef?: string | null;
+      metadata?: Parameters<typeof attachUploadedAssetToRecord>[0]["metadata"];
       expectedGeneration?: number;
       actor?: RecordServiceActor;
     }) => attachUploadedAssetToRecord({ db, ...params }),
+
+    updateAttachmentMetadata: (params: {
+      companyId: string;
+      recordId: string;
+      attachmentRef: string;
+      columnRef?: string | null;
+      metadata: Parameters<typeof updateAttachmentMetadata>[0]["metadata"];
+      merge?: boolean;
+      expectedGeneration?: number;
+      actor?: RecordServiceActor;
+    }) => updateAttachmentMetadata({ db, ...params }),
 
     removeAttachmentFromRecord: (params: {
       companyId: string;

@@ -367,7 +367,7 @@ pub(super) fn extract_clean_foundry_turn_input(raw_message: &str) -> String {
     extract_clean_foundry_turn_input_with_context(raw_message, inferred_resumed)
 }
 
-pub(super) fn extract_clean_foundry_turn_input_with_context(
+pub(crate) fn extract_clean_foundry_turn_input_with_context(
     raw_message: &str,
     has_remote_turn_history: bool,
 ) -> String {

@@ -27,7 +27,7 @@ export function AgentChannelsPanel({
   companyId: string;
   agentId: string;
 }) {
-  const { enabled, microsoftTeamsBotEnabled } = useChatConnectorsEnabled();
+  const { enabled, microsoftTeamsBotEnabled, telegramBotEnabled } = useChatConnectorsEnabled();
   const query = useQuery({
     queryKey: queryKeys.chatEndpoints.list(companyId),
     queryFn: () => chatEndpointsApi.list(companyId),
@@ -37,7 +37,7 @@ export function AgentChannelsPanel({
     (endpoint) =>
       endpoint.assignedAgentId === agentId &&
       endpoint.status !== "archived" &&
-      chatProviderVisible(endpoint.provider, enabled, microsoftTeamsBotEnabled),
+      chatProviderVisible(endpoint.provider, enabled, microsoftTeamsBotEnabled, telegramBotEnabled),
   );
   return (
     <section className="max-w-3xl space-y-5">

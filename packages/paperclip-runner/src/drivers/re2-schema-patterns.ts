@@ -171,6 +171,7 @@ export function compactToolDescription(
 }
 
 const DEFAULT_ARRAY_ITEM_SCHEMA: Record<string, Json> = { type: "object" };
+const MAX_COMPACT_ENUM_VALUES = 64;
 const MAX_REF_DEPTH = 8;
 const MAX_REF_EXPANSIONS = 128;
 const MAX_SINGLE_REF_EXPANSION_NODES = 256;
@@ -421,8 +422,15 @@ function compactSchemaNode(
   }
   if (schema === null || typeof schema !== "object") return schema;
   const record = schema as Record<string, Json>;
+  const isOversizedStringEnum =
+    Array.isArray(record.enum) &&
+    record.enum.length > MAX_COMPACT_ENUM_VALUES &&
+    record.enum.every((value) => typeof value === "string" || value === null);
   const hasStringEnumOrConst =
-    (Array.isArray(record.enum) && record.enum.length > 0 && record.enum.every((value) => typeof value === "string")) ||
+    (!isOversizedStringEnum &&
+      Array.isArray(record.enum) &&
+      record.enum.length > 0 &&
+      record.enum.every((value) => typeof value === "string")) ||
     typeof record.const === "string";
   const result: Record<string, Json> = {};
   const deferredDefs: Array<[string, Json]> = [];
@@ -433,6 +441,7 @@ function compactSchemaNode(
     if (COMPACT_DROPPED_SCHEMA_KEYWORDS.has(key)) continue;
     if (key === "additionalProperties" && typeof value === "boolean") continue;
     if (key === "type" && value === "string" && hasStringEnumOrConst) continue;
+    if (key === "enum" && isOversizedStringEnum) continue;
     if (key === "$defs" || key === "definitions") {
       deferredDefs.push([key, value]);
       continue;
@@ -473,6 +482,9 @@ function compactSchemaNode(
     } else {
       result[key] = compactSchemaNode(value, ctx, seenRefs);
     }
+  }
+  if (isOversizedStringEnum && result.type === undefined) {
+    result.type = (record.enum as Json[]).includes(null) ? ["string", "null"] : "string";
   }
   if (isArraySchemaType(result.type)) {
     result.items = normalizeArrayItems(result.items, ctx, seenRefs);

@@ -63,8 +63,12 @@ describe("duplex observability: closed transport and fallback-reason values", ()
 });
 
 describe("duplex observability: existing normalization stays intact", () => {
-  it("still maps an unknown loss cause and an unknown provider key to their closed defaults", () => {
+  it("normalizes built-in sandbox providers and maps unknown keys to their closed defaults", () => {
     expect(normalizeDuplexLossReason("not_a_real_reason")).toBe("other");
+    expect(normalizeDuplexProvider("kubernetes")).toBe("kubernetes");
+    expect(normalizeDuplexProvider("e2b")).toBe("e2b");
+    expect(normalizeDuplexProvider("daytona")).toBe("daytona");
     expect(normalizeDuplexProvider("some-unlisted-plugin")).toBe("other");
+    expect(normalizeDuplexProvider(undefined)).toBe("other");
   });
 });

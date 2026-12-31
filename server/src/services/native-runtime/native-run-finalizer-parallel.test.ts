@@ -37,7 +37,9 @@ vi.mock("../muse-runner-broker.js", async (importOriginal) => ({
   }),
 }));
 
+import { meterDatabaseStatements } from "../../__tests__/helpers/database-statement-meter.js";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
+import { nativePullRequestCompletionReferences } from "./native-pull-request-completion.js";
 import { finalizeNativeRun } from "./native-run-finalizer.js";
 import { commitNativeStatusDecision } from "./status-decision-committer.js";
 import { NATIVE_STATUS_ARBITER_POLICY_VERSION, type NativeStatusEffect } from "./status-arbiter.js";
@@ -192,6 +194,69 @@ describeEmbeddedPostgres("native-run-finalizer parallel pre-commit and post-comm
       stats: () => ({ maxConcurrent, selectCount }),
     };
   }
+
+  it("finalizes a live conversation without transferring its run context twice", async () => {
+    const { issueId, runId } = await seedAndCompleteRun();
+    const history = "x".repeat(256 * 1024);
+    await db.update(issues).set({
+      conversationAgentId: agentId, conversationUserId: "board-user", conversationState: "active",
+      executionRunId: runId,
+    }).where(eq(issues.id, issueId));
+    await db.update(heartbeatRuns).set({
+      responsibleUserId: "board-user",
+      contextSnapshot: { issueId, history },
+    }).where(eq(heartbeatRuns.id, runId));
+
+    const client = createDb(tempDb!.connectionString);
+    const meter = meterDatabaseStatements(client, tempDb!.connectionString);
+    try {
+      const finalized = await finalizeNativeRun({ db: client, runId, workspaceFinalizeStatus: "succeeded" });
+      const received = meter.read().bytesReceived;
+      expect(finalized.phase).toBe("committed");
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      expect(run).toMatchObject({
+        status: "running", nativePhase: "committed", finishedAt: null,
+        resultJson: { finalizationReasonCode: "conversation_turn_finished", decisionId: finalized.decisionId },
+      });
+      expect(run?.contextSnapshot?.history).toBe(history);
+      expect(received).toBeGreaterThan(0);
+      expect(received).toBeLessThan(2 * history.length);
+    } finally {
+      meter.uninstall();
+      await client.$client.end();
+    }
+  });
+
+  it("checks the current PR source without transferring unused conversation context", async () => {
+    const { issueId, runId } = await seedAndCompleteRun();
+    const binding = { companyId, issueId, runId };
+    const history = "x".repeat(128 * 1024);
+    const report = { artifacts: [{ kind: "pull_request", ref: "https://github.com/example/project/pull/42" }] };
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId, history } }).where(eq(heartbeatRuns.id, runId));
+    await db.update(issues).set({
+      conversationAgentId: agentId, conversationUserId: "chat-user", conversationState: "active",
+    }).where(eq(issues.id, issueId));
+
+    const client = createDb(tempDb!.connectionString);
+    const meter = meterDatabaseStatements(client, tempDb!.connectionString);
+    try {
+      expect(await nativePullRequestCompletionReferences(client, binding, report)).toEqual([]);
+      const received = meter.read().bytesReceived;
+      expect(received).toBeGreaterThan(0);
+      expect(received).toBeLessThan(history.length);
+      await expect(nativePullRequestCompletionReferences(client, { ...binding, runId: randomUUID() }, report))
+        .rejects.toThrow("Pull request completion source is unavailable");
+      await db.update(issues).set({
+        conversationAgentId: null, conversationUserId: null, conversationState: null,
+      }).where(eq(issues.id, issueId));
+      expect(await nativePullRequestCompletionReferences(client, binding, report)).toMatchObject([
+        { owner: "example", repo: "project", number: 42 },
+      ]);
+    } finally {
+      meter.uninstall();
+      await client.$client.end();
+    }
+  });
 
   it("parallelizes independent pre-commit reads while preserving atomic status, decision, effects, and activity", async () => {
     const { issueId, runId } = await seedAndCompleteRun();

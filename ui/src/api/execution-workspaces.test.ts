@@ -35,6 +35,17 @@ describe("executionWorkspacesApi.listSummaries", () => {
     );
   });
 
+  it("serializes excludeArchived and includeRuntimeServices summary filters for the project Workspaces tab", async () => {
+    await executionWorkspacesApi.listSummaries("company-1", {
+      projectId: "project-1",
+      excludeArchived: true,
+      includeRuntimeServices: true,
+    });
+    expect(mockApi.get).toHaveBeenCalledWith(
+      "/companies/company-1/execution-workspaces?projectId=project-1&excludeArchived=true&includeRuntimeServices=true&summary=true",
+    );
+  });
+
   it("requests and normalizes the bounded overview payload", async () => {
     mockApi.get.mockResolvedValue({
       items: [

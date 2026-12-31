@@ -3,8 +3,8 @@ import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Agent, Issue } from "@paperclipai/shared";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Agent, Issue, MinichatPageContextPayload } from "@paperclipai/shared";
 import { BreadcrumbBar } from "../components/BreadcrumbBar";
 import { BreadcrumbProvider } from "../context/BreadcrumbContext";
 import { PanelProvider } from "../context/PanelContext";
@@ -14,6 +14,8 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { DialogProvider } from "../context/DialogContext";
 import { PropertiesPanel } from "../components/PropertiesPanel";
 import { TaskDetailSurface } from "./IssueDetail";
+import { recentIssueRunWindowQueryKey } from "../lib/issue-chat-history-queries";
+import { queryKeys } from "../lib/queryKeys";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -107,14 +109,21 @@ const testState = vi.hoisted(() => ({
   issue: null as Issue | null,
   agent: null as Agent | null,
   coordinator: false,
+  isMobile: false,
+  userId: "user-1",
+  comments: [] as Array<Record<string, unknown>>,
   liveRuns: [] as Array<Record<string, unknown>>,
+  activeRun: null as Record<string, unknown> | null,
+  runs: [] as Array<Record<string, unknown>>,
   cancelledRunIds: [] as string[],
+  verifiedStopIds: [] as string[],
+  stopVerification: null as Promise<void> | null,
   postCommentDelay: null as (() => Promise<void>) | null,
 }));
 
 vi.mock("../context/SidebarContext", () => ({
   useSidebar: () => ({
-    isMobile: false,
+    isMobile: testState.isMobile,
     sidebarOpen: false,
     setSidebarOpen: vi.fn(),
     toggleSidebar: vi.fn(),
@@ -157,12 +166,8 @@ vi.mock("../hooks/useStreamlinedUiEnabled", () => ({
   useStreamlinedUiEnabled: () => ({ enabled: true, loaded: true }),
 }));
 
-vi.mock("../hooks/useClassicTaskInterfaceEnabled", () => ({
-  useClassicTaskInterfaceEnabled: () => ({ enabled: false, loaded: true }),
-}));
-
 vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({
-  useCoordinatorWorkspaceEnabled: () => ({ enabled: testState.coordinator, loaded: true, userId: "user-1" }),
+  useCoordinatorWorkspaceEnabled: () => ({ enabled: testState.coordinator, loaded: true, userId: testState.userId }),
 }));
 
 const NO_SLOTS = vi.hoisted(() => ({ slots: [] as unknown[], launchers: [] as unknown[] }));
@@ -211,13 +216,53 @@ vi.mock("../components/MarkdownEditor", async () => {
 
 vi.mock("@/lib/router", async () => {
   const actual = await vi.importActual<typeof import("react-router-dom")>("react-router-dom");
+  const { useTaskPanelPeek } = await import("../context/TaskPanelPeekContext");
   return {
     ...actual,
-    Link: ({ to, children, ...props }: { to: string; children: ReactNode } & React.ComponentProps<"a">) => (
-      <a href={to} {...props}>{children}</a>
-    ),
+    Link: ({
+      to,
+      children,
+      onClick,
+      disableIssueQuicklook: _disableIssueQuicklook,
+      issuePrefetch: _issuePrefetch,
+      issueQuicklookSide: _issueQuicklookSide,
+      issueQuicklookAlign: _issueQuicklookAlign,
+      ...props
+    }: {
+      to: string;
+      children: ReactNode;
+      disableIssueQuicklook?: boolean;
+      issuePrefetch?: unknown;
+      issueQuicklookSide?: unknown;
+      issueQuicklookAlign?: unknown;
+    } & React.ComponentProps<"a">) => {
+      const peek = useTaskPanelPeek();
+      return (
+        <a
+          href={to}
+          {...props}
+          onClick={(event) => {
+            onClick?.(event);
+            const match = typeof to === "string" ? to.match(/\/issues\/([^/?#]+)/) : null;
+            if (!event.defaultPrevented && match && peek?.opensOnClick) {
+              event.preventDefault();
+              peek.open({ taskRef: match[1]! });
+            }
+          }}
+        >
+          {children}
+        </a>
+      );
+    },
   };
 });
+
+function nativeStop(runId: string, dispatchState: "pending" | "acknowledged") {
+  return {
+    id: runId, companyId: COMPANY_ID, agentId: AGENT.id, status: "cancelled", runtimeMode: "native",
+    resultJson: { nativeCancellation: { schema: "paperclip.native-cancellation.v1", runId, companyId: COMPANY_ID, dispatchState } },
+  };
+}
 
 function installMockFetch() {
   const originalFetch = globalThis.fetch;
@@ -252,7 +297,9 @@ function installMockFetch() {
     if (method === "POST" && /^\/api\/heartbeat-runs\/([^/]+)\/cancel$/.test(pathname)) {
       const runId = pathname.split("/")[3]!;
       testState.cancelledRunIds.push(runId);
-      testState.liveRuns = [];
+      const cancelled = testState.liveRuns.find(run => run.id === runId);
+      testState.liveRuns = testState.liveRuns.filter((run) => run.id !== runId);
+      if (cancelled?.runtimeMode === "native") return json(nativeStop(runId, "pending"));
       return json({
         id: runId,
         companyId: COMPANY_ID,
@@ -262,14 +309,24 @@ function installMockFetch() {
         resultJson: { executionCancellation: { state: "acknowledged" } },
       });
     }
+    if (method === "GET" && /^\/api\/heartbeat-runs\/[^/]+$/.test(pathname)) {
+      const runId = pathname.split("/")[3]!;
+      if (testState.cancelledRunIds.includes(runId)) {
+        testState.verifiedStopIds.push(runId);
+        await testState.stopVerification;
+        return json(nativeStop(runId, "acknowledged"));
+      }
+    }
     if (/^\/api\/issues\/[^/]+\/live-runs$/.test(pathname)) {
       return json(testState.liveRuns);
     }
+    if (/^\/api\/issues\/[^/]+\/active-run$/.test(pathname)) return json(testState.activeRun);
+    if (/^\/api\/issues\/[^/]+\/runs$/.test(pathname)) return json(testState.runs);
 
     if (pathname === "/api/auth/get-session") {
       return json({
-        session: { id: "session-1", userId: "user-1" },
-        user: { id: "user-1", email: "riley@example.com", name: "Riley Board", image: null },
+        session: { id: `session-${testState.userId}`, userId: testState.userId },
+        user: { id: testState.userId, email: `${testState.userId}@example.com`, name: "Riley Board", image: null },
       });
     }
     if (pathname === "/api/instance/settings/experimental") {
@@ -297,7 +354,11 @@ function installMockFetch() {
       return json({ id: BASE_ISSUE.id, archivedAt: "2026-08-01T11:00:00Z" });
     }
     if (/^\/api\/issues\/[^/]+\/recent-comments$/.test(pathname)) {
-      return json({ comments: [], hasMore: false, latestCommentId: null });
+      return json({
+        comments: testState.comments,
+        hasMore: false,
+        latestCommentId: (testState.comments[testState.comments.length - 1]?.id as string | undefined) ?? null,
+      });
     }
     if (/^\/api\/issues\/[^/]+\/queued-comments$/.test(pathname)) {
       return json({ queues: [], items: [], revision: "rev-1" });
@@ -311,7 +372,7 @@ function installMockFetch() {
         headers: { "Content-Type": "application/json" },
       });
     }
-    if (/^\/api\/issues\/[^/]+\/(active-run|runner-goal)$/.test(pathname)) {
+    if (/^\/api\/issues\/[^/]+\/runner-goal$/.test(pathname)) {
       return json(null);
     }
     if (/^\/api\/companies\/[^/]+\/email\/tasks\/[^/]+$/.test(pathname)) {
@@ -331,12 +392,26 @@ describe("AgentChat desktop side panel toggle", () => {
   let client: QueryClient;
   let restoreFetch: () => void;
 
+  beforeAll(async () => {
+    await Promise.all([
+      import("../components/task-side-panel"),
+      import("@/components/chat/AgentWorkPanels"),
+    ]);
+  });
+
   beforeEach(() => {
     testState.issue = BASE_ISSUE;
     testState.agent = null;
     testState.coordinator = false;
+    testState.isMobile = false;
+    testState.userId = "user-1";
+    testState.comments = [];
     testState.liveRuns = [];
+    testState.activeRun = null;
+    testState.runs = [];
     testState.cancelledRunIds = [];
+    testState.verifiedStopIds = [];
+    testState.stopVerification = null;
     testState.postCommentDelay = null;
     localStorage.clear();
     restoreFetch = installMockFetch();
@@ -402,16 +477,37 @@ describe("AgentChat desktop side panel toggle", () => {
     return container.querySelector("aside")?.textContent ?? "";
   }
 
-  async function renderChat(issue: Issue | null) {
+  async function renderChat(
+    issue: Issue | null,
+    options?: {
+      agent?: Agent;
+      userId?: string | null;
+      reload?: boolean;
+      projectId?: string | null;
+      pageContext?: MinichatPageContextPayload | null;
+    },
+  ) {
+    const targetAgent = options?.agent ?? AGENT;
+    const targetUserId = options?.userId ?? testState.userId;
+    if (options?.reload) {
+      await act(async () => root.unmount());
+      client.clear();
+      client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      root = createRoot(container);
+    }
     await act(async () => {
       root.render(
-        <Harness initialEntry="/PAP/chats/chief-of-staff">
+        <Harness initialEntry={`/PAP/chats/${targetAgent.urlKey}`}>
           <BreadcrumbBar showPropertiesToggle />
           <TaskDetailSurface
+            key={`${targetAgent.id}:${targetUserId ?? ""}`}
             conversation={{
-              agent: AGENT,
+              agent: targetAgent,
               issue,
-              ensureIssue: async () => CHAT_ISSUE,
+              userId: targetUserId,
+              ensureIssue: async () => issue ?? CHAT_ISSUE,
+              ...(options?.projectId !== undefined ? { projectId: options.projectId } : {}),
+              ...(options?.pageContext !== undefined ? { pageContext: options.pageContext } : {}),
             }}
           />
           <PropertiesPanel taskDetailLayout />
@@ -455,6 +551,165 @@ describe("AgentChat desktop side panel toggle", () => {
     } else {
       expect(container.textContent).not.toContain(guidance);
     }
+  });
+
+  function duetQueue() {
+    const agent: Agent = { ...AGENT, adapterType: "paperclip_runner", adapterConfig: { provider: "claude_duet" } };
+    testState.agent = agent;
+    const queued = (position: number) => ({
+      id: `duet-${position}-run`, status: "queued", runtimeMode: "native", invocationSource: "assignment",
+      triggerDetail: null, startedAt: null, finishedAt: null, createdAt: `2026-12-04T15:00:0${position}Z`,
+      agentId: agent.id, agentName: agent.name, adapterType: agent.adapterType,
+      execution: {
+        phase: "queued", manualPickup: "claude_duet", label: "Waiting for Claude Duet pickup", cause: "agent_at_capacity",
+        agentQueue: { agentId: agent.id, agentName: agent.name, position, queuedCount: 2, runningCount: 1, maxConcurrentRuns: 1 },
+        nextAction: `Collect Duet turn ${position}.`,
+      },
+    });
+    return { agent, first: queued(1), second: queued(2) };
+  }
+
+  it.each([true, false])("stops the displayed Duet turn when a newer queued run appears first (execution lock %s)", async (hasLock) => {
+    const { agent, first, second } = duetQueue();
+    testState.issue = { ...CHAT_ISSUE, executionRunId: hasLock ? first.id : null };
+    testState.liveRuns = [second, first];
+    await renderChat(testState.issue, { agent });
+    await vi.waitFor(() => expect(container.textContent).toContain("Collect Duet turn 1."));
+    expect(container.textContent).toContain("Collect Duet turn 2.");
+    const stop = container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]');
+    expect(stop).not.toBeNull();
+    await act(async () => stop!.click());
+    await flush();
+    expect(testState.cancelledRunIds).toEqual([first.id]);
+    expect(testState.verifiedStopIds).toContain(first.id);
+    expect(container.textContent).not.toContain("Collect Duet turn 1.");
+    expect(container.textContent).toContain("Collect Duet turn 2.");
+  });
+
+  it.each([["queued", "both"], ["running", "both"], ["queued", "active"], ["queued", "live"]])(
+    "shows a recorded Duet Stop on reload while the run is still %s (%s)", async (status, source) => {
+    const { agent, first } = duetQueue();
+    testState.issue = { ...CHAT_ISSUE, executionRunId: first.id };
+    testState.activeRun = { ...first, status, startedAt: status === "running" ? first.createdAt : null, execution: {
+      phase: "finishing", label: "Stopping in Paperclip", canStop: false, cause: "duet_stopping",
+      nextAction: "Paperclip is stopping this run. Check Claude Duet for work that may still be running.",
+    } };
+    testState.liveRuns = [source === "active" ? first : testState.activeRun];
+    if (source === "live") testState.activeRun = first;
+    await renderChat(testState.issue, { agent });
+    await vi.waitFor(() => expect(container.textContent).toContain("Stopping in Paperclip"));
+    expect(container.querySelector('button[aria-label="Copy pickup prompt"]')).toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-composer-stop"]')).toBeNull();
+    expect(container.textContent).not.toContain("Working");
+  });
+
+  it("hides only the stopping Duet pickup and its open preview during native stop verification", async ({ onTestFinished }) => {
+    const { agent, first, second } = duetQueue();
+    testState.issue = CHAT_ISSUE;
+    testState.liveRuns = [second, first];
+    testState.activeRun = first;
+    let confirm!: () => void;
+    testState.stopVerification = new Promise<void>(resolve => { confirm = resolve; });
+    onTestFinished(() => confirm());
+    const write = vi.spyOn(await import("../lib/clipboard"), "copyTextToClipboard").mockResolvedValue(undefined);
+    onTestFinished(() => write.mockRestore());
+    await renderChat(testState.issue, { agent });
+    const copy = () => container.querySelectorAll<HTMLButtonElement>('button[aria-label="Copy pickup prompt"]');
+    await vi.waitFor(() => expect(copy()).toHaveLength(2));
+    await act(async () => copy()[0]!.click());
+    expect(document.body.textContent).toContain(`Only work on run ${first.id}`);
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]')!.click());
+    await flush();
+    expect(testState.verifiedStopIds).toContain(first.id);
+    expect(copy()).toHaveLength(1);
+    expect(document.body.textContent).not.toContain(`Only work on run ${first.id}`);
+    expect(container.textContent).toContain("Collect Duet turn 2.");
+    // Both live projections can lag behind the confirmed cancellation.
+    testState.liveRuns = [second, first];
+    await act(async () => confirm());
+    await flush();
+    expect(copy()).toHaveLength(1);
+    expect(container.textContent).not.toContain("Collect Duet turn 1.");
+    testState.activeRun = null;
+    testState.liveRuns = [second];
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]')!.click());
+    await flush();
+    expect(testState.cancelledRunIds).toEqual([first.id, second.id]);
+  });
+
+  it("copies the same Duet run as Stop when the active run refreshes before the live list", async ({ onTestFinished }) => {
+    const { agent, first, second } = duetQueue();
+    const execution = { ...first.execution, cause: "manual_pickup", agentQueue: undefined, nextAction: null };
+    testState.issue = { ...CHAT_ISSUE, executionRunId: second.id };
+    testState.activeRun = { ...second, execution };
+    testState.liveRuns = [{ ...first, execution }];
+    const write = vi.spyOn(await import("../lib/clipboard"), "copyTextToClipboard").mockResolvedValue(undefined);
+    onTestFinished(() => write.mockRestore());
+    await renderChat(testState.issue, { agent });
+    const copy = () => container.querySelectorAll<HTMLButtonElement>('button[aria-label="Copy pickup prompt"]');
+    await vi.waitFor(() => expect(copy()).toHaveLength(2));
+    await act(async () => copy()[0]!.click());
+    testState.liveRuns = [testState.activeRun];
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]')!.click());
+    await flush();
+    expect(testState.cancelledRunIds).toEqual([second.id]);
+    expect(write).toHaveBeenCalledWith(expect.stringContaining(`Only work on run ${second.id}`));
+  });
+
+  it("keeps the front Duet turn ahead of an unranked task-access warning", async () => {
+    const { agent, first, second } = duetQueue();
+    testState.issue = CHAT_ISSUE;
+    testState.liveRuns = [{
+      ...second,
+      execution: { phase: "queued", cause: "duet_task_access", nextAction: "Check Duet task access." },
+    }, first];
+    await renderChat(testState.issue, { agent });
+    await vi.waitFor(() => expect(container.textContent).toContain("Check Duet task access."));
+    const text = container.textContent ?? "";
+    expect(text).toContain("Collect Duet turn 1.");
+    expect(text.match(/Copy pickup prompt/g)).toHaveLength(1);
+    const stop = container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]');
+    expect(stop).not.toBeNull();
+    await act(async () => stop!.click());
+    await flush();
+    expect(testState.cancelledRunIds).toEqual([first.id]);
+    expect(text.indexOf("Collect Duet turn 1.")).toBeLessThan(text.indexOf("Check Duet task access."));
+    expect(container.textContent).toContain("Check Duet task access.");
+  });
+
+  it.each([false, true])("drops a cancelled Duet pickup when active-run lags behind saved history (stale live list %s)", async (staleLiveList) => {
+    const { agent, first, second } = duetQueue();
+    testState.issue = CHAT_ISSUE;
+    testState.activeRun = first;
+    testState.liveRuns = staleLiveList ? [second, first] : [second];
+    testState.runs = [{ ...first, ...nativeStop(first.id, "acknowledged"), runId: first.id, finishedAt: "2026-12-04T15:00:03Z", execution: null }];
+    await renderChat(testState.issue, { agent });
+    await vi.waitFor(() => expect(container.textContent).toContain("Collect Duet turn 2."));
+    await vi.waitFor(() => expect(container.textContent).not.toContain("Collect Duet turn 1."));
+    expect(container.textContent?.match(/Copy pickup prompt/g)).toHaveLength(1);
+  });
+
+  it("keeps a cancelled Duet pickup hidden when expanded task history misses the recent cancellation", async () => {
+    const { first, second } = duetQueue();
+    testState.activeRun = first;
+    testState.liveRuns = [second, first];
+    const cancelled = { ...first, ...nativeStop(first.id, "acknowledged"), runId: first.id, finishedAt: "2026-12-04T15:00:03Z", execution: null };
+    for (const ref of [BASE_ISSUE.id, BASE_ISSUE.identifier!]) {
+      client.setQueryData(["issues", "history-expanded", ref], true);
+      client.setQueryData(recentIssueRunWindowQueryKey(ref), { runs: [], omittedRecentRuns: [cancelled], hasEarlierRuns: true });
+      client.setQueryData(queryKeys.issues.runs(ref), []);
+    }
+    await act(async () => {
+      root.render(
+        <Harness initialEntry={`/PAP/issues/${BASE_ISSUE.identifier}`}>
+          <Routes><Route path="/:companyPrefix/issues/:issueId" element={<TaskDetailSurface />} /></Routes>
+        </Harness>,
+      );
+    });
+    await flush();
+    await vi.waitFor(() => expect(container.textContent).toContain("Collect Duet turn 2."));
+    expect(container.textContent).not.toContain("Collect Duet turn 1.");
+    expect(container.textContent?.match(/Copy pickup prompt/g)).toHaveLength(1);
   });
 
   it("opens the drawer for a saved chat and closes it again", async () => {
@@ -599,5 +854,198 @@ describe("AgentChat desktop side panel toggle", () => {
     expect(testState.cancelledRunIds).toEqual(["run-draft-booting-1"]);
     expect(requestedUrls.some((url) => url.includes(`/api/issues/${CHAT_ISSUE.id}/live-runs`))).toBe(true);
     expect(requestedUrls.some((url) => url.includes("/api/issues/chat:"))).toBe(false);
+  });
+
+  it("remembers right panel open/closed state per chat and per user across navigation and reload in coordinator mode", async () => {
+    const MAYER: Agent = { ...AGENT, id: "agent-mayer", name: "Mayer", urlKey: "mayer" };
+    const CODIE: Agent = { ...AGENT, id: "agent-codie", name: "Codie", urlKey: "codie" };
+    const MAYER_CHAT: Issue = { ...CHAT_ISSUE, id: "44444444-4444-4444-8444-444444444444", identifier: "PAP-9010", conversationAgentId: MAYER.id };
+    const CODIE_CHAT: Issue = { ...CHAT_ISSUE, id: "55555555-5555-4555-8555-555555555555", identifier: "PAP-9011", conversationAgentId: CODIE.id };
+
+    testState.coordinator = true;
+    testState.userId = "user-1";
+    testState.agent = MAYER;
+    testState.issue = MAYER_CHAT;
+
+    // Starts closed on Mayer's chat in Coordinator mode, then user opens it.
+    await renderChat(MAYER_CHAT, { agent: MAYER, userId: "user-1" });
+    expect(container.querySelector("aside")?.getAttribute("aria-hidden")).toBe("true");
+    await clickToggle();
+    expect(container.querySelector("aside")?.getAttribute("aria-hidden")).not.toBe("true");
+
+    // Switching to Codie's chat keeps Codie closed (does not inherit Mayer's open state).
+    testState.agent = CODIE;
+    testState.issue = CODIE_CHAT;
+    await renderChat(CODIE_CHAT, { agent: CODIE, userId: "user-1" });
+    expect(container.querySelector("aside")?.getAttribute("aria-hidden")).toBe("true");
+
+    // Returning to Mayer's chat (including after a full reload) restores Mayer open.
+    testState.agent = MAYER;
+    testState.issue = MAYER_CHAT;
+    await renderChat(MAYER_CHAT, { agent: MAYER, userId: "user-1", reload: true });
+    expect(container.querySelector("aside")?.getAttribute("aria-hidden")).not.toBe("true");
+
+    // Different user on Mayer's chat does not inherit user-1's open panel.
+    testState.userId = "user-2";
+    await renderChat(MAYER_CHAT, { agent: MAYER, userId: "user-2", reload: true });
+    expect(container.querySelector("aside")?.getAttribute("aria-hidden")).toBe("true");
+
+    // Back to user-1 on Mayer's chat: still open, then explicitly closing persists closed.
+    testState.userId = "user-1";
+    await renderChat(MAYER_CHAT, { agent: MAYER, userId: "user-1", reload: true });
+    expect(container.querySelector("aside")?.getAttribute("aria-hidden")).not.toBe("true");
+    await clickToggle();
+    expect(container.querySelector("aside")?.getAttribute("aria-hidden")).toBe("true");
+
+    await renderChat(MAYER_CHAT, { agent: MAYER, userId: "user-1", reload: true });
+    expect(container.querySelector("aside")?.getAttribute("aria-hidden")).toBe("true");
+  });
+
+  it("remembers per-chat open/closed state in classic mode without overwriting the global panel preference", async () => {
+    const MAYER: Agent = { ...AGENT, id: "agent-mayer", name: "Mayer", urlKey: "mayer" };
+    const CODIE: Agent = { ...AGENT, id: "agent-codie", name: "Codie", urlKey: "codie" };
+    const MAYER_CHAT: Issue = { ...CHAT_ISSUE, id: "44444444-4444-4444-8444-444444444444", identifier: "PAP-9010", conversationAgentId: MAYER.id };
+    const CODIE_CHAT: Issue = { ...CHAT_ISSUE, id: "55555555-5555-4555-8555-555555555555", identifier: "PAP-9011", conversationAgentId: CODIE.id };
+
+    localStorage.setItem("paperclip:panel-visible", "false");
+    testState.coordinator = false;
+    testState.userId = "user-1";
+    testState.agent = MAYER;
+    testState.issue = MAYER_CHAT;
+
+    await renderChat(MAYER_CHAT, { agent: MAYER, userId: "user-1" });
+    expect(container.querySelector("aside")?.getAttribute("aria-hidden")).toBe("true");
+    await clickToggle();
+    expect(container.querySelector("aside")?.getAttribute("aria-hidden")).not.toBe("true");
+    expect(localStorage.getItem("paperclip:panel-visible")).toBe("false");
+
+    // Codie still follows the global default (closed).
+    testState.agent = CODIE;
+    testState.issue = CODIE_CHAT;
+    await renderChat(CODIE_CHAT, { agent: CODIE, userId: "user-1", reload: true });
+    expect(container.querySelector("aside")?.getAttribute("aria-hidden")).toBe("true");
+
+    // Mayer reloads open.
+    testState.agent = MAYER;
+    testState.issue = MAYER_CHAT;
+    await renderChat(MAYER_CHAT, { agent: MAYER, userId: "user-1", reload: true });
+    expect(container.querySelector("aside")?.getAttribute("aria-hidden")).not.toBe("true");
+  });
+
+  it("does not force-open the mobile sheet when returning on a mobile viewport to a chat remembered open on desktop", async () => {
+    const MAYER: Agent = { ...AGENT, id: "agent-mayer", name: "Mayer", urlKey: "mayer" };
+    const MAYER_CHAT: Issue = { ...CHAT_ISSUE, id: "44444444-4444-4444-8444-444444444444", identifier: "PAP-9010", conversationAgentId: MAYER.id };
+
+    testState.coordinator = true;
+    testState.userId = "user-1";
+    testState.agent = MAYER;
+    testState.issue = MAYER_CHAT;
+    testState.isMobile = false;
+
+    await renderChat(MAYER_CHAT, { agent: MAYER, userId: "user-1" });
+    await clickToggle();
+    expect(container.querySelector("aside")?.getAttribute("aria-hidden")).not.toBe("true");
+
+    // Return on mobile: desktop panel stays hidden and mobile sheet does not auto-open.
+    testState.isMobile = true;
+    await renderChat(MAYER_CHAT, { agent: MAYER, userId: "user-1", reload: true });
+    expect(container.querySelector("aside")?.getAttribute("aria-hidden")).toBe("true");
+    expect(container.querySelector('button[aria-label="Show properties"]')).not.toBeNull();
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it("does not overwrite remembered desktop closed state when opening a task reference on mobile", async () => {
+    const MAYER: Agent = { ...AGENT, id: "agent-mayer", name: "Mayer", urlKey: "mayer" };
+    const MAYER_CHAT: Issue = { ...CHAT_ISSUE, id: "44444444-4444-4444-8444-444444444444", identifier: "PAP-9010", conversationAgentId: MAYER.id };
+
+    testState.coordinator = true;
+    testState.userId = "user-1";
+    testState.agent = MAYER;
+    testState.issue = MAYER_CHAT;
+    testState.comments = [{
+      id: "comment-task-ref-1",
+      companyId: COMPANY_ID,
+      issueId: MAYER_CHAT.id,
+      authorType: "agent",
+      authorAgentId: MAYER.id,
+      authorUserId: null,
+      body: "Check [PAP-1234](/PAP/issues/PAP-1234) for details.",
+      clientRequestId: null,
+      presentation: null,
+      metadata: null,
+      createdAt: "2026-12-04T15:00:00Z",
+      updatedAt: "2026-12-04T15:00:00Z",
+    }];
+
+    // Explicitly save Mayer's chat right panel as closed on desktop.
+    testState.isMobile = false;
+    await renderChat(MAYER_CHAT, { agent: MAYER, userId: "user-1" });
+    await clickToggle();
+    expect(container.querySelector("aside")?.getAttribute("aria-hidden")).not.toBe("true");
+    await clickToggle();
+    expect(container.querySelector("aside")?.getAttribute("aria-hidden")).toBe("true");
+
+    // On mobile, open a task reference in the sheet and then close the sheet.
+    testState.isMobile = true;
+    await renderChat(MAYER_CHAT, { agent: MAYER, userId: "user-1", reload: true });
+    const taskLink = container.querySelector<HTMLAnchorElement>('a[href="/PAP/issues/PAP-1234"]');
+    expect(taskLink).not.toBeNull();
+    await act(async () => {
+      taskLink!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+    });
+    await flush();
+    expect(document.querySelector('[role="dialog"]')).not.toBeNull();
+    await clickToggle();
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+
+    // Returning to desktop must keep Mayer's chat panel closed.
+    testState.isMobile = false;
+    await renderChat(MAYER_CHAT, { agent: MAYER, userId: "user-1", reload: true });
+    expect(container.querySelector("aside")?.getAttribute("aria-hidden")).toBe("true");
+  });
+
+  it("forwards conversation.pageContext in POST /api/issues/:id/comments when sending from a project chat", async () => {
+    testState.issue = CHAT_ISSUE;
+    const commentPayloads: Array<Record<string, unknown>> = [];
+    const wrappedFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (init?.method === "POST" && url.includes(`/api/issues/${CHAT_ISSUE.id}/comments`) && typeof init.body === "string") {
+        commentPayloads.push(JSON.parse(init.body) as Record<string, unknown>);
+      }
+      return wrappedFetch(input, init);
+    }) as typeof fetch;
+
+    const projectContext: MinichatPageContextPayload = {
+      kind: "project",
+      kindLabel: "Project",
+      entityTitle: "Paperclip Core",
+      entityId: "project-core-1",
+      pageUrl: "/projects/paperclip-core",
+      params: [
+        { label: "Project", value: "Paperclip Core" },
+        { label: "Project ID", value: "project-core-1", mono: true },
+      ],
+    };
+
+    await renderChat(CHAT_ISSUE, { projectId: "project-core-1", pageContext: projectContext });
+    const editor = container.querySelector<HTMLTextAreaElement>('[data-testid="mock-markdown-editor"]')!;
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+    await act(async () => {
+      setter.call(editor, "Audit this project's open tasks");
+      editor.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-send"]')!.click();
+    });
+    await flush();
+
+    expect(commentPayloads).toHaveLength(1);
+    expect(commentPayloads[0]).toEqual(
+      expect.objectContaining({
+        body: "Audit this project's open tasks",
+        pageContext: projectContext,
+      }),
+    );
   });
 });

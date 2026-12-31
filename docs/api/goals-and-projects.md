@@ -67,13 +67,15 @@ Projects group related issues toward a deliverable. They can be linked to goals 
 GET /api/companies/{companyId}/projects
 ```
 
+Private projects are visible only to explicit project access members (users, agents, or teams) and members of the project's owning team. Instance-admin status does not grant silent access to private projects (`local_implicit` single-user mode retains direct local access). The list endpoint omits unreadable private projects.
+
 ### Get Project
 
 ```
 GET /api/projects/{projectId}
 ```
 
-Returns project details including workspaces. Agents with `low_trust_review` or `denied` trust resolution can read in-boundary projects with goal metadata redacted (`goalId: null`, `goalIds: []`, `goals: []`), and cannot create, update, or delete projects (`403 Forbidden`).
+Returns project details including workspaces. Unreadable private projects return `404 Not Found` (including for non-member company owners and administrators). Agents with `low_trust_review` or `denied` trust resolution can read in-boundary projects with goal metadata redacted (`goalId: null`, `goalIds: []`, `goals: []`), and cannot create, update, or delete projects (`403 Forbidden`).
 
 ### Create Project
 
@@ -172,6 +174,30 @@ with `request_human_input`, `interactionKind: "project_git_authorization"`, and
 `payload: {"projectId": "{projectId}"}`. Task-time GitHub identity remains separate
 from background project consent.
 
+### Project Access Members
+
+```text
+GET    /api/projects/{projectId}/access-members
+POST   /api/projects/{projectId}/access-members
+DELETE /api/projects/{projectId}/access-members/{memberId}
+```
+
+Manages explicit membership for private projects (`visibility: "private"`).
+
+`POST /api/projects/{projectId}/access-members` accepts:
+
+```json
+{
+  "subjectType": "user | agent | team",
+  "subjectId": "{principalId}"
+}
+```
+
+Authorization:
+- Board callers who can manage project privacy (privacy owner, team lead, or company `owner`/`admin`) can add or remove `user`, `agent`, and `team` access members.
+- Standard-trust manager agents that already belong to the private project can add a direct-report subordinate (`subjectType: "agent"`, where `target.reportsTo === caller.agentId`), provided the calling agent's responsible user(s) also have read access to the project. Non-standard trust agents, peer agents, and `user`/`team` additions by agents are rejected with `403`.
+- `POST /api/agents/{agentId}/project-access` remains board-only because it expands low-trust agent containment boundaries rather than private-project membership.
+
 ### Update Project
 
 ```
@@ -216,6 +242,29 @@ GET /api/projects/{projectId}/workspaces
 PATCH /api/projects/{projectId}/workspaces/{workspaceId}
 DELETE /api/projects/{projectId}/workspaces/{workspaceId}
 ```
+
+### List Execution Workspaces
+
+```text
+GET /api/companies/{companyId}/execution-workspaces
+GET /api/companies/{companyId}/execution-workspaces?projectId={projectId}&summary=true&excludeArchived=true&includeRuntimeServices=true
+```
+
+Lists readable execution workspaces in the company, ordered by `lastUsedAt` descending (`id` ascending when cursor-paginated).
+
+Query parameters:
+
+- `projectId` — filter to a single project UUID.
+- `projectWorkspaceId` — filter to execution workspaces linked to a specific project workspace UUID.
+- `issueId` — filter by `sourceIssueId`.
+- `status` — comma-separated status filter (`active`, `idle`, `in_review`, `archived`, `cleanup_failed`).
+- `excludeArchived` — boolean (`true` / `false`, default `false`). Excludes `archived` execution workspaces in SQL before JSONB projection.
+- `summary` — boolean (`true` / `false`, default `false`). Returns lightweight `ExecutionWorkspaceSummary` objects (`id`, `name`, `mode`, `status`, `cwd`, `branchName`, `projectWorkspaceId`, `lastUsedAt`) instead of full `ExecutionWorkspace` records and omits `metadata`.
+- `includeRuntimeServices` — boolean (`true` / `false`, default `false`; applies when `summary=true`). Enriches each summary row with `baseRef` (`string | null`), `updatedAt` (`string`), `hasRuntimeConfig` (`boolean`), and effective `runtimeServices` (`WorkspaceRuntimeService[]`) while continuing to omit `metadata`.
+- `reuseEligible` — boolean (`true` / `false`, default `false`). Filters to open, non-archived isolated/branch/sandbox workspaces eligible for reuse.
+- `selectableForTask` — boolean (`true` / `false`, default `false`). Filters to workspaces selectable for a new task.
+- `ids` — comma-separated list of up to `100` canonical workspace UUIDs (requires `summary=true`).
+- `limit` and `cursor` — optional cursor pagination (`limit` `1`–`200`, `cursor` workspace UUID; requires `summary=true`).
 
 ## Project Context
 

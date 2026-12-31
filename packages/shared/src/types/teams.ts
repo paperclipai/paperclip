@@ -41,7 +41,6 @@ export interface Team {
   lowTrustAgentCount?: number;
   currentActorRole?: TeamMemberRole | null;
   subjectRole?: TeamMemberRole | null;
-  breakGlass?: boolean;
 }
 
 export interface TeamMember {

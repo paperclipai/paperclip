@@ -12,7 +12,7 @@ import { projectService } from "../projects.js";
 import { authorizationService } from "../authorization.js";
 import { readRemoteWorkspaceAuthority, type RemoteWorkspaceSource } from "../remote-workspaces.js";
 import { isMultiProjectWorkspaceSyncEnabled, isMultiProjectWorkspaceSyncRemoteEnabled,
-  resolveRunReferencedProjects, WorkspaceValidationFailure, type ResolvedWorkspaceForRun } from "./workspaces.js";
+  namesLocatableFolder, resolveRunReferencedProjects, WorkspaceValidationFailure, type ResolvedWorkspaceForRun } from "./workspaces.js";
 import type { HeartbeatWorkspacePreparationInput } from "./workspace-preparation.js";
 
 function remoteRepositorySource(repoUrl: string): boolean {
@@ -29,8 +29,14 @@ function remoteRepositorySource(repoUrl: string): boolean {
   throw new WorkspaceValidationFailure("The repository source is invalid.", { reason: "remote_workspace_source_invalid" });
 }
 
+async function usesLocalFolder(cwd: string | null): Promise<boolean> {
+  const folder = cwd?.trim();
+  return !!folder && folder !== "/__paperclip_repo_only__" && await namesLocatableFolder(folder);
+}
+
 type RemoteWorkspaceSourceResolution = { authority: "remote"; source: RemoteWorkspaceSource;
   projectId: string | null; projectWorkspaceId: string | null; warnings?: string[];
+  unusedSavedFolder?: ResolvedWorkspaceForRun["unusedSavedFolder"];
   referencedProjectFailures?: ResolvedWorkspaceForRun["referencedProjectFailures"] } | { authority: "host" };
 
 /** Resolve an authorized source without materializing any controller directory. */
@@ -100,20 +106,28 @@ export async function resolveRemoteWorkspaceSource(db: Db, input: {
       })
       : { additional: [], warnings: [], failures: [] };
     const sourceLess = referenced.additional.filter(({ project }) => Array.isArray(project.workspaces) && project.workspaces.length === 0);
+    const unusable = [...sourceLess];
     if (referenced.additional.length > sourceLess.length) {
       if (!isMultiProjectWorkspaceSyncRemoteEnabled()) throw new WorkspaceValidationFailure(
         "Referenced remote workspace access is disabled.", { reason: "remote_referenced_workspace_disabled" });
-      for (const { projectId, project } of referenced.additional) {
+      for (const reference of referenced.additional) {
+        const { projectId, project } = reference;
         if (!project.workspaces.length) continue;
         await assertSelectedWorkspaceTrust(db, { companyId: input.companyId, actor, issueId: input.issueId,
           sourceProjectId: projectId });
+        let missingFolder = false;
+        const attached = extra.length;
         for (const repository of project.workspaces) {
           if (extra.some(saved => saved.id === repository.id)) continue;
-          if (repository.sourceType === "remote_managed" || (repository.cwd && repository.cwd !== "/__paperclip_repo_only__")
+          if (repository.sourceType === "remote_managed" || await usesLocalFolder(repository.cwd)
             || (repository.repoUrl && !remoteRepositorySource(repository.repoUrl))) {
             throw new WorkspaceValidationFailure(
               `Import the local folder for project "${project.name}" before attaching it to a remote task.`,
               { reason: "remote_workspace_local_source_requires_import", projectId, projectWorkspaceId: repository.id });
+          }
+          if (!repository.repoUrl && repository.cwd && repository.cwd !== "/__paperclip_repo_only__") {
+            missingFolder = true;
+            continue;
           }
           if (!repository.repoUrl) throw new WorkspaceValidationFailure(
             `Project "${project.name}" has a configured folder without a repository URL.`,
@@ -124,13 +138,14 @@ export async function resolveRemoteWorkspaceSource(db: Db, input: {
               id: repository.id, repoUrl: repository.repoUrl, repoRef: ref,
             })}`, repoUrl: repository.repoUrl, ref });
         }
+        if (missingFolder && extra.length === attached) unusable.push(reference);
       }
     }
     return { authority: "remote", source: { ...base, ...(extra.length ? { repositories: extra } : { repositories: undefined }) },
       projectId: anchorProjectId, projectWorkspaceId: sourceId,
-      warnings: [...referenced.warnings, ...sourceLess.map(({ projectId }) =>
+      warnings: [...referenced.warnings, ...unusable.map(({ projectId }) =>
         `Referenced project ${projectId} has no configured workspace source; no project folder was attached.`)],
-      referencedProjectFailures: [...referenced.failures, ...sourceLess.map(({ projectId }) =>
+      referencedProjectFailures: [...referenced.failures, ...unusable.map(({ projectId }) =>
         ({ projectId, reason: "resolution" as const }))] };
   };
   const existing = readRemoteWorkspaceAuthority(input.existingWorkspace?.metadata);
@@ -181,19 +196,23 @@ export async function resolveRemoteWorkspaceSource(db: Db, input: {
     ...(selected.source ? { projectWorkspaceId: source.id } : {}),
   });
   if (source.sourceType === "remote_managed") return hostSource();
-  if (source.cwd && source.cwd !== "/__paperclip_repo_only__") return hostSource();
-  if (!source.repoUrl) throw new WorkspaceValidationFailure(
+  if (await usesLocalFolder(source.cwd)) return hostSource();
+  const missingFolder = source.cwd?.trim() && source.cwd !== "/__paperclip_repo_only__" ? source.cwd : null;
+  const withUnusedFolder = (resolved: RemoteWorkspaceSourceResolution): RemoteWorkspaceSourceResolution =>
+    resolved.authority === "remote" && missingFolder
+      ? { ...resolved, unusedSavedFolder: { savedOn: "project", folder: missingFolder } } : resolved;
+  if (!source.repoUrl && !missingFolder) throw new WorkspaceValidationFailure(
     "The selected workspace has no repository URL.", { reason: "remote_workspace_source_unavailable" });
-  if (!remoteRepositorySource(source.repoUrl)) return hostSource();
+  if (source.repoUrl && !remoteRepositorySource(source.repoUrl)) return hostSource();
   const sameProject = await db.select().from(projectWorkspaces).where(and(
     eq(projectWorkspaces.companyId, input.companyId), eq(projectWorkspaces.projectId, source.projectId),
   )).orderBy(asc(projectWorkspaces.createdAt), asc(projectWorkspaces.id));
   const repositories: NonNullable<RemoteWorkspaceSource["repositories"]> = [];
-  const identities = new Set([projectRepositoryIdentity(source.repoUrl)]);
+  const identities = new Set(source.repoUrl ? [projectRepositoryIdentity(source.repoUrl)] : []);
   for (const repository of sameProject) {
     if (!repository.repoUrl || identities.has(projectRepositoryIdentity(repository.repoUrl))) continue;
     if (repository.sourceType === "remote_managed") return hostSource();
-    if (repository.cwd && repository.cwd !== "/__paperclip_repo_only__") return hostSource();
+    if (await usesLocalFolder(repository.cwd)) return hostSource();
     if (!remoteRepositorySource(repository.repoUrl)) return hostSource();
     identities.add(projectRepositoryIdentity(repository.repoUrl));
     const ref = repository.repoRef ?? repository.defaultRef ?? null;
@@ -202,10 +221,12 @@ export async function resolveRemoteWorkspaceSource(db: Db, input: {
     })}`, repoUrl: repository.repoUrl, ref, projectId: source.projectId,
       projectWorkspaceId: repository.id });
   }
-  return withReferences({ kind: "git", repoUrl: source.repoUrl,
+  if (!source.repoUrl) return withUnusedFolder(await withReferences({ kind: "empty",
+    ...(repositories.length ? { repositories } : {}) }, source.projectId, source.id));
+  return withUnusedFolder(await withReferences({ kind: "git", repoUrl: source.repoUrl,
     ref: input.ref ?? source.repoRef ?? source.defaultRef ?? null,
     ...(input.branchName ? { branchName: input.branchName } : {}),
     ...(input.branchMode ? { branchMode: input.branchMode } : {}),
     ...(repositories.length ? { repositories } : {}),
-  }, source.projectId, source.id);
+  }, source.projectId, source.id));
 }

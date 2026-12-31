@@ -58,8 +58,8 @@ import { resolveOwnerInstanceAdmin } from "../services/cloud-tenant-authority.js
 import { ensureHumanRoleDefaultGrants } from "../services/principal-access-compatibility.js";
 import { grantsForHumanRole, normalizeHumanRole } from "../services/company-member-roles.js";
 import {
+  dropLocalMembershipAndGrantReadCache,
   invalidateInstanceAdminReadCache,
-  invalidateMembershipReadCache,
   invalidatePermissionGrantReadCache,
   readCachedActiveUserCompanyMemberships,
   readCachedCloudTenantMembershipsWithStaleAdmin,
@@ -322,6 +322,8 @@ interface ActorMiddlewareOptions {
 
 const publicRoutineWebhookPath = /^\/api\/routine-triggers\/public\/[a-f0-9]{24}\/fire\/?$/i;
 
+const publicChatWebhookPath = /^\/api\/chat-webhooks\/[A-Za-z0-9_-]{43}\/(?:slack|github|telegram|microsoft-teams)\/?$/;
+
 const publicMcpGatewayProtocolPath = /^\/mcp\/gateways\/gw_[a-f0-9]{32}\/?$/i;
 
 export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHandler {
@@ -368,9 +370,13 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
           }
         : { type: "none", source: "none" };
 
-    // Routine ingress authenticates its own bearer/signature. Never interpret
-    // webhook credentials as agent keys or attach an ambient browser session.
-    if (req.method === "POST" && publicRoutineWebhookPath.test(req.path)) {
+    // Routine and chat webhook ingress authenticate their own provider bearer/signature.
+    // Never interpret webhook credentials (such as Microsoft Bot Framework JWTs) as
+    // Paperclip agent keys or attach an ambient browser session.
+    if (
+      req.method === "POST" &&
+      (publicRoutineWebhookPath.test(req.path) || publicChatWebhookPath.test(req.path))
+    ) {
       req.actor = { type: "none", source: "none" };
       next();
       return;
@@ -906,7 +912,7 @@ async function resolveCloudTenantActorOnce(
           .then((rows) => rows[0] ?? { companyId, membershipRole, status: "active" });
       }));
     });
-    invalidateMembershipReadCache(db, userScope);
+    dropLocalMembershipAndGrantReadCache(db, userScope);
 
     await measureCloudBootstrapPhase("owner.permission_grants", () =>
       withScopedMembershipCacheInvalidation(db, userScope, () => ensureHumanRoleDefaultGrants(db, {
@@ -915,7 +921,7 @@ async function resolveCloudTenantActorOnce(
         membershipRole: effectiveMembership.membershipRole ?? membershipRole,
         grantedByUserId: null,
       })));
-    invalidatePermissionGrantReadCache(db, userScope);
+    dropLocalMembershipAndGrantReadCache(db, userScope);
   });
   // Handled at once: the decision below attaches its handler only after the
   // membership read returns.
@@ -991,6 +997,10 @@ async function resolveCloudTenantActorOnce(
   if (ownerRead.status === "rejected") throw ownerRead.reason;
   const additionalMemberships = membershipsRead.value;
   const isInstanceAdmin = ownerRead.value;
+  const supportSession = req.header("x-paperclip-cloud-support-session")?.trim() === "1";
+  // Like the role, these grants belong to this authenticated request only.
+  // Never persist them in the membership sync or its debounce cache.
+  const grants = supportSession ? undefined : req.header("x-paperclip-cloud-experimental-grants");
 
   return {
     type: "board",
@@ -1012,7 +1022,8 @@ async function resolveCloudTenantActorOnce(
     // Paperclip staff entering through Cloud's audited admin stack login.
     // Trusted only on this path: the marker rides with the verified tenant
     // token, and Cloud drops browser-supplied `x-paperclip-cloud-*` headers.
-    ...(req.header("x-paperclip-cloud-support-session")?.trim() === "1" ? { supportSession: true } : {}),
+    ...(supportSession ? { supportSession: true } : {}),
+    ...(grants ? { experimentalFeatureGrants: grants.split(",").map(key => key.trim()) } : {}),
   };
 }
 

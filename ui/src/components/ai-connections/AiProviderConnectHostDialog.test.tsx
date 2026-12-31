@@ -51,12 +51,12 @@ vi.mock("@/api/issues", () => ({
   },
 }));
 
-vi.mock("@/hooks/useCloudInstance", () => ({
-  useCloudInstance: () => mockIsCloud,
+vi.mock("@/hooks/useDeploymentHealth", () => ({
+  useDeploymentHealth: () => (mockIsCloud ? { status: "ok", features: { managedRuntime: true } } : null),
 }));
 
-vi.mock("@/hooks/useCloudHarnessPolicy", () => ({
-  useCloudHarnessPolicy: () => ({
+vi.mock("@/hooks/useHarnessPolicy", () => ({
+  useHarnessPolicy: () => ({
     isCloudHarnessAllowed: mockIsCloudHarnessAllowed,
     isCloudRunnerProviderAllowed: mockIsCloudRunnerProviderAllowed,
   }),

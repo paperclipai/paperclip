@@ -12,6 +12,7 @@ import { readFromIssueChatBootstrap } from "@/lib/issue-chat-bootstrap";
 import { ISSUE_DETAIL_STALE_TIME_MS } from "@/lib/issueDetailCache";
 import { isRestoredSavedRead } from "@/lib/persisted-query-cache";
 import { queryKeys } from "@/lib/queryKeys";
+import { subscribeToQueryState } from "@/lib/query-cache-events";
 
 const PLAN_DOCUMENT_STALE_TIME_MS = 30_000;
 const MAX_CACHED_ISSUE_ALIASES = 512;
@@ -324,7 +325,7 @@ export function useIssuePlanDocument(issueId: string | null | undefined) {
   const subscribe = useCallback(
     (onStoreChange: () => void) => {
       if (!shouldDeferWhileMetadataFetching) return () => {};
-      return queryClient.getQueryCache().subscribe(onStoreChange);
+      return subscribeToQueryState(queryClient, onStoreChange);
     },
     [queryClient, shouldDeferWhileMetadataFetching],
   );

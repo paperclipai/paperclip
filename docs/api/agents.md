@@ -118,13 +118,71 @@ POST /api/companies/{companyId}/agents
 PATCH /api/agents/{agentId}
 {
   "adapterConfig": { ... },
-  "budgetMonthlyCents": 10000
+  "budgetMonthlyCents": 10000,
+  "visibility": "private",
+  "accessMembers": [
+    { "subjectType": "team", "subjectId": "{teamId}" },
+    { "subjectType": "user", "subjectId": "{userId}" }
+  ]
 }
 ```
+
+`POST /api/companies/{companyId}/agents`, `POST /api/companies/{companyId}/agent-hires`, and `PATCH /api/agents/{agentId}` accept optional `visibility` (`"open"` | `"private"`) and `accessMembers` (`Array<{ subjectType: "user" | "agent" | "team", subjectId: string }>`).
 
 Requests that modify profile fields (`name`, `role`, `title`, `capabilities`) always enforce profile-change consent, even when combined with other fields in the same request.
 
 Provider-API placement agents (`adapterType: "paperclip_runner"` with `adapterConfig.provider` set to `"azure_foundry"` or `"cursor_cloud"`) always persist `defaultEnvironmentId: null` on create and `PATCH /api/agents/{agentId}`, clearing any requested or previously stored `defaultEnvironmentId`.
+
+## Private Agent Access Members
+
+Private agents (`visibility: "private"`) are visible only to their privacy owner, explicit access members, members of `ownerTeamId`, and members of granted teams. When an agent is created or updated as `"private"`, Paperclip automatically retains the following members so callers cannot lock themselves out:
+
+- The target agent itself (`subjectType: "agent"`)
+- The agent's `privacyOwnerUserId` (`subjectType: "user"`)
+- The calling board user or calling agent (`subjectType: "user"` or `"agent"`)
+- Every responsible/authorizing user for a calling agent (`subjectType: "user"`)
+
+### List Access Members
+
+```
+GET /api/agents/{agentId}/access-members
+```
+
+Returns the enriched access member list for a readable agent.
+
+### Add Access Member
+
+```
+POST /api/agents/{agentId}/access-members
+{
+  "subjectType": "user" | "agent" | "team",
+  "subjectId": "{id}"
+}
+```
+
+Adds a company user, agent, or active team to the agent's access list. Requires the agent's privacy owner, an authorized manager agent, a team lead of `ownerTeamId`, or a company/instance administrator.
+
+### Replace Visibility and Access Members Atomically
+
+```
+PUT /api/agents/{agentId}/access-members
+{
+  "visibility": "private",
+  "accessMembers": [
+    { "subjectType": "team", "subjectId": "{teamId}" }
+  ]
+}
+```
+
+Atomically updates `visibility` (when provided) and replaces `accessMembers` in one transaction while preserving the automatically retained self-lockout members when `visibility` is `"private"`.
+
+### Remove Access Member
+
+```
+DELETE /api/agents/{agentId}/access-members/{memberId}
+```
+
+Removes an access member. Returns `422` when attempting to remove the privacy owner, or when `visibility` is `"private"` and attempting to remove the target agent itself, the calling user or agent, or any responsible user of the calling agent.
 
 ## Update Agent Permissions
 
@@ -358,6 +416,19 @@ Manually triggers a wakeup or heartbeat for the agent.
 - Both endpoints return `202` with the created run when a run is admitted, or `202` with a skipped response when the wake is skipped.
 - `paperclip_runner` agents require task scope (`issueId`, `taskId`, or `taskKey`). A taskless wake (including a payload containing only `commentId` or an empty body) does not create a run; it records a skipped wakeup receipt with reason `heartbeat.task_required`.
 - When a taskless wake is skipped for that reason, `POST /api/agents/{agentId}/wakeup` returns `202` with `{ status: "skipped", reason: "task_required", message, issueId: null, executionRunId: null, executionAgentId: null, executionAgentName: null }`. The legacy `POST /api/agents/{agentId}/heartbeat/invoke` endpoint returns `202` with `{ status: "skipped" }`.
+
+## Offer a queued task to Muse
+
+```
+GET /api/companies/{companyId}/agents/{agentId}/muse-binding/pickup?issueId={issueId}&runId={runId}
+POST /api/companies/{companyId}/agents/{agentId}/muse-binding/pickup
+```
+
+Requires a signed-in board or tenant session for the company owner who connected Muse. Support sessions and API keys cannot use these routes. The owner needs configuration, wake and task access. This recovery option is limited to a verified v11 agent with overdue detector checks and one unclaimed assignment wake for the selected Todo.
+
+The GET returns `{ selection: null }` when the task is ineligible. Otherwise it returns `taskTitle`, `taskIdentifier` and a `selection` containing the task, run, binding, generation, revision and update timestamps. After explicit confirmation, POST the fields of that selection together with `confirm: true` in one object.
+
+A `submitted` receipt identifies the existing `runId`. Runner must still offer the task and Muse must accept separately. The same confirmed selection can retrieve the receipt while access remains valid. On a conflict or an interrupted response, check the original run before requesting another offer. This action cannot restore detector health or clear a Stop review.
 
 ## List Runs
 

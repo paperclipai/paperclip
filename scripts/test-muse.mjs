@@ -54,7 +54,7 @@ if (args[0] === "--recovery") {
   run(process.execPath, "cli/node_modules/tsx/dist/cli.mjs", "scripts/test-muse-postgres.ts", "--recovery");
   process.exit(0);
 }
-for (const version of ["v9", "v10"]) {
+for (const version of ["v9", "v10", "v11"]) {
   run("python3", "server/src/__tests__/fixtures/muse-client-contract.py", `server/src/services/scripts/${version}/client.py`);
 }
 run(process.execPath, "--test", "scripts/smoke/muse-qualification-report.test.mjs", "scripts/smoke/muse-qualification.test.mjs");

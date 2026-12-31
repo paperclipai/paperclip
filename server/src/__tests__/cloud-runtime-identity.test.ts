@@ -187,6 +187,10 @@ describeEmbeddedPostgres("Cloud runtime identity", () => {
       }));
 
     expect(response.status).toBe(200);
+    expect(response.body.runtimeIdentity).toEqual({
+      canonicalOrigin: CANONICAL_ORIGIN,
+      stackSlug: "gonzo",
+    });
     expect(response.body.cloud.runtimeIdentity).toEqual({
       canonicalOrigin: CANONICAL_ORIGIN,
       stackSlug: "gonzo",

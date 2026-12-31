@@ -206,25 +206,27 @@ export function publicMcpIngressRoutes(oauth: PublicMcpOAuth, execute: ReturnTyp
       if (!req.is("application/json")) { fail(-32600, "Use application/json."); return; }
       try {
         let result: Record<string, unknown>;
+        const eventMethod = method === "server/discover" || method.startsWith("events/");
+        const availableEvents = eventMethod && events && await events.availableTo(principal) ? events : undefined;
         switch (method) {
-          case "server/discover": result = { supportedVersions: ["2026-07-28"], capabilities: { tools: {}, ...(events ? { events: {} } : {}) } }; break;
+          case "server/discover": result = { supportedVersions: ["2026-07-28"], capabilities: { tools: {}, ...(availableEvents ? { events: {} } : {}) } }; break;
           case "tools/list": result = await listTools(); break;
           case "tools/call": result = await callTool(CallToolRequestSchema.parse(envelope.data)); break;
           case "events/list":
-            if (!events) { fail(-32601, "Events are unavailable."); return; }
+            if (!availableEvents) { fail(-32601, "Events are unavailable."); return; }
             if (params.cursor != null) { fail(-32602, "Invalid event catalog cursor."); return; }
-            result = { events: events.definitions }; break;
+            result = { events: availableEvents.definitions }; break;
           case "events/subscribe": {
-            if (!events) { fail(-32601, "Events are unavailable."); return; }
+            if (!availableEvents) { fail(-32601, "Events are unavailable."); return; }
             // The broker supplies its original access proof only for hosted subscriptions.
             // It is validated against the selected verified issuer before being retained encrypted.
             const rawAuthority=meta["ai.paperclip/cloudAuthority"],authority = cloudEventAuthoritySchema.safeParse(rawAuthority);
             if(rawAuthority!==undefined&&!authority.success)throw new McpEventError(-32602,"Invalid hosted subscription authority.");
-            result = await events.subscribe(principal!, params, authority.success ? authority.data : undefined); break;
+            result = await availableEvents.subscribe(principal!, params, authority.success ? authority.data : undefined); break;
           }
           case "events/unsubscribe":
-            if (!events) { fail(-32601, "Events are unavailable."); return; }
-            result = await events.unsubscribe(principal!, params); break;
+            if (!availableEvents) { fail(-32601, "Events are unavailable."); return; }
+            result = await availableEvents.unsubscribe(principal!, params); break;
           default: fail(-32601, "Method not found."); return;
         }
         res.json({ jsonrpc: "2.0", id: envelope.data.id, result: { ...result, resultType: "complete", _meta: { "io.modelcontextprotocol/serverInfo": { name: "paperclip", version: "0.1.0" } } } });
@@ -292,14 +294,14 @@ export function publicMcpManagementRoutes(oauth: PublicMcpOAuth, agentOAuth?: Pu
   });
   router.post(["/mcp/requests/:id/dot-pairing/preview", "/dot-mcp/requests/:id/dot-pairing/preview"], sameOrigin, authRateLimit(), async (req, res) => {
     const parsed = z.object({ pairingCode: z.string().regex(/^[A-Za-z0-9_-]{32}$/) }).strict().safeParse(req.body);
-    if (!parsed.success) throw new McpOAuthError("invalid_request", "Enter the one-use code from the Dot setup prompt.");
+    if (!parsed.success) throw new McpOAuthError("invalid_request", "Enter the one-use code from the agent setup page.");
     res.json(await (await requestOAuth(String(req.params.id), req.path.startsWith("/dot-mcp/"))).describeDotPairing(String(req.params.id), parsed.data.pairingCode));
   });
   router.post(["/mcp/requests/:id/dot-pairing", "/dot-mcp/requests/:id/dot-pairing"], sameOrigin, authRateLimit(), async (req, res) => {
     // The code itself approves the connection, so the service never sees who opened the page.
     if (isCloudSupportSession(req.actor)) throw new McpOAuthError("access_denied", SUPPORT_SESSION_CREDENTIALS_MESSAGE, 403);
     const parsed = z.object({ pairingCode: z.string().regex(/^[A-Za-z0-9_-]{32}$/) }).strict().safeParse(req.body);
-    if (!parsed.success) throw new McpOAuthError("invalid_request", "Enter the one-use code from the Dot setup prompt.");
+    if (!parsed.success) throw new McpOAuthError("invalid_request", "Enter the one-use code from the agent setup page.");
     res.json(await (await requestOAuth(String(req.params.id), req.path.startsWith("/dot-mcp/"))).consentDotPairing(String(req.params.id), parsed.data.pairingCode));
   });
   router.post("/mcp/requests/:id/consent", realUser, sameOrigin, async (req, res) => {

@@ -664,6 +664,7 @@ function ExecutionWorkspaceRoutinesList({
     mutationFn: ({ id, data }: { id: string; data?: RoutineRunDialogSubmitData }) => routinesApi.run(id, {
       ...(data?.variables && Object.keys(data.variables).length > 0 ? { variables: data.variables } : {}),
       ...(data?.assigneeAgentId !== undefined ? { assigneeAgentId: data.assigneeAgentId } : {}),
+      ...(data?.assigneeAdapterOverrides !== undefined ? { assigneeAdapterOverrides: data.assigneeAdapterOverrides } : {}),
       ...(data?.projectId !== undefined ? { projectId: data.projectId } : {}),
       ...(data?.executionWorkspaceId !== undefined ? { executionWorkspaceId: data.executionWorkspaceId } : {}),
       ...(data?.executionWorkspacePreference !== undefined
@@ -757,6 +758,7 @@ function ExecutionWorkspaceRoutinesList({
         projects={project ? [project] : []}
         defaultProjectId={workspace.projectId}
         defaultAssigneeAgentId={runDialogRoutine?.assigneeAgentId ?? null}
+        defaultAssigneeAdapterOverrides={runDialogRoutine?.assigneeAdapterOverrides ?? null}
         defaultExecutionWorkspace={workspace}
         variables={runDialogRoutine?.variables ?? []}
         isPending={runRoutine.isPending}

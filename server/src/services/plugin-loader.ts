@@ -354,6 +354,13 @@ export function isPluginActivationTimeoutError(plugin: { status: string; lastErr
   return plugin.status === "error" && plugin.lastError?.startsWith(PLUGIN_ACTIVATION_TIMEOUT_ERROR_PREFIX) === true;
 }
 
+export function isPluginActivationTimeoutRecovering(plugin: { status: string; lastError?: string | null }): boolean {
+  return (
+    (plugin.status === "ready" || plugin.status === "error") &&
+    plugin.lastError?.startsWith(PLUGIN_ACTIVATION_TIMEOUT_ERROR_PREFIX) === true
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Install options
 // ---------------------------------------------------------------------------

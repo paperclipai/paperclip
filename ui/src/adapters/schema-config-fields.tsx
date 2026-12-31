@@ -14,6 +14,7 @@ import {
 } from "../components/agent-config-primitives";
 import { Popover, PopoverContent, PopoverTrigger } from "../components/ui/popover";
 import { ChevronDown } from "lucide-react";
+import { enterKeyLabel } from "@/lib/keyboardShortcuts";
 
 // ── Select field (extracted to keep hooks at component top level) ──────
 function SelectField({
@@ -191,7 +192,7 @@ function ComboboxField({
             ))}
             {filter && filtered.length === 0 && (
               <div className="px-2 py-1.5 text-sm text-muted-foreground">
-                Use &quot;{filter}&quot; as custom value (press Enter)
+                Use &quot;{filter}&quot; as custom value (press {enterKeyLabel()})
               </div>
             )}
           </PopoverContent>

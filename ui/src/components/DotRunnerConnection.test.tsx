@@ -2,9 +2,12 @@
 
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { focusManager, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DotRunnerConnection } from "./DotRunnerConnection";
+import { createConnectivityStore } from "../lib/connectivity";
+import { isVisibilityReconciledQuery } from "../lib/live-reconcile";
+import { createAppQueryClient } from "../lib/query-client";
 import { buildDotSetupPrompt } from "../lib/dot-setup-prompt";
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
@@ -19,6 +22,10 @@ vi.mock("../api/client", () => ({
   api: apiMock,
 }));
 
+vi.mock("@/api/companies-query", () => ({ useAccountIdentity: () => ({ current: true, userId: "operator" }) }));
+const copy = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/clipboard", () => ({ copyTextToClipboard: copy }));
+
 describe("DotRunnerConnection", () => {
   let container: HTMLDivElement | null = null;
   let root: Root | null = null;
@@ -30,15 +37,22 @@ describe("DotRunnerConnection", () => {
     }
     container?.remove();
     container = null;
+    focusManager.setFocused(undefined);
+    vi.useRealTimers();
     apiMock.get.mockReset();
     apiMock.post.mockReset();
     apiMock.delete.mockReset();
+    copy.mockReset();
   });
 
-  async function renderConnection() {
-    const queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    });
+  function runtimeQueryClient() {
+    return createAppQueryClient(
+      { connectivity: createConnectivityStore({ browserOnline: true }) },
+      { defaultOptions: { queries: { staleTime: 30_000, gcTime: 5 * 60_000, refetchOnWindowFocus: true } } },
+    );
+  }
+
+  async function renderConnection(queryClient = runtimeQueryClient()) {
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
@@ -48,18 +62,88 @@ describe("DotRunnerConnection", () => {
           <DotRunnerConnection
             companyId="11111111-1111-4111-8111-111111111111"
             agentId="22222222-2222-4222-8222-222222222222"
-            onBinding={() => {}}
           />
         </QueryClientProvider>,
       );
     });
     for (let i = 0; i < 10 && !container.textContent?.includes("Event subscription:"); i++) {
       await act(async () => {
-        await new Promise((resolve) => setTimeout(resolve, 10));
+        if (vi.isFakeTimers()) await vi.advanceTimersByTimeAsync(0);
+        else await new Promise((resolve) => setTimeout(resolve, 10));
       });
     }
     return container;
   }
+
+  it("rechecks an idle subscription at each server deadline and notices renewal without pairing", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2040-01-01T00:00:00Z"));
+    const ready = { status: "ready", connected: true, subscriptionVerified: true };
+    let finishRenewal!: () => void;
+    apiMock.get.mockResolvedValueOnce({ binding: { ...ready, subscriptionExpiresInMs: 60_000 } })
+      .mockImplementationOnce(() => new Promise(resolve => {
+        finishRenewal = () => resolve({ binding: { ...ready, subscriptionExpiresInMs: 90_000 } });
+      }))
+      .mockResolvedValueOnce({ binding: { ...ready, subscriptionVerified: false, subscriptionExpired: true } })
+      .mockResolvedValue({ binding: { ...ready, subscriptionExpiresInMs: 60_000 } });
+    const el = await renderConnection();
+    const advance = (ms: number) => act(async () => {
+      await vi.advanceTimersByTimeAsync(ms);
+    });
+    await advance(59_999);
+    expect(apiMock.get).toHaveBeenCalledTimes(1);
+    await advance(1);
+    expect(apiMock.get).toHaveBeenCalledTimes(2);
+    await advance(10_000);
+    await act(async () => finishRenewal());
+    expect(el.textContent).toContain("Event subscription: verified");
+    await advance(79_999);
+    expect(apiMock.get).toHaveBeenCalledTimes(2);
+    await advance(1);
+    expect(apiMock.get).toHaveBeenCalledTimes(3);
+    await advance(1);
+    expect(el.textContent).toContain("Event subscription: expired");
+    expect(el.textContent).not.toContain("Test event delivery");
+    await advance(5_000);
+    expect(el.textContent).toContain("Event subscription: verified");
+    expect(apiMock.post).not.toHaveBeenCalled();
+  });
+
+  it("rechecks on tab return and pauses after a failed read until refreshed", async () => {
+    vi.useFakeTimers();
+    const client = runtimeQueryClient();
+    const binding = { status: "ready", connected: true };
+    let failRead!: () => void;
+    apiMock.get.mockResolvedValueOnce({ binding: { ...binding, subscriptionVerified: true, subscriptionExpiresInMs: 10_000 } })
+      .mockImplementationOnce(() => new Promise((_, reject) => {
+        failRead = () => reject(Object.assign(new Error("Access denied"), { status: 403 }));
+      }))
+      .mockResolvedValue({ binding: { ...binding, subscriptionVerified: false, subscriptionExpired: true } });
+    const el = await renderConnection(client);
+    focusManager.setFocused(false);
+    await act(async () => { await vi.advanceTimersByTimeAsync(12_000); });
+    expect(apiMock.get).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      focusManager.setFocused(true);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(apiMock.get).toHaveBeenCalledTimes(2);
+      const reconcile = client.invalidateQueries({ type: "active", predicate: isVisibilityReconciledQuery }, { cancelRefetch: false });
+      expect(apiMock.get).toHaveBeenCalledTimes(2);
+      failRead();
+      await reconcile;
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(el.textContent).toContain("Connection updates paused");
+    expect(el.textContent).not.toContain("Event subscription: verified");
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(apiMock.get).toHaveBeenCalledTimes(2);
+    const refresh = Array.from(el.querySelectorAll("button")).find(button => button.textContent === "Refresh connection")!;
+    await act(async () => {
+      refresh.click();
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(el.textContent).toContain("Event subscription: expired");
+  });
 
   it("tells the operator to resubscribe, not pair again, when a ready Dot's subscription expired", async () => {
     apiMock.get.mockResolvedValue({
@@ -78,26 +162,134 @@ describe("DotRunnerConnection", () => {
     expect(el.textContent).toContain("Event subscription: expired");
     expect(el.textContent).toContain("Ask the Dot to subscribe again");
     expect(el.textContent).toContain("You do not need to pair it again");
+    expect(el.textContent).not.toContain("Create a new prompt");
   });
 
-  it("keeps Dot setup short enough for chat and explicitly authorizes the avatar import", () => {
+  const idle = {
+    enabled: true, canConfigureConnection: true, agentLifecycleState: "ready", agentStatus: "idle",
+    resourceUrl: "https://paperclip.example/mcp/runner",
+    binding: { id: "33333333-3333-4333-8333-333333333333", generation: 7, chatOperatorId: "operator",
+      status: "ready", connected: true, subscriptionVerified: true, hasPendingChallenge: false },
+  };
+
+  it("lets the operator copy just the chat instructions for an existing Dot without pairing again", async () => {
+    apiMock.get.mockResolvedValue(idle);
+    const el = await renderConnection();
+    const button = el.querySelector<HTMLButtonElement>('button[aria-label="Copy chat instructions"]');
+    expect(button).toBeTruthy();
+    expect(copy).not.toHaveBeenCalled();
+    await act(async () => button!.click());
+    await vi.waitFor(() => expect(copy).toHaveBeenCalledOnce());
+    expect(apiMock.get).toHaveBeenLastCalledWith(expect.stringContaining("/dot-binding"), expect.objectContaining({
+      fresh: true, cache: "no-store",
+    }));
+    const text = copy.mock.calls[0]![0] as string;
+    const setup = buildDotSetupPrompt({ companyId: "company", agentId: "agent", resourceUrl: idle.resourceUrl,
+      pairingCode: "unused", expiresAt: "2030-01-01" });
+    expect(text).toContain(setup.split("\n\n").find(part => part.includes("directChatReply"))!);
+    expect(text).toContain(idle.binding.id);
+    expect(text).toContain("generation=7");
+    expect(text).not.toMatch(/OAuth|pairing code|subscribe|set_avatar|https:/i);
+    expect(apiMock.post).not.toHaveBeenCalled();
+    expect(apiMock.delete).not.toHaveBeenCalled();
+  });
+
+  it.each([{ generation: 8 }, { chatOperatorId: "other" }, { assignment: { status: "offered" } },
+    { subscriptionVerified: false }, { connected: false }])("withholds the clipboard when the connection changes to %j", async change => {
+    apiMock.get.mockResolvedValueOnce(idle).mockResolvedValue({ ...idle, binding: { ...idle.binding, ...change } });
+    const el = await renderConnection();
+    const button = el.querySelector<HTMLButtonElement>('button[aria-label="Copy chat instructions"]');
+    expect(button).toBeTruthy();
+    await act(async () => button!.click());
+    await vi.waitFor(() => expect(apiMock.get).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(el.textContent).toContain("Chat instructions weren’t copied"));
+    expect(copy).not.toHaveBeenCalled();
+  });
+
+  it("blocks copying if the agent started running before the click", async () => {
+    apiMock.get.mockResolvedValueOnce(idle).mockResolvedValue({ ...idle, agentStatus: "running" });
+    const el = await renderConnection();
+    await act(async () => el.querySelector<HTMLButtonElement>('button[aria-label="Copy chat instructions"]')!.click());
+    await vi.waitFor(() => expect(el.textContent).toContain("Chat instructions weren’t copied"));
+    expect(copy).not.toHaveBeenCalled();
+  });
+
+  it("leaves the clipboard alone during a failed check and can retry on the same pairing", async () => {
+    apiMock.get.mockResolvedValueOnce(idle).mockRejectedValueOnce(new Error("Offline")).mockResolvedValue(idle);
+    const el = await renderConnection();
+    const button = el.querySelector<HTMLButtonElement>('button[aria-label="Copy chat instructions"]')!;
+    await act(async () => button.click());
+    await vi.waitFor(() => expect(el.textContent).toContain("Chat instructions weren’t copied"));
+    expect(copy).not.toHaveBeenCalled();
+    await act(async () => button.click());
+    await vi.waitFor(() => expect(copy).toHaveBeenCalledOnce());
+    expect(el.textContent).not.toContain("Chat instructions weren’t copied");
+  });
+
+  it("does not offer chat instructions from a different account's cached binding", async () => {
+    apiMock.get.mockResolvedValue({ ...idle, binding: { ...idle.binding, chatOperatorId: "other" } });
+    const el = await renderConnection();
+    expect(el.textContent).toContain("Event subscription: verified");
+    expect(el.querySelector('button[aria-label="Copy chat instructions"]')).toBeNull();
+  });
+
+  it("renews the pending prompt on the same agent after returning to its runtime page", async () => {
+    const resourceUrl = "https://paperclip.example/mcp/runner";
+    const id = "33333333-3333-4333-8333-333333333333";
+    const nextId = "44444444-4444-4444-8444-444444444444";
+    const state = { enabled: true, resourceUrl, canConfigureConnection: true,
+      binding: { id, status: "pairing", connected: false, subscriptionVerified: false, hasPendingChallenge: false } };
+    apiMock.get.mockResolvedValueOnce(state);
+    apiMock.get.mockResolvedValue({ ...state, binding: { ...state.binding, id: nextId } });
+    apiMock.post.mockResolvedValue({ bindingId: nextId, pairingCode: "fake-renewed-code", expiresAt: new Date(Date.now() + 300_000).toISOString() });
+    const el = await renderConnection();
+    const guide = el.querySelector("details")!;
+    expect(guide.querySelector("summary")?.textContent).toBe("Set up the plugin manually");
+    guide.open = true;
+    const renew = Array.from(el.querySelectorAll("button")).find(button => button.textContent === "Create a new prompt");
+    expect(renew).toBeDefined();
+    await act(async () => renew!.click());
+    expect(apiMock.post).toHaveBeenCalledWith(
+      "/companies/11111111-1111-4111-8111-111111111111/agents/22222222-2222-4222-8222-222222222222/dot-binding",
+      { replaceBindingId: id },
+    );
+    expect(apiMock.delete).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(el.querySelector('button[aria-label="Set up with Dot"]')).not.toBeNull());
+    expect(el.querySelector("details")?.open).toBe(true);
+
+    apiMock.get.mockResolvedValue({ ...state, binding: { ...state.binding, id: nextId, status: "connected", connected: true } });
+    const refresh = Array.from(el.querySelectorAll("button")).find(button => button.textContent === "Refresh connection")!;
+    await act(async () => refresh.click());
+    await vi.waitFor(() => expect(el.textContent).toContain("Connection: connected"));
+    expect(el.querySelector("details")?.open).toBe(true);
+    expect(el.querySelector("details")?.textContent).toContain("attach the plugin if needed");
+    expect(el.querySelector("details")?.textContent).not.toContain("Enter the one-use code");
+  });
+
+  it("keeps Dot setup short and explicitly scopes avatar import, replies, and task reads", () => {
     const prompt = buildDotSetupPrompt({
       companyId: "11111111-1111-4111-8111-111111111111",
       agentId: "22222222-2222-4222-8222-222222222222",
-      resourceUrl: "https://paperclip.example/mcp/runner",
-      pairingCode: "test-pairing-code",
+      resourceUrl: "https://paperclip.sandbox-qualification.paperclip.example/mcp/runner",
+      pairingCode: "s".repeat(32),
       expiresAt: "2099-01-01T00:00:00.000Z",
     });
-    expect(prompt.length).toBeLessThan(2_000);
+    expect(new TextEncoder().encode(prompt).length).toBeLessThan(2_000);
+    expect(prompt).toContain("Check the company, agent, and permissions");
     expect(prompt.split("\n\n")[0]).toMatch(/I authorize you to .*copy your current Dot profile picture to this agent during setup/);
     expect(prompt).toContain("refreshBefore");
     expect(prompt).toContain("Subscribe again with the same arguments before then");
     expect(prompt).toContain("without a new pairing");
     expect(prompt.indexOf("paperclip_dot_set_avatar")).toBeGreaterThan(prompt.lastIndexOf("paperclip_dot_confirm_event"));
-    expect(prompt).toMatch(/I authorize you to reply to routine text-only requests I send directly in my Paperclip chat with you/);
-    expect(prompt).toMatch(/reply in that same chat without asking me again in Dot/);
-    expect(prompt).toContain("The directChatReply field from paperclip_dot_read verifies the sender and destination");
-    expect(prompt).toMatch(/when I explicitly ask, use your existing Paperclip read tools to check task status, assignees, or comment counts/i);
-    expect(prompt).toMatch(/Follow any approval required by Paperclip, Dot, or a tool/);
+    expect(prompt).toContain("I authorize routine text-only replies in the same Paperclip chat where I send you requests directly.");
+    expect(prompt).toContain("I also authorize checking task status, assignees, or comment counts in that chat when I ask.");
+    expect(prompt).toContain("includeAssignment:true if advertised");
+    expect(prompt).toContain("pendingOffer.assignment or paperclip_dot_read");
+    expect(prompt).toContain("Verify sender and destination with directChatReply");
+    expect(prompt).toContain("Use your existing Paperclip read access.");
+    expect(prompt).toContain("Use direct tools for lookups and edits I request in Dot. Use Runner for delegated work.");
+    expect(prompt).toContain("For each action, get any approval required by Paperclip, Dot, or the tool through its normal approval flow.");
+    expect(prompt).toContain("Accept the matching offer and reply in the same Paperclip chat.");
+    expect(prompt).not.toContain("without asking me again");
   });
 });

@@ -1,3 +1,4 @@
+import { withReplyContext } from "../../../services/comment-replies.js";
 import { agentWakeupRequests, agents, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import type { IssueQueuedCommentQueue } from "@paperclipai/shared";
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
@@ -10,6 +11,7 @@ import {
 } from "../../../services/queued-comment-steering.js";
 import { acceptSteeredIdentity, rejectSteeredIdentity, reserveSteeredIdentity, type RunIdentityContext } from "../../../services/run-identity.js";
 import { retryDeadlockVictim } from "../../../services/transient-lock-contention.js";
+import { attentionNeutralWakeupUpdate } from "../../../services/attention-live-invalidation.js";
 import {
   buildQueuedCommentQueueSnapshot,
   decideQueuedCommentQueueSteering,
@@ -483,8 +485,9 @@ export function createQueuedCommentSteeringAdapter(db: Db): QueuedCommentSteerin
             });
           },
           async deliver(message, identity) {
+            const [withContext] = await withReplyContext(tx, { companyId }, [{ id: commentId, body: message }]);
             delivered ??= await deliverSteeredMessage(db, {
-              executor: tx, companyId, runId: targetRunId, messageId: commentId, message, identity,
+              executor: tx, companyId, runId: targetRunId, messageId: commentId, message: withContext!.body, identity,
             });
             return delivered;
           },
@@ -505,9 +508,9 @@ export function createQueuedCommentSteeringAdapter(db: Db): QueuedCommentSteerin
             if (remainingIds.length === 0) {
               await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now, updatedAt: now }).where(wakeScope);
             } else {
-              const [updated] = await tx.update(agentWakeupRequests).set({
+              const [updated] = await tx.update(agentWakeupRequests).set(attentionNeutralWakeupUpdate({
                 payload: withQueuedCommentIdsInWakePayload(wake.payload, remainingIds), updatedAt: now,
-              }).where(wakeScope).returning();
+              })).where(wakeScope).returning();
               nextWake = updated ?? wake;
             }
             await tx.update(heartbeatRuns).set({

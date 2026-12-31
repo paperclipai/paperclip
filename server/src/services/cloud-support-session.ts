@@ -158,7 +158,7 @@ export const SHOWN_RUN_FIELDS: ReadonlySet<string> = new Set([
   "createdAt", "updatedAt", "startedAt", "finishedAt", "processStartedAt", "lastUsefulActionAt", "lastOutputAt", "lastEventAt",
   "currentStatusUpdatedAt", "scheduledRetryAt",
   // Size and cost
-  "logBytes", "lastOutputBytes", "lastOutputSeq", "lastOutputStream", "totalInputTokens", "totalOutputTokens",
+  "logBytes", "hasLog", "lastOutputBytes", "lastOutputSeq", "lastOutputStream", "totalInputTokens", "totalOutputTokens",
   "totalCachedInputTokens", "totalCostCents",
 ]);
 

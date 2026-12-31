@@ -10,6 +10,7 @@ import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useCompany } from "../context/CompanyContext";
 import { queryKeys } from "../lib/queryKeys";
+import { ComposerSubmitSetting } from "@/components/ComposerSubmitSetting";
 import { InboxAgentPolicyControl } from "@/components/InboxAgentPolicyControl";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Card } from "@/components/ui/card";
@@ -291,6 +292,8 @@ export function ProfileSettings() {
             </Button>
           </div>
         </form>
+
+        <ComposerSubmitSetting />
 
         <InboxAgentPolicyControl companyId={selectedCompanyId} />
       </section>

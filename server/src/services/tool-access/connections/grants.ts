@@ -167,6 +167,7 @@ listConnectionAudienceMembers: async (companyId: string) => {
           userId: companyMemberships.principalId,
           name: authUsers.name,
           email: authUsers.email,
+          image: authUsers.image,
         })
         .from(companyMemberships)
         .leftJoin(authUsers, eq(authUsers.id, companyMemberships.principalId))
@@ -182,6 +183,7 @@ listConnectionAudienceMembers: async (companyId: string) => {
           userId: row.userId,
           name: row.name ?? null,
           email: row.email ?? null,
+          image: row.image ?? null,
         }))
         .sort((a, b) =>
           (a.name ?? a.email ?? a.userId).localeCompare(

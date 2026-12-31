@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { MODEL_HIDDEN_RUN_ID_KEYS, withoutModelHiddenRunIds } from "@paperclipai/adapter-utils/model-facing-history";
-import { renderNativeSessionHandoff } from "./native-session-handoff.js";
+import { renderNativeSessionHandoff, type HandoffEntry } from "./native-session-handoff.js";
 
 const modelFacingHistorySources = [
   "../../../../packages/shared/src/types/execution-continuation.ts",
@@ -56,6 +56,34 @@ describe("renderNativeSessionHandoff", () => {
     expect(entries[3]!.sourceTrust).toEqual({
       preset: "low_trust_review", disposition: "quarantined", sourceIssueId: "issue-48", sourceAgentId: "agent-1",
     });
+  });
+
+  it("carries an exact saved reply once with its summary status and final reply source", () => {
+    const message = { kind: "message", id: "message-id", origin: "comment", author: "agent", createdByRunId: swarmRunId, body: reply };
+    const summary = { kind: "run_summary", id: swarmRunId, status: "succeeded", body: reply };
+    const final = { kind: "agent_reply", id: "11171", runId: swarmRunId, body: reply };
+    const render = (entries: HandoffEntry[], compactReplies = true) => {
+      const packet = renderNativeSessionHandoff({ issueId: "chat", generation: 1, omittedEntriesAtLeast: 0, entries, compactReplies });
+      expect(packet).not.toContain(swarmRunId);
+      return JSON.parse(packet.split("\n").at(-1)!);
+    };
+    const entries = [message, summary, final];
+    expect(render(entries)).toMatchObject({ truncated: false, omittedEntriesAtLeast: 0, entries: [
+      { kind: "message", id: message.id, body: reply, also: [{ kind: "run_summary", status: "succeeded" }, { kind: "agent_reply" }] },
+    ] });
+    expect(render(entries, false).entries).toHaveLength(3);
+    for (const other of [
+      { ...message, createdByRunId: "another-run" }, { ...message, author: "user" },
+      { ...message, author: "other_agent" }, { ...message, origin: "fast_response" },
+      { ...message, truncated: true }, { ...message, body: reply + " edited" },
+    ]) expect(render([other, summary, final]).entries).toHaveLength(3);
+    expect(render([message, { ...summary, truncated: true }, { ...final, body: reply + " changed" }]).entries).toHaveLength(3);
+    expect(render([message, summary, final, { ...message, id: "second-message" }]).entries).toHaveLength(2);
+    expect(render([message, { ...final, sourceTrust: { disposition: "quarantined" } }]).entries).toHaveLength(2);
+    const filler = Array.from({ length: 6 }, (_, i) => ({ kind: "document", id: String(i), body: "x".repeat(3_700) }));
+    const omitted = render([...filler, { ...message, title: "x".repeat(1_000) }, summary, final]);
+    expect(omitted).toMatchObject({ truncated: true, omittedEntriesAtLeast: 1 });
+    expect(omitted.entries.slice(-2)).toMatchObject([{ kind: "run_summary", body: reply }, { kind: "agent_reply", body: reply }]);
   });
 
   it("preserves other_agent author labels alongside agent and user entries", () => {

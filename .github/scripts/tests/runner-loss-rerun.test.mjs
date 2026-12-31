@@ -244,14 +244,29 @@ test("real test failures: no re-run", async () => {
   assert.equal(posted(calls).length, 0);
 });
 
-test("only the verify and e2e aggregates failed: no re-run", async () => {
+function onlyAggregatesFailed(annotation) {
   const data = fixture(ALL_LOST);
   data.jobs = data.jobs.map((job) => job.name.startsWith("ci / General tests") ? { ...job, conclusion: "success" } : job);
-  const { decision, calls } = await runMain(data);
+  const aggregates = data.jobs.filter((job) => job.conclusion === "failure");
+  assert.ok(aggregates.length > 0 && aggregates.every((job) => ["ci / verify", "ci / e2e"].includes(job.name)));
+  for (const job of aggregates) data.annotations[job.id] = [{ annotation_level: "failure", message: annotation }];
+  return data;
+}
+
+test("an aggregate that failed its own assertion is not re-run", async () => {
+  const { decision, calls } = await runMain(onlyAggregatesFailed("Process completed with exit code 1."));
   assert.equal(decision.rerun, false);
-  assert.match(decision.reason, /no failed jobs other than the verify\/e2e aggregates/);
-  assert.equal(calls.some((call) => call.path.includes("/check-runs/")), false);
+  assert.match(decision.reason, /did not lose their runner/);
   assert.equal(posted(calls).length, 0);
+});
+
+test("an aggregate that lost its own runner is re-run once", async () => {
+  const { decision, calls } = await runMain(
+    onlyAggregatesFailed("The self-hosted runner lost communication with the server."),
+  );
+  assert.equal(decision.rerun, true);
+  assert.ok(decision.jobs.every((job) => job.lost));
+  assert.equal(posted(calls).length, 1);
 });
 
 test("attempt 2 or later is never re-run automatically", async () => {

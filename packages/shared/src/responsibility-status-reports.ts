@@ -75,7 +75,7 @@ export const writeResponsibilityStatusReportSchema = z
 export type WriteResponsibilityStatusReport = z.infer<typeof writeResponsibilityStatusReportSchema>;
 
 /** The owner asks the reporter for an update. Nothing to send: the server picks the reporter. */
-export const requestResponsibilityStatusUpdateSchema = z.object({}).strict();
+export const requestResponsibilityStatusUpdateSchema = z.object({}).strict().default({});
 export type RequestResponsibilityStatusUpdate = z.infer<typeof requestResponsibilityStatusUpdateSchema>;
 
 // ---------------------------------------------------------------------------

@@ -128,6 +128,11 @@ GET /api/issues/{issueId}
 
 Returns the issue with `project`, `goal`, and `ancestors` (parent chain with their projects and goals).
 
+Set `includeCommentCount=true` to get `commentCount` on a full issue read or
+with `view=core`. This total includes all posted comments on the issue and
+excludes deleted comments. It is zero when no posted comments remain. The
+response omits `commentCount` by default.
+
 The response also includes:
 
 - `planDocument`: the full text of the issue document with key `plan`, when present
@@ -205,6 +210,8 @@ When submitting a review or approval stage decision (`status: "done"` to approve
 - Returns `409` with `{ code: "execution_stage_participant_mismatch", expectedExecutionStageId, expectedExecutionStageAttemptId? }` when the caller is no longer the active reviewer or approver for that stage.
 - Sending `expectedExecutionStageAttemptId` without `expectedExecutionStageId` returns `422`.
 - Neither `expectedExecutionStageId` nor `expectedExecutionStageAttemptId` may be combined with `expectedStatusVersion`, which is restricted to status-only `backlog` → `todo` promotions (`422`).
+
+**Board status changes while a native run is active:** When a board user changes a task's status out of `in_progress` (to `done`, `cancelled`, `in_review`, `todo`, `blocked`, or `backlog`) while a native run holds `executionRunId`, the route pauses any active Runner goal and cancels the native run before clearing `executionRunId`. If the native stop cannot be confirmed, `PATCH /api/issues/{issueId}` returns `409` (`runner_goal_terminalization_stop_unconfirmed` for `done`/`cancelled`, or `runner_status_change_stop_unconfirmed` for `in_review`/`todo`/`blocked`/`backlog`) and leaves the task status unchanged.
 
 ### Update Response
 
@@ -349,6 +356,28 @@ Refusals:
 ```
 GET /api/issues/{issueId}/comments
 ```
+
+Comments returned by comment-read endpoints (`GET /api/issues/{issueId}/comments`, `GET /api/issues/{issueId}/recent-comments`, `GET /api/issues/{ref}/chat-bootstrap`, `GET /api/companies/{companyId}/agent-chats/bootstrap`, and `GET /api/companies/by-prefix/{prefix}/agent-chats/{agentRef}/bootstrap`) may include an optional `referencedAttachments` array when the comment body links to `/api/attachments/{attachmentId}/content` URLs (including attachments owned by other readable tasks in the same company):
+
+```json
+{
+  "referencedAttachments": [
+    {
+      "id": "2db7d97b-23ba-4015-a714-ef6881bc9926",
+      "contentType": "image/png",
+      "byteSize": 2048,
+      "originalFilename": "dark-mode.png",
+      "contentPath": "/api/attachments/2db7d97b-23ba-4015-a714-ef6881bc9926/content",
+      "openPath": "/api/attachments/2db7d97b-23ba-4015-a714-ef6881bc9926/content",
+      "downloadPath": "/api/attachments/2db7d97b-23ba-4015-a714-ef6881bc9926/content?download=1"
+    }
+  ]
+}
+```
+
+- Entries preserve first-seen document order in the comment body and are deduplicated by attachment ID.
+- Attachments that do not exist, belong to another company, or belong to a task the caller cannot read (`issue:read`) are omitted.
+- When a comment has no readable referenced attachments, the `referencedAttachments` field is omitted.
 
 ### Add Comment
 
@@ -677,8 +706,8 @@ Multipart form fields:
 
 Content-type validation and SVG sanitization:
 
-- Allowed MIME types are governed by `PAPERCLIP_ALLOWED_ATTACHMENT_TYPES` (comma-separated exact MIME types or `*` / `type/*` / `prefix.*` wildcards; defaults to `image/png`, `image/jpeg`, `image/jpg`, `image/webp`, `image/gif`, `application/pdf`, `text/plain`, `text/csv`, `application/json`, common Office/OpenDocument types, common chat audio types, and common video types including `video/mp4`, `video/webm`, `video/quicktime`, `video/x-m4v`, and `video/3gpp`), plus `image/svg+xml`.
-- Generic binary uploads (`application/octet-stream` or `binary/octet-stream`) infer known MIME types from the uploaded filename extension when that inferred type is permitted.
+- Allowed MIME types are governed by `PAPERCLIP_ALLOWED_ATTACHMENT_TYPES` (comma-separated exact MIME types or `*` / `type/*` / `prefix.*` wildcards; defaults to `*`, allowing arbitrary valid MIME types including `text/vtt` and binary files). Operators can set `PAPERCLIP_ALLOWED_ATTACHMENT_TYPES` to restrict uploads to an explicit allowlist; `image/svg+xml` remains accepted on issue, asset, and record attachment routes and is always sanitized before storage.
+- Empty or generic binary uploads (`application/octet-stream`, `binary/octet-stream`, or `application/x-binary`) infer known MIME types from the uploaded filename extension (including `.vtt` → `text/vtt`, Office/OpenDocument types, text/data formats, images, audio, and video) when the inferred type is permitted; unknown extensions remain `application/octet-stream`.
 - Disallowed content types return `422` (`{ "error": "Unsupported file type: <contentType>" }`).
 - `image/svg+xml` uploads are sanitized before storage (removing `<script>`, event-handler attributes, `<foreignObject>`, external references, and unsafe URLs), so stored SVG bytes and `byteSize` may differ from the raw uploaded input. Malformed or unsanitizable SVGs return `422` (`{ "error": "SVG could not be sanitized" }`).
 
@@ -694,7 +723,7 @@ GET /api/issues/{issueId}/attachments
 GET /api/attachments/{attachmentId}/content
 ```
 
-Active content types (`image/svg+xml` and `text/html`) and non-inline binary types are always served with `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, and `Content-Security-Policy: sandbox; default-src 'none'`. Approved passive inline types (such as raster images, PDF, plain text, and video) default to `Content-Disposition: inline` unless `download=1` is passed.
+Active web types (`text/html`, `image/svg+xml`, `image/x-svg+xml`, `application/javascript`, `application/xhtml+xml`, `text/xml`), `text/vtt`, and all other non-inline types are always served with `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, and `Content-Security-Policy: sandbox; default-src 'none'`. Approved passive inline types (safe raster images such as PNG/JPEG/WebP/GIF/AVIF/BMP/ICO/HEIC/HEIF, PDF, plain text, Markdown, JSON, CSV, and common video types) default to `Content-Disposition: inline` with `X-Content-Type-Options: nosniff` unless `download=1` is passed.
 
 Optional query parameters:
 
@@ -733,6 +762,53 @@ Each item:
 | `done` | boolean | `true` once the call has finished. |
 
 See `doc/connections/MCP-PROGRESS.md`.
+
+## Task & Chat Timers
+
+One-shot, non-blocking future wakes scoped to an issue or agent chat. Multiple timers may be scheduled concurrently on the same task without modifying `issue.status` or `executionPolicy.monitor`.
+
+### `GET /api/issues/:id/timers`
+
+List timers for an issue or chat, ordered by `fireAt` ascending (at most 100 rows).
+
+- **Query parameters**:
+  - `includeCompleted` (`"true"` | `"false"`, default `"true"`): pass `"false"` to return only `scheduled` timers.
+- **Permissions**: Company membership + `issue:read`.
+- **Response (`200`)**: `IssueTimer[]`.
+
+### `POST /api/issues/:id/timers`
+
+Schedule a new one-shot timer.
+
+- **Body**:
+  - `fireAt` (string, required): ISO-8601 UTC timestamp in the future (unless replaying an existing `idempotencyKey`).
+  - `label` (string, required, max 200 chars): Short human-readable summary.
+  - `prompt` (string, required, max 2000 chars): Instruction delivered to the agent in `## Scheduled Timer Due` when the timer fires.
+  - `timezone` (string | null, optional, max 100 chars): Optional IANA timezone for display.
+  - `idempotencyKey` (string | null, optional, max 240 chars): Stable caller retry key scoped to `(companyId, issueId)`.
+- **Permissions**: Company membership + `issue:read` + issue mutation access (`board` or authorized agent within trust boundary).
+- **Responses**: `201` with created `IssueTimer`, `200` on exact idempotent replay, `409` on conflicting `idempotencyKey`, `422` on invalid/past `fireAt` or cancelled task.
+
+### `PATCH /api/issues/:id/timers/:timerId`
+
+Reschedule or update a `scheduled` timer (at least one of `fireAt`, `label`, `prompt`, `timezone`).
+
+- **Permissions**: Same as `POST /api/issues/:id/timers`.
+- **Responses**: `200` with updated `IssueTimer`, `404` if not found, `409` if currently dispatching, `422` if not `scheduled` or `fireAt` is not in the future.
+
+### `POST /api/issues/:id/timers/:timerId/cancel`
+
+Cancel a `scheduled` timer (idempotent if already `cancelled`).
+
+- **Permissions**: Same as `POST /api/issues/:id/timers`.
+- **Responses**: `200` with `IssueTimer`, `404` if not found, `409` if currently dispatching, `422` if already `fired`.
+
+### `POST /api/issues/:id/timers/:timerId/run-now`
+
+Trigger a `scheduled` timer immediately, enqueueing an `issue_timer_due` wake for the task's assigned agent.
+
+- **Permissions**: Same as `POST /api/issues/:id/timers`.
+- **Responses**: `200` with fired `IssueTimer`, `404` if not found, `409` if already dispatching or wake could not be admitted, `422` if not `scheduled`, task is cancelled, or task has no agent assignee.
 
 ## Issue Lifecycle
 

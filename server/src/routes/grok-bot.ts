@@ -48,7 +48,8 @@ export function grokBotRoutes(db: Db, resource: LiveOrigin) {
   });
   router.get(path, async (req, res) => {
     const { companyId, agentId, agent } = await scope(req);
-    const binding = await broker.bindingForAgent(companyId, agentId);
+    const current = await broker.bindingForAgent(companyId, agentId);
+    const binding = current?.providerKind === "grok_bot" ? current : null;
     const readable = await issueReadSqlCondition(db, req.actor);
     const [queued] = await db.select({ count: sql<number>`count(*)::int` }).from(issues).where(and(eq(issues.companyId, companyId), eq(issues.assigneeAgentId, agentId), eq(issues.status, "todo"), readable));
     const [currentTask] = binding?.assignment ? await db.select({ id: issues.id, identifier: issues.identifier, title: issues.title }).from(heartbeatRuns)
@@ -94,7 +95,7 @@ export function grokBotRoutes(db: Db, resource: LiveOrigin) {
   router.delete(path, async (req, res) => {
     const { companyId, agentId, operatorId } = await scope(req, true);
     const expectedBindingId = z.uuid().optional().parse(req.query.expectedBindingId);
-    await broker.revoke(companyId, agentId, operatorId, undefined, expectedBindingId);
+    await broker.revoke(companyId, agentId, operatorId, undefined, expectedBindingId, "grok_bot");
     res.status(204).end();
   });
   router.use((error: unknown, _req: Request, _res: unknown, next: (error: unknown) => void) => next(error instanceof McpOAuthError ? new HttpError(error.status, error.message) : error));

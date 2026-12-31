@@ -8,6 +8,9 @@ description: >
 
 # Creating a Paperclip Agent Adapter
 
+For an existing personal agent that can also initiate requests from its own
+conversation, start with [create-external-bot-integration](../create-external-bot-integration/SKILL.md).
+
 An adapter bridges Paperclip's orchestration layer to a specific AI agent runtime (Claude Code, Codex CLI, a custom process, an HTTP endpoint, etc.). Each adapter is a self-contained package that provides implementations for **three consumers**: the server, the UI, and the CLI.
 
 ---

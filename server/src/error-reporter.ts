@@ -26,6 +26,22 @@ export interface ServerErrorRunReference {
   includeCreationProvenance?: boolean;
 }
 
+/**
+ * Bounded, redacted diagnostics that an error's owning module selects for a
+ * server error report. An external reporter may map `tags` to searchable
+ * labels and `contexts` to structured event data. Values never carry
+ * credentials, provider response bodies, or other free-form remote text.
+ */
+export interface ServerErrorReportDiagnostics {
+  tags?: Readonly<Record<string, string>>;
+  contexts?: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
+}
+
+/** The optional second argument of `captureException`: a run reference, diagnostics, or both. */
+export type ServerErrorCaptureReference =
+  & ServerErrorReportDiagnostics
+  & (ServerErrorRunReference | { runId?: undefined });
+
 export interface ServerErrorRunLinks {
   companyId: string;
   companyPrefix: string;
@@ -76,7 +92,7 @@ export type ServerTaskInterruptionFailureEvent = Pick<
 
 export interface ServerErrorReporter {
   ready?: Promise<void>;
-  captureException(error: unknown, reference?: ServerErrorRunReference): void;
+  captureException(error: unknown, reference?: ServerErrorCaptureReference): void;
   captureRunFailure?(event: ServerRunFailureEvent): boolean;
   captureTaskInterruptionFailure?(event: ServerTaskInterruptionFailureEvent): string | null | void;
   setRunLinkResolver?(resolver: ServerErrorRunLinkResolver | null): void;
@@ -182,7 +198,7 @@ export function waitForServerErrorReporterReady(): Promise<void> {
  * Report an unexpected server error to the registered external error reporter.
  * A safe no-op when no reporter is registered. Never throws.
  */
-export function reportServerError(error: unknown, reference?: ServerErrorRunReference): void {
+export function reportServerError(error: unknown, reference?: ServerErrorCaptureReference): void {
   const external = getRegisteredServerErrorReporter();
   if (!external) return;
   try {

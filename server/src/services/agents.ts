@@ -46,6 +46,9 @@ export interface OrgAgentNode extends Record<string, unknown> {
   name: string;
   role: string;
   status: string;
+  visibility?: string;
+  privacyOwnerUserId?: string | null;
+  ownerTeamId?: string | null;
   reports: OrgAgentNode[];
 }
 
@@ -121,6 +124,8 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
             : sql<Record<string, unknown>>`case when ${agents.status} = 'terminated' then '{}'::jsonb else ${agents.runtimeConfig} end`,
           defaultEnvironmentId: agents.defaultEnvironmentId,
           ownerTeamId: agents.ownerTeamId,
+          visibility: agents.visibility,
+          privacyOwnerUserId: agents.privacyOwnerUserId,
           budgetMonthlyCents: agents.budgetMonthlyCents,
           spendMonthUtc: agents.spendMonthUtc,
           spentMonthlyCents: sql<number>`coalesce(${monthlySpend.monthlySpentCents}, 0)::double precision`,
@@ -515,6 +520,9 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
           name: member.name,
           role: member.role,
           status: member.status,
+          visibility: member.visibility,
+          privacyOwnerUserId: member.privacyOwnerUserId,
+          ownerTeamId: member.ownerTeamId,
           reports: build(member.id),
         }));
       };
@@ -574,6 +582,9 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
             name: agents.name,
             status: agents.status,
             reportsTo: agents.reportsTo,
+            visibility: agents.visibility,
+            privacyOwnerUserId: agents.privacyOwnerUserId,
+            ownerTeamId: agents.ownerTeamId,
           })
           .from(agents)
           .where(and(eq(agents.id, raw), eq(agents.companyId, companyId)))
@@ -601,7 +612,19 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
         return { agent: null, ambiguous: false } as const;
       }
 
-      const rows = await listCompanyAgentEligibilityRows(companyId);
+      const rows = await db
+        .select({
+          id: agents.id,
+          companyId: agents.companyId,
+          name: agents.name,
+          status: agents.status,
+          reportsTo: agents.reportsTo,
+          visibility: agents.visibility,
+          privacyOwnerUserId: agents.privacyOwnerUserId,
+          ownerTeamId: agents.ownerTeamId,
+        })
+        .from(agents)
+        .where(eq(agents.companyId, companyId));
       const matches = rows.filter(
         (row) => row.status !== "terminated" && (normalizeAgentUrlKey(row.name) ?? row.id) === urlKey,
       );

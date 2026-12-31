@@ -1,4 +1,9 @@
 export {
+  ISSUE_TIMER_STATUSES,
+  type IssueTimerStatus,
+  type IssueTimer,
+} from "./issue-timer.js";
+export {
   COMPUTER_FILE_UPLOAD_CONTENT_ENCODINGS,
   DEFAULT_COMPUTER_FILE_UPLOAD_MAX_BYTES,
   type ComputerFileUploadContentEncoding,
@@ -320,6 +325,9 @@ export type {
   ClearAgentErrorResponse,
   AgentPermissions,
   AgentProjectAccess,
+  AgentVisibility,
+  AgentAccessSubjectType,
+  AgentAccessMember,
   AgentPublicIdentity,
   AgentRuntimeConfig,
   AgentInstructionsBundleMode,
@@ -818,6 +826,7 @@ export type {
   IssueReviewRequest,
   IssueExecutionDecision,
   IssueComment,
+  IssueCommentReferencedAttachment,
   UndoIssueMessageResult,
   IssueRecentComments,
   IssueChatBootstrap,
@@ -857,6 +866,11 @@ export type {
   RequestConfirmationIssueAttachmentTarget,
   ConversationTaskHandoff,
   ConversationTaskHandoffPage,
+  ProjectChatTask,
+  ProjectChatTaskPage,
+  ProjectChatLane,
+  ProjectChatTimelineEntry,
+  ProjectChatTimelinePage,
   RequestConfirmationCustomTarget,
   RequestConfirmationTarget,
   RequestConfirmationPayload,
@@ -969,6 +983,7 @@ export type { Approval, ApprovalComment } from "./approval.js";
 export type {
   BudgetAttemptBreakdown,
   BudgetPolicy,
+  AgentUnpricedUsage,
   BudgetPolicySummary,
   BudgetIncident,
   BudgetOverview,
@@ -1039,6 +1054,8 @@ export type {
   RoutineWebhookDelivery,
   RoutineRun,
   RoutineTriggerSecretMaterial,
+  RoutineAccessMemberSubjectType,
+  RoutineAccessMember,
   RoutineDetail,
   RoutineRunSummary,
   RoutineExecutionIssueOrigin,
@@ -1252,6 +1269,7 @@ export * from "./agent-lifecycle.js";
 
 export * from "./task-workspace.js";
 export type { BoardBootstrap, BoardBootstrapSession } from "./board-bootstrap.js";
+export { AGENT_VISIBILITIES, AGENT_ACCESS_SUBJECT_TYPES } from "./agent.js";
 export { PROJECT_ACCESS_SUBJECT_TYPES, PROJECT_CONTEXT_ITEM_KINDS } from "./project.js";
 export { ISSUE_ACCESS_SUBJECT_TYPES, ISSUE_ACCESS_GRANT_SOURCES } from "./issue.js";
 export {

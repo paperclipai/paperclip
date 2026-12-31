@@ -247,13 +247,14 @@ describe("paperclip runner transport routing", () => {
     ).rejects.toThrow("preview unavailable");
   });
 
-  it("never routes Daytona through direct outbound when ingress capability is unavailable", async () => {
+  it("never routes an ingress-required sandbox provider through direct outbound when ingress capability is unavailable", async () => {
     const target: AdapterExecutionTarget = {
       kind: "remote",
       transport: "sandbox",
-      providerKey: "daytona",
+      providerKey: "custom-sandbox",
       remoteCwd: "/workspace",
       leaseId: "lease-1",
+      requireRunnerWebSocketIngress: true,
       effectiveCapabilities: {
         ...capabilities,
         runnerWebSocketIngress: false,
@@ -397,6 +398,22 @@ describe("paperclip runner transport routing", () => {
             providerKey: "daytona",
             remoteCwd: "/workspace",
             effectiveCapabilities: capabilities,
+          },
+        }),
+      ).toBeNull();
+      expect(
+        resolveConfiguredRunnerPublicUrl({
+          env,
+          target: {
+            kind: "remote",
+            transport: "sandbox",
+            providerKey: "custom-sandbox",
+            remoteCwd: "/workspace",
+            requireRunnerWebSocketIngress: true,
+            effectiveCapabilities: {
+              ...capabilities,
+              runnerWebSocketIngress: false,
+            },
           },
         }),
       ).toBeNull();

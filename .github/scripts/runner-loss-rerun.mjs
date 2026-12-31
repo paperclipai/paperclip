@@ -444,11 +444,13 @@ export async function decide(client, run, options = {}) {
 
   const jobs = await client.paginate(`/repos/${REPOSITORY}/actions/runs/${run.id}/attempts/1/jobs?per_page=100`, "jobs");
   const failedConclusions = mode === "rerun_nightly" ? NIGHTLY_FAILED_CONCLUSIONS : RERUN_CONCLUSIONS;
-  const failed = jobs.filter((job) => failedConclusions.has(job.conclusion) && !AGGREGATE_JOBS.has(job.name));
+  const allFailed = jobs.filter((job) => failedConclusions.has(job.conclusion));
+  const failedSuites = allFailed.filter((job) => !AGGREGATE_JOBS.has(job.name));
+  const failed = failedSuites.length > 0 ? failedSuites : allFailed;
   if (failed.length === 0) {
     return {
       ...decision,
-      reason: mode === "rerun_nightly" ? "no failed jobs found" : "no failed jobs other than the verify/e2e aggregates",
+      reason: "no failed jobs found",
     };
   }
 

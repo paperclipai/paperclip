@@ -628,7 +628,7 @@ export const acceptAutomationProposalSchema = z
   .strict();
 export type AcceptAutomationProposal = z.infer<typeof acceptAutomationProposalSchema>;
 
-export const declineAutomationProposalSchema = z.object({}).strict();
+export const declineAutomationProposalSchema = z.object({}).strict().default({});
 export type DeclineAutomationProposal = z.infer<typeof declineAutomationProposalSchema>;
 
 /** Start (or reopen) the conversation about automating a task. Omit agentId for the responsible agent. */

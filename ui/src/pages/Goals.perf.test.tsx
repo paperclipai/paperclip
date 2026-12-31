@@ -79,8 +79,8 @@ vi.mock("@/api/cloud-inference", () => ({
   },
 }));
 
-vi.mock("@/hooks/useCloudInstance", () => ({
-  useCloudInstance: () => false,
+vi.mock("@/hooks/useDeploymentHealth", () => ({
+  useDeploymentHealth: () => null,
 }));
 
 vi.mock("../context/CompanyContext", () => ({

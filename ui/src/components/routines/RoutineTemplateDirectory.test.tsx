@@ -86,7 +86,8 @@ const TEMPLATES: RoutineTemplateDetail[] = [
     slug: "morning-open-loops",
     name: "Morning open-loops briefing",
     tagline: "Scans inbox and pending approvals into a concise morning summary.",
-    category: "chief-of-staff",
+    category: "management",
+    featured: true,
     icon: "sunrise",
     tags: ["briefing", "inbox"],
     recommendedRole: "general",
@@ -125,7 +126,8 @@ const TEMPLATES: RoutineTemplateDetail[] = [
     slug: "hourly-pr-followup",
     name: "Hourly PR follow-up",
     tagline: "Fixes failing CI and merges green pull requests.",
-    category: "engineering",
+    category: "coding",
+    featured: true,
     icon: "git-pull-request",
     tags: ["github", "pr"],
     recommendedRole: "engineer",
@@ -135,7 +137,7 @@ const TEMPLATES: RoutineTemplateDetail[] = [
     requiredConnections: ["github"],
     optionalConnections: [],
     recommendedSkills: [],
-    setupFieldsCount: 1,
+    setupFieldsCount: 0,
     alreadyInstalled: false,
     installedRoutines: [],
     installedBy: [],
@@ -162,26 +164,20 @@ const TEMPLATES: RoutineTemplateDetail[] = [
     },
     hasSampleOutput: true,
     contentHash: "hash-pr",
-    instructions: "Track PRs by `{{github_author}}`.",
-    rawMarkdown: "---\nname: Hourly PR follow-up\n---\n\nTrack PRs by `{{github_author}}`.",
+    instructions: "Follow open GitHub PRs authored by the connected GitHub account.",
+    rawMarkdown:
+      "---\nname: Hourly PR follow-up\n---\n\nFollow open GitHub PRs authored by the connected GitHub account.",
     sampleOutput: "**PR follow-up**\n- #4182 merged",
-    setupFields: [
-      {
-        key: "github_author",
-        label: "GitHub username",
-        type: "text",
-        default: "cryppadotta",
-        required: true,
-      },
-    ],
+    setupFields: [],
     defaultPolicies: DEFAULT_POLICIES,
   },
   {
-    key: "paperclipai/routines/sentry-triage-repair",
-    slug: "sentry-triage-repair",
-    name: "Sentry triage and repair",
-    tagline: "Triages new Sentry spikes and drafts fixes.",
+    key: "company/custom-ops-check",
+    slug: "custom-ops-check",
+    name: "Custom ops check",
+    tagline: "Triages custom alerts and drafts fixes.",
     category: "quality-ops",
+    featured: false,
     icon: "bug",
     tags: ["sentry"],
     recommendedRole: "qa",
@@ -211,9 +207,9 @@ const TEMPLATES: RoutineTemplateDetail[] = [
       reason: "QA",
     },
     hasSampleOutput: false,
-    contentHash: "hash-sentry",
+    contentHash: "hash-ops",
     instructions: "Triage Sentry issues.",
-    rawMarkdown: "---\nname: Sentry triage and repair\n---\n\nTriage Sentry issues.",
+    rawMarkdown: "---\nname: Custom ops check\n---\n\nTriage Sentry issues.",
     sampleOutput: null,
     setupFields: [],
     defaultPolicies: DEFAULT_POLICIES,
@@ -248,12 +244,13 @@ describe("RoutineTemplateDirectory", () => {
     vi.clearAllMocks();
   });
 
-  it("shows creator credits and installed-by avatars, omits Ready now/category pills/timers, and filters by creator and search", async () => {
+  it("renders Plugin-style Most Used and category sections, shows creator credits and installed-by avatars, and filters cleanly", async () => {
     const onInstall = vi.fn();
 
     await act(async () => {
       root.render(
         <RoutineTemplateDirectory
+          scope={<nav aria-label="Routines view">My routines | Directory</nav>}
           templates={TEMPLATES}
           agents={AGENTS}
           projects={PROJECTS}
@@ -265,14 +262,44 @@ describe("RoutineTemplateDirectory", () => {
       );
     });
 
-    expect(container.querySelectorAll('[role="listitem"]')).toHaveLength(3);
-    // Removed UI elements: no Ready now filter, no readiness indicators, no cadence timers, no category pills
+    const toolbar = container.querySelector('[data-canonical-toolbar="routine-directory"]');
+    expect(toolbar).not.toBeNull();
+    expect(toolbar?.querySelector('nav[aria-label="Routines view"]')).not.toBeNull();
+    const controls = toolbar?.querySelector('[data-testid="routine-directory-controls"]');
+    expect(controls).not.toBeNull();
+    expect(controls?.className).toContain("ml-auto");
+    expect(controls?.querySelector('input[aria-label="Search routine templates"]')).not.toBeNull();
+    expect(controls?.querySelector('button[aria-label="Filter templates"]')).not.toBeNull();
+
+    const sectionHeadings = Array.from(container.querySelectorAll("section h2")).map((el) =>
+      el.textContent?.replace(/\s+/g, " ").trim(),
+    );
+    expect(sectionHeadings).toEqual([
+      "Most Used",
+      "Management (1)",
+      "Coding (1)",
+      "Quality & Ops (1)",
+    ]);
+
+    const mostUsedSlugs = Array.from(
+      container.querySelectorAll('#routines-most-used [role="listitem"]'),
+    ).map((el) => el.getAttribute("data-template-slug"));
+    expect(mostUsedSlugs).toEqual(["morning-open-loops", "hourly-pr-followup"]);
+
+    const managementSlugs = Array.from(
+      container.querySelectorAll('#routines-category-management [role="listitem"]'),
+    ).map((el) => el.getAttribute("data-template-slug"));
+    expect(managementSlugs).toEqual(["morning-open-loops"]);
+
+    const codingSlugs = Array.from(
+      container.querySelectorAll('#routines-category-coding [role="listitem"]'),
+    ).map((el) => el.getAttribute("data-template-slug"));
+    expect(codingSlugs).toEqual(["hourly-pr-followup"]);
+
     expect(container.textContent).not.toContain("Ready now");
     expect(container.textContent).not.toContain("Needs Sentry");
     expect(container.textContent).not.toContain("Every hour");
     expect(container.textContent).not.toContain("Weekdays at 7:30 AM");
-    expect(container.textContent).not.toContain("Chief of Staff");
-    expect(container.textContent).not.toContain("Engineering");
 
     // Creator credits and installed-by social proof avatars are shown
     const creators = Array.from(container.querySelectorAll('[data-testid="template-creator"]')).map(
@@ -284,7 +311,6 @@ describe("RoutineTemplateDirectory", () => {
     expect(installedBy).not.toBeNull();
     expect(installedBy?.getAttribute("aria-label")).toContain("Alice Chen");
 
-    // Open Filter dropdown and filter by creator "Codie"
     const filterBtn = container.querySelector<HTMLButtonElement>('button[aria-label="Filter templates"]');
     expect(filterBtn).not.toBeNull();
     await act(async () => {
@@ -298,6 +324,7 @@ describe("RoutineTemplateDirectory", () => {
     await act(async () => {
       codieOption!.click();
     });
+    expect(container.querySelector('[data-testid="routine-directory-sections"]')).toBeNull();
     expect(container.querySelectorAll('[role="listitem"]')).toHaveLength(1);
     expect(container.textContent).toContain("Hourly PR follow-up");
 
@@ -323,7 +350,8 @@ describe("RoutineTemplateDirectory", () => {
     await act(async () => {
       resetBtn!.click();
     });
-    expect(container.querySelectorAll('[role="listitem"]')).toHaveLength(3);
+    expect(container.querySelector('[data-testid="routine-directory-sections"]')).not.toBeNull();
+    expect(container.querySelectorAll('#routines-most-used [role="listitem"]')).toHaveLength(2);
   });
 
   it("opens centered Install Dialog with primary agent default, always-visible Project, normal MarkdownEditor, and no Raw/Sample/slop text", async () => {
@@ -366,9 +394,13 @@ describe("RoutineTemplateDirectory", () => {
       tileBtn!.click();
     });
 
-    // Dialog renders in document.body portal
+    // Dialog renders in document.body portal with wider two-column layout
     const dialog = document.body.querySelector('[role="dialog"]');
     expect(dialog).not.toBeNull();
+    expect(dialog!.className).toContain("sm:max-w-4xl");
+    expect(dialog!.className).toContain("lg:max-w-5xl");
+    const layout = dialog!.querySelector('[data-testid="template-inspector-layout"]');
+    expect(layout?.className).toContain("md:grid-cols-5");
 
     // No Sample output, Raw Markdown, Rename toggle, or slop text
     expect(dialog!.textContent).not.toContain("Sample output");
@@ -376,16 +408,25 @@ describe("RoutineTemplateDirectory", () => {
     expect(dialog!.textContent).not.toContain("Starting template");
     expect(dialog!.textContent).not.toContain("Rename or pick project");
 
-    // Project field is always visible
+    // Only Agent, Schedule, and Project controls (no extra setup field inputs)
+    expect(dialog!.textContent).toContain("Agent");
+    expect(dialog!.textContent).toContain("Schedule");
     expect(dialog!.textContent).toContain("Project");
     expect(dialog!.textContent).toContain("No project");
+    expect(dialog!.querySelectorAll('input[id^="inspector-field-"]')).toHaveLength(0);
 
-    // Normal markdown editor is rendered with rendered template instructions
+    // Required connection row renders with GitHub account info
+    const githubConnection = dialog!.querySelector('[data-testid="required-connection-github"]');
+    expect(githubConnection).not.toBeNull();
+    expect(githubConnection!.textContent).toContain("GitHub");
+    expect(githubConnection!.textContent).toContain("cryppadotta");
+
+    // Normal markdown editor is rendered with variable-free template instructions
     const editor = dialog!.querySelector<HTMLTextAreaElement>(
       '[data-testid="template-instructions-editor"]',
     );
     expect(editor).not.toBeNull();
-    expect(editor!.value).toContain("Track PRs by `cryppadotta`");
+    expect(editor!.value).toContain("Follow open GitHub PRs authored by the connected GitHub account.");
 
     // Click Install routine — defaults Runs as to primaryAgentId (Mayer)
     const installBtn = Array.from(dialog!.querySelectorAll("button")).find((btn) =>
@@ -424,11 +465,11 @@ describe("RoutineTemplateDirectory", () => {
   it("defaults to Install paused when a required connection is missing", async () => {
     const onInstall = vi.fn(async () => ({
       routine: {
-        id: "routine-sentry-paused",
-        title: "Sentry triage and repair",
+        id: "routine-ops-paused",
+        title: "Custom ops check",
         status: "paused",
         originKind: "catalog_template",
-        originId: "paperclipai/routines/sentry-triage-repair",
+        originId: "company/custom-ops-check",
       },
       triggerId: "trigger-2",
       cadenceLabel: "Every 6 hours",
@@ -441,7 +482,7 @@ describe("RoutineTemplateDirectory", () => {
         <RoutineTemplateDirectory
           templates={TEMPLATES}
           agents={AGENTS}
-          initialSelectedSlug="sentry-triage-repair"
+          initialSelectedSlug="custom-ops-check"
           onInstall={onInstall}
           onOpenRoutine={vi.fn()}
           onConnectService={vi.fn()}
@@ -460,7 +501,7 @@ describe("RoutineTemplateDirectory", () => {
     });
 
     expect(onInstall).toHaveBeenCalledWith(
-      expect.objectContaining({ slug: "sentry-triage-repair" }),
+      expect.objectContaining({ slug: "custom-ops-check" }),
       expect.objectContaining({ startPaused: true }),
     );
     expect(document.body.textContent).toContain("Installed as a paused routine");
@@ -613,29 +654,13 @@ describe("RoutineTemplateDirectory", () => {
     const companyATemplates: RoutineTemplateDetail[] = [
       {
         ...TEMPLATES[1]!,
-        setupFields: [
-          {
-            key: "github_author",
-            label: "GitHub username",
-            type: "text",
-            autoFillValue: "company-a-login",
-            required: true,
-          },
-        ],
+        instructions: "Company A PR follow-up instructions.",
       },
     ];
     const companyBTemplates: RoutineTemplateDetail[] = [
       {
         ...TEMPLATES[1]!,
-        setupFields: [
-          {
-            key: "github_author",
-            label: "GitHub username",
-            type: "text",
-            autoFillValue: "company-b-login",
-            required: true,
-          },
-        ],
+        instructions: "Company B PR follow-up instructions.",
       },
     ];
 
@@ -652,17 +677,17 @@ describe("RoutineTemplateDirectory", () => {
       );
     });
 
-    const inputA = document.body.querySelector<HTMLInputElement>(
-      'input[id$="field-github_author"]',
+    const editorA = document.body.querySelector<HTMLTextAreaElement>(
+      '[data-testid="template-instructions-editor"]',
     );
-    expect(inputA?.value).toBe("company-a-login");
+    expect(editorA?.value).toBe("Company A PR follow-up instructions.");
 
-    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
     await act(async () => {
-      setter?.call(inputA, "edited-in-company-a");
-      inputA?.dispatchEvent(new Event("input", { bubbles: true }));
+      setter?.call(editorA, "Edited in company A");
+      editorA?.dispatchEvent(new Event("input", { bubbles: true }));
     });
-    expect(inputA?.value).toBe("edited-in-company-a");
+    expect(editorA?.value).toBe("Edited in company A");
 
     await act(async () => {
       root.render(
@@ -677,19 +702,47 @@ describe("RoutineTemplateDirectory", () => {
       );
     });
 
-    const inputB = document.body.querySelector<HTMLInputElement>(
-      'input[id$="field-github_author"]',
+    const editorB = document.body.querySelector<HTMLTextAreaElement>(
+      '[data-testid="template-instructions-editor"]',
     );
-    expect(inputB?.value).toBe("company-b-login");
+    expect(editorB?.value).toBe("Company B PR follow-up instructions.");
   });
 
-  it("disables setup fields while instructions are customized, allows resetting, and rejects empty instructions", async () => {
-    const onInstall = vi.fn();
+  it("renders setupFields for company templates, allows customizing and resetting instructions, and rejects empty instructions", async () => {
+    const onInstall = vi.fn(async () => ({
+      routine: {
+        id: "routine-company-custom",
+        title: "Hourly PR follow-up",
+        status: "active",
+        originKind: "catalog_template",
+        originId: "company/hourly-pr-followup",
+      },
+      triggerId: "trigger-company-1",
+      cadenceLabel: "Every hour",
+      timezone: "America/Chicago",
+      startPaused: false,
+    }));
+    const companyTemplateWithSetupFields: RoutineTemplateDetail[] = [
+      {
+        ...TEMPLATES[1]!,
+        instructions: "Follow open GitHub PRs by {{github_author}}.",
+        setupFieldsCount: 1,
+        setupFields: [
+          {
+            key: "github_author",
+            label: "GitHub username",
+            type: "text",
+            default: "cryppadotta",
+            required: true,
+          },
+        ],
+      },
+    ];
 
     await act(async () => {
       root.render(
         <RoutineTemplateDirectory
-          templates={TEMPLATES}
+          templates={companyTemplateWithSetupFields}
           agents={AGENTS}
           projects={PROJECTS}
           initialSelectedSlug="hourly-pr-followup"
@@ -699,18 +752,29 @@ describe("RoutineTemplateDirectory", () => {
     });
 
     const dialog = document.body.querySelector('[role="dialog"]')!;
-    const setupInput = dialog.querySelector<HTMLInputElement>('input[id$="field-github_author"]')!;
-    const editor = dialog.querySelector<HTMLTextAreaElement>('[data-testid="template-instructions-editor"]')!;
-    expect(setupInput.disabled).toBe(false);
+    const authorInput = dialog.querySelector<HTMLInputElement>('input[id="inspector-field-github_author"]');
+    expect(authorInput).not.toBeNull();
+    expect(authorInput!.value).toBe("cryppadotta");
 
-    // Edit instructions directly -> setup fields disable to prevent stale/ignored values
+    const editor = dialog.querySelector<HTMLTextAreaElement>('[data-testid="template-instructions-editor"]')!;
+    expect(editor.value).toBe("Follow open GitHub PRs by cryppadotta.");
+
+    // Updating the setup field live-updates the rendered instructions preview
+    const inputSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    await act(async () => {
+      inputSetter?.call(authorInput, "octocat");
+      authorInput!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(editor.value).toBe("Follow open GitHub PRs by octocat.");
+
+    // Directly editing instructions disables setup fields until reset
     const textAreaSetter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
     await act(async () => {
       textAreaSetter?.call(editor, "Custom PR instructions.");
       editor.dispatchEvent(new Event("input", { bubbles: true }));
     });
-    expect(setupInput.disabled).toBe(true);
     expect(dialog.textContent).toContain("Reset instructions");
+    expect(authorInput!.disabled).toBe(true);
 
     // Clear instructions -> shows inline error and blocks install
     await act(async () => {
@@ -727,14 +791,25 @@ describe("RoutineTemplateDirectory", () => {
     });
     expect(onInstall).not.toHaveBeenCalled();
 
-    // Clicking Reset instructions restores rendered template and re-enables setup fields
+    // Clicking Reset instructions restores rendered template instructions and re-enables setup fields
     const resetBtn = Array.from(dialog.querySelectorAll("button")).find((btn) =>
       btn.textContent?.includes("Reset instructions"),
     )!;
     await act(async () => {
       resetBtn.click();
     });
-    expect(setupInput.disabled).toBe(false);
-    expect(editor.value).toContain("Track PRs by `cryppadotta`");
+    expect(authorInput!.disabled).toBe(false);
+    expect(editor.value).toBe("Follow open GitHub PRs by octocat.");
+
+    // Installing sends the updated setupValues
+    await act(async () => {
+      installBtn.click();
+    });
+    expect(onInstall).toHaveBeenCalledWith(
+      expect.objectContaining({ slug: "hourly-pr-followup" }),
+      expect.objectContaining({
+        setupValues: { github_author: "octocat" },
+      }),
+    );
   });
 });

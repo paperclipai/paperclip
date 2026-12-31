@@ -279,7 +279,7 @@ describe("native backend factory", () => {
       version: "1.18.34",
       capabilities: {
         toolCatalog: { appToolDelivery: "deferred" },
-        steering: false,
+        steering: true,
         resume: true,
         interruption: true,
         dynamicTools: true,

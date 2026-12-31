@@ -1390,6 +1390,8 @@ describe("agent permission routes", () => {
     expect(res.body.error).toContain("Missing permission: agents:create.");
     expect(res.body.error).toContain("no other route overrides this denial");
     expect(res.body.error).toContain("A user can hire the agent directly");
+    expect(res.body.error).toContain("/<prefix>/agents/new");
+    expect(res.body.error).toContain(`/<prefix>/agents/${agentId}/permissions`);
     expect(mockAgentService.create).not.toHaveBeenCalled();
     expect(mockApprovalService.create).not.toHaveBeenCalled();
   });

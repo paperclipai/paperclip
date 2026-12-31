@@ -1,4 +1,4 @@
-import type { ExecutionWorkspace, Issue, Project } from "@paperclipai/shared";
+import type { ExecutionWorkspace, ExecutionWorkspaceSummary, Issue, Project } from "@paperclipai/shared";
 
 type ProjectWorkspaceLike = Pick<Project, "workspaces" | "primaryWorkspace">;
 
@@ -59,8 +59,20 @@ function primaryWorkspaceId(project: ProjectWorkspaceLike): string | null {
     ?? null;
 }
 
+type ExecutionWorkspaceSummaryInput = ExecutionWorkspace | ExecutionWorkspaceSummary;
+
+function hasExecutionWorkspaceRuntimeConfig(workspace: ExecutionWorkspaceSummaryInput): boolean | undefined {
+  if ("hasRuntimeConfig" in workspace && typeof workspace.hasRuntimeConfig === "boolean") {
+    return workspace.hasRuntimeConfig || undefined;
+  }
+  if ("config" in workspace && workspace.config?.workspaceRuntime) {
+    return true;
+  }
+  return undefined;
+}
+
 function isDefaultSharedExecutionWorkspace(input: {
-  executionWorkspace: ExecutionWorkspace;
+  executionWorkspace: ExecutionWorkspaceSummaryInput;
   issue: ProjectWorkspaceLinkedIssue;
   primaryWorkspaceId: string | null;
 }) {
@@ -90,7 +102,7 @@ function runtimeServiceSummary(
 export function buildProjectWorkspaceSummaries(input: {
   project: ProjectWorkspaceLike;
   issues: readonly ProjectWorkspaceLinkedIssue[];
-  executionWorkspaces: ExecutionWorkspace[];
+  executionWorkspaces: readonly ExecutionWorkspaceSummaryInput[];
 }): ProjectWorkspaceSummary[] {
   const primaryId = primaryWorkspaceId(input.project);
   const executionWorkspacesById = new Map(
@@ -137,7 +149,7 @@ export function buildProjectWorkspaceSummaries(input: {
           executionWorkspaceStatus: executionWorkspace.status,
           ...runtimeSummary,
           hasRuntimeConfig: Boolean(
-            executionWorkspace.config?.workspaceRuntime
+            hasExecutionWorkspaceRuntimeConfig(executionWorkspace)
             ?? projectWorkspacesById.get(executionWorkspace.projectWorkspaceId ?? issue.projectWorkspaceId ?? "")?.runtimeConfig?.workspaceRuntime,
           ),
           linkedIssueCount: 1,
@@ -205,7 +217,7 @@ export function buildProjectWorkspaceSummaries(input: {
       executionWorkspaceStatus: executionWorkspace.status,
       ...runtimeSummary,
       hasRuntimeConfig: Boolean(
-        executionWorkspace.config?.workspaceRuntime
+        hasExecutionWorkspaceRuntimeConfig(executionWorkspace)
         ?? projectWorkspacesById.get(executionWorkspace.projectWorkspaceId ?? "")?.runtimeConfig?.workspaceRuntime,
       ),
       linkedIssueCount: 0,

@@ -96,7 +96,9 @@ describe("plugin Runner setup", () => {
     } finally { probe.mockRestore(); warn.mockRestore(); }
   });
   it.each([
-    { config: { provider: "acpx", acpxAgent: "pi", model: "fixture-model", piThinkingLevel: "high" }, options: { transportOptions: { acpxAgent: "pi", piThinkingLevel: "high" } } },
+    { config: { provider: "acpx", acpxAgent: "pi", model: "openrouter/anthropic/claude-sonnet-4.6", piThinkingLevel: "high", env: { OPENROUTER_API_KEY: "pi-key" } }, options: { transportOptions: { acpxAgent: "pi", piThinkingLevel: "high", acpxCandidateProfile: undefined } } },
+    { config: { provider: "acpx", acpxAgent: "cursor", model: "claude-4.5-sonnet", acpxSessionMode: "plan", env: { CURSOR_API_KEY: "cursor-key" } }, options: { transportOptions: { acpxAgent: "cursor", acpxMode: "plan", acpxCandidateProfile: undefined } } },
+    { config: { provider: "acpx", acpxAgent: "kimi", model: "kimi-k2.5", env: { KIMI_API_KEY: "kimi-key" } }, options: { transportOptions: { acpxAgent: "kimi", acpxCandidateProfile: undefined } } },
     { config: { provider: "acpx", acpxAgent: "claude", model: "claude-opus-5-5", effort: "high" }, options: { transportOptions: { acpxAgent: "claude", claudeEffort: "high" } } },
     { config: { provider: "codex", model: "gpt-6.1-sol", modelReasoningEffort: "high" }, options: { reasoningEffort: "high" } },
   ] as const)("passes saved $config.provider settings to the setup transport", async ({ options, config }) => {

@@ -449,6 +449,19 @@ async function handle(message: RpcMessage): Promise<void> {
       result = { turn: { id: turn.turnId, status: "inProgress" } };
       break;
     }
+    case "turn/steer": {
+      if (!session?.steer) throw new Error("OpenCode steering is unavailable");
+      const messageText = (Array.isArray(params.input) ? params.input.map(record) : [])
+        .map((entry) => text(entry.text))
+        .filter(Boolean)
+        .join("\n");
+      await session.steer({
+        turnId: text(params.expectedTurnId),
+        message: { role: "user", text: messageText },
+      });
+      result = { turnId: params.expectedTurnId };
+      break;
+    }
     case "turn/interrupt":
       if (!session?.interrupt)
         throw new Error("OpenCode interruption is unavailable");

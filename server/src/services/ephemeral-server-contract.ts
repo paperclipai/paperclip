@@ -10,7 +10,7 @@ import { hasLocalNativeHarnessObligations } from "./native-runtime/native-harnes
 import { findLocalNativeControllerObligation } from "./native-runtime/native-controller-migration.js";
 import { hasUnsettledLocalInstructionCopies } from "./agent-instruction-copy-preservation.js";
 import { hasLocalRuntimeSkillObligations, preserveLocalRuntimeSkillObligations } from "./native-runtime/runtime-skill-preservation.js";
-import { localWorkspaceDependencyWhere } from "./local-workspace-dependencies.js";
+import { describeLocalWorkspaceDependency, localWorkspaceDependencyWhere } from "./local-workspace-dependencies.js";
 import { initializeDurableAgentFiles } from "./agent-file-durability.js";
 
 import { ephemeralServerEnabled } from "./ephemeral-server-mode.js";
@@ -181,7 +181,7 @@ async function settleHeadlessAgentFileRoots(db: Db) {
 export async function assertEphemeralServerData(db: Db) {
   if (!ephemeralServerEnabled()) return;
   const eligibility = await readEphemeralServerDataEligibility(db, { purpose: "startup" });
-  const { controller } = eligibility;
+  const { controller, workspace } = eligibility;
   let blockers = eligibility.blockers;
   let ownedMarker: Promise<boolean> | undefined;
   const owned = () => ownedMarker ??= volumeFreeControllerStateOwned();
@@ -207,6 +207,7 @@ export async function assertEphemeralServerData(db: Db) {
   if (!blockers.length) return;
   const detail = (blocker: string) => blocker === "native_controllers_require_migration" && controller
     ? `${blocker} (run ${controller.runId} on task ${controller.issueId}: controller state at ${controller.source} is not proven by the database, and this filesystem has no volume-free owner marker, so it may be the only copy of that run's progress; adopt it with the native controller migration before starting a volume-free server)`
+    : blocker === "workspaces_require_migration" && workspace ? `${blocker} (workspace ${workspace.id}: ${workspace.reason})`
     : blocker;
   throw new Error(`Volume-free server data is not eligible: ${blockers.map(detail).join(", ")}`);
 }
@@ -240,10 +241,18 @@ export async function readEphemeralServerDataEligibility(db: Db, options: { purp
     const configured = await db.select({ id: agents.id, companyId: agents.companyId, name: agents.name, adapterConfig: agents.adapterConfig }).from(agents);
     return configured.some(agent => agentInstructionsBundleMode(agent) === "external");
   });
+  const found: {
+    controller: Awaited<ReturnType<typeof findLocalNativeControllerObligation>>;
+    workspace: { id: string; reason: string } | null;
+  } = { controller: null, workspace: null };
   await check("workspaces", "workspaces_require_migration", async () => {
-    const [localWorkspace] = await db.select({ id: executionWorkspaces.id }).from(executionWorkspaces)
-      .where(localWorkspaceDependencyWhere(db)).limit(1);
-    return Boolean(localWorkspace);
+    const [localWorkspace] = await db.select({ id: executionWorkspaces.id, companyId: executionWorkspaces.companyId,
+      providerType: executionWorkspaces.providerType, metadata: executionWorkspaces.metadata }).from(executionWorkspaces)
+      .where(localWorkspaceDependencyWhere(db)).orderBy(executionWorkspaces.id).limit(1);
+    if (!localWorkspace) return false;
+    const reason = await describeLocalWorkspaceDependency(db, localWorkspace).catch(() => "owner check unavailable");
+    found.workspace = { id: localWorkspace.id, reason };
+    return true;
   });
   await check("run_logs", "run_logs_require_migration", async () => {
     const [localLog] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
@@ -258,7 +267,6 @@ export async function readEphemeralServerDataEligibility(db: Db, options: { purp
     return Boolean(localTrace);
   });
   await check("native_harness_backups", "native_harness_backups_require_migration", () => hasLocalNativeHarnessObligations(db));
-  const found: { controller: Awaited<ReturnType<typeof findLocalNativeControllerObligation>> } = { controller: null };
   await check("native_controllers", "native_controllers_require_migration", async () => {
     found.controller = await findLocalNativeControllerObligation(db);
     return Boolean(found.controller);
@@ -274,5 +282,5 @@ export async function readEphemeralServerDataEligibility(db: Db, options: { purp
       after = page.after;
     }
   });
-  return { eligible: blockers.length === 0, blockers, controller: found.controller };
+  return { eligible: blockers.length === 0, blockers, controller: found.controller, workspace: found.workspace };
 }

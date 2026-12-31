@@ -2,17 +2,19 @@
 
 import { act, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { findPageSearchShortcutTarget, focusPageSearchShortcutTarget } from "@/lib/keyboardShortcuts";
 import { ToolbarSearch } from "./ToolbarSearch";
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
-function ExpandableHarness({ initialQuery = "" }: { initialQuery?: string }) {
+function ExpandableHarness({ initialQuery = "", pageSearchTarget = false }: { initialQuery?: string; pageSearchTarget?: boolean }) {
   const [query, setQuery] = useState(initialQuery);
   return (
     <div>
       <ToolbarSearch
         expandable
+        pageSearchTarget={pageSearchTarget}
         query={query}
         onQueryChange={setQuery}
         label="Search projects"
@@ -131,6 +133,70 @@ describe("ToolbarSearch", () => {
       input.dispatchEvent(new FocusEvent("blur", { bubbles: true, relatedTarget: outside }));
     });
     expect(wrapper?.getAttribute("data-expanded")).toBe("false");
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it("is discoverable by the / page-search shortcut before expansion and focuses the input", async () => {
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<ExpandableHarness pageSearchTarget />);
+    });
+
+    const wrapper = container.querySelector<HTMLDivElement>("[data-toolbar-search]")!;
+    const trigger = container.querySelector<HTMLButtonElement>("[data-toolbar-search-trigger]")!;
+    const input = container.querySelector<HTMLInputElement>("input")!;
+    vi.spyOn(trigger, "getClientRects").mockReturnValue([{}] as unknown as DOMRectList);
+    vi.spyOn(input, "getClientRects").mockReturnValue([{}] as unknown as DOMRectList);
+
+    expect(wrapper.getAttribute("data-expanded")).toBe("false");
+    expect(findPageSearchShortcutTarget(container)).toBe(trigger);
+
+    await act(async () => {
+      expect(focusPageSearchShortcutTarget(container)).toBe(true);
+      await Promise.resolve();
+    });
+
+    expect(wrapper.getAttribute("data-expanded")).toBe("true");
+    expect(document.activeElement).toBe(input);
+    expect(findPageSearchShortcutTarget(container)).toBe(input);
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it("blurs page-search input on non-composing Enter while staying expanded with a query", async () => {
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<ExpandableHarness initialQuery="bug" pageSearchTarget />);
+    });
+
+    const wrapper = container.querySelector<HTMLDivElement>("[data-toolbar-search]")!;
+    const input = container.querySelector<HTMLInputElement>("input")!;
+
+    await act(async () => {
+      input.focus();
+    });
+    expect(document.activeElement).toBe(input);
+
+    // Composing Enter (IME) keeps focus.
+    const composingEnter = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+    Object.defineProperty(composingEnter, "isComposing", { value: true });
+    await act(async () => {
+      input.dispatchEvent(composingEnter);
+    });
+    expect(document.activeElement).toBe(input);
+
+    // Plain Enter blurs the input so list navigation shortcuts (j/k/arrows) resume,
+    // while keeping the active query expanded.
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    });
+    expect(document.activeElement).not.toBe(input);
+    expect(wrapper.getAttribute("data-expanded")).toBe("true");
 
     await act(async () => {
       root.unmount();

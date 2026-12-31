@@ -18,6 +18,7 @@ export interface FoundryRunMcpGrant {
   issueId: string;
   responsibleUserId: string | null;
   purpose?: FoundryRunTokenPurpose;
+  connectionId?: string;
   keyScope?: AgentApiKeyScope;
   workMode?: string;
 }
@@ -34,6 +35,7 @@ interface FoundryRunMcpTokenClaims {
   agentId: string;
   issueId: string;
   purpose?: FoundryRunTokenPurpose;
+  connectionId?: string;
   iat: number;
 }
 
@@ -107,6 +109,7 @@ export function mintFoundryRunMcpToken(input: {
   agentId: string;
   issueId: string;
   purpose?: FoundryRunTokenPurpose;
+  connectionId?: string;
   nowMs?: number;
 }): MintedFoundryRunMcpToken {
   const masterSecret = resolveFoundryMcpMasterSecret();
@@ -123,6 +126,7 @@ export function mintFoundryRunMcpToken(input: {
     agentId: input.agentId,
     issueId: input.issueId,
     ...(input.purpose ? { purpose: input.purpose } : {}),
+    ...(input.connectionId ? { connectionId: input.connectionId } : {}),
     iat: input.nowMs ?? Date.now(),
   };
   const payloadB64 = Buffer.from(JSON.stringify(claims), "utf8").toString(
@@ -232,7 +236,10 @@ export async function authenticateFoundryRunMcpToken(
     !UUID_RE.test(parsed.issueId) ||
     (parsed.purpose !== undefined &&
       parsed.purpose !== "mcp" &&
-      parsed.purpose !== "token_refresh")
+      parsed.purpose !== "token_refresh") ||
+    (parsed.connectionId !== undefined &&
+      (typeof parsed.connectionId !== "string" ||
+        !UUID_RE.test(parsed.connectionId)))
   ) {
     return null;
   }
@@ -319,6 +326,7 @@ export async function authenticateFoundryRunMcpToken(
         ? null
         : (liveRun.responsibleUserId ?? null),
     purpose: tokenPurpose,
+    ...(parsed.connectionId ? { connectionId: parsed.connectionId } : {}),
     keyScope,
     workMode,
   };

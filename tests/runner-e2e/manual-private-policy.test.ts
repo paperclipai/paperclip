@@ -63,9 +63,9 @@ function frozenExecutionIds() {
 }
 it("full catalog routes every frozen execution through private classification and cell binding", () => {
  const ids = frozenExecutionIds();
- expect(ids).toHaveLength(236);
- expect(new Set(ids).size).toBe(236);
- expect(createHash("sha256").update(JSON.stringify(ids)).digest("hex")).toBe("764d90d35ba0ca1a986c1bf43992daf5619f307bcce90c69d0b6e03b041a317a");
+ expect(ids).toHaveLength(231);
+ expect(new Set(ids).size).toBe(231);
+ expect(createHash("sha256").update(JSON.stringify(ids)).digest("hex")).toBe("92201669bd0382538faff34abad00c3b39669c06a6d257cfd25c9c83bb0585fd");
  for (const id of ids) {
   expect(manualEvidenceRouting({ ...env, SELECT_ID: id })).toEqual({ retention: "private", executionIds: [id] });
   expect(authorizeManualCellRoute("private", id, JSON.stringify([id]))).toBe("private");

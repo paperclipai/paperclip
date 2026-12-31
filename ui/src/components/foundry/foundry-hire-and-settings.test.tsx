@@ -521,7 +521,7 @@ describe("Microsoft Foundry Layer 2 UI — Hire flow and honest settings surface
     });
   });
 
-  it("exposes a visible Hire from Microsoft Foundry button on step 1 of AgentBasicsDialog when enableAzureFoundry is true", async () => {
+  it("does not expose a Hire from Microsoft Foundry button on step 1 of AgentBasicsDialog even when enableAzureFoundry is true", async () => {
     vi.spyOn(companyContextModule, "useCompany").mockReturnValue({
       companies: [],
       selectedCompanyId: "company-1",
@@ -533,10 +533,10 @@ describe("Microsoft Foundry Layer 2 UI — Hire flow and honest settings surface
       reloadCompanies: vi.fn(),
       createCompany: vi.fn(),
     } as never);
-    vi.spyOn(instanceSettingsApi, "getExperimental").mockResolvedValue({
+    const getExpSpy = vi.spyOn(instanceSettingsApi, "getExperimental").mockResolvedValue({
       enableAzureFoundry: true,
     } as never);
-    const onHireFoundry = vi.fn();
+    const onInvite = vi.fn();
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
@@ -551,7 +551,7 @@ describe("Microsoft Foundry Layer 2 UI — Hire flow and honest settings surface
               <AgentBasicsDialog
                 open
                 onClose={vi.fn()}
-                onHireFoundry={onHireFoundry}
+                onInvite={onInvite}
               />
             </TooltipProvider>
           </MemoryRouter>
@@ -559,17 +559,14 @@ describe("Microsoft Foundry Layer 2 UI — Hire flow and honest settings surface
       );
     });
 
-    const foundryBtn = await vi.waitFor(() => {
-      const btn = Array.from(document.body.querySelectorAll("button")).find(
-        (candidate) => candidate.textContent?.trim() === "Hire from Microsoft Foundry",
+    await vi.waitFor(() => {
+      expect(getExpSpy).toHaveBeenCalled();
+      const inviteBtn = Array.from(document.body.querySelectorAll("button")).find(
+        (candidate) => candidate.textContent?.trim() === "Invite an external agent",
       );
-      expect(btn).toBeDefined();
-      return btn!;
+      expect(inviteBtn).toBeDefined();
     });
-    await act(async () => {
-      foundryBtn.click();
-    });
-    expect(onHireFoundry).toHaveBeenCalledTimes(1);
+    expect(document.body.textContent).not.toContain("Hire from Microsoft Foundry");
 
     await act(async () => {
       root.unmount();

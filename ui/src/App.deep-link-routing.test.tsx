@@ -3,9 +3,19 @@
 import type { ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
+import { queryKeys } from "./lib/queryKeys";
+
+const mockInstanceSettingsApi = vi.hoisted(() => ({
+  getExperimental: vi.fn(),
+}));
+
+vi.mock("@/api/instanceSettings", () => ({
+  instanceSettingsApi: mockInstanceSettingsApi,
+}));
 
 vi.hoisted(() => {
   const sheetProto = window.CSSStyleSheet.prototype as unknown as {
@@ -38,6 +48,10 @@ vi.mock("./components/OnboardingWizardVariant", () => ({
   OnboardingWizardVariant: () => null,
 }));
 
+vi.mock("./components/PluginAppShellOverlays", () => ({
+  PluginAppShellOverlays: () => null,
+}));
+
 vi.mock("./components/CloudAccessGate", async () => {
   const { Outlet } = await import("react-router-dom");
   return { CloudAccessGate: () => <Outlet /> };
@@ -49,6 +63,11 @@ vi.mock("./pages/apps/AppsConnect", () => ({ AppsConnect: () => <div>CONNECT_APP
 vi.mock("./pages/AgentChats", () => ({ AgentChats: () => <div>CHATS_PAGE</div> }));
 vi.mock("./pages/Inbox", () => ({ Inbox: () => <div>INBOX_PAGE</div> }));
 vi.mock("./pages/Issues", () => ({ Issues: () => <div>TASKS_PAGE</div> }));
+vi.mock("./pages/RecordDatabases", () => ({
+  RecordDatabases: () => <div>DATABASES_PAGE</div>,
+  RecordDetail: () => <div>RECORD_DETAIL_PAGE</div>,
+  RecordPathRoute: () => <div>DATABASE_PATH_PAGE</div>,
+}));
 
 const PAP_COMPANY = {
   id: "company-1",
@@ -68,7 +87,7 @@ vi.mock("./context/CompanyContext", () => ({
 
 function LocationProbe() {
   const location = useLocation();
-  return <output data-testid="location">{`${location.pathname}${location.search}`}</output>;
+  return <output data-testid="location">{`${location.pathname}${location.search}${location.hash}`}</output>;
 }
 
 async function renderAppAt(container: HTMLElement, path: string) {
@@ -139,5 +158,131 @@ describe("App deep-link routing for links written outside the app", () => {
     await vi.waitFor(() => expect(container.textContent).not.toBe(""));
     expect(currentLocation(container)).toBe("/apps/not-a-real-page");
     flushSync(() => root.unmount());
+  });
+
+  it("waits for delayed experimental settings before redirecting /inbox bookmarks when opted out", async () => {
+    let resolveExperimental!: (value: { enableCombinedInboxTasks: boolean }) => void;
+    mockInstanceSettingsApi.getExperimental.mockImplementationOnce(
+      () => new Promise((resolve) => {
+        resolveExperimental = resolve;
+      }),
+    );
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+    });
+    client.setQueryData(queryKeys.auth.session, { user: { id: "viewer" } });
+    client.setQueryData(queryKeys.workspacePreferences.mine("viewer"), {
+      userId: "viewer",
+      coordinatorWorkspaceEnabled: false,
+    });
+
+    const root = createRoot(container);
+    try {
+      flushSync(() => {
+        root.render(
+          <QueryClientProvider client={client}>
+            <MemoryRouter initialEntries={["/PAP/inbox/unread"]}>
+              <LocationProbe />
+              <App />
+            </MemoryRouter>
+          </QueryClientProvider>,
+        );
+      });
+
+      // While experimental settings are still in flight, do not rewrite the URL to /PAP/issues?view=unread.
+      expect(currentLocation(container)).toBe("/PAP/inbox/unread");
+      expect(container.textContent).not.toContain("TASKS_PAGE");
+
+      resolveExperimental({ enableCombinedInboxTasks: false });
+      await vi.waitFor(() => expect(container.textContent).toContain("INBOX_PAGE"));
+      expect(currentLocation(container)).toBe("/PAP/inbox/unread");
+    } finally {
+      flushSync(() => root.unmount());
+      client.clear();
+    }
+  });
+
+  it("redirects /inbox bookmarks into Tasks once delayed experimental settings resolve enabled", async () => {
+    let resolveExperimental!: (value: { enableCombinedInboxTasks: boolean }) => void;
+    mockInstanceSettingsApi.getExperimental.mockImplementationOnce(
+      () => new Promise((resolve) => {
+        resolveExperimental = resolve;
+      }),
+    );
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+    });
+    client.setQueryData(queryKeys.auth.session, { user: { id: "viewer" } });
+    client.setQueryData(queryKeys.workspacePreferences.mine("viewer"), {
+      userId: "viewer",
+      coordinatorWorkspaceEnabled: false,
+    });
+
+    const root = createRoot(container);
+    try {
+      flushSync(() => {
+        root.render(
+          <QueryClientProvider client={client}>
+            <MemoryRouter initialEntries={["/PAP/inbox/unread"]}>
+              <LocationProbe />
+              <App />
+            </MemoryRouter>
+          </QueryClientProvider>,
+        );
+      });
+
+      expect(currentLocation(container)).toBe("/PAP/inbox/unread");
+
+      resolveExperimental({ enableCombinedInboxTasks: true });
+      await vi.waitFor(() => expect(container.textContent).toContain("TASKS_PAGE"));
+      expect(currentLocation(container)).toBe("/PAP/issues?view=unread");
+    } finally {
+      flushSync(() => root.unmount());
+      client.clear();
+    }
+  });
+
+  it.each([
+    ["/PAP/databases", "/PAP/databases", "DATABASES_PAGE"],
+    ["/PAP/databases/aeo/competitors", "/PAP/databases/aeo/competitors", "DATABASE_PATH_PAGE"],
+    ["/PAP/databases/item/rec-123", "/PAP/databases/item/rec-123", "RECORD_DETAIL_PAGE"],
+    ["/databases", "/PAP/databases", "DATABASES_PAGE"],
+    ["/PAP/records", "/PAP/databases", "DATABASES_PAGE"],
+    [
+      "/PAP/records/aeo/competitors?view=board&record=rec-1#top",
+      "/PAP/databases/aeo/competitors?view=board&record=rec-1#top",
+      "DATABASE_PATH_PAGE",
+    ],
+    [
+      "/PAP/records/issues",
+      "/PAP/databases/issues",
+      "DATABASE_PATH_PAGE",
+    ],
+    [
+      "/PAP/records/issues?view=board#top",
+      "/PAP/databases/issues?view=board#top",
+      "DATABASE_PATH_PAGE",
+    ],
+    [
+      "/PAP/records/item/rec-123?tab=body#notes",
+      "/PAP/databases/item/rec-123?tab=body#notes",
+      "RECORD_DETAIL_PAGE",
+    ],
+    ["/records", "/PAP/databases", "DATABASES_PAGE"],
+    [
+      "/records/aeo/competitors?view=board",
+      "/PAP/databases/aeo/competitors?view=board",
+      "DATABASE_PATH_PAGE",
+    ],
+  ])("routes %s to %s (%s)", async (initialPath, expectedLocation, expectedMarker) => {
+    const root = await renderAppAt(container, initialPath);
+    try {
+      await vi.waitFor(() => {
+        expect(container.textContent).toContain(expectedMarker);
+        expect(currentLocation(container)).toBe(expectedLocation);
+      });
+    } finally {
+      flushSync(() => root.unmount());
+    }
   });
 });

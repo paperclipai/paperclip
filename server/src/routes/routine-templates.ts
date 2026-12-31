@@ -6,7 +6,7 @@ import { validate } from "../middleware/validate.js";
 import { accessService, logActivity, routineService } from "../services/index.js";
 import { routineTemplatesService } from "../services/routine-templates.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
-import { assertAgentCanMutateRoutines, resolveAgentRequestTrust } from "./agent-person-authz.js";
+import { agentPersonInCompany, assertAgentCanMutateRoutines, resolveAgentRequestTrust } from "./agent-person-authz.js";
 import { assertCompanyAccess, getActorInfo } from "./authz.js";
 import { resolveRoutineVisibilityActor } from "./routine-team-access.js";
 
@@ -148,11 +148,22 @@ export function routineTemplateRoutes(
 
       const ref = firstQueryString(req.query.ref) ?? (req.params.ref as string);
       const actorInfo = getActorInfo(req);
+      let canDelegateSubordinateRoutines = false;
+      if (req.actor.type === "agent" && req.actor.agentId) {
+        const person = await agentPersonInCompany(db, req, companyId);
+        canDelegateSubordinateRoutines = Boolean(
+          person &&
+            (person.role === "owner" ||
+              person.role === "admin" ||
+              (await access.canUser(companyId, person.userId, "tasks:assign"))),
+        );
+      }
       const installed = await svc.installTemplate(companyId, ref, req.body, {
         userId: req.actor.type === "board" ? (req.actor.userId ?? "board") : null,
         agentId: req.actor.type === "agent" ? (req.actor.agentId ?? null) : null,
         agentCompanyId: req.actor.type === "agent" ? req.actor.companyId : undefined,
         actorResponsibleUserId: req.actor.type === "agent" ? (req.actor.onBehalfOfUserId ?? null) : null,
+        canDelegateSubordinateRoutines,
         runId: actorInfo.runId,
       });
 

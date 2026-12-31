@@ -2,11 +2,17 @@ import type { Meta, StoryObj } from "@storybook/react-vite";
 import { useState } from "react";
 import { resolveAgentAppearance } from "@paperclipai/shared";
 import { agentAvatarUrl } from "@/lib/agent-avatar-url";
+import { ChatSetupNavigation } from "@/components/chat/ChatSetupNavigation";
 import { ChatCommunicationInstructions } from "@/pages/apps/chat/ChatCommunicationInstructions";
 import {
   TelegramAvatarContent,
   TelegramAvatarSettings,
 } from "@/pages/apps/chat/telegram/TelegramAvatarStep";
+import { TelegramSettingsSection } from "@/pages/apps/chat/telegram/TelegramEndpointSections";
+import {
+  TELEGRAM_SETUP_LABELS,
+  TELEGRAM_SETUP_LABELS_AUTO_AVATAR,
+} from "@/pages/apps/chat/telegram/setup-state";
 
 function TelegramSettingsStoryPreview({
   initialInstructions = "",
@@ -31,6 +37,12 @@ function TelegramSettingsStoryPreview({
           <code className="font-mono">/task@ada_paperclip_bot &lt;request&gt;</code>.
         </p>
       </section>
+      <TelegramSettingsSection
+        endpointId="telegram-story-endpoint"
+        botUsername="ada_paperclip_bot"
+        telegramTransport="webhook"
+        canReadAllGroupMessages={true}
+      />
       <ChatCommunicationInstructions
         value={instructions}
         onSave={async (next) => {
@@ -38,10 +50,32 @@ function TelegramSettingsStoryPreview({
         }}
       />
       <TelegramAvatarSettings
+        endpointId="telegram-story-endpoint"
         agentName="Ada"
         botUsername="ada_paperclip_bot"
         avatarUrl={avatarUrl}
+        avatarSyncedAt="2026-12-30T14:00:00.000Z"
       />
+    </div>
+  );
+}
+
+function TelegramFourStepWizardPreview() {
+  return (
+    <div className="mx-auto max-w-2xl space-y-6 p-6">
+      <ChatSetupNavigation
+        labels={[...TELEGRAM_SETUP_LABELS_AUTO_AVATAR]}
+        step={2}
+        availableStep={3}
+        onSelect={() => {}}
+      />
+      <div>
+        <h1 className="text-xl font-bold">Connect your Telegram account</h1>
+        <p className="mt-1 text-sm text-muted-foreground">
+          Bot avatar synced automatically via Telegram setMyProfilePhoto — the
+          manual avatar step is skipped.
+        </p>
+      </div>
     </div>
   );
 }
@@ -103,5 +137,19 @@ export const Settings: Story = {
 };
 
 export const AvatarOnboardingStep: Story = {
-  render: () => <TelegramAvatarStepPreview />,
+  render: () => (
+    <div className="mx-auto max-w-2xl space-y-6 p-6">
+      <ChatSetupNavigation
+        labels={[...TELEGRAM_SETUP_LABELS]}
+        step={2}
+        availableStep={3}
+        onSelect={() => {}}
+      />
+      <TelegramAvatarStepPreview />
+    </div>
+  ),
+};
+
+export const FourStepAutoAvatarWizard: Story = {
+  render: () => <TelegramFourStepWizardPreview />,
 };

@@ -14,13 +14,13 @@ export function agentUsuallySteers(agent: Pick<Agent, "adapterType" | "adapterCo
   if (agent?.adapterType !== "paperclip_runner") return false;
   const config = agent.adapterConfig ?? {};
   const provider = config.provider ?? "codex";
-  return provider === "codex" ||
-    (provider === "acpx" && ["claude", "pi"].includes(String(config.acpxAgent ?? "claude")));
+  return provider === "codex" || provider === "opencode" ||
+    (provider === "acpx" && ["antigravity", "claude", "grok", "pi"].includes(String(config.acpxAgent ?? "claude")));
 }
 
 export function messageCanJoinLiveTurn(body: string): boolean {
   const text = body.trim();
-  return text !== "/new" && !/^\/swarm(?:\s|$)/.test(text) && !/\/api\/(?:attachments|assets)\/[^\s/)]+\/content/.test(text);
+  return text !== "/new" && !/^\/swarm(?:\s|$)/.test(text);
 }
 
 export type LivePlacement = { targetRunId: string; anchorAt: string; sequence: number; comment?: IssueComment };

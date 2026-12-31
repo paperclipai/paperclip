@@ -36,6 +36,8 @@ vi.mock("@/components/MarkdownEditor", () => ({
     return (
       <div
         role="textbox"
+        contentEditable
+        suppressContentEditableWarning
         aria-label="editable markdown"
         data-placeholder={props.placeholder ?? ""}
       >

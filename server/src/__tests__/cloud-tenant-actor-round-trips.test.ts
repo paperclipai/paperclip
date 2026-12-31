@@ -18,6 +18,8 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { cloudActorHeaderSourceFromHeaders, resolveCloudTenantActor } from "../middleware/auth.js";
+import { syncCloudTenantWrites } from "../middleware/cloud-tenant-sync.js";
+import { cacheInvalidationBus } from "../services/cache-invalidation-bus.js";
 
 // Cloud tenant requests resolve their actor on every request, static files
 // included. On a loaded database each round trip waits, so the steady-state
@@ -97,6 +99,32 @@ describeEmbeddedPostgres("cloud tenant actor round trips", () => {
     await directDb?.$client.end({ timeout: 1 });
     await proxy?.close();
     await tempDb?.cleanup();
+  });
+
+  it("announces an access change only when a tenant sync writes one", async () => {
+    const headers = cloudActorHeaderSourceFromHeaders({
+      "x-paperclip-cloud-tenant-token": SERVER_TOKEN,
+      "x-paperclip-cloud-user-id": "user-quiet-sync",
+      "x-paperclip-cloud-user-email": "user-quiet-sync@example.com",
+      "x-paperclip-cloud-stack-id": "stack-quiet-sync",
+      "x-paperclip-cloud-stack-role": "owner",
+    });
+    const announced: string[] = [];
+    const unsubscribes = (["company_memberships", "principal_permission_grants"] as const).map((scope) =>
+      cacheInvalidationBus.subscribe(scope, () => { announced.push(scope); }, { includeLocal: true }));
+    const secondDb = createDb(external ?? tempDb!.connectionString);
+    try {
+      await resolveCloudTenantActor(directDb, headers);
+      expect(new Set(announced)).toEqual(new Set(["company_memberships", "principal_permission_grants"]));
+
+      announced.length = 0;
+      await resolveCloudTenantActor(secondDb, headers);
+      await syncCloudTenantWrites(secondDb, "user-quiet-sync", "after-the-repeated-sync", async () => {});
+      expect(announced).toEqual([]);
+    } finally {
+      for (const unsubscribe of unsubscribes) unsubscribe();
+      await secondDb.$client.end({ timeout: 1 });
+    }
   });
 
   it("resolves a synced tenant actor in about one database round trip", async () => {

@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  classifyRelatedTaskGroup,
   groupTasksByRecency,
   readTaskPanelBrowseState,
   resetTaskPanelBrowseForTests,
@@ -110,5 +111,71 @@ describe("task panel browse", () => {
     writeTaskPanelBrowseState("company-a", { allOpen: true, query: "billing", statuses: ["todo"] });
     expect(readTaskPanelBrowseState("company-a")).toEqual({ allOpen: true, query: "billing", statuses: ["todo"] });
     expect(readTaskPanelBrowseState("company-b").allOpen).toBe(false);
+  });
+
+  it("classifies related issues into Coordinator Chat status groups", () => {
+    const base = {
+      displayStatus: undefined,
+      activeRun: null,
+      activeRecoveryAction: null,
+      scheduledRetry: null,
+      executionPolicy: null,
+      executionState: null,
+      monitorNextCheckAt: null,
+      executionRunId: null,
+      checkoutRunId: null,
+      assigneeAgentId: "ada",
+      assigneeUserId: null,
+      blockedBy: undefined,
+      blockerAttention: {
+        state: "none" as const,
+        reason: null,
+        unresolvedBlockerCount: 0,
+        coveredBlockerCount: 0,
+        stalledBlockerCount: 0,
+        attentionBlockerCount: 0,
+        sampleBlockerIdentifier: null,
+        sampleStalledBlockerIdentifier: null,
+      },
+      liveDescendantCount: 0,
+      runningDescendantCount: 0,
+      startedAt: null,
+    };
+    const runningRun = {
+      id: "run-1",
+      status: "running",
+      agentId: "ada",
+      invocationSource: "assignment",
+      triggerDetail: null,
+      startedAt: "2026-12-28T10:00:00Z",
+      finishedAt: null,
+      createdAt: "2026-12-28T10:00:00Z",
+    };
+
+    expect(classifyRelatedTaskGroup({ ...base, status: "done" }, "viewer-1")).toBe("resolved");
+    expect(classifyRelatedTaskGroup({ ...base, status: "cancelled" }, "viewer-1")).toBe("resolved");
+    expect(classifyRelatedTaskGroup({ ...base, status: "blocked" }, "viewer-1")).toBe("waiting_on_you");
+    expect(classifyRelatedTaskGroup({ ...base, status: "in_review" }, "viewer-1")).toBe("waiting_on_you");
+    // blockerAttention with state "none" must not force Waiting on you.
+    expect(classifyRelatedTaskGroup({ ...base, status: "todo" }, "viewer-1")).toBe("not_started");
+    expect(classifyRelatedTaskGroup({ ...base, status: "backlog" }, "viewer-1")).toBe("not_started");
+    // Stored in_progress without an active run, monitor, or live descendants is Idle, not Working.
+    expect(classifyRelatedTaskGroup({ ...base, status: "in_progress", executionRunId: "old-run" }, "viewer-1")).toBe("idle");
+    // Active run or monitoring puts it in Working.
+    expect(classifyRelatedTaskGroup({ ...base, status: "in_progress", activeRun: runningRun }, "viewer-1")).toBe("working");
+    expect(classifyRelatedTaskGroup({ ...base, status: "in_progress", displayStatus: "monitoring" }, "viewer-1")).toBe("working");
+    // Viewer-aware human assignee classification.
+    expect(classifyRelatedTaskGroup({ ...base, status: "todo", assigneeAgentId: null, assigneeUserId: "viewer-1" }, "viewer-1")).toBe("waiting_on_you");
+    expect(classifyRelatedTaskGroup({ ...base, status: "todo", assigneeAgentId: null, assigneeUserId: "other-user" }, "viewer-1")).toBe("working");
+    // Server-computed viewer-aware taskGroup takes precedence when present.
+    expect(classifyRelatedTaskGroup({ ...base, status: "in_progress", taskGroup: "waiting_on_you" }, "viewer-1")).toBe("waiting_on_you");
+    expect(classifyRelatedTaskGroup({ ...base, status: "todo", taskGroup: "working" }, "viewer-1")).toBe("working");
+    // blockerAttention with state "needs_attention" puts an idle task in Waiting on you.
+    expect(
+      classifyRelatedTaskGroup(
+        { ...base, status: "in_progress", blockerAttention: { ...base.blockerAttention, state: "needs_attention" } },
+        "viewer-1",
+      ),
+    ).toBe("waiting_on_you");
   });
 });

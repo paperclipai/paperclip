@@ -1,8 +1,18 @@
 import { describe, expect, it } from "vitest";
-import { inputFileAttachmentMatches, inputFileFixture, inputFileSummaryMatches } from "./input-file-evidence.js";
+import { inputFilePrompt, inputFileAttachmentMatches, inputFileFixture, inputFileSummaryMatches } from "./input-file-evidence.js";
 
 describe("uploaded input evidence", () => {
   const fixture = inputFileFixture("fresh-unpredictable-reference");
+  it("asks for a standalone JSON body and rejects extra source notes even with correct totals", () => {
+    const prompt = inputFilePrompt(fixture.filename, "upload-summary");
+    expect(prompt).toContain(fixture.filename);
+    expect(prompt).toContain("upload-summary");
+    expect(prompt).not.toContain(fixture.expected.reference);
+    const withNote = `\`\`\`json\n${JSON.stringify(fixture.expected)}\n\`\`\`\n\nSource: order-review.csv`;
+    expect(inputFileSummaryMatches(withNote, fixture.expected)).toBe(false);
+    expect(prompt).toContain("only the JSON object");
+    expect(prompt).toContain("no headings, code fences, source notes, or other text");
+  });
   it("grades the uploaded values rather than a fixed sample answer", () => {
     expect(inputFileSummaryMatches(JSON.stringify(fixture.expected), fixture.expected)).toBe(true);
     expect(inputFileSummaryMatches(`\`\`\`json\n${JSON.stringify(fixture.expected)}\n\`\`\``, fixture.expected)).toBe(true);

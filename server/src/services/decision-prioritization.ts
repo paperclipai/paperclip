@@ -3,6 +3,7 @@ import { and, desc, eq, gte, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import {
   agents,
   approvals,
+  budgetIncidents,
   budgetReservations,
   companies,
   companyDecisionModels,
@@ -10,6 +11,9 @@ import {
   companySecrets,
   decisionInvocations,
   decisions,
+  decisionTargetIssues,
+  heartbeatRuns,
+  issueRecoveryActions,
   issues,
   issueThreadInteractions,
   projects,
@@ -31,6 +35,13 @@ import {
 } from "@paperclipai/shared";
 import { withOperationAccountingTransaction } from "./accounting-transaction.js";
 import { aiConnectionService } from "./ai-connections.js";
+import {
+  filterReadableAgentIdsForAttention,
+  filterReadableBudgetIncidentsForAttention,
+  listReadableAgentNamesForAttention,
+} from "./attention-agent-budget-lanes.js";
+import { readRunIssueId } from "./attention-source-eligibility.js";
+import { approvalReadSqlCondition, issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
 import { queueBudgetEvaluation } from "./budget-evaluation-work.js";
 import { budgetServiceInTransaction } from "./budgets.js";
 import { createCostEventInTransaction } from "./costs.js";
@@ -1598,8 +1609,401 @@ export function decisionPrioritizationService(
     return { distilled, nextWakeAt };
   }
 
+  const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+  async function getUserProfile(
+    companyId: string,
+    userId: string,
+    options: { actor?: AuthorizationActor; canReadJoinRequests?: boolean } = {},
+  ) {
+    const [prioritizationStatus, row] = await Promise.all([
+      status(companyId),
+      db
+        .select({
+          profileText: userDecisionProfiles.profileText,
+          profileSource: userDecisionProfiles.profileSource,
+          profileVersion: userDecisionProfiles.profileVersion,
+          sourceActionCount: userDecisionProfiles.sourceActionCount,
+          distilledAt: userDecisionProfiles.distilledAt,
+          resetAt: userDecisionProfiles.resetAt,
+          updatedAt: userDecisionProfiles.updatedAt,
+        })
+        .from(userDecisionProfiles)
+        .where(
+          and(
+            eq(userDecisionProfiles.companyId, companyId),
+            eq(userDecisionProfiles.userId, userId),
+          ),
+        )
+        .limit(1)
+        .then((rows) => rows[0] ?? null),
+    ]);
+
+    if (options.actor?.type !== "agent") {
+      return {
+        userId,
+        status: prioritizationStatus,
+        profile: row
+          ? {
+              profileText: row.profileText,
+              profileSource: row.profileSource,
+              profileVersion: row.profileVersion,
+              sourceActionCount: row.sourceActionCount,
+              distilledAt: row.distilledAt?.toISOString() ?? null,
+              updatedAt: row.updatedAt.toISOString(),
+            }
+          : null,
+      };
+    }
+
+    // Never return the user-wide distilled profile to an agent, because it may
+    // summarize private tasks, projects, or requesters the agent cannot read.
+    // Instead, build a deterministic digest strictly from behavior events whose
+    // underlying sources are readable by this agent.
+    const windowStart = new Date(nowFn().getTime() - DISTILL_WINDOW_MS);
+    const cutoff = row?.resetAt && row.resetAt > windowStart ? row.resetAt : windowStart;
+    const rawEvents = await db
+      .select({
+        sourceKind: userDecisionBehaviorEvents.sourceKind,
+        sourceId: userDecisionBehaviorEvents.sourceId,
+        action: userDecisionBehaviorEvents.action,
+        cardType: userDecisionBehaviorEvents.cardType,
+        title: userDecisionBehaviorEvents.title,
+        projectName: userDecisionBehaviorEvents.projectName,
+        requesterLabel: userDecisionBehaviorEvents.requesterLabel,
+        skippedAboveCount: userDecisionBehaviorEvents.skippedAboveCount,
+        latencySeconds: userDecisionBehaviorEvents.latencySeconds,
+        createdAt: userDecisionBehaviorEvents.createdAt,
+      })
+      .from(userDecisionBehaviorEvents)
+      .where(
+        and(
+          eq(userDecisionBehaviorEvents.companyId, companyId),
+          eq(userDecisionBehaviorEvents.userId, userId),
+          gte(userDecisionBehaviorEvents.createdAt, cutoff),
+        ),
+      )
+      .orderBy(desc(userDecisionBehaviorEvents.createdAt))
+      .limit(DISTILL_MAX_EVENTS);
+
+    if (rawEvents.length === 0) {
+      return { userId, status: prioritizationStatus, profile: null };
+    }
+
+    const interactionIds = [...new Set(
+      rawEvents
+        .filter((e) => e.sourceKind === "issue_thread_interaction" && UUID_RE.test(e.sourceId))
+        .map((e) => e.sourceId),
+    )];
+    const approvalIds = [...new Set(
+      rawEvents
+        .filter((e) => e.sourceKind === "approval" && UUID_RE.test(e.sourceId))
+        .map((e) => e.sourceId),
+    )];
+    const decisionIds = [...new Set(
+      rawEvents
+        .filter((e) => e.sourceKind === "decision" && UUID_RE.test(e.sourceId))
+        .map((e) => e.sourceId),
+    )];
+    const failedRunIds = [...new Set(
+      rawEvents
+        .filter((e) => e.sourceKind === "failed_run" && UUID_RE.test(e.sourceId))
+        .map((e) => e.sourceId),
+    )];
+    const recoveryActionIds = [...new Set(
+      rawEvents
+        .filter((e) => e.sourceKind === "recovery_action" && UUID_RE.test(e.sourceId))
+        .map((e) => e.sourceId),
+    )];
+    const agentAlertIds = [...new Set(
+      rawEvents
+        .filter((e) => e.sourceKind === "agent_error_alert" && UUID_RE.test(e.sourceId))
+        .map((e) => e.sourceId),
+    )];
+    const budgetAlertIds = [...new Set(
+      rawEvents
+        .filter((e) => e.sourceKind === "budget_alert" && UUID_RE.test(e.sourceId))
+        .map((e) => e.sourceId),
+    )];
+    const directIssueSourceKinds = new Set<string>(["review", "blocker_attention", "productivity_review"]);
+    const directIssueIds = [...new Set(
+      rawEvents
+        .filter((e) => directIssueSourceKinds.has(e.sourceKind) && UUID_RE.test(e.sourceId))
+        .map((e) => e.sourceId),
+    )];
+
+    const [runRows, recoveryRows, budgetRows] = await Promise.all([
+      failedRunIds.length > 0
+        ? db
+            .select({
+              id: heartbeatRuns.id,
+              agentId: heartbeatRuns.agentId,
+              issueId: heartbeatRuns.issueId,
+              nativeIssueId: heartbeatRuns.nativeIssueId,
+              contextSnapshot: heartbeatRuns.contextSnapshot,
+            })
+            .from(heartbeatRuns)
+            .where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, failedRunIds)))
+        : Promise.resolve([]),
+      recoveryActionIds.length > 0
+        ? db
+            .select({
+              id: issueRecoveryActions.id,
+              sourceIssueId: issueRecoveryActions.sourceIssueId,
+              recoveryIssueId: issueRecoveryActions.recoveryIssueId,
+            })
+            .from(issueRecoveryActions)
+            .where(and(eq(issueRecoveryActions.companyId, companyId), inArray(issueRecoveryActions.id, recoveryActionIds)))
+        : Promise.resolve([]),
+      budgetAlertIds.length > 0
+        ? db
+            .select({
+              id: budgetIncidents.id,
+              scopeType: budgetIncidents.scopeType,
+              scopeId: budgetIncidents.scopeId,
+            })
+            .from(budgetIncidents)
+            .where(and(eq(budgetIncidents.companyId, companyId), inArray(budgetIncidents.id, budgetAlertIds)))
+        : Promise.resolve([]),
+    ]);
+
+    const runMetaByRunId = new Map<string, { agentId: string; issueId: string }>();
+    for (const run of runRows) {
+      const issueId = run.issueId ?? run.nativeIssueId ?? readRunIssueId(run.contextSnapshot);
+      if (issueId && UUID_RE.test(issueId)) {
+        runMetaByRunId.set(run.id, { agentId: run.agentId, issueId });
+      }
+    }
+
+    const allIssueIdsToCheck = [
+      ...new Set([
+        ...directIssueIds,
+        ...[...runMetaByRunId.values()].map((r) => r.issueId),
+        ...recoveryRows.flatMap((r) =>
+          [r.sourceIssueId, r.recoveryIssueId].filter((id): id is string => Boolean(id && UUID_RE.test(id))),
+        ),
+      ]),
+    ];
+
+    const allAgentIdsToCheck = [
+      ...new Set([
+        ...agentAlertIds,
+        ...[...runMetaByRunId.values()].map((r) => r.agentId),
+      ]),
+    ];
+
+    const needsIssueRead = interactionIds.length > 0 || decisionIds.length > 0 || allIssueIdsToCheck.length > 0;
+    const [issueRead, approvalRead] = await Promise.all([
+      needsIssueRead ? issueReadSqlCondition(db, options.actor) : Promise.resolve(null),
+      approvalIds.length > 0 ? approvalReadSqlCondition(db, options.actor) : Promise.resolve(null),
+    ]);
+
+    const [
+      readableInteractionRows,
+      readableApprovalRows,
+      readableDecisionRows,
+      readableIssueRows,
+      readableAgents,
+      readableBudgetRows,
+    ] = await Promise.all([
+      interactionIds.length > 0
+        ? db
+            .select({
+              id: issueThreadInteractions.id,
+              createdByAgentId: issueThreadInteractions.createdByAgentId,
+            })
+            .from(issueThreadInteractions)
+            .innerJoin(
+              issues,
+              and(
+                eq(issues.id, issueThreadInteractions.issueId),
+                eq(issues.companyId, issueThreadInteractions.companyId),
+              ),
+            )
+            .where(
+              and(
+                eq(issueThreadInteractions.companyId, companyId),
+                inArray(issueThreadInteractions.id, interactionIds),
+                issueRead!,
+              ),
+            )
+        : Promise.resolve([]),
+      approvalIds.length > 0
+        ? db
+            .select({
+              id: approvals.id,
+              requestedByAgentId: approvals.requestedByAgentId,
+            })
+            .from(approvals)
+            .where(
+              and(
+                eq(approvals.companyId, companyId),
+                inArray(approvals.id, approvalIds),
+                approvalRead!,
+              ),
+            )
+        : Promise.resolve([]),
+      decisionIds.length > 0
+        ? db
+            .select({
+              id: decisions.id,
+              originAgentId: decisions.originAgentId,
+            })
+            .from(decisions)
+            .innerJoin(
+              issues,
+              and(
+                eq(issues.id, decisions.originIssueId),
+                eq(issues.companyId, decisions.companyId),
+              ),
+            )
+            .where(
+              and(
+                eq(decisions.companyId, companyId),
+                inArray(decisions.id, decisionIds),
+                issueRead!,
+                sql`not exists (
+                  select 1 from ${decisionTargetIssues} dti
+                  inner join ${issues} on ${issues.id} = dti.issue_id and ${issues.companyId} = dti.company_id
+                  where dti.decision_id = ${decisions.id}
+                    and dti.company_id = ${decisions.companyId}
+                    and not (${issueRead!})
+                )`,
+              ),
+            )
+        : Promise.resolve([]),
+      allIssueIdsToCheck.length > 0
+        ? db
+            .select({
+              id: issues.id,
+              assigneeAgentId: issues.assigneeAgentId,
+            })
+            .from(issues)
+            .where(
+              and(
+                eq(issues.companyId, companyId),
+                inArray(issues.id, allIssueIdsToCheck),
+                issueRead!,
+              ),
+            )
+        : Promise.resolve([]),
+      allAgentIdsToCheck.length > 0
+        ? filterReadableAgentIdsForAttention(db, companyId, options.actor, allAgentIdsToCheck)
+        : Promise.resolve(new Set<string>()),
+      budgetRows.length > 0
+        ? filterReadableBudgetIncidentsForAttention(db, companyId, options.actor, budgetRows)
+        : Promise.resolve([]),
+    ]);
+
+    const readableInteractions = new Set(readableInteractionRows.map((r) => r.id));
+    const readableApprovals = new Set(readableApprovalRows.map((r) => r.id));
+    const readableDecisions = new Set(readableDecisionRows.map((r) => r.id));
+    const readableIssues = new Set(readableIssueRows.map((r) => r.id));
+    const interactionRequesterAgentById = new Map(
+      readableInteractionRows.map((r) => [r.id, r.createdByAgentId]),
+    );
+    const approvalRequesterAgentById = new Map(
+      readableApprovalRows.map((r) => [r.id, r.requestedByAgentId]),
+    );
+    const decisionRequesterAgentById = new Map(
+      readableDecisionRows.map((r) => [r.id, r.originAgentId]),
+    );
+    const issueAssigneeAgentById = new Map(
+      readableIssueRows.map((r) => [r.id, r.assigneeAgentId]),
+    );
+    const readableRecoveryActions = new Set(
+      recoveryRows
+        .filter(
+          (r) =>
+            readableIssues.has(r.sourceIssueId) &&
+            (!r.recoveryIssueId || readableIssues.has(r.recoveryIssueId)),
+        )
+        .map((r) => r.id),
+    );
+    const readableBudgetAlerts = new Set(readableBudgetRows.map((b) => b.id));
+
+    const permittedEvents = rawEvents.filter((event) => {
+      if (event.sourceKind === "issue_thread_interaction") return readableInteractions.has(event.sourceId);
+      if (event.sourceKind === "approval") return readableApprovals.has(event.sourceId);
+      if (event.sourceKind === "decision") return readableDecisions.has(event.sourceId);
+      if (event.sourceKind === "join_request") return options.canReadJoinRequests === true;
+      if (event.sourceKind === "failed_run") {
+        const meta = runMetaByRunId.get(event.sourceId);
+        return Boolean(meta && readableIssues.has(meta.issueId) && readableAgents.has(meta.agentId));
+      }
+      if (event.sourceKind === "recovery_action") return readableRecoveryActions.has(event.sourceId);
+      if (event.sourceKind === "agent_error_alert") return readableAgents.has(event.sourceId);
+      if (event.sourceKind === "budget_alert") return readableBudgetAlerts.has(event.sourceId);
+      if (directIssueSourceKinds.has(event.sourceKind)) {
+        return readableIssues.has(event.sourceId);
+      }
+      return false;
+    });
+
+    if (permittedEvents.length === 0) {
+      return { userId, status: prioritizationStatus, profile: null };
+    }
+
+    const resolveRequesterAgentId = (event: (typeof permittedEvents)[number]): string | null => {
+      if (event.sourceKind === "issue_thread_interaction") {
+        return interactionRequesterAgentById.get(event.sourceId) ?? null;
+      }
+      if (event.sourceKind === "approval") {
+        return approvalRequesterAgentById.get(event.sourceId) ?? null;
+      }
+      if (event.sourceKind === "decision") {
+        return decisionRequesterAgentById.get(event.sourceId) ?? null;
+      }
+      if (event.sourceKind === "failed_run") {
+        return runMetaByRunId.get(event.sourceId)?.agentId ?? null;
+      }
+      if (event.sourceKind === "agent_error_alert") {
+        return event.sourceId;
+      }
+      if (directIssueSourceKinds.has(event.sourceKind)) {
+        return issueAssigneeAgentById.get(event.sourceId) ?? null;
+      }
+      return null;
+    };
+
+    const requesterAgentIds = [
+      ...new Set(
+        permittedEvents
+          .map((event) => resolveRequesterAgentId(event))
+          .filter((id): id is string => Boolean(id)),
+      ),
+    ];
+    const readableRequesterNames =
+      requesterAgentIds.length > 0
+        ? await listReadableAgentNamesForAttention(db, companyId, options.actor, requesterAgentIds)
+        : new Map<string, string>();
+
+    const sanitizedEvents = permittedEvents.map((event) => {
+      const requesterAgentId = resolveRequesterAgentId(event);
+      const verifiedName = requesterAgentId ? readableRequesterNames.get(requesterAgentId) ?? null : null;
+      return {
+        ...event,
+        requesterLabel: verifiedName ? truncate(verifiedName, 120) : null,
+      };
+    });
+
+    return {
+      userId,
+      status: prioritizationStatus,
+      profile: {
+        profileText: buildDeterministicProfileDigest(sanitizedEvents),
+        profileSource: "scoped",
+        profileVersion: row?.profileVersion ?? 0,
+        sourceActionCount: sanitizedEvents.length,
+        distilledAt: row?.distilledAt?.toISOString() ?? null,
+        updatedAt: (row?.updatedAt ?? sanitizedEvents[0]!.createdAt).toISOString(),
+      },
+    };
+  }
+
   return {
     status,
+    getUserProfile,
     attachCachedScoresForRead,
     enqueueUnscoredForRead,
     attachAndEnqueueForRead,

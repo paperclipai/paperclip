@@ -1,4 +1,5 @@
 import { parseDocumentAnnotationHash } from "@/lib/document-annotation-hash";
+import { motionMilliseconds } from "@/lib/onboarding-motion-tokens";
 import { type ThreadScrollAnchor, threadScrollAnchorDelta } from "./scroll-anchor";
 import { createContext, useContext } from "react";
 
@@ -11,12 +12,52 @@ export const TaskChatScrollNavigation = createContext<{
 } | null>(null);
 export const TaskChatScrollReady = createContext(true);
 
+/**
+ * Find an element by ID within a specific root container. Falls back to a scoped
+ * search when another pane (such as a coordinator chat beside a right-hand task
+ * drawer) renders an element with the same ID earlier in DOM order.
+ */
+export function findElementByIdWithin(root: Element | null, id: string): HTMLElement | null {
+  if (!root || !id) return null;
+  const direct = document.getElementById(id);
+  if (direct && root.contains(direct)) return direct;
+  for (const candidate of root.querySelectorAll<HTMLElement>("[id]")) {
+    if (candidate.id === id) return candidate;
+  }
+  return null;
+}
+
 /** Decision links name the conversation anchor separately from the artifact. */
 export function taskChatHashAnchor(hash: string): string | null {
   const documentTarget = parseDocumentAnnotationHash(hash);
   if (documentTarget?.interactionId) return `interaction-${documentTarget.interactionId}`;
   if (documentTarget) return null;
   try { return hash ? decodeURIComponent(hash.slice(1).split("&")[0]!) : null; } catch { return null; }
+}
+
+const DEEP_LINK_HIGHLIGHT_TOKEN = "--motion-deep-link-highlight";
+const deepLinkHighlightTimers = new WeakMap<HTMLElement, number>();
+
+/** Briefly highlight a deep-linked message element without re-rendering the thread. */
+export function highlightDeepLinkedMessage(target: HTMLElement): () => void {
+  const existing = deepLinkHighlightTimers.get(target);
+  if (existing !== undefined) window.clearTimeout(existing);
+  delete target.dataset.deepLinkHighlighted;
+  // Trigger reflow so re-linking the same message restarts the CSS highlight animation.
+  void target.offsetWidth;
+  target.dataset.deepLinkHighlighted = "true";
+  const timer = window.setTimeout(() => {
+    delete target.dataset.deepLinkHighlighted;
+    deepLinkHighlightTimers.delete(target);
+  }, motionMilliseconds(DEEP_LINK_HIGHLIGHT_TOKEN));
+  deepLinkHighlightTimers.set(target, timer);
+  return () => {
+    if (deepLinkHighlightTimers.get(target) === timer) {
+      window.clearTimeout(timer);
+      deepLinkHighlightTimers.delete(target);
+      delete target.dataset.deepLinkHighlighted;
+    }
+  };
 }
 
 /** Document navigation opens a pane without starting a new thread reading. */
@@ -66,8 +107,8 @@ export function useTaskChatScrollNavigation() {
       }
       if (navigation.hash) {
         const id = taskChatHashAnchor(navigation.hash);
-        const target = id ? document.getElementById(id) : null;
-        if (target && root.contains(target)) return scrollTop + target.getBoundingClientRect().top - viewportTop;
+        const target = id ? findElementByIdWithin(root, id) : null;
+        if (target) return scrollTop + target.getBoundingClientRect().top - viewportTop;
       }
       return startAtTitle ? 0 : null;
     },

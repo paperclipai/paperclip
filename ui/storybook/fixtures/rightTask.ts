@@ -26,7 +26,6 @@ export const rightTaskUserId = "user-board";
 const baseTime = new Date("2026-12-20T15:00:00Z");
 
 export interface RightTaskScenario {
-  enabled?: boolean;
   fileViewer?: boolean;
   initialOpenTaskRef?: string | null;
 }
@@ -565,7 +564,6 @@ export function createRightTaskFixtureState(options: RightTaskScenario = {}): Ri
   };
 
   const experimental = instanceExperimentalSettingsSchema.parse({
-    enableDottasRightTask: options.enabled !== false,
     enableExperimentalFileViewer: options.fileViewer !== false,
   });
 

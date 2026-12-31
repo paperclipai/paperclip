@@ -1,10 +1,10 @@
-import type { FolderListResult, RoutineListItem } from "@paperclipai/shared";
+import type { RoutineListItem } from "@paperclipai/shared";
 import { describe, expect, it } from "vitest";
 import { selectRoutineRows } from "./routine-list-data";
 import { defaultRoutineView } from "./routine-list-view";
 
-describe("routine rows shared by current and Classic pages", () => {
-  it.each(["all", "folder-17", "unfiled"])("bounds filtering, sorting, and folder counts for %s", (selection) => {
+describe("routine list rows", () => {
+  it("bounds filtering and sorting", () => {
     const folderCount = 120;
     const routineCount = folderCount * 10;
     let rowReads = 0;
@@ -23,15 +23,6 @@ describe("routine rows shared by current and Classic pages", () => {
       },
     );
     const date = new Date("2026-04-01T00:00:00Z");
-    const folders: FolderListResult = {
-      kind: "routine", allCount: routineCount, unfiledCount: folderCount,
-      folders: Array.from({ length: folderCount }, (_, index) => ({
-        id: `folder-${index}`, companyId: "company-1", kind: "routine",
-        name: `Folder ${index}`, slug: `folder-${index}`, path: `folder-${index}`,
-        parentId: null, systemKey: null, depth: 0, color: null, position: index,
-        createdAt: date, updatedAt: date, itemCount: 9,
-      })),
-    };
     const routines = Array.from({ length: routineCount }, (_, index) => {
       const folder = Math.floor(index / 10);
       const slot = index % 10;
@@ -61,22 +52,17 @@ describe("routine rows shared by current and Classic pages", () => {
       });
     }).reverse();
 
-    // Both Routines pages call this selector for the table and folder rail.
     const result = selectRoutineRows(routines, {
       ...defaultRoutineView, query: "weekly operations", statuses: ["active"], origins: ["manual"],
       projects: selectedIds("project"), agents: selectedIds("agent"), responsibleUsers: selectedIds("user"),
-    }, folders, selection);
+    });
     const measuredRowReads = rowReads;
     const expectedIds = Array.from({ length: folderCount }, (_, folder) =>
-      (selection === "unfiled" ? [9] : selection === "all" ? [0, 8, 9] : folder === 17 ? [0, 8] : [])
-        .map(slot => `routine-${folder * 10 + slot}`),
+      [0, 8, 9].map(slot => `routine-${folder * 10 + slot}`),
     ).flat();
 
     expect(result.sortedRoutines.map(row => row.id)).toEqual(expectedIds);
     expect(result.visibleRoutines).toHaveLength(folderCount * 8);
-    expect(result.railFolderResult).toMatchObject({ allCount: folderCount * 8, unfiledCount: folderCount });
-    expect(result.railFolderResult?.folders.map(folder => folder.itemCount)).toEqual(Array(folderCount).fill(7));
-    expect(folders.folders[0].itemCount).toBe(9);
     expect(selectionReads).toBeGreaterThanOrEqual(folderCount * 3);
     expect(selectionReads).toBeLessThanOrEqual(folderCount * 6);
     expect(measuredRowReads).toBeGreaterThanOrEqual(routineCount);

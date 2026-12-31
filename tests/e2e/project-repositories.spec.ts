@@ -78,9 +78,12 @@ test("a short new-project dialog keeps actions visible and rejects unavailable s
   await page.getByRole("menuitem", { name: "Add repository", exact: true }).click();
   await page.getByPlaceholder("Search all repositories…").fill("org/repo-80");
   await page.getByRole("option").filter({ hasText: "org/repo-80" }).click();
+  await expect(page.getByPlaceholder("Search all repositories…")).toHaveCount(0);
+  await dialog.getByRole("button", { name: "Add context", exact: true }).click();
+  await page.getByRole("menuitem", { name: "Add repository", exact: true }).click();
   await page.getByPlaceholder("Search all repositories…").fill("org/repo-79");
   await page.getByRole("option").filter({ hasText: "org/repo-79" }).click();
-  await page.getByRole("button", { name: "Done (2)", exact: true }).click();
+  await expect(page.getByPlaceholder("Search all repositories…")).toHaveCount(0);
   const submit = dialog.getByRole("button", { name: "Create project", exact: true });
   const bounds = await submit.boundingBox();
   expect(bounds!.y + bounds!.height).toBeLessThanOrEqual(420);
@@ -90,4 +93,68 @@ test("a short new-project dialog keeps actions visible and rejects unavailable s
   await expect(dialog.getByText("org/repo-80", { exact: true })).toBeVisible();
   const projects = await (await page.request.get(`/api/companies/${company.id}/projects`)).json();
   expect(projects).toHaveLength(0);
+});
+
+test("private repo project setup auto-selects default GitHub connection and lets multi-connection users switch", async ({ page }) => {
+  const company = await (await page.request.post("/api/companies", { data: { name: "Default GitHub auth" } })).json();
+  const privateRepo = {
+    id: "42",
+    fullName: "paperclipai/paperclip-content",
+    url: "https://github.com/paperclipai/paperclip-content",
+    connections: ["Dotta's Github"],
+    private: true,
+  };
+  await page.route(`**/api/companies/${company.id}/project-environments`, (route) =>
+    route.fulfill({
+      json: {
+        groups: [
+          {
+            storageProviderPluginId: "paperclip-compute",
+            requiresGitAuthorization: true,
+            environments: [{ id: "env-1", name: "Paperclip Compute" }],
+          },
+        ],
+        defaultEnvironmentId: "env-1",
+        error: null,
+      },
+    }),
+  );
+  await page.route(`**/api/companies/${company.id}/project-repositories`, (route) =>
+    route.fulfill({ json: { repositories: [privateRepo], connectionCount: 1, failedConnectionCount: 0 } }),
+  );
+  await page.route(`**/api/companies/${company.id}/project-git-authorizations`, (route) =>
+    route.fulfill({
+      json: [
+        { grantId: "grant-default", login: "dotta", connectionName: "Dotta's Github", repositoryIds: ["42"] },
+      ],
+    }),
+  );
+  let capturedPayload: Record<string, unknown> | null = null;
+  await page.route(`**/api/companies/${company.id}/projects`, async (route) => {
+    if (route.request().method() === "POST") {
+      capturedPayload = route.request().postDataJSON() as Record<string, unknown>;
+      await route.fulfill({ status: 201, json: { id: "proj-e2e", urlKey: "f500", name: "F500", workspaces: [] } });
+      return;
+    }
+    await route.continue();
+  });
+
+  await page.goto(`/${company.issuePrefix}/projects`);
+  await page.getByRole("button", { name: "Create project", exact: true }).first().click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("textbox", { name: "Project name" }).fill("F500");
+  await dialog.getByRole("button", { name: /paperclipai\/paperclip-content/ }).click();
+
+  // Single matching connection: auto-selected without forcing a dropdown pick.
+  await expect(dialog.getByText("dotta · Dotta's Github")).toBeVisible();
+  await expect(dialog.getByLabel("GitHub account for project")).toHaveCount(0);
+  const submit = dialog.getByRole("button", { name: "Create project", exact: true });
+  await expect(submit).toBeEnabled();
+  await submit.click();
+  await expect(dialog).toHaveCount(0);
+  expect(capturedPayload).toMatchObject({
+    name: "F500",
+    repositoryIds: ["42"],
+    gitAuthorizationGrantId: "grant-default",
+  });
 });

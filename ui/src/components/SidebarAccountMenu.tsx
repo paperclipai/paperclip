@@ -75,7 +75,7 @@ function MenuAction({
 
   const content = (
     <>
-      <span className="flex size-5 shrink-0 items-center justify-center text-muted-foreground">
+      <span className="flex size-4 shrink-0 items-center justify-center text-muted-foreground">
         <Icon className="size-4" />
       </span>
       <TruncatedText className="min-w-0 flex-1 truncate">{label}</TruncatedText>
@@ -328,7 +328,7 @@ export function SidebarAccountMenu({
                   onClick={handleSignOut}
                   disabled={signOutMutation.isPending}
                 >
-                  <span className="flex size-5 shrink-0 items-center justify-center text-muted-foreground">
+                  <span className="flex size-4 shrink-0 items-center justify-center text-muted-foreground">
                     <LogOut className="size-4" />
                   </span>
                   <TruncatedText className="min-w-0 flex-1 truncate">

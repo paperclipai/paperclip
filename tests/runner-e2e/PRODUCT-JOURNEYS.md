@@ -424,7 +424,8 @@ errors, credentials, request headers, and auth screenshots are excluded. All
 Cloud evidence is private; the public history publisher rejects these bundles.
 After the product region appears, the first capture has up to five seconds.
 On timeout, the browser checks the product region again and retries once for
-up to 15 seconds. Both attempts respect the campaign deadline. If capture still
+up to 15 seconds. The retry can use fallback fonts while web fonts load.
+Both attempts respect the campaign deadline. If capture still
 times out, the journey reports `product_screenshot_timeout`.
 The private provider uses conditional S3 identity/stack leases and intent/receipt
 ownership manifests. An expired lease permits cleanup recovery, not reuse.
@@ -608,7 +609,9 @@ After navigation, each handoff allows up to 30 seconds for the rich editor to
 become visible while chat history loads, bounded by the campaign deadline.
 For each draft text segment and mention query, the harness types the first
 character and inserts the remaining text in one browser input action. It selects
-both mentions from the composer menu.
+both mentions from the composer menu. If a click times out, the harness continues
+only when the chip is visible and passes the same target and caret checks. It
+never repeats the click.
 For each delegated task, the journey saves its creation intent after the exact
 mention chips are ready and Send is actionable. Navigation or editor failures
 before that boundary do not leave an intent for an unsubmitted request. A failed

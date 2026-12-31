@@ -771,6 +771,7 @@ pub(crate) struct Welcome {
     pub(crate) acked_source_seq: Option<u64>,
     pub(crate) pending_commands: Vec<Command>,
     pub(crate) warm_transition_version: Option<u64>,
+    pub(crate) warm_transition_in_place_version: Option<u64>,
     pub(crate) lease_renewal_version: Option<u64>,
     pub(crate) warm_transition: Option<Value>,
     pub(crate) warm_transition_phase: Option<String>,
@@ -1036,6 +1037,7 @@ impl AuthenticatedTransport {
                     "protocolMin": PROTOCOL_MIN_VERSION,
                     "protocolMax": PROTOCOL_VERSION,
                     "warmTransitionVersion": 1,
+                    "warmTransitionInPlaceVersion": 1,
                     "recoveryCursorVersion": 1,
                     "runnerInstanceId": state.runner_instance_id,
                     "environmentLeaseId": state.environment_lease_id,
@@ -1526,6 +1528,9 @@ fn validate_welcome(
         acked_source_seq: payload.get("ackedSourceSeq").and_then(Value::as_u64),
         pending_commands,
         warm_transition_version: payload.get("warmTransitionVersion").and_then(Value::as_u64),
+        warm_transition_in_place_version: payload
+            .get("warmTransitionInPlaceVersion")
+            .and_then(Value::as_u64),
         lease_renewal_version: payload
             .get("connectionLeaseRenewalVersion")
             .and_then(Value::as_u64),
@@ -1584,6 +1589,24 @@ fn validate_control_identity_version(
                 "control envelope connection lease is mismatched or expired",
             ));
         }
+    }
+    Ok(())
+}
+
+/// Checks a lease renewal reply like any control frame, except for the
+/// local expiry that the reply itself may extend.
+pub(crate) fn validate_lease_renewal_identity(
+    value: &Value,
+    state: &DurableState,
+    connection: &ConnectionMetadata,
+) -> Result<(), DurableRunnerError> {
+    validate_control_identity_version(value, state, None, connection.protocol_version)?;
+    if required_string(value, "connectionId")? != connection.connection_id
+        || required_string(value, "connectionLeaseId")? != connection.lease_id
+    {
+        return Err(DurableRunnerError::invalid(
+            "lease renewal connection identity is mismatched",
+        ));
     }
     Ok(())
 }
@@ -1827,6 +1850,7 @@ mod tests {
     include!("tests/listener_silent_controller.rs");
     include!("tests/loopback_nodelay.rs");
     include!("tests/ping_transport_reconnect.rs");
+    include!("tests/reconnect_lease_renewal.rs");
 
     use std::net::{IpAddr, Ipv4Addr, TcpListener};
     use std::path::PathBuf;

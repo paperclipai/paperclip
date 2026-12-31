@@ -1,5 +1,6 @@
 import { uiRefresh } from "@/lib/ui-refresh";
 import { CoordinatorConversationTasksPanel } from "@/components/coordinator/CoordinatorConversationTasksPanel";
+import { CoordinatorProjectTasksPanel } from "@/components/coordinator/CoordinatorProjectTasksPanel";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { TextAttachmentContext } from "@/context/TextAttachmentContext";
 import { TaskAttachmentPanel } from "./TaskAttachmentPanel";
@@ -10,19 +11,11 @@ import { useChatInitialLoadSettled } from "@/hooks/useChatInitialLoadSettled";
 import { notifyTaskPluginPanelClosed, taskPluginPanelActivationKey, taskPluginPanelId, type TaskPluginPanel } from "@/hooks/useTaskPluginPanels";
 import { PluginSlotMount } from "@/plugins/slots";
 import { TaskBrowserPanel } from "./TaskBrowserPanel";
-import { TaskPanelReader } from "./browse/TaskPanelReader";
 import { TaskPanelTabIcon } from "./browse/TaskPanelTabIcon";
 import { RightTaskPanel } from "./RightTaskPanel";
 import type { RightTaskStackEntry } from "./right-task-types";
-import { useDottasRightTaskEnabled } from "@/hooks/useDottasRightTaskEnabled";
 import { TaskPanelPeekContext, type TaskPanelPeek, type TaskPanelPeekTarget } from "@/context/TaskPanelPeekContext";
-import { useTaskPanelAllTasks } from "@/hooks/useTaskPanelAllTasks";
-import { useTaskPanelPeople } from "@/hooks/useTaskPanelPeople";
-import { taskPanelPathId } from "@/lib/task-panel-browse";
 import { parseIssuePathIdFromPath } from "@/lib/issue-reference";
-import { StatusIcon } from "@/components/StatusIcon";
-import { taskStatusIconProps } from "@/lib/task-status-presentation";
-import { timeAgo } from "@/lib/timeAgo";
 import {
   useCallback,
   useEffect,
@@ -128,6 +121,7 @@ import { TaskSkillPanel } from "./TaskSkillPanel";
 
 export interface TaskSidePanelProps {
   issue: Issue;
+  projectId?: string | null;
   documentEditor?: TaskDocumentEditorOptions;
   pluginPanels?: TaskPluginPanel[];
   pluginPanelsLoading?: boolean;
@@ -175,9 +169,9 @@ export interface TaskSidePanelProps {
     count: number;
     content: ReactNode;
     hasError?: boolean;
-    browsable?: boolean;
+    isLoading?: boolean;
   };
-  openTask?: { taskRef: string; title?: string | null; requestId: number } | null;
+  openTask?: { taskRef: string; title?: string | null; hash?: string | null; requestId: number } | null;
   onTaskOpened?: () => void;
   taskPeekEnabled?: boolean;
   onAttachmentOpened?: () => void;
@@ -191,7 +185,6 @@ export interface TaskSidePanelProps {
 
 const EMPTY_ISSUE_DOCUMENTS: IssueDocument[] = [];
 const EMPTY_PLUGIN_PANELS: TaskPluginPanel[] = [];
-const RECENT_TASK_COUNT = 5;
 
 function tabIcon(tab: SidePanelTabRecord<TaskSidePanelTabPayload>): ReactNode {
   switch (tab.payload.kind) {
@@ -308,7 +301,7 @@ export function TaskSidePanel(props: TaskSidePanelProps) {
   // Restoration happens once in the stateful host. A preference/account
   // change must replace that host before its persistence callback can write
   // the previous scope's tabs under the new scope's storage key.
-  return <TaskSidePanelForScope key={JSON.stringify([props.accountScope, props.issue.companyId, props.issue.id])} {...props} />;
+  return <TaskSidePanelForScope key={JSON.stringify([props.accountScope, props.issue.companyId, props.issue.id, props.projectId ?? null])} {...props} />;
 }
 
 function TaskSidePanelForScope({
@@ -325,6 +318,7 @@ function TaskSidePanelForScope({
   openBrowserId,
   onBrowserOpened,
   issue,
+  projectId,
   documentEditor,
   accountScope,
   childIssues = [],
@@ -369,9 +363,12 @@ function TaskSidePanelForScope({
   // agent's output. With the flag off a chat keeps the issue's own panels.
   const { enabled: agentChatEnabled } = useAgentChatEnabled();
   const { enabled: coordinatorWorkspaceEnabled } = useCoordinatorWorkspaceEnabled();
-  const { enabled: dottasRightTaskEnabled } = useDottasRightTaskEnabled();
   const rightTaskStacksRef = useRef(new Map<string, RightTaskStackEntry[]>());
   const conversationAgentId = agentChatEnabled ? issue.conversationAgentId ?? null : null;
+  const coordinatorChat = coordinatorWorkspaceEnabled && Boolean(conversationAgentId);
+  const chatTaskStackRef = useRef<RightTaskStackEntry[] | undefined>(undefined);
+  const [chatTaskOpens, setChatTaskOpens] = useState(0);
+  const [taskTabHashKeys, setTaskTabHashKeys] = useState<Record<string, number>>({});
   const showRelatedTasks = showSubtasksTab && !conversationAgentId;
   const viewer = useTaskSidePanelFileRouting();
   const artifactUploads = useIssueArtifactUploads(issue);
@@ -385,8 +382,9 @@ function TaskSidePanelForScope({
   })());
   const taskCount = tasksTab?.count ?? childIssues.length;
   const taskLabel = tasksTab ? "Tasks" : "Subtasks";
-  const tasksBrowsable = showRelatedTasks && tasksTab?.browsable === true;
+  const tasksLoading = showRelatedTasks && tasksTab?.isLoading === true;
   const initialSubtasksAvailableRef = useRef(showRelatedTasks && (taskCount > 0 || tasksTab?.hasError === true));
+  const initialTasksLoadingRef = useRef(tasksLoading);
   const subtasksDismissedRef = useRef(
     restoredRef.current?.userInteracted === true
       && restoredRef.current.state.tabs.length === 0,
@@ -422,7 +420,7 @@ function TaskSidePanelForScope({
       tabs = [taskPanelAgentTasksTab()];
     }
     if (!initialSubtasksAvailableRef.current) {
-      if (!tasksBrowsable) tabs = tabs.filter((tab) => tab.payload.kind !== "subtasks");
+      if (!initialTasksLoadingRef.current) tabs = tabs.filter((tab) => tab.payload.kind !== "subtasks");
     } else if (!coordinatorWorkspaceEnabled && !subtasksDismissedRef.current) {
       tabs = insertSubtasksAfterProperties(tabs);
     }
@@ -549,7 +547,7 @@ function TaskSidePanelForScope({
     && controller.tabs.some((tab) => tab.payload.kind === "artifacts");
   const canUploadArtifacts = hasArtifactUploadSlot && activeTab?.payload.kind === "artifacts";
   const relatedTasksPresent = showRelatedTasks && (taskCount > 0 || tasksTab?.hasError === true);
-  const subtasksAvailable = relatedTasksPresent || tasksBrowsable;
+  const subtasksAvailable = relatedTasksPresent;
   const hasSubtasksTab = controller.tabs.some((tab) => tab.id === "subtasks");
 
   useEffect(() => {
@@ -562,6 +560,7 @@ function TaskSidePanelForScope({
 
   useEffect(() => {
     if (!subtasksAvailable) {
+      if (tasksLoading) return;
       subtasksDismissedRef.current = false;
       if (hasSubtasksTab) controller.closeTab("subtasks");
       return;
@@ -579,6 +578,7 @@ function TaskSidePanelForScope({
     controller.tabs,
     hasSubtasksTab,
     subtasksAvailable,
+    tasksLoading,
     relatedTasksPresent,
     coordinatorWorkspaceEnabled,
   ]);
@@ -700,14 +700,11 @@ function TaskSidePanelForScope({
     if (!openTask) return;
     userInteractedRef.current = true;
     setLauncherOpen(false);
-    controller.openTab(taskPanelTaskTab(openTask.taskRef, openTask.title));
-    if (viewer.state || viewer.browse) viewer.close();
+    openTaskInPanelRef.current(openTask);
     onTaskOpened?.();
   }, [controller.openTab, openTask, onTaskOpened]);
 
   const chatChromeReady = useChatInitialLoadSettled();
-  const launcherTasksQuery = useTaskPanelAllTasks(issue.companyId, chatChromeReady && tasksBrowsable && (launcherOpen || !activeTab));
-  const { assigneeName } = useTaskPanelPeople(tasksBrowsable ? issue.companyId : "", chatChromeReady);
 
   const recentFilesQuery = useQuery({
     queryKey: queryKeys.issues.fileResources(issue.id, {
@@ -727,9 +724,18 @@ function TaskSidePanelForScope({
     userInteractedRef.current = true;
   }
 
+  const activeChatTask = activeTab?.payload.kind === "agent-tasks" && coordinatorChat && activeTab.payload.taskRef
+    ? {
+        taskRef: activeTab.payload.taskRef,
+        title: activeTab.payload.taskTitle ?? null,
+        hash: activeTab.payload.taskHash ?? null,
+      }
+    : null;
+  const scrollKey = activeChatTask ? `${controller.activeTabId}:task` : controller.activeTabId;
+
   function captureScroll() {
-    if (controller.activeTabId && bodyRef.current) {
-      scrollPositionsRef.current.set(controller.activeTabId, bodyRef.current.scrollTop);
+    if (scrollKey && bodyRef.current) {
+      scrollPositionsRef.current.set(scrollKey, bodyRef.current.scrollTop);
     }
   }
 
@@ -749,9 +755,9 @@ function TaskSidePanelForScope({
   }
 
   useLayoutEffect(() => {
-    const top = scrollPositionsRef.current.get(controller.activeTabId ?? "") ?? 0;
+    const top = scrollPositionsRef.current.get(scrollKey ?? "") ?? 0;
     return scheduleTaskPaneScroll(bodyRef.current, top);
-  }, [controller.activeTabId]);
+  }, [scrollKey]);
   useEffect(() => {
     if (activeTab) return;
     window.requestAnimationFrame(() => {
@@ -777,9 +783,9 @@ function TaskSidePanelForScope({
   }
 
   function carryTabsToOpenedTask(event: ReactMouseEvent<HTMLElement>) {
-    if (!taskPeekEnabled || event.button !== 0 || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
+    if (!taskPeekEnabled || coordinatorChat || event.button !== 0 || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
     const anchor = event.target instanceof Element ? event.target.closest("a[href]") : null;
-    if (!anchor || anchor.getAttribute("target") === "_blank") return;
+    if (!anchor || anchor.getAttribute("target") === "_blank" || anchor.hasAttribute("data-side-panel-click")) return;
     const taskRef = parseIssuePathIdFromPath(anchor.getAttribute("href"));
     if (!taskRef || taskRef === issue.id || taskRef === issue.identifier) return;
     carryTaskPanelStateTo(taskRef, { tabs: controller.tabs, activeTabId: controller.activeTabId }, issue);
@@ -788,8 +794,36 @@ function TaskSidePanelForScope({
   function openTaskInPanel(target: TaskPanelPeekTarget) {
     captureScroll();
     markInteracted();
-    controller.openTab(taskPanelTaskTab(target.taskRef, target.title));
+    if (coordinatorChat) {
+      chatTaskStackRef.current = undefined;
+      setChatTaskOpens((count) => count + 1);
+      controller.openTab(taskPanelAgentTasksTab());
+      controller.updateTab("agent-tasks", {
+        payload: {
+          kind: "agent-tasks",
+          taskRef: target.taskRef,
+          taskTitle: target.title ?? null,
+          ...(target.hash ? { taskHash: target.hash } : {}),
+        },
+      });
+    } else {
+      const tab = taskPanelTaskTab(target.taskRef, target.title, target.hash);
+      if (target.hash) {
+        rightTaskStacksRef.current.delete(tab.id);
+        setTaskTabHashKeys((previous) => ({ ...previous, [tab.id]: (previous[tab.id] ?? 0) + 1 }));
+      }
+      controller.openTab(tab);
+      if (target.hash) {
+        controller.updateTab(tab.id, {
+          payload: { kind: "task", taskRef: target.taskRef, hash: target.hash },
+        });
+      }
+    }
     if (viewer.state || viewer.browse) viewer.close();
+  }
+  function showChatTaskList() {
+    chatTaskStackRef.current = undefined;
+    controller.updateTab("agent-tasks", { payload: { kind: "agent-tasks" } });
   }
   const openTaskInPanelRef = useRef(openTaskInPanel);
   openTaskInPanelRef.current = openTaskInPanel;
@@ -797,6 +831,7 @@ function TaskSidePanelForScope({
     open: (target) => openTaskInPanelRef.current(target),
     isOpen: (taskRef) => controller.tabs.some((tab) => tab.id === `task:${taskRef}`),
     currentTaskRefs: [issue.id, ...(issue.identifier ? [issue.identifier] : [])],
+    opensOnClick: true,
   } : null, [taskPeekEnabled, controller.tabs, issue.id, issue.identifier]);
 
   function openDocument(document: Pick<IssueDocument, "key" | "title">) {
@@ -842,12 +877,18 @@ function TaskSidePanelForScope({
 
   const launcherSections = useMemo<SidePanelLauncherSection[]>(() => {
     const primary: SidePanelLauncherItem[] = conversationAgentId ? [
-      { id: "agent-tasks", label: "Tasks", description: "Tasks this agent worked on", icon: <ListChecks />, alreadyOpen: controller.tabs.some((tab) => tab.id === "agent-tasks") },
-      { id: "artifacts", label: "Artifacts", description: "Files this agent produced", icon: <Box />, alreadyOpen: controller.tabs.some((tab) => tab.id === "artifacts") },
+      {
+        id: "agent-tasks",
+        label: "Tasks",
+        description: projectId ? "Tasks in this project" : "Tasks this agent worked on",
+        icon: <ListChecks />,
+        alreadyOpen: controller.tabs.some((tab) => tab.id === "agent-tasks"),
+      },
+      { id: "artifacts", label: "Artifacts", description: projectId ? "Files in this project" : "Files this agent produced", icon: <Box />, alreadyOpen: controller.tabs.some((tab) => tab.id === "artifacts") },
       { id: "properties", label: "Properties", icon: <SlidersHorizontal />, alreadyOpen: controller.tabs.some((tab) => tab.id === "properties") },
     ] : [
       { id: "properties", label: "Properties", icon: <SlidersHorizontal />, alreadyOpen: controller.tabs.some((tab) => tab.id === "properties") },
-      ...(subtasksAvailable ? [{ id: "subtasks", label: taskLabel, description: tasksTab?.hasError ? "Could not load all tasks" : tasksBrowsable ? (taskCount > 0 ? `${taskCount} related, or browse all tasks` : "Browse all tasks") : `${taskCount} total`, icon: <ListTree />, alreadyOpen: controller.tabs.some((tab) => tab.id === "subtasks") }] : []),
+      ...(subtasksAvailable ? [{ id: "subtasks", label: taskLabel, description: tasksTab?.hasError ? "Could not load related tasks" : tasksTab ? `${taskCount} ${taskCount === 1 ? "related task" : "related tasks"}` : `${taskCount} total`, icon: <ListTree />, alreadyOpen: controller.tabs.some((tab) => tab.id === "subtasks") }] : []),
       { id: "artifacts", label: "Artifacts", icon: <Box />, alreadyOpen: controller.tabs.some((tab) => tab.id === "artifacts") },
     ];
     for (const [index, browser] of (browsersQuery.data ?? []).entries()) {
@@ -882,27 +923,6 @@ function TaskSidePanelForScope({
     if (documentItems.length > 0) {
       sections.push({ id: "documents", label: "Task documents", items: documentItems });
     }
-    if (tasksBrowsable) {
-      const recentTasks = (launcherTasksQuery.data ?? []).filter((task) => task.id !== issue.id).slice(0, RECENT_TASK_COUNT);
-      if (recentTasks.length > 0 || launcherTasksQuery.isLoading) {
-        sections.push({
-          id: "recent-tasks",
-          label: "Recently updated tasks",
-          items: recentTasks.map((task) => {
-            const taskRef = taskPanelPathId(task);
-            return {
-              id: `task:${taskRef}`,
-              label: task.title,
-              description: `${task.identifier ?? task.id.slice(0, 8)} · ${assigneeName(task)} · ${timeAgo(task.updatedAt)}`,
-              searchText: task.identifier ?? "",
-              icon: <StatusIcon {...taskStatusIconProps(task)} size="sm" />,
-              alreadyOpen: controller.tabs.some((tab) => tab.id === `task:${taskRef}`),
-            };
-          }),
-          loading: launcherTasksQuery.isLoading,
-        });
-      }
-    }
     if (fileTabsEnabled) {
       const recentItems = recentFilesQuery.data?.state === "available"
         ? recentFilesQuery.data.items.filter((item) => item.kind === "file").slice(0, 5).map((item) => ({
@@ -922,7 +942,7 @@ function TaskSidePanelForScope({
       });
     }
     return sections;
-  }, [pluginPanels, browsersQuery.data, conversationAgentId, taskCount, taskLabel, tasksTab?.hasError, controller.tabs, documents, fileTabsEnabled, planDocument, recentFilesQuery.data, recentFilesView.kind, recentFilesQuery.isLoading, subtasksAvailable, tasksBrowsable, launcherTasksQuery.data, launcherTasksQuery.isLoading, assigneeName, issue.id]);
+  }, [pluginPanels, browsersQuery.data, conversationAgentId, projectId, taskCount, taskLabel, tasksTab, controller.tabs, documents, fileTabsEnabled, planDocument, recentFilesQuery.data, recentFilesView.kind, recentFilesQuery.isLoading, subtasksAvailable]);
 
   function selectLauncherItem(item: SidePanelLauncherItem) {
     markInteracted();
@@ -1058,8 +1078,54 @@ function TaskSidePanelForScope({
   } else if (activeTab.payload.kind === "agent-tasks") {
     content = conversationAgentId ? (
       coordinatorWorkspaceEnabled
-        ? <CoordinatorConversationTasksPanel conversationIssueId={issue.id} />
-        : <AgentTasksPanel companyId={issue.companyId} agentId={conversationAgentId} excludeIssueId={issue.id} />
+        ? <>
+            <div
+              hidden={activeChatTask !== null}
+              className={chatTaskOpens > 0 && !activeChatTask ? "chat-tasks-list-return" : undefined}
+            >
+              {projectId ? (
+                <CoordinatorProjectTasksPanel
+                  companyId={issue.companyId}
+                  projectId={projectId}
+                  conversationIssueId={issue.id}
+                />
+              ) : (
+                <CoordinatorConversationTasksPanel
+                  companyId={issue.companyId}
+                  conversationIssueId={issue.id}
+                />
+              )}
+            </div>
+            {activeChatTask ? (
+              <div
+                key={`${activeChatTask.taskRef}:${chatTaskOpens}`}
+                className="chat-tasks-detail-enter h-full min-h-0"
+              >
+                <RightTaskPanel
+                  taskRef={activeChatTask.taskRef}
+                  initialTitle={activeChatTask.title}
+                  initialHash={activeChatTask.hash}
+                  initialHashKey={chatTaskOpens}
+                  initialStack={chatTaskStackRef.current}
+                  onStackChange={(nextStack) => {
+                    chatTaskStackRef.current = nextStack;
+                  }}
+                  centerTaskRefs={[issue.id, ...(issue.identifier ? [issue.identifier] : [])]}
+                  parentCrumb={{ label: "Tasks", onSelect: showChatTaskList }}
+                  opensTasksOnClick
+                  onClose={showChatTaskList}
+                />
+              </div>
+            ) : null}
+          </>
+        : (
+            <AgentTasksPanel
+              companyId={issue.companyId}
+              agentId={conversationAgentId}
+              projectId={projectId}
+              excludeIssueId={issue.id}
+            />
+          )
     ) : null;
   } else if (activeTab.payload.kind === "artifacts" && conversationAgentId) {
     content = (
@@ -1067,7 +1133,7 @@ function TaskSidePanelForScope({
         <section aria-label="Conversation documents">
           <TaskGeneralDocuments issue={issue} documentEditor={documentEditor ?? {}} />
         </section>
-        <AgentArtifactsPanel companyId={issue.companyId} agentId={conversationAgentId} />
+        <AgentArtifactsPanel companyId={issue.companyId} agentId={conversationAgentId} projectId={projectId} />
       </div>
     );
   } else if (activeTab.payload.kind === "artifacts") {
@@ -1079,6 +1145,7 @@ function TaskSidePanelForScope({
   } else if (activeTab.payload.kind === "issue-document") {
     const { documentKey, revisionId, revisionNumber, documentIssueId } = activeTab.payload;
     const sourceTask = documentIssueId ?? issue.identifier ?? issue.id;
+    const fromThisChat = Boolean(issue.conversationAgentId) && (!documentIssueId || documentIssueId === issue.id);
     const documentBody = documentKey === "plan" && !revisionId && revisionNumber == null && !documentIssueId ? (
       <IssuePropertiesPlansTab
         issue={issue}
@@ -1101,7 +1168,7 @@ function TaskSidePanelForScope({
         userProfileMap={documentEditor?.userProfileMap}
       />
     );
-    content = showDocumentSourceTask ? (
+    content = showDocumentSourceTask && !fromThisChat ? (
       <div className="flex flex-col gap-4">
         <TaskDocumentSourceLink taskRef={sourceTask} />
         {documentBody}
@@ -1110,11 +1177,13 @@ function TaskSidePanelForScope({
   } else if (activeTab.payload.kind === "attachment") {
     content = <TaskAttachmentPanel key={activeTab.payload.attachmentId} issueId={issue.id} attachmentId={activeTab.payload.attachmentId} />;
   } else if (activeTab.payload.kind === "task") {
-    content = dottasRightTaskEnabled ? (
+    content = (
       <RightTaskPanel
         key={activeTab.id}
         taskRef={activeTab.payload.taskRef}
         initialTitle={activeTab.label}
+        initialHash={activeTab.payload.hash ?? null}
+        initialHashKey={taskTabHashKeys[activeTab.id] ?? 0}
         initialStack={rightTaskStacksRef.current.get(activeTab.id)}
         onStackChange={(nextStack) => {
           rightTaskStacksRef.current.set(activeTab.id, nextStack);
@@ -1125,8 +1194,6 @@ function TaskSidePanelForScope({
           controller.closeTab(activeTab.id);
         }}
       />
-    ) : (
-      <TaskPanelReader key={activeTab.payload.taskRef} taskRef={activeTab.payload.taskRef} />
     );
   } else if (activeTab.payload.kind === "record") {
     content = <TaskRecordPanel key={activeTab.payload.recordId} companyId={issue.companyId} recordId={activeTab.payload.recordId} />;
@@ -1172,7 +1239,7 @@ function TaskSidePanelForScope({
   }
 
   const contentMode =
-    activeTab?.payload.kind === "task" && dottasRightTaskEnabled
+    activeChatTask || activeTab?.payload.kind === "task"
       ? "full-bleed"
       : activeTab?.contentMode ?? "full-bleed";
   const header = <>{tabStrip}{hasArtifactUploadSlot ? (
@@ -1192,7 +1259,7 @@ function TaskSidePanelForScope({
     <div className="flex h-full min-h-0 flex-col">
       <span className="sr-only" role="status" aria-live="polite">{artifactUploads.announcement}</span>
       {paneHeaderSlot ? createPortal(header, paneHeaderSlot) : (
-        <div className="flex h-(--side-panel-header-height) shrink-0 items-center gap-1 px-2">
+        <div className="flex h-(--side-panel-header-height) shrink-0 items-center gap-1 border-b border-border px-2">
           {header}
           {onRequestClose ? (
             mobile ? (

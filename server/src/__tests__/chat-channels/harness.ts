@@ -862,7 +862,7 @@ export function createChatChannelHarness() {
 
   async function configuredDiscordEndpoint(
     fixture: Awaited<ReturnType<typeof seedCompany>>,
-    overrides: Parameters<typeof createService>[2] = {},
+    overrides: { allowUnlinkedPeople?: boolean; enableChannels?: boolean } & Parameters<typeof createService>[2] = {},
   ) {
     const applicationId = uniqueDiscordApplicationId();
     const context = createService(
@@ -879,6 +879,13 @@ export function createChatChannelHarness() {
       },
       "owner-user",
     );
+    if (overrides.allowUnlinkedPeople !== false) {
+      await context.service.update(
+        endpoint.id,
+        { allowUnlinkedPeople: true },
+        "owner-user",
+      );
+    }
     await context.service.configure(
       endpoint.id,
       {
@@ -891,6 +898,16 @@ export function createChatChannelHarness() {
       },
       "owner-user",
     );
+    if (overrides.enableChannels !== false) {
+      const resources = await context.service.listResources(endpoint.id);
+      if (resources.length > 0) {
+        await context.service.replaceResources(
+          endpoint.id,
+          resources.map((r) => ({ id: r.id, enabled: true })),
+          "owner-user",
+        );
+      }
+    }
     const callbacks = context.runtime.configurations.get(
       endpoint.id,
     )?.callbacks;

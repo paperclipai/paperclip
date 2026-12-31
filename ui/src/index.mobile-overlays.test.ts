@@ -44,7 +44,7 @@ describe("index.css mobile toolbar wrapping and bottom-nav clearance", () => {
     const mobileBlocks = readMediaBlocks(css, "width\\s*<\\s*48rem");
     const combined = mobileBlocks.map((block) => block.body).join("\n");
     expect(combined).toMatch(/\.design-toolbar-actions\s*\{[^}]*flex-wrap:\s*wrap;[^}]*min-width:\s*0;[^}]*max-width:\s*100%;/s);
-    expect(combined).toMatch(/\[data-canonical-toolbar="inbox"\]\s*\[data-toolbar-search\]\s*\{[^}]*width:\s*100%;/s);
+    expect(combined).toMatch(/\[data-canonical-toolbar="inbox"\]\s*\[data-toolbar-search\]:not\(\[data-toolbar-search-expandable="true"\]\),\s*\[data-canonical-toolbar="inbox"\]\s*\[data-toolbar-search\]\[data-toolbar-search-expandable="true"\]\[data-expanded="true"\]\s*\{[^}]*width:\s*100%;/s);
   });
 
   it("collapses hidden .agents-org-controls-reveal on mobile list view", () => {
@@ -116,6 +116,18 @@ describe("index.css mobile toolbar wrapping and bottom-nav clearance", () => {
     // dock and bottom nav so the latest message stays clear of both bars.
     expect(css).toMatch(
       /\.paperclip-app-shell\[data-mobile="true"\]:not\(\[data-keyboard-open="true"\]\)\s+#main-content\s+\[data-task-chat-shell\]\s+\[data-testid="task-chat-scroller"\]\s*>\s*\.paperclip-mobile-thread[^{]*\{[^}]*padding-bottom:\s*calc\([^;]*--task-composer-dock-height[^;]*\);/s,
+    );
+  });
+
+  it("sizes the portalled mobile task side panel to visualViewport and bounds takeover height when the keyboard is open", () => {
+    expect(css).toMatch(
+      /\.mobile-task-side-panel\s*\{[^}]*--tc-mobile-interaction-card-max-h:\s*calc\(var\(--mobile-chat-viewport-height\)\s*\*\s*0\.5\);[^}]*height:\s*var\(--mobile-chat-viewport-height\);[^}]*max-height:\s*var\(--mobile-chat-viewport-height\);/s,
+    );
+    expect(css).toMatch(
+      /\.mobile-task-side-panel\[data-keyboard-open="true"\]\s*\{[^}]*padding-bottom:\s*0;/s,
+    );
+    expect(css).toMatch(
+      /:where\(\[data-ui-refresh\]\)\s+:is\(\.paperclip-app-shell,\s*\.mobile-task-side-panel\)\[data-mobile="true"\]\[data-keyboard-open="true"\]\s+\[data-takeover-scroll-scrub="true"\]\s+\[data-testid="task-chat-composer-takeover"\]\s*\{[^}]*max-height:\s*min\(\s*var\(--tc-mobile-interaction-card-max-h\),\s*var\(--tc-takeover-room,\s*var\(--tc-mobile-interaction-card-max-h\)\)\s*\);/s,
     );
   });
 });

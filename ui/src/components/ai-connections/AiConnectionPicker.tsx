@@ -6,6 +6,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import {
   AI_PROVIDERS,
   aiConnectionProblem,
+  aiConnectionRestrictedAudienceWarning,
   aiMethodLabel,
   bindingProblem,
   matchesAiRequirement,
@@ -70,6 +71,10 @@ export function AiConnectionPicker({
     currentUserId,
     agentId,
   ) : undefined;
+  const selectedConnection = value && value.mode !== "responsible_user"
+    ? connections.find((c) => c.id === value.connectionId && c.grantId === value.grantId)
+    : undefined;
+  const restrictedWarning = !problem ? aiConnectionRestrictedAudienceWarning(value, selectedConnection) : null;
   const select = (
     mode: "shared",
     connection: AiConnectionSummary,
@@ -136,11 +141,15 @@ export function AiConnectionPicker({
               else { const connection = compatible.find((item) => item.id === id); if (connection && !aiConnectionProblem(connection)) select("shared", connection); }
             }}
           />
-          {problem && (
+          {problem ? (
             <p role="status" className="text-sm text-destructive">
               {problem}
             </p>
-          )}
+          ) : restrictedWarning ? (
+            <p role="note" data-testid="ai-connection-restricted-audience-warning" className="text-xs text-warning">
+              {restrictedWarning}
+            </p>
+          ) : null}
           {!readOnly && (
             <div className="flex justify-end gap-2">
               {onReconnect && <Button type="button" variant="outline" onClick={onReconnect}>Reconnect account</Button>}

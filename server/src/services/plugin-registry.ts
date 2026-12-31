@@ -298,7 +298,7 @@ export function pluginRegistryService(db: Db) {
         })
         .where(eq(plugins.id, id))
         .returning()
-        .then((rows) => rows[0] ?? null));
+        .then((rows) => rows[0] ?? null)).finally(announcePluginManifestChange);
     },
 
     /**
@@ -318,7 +318,7 @@ export function pluginRegistryService(db: Db) {
           expected.lastErrorPrefix === undefined ? undefined
             : sql`starts_with(${plugins.lastError}, ${expected.lastErrorPrefix})`))
         .returning()
-        .then((rows) => rows[0] ?? null));
+        .then((rows) => rows[0] ?? null)).finally(announcePluginManifestChange);
     },
 
     wasOperatorDisabled: async (pluginId: string): Promise<boolean> => {

@@ -1145,6 +1145,7 @@ export const updateIssueSchema = objectWithoutDefaults(
     summary: multilineTextSchema.pipe(z.string().min(1)).optional(),
     output: z.record(z.string(), z.unknown()).optional(),
     commentClientRequestId: z.string().uuid().optional(),
+    replyToCommentId: z.string().uuid().nullable().optional(),
     commentKvLabels: issueKvLabelsSchema.optional(),
     commentSchemaBlocks: issueSchemaBlocksSchema.optional(),
     /** Only valid with a comment; the route binds these in the update transaction. */
@@ -1332,6 +1333,7 @@ export const minichatPageContextSchema = z
 export const issueCommentMetadataSchema = z
   .object({
     version: z.literal(1),
+    duetReset: z.object({ bindingId: z.uuid(), generation: z.number().int().nonnegative(), operatorId: z.string().min(1) }).strict().optional(),
     chatMessage: z.object({
       sourceTaskId: z.uuid(),
       sourceTaskIdentifier: z.string().min(1).max(80),
@@ -1365,6 +1367,7 @@ export const issueCommentMetadataSchema = z
   .refine(
     metadata =>
       metadata.onboardingWelcomeAgentId !== undefined ||
+      metadata.duetReset !== undefined ||
       metadata.pageContext !== undefined ||
       metadata.sections.length > 0,
     {
@@ -1384,6 +1387,7 @@ export const markIssueReadSchema = z.object({ throughCommentId: z.uuid().optiona
 
 export const addIssueCommentSchema = z.object({
   clientRequestId: z.string().uuid().optional(),
+  replyToCommentId: z.string().uuid().nullable().optional(),
   body: multilineTextSchema.pipe(z.string().min(1)),
   attachmentIds: issueCommentAttachmentIdsSchema.optional(),
   kvLabels: issueKvLabelsSchema.optional(),
@@ -1391,7 +1395,7 @@ export const addIssueCommentSchema = z.object({
   onBehalfOfUserId: z.string().trim().min(1).optional().nullable(),
   authorType: issueCommentAuthorTypeSchema.optional(),
   presentation: issueCommentPresentationSchema.nullable().optional(),
-  metadata: issueCommentMetadataSchema.nullable().optional(),
+  metadata: issueCommentMetadataSchema.refine(metadata => !metadata.duetReset, "Reset provenance is server-owned").nullable().optional(),
   pageContext: minichatPageContextSchema.nullable().optional(),
   reopen: z.boolean().optional(),
   resume: z.boolean().optional(),
@@ -2801,7 +2805,7 @@ export const upsertIssueDocumentSchema = z.object({
   baseRevisionId: z.string().guid().nullable().optional(),
 });
 
-export const restoreIssueDocumentRevisionSchema = z.object({});
+export const restoreIssueDocumentRevisionSchema = z.object({}).default({});
 
 export type IssueDocumentFormat = z.infer<typeof issueDocumentFormatSchema>;
 export type UpsertIssueDocument = z.infer<typeof upsertIssueDocumentSchema>;

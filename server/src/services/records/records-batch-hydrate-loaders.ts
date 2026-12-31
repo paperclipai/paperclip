@@ -13,6 +13,8 @@ import {
 } from "@paperclipai/db";
 import {
   classifyRecordAttachmentMediaKind,
+  normalizeRecordAttachmentMetadata,
+  type RecordAttachmentMetadata,
   type RecordHydratedAttachment,
   type RecordHydratedRelationItem,
   type RecordPermissionAction,
@@ -35,6 +37,7 @@ export function mapHydratedRecordAttachment(params: {
     "id" | "originalFilename" | "contentType" | "byteSize" | "createdAt"
   >;
   columnId: string | null;
+  metadata?: RecordAttachmentMetadata | null;
   createdAt?: Date;
 }): RecordHydratedAttachment {
   const { id, asset, columnId } = params;
@@ -47,6 +50,7 @@ export function mapHydratedRecordAttachment(params: {
     byteSize: asset.byteSize,
     mediaKind: classifyRecordAttachmentMediaKind(asset.contentType),
     contentPath: `/api/assets/${asset.id}/content`,
+    metadata: normalizeRecordAttachmentMetadata(params.metadata),
     createdAt: (params.createdAt ?? asset.createdAt).toISOString(),
   };
 }
@@ -423,6 +427,7 @@ export async function loadBatchHydratedAttachments(params: {
           id: binding?.id ?? asset.id,
           asset,
           columnId: col.id,
+          metadata: binding?.metadata ?? null,
           createdAt: binding?.createdAt ?? asset.createdAt,
         });
         items.push(mapped);
@@ -444,6 +449,7 @@ export async function loadBatchHydratedAttachments(params: {
           id: attachment.id,
           asset,
           columnId: null,
+          metadata: attachment.metadata ?? null,
           createdAt: attachment.createdAt,
         }),
       );

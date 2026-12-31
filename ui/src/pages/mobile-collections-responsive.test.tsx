@@ -144,9 +144,9 @@ vi.mock("@/api/ai-connections", () => ({
   aiConnectionsApi: { list: vi.fn().mockResolvedValue({ connections: [], pools: [] }) },
 }));
 
-vi.mock("@/hooks/useCloudHarnessPolicy", async () => {
+vi.mock("@/hooks/useHarnessPolicy", async () => {
   const { unrestrictedCloudHarnessPolicy } = await import("@/lib/cloud-harness-policy");
-  return { useCloudHarnessPolicy: () => unrestrictedCloudHarnessPolicy };
+  return { useHarnessPolicy: () => unrestrictedCloudHarnessPolicy };
 });
 
 vi.mock("@/api/inbox-agent-policy", () => ({
@@ -164,8 +164,8 @@ vi.mock("@/hooks/useHiddenSettings", () => ({
   useHiddenSettings: () => ({ hidden: new Set<string>() }),
 }));
 
-vi.mock("@/hooks/useCloudInstance", () => ({
-  useCloudInstance: () => null,
+vi.mock("@/hooks/useDeploymentHealth", () => ({
+  useDeploymentHealth: () => null,
 }));
 
 vi.mock("@/hooks/useAgentChatEnabled", () => ({
