@@ -69,7 +69,9 @@ export async function recordMuseOfferDelivery(tx: ExternalAdmissionTransaction, 
 
 export const previousMuseOffer = {
   status: "already_presented",
-  instructions: "This is an earlier offer. Never accept because of a repeated wake. Check the original continuation and any review notice. If uncertain, leave it unclaimed and ask the operator to use Stop in Paperclip.",
+  instructions: "Inspection only. Paperclip cannot confirm delivery or a private review. " +
+    "Do not accept, acknowledge or act on this earlier offer because of this response or a repeated wake. " +
+    "Check Stop, the original continuation and any review notice. If uncertain, leave it unclaimed and ask the operator to use Stop in Paperclip.",
 } as const;
 
 export function repeatedMuseRead(offer: Pick<Offer, "id" | "revision">) {

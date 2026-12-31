@@ -3770,6 +3770,41 @@ describe("personal Muse control plane",()=>{
     };
   }
 
+  it.each([
+    { version: "10", field: "acceptBy", hold: false },
+    { version: "11", field: "acceptBy", hold: true },
+    { version: "11", field: "expiresAt", hold: false },
+  ] as const)("keeps a correction from waking an unclaimed Muse offer after $field on v$version", async ({ version, field, hold }) => {
+    const f = await active(await oauthFixture(true));
+    const offer = offerControls(f);
+    const signal = () => museReceiver(db).signal(f.binding.id, oauthResource);
+    try {
+      await offer.identify(version);
+      expect((await signal()).signal).not.toBeNull();
+      expect(await offer.pickup()).toHaveProperty("offer");
+      if (hold) await offer.hold();
+      const [comment] = await db.insert(issueComments).values({ companyId: f.company.id, issueId: f.issue.id,
+        authorType: "user", authorUserId: f.operatorId, body: "Change the pending request." }).returning();
+      const linked = await db.transaction(tx => publishActiveMuseComment(tx as unknown as typeof db, {
+        companyId: f.company.id, agentId: f.agent.id, bindingId: f.binding.id, runId: f.runId,
+        issueId: f.issue.id, commentId: comment.id,
+      }));
+      expect(linked).toMatchObject({ assignmentId: f.assignment.id, consumed: false });
+      if (version === "10") expect((await signal()).signal).not.toBeNull();
+      else expect((await signal()).signal).toBeNull();
+      await db.update(assignments).set({ [field]: new Date(Date.now() - 1_000) }).where(eq(assignments.id, f.assignment.id));
+      expect((await signal()).signal).toBeNull();
+      await expect(offer.accept()).rejects.toThrow();
+      const stop = randomUUID();
+      await f.port.dispatch({ sourceEventId: stop, payload: { kind: "authority_revoked", binding: f.ref } });
+      expect(await signal()).toEqual(offer.expectedSignal(stop));
+      expect((await offer.pickup()).items).toMatchObject([
+        { kind: "assignment" }, { kind: "follow_up", references: { commentId: comment.id } }, { kind: "authority_revoked" },
+      ]);
+      expect(f.sent).toHaveLength(0);
+    } finally { await f.detach(); }
+  });
+
   it.each(["inline", "explicit"])("recovers a lost %s full response without issuing a fresh offer", async mode => {
     const f = await active();
     const offer = offerControls(f);
@@ -3784,6 +3819,7 @@ describe("personal Muse control plane",()=>{
       const recovery = await offer.recover();
       expect(recovery).toMatchObject({ status: "already_presented", original: {
         assignmentId: f.assignment.id, revision: f.assignment.revision, binding: { runId: f.runId } } });
+      expect(recovery.instructions).toContain("Inspection only");
       expect(recovery).not.toHaveProperty("original.directChatReply");
       expect(await offer.recover()).toEqual(recovery);
       expect(f.sent).toHaveLength(0);
