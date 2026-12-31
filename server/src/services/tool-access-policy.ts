@@ -869,9 +869,6 @@ function isLowTrustAutoAllowedTool(
   sideEffecting?: boolean,
 ): boolean {
   if (isLowTrustReadOnlyTool(ctx.riskLevel, sideEffecting)) return true;
-  // Task-scoped GitHub review/comment/artifact tools run under the bot App's
-  // own publication policy and cannot merge PRs, approve PRs, or mutate
-  // repository state. Keep `formal_review` (APPROVE / REQUEST_CHANGES) gated.
   return (
     ctx.providerType === "paperclip_github_chat"
     && ctx.riskLevel === "write"
