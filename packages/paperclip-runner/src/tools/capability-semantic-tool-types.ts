@@ -13,7 +13,6 @@ export type CapabilityOptionalCatalogGroup =
   | "discovery"
   | "delegation_dependencies"
   | "governance"
-  | "cases"
   | "workspace_runtime"
   | "routines"
   | "company_skills"
@@ -85,6 +84,7 @@ export interface CapabilityScenarioToolPolicy {
   deniedOperationIds?: string[];
   deniedClaims?: string[];
   allowedInteractionKinds?: CapabilityInteractionKind[];
+  enableInteractiveDecisionViews?: boolean;
   allowSecretValueAccess?: boolean;
   allowGenericEscapeHatch?: boolean;
   genericEscapeHatchAllowlist?: Array<{ method: string; path: string }>;

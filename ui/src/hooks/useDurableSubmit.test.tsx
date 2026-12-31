@@ -339,6 +339,7 @@ describe("useDurableSubmit", () => {
     for (let step = 0; step < 2 * MAX_ONLINE_RESENDS; step += 1) await advance(30_000);
     expect(send).toHaveBeenCalledTimes(1 + MAX_ONLINE_RESENDS);
     expect(current.status).toBe("stalled");
+    expect(container.textContent).toContain("We couldn’t confirm whether this message was sent.");
     send.mockResolvedValueOnce({ id: "row-1", body: "Stubborn route" });
     await act(async () => {
       current.resendNow();

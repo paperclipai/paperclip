@@ -74,6 +74,12 @@ export function launchUpdateFact(text: string) {
       /2030-11-08/.test(text))
   );
 }
+/** The card shows the saved arguments either as stored or indented for reading; both carry every value. Nothing else is
+ * the same proposal: compare the exact text, so a changed, missing or added argument is refused. */
+export function showsExactArguments(shown: string | null, saved: string): boolean {
+  if (shown === saved) return true;
+  try { return shown === JSON.stringify(JSON.parse(saved), null, 2); } catch { return false; }
+}
 /** The redacted JSON must still contain this fixture's complete immutable
  * single-text proposal. A short summary or an unrelated original draft is not
  * sufficient authority to approve the proposed write. */
@@ -364,7 +370,7 @@ export const appReviewExternalCases = [
     gradeAppReview,
     {
       authentication: "human-session",
-      oracleVersion: "paperclip.chat-catalog.app-review.v9",
+      oracleVersion: "paperclip.chat-catalog.app-review.v10",
       queryAttachments: [{ stateKey: "factualContextAttachment", filename: "launch-update.md" }],
       expectedRunCount: 6,
       minimumRunCount: 6,
@@ -510,7 +516,7 @@ export const appReviewExternalCases = [
           await details.getByRole("button", { name: /Copy audit hash/ }).click();
           const auditHash = details.getByLabel("Audit hash", { exact: true });
           await expect(auditHash).toBeVisible();
-          if (await proposedArguments.textContent() !== proposal.summary || (await auditHash.textContent())?.trim() !== proposal.hash)
+          if (!showsExactArguments(await proposedArguments.textContent(), proposal.summary) || (await auditHash.textContent())?.trim() !== proposal.hash)
             throw new Error("Normal review disclosure must expose this exact immutable full proposal and hash");
           phase.proposalVisible = true;
           if (index === 0) {

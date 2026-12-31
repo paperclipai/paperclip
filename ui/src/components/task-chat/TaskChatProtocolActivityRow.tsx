@@ -28,6 +28,7 @@ import {
   protocolActivityPresentation,
   providerNoticeSeverity,
 } from "./task-chat-activity-presentation";
+import { Link } from "@/lib/router";
 import { ANALYTICS_MASK_CLASS, ANALYTICS_WORK_CONTENT_CLASS, chatReplayContent } from "@/lib/analytics/privacy";
 import { safeNavigableUrl } from "@/lib/safe-url";
 
@@ -278,11 +279,18 @@ export function hasTaskChatProtocolActivityDetails(item: TaskChatProtocolItem): 
   return detailContent(item) !== null || (item.surface === "provider_activity" && Boolean(item.summary?.trim()));
 }
 
+function isInternalAppHref(href: string): boolean {
+  return href.startsWith("/") && !href.startsWith("//") && !href.startsWith("/api/");
+}
+
 export function TaskChatProtocolActivityDetails({ item, neutral = false }: { item: TaskChatProtocolItem; neutral?: boolean }) {
   const detail = detailContent(item, neutral);
   if (item.surface === "resource") {
     const href = safeNavigableUrl(item.href);
-    return href ? <a href={href} className="text-foreground underline">{item.title}</a> : <p>{item.title}</p>;
+    if (!href) return <p>{item.title}</p>;
+    return isInternalAppHref(href)
+      ? <Link to={href} className="text-foreground underline">{item.title}</Link>
+      : <a href={href} className="text-foreground underline">{item.title}</a>;
   }
   return <>{item.surface === "provider_activity" && item.family !== "verification" && item.summary ? <p className="whitespace-pre-wrap break-words">{item.summary}</p> : null}{detail}{item.surface === "provider_activity" && item.autoReview ? <AutoReviewDetail review={item.autoReview} /> : null}</>;
 }
@@ -410,8 +418,13 @@ export function TaskChatProtocolActivityRow({ item }: { item: TaskChatProtocolIt
 
   const resourceHref = item.surface === "resource" ? (safeNavigableUrl(item.href) ?? undefined) : undefined;
   if (resourceHref) {
-    return (
-      <a className="group/activity -mx-1.5 flex min-h-6 w-full min-w-0 max-w-full items-center gap-2 overflow-hidden rounded-sm px-1.5 py-1 text-xs text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground" href={resourceHref} data-testid="task-chat-protocol-activity-row">
+    const resourceClassName = "group/activity -mx-1.5 flex min-h-6 w-full min-w-0 max-w-full items-center gap-2 overflow-hidden rounded-sm px-1.5 py-1 text-xs text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground";
+    return isInternalAppHref(resourceHref) ? (
+      <Link className={resourceClassName} to={resourceHref} data-testid="task-chat-protocol-activity-row">
+        {row}
+      </Link>
+    ) : (
+      <a className={resourceClassName} href={resourceHref} data-testid="task-chat-protocol-activity-row">
         {row}
       </a>
     );

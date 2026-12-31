@@ -2,6 +2,8 @@ import { useEffect } from "react";
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { expect, within } from "storybook/test";
 import { BreadcrumbBar } from "@/components/BreadcrumbBar";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { LockedIssueChip } from "@/components/LockedIssueChip";
 import { StatusIcon } from "@/components/StatusIcon";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
@@ -120,5 +122,67 @@ export const PrivateParentMobile: Story = {
     await expect(within(nav).getByTestId("locked-issue-chip")).toHaveTextContent("Private");
     await expect(nav).not.toHaveTextContent("PAP-120");
     await expect(nav).toHaveTextContent("PAP-121");
+  },
+};
+
+function CompactTaskHeaderPreview({ parentTitle, title }: { parentTitle: string; title: string }) {
+  const { setBreadcrumbs } = useBreadcrumbs();
+  useEffect(() => {
+    const revealCompactHeader = (node: HTMLElement | null) => {
+      for (const slot of node?.querySelectorAll<HTMLElement>('[data-slot="task-compact-heading"], [data-slot="task-compact-meta"]') ?? []) {
+        slot.style.visibility = "visible";
+      }
+    };
+    setBreadcrumbs([
+      { label: "Tasks", href: "/issues" },
+      { label: parentTitle, href: "/issues/PAP-120" },
+      {
+        label: title,
+        identifier: "PAP-15427",
+        leading: <StatusIcon status="in_progress" className="size-3" />,
+        leadingKey: "in_progress",
+        trailing: <Badge variant="outline" data-testid="live-badge">Live</Badge>,
+        trailingKey: "live",
+        taskHeaderRef: revealCompactHeader,
+      },
+    ]);
+  }, [parentTitle, title, setBreadcrumbs]);
+  return (
+    <div className="min-h-dvh w-full bg-background text-foreground">
+      <BreadcrumbBar taskDetailLayout toolbarAction={<Button variant="ghost" size="sm">Support</Button>} />
+    </div>
+  );
+}
+
+export const CompactTaskHeaderNarrow: StoryObj<typeof CompactTaskHeaderPreview> = {
+  render: (args) => <CompactTaskHeaderPreview {...args} />,
+  args: {
+    parentTitle: "Monitor and improve Paperclip Cloud task admission",
+    title: "Unify Core task run tracing across native and cloud runners",
+  },
+  globals: { viewport: { value: "tablet", isRotated: false } },
+  play: async ({ canvasElement }) => {
+    const bar = await within(canvasElement).findByRole("navigation", { name: "breadcrumb" });
+    const box = (selector: string) => {
+      const node = canvasElement.querySelector<HTMLElement>(selector);
+      if (!node) throw new Error(`Missing ${selector}`);
+      return node.getBoundingClientRect();
+    };
+    const title = box('[data-slot="task-compact-title"]');
+    const identifier = box('[data-slot="task-compact-heading"] ~ [data-slot="task-compact-meta"] [data-slot="task-title-identifier"]');
+    const parent = within(bar).getByRole("link", { name: /Monitor and improve/ }).getBoundingClientRect();
+    const live = within(canvasElement).getByTestId("live-badge").getBoundingClientRect();
+    const trail = bar.parentElement!.getBoundingClientRect();
+    const fit = box('[data-slot="task-compact-fit"]');
+    const identifierShown = identifier.top < fit.bottom;
+    await expect(title.width).toBeGreaterThan(parent.width);
+    if (identifierShown) {
+      await expect(title.right).toBeLessThanOrEqual(identifier.left);
+      await expect(identifier.right).toBeLessThanOrEqual(fit.right + 0.5);
+    } else {
+      await expect(identifier.top).toBeGreaterThanOrEqual(fit.bottom - 0.5);
+    }
+    await expect(live.width).toBeGreaterThan(0);
+    await expect(live.right).toBeLessThanOrEqual(trail.right);
   },
 };

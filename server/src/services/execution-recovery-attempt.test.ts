@@ -3,8 +3,8 @@ import { accountingForScheduledRetry, AGENT_DIRECTORY_WAIT_RETRY_REASON, executi
 import { AGENT_DIRECTORY_BUSY_MAX_DEFERRALS } from "./heartbeat/agent-directory-busy.js";
 import { RUNNER_REVISION_WAIT_RETRY_REASON } from "./runner-revision-mismatch.js";
 import { isPreparationWaitRetryReason, RUNNER_REVISION_WAIT_RETRY_REASON as DISPATCH_RUNNER_REVISION_WAIT_RETRY_REASON,
-  RUNTIME_UPDATE_WAIT_RETRY_REASON as DISPATCH_RUNTIME_UPDATE_WAIT_RETRY_REASON } from "../modules/run-dispatch/index.js";
-import { RUNTIME_UPDATE_WAIT_RETRY_REASON } from "./workspace-provider-failure.js";
+  RUNTIME_CAPACITY_WAIT_RETRY_REASON as DISPATCH_RUNTIME_CAPACITY_WAIT_RETRY_REASON, RUNTIME_UPDATE_WAIT_RETRY_REASON as DISPATCH_RUNTIME_UPDATE_WAIT_RETRY_REASON } from "../modules/run-dispatch/index.js";
+import { RUNTIME_CAPACITY_WAIT_RETRY_REASON, RUNTIME_UPDATE_WAIT_RETRY_REASON } from "./workspace-provider-failure.js";
 
 describe("failure attempts across resource waits", () => {
   it("preserves prior failures through subscription waits without trusting unrelated context", () => {
@@ -32,7 +32,7 @@ describe("failure attempts across resource waits", () => {
 });
 
 describe("persisted independent accounting", () => {
-  it.each(["max_turns_continuation", "issue_disposition_repair", "workspace_busy", "ai_connection_busy", "ai_connection_pool_wait", "runner_revision_wait", "storage_unavailable_wait", "runtime_update_wait"])("%s cannot erase prior infrastructure debits or spend more", scheduledRetryReason => {
+  it.each(["max_turns_continuation", "issue_disposition_repair", "workspace_busy", "ai_connection_busy", "ai_connection_pool_wait", "provider_limit_wait", "runner_revision_wait", "storage_unavailable_wait", "runtime_update_wait"])("%s cannot erase prior infrastructure debits or spend more", scheduledRetryReason => {
     expect(executionFailureRetryCount({ scheduledRetryReason, scheduledRetryAttempt: 20,
       contextSnapshot: { executionRetryAccounting: { version: 1, failureRetries: 2, maxTurnContinuations: 1 } },
     })).toBe(2);
@@ -170,5 +170,20 @@ describe("updating-runtime waits", () => {
     expect(executionRetryAttemptCount(waited, "runtime_update_wait")).toBe(29);
     expect(accountingForScheduledRetry(waited, "runtime_update_wait", 30)).toMatchObject({ failureRetries: 1 });
     expect(executionFailureRetryCount(waited)).toBe(1);
+  });
+});
+
+describe("runtime capacity waits", () => {
+  it("keep their own count through another wait and never spend the failure retry budget", () => {
+    expect(RUNTIME_CAPACITY_WAIT_RETRY_REASON).toBe(DISPATCH_RUNTIME_CAPACITY_WAIT_RETRY_REASON);
+    expect(isPreparationWaitRetryReason(RUNTIME_CAPACITY_WAIT_RETRY_REASON)).toBe(true);
+    const waited = { scheduledRetryReason: "runtime_capacity_wait", scheduledRetryAttempt: 119,
+      contextSnapshot: { executionRetryAccounting: { version: 1, failureRetries: 1, maxTurnContinuations: 0 } } };
+    const updating = { scheduledRetryReason: "runtime_update_wait", scheduledRetryAttempt: 1,
+      contextSnapshot: { executionRetryAccounting: accountingForScheduledRetry(waited, "runtime_update_wait", 1) } };
+    expect(executionRetryAttemptCount(updating, "runtime_capacity_wait")).toBe(119);
+    expect(accountingForScheduledRetry(updating, "runtime_capacity_wait", 120))
+      .toMatchObject({ runtimeCapacityWaits: 120, runtimeUpdateWaits: 1, failureRetries: 1 });
+    expect(executionFailureRetryCount(updating)).toBe(1);
   });
 });

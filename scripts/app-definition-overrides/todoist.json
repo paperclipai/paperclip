@@ -1,0 +1,152 @@
+{
+  "schemaVersion": 1,
+  "slug": "todoist",
+  "name": "Todoist",
+  "description": "Search, create, update, reschedule, and complete Todoist tasks, projects, sections, labels, comments, and reminders via Todoist's hosted MCP server.",
+  "categories": [
+    "productivity"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/todoist.svg"
+  },
+  "urlPatterns": [
+    "https://ai.todoist.net/*",
+    "https://app.todoist.com/*"
+  ],
+  "docsUrl": "https://developer.todoist.com/",
+  "redirectConstraints": "https-or-loopback-http",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-12",
+    "sourceUrl": "https://ai.todoist.net/mcp",
+    "read": [
+      "find-tasks",
+      "find-tasks-by-date",
+      "find-completed-tasks",
+      "find-projects",
+      "find-folders",
+      "find-sections",
+      "find-comments",
+      "find-reminders",
+      "view-attachment",
+      "find-labels",
+      "find-filters",
+      "find-activity",
+      "get-productivity-stats",
+      "get-project-health",
+      "get-project-activity-stats",
+      "get-workspace-insights",
+      "get-overview",
+      "fetch-object",
+      "user-info",
+      "get-user-status",
+      "find-project-collaborators",
+      "find-templates",
+      "list-workspaces",
+      "search",
+      "fetch"
+    ],
+    "write": [
+      "add-tasks",
+      "uncomplete-tasks",
+      "add-projects",
+      "project-management",
+      "add-folders",
+      "add-sections",
+      "add-comments",
+      "add-reminders",
+      "add-labels",
+      "add-filters",
+      "analyze-project-health",
+      "reorder-objects",
+      "export-project",
+      "import-into-project",
+      "add-template"
+    ],
+    "destructive": [
+      "complete-tasks",
+      "update-tasks",
+      "reschedule-tasks",
+      "update-projects",
+      "project-move",
+      "update-folders",
+      "update-sections",
+      "update-comments",
+      "update-reminders",
+      "update-labels",
+      "update-filters",
+      "delete-object",
+      "set-user-status",
+      "manage-assignments",
+      "update-template"
+    ],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "agentInstructions": {
+    "id": "todoist-default-v1",
+    "version": 1,
+    "text": "Use the connected Todoist MCP tools to search, inspect, create, update, and organize tasks, projects, sections, labels, and comments. Start with user-info, get-overview, find-projects, or find-tasks to resolve exact project and task IDs before modifying items. Confirm target task or project IDs before calling delete-object, complete-tasks, or bulk updates, and re-check find-tasks before retrying a timed-out add-tasks call to avoid duplicates."
+  },
+  "methods": [
+    {
+      "key": "mcp-api-key",
+      "transport": "mcp_remote",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect directly with a vaulted Todoist API token (no browser OAuth redirect).",
+      "defaults": {
+        "serverUrl": "https://ai.todoist.net/mcp"
+      },
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Todoist API token",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your Todoist API token",
+          "secret": true,
+          "helperMd": "Copy your API token from Todoist Settings → Integrations → Developer (https://app.todoist.com/app/settings/integrations/developer). Paperclip sends it as an Authorization: Bearer header to https://ai.todoist.net/mcp."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "guidanceMd": "Paste your Todoist API token below to connect directly to `https://ai.todoist.net/mcp`.",
+      "riskTier": "S3",
+      "label": "Use an API token",
+      "consoleLinks": {
+        "keys": "https://app.todoist.com/app/settings/integrations/developer",
+        "docs": "https://developer.todoist.com/"
+      }
+    },
+    {
+      "key": "mcp-oauth",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "whenToUse": "Use browser sign-in for the provider-hosted MCP server.",
+      "defaults": {
+        "serverUrl": "https://ai.todoist.net/mcp",
+        "scopesHint": [
+          "data:read_write"
+        ]
+      },
+      "guidanceMd": "Connect Todoist in the browser. A Todoist account.",
+      "riskTier": "S3",
+      "label": "Sign in with Todoist",
+      "consoleLinks": {
+        "docs": "https://developer.todoist.com/"
+      },
+      "warnings": [
+        "A Todoist account."
+      ]
+    }
+  ]
+}

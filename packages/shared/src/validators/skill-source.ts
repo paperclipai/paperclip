@@ -29,6 +29,8 @@ export const skillSourceSettingsSchema = z.object({
   revision: z.number().int().nonnegative(),
   automaticUpdates: z.boolean().optional(),
   importNewSkills: z.boolean().optional(),
+  accessScope: z.enum(['company', 'projects', 'teams']).optional(),
+  teamIds: z.array(z.string().uuid()).max(500).optional(),
   connectionId: z.string().uuid().nullable().optional(),
   trackingRef: z.string().trim().min(1).max(255).refine(value => !/[\x00-\x1f\x7f]/.test(value), 'Enter a valid branch or revision.').optional(),
 });

@@ -49,22 +49,22 @@ if (SKIP_UI_BUILD && !fs.existsSync(UI_DIST_INDEX)) {
 // `scripts/e2e-shard.mjs` — `scripts/__tests__/e2e-shard.test.mjs` fails if
 // the two ever drift.
 export const SERIAL_SPECS = [
-  "agent-chat-projects-handoff.spec.ts",
+  "agent-chat-projects-plan-approval.spec.ts",
+  "agent-chat-projects-repositories.spec.ts",
   "agent-chat-projects.spec.ts",
   "agent-chat-sessions-navigation.spec.ts",
   "agent-chat-sessions.spec.ts",
   "agent-configuration-revisions.spec.ts",
   "agent-configuration.spec.ts",
   "ai-personal-connection-recovery.spec.ts",
-  "cases-read-only.spec.ts",
   "classic-workspace.spec.ts",
+  "completed-task-paused-assignee.spec.ts",
   "composer-stop.spec.ts",
   "connection-intents.spec.ts",
   "document-image-gallery.spec.ts",
   "onboarding-resume.spec.ts",
   "onboarding.spec.ts",
-  "smoke-lab-p1-p4.spec.ts",
-  "smoke-lab-p5-p7.spec.ts",
+  "undo-last-message.spec.ts",
 ];
 
 function extractCliSpecBasenames(argv: string[]): string[] {
@@ -134,7 +134,7 @@ export default defineConfig({
   testMatch: "**/*.spec.ts",
   // These suites target dedicated multi-user configurations/ports and are
   // intentionally not part of the default local_trusted e2e run.
-  testIgnore: ["in-feed-native/**", "multi-user.spec.ts", "multi-user-authenticated.spec.ts"],
+  testIgnore: ["in-feed-native/**", "multi-user.spec.ts", "multi-user-authenticated.spec.ts", "multi-user-project-chat.spec.ts"],
   timeout: 60_000,
   expect: { timeout: 10_000 },
   retries: 0,
@@ -145,6 +145,13 @@ export default defineConfig({
   fullyParallel: EXECUTION_MODE.fullyParallel,
   use: {
     baseURL: BASE_URL,
+    // The board user has visited before: the UI clears browser data whose
+    // owner is unknown, so specs that seed drafts or visit history before the
+    // first load start from the state an earlier signed-in visit leaves.
+    storageState: {
+      cookies: [],
+      origins: [{ origin: BASE_URL, localStorage: [{ name: "paperclip:browser-data-owner", value: "local-board" }] }],
+    },
     headless: true,
     screenshot: "only-on-failure",
     trace: "on-first-retry",
@@ -200,7 +207,10 @@ export default defineConfig({
   reporter: [
     ["list"], ["html", { open: "never", outputFolder: "./playwright-report" }],
     ...(process.env.GITHUB_ACTIONS === "true"
-      ? [[path.resolve(import.meta.dirname, "../../scripts/ci/oversized-test-files-playwright.mjs")] as [string]]
+      ? [
+          [path.resolve(import.meta.dirname, "../../scripts/ci/oversized-test-files-playwright.mjs")] as [string],
+          [path.resolve(import.meta.dirname, "../../scripts/ci/e2e-timing-reporter.mjs")] as [string],
+        ]
       : []),
     ...(process.env.PAPERCLIP_CI_PROFILE === "true"
       ? [[path.resolve(import.meta.dirname, "../../scripts/ci-profile/playwright-reporter.mjs")] as [string]]

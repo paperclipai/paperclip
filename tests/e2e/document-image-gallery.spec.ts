@@ -6,16 +6,12 @@ async function json(response: Awaited<ReturnType<APIRequestContext["get"]>>) {
   return response.json();
 }
 
-for (const mode of ["desktop", "mobile", "classic"] as const) {
+for (const mode of ["desktop", "mobile"] as const) {
   test(`document images share a gallery and deep links (${mode})`, async ({ page, request }, testInfo) => {
     const mobile = mode === "mobile";
     await page.setViewportSize(mobile ? { width: 390, height: 844 } : { width: 1440, height: 1000 });
-    const settings = await json(await request.get("/api/instance/settings/experimental"));
     await page.route("**/api/workspace-preferences/me", route => route.fulfill({ json: {
-      userId: "local-board", coordinatorWorkspaceEnabled: mode !== "classic", updatedAt: null,
-    } }));
-    await page.route("**/api/instance/settings/experimental", route => route.fulfill({ json: {
-      ...settings, enableClassicTaskInterface: mode === "classic",
+      userId: "local-board", coordinatorWorkspaceEnabled: true, updatedAt: null,
     } }));
     const company = await json(await request.post("/api/companies", { data: { name: `Document gallery ${randomUUID()}` } }));
     try {
@@ -67,7 +63,7 @@ for (const mode of ["desktop", "mobile", "classic"] as const) {
       await expect(gallery).toBeVisible();
       await page.keyboard.press("ArrowRight");
       await expect(gallery).toContainText("2 / 3");
-      await expect(gallery.getByRole("img")).toHaveAttribute("src", paths[1]!);
+      await expect(gallery.getByRole("img")).toHaveAttribute("src", `${paths[1]!}?size=1600`);
       await expect(page).toHaveURL(/image=2/);
       await page.screenshot({ path: testInfo.outputPath("document-gallery.png"), fullPage: true });
       const sharedUrl = page.url();
@@ -99,7 +95,7 @@ for (const mode of ["desktop", "mobile", "classic"] as const) {
       expect(revised.latestRevisionId).not.toBe(saved.latestRevisionId);
       await page.goto(`${taskPath}#document-design&viewer=full&revision=${saved.latestRevisionId}&interaction=current-task-review&documentIssue=${issue.id}&image=3`);
       await expect(gallery).toContainText("3 / 3");
-      await expect(gallery.getByRole("img")).toHaveAttribute("src", paths[2]!);
+      await expect(gallery.getByRole("img")).toHaveAttribute("src", `${paths[2]!}?size=1600`);
       await page.screenshot({ path: testInfo.outputPath("document-gallery-revision.png"), fullPage: true });
       await gallery.click({ position: { x: 5, y: 180 } });
       await expect(gallery).toBeHidden();
@@ -114,13 +110,6 @@ for (const mode of ["desktop", "mobile", "classic"] as const) {
       await page.reload();
       await expect(gallery).toContainText("2 / 3");
       await gallery.getByRole("button", { name: "Close", exact: true }).click();
-      if (mode === "classic") {
-        await page.getByRole("button", { name: "Return to latest", exact: true }).click();
-        await expect(page.getByRole("heading", { name: "New revision", exact: true })).toBeVisible();
-        await page.goto(`${taskPath}#document-design&revision=${saved.latestRevisionId}&interaction=another-review&image=1`);
-        await expect(gallery).toContainText("1 / 3");
-        await gallery.getByRole("button", { name: "Close", exact: true }).click();
-      }
       await page.goto(`${taskPath}#document-design&image=100`);
       await page.reload();
       await expect(page.getByRole("heading", { name: "New revision", exact: true })).toBeVisible();

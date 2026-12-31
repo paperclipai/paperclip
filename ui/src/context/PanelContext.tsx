@@ -1,8 +1,18 @@
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
-import { createContext, useCallback, useContext, useLayoutEffect, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import type { SidePanelContentMode } from "@/components/side-panel";
+import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
 
-const STORAGE_KEY = "paperclip:panel-visible";
+const STORAGE_KEY = DEVICE_STORAGE_KEYS.panelVisible;
+
+export interface PanelVisibilityScope {
+  /** Stable identifier for this scope (e.g. `agent-chat:<companyId>:<user>:<agentId>`). */
+  key: string;
+  /** Read persisted visibility for this scope, or null to fall back to the workspace default. */
+  read: () => boolean | null;
+  /** Persist visibility for this scope when the user explicitly opens or closes the panel. */
+  write: (visible: boolean) => void;
+}
 
 interface PanelContextValue {
   panelContent: ReactNode | null;
@@ -14,6 +24,12 @@ interface PanelContextValue {
   closePanel: () => void;
   setPanelVisible: (visible: boolean) => void;
   togglePanelVisible: () => void;
+  /** Reset unscoped Coordinator workspace panel visibility on route change without touching scoped chat state. */
+  resetCoordinatorPanel?: () => void;
+  /** Bind a route/surface-owned visibility scope (such as an agent chat) that persists independently. */
+  setPanelVisibilityScope?: (scope: PanelVisibilityScope | null) => void;
+  /** Release the active visibility scope if it still matches `key`. */
+  clearPanelVisibilityScope?: (key: string) => void;
   /**
    * One-shot maximize request (LOOA-2181): deep links with `viewer=full` ask
    * the resizable panel host to open maximized. The request stays pending
@@ -50,10 +66,19 @@ export function PanelProvider({ children }: { children: ReactNode }) {
   const [panelShowsArtifact, setPanelShowsArtifact] = useState(false);
   const [classicPanelVisible, setPanelVisibleState] = useState(readPreference);
   const [coordinatorPanelVisible, setCoordinatorPanelVisible] = useState(false);
+  const [visibilityScope, setVisibilityScopeState] = useState<PanelVisibilityScope | null>(null);
+  const [scopedVisibility, setScopedVisibility] = useState<{ key: string; visible: boolean } | null>(null);
+  const visibilityScopeRef = useRef<PanelVisibilityScope | null>(null);
   const { enabled: coordinatorWorkspaceEnabled, userId } = useCoordinatorWorkspaceEnabled();
   // The experiment has an on-demand panel. Its visibility never overwrites
   // the classic workspace preference, including when the experiment is off.
-  const panelVisible = coordinatorWorkspaceEnabled ? coordinatorPanelVisible : classicPanelVisible;
+  const defaultPanelVisible = coordinatorWorkspaceEnabled ? coordinatorPanelVisible : classicPanelVisible;
+  const panelVisible =
+    visibilityScope !== null && scopedVisibility?.key === visibilityScope.key
+      ? scopedVisibility.visible
+      : defaultPanelVisible;
+  const panelVisibleRef = useRef(panelVisible);
+  panelVisibleRef.current = panelVisible;
   useLayoutEffect(() => setCoordinatorPanelVisible(false), [coordinatorWorkspaceEnabled, userId]);
   const [panelMaximizeRequested, setPanelMaximizeRequested] = useState(false);
 
@@ -75,12 +100,47 @@ export function PanelProvider({ children }: { children: ReactNode }) {
     setPanelContentMode("padded");
   }, []);
 
+  const resetCoordinatorPanel = useCallback(() => {
+    setCoordinatorPanelVisible(false);
+  }, []);
+
+  const setPanelVisibilityScope = useCallback((scope: PanelVisibilityScope | null) => {
+    visibilityScopeRef.current = scope;
+    setVisibilityScopeState(scope);
+    if (!scope) {
+      setScopedVisibility(null);
+      return;
+    }
+    const saved = scope.read();
+    setScopedVisibility(saved === null ? null : { key: scope.key, visible: saved });
+  }, []);
+
+  const clearPanelVisibilityScope = useCallback((key: string) => {
+    if (visibilityScopeRef.current?.key !== key) return;
+    visibilityScopeRef.current = null;
+    setVisibilityScopeState(null);
+    setScopedVisibility(null);
+  }, []);
+
   const setPanelVisible = useCallback((visible: boolean) => {
+    const scope = visibilityScopeRef.current;
+    if (scope) {
+      scope.write(visible);
+      setScopedVisibility({ key: scope.key, visible });
+      return;
+    }
     if (coordinatorWorkspaceEnabled) setCoordinatorPanelVisible(visible);
     else { setPanelVisibleState(visible); writePreference(visible); }
   }, [coordinatorWorkspaceEnabled]);
 
   const togglePanelVisible = useCallback(() => {
+    const scope = visibilityScopeRef.current;
+    if (scope) {
+      const next = !panelVisibleRef.current;
+      scope.write(next);
+      setScopedVisibility({ key: scope.key, visible: next });
+      return;
+    }
     if (coordinatorWorkspaceEnabled) {
       setCoordinatorPanelVisible(previous => !previous);
       return;
@@ -104,6 +164,9 @@ export function PanelProvider({ children }: { children: ReactNode }) {
         closePanel,
         setPanelVisible,
         togglePanelVisible,
+        resetCoordinatorPanel,
+        setPanelVisibilityScope,
+        clearPanelVisibilityScope,
         panelMaximizeRequested,
         requestPanelMaximize,
         clearPanelMaximizeRequest,

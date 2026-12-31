@@ -4,8 +4,9 @@ import type { ChatQuestionFormSubmitTokenPayload } from "./chat-question-forms.j
 /** A view model for the existing form transport; canonical interactions keep their original kind. */
 export function chatInteractionForm(interaction: IssueThreadInteraction, provider: string): AskUserQuestionsInteraction | null {
   if (interaction.kind === "ask_user_questions") return interaction;
-  if (provider !== "slack" || interaction.kind !== "request_item_verdicts" || interaction.payload.target ||
-      interaction.payload.items.length > 12 || interaction.payload.items.some(item => item.attachmentId)) return null;
+  const maxItems = provider === "discord" ? 2 : 12;
+  if ((provider !== "slack" && provider !== "microsoft-teams" && provider !== "discord") || interaction.kind !== "request_item_verdicts" || interaction.payload.target ||
+      interaction.payload.items.length > maxItems || interaction.payload.items.some(item => item.attachmentId)) return null;
   const remaining = interaction.payload.items.filter(item => !interaction.result?.items.some(result => result.id === item.id));
   if (!remaining.length) return null;
   const verdicts = interaction.payload.verdicts ?? ["approve", "reject"];

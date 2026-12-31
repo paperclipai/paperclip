@@ -1,11 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
-import { activityLog, agents, authUsers, companyMemberships, createDb, heartbeatRuns, issueComments, issueRecoveryActions,
-  issues } from "@paperclipai/db";
+import { activityLog, agents, authUsers, companyMemberships, createDb, heartbeatRuns, issueComments,
+  issueRecoveryActions, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { describe, expect, it, vi } from "vitest";
 import { heartbeatService, type HeartbeatServiceOptions } from "../services/heartbeat.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
-import { closeIdleWarmNativeSessionsForRestart } from "../services/native-runtime/native-session-executor.js";
+import { cancelNativeSession, closeIdleWarmNativeSessionsForRestart, NativeCancellationPendingRecoveryError,
+  nativeStopStartupWait } from "../services/native-runtime/native-session-executor.js";
+import { nativeCancellationAcknowledgementWait } from "../services/native-runtime/native-cancellation-delivery.js";
+import { currentNativeControllerIdentity } from "../services/native-runtime/native-restart-recovery.js";
 import { nativeRestartFixture, waitForCondition } from "./helpers/native-restart-fixture.js";
 import { getRecoveryPostgresSupport } from "./helpers/recovery-postgres-fixture.js";
 
@@ -21,8 +24,11 @@ vi.mock("../services/budget-reservations.js", async importOriginal => {
   };
 });
 
+/** Runs inside native startup, after admission and before any provider session opens. */
+const startup = { during: undefined as ((runId: string) => Promise<void>) | undefined };
+
 const support = await getRecoveryPostgresSupport({});
-const operatorStopReason = "Cancelled by a board operator";
+const operatorStopReason = "Cancelled by a user";
 
 function nativeBackend(db: ReturnType<typeof createDb>, opened: string[]):
   NonNullable<HeartbeatServiceOptions["nativeSessionBackendFactory"]> {
@@ -32,6 +38,7 @@ function nativeBackend(db: ReturnType<typeof createDb>, opened: string[]):
       const [run] = await db.select({ runnerInstanceId: heartbeatRuns.runnerInstanceId }).from(heartbeatRuns)
         .where(eq(heartbeatRuns.id, execution.binding.runId));
       if (!run?.runnerInstanceId) throw new Error("Normal native admission did not persist a runner identity");
+      await startup.during?.(execution.binding.runId);
       return { kind: "mock", name: "native-stop-before-admission", version: "1", capabilities,
         runtimeContextCapabilities: { instructions: "native", skills: "native", mcp: "native" } };
     },
@@ -193,4 +200,83 @@ describe.skipIf(!support.supported)("heartbeat native Stop before budget admissi
       await db.$client.end();
     }
   }, 90_000);
+  // Staging (PAPERCLIP-BACKEND-7J): an operator stopped a run while this
+  // server's native startup was still selecting its provider. The Stop's
+  // startup wait expired first, so its intent stayed pending. When startup
+  // then exited, heartbeat settled the Stop but waited 20 s for another
+  // controller that does not exist, and the run later failed with
+  // execution_finalization_deadline_exceeded instead of ending cancelled.
+  it("ends a Stop that aborted this server's own startup as cancelled without waiting for another controller", async () => {
+    const db = createDb(fixture.current.temporary.connectionString, { maxConnections: 4 });
+    const opened: string[] = [];
+    const heartbeat = heartbeatService(db, { nativeSessionBackendFactory: nativeBackend(db, opened) });
+    const startupWait = nativeStopStartupWait.timeoutMs;
+    let stop: Promise<unknown> | undefined;
+    let settledAt = 0;
+    try {
+      nativeStopStartupWait.timeoutMs = 100;
+      admission.beforeReserve = async () => {
+        admission.beforeReserve = undefined;
+        vi.stubEnv("PAPERCLIP_EPHEMERAL_SERVER", "true");
+      };
+      startup.during = async runId => {
+        startup.during = undefined;
+        stop = heartbeat.cancelRun(runId, operatorStopReason, {
+          resultJson: { cancelledByActorType: "user", cancelledByUserId: "operator" },
+        }).catch(error => error);
+        await stop;
+        const [current] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+        expect(current).toMatchObject({ status: "running" });
+        expect(current?.resultJson?.nativeCancellation).toMatchObject({ dispatchState: "pending", dispatched: false });
+        settledAt = Date.now();
+        // Provider selection ends with the Stop's startup abort reason.
+        throw new NativeCancellationPendingRecoveryError();
+      };
+      const { issueId, runId } = await startTask(db, heartbeat);
+      const stopped = await expectSettledAsStop(db, runId, issueId, opened);
+      expect(stopped.resultJson?.nativeCancellation).toMatchObject({ dispatchState: "acknowledged", dispatched: false,
+        beforeProviderTurn: true });
+      // The 20 s wait for another controller's acknowledgement never starts.
+      expect(settledAt).toBeGreaterThan(0);
+      expect(stopped.finishedAt!.getTime() - settledAt).toBeLessThan(10_000);
+    } finally {
+      nativeStopStartupWait.timeoutMs = startupWait;
+      admission.beforeReserve = undefined;
+      startup.during = undefined;
+      await stop;
+      await heartbeat.drainActiveRunExecutions();
+      await closeIdleWarmNativeSessionsForRestart();
+      await db.$client.end();
+      vi.unstubAllEnvs();
+    }
+  }, 90_000);
+
+  it("keeps waiting for the owner when another controller coordinates the run", async () => {
+    const db = createDb(fixture.current.temporary.connectionString, { maxConnections: 4 });
+    const acknowledgementWait = nativeCancellationAcknowledgementWait.timeoutMs;
+    try {
+      vi.stubEnv("PAPERCLIP_EPHEMERAL_SERVER", "true");
+      nativeCancellationAcknowledgementWait.timeoutMs = 300;
+      const { companyId, agentId } = fixture.current;
+      const [issue] = await db.insert(issues).values({ companyId, title: "Stop on another controller", status: "in_progress",
+        assigneeAgentId: agentId }).returning();
+      const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "on_demand", status: "running",
+        runtimeMode: "native", nativeIssueId: issue!.id, resultJson: {
+          cancelledByActorType: "user", cancelledByUserId: "operator",
+          executionCancellation: { state: "requested", requestedAt: new Date().toISOString() },
+        } }).returning();
+      const identity = await currentNativeControllerIdentity();
+      await db.insert(nativeRunFinalizations).values({ runId: run!.id, companyId, issueId: issue!.id, phase: "observed",
+        controllerBootId: `another-${identity.bootId}`, controllerPid: process.pid, leaseOwner: "other-controller-owner",
+        leaseExpiresAt: new Date(Date.now() + 60_000) });
+      await expect(cancelNativeSession(run!.id, "Recovered durable native run cancellation",
+        { db, scope: "run", localExecutorExitedBeforeProviderTurn: true })).rejects.toThrow("native_cancellation_pending_recovery");
+      const [pending] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run!.id));
+      expect(pending?.resultJson?.nativeCancellation).toMatchObject({ dispatchState: "pending" });
+    } finally {
+      nativeCancellationAcknowledgementWait.timeoutMs = acknowledgementWait;
+      await db.$client.end();
+      vi.unstubAllEnvs();
+    }
+  }, 30_000);
 });

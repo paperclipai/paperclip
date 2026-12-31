@@ -4,15 +4,20 @@ import type { Db } from "@paperclipai/db";
 import { agentSetupProgress, type AgentSetupProgressItemRecord } from "@paperclipai/db";
 import {
   AGENT_SETUP_PROGRESS_LIMITS,
+  type AgentSetupGitHubAppResult,
+  type AgentSetupOAuthClientResult,
   type AgentSetupProgress,
   type AgentSetupProgressHandoff,
   type AgentSetupProgressPurpose,
   type AgentSetupProgressStatus,
   type FinishAgentSetup,
   type SetAgentSetupChecklist,
+  type SubmitAgentSetupGitHubApp,
+  type SubmitAgentSetupOAuthClient,
   type UpdateAgentSetupItem,
 } from "@paperclipai/shared";
 import { HttpError, conflict, notFound, unprocessable } from "../errors.js";
+import { localEncryptedProvider } from "../secrets/local-encrypted-provider.js";
 import { logActivity } from "./activity-log.js";
 import { publishLiveEvent } from "./live-events.js";
 
@@ -36,6 +41,8 @@ function toProgress(row: Row): AgentSetupProgress {
     status: row.status,
     items: row.items,
     summary: row.summary,
+    ...(row.purpose === "google_oauth_connection" ? { hasOAuthClient: Boolean(row.encryptedOauthClient) } : {}),
+    ...(row.purpose === "github_app_connection" ? { hasGitHubApp: Boolean(row.encryptedOauthClient) } : {}),
     expiresAt: row.expiresAt.toISOString(),
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
@@ -43,9 +50,19 @@ function toProgress(row: Row): AgentSetupProgress {
 }
 
 /** The agent's URLs: the item URL keeps `{key}` for the agent to fill in. */
-export function agentSetupProgressUrls(origin: string, id: string): AgentSetupProgressHandoff["urls"] {
+export function agentSetupProgressUrls(
+  origin: string,
+  id: string,
+  purpose?: AgentSetupProgressPurpose,
+): AgentSetupProgressHandoff["urls"] {
   const base = `${origin.replace(/\/+$/, "")}/api/agent-setup-progress/${id}`;
-  return { checklist: `${base}/checklist`, item: `${base}/items/{key}`, finish: `${base}/finish` };
+  return {
+    checklist: `${base}/checklist`,
+    item: `${base}/items/{key}`,
+    finish: `${base}/finish`,
+    ...(purpose === "google_oauth_connection" ? { oauthClient: `${base}/oauth-client` } : {}),
+    ...(purpose === "github_app_connection" ? { githubApp: `${base}/github-app` } : {}),
+  };
 }
 
 /**
@@ -147,7 +164,7 @@ export function agentSetupProgressService(db: Db, options: { now?: () => Date } 
         entityId: row!.id,
         details: { purpose: input.purpose, subjectId: input.subjectId ?? null },
       });
-      return { progress: toProgress(row!), token, urls: agentSetupProgressUrls(input.origin, row!.id) };
+      return { progress: toProgress(row!), token, urls: agentSetupProgressUrls(input.origin, row!.id, input.purpose) };
     },
 
     /**
@@ -215,6 +232,130 @@ export function agentSetupProgressService(db: Db, options: { now?: () => Date } 
       return save(row, { items, status: input.status, summary: input.summary ?? null }, {
         action: "agent_setup_progress.finished", details: { status: input.status },
       });
+    },
+
+    async submitOAuthClient(
+      id: string,
+      authorization: string | undefined,
+      input: SubmitAgentSetupOAuthClient,
+    ): Promise<AgentSetupProgress> {
+      const row = await openForAgent(id, authorization);
+      if (row.purpose !== "google_oauth_connection") {
+        throw unprocessable("OAuth client submission is only supported for Google OAuth setup.", {
+          code: "agent_setup_progress_unsupported_purpose",
+        });
+      }
+      const prepared = await localEncryptedProvider.createSecret({
+        value: JSON.stringify({
+          clientId: input.clientId,
+          clientSecret: input.clientSecret ?? null,
+        }),
+        externalRef: null,
+      });
+      const [saved] = await db.update(agentSetupProgress).set({
+        encryptedOauthClient: prepared.material,
+        updateCount: sql`${agentSetupProgress.updateCount} + 1`,
+        updatedAt: now(),
+      }).where(and(eq(agentSetupProgress.id, row.id), eq(agentSetupProgress.updateCount, row.updateCount))).returning();
+      if (!saved) {
+        throw conflict("The checklist changed at the same time. Send the update again.", {
+          code: "agent_setup_progress_conflict",
+        });
+      }
+      await logActivity(db, {
+        companyId: row.companyId,
+        actorType: "system",
+        actorId: "agent-setup",
+        action: "agent_setup_progress.oauth_client_submitted",
+        entityType: "agent_setup_progress",
+        entityId: row.id,
+        details: { purpose: row.purpose, hasClientSecret: Boolean(input.clientSecret) },
+      });
+      publish(saved);
+      return toProgress(saved);
+    },
+
+    async getOAuthClient(
+      id: string,
+    ): Promise<(AgentSetupOAuthClientResult & { companyId: string; createdByUserId: string | null }) | null> {
+      const [row] = await db.select().from(agentSetupProgress).where(eq(agentSetupProgress.id, id));
+      if (!row || row.purpose !== "google_oauth_connection" || !row.encryptedOauthClient) return null;
+      const decrypted = await localEncryptedProvider.resolveVersion({
+        material: row.encryptedOauthClient,
+        externalRef: null,
+      });
+      const parsed = JSON.parse(decrypted) as { clientId?: unknown; clientSecret?: unknown };
+      if (typeof parsed.clientId !== "string" || !parsed.clientId.trim()) return null;
+      return {
+        companyId: row.companyId,
+        createdByUserId: row.createdByUserId,
+        clientId: parsed.clientId,
+        clientSecret: typeof parsed.clientSecret === "string" ? parsed.clientSecret : null,
+      };
+    },
+
+    async submitGitHubApp(
+      id: string,
+      authorization: string | undefined,
+      input: SubmitAgentSetupGitHubApp,
+    ): Promise<AgentSetupProgress> {
+      const row = await openForAgent(id, authorization);
+      if (row.purpose !== "github_app_connection") {
+        throw unprocessable("GitHub App credential submission is only supported for GitHub App setup.", {
+          code: "agent_setup_progress_unsupported_purpose",
+        });
+      }
+      const prepared = await localEncryptedProvider.createSecret({
+        value: JSON.stringify({
+          appId: input.appId,
+          installationId: input.installationId ?? null,
+          privateKey: input.privateKey,
+        }),
+        externalRef: null,
+      });
+      const [saved] = await db.update(agentSetupProgress).set({
+        encryptedOauthClient: prepared.material,
+        updateCount: sql`${agentSetupProgress.updateCount} + 1`,
+        updatedAt: now(),
+      }).where(and(eq(agentSetupProgress.id, row.id), eq(agentSetupProgress.updateCount, row.updateCount))).returning();
+      if (!saved) {
+        throw conflict("The checklist changed at the same time. Send the update again.", {
+          code: "agent_setup_progress_conflict",
+        });
+      }
+      await logActivity(db, {
+        companyId: row.companyId,
+        actorType: "system",
+        actorId: "agent-setup",
+        action: "agent_setup_progress.github_app_submitted",
+        entityType: "agent_setup_progress",
+        entityId: row.id,
+        details: { purpose: row.purpose, hasInstallationId: Boolean(input.installationId) },
+      });
+      publish(saved);
+      return toProgress(saved);
+    },
+
+    async getGitHubApp(
+      id: string,
+    ): Promise<(AgentSetupGitHubAppResult & { companyId: string; createdByUserId: string | null }) | null> {
+      const [row] = await db.select().from(agentSetupProgress).where(eq(agentSetupProgress.id, id));
+      if (!row || row.purpose !== "github_app_connection" || !row.encryptedOauthClient) return null;
+      const decrypted = await localEncryptedProvider.resolveVersion({
+        material: row.encryptedOauthClient,
+        externalRef: null,
+      });
+      const parsed = JSON.parse(decrypted) as { appId?: unknown; installationId?: unknown; privateKey?: unknown };
+      if (typeof parsed.appId !== "string" || !parsed.appId.trim() || typeof parsed.privateKey !== "string" || !parsed.privateKey.trim()) {
+        return null;
+      }
+      return {
+        companyId: row.companyId,
+        createdByUserId: row.createdByUserId,
+        appId: parsed.appId,
+        installationId: typeof parsed.installationId === "string" && parsed.installationId.trim() ? parsed.installationId : null,
+        privateKey: parsed.privateKey,
+      };
     },
   };
 }

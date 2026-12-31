@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { schemaFieldSection } from "./config-sections";
 import { useState, useEffect, useRef, useCallback } from "react";
 
@@ -13,6 +14,7 @@ import {
 } from "../components/agent-config-primitives";
 import { Popover, PopoverContent, PopoverTrigger } from "../components/ui/popover";
 import { ChevronDown } from "lucide-react";
+import { enterKeyLabel } from "@/lib/keyboardShortcuts";
 
 // ── Select field (extracted to keep hooks at component top level) ──────
 function SelectField({
@@ -55,7 +57,7 @@ function SelectField({
   );
 }
 const inputClass =
-  "w-full rounded-md border border-border px-2.5 py-1.5 bg-transparent outline-none text-sm font-mono placeholder:text-muted-foreground/40";
+  `w-full rounded-md border ${uiStyle("border-border px-2.5 py-1.5 bg-transparent outline-none text-sm font-mono placeholder:text-muted-foreground/40", "field-outline px-2.5 py-1.5 bg-transparent text-sm font-mono")}`;
 
 
 // ---------------------------------------------------------------------------
@@ -190,7 +192,7 @@ function ComboboxField({
             ))}
             {filter && filtered.length === 0 && (
               <div className="px-2 py-1.5 text-sm text-muted-foreground">
-                Use &quot;{filter}&quot; as custom value (press Enter)
+                Use &quot;{filter}&quot; as custom value (press {enterKeyLabel()})
               </div>
             )}
           </PopoverContent>

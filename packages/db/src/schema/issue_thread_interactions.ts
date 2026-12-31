@@ -86,5 +86,9 @@ export const issueThreadInteractions = pgTable(
       )
       .where(sql`${table.status} <> 'pending' AND ${table.resolvedAt} IS NOT NULL`)
       .concurrently(),
+    companyPendingCreatedIdx: index("issue_thread_interactions_company_pending_created_idx")
+      .on(table.companyId, table.createdAt)
+      .where(sql`${table.status} = 'pending'`)
+      .concurrently(),
   }),
 );

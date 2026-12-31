@@ -45,16 +45,11 @@ async function cleanupFixture(request: APIRequestContext, companyId: string, pri
   }).catch(() => {});
 }
 
-for (const classic of [false, true]) {
-  test(`resume preview: ${classic ? "classic" : "task chat"} does not promise to wake blocked work`, async ({ page, request }) => {
+test("resume preview: task chat does not promise to wake blocked work", async ({ page, request }) => {
     test.setTimeout(120_000);
     const company = await json(await request.post("/api/companies", { data: { name: `Resume preview ${Date.now()}` } }));
-    const settings = await json(await request.get("/api/instance/settings/experimental"));
     await page.route("**/api/workspace-preferences/me", route => route.fulfill({ json: {
-      userId: "local-board", coordinatorWorkspaceEnabled: !classic, updatedAt: null,
-    } }));
-    await page.route("**/api/instance/settings/experimental", route => route.fulfill({ json: {
-      ...settings, enableClassicTaskInterface: classic,
+      userId: "local-board", coordinatorWorkspaceEnabled: true, updatedAt: null,
     } }));
     let primaryFailed = false;
     try {
@@ -86,7 +81,7 @@ for (const classic of [false, true]) {
       await expect(dialog).toHaveCount(0);
       await expect(takeover).toHaveCount(0);
       await page.reload();
-      const editor = (classic ? page.getByTestId("issue-chat-composer") : page).getByRole("textbox", { name: "editable markdown" });
+      const editor = page.getByRole("textbox", { name: "editable markdown" });
       await expect(editor).toBeVisible();
       expect((await json(await request.get(`/api/issues/${task.id}`))).status).toBe("blocked");
       expect(await json(await request.get(`/api/companies/${company.id}/heartbeat-runs?agentId=${agent.id}`))).toEqual([]);
@@ -98,15 +93,11 @@ for (const classic of [false, true]) {
     }
   });
 
-  test(`paused composer: ${classic ? "classic" : "task chat"} preserves drafts and requires resume`, async ({ page, request }) => {
+  test("paused composer: task chat preserves drafts and requires resume", async ({ page, request }) => {
     test.setTimeout(120_000);
     const company = await json(await request.post("/api/companies", { data: { name: `Paused composer ${Date.now()}` } }));
-    const settings = await json(await request.get("/api/instance/settings/experimental"));
     await page.route("**/api/workspace-preferences/me", route => route.fulfill({ json: {
-      userId: "local-board", coordinatorWorkspaceEnabled: !classic, updatedAt: null,
-    } }));
-    await page.route("**/api/instance/settings/experimental", route => route.fulfill({ json: {
-      ...settings, enableClassicTaskInterface: classic,
+      userId: "local-board", coordinatorWorkspaceEnabled: true, updatedAt: null,
     } }));
     let primaryFailed = false;
     try {
@@ -119,8 +110,11 @@ for (const classic of [false, true]) {
         title: "Review the paused composer", status: "backlog", assigneeAgentId: agent.id,
       } }));
       await page.goto(`/${company.issuePrefix}/issues/${task.identifier}`);
-      const editor = (classic ? page.getByTestId("issue-chat-composer") : page).getByRole("textbox", { name: "editable markdown" });
-      await editor.fill("Keep this draft until I resume.");
+      const editor = page.getByRole("textbox", { name: "editable markdown" });
+      await expect(editor).toHaveAttribute("contenteditable", "true");
+      const draft = "Keep this draft until I resume.";
+      await editor.fill(draft);
+      await expect(editor).toHaveText(draft);
       await pauseTask(page);
       const takeover = page.getByTestId("paused-composer-takeover");
       await expect(takeover).toBeVisible();
@@ -141,9 +135,9 @@ for (const classic of [false, true]) {
       const dialog = page.getByRole("dialog");
       await dialog.getByRole("button", { name: "Resume work", exact: true }).click();
       await expect(takeover).toHaveCount(0);
-      await expect(editor).toHaveText("Keep this draft until I resume.");
+      await expect(editor).toHaveText(draft);
       await page.getByRole("button", { name: "Send", exact: true }).click();
-      await expect.poll(async () => (await json(await request.get(`/api/issues/${task.id}/comments`))).map((comment: { body: string }) => comment.body)).toEqual(["Keep this draft until I resume."]);
+      await expect.poll(async () => (await json(await request.get(`/api/issues/${task.id}/comments`))).map((comment: { body: string }) => comment.body)).toEqual([draft]);
 
       // Ancestor pause is effective even when this child was created after it.
       await pauseTask(page);
@@ -179,4 +173,3 @@ for (const classic of [false, true]) {
       await cleanupFixture(request, company.id, primaryFailed);
     }
   });
-}

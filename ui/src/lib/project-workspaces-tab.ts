@@ -1,4 +1,4 @@
-import type { ExecutionWorkspace, Issue, Project } from "@paperclipai/shared";
+import type { ExecutionWorkspace, ExecutionWorkspaceSummary, Issue, Project } from "@paperclipai/shared";
 
 type ProjectWorkspaceLike = Pick<Project, "workspaces" | "primaryWorkspace">;
 
@@ -10,6 +10,8 @@ export type ProjectWorkspaceLinkedIssue = Pick<Issue, "id" | "identifier" | "tit
   description?: string | null;
   blockerAttention?: Issue["blockerAttention"];
   projectId?: string | null;
+  projectWorkspaceId?: string | null;
+  executionWorkspaceId?: string | null;
   project?: Issue["project"];
   originKind?: Issue["originKind"];
   originId?: string | null;
@@ -57,9 +59,21 @@ function primaryWorkspaceId(project: ProjectWorkspaceLike): string | null {
     ?? null;
 }
 
+type ExecutionWorkspaceSummaryInput = ExecutionWorkspace | ExecutionWorkspaceSummary;
+
+function hasExecutionWorkspaceRuntimeConfig(workspace: ExecutionWorkspaceSummaryInput): boolean | undefined {
+  if ("hasRuntimeConfig" in workspace && typeof workspace.hasRuntimeConfig === "boolean") {
+    return workspace.hasRuntimeConfig || undefined;
+  }
+  if ("config" in workspace && workspace.config?.workspaceRuntime) {
+    return true;
+  }
+  return undefined;
+}
+
 function isDefaultSharedExecutionWorkspace(input: {
-  executionWorkspace: ExecutionWorkspace;
-  issue: Issue;
+  executionWorkspace: ExecutionWorkspaceSummaryInput;
+  issue: ProjectWorkspaceLinkedIssue;
   primaryWorkspaceId: string | null;
 }) {
   const linkedProjectWorkspaceId =
@@ -87,8 +101,8 @@ function runtimeServiceSummary(
 
 export function buildProjectWorkspaceSummaries(input: {
   project: ProjectWorkspaceLike;
-  issues: Issue[];
-  executionWorkspaces: ExecutionWorkspace[];
+  issues: readonly ProjectWorkspaceLinkedIssue[];
+  executionWorkspaces: readonly ExecutionWorkspaceSummaryInput[];
 }): ProjectWorkspaceSummary[] {
   const primaryId = primaryWorkspaceId(input.project);
   const executionWorkspacesById = new Map(
@@ -110,36 +124,38 @@ export function buildProjectWorkspaceSummaries(input: {
         primaryWorkspaceId: primaryId,
       })) continue;
 
-      const existing = summaries.get(`execution:${executionWorkspace.id}`);
-      const nextIssues = [...(existing?.issues ?? []), issue].sort(
-        (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime(),
-      );
-      const runtimeSummary = runtimeServiceSummary(executionWorkspace.runtimeServices);
-
-      summaries.set(`execution:${executionWorkspace.id}`, {
-        key: `execution:${executionWorkspace.id}`,
-        kind: "execution_workspace",
-        workspaceId: executionWorkspace.id,
-        workspaceName: executionWorkspace.name,
-        cwd: executionWorkspace.cwd ?? null,
-        branchName: executionWorkspace.branchName ?? executionWorkspace.baseRef ?? null,
-        lastUpdatedAt: maxDate(
-          existing?.lastUpdatedAt,
-          executionWorkspace.lastUsedAt,
-          executionWorkspace.updatedAt,
-          issue.updatedAt,
-        ),
-        projectWorkspaceId: executionWorkspace.projectWorkspaceId ?? issue.projectWorkspaceId ?? null,
-        executionWorkspaceId: executionWorkspace.id,
-        executionWorkspaceStatus: executionWorkspace.status,
-        ...runtimeSummary,
-        hasRuntimeConfig: Boolean(
-          executionWorkspace.config?.workspaceRuntime
-          ?? projectWorkspacesById.get(executionWorkspace.projectWorkspaceId ?? issue.projectWorkspaceId ?? "")?.runtimeConfig?.workspaceRuntime,
-        ),
-        linkedIssueCount: nextIssues.length,
-        issues: nextIssues,
-      });
+      const key = `execution:${executionWorkspace.id}`;
+      const existing = summaries.get(key);
+      if (existing) {
+        existing.issues.push(issue);
+        existing.linkedIssueCount = existing.issues.length;
+        existing.lastUpdatedAt = maxDate(existing.lastUpdatedAt, issue.updatedAt);
+      } else {
+        const runtimeSummary = runtimeServiceSummary(executionWorkspace.runtimeServices);
+        summaries.set(key, {
+          key,
+          kind: "execution_workspace",
+          workspaceId: executionWorkspace.id,
+          workspaceName: executionWorkspace.name,
+          cwd: executionWorkspace.cwd ?? null,
+          branchName: executionWorkspace.branchName ?? executionWorkspace.baseRef ?? null,
+          lastUpdatedAt: maxDate(
+            executionWorkspace.lastUsedAt,
+            executionWorkspace.updatedAt,
+            issue.updatedAt,
+          ),
+          projectWorkspaceId: executionWorkspace.projectWorkspaceId ?? issue.projectWorkspaceId ?? null,
+          executionWorkspaceId: executionWorkspace.id,
+          executionWorkspaceStatus: executionWorkspace.status,
+          ...runtimeSummary,
+          hasRuntimeConfig: Boolean(
+            hasExecutionWorkspaceRuntimeConfig(executionWorkspace)
+            ?? projectWorkspacesById.get(executionWorkspace.projectWorkspaceId ?? issue.projectWorkspaceId ?? "")?.runtimeConfig?.workspaceRuntime,
+          ),
+          linkedIssueCount: 1,
+          issues: [issue],
+        });
+      }
       continue;
     }
 
@@ -147,27 +163,65 @@ export function buildProjectWorkspaceSummaries(input: {
     const projectWorkspace = projectWorkspacesById.get(issue.projectWorkspaceId);
     if (!projectWorkspace) continue;
 
-    const existing = summaries.get(`project:${projectWorkspace.id}`);
-    const nextIssues = [...(existing?.issues ?? []), issue].sort(
-      (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime(),
-    );
-    const runtimeSummary = runtimeServiceSummary(projectWorkspace.runtimeServices);
+    const key = `project:${projectWorkspace.id}`;
+    const existing = summaries.get(key);
+    if (existing) {
+      existing.issues.push(issue);
+      existing.linkedIssueCount = existing.issues.length;
+      existing.lastUpdatedAt = maxDate(existing.lastUpdatedAt, issue.updatedAt);
+    } else {
+      const runtimeSummary = runtimeServiceSummary(projectWorkspace.runtimeServices);
+      summaries.set(key, {
+        key,
+        kind: "project_workspace",
+        workspaceId: projectWorkspace.id,
+        workspaceName: projectWorkspace.name,
+        cwd: projectWorkspace.cwd ?? null,
+        branchName: projectWorkspace.repoRef ?? projectWorkspace.defaultRef ?? null,
+        lastUpdatedAt: maxDate(projectWorkspace.updatedAt, issue.updatedAt),
+        projectWorkspaceId: projectWorkspace.id,
+        executionWorkspaceId: null,
+        executionWorkspaceStatus: null,
+        ...runtimeSummary,
+        hasRuntimeConfig: Boolean(projectWorkspace.runtimeConfig?.workspaceRuntime),
+        linkedIssueCount: 1,
+        issues: [issue],
+      });
+    }
+  }
 
-    summaries.set(`project:${projectWorkspace.id}`, {
-      key: `project:${projectWorkspace.id}`,
-      kind: "project_workspace",
-      workspaceId: projectWorkspace.id,
-      workspaceName: projectWorkspace.name,
-      cwd: projectWorkspace.cwd ?? null,
-      branchName: projectWorkspace.repoRef ?? projectWorkspace.defaultRef ?? null,
-      lastUpdatedAt: maxDate(existing?.lastUpdatedAt, projectWorkspace.updatedAt, issue.updatedAt),
-      projectWorkspaceId: projectWorkspace.id,
-      executionWorkspaceId: null,
-      executionWorkspaceStatus: null,
+  for (const summary of summaries.values()) {
+    if (summary.issues.length > 1) {
+      summary.issues.sort(
+        (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime(),
+      );
+    }
+  }
+
+  for (const executionWorkspace of input.executionWorkspaces) {
+    const key = `execution:${executionWorkspace.id}`;
+    if (summaries.has(key)) continue;
+    if (executionWorkspace.status === "archived") continue;
+    if (executionWorkspace.mode === "shared_workspace") continue;
+    const runtimeSummary = runtimeServiceSummary(executionWorkspace.runtimeServices);
+    summaries.set(key, {
+      key,
+      kind: "execution_workspace",
+      workspaceId: executionWorkspace.id,
+      workspaceName: executionWorkspace.name,
+      cwd: executionWorkspace.cwd ?? null,
+      branchName: executionWorkspace.branchName ?? executionWorkspace.baseRef ?? null,
+      lastUpdatedAt: maxDate(executionWorkspace.lastUsedAt, executionWorkspace.updatedAt),
+      projectWorkspaceId: executionWorkspace.projectWorkspaceId ?? null,
+      executionWorkspaceId: executionWorkspace.id,
+      executionWorkspaceStatus: executionWorkspace.status,
       ...runtimeSummary,
-      hasRuntimeConfig: Boolean(projectWorkspace.runtimeConfig?.workspaceRuntime),
-      linkedIssueCount: nextIssues.length,
-      issues: nextIssues,
+      hasRuntimeConfig: Boolean(
+        hasExecutionWorkspaceRuntimeConfig(executionWorkspace)
+        ?? projectWorkspacesById.get(executionWorkspace.projectWorkspaceId ?? "")?.runtimeConfig?.workspaceRuntime,
+      ),
+      linkedIssueCount: 0,
+      issues: [],
     });
   }
 

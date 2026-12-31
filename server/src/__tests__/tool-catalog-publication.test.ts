@@ -1,11 +1,33 @@
 import { randomUUID } from "node:crypto";
+import express from "express";
+import http from "supertest";
 import { and, eq, sql } from "drizzle-orm";
-import { agents, companies, createDb, toolApplications, toolConnections, toolCatalogEntries, toolProfiles, toolProfileBindings, toolProfileEntries, type Db } from "@paperclipai/db";
+import {
+  agents,
+  companies,
+  companyMemberships,
+  connectionGrants,
+  createDb,
+  plugins,
+  principalPermissionGrants,
+  toolApplications,
+  toolCallEvents,
+  toolCatalogEntries,
+  toolConnectionInstalls,
+  toolConnections,
+  toolProfiles,
+  toolProfileBindings,
+  toolProfileEntries,
+  type Db,
+} from "@paperclipai/db";
+import { pluginAppSlug, type PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { errorHandler } from "../middleware/error-handler.js";
+import { toolAccessRoutes } from "../routes/tool-access.js";
 import { toolAccessService } from "../services/tool-access.js";
 import { toolAccessPolicyService } from "../services/tool-access-policy.js";
-import { listCompanyProviderToolIcons } from "../services/tool-access/catalog/icons.js";
+import { clearCompanyProviderToolIconsCache, listCompanyProviderToolIcons } from "../services/tool-access/catalog/icons.js";
 import { assignedToolName } from "../services/native-runtime/assigned-mcp-tools.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -236,4 +258,715 @@ describeDatabase("catalog publication", () => {
     transactionSpy.mockRestore();
     expect((await db.select().from(toolCatalogEntries).where(eq(toolCatalogEntries.connectionId, connectionId)))[0].description).toBe("Changed search");
   }, 15000);
+
+  it("serves GET /companies/:companyId/tool-icons without querying tool_call_events, installs, or grants while preserving visibility rules", async () => {
+    const memberUserId = `member-${randomUUID()}`;
+    const otherUserId = `other-${randomUUID()}`;
+    const managerMemberUserId = `manager-member-${randomUUID()}`;
+    const adminUserId = `admin-${randomUUID()}`;
+    await db.insert(companyMemberships).values([
+      { companyId, principalType: "user", principalId: memberUserId, status: "active", membershipRole: "member" },
+      { companyId, principalType: "user", principalId: otherUserId, status: "active", membershipRole: "member" },
+      { companyId, principalType: "user", principalId: managerMemberUserId, status: "active", membershipRole: "member" },
+      { companyId, principalType: "user", principalId: adminUserId, status: "active", membershipRole: "admin" },
+    ]);
+    await db.insert(principalPermissionGrants).values({
+      companyId,
+      principalType: "user",
+      principalId: managerMemberUserId,
+      permissionKey: "tools:manage_connections",
+      scope: null,
+    });
+
+    const pluginKey = `icon-fixture-${randomUUID().slice(0, 8)}`;
+    const pluginSourceSlug = pluginAppSlug(pluginKey, "default");
+    const manifestJson: PaperclipPluginManifestV1 = {
+      id: pluginKey,
+      apiVersion: 1,
+      version: "1.0.0",
+      displayName: "Icon Fixture Plugin",
+      description: "Plugin connector fixture",
+      author: "Paperclip",
+      categories: ["connector"],
+      capabilities: ["agent.tools.register"],
+      entrypoints: { worker: "./dist/worker.js" },
+      tools: [{ name: "plugin_lookup", displayName: "Plugin Lookup", description: "Lookup", parametersSchema: { type: "object", properties: {} } }],
+    };
+    const [pluginRow] = await db.insert(plugins).values({
+      pluginKey,
+      packageName: `@fixture/${pluginKey}`,
+      version: "1.0.0",
+      categories: ["connector"],
+      manifestJson,
+      status: "disabled",
+    }).returning();
+
+    const makeConnectionWithIcon = async (input: {
+      name: string;
+      status: "active" | "draft" | "archived";
+      createdByUserId: string;
+      toolName: string;
+      iconUrl: string;
+      transport?: "mcp_remote" | "plugin";
+      authKind?: "none" | "oauth";
+      credentialPolicy?: "shared" | "per_user";
+      config?: Record<string, unknown>;
+    }) => {
+      const [appRow] = await db.insert(toolApplications).values({
+        companyId,
+        name: input.name,
+        type: input.transport === "plugin" ? "paperclip_plugin" : "mcp_http",
+      }).returning();
+      const [connRow] = await db.insert(toolConnections).values({
+        companyId,
+        applicationId: appRow.id,
+        name: input.name,
+        uid: randomUUID(),
+        transport: input.transport ?? "mcp_remote",
+        authKind: input.authKind ?? "none",
+        credentialPolicy: input.credentialPolicy ?? "shared",
+        enabled: input.status === "active",
+        status: input.status,
+        createdByUserId: input.createdByUserId,
+        config: input.config ?? { url: "https://mcp.example.test/mcp" },
+      }).returning();
+      await db.insert(toolCatalogEntries).values({
+        companyId,
+        applicationId: appRow.id,
+        connectionId: connRow.id,
+        name: input.toolName,
+        toolName: input.toolName,
+        versionHash: "v1",
+        status: "active",
+        icons: [{ src: input.iconUrl }],
+      });
+      return connRow;
+    };
+
+    const activeConn = await makeConnectionWithIcon({
+      name: "Active Shared",
+      status: "active",
+      createdByUserId: otherUserId,
+      toolName: "active_tool",
+      iconUrl: "https://cdn.example.com/active.png",
+      config: { url: "https://api.githubcopilot.com/mcp/", sourceTemplateKey: "github" },
+    });
+    const ownDraftConn = await makeConnectionWithIcon({
+      name: "Own Draft",
+      status: "draft",
+      createdByUserId: memberUserId,
+      toolName: "own_draft_tool",
+      iconUrl: "https://cdn.example.com/own-draft.png",
+      authKind: "oauth",
+      credentialPolicy: "per_user",
+    });
+    await makeConnectionWithIcon({
+      name: "Foreign Draft",
+      status: "draft",
+      createdByUserId: otherUserId,
+      toolName: "foreign_draft_tool",
+      iconUrl: "https://cdn.example.com/foreign-draft.png",
+      authKind: "oauth",
+    });
+    await makeConnectionWithIcon({
+      name: "Archived Tool",
+      status: "archived",
+      createdByUserId: memberUserId,
+      toolName: "archived_tool",
+      iconUrl: "https://cdn.example.com/archived.png",
+    });
+    await makeConnectionWithIcon({
+      name: "Plugin Tool",
+      status: "active",
+      createdByUserId: otherUserId,
+      toolName: "plugin_lookup",
+      iconUrl: "https://cdn.example.com/plugin.png",
+      transport: "plugin",
+      config: { sourceTemplateKey: pluginSourceSlug },
+    });
+    // Also add an AI runtime_auth connection + grants + installs + heavy tool_call_events rows
+    // that previously forced listConnections to scan enrichment tables on every tool-icons load.
+    const [aiApp] = await db.insert(toolApplications).values({
+      companyId,
+      name: "AI Account",
+      type: "mcp_http",
+    }).returning();
+    const [aiConn] = await db.insert(toolConnections).values({
+      companyId,
+      applicationId: aiApp.id,
+      name: "AI Account",
+      uid: randomUUID(),
+      connectionPurpose: "ai",
+      transport: "runtime_auth",
+      authKind: "oauth",
+      status: "active",
+      enabled: true,
+      createdByUserId: adminUserId,
+    }).returning();
+    await db.insert(connectionGrants).values({
+      companyId,
+      connectionId: aiConn.id,
+      kind: "organization",
+      status: "active",
+    });
+    await db.insert(toolConnectionInstalls).values({
+      companyId,
+      connectionId: activeConn.id,
+      targetType: "company",
+      targetId: companyId,
+    });
+    await db.insert(toolCallEvents).values(
+      Array.from({ length: 1_500 }, (_, index) => ({
+        companyId,
+        connectionId: activeConn.id,
+        eventType: "call_completed" as const,
+        toolName: `tool_${index % 10}`,
+        outcome: "success" as const,
+      })),
+    );
+
+    let currentActor: { userId: string; role: "member" | "admin" } = { userId: memberUserId, role: "member" };
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = {
+        type: "board",
+        userId: currentActor.userId,
+        source: "session",
+        companyIds: [companyId],
+        memberships: [{ companyId, status: "active", membershipRole: currentActor.role }],
+      };
+      next();
+    });
+    app.use(toolAccessRoutes(db));
+    app.use(errorHandler);
+
+    const queriedTables: unknown[] = [];
+    const originalSelect = db.select.bind(db);
+    const selectSpy = vi.spyOn(db, "select").mockImplementation(((...args: Parameters<typeof db.select>) => {
+      const builder = originalSelect(...args);
+      const originalFrom = builder.from.bind(builder);
+      builder.from = ((table: Parameters<typeof originalFrom>[0]) => {
+        queriedTables.push(table);
+        return originalFrom(table);
+      }) as typeof builder.from;
+      return builder;
+    }) as typeof db.select);
+
+    const iconUrlsFromResponse = (body: { icons: Array<{ icons: Array<{ src: string }> }> }) =>
+      body.icons.flatMap((entry) => entry.icons.map((icon) => icon.src)).sort();
+
+    try {
+      // 1. Regular member sees active connections + own draft, NOT foreign draft, archived, or disabled-plugin connection.
+      queriedTables.length = 0;
+      const memberRes = await http(app).get(`/companies/${companyId}/tool-icons`).expect(200);
+      expect(memberRes.headers["cache-control"]).toBe("private, max-age=300");
+      expect(iconUrlsFromResponse(memberRes.body)).toEqual([
+        "https://cdn.example.com/active.png",
+        "https://cdn.example.com/own-draft.png",
+      ]);
+      expect(queriedTables).not.toContain(toolCallEvents);
+      expect(queriedTables).not.toContain(toolConnectionInstalls);
+      expect(queriedTables).not.toContain(connectionGrants);
+
+      // 2. Member granted tools:manage_connections sees foreign drafts too (still excluding archived & disabled plugin).
+      currentActor = { userId: managerMemberUserId, role: "member" };
+      const managerMemberRes = await http(app).get(`/companies/${companyId}/tool-icons`).expect(200);
+      expect(iconUrlsFromResponse(managerMemberRes.body)).toEqual([
+        "https://cdn.example.com/active.png",
+        "https://cdn.example.com/foreign-draft.png",
+        "https://cdn.example.com/own-draft.png",
+      ]);
+
+      // 3. Company admin sees all drafts as well; once plugin becomes ready, plugin tool icon becomes visible too.
+      await db.update(plugins).set({ status: "ready" }).where(eq(plugins.id, pluginRow.id));
+      currentActor = { userId: adminUserId, role: "admin" };
+      const adminRes = await http(app).get(`/companies/${companyId}/tool-icons`).expect(200);
+      expect(iconUrlsFromResponse(adminRes.body)).toEqual([
+        "https://cdn.example.com/active.png",
+        "https://cdn.example.com/foreign-draft.png",
+        "https://cdn.example.com/own-draft.png",
+        "https://cdn.example.com/plugin.png",
+      ]);
+    } finally {
+      selectSpy.mockRestore();
+      await db.delete(plugins).where(eq(plugins.id, pluginRow.id));
+    }
+  });
+
+  it("skips querying tool_catalog_entries when a viewer has no visible non-archived tool connections", async () => {
+    const emptyCompanyId = randomUUID();
+    const creatorId = `creator-${randomUUID()}`;
+    const viewerId = `viewer-${randomUUID()}`;
+    await db.insert(companies).values({ id: emptyCompanyId, name: "No visible tool icons", issuePrefix: `N${emptyCompanyId.slice(0, 6)}` });
+    await db.insert(companyMemberships).values({
+      companyId: emptyCompanyId,
+      principalType: "user",
+      principalId: viewerId,
+      status: "active",
+      membershipRole: "member",
+    });
+    const [appRow] = await db.insert(toolApplications).values({
+      companyId: emptyCompanyId,
+      name: "Hidden and non-tool connections",
+      type: "mcp_http",
+    }).returning();
+    await db.insert(toolConnections).values([
+      {
+        companyId: emptyCompanyId,
+        applicationId: appRow.id,
+        name: "Other User Draft",
+        uid: randomUUID(),
+        transport: "mcp_remote",
+        status: "draft",
+        createdByUserId: creatorId,
+        config: { url: "https://mcp.example.test/mcp" },
+      },
+      {
+        companyId: emptyCompanyId,
+        applicationId: appRow.id,
+        name: "Archived Tool",
+        uid: randomUUID(),
+        transport: "mcp_remote",
+        status: "archived",
+        createdByUserId: viewerId,
+        config: { url: "https://mcp.example.test/mcp" },
+      },
+      {
+        companyId: emptyCompanyId,
+        applicationId: appRow.id,
+        name: "AI Account",
+        uid: randomUUID(),
+        connectionPurpose: "ai",
+        transport: "runtime_auth",
+        status: "active",
+        enabled: true,
+        createdByUserId: viewerId,
+      },
+    ]);
+
+    const app = express();
+    app.use((req, _res, next) => {
+      req.actor = {
+        type: "board",
+        userId: viewerId,
+        source: "session",
+        companyIds: [emptyCompanyId],
+        memberships: [{ companyId: emptyCompanyId, status: "active", membershipRole: "member" }],
+      };
+      next();
+    });
+    app.use(toolAccessRoutes(db));
+    app.use(errorHandler);
+
+    const queriedTables: unknown[] = [];
+    const originalSelect = db.select.bind(db);
+    const selectSpy = vi.spyOn(db, "select").mockImplementation(((...args: Parameters<typeof db.select>) => {
+      const builder = originalSelect(...args);
+      const originalFrom = builder.from.bind(builder);
+      builder.from = ((table: Parameters<typeof originalFrom>[0]) => {
+        queriedTables.push(table);
+        return originalFrom(table);
+      }) as typeof builder.from;
+      return builder;
+    }) as typeof db.select);
+
+    try {
+      queriedTables.length = 0;
+      const res = await http(app).get(`/companies/${emptyCompanyId}/tool-icons`).expect(200);
+      expect(res.body).toEqual({ icons: [] });
+      expect(queriedTables).not.toContain(toolCatalogEntries);
+      expect(queriedTables).not.toContain(toolCallEvents);
+    } finally {
+      selectSpy.mockRestore();
+    }
+  });
+
+  it("runs listConnections post-row enrichment queries concurrently and skips tool_call_events for non-tool-only companies", async () => {
+    const viewerId = `viewer-${randomUUID()}`;
+    const [githubConn] = await db.insert(toolConnections).values({
+      companyId,
+      applicationId,
+      name: "GitHub MCP",
+      uid: randomUUID(),
+      transport: "mcp_remote",
+      authKind: "oauth",
+      credentialPolicy: "per_user",
+      status: "active",
+      enabled: true,
+      createdByUserId: viewerId,
+      config: { url: "https://api.githubcopilot.com/mcp/", sourceTemplateKey: "github" },
+    }).returning();
+    const [draftOAuthConn] = await db.insert(toolConnections).values({
+      companyId,
+      applicationId,
+      name: "Draft OAuth",
+      uid: randomUUID(),
+      transport: "mcp_remote",
+      authKind: "oauth",
+      status: "draft",
+      enabled: false,
+      createdByUserId: viewerId,
+      config: { url: "https://mcp.example.test/oauth" },
+    }).returning();
+    const [aiConn] = await db.insert(toolConnections).values({
+      companyId,
+      applicationId,
+      name: "AI Account",
+      uid: randomUUID(),
+      connectionPurpose: "ai",
+      transport: "runtime_auth",
+      authKind: "oauth",
+      status: "active",
+      enabled: true,
+      createdByUserId: viewerId,
+    }).returning();
+    const [voiceConn] = await db.insert(toolConnections).values({
+      companyId,
+      applicationId,
+      name: "Speko Voice",
+      uid: randomUUID(),
+      connectionPurpose: "channel",
+      transport: "voice",
+      status: "active",
+      enabled: true,
+      createdByUserId: viewerId,
+      config: { provider: "speko" },
+    }).returning();
+    const [foreignDraftConn] = await db.insert(toolConnections).values({
+      companyId,
+      applicationId,
+      name: "Other User Draft",
+      uid: randomUUID(),
+      transport: "mcp_remote",
+      status: "draft",
+      enabled: false,
+      createdByUserId: `other-${randomUUID()}`,
+      config: { url: "https://mcp.example.test/other" },
+    }).returning();
+    await db.insert(connectionGrants).values({
+      companyId,
+      connectionId: aiConn.id,
+      kind: "organization",
+      status: "revoked",
+    });
+    await db.insert(toolConnectionInstalls).values({
+      companyId,
+      connectionId: githubConn.id,
+      targetType: "company",
+      targetId: companyId,
+    });
+    const usedAt = new Date("2026-06-09T12:30:00.000Z");
+    const voiceUsedAt = new Date("2026-06-10T08:15:00.000Z");
+    await db.insert(toolCallEvents).values([
+      {
+        companyId,
+        connectionId: githubConn.id,
+        eventType: "call_completed",
+        toolName: "list_issues",
+        outcome: "success",
+        createdAt: usedAt,
+      },
+      {
+        companyId,
+        connectionId: voiceConn.id,
+        eventType: "call_completed",
+        toolName: "call_my_phone",
+        outcome: "success",
+        createdAt: voiceUsedAt,
+      },
+    ]);
+
+    const enrichmentTables = new Set<unknown>([toolConnectionInstalls, toolCallEvents, connectionGrants]);
+    const isLateralEventSource = (table: unknown) =>
+      typeof table === "object" && table !== null && "queryChunks" in table;
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const queriedTables: unknown[] = [];
+    const originalSelect = db.select.bind(db);
+    const selectSpy = vi.spyOn(db, "select").mockImplementation(((...args: Parameters<typeof db.select>) => {
+      const builder = originalSelect(...args);
+      const originalFrom = builder.from.bind(builder);
+      builder.from = ((table: Parameters<typeof originalFrom>[0]) => {
+        queriedTables.push(table);
+        const query = originalFrom(table);
+        if (
+          (enrichmentTables.has(table) || isLateralEventSource(table)) &&
+          typeof query.execute === "function"
+        ) {
+          const origExecute = query.execute.bind(query);
+          query.execute = (async (...execArgs: Parameters<typeof origExecute>) => {
+            inFlight += 1;
+            maxInFlight = Math.max(maxInFlight, inFlight);
+            try {
+              return await origExecute(...execArgs);
+            } finally {
+              inFlight -= 1;
+            }
+          }) as typeof query.execute;
+        }
+        return query;
+      }) as typeof builder.from;
+      return builder;
+    }) as typeof db.select);
+
+    try {
+      queriedTables.length = 0;
+      const { connections: listed, total } = await toolAccessService(db).listConnectionsWithTotal(companyId, viewerId);
+      // Installs + LATERAL tool_call_events + single batched connection_grants query run concurrently.
+      expect(maxInFlight).toBe(3);
+      expect(queriedTables.filter((table) => table === connectionGrants)).toHaveLength(1);
+      expect(total).toBe(listed.length);
+      expect(queriedTables.filter((table) => table === toolConnections)).toHaveLength(1);
+      expect(listed.some((c) => c.id === foreignDraftConn.id)).toBe(true);
+      const githubListed = listed.find((c) => c.id === githubConn.id)!;
+      const draftListed = listed.find((c) => c.id === draftOAuthConn.id)!;
+      const aiListed = listed.find((c) => c.id === aiConn.id)!;
+      const voiceListed = listed.find((c) => c.id === voiceConn.id)!;
+      expect(githubListed.installs).toHaveLength(1);
+      expect(new Date(githubListed.lastUsedAt!).toISOString()).toBe(usedAt.toISOString());
+      expect(new Date(voiceListed.lastUsedAt!).toISOString()).toBe(voiceUsedAt.toISOString());
+      expect(githubListed.requiresReauthorization).toBe(true);
+      expect(draftListed.firstSignInPending).toBe(true);
+      expect(aiListed.healthStatus).toBe("missing_secret");
+
+      // Company with only AI runtime_auth connections skips tool_call_events completely.
+      const aiOnlyCompanyId = randomUUID();
+      await db.insert(companies).values({ id: aiOnlyCompanyId, name: "AI Only", issuePrefix: `A${aiOnlyCompanyId.slice(0, 6)}` });
+      const [aiOnlyApp] = await db.insert(toolApplications).values({ companyId: aiOnlyCompanyId, name: "AI Only App", type: "mcp_http" }).returning();
+      await db.insert(toolConnections).values({
+        companyId: aiOnlyCompanyId,
+        applicationId: aiOnlyApp.id,
+        name: "AI Only Account",
+        uid: randomUUID(),
+        connectionPurpose: "ai",
+        transport: "runtime_auth",
+        authKind: "oauth",
+        status: "active",
+        enabled: true,
+      });
+      queriedTables.length = 0;
+      const aiOnlyListed = await toolAccessService(db).listConnections(aiOnlyCompanyId, viewerId);
+      expect(aiOnlyListed).toHaveLength(1);
+      expect(aiOnlyListed[0]!.lastUsedAt).toBeNull();
+      expect(queriedTables).not.toContain(toolCallEvents);
+      expect(queriedTables.some(isLateralEventSource)).toBe(false);
+    } finally {
+      selectSpy.mockRestore();
+    }
+  });
+
+  it("slims reviewedTools from GET /companies/:companyId/tools/gallery, runs async lookups concurrently, and supports weak ETag / 304", async () => {
+    const userId = `gallery-user-${randomUUID()}`;
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: userId,
+      status: "active",
+      membershipRole: "admin",
+    });
+
+    let capabilitiesStarted = false;
+    let relayStarted = false;
+    let bothStartedBeforeResolve = false;
+    let releaseCapabilities!: () => void;
+    let releaseRelay!: () => void;
+    const capabilitiesGate = new Promise<void>((resolve) => { releaseCapabilities = resolve; });
+    const relayGate = new Promise<void>((resolve) => { releaseRelay = resolve; });
+
+    const app = express();
+    app.use((req, _res, next) => {
+      req.actor = {
+        type: "board",
+        userId,
+        source: "session",
+        companyIds: [companyId],
+        memberships: [{ companyId, status: "active", membershipRole: "admin" }],
+      };
+      next();
+    });
+    app.use(toolAccessRoutes(db, {
+      paperclipCloudConnector: {
+        getCapabilities: async () => {
+          capabilitiesStarted = true;
+          if (relayStarted) {
+            bothStartedBeforeResolve = true;
+            releaseCapabilities();
+            releaseRelay();
+          }
+          await capabilitiesGate;
+          return [];
+        },
+        mcpOAuthRelay: {
+          getConfig: async () => {
+            relayStarted = true;
+            if (capabilitiesStarted) {
+              bothStartedBeforeResolve = true;
+              releaseCapabilities();
+              releaseRelay();
+            }
+            await relayGate;
+            return null;
+          },
+          startOAuth: async () => { throw new Error("unused"); },
+          exchangeCode: async () => { throw new Error("unused"); },
+          refreshToken: async () => { throw new Error("unused"); },
+        },
+      } as never,
+    }));
+    app.use(errorHandler);
+
+    const first = await http(app)
+      .get(`/companies/${companyId}/tools/gallery`)
+      .set("Host", "app.example.test")
+      .expect(200);
+    expect(bothStartedBeforeResolve).toBe(true);
+    expect(first.headers["cache-control"]).toBe("private, no-cache");
+    expect(first.headers.etag).toMatch(/^W\/"[A-Za-z0-9_-]+"$/);
+    expect(Array.isArray(first.body.apps)).toBe(true);
+    expect(first.body.apps.length).toBeGreaterThan(0);
+    expect(first.body.apps.every((entry: Record<string, unknown>) => !("reviewedTools" in entry))).toBe(true);
+    expect(first.body.pluginApps.every((entry: Record<string, unknown>) => !("reviewedTools" in entry))).toBe(true);
+
+    // Warm conditional revalidation returns 304 Not Modified with empty body.
+    const notModified = await http(app)
+      .get(`/companies/${companyId}/tools/gallery`)
+      .set("Host", "app.example.test")
+      .set("If-None-Match", first.headers.etag)
+      .expect(304);
+    expect(notModified.text).toBe("");
+    expect(notModified.headers.etag).toBe(first.headers.etag);
+
+    // Mismatched If-None-Match returns full 200 payload.
+    const staleTag = await http(app)
+      .get(`/companies/${companyId}/tools/gallery`)
+      .set("Host", "app.example.test")
+      .set("If-None-Match", 'W/"stale-etag"')
+      .expect(200);
+    expect(staleTag.headers.etag).toBe(first.headers.etag);
+    expect(staleTag.body.apps.length).toBe(first.body.apps.length);
+  });
+
+  it("caches provider tool icons per (companyId, visibleConnectionIds) within TTL, enforces visibility boundaries, and supports ETag / 304", async () => {
+    clearCompanyProviderToolIconsCache(db, companyId);
+    const memberUserId = `icons-member-${randomUUID()}`;
+    const adminUserId = `icons-admin-${randomUUID()}`;
+    await db.insert(companyMemberships).values([
+      { companyId, principalType: "user", principalId: memberUserId, status: "active", membershipRole: "member" },
+      { companyId, principalType: "user", principalId: adminUserId, status: "active", membershipRole: "admin" },
+    ]);
+
+    const [draftConn] = await db.insert(toolConnections).values({
+      companyId,
+      applicationId,
+      name: "Admin Draft Connection",
+      uid: randomUUID(),
+      transport: "mcp_remote",
+      authKind: "none",
+      enabled: false,
+      status: "draft",
+      createdByUserId: adminUserId,
+      config: { url: "https://mcp.example.test/draft" },
+    }).returning();
+
+    await db.insert(toolCatalogEntries).values([
+      {
+        companyId,
+        applicationId,
+        connectionId,
+        name: "public_tool",
+        toolName: "public_tool",
+        description: "Public tool",
+        inputSchema: { type: "object" },
+        icons: [{ src: "https://cdn.example.com/public.png" }],
+        versionHash: "v-public",
+        status: "active",
+      },
+      {
+        companyId,
+        applicationId,
+        connectionId: draftConn.id,
+        name: "draft_tool",
+        toolName: "draft_tool",
+        description: "Draft tool",
+        inputSchema: { type: "object" },
+        icons: [{ src: "https://cdn.example.com/draft.png" }],
+        versionHash: "v-draft",
+        status: "active",
+      },
+    ]);
+
+    let catalogSelectCount = 0;
+    const originalSelect = db.select.bind(db);
+    const selectSpy = vi.spyOn(db, "select").mockImplementation(((...args: Parameters<typeof db.select>) => {
+      const builder = originalSelect(...args);
+      const originalFrom = builder.from.bind(builder);
+      builder.from = ((table: Parameters<typeof originalFrom>[0]) => {
+        if (table === toolCatalogEntries) catalogSelectCount += 1;
+        return originalFrom(table);
+      }) as typeof builder.from;
+      return builder;
+    }) as typeof db.select);
+
+    let nowMs = 1_700_000_000_000;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+
+    let currentActor = { userId: memberUserId, role: "member" as "member" | "admin" };
+    const app = express();
+    app.use((req, _res, next) => {
+      req.actor = {
+        type: "board",
+        userId: currentActor.userId,
+        source: "session",
+        companyIds: [companyId],
+        memberships: [{ companyId, status: "active", membershipRole: currentActor.role }],
+      };
+      next();
+    });
+    app.use(toolAccessRoutes(db));
+    app.use(errorHandler);
+
+    try {
+      // Member first fetch populates cache for [connectionId].
+      const memberFirst = await http(app).get(`/companies/${companyId}/tool-icons`).expect(200);
+      expect(catalogSelectCount).toBe(1);
+      expect(memberFirst.headers["cache-control"]).toBe("private, max-age=300");
+      expect(memberFirst.headers.etag).toMatch(/^W\/"[A-Za-z0-9_-]+"$/);
+      expect(memberFirst.body.icons).toHaveLength(1);
+      expect(memberFirst.body.icons[0].icons).toEqual([{ src: "https://cdn.example.com/public.png" }]);
+
+      // Repeat member fetch within TTL hits in-memory cache (0 new tool_catalog_entries queries) and supports 304.
+      const member304 = await http(app)
+        .get(`/companies/${companyId}/tool-icons`)
+        .set("If-None-Match", memberFirst.headers.etag)
+        .expect(304);
+      expect(catalogSelectCount).toBe(1);
+      expect(member304.text).toBe("");
+
+      // Admin sees [connectionId, draftConn.id] — distinct cache key, never collides with member's entry.
+      currentActor = { userId: adminUserId, role: "admin" };
+      const adminFirst = await http(app).get(`/companies/${companyId}/tool-icons`).expect(200);
+      expect(catalogSelectCount).toBe(2);
+      expect(adminFirst.body.icons).toHaveLength(2);
+      expect(adminFirst.headers.etag).not.toBe(memberFirst.headers.etag);
+
+      // Member still only sees public icon and never leaks admin's draft icon.
+      currentActor = { userId: memberUserId, role: "member" };
+      const memberSecond = await http(app).get(`/companies/${companyId}/tool-icons`).expect(200);
+      expect(catalogSelectCount).toBe(2);
+      expect(memberSecond.body.icons).toHaveLength(1);
+
+      // Direct service call with different ordering / duplicates hits the same cache entry.
+      await listCompanyProviderToolIcons(db, companyId, [draftConn.id, connectionId, draftConn.id]);
+      expect(catalogSelectCount).toBe(2);
+
+      // Advancing past 60s TTL expires the entry and re-queries DB.
+      nowMs += 61_000;
+      await http(app).get(`/companies/${companyId}/tool-icons`).expect(200);
+      expect(catalogSelectCount).toBe(3);
+    } finally {
+      nowSpy.mockRestore();
+      selectSpy.mockRestore();
+    }
+  });
 });

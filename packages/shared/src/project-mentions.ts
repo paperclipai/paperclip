@@ -130,6 +130,9 @@ export function buildUserMentionHref(userId: string): string {
 export function parseUserMentionHref(href: string): ParsedUserMention | null {
   if (!href.startsWith(USER_MENTION_SCHEME)) return null;
 
+  const namespacedId = /^([\w.~-]+(?::[\w.~-]+)+)(?:[?#]|$)/.exec(href.slice(USER_MENTION_SCHEME.length));
+  if (namespacedId) return { userId: namespacedId[1] };
+
   let url: URL;
   try {
     url = new URL(href);

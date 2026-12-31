@@ -108,14 +108,14 @@ function runStackScope(stack, prBaseRef) {
   }
 }
 
-function runAggregate(block, fullCi, overrides = {}) {
+function runAggregate(block, fullCi, overrides = {}, eventName = "pull_request") {
   const code = block.split("          node --input-type=module <<'NODE'\n")[1].split("\n          NODE")[0]
     .split("\n").map((line) => line.slice(10)).join("\n");
   const names = /needs: \[([^\]]+)\]/.exec(block)[1].split(", ");
   const results = Object.fromEntries(names.map((name) => [name, { result: overrides[name]
     ?? (name === "gate" || name === "policy" || fullCi ? "success" : "skipped") }]));
   return spawnSync(process.execPath, ["--input-type=module", "-e", code], { encoding: "utf8", env: {
-    ...process.env, FULL_CI: String(fullCi), CI_PLAN: "", CI_RESULTS: JSON.stringify(results),
+    ...process.env, GITHUB_EVENT_NAME: eventName, FULL_CI: String(fullCi), CI_PLAN: "", CI_RESULTS: JSON.stringify(results),
   } });
 }
 
@@ -276,6 +276,31 @@ test("resolveSerialSlowdown only calibrates 2-worker (4-vCPU hosted) runners", (
   assert.equal(resolveSerialSlowdown(8), 1);
 });
 
+test("partitionE2eShards tie-breaks tied maxWallMs by balancing remaining serial and parallel shards", () => {
+  const files = [
+    "tests/e2e/agent-chat-projects.spec.ts",
+    "tests/e2e/agent-chat-sessions.spec.ts",
+    "tests/e2e/onboarding.spec.ts",
+    "tests/e2e/alpha-parallel.spec.ts",
+    "tests/e2e/beta-parallel.spec.ts",
+    "tests/e2e/gamma-parallel.spec.ts",
+  ];
+  const durations = {
+    "tests/e2e/agent-chat-projects.spec.ts": 100_000,
+    "tests/e2e/agent-chat-sessions.spec.ts": 50_000,
+    "tests/e2e/onboarding.spec.ts": 45_000,
+    "tests/e2e/alpha-parallel.spec.ts": 90_000,
+    "tests/e2e/beta-parallel.spec.ts": 90_000,
+    "tests/e2e/gamma-parallel.spec.ts": 90_000,
+  };
+  const shards = partitionE2eShards(files, 5, durations, { parallelWorkers: 3 });
+  const serialShards = shards.filter((shard) => shard.mode === "serial");
+  const sortedWalls = shards.map((shard) => shard.estimatedWallMs).sort((a, b) => b - a);
+  assert.equal(serialShards.length, 3);
+  assert.equal(sortedWalls[0], 100_000);
+  assert.equal(sortedWalls[1], 60_000);
+});
+
 test("4-shard hosted partitioning splits serial specs across two shards with the hosted calibration", () => {
   const durations = loadShardDurations(durationsManifest);
   const specs = listE2eSpecs();
@@ -434,6 +459,10 @@ test("the trusted PR workflow keeps a stable aggregate check named e2e over the 
   );
   assert.equal(runAggregate(aggregate, true).status, 0);
   assert.equal(runAggregate(aggregate, false).status, 0);
+  assert.equal(runAggregate(aggregate, true, {}, "merge_group").status, 0);
+  const incompleteMergeGroup = runAggregate(aggregate, false, {}, "merge_group");
+  assert.notEqual(incompleteMergeGroup.status, 0);
+  assert.match(incompleteMergeGroup.stderr, /Merge-group runs require full_ci=true scope/);
   for (const result of ["failure", "cancelled", "skipped"]) {
     assert.notEqual(runAggregate(aggregate, true, { e2e_shards: result }).status, 0);
   }

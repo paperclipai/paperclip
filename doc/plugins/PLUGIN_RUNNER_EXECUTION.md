@@ -33,10 +33,12 @@ Implement these hooks:
 - `onEnvironmentDestroyLease`
 
 Task execution does not require `onEnvironmentExecute` or
-`onEnvironmentRealizeWorkspace`. The task API has no shell command or file installation
-operation. Use a separate workflow to install agent files. Providers that
-advertise `workspaceFileReadVersion: 1` can return task output files through the
-bounded `read_file` operation for attachments and deliverables.
+`onEnvironmentRealizeWorkspace`. The task API has no shell command. Use a separate
+workflow to install agent files. Providers that advertise `workspaceFileReadVersion: 1`
+can return task output files through the bounded `read_file` operation for
+attachments and deliverables. Providers that advertise `workspaceFileWriteVersion: 1`
+let Core install verified API artifacts (`download_artifact`) into the task
+workspace through the create-only `write_file` operation.
 
 Core supports per-turn workspace sessions with Codex, OpenCode, and ACPX.
 OpenCode and ACPX require the existing qualified provider profiles.
@@ -59,7 +61,8 @@ Keep its original owner, or use the workspace storage provider contract.
 
 1. Return an opaque task ID from lease acquisition as `providerLeaseId`.
 2. Return the installed Runner version and SHA-256 digest from `describe`.
-3. Return `launchPreparationVersion: 1` from `describe`.
+3. Return `launchPreparationVersion: 1` from `describe`. Core describes a new
+   task before it reads the saved state of an earlier task through it.
 4. Handle `prepare` with the [launch preparation contract](../runner-launch-preparation.md).
 5. Save the result under its configuration ID.
 6. Handle `submit` with that ID in `preparedLaunchId`.
@@ -126,6 +129,11 @@ the task. A failed save retains the task grants for cleanup.
 A terminal phase does not prove process termination.
 Return `executionStopped: true` only after the task and its descendants stop.
 Return `sessionStateAvailable: true` only when the suspended state remains usable.
+When the provider itself ends the task or changes its exit code, such as a
+failed host check at exit, return a short `errorCode` with the status.
+Return it only when the task params have `statusErrorCodeSupported: 1`.
+An older Core rejects a status that has `errorCode`.
+Core shows it in the stopped Runner's exit evidence.
 Keep retained state when Core completes the task.
 Core checks managed plugin workspaces through their storage provider before
 completion, including after a restart. Core does not inspect these folders locally.
@@ -382,13 +390,20 @@ property. The reason must come from `WORKSPACE_OPERATION_FAILURE_REASONS`:
 | Reason | Retrying the same workspace can help |
 | --- | --- |
 | `unsupported_operation`, `configuration_unavailable`, `credential_unavailable`, `storage_grant_unavailable`, `binding_mismatch`, `runtime_connection_invalid` | No |
-| `storage_pending`, `runtime_unavailable`, `remote_incomplete`, `context_changed`, `deadline_exceeded` | Yes |
+| `storage_pending`, `runtime_unavailable`, `runtime_updating`, `capacity_unavailable`, `remote_incomplete`, `context_changed`, `deadline_exceeded` | Yes |
 
 ```ts
 import { PluginWorkspaceOperationError } from "@paperclipai/plugin-sdk";
 
 throw new PluginWorkspaceOperationError("storage_grant_unavailable", "Project mount grants unavailable");
 ```
+
+`capacity_unavailable` means that the provider has no free capacity to create or
+start the runtime. `onEnvironmentAcquireLease` and
+`onEnvironmentStartInteractiveSetup` forward the same reason. Core does not count
+it as a failed attempt: the run waits as a scheduled retry
+(`runtime_capacity_wait`) and tries again every two minutes, for about four
+hours. Report it only when no work started and no allocation remains to clean up.
 
 The SDK sends only the reason. Core never reads the provider's message, so a
 message cannot reach the run, the API, or Core logs. The run keeps its
@@ -404,8 +419,13 @@ A driver declares `warmTaskVersion: 1`, implements `onEnvironmentResumeLease`,
 and returns `warmTaskVersion: 1` from `describe` only when its execution host
 supports authorized run attachment. Newly hired agents targeting such a driver
 are configured for warm execution. Existing agents keep their explicit policy;
-plugin runs without an explicit policy prefer warm execution. There is no
-provider-specific warm gate or additional setting. Existing runs retain their
+plugin runs without an explicit policy prefer warm execution. This applies to
+Claude and Codex. Any other harness needs the driver's own declaration: list it
+in `warmAdapters`, using its `supportedAdapters` name, once the driver has proven
+it keeps that harness warm. Without it, new runs of that harness, including an
+automatic retry of a failed warm run, use one turn at a time. The saved
+choice is not rewritten, and the agent form shows the lifecycle in effect. There
+is no other provider-specific warm gate or additional setting. Existing runs retain their
 admitted lifecycle policy during restart recovery. The existing
 `runnerIdleTimeoutMs` controls bounded retention. Fresh warm admission requires
 a Core-managed credential identity before lease acquisition. The saved warm

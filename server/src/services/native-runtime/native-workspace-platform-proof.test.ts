@@ -54,6 +54,16 @@ describe("workspace platform stop proof", () => {
       expect(fetchImpl).not.toHaveBeenCalled();
     }
   });
+  it("authenticates with the workspace credential alone", async () => {
+    const stackOnly = { ...env, PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "", PAPERCLIP_CLOUD_TENANT_STACK_TOKEN: "workspace-credential" };
+    const fetchImpl = vi.fn().mockResolvedValue(Response.json({ receipt: receipt() }));
+    expect(await requestWorkspaceWorkerStopProof(binding, { env: stackOnly, now, fetchImpl })).toMatchObject({ status: "verified" });
+    const init = fetchImpl.mock.calls[0]![1] as RequestInit;
+    const headers = new Headers(init.headers);
+    expect(headers.get("authorization")).toBe("Bearer workspace-credential");
+    expect(headers.get("x-paperclip-cloud-tenant-stack-token")).toBe("workspace-credential");
+    expect(init.redirect).toBe("error");
+  });
   it("keeps an authenticated but temporarily unavailable verification pending", async () => {
     const fetchImpl = vi.fn().mockResolvedValue(new Response(null, { status: 503 }));
     expect(await requestWorkspaceWorkerStopProof(binding, { env, now, fetchImpl }))

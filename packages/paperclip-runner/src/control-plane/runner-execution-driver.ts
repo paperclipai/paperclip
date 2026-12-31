@@ -38,6 +38,10 @@ export interface RunnerExecutionDriver {
    * Adoption with this hook requires prepareLaunch and its retained configuration binding.
    */
   authorizeRunnerAdoption?: (configurationId: string, identity: DurableRecoveryIdentity) => Promise<void>;
+  /** True when a live warm external owner has unchanged host launch inputs and
+   * negotiated in-place socket rotation, allowing host identity preparation and
+   * control-plane registration to overlap with `run.attach`. */
+  canOverlapWarmHostPrepareWithAttach?: (authority: DurablePrpControlPlane) => boolean;
   /** Prepare resources and register or acquire the connection before launch. */
   controlPlaneRegistration?: (
     authority: DurablePrpControlPlane,
@@ -46,6 +50,8 @@ export interface RunnerExecutionDriver {
   ) => Promise<{
     connectUrl?: string;
     connection?: RunnerProcessConnection;
+    /** Optional read-only prefetch of the next ingress endpoint before activate(). */
+    prefetchEndpoint?: () => void;
     activate?: () => Promise<void> | void;
     ready?: () => Promise<void>;
     failure?: Promise<never>;
@@ -96,6 +102,7 @@ export interface RunnerExecutionDriver {
     processGroupId: number | null;
     startedAt: string | null;
     isAlive: () => Promise<boolean> | boolean;
+    readExitError?: () => Promise<Error | null> | Error | null;
     signal?: (signal: NodeJS.Signals) => Promise<boolean> | boolean;
   };
 }

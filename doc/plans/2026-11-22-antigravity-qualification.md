@@ -2,7 +2,7 @@
 
 Continues [the October integration plan](2026-10-28-antigravity-integration.md).
 That document remains the historical ledger for the macOS candidate. This one
-is the current release contract and acceptance ledger.
+is the historical qualification contract and acceptance ledger. For current operator setup, auth, model catalogs, and troubleshooting, see [`docs/adapters/antigravity.md`](../../docs/adapters/antigravity.md).
 
 ## Release contract
 

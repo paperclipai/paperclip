@@ -1,7 +1,7 @@
 import { errorStatus } from "@/api/errors";
 
 export interface BrowserErrorDetails {
-  boundary: "app" | "route";
+  boundary: "app" | "route" | "overlay";
   componentStack?: string | null;
 }
 

@@ -1,8 +1,12 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { uiStyle } from "@/lib/ui-refresh";
+import { useEffect, useId, useMemo, useState, type ReactNode } from "react";
 import type { AgentPermissions, TrustPreset } from "@paperclipai/shared";
-import { Check, Lock, ShieldAlert } from "lucide-react";
+import { Check, ChevronDown, Folder, Lock, ShieldAlert } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { InlineEntitySelector, type InlineEntityOption } from "./InlineEntitySelector";
 import { Field, CollapsibleSection } from "./agent-config-primitives";
+import { getProjectIcon } from "../lib/project-icons";
+import { getRecentProjectIds, trackRecentProject } from "../lib/recent-projects";
 import {
   buildPermissionsForTrustPreset,
   clearSingleLowTrustBoundaryTarget,
@@ -20,7 +24,7 @@ import {
 import { cn } from "../lib/utils";
 
 const inputClass =
-  "w-full rounded-md border border-border px-2.5 py-1.5 bg-transparent outline-none text-sm font-mono placeholder:text-muted-foreground/40";
+  `w-full rounded-md border ${uiStyle("border-border px-2.5 py-1.5 bg-transparent outline-none text-sm font-mono placeholder:text-muted-foreground/40", "field-outline px-2.5 py-1.5 bg-transparent text-sm font-mono")}`;
 
 function formatCount(value: readonly unknown[] | undefined, singular: string, plural: string) {
   const count = value?.length ?? 0;
@@ -40,6 +44,10 @@ function PolicyRow({ label, value }: { label: string; value: string }) {
 export interface LowTrustBoundaryCandidate {
   id: string;
   label: string;
+  description?: string | null;
+  icon?: string | null;
+  color?: string | null;
+  visibility?: string | null;
 }
 
 type LowTrustBoundaryTargetType = LowTrustBoundaryTarget["type"];
@@ -59,6 +67,7 @@ export function TrustPresetSection({
   issueCandidates = [],
   candidatesLoading,
   allowSingleIssue = true,
+  projectPickerModal = false,
   projectAccessEditor,
   layout = "select",
   aside,
@@ -71,12 +80,15 @@ export function TrustPresetSection({
   issueCandidates?: LowTrustBoundaryCandidate[];
   candidatesLoading?: boolean;
   allowSingleIssue?: boolean;
+  projectPickerModal?: boolean;
   projectAccessEditor?: ReactNode;
   /** "cards" shows the presets as selectable cards beside `aside` (the agent page). */
   layout?: "select" | "cards";
   aside?: ReactNode;
 }) {
+  const boundaryFieldId = useId();
   const [policyOpen, setPolicyOpen] = useState(false);
+  const [recentProjectIds, setRecentProjectIds] = useState<string[]>(() => getRecentProjectIds());
   const preset = getTrustPreset(permissions);
   const boundary = getLowTrustBoundary(permissions);
   const boundaryTarget = getSingleLowTrustBoundaryTarget(boundary);
@@ -92,6 +104,14 @@ export function TrustPresetSection({
     () => buildPermissionsForTrustPreset(permissions, preset),
     [permissions, preset],
   );
+  const projectCandidatesById = useMemo(
+    () => new Map(projectCandidates.map((candidate) => [candidate.id, candidate])),
+    [projectCandidates],
+  );
+
+  useEffect(() => {
+    setRecentProjectIds(getRecentProjectIds());
+  }, [companyId]);
 
   useEffect(() => {
     if (boundaryTarget) setTargetType(boundaryTarget.type);
@@ -117,8 +137,42 @@ export function TrustPresetSection({
     onChange(clearSingleLowTrustBoundaryTarget(permissions));
   }
 
+  function handleProjectBoundaryChange(nextId: string) {
+    if (!nextId) {
+      if (boundaryTarget?.type === "project") handleClearBoundary();
+      return;
+    }
+    if (projectCandidatesById.has(nextId)) {
+      trackRecentProject(nextId);
+      setRecentProjectIds(getRecentProjectIds());
+    }
+    handleBoundaryTargetChange(nextId);
+  }
+
   const targetCandidates = targetType === "project" ? projectCandidates : issueCandidates;
   const boundaryValue = boundaryTarget?.type === targetType ? boundaryTarget.id : "";
+  const unavailableProjectId =
+    targetType === "project" && boundaryValue && !candidatesLoading && !projectCandidatesById.has(boundaryValue)
+      ? boundaryValue
+      : null;
+  const projectOptions = useMemo<InlineEntityOption[]>(() => {
+    const options: InlineEntityOption[] = [];
+    if (unavailableProjectId) {
+      options.push({
+        id: unavailableProjectId,
+        label: "Saved project (unavailable)",
+        searchText: "saved project unavailable",
+      });
+    }
+    for (const candidate of projectCandidates) {
+      options.push({
+        id: candidate.id,
+        label: candidate.label,
+        searchText: candidate.description ?? "",
+      });
+    }
+    return options;
+  }, [projectCandidates, unavailableProjectId]);
 
   const containment = lowTrust ? (
           <div
@@ -127,7 +181,7 @@ export function TrustPresetSection({
             className={cn(
               "rounded-md border px-3 py-2.5 text-sm flex gap-2",
               hasScope
-                ? "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-100"
+                ? uiStyle("border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-100", "border-warning/30 bg-warning-surface text-warning")
                 : "border-destructive/30 bg-destructive/10 text-destructive",
             )}
           >
@@ -143,16 +197,17 @@ export function TrustPresetSection({
                 </p>
                 <p className="mt-1 text-xs leading-5">
                   {hasScope
-                    ? "This agent can only read and mutate work inside its assigned review boundary. Raw output is quarantined from higher-trust agents until a trusted reviewer promotes it."
+                    ? "This agent can only read and mutate work inside its assigned review boundary. Work stays private until a human owner shares it or makes it public."
                     : "This agent is set to low-trust review, but no project, root issue, or issue scope is set in the core policy. Add a scope before this agent can run without denial."}
                 </p>
               </div>
               {projectAccessEditor && (boundary?.projectIds?.length ?? 0) > 1 ? null : boundaryEditable ? (
                 <div className="rounded-md border border-border/70 bg-background/70 p-3 text-foreground space-y-3">
                   <div className="grid gap-3 sm:grid-cols-(--gtc-12)">
-                    <Field label="Boundary type">
+                    <Field label="Boundary type" htmlFor={`${boundaryFieldId}-type`}>
                       <select
-                        className={inputClass}
+                        id={`${boundaryFieldId}-type`}
+                        className={cn(inputClass, "h-9")}
                         value={targetType}
                         onChange={(event) => setTargetType(event.target.value as LowTrustBoundaryTargetType)}
                         disabled={disabled}
@@ -162,26 +217,122 @@ export function TrustPresetSection({
                         {allowSingleIssue && <option value="issue">Issue</option>}
                       </select>
                     </Field>
-                    <Field label={BOUNDARY_TARGET_LABELS[targetType]}>
-                      <select
-                        className={inputClass}
-                        value={boundaryValue}
-                        onChange={(event) => handleBoundaryTargetChange(event.target.value)}
-                        disabled={disabled || !companyId || candidatesLoading || targetCandidates.length === 0}
-                      >
-                        <option value="">
-                          {candidatesLoading
-                            ? "Loading…"
-                            : targetCandidates.length === 0
-                              ? `No ${targetType === "project" ? "projects" : "issues"} available`
-                              : "Select boundary"}
-                        </option>
-                        {targetCandidates.map((candidate) => (
-                          <option key={candidate.id} value={candidate.id}>
-                            {candidate.label}
+                    <Field label={BOUNDARY_TARGET_LABELS[targetType]} htmlFor={`${boundaryFieldId}-target`}>
+                      {targetType === "project" ? (
+                        <InlineEntitySelector
+                          id={`${boundaryFieldId}-target`}
+                          value={boundaryValue}
+                          options={projectOptions}
+                          recentOptionIds={recentProjectIds}
+                          placeholder={
+                            candidatesLoading
+                              ? "Loading…"
+                              : projectCandidates.length === 0
+                                ? "No projects available"
+                                : "Select project"
+                          }
+                          mobileTitle="Select project"
+                          modal={projectPickerModal}
+                          noneLabel="No project"
+                          noneAtTop
+                          openOnFocus={false}
+                          searchPlaceholder="Search projects..."
+                          emptyMessage="No projects found."
+                          disabled={disabled || !companyId || candidatesLoading || projectCandidates.length === 0}
+                          className="h-9 w-full justify-start gap-2 bg-background px-3 font-normal hover:bg-accent/50"
+                          contentClassName="w-(--radix-popover-trigger-width) min-w-(--sz-calc-6)"
+                          onChange={handleProjectBoundaryChange}
+                          renderTriggerValue={(option) => {
+                            if (!option) {
+                              return (
+                                <>
+                                  <Folder className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+                                  <span className="truncate text-muted-foreground">
+                                    {candidatesLoading
+                                      ? "Loading…"
+                                      : projectCandidates.length === 0
+                                        ? "No projects available"
+                                        : "Select project"}
+                                  </span>
+                                  <ChevronDown className="ml-auto size-4 shrink-0 text-muted-foreground" aria-hidden />
+                                </>
+                              );
+                            }
+                            const project = projectCandidatesById.get(option.id);
+                            const ProjectIcon = getProjectIcon(project?.icon);
+                            return (
+                              <>
+                                <ProjectIcon
+                                  className="size-4 shrink-0"
+                                  style={project ? { color: project.color ?? "var(--project-seed)" } : undefined}
+                                  aria-hidden
+                                />
+                                <span className={project ? "truncate" : "truncate text-muted-foreground"}>
+                                  {option.label}
+                                </span>
+                                {project?.visibility === "private" ? (
+                                  <Lock className="size-3.5 shrink-0 text-muted-foreground" aria-label="Private project" />
+                                ) : null}
+                                <ChevronDown className="ml-auto size-4 shrink-0 text-muted-foreground" aria-hidden />
+                              </>
+                            );
+                          }}
+                          renderOption={(option) => {
+                            if (!option.id) {
+                              return (
+                                <>
+                                  <Folder className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+                                  <span className="min-w-0 flex-1 truncate">{option.label}</span>
+                                </>
+                              );
+                            }
+                            const project = projectCandidatesById.get(option.id);
+                            const ProjectIcon = getProjectIcon(project?.icon);
+                            return (
+                              <>
+                                <ProjectIcon
+                                  className="size-4 shrink-0"
+                                  style={project ? { color: project.color ?? "var(--project-seed)" } : undefined}
+                                  aria-hidden
+                                />
+                                <span
+                                  className={
+                                    project
+                                      ? "min-w-0 flex-1 truncate"
+                                      : "min-w-0 flex-1 truncate text-muted-foreground"
+                                  }
+                                >
+                                  {option.label}
+                                </span>
+                                {project?.visibility === "private" ? (
+                                  <Lock className="size-3.5 shrink-0 text-muted-foreground" aria-label="Private project" />
+                                ) : null}
+                              </>
+                            );
+                          }}
+                        />
+                      ) : (
+                        <select
+                          id={`${boundaryFieldId}-target`}
+                          className={cn(inputClass, "h-9")}
+                          value={boundaryValue}
+                          onChange={(event) => handleBoundaryTargetChange(event.target.value)}
+                          disabled={disabled || !companyId || candidatesLoading || targetCandidates.length === 0}
+                        >
+                          <option value="">
+                            {candidatesLoading
+                              ? "Loading…"
+                              : targetCandidates.length === 0
+                                ? "No issues available"
+                                : "Select boundary"}
                           </option>
-                        ))}
-                      </select>
+                          {targetCandidates.map((candidate) => (
+                            <option key={candidate.id} value={candidate.id}>
+                              {candidate.label}
+                            </option>
+                          ))}
+                        </select>
+                      )}
                     </Field>
                   </div>
                   <div className="flex flex-wrap items-center justify-between gap-2">

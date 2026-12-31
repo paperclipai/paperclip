@@ -9,8 +9,8 @@ import { AppErrorBoundary } from "./AppErrorBoundary";
 const captureBrowserExceptionMock = vi.hoisted(() => vi.fn());
 const reloadMock = vi.hoisted(() => vi.fn());
 
-vi.mock("@/lib/sentry", () => ({
-  captureBrowserException: (...args: unknown[]) => captureBrowserExceptionMock(...args),
+vi.mock("@/lib/browser-error-reporter", () => ({
+  reportBrowserException: (...args: unknown[]) => captureBrowserExceptionMock(...args),
 }));
 
 const chunkRecovery = vi.hoisted(() => ({

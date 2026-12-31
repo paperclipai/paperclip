@@ -1,3 +1,4 @@
+import { isReplyResult } from "@/lib/reply-result";
 import { PROVIDER_ACTIVITY_PRESENTATIONS, type ProviderActivityEventType } from "@paperclipai/shared/provider-activity-presentations";
 import type { HeartbeatRunEvent } from "@paperclipai/shared";
 import type { TranscriptEntry } from "@/adapters";
@@ -5,7 +6,7 @@ import type { TranscriptEntry } from "@/adapters";
 type TranscriptToolDetail = NonNullable<Extract<TranscriptEntry, { kind: "tool_call" }>["detail"]>;
 import { isRunLogOnlyProviderEvent } from "./run-log-only-events";
 import { createBridgeCallPairing } from "@paperclipai/shared/bridge-call-pairing";
-import { workspaceChangeEntry } from "@/adapters/paperclip-runner";
+import { workspaceChangeEntry } from "@/adapters/paperclip-runner/workspace-change-entry";
 import { createUnifiedDiffClassifier } from "@/components/task-chat/diff-lines";
 
 function record(value: unknown): Record<string, unknown> | null {
@@ -48,6 +49,14 @@ function normalizedItemId(
 function normalizedItemText(payload: Record<string, unknown>): string | null {
   const item = normalizedItem(payload);
   return text(payload.text) ?? text(item.text);
+}
+
+function isTruncatedAssistantSnapshot(
+  payload: Record<string, unknown>,
+  completedText: string | null,
+): boolean {
+  return payload.truncated === true
+    || (completedText !== null && completedText.endsWith("…[truncated]"));
 }
 
 function providerMessageId(payload: Record<string, unknown>): string | null {
@@ -767,6 +776,8 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
     }
   >();
   const completedAgentMessageIds = new Set<string>();
+  const truncatedFinalAgentMessageIds = new Set<string>();
+  const assistantDeltaItemIds = new Set<string>();
   const completedReasoningIds = new Set<string>();
   const completionItemIdentityById = new Map<string, ItemIdentity>();
   const nativeToolItemsById = new Map<string, NativeToolItemDetails>();
@@ -839,12 +850,25 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
       completionItemIdentityById.get(itemId),
     );
     if (identity.kind) completionItemIdentityById.set(itemId, identity);
-    if (event.eventType !== "item.completed") continue;
     const kind = identity.kind;
-    if (isAssistantItemKind(kind) && itemId && normalizedItemText(payload)) {
-      completedAgentMessageIds.add(itemId);
+    if (event.eventType === "item.delta") {
+      if (isAssistantItemKind(kind) && itemId && normalizedItemText(payload)) {
+        assistantDeltaItemIds.add(itemId);
+      }
+      continue;
     }
-    if (kind === "reasoning" && itemId && normalizedItemText(payload)) {
+    if (event.eventType !== "item.completed") continue;
+    const completedText = normalizedItemText(payload);
+    if (isAssistantItemKind(kind) && itemId) {
+      if (isTruncatedAssistantSnapshot(payload, completedText)) {
+        if (identity.assistantChannel === "final") {
+          truncatedFinalAgentMessageIds.add(itemId);
+        }
+      } else if (completedText) {
+        completedAgentMessageIds.add(itemId);
+      }
+    }
+    if (kind === "reasoning" && itemId && completedText) {
       completedReasoningIds.add(itemId);
     }
   }
@@ -858,6 +882,7 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
   let usageSinceLastCompaction = false;
   const proposalMarkdownById = new Map<string, string>();
   const completedProposalIds = new Set<string>();
+  const assistantStartedTs = new Map<string, string>();
   let lastAssistantDeltaIndex = -1;
   let lastAssistantDeltaItemId: string | null = null;
   let lastAssistantDeltaMessageId: string | null = null;
@@ -927,10 +952,13 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
     if (event.eventType === "item.delta" && isAssistantItemKind(itemKind)) {
       const value = normalizedItemText(payload);
       if (!value || !itemId) continue;
+      if (!assistantStartedTs.has(itemId)) assistantStartedTs.set(itemId, ts);
       // Once the loss-resistant completion is present, prefer its full text.
       // Before that point the deltas still provide the live streaming view.
       if (completedAgentMessageIds.has(itemId)) continue;
-      const channel = itemIdentity.assistantChannel;
+      const channel = truncatedFinalAgentMessageIds.has(itemId)
+        ? "final"
+        : itemIdentity.assistantChannel;
       const messageId = providerMessageId(payload);
       const startsNewMessage =
         lastAssistantDeltaIndex === entries.length - 1
@@ -955,10 +983,22 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
     if (event.eventType === "item.completed" && isAssistantItemKind(itemKind)) {
       // A `<proposed_plan>` block is shown by its plan proposal card instead.
       const raw = normalizedItemText(payload) ?? "";
+      const isTruncatedSnapshot = isTruncatedAssistantSnapshot(payload, raw);
+      if (
+        isTruncatedSnapshot
+        && itemId
+        && (assistantDeltaItemIds.has(itemId) || completedAgentMessageIds.has(itemId))
+      ) {
+        continue;
+      }
       const value = itemId && proposedMessageIds.has(itemId) ? withoutProposedPlanBlock(raw) : raw;
       if (!value) continue;
-      const channel = itemIdentity.assistantChannel;
-      entries.push({ kind: "assistant", ts, text: value, channel, ...(itemId ? { itemId } : {}) });
+      const channel = itemId && truncatedFinalAgentMessageIds.has(itemId)
+        ? "final"
+        : itemIdentity.assistantChannel;
+      const startedTs = itemId ? assistantStartedTs.get(itemId) : undefined;
+      entries.push({ kind: "assistant", ts, text: value, channel, ...(itemId ? { itemId } : {}),
+        ...(startedTs && startedTs !== ts ? { startedTs } : {}) });
       continue;
     }
 
@@ -1352,6 +1392,8 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
       }
       if (!hasRunResult) {
         const entry = runResultEntry(result, ts);
+        if (isReplyResult(result) && (event.eventType === "run.result.accepted" || !/^waiting for\b/i.test(entry.summary.trim())))
+          entry.summaryIsReply = true;
         entries.push(entry);
         const continuation = record(result.continuation);
         const sourceEventId = text(envelope.sourceEventId);

@@ -2339,6 +2339,15 @@ describe("renderPaperclipWakePrompt", () => {
     expect(commentPrompt).toContain("Only fetch the API thread");
     expect(commentPrompt).toContain("- pending comments: 1/1");
     expect(commentPrompt).toContain("- latest comment id: comment-1");
+    const conversationPrompt = renderPaperclipWakePrompt({
+      ...base,
+      reason: "issue_commented",
+      commentWindow: { requestedCount: 1, includedCount: 1, missingCount: 0 },
+      comments: [{ id: "comment-1", body: "Please fix", authorType: "user" }],
+      latestCommentId: "comment-1",
+    }, { conversationMode: true });
+    expect(conversationPrompt).not.toContain("acknowledge the latest comment");
+    expect(conversationPrompt).toContain("Answer the pending comments directly, in order.");
 
     const fallbackPrompt = renderPaperclipWakePrompt({
       ...base,
@@ -3483,7 +3492,7 @@ describe("WATCHDOG_DEFAULT_MANDATE", () => {
       "restore a live path inside the watched subtree",
     );
     expect(WATCHDOG_DEFAULT_MANDATE).toContain(
-      "Do not impersonate board-only approvals",
+      "Do not impersonate users granting approvals",
     );
     expect(WATCHDOG_DEFAULT_MANDATE).toContain(
       "bypass execution-policy stages that require a typed reviewer or approver.",
@@ -3805,6 +3814,34 @@ describe("renderPaperclipWakePrompt - task watchdog", () => {
 
     expect(prompt).not.toContain("Task Watchdog Mandate");
     expect(prompt).not.toContain("watched issue tree moving");
+  });
+
+  it("renders the scheduled timer section when taskTimer context is present", () => {
+    const prompt = renderPaperclipWakePrompt({
+      reason: "issue_timer_due",
+      issue: {
+        id: "issue-1",
+        identifier: "PAP-15368",
+        title: "Mayer chat",
+        status: "done",
+        workMode: "standard",
+      },
+      taskTimer: {
+        timerId: "timer-123",
+        label: "Remind to switch routine to Private",
+        prompt: "Check whether the routine UI is live and remind the user.",
+        fireAt: "2026-12-28T22:00:00.000Z",
+        timezone: "America/Los_Angeles",
+      },
+      commentWindow: { requestedCount: 0, includedCount: 0, missingCount: 0 },
+      comments: [],
+      fallbackFetchNeeded: false,
+    });
+
+    expect(prompt).toContain("## Scheduled Timer Due");
+    expect(prompt).toContain("timer-123");
+    expect(prompt).toContain("Remind to switch routine to Private");
+    expect(prompt).toContain("Check whether the routine UI is live and remind the user.");
   });
 
   it("suppresses planning-mode directives on a watchdog wake even if workMode is planning", () => {
@@ -4359,6 +4396,15 @@ describe("buildPaperclipEnv", () => {
 
 
 describe("runtime skill assignment boundaries", () => {
+  it("keeps named missing skills without admitting an empty available path", async () => {
+    const entry = { key: "docs", runtimeName: "docs", source: "", versionId: "v1" };
+    const missing = { ...entry, sourceStatus: "missing" };
+    const skills = await readPaperclipRuntimeSkillEntries({
+      paperclipRuntimeSkills: [entry, { ...entry, sourceStatus: "available" }, missing],
+    }, "");
+    expect(skills).toEqual([expect.objectContaining(missing)]);
+  });
+
   it("preserves an explicitly empty assignment instead of discovering bundled connector skills", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-skills-empty-"));
     try {
@@ -4544,5 +4590,29 @@ describe("wake continuation comment ownership", () => {
       executionContinuation: { ...continuation([]), objective },
     }, { suppressIssueDescription: true });
     expect(legacy).toContain(`"objective":"${objective}"`);
+  });
+
+  it("bounds a long fresh-session history to fit one runner turn and says how to read the rest", () => {
+    const messages = Array.from({ length: 140 }, (_, index) => message(`comment-${index}`, `Message ${index} ${"x".repeat(1_200)}`));
+    const completedActions = Array.from({ length: 160 }, (_, index) => ({
+      runId: "run-old", receiptId: `receipt-${index}`, operationId: "write_document",
+      result: { ok: true, data: { body: "y".repeat(2_000) } },
+    }));
+    const prompt = renderPaperclipWakePrompt({
+      reason: "issue_blockers_resolved",
+      issue: { id: "issue-1", identifier: "PAP-1", title: "Task", description: null },
+      comments: [],
+      commentWindow: { requestedCount: 0, includedCount: 0, missingCount: 0 },
+      fallbackFetchNeeded: false,
+      executionContinuation: { ...continuation(messages), originCommentIds: ["comment-0"], completedActions },
+    }, { boundContinuationForRunnerTurn: true });
+    // The runner journals one turn command in about 510 KiB.
+    expect(Buffer.byteLength(prompt)).toBeLessThan(250_000);
+    expect(prompt).toContain("comment-0");
+    expect(prompt).toContain("comment-139");
+    expect(prompt).toContain("receipt-159");
+    expect(prompt).toContain("get_task_context with view=full");
+    expect(prompt).toContain("An omitted action or result is still completed: do not repeat it.");
+    expect(prompt).not.toContain("History is complete through the coverage cursor.");
   });
 });

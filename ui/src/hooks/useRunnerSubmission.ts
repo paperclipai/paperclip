@@ -11,6 +11,7 @@ interface Submission {
   agentId: string;
   previousAgentId: string | null;
   runIds: Set<string>;
+  /** The sent message's request id, or the comment id of an answer's receipt. */
   clientRequestId: string;
   interruptionKey: string;
   interruptionIntentId: string | null;
@@ -60,7 +61,7 @@ export function useRunnerSubmission({
   const startupBlocked = blocked ||
     ((!submission || submission.agentId === agentId) && agentBlocksStartup(agent));
   const savedComment = submission && comments.find(comment =>
-    comment.clientRequestId === submission.clientRequestId && !comment.clientStatus);
+    (comment.clientRequestId === submission.clientRequestId || comment.id === submission.clientRequestId) && !comment.clientStatus);
   const acknowledgedAt = savedComment ? new Date(savedComment.createdAt).getTime() : null;
   const submissionRuns = submission && savedComment ? linkedRuns.filter(run =>
     run.agentId === submission.agentId && (
@@ -69,7 +70,7 @@ export function useRunnerSubmission({
         new Date(run.createdAt).getTime() >= acknowledgedAt)
     )) : [];
   const settled = Boolean(submission && (
-    runId || startupBlocked ||
+    runId || startupBlocked || savedComment?.deliveryFailed ||
     (isTerminalIssueStatus(issueStatus) && submission.reopeningStatus !== issueStatus) ||
     (submission.agentId !== agentId && submission.previousAgentId !== agentId) ||
     (submission.issueId && submission.issueId !== issueId) ||
@@ -80,10 +81,16 @@ export function useRunnerSubmission({
     submissionRuns.some(run => !isLiveRunStatus(run.status))
   ));
   const pending = submission !== null && !settled;
+  const recheckAfterMs = !runId && interruption?.state === "working" ? interruption.recheckAfterMs : undefined;
   const interruptionWorking = useMemo(() => {
     if (runId || interruption?.state !== "working") return false;
     const { observedRunId, observedRunStatus } = interruption;
-    if (!observedRunId || !isLiveRunStatus(observedRunStatus)) return true;
+    if (!observedRunId) return true;
+    if (!isLiveRunStatus(observedRunStatus)) {
+      const checkingFailure = interruption.recheckAfterMs && !interruption.intentId && !interruption.retryWait &&
+        !interruption.nextRetryAt && !interruption.recoveryStep && (observedRunStatus === "failed" || observedRunStatus === "timed_out");
+      return !checkingFailure || !linkedRuns.some(run => run.runId === observedRunId && run.status === observedRunStatus);
+    }
     // History and replies can reach the thread before the task refreshes its working status.
     const observedRun = linkedRuns.find(run => run.runId === observedRunId);
     if (observedRun && !isLiveRunStatus(observedRun.status)) return false;
@@ -91,6 +98,14 @@ export function useRunnerSubmission({
   }, [runId, interruption, linkedRuns, comments]);
   const takingLonger = submission?.takingLonger ?? false;
   const attemptId = submission?.attemptId;
+
+  useEffect(() => {
+    if (!issueId || !recheckAfterMs) return;
+    const timeout = window.setTimeout(() => {
+      void Promise.resolve(refreshRef.current?.()).catch(() => undefined);
+    }, recheckAfterMs);
+    return () => window.clearTimeout(timeout);
+  }, [issueId, interruptionKey, recheckAfterMs]);
 
   useLayoutEffect(() => {
     if (settled) {

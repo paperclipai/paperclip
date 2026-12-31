@@ -4,6 +4,8 @@ Thanks for wanting to contribute!
 
 We really appreciate both small fixes and thoughtful larger changes.
 
+For UI changes, follow the [Paperclip design principles](DESIGN.md#principles).
+
 ## Before You Start: Search First
 
 Before you start work, **search GitHub** for existing PRs and issues that touch the same area:

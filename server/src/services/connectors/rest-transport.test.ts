@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { HttpError } from "../../errors.js";
-import { createGovernedRestTransport, extractBearerAuthorization, redactorFor, type GovernedRestRequest } from "./rest-transport.js";
+import { createGovernedRestTransport, extractBearerAuthorization, isUpstreamCredentialRejection, redactorFor, type GovernedRestRequest } from "./rest-transport.js";
 
 function makeTransport(
   request: (url: string, init: RequestInit) => Promise<Response>,
@@ -62,6 +62,36 @@ describe("governed REST transport", () => {
     expect(sanitize({ [token]: [`prefix ${token}`, { nested: token }] })).toEqual({
       "[REDACTED]": ["prefix [REDACTED]", { nested: "[REDACTED]" }],
     });
+  });
+
+  it("preserves strictly validated signed transfer URLs while redacting connector tokens and unrelated secrets", () => {
+    const token = "tok-canary-9876";
+    const sanitize = redactorFor(token);
+    const gcsSignedUrl =
+      "https://storage.googleapis.com/bucket/upload.png?X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Credential=svc%40proj.iam.gserviceaccount.com%2F20261205%2Fauto%2Fstorage%2Fgoog4_request&X-Goog-Date=20261205T140000Z&X-Goog-Expires=900&X-Goog-SignedHeaders=host&X-Goog-Signature=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const result = sanitize({
+      uploadUrl: gcsSignedUrl,
+      leakedConnector: `Bearer ${token}`,
+      leakedApiKey: "sk-proj-abcdefghijklmnopqrstuvwxyz1234567890",
+    }) as Record<string, unknown>;
+    expect(result.uploadUrl).toBe(gcsSignedUrl);
+    expect(result.leakedConnector).not.toContain(token);
+    expect(result.leakedApiKey).not.toContain("sk-proj-");
+  });
+
+  it("marks only a provider's 401 or 403 as a refused credential, keeping the adapter's code and message", async () => {
+    for (const status of [401, 403]) {
+      const transport = makeTransport(async () => new Response("{}", { status }));
+      const failure = await transport.send({ path: "/items", method: "GET" }).catch((error: unknown) => error);
+      expect(failure).toMatchObject({ status, message: `HTTP ${status}`, details: { code: "test_http_error" } });
+      expect(isUpstreamCredentialRejection(failure)).toBe(true);
+    }
+    for (const status of [400, 404, 429, 503]) {
+      const transport = makeTransport(async () => new Response("{}", { status }));
+      const failure = await transport.send({ path: "/items", method: "GET" }).catch((error: unknown) => error);
+      expect(isUpstreamCredentialRejection(failure)).toBe(false);
+    }
+    expect(isUpstreamCredentialRejection(new HttpError(403, "Paperclip refusal", { code: "test_http_error" }))).toBe(false);
   });
 
   it("pins requests to the configured origin and base path prefix", async () => {

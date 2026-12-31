@@ -134,11 +134,17 @@ configuration variables; task bindings cannot override them.
 
 When effective run config changes, Paperclip may intentionally skip a saved adapter session, refresh persisted workspace runtime config, replace a reused execution workspace, or avoid reusing a sandbox/environment lease. Fresh execution can lose adapter-specific session, workspace, or sandbox state; correctness of the next run's config takes priority over continuity. Plain environment values affect freshness through value hashes; run result JSON and workspace operation logs expose only the non-sensitive freshness decision categories, without storing secret values, full env maps, provider credentials, or private path details.
 
-A workspace-provider plugin owns the files of the workspaces it prepares, so the run environment only decides where the runner executes. For these workspaces, a changed environment configuration is a refresh, not a replacement: Paperclip records the new workspace fingerprint once and reports the drift in that run only. Other replacement-class changes, such as the repository or base ref, keep the replacement decision.
+A workspace-provider plugin owns the files of the workspaces it prepares, so the run environment only decides where the runner executes. For these workspaces, a changed environment configuration is a refresh, not a replacement: Paperclip records the new workspace fingerprint once and reports the drift in that run only. Other replacement-class changes, such as the repository or base ref, keep the replacement decision. Across all environment drivers, the workspace-freshness environment category excludes run-scoped lifecycle fields (`runnerLifecycleMode`, `runnerIdleTimeoutMs`, `reuseLease`, `archiveOnRelease`, `streamRunLogs`, `timeoutMs`), `selectionSource`, and `configRevisionAt` (`environments.updatedAt` touches) so unchanged warm continuation turns reuse the recorded workspace fingerprint without writing a freshness replacement operation.
 
 The saved-session fingerprint covers only inputs that can change what the provider thread saw or may do, or what the native session digest compares before a follow-up turn attaches to its warm Runner. It leaves out the agent config revision row itself (its id and time), agent identity and display fields that tools read live, turn timeouts, the legacy kill grace, permission keys of a provider that is not selected, wake scheduling (`runtimeConfig.heartbeat`), the environment row's update time and selection source, and the environment's release, log-streaming, and RPC-timeout settings. Lifecycle inputs stay in: the lifecycle mode, the agent and environment warm idle windows, and the environment's lease reuse, because they become `session.lifecyclePolicy`, and a kept session with a different policy cannot attach to its warm Runner. `server/src/services/heartbeat/session-fingerprint-inputs.ts` classifies every input with the reason. Its tests fail when an agent revision field, a runner config schema field, a provider permission key, or an environment config key appears without a classification, when a new field reaches a hashed category, or when an excluded runner key reaches the native execution input. An unknown adapter or runtime config key is hashed. A session saved with the previous fingerprint composition is accepted once for the same inputs, so an upgrade does not discard saved sessions.
 
 An explicit `reuse_existing` Git workspace keeps its recorded source repository, including after its project-workspace row is deleted or the project primary changes. The server verifies the original company, project, repository origin, and worktree registration before reuse. It does not attach a deleted association to the new primary. A conflicting explicit project-workspace selection, missing source identity, or an unverified legacy local checkout blocks the run. Restore the original source. Before intentionally clearing the existing-workspace binding to choose a new repository, review and preserve its retained work. Missing worktrees may be reconstructed only from the verified original source; current project defaults are not a fallback.
+
+On a GitHub follow-up that requires `read_current_wake_comments`, the
+native Runner can use the task history delta when it verifies the matching
+provider session. The wake still requires the complete bound comment read and
+carries the admitted review configuration and current completion contract.
+A fresh provider session receives the full bounded bootstrap.
 
 ## Heartbeat Service Extractions
 
@@ -162,6 +168,20 @@ expression and skip impossible UTC dates before localized formatting.
 Keep relevant heartbeat extractions and their focused tests in `server/src/services/heartbeat/`.
 Follow [Heartbeat execution boundaries](../rules/heartbeat-execution-boundaries.mdc)
 for state lifetime, admission, recovery ownership, cleanup ordering, and verification.
+
+Warm-attempt pre-environment prefetching is split across
+`server/src/services/heartbeat/claimed-run-prefetch.ts`,
+`server/src/services/heartbeat/warm-attempt-sidecar.ts`,
+`server/src/services/heartbeat/warm-attempt-preload.ts`, and
+`server/src/services/heartbeat/warm-attempt-preload-builders.ts`. On claimed runs,
+Wave 1 overlaps the initial run/issue/session/environment/wake-comment reads with
+a single sidecar SQL query (`loadWarmAttemptWave1Sidecar`) and early
+`WarmTurnPrepareCache` fingerprint prefetching; Wave 2 (`executeWarmAttemptWave2`)
+overlaps single-CTE conversation/checkout activation, single-CTE run-identity
+initialization, prewarmed advisory lock acquisition for verified active
+issue-owned projectless workspaces, bound workspace and project reads, and
+retained-row authorization decisions while preserving fail-closed fallback to
+sequential queries on retries, resets, and operator overrides.
 
 Runtime-service coordination is in `server/src/services/heartbeat/runtime-services.ts`.
 It validates service intents, starts configured services, records adapter-managed
@@ -275,10 +295,35 @@ active session goal is working. It suppresses the assignee's comment wake after
 the live runner acknowledges delivery. When the live command cannot deliver the
 comment, the comment follows the route's normal wake rules.
 
-The task composer offers Steer when the native session has an active provider
-turn that accepts steering. Wake-queue locks the task and receipt for the click,
-then locks and rereads the run after the provider acknowledges delivery. It
-records the acknowledgement and removes the queued entry in one transaction.
+The task page sends a message into the running turn as soon as it is saved, when
+the native session has an active provider turn that accepts steering. The queue
+row offers the same action as Steer. Wake-queue locks the task and receipt for
+the request, then locks and rereads the run after the provider acknowledges
+delivery. It records the acknowledgement and removes the queued entry in one
+transaction. Codex takes the message through `turn/steer`, Pi through `pi/steer`,
+and Claude through `_session/steering` with priority `next`: Claude reads the
+message at its next step, and the running tool and the current text continue.
+The stock priority `now` aborts both, so the runner accepts only its own patched
+Claude wrapper. Grok takes it through `_x.ai/interject`, and the runner moves a
+running command to the background so that Grok reads it at once. OpenCode takes a second
+`prompt_async` on the session, which joins the running loop. Antigravity takes a
+second `session/prompt`: the superseded request answers at once and the work goes
+on under a remaining one, so the turn ends when no prompt is open. Antigravity
+refuses a prompt while a permission request is open, so the runner holds the
+message until that request is answered. A provider that restarts before it reads an acknowledged message
+can receive that message again when the turn is replayed.
+
+An agent chat has one wake for each message. Only the chat's owner can steer, and
+only the oldest waiting message, so nothing sent after `/new` reaches the session
+that `/new` ends. The acknowledgement moves the run's reply boundary and replay
+cutoff to the steered message: settlement then treats it as answered, and a retry
+in a fresh session includes it.
+
+A provider can finish while the page still shows its last text arriving. It then
+refuses the message with `steering_stale_turn`. The message was never taken, so
+the next turn receives it. The page keeps it in the conversation for up to a
+minute instead of showing it as queued.
+
 If steering is unavailable or unsupported, the composer offers Interrupt.
 Interrupt records the board user's intent,
 requests cancellation, and delivers the saved queue through normal admission after
@@ -372,6 +417,16 @@ and wakeup callbacks without starting work. The service supplies terminal
 reporting and forwarding callbacks preserve construction order for the other
 heartbeat modules. Existing public helpers remain re-exported by `heartbeat.ts`.
 Keep lifecycle policy changes separate from this extraction and adapter execution.
+
+For each liveness classification, `run-liveness-facts.ts` reads the task and
+run evidence in a single PostgreSQL statement. Each evidence source returns
+one aggregate row, including when it has no matches. This avoids multiplying
+counts across independent sources. The classifier counts non-deleted comments
+and separately reads the last five run-authored bodies in chronological order,
+including deleted entries as before. The continuation summary uses the existing
+undo-aware lookup only after the task matches the run's company. Runs without
+a task read only run-level evidence. These facts describe progress and grant
+no authority to publish a reply.
 
 Run cancellation and cleanup are in `server/src/services/heartbeat/run-control.ts`.
 It owns Stop, agent and budget cancellation, environment lease release, and

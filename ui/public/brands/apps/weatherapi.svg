@@ -1,0 +1,11 @@
+<svg width="48" height="48" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="wa_drop" x1="24" y1="4" x2="24" y2="44" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#A3D42C"/>
+      <stop offset="55%" stop-color="#5DB82E"/>
+      <stop offset="100%" stop-color="#2E8B2E"/>
+    </linearGradient>
+  </defs>
+  <path d="M24 4C24 4 10 20.2 10 30C10 37.732 16.268 44 24 44C31.732 44 38 37.732 38 30C38 20.2 24 4 24 4Z" fill="url(#wa_drop)"/>
+  <path d="M18.5 34H30.2C32.3 34 34 32.35 34 30.3C34 28.4 32.55 26.85 30.7 26.65C30.15 24.05 27.85 22.1 25.1 22.1C22.25 22.1 19.9 24.2 19.45 26.95C17.5 27.2 16 28.85 16 30.85C16 32.6 17.1 34 18.5 34Z" fill="#FFFFFF"/>
+</svg>

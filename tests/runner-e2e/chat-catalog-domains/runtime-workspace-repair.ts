@@ -44,8 +44,7 @@ export async function prepareFailedWebsiteExport(ctx: ChatCatalogContext) {
   await writeFile(path.join(cwd, "website.html"), baseline, { flag: "wx" });
   const api = ctx.input.api, companyId = ctx.input.fixtures.company.id;
   const project = await api.post<Entity>(`/api/companies/${companyId}/projects`, { name: `Website recovery ${ctx.input.nonce}`, executionWorkspacePolicy: { enabled: true, defaultMode: "shared_workspace", environmentId: target.environmentId, workspaceStrategy: { type: "project_primary" } } });
-  const source = await api.post<Entity>(`/api/projects/${project.id}/workspaces`, { name: "Owned recovery destination", sourceType: "local_path", cwd, isPrimary: true });
-  await api.patch(`/api/projects/${project.id}`, { executionWorkspacePolicy: { enabled: true, defaultMode: "shared_workspace", defaultProjectWorkspaceId: source.id, environmentId: target.environmentId, workspaceStrategy: { type: "project_primary" } } });
+  await api.post<Entity>(`/api/projects/${project.id}/workspaces`, { name: "Owned recovery destination", sourceType: "local_path", cwd, isPrimary: true });
   const base = ctx.input.execution.profile.buildAgent({ environmentId: target.environmentId, environmentFixtureId: "daytona", workspacePath: cwd, secretRefs: ctx.input.fixtures.secretRefs, executionId: ctx.input.nonce });
   const { cwd: _cwd, ...config } = base.adapterConfig as Record<string, unknown>;
   const worker = await runtimeWorker(ctx, "Morgan", { defaultEnvironmentId: target.environmentId, adapterConfig: config });

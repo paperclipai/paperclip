@@ -26,6 +26,8 @@ import {
   validatePrpEvent,
   validatePrpStructuredRunResult,
 } from "../../vendor/paperclip-runner/index.js";
+import { assertNoRetiredCaseHandoffResult } from "./native-session-resume.js";
+import { applyDeferredFoundryMcpCompletion } from "./foundry-mcp-completion.js";
 
 export interface NativeRunStoreBinding {
   readonly companyId: string;
@@ -91,6 +93,7 @@ function validateBoundCompletion(
   result: unknown,
   terminal: unknown,
 ): { result: PrpStructuredRunResult; terminal: PrpTerminalState } {
+  assertNoRetiredCaseHandoffResult(result);
   const validated = validatePrpStructuredRunResult(result);
   if (!validated.ok) throw new Error("native_result_schema_invalid");
   assertTerminal(terminal);
@@ -350,18 +353,7 @@ export class NativeRunCoordinatorStore {
     readonly disposition: "committed" | "duplicate";
     readonly resultId: string;
   }> {
-    const validated = validateBoundCompletion(this.#binding, input.result, input.terminal);
-    const canonical = {
-      result: validated.result,
-      terminal: validated.terminal,
-      turnId: input.turnId ?? null,
-    };
-    const canonicalSha256 = sha256(canonical);
-    const serverFingerprint = sha256({
-      runId: this.#binding.runId,
-      completionContractSha256: this.#binding.completionContractSha256,
-      canonicalSha256,
-    });
+    validateBoundCompletion(this.#binding, input.result, input.terminal);
 
     return this.#db.transaction(async (tx) => {
       // Match task -> run lock ordering before the result's task foreign-key
@@ -386,6 +378,30 @@ export class NativeRunCoordinatorStore {
       ) {
         throw new Error("native_result_run_not_authorized");
       }
+
+      const resolvedCompletion = applyDeferredFoundryMcpCompletion(
+        run.resultJson,
+        {
+          result: input.result,
+          terminal: input.terminal,
+        },
+      );
+      const validated = validateBoundCompletion(
+        this.#binding,
+        resolvedCompletion.result,
+        resolvedCompletion.terminal,
+      );
+      const canonical = {
+        result: validated.result,
+        terminal: validated.terminal,
+        turnId: input.turnId ?? null,
+      };
+      const canonicalSha256 = sha256(canonical);
+      const serverFingerprint = sha256({
+        runId: this.#binding.runId,
+        completionContractSha256: this.#binding.completionContractSha256,
+        canonicalSha256,
+      });
 
       const [existing] = await tx
         .select()

@@ -8,6 +8,7 @@ import { conflict, HttpError, unprocessable } from "../../../errors.js";
 import type { OAuthCredentialStore } from "./credential-store.js";
 import { oauthExpiresAtMs, oauthGrantConfig, oauthGrantExpiresAtMs } from "./client-settings.js";
 import { connectionSetupUrl, connectionReconnectUrl } from "../identifiers.js";
+import { withIgnoredAssignedMcpBackgroundRefreshInvalidation } from "../../assigned-mcp-invalidation-guard.js";
 function asRecord(value: unknown): Record<string, unknown> {
   if (value && typeof value === "object" && !Array.isArray(value))
     return value as Record<string, unknown>;
@@ -44,21 +45,23 @@ export function createOAuthRefreshLeases(db: Db, now: () => Date, getConnectionR
   ) {
     const latest = await getConnectionRow(connection.id, connection.companyId);
     if (oauthRefreshLeaseId(latest) !== leaseId) return latest;
-    const [updated] = await db
-      .update(toolConnections)
-      .set({
-        config: sql`${toolConnections.config} #- '{oauth,refreshLease}'`,
-        transportConfig: sql`${toolConnections.transportConfig} #- '{oauth,refreshLease}'`,
-        updatedAt: now(),
-      })
-      .where(
-        and(
-          eq(toolConnections.id, latest.id),
-          eq(toolConnections.companyId, latest.companyId),
-          sql`${toolConnections.config} -> 'oauth' -> 'refreshLease' ->> 'id' = ${leaseId}`,
-        ),
-      )
-      .returning();
+    const [updated] = await withIgnoredAssignedMcpBackgroundRefreshInvalidation(() =>
+      db
+        .update(toolConnections)
+        .set({
+          config: sql`${toolConnections.config} #- '{oauth,refreshLease}'`,
+          transportConfig: sql`${toolConnections.transportConfig} #- '{oauth,refreshLease}'`,
+          updatedAt: now(),
+        })
+        .where(
+          and(
+            eq(toolConnections.id, latest.id),
+            eq(toolConnections.companyId, latest.companyId),
+            sql`${toolConnections.config} -> 'oauth' -> 'refreshLease' ->> 'id' = ${leaseId}`,
+          ),
+        )
+        .returning(),
+    );
     return updated ?? getConnectionRow(connection.id, connection.companyId);
   }
 
@@ -108,22 +111,24 @@ export function createOAuthRefreshLeases(db: Db, now: () => Date, getConnectionR
             },
           },
         };
-        const [claimed] = await db
-          .update(toolConnections)
-          .set({
-            config: nextConfig,
-            transportConfig: nextConfig,
-            updatedAt: claimedAt,
-          })
-          .where(
-            and(
-              eq(toolConnections.id, latest.id),
-              eq(toolConnections.companyId, latest.companyId),
-              sql`${toolConnections.config} = ${JSON.stringify(latest.config)}::jsonb`,
-              sql`${toolConnections.config} #>> '{oauth,refreshLease,id}' is null`,
-            ),
-          )
-          .returning();
+        const [claimed] = await withIgnoredAssignedMcpBackgroundRefreshInvalidation(() =>
+          db
+            .update(toolConnections)
+            .set({
+              config: nextConfig,
+              transportConfig: nextConfig,
+              updatedAt: claimedAt,
+            })
+            .where(
+              and(
+                eq(toolConnections.id, latest.id),
+                eq(toolConnections.companyId, latest.companyId),
+                sql`${toolConnections.config} = ${JSON.stringify(latest.config)}::jsonb`,
+                sql`${toolConnections.config} #>> '{oauth,refreshLease,id}' is null`,
+              ),
+            )
+            .returning(),
+        );
         if (claimed) return { connection: claimed, leaseId };
       }
 
@@ -162,20 +167,22 @@ export function createOAuthRefreshLeases(db: Db, now: () => Date, getConnectionR
     });
     const oauth = oauthGrantConfig(latest);
     if (asRecord(oauth.refreshLease).id !== leaseId) return latest;
-    const [updated] = await db
-      .update(connectionGrants)
-      .set({
-        providerTenant: sql`${connectionGrants.providerTenant} #- '{oauth,refreshLease}'`,
-        updatedAt: now(),
-      })
-      .where(
-        and(
-          eq(connectionGrants.id, latest.id),
-          eq(connectionGrants.companyId, latest.companyId),
-          sql`${connectionGrants.providerTenant} -> 'oauth' -> 'refreshLease' ->> 'id' = ${leaseId}`,
-        ),
-      )
-      .returning();
+    const [updated] = await withIgnoredAssignedMcpBackgroundRefreshInvalidation(() =>
+      db
+        .update(connectionGrants)
+        .set({
+          providerTenant: sql`${connectionGrants.providerTenant} #- '{oauth,refreshLease}'`,
+          updatedAt: now(),
+        })
+        .where(
+          and(
+            eq(connectionGrants.id, latest.id),
+            eq(connectionGrants.companyId, latest.companyId),
+            sql`${connectionGrants.providerTenant} -> 'oauth' -> 'refreshLease' ->> 'id' = ${leaseId}`,
+          ),
+        )
+        .returning(),
+    );
     return (
       updated ??
       getOAuthGrantRow({
@@ -248,24 +255,26 @@ export function createOAuthRefreshLeases(db: Db, now: () => Date, getConnectionR
             },
           },
         };
-        const [claimed] = await db
-          .update(connectionGrants)
-          .set({
-            providerTenant,
-            updatedAt: now(),
-          })
-          .where(
-            and(
-              eq(connectionGrants.id, latest.id),
-              eq(connectionGrants.companyId, latest.companyId),
-              eq(connectionGrants.status, "active"),
-              // SQL NULL and JSON null both represent absent optional metadata.
-              // Keep object snapshots exact so concurrent metadata writes win the CAS.
-              sql`coalesce(${connectionGrants.providerTenant}, 'null'::jsonb) = ${JSON.stringify(latest.providerTenant)}::jsonb`,
-              sql`${connectionGrants.providerTenant} #>> '{oauth,refreshLease,id}' is null`,
-            ),
-          )
-          .returning();
+        const [claimed] = await withIgnoredAssignedMcpBackgroundRefreshInvalidation(() =>
+          db
+            .update(connectionGrants)
+            .set({
+              providerTenant,
+              updatedAt: now(),
+            })
+            .where(
+              and(
+                eq(connectionGrants.id, latest.id),
+                eq(connectionGrants.companyId, latest.companyId),
+                eq(connectionGrants.status, "active"),
+                // SQL NULL and JSON null both represent absent optional metadata.
+                // Keep object snapshots exact so concurrent metadata writes win the CAS.
+                sql`coalesce(${connectionGrants.providerTenant}, 'null'::jsonb) = ${JSON.stringify(latest.providerTenant)}::jsonb`,
+                sql`${connectionGrants.providerTenant} #>> '{oauth,refreshLease,id}' is null`,
+              ),
+            )
+            .returning(),
+        );
         if (claimed) return { grant: claimed, leaseId };
       }
       if (currentLeaseId && !leaseIsActive && usesClientCredentials(connection)) {
@@ -280,18 +289,20 @@ export function createOAuthRefreshLeases(db: Db, now: () => Date, getConnectionR
             refreshLease: { id: leaseId, expiresAt: new Date(Date.now() + OAUTH_REFRESH_LEASE_MS).toISOString() },
           },
         };
-        const [claimed] = await db
-          .update(connectionGrants)
-          .set({ providerTenant, updatedAt: now() })
-          .where(
-            and(
-              eq(connectionGrants.id, latest.id),
-              eq(connectionGrants.companyId, latest.companyId),
-              eq(connectionGrants.status, "active"),
-              sql`${connectionGrants.providerTenant} #>> '{oauth,refreshLease,id}' = ${currentLeaseId}`,
-            ),
-          )
-          .returning();
+        const [claimed] = await withIgnoredAssignedMcpBackgroundRefreshInvalidation(() =>
+          db
+            .update(connectionGrants)
+            .set({ providerTenant, updatedAt: now() })
+            .where(
+              and(
+                eq(connectionGrants.id, latest.id),
+                eq(connectionGrants.companyId, latest.companyId),
+                eq(connectionGrants.status, "active"),
+                sql`${connectionGrants.providerTenant} #>> '{oauth,refreshLease,id}' = ${currentLeaseId}`,
+              ),
+            )
+            .returning(),
+        );
         if (claimed) return { grant: claimed, leaseId };
         continue;
       }

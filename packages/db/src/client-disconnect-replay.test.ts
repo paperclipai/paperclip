@@ -1,13 +1,14 @@
 import net from "node:net";
 import { sql } from "drizzle-orm";
 import type { Sql } from "postgres";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { closeRegisteredClients, createDb } from "./client.js";
 
 /** A wire peer that receives the statement, then loses its acknowledgement. */
-async function startDisconnectingServer() {
+async function startDisconnectingServer({ dropBegins = 0 } = {}) {
   const sockets = new Set<net.Socket>();
   let receivedEffects = 0;
+  let receivedBegins = 0;
   const extendedExecutions: Array<{ statement: string; prepared: boolean; parameters: Array<string | null> }> = [];
   const ready = Buffer.from([0x5a, 0, 0, 0, 5, 0x49]);
   const authOk = Buffer.from([0x52, 0, 0, 0, 8, 0, 0, 0, 0]);
@@ -35,6 +36,13 @@ async function startDisconnectingServer() {
           socket.write(Buffer.concat([authOk, ready]));
         } else if (message[0] === 0x51) { // Simple Query
           const statement = message.subarray(5, -1).toString();
+          if (/^begin\b/i.test(statement)) {
+            receivedBegins += 1;
+            if (receivedBegins <= dropBegins) {
+              socket.destroy();
+              return;
+            }
+          }
           if (statement.includes("disconnect_effect")) {
             receivedEffects += 1;
             // The whole statement reached the peer. Its outcome is now
@@ -99,6 +107,7 @@ async function startDisconnectingServer() {
   return {
     url: `postgres://test:test@127.0.0.1:${port}/test`,
     receivedEffects: () => receivedEffects,
+    receivedBegins: () => receivedBegins,
     extendedExecutions: () => extendedExecutions,
     close: async () => {
       for (const socket of sockets) socket.destroy();
@@ -174,4 +183,92 @@ describe("database connection loss after statement delivery", () => {
       }
     });
   }
+});
+
+describe("database connection loss before a transaction starts", () => {
+  it("opens the transaction again when its BEGIN write fails with EPIPE", async () => {
+    const peer = await startDisconnectingServer();
+    const write = net.Socket.prototype.write;
+    let injected = false;
+    const spy = vi.spyOn(net.Socket.prototype, "write").mockImplementation(function (this: net.Socket, ...args: unknown[]) {
+      const [chunk] = args;
+      if (!injected && Buffer.isBuffer(chunk) && chunk.includes("begin")) {
+        injected = true;
+        const failure = Object.assign(new Error("write EPIPE"), { code: "EPIPE", errno: -32, syscall: "write" });
+        process.nextTick(() => this.destroy(failure));
+        return true;
+      }
+      return Reflect.apply(write, this, args) as boolean;
+    });
+    try {
+      const db = createDb(peer.url, { maxConnections: 1, connectTimeoutSeconds: 2 });
+      await db.execute(sql`select ${1}`);
+      let calls = 0;
+      await expect(db.transaction(async (tx) => {
+        calls += 1;
+        await tx.execute(sql`select ${2}`);
+        return "committed";
+      })).resolves.toBe("committed");
+      expect(injected).toBe(true);
+      expect(calls).toBe(1);
+      expect(peer.receivedBegins()).toBe(1);
+    } finally {
+      spy.mockRestore();
+      await peer.close();
+      await closeRegisteredClients(peer.url);
+    }
+  });
+
+  it("opens the transaction again when the connection closes during BEGIN", async () => {
+    const peer = await startDisconnectingServer({ dropBegins: 1 });
+    try {
+      const db = createDb(peer.url, { maxConnections: 1, connectTimeoutSeconds: 2 });
+      let calls = 0;
+      await expect(db.transaction(async (tx) => {
+        calls += 1;
+        await tx.execute(sql`select ${2}`);
+        return "committed";
+      })).resolves.toBe("committed");
+      expect(calls).toBe(1);
+      expect(peer.receivedBegins()).toBe(2);
+    } finally {
+      await peer.close();
+      await closeRegisteredClients(peer.url);
+    }
+  });
+
+  it("stops after three attempts when every BEGIN loses its connection", async () => {
+    const peer = await startDisconnectingServer({ dropBegins: 10 });
+    try {
+      const db = createDb(peer.url, { maxConnections: 1, connectTimeoutSeconds: 2 });
+      let calls = 0;
+      const error = await db.transaction(async () => { calls += 1; }).then(() => null, (failure: unknown) => failure);
+      expect(error).toMatchObject({ code: "CONNECTION_CLOSED" });
+      expect(calls).toBe(0);
+      expect(peer.receivedBegins()).toBe(3);
+    } finally {
+      await peer.close();
+      await closeRegisteredClients(peer.url);
+    }
+  });
+
+  it("does not open the transaction again after its callback started", async () => {
+    const peer = await startDisconnectingServer();
+    try {
+      const db = createDb(peer.url, { maxConnections: 1, connectTimeoutSeconds: 2 });
+      let calls = 0;
+      const error = await db.transaction(async (tx) => {
+        calls += 1;
+        await tx.execute(sql`insert into disconnect_effect(value) values (${42})`);
+      }).then(() => null, (failure: unknown) => failure);
+      const driverError = error instanceof Error && error.cause ? error.cause : error;
+      expect(driverError).toMatchObject({ code: "CONNECTION_CLOSED" });
+      expect(calls).toBe(1);
+      expect(peer.receivedBegins()).toBe(1);
+      expect(peer.receivedEffects()).toBe(1);
+    } finally {
+      await peer.close();
+      await closeRegisteredClients(peer.url);
+    }
+  });
 });

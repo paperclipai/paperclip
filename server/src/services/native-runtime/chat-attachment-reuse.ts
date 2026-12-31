@@ -22,16 +22,18 @@ import {
   issues,
   issueWorkProducts,
   runIdentityContexts,
+  toolConnections,
 } from "@paperclipai/db";
 
 import {
   isAllowedContentType,
-  MAX_ATTACHMENT_BYTES,
+  MAX_BUFFERED_ATTACHMENT_BYTES,
   normalizeContentType,
 } from "../../attachment-types.js";
 import { getStorageService } from "../../storage/index.js";
 import type { StorageService } from "../../storage/types.js";
 import { loadConfig } from "../../config.js";
+import { preparedStatement } from "../prepared-statements.js";
 import { HttpError } from "../../errors.js";
 import { voiceSessionStore, type VoiceTransaction } from "../voice/voice-session-store.js";
 import { issueService } from "../issues.js";
@@ -143,7 +145,7 @@ export type ExternalChatResponseWaitAuthorization =
 type AuthorizationLockMode = "blocking" | "nonblocking" | "read";
 
 type AuthorizationEndpoint = Pick<typeof chatEndpoints.$inferSelect,
-  "id" | "companyId" | "provider" | "providerAccountId" | "status" | "setup"
+  "id" | "companyId" | "connectionId" | "provider" | "providerAccountId" | "status" | "setup"
   | "allowDirectMessages" | "allowGroupChats" | "allowUnlinkedPeople" | "sponsorUserId"
 >;
 type AuthorizationConversation = Pick<typeof chatConversations.$inferSelect,
@@ -242,17 +244,24 @@ function record(value: unknown): Record<string, unknown> {
 function wakeCommentIds(contextSnapshot: unknown): string[] {
   const context = record(contextSnapshot);
   const raw = context.wakeCommentIds;
-  if (!Array.isArray(raw)) return [];
-  return [
-    ...new Set(
-      raw
-        .filter(
-          (value): value is string =>
-            typeof value === "string" && value.trim().length > 0,
-        )
-        .map((value) => value.trim()),
-    ),
-  ];
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  if (raw.length === 1) {
+    const value = raw[0];
+    if (typeof value !== "string") return [];
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? [trimmed] : [];
+  }
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const value = raw[i];
+    if (typeof value !== "string") continue;
+    const trimmed = value.trim();
+    if (trimmed.length === 0 || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    result.push(trimmed);
+  }
+  return result;
 }
 
 function publicationAttachmentIds(payload: unknown): string[] {
@@ -395,17 +404,6 @@ function isActiveChatMembership(
   membership: PrincipalMembershipRow | null | undefined,
 ): boolean {
   return membership?.status === "active" && membership.role !== "viewer";
-}
-
-function principalMatchesEndpoint(
-  principal: { provider: string; providerAccountId: string } | null | undefined,
-  endpoint: AuthorizationEndpoint,
-): boolean {
-  return Boolean(
-    principal &&
-      principal.provider === endpoint.provider &&
-      principal.providerAccountId === (endpoint.providerAccountId ?? ""),
-  );
 }
 
 function resolvePrincipalMembershipRequirement(
@@ -567,6 +565,7 @@ const boundRunLinkFields = {
   endpoint: {
     id: chatEndpoints.id,
     companyId: chatEndpoints.companyId,
+    connectionId: chatEndpoints.connectionId,
     provider: chatEndpoints.provider,
     providerAccountId: chatEndpoints.providerAccountId,
     status: chatEndpoints.status,
@@ -680,7 +679,36 @@ export function isBoundChatAuthorizationDenial(error: unknown): boolean {
   return error instanceof Error && boundChatAuthorizationDenials.has(error.message);
 }
 
-/** The provider and wake comments that the saved context of a run binds. */
+/** Classifies only attachment-source denials that occur before file bytes are
+ * read or a reused attachment is prepared. Bound-chat policy denials delegate
+ * to the existing classifier above; run authority failures, malformed input,
+ * contention, scope closure, and ambiguous errors are not denials. */
+export function isChatAttachmentPreDispatchDenial(error: unknown): boolean {
+  return isBoundChatAuthorizationDenial(error) || (
+    error instanceof Error && [
+      "paperclip_runner_chat_attachment_source_denied",
+      "paperclip_runner_chat_attachment_read_not_authorized",
+    ].includes(error.message)
+  );
+}
+
+function parseDirectBoundRunRequest(
+  context: Record<string, unknown>,
+): { provider: string; commentIds: string[] } | null {
+  const source = typeof context.source === "string" ? context.source : "";
+  const provider = boundExternalChatProvider(source);
+  if (
+    !provider ||
+    (context.paperclipHarnessCheckedOut !== true &&
+      context.paperclipExternalChatExecutionBound !== true)
+  ) {
+    return null;
+  }
+  const commentIds = wakeCommentIds(context);
+  if (commentIds.length === 0) return null;
+  return { provider, commentIds };
+}
+
 async function boundRunAuthorizationRequest(
   tx: Db,
   binding: ChatReuseBinding,
@@ -693,21 +721,15 @@ async function boundRunAuthorizationRequest(
     if (!answer) throw new Error("paperclip_runner_chat_attachment_binding_denied");
     context = answer.authorizationContext;
   }
-  const source = typeof context.source === "string" ? context.source : "";
-  const provider = boundExternalChatProvider(source);
-  const commentIds = wakeCommentIds(context);
-  if (
-    !provider ||
-    (context.paperclipHarnessCheckedOut !== true &&
-      context.paperclipExternalChatExecutionBound !== true) ||
-    commentIds.length === 0
-  ) {
+  const parsed = parseDirectBoundRunRequest(context);
+  if (!parsed) {
     throw new Error("paperclip_runner_chat_attachment_binding_denied");
   }
-  return { provider, commentIds };
+  return parsed;
 }
 
 type BoundRunPolicyReads = {
+  connectionLock?: (endpoint: AuthorizationEndpoint) => Promise<void>;
   resource: (endpoint: AuthorizationEndpoint, resourceId: string) => Promise<AuthorizationResource | null>;
   principal: (endpoint: AuthorizationEndpoint, principalId: string) => Promise<boolean>;
 };
@@ -718,6 +740,25 @@ function boundRunPolicyReads(
   lockMode: AuthorizationLockMode,
 ): BoundRunPolicyReads {
   return {
+    connectionLock: async (endpoint) => {
+      // Only lock tool_connections in nonblocking mode (FOR SHARE NOWAIT).
+      // Blocking callers such as listAuthorizedChatAttachments hold FOR UPDATE
+      // on agents first, so a blocking lock on tool_connections would invert
+      // updateConnection's lock order (tool_connections -> agents FOR KEY SHARE)
+      // and risk a 40P01 deadlock.
+      if (lockMode !== "nonblocking" || !endpoint.connectionId) return;
+      await tx
+        .select({ id: toolConnections.id })
+        .from(toolConnections)
+        .where(
+          and(
+            eq(toolConnections.id, endpoint.connectionId),
+            eq(toolConnections.companyId, companyId),
+          ),
+        )
+        .for("share", { noWait: true })
+        .limit(1);
+    },
     resource: (endpoint, resourceId) => {
       const query = tx
         .select({
@@ -789,6 +830,7 @@ async function authorizeBoundRunLinks(
     throw new Error("paperclip_runner_chat_attachment_binding_denied");
   }
   const { conversation, endpoint, principalIds } = structure;
+  await reads.connectionLock?.(endpoint);
   const resource = conversation.resourceId
     ? await reads.resource(endpoint, conversation.resourceId)
     : null;
@@ -825,94 +867,89 @@ export async function authorizeChatConversationForBoundRun(
   );
 }
 
-type BatchedStructuralCandidate = {
-  index: number;
-  links: BoundRunLink[];
-  commentIds: string[];
-  conversation: AuthorizationConversation;
-  endpoint: AuthorizationEndpoint;
-  principalIds: string[];
-};
-
 const requestedBoundRunTuple = sql.identifier("bound_run_auth_request");
 const requestedBoundCommentId = sql`${requestedBoundRunTuple}."comment_id"`;
 const requestedBoundIssueId = sql`${requestedBoundRunTuple}."issue_id"`;
 const requestedBoundProvider = sql`${requestedBoundRunTuple}."provider"`;
 const requestedBoundAgentId = sql`${requestedBoundRunTuple}."agent_id"`;
 
-/**
- * The read mode of `authorizeChatConversationForBoundRun` for several runs of
- * one company. Inbound links and all 1:1 PK/unique policy tables
- * (`chat_endpoint_resources`, `chat_external_principals`, `chat_identity_links`,
- * and `company_memberships`) are loaded in a single SQL statement joined by
- * exact `(comment_id, issue_id, provider, agent_id)` tuples; only Speko
- * principals require follow-up voice authorization checks. Each run gets the
- * same outcome as a separate read-mode call: its conversation, or null for a
- * policy denial. Other errors are thrown. This takes no locks.
- */
-export async function authorizeChatConversationsForBoundRuns(
-  db: Db,
-  companyId: string,
-  runs: Array<{ binding: ChatReuseBinding; contextSnapshot: unknown }>,
-): Promise<Array<AuthorizedConversation | null>> {
-  if (runs.some((run) => run.binding.companyId !== companyId)) {
-    throw new Error("paperclip_runner_chat_authorization_batch_company_mismatch");
-  }
-  if (runs.length === 0) return [];
-  const deniedAsNull = (error: unknown) => {
-    if (isBoundChatAuthorizationDenial(error)) return null;
-    throw error;
-  };
-  const requests = await Promise.all(runs.map((run) =>
-    boundRunAuthorizationRequest(db, run.binding, run.contextSnapshot, "read").catch(deniedAsNull)));
-  const pending = runs.flatMap((run, index) => {
-    const request = requests[index];
-    return request ? [{ binding: run.binding, ...request }] : [];
-  });
-  if (pending.length === 0) return runs.map(() => null);
+type BatchedVerifyingContext = {
+  setup: AuthorizationEndpoint["setup"];
+  normalizedEvent: unknown;
+  processedAt: string | null;
+  receivedAt: string | null;
+};
 
-  const tupleCommentIds: string[] = [];
-  const tupleIssueIds: string[] = [];
-  const tupleProviders: string[] = [];
-  const tupleAgentIds: string[] = [];
-  const seenTuples = new Set<string>();
-  for (const run of pending) {
-    for (const commentId of run.commentIds) {
-      const tupleKey = `${commentId}:${run.binding.issueId}:${run.provider}:${run.binding.agentId}`;
-      if (seenTuples.has(tupleKey)) continue;
-      seenTuples.add(tupleKey);
-      tupleCommentIds.push(commentId);
-      tupleIssueIds.push(run.binding.issueId);
-      tupleProviders.push(run.provider);
-      tupleAgentIds.push(run.binding.agentId);
-    }
-  }
+type BatchedSpekoContext = {
+  providerAccountId: string | null;
+  allowDirectMessages: boolean;
+  allowGroupChats: boolean;
+  allowUnlinkedPeople: boolean;
+  sponsorUserId: string | null;
+  externalId: string | null;
+};
 
-  // Keep `chat_message_links INNER JOIN chat_deliveries` leading and join
-  // exact requested tuples via `unnest(...)` so PostgreSQL uses
-  // `chat_message_links_company_comment_idx` instead of scanning every message
-  // of each conversation under `chat_message_links_provider_message_uq`.
-  // Each policy LEFT JOIN is backed by a PK or unique index (0-or-1 match),
-  // collapsing three sequential round trips into one statement without row
-  // multiplication.
-  const rows = await db
+function prepareBatchedBoundRunAuth(tx: Db) {
+  return tx
     .select({
-      ...boundRunLinkFields,
+      commentId: chatMessageLinks.commentId,
+      conversationId: chatConversations.id,
       issueId: chatConversations.issueId,
+      endpointId: chatEndpoints.id,
+      endpointProvider: chatEndpoints.provider,
       assignedAgentId: chatEndpoints.assignedAgentId,
-      resourceId: chatEndpointResources.id,
-      resourceAvailability: chatEndpointResources.availability,
-      resourceType: chatEndpointResources.type,
-      resourceEnabled: chatEndpointResources.enabled,
-      principalRowId: chatExternalPrincipals.id,
-      principalProvider: chatExternalPrincipals.provider,
-      principalProviderAccountId: chatExternalPrincipals.providerAccountId,
-      principalExternalId: chatExternalPrincipals.externalId,
-      identityLinkStatus: chatIdentityLinks.status,
-      identityLinkUserId: chatIdentityLinks.paperclipUserId,
-      membershipPrincipalId: companyMemberships.principalId,
-      membershipStatus: companyMemberships.status,
-      membershipRole: companyMemberships.membershipRole,
+      endpointStatus: chatEndpoints.status,
+      hasPrincipal: sql<boolean>`${chatDeliveries.principalId} is not null`,
+      destinationAllowed: sql<boolean>`case
+        when ${chatConversations.isDirectMessage} then ${chatEndpoints.allowDirectMessages}
+        when ${chatEndpointResources.id} is null or ${chatEndpointResources.availability} <> 'available' then false
+        when ${chatEndpoints.provider} = 'microsoft-teams' and ${chatEndpointResources.type} = 'group_chat' then ${chatEndpoints.allowGroupChats}
+        else ${chatEndpointResources.enabled}
+      end`,
+      principalAllowed: sql<boolean>`case
+        when ${chatExternalPrincipals.id} is null
+          or ${chatExternalPrincipals.provider} <> ${chatEndpoints.provider}
+          or ${chatExternalPrincipals.providerAccountId} <> coalesce(${chatEndpoints.providerAccountId}, '')
+          or ${chatExternalPrincipals.externalId} is null
+          then false
+        when ${chatEndpoints.provider} = 'speko' then true
+        when ${chatIdentityLinks.status} = 'linked' then coalesce(
+          coalesce(${chatIdentityLinks.paperclipUserId}, '') <> ''
+          and ${companyMemberships.principalId} = ${chatIdentityLinks.paperclipUserId}
+          and ${companyMemberships.status} = 'active'
+          and ${companyMemberships.membershipRole} is distinct from 'viewer',
+          false
+        )
+        when not ${chatEndpoints.allowUnlinkedPeople} then false
+        when coalesce(${chatEndpoints.sponsorUserId}, '') = '' then true
+        else coalesce(
+          ${companyMemberships.principalId} = ${chatEndpoints.sponsorUserId}
+          and ${companyMemberships.status} = 'active'
+          and ${companyMemberships.membershipRole} is distinct from 'viewer',
+          false
+        )
+      end`,
+      verifyingContext: sql<BatchedVerifyingContext | null>`case when ${chatEndpoints.status} = 'verifying' then jsonb_build_object(
+        'setup', jsonb_build_object(
+          'step', ${chatEndpoints.setup}->'step',
+          'testStartedAt', ${chatEndpoints.setup}->'testStartedAt',
+          'runtimeGeneration', ${chatEndpoints.setup}->'runtimeGeneration'
+        ),
+        'normalizedEvent', jsonb_build_object('runtimeContext', jsonb_build_object(
+          'generation', ${chatDeliveries.normalizedEvent}->'runtimeContext'->'generation',
+          'credentialFingerprint', ${chatDeliveries.normalizedEvent}->'runtimeContext'->'credentialFingerprint'
+        )),
+        'processedAt', ${chatDeliveries.processedAt},
+        'receivedAt', ${chatDeliveries.receivedAt}
+      ) else null end`,
+      spekoContext: sql<BatchedSpekoContext | null>`case when ${chatEndpoints.provider} = 'speko' then jsonb_build_object(
+        'providerAccountId', ${chatEndpoints.providerAccountId},
+        'allowDirectMessages', ${chatEndpoints.allowDirectMessages},
+        'allowGroupChats', ${chatEndpoints.allowGroupChats},
+        'allowUnlinkedPeople', ${chatEndpoints.allowUnlinkedPeople},
+        'sponsorUserId', ${chatEndpoints.sponsorUserId},
+        'externalId', ${chatExternalPrincipals.externalId}
+      ) else null end`,
     })
     .from(chatMessageLinks)
     .innerJoin(
@@ -926,10 +963,10 @@ export async function authorizeChatConversationsForBoundRuns(
     )
     .innerJoin(
       sql`unnest(
-        ${sql.param(tupleCommentIds)}::uuid[],
-        ${sql.param(tupleIssueIds)}::uuid[],
-        ${sql.param(tupleProviders)}::text[],
-        ${sql.param(tupleAgentIds)}::uuid[]
+        ${sql.placeholder("commentIds")}::uuid[],
+        ${sql.placeholder("issueIds")}::uuid[],
+        ${sql.placeholder("providers")}::text[],
+        ${sql.placeholder("agentIds")}::uuid[]
       ) as ${requestedBoundRunTuple}("comment_id", "issue_id", "provider", "agent_id")`,
       eq(chatMessageLinks.commentId, requestedBoundCommentId),
     )
@@ -956,7 +993,7 @@ export async function authorizeChatConversationsForBoundRuns(
       and(
         sql`not ${chatConversations.isDirectMessage}`,
         eq(chatEndpointResources.id, chatConversations.resourceId),
-        eq(chatEndpointResources.companyId, companyId),
+        eq(chatEndpointResources.companyId, sql.placeholder("companyId")),
         eq(chatEndpointResources.endpointId, chatEndpoints.id),
       ),
     )
@@ -964,14 +1001,14 @@ export async function authorizeChatConversationsForBoundRuns(
       chatExternalPrincipals,
       and(
         eq(chatExternalPrincipals.id, chatDeliveries.principalId),
-        eq(chatExternalPrincipals.companyId, companyId),
+        eq(chatExternalPrincipals.companyId, sql.placeholder("companyId")),
       ),
     )
     .leftJoin(
       chatIdentityLinks,
       and(
         sql`${chatEndpoints.provider} <> 'speko'`,
-        eq(chatIdentityLinks.companyId, companyId),
+        eq(chatIdentityLinks.companyId, sql.placeholder("companyId")),
         eq(chatIdentityLinks.endpointId, chatEndpoints.id),
         eq(chatIdentityLinks.principalId, chatDeliveries.principalId),
       ),
@@ -980,120 +1017,337 @@ export async function authorizeChatConversationsForBoundRuns(
       companyMemberships,
       and(
         sql`${chatEndpoints.provider} <> 'speko'`,
-        eq(companyMemberships.companyId, companyId),
+        eq(companyMemberships.companyId, sql.placeholder("companyId")),
         sql`${companyMemberships.principalType} = 'user'`,
         sql`${companyMemberships.principalId} = ${principalMembershipUserIdSql()}`,
       ),
     )
     .where(
       and(
-        eq(chatMessageLinks.companyId, companyId),
+        eq(chatMessageLinks.companyId, sql.placeholder("companyId")),
+        sql`${chatMessageLinks.commentId} is not null`,
         sql`${chatMessageLinks.direction} = 'inbound'`,
         sql`${chatDeliveries.state} = 'processed'`,
         sql`${chatConversations.state} in ('active', 'waiting')`,
         sql`${chatEndpoints.status} in ('active', 'verifying')`,
       ),
+    )
+    .prepare("chat_bound_run_auth_batch");
+}
+
+type BatchedBoundRunAuthQuery = ReturnType<typeof prepareBatchedBoundRunAuth>;
+type BatchedBoundRunAuthRow = Awaited<ReturnType<BatchedBoundRunAuthQuery["execute"]>>[number];
+
+const batchedBoundRunAuthTemplate = preparedStatement(prepareBatchedBoundRunAuth);
+
+function toBatchedAuthorizationEndpoint(
+  companyId: string,
+  row: BatchedBoundRunAuthRow,
+): AuthorizationEndpoint {
+  const speko = row.spekoContext;
+  return {
+    id: row.endpointId,
+    companyId,
+    connectionId: "",
+    provider: row.endpointProvider,
+    providerAccountId: speko?.providerAccountId ?? null,
+    status: row.endpointStatus,
+    setup: row.verifyingContext?.setup ?? { step: "provider_setup" },
+    allowDirectMessages: speko?.allowDirectMessages ?? false,
+    allowGroupChats: speko?.allowGroupChats ?? false,
+    allowUnlinkedPeople: speko?.allowUnlinkedPeople ?? false,
+    sponsorUserId: speko?.sponsorUserId ?? null,
+  };
+}
+
+function batchedRowsSetupTestAllowed(
+  companyId: string,
+  rows: BatchedBoundRunAuthRow[],
+): boolean {
+  const first = rows[0]!;
+  if (first.endpointStatus === "active") return true;
+  if (first.endpointStatus !== "verifying" || first.verifyingContext === null) return false;
+  const deliveries: Array<{ normalizedEvent: unknown; processedAt: Date | null; receivedAt: Date }> = [];
+  for (let i = 0; i < rows.length; i += 1) {
+    const ctx = rows[i]!.verifyingContext;
+    if (ctx === null || ctx.receivedAt === null) return false;
+    deliveries.push({
+      normalizedEvent: ctx.normalizedEvent,
+      processedAt: ctx.processedAt === null ? null : new Date(ctx.processedAt),
+      receivedAt: new Date(ctx.receivedAt),
+    });
+  }
+  return currentSetupTestAcceptsBoundDeliveries(
+    toBatchedAuthorizationEndpoint(companyId, first),
+    deliveries,
+  );
+}
+
+export async function authorizeChatConversationsForBoundRuns(
+  db: Db,
+  companyId: string,
+  runs: Array<{ binding: ChatReuseBinding; contextSnapshot: unknown }>,
+): Promise<Array<AuthorizedConversation | null>> {
+  const runCount = runs.length;
+  if (runCount === 0) return [];
+  const requests: Array<{ provider: string; commentIds: string[] } | null> = new Array(runCount);
+  let asyncIndices: number[] | null = null;
+  for (let i = 0; i < runCount; i += 1) {
+    const run = runs[i]!;
+    if (run.binding.companyId !== companyId) {
+      throw new Error("paperclip_runner_chat_authorization_batch_company_mismatch");
+    }
+    const context = record(run.contextSnapshot);
+    if (context.source === "issue.interaction.respond") {
+      requests[i] = null;
+      if (asyncIndices === null) asyncIndices = [i];
+      else asyncIndices.push(i);
+    } else {
+      requests[i] = parseDirectBoundRunRequest(context);
+    }
+  }
+  if (asyncIndices !== null) {
+    const resolved = await Promise.all(
+      asyncIndices.map((index) => {
+        const run = runs[index]!;
+        return resolveExternalChatQuestionResponse(
+          db,
+          run.binding,
+          run.contextSnapshot,
+          "read",
+        );
+      }),
     );
-
-  const rowsByBindingKey = new Map<string, BoundRunLink[]>();
-  const resourceByKey = new Map<string, AuthorizationResource>();
-  const principalById = new Map<string, {
-    id: string;
-    provider: string;
-    providerAccountId: string;
-    externalId: string;
-  }>();
-  const identityLinkByKey = new Map<string, PrincipalIdentityLink>();
-  const activeMemberUserIds = new Set<string>();
-
-  for (const row of rows) {
-    const key = `${row.issueId}:${row.assignedAgentId}:${row.endpoint.provider}`;
-    const list = rowsByBindingKey.get(key);
-    if (list) list.push(row);
-    else rowsByBindingKey.set(key, [row]);
-
-    if (row.resourceId !== null && row.resourceAvailability !== null && row.resourceType !== null && row.resourceEnabled !== null) {
-      resourceByKey.set(`${row.endpoint.id}:${row.resourceId}`, {
-        availability: row.resourceAvailability,
-        type: row.resourceType,
-        enabled: row.resourceEnabled,
-      });
-    }
-    if (
-      row.principalRowId !== null &&
-      row.principalProvider !== null &&
-      row.principalProviderAccountId !== null &&
-      row.principalExternalId !== null
-    ) {
-      principalById.set(row.principalRowId, {
-        id: row.principalRowId,
-        provider: row.principalProvider,
-        providerAccountId: row.principalProviderAccountId,
-        externalId: row.principalExternalId,
-      });
-    }
-    if (row.principalId !== null && row.identityLinkStatus !== null) {
-      identityLinkByKey.set(`${row.endpoint.id}:${row.principalId}`, {
-        status: row.identityLinkStatus,
-        userId: row.identityLinkUserId,
-      });
-    }
-    if (
-      row.membershipPrincipalId !== null &&
-      row.membershipStatus !== null &&
-      isActiveChatMembership({ status: row.membershipStatus, role: row.membershipRole })
-    ) {
-      activeMemberUserIds.add(row.membershipPrincipalId);
+    for (let i = 0; i < asyncIndices.length; i += 1) {
+      const answer = resolved[i];
+      if (answer) {
+        requests[asyncIndices[i]!] = parseDirectBoundRunRequest(answer.authorizationContext);
+      }
     }
   }
 
-  const outcomes: Array<AuthorizedConversation | null> = new Array(runs.length).fill(null);
-  const candidates: BatchedStructuralCandidate[] = [];
-  for (let index = 0; index < requests.length; index += 1) {
+  const tupleCommentIds: string[] = [];
+  const tupleIssueIds: string[] = [];
+  const tupleProviders: string[] = [];
+  const tupleAgentIds: string[] = [];
+  const seenTuples = new Set<string>();
+  for (let i = 0; i < runCount; i += 1) {
+    const request = requests[i];
+    if (!request) continue;
+    const { issueId, agentId } = runs[i]!.binding;
+    const { provider, commentIds } = request;
+    for (let j = 0; j < commentIds.length; j += 1) {
+      const commentId = commentIds[j]!;
+      const tupleKey = `${commentId}:${issueId}:${provider}:${agentId}`;
+      if (seenTuples.has(tupleKey)) continue;
+      seenTuples.add(tupleKey);
+      tupleCommentIds.push(commentId);
+      tupleIssueIds.push(issueId);
+      tupleProviders.push(provider);
+      tupleAgentIds.push(agentId);
+    }
+  }
+  if (tupleCommentIds.length === 0) return new Array<AuthorizedConversation | null>(runCount).fill(null);
+
+  const rows = await batchedBoundRunAuthTemplate(db).execute({
+    companyId,
+    commentIds: tupleCommentIds,
+    issueIds: tupleIssueIds,
+    providers: tupleProviders,
+    agentIds: tupleAgentIds,
+  });
+
+  const outcomes = new Array<AuthorizedConversation | null>(runCount).fill(null);
+  if (rows.length === 0) return outcomes;
+
+  const rowsByCommentId = new Map<string, BatchedBoundRunAuthRow | BatchedBoundRunAuthRow[]>();
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i]!;
+    const commentId = row.commentId;
+    if (commentId === null) continue;
+    const existing = rowsByCommentId.get(commentId);
+    if (existing === undefined) {
+      rowsByCommentId.set(commentId, row);
+    } else if (Array.isArray(existing)) {
+      existing.push(row);
+    } else {
+      rowsByCommentId.set(commentId, [existing, row]);
+    }
+  }
+
+  let spekoChecks: Map<string, { endpoint: AuthorizationEndpoint; externalId: string }> | null = null;
+  let spekoCandidates: Array<{
+    index: number;
+    conversationId: string;
+    endpointId: string;
+    checkKeys: string[];
+  }> | null = null;
+
+  for (let index = 0; index < runCount; index += 1) {
     const request = requests[index];
     if (!request) continue;
-    const { binding } = runs[index]!;
-    const comments = new Set(request.commentIds);
-    const bucket = rowsByBindingKey.get(`${binding.issueId}:${binding.agentId}:${request.provider}`);
-    if (!bucket) continue;
-    const links = bucket.filter((row) => row.commentId !== null && comments.has(row.commentId));
-    const structure = validateBoundRunLinkStructure(links, request.commentIds);
-    if (!structure) continue;
-    candidates.push({ index, links, commentIds: request.commentIds, ...structure });
-  }
-  if (candidates.length === 0) return outcomes;
+    const { issueId, agentId } = runs[index]!.binding;
+    const { provider, commentIds } = request;
 
-  const spekoChecks = new Map<string, { endpoint: AuthorizationEndpoint; externalId: string }>();
-  for (const candidate of candidates) {
-    if (candidate.endpoint.provider !== "speko") continue;
-    const resource = !candidate.conversation.isDirectMessage && candidate.conversation.resourceId
-      ? (resourceByKey.get(`${candidate.endpoint.id}:${candidate.conversation.resourceId}`) ?? null)
-      : null;
-    if (!destinationAllowed(candidate.endpoint, candidate.conversation, resource)) continue;
-    let allPrincipalsValid = true;
-    const candidateSpekoChecks: Array<{ key: string; endpoint: AuthorizationEndpoint; externalId: string }> = [];
-    for (const principalId of candidate.principalIds) {
-      const principal = principalById.get(principalId);
-      if (!principalMatchesEndpoint(principal, candidate.endpoint)) {
-        allPrincipalsValid = false;
+    if (commentIds.length === 1) {
+      const entry = rowsByCommentId.get(commentIds[0]!);
+      if (entry === undefined) continue;
+      if (!Array.isArray(entry)) {
+        if (
+          entry.issueId !== issueId ||
+          entry.assignedAgentId !== agentId ||
+          entry.endpointProvider !== provider ||
+          !entry.hasPrincipal ||
+          !entry.destinationAllowed
+        ) {
+          continue;
+        }
+        if (entry.endpointStatus !== "active" && !batchedRowsSetupTestAllowed(companyId, [entry])) {
+          continue;
+        }
+        if (entry.endpointProvider === "speko") {
+          const externalId = entry.spekoContext?.externalId ?? null;
+          if (!entry.principalAllowed || externalId === null) continue;
+          const checkKey = `${entry.endpointId}:${externalId}`;
+          if (spekoChecks === null) spekoChecks = new Map();
+          if (!spekoChecks.has(checkKey)) {
+            spekoChecks.set(checkKey, {
+              endpoint: toBatchedAuthorizationEndpoint(companyId, entry),
+              externalId,
+            });
+          }
+          if (spekoCandidates === null) spekoCandidates = [];
+          spekoCandidates.push({
+            index,
+            conversationId: entry.conversationId,
+            endpointId: entry.endpointId,
+            checkKeys: [checkKey],
+          });
+        } else if (entry.principalAllowed) {
+          outcomes[index] = {
+            conversationId: entry.conversationId,
+            endpointId: entry.endpointId,
+          };
+        }
+        continue;
+      }
+    }
+
+    let first: BatchedBoundRunAuthRow | null = null;
+    let valid = true;
+    const matchedRows: BatchedBoundRunAuthRow[] = [];
+    for (let j = 0; j < commentIds.length; j += 1) {
+      const entry = rowsByCommentId.get(commentIds[j]!);
+      if (entry === undefined) {
+        valid = false;
         break;
       }
-      candidateSpekoChecks.push({
-        key: `${candidate.endpoint.id}:${principal!.externalId}`,
-        endpoint: candidate.endpoint,
-        externalId: principal!.externalId,
-      });
+      let matchedForComment = false;
+      if (Array.isArray(entry)) {
+        for (let k = 0; k < entry.length; k += 1) {
+          const row = entry[k]!;
+          if (
+            row.issueId !== issueId ||
+            row.assignedAgentId !== agentId ||
+            row.endpointProvider !== provider
+          ) {
+            continue;
+          }
+          matchedForComment = true;
+          if (!row.hasPrincipal) {
+            valid = false;
+            break;
+          }
+          if (first === null) {
+            first = row;
+          } else if (
+            row.conversationId !== first.conversationId ||
+            row.endpointId !== first.endpointId
+          ) {
+            valid = false;
+            break;
+          }
+          matchedRows.push(row);
+        }
+      } else if (
+        entry.issueId === issueId &&
+        entry.assignedAgentId === agentId &&
+        entry.endpointProvider === provider
+      ) {
+        matchedForComment = true;
+        if (!entry.hasPrincipal) {
+          valid = false;
+        } else if (first === null) {
+          first = entry;
+          matchedRows.push(entry);
+        } else if (
+          entry.conversationId !== first.conversationId ||
+          entry.endpointId !== first.endpointId
+        ) {
+          valid = false;
+        } else {
+          matchedRows.push(entry);
+        }
+      }
+      if (!valid || !matchedForComment) {
+        valid = false;
+        break;
+      }
     }
-    if (!allPrincipalsValid) continue;
-    for (const check of candidateSpekoChecks) {
-      if (!spekoChecks.has(check.key)) {
-        spekoChecks.set(check.key, { endpoint: check.endpoint, externalId: check.externalId });
+    if (!valid || first === null || !first.destinationAllowed) continue;
+    if (first.endpointStatus !== "active" && !batchedRowsSetupTestAllowed(companyId, matchedRows)) {
+      continue;
+    }
+    if (first.endpointProvider === "speko") {
+      const checkKeys: string[] = [];
+      let allMatch = true;
+      for (let r = 0; r < matchedRows.length; r += 1) {
+        const row = matchedRows[r]!;
+        const externalId = row.spekoContext?.externalId ?? null;
+        if (!row.principalAllowed || externalId === null) {
+          allMatch = false;
+          break;
+        }
+        checkKeys.push(`${row.endpointId}:${externalId}`);
+      }
+      if (!allMatch) continue;
+      if (spekoChecks === null) spekoChecks = new Map();
+      const endpoint = toBatchedAuthorizationEndpoint(companyId, first);
+      for (let r = 0; r < matchedRows.length; r += 1) {
+        const key = checkKeys[r]!;
+        if (!spekoChecks.has(key)) {
+          spekoChecks.set(key, {
+            endpoint,
+            externalId: matchedRows[r]!.spekoContext!.externalId!,
+          });
+        }
+      }
+      if (spekoCandidates === null) spekoCandidates = [];
+      spekoCandidates.push({
+        index,
+        conversationId: first.conversationId,
+        endpointId: first.endpointId,
+        checkKeys,
+      });
+    } else {
+      let allPrincipalsAllowed = true;
+      for (let r = 0; r < matchedRows.length; r += 1) {
+        if (!matchedRows[r]!.principalAllowed) {
+          allPrincipalsAllowed = false;
+          break;
+        }
+      }
+      if (allPrincipalsAllowed) {
+        outcomes[index] = {
+          conversationId: first.conversationId,
+          endpointId: first.endpointId,
+        };
       }
     }
   }
 
-  const spekoAuthorizedByKey = new Map<string, boolean>();
-  if (spekoChecks.size > 0) {
+  if (spekoCandidates !== null && spekoChecks !== null) {
+    const spekoAuthorizedByKey = new Map<string, boolean>();
     await Promise.all(
       [...spekoChecks.entries()].map(async ([key, { endpoint, externalId }]) => {
         spekoAuthorizedByKey.set(
@@ -1102,34 +1356,24 @@ export async function authorizeChatConversationsForBoundRuns(
         );
       }),
     );
+    for (let i = 0; i < spekoCandidates.length; i += 1) {
+      const candidate = spekoCandidates[i]!;
+      let allowed = true;
+      for (let k = 0; k < candidate.checkKeys.length; k += 1) {
+        if (spekoAuthorizedByKey.get(candidate.checkKeys[k]!) !== true) {
+          allowed = false;
+          break;
+        }
+      }
+      if (allowed) {
+        outcomes[candidate.index] = {
+          conversationId: candidate.conversationId,
+          endpointId: candidate.endpointId,
+        };
+      }
+    }
   }
 
-  const batchedPolicyReads: BoundRunPolicyReads = {
-    resource: async (endpoint, resourceId) =>
-      resourceByKey.get(`${endpoint.id}:${resourceId}`) ?? null,
-    principal: (endpoint, principalId) =>
-      evaluatePrincipalAuthorization(endpoint, principalId, {
-        findPrincipal: async (ep, id) => {
-          const principal = principalById.get(id);
-          return principalMatchesEndpoint(principal, ep) ? principal! : null;
-        },
-        authorizeSpeko: async (ep, externalId) =>
-          spekoAuthorizedByKey.get(`${ep.id}:${externalId}`) ?? false,
-        findIdentityLink: async (ep, id) =>
-          identityLinkByKey.get(`${ep.id}:${id}`) ?? null,
-        isActiveMember: async (userId) => activeMemberUserIds.has(userId),
-      }),
-  };
-
-  await Promise.all(
-    candidates.map(async (candidate) => {
-      outcomes[candidate.index] = await authorizeBoundRunLinks(
-        candidate.links,
-        candidate.commentIds,
-        batchedPolicyReads,
-      ).catch(deniedAsNull);
-    }),
-  );
   return outcomes;
 }
 
@@ -1605,7 +1849,7 @@ async function loadSource(
   if (
     !row ||
     row.byteSize < (allowEmpty ? 0 : 1) ||
-    row.byteSize > MAX_ATTACHMENT_BYTES ||
+    row.byteSize > MAX_BUFFERED_ATTACHMENT_BYTES ||
     !isAllowedContentType(normalizeContentType(row.contentType)) ||
     !/^[a-f0-9]{64}$/iu.test(row.sha256)
   ) {
@@ -1636,6 +1880,112 @@ async function loadSource(
   return source;
 }
 
+export async function authorizePaperclipChatAttachmentReadInTransaction(
+  tx: Db,
+  binding: ChatReuseBinding,
+  input: { sourceCommentId: string; attachmentId: string },
+): Promise<ChatAttachmentReuseSource> {
+  const [current] = await tx
+    .select({ actorStatus: agents.status })
+    .from(heartbeatRuns)
+    .innerJoin(
+      issues,
+      and(
+        eq(issues.id, binding.issueId),
+        eq(issues.companyId, heartbeatRuns.companyId),
+      ),
+    )
+    .innerJoin(
+      agents,
+      and(
+        eq(agents.id, binding.agentId),
+        eq(agents.companyId, heartbeatRuns.companyId),
+      ),
+    )
+    .where(
+      and(
+        eq(heartbeatRuns.id, binding.runId),
+        eq(heartbeatRuns.companyId, binding.companyId),
+        eq(heartbeatRuns.agentId, binding.agentId),
+        eq(heartbeatRuns.nativeIssueId, binding.issueId),
+        eq(heartbeatRuns.runtimeMode, "native"),
+        eq(heartbeatRuns.status, "running"),
+        eq(issues.assigneeAgentId, binding.agentId),
+        eq(issues.conversationAgentId, binding.agentId),
+        eq(issues.executionRunId, binding.runId),
+      ),
+    )
+    .for("share", { noWait: true })
+    .limit(1);
+  if (
+    !current ||
+    ["paused", "terminated", "pending_approval", "error"].includes(
+      current.actorStatus,
+    )
+  ) {
+    throw new Error("paperclip_runner_chat_attachment_read_not_authorized");
+  }
+  const [row] = await tx
+    .select({
+      attachmentId: issueAttachments.id,
+      parentCommentId: issueComments.id,
+      filename: assets.originalFilename,
+      contentType: assets.contentType,
+      byteSize: assets.byteSize,
+      sha256: assets.sha256,
+      objectKey: assets.objectKey,
+      createdAt: issueAttachments.createdAt,
+    })
+    .from(issueAttachments)
+    .innerJoin(
+      assets,
+      and(
+        eq(assets.id, issueAttachments.assetId),
+        eq(assets.companyId, binding.companyId),
+      ),
+    )
+    .innerJoin(
+      issueComments,
+      and(
+        eq(issueComments.id, issueAttachments.issueCommentId),
+        eq(issueComments.companyId, binding.companyId),
+        eq(issueComments.issueId, binding.issueId),
+        isNull(issueComments.deletedAt),
+      ),
+    )
+    .where(
+      and(
+        eq(issueAttachments.id, input.attachmentId),
+        eq(issueAttachments.companyId, binding.companyId),
+        eq(issueAttachments.issueId, binding.issueId),
+        eq(issueAttachments.issueCommentId, input.sourceCommentId),
+      ),
+    )
+    .for("share", { noWait: true })
+    .limit(1);
+  if (
+    !row ||
+    row.byteSize < 0 ||
+    row.byteSize > MAX_BUFFERED_ATTACHMENT_BYTES ||
+    !isAllowedContentType(normalizeContentType(row.contentType)) ||
+    !/^[a-f0-9]{64}$/iu.test(row.sha256)
+  ) {
+    throw new Error("paperclip_runner_chat_attachment_source_denied");
+  }
+  return {
+    sourceCommentId: row.parentCommentId,
+    attachmentId: row.attachmentId,
+    filename: row.filename?.trim()
+      ? row.filename
+      : `attachment-${row.attachmentId}.${HISTORICAL_ATTACHMENT_FILE_EXTENSIONS.get(normalizeContentType(row.contentType)) ?? "bin"}`,
+    contentType: normalizeContentType(row.contentType),
+    byteSize: row.byteSize,
+    sha256: row.sha256,
+    objectKey: row.objectKey,
+    createdAt: row.createdAt,
+  };
+}
+
 export async function listAuthorizedChatAttachments(input: {
   db: Db;
   binding: ChatReuseBinding;
@@ -1645,7 +1995,11 @@ export async function listAuthorizedChatAttachments(input: {
 }): Promise<ListedChatAttachmentPage> {
   return input.db.transaction(async (tx) => {
     const [current] = await tx
-      .select({ run: heartbeatRuns, actorStatus: agents.status })
+      .select({
+        run: heartbeatRuns,
+        actorStatus: agents.status,
+        conversationAgentId: issues.conversationAgentId,
+      })
       .from(heartbeatRuns)
       .innerJoin(
         issues,
@@ -1682,6 +2036,121 @@ export async function listAuthorizedChatAttachments(input: {
       )
     ) {
       throw new Error("paperclip_runner_tool_binding_not_authorized");
+    }
+    if (
+      current.conversationAgentId === input.binding.agentId &&
+      (await resolveExternalChatResponseWaitAuthorizationInTransaction(
+        tx as unknown as Db,
+        input.binding,
+        "blocking",
+      )) === "not_applicable"
+    ) {
+      const sourceFilter = input.sourceCommentId ?? null;
+      const cursor = decodeListCursor(
+        input.cursor,
+        input.binding.issueId,
+        sourceFilter,
+      );
+      const rawCandidates = await tx.execute(sql<{
+        attachment_id: string;
+        source_comment_id: string;
+        filename: string | null;
+        content_type: string;
+        byte_size: number;
+        sha256: string;
+        created_at: Date | string;
+      }>`
+        select
+          attachment.id as attachment_id,
+          parent_comment.id as source_comment_id,
+          asset.original_filename as filename,
+          asset.content_type as content_type,
+          asset.byte_size as byte_size,
+          asset.sha256 as sha256,
+          attachment.created_at
+        from issue_attachments attachment
+        join assets asset
+          on asset.id = attachment.asset_id
+          and asset.company_id = ${input.binding.companyId}::uuid
+        join issue_comments parent_comment
+          on parent_comment.id = attachment.issue_comment_id
+          and parent_comment.company_id = ${input.binding.companyId}::uuid
+          and parent_comment.issue_id = ${input.binding.issueId}::uuid
+          and parent_comment.deleted_at is null
+        where attachment.company_id = ${input.binding.companyId}::uuid
+          and attachment.issue_id = ${input.binding.issueId}::uuid
+          and (${sourceFilter}::uuid is null or parent_comment.id = ${sourceFilter}::uuid)
+          and (
+            ${cursor?.createdAt ?? null}::timestamptz is null
+            or (attachment.created_at, attachment.id, parent_comment.id) <
+              (${cursor?.createdAt ?? null}::timestamptz, ${cursor?.attachmentId ?? null}::uuid, ${cursor?.sourceCommentIdTieBreak ?? null}::uuid)
+          )
+        order by attachment.created_at desc, attachment.id desc, parent_comment.id desc
+        limit ${input.limit + 1}
+      `);
+      const rows = (
+        Array.from(rawCandidates) as Array<{
+          attachment_id: string;
+          source_comment_id: string;
+          filename: string | null;
+          content_type: string;
+          byte_size: number;
+          sha256: string;
+          created_at: Date | string;
+        }>
+      ).map((row) => ({
+        sourceCommentId: row.source_comment_id,
+        attachmentId: row.attachment_id,
+        filename: row.filename,
+        contentType: normalizeContentType(row.content_type),
+        byteSize: Number(row.byte_size),
+        sha256: row.sha256,
+        createdAt:
+          row.created_at instanceof Date
+            ? row.created_at
+            : new Date(row.created_at),
+      }));
+      const scanned = rows.slice(0, input.limit);
+      const listed: ListedChatAttachment[] = [];
+      for (const row of scanned) {
+        if (
+          row.byteSize < 0 ||
+          row.byteSize > MAX_BUFFERED_ATTACHMENT_BYTES ||
+          !isAllowedContentType(row.contentType) ||
+          !/^[a-f0-9]{64}$/iu.test(row.sha256)
+        ) {
+          continue;
+        }
+        listed.push({
+          sourceCommentId: row.sourceCommentId,
+          attachmentId: row.attachmentId,
+          filename: row.filename?.trim()
+            ? row.filename
+            : `attachment-${row.attachmentId}.${HISTORICAL_ATTACHMENT_FILE_EXTENSIONS.get(row.contentType) ?? "bin"}`,
+          contentType: row.contentType,
+          byteSize: row.byteSize,
+          sha256: row.sha256,
+          createdAt: row.createdAt.toISOString(),
+          contentAccess: "metadata_only",
+        });
+      }
+      const lastScanned = scanned.at(-1) ?? null;
+      const hasMore = rows.length > input.limit;
+      return {
+        attachments: listed,
+        nextCursor:
+          hasMore && lastScanned
+            ? encodeListCursor({
+                schema: "paperclip.chat-attachment-list-cursor.v1",
+                conversationId: input.binding.issueId,
+                sourceCommentId: sourceFilter,
+                createdAt: lastScanned.createdAt.toISOString(),
+                attachmentId: lastScanned.attachmentId,
+                sourceCommentIdTieBreak: lastScanned.sourceCommentId,
+              })
+            : null,
+        complete: !hasMore,
+      };
     }
     const conversation = await authorizeChatConversationForBoundRun(
       tx as unknown as Db,
@@ -1927,7 +2396,7 @@ async function readSourceBytes(
     for await (const chunk of object.stream) {
       const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       total += buffer.length;
-      if (total > source.byteSize || total > MAX_ATTACHMENT_BYTES) {
+      if (total > source.byteSize || total > MAX_BUFFERED_ATTACHMENT_BYTES) {
         object.stream.destroy();
         throw new Error(
           "paperclip_runner_chat_attachment_source_size_mismatch",
@@ -2014,6 +2483,75 @@ async function putStorageObjectWithin(
   }
 }
 
+export interface StagedReusedChatAttachmentUpload {
+  readonly stored: Awaited<ReturnType<StorageService["putFile"]>>;
+  readonly byteSize: number;
+  readonly sourceSha256: string;
+  readonly sourceContentType: string;
+  readonly sourceFilename: string;
+  readonly cleanup: () => Promise<void>;
+}
+
+export async function stageReusedChatAttachment(input: {
+  binding: Pick<ChatReuseBinding, "companyId" | "issueId">;
+  source: ChatAttachmentReuseSource;
+  storage?: StorageService;
+  storageTimeoutMs?: number;
+}): Promise<StagedReusedChatAttachmentUpload> {
+  const storage = input.storage ?? getStorageService();
+  const storageTimeoutMs =
+    typeof input.storageTimeoutMs === "number" &&
+    Number.isFinite(input.storageTimeoutMs) &&
+    input.storageTimeoutMs > 0
+      ? input.storageTimeoutMs
+      : DEFAULT_STORAGE_TIMEOUT_MS;
+  const body = await readSourceBytes(
+    storage,
+    input.binding.companyId,
+    input.source,
+    storageTimeoutMs,
+  );
+  const stored = await putStorageObjectWithin(
+    storage,
+    {
+      companyId: input.binding.companyId,
+      namespace: `issues/${input.binding.issueId}`,
+      originalFilename: input.source.filename,
+      contentType: input.source.contentType,
+      body,
+    },
+    storageTimeoutMs,
+  );
+  if (
+    stored.byteSize !== body.length ||
+    stored.sha256.toLowerCase() !== input.source.sha256.toLowerCase() ||
+    stored.contentType !== input.source.contentType
+  ) {
+    await deleteStorageObjectWithin(
+      storage,
+      input.binding.companyId,
+      stored.objectKey,
+      storageTimeoutMs,
+    );
+    throw new Error("paperclip_runner_chat_attachment_storage_mismatch");
+  }
+  return {
+    stored,
+    byteSize: body.length,
+    sourceSha256: input.source.sha256,
+    sourceContentType: input.source.contentType,
+    sourceFilename: input.source.filename,
+    cleanup: async () => {
+      await deleteStorageObjectWithin(
+        storage,
+        input.binding.companyId,
+        stored.objectKey,
+        storageTimeoutMs,
+      );
+    },
+  };
+}
+
 export async function prepareReusedChatAttachment(input: {
   db: Db;
   binding: ChatReuseBinding;
@@ -2021,6 +2559,7 @@ export async function prepareReusedChatAttachment(input: {
   title: string;
   storage?: StorageService;
   storageTimeoutMs?: number;
+  stagedUpload?: StagedReusedChatAttachmentUpload;
 }): Promise<PreparedReusedChatAttachment> {
   const [issue] = await input.db
     .select({ statusVersion: issues.statusVersion })
@@ -2047,33 +2586,53 @@ export async function prepareReusedChatAttachment(input: {
     .limit(1);
   if (!issue)
     throw new Error("paperclip_runner_chat_attachment_binding_denied");
-  const storage = input.storage ?? getStorageService();
-  const storageTimeoutMs =
-    typeof input.storageTimeoutMs === "number" &&
-    Number.isFinite(input.storageTimeoutMs) &&
-    input.storageTimeoutMs > 0
-      ? input.storageTimeoutMs
-      : DEFAULT_STORAGE_TIMEOUT_MS;
-  const body = await readSourceBytes(
-    storage,
-    input.binding.companyId,
-    input.source,
-    storageTimeoutMs,
-  );
-  const stored = await putStorageObjectWithin(
-    storage,
-    {
-      companyId: input.binding.companyId,
-      namespace: `issues/${input.binding.issueId}`,
-      originalFilename: input.source.filename,
-      contentType: input.source.contentType,
-      body,
-    },
-    storageTimeoutMs,
-  );
+  const callerOwnsStagedUpload = Boolean(input.stagedUpload);
+  let storage: StorageService | null = null;
+  let storageTimeoutMs = DEFAULT_STORAGE_TIMEOUT_MS;
+  let stored: Awaited<ReturnType<StorageService["putFile"]>>;
+  let byteSize: number;
+  if (input.stagedUpload) {
+    if (
+      input.stagedUpload.byteSize !== input.source.byteSize ||
+      input.stagedUpload.sourceSha256.toLowerCase() !==
+        input.source.sha256.toLowerCase() ||
+      input.stagedUpload.sourceContentType !== input.source.contentType ||
+      input.stagedUpload.sourceFilename !== input.source.filename
+    ) {
+      throw new Error("paperclip_runner_chat_attachment_storage_mismatch");
+    }
+    stored = input.stagedUpload.stored;
+    byteSize = input.stagedUpload.byteSize;
+  } else {
+    storage = input.storage ?? getStorageService();
+    storageTimeoutMs =
+      typeof input.storageTimeoutMs === "number" &&
+      Number.isFinite(input.storageTimeoutMs) &&
+      input.storageTimeoutMs > 0
+        ? input.storageTimeoutMs
+        : DEFAULT_STORAGE_TIMEOUT_MS;
+    const body = await readSourceBytes(
+      storage,
+      input.binding.companyId,
+      input.source,
+      storageTimeoutMs,
+    );
+    stored = await putStorageObjectWithin(
+      storage,
+      {
+        companyId: input.binding.companyId,
+        namespace: `issues/${input.binding.issueId}`,
+        originalFilename: input.source.filename,
+        contentType: input.source.contentType,
+        body,
+      },
+      storageTimeoutMs,
+    );
+    byteSize = body.length;
+  }
   try {
     if (
-      stored.byteSize !== body.length ||
+      stored.byteSize !== byteSize ||
       stored.sha256.toLowerCase() !== input.source.sha256.toLowerCase() ||
       stored.contentType !== input.source.contentType
     ) {
@@ -2167,26 +2726,30 @@ export async function prepareReusedChatAttachment(input: {
           workProductId: attachment.artifactWorkProductId,
           commentId: comment.id,
           filename: input.source.filename,
-          byteSize: body.length,
+          byteSize,
           sha256: attachment.sha256,
         },
       },
-      rollbackDefinitePreCommitFailure: async () => {
-        await deleteStorageObjectWithin(
-          storage,
-          input.binding.companyId,
-          stored.objectKey,
-          storageTimeoutMs,
-        );
-      },
+      rollbackDefinitePreCommitFailure: callerOwnsStagedUpload
+        ? null
+        : async () => {
+            await deleteStorageObjectWithin(
+              storage!,
+              input.binding.companyId,
+              stored.objectKey,
+              storageTimeoutMs,
+            );
+          },
     };
   } catch (error) {
-    await deleteStorageObjectWithin(
-      storage,
-      input.binding.companyId,
-      stored.objectKey,
-      storageTimeoutMs,
-    );
+    if (!callerOwnsStagedUpload && storage) {
+      await deleteStorageObjectWithin(
+        storage,
+        input.binding.companyId,
+        stored.objectKey,
+        storageTimeoutMs,
+      );
+    }
     throw error;
   }
 }

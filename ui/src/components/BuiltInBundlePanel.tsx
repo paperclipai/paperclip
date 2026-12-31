@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import type { ReactNode } from "react";
 
 import { Link } from "@/lib/router";
@@ -194,7 +195,7 @@ function BundleRow({ label, secondary, chips, detail, detailTone = "muted", acti
           <p
             className={cn(
               "text-(length:--text-micro) leading-snug",
-              detailTone === "error" ? "text-red-600 dark:text-red-400" : "text-muted-foreground",
+              detailTone === "error" ? uiStyle("text-red-600 dark:text-red-400", "text-destructive") : "text-muted-foreground",
             )}
           >
             {detail}
@@ -262,7 +263,7 @@ export function BuiltInBundlePanel({
   let adapterDetail: string | undefined;
   if (status === "pending_approval") {
     adapterChip = "pending_approval";
-    adapterDetail = "Waiting on board hire approval before this coach can run.";
+    adapterDetail = "Waiting on hire approval before this coach can run.";
   } else if (!adapterReady) {
     adapterChip = "needs_setup";
     adapterDetail = "Pick an adapter this coach can run on.";

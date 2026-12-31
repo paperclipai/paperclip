@@ -1,0 +1,97 @@
+{
+  "schemaVersion": 1,
+  "slug": "honeycomb",
+  "name": "Honeycomb",
+  "description": "Query distributed traces, datasets, SLOs, triggers, boards, and observability telemetry via Honeycomb's official hosted MCP server.",
+  "categories": [
+    "developer",
+    "analytics"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/honeycomb.png"
+  },
+  "urlPatterns": [
+    "https://mcp.honeycomb.io/*",
+    "https://ui.honeycomb.io/*"
+  ],
+  "docsUrl": "https://docs.honeycomb.io/troubleshoot/product-lifecycle/mcp/",
+  "redirectConstraints": "https-or-loopback-http",
+  "methods": [
+    {
+      "key": "mcp-oauth",
+      "label": "Sign in with Honeycomb",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "oauthClientRegistration": "dcr",
+      "whenToUse": "Connect Honeycomb with browser sign-in (OAuth DCR) for trace, query, SLO, trigger, and board observability.",
+      "defaults": {
+        "serverUrl": "https://mcp.honeycomb.io/mcp",
+        "discoveryUrl": "https://mcp.honeycomb.io/.well-known/oauth-protected-resource/mcp",
+        "scopesHint": [
+          "mcp:read",
+          "mcp:write"
+        ]
+      },
+      "guidanceMd": "Sign in to your Honeycomb account in the browser and authorize the environments and datasets your Paperclip agents should inspect.",
+      "riskTier": "S2",
+      "consoleLinks": {
+        "docs": "https://docs.honeycomb.io/troubleshoot/product-lifecycle/mcp/"
+      }
+    }
+  ],
+  "agentInstructions": {
+    "id": "honeycomb-default-v1",
+    "version": 1,
+    "text": "Use Honeycomb for observability, distributed tracing, dataset queries, SLOs, triggers, and boards:\n- Start by discovering available environments, datasets, and columns before running queries or BubbleUp analyses so column names and filters are exact.\n- Keep queries time-bounded and focused (narrow time windows and specific service/trace filters) to get fast, high-signal results.\n- Before creating or modifying boards, triggers, or other workspace resources, read existing state first and confirm you are targeting the intended environment; do not blindly retry non-idempotent writes without checking whether the resource was already created."
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-12",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "find_columns",
+      "find_queries",
+      "get_aiconversation",
+      "get_dataset",
+      "get_dataset_columns",
+      "get_environment",
+      "get_finding",
+      "get_query_results",
+      "get_signals",
+      "get_slos",
+      "get_span_details",
+      "get_trace",
+      "get_triggers",
+      "get_workspace_context",
+      "goal_agent_poll_response",
+      "list_aiconversations",
+      "list_boards",
+      "list_findings",
+      "list_memories",
+      "list_recipients",
+      "list_spans",
+      "migration_guide",
+      "read_memory",
+      "refinery_docs",
+      "run_bubbleup",
+      "run_query",
+      "semconv"
+    ],
+    "write": [
+      "feedback",
+      "goal_agent_invoke",
+      "investigation",
+      "record_onboarding_state"
+    ],
+    "destructive": [
+      "canvas"
+    ]
+  }
+}

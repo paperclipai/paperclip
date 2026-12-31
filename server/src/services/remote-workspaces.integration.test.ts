@@ -29,6 +29,7 @@ import type { createGitRemoteAuthProvider } from "./git-credentials.js";
 import { invalidateNativeReplacementDiscovery, reconcileSafeNativeReplacements } from "./native-runtime/native-safe-replacement.js";
 import { remoteTerminationReceipt } from "./remote-execution-termination.js";
 import { RemoteWorkspaceRestoreError } from "./remote-workspace-transport.js";
+import { configureWorkspaceSnapshotArchiveCacheForTests } from "./remote-workspace-snapshot-storage.js";
 import { readRemoteRunnerState } from "./native-runtime/native-session-executor.js";
 import { notFound } from "../errors.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
@@ -349,6 +350,25 @@ suite("remote workspace lifecycle with real Postgres and independent filesystem 
     const [unchanged] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, retired.id));
     expect(unchanged).toMatchObject({ status, metadata: retired.metadata });
   });
+
+  it.each([["without a repository", null], ["with a repository", "https://github.com/example/site"]] as const)(
+    "keeps remote storage for a project saved with only a folder name %s", async (_name, repoUrl) => {
+      const [project] = await db.insert(projects).values({ companyId: ids.company, name: "Acorn Field Notes" }).returning();
+      const [source] = await db.insert(projectWorkspaces).values({ companyId: ids.company, projectId: project.id,
+        name: "Site", cwd: "acorn-field-notes", repoUrl }).returning();
+      await db.update(issues).set({ projectId: project.id, projectWorkspaceId: source.id }).where(eq(issues.id, ids.issue));
+      const input = { companyId: ids.company, issueId: ids.issue, agentId: ids.agent, runId: ids.run,
+        responsibleUserId: null, projectId: project.id, projectWorkspaceId: source.id, automaticEnrollment: true };
+      expect(await resolveRemoteWorkspaceSource(db, input)).toMatchObject({ authority: "remote", projectId: project.id,
+        source: repoUrl ? { kind: "git", repoUrl } : { kind: "empty" },
+        unusedSavedFolder: { savedOn: "project", folder: "acorn-field-notes" } });
+      const [other] = await db.insert(projectWorkspaces).values({ companyId: ids.company, projectId: project.id,
+        name: "Shared code", repoUrl: "https://github.com/example/shared" }).returning();
+      expect(await resolveRemoteWorkspaceSource(db, input)).toMatchObject({ authority: "remote",
+        source: { kind: repoUrl ? "git" : "empty", repositories: [{ id: other.id, repoUrl: "https://github.com/example/shared" }] } });
+      await db.update(projectWorkspaces).set({ cwd: root }).where(eq(projectWorkspaces.id, source.id));
+      expect(await resolveRemoteWorkspaceSource(db, input)).toEqual({ authority: "host" });
+    });
 
   it.each(["initial", "follow-up"] as const)("edits and cold-restores both an anchor and a referenced project's task copy (%s attachment)", async attachment => {
     vi.stubEnv("PAPERCLIP_MULTI_PROJECT_WORKSPACE_SYNC", "true");
@@ -1082,14 +1102,17 @@ require('node:module').syncBuiltinESMExports();`);
       await db.update(executionWorkspaces).set({ metadata: { ...current.metadata, remoteWorkspace: { ...authority, location: null } } })
         .where(eq(executionWorkspaces.id, reserved.id));
       const files = workspaceFileResourceService(db, undefined, { remoteFiles: createRemoteWorkspaceFiles(db, { loadSavedWorkspace }) });
+      const remainingExtractionScratch = async () =>
+        (await fs.readdir(savedTemp)).filter(entry => !entry.startsWith("pc-workspace-snapshot-cache-"));
       expect(await files.readContent(ids.issue, { workspace: "execution", path: "locked/report.txt" }))
         .toMatchObject({ content: { data: "saved read-only result\n" }, resource: { source: { kind: "saved" } } });
-      expect(await fs.readdir(savedTemp)).toEqual([]);
+      expect(await remainingExtractionScratch()).toEqual([]);
       expect(await files.list(ids.issue, { workspace: "execution", mode: "all" })).toMatchObject({ state: "available" });
-      expect(await fs.readdir(savedTemp)).toEqual([]);
+      expect(await remainingExtractionScratch()).toEqual([]);
       await expect(files.readContent(ids.issue, { workspace: "execution", path: "missing.txt" })).rejects.toMatchObject({ status: 404 });
-      expect(await fs.readdir(savedTemp)).toEqual([]);
+      expect(await remainingExtractionScratch()).toEqual([]);
     } finally {
+      await configureWorkspaceSnapshotArchiveCacheForTests(storage, { clear: true });
       if (extraction) {
         await fs.chmod(path.join(extraction.root, "locked"), 0o700).catch(() => undefined);
         await fs.rm(path.dirname(extraction.root), { recursive: true, force: true });

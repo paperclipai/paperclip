@@ -2,11 +2,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mcpOauthClientMirrorState as state, mcpOauthClients as clients, mcpOauthClientChanges as changes, mcpOauthDeviceRequests as devices, type Db } from "@paperclipai/db";
 import { installDatabaseWorkSignals } from "@paperclipai/db/work-signals";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
-import { PaperclipCloudConnectorError } from "../paperclip-cloud-connector.js";
+import { PaperclipCloudConnectorError } from "../oauth-broker-types.js";
 import { mcpClientMirrorGeneration, type McpClientMirrorReceipt, type McpClientMirrorRequest } from "./client-mirror-contract.js";
 import { prepareMcpClientMutation } from "./client-mirror-mutations.js";
 import { startMcpClientMirrorSync } from "./client-mirror-sync.js";
 import { readIdleMcpClientMirror } from "./idle-client-mirror.js";
+
+const dot = vi.hoisted(() => ({ enabled: false, connectorInstanceId: undefined as string | undefined }));
+vi.mock("../instance-settings.js", () => ({
+  instanceSettingsService: () => ({ getExperimentalReadOnly: async () => ({ enableOpenAiDot: dot.enabled }) }),
+}));
 
 const managed = vi.hoisted(() => {
   const listeners = new Set<(identity: { stackId: string; canonicalOrigin: string }) => void>();
@@ -26,9 +31,12 @@ vi.mock("../cloud-runtime-identity.js", () => ({
     return () => { managed.listeners.delete(listener); };
   },
 }));
-vi.mock("../paperclip-cloud-connector.js", async importOriginal => {
-  const actual = await importOriginal<typeof import("../paperclip-cloud-connector.js")>();
-  return { ...actual, paperclipCloudConnectorConfigFromEnv: () => undefined, createPaperclipCloudConnector: vi.fn() };
+vi.mock("../mcp-broker-plugin.js", async importOriginal => {
+  const actual = await importOriginal<typeof import("../mcp-broker-plugin.js")>();
+  return {
+    ...actual,
+    resolveMcpBrokerInstanceId: async () => dot.connectorInstanceId ?? null,
+  };
 });
 
 type MirrorRow = {
@@ -39,6 +47,7 @@ type MirrorRow = {
   receipt: McpClientMirrorReceipt | null;
   deviceCutoverStackId: string | null;
   deviceCutoverAt: Date | null;
+  dotDeviceCutover?: { version: 1; profile: "hosted-dot-v1"; stackId: string; instanceId: string; origin: string };
 };
 
 const origin = "https://managed.example.test";
@@ -132,6 +141,7 @@ function createMirrorHarness(initialRow?: MirrorRow) {
                   }
                   if ("receipt" in values) row.receipt = (values.receipt ?? null) as McpClientMirrorReceipt | null;
                   if ("deviceCutoverStackId" in values) row.deviceCutoverStackId = (values.deviceCutoverStackId ?? null) as string | null;
+                  if ("dotDeviceCutover" in values) row.dotDeviceCutover = values.dotDeviceCutover as MirrorRow["dotDeviceCutover"];
                   if ("deviceCutoverAt" in values) row.deviceCutoverAt = values.deviceCutoverAt instanceof Date ? values.deviceCutoverAt : new Date();
                 }
                 return row ? [{ id: row.id, revision: row.revision }] : [];
@@ -176,6 +186,7 @@ function buildMirrorReceipt(request: McpClientMirrorRequest): McpClientMirrorRec
     enabled,
     ...(enabled && request.deviceStatus ? { deviceStatus: request.deviceStatus } : {}),
     ...(frontDoor ? { frontDoor } : {}),
+    ...(enabled && request.dotProfile ? { dotProfile: request.dotProfile } : {}),
     generation: mcpClientMirrorGeneration({ ...request, enabled, frontDoor }),
   };
 }
@@ -194,8 +205,90 @@ describe("MCP client mirror sync backoff and recovery", () => {
   });
   afterEach(() => {
     managed.value = null;
+    dot.enabled = false;
+    dot.connectorInstanceId = undefined;
     vi.useRealTimers();
     vi.unstubAllEnvs();
+  });
+
+  it("allows Dot sleep only after Cloud acknowledges the current hosted Dot cutover", async () => {
+    const receipt = {
+      version: 1 as const,
+      instanceId,
+      origin,
+      revision: 3,
+      enabled: true,
+      frontDoor: "tenant-personal-v1" as const,
+      deviceStatus: { keyId: "a".repeat(64), generation: "b".repeat(64), count: 0 },
+      dotProfile: "hosted-dot-v1" as const,
+      generation: "",
+    };
+    receipt.generation = mcpClientMirrorGeneration(receipt);
+    const row = {
+      id: "public",
+      revision: 3,
+      enabled: true,
+      remoteResponsibility: true,
+      deviceCutoverStackId: stackId,
+      deviceCutoverAt: new Date(1),
+      receipt,
+    };
+    const context = { budget: { beforeRead: async () => {}, check: () => {} }, enabled: true, origin, instanceId, managedStackId: stackId, dotEnabled: true };
+    const dotDeviceCutover = { version: 1 as const, profile: "hosted-dot-v1" as const, stackId, instanceId, origin };
+    const current = { ...row, dotDeviceCutover };
+    expect((await readIdleMcpClientMirror(createMirrorHarness(current).db, context)).blocked).toBe(false);
+    expect((await readIdleMcpClientMirror(createMirrorHarness(row).db, context)).blocked).toBe(true);
+    expect((await readIdleMcpClientMirror(createMirrorHarness({ ...current, revision: 4 }).db, context)).blocked).toBe(true);
+    const foreign = { ...row, dotDeviceCutover: { ...dotDeviceCutover, stackId: "foreign" } };
+    expect((await readIdleMcpClientMirror(createMirrorHarness(foreign).db, context)).blocked).toBe(true);
+    expect((await readIdleMcpClientMirror(createMirrorHarness(current).db, { ...context, unsupportedProfiles: true })).blocked).toBe(true);
+    const personalOnly = { ...receipt, dotProfile: undefined };
+    personalOnly.generation = mcpClientMirrorGeneration(personalOnly);
+    expect((await readIdleMcpClientMirror(createMirrorHarness({ ...current, receipt: personalOnly }).db, context)).blocked).toBe(true);
+  });
+
+  it("publishes and retires the Dot profile through the existing quiet client mirror worker", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    dot.enabled = true;
+    dot.connectorInstanceId = instanceId;
+    const harness = createMirrorHarness();
+    const sent: McpClientMirrorRequest[] = [];
+    const errors: unknown[] = [];
+    const coordinator = createDeliveryWorkCoordinator({ owner: harness.db, canRun: () => true, onError: error => errors.push(error) });
+    try {
+      const { worker } = startMcpClientMirrorSync(harness.db, coordinator, origin, {
+        instanceId,
+        publish: async request => {
+          sent.push(request);
+          return completeMirrorPublish(request);
+        },
+      });
+      await worker.ready;
+      const connected = harness.getRow();
+      expect(sent.map(request => [request.operation, request.dotProfile])).toEqual([
+        ["begin", "hosted-dot-v1"], ["complete", "hosted-dot-v1"],
+      ]);
+      expect(connected?.receipt?.dotProfile).toBe("hosted-dot-v1");
+      expect(connected?.dotDeviceCutover).toEqual({ version: 1, profile: "hosted-dot-v1", stackId, instanceId, origin });
+      expect(coordinator.nextWakeAt()).toBeNull();
+
+      dot.enabled = false;
+      worker.wake();
+      await vi.advanceTimersByTimeAsync(5_001);
+      const retired = harness.getRow();
+      expect(retired?.receipt?.revision).toBeGreaterThan(connected!.receipt!.revision);
+      expect(retired?.receipt?.dotProfile).toBeUndefined();
+      expect(retired?.receipt?.frontDoor).toBe("tenant-personal-v1");
+      expect(retired?.dotDeviceCutover).toEqual(connected?.dotDeviceCutover);
+      expect(coordinator.nextWakeAt()).toBeNull();
+      const quiet = { queries: harness.getQueryCount(), packets: sent.length };
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect({ queries: harness.getQueryCount(), packets: sent.length }).toEqual(quiet);
+      expect(errors).toEqual([]);
+    } finally {
+      await coordinator.stop();
+    }
   });
 
   it("backs off exponentially on HTTP 404 without bumping revision or self-waking, then recovers and becomes quiet", async () => {

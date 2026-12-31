@@ -106,9 +106,9 @@ describe("scenario picker", () => {
     );
     expect(markup).toContain('role="listbox"');
     expect(markup).toContain('aria-label="Scenario picker"');
-    expect(markup).toContain("106 of 106 scenarios");
+    expect(markup).toContain("103 of 103 scenarios");
     expect(facets.group).toHaveLength(16);
-    expect(facets.group.reduce((total, facet) => total + facet.count, 0)).toBe(106);
+    expect(facets.group.reduce((total, facet) => total + facet.count, 0)).toBe(103);
     for (const facet of facets.group) {
       expect(markup).toContain(`data-testid="facet-group-${facet.value}"`);
     }

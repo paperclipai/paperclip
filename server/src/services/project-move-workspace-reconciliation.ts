@@ -13,7 +13,8 @@ import {
   gateProjectExecutionWorkspacePolicy,
   parseProjectExecutionWorkspacePolicy,
 } from "./execution-workspace-policy.js";
-import { resolveProjectDefaultWorkspaceId } from "./project-default-workspace.js";
+import { resolveConfiguredProjectDefaultWorkspaceId } from "./project-default-workspace.js";
+import { hasRunningHeartbeatRunForIssue } from "./heartbeat-run-issue-lookup.js";
 
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type DbReader = Db | DbTransaction;
@@ -39,6 +40,14 @@ type ResolveSourceStrategyFn = (
   reader: DbReader,
 ) => Promise<string>;
 
+function readExecutionWorkspaceMode(settings: unknown): string | null {
+  if (typeof settings !== "object" || settings === null || Array.isArray(settings)) {
+    return null;
+  }
+  const mode = (settings as { mode?: unknown }).mode;
+  return typeof mode === "string" ? mode : null;
+}
+
 export async function isProjectDerivedWorkspaceBindingStale(
   tx: DbReader,
   input: {
@@ -50,7 +59,9 @@ export async function isProjectDerivedWorkspaceBindingStale(
       | "projectWorkspaceId"
       | "workspaceSelection"
       | "workspacePendingSelection"
-    >;
+    > & {
+      executionWorkspaceSettings?: unknown;
+    };
     previousProjectId?: string | null;
   },
 ): Promise<boolean> {
@@ -75,10 +86,21 @@ export async function isProjectDerivedWorkspaceBindingStale(
       .limit(1);
     return (source?.projectId ?? null) !== (task.projectId ?? null);
   }
-  // Without a typed workspaceSelection, only reconcile on an explicit project
-  // move when the stored projectWorkspaceId belonged to the previous project.
-  if (input.previousProjectId === undefined || !task.projectWorkspaceId) {
+  if (input.previousProjectId === undefined) {
     return false;
+  }
+  if (!task.projectWorkspaceId) {
+    if (!task.projectId || task.projectId === input.previousProjectId) {
+      return false;
+    }
+    if (readExecutionWorkspaceMode(task.executionWorkspaceSettings) === "agent_default") {
+      return false;
+    }
+    const nextDefaultWorkspaceId = await resolveConfiguredProjectDefaultWorkspaceId(tx, {
+      companyId: input.companyId,
+      projectId: task.projectId,
+    });
+    return nextDefaultWorkspaceId !== null;
   }
   const [source] = await tx
     .select({ projectId: projectWorkspaces.projectId })
@@ -127,10 +149,9 @@ export async function deriveProjectDefaultWorkspaceBinding(
       : (defaultIssueExecutionWorkspaceSettingsForProject(
           gateProjectExecutionWorkspacePolicy(projectPolicy, input.isolatedWorkspacesEnabled),
         ) as Record<string, unknown> | null);
-  const projectWorkspaceId = await resolveProjectDefaultWorkspaceId(tx, {
+  const projectWorkspaceId = await resolveConfiguredProjectDefaultWorkspaceId(tx, {
     companyId: input.companyId,
     projectId: input.projectId,
-    policy: projectPolicy,
   });
   let workspaceSelection: TaskWorkspaceIntent | null = null;
   if (projectWorkspaceId && input.isolatedWorkspacesEnabled) {
@@ -185,22 +206,11 @@ export async function hasActiveTaskWorkspaceRunHolder(
     excludeRunId?: string;
   },
 ): Promise<boolean> {
-  const [holder] = await tx
-    .select({ id: heartbeatRuns.id })
-    .from(heartbeatRuns)
-    .where(
-      and(
-        eq(heartbeatRuns.companyId, input.companyId),
-        eq(heartbeatRuns.status, "running"),
-        input.excludeRunId ? ne(heartbeatRuns.id, input.excludeRunId) : undefined,
-        or(
-          eq(heartbeatRuns.issueId, input.issueId),
-          eq(heartbeatRuns.nativeIssueId, input.issueId),
-          sql`coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId') = ${input.issueId}`,
-          input.executionRunId ? eq(heartbeatRuns.id, input.executionRunId) : undefined,
-        ),
-      ),
-    )
-    .limit(1);
-  return Boolean(holder);
+  return hasRunningHeartbeatRunForIssue(tx, {
+    companyId: input.companyId,
+    issueId: input.issueId,
+    excludeRunId: input.excludeRunId,
+    executionRunId: input.executionRunId,
+    includeIssueIdColumn: true,
+  });
 }

@@ -9,7 +9,7 @@ import type {
   WorkspaceRuntimeControlTarget,
 } from "@paperclipai/shared";
 import { EXECUTION_WORKSPACE_SUMMARY_IDS_MAX } from "@paperclipai/shared";
-import { api } from "./client";
+import { api, type RequestOptions } from "./client";
 import { sanitizeWorkspaceRuntimeControlTarget } from "./workspace-runtime-control";
 
 type WorkspaceOverviewFilters = {
@@ -59,10 +59,13 @@ export const executionWorkspacesApi = {
       projectWorkspaceId?: string;
       issueId?: string;
       status?: string;
+      excludeArchived?: boolean;
+      includeRuntimeServices?: boolean;
       reuseEligible?: boolean;
       selectableForTask?: boolean;
       ids?: readonly string[];
     },
+    options?: RequestOptions,
   ) => {
     const params = new URLSearchParams();
     if (filters?.ids) params.set("ids", filters.ids.join(","));
@@ -70,22 +73,33 @@ export const executionWorkspacesApi = {
     if (filters?.projectWorkspaceId) params.set("projectWorkspaceId", filters.projectWorkspaceId);
     if (filters?.issueId) params.set("issueId", filters.issueId);
     if (filters?.status) params.set("status", filters.status);
+    if (filters?.excludeArchived) params.set("excludeArchived", "true");
+    if (filters?.includeRuntimeServices) params.set("includeRuntimeServices", "true");
     if (filters?.reuseEligible) params.set("reuseEligible", "true");
     if (filters?.selectableForTask) params.set("selectableForTask", "true");
     params.set("summary", "true");
     const qs = params.toString();
-    return api.get<ExecutionWorkspaceSummary[]>(
-      `/companies/${companyId}/execution-workspaces${qs ? `?${qs}` : ""}`,
-    );
+    const path = `/companies/${companyId}/execution-workspaces${qs ? `?${qs}` : ""}`;
+    return options
+      ? api.get<ExecutionWorkspaceSummary[]>(path, options)
+      : api.get<ExecutionWorkspaceSummary[]>(path);
   },
   /** Summaries for specific workspaces, read in server-sized chunks of ids. */
-  listSummariesByIds: async (companyId: string, ids: readonly string[]) => {
+  listSummariesByIds: async (
+    companyId: string,
+    ids: readonly string[],
+    options?: RequestOptions,
+  ) => {
     const chunks: string[][] = [];
     for (let index = 0; index < ids.length; index += EXECUTION_WORKSPACE_SUMMARY_IDS_MAX) {
       chunks.push(ids.slice(index, index + EXECUTION_WORKSPACE_SUMMARY_IDS_MAX));
     }
     const pages = await Promise.all(
-      chunks.map((chunk) => executionWorkspacesApi.listSummaries(companyId, { ids: chunk })),
+      chunks.map((chunk) =>
+        options
+          ? executionWorkspacesApi.listSummaries(companyId, { ids: chunk }, options)
+          : executionWorkspacesApi.listSummaries(companyId, { ids: chunk }),
+      ),
     );
     return pages.flat();
   },
@@ -98,6 +112,7 @@ export const executionWorkspacesApi = {
       status?: string;
       reuseEligible?: boolean;
     },
+    options?: RequestOptions,
   ) => {
     const params = new URLSearchParams();
     if (filters?.projectId) params.set("projectId", filters.projectId);
@@ -106,7 +121,10 @@ export const executionWorkspacesApi = {
     if (filters?.status) params.set("status", filters.status);
     if (filters?.reuseEligible) params.set("reuseEligible", "true");
     const qs = params.toString();
-    return api.get<ExecutionWorkspace[]>(`/companies/${companyId}/execution-workspaces${qs ? `?${qs}` : ""}`);
+    const path = `/companies/${companyId}/execution-workspaces${qs ? `?${qs}` : ""}`;
+    return options
+      ? api.get<ExecutionWorkspace[]>(path, options)
+      : api.get<ExecutionWorkspace[]>(path);
   },
   get: (id: string) => api.get<ExecutionWorkspace>(`/execution-workspaces/${id}`),
   getCloseReadiness: (id: string) =>

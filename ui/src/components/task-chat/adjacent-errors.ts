@@ -27,14 +27,14 @@ export function isNoLiveExecutionPathNotice(item: TaskChatMessageItem): boolean 
 
 function errorKind(item: TaskChatItem): "run" | "recovery" | null {
   if (item.kind === "marker" && item.variant === "interrupted"
-    && item.tone !== "neutral" && !item.credentialAccess) return "run";
+    && item.tone !== "neutral" && !item.credentialAccess && !item.expiredPickup) return "run";
   if (item.kind === "message" && isNoLiveExecutionPathNotice(item)) return "recovery";
   return null;
 }
 
 /** Keep the last row when adjacent run and recovery errors describe a stop.
  * The caller supplies conversation order; saved comments and run history stay intact.
- * Messages, inputs, session boundaries and actionable credential denials break a group.
+ * Messages, inputs, session boundaries, credential denials and expired pickups break a group.
  */
 export function compactAdjacentErrors(items: readonly TaskChatItem[]): {
   items: TaskChatItem[];

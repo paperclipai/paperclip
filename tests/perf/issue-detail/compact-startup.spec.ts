@@ -53,10 +53,6 @@ async function ready(page: Page) {
 }
 
 async function coordinatorPreference(page: Page, waitForPreference = Promise.resolve()) {
-  await page.route("**/api/instance/settings/experimental", async route => {
-    const response = await route.fetch();
-    await route.fulfill({ json: { ...await response.json(), enableClassicTaskInterface: true } });
-  });
   await page.route("**/api/workspace-preferences/me", async route => {
     await waitForPreference;
     const response = await route.fetch();

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { and, desc, eq, gte, inArray, ne, or, sql } from "drizzle-orm";
-import { connectionGrants, heartbeatRuns, type Db } from "@paperclipai/db";
+import { connectionGrants, heartbeatRuns, toolConnections, type Db } from "@paperclipai/db";
 import { readProviderFailure, type ProviderFailure } from "@paperclipai/shared";
 import { logger } from "../../middleware/logger.js";
 import { infrastructureRetryDelayMs, PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS } from "../system-recovery-state.js";
@@ -194,17 +194,33 @@ export async function agentProviderLimitCooldown(db: Db, input: {
     .orderBy(desc(sql`coalesce(${heartbeatRuns.finishedAt}, ${heartbeatRuns.updatedAt})`))
     .limit(LIMIT_EVIDENCE_ROWS);
   const recordedGrantIds = [...new Set(rows.flatMap(row => recordedGrantId(row.contextSnapshot) ?? []))];
-  const activeGrantIds = new Set(recordedGrantIds.length === 0 ? [] : (await db
-    .select({ id: connectionGrants.id }).from(connectionGrants).where(and(
+  const activeGrantRows = recordedGrantIds.length === 0 ? [] : await db
+    .select({
+      id: connectionGrants.id,
+      paidCreditsEnabledAt: sql<string | null>`case when (${toolConnections.config} -> 'ai' ->> 'usePaidCredits') is distinct from 'false' then ${toolConnections.config} ->> 'aiPaidCreditsEnabledAt' else null end`,
+    })
+    .from(connectionGrants)
+    .innerJoin(toolConnections, eq(toolConnections.id, connectionGrants.connectionId))
+    .where(and(
       eq(connectionGrants.companyId, input.companyId),
       inArray(connectionGrants.id, recordedGrantIds),
       eq(connectionGrants.status, "active"),
-    ))).map(row => row.id));
+    ));
+  const activeGrantIds = new Set(activeGrantRows.map(row => row.id));
+  const paidCreditsEnabledAtByGrant = new Map<string, number>();
+  for (const grant of activeGrantRows) {
+    const parsed = grant.paidCreditsEnabledAt ? Date.parse(grant.paidCreditsEnabledAt) : Number.NaN;
+    if (Number.isFinite(parsed)) paidCreditsEnabledAtByGrant.set(grant.id, parsed);
+  }
   for (const row of rows) {
+    const grantId = recordedGrantId(row.contextSnapshot);
     // Another credential's outcome says nothing about this one.
-    if (!evidenceApplies(recordedGrantId(row.contextSnapshot), input.credential, activeGrantIds)) continue;
+    if (!evidenceApplies(grantId, input.credential, activeGrantIds)) continue;
     // The provider accepted work after this point, so its allowance was restored.
     if (row.status === "succeeded") break;
+    // Enabling paid credits on the connection supersedes earlier quota-exhaustion evidence.
+    const enabledAt = grantId ? paidCreditsEnabledAtByGrant.get(grantId) : undefined;
+    if (enabledAt !== undefined && row.observedAt.getTime() < enabledAt) break;
     const failure = readProviderFailure(row.providerFailure);
     // A newer billing refusal supersedes an older estimate or reported reset.
     if (isProviderQuotaActionRequired({ resultJson: { providerFailure: failure } }, row.observedAt)) break;

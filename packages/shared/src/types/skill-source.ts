@@ -93,7 +93,7 @@ export interface SkillSource {
   enabled: boolean;
   automaticUpdates?: boolean;
   importNewSkills?: boolean;
-  accessScope?: 'company' | 'projects';
+  accessScope?: 'company' | 'projects' | 'teams';
   trackingActive?: boolean;
   syncState?: 'pending' | 'refreshing' | 'ready' | 'error' | 'paused';
   projects?: Array<{ id: string; name: string; visibility: 'open' | 'private'; active: boolean }>;
@@ -109,6 +109,7 @@ export interface SkillSourceSettingsRequest {
   revision: number;
   automaticUpdates?: boolean;
   importNewSkills?: boolean;
+  accessScope?: 'company' | 'projects' | 'teams';
   connectionId?: string | null;
   /** Follow this branch/ref, or HEAD for the default branch. Version pins remain intact. */
   trackingRef?: string;

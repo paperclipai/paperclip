@@ -1,5 +1,7 @@
 # Browser Performance Tracing
 
+> **Retired from Core:** Built-in Cloud browser tracing (`server/src/browser-tracing-config.ts`, `PAPERCLIP_BROWSER_TRACES_*`, `PageLoadTracker`, and `HoneycombRunLink`) has been retired from Paperclip Core. Hosted deployments now provide browser tracing and run trace links through deployment-managed plugins mounted in the `appShellOverlay` and `run` `toolbarButton` plugin slots. Core exposes only the vendor-neutral host page-readiness bridge on `window.__PAPERCLIP_PAGE_READINESS__` (`ui/src/lib/browser-tracing/page-readiness-bridge.ts`, announced via the `paperclip:page-readiness-bridge` `CustomEvent`) so any `appShellOverlay` plugin can read active blocking/content gates, check whether cold primary queries are still fetching, and subscribe to client router transitions without embedding deployment policy in Core. The sections below remain as historical reference for the page-readiness measurement architecture.
+
 The board UI can send real-user page-load measurements, Core Web Vitals, and
 API request spans to Honeycomb (or any OTLP/HTTP collector). The data answers
 questions such as "what is the P95 time to load the all-tasks page?" and can
@@ -162,9 +164,8 @@ Pages with an explicit content signal:
 | Page | Route | Loaded when |
 | --- | --- | --- |
 | Task (issue) page | `/:companyPrefix/issues/:issueId` | The conversation content has painted: the same point as the `issue-detail:navigate→content-paint` User Timing measure. |
+| Agent chat page | `/:companyPrefix/chats/:agentRef` | Holds a pending content gate across pre-surface agent/session/chat resolution, hands off to `TaskDetailSurface` until conversation content paints when a saved conversation exists, and settles after paint for draft chats, missing agents, or query error states. |
 | All-tasks list (plain task list, combined inbox, and coordinator task views) | `/:companyPrefix/issues` | The primary task rows for the active view have rendered (or the list shows its error state), without waiting for off-list sidebar or metadata queries such as `attention/summary`, `projects`, `agents`, or row-detail enrichment. |
-
-An agent chat with no saved task has no content signal and uses the idle rule.
 
 ### Page views
 
@@ -282,8 +283,8 @@ Resource: `service.name`, `service.version` (the UI build commit),
 Not sent: URLs, paths with ids, query strings, hashes, referrers, user agent,
 user, company, or task identifiers, titles, or content. Server spans carry no
 company identifier, so browser spans do not either. Uncaught browser errors are
-not sent here because Sentry already reports them
-([observability.md](observability.md#sentry-error-monitoring)).
+not sent here because error monitoring handles them separately
+([observability.md](observability.md#external-error-reporting-hooks)).
 
 Trace headers go only to this origin (`propagateTraceHeaderCorsUrls` is empty),
 and only on requests that start during a measured navigation, so no third

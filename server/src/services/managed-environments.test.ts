@@ -10,7 +10,7 @@ import {
   recoveryHandle,
   runningWorkerManager,
   tick,
-} from "./managed-environments.test-support.js";
+} from "./__tests__/managed-environments.test-support.js";
 
 describe("applyManagedEnvironments", () => {
   it("no-ops for self-hosted instances and for documents without environments", async () => {
@@ -317,6 +317,118 @@ describe("applyManagedEnvironments", () => {
     // The rejection is swallowed into a log line; reaching this point without
     // an unhandled rejection is the assertion.
     expect(environments.ensureManagedSandboxEnvironment).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps sandbox recovery armed after a transient re-ensure failure and settles on the next ready", async () => {
+    const ensureManagedSandboxEnvironment = vi.fn()
+      .mockRejectedValueOnce(new Error("db exploded"))
+      .mockResolvedValue(reconciliationResult({ action: "updated" }));
+    const environments = environmentsSeam({ ensureManagedSandboxEnvironment });
+    const config = parsedConfig({
+      environments: [{ name: "Daytona", provider: "daytona" }],
+    });
+
+    const { handle, fireReady } = recoveryHandle();
+    const workerManager = {
+      isRunning: vi.fn(() => false),
+      getWorker: vi.fn(() => handle),
+    };
+    await applyManagedEnvironments(noDb, config, {
+      env: {},
+      workerManager,
+      environments,
+      resolveSandboxProviderDriver: readyDriverResolver(),
+    });
+
+    fireReady();
+    await tick();
+    expect(ensureManagedSandboxEnvironment).toHaveBeenCalledTimes(1);
+    expect(handle.off).not.toHaveBeenCalled();
+
+    fireReady();
+    await tick();
+    expect(ensureManagedSandboxEnvironment).toHaveBeenCalledTimes(2);
+    expect(handle.off).toHaveBeenCalledTimes(1);
+
+    fireReady();
+    await tick();
+    expect(ensureManagedSandboxEnvironment).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    {
+      label: "retrying an activation timeout",
+      status: "ready",
+      lastError: "Activation timed out; retrying in 5s (retry 1 of 4): Worker initialize failed",
+    },
+    {
+      label: "errored after activation timeouts",
+      status: "error",
+      lastError: "Activation timed out after 4 retries: Worker initialize failed",
+    },
+  ])(
+    "keeps the managed sandbox row active and reconciles on recovery when the provider plugin is $label",
+    async ({ status, lastError }) => {
+      const environments = environmentsSeam();
+      const config = parsedConfig({
+        environments: [{ name: "Daytona", provider: "daytona", config: { target: "us" } }],
+      });
+
+      const readyListeners = new Set<(pluginId: string) => void>();
+      const workerManager = {
+        isRunning: vi.fn(() => false),
+        getWorker: vi.fn(() => undefined),
+        onWorkerReady: vi.fn((listener: (pluginId: string) => void) => {
+          readyListeners.add(listener);
+          return () => { readyListeners.delete(listener); };
+        }),
+      };
+      const result = await applyManagedEnvironments(noDb, config, {
+        env: {},
+        workerManager,
+        environments,
+        resolveSandboxProviderDriver: vi.fn(async () => ({
+          plugin: { id: "plugin-1", pluginKey: "sandbox-providers/daytona", status, lastError },
+        })),
+      });
+
+      expect(result).toMatchObject({ ensured: 0, failed: 1 });
+      expect(environments.archiveManagedSandboxEnvironment).not.toHaveBeenCalled();
+      expect(environments.ensureManagedSandboxEnvironment).not.toHaveBeenCalled();
+
+      workerManager.isRunning.mockReturnValue(true);
+      for (const listener of [...readyListeners]) listener("plugin-1");
+      await tick();
+
+      expect(environments.ensureManagedSandboxEnvironment).toHaveBeenCalledTimes(1);
+      expect(readyListeners.size).toBe(0);
+    },
+  );
+
+  it("archives the stale row when the provider plugin errored for a non-timeout reason", async () => {
+    const environments = environmentsSeam();
+    const config = parsedConfig({
+      environments: [{ name: "Daytona", provider: "daytona" }],
+    });
+
+    const result = await applyManagedEnvironments(noDb, config, {
+      env: {},
+      workerManager: runningWorkerManager(false),
+      environments,
+      resolveSandboxProviderDriver: vi.fn(async () => ({
+        plugin: {
+          id: "plugin-1",
+          pluginKey: "sandbox-providers/daytona",
+          status: "error",
+          lastError: "Activation failed: SyntaxError",
+        },
+      })),
+    });
+
+    expect(result).toMatchObject({ ensured: 0, failed: 1 });
+    expect(environments.archiveManagedSandboxEnvironment).toHaveBeenCalledWith({
+      provider: "daytona",
+    });
   });
 
   it("fails closed when no worker manager is provided", async () => {

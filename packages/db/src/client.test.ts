@@ -241,4 +241,58 @@ describeEmbeddedPostgres("applyPendingMigrations", () => {
     },
     20_000,
   );
+
+  it("treats the originally published 0582 as applied after its in-place correction", async () => {
+    const connectionString = await createTempDatabase();
+    const sql = postgres(connectionString, { max: 1, onnotice: () => {} });
+    try {
+      const currentHash = await migrationHash("0582_quarantined_artifacts_issues_to_private.sql");
+      const published = "67ba7b7f55c2075bf6892e37633c6abc7004e31df6c1b5956a4998dd36d5b42c";
+      const updated = await sql.unsafe(
+        `UPDATE "drizzle"."__drizzle_migrations" SET hash = '${published}' WHERE hash = '${currentHash}'`,
+      );
+      expect(updated.count).toBe(1);
+    } finally {
+      await sql.end();
+    }
+
+    await expect(inspectMigrations(connectionString)).resolves.toMatchObject({ status: "upToDate" });
+  }, 20_000);
+
+  it("builds issues_company_project_visible_updated_idx concurrently outside a transaction and is idempotent", async () => {
+    const indexName = "issues_company_project_visible_updated_idx";
+    const migrationFile = "0603_gray_strong_guy.sql";
+    const connectionString = await createTempDatabase();
+    const sql = postgres(connectionString, { max: 1, onnotice: () => {} });
+    try {
+      const hash = await migrationHash(migrationFile);
+      await sql`DELETE FROM drizzle.__drizzle_migrations WHERE hash = ${hash}`;
+      await sql.unsafe(`DROP INDEX IF EXISTS ${indexName}`);
+
+      await applyPendingMigrations(connectionString);
+
+      const [index] = await sql`
+        SELECT indisvalid, indisready, pg_get_expr(indpred, indrelid) AS predicate, pg_get_indexdef(indexrelid) AS definition
+        FROM pg_index
+        WHERE indexrelid = ${indexName}::regclass
+      `;
+      expect(index).toMatchObject({ indisvalid: true, indisready: true });
+      expect(index!.predicate).toContain("hidden_at IS NULL");
+      expect(index!.predicate).toContain("conversation_agent_id IS NULL");
+      expect(index!.predicate).toContain("project_id IS NOT NULL");
+      expect(index!.definition).toContain("company_id");
+      expect(index!.definition).toContain("project_id");
+      expect(index!.definition).toContain("updated_at DESC");
+      expect(index!.definition).toContain("id DESC");
+
+      // Re-running migrations is a no-op and keeps a single history entry.
+      await applyPendingMigrations(connectionString);
+      const [history] = await sql`
+        SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations WHERE hash = ${hash}
+      `;
+      expect(history!.count).toBe(1);
+    } finally {
+      await sql.end();
+    }
+  }, 90_000);
 });

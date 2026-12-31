@@ -15,7 +15,12 @@ import {
   pendingUserRequestInteractionCondition,
   userParticipationActivityCondition,
 } from "./issue-participation.js";
-import { parseSqlTimestamp } from "./issue-comment-stats.js";
+import { parseSqlTimestamp, toArray } from "./issue-comment-stats.js";
+import {
+  buildParticipationCutoffCtes,
+  nonNegativeIntSqlLiteral,
+  positiveIntSqlLiteral,
+} from "./issue-participation-cutoff.js";
 
 /**
  * Local inbox audit actions that do not count as canonical task activity when
@@ -29,16 +34,27 @@ export const ISSUE_LOCAL_INBOX_ACTIVITY_ACTIONS = [
 ] as const;
 
 /**
+ * Partial-index-aligned issue activity predicate matching
+ * `activity_log_company_issue_created_idx` without touching `activity_log.details`
+ * (avoiding out-of-line `pg_toast` reads during company-wide recent-cutoff scans).
+ */
+export function indexedIssueActivityLogFilter(companyId: string): SQL {
+  return sql`
+    ${activityLog.companyId} = ${companyId}
+    AND ${activityLog.entityType} = 'issue'
+    AND ${activityLog.action} NOT IN ('issue.read_marked', 'issue.read_unmarked', 'issue.inbox_archived', 'issue.inbox_unarchived')
+  `;
+}
+
+/**
  * Literal-action SQL predicate matching canonical issue activity log entries.
  * Inlining the four local-inbox action literals lets PostgreSQL prove partial-index
  * eligibility even under `DATABASE_PREPARED_STATEMENTS=true` (`force_generic_plan`).
  */
 export function canonicalIssueActivityLogFilter(companyId: string): SQL {
   return sql`
-    ${activityLog.companyId} = ${companyId}
-    AND ${activityLog.entityType} = 'issue'
+    ${indexedIssueActivityLogFilter(companyId)}
     AND NOT ${automaticReadRecoveryCleanupCondition()}
-    AND ${activityLog.action} NOT IN ('issue.read_marked', 'issue.read_unmarked', 'issue.inbox_archived', 'issue.inbox_unarchived')
   `;
 }
 
@@ -52,33 +68,21 @@ export function canonicalIssueActivityLogFilter(companyId: string): SQL {
  * activity logs; above it, a user with >3,000 participated issues typically has
  * a very recent `t_cutoff`, so a bounded company scan wins.
  */
-const PARTICIPATION_ADAPTIVE_PROBE_THRESHOLD = 3000;
-/**
- * When `t_cutoff` is set and more than this many eligible issues remain after
- * `seed_top`, first attempt a single bounded scan (`LIMIT 2501`) of recent
- * company comments / canonical logs since `t_cutoff`. If recent company
- * volume fits within the cap, Hash-joining that bounded scan replaces hundreds
- * or thousands of per-issue backward B-tree probes with a single sequential
- * index scan; otherwise we fall back cleanly to per-issue `LATERAL` probes.
- */
-const PARTICIPATION_BOUNDED_CUTOFF_MIN_REMAINING = 300;
-const PARTICIPATION_BOUNDED_CUTOFF_ROW_CAP = 2500;
+export const PARTICIPATION_ADAPTIVE_PROBE_THRESHOLD = 3000;
+export const PARTICIPATION_BOUNDED_CUTOFF_MIN_REMAINING = 300;
+export const PARTICIPATION_BOUNDED_CUTOFF_ROW_CAP = 2500;
+export const PARTICIPATION_BOUNDED_CUTOFF_SCAN_CAP = 10000;
 
 const pgInputIsValidSupportByDb = new WeakMap<object, Promise<boolean>>();
 
-/**
- * Detect PostgreSQL 16+ once per `db` instance so PG 16/17/18 deployments can
- * use native `pg_input_is_valid(..., 'uuid')` while PG 15 stays on the pure-SQL
- * lowercase UUID predicate with zero version-specific syntax errors.
- */
-async function supportsPgInputIsValid(db: Db): Promise<boolean> {
+export async function supportsPgInputIsValid(db: Db): Promise<boolean> {
   const key = db as unknown as object;
   let cached = pgInputIsValidSupportByDb.get(key);
   if (!cached) {
     cached = Promise.resolve()
       .then(async () => {
         const rows = await db.execute(sql<{ version_num: string }>`SELECT current_setting('server_version_num') AS version_num`);
-        const first = (Array.isArray(rows) ? rows : Array.from(rows as Iterable<unknown>))[0] as { version_num?: string } | undefined;
+        const first = toArray<{ version_num?: string }>(rows)[0];
         const versionNum = Number.parseInt(String(first?.version_num ?? ""), 10);
         return Number.isFinite(versionNum) && versionNum >= 160000;
       })
@@ -88,21 +92,192 @@ async function supportsPgInputIsValid(db: Db): Promise<boolean> {
   return cached;
 }
 
-/**
- * Exact lowercase UUID check matching
- * `^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$` without
- * regex DFA evaluation overhead. Uses `pg_input_is_valid` on PostgreSQL 16+
- * and a pure-SQL C-collation `LIKE` + `translate` predicate on PostgreSQL 15.
- */
-function lowercaseUuidTextCondition(expr: SQL, usePgInputIsValid: boolean): SQL {
+export function lowercaseUuidTextCondition(expr: SQL, usePgInputIsValid: boolean): SQL {
   if (usePgInputIsValid) {
     return sql`octet_length(${expr}) = 36
+      AND (${expr} COLLATE "C") LIKE '________-____-____-____-____________'
       AND lower(${expr} COLLATE "C") = ${expr}
       AND pg_input_is_valid(${expr}, 'uuid')`;
   }
   return sql`octet_length(${expr}) = 36
     AND (${expr} COLLATE "C") LIKE '________-____-____-____-____________'
     AND translate(${expr}, '0123456789abcdef', '') = '----'`;
+}
+
+/**
+ * Builds bounded recent-activity CTEs for `remaining_eligible` issues when
+ * `t_cutoff` is known and `remaining_eligible` exceeds
+ * `PARTICIPATION_BOUNDED_CUTOFF_MIN_REMAINING`.
+ *
+ * Each company-wide index scan (`issue_comments_company_created_at_idx` and
+ * `activity_log_company_issue_created_idx`) is strictly bounded to
+ * `PARTICIPATION_BOUNDED_CUTOFF_SCAN_CAP + 1` rows in a materialized CTE so
+ * PostgreSQL never scans unbounded company history and never pushes `re.id`
+ * down into an O(N) Nested Loop under generic prepared plans.
+ *
+ * `recent_company_logs_scan` uses `indexedIssueActivityLogFilter` so unrelated
+ * company-wide `issue.recovery_action_resolved` rows never detoast
+ * `activity_log.details`; `canonicalLogFilter` (which refines
+ * `indexedIssueActivityLogFilter`) is verified via primary key only for rows
+ * that match `remaining_eligible` and carry `action = 'issue.recovery_action_resolved'`.
+ * When `scanCap` overflows while distinct matched `remaining_eligible` rows stay
+ * within `PARTICIPATION_BOUNDED_CUTOFF_ROW_CAP`, matches strictly newer than the
+ * scan watermark (`MIN(created_at)`) remain available in `recent_comments_agg` /
+ * `recent_logs_agg` (`use_partial_comments` / `use_partial_logs`) so callers that
+ * opt in can skip per-issue LATERAL lookups for those issues and bound remaining
+ * probes to `created_at <= watermark`.
+ */
+export function buildBoundedRecentCutoffCtes(
+  companyId: string,
+  canonicalLogFilter: SQL,
+  options?: {
+    enforceUpperBound?: boolean;
+    scanCap?: number;
+    enablePartialWatermark?: boolean;
+    parameterizeScanLimit?: boolean;
+  },
+): SQL {
+  const adaptiveThresholdSql = positiveIntSqlLiteral(PARTICIPATION_ADAPTIVE_PROBE_THRESHOLD);
+  const minRemainingSql = positiveIntSqlLiteral(PARTICIPATION_BOUNDED_CUTOFF_MIN_REMAINING);
+  const rowCapSql = positiveIntSqlLiteral(PARTICIPATION_BOUNDED_CUTOFF_ROW_CAP);
+  const rowCapProbeLimitSql = positiveIntSqlLiteral(PARTICIPATION_BOUNDED_CUTOFF_ROW_CAP + 1);
+  const scanCap = options?.scanCap ?? PARTICIPATION_BOUNDED_CUTOFF_ROW_CAP;
+  const scanCapSql = positiveIntSqlLiteral(scanCap);
+  const scanCapProbeLimitSql = options?.parameterizeScanLimit
+    ? sql`${scanCap + 1}`
+    : positiveIntSqlLiteral(scanCap + 1);
+  const enablePartialWatermark = options?.enablePartialWatermark === true;
+  const indexedLogFilter = indexedIssueActivityLogFilter(companyId);
+  const upperBoundClause = options?.enforceUpperBound === false
+    ? sql``
+    : sql`AND (SELECT cnt FROM remaining_stats) <= ${adaptiveThresholdSql}`;
+  const commentsJoinScanBound = enablePartialWatermark
+    ? sql``
+    : sql`WHERE (SELECT count(*) FROM recent_company_comments_scan) <= ${scanCapSql}`;
+  const logsJoinScanBound = enablePartialWatermark
+    ? sql``
+    : sql`WHERE (SELECT count(*) FROM recent_company_logs_scan) <= ${scanCapSql}`;
+  const partialCommentsFlagExpr = enablePartialWatermark
+    ? sql`(SELECT cnt FROM remaining_stats) > ${minRemainingSql}
+            ${upperBoundClause}
+            AND (SELECT t_cutoff FROM cutoff) IS NOT NULL
+            AND (SELECT count(*) FROM recent_company_comments_scan) > ${scanCapSql}
+            AND (SELECT count(*) FROM recent_company_comments) <= ${rowCapSql}`
+    : sql`false`;
+  const partialLogsFlagExpr = enablePartialWatermark
+    ? sql`(SELECT cnt FROM remaining_stats) > ${minRemainingSql}
+            ${upperBoundClause}
+            AND (SELECT t_cutoff FROM cutoff) IS NOT NULL
+            AND (SELECT count(*) FROM recent_company_logs_scan) > ${scanCapSql}
+            AND (SELECT count(*) FROM recent_company_logs) <= ${rowCapSql}`
+    : sql`false`;
+  return sql`
+      remaining_stats AS MATERIALIZED (
+        SELECT count(*)::int AS cnt FROM remaining_eligible
+      ),
+      recent_company_comments_scan AS MATERIALIZED (
+        SELECT
+          ${issueComments.id} AS id,
+          ${issueComments.issueId} AS issue_id,
+          ${issueComments.createdAt} AS created_at
+        FROM ${issueComments}
+        WHERE (SELECT cnt FROM remaining_stats) > ${minRemainingSql}
+          ${upperBoundClause}
+          AND (SELECT t_cutoff FROM cutoff) IS NOT NULL
+          AND ${issueComments.companyId} = ${companyId}
+          AND ${issueComments.createdAt} >= (SELECT t_cutoff FROM cutoff)
+        ORDER BY ${issueComments.createdAt} DESC
+        LIMIT ${scanCapProbeLimitSql}
+      ),
+      recent_company_comments AS MATERIALIZED (
+        SELECT
+          c.issue_id,
+          MAX(c.created_at) AS latest_comment_at
+        FROM recent_company_comments_scan c
+        INNER JOIN remaining_eligible re ON re.id = c.issue_id
+        ${commentsJoinScanBound}
+        GROUP BY c.issue_id
+        LIMIT ${rowCapProbeLimitSql}
+      ),
+      recent_company_logs_scan AS MATERIALIZED (
+        SELECT
+          ${activityLog.id} AS id,
+          ${activityLog.entityId} AS entity_id,
+          ${activityLog.action} AS action,
+          ${activityLog.createdAt} AS created_at
+        FROM ${activityLog}
+        WHERE (SELECT cnt FROM remaining_stats) > ${minRemainingSql}
+          ${upperBoundClause}
+          AND (SELECT t_cutoff FROM cutoff) IS NOT NULL
+          AND ${indexedLogFilter}
+          AND ${activityLog.createdAt} >= (SELECT t_cutoff FROM cutoff)
+        ORDER BY ${activityLog.createdAt} DESC
+        LIMIT ${scanCapProbeLimitSql}
+      ),
+      recent_company_logs AS MATERIALIZED (
+        SELECT
+          matched.entity_id,
+          MAX(matched.created_at) AS latest_log_at
+        FROM (
+          SELECT
+            al.id,
+            al.entity_id,
+            al.action,
+            al.created_at
+          FROM recent_company_logs_scan al
+          INNER JOIN remaining_eligible re ON re.id::text = al.entity_id
+          ${logsJoinScanBound}
+          OFFSET 0
+        ) matched
+        WHERE CASE
+          WHEN matched.action = 'issue.recovery_action_resolved' THEN EXISTS (
+            SELECT 1
+            FROM ${activityLog}
+            WHERE ${activityLog.id} = matched.id
+              AND ${canonicalLogFilter}
+          )
+          ELSE true
+        END
+        GROUP BY matched.entity_id
+        LIMIT ${rowCapProbeLimitSql}
+      ),
+      recent_cutoff_flags AS MATERIALIZED (
+        SELECT
+          (SELECT cnt FROM remaining_stats) > ${minRemainingSql}
+            ${upperBoundClause}
+            AND (SELECT t_cutoff FROM cutoff) IS NOT NULL
+            AND (SELECT count(*) FROM recent_company_comments_scan) <= ${scanCapSql}
+            AND (SELECT count(*) FROM recent_company_comments) <= ${rowCapSql} AS use_recent_comments,
+          ${partialCommentsFlagExpr} AS use_partial_comments,
+          (SELECT MIN(created_at) FROM recent_company_comments_scan) AS comments_watermark,
+          (SELECT cnt FROM remaining_stats) > ${minRemainingSql}
+            ${upperBoundClause}
+            AND (SELECT t_cutoff FROM cutoff) IS NOT NULL
+            AND (SELECT count(*) FROM recent_company_logs_scan) <= ${scanCapSql}
+            AND (SELECT count(*) FROM recent_company_logs) <= ${rowCapSql} AS use_recent_logs,
+          ${partialLogsFlagExpr} AS use_partial_logs,
+          (SELECT MIN(created_at) FROM recent_company_logs_scan) AS logs_watermark
+      ),
+      recent_comments_agg AS MATERIALIZED (
+        SELECT issue_id, latest_comment_at
+        FROM recent_company_comments
+        WHERE (SELECT use_recent_comments FROM recent_cutoff_flags)
+          OR (
+            (SELECT use_partial_comments FROM recent_cutoff_flags)
+            AND (SELECT comments_watermark FROM recent_cutoff_flags) IS NOT NULL
+            AND latest_comment_at > (SELECT comments_watermark FROM recent_cutoff_flags)
+          )
+      ),
+      recent_logs_agg AS MATERIALIZED (
+        SELECT entity_id, latest_log_at
+        FROM recent_company_logs
+        WHERE (SELECT use_recent_logs FROM recent_cutoff_flags)
+          OR (
+            (SELECT use_partial_logs FROM recent_cutoff_flags)
+            AND (SELECT logs_watermark FROM recent_cutoff_flags) IS NOT NULL
+            AND latest_log_at > (SELECT logs_watermark FROM recent_cutoff_flags)
+          )
+      )`;
 }
 
 function archiveReactivationInteractionPredicate(
@@ -152,21 +327,21 @@ function archiveReactivationUserMentionFilter(companyId: string, userId: string)
     AND POSITION(${`](user://${userId})`} IN ${issueComments.body}) > 0`;
 }
 
-export function inboxArchiveReactivatedCondition(
+function inboxArchiveReactivationBranchConditions(
   companyId: string,
   userId: string,
   ref: { issueId: SQL; status: SQL; completedAt: SQL; archivedAt: SQL },
-) {
-  return sql<boolean>`(
-    EXISTS (
+): readonly [SQL, SQL, SQL, SQL] {
+  return [
+    sql`EXISTS (
       SELECT 1
       FROM ${issueThreadInteractions}
       WHERE ${issueThreadInteractions.issueId} = ${ref.issueId}
         AND ${issueThreadInteractions.companyId} = ${companyId}
         AND ${issueThreadInteractions.createdAt} > ${ref.archivedAt}
         AND ${archiveReactivationInteractionPredicate(companyId, userId, ref.status)}
-    )
-    OR EXISTS (
+    )`,
+    sql`EXISTS (
       SELECT 1
       FROM ${activityLog}
       WHERE ${archiveReactivationStatusLogFilter(companyId)}
@@ -176,28 +351,38 @@ export function inboxArchiveReactivatedCondition(
           (${activityLog.details}->>'status') <> 'done'
           OR ${archiveReactivationDoneAllowedCondition(ref.archivedAt, ref.completedAt)}
         )
-    )
-    OR EXISTS (
+    )`,
+    sql`EXISTS (
       SELECT 1
       FROM ${issueComments}
       WHERE ${archiveReactivationOtherHumanCommentFilter(companyId, userId)}
         AND ${issueComments.issueId} = ${ref.issueId}
         AND ${issueComments.createdAt} > ${ref.archivedAt}
-    )
-    OR EXISTS (
+    )`,
+    sql`EXISTS (
       SELECT 1
       FROM ${issueComments}
       WHERE ${archiveReactivationUserMentionFilter(companyId, userId)}
         AND ${issueComments.issueId} = ${ref.issueId}
         AND ${issueComments.createdAt} > ${ref.archivedAt}
-    )
-  )`;
+    )`,
+  ];
 }
 
-type ParticipationSortField = "id" | "created" | "updated" | undefined;
-type ParticipationSortDir = "asc" | "desc" | undefined;
+export function inboxArchiveReactivatedCondition(
+  companyId: string,
+  userId: string,
+  ref: { issueId: SQL; status: SQL; completedAt: SQL; archivedAt: SQL },
+) {
+  const [interaction, statusLog, otherHumanComment, userMention] =
+    inboxArchiveReactivationBranchConditions(companyId, userId, ref);
+  return sql<boolean>`(${interaction} OR ${statusLog} OR ${otherHumanComment} OR ${userMention})`;
+}
 
-function buildParticipationOrderSpec(
+export type ParticipationSortField = "id" | "created" | "updated" | undefined;
+export type ParticipationSortDir = "asc" | "desc" | undefined;
+
+export function buildParticipationOrderSpec(
   sortField: ParticipationSortField,
   sortDir: ParticipationSortDir,
 ) {
@@ -315,7 +500,14 @@ export async function selectParticipationCandidates(
           archivedAt: sql`r.archived_at`,
         })}`
     : sql``;
-  const limitOffsetClause = sql`${limit !== undefined ? sql`LIMIT ${limit}` : sql``} ${offset > 0 ? sql`OFFSET ${offset}` : sql``}`;
+  const limitClause =
+    limit !== undefined
+      ? limit > 0
+        ? sql`LIMIT ${positiveIntSqlLiteral(limit)}`
+        : sql`LIMIT 0`
+      : sql``;
+  const offsetClause = offset > 0 ? sql`OFFSET ${nonNegativeIntSqlLiteral(offset)}` : sql``;
+  const limitOffsetClause = sql`${limitClause} ${offsetClause}`;
 
   const baseCtes = sql`
     direct_issue_participants AS MATERIALIZED (
@@ -363,8 +555,10 @@ export async function selectParticipationCandidates(
           AND i.status NOT IN ('done', 'cancelled')
       ) raw_fast_participants
     ),
-    comment_candidate_rows AS MATERIALIZED (
-      SELECT ${issueComments.id} AS comment_id, ${issueComments.issueId} AS issue_id
+    participant_ids AS MATERIALIZED (
+      SELECT id FROM fast_participant_ids
+      UNION
+      SELECT ${issueComments.issueId} AS id
       FROM ${issueComments}
       WHERE ${issueComments.companyId} = ${companyId}
         AND ${issueComments.authorUserId} = ${touchedByUserId}
@@ -374,16 +568,7 @@ export async function selectParticipationCandidates(
           FROM fast_participant_ids fp
           WHERE fp.id = ${issueComments.issueId}
         )
-    ),
-    participant_ids AS MATERIALIZED (
-      SELECT id FROM fast_participant_ids
-      UNION
-      SELECT ${issueComments.issueId} AS id
-      FROM comment_candidate_rows cc
-      INNER JOIN ${issueComments}
-        ON ${issueComments.companyId} = ${companyId}
-        AND ${issueComments.id} = cc.comment_id
-      WHERE ${directHumanCommentPostIndexCondition()}
+        AND ${directHumanCommentPostIndexCondition()}
     )${archiveCte},
     eligible AS MATERIALIZED (
       SELECT
@@ -495,189 +680,60 @@ export async function selectParticipationCandidates(
     };
   }
 
-  const useCutoff = sortField === "updated" && sortDir !== "asc" && limit !== undefined;
-  const pageWindow = limit !== undefined ? offset + limit : 0;
+  const pageWindow = limit !== undefined ? Math.max(0, Math.trunc(offset + limit)) : 0;
+  const useUpdatedCutoff = sortField === "updated" && sortDir !== "asc" && limit !== undefined && pageWindow > 0;
+  const usePriorityCutoff = sortField === undefined && limit !== undefined && pageWindow > 0;
   const canonicalLogFilter = canonicalIssueActivityLogFilter(companyId);
-  const cutoffCtes = useCutoff
-    ? sql`
-        seed_top AS MATERIALIZED (
-          SELECT
-            e.id,
-            e.updated_at,
-            e.completed_at,
-            e.status,
-            e.priority_rank,
-            e.archived_at,
-            lc.latest_comment_at,
-            ll.latest_log_at,
-            GREATEST(
-              e.updated_at,
-              COALESCE(lc.latest_comment_at, to_timestamp(0)),
-              COALESCE(ll.latest_log_at, to_timestamp(0))
-            ) AS canonical_at
-          FROM (
-            SELECT id, updated_at, completed_at, status, priority_rank, archived_at
-            FROM eligible
-            WHERE archived_at IS NULL
-            ORDER BY updated_at DESC, id DESC
-            LIMIT ${pageWindow}
-          ) e
-          LEFT JOIN LATERAL (
-            SELECT ${issueComments.createdAt} AS latest_comment_at
-            FROM ${issueComments}
-            WHERE ${issueComments.companyId} = ${companyId}
-              AND ${issueComments.issueId} = e.id
-            ORDER BY ${issueComments.createdAt} DESC
-            LIMIT 1
-          ) lc ON TRUE
-          LEFT JOIN LATERAL (
-            SELECT ${activityLog.createdAt} AS latest_log_at
-            FROM ${activityLog}
-            WHERE ${canonicalLogFilter}
-              AND ${activityLog.entityId} = e.id::text
-            ORDER BY ${activityLog.createdAt} DESC
-            LIMIT 1
-          ) ll ON TRUE
-        ),
-        cutoff AS MATERIALIZED (
-          SELECT CASE
-            WHEN s.cnt >= ${pageWindow} AND s.min_at > to_timestamp(0)
-            THEN s.min_at
-            ELSE NULL
-          END AS t_cutoff
-          FROM (
-            SELECT count(*)::int AS cnt, min(canonical_at) AS min_at
-            FROM seed_top
-          ) s
-        )`
-    : sql`
-        seed_top AS MATERIALIZED (
-          SELECT
-            e.id,
-            e.updated_at,
-            e.completed_at,
-            e.status,
-            e.priority_rank,
-            e.archived_at,
-            NULL::timestamptz AS latest_comment_at,
-            NULL::timestamptz AS latest_log_at,
-            to_timestamp(0) AS canonical_at
-          FROM eligible e
-          WHERE false
-        ),
-        cutoff AS MATERIALIZED (
-          SELECT NULL::timestamptz AS t_cutoff
-        )`;
+  const cutoffCtes = buildParticipationCutoffCtes({
+    companyId,
+    canonicalLogFilter,
+    useUpdatedCutoff,
+    usePriorityCutoff,
+    pageWindow,
+  });
 
-  // When `inboxArchivedByUserId` is active, evaluate archive reactivation in one
-  // of two mutually exclusive stages so no archived row is ever checked twice:
-  // - Early (`early_archived` -> `early_reactivated`): when `t_cutoff` is NULL
-  //   or `archived_at >= t_cutoff`, verify reactivation up front via set-based
-  //   semi-joins (avoiding per-row correlated OR-SubPlan loops) so non-reactivated
-  //   rows are dropped before probing comments/logs (`needs_archive_check = false`).
-  // - Deferred (`finalArchiveFilterClause`): when `t_cutoff` is set and
-  //   `archived_at < t_cutoff`, skip reactivation up front (`needs_archive_check
-  //   = true`) so quiet old archives are pruned cheaply by `>= t_cutoff`, and
-  //   only surviving rows pay the reactivation check behind `LIMIT`/`OFFSET`.
-  const earlyArchiveCtes = inboxArchivedByUserId
+  const priorityRangeGuard = usePriorityCutoff
+    ? inboxArchivedByUserId
+      ? sql`AND ((SELECT boundary_rank FROM priority_bounds) IS NULL OR e.priority_rank <= (SELECT boundary_rank FROM priority_bounds))`
+      : sql`AND ((SELECT boundary_rank FROM priority_bounds) IS NULL OR e.priority_rank = (SELECT boundary_rank FROM priority_bounds))`
+    : sql``;
+  const hasAboveBoundaryRemaining = usePriorityCutoff && Boolean(inboxArchivedByUserId);
+  const aboveBoundaryExpr = hasAboveBoundaryRemaining
+    ? sql`COALESCE(e.priority_rank < (SELECT boundary_rank FROM priority_bounds), false)`
+    : sql`false`;
+  const effectiveCutoffExpr = hasAboveBoundaryRemaining
+    ? sql`CASE WHEN ${aboveBoundaryExpr} THEN '-infinity'::timestamptz ELSE COALESCE((SELECT t_cutoff FROM cutoff), '-infinity'::timestamptz) END`
+    : sql`COALESCE((SELECT t_cutoff FROM cutoff), '-infinity'::timestamptz)`;
+
+  const earlyArchiveBranches = inboxArchivedByUserId
+    ? inboxArchiveReactivationBranchConditions(companyId, inboxArchivedByUserId, {
+        issueId: sql`ea.id`,
+        status: sql`ea.status`,
+        completedAt: sql`ea.completed_at`,
+        archivedAt: sql`ea.archived_at`,
+      })
+    : null;
+  const earlyArchiveCtes = earlyArchiveBranches
     ? sql`,
       early_archived AS MATERIALIZED (
         SELECT e.id, e.status, e.completed_at, e.archived_at
         FROM eligible e
         WHERE e.archived_at IS NOT NULL
+          ${priorityRangeGuard}
           AND (
             (SELECT t_cutoff FROM cutoff) IS NULL
+            ${usePriorityCutoff ? sql`OR ${aboveBoundaryExpr}` : sql``}
             OR e.archived_at >= (SELECT t_cutoff FROM cutoff)
           )
       ),
-      early_status_logs AS MATERIALIZED (
-        SELECT
-          ${activityLog.entityId} AS entity_id,
-          ${activityLog.createdAt} AS created_at,
-          (${activityLog.details}->>'status') AS status
-        FROM ${activityLog}
-        WHERE EXISTS (SELECT 1 FROM early_archived)
-          AND ${archiveReactivationStatusLogFilter(companyId)}
-          AND ${activityLog.entityId} = ANY(ARRAY(SELECT id::text FROM early_archived))
-      ),
-      early_other_human_comments AS MATERIALIZED (
-        SELECT
-          ${issueComments.issueId} AS issue_id,
-          ${issueComments.createdAt} AS created_at
-        FROM ${issueComments}
-        WHERE EXISTS (SELECT 1 FROM early_archived)
-          AND ${archiveReactivationOtherHumanCommentFilter(companyId, inboxArchivedByUserId)}
-          AND ${issueComments.issueId} = ANY(ARRAY(SELECT id FROM early_archived))
-      ),
-      early_user_mentions AS MATERIALIZED (
-        SELECT ${issueComments.issueId} AS issue_id, ${issueComments.createdAt} AS created_at
-        FROM ${issueComments}
-        WHERE EXISTS (SELECT 1 FROM early_archived)
-          AND ${archiveReactivationUserMentionFilter(companyId, inboxArchivedByUserId)}
-          AND ${issueComments.issueId} = ANY(ARRAY(SELECT id FROM early_archived))
-      ),
       early_reactivated AS MATERIALIZED (
-        SELECT ea.id
-        FROM early_archived ea
-        WHERE EXISTS (
-          SELECT 1
-          FROM ${issueThreadInteractions}
-          WHERE ${issueThreadInteractions.companyId} = ${companyId}
-            AND ${issueThreadInteractions.issueId} = ea.id
-            AND ${issueThreadInteractions.createdAt} > ea.archived_at
-            AND ${archiveReactivationInteractionPredicate(companyId, inboxArchivedByUserId, sql`ea.status`)}
-        )
+        SELECT ea.id FROM early_archived ea WHERE ${earlyArchiveBranches[0]}
         UNION
-        -- Combine archived rows with status logs, other-human comments, and user
-        -- mentions via HashAggregate (GROUP BY) so PostgreSQL always evaluates
-        -- early reactivation in linear O(N + M) time and cannot degrade into an
-        -- O(N * M) Nested Loop when CTE cardinality estimates are low.
-        SELECT
-          CASE
-            WHEN MAX(u.archived_at) IS NOT NULL THEN u.issue_id_text::uuid
-          END AS id
-        FROM (
-          SELECT
-            ea.id::text AS issue_id_text,
-            ea.archived_at,
-            ea.completed_at,
-            NULL::timestamptz AS event_at,
-            NULL::timestamptz AS done_log_at
-          FROM early_archived ea
-          UNION ALL
-          SELECT
-            al.entity_id AS issue_id_text,
-            NULL::timestamptz AS archived_at,
-            NULL::timestamptz AS completed_at,
-            CASE WHEN al.status <> 'done' THEN al.created_at END AS event_at,
-            CASE WHEN al.status = 'done' THEN al.created_at END AS done_log_at
-          FROM early_status_logs al
-          UNION ALL
-          SELECT
-            hc.issue_id::text AS issue_id_text,
-            NULL::timestamptz AS archived_at,
-            NULL::timestamptz AS completed_at,
-            hc.created_at AS event_at,
-            NULL::timestamptz AS done_log_at
-          FROM early_other_human_comments hc
-          UNION ALL
-          SELECT
-            um.issue_id::text AS issue_id_text,
-            NULL::timestamptz AS archived_at,
-            NULL::timestamptz AS completed_at,
-            um.created_at AS event_at,
-            NULL::timestamptz AS done_log_at
-          FROM early_user_mentions um
-        ) u
-        GROUP BY u.issue_id_text
-        HAVING MAX(u.archived_at) IS NOT NULL
-          AND (
-            MAX(u.event_at) > MAX(u.archived_at)
-            OR (
-              MAX(u.done_log_at) > MAX(u.archived_at)
-              AND ${archiveReactivationDoneAllowedCondition(sql`MAX(u.archived_at)`, sql`MAX(u.completed_at)`)}
-            )
-          )
+        SELECT ea.id FROM early_archived ea WHERE ${earlyArchiveBranches[1]}
+        UNION
+        SELECT ea.id FROM early_archived ea WHERE ${earlyArchiveBranches[2]}
+        UNION
+        SELECT ea.id FROM early_archived ea WHERE ${earlyArchiveBranches[3]}
       )`
     : sql``;
 
@@ -686,6 +742,7 @@ export async function selectParticipationCandidates(
         e.archived_at IS NULL
         OR (
           (SELECT t_cutoff FROM cutoff) IS NOT NULL
+          ${usePriorityCutoff ? sql`AND NOT ${aboveBoundaryExpr}` : sql``}
           AND e.archived_at < (SELECT t_cutoff FROM cutoff)
         )
         OR e.id IN (SELECT er.id FROM early_reactivated er)
@@ -693,7 +750,7 @@ export async function selectParticipationCandidates(
     : sql``;
 
   const remainingNeedsArchiveCheckExpr = inboxArchivedByUserId
-    ? sql`(e.archived_at IS NOT NULL AND (SELECT t_cutoff FROM cutoff) IS NOT NULL AND e.archived_at < (SELECT t_cutoff FROM cutoff))`
+    ? sql`(e.archived_at IS NOT NULL AND (SELECT t_cutoff FROM cutoff) IS NOT NULL ${usePriorityCutoff ? sql`AND NOT ${aboveBoundaryExpr}` : sql``} AND e.archived_at < (SELECT t_cutoff FROM cutoff))`
     : sql`false`;
 
   const finalArchiveFilterClause = inboxArchivedByUserId
@@ -723,6 +780,7 @@ export async function selectParticipationCandidates(
       remaining_eligible AS MATERIALIZED (
         SELECT
           e.id,
+          e.parent_id,
           e.updated_at,
           e.completed_at,
           e.status,
@@ -731,84 +789,21 @@ export async function selectParticipationCandidates(
           ${remainingNeedsArchiveCheckExpr} AS needs_archive_check
         FROM eligible e
         WHERE e.id NOT IN (SELECT s.id FROM seed_top s WHERE s.id IS NOT NULL)
+          ${priorityRangeGuard}
           ${remainingVisibilityGuard}
+        ORDER BY e.id
       ),
-      remaining_stats AS MATERIALIZED (
-        SELECT count(*)::int AS cnt FROM remaining_eligible
-      ),
-      recent_company_comments AS MATERIALIZED (
-        SELECT
-          ${issueComments.issueId} AS issue_id,
-          ${issueComments.createdAt} AS created_at
-        FROM ${issueComments}
-        WHERE (SELECT cnt FROM remaining_stats) > ${PARTICIPATION_BOUNDED_CUTOFF_MIN_REMAINING}
-          AND (SELECT cnt FROM remaining_stats) <= ${PARTICIPATION_ADAPTIVE_PROBE_THRESHOLD}
-          AND (SELECT t_cutoff FROM cutoff) IS NOT NULL
-          AND ${issueComments.companyId} = ${companyId}
-          AND ${issueComments.createdAt} >= (SELECT t_cutoff FROM cutoff)
-        ORDER BY ${issueComments.createdAt} DESC
-        LIMIT ${PARTICIPATION_BOUNDED_CUTOFF_ROW_CAP + 1}
-      ),
-      recent_company_logs AS MATERIALIZED (
-        SELECT
-          ${activityLog.entityId} AS entity_id,
-          ${activityLog.createdAt} AS created_at
-        FROM ${activityLog}
-        WHERE (SELECT cnt FROM remaining_stats) > ${PARTICIPATION_BOUNDED_CUTOFF_MIN_REMAINING}
-          AND (SELECT cnt FROM remaining_stats) <= ${PARTICIPATION_ADAPTIVE_PROBE_THRESHOLD}
-          AND (SELECT t_cutoff FROM cutoff) IS NOT NULL
-          AND ${canonicalLogFilter}
-          AND ${activityLog.createdAt} >= (SELECT t_cutoff FROM cutoff)
-        ORDER BY ${activityLog.createdAt} DESC
-        LIMIT ${PARTICIPATION_BOUNDED_CUTOFF_ROW_CAP + 1}
-      ),
-      recent_cutoff_flags AS MATERIALIZED (
-        SELECT
-          (SELECT cnt FROM remaining_stats) > ${PARTICIPATION_BOUNDED_CUTOFF_MIN_REMAINING}
-            AND (SELECT cnt FROM remaining_stats) <= ${PARTICIPATION_ADAPTIVE_PROBE_THRESHOLD}
-            AND (SELECT t_cutoff FROM cutoff) IS NOT NULL
-            AND (SELECT count(*) FROM recent_company_comments) <= ${PARTICIPATION_BOUNDED_CUTOFF_ROW_CAP} AS use_recent_comments,
-          (SELECT cnt FROM remaining_stats) > ${PARTICIPATION_BOUNDED_CUTOFF_MIN_REMAINING}
-            AND (SELECT cnt FROM remaining_stats) <= ${PARTICIPATION_ADAPTIVE_PROBE_THRESHOLD}
-            AND (SELECT t_cutoff FROM cutoff) IS NOT NULL
-            AND (SELECT count(*) FROM recent_company_logs) <= ${PARTICIPATION_BOUNDED_CUTOFF_ROW_CAP} AS use_recent_logs
-      ),
-      recent_comments_agg AS MATERIALIZED (
-        SELECT issue_id, MAX(created_at) AS latest_comment_at
-        FROM recent_company_comments
-        WHERE (SELECT use_recent_comments FROM recent_cutoff_flags)
-        GROUP BY issue_id
-      ),
-      recent_logs_agg AS MATERIALIZED (
-        SELECT entity_id, MAX(created_at) AS latest_log_at
-        FROM recent_company_logs
-        WHERE (SELECT use_recent_logs FROM recent_cutoff_flags)
-        GROUP BY entity_id
-      ),
-      bulk_comments AS MATERIALIZED (
-        SELECT
-          ${issueComments.issueId} AS issue_id,
-          MAX(${issueComments.createdAt}) AS latest_comment_at
-        FROM ${issueComments}
-        WHERE (SELECT cnt FROM remaining_stats) > ${PARTICIPATION_ADAPTIVE_PROBE_THRESHOLD}
-          AND ${issueComments.companyId} = ${companyId}
-          AND ${issueComments.createdAt} >= COALESCE((SELECT t_cutoff FROM cutoff), '-infinity'::timestamptz)
-        GROUP BY ${issueComments.issueId}
-      ),
-      bulk_logs AS MATERIALIZED (
-        SELECT
-          ${activityLog.entityId} AS entity_id,
-          MAX(${activityLog.createdAt}) AS latest_log_at
-        FROM ${activityLog}
-        WHERE (SELECT cnt FROM remaining_stats) > ${PARTICIPATION_ADAPTIVE_PROBE_THRESHOLD}
-          AND (SELECT t_cutoff FROM cutoff) IS NOT NULL
-          AND ${canonicalLogFilter}
-          AND ${activityLog.createdAt} >= (SELECT t_cutoff FROM cutoff)
-        GROUP BY ${activityLog.entityId}
-      ),
+      ${buildBoundedRecentCutoffCtes(companyId, canonicalLogFilter, {
+        enforceUpperBound: false,
+        enablePartialWatermark: true,
+        scanCap: useUpdatedCutoff
+          ? PARTICIPATION_BOUNDED_CUTOFF_SCAN_CAP
+          : PARTICIPATION_BOUNDED_CUTOFF_ROW_CAP,
+      })},
       remaining_probed AS (
         SELECT
           e.id,
+          e.parent_id,
           e.updated_at,
           e.completed_at,
           e.status,
@@ -824,74 +819,53 @@ export async function selectParticipationCandidates(
           ) AS canonical_at
         FROM remaining_eligible e
         LEFT JOIN recent_comments_agg rc
-          ON (SELECT use_recent_comments FROM recent_cutoff_flags)
+          ON ((SELECT use_recent_comments FROM recent_cutoff_flags) OR (SELECT use_partial_comments FROM recent_cutoff_flags))
+          ${hasAboveBoundaryRemaining ? sql`AND NOT ${aboveBoundaryExpr}` : sql``}
           AND rc.issue_id = e.id
         LEFT JOIN LATERAL (
           SELECT ${issueComments.createdAt} AS latest_comment_at
           FROM ${issueComments}
-          WHERE NOT (SELECT use_recent_comments FROM recent_cutoff_flags)
+          WHERE ((NOT (SELECT use_recent_comments FROM recent_cutoff_flags) AND rc.latest_comment_at IS NULL)${hasAboveBoundaryRemaining ? sql` OR ${aboveBoundaryExpr}` : sql``})
             AND ${issueComments.companyId} = ${companyId}
             AND ${issueComments.issueId} = e.id
-            AND ${issueComments.createdAt} >= COALESCE((SELECT t_cutoff FROM cutoff), '-infinity'::timestamptz)
+            AND ${issueComments.createdAt} >= ${effectiveCutoffExpr}
+            AND (
+              NOT (SELECT use_partial_comments FROM recent_cutoff_flags)
+              ${hasAboveBoundaryRemaining ? sql`OR ${aboveBoundaryExpr}` : sql``}
+              OR (SELECT comments_watermark FROM recent_cutoff_flags) IS NULL
+              OR ${issueComments.createdAt} <= (SELECT comments_watermark FROM recent_cutoff_flags)
+            )
           ORDER BY ${issueComments.createdAt} DESC
           LIMIT 1
         ) lc ON TRUE
         LEFT JOIN recent_logs_agg rl
-          ON (SELECT use_recent_logs FROM recent_cutoff_flags)
+          ON ((SELECT use_recent_logs FROM recent_cutoff_flags) OR (SELECT use_partial_logs FROM recent_cutoff_flags))
+          ${hasAboveBoundaryRemaining ? sql`AND NOT ${aboveBoundaryExpr}` : sql``}
           AND rl.entity_id = e.id::text
         LEFT JOIN LATERAL (
           SELECT ${activityLog.createdAt} AS latest_log_at
           FROM ${activityLog}
-          WHERE NOT (SELECT use_recent_logs FROM recent_cutoff_flags)
+          WHERE ((NOT (SELECT use_recent_logs FROM recent_cutoff_flags) AND rl.latest_log_at IS NULL)${hasAboveBoundaryRemaining ? sql` OR ${aboveBoundaryExpr}` : sql``})
             AND ${canonicalLogFilter}
             AND ${activityLog.entityId} = e.id::text
-            AND ${activityLog.createdAt} >= COALESCE((SELECT t_cutoff FROM cutoff), '-infinity'::timestamptz)
+            AND ${activityLog.createdAt} >= ${effectiveCutoffExpr}
+            AND (
+              NOT (SELECT use_partial_logs FROM recent_cutoff_flags)
+              ${hasAboveBoundaryRemaining ? sql`OR ${aboveBoundaryExpr}` : sql``}
+              OR (SELECT logs_watermark FROM recent_cutoff_flags) IS NULL
+              OR ${activityLog.createdAt} <= (SELECT logs_watermark FROM recent_cutoff_flags)
+            )
           ORDER BY ${activityLog.createdAt} DESC
           LIMIT 1
         ) ll ON TRUE
-        WHERE (SELECT cnt FROM remaining_stats) <= ${PARTICIPATION_ADAPTIVE_PROBE_THRESHOLD}
-          AND (
+        WHERE (
             (SELECT t_cutoff FROM cutoff) IS NULL
+            ${hasAboveBoundaryRemaining ? sql`OR ${aboveBoundaryExpr}` : sql``}
             OR GREATEST(e.updated_at, to_timestamp(0)) >= (SELECT t_cutoff FROM cutoff)
             OR rc.latest_comment_at IS NOT NULL
             OR lc.latest_comment_at IS NOT NULL
             OR rl.latest_log_at IS NOT NULL
             OR ll.latest_log_at IS NOT NULL
-          )
-        UNION ALL
-        SELECT
-          e.id,
-          e.updated_at,
-          e.completed_at,
-          e.status,
-          e.priority_rank,
-          e.archived_at,
-          e.needs_archive_check,
-          bc.latest_comment_at,
-          COALESCE(bl.latest_log_at, ll_fallback.latest_log_at) AS latest_log_at,
-          GREATEST(
-            e.updated_at,
-            COALESCE(bc.latest_comment_at, to_timestamp(0)),
-            COALESCE(bl.latest_log_at, ll_fallback.latest_log_at, to_timestamp(0))
-          ) AS canonical_at
-        FROM remaining_eligible e
-        LEFT JOIN bulk_comments bc ON bc.issue_id = e.id
-        LEFT JOIN bulk_logs bl ON bl.entity_id = e.id::text
-        LEFT JOIN LATERAL (
-          SELECT ${activityLog.createdAt} AS latest_log_at
-          FROM ${activityLog}
-          WHERE (SELECT t_cutoff FROM cutoff) IS NULL
-            AND ${canonicalLogFilter}
-            AND ${activityLog.entityId} = e.id::text
-          ORDER BY ${activityLog.createdAt} DESC
-          LIMIT 1
-        ) ll_fallback ON TRUE
-        WHERE (SELECT cnt FROM remaining_stats) > ${PARTICIPATION_ADAPTIVE_PROBE_THRESHOLD}
-          AND (
-            (SELECT t_cutoff FROM cutoff) IS NULL
-            OR GREATEST(e.updated_at, to_timestamp(0)) >= (SELECT t_cutoff FROM cutoff)
-            OR bc.latest_comment_at IS NOT NULL
-            OR bl.latest_log_at IS NOT NULL
           )
       ),
       ranked AS MATERIALIZED (
@@ -899,6 +873,7 @@ export async function selectParticipationCandidates(
         FROM (
           SELECT
             s.id,
+            s.parent_id,
             s.updated_at,
             s.completed_at,
             s.status,
@@ -912,6 +887,7 @@ export async function selectParticipationCandidates(
           UNION ALL
           SELECT
             rp.id,
+            rp.parent_id,
             rp.updated_at,
             rp.completed_at,
             rp.status,
@@ -927,13 +903,14 @@ export async function selectParticipationCandidates(
       )
     SELECT
       page.id::text AS id,
-      _pe.parent_id::text AS parent_id,
+      page.parent_id::text AS parent_id,
       page.latest_comment_at,
       page.latest_log_at,
       page.has_archive${archivePageSelect}
     FROM (
       SELECT
         r.id,
+        r.parent_id,
         r.priority_rank,
         r.canonical_at,
         r.updated_at,
@@ -944,7 +921,6 @@ export async function selectParticipationCandidates(
       ${finalArchiveFilterClause}
       ${limitOffsetClause}
     ) page
-    LEFT JOIN eligible _pe ON _pe.id = page.id
     ${archivePageJoin}
     ORDER BY ${orderSpec.pageOrderBy}
   `);

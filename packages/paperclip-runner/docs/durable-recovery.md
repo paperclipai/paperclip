@@ -33,13 +33,25 @@ Neither quiet tool execution nor a productive turn is an idle session.
 
 The authenticated welcome advertises `connectionLeaseRenewalVersion: 1`.
 Supporting runners send `lease_renew` halfway through the remaining lease,
-independently of provider output. The request carries the current expiry and
-revocation epoch under the exact connection, lease, and run identity. The
-controller persists an extended expiry before returning `lease_renewed`, which
-also echoes the request's previous expiry. The runner updates its in-memory
-lease without replacing its process, provider, thread, turn, token, or epoch.
-Retries of the same observed expiry replay the persisted extension. Renewal
-never admits an expired, revoked, or differently bound credential.
+independently of provider output. After a reconnect they send it at once,
+because no renewal happens while the runner is disconnected. Otherwise a run
+of controller restarts with short connected windows between them could use up
+the lease without a renewal. When the welcome carries commands, the runner
+waits up to two seconds for `lease_renewed` before it runs them, so a slow
+command cannot delay the renewal. Control frames that arrive during this wait
+keep their order and are processed after the welcome commands. If the reply
+comes later, the runner applies it after each welcome command and before it
+exits for an expired lease. It accepts this one reply even after its local
+expiry, because the controller renews only a lease that is still valid on its
+side; the reply must echo the outstanding request and extend the lease past
+now. The request
+carries the current expiry and revocation epoch under the exact connection,
+lease, and run identity. The controller persists an extended expiry before
+returning `lease_renewed`, which also echoes the request's previous expiry.
+The runner updates its in-memory lease without replacing its process,
+provider, thread, turn, token, or epoch. Retries of the same observed expiry
+replay the persisted extension. Renewal never admits an expired, revoked, or
+differently bound credential.
 
 The controller answers `lease_renew` (and `pong`) as soon as the frame is
 decrypted, outside the per-connection chain that serializes events, command
@@ -89,6 +101,28 @@ Before parking a settled Runner, the controller waits for its durable drain
 receipt within the same 30-second budget used for warm admission. A Claude
 turn-end provider restart can delay that receipt beyond one second. The wait
 returns as soon as the drain is proved; it adds no fixed delay to a ready Runner.
+
+## Claude restore connects when the session opens
+
+When the Runner restores a Claude session, ACPX resumes the saved provider
+session during `session.open`. It starts the agent, sends `session/resume`, and
+keeps that connection for the first turn. Without this, ACPX reuses the saved
+record and starts the agent only at the first prompt. Then any setting applied
+at open, such as Claude effort, starts the agent on a temporary connection
+first, so the restore starts the agent twice.
+
+Every restore passes the checkpoint's backend session id as `resumeSessionId`.
+ACPX still reuses a matching saved record without starting the agent. So for
+Claude, after the saved record passes the identity checks, the adapter hides it
+from ACPX for that one `ensureSession` call. The record is not changed first,
+so a failed open leaves it as it was. Only a prompted record qualifies, or one
+that an earlier restore of this kind wrote. Fresh opens and other agents keep
+the lazy reuse.
+
+ACPX then writes a new record with the same record id and backend session id,
+marked `session_origin: "resume"`. Its own message list starts empty. Claude
+keeps the conversation in its transcript, and `session/resume` loads it. A fresh
+open never resets a record marked this way as an abandoned bootstrap.
 
 ## ACPX checkpoints after a rejected turn start
 
@@ -449,8 +483,9 @@ Credential pruning cannot remove this history. Older controllers reject v2 state
 current controllers can still restore v1 state without granting it this proof.
 Checkpoint decoding and external persistence never add missing origin history.
 
-`inspectUnclaimedBootstrapCheckpoint` validates the complete four-part bootstrap
-journal and exact identity. Only pending `run.prepare` and `session.open` commands
+`inspectUnclaimedBootstrapCheckpoint` validates the complete bootstrap
+journal (`header`, `cursor`, optional `run-attach-template`, and the two
+bootstrap commands) and exact identity. Only pending `run.prepare` and `session.open` commands
 are allowed. Any credential issuance, connection, command delivery, event, warm
 transition or unsupported history prevents the proof. Its fingerprint lets an
 embedding owner recheck the exact revision under its execution fence. The proof
@@ -738,6 +773,17 @@ callback that this process is not running (`dispatchToolCallback`) as
 earlier controller can never record a result, so this is the callback's only
 settlement, and it never executes the operation again. Every other unresolved
 input stays unsettled.
+
+A follow-up run that attaches to the same session retains the source run's
+inputs (`retain_only`) and never dispatches or recovers them through a tool
+authority. Before its attach gate it applies the same restart rule to the source
+journal (`settleOrphanedSourceToolInputs`): an input settles as
+`tool_call_interrupted_by_restart` only when an earlier controller journaled it
+before this controller started, the provider turn that issued it has closed, and
+this process does not run or own its callback. An input first committed during
+the attachment (for example a retained provider suffix), an input from an open
+turn, and a callback this process still runs keep refusing with
+`native_runner_source_semantic_reconciliation_required`.
 
 `write_document` needs neither fallback. Its revision and its idempotency
 receipt commit in one transaction under the run and issue row locks, and the

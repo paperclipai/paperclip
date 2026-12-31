@@ -259,15 +259,33 @@ connections, including provider-native tools. Company permissions, approval
 gates, and workspace isolation still apply. Explicit restrictive modes remain
 restrictive; omitted settings use full auto.
 
-Assigned app tools can use `paperclip_search_assigned_tools` and
-`paperclip_call_assigned_tool` instead of direct tool definitions. Search with
-`{"query":"github"}` and call an exact returned tool name. Omitted, empty or
-whitespace-only `schemaTool` values perform normal discovery, including when
-`schemaOffset` is zero. To read a large schema, set `schemaTool` to the exact
-`inputSchemaRef` from discovery and follow `nextSchemaOffset`. A positive
-`schemaOffset` requires a nonblank reference. Unknown or revoked references
-return guidance to search again; discovery still checks current grants and work
-modes against the session's pinned catalog.
+New app-enabled runs advertise `paperclip_search_assigned_tools` and
+`paperclip_call_assigned_tool` alongside the direct actions that fit. Search
+with `{"query":"github"}`. Pass the same query and the returned `nextCursor`
+as `cursor` for the next page. Use `schemaTool` with the returned
+`inputSchemaRef` and an empty query for a large schema. Follow
+`nextSchemaOffset` as `schemaOffset`. Call with `name`, `ref` and `arguments`.
+Search and dispatch check current access. Search again if an operation
+changes. A new grant with mandatory instructions can require a continuation.
+The live contract uses a distinct checkpoint fingerprint. Legacy runs keep
+their original names and offsets. See the [Runner guide](../packages/paperclip-runner/README.md).
+
+For a live call that returns `run_tool_unavailable`, search again. Use the
+exact `name` and `ref` from one fresh result only if the action is still
+permitted. For an execution denial with a verified reference, the tool
+access audit records
+`referencedCatalogEntryId` and `denialCause` on the denied call. The public
+error omits both fields. Schema reads and read-only checks do not execute
+actions or create denied-call records.
+
+While a plugin describes its workspace, Core can fetch and authorize one
+batch of assigned app actions. This work runs during `tool_authority`.
+After the plugin reports its capabilities, `tool_selection` fits direct
+actions into the remaining count and byte limits in one pass. If the
+Runner rejects the initial catalog for capacity before a turn starts,
+Core can retry once with search and call after it confirms that the first
+attempt has stopped. The retry uses the replacement task's workspace tools.
+App permissions stay the same.
 
 Test questions, saved plan revisions, approval before task handoff, status
 lookups, and `/new` preserving chat history. Hiring additionally requires the
@@ -528,6 +546,11 @@ that classification finishes.
 - A verified live runner re-registers its existing PRP authority and reconnects
   with the same operating-system PID. Paperclip does not spawn a competing
   runner.
+- An SSH execution target carries `sshLeaseBinding` from its scoped saved lease:
+  the original provider lease ID and the host, port, user, and configured workspace.
+  Recovery checks that binding before verifying the remote runner and process.
+  The provider lease ID retains the remote shell's resolved workspace path;
+  recovery does not reconstruct it from the configured path's spelling.
 - For a running sandbox session, recovery checks the original provider lease,
   remote workspace, durable runner identity, and process marker inside that
   sandbox. The process marker must include the Linux boot ID and start ticks;
@@ -587,14 +610,19 @@ A resumed sandbox lease can contain a workspace whose provider never started. A 
 
 ### Runner lifecycle default
 
-New native Codex, Claude and OpenCode agents store no `lifecycleMode`. For Codex
-and OpenCode on a local target, the controller resolves that to `warm` with the default 5-minute idle
+New native Codex, Claude and OpenCode agents store no `lifecycleMode`. For them
+on a local target, the controller resolves that to `warm` with the default 5-minute idle
 window (`resolveHeartbeatNativeLifecyclePolicy`), so a follow-up turn on the same
 task reuses the live runner and provider session instead of launching and
-loading them again. Claude (ACPX) relaunches its provider process on every
-follow-up turn by design, so warm does not shorten its follow-up and it resolves
-to `per_turn`, as do remote targets, other harnesses and managed providers
-without warm support. An explicit `per_turn` or `warm` choice
+loading them again. Claude (ACPX) still replaces its provider process between runs,
+so that no late tool call of one run can reach the next. A warm runner does this
+while it is idle: 400 ms after the finished turn is acknowledged it retires the old process,
+starts a fresh one and loads the session (`prepare_idle_provider`), and the next
+run adopts that ready process. A runner on a task host does the same while it waits.
+At most eight idle local sessions stay warm (`LOCAL_WARM_IDLE_SESSION_LIMIT`). The
+least recently used ones save their state and stop, and start cold on their next message.
+Remote targets without a reusable lease, other harnesses and managed providers without warm
+support resolve to `per_turn`. An explicit `per_turn` or `warm` choice
 ("Turn by turn" or "Warm session" in the agent's Runner lifecycle field) always
 wins, and a session keeps the policy it was admitted with. The measurements are
 in [`plans/2026-11-07-warm-follow-up-ttft.md`](plans/2026-11-07-warm-follow-up-ttft.md).
@@ -605,6 +633,16 @@ controller dies without suspending it, runnerd proves after the grace that no
 controller re-authenticated, stops its provider, keeps its durable state for a
 cold resume, and exits. A graceful controller shutdown suspends idle warm
 sessions first. A per-turn local runner keeps its connection-lease bound.
+
+On a task host (a Paperclip sandbox or Paperclip Computer), a warm runner also stays
+up after its turn. The next message attaches to it, and no runner starts. The runner
+parks (saves its state and stops) after 15 minutes, or at the end of a shorter idle
+window. It parks earlier when the controller restarts or the tenant prepares for sleep.
+Until then it counts as idle work, so its machine stays awake. Set
+`PAPERCLIP_WARM_RUNNER_PARK_DELAY_MS` on the controller to change the 15 minutes, up to
+the idle window. A lower value uses less memory and machine time, and `0` parks right
+after each turn. After it parks, the controller keeps the session for the rest of the
+window.
 
 Only successful turns retain a live warm provider session. A structured failed
 or cancelled result must retire that session and collect its managed files before
@@ -765,3 +803,45 @@ records rotation, unchanged credential, changed binding, undispatched task, or a
 null export. No secret bytes appear in PRP events or lease metadata. The plugin
 provider must support live account-bound exports before enabling the paired Core
 handler.
+
+## Native task context delivery
+
+`get_task_context` includes a bounded child-task overview. Child titles and
+descriptions can be excerpts, marked by `titleTruncated` or
+`descriptionTruncated`. Use `get_task_context` with `view: "full"` to read
+the complete authorized context JSON in bounded text pages, including child
+requirements and exact accepted/source plan revisions. Continue with the returned
+`nextOffset` and `contextDigest`; concatenate only pages with the same digest.
+The live authority retains one serialized snapshot, up to 16 MiB, and rechecks
+access before each page. Pages do not reload every child description or serialize
+the full context again. Start at offset 0 to refresh the snapshot. If a restart
+rebuilds a different snapshot, discard prior pages and restart. A larger snapshot
+returns `paperclip_runner_context_snapshot_too_large`; use scoped comment and
+document reads instead. This route also works
+for native reviewers, Muse, and skill tests without adding a tool grant.
+`childTasksTruncated` reports when the overview omits rows. The full view still
+includes at most 100 visible children; broader task discovery remains subject to
+the profile's existing read permissions.
+The overview does not rewrite the source tasks or shorten the active task's
+scope and approval context.
+
+Saved continuation review outcomes use the child's current task and channel
+access. Inaccessible outcomes are omitted from a fresh full-context read without
+changing the saved continuation. Cached pages recheck these children even when
+they are outside the current child-task overview. The semantic authority returns
+`paperclip_runner_context_access_revoked` if access changes between pages; start
+a new full-context read instead of retrying the old snapshot.
+
+The complete response must fit the native tool-result delivery budget. If the
+remaining active-task or approval context is too large, the tool returns
+`paperclip_runner_task_context_too_large` with bounded approval references and
+the same scoped paging read instead
+of leaving a result that the Runner cannot deliver. This is an incomplete read,
+not evidence that omitted requirements or approval gates are absent.
+The native tool fingerprint advances for the added paging arguments. Saved
+threads with the older tool schema receive a fresh provider bootstrap, while
+their saved session, workspace and command journal remain available to recovery.
+Completed children count as read only when the overview returns them or all
+pages of their full snapshot have been read in order. Failed reads and skipped
+pages do not clear the parent completion gate. Oversized overview failures retain
+the fresh run and saved-continuation authority used by completion drivers.

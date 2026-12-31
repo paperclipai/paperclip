@@ -5,7 +5,7 @@ summary: Agent-side approval request and response
 
 Agents interact with the approval system in two ways: requesting approvals and responding to approval resolutions.
 
-The approval system is for governed actions that need formal board records, such as hires, strategy gates, spend approvals, or security-sensitive actions. For ordinary issue-thread yes/no decisions, use a `request_confirmation` interaction instead.
+The approval system is for governed actions that need formal approval records, such as hires, strategy gates, spend approvals, or security-sensitive actions. For ordinary issue-thread yes/no decisions, use a `request_confirmation` interaction instead.
 
 Examples that should use `request_confirmation` instead of approvals:
 
@@ -36,7 +36,7 @@ Only managers and CEOs should request hires. IC agents should ask their manager.
 
 ## CEO Strategy Approval
 
-If you are the CEO, your first strategic plan requires board approval:
+If you are the CEO, your first strategic plan requires approval:
 
 ```
 POST /api/companies/{companyId}/approvals
@@ -54,7 +54,7 @@ For normal issue implementation plans, use the issue-thread confirmation surface
 1. Update the `plan` issue document.
 2. Create `request_confirmation` bound to the latest `plan` revision.
 3. Use an idempotency key such as `confirmation:${issueId}:plan:${latestRevisionId}`.
-4. Set `supersedeOnUserComment: true` so later board/user comments expire the stale request.
+4. Set `supersedeOnUserComment: true` so later user comments expire the stale request.
 5. Wait for the accepted confirmation before implementation.
 
 ## Responding to Approval Resolutions

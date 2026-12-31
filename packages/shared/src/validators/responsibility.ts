@@ -78,6 +78,7 @@ const createResponsibilityFields = z.object({
   evidence: optionalText,
   /** Board: defaults to the acting user. Agent: defaults to the person its run works for. */
   ownerUserId: z.string().trim().min(1).optional(),
+  ownerTeamId: z.string().uuid().optional().nullable(),
   /** Board only; agents always create `proposed`. Board default: `active`. */
   status: z.enum(RESPONSIBILITY_STATUSES).optional(),
   /** Board only; agents always create `onboarding`. Board default: `manual`. */
@@ -155,6 +156,7 @@ export const updateResponsibilitySchema = z.object({
   /** Move it to the live area with this title (any case), made in the same transaction when there is none. Not with `areaId`. */
   areaTitle: title.optional(),
   runByAgentId: z.string().uuid().optional().nullable(),
+  ownerTeamId: z.string().uuid().optional().nullable(),
   evidence: optionalText,
   sortOrder: sortOrder.optional(),
   /** `null` clears the override. */
@@ -232,15 +234,25 @@ export const responsibilityLinkLookupQuerySchema = z.object({
   projectId: z.string().uuid().optional(),
   routineId: z.string().uuid().optional(),
   skillId: z.string().uuid().optional(),
+  recordDatabaseId: z.string().uuid().optional(),
 }).refine(
-  (value) => [value.projectId, value.issueId, value.routineId, value.skillId].filter((id) => id !== undefined).length === 1,
-  { message: "Provide exactly one of issueId, projectId, routineId or skillId" },
+  (value) =>
+    [value.projectId, value.issueId, value.routineId, value.skillId, value.recordDatabaseId].filter(
+      (id) => id !== undefined,
+    ).length === 1,
+  { message: "Provide exactly one of issueId, projectId, routineId, skillId or recordDatabaseId" },
 );
 
 export type ResponsibilityLinkLookupQuery = z.infer<typeof responsibilityLinkLookupQuerySchema>;
 
-/** What can be filed under a responsibility by kind and id. */
-export const RESPONSIBILITY_FILE_ITEM_KINDS = ["project", "task", "routine", "skill"] as const;
+  /** What can be filed under a responsibility by kind and id. */
+export const RESPONSIBILITY_FILE_ITEM_KINDS = [
+  "project",
+  "task",
+  "routine",
+  "skill",
+  "record_database",
+] as const;
 export type ResponsibilityFileItemKind = (typeof RESPONSIBILITY_FILE_ITEM_KINDS)[number];
 
 const fileItem = z.object({

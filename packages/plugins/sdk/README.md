@@ -42,7 +42,7 @@ pnpm add @paperclipai/plugin-sdk
 The SDK is stable enough for local development and first-party examples, but the runtime deployment model is still early.
 
 - Plugin workers and plugin UI should both be treated as trusted code today.
-- Plugin UI bundles run as same-origin JavaScript inside the main Paperclip app. They can call ordinary Paperclip HTTP APIs with the board session, so manifest capabilities are not a frontend sandbox.
+- Plugin UI bundles run as same-origin JavaScript inside the main Paperclip app. They can call ordinary Paperclip HTTP APIs with the signed-in user's session, so manifest capabilities are not a frontend sandbox.
 - Local-path installs and the repo example plugins are development workflows. They assume the plugin source checkout exists on disk.
 - For deployed plugins, publish an npm package and install that package into the Paperclip instance at runtime.
 - The current host runtime expects a writable filesystem, `npm` available at runtime, and network access to the package registry used for plugin installation.
@@ -746,7 +746,7 @@ addition to `issue.comments.create`. The host independently verifies that
 applying the comment — a plugin cannot forge attribution to an arbitrary or
 inactive user id. When the issue has a non-terminal status and an assigned
 agent, a human-attributed comment also wakes that assignee, the same way a
-board user's comment does in the web app.
+user's comment does in the web app.
 
 Required capabilities:
 
@@ -1459,9 +1459,12 @@ Dev server endpoints:
 ### Persistent application shell contributions
 
 An `appShellOverlay` slot uses `ui.action.register` and the standard
-`PluginWidgetProps` context. It survives navigation and unmounts on account or
-company changes, sign-out and onboarding. Plugins own panel accessibility and
-request cleanup. See [the distribution and lifecycle contract](../../../doc/plugins/DISTRIBUTION-PLUGINS.md).
+`PluginWidgetProps` context. By default (`mountScope: "shell"`), it survives
+navigation inside the company shell and unmounts on account or company changes,
+sign-out, and onboarding. Slots that declare `mountScope: "session"` mount once
+at the signed-in app root across routes (including onboarding and company
+switches) and unmount only on account change or sign-out. Plugins own panel
+accessibility and request cleanup. See [the distribution and lifecycle contract](../../../doc/plugins/DISTRIBUTION-PLUGINS.md).
 
 ## Project storage and task workspaces
 
@@ -1593,7 +1596,34 @@ through plugin entities, state, data handlers, UI, or logs. Agent instance
 secrets retain their existing lifecycle contract. Back up the tenant's existing
 local secrets master key together with its database.
 
-### Project Git credentials
+### Workspace repository identity
+
+Each `PluginWorkspace` from `ctx.projects.listWorkspaces`,
+`getPrimaryWorkspace`, `getWorkspaceForIssue` and `readSnapshots` carries an
+optional `repository` field:
+
+```ts
+repository?: {
+  host: string;          // "github.com", or "host:port" for a non-default HTTPS port
+  path: string;          // "abc/def"; lowercased for github.com
+  canonicalUrl: string;  // "https://github.com/abc/def"
+  hostRepoId: string | null; // GitHub repository ID that Core recorded, if any
+} | null;
+```
+
+Core derives `host`, `path` and `canonicalUrl` from `repoUrl` (HTTPS, `ssh://`,
+`git://` or `git@host:path`), removing credentials, `.git` and trailing
+slashes. `hostRepoId` comes only from the workspace's
+`metadata.githubRepositoryId`; Core never infers it from the URL. The field is
+`null` when the workspace has no recognizable remote URL, and absent on hosts
+that predate it. `repoUrl` is unchanged.
+
+URL-derived fields are lookup hints. A plugin that shares state between
+workspaces, such as one disk per repository, must key it by a verified host ID
+(for example `<host>#id:<hostRepoId>`, see `repositoryIdentityKey` in
+`@paperclipai/shared`) and must confirm that ID with the host itself. Never
+share state because two workspaces have the same path alone.
+
 
 Trusted workspace providers can declare `projects.git-credentials` and call
 `ctx.projects.resolveGitCredential(projectId, workspaceId, companyId)` from the

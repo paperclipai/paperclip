@@ -4,18 +4,183 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildTrace, normalizeChecks, pendingChecks, traceUrl } from "./trace.mjs";
-import { associatedOwnerPr, associatedProfilePr, authorizedActors, exportMode, sampleRate, trustedOwnerIds } from "./authorize.mjs";
+import {
+  associatedOwnerPr,
+  associatedProfilePr,
+  authorizedActors,
+  exportMode,
+  repository,
+  repositoryId,
+  sampleRate,
+  trustedOwnerIds,
+} from "./authorize.mjs";
 
-const repository = "paperclipai/paperclip";
 const repoPath = `/repos/${repository}`;
+const allowedPaginationPrefixes = [`${repoPath}/`, `/repositories/${repositoryId}/`];
 const maxBytes = 32 * 1024 * 1024;
-const gh = (args) => execFileSync("gh", ["api", ...args], { maxBuffer: maxBytes, timeout: 60_000 });
+// Full-suite PR runs carry 85+ jobs with nested step payloads; 50- and 100-job
+// pages can exceed GitHub's ~10s REST gateway timeout (HTTP 502) on multi-attempt
+// runs, whereas 30-job per-page requests stay around 4.5-5s and retry individually.
+export const runJobsPageSize = 30;
+const transientGhPattern = /HTTP 50[0234]|HTTP 52[0-4]|Bad Gateway|Service Unavailable|Gateway Timeout|Internal Server Error|ECONNRESET|ETIMEDOUT|TLS handshake|unexpected EOF|connection reset|timed out|temporary failure/i;
+const syncSleepBuffer = new Int32Array(new SharedArrayBuffer(4));
+const defaultSyncSleep = (ms) => { Atomics.wait(syncSleepBuffer, 0, 0, Math.max(0, ms)); };
+
+export function ghWithRetry(
+  args,
+  {
+    run = (ghArgs) => execFileSync("gh", ["api", ...ghArgs], { maxBuffer: maxBytes, timeout: 60_000 }),
+    sleep = defaultSyncSleep,
+    maxRetries = 3,
+    baseDelayMs = 1000,
+  } = {},
+) {
+  let attempt = 0;
+  while (true) {
+    try {
+      return run(args);
+    } catch (error) {
+      const stderrText = `${error?.stderr?.toString?.() ?? ""}\n${error?.message ?? ""}`;
+      if (attempt >= maxRetries || error?.signal || error?.killed || !transientGhPattern.test(stderrText)) {
+        throw error;
+      }
+      attempt += 1;
+      sleep(Math.min(30_000, baseDelayMs * 2 ** (attempt - 1)));
+    }
+  }
+}
+
+const gh = (args) => ghWithRetry(args);
 const get = (endpoint) => JSON.parse(gh([endpoint]).toString());
 const pages = (endpoint, field) => JSON.parse(gh(["--paginate", "--slurp", endpoint]).toString())
   .flatMap((page) => field ? page[field] : page);
 
+export function fetchAttemptJobs(runId, attempt, getPage = get, pageSize = runJobsPageSize) {
+  const jobs = [];
+  for (let page = 1; ; page += 1) {
+    const response = getPage(`${repoPath}/actions/runs/${runId}/attempts/${attempt}/jobs?per_page=${pageSize}&page=${page}`);
+    const batch = Array.isArray(response?.jobs) ? response.jobs : [];
+    jobs.push(...batch);
+    if (batch.length < pageSize) break;
+  }
+  return jobs;
+}
+
+function nextLink(header) {
+  if (!header) return undefined;
+  const match = header.match(/<([^>]+)>;\s*rel="next"/);
+  if (!match?.[1]) return undefined;
+  try {
+    const parsed = new URL(match[1]);
+    if (
+      parsed.origin !== "https://api.github.com" ||
+      !allowedPaginationPrefixes.some((prefix) => parsed.pathname.startsWith(prefix))
+    ) {
+      throw new Error(`Refusing unexpected pagination URL: ${parsed.origin}${parsed.pathname}`);
+    }
+    return parsed.toString();
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith("Refusing unexpected pagination URL:")) throw error;
+    throw new Error("Refusing malformed pagination URL");
+  }
+}
+
+function rateLimitDelayMs(response, now, attempt, isRateLimited) {
+  const rawRetryAfter = response.headers?.get?.("retry-after");
+  const retryAfterTarget = rawRetryAfter == null || rawRetryAfter.trim() === ""
+    ? NaN
+    : /^\d+(?:\.\d+)?$/.test(rawRetryAfter) ? now + Number(rawRetryAfter) * 1000 : Date.parse(rawRetryAfter);
+  const retryAfter = Number.isFinite(retryAfterTarget) && retryAfterTarget > now ? retryAfterTarget - now : undefined;
+  const rawReset = response.headers?.get?.("x-ratelimit-reset");
+  const resetSeconds = /^\d+$/.test(rawReset ?? "") ? Number(rawReset) : undefined;
+  const resetWait = response.headers?.get?.("x-ratelimit-remaining") === "0" && resetSeconds !== undefined && resetSeconds * 1000 > now
+    ? resetSeconds * 1000 - now + 1000
+    : undefined;
+  const headerWait = Math.max(retryAfter ?? 0, resetWait ?? 0);
+  if (headerWait > 0) return headerWait;
+  return isRateLimited ? 60_000 * 2 ** (attempt - 1) : Math.min(60_000, 1000 * 2 ** (attempt - 1));
+}
+
+export function createEtagPaginatedClient({
+  token,
+  fetchImpl = fetch,
+  pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  now = Date.now,
+  attempts = 4,
+  maxPages = 100,
+  maxWaitMs = 5 * 60_000,
+  deadlineAt = () => Infinity,
+} = {}) {
+  const cached = new Map();
+  const transient = new Set([408, 425, 500, 502, 503, 504]);
+
+  async function fetchJson(url) {
+    const requestDeadline = Math.min(deadlineAt(), now() + maxWaitMs);
+    for (let attempt = 1; ; attempt += 1) {
+      const entry = cached.get(url);
+      const response = await fetchImpl(url, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: "application/vnd.github+json",
+          "X-GitHub-Api-Version": "2022-11-28",
+          ...(entry?.etag ? { "If-None-Match": entry.etag } : {}),
+        },
+        redirect: "error",
+        signal: AbortSignal.timeout(30_000),
+      });
+      if (response.status === 304 && entry) {
+        return { body: structuredClone(entry.body), next: entry.next };
+      }
+      if (response.ok) {
+        const body = await response.json();
+        const etag = response.headers?.get?.("etag");
+        const next = nextLink(response.headers?.get?.("link"));
+        if (etag) cached.set(url, { etag, body: structuredClone(body), next });
+        else cached.delete(url);
+        return { body, next };
+      }
+      void response.body?.cancel?.().catch(() => {});
+      const isRateLimited = response.status === 429 || (response.status === 403 && (
+        response.headers?.get?.("retry-after") != null ||
+        response.headers?.get?.("x-ratelimit-remaining") === "0"
+      ));
+      if ((isRateLimited || transient.has(response.status)) && attempt < attempts) {
+        const current = now();
+        const waitMs = rateLimitDelayMs(response, current, attempt, isRateLimited);
+        if (current + waitMs < Math.min(requestDeadline, deadlineAt())) {
+          await pause(waitMs);
+          continue;
+        }
+      }
+      throw new Error(`GitHub API request failed (HTTP ${response.status}) for ${url}`);
+    }
+  }
+
+  return async function fetchPages(endpoint, field) {
+    const items = [];
+    let url = `https://api.github.com${endpoint}`;
+    for (let pages = 0; url; pages += 1) {
+      if (pages >= maxPages) throw new Error(`Refusing excessive pagination (${maxPages} pages) for ${endpoint}`);
+      const { body, next } = await fetchJson(url);
+      const pageItems = field ? body[field] : body;
+      if (Array.isArray(pageItems)) items.push(...pageItems);
+      url = next;
+    }
+    return items;
+  };
+}
+
+export function resolveHoneycombConfig(env = process.env, { dryRun = false } = {}) {
+  const dataset = env.HONEYCOMB_CI_DATASET?.trim() || "";
+  const team = env.HONEYCOMB_TEAM?.trim() || "";
+  const environment = env.HONEYCOMB_ENVIRONMENT?.trim() || "";
+  if (!dryRun && !dataset) throw new Error("HONEYCOMB_CI_DATASET is not configured");
+  return { dataset, team, environment };
+}
+
 export async function sendEvents(events, apiKey, dataset, fetcher = fetch, pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms))) {
   if (!apiKey) throw new Error("HONEYCOMB_CI_API_KEY is not configured");
+  if (!dataset) throw new Error("HONEYCOMB_CI_DATASET is not configured");
   const transient = new Set([429, 500, 502, 503, 504]);
   for (let offset = 0; offset < events.length; offset += 250) {
     let pending = events.slice(offset, offset + 250);
@@ -53,10 +218,10 @@ export async function settledChecks(run, load, { waitMs = 15 * 60_000, intervalM
   pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), now = Date.now } = {}) {
   // The deadline is on the wall clock, so slow GitHub responses count against it.
   const deadline = now() + waitMs;
-  let checks = load();
+  let checks = await load();
   while (now() < deadline && pendingChecks(run, checks).length) {
     await pause(Math.min(intervalMs, deadline - now()));
-    checks = load();
+    checks = await load();
   }
   return checks;
 }
@@ -105,17 +270,23 @@ async function main() {
     console.log("No CODEOWNERS-authorized PR at this revision; no data exported.");
     return;
   }
-  const jobs = pages(`${repoPath}/actions/runs/${runId}/attempts/${attempt}/jobs?per_page=100`, "jobs");
+  const jobs = fetchAttemptJobs(runId, attempt);
   // Sampled runs wrote no timing artifacts, so none are read.
   const artifacts = mode === "sampled" ? [] : pages(`${repoPath}/actions/runs/${runId}/artifacts?per_page=100`, "artifacts")
     .filter((artifact) => artifact.name.startsWith(`ci-profile-${attempt}-`));
   if (!/^[a-f\d]{40}$/.test(run.head_sha)) throw new Error("Invalid head commit");
-  const loadChecks = () => normalizeChecks(run, {
-    checkRuns: pages(`${repoPath}/commits/${run.head_sha}/check-runs?per_page=100`, "check_runs"),
-    statuses: pages(`${repoPath}/commits/${run.head_sha}/statuses?per_page=100`),
-    workflowRuns: pages(`${repoPath}/actions/runs?head_sha=${run.head_sha}&per_page=100`, "workflow_runs"),
+  const settleWaitMs = args.includes("--dry-run") ? 0 : 15 * 60_000;
+  const settleDeadline = Date.now() + (settleWaitMs || 60_000);
+  const pollToken = process.env.GH_TOKEN || process.env.GITHUB_TOKEN;
+  const pollPages = pollToken
+    ? createEtagPaginatedClient({ token: pollToken, deadlineAt: () => settleDeadline })
+    : (endpoint, field) => Promise.resolve(pages(endpoint, field));
+  const loadChecks = async () => normalizeChecks(run, {
+    checkRuns: await pollPages(`${repoPath}/commits/${run.head_sha}/check-runs?per_page=100`, "check_runs"),
+    statuses: await pollPages(`${repoPath}/commits/${run.head_sha}/statuses?per_page=100`),
+    workflowRuns: await pollPages(`${repoPath}/actions/runs?head_sha=${run.head_sha}&per_page=100`, "workflow_runs"),
   });
-  const checks = await settledChecks(run, loadChecks, args.includes("--dry-run") ? { waitMs: 0 } : {});
+  const checks = await settledChecks(run, loadChecks, { waitMs: settleWaitMs });
   const directory = mkdtempSync(path.join(tmpdir(), "paperclip-ci-export-"));
   const records = [];
   let bytes = 0;
@@ -139,10 +310,11 @@ async function main() {
   });
   trace.events[0].data["ci.profile_source"] = mode;
   if (pr) trace.events[0].data["ci.pr_number"] = pr.number;
-  const dataset = process.env.HONEYCOMB_CI_DATASET || "paperclip-ci";
-  const url = traceUrl(process.env.HONEYCOMB_TEAM || "paperclip", process.env.HONEYCOMB_ENVIRONMENT || "test", dataset, trace);
+  const dryRun = args.includes("--dry-run");
+  const { dataset, team, environment } = resolveHoneycombConfig(process.env, { dryRun });
+  const url = team && environment && dataset ? traceUrl(team, environment, dataset, trace) : null;
   if (arg("--output")) writeFileSync(arg("--output"), JSON.stringify(trace, null, 2));
-  if (!args.includes("--dry-run")) {
+  if (!dryRun) {
     // Publish the completed root only after every child has been accepted.
     // A failed partial export must not advertise complete coverage.
     await sendEvents(trace.events.slice(1), process.env.HONEYCOMB_CI_API_KEY, dataset);
@@ -150,8 +322,8 @@ async function main() {
   }
   const summary = [
     `### CI profile${pr ? ` for PR #${pr.number}` : " (historical job/step baseline)"}`,
-    "", `[Open the full CI waterfall in Honeycomb](${url})`, "",
-    `${trace.jobCount} jobs · ${(trace.wallMs / 1000).toFixed(1)} seconds elapsed · ${trace.events.length} spans`,
+    ...(url ? ["", `[Open the full CI waterfall in Honeycomb](${url})`] : ["", `Trace ID: \`${trace.traceId}\``]),
+    "", `${trace.jobCount} jobs · ${(trace.wallMs / 1000).toFixed(1)} seconds elapsed · ${trace.events.length} spans`,
     "", `${trace.checkCount} outside checks · ${(trace.windowMs / 1000).toFixed(1)} seconds until the last one finished`,
     ...(mode === "sampled" ? ["", `Sampled run (1 in ${sampleRate}): job and step timings, without per-test detail.`] : []),
     "", `GitHub run: ${run.html_url}/attempts/${attempt}`, "",

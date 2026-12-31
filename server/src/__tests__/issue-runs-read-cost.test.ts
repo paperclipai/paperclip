@@ -12,8 +12,36 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 
 const external = resolveExternalTestDatabaseUrl("PAPERCLIP_ISSUE_RUNS_COST_TEST_DATABASE_URL");
 const support = external ? { supported: true } : await getEmbeddedPostgresTestSupport();
-type Plan = { "Relation Name"?: string; "Actual Rows": number; "Actual Loops": number;
-  "Rows Removed by Filter"?: number; "Rows Removed by Index Recheck"?: number; Plans?: Plan[] };
+type Plan = {
+  "Node Type"?: string;
+  "Relation Name"?: string;
+  "Index Name"?: string;
+  "Actual Rows": number;
+  "Actual Loops": number;
+  "Shared Hit Blocks"?: number;
+  "Shared Read Blocks"?: number;
+  "Rows Removed by Filter"?: number;
+  "Rows Removed by Index Recheck"?: number;
+  Plans?: Plan[];
+};
+
+function collectPlanNodes(node: Plan, out: Plan[] = []): Plan[] {
+  out.push(node);
+  for (const child of node.Plans ?? []) collectPlanNodes(child, out);
+  return out;
+}
+
+function makeIncompressibleBlob(kb: number): string {
+  const parts: string[] = [];
+  const totalBytes = kb * 1024;
+  let len = 0;
+  while (len < totalBytes) {
+    const chunk = randomUUID().replace(/-/g, "");
+    parts.push(chunk);
+    len += chunk.length;
+  }
+  return parts.join("").slice(0, totalBytes);
+}
 
 // The task chat reads a task's two latest runs before its first frame (the
 // chat bootstrap and `/issues/:id/runs?view=recent`). That read must cost the
@@ -79,7 +107,43 @@ describe.skipIf(!support.supported)("issue runs read cost", () => {
     expect(recent.map(run => run.runId)).toEqual([viaActivity!.id, direct2!.id]);
     expect(all.map(run => run.runId)).toEqual([viaActivity!.id, direct2!.id, direct1!.id]);
 
-    const runReads = queries.filter(({ query }) => /from "heartbeat_runs"/.test(query));
+    const selectedWithViaActivity = await activityService(db).runsForIssue(
+      companyId,
+      task!.id,
+      null,
+      undefined,
+      [viaActivity!.id, direct2!.id, direct1!.id],
+      { skipLivenessBackfill: true },
+    );
+    expect(selectedWithViaActivity.map(run => run.runId)).toEqual(all.map(run => run.runId));
+
+    const [convIssue, otherConvIssue] = await db.insert(issues).values([
+      { companyId, title: "Conversation issue", status: "in_progress", assigneeAgentId: agentId, conversationAgentId: agentId, conversationUserId: "user-1", conversationState: "active" },
+      { companyId, title: "Other conversation issue", status: "in_progress", assigneeAgentId: agentId, conversationAgentId: agentId, conversationUserId: "user-2", conversationState: "active" },
+    ]).returning();
+    const [convDirect, convForeignNative, convViaActivity, convForeignActivity] = await db.insert(heartbeatRuns).values([
+      { companyId, agentId, issueId: convIssue!.id, nativeIssueId: convIssue!.id, status: "succeeded", createdAt: new Date("2026-01-02T00:00:01Z") },
+      { companyId, agentId, issueId: convIssue!.id, nativeIssueId: otherConvIssue!.id, status: "succeeded", createdAt: new Date("2026-01-02T00:00:02Z") },
+      { companyId, agentId, nativeIssueId: convIssue!.id, status: "succeeded", createdAt: new Date("2026-01-02T00:00:03Z") },
+      { companyId, agentId, nativeIssueId: otherConvIssue!.id, status: "succeeded", createdAt: new Date("2026-01-02T00:00:04Z") },
+    ]).returning();
+    await db.insert(activityLog).values([
+      { companyId, actorType: "agent", actorId: agentId, action: "issue.updated", entityType: "issue", entityId: convIssue!.id, runId: convViaActivity!.id },
+      { companyId, actorType: "agent", actorId: agentId, action: "issue.updated", entityType: "issue", entityId: convIssue!.id, runId: convForeignActivity!.id },
+    ]);
+    const convAll = await activityService(db).runsForIssue(companyId, convIssue!.id, null, undefined, undefined, { skipLivenessBackfill: true });
+    const convSelected = await activityService(db).runsForIssue(
+      companyId,
+      convIssue!.id,
+      null,
+      undefined,
+      [convDirect!.id, convForeignNative!.id, convViaActivity!.id, convForeignActivity!.id],
+      { skipLivenessBackfill: true },
+    );
+    expect(convAll.map(run => run.runId)).toEqual([convViaActivity!.id, convDirect!.id]);
+    expect(convSelected.map(run => run.runId)).toEqual(convAll.map(run => run.runId));
+
+    const runReads = queries.filter(({ query }) => /from "heartbeat_runs"|from heartbeat_run_events/.test(query));
     expect(runReads.length).toBeGreaterThan(0);
     expect(recent.find(run => run.runId === direct2!.id)?.workPreview).toEqual([
       expect.objectContaining({ kind: "progress", name: "research" }),
@@ -117,7 +181,7 @@ describe.skipIf(!support.supported)("issue runs read cost", () => {
     ]).returning();
     const history = Array.from({ length: 125 }, (_, i) => ({
       id: randomUUID(), companyId: company!.id, agentId: agent!.id, issueId: i === 0 ? null : task!.id,
-      status: "succeeded", livenessState: "completed", createdAt: new Date(Date.UTC(2020, 0, 1, 0, 0, i)),
+      status: i === 124 ? "failed" : "succeeded", livenessState: "completed", createdAt: new Date(Date.UTC(2020, 0, 1, 0, 0, i)),
     }));
     await db.insert(heartbeatRuns).values(history);
     const [unrelated, foreign] = await db.insert(heartbeatRuns).values([
@@ -150,8 +214,14 @@ describe.skipIf(!support.supported)("issue runs read cost", () => {
     const selected = ids.slice(0, 97);
     expect(await read(selected, [unrelated!.id, ...selected, selected[0]!, foreign!.id])).toEqual(single);
     const full = await read(ids);
-    expect(single).toHaveLength(full.length + 1);
-    for (const table of ["heartbeat_runs", "heartbeat_run_events", "native_run_finalizations", "environment_leases"]) {
+    // `single` (with selectedRunIds) runs 3 extra `= any($::uuid[])` queries:
+    // the selected-ID filter in `matched_runs` plus the eager parallel
+    // `executionProjectionsForRuns` pre-read (`heartbeat_runs` +
+    // `native_run_finalizations`). `full` reuses the single-pass `heartbeat_runs`
+    // projection directly and skips `native_run_finalizations` for legacy runs.
+    expect(single).toHaveLength(full.length + 3);
+    expect(full.filter(({ query }) => query.includes('from "heartbeat_runs"'))).toHaveLength(0);
+    for (const table of ["heartbeat_run_events", "environment_leases"]) {
       const fromTable = ({ query }: { query: string }) => query.includes(`from "${table}"`);
       const matches = full.filter(fromTable);
       expect(matches.length, table).toBeGreaterThan(0);
@@ -159,4 +229,484 @@ describe.skipIf(!support.supported)("issue runs read cost", () => {
     }
     await request(app).get(url).query({ runIds: ids.slice(0, 101).join(",") }).expect(400);
   }, 30_000);
+
+  it("bounds activity_log and heartbeat_runs reads across overlapping bursts, late settlement rows, and budget-exhaustion fallback", async () => {
+    async function explainJson(query: string, parameters: unknown[], mode: "auto" | "force_generic_plan") {
+      return await db.$client.begin(async (tx) => {
+        await tx.unsafe(`SET LOCAL plan_cache_mode = ${mode}`);
+        if (mode === "force_generic_plan") {
+          const stmtName = `plan_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+          try {
+            await tx.unsafe(`PREPARE ${stmtName} AS ${query}`);
+            const [meta] = await tx`
+              select parameter_types::text[] as parameter_types
+              from pg_prepared_statements
+              where name = ${stmtName}
+            `;
+            const paramTypes = (meta?.parameter_types as string[] | undefined) ?? [];
+            const argsSql = parameters
+              .map((val, idx) => {
+                const typ = paramTypes[idx] ?? "text";
+                if (val === null || val === undefined) return `NULL::${typ}`;
+                if (val instanceof Date) return `'${val.toISOString()}'::${typ}`;
+                if (Array.isArray(val)) {
+                  return `ARRAY[${val.map((v) => `'${String(v).replace(/'/g, "''")}'`).join(",")}]::${typ}`;
+                }
+                return `'${String(val).replace(/'/g, "''")}'::${typ}`;
+              })
+              .join(", ");
+            const execSql = parameters.length > 0 ? `EXECUTE ${stmtName}(${argsSql})` : `EXECUTE ${stmtName}`;
+            const rows = await tx.unsafe(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${execSql}`);
+            return (Object.values(rows[0] as Record<string, unknown>)[0] as Array<{ Plan: Plan }>)[0]!.Plan;
+          } finally {
+            await tx.unsafe(`DEALLOCATE ${stmtName}`).catch(() => {});
+          }
+        }
+        const rows = await tx.unsafe(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${query}`, parameters as never[]);
+        return (Object.values(rows[0] as Record<string, unknown>)[0] as Array<{ Plan: Plan }>)[0]!.Plan;
+      });
+    }
+
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "WalkPerfCo", issuePrefix: `WP${companyId.slice(0, 4)}` });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "WalkAgent",
+      role: "engineer",
+      status: "active",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    const [
+      nativeTask,
+      overlappingBurstTask,
+      lateOutOfOrderTask,
+      budgetExhaustedFallbackTask,
+      foreignConvTask,
+      noiseTask,
+    ] = await db.insert(issues).values([
+      {
+        companyId,
+        title: "Direct native task with mixed null run_id activity",
+        status: "in_progress",
+        assigneeAgentId: agentId,
+        conversationAgentId: agentId,
+        conversationUserId: "user-native",
+        conversationState: "active",
+      },
+      {
+        companyId,
+        title: "Overlapping company-scoped runs (09:00 run logs at 11:00 behind 10:00 run noon burst)",
+        status: "in_progress",
+        assigneeAgentId: agentId,
+      },
+      {
+        companyId,
+        title: "Out-of-order late settlement activity task",
+        status: "in_progress",
+        assigneeAgentId: agentId,
+      },
+      {
+        companyId,
+        title: "Conversation task exceeding 868-row walk budget so correctness fallback runs",
+        status: "in_progress",
+        assigneeAgentId: agentId,
+        conversationAgentId: agentId,
+        conversationUserId: "user-budget-fallback",
+        conversationState: "active",
+      },
+      {
+        companyId,
+        title: "Foreign conversation task",
+        status: "in_progress",
+        assigneeAgentId: agentId,
+        conversationAgentId: agentId,
+        conversationUserId: "user-foreign",
+        conversationState: "active",
+      },
+      {
+        companyId,
+        title: "Noise task",
+        status: "in_progress",
+        assigneeAgentId: agentId,
+      },
+    ]).returning();
+
+    const ctxBlob = makeIncompressibleBlob(16);
+    const resBlob = makeIncompressibleBlob(10);
+
+    await db.execute(sql`
+      insert into heartbeat_runs (company_id, agent_id, scope_kind, issue_id, native_issue_id, runtime_mode, status, created_at)
+      select ${companyId}::uuid, ${agentId}::uuid, 'company', null, ${noiseTask!.id}::uuid, 'native', 'succeeded',
+        '2026-01-01T00:00:00Z'::timestamptz + n * interval '1 second'
+      from generate_series(1, 2000) n
+    `);
+
+    // 1. nativeTask: 200 runs + 2,400 activity rows interleaved with 9,600 null-run_id rows.
+    await db.execute(sql`
+      insert into heartbeat_runs (
+        company_id, agent_id, scope_kind, issue_id, native_issue_id, runtime_mode, status,
+        created_at, started_at, finished_at, context_snapshot, result_json, usage_json
+      )
+      select
+        ${companyId}::uuid,
+        ${agentId}::uuid,
+        'company',
+        null,
+        ${nativeTask!.id}::uuid,
+        'native',
+        'succeeded',
+        '2026-02-01T00:00:00Z'::timestamptz + n * interval '1 minute',
+        '2026-02-01T00:00:00Z'::timestamptz + n * interval '1 minute',
+        '2026-02-01T00:00:30Z'::timestamptz + n * interval '1 minute',
+        jsonb_build_object('issueId', ${nativeTask!.id}::text, 'prompt', ${ctxBlob} || n::text),
+        jsonb_build_object('stopReason', 'completed', 'transcript', ${resBlob} || n::text),
+        jsonb_build_object('inputTokens', 4000, 'outputTokens', 900)
+      from generate_series(1, 200) n
+    `);
+    await db.execute(sql`
+      insert into activity_log (company_id, actor_type, actor_id, action, entity_type, entity_id, run_id, details, created_at)
+      select
+        ${companyId}::uuid,
+        'agent',
+        ${agentId}::text,
+        'issue.updated',
+        'issue',
+        case when m = 0 then ${nativeTask!.id}::text else ${noiseTask!.id}::text end,
+        case when m = 0 then hr.id else null end,
+        jsonb_build_object('ok', true, 'pad', repeat('x', 280)),
+        hr.created_at + k * interval '2 seconds' + m * interval '100 milliseconds'
+      from heartbeat_runs hr
+      cross join generate_series(1, 12) k
+      cross join generate_series(0, 4) m
+      where hr.company_id = ${companyId}::uuid
+        and hr.issue_id = ${nativeTask!.id}::uuid
+    `);
+
+    // 2. Company-scoped runs (issue_id = null, native_issue_id = null) for overlappingBurstTask & lateOutOfOrderTask.
+    await db.execute(sql`
+      insert into heartbeat_runs (
+        company_id, agent_id, scope_kind, issue_id, native_issue_id, runtime_mode, status,
+        created_at, started_at, finished_at, context_snapshot, result_json
+      )
+      select
+        ${companyId}::uuid,
+        ${agentId}::uuid,
+        'company',
+        null,
+        null,
+        'native',
+        'succeeded',
+        '2026-02-02T00:00:00Z'::timestamptz + n * interval '1 minute',
+        '2026-02-02T00:00:00Z'::timestamptz + n * interval '1 minute',
+        '2026-02-02T00:00:30Z'::timestamptz + n * interval '1 minute',
+        jsonb_build_object('wakeReason', 'routine_scheduled', 'slot', n, 'prompt', ${ctxBlob} || n::text),
+        jsonb_build_object('stopReason', 'completed', 'transcript', ${resBlob} || n::text)
+      from generate_series(1, 180) n
+    `);
+    const [overlapOlder, overlapRunB0900, overlapRunA1000] = await db.insert(heartbeatRuns).values([
+      {
+        companyId,
+        agentId,
+        scopeKind: "company",
+        runtimeMode: "native",
+        status: "succeeded",
+        createdAt: new Date("2026-02-03T08:00:00Z"),
+        contextSnapshot: { wakeReason: "routine_scheduled" },
+      },
+      {
+        companyId,
+        agentId,
+        scopeKind: "company",
+        runtimeMode: "native",
+        status: "succeeded",
+        createdAt: new Date("2026-02-03T09:00:00Z"),
+        contextSnapshot: { wakeReason: "routine_scheduled" },
+      },
+      {
+        companyId,
+        agentId,
+        scopeKind: "company",
+        runtimeMode: "native",
+        status: "succeeded",
+        createdAt: new Date("2026-02-03T10:00:00Z"),
+        contextSnapshot: { wakeReason: "routine_scheduled" },
+      },
+    ]).returning();
+
+    // Seed older background history on overlappingBurstTask before 08:30,
+    // Run B (started 09:00) touching once at 11:00, and Run A (started 10:00) logging 320 rows at 12:00 noon.
+    await db.execute(sql`
+      insert into activity_log (company_id, actor_type, actor_id, action, entity_type, entity_id, run_id, details, created_at)
+      select
+        ${companyId}::uuid, 'agent', ${agentId}::text, 'issue.updated', 'issue',
+        ${overlappingBurstTask!.id}::text, hr.id, '{"bg":true}'::jsonb,
+        hr.created_at + k * interval '1 second'
+      from heartbeat_runs hr
+      cross join generate_series(1, 8) k
+      where hr.company_id = ${companyId}::uuid
+        and hr.scope_kind = 'company'
+        and hr.issue_id is null
+        and hr.native_issue_id is null
+        and hr.created_at < '2026-02-03T00:00:00Z'::timestamptz
+    `);
+    await db.insert(activityLog).values([
+      {
+        companyId,
+        actorType: "agent",
+        actorId: agentId,
+        action: "issue.updated",
+        entityType: "issue",
+        entityId: overlappingBurstTask!.id,
+        runId: overlapOlder!.id,
+        createdAt: new Date("2026-02-03T08:15:00Z"),
+      },
+      {
+        companyId,
+        actorType: "agent",
+        actorId: agentId,
+        action: "issue.updated",
+        entityType: "issue",
+        entityId: overlappingBurstTask!.id,
+        runId: overlapRunB0900!.id,
+        createdAt: new Date("2026-02-03T11:00:00Z"),
+      },
+    ]);
+    await db.execute(sql`
+      insert into activity_log (company_id, actor_type, actor_id, action, entity_type, entity_id, run_id, details, created_at)
+      select
+        ${companyId}::uuid, 'agent', ${agentId}::text, 'issue.updated', 'issue',
+        ${overlappingBurstTask!.id}::text, ${overlapRunA1000!.id}::uuid,
+        jsonb_build_object('noonBurst', k, 'pad', repeat('a', 240)),
+        '2026-02-03T12:00:00Z'::timestamptz + k * interval '20 milliseconds'
+      from generate_series(1, 320) k
+    `);
+
+    // 3. lateOutOfOrderTask: oldest run logs 95 late settlement rows after 2nd-newest run, newest logs 30 rows.
+    const routineLatestThree = await db.execute<{ id: string; created_at: string }>(sql`
+      select id, created_at
+      from heartbeat_runs
+      where company_id = ${companyId}::uuid
+        and scope_kind = 'company'
+        and issue_id is null
+        and native_issue_id is null
+        and created_at < '2026-02-03T00:00:00Z'::timestamptz
+      order by created_at desc, id desc
+      limit 3
+    `);
+    const routineOldest = await db.execute<{ id: string }>(sql`
+      select id
+      from heartbeat_runs
+      where company_id = ${companyId}::uuid
+        and scope_kind = 'company'
+        and issue_id is null
+        and native_issue_id is null
+        and created_at < '2026-02-03T00:00:00Z'::timestamptz
+      order by created_at asc, id asc
+      limit 1
+    `);
+    await db.execute(sql`
+      insert into activity_log (company_id, actor_type, actor_id, action, entity_type, entity_id, run_id, details, created_at)
+      select
+        ${companyId}::uuid, 'agent', ${agentId}::text, 'issue.updated', 'issue',
+        ${lateOutOfOrderTask!.id}::text, hr.id, '{"ok":true}'::jsonb,
+        hr.created_at + k * interval '1 second'
+      from heartbeat_runs hr
+      cross join generate_series(1, 10) k
+      where hr.company_id = ${companyId}::uuid
+        and hr.scope_kind = 'company'
+        and hr.issue_id is null
+        and hr.native_issue_id is null
+        and hr.created_at < '2026-02-03T00:00:00Z'::timestamptz
+        and hr.id <> ${routineLatestThree[0]!.id}::uuid
+    `);
+    await db.execute(sql`
+      insert into activity_log (company_id, actor_type, actor_id, action, entity_type, entity_id, run_id, details, created_at)
+      select
+        ${companyId}::uuid, 'agent', ${agentId}::text, 'issue.updated', 'issue',
+        ${lateOutOfOrderTask!.id}::text, ${routineOldest[0]!.id}::uuid, '{"lateSettlement":true}'::jsonb,
+        ${new Date(routineLatestThree[1]!.created_at).toISOString()}::timestamptz + interval '20 seconds' + k * interval '100 milliseconds'
+      from generate_series(1, 95) k
+    `);
+    await db.execute(sql`
+      insert into activity_log (company_id, actor_type, actor_id, action, entity_type, entity_id, run_id, details, created_at)
+      select
+        ${companyId}::uuid, 'agent', ${agentId}::text, 'issue.updated', 'issue',
+        ${lateOutOfOrderTask!.id}::text, ${routineLatestThree[0]!.id}::uuid, '{"ok":true}'::jsonb,
+        ${new Date(routineLatestThree[0]!.created_at).toISOString()}::timestamptz + k * interval '100 milliseconds'
+      from generate_series(1, 30) k
+    `);
+
+    // 4. budgetExhaustedFallbackTask: two qualifying activity-linked conversation runs separated by >950 rows of
+    // non-qualifying foreign-conversation activity so the 868-row walk ends with exhausted = false and falls back cleanly.
+    const [qualOlderConvRun, qualNewerConvRun] = await db.insert(heartbeatRuns).values([
+      {
+        companyId,
+        agentId,
+        scopeKind: "company",
+        runtimeMode: "native",
+        status: "succeeded",
+        createdAt: new Date("2026-02-04T01:00:00Z"),
+        contextSnapshot: { issueId: budgetExhaustedFallbackTask!.id },
+      },
+      {
+        companyId,
+        agentId,
+        scopeKind: "company",
+        runtimeMode: "native",
+        status: "succeeded",
+        createdAt: new Date("2026-02-04T03:00:00Z"),
+        contextSnapshot: { issueId: budgetExhaustedFallbackTask!.id },
+      },
+    ]).returning();
+    // Bypass the scope trigger only to keep issue_id = null on these two conversation-context runs,
+    // exercising the activity-linked conversation arm directly across the >868-row budget boundary.
+    await db.transaction(async (tx) => {
+      await tx.execute(sql`set local session_replication_role = replica`);
+      await tx.execute(sql`
+        update heartbeat_runs
+        set scope_kind = 'company', issue_id = null
+        where id in (${qualOlderConvRun!.id}::uuid, ${qualNewerConvRun!.id}::uuid)
+      `);
+    });
+    const [foreignConvRun] = await db.insert(heartbeatRuns).values({
+      companyId,
+      agentId,
+      issueId: foreignConvTask!.id,
+      nativeIssueId: foreignConvTask!.id,
+      runtimeMode: "native",
+      status: "succeeded",
+      createdAt: new Date("2026-02-04T02:00:00Z"),
+    }).returning();
+    await db.insert(activityLog).values({
+      companyId,
+      actorType: "agent",
+      actorId: agentId,
+      action: "issue.updated",
+      entityType: "issue",
+      entityId: budgetExhaustedFallbackTask!.id,
+      runId: qualOlderConvRun!.id,
+      createdAt: new Date("2026-02-04T01:05:00Z"),
+    });
+    await db.execute(sql`
+      insert into activity_log (company_id, actor_type, actor_id, action, entity_type, entity_id, run_id, details, created_at)
+      select
+        ${companyId}::uuid, 'agent', ${agentId}::text, 'issue.updated', 'issue',
+        ${budgetExhaustedFallbackTask!.id}::text, ${foreignConvRun!.id}::uuid, '{"foreignNoise":true}'::jsonb,
+        '2026-02-04T02:00:00Z'::timestamptz + k * interval '50 milliseconds'
+      from generate_series(1, 950) k
+    `);
+    await db.insert(activityLog).values({
+      companyId,
+      actorType: "agent",
+      actorId: agentId,
+      action: "issue.updated",
+      entityType: "issue",
+      entityId: budgetExhaustedFallbackTask!.id,
+      runId: qualNewerConvRun!.id,
+      createdAt: new Date("2026-02-04T03:05:00Z"),
+    });
+
+    await db.execute(sql`analyze`);
+
+    const svc = activityService(db);
+    const convIds = new Set([nativeTask!.id, budgetExhaustedFallbackTask!.id]);
+    const oracleNative = (await svc.runsForIssue(companyId, nativeTask!.id, null, undefined, undefined, {
+      skipLivenessBackfill: true,
+      conversationIssueIds: convIds,
+    })).slice(0, 2);
+    const oracleOverlap = (await svc.runsForIssue(companyId, overlappingBurstTask!.id, null, undefined, undefined, {
+      skipLivenessBackfill: true,
+      conversationIssueIds: convIds,
+    })).slice(0, 2);
+    const oracleLate = (await svc.runsForIssue(companyId, lateOutOfOrderTask!.id, null, undefined, undefined, {
+      skipLivenessBackfill: true,
+      conversationIssueIds: convIds,
+    })).slice(0, 2);
+    const oracleFallback = (await svc.runsForIssue(companyId, budgetExhaustedFallbackTask!.id, null, undefined, undefined, {
+      skipLivenessBackfill: true,
+      conversationIssueIds: convIds,
+    })).slice(0, 2);
+
+    expect(oracleOverlap.map((r) => r.runId)).toEqual([overlapRunA1000!.id, overlapRunB0900!.id]);
+    expect(oracleLate.map((r) => r.runId)).toEqual(routineLatestThree.slice(0, 2).map((r) => r.id));
+    expect(oracleFallback.map((r) => r.runId)).toEqual([qualNewerConvRun!.id, qualOlderConvRun!.id]);
+
+    queries.length = 0;
+    capture = true;
+    const boundedNative = await svc.runsForIssue(companyId, nativeTask!.id, null, 2, undefined, {
+      skipLivenessBackfill: true,
+      conversationIssueIds: convIds,
+    });
+    const nativeQuery = queries.find(({ query }) => /from "heartbeat_runs"/i.test(query))!;
+    queries.length = 0;
+    const boundedOverlap = await svc.runsForIssue(companyId, overlappingBurstTask!.id, null, 2, undefined, {
+      skipLivenessBackfill: true,
+      conversationIssueIds: convIds,
+    });
+    const overlapQuery = queries.find(({ query }) => /from "heartbeat_runs"/i.test(query))!;
+    queries.length = 0;
+    const boundedLate = await svc.runsForIssue(companyId, lateOutOfOrderTask!.id, null, 2, undefined, {
+      skipLivenessBackfill: true,
+      conversationIssueIds: convIds,
+    });
+    const lateQuery = queries.find(({ query }) => /from "heartbeat_runs"/i.test(query))!;
+    queries.length = 0;
+    const boundedFallback = await svc.runsForIssue(companyId, budgetExhaustedFallbackTask!.id, null, 2, undefined, {
+      skipLivenessBackfill: true,
+      conversationIssueIds: convIds,
+    });
+    queries.length = 0;
+    const batchedFast = await svc.runsForIssues(
+      companyId,
+      [nativeTask!.id, overlappingBurstTask!.id, lateOutOfOrderTask!.id],
+      null,
+      2,
+      { skipLivenessBackfill: true, conversationIssueIds: convIds },
+    );
+    const batchedFastQuery = queries.find(({ query }) => /from "heartbeat_runs"/i.test(query))!;
+    capture = false;
+
+    const batchedWithFallback = await svc.runsForIssues(
+      companyId,
+      [overlappingBurstTask!.id, budgetExhaustedFallbackTask!.id],
+      null,
+      2,
+      { skipLivenessBackfill: true, conversationIssueIds: convIds },
+    );
+
+    expect(boundedNative).toEqual(oracleNative);
+    expect(boundedOverlap).toEqual(oracleOverlap);
+    expect(boundedLate).toEqual(oracleLate);
+    expect(boundedFallback).toEqual(oracleFallback);
+    expect(batchedFast.get(nativeTask!.id)).toEqual(oracleNative);
+    expect(batchedFast.get(overlappingBurstTask!.id)).toEqual(oracleOverlap);
+    expect(batchedFast.get(lateOutOfOrderTask!.id)).toEqual(oracleLate);
+    expect(batchedWithFallback.get(overlappingBurstTask!.id)).toEqual(oracleOverlap);
+    expect(batchedWithFallback.get(budgetExhaustedFallbackTask!.id)).toEqual(oracleFallback);
+
+    for (const [label, captured, maxBuffers] of [
+      ["single nativeTask", nativeQuery, 140],
+      ["single overlappingBurstTask", overlapQuery, 240],
+      ["single lateOutOfOrderTask", lateQuery, 180],
+      ["batched fast 3-task runsForIssues", batchedFastQuery, 520],
+    ] as const) {
+      for (const mode of ["auto", "force_generic_plan"] as const) {
+        const plan = await explainJson(captured.query, captured.parameters, mode);
+        const nodes = collectPlanNodes(plan);
+        const totalBuffers = (plan["Shared Hit Blocks"] ?? 0) + (plan["Shared Read Blocks"] ?? 0);
+        expect(nodes.some((n) => n["Index Name"] === "activity_log_run_id_idx"), `${label} (${mode}) run_id_idx`).toBe(false);
+        expect(nodes.some((n) => n["Index Name"] === "heartbeat_runs_company_created_at_desc_idx"), `${label} (${mode}) company_created_idx`).toBe(false);
+        expect(
+          nodes.some((n) => n["Node Type"] === "Seq Scan" && n["Relation Name"] === "heartbeat_runs" && (n["Actual Loops"] ?? 0) > 0),
+          `${label} (${mode}) heartbeat_runs Seq Scan`,
+        ).toBe(false);
+        expect(totalBuffers, `${label} (${mode}) buffers=${totalBuffers}`).toBeLessThan(maxBuffers);
+      }
+    }
+  }, 60_000);
 });

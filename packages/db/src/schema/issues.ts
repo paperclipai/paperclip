@@ -35,6 +35,7 @@ export const issues = pgTable(
     conversationState: text("conversation_state").$type<"active" | "waiting">(),
     conversationSessionGeneration: integer("conversation_session_generation").notNull().default(0),
     conversationBoundaryCommentId: uuid("conversation_boundary_comment_id"),
+    conversationProjectId: uuid("conversation_project_id").references(() => projects.id),
     projectId: uuid("project_id").references(() => projects.id),
     channelId: uuid("channel_id").references(() => channels.id, { onDelete: "set null" }),
     projectWorkspaceId: uuid("project_workspace_id").references(() => projectWorkspaces.id, { onDelete: "set null" }),
@@ -118,7 +119,17 @@ export const issues = pgTable(
   (table) => ({
     visibilityCheck: check("issues_visibility_check", sql`${table.visibility} in ('open', 'private')`),
     scopeCheck: check("issues_scope_check", sql`${table.scope} in ('board', 'channel', 'agent', 'chat')`),
-    conversationIdentityIdx: uniqueIndex("issues_conversation_identity_idx").on(table.companyId, table.conversationAgentId, table.conversationUserId),
+    conversationIdentityIdx: uniqueIndex("issues_direct_conversation_identity_idx")
+      .on(table.companyId, table.conversationAgentId, table.conversationUserId)
+      .where(sql`${table.conversationProjectId} is null`)
+      .concurrently(),
+    projectConversationIdentityIdx: uniqueIndex("issues_project_conversation_identity_idx")
+      .on(table.companyId, table.conversationProjectId, table.conversationAgentId, table.conversationUserId)
+      .where(sql`${table.conversationProjectId} is not null`)
+      .concurrently(),
+    conversationProjectCheck: check("issues_conversation_project_check", sql`${table.conversationProjectId} is null or (
+      ${table.conversationAgentId} is not null and ${table.projectId} is not null and ${table.projectId} = ${table.conversationProjectId}
+    )`),
     conversationIdentityCheck: check("issues_conversation_identity_check", sql`(
       ${table.conversationAgentId} is null and ${table.conversationUserId} is null and ${table.conversationState} is null
     ) or (
@@ -274,6 +285,10 @@ export const issues = pgTable(
       .on(table.companyId, table.executionRunId)
       .where(sql`${table.executionRunId} IS NOT NULL`)
       .concurrently(),
+    companyCheckoutRunIdx: index("issues_company_checkout_run_idx")
+      .on(table.companyId, table.checkoutRunId)
+      .where(sql`${table.checkoutRunId} IS NOT NULL`)
+      .concurrently(),
     companyHumanCreatorIdx: index("issues_company_human_creator_idx")
       .on(table.companyId, table.createdByUserId, table.id)
       .where(sql`${table.createdByAgentId} IS NULL AND ${table.createdByUserId} IS NOT NULL`)
@@ -284,9 +299,19 @@ export const issues = pgTable(
         sql`${table.createdByAgentId} IS NULL AND ${table.createdByUserId} IS NOT NULL AND ${table.originKind} IN ('manual', 'onboarding_first_task')`,
       )
       .concurrently(),
+    companyAgentCreatorIdx: index("issues_company_agent_creator_idx")
+      .on(table.companyId, table.createdByAgentId, table.id)
+      .where(sql`${table.createdByAgentId} IS NOT NULL`)
+      .concurrently(),
     companyProjectNonConvIdx: index("issues_company_project_non_conv_idx")
       .on(table.companyId, table.projectId)
       .where(sql`${table.conversationAgentId} IS NULL AND ${table.projectId} IS NOT NULL`)
+      .concurrently(),
+    companyProjectVisibleUpdatedIdx: index("issues_company_project_visible_updated_idx")
+      .on(table.companyId, table.projectId, table.updatedAt.desc().nullsFirst(), table.id.desc().nullsFirst())
+      .where(
+        sql`${table.hiddenAt} IS NULL AND ${table.conversationAgentId} IS NULL AND ${table.projectId} IS NOT NULL`,
+      )
       .concurrently(),
   }),
 );

@@ -1,0 +1,77 @@
+{
+  "schemaVersion": 1,
+  "slug": "mailboxlayer",
+  "name": "Mailboxlayer",
+  "description": "Verify email addresses for syntax validity, MX records, SMTP deliverability, disposable domains, and quality scores.",
+  "categories": [
+    "communication"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/mailboxlayer.svg"
+  },
+  "urlPatterns": [
+    "https://mailboxlayer.com/*",
+    "https://apilayer.net/api/*"
+  ],
+  "docsUrl": "https://mailboxlayer.com/documentation",
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect Mailboxlayer",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Mailboxlayer email verification with your Mailboxlayer API access key.",
+      "defaults": {
+        "serverUrl": "https://apilayer.net/api"
+      },
+      "guidanceMd": "Sign in to your Mailboxlayer dashboard (https://mailboxlayer.com/dashboard), copy your API Access Key, and paste it below. Paperclip stores the key in its encrypted vault and uses it for read-only email verification.",
+      "riskTier": "S2",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Mailboxlayer API access key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your Mailboxlayer API access key",
+          "secret": true,
+          "helperMd": "Copy your API Access Key from the Mailboxlayer dashboard home page."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://mailboxlayer.com/dashboard",
+        "docs": "https://mailboxlayer.com/documentation"
+      }
+    }
+  ],
+  "recommendedDefaults": {
+    "access": "all_agents",
+    "askFirstRiskLevels": []
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "quarantineNewEntries": true,
+    "unlisted": "write",
+    "read": [
+      "mailboxlayer_verify_email",
+      "mailboxlayer_check_syntax_and_mx",
+      "mailboxlayer_verify_emails_batch"
+    ]
+  },
+  "agentInstructions": {
+    "id": "mailboxlayer-default-v1",
+    "version": 1,
+    "text": "Use mailboxlayer_check_syntax_and_mx for fast pre-screening of syntax, MX records, disposable domains, and role addresses without an SMTP handshake. Use mailboxlayer_verify_email for full deliverability verification with quality scores and typo suggestions (didYouMean), and mailboxlayer_verify_emails_batch to check up to 10 unique addresses in one call. Leave catchAll false unless the workspace is on a paid Mailboxlayer plan."
+  }
+}

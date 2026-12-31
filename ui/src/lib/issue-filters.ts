@@ -1,4 +1,26 @@
-import { isAgentCreatedIssue, type ExternalObjectSummary, type Issue } from "@paperclipai/shared";
+import {
+  effectiveLabelCatalogKey,
+  isAgentCreatedIssue,
+  matchesUnifiedIssueLabelFilter,
+  type ExternalObjectSummary,
+  type Issue,
+  type IssueLabel,
+} from "@paperclipai/shared";
+
+export function filterTokenForCatalogLabel(
+  label: Pick<IssueLabel, "id" | "name" | "labelKey" | "labelValue">,
+): string {
+  return label.id;
+}
+
+export function displayLabelForCatalogFilterOption(
+  label: Pick<IssueLabel, "name" | "labelKey" | "labelValue">,
+): string {
+  if (label.labelValue != null && label.labelValue !== "") {
+    return `${effectiveLabelCatalogKey(label)} = ${label.labelValue}`;
+  }
+  return label.name;
+}
 
 export type IssueFilterWorkspaceLookup = {
   mode?: string | null;
@@ -10,12 +32,15 @@ export type IssueFilterWorkspaceContext = {
   defaultProjectWorkspaceIdByProjectId?: ReadonlyMap<string, string>;
   externalObjectSummaryByIssueId?: ReadonlyMap<string, ExternalObjectSummary>;
   externalObjectSummariesReady?: boolean;
+  labelCatalogById?: ReadonlyMap<string, IssueLabel>;
 };
 
 export type IssueFilterState = {
   statuses: string[];
   priorities: string[];
   assignees: string[];
+  /** Server-scoped agent participation filter (`?participantAgentId=`). */
+  participantAgentId?: string | null;
   creators: string[];
   labels: string[];
   projects: string[];
@@ -53,6 +78,7 @@ export const defaultIssueFilterState: IssueFilterState = {
   statuses: [],
   priorities: [],
   assignees: [],
+  participantAgentId: null,
   creators: [],
   labels: [],
   projects: [],
@@ -259,6 +285,9 @@ export function normalizeIssueFilterState(value: unknown): IssueFilterState {
     statuses: normalizeIssueFilterValueArray(candidate.statuses),
     priorities: normalizeIssueFilterValueArray(candidate.priorities),
     assignees: normalizeIssueFilterValueArray(candidate.assignees),
+    participantAgentId: typeof candidate.participantAgentId === "string" && candidate.participantAgentId.length > 0
+      ? candidate.participantAgentId
+      : null,
     creators: normalizeIssueFilterValueArray(candidate.creators),
     labels: normalizeIssueFilterValueArray(candidate.labels),
     projects: normalizeIssueFilterValueArray(candidate.projects),
@@ -432,7 +461,11 @@ export function applyIssueFilters(
     });
   }
   if (state.labels.length > 0) {
-    result = result.filter((issue) => (issue.labelIds ?? []).some((id) => state.labels.includes(id)));
+    result = result.filter((issue) =>
+      state.labels.some((token) =>
+        matchesUnifiedIssueLabelFilter(issue, token, workspaceContext.labelCatalogById),
+      ),
+    );
   }
   if (state.projects.length > 0) {
     result = result.filter((issue) => issue.projectId != null && state.projects.includes(issue.projectId));
@@ -464,6 +497,7 @@ export function countActiveIssueFilters(
   if (state.statuses.length > 0) count += 1;
   if (state.priorities.length > 0) count += 1;
   if (state.assignees.length > 0) count += 1;
+  if (state.participantAgentId) count += 1;
   if (state.creators.length > 0) count += 1;
   if (state.labels.length > 0) count += 1;
   if (state.projects.length > 0) count += 1;
@@ -474,4 +508,26 @@ export function countActiveIssueFilters(
   if (state.updatedWithin) count += 1;
   if (enableAgentCreatedVisibilityFilter && state.showAgentCreatedTasks) count += 1;
   return count;
+}
+
+/**
+ * Resolves the single agent whose tasks are being viewed, or undefined when
+ * no specific agent is filtered (or multiple/different assignees are active).
+ */
+export function resolveFilteredTaskAgent<T extends { id: string }>(
+  agents: readonly T[] | undefined,
+  participantAgentId: string | null | undefined,
+  assignees: readonly string[],
+): T | undefined {
+  if (!agents?.length) return undefined;
+  if (participantAgentId) {
+    if (assignees.length > 0 && (assignees.length !== 1 || assignees[0] !== participantAgentId)) {
+      return undefined;
+    }
+    return agents.find((agent) => agent.id === participantAgentId);
+  }
+  if (assignees.length !== 1) return undefined;
+  const [assignee] = assignees;
+  if (!assignee || assignee === "__me" || assignee === "__unassigned") return undefined;
+  return agents.find((agent) => agent.id === assignee);
 }

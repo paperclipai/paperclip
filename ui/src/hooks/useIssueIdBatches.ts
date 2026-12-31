@@ -1,5 +1,6 @@
 import { useEffect, useMemo } from "react";
 import { useQueries, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { isRestoredSavedRead } from "@/lib/persisted-query-cache";
 
 const ISSUE_ID_BATCH_SIZE = 100;
 
@@ -47,14 +48,21 @@ export function seedIssueIdBatch<T>(
   updatedAt: number,
 ) {
   if (!ids.length || ids.length > ISSUE_ID_BATCH_SIZE) return false;
-  if (client.getQueryData<string[][]>([...key, "batch-ids"])?.length) return false;
+  const batchIdsKey = [...key, "batch-ids"];
+  if (client.getQueryData<string[][]>(batchIdsKey)?.length && !isRestoredSavedRead(client, batchIdsKey)) return false;
   const batch = [...ids];
-  client.setQueryData<string[][]>([...key, "batch-ids"], [batch]);
+  client.setQueryData<string[][]>(batchIdsKey, [batch], { updatedAt });
   client.setQueryData([...key, "batch", batch], data, { updatedAt });
   return true;
 }
 
-export function useIssueIdBatches<T>(key: readonly unknown[], ids: string[], fetchBatch: (ids: string[]) => Promise<T[]>, enabled: boolean) {
+export function useIssueIdBatches<T>(
+  key: readonly unknown[],
+  ids: string[],
+  fetchBatch: (ids: string[]) => Promise<T[]>,
+  enabled: boolean,
+  options?: { staleTime?: number },
+) {
   const client = useQueryClient();
   const serializedKey = JSON.stringify(key);
   const base = useMemo(() => JSON.parse(serializedKey) as unknown[], [serializedKey]);
@@ -69,7 +77,10 @@ export function useIssueIdBatches<T>(key: readonly unknown[], ids: string[], fet
     client.setQueryData<string[][]>([...base, "batch-ids"], current => appendIssueIdBatches(current, JSON.parse(missingKey) as string[]));
   }, [client, base, missingKey, enabled]);
   const queries = useQueries({ queries: batches.map(batch => ({
-    queryKey: [...base, "batch", batch], queryFn: () => fetchBatch(batch), enabled,
+    queryKey: [...base, "batch", batch],
+    queryFn: () => fetchBatch(batch),
+    enabled,
+    ...(options?.staleTime !== undefined ? { staleTime: options.staleTime } : {}),
   })) });
   return {
     data: queries.flatMap(query => query.data ?? []),

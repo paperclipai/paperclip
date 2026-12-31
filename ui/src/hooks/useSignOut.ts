@@ -5,21 +5,21 @@ import { queryKeys } from "@/lib/queryKeys";
 import { invalidateAccountScope } from "@/lib/account-scope";
 import { clearPersistedQueryCache } from "@/lib/persisted-query-cache";
 import { clearAgentSetupHandoffs } from "@/lib/agent-setup-handoff-storage";
+import { clearBrowserDataForSignOut } from "@/lib/account-browser-data";
 import { resetProductAnalyticsIdentity } from "@/lib/analytics/product-analytics";
-import { useCloudInstance } from "./useCloudInstance";
-
-const CLOUD_SIGN_OUT_PATH = "/cloud/logout";
+import { sanitizeExternalSignOutTarget, sanitizeSameOriginRedirectPath } from "@/lib/sign-in-redirect";
+import { useDeploymentHealth } from "./useDeploymentHealth";
 
 /**
  * Query-key roots that describe the *instance* rather than the account that was
  * signed in, and so are allowed to outlive a sign-out.
  *
  * `health` is the only one. It carries deployment mode, bootstrap state and
- * Cloud metadata — nothing account-scoped — and `useCloudInstance` observes it
+ * host policy metadata — nothing account-scoped — and `useDeploymentHealth` observes it
  * with `enabled: false`, deliberately leaving the fetch to CloudAccessGate.
  * Dropping the entry would strand every such observer on `null` until the gate
- * happened to refetch, flipping Cloud instances into their self-hosted
- * rendering mid-sign-out. It is refreshed in place instead.
+ * happened to refetch, flipping externally managed instances into their
+ * self-hosted rendering mid-sign-out. It is refreshed in place instead.
  *
  * Everything *not* listed here is treated as account-scoped and cleared. That
  * direction is the point: a query key added later is account-scoped unless
@@ -38,39 +38,56 @@ interface UseSignOutOptions {
 /**
  * Owns the app-wide sign-out decision.
  *
- * Cloud-managed tenants must enter the harness-owned logout sequence without
- * first clearing the tenant session; that path is a top-level navigation, so
- * the document reload it triggers builds a new QueryClient and there is nothing
- * left here to clear. Authenticated self-hosted instances keep the local API
- * flow and drop the account-scoped caches afterward.
+ * Deployments that configure `health.auth.externalSignOutUrl` enter the
+ * host-owned logout sequence without first clearing the tenant session; that
+ * path is a top-level navigation, so the document reload it triggers builds a
+ * new QueryClient and there is nothing left here to clear. Authenticated
+ * self-hosted instances keep the local API flow (also honoring an optional
+ * same-origin `redirectTo` from `POST /api/auth/sign-out`) and drop the
+ * account-scoped caches afterward.
  */
 export function useSignOut({ onSignedOut }: UseSignOutOptions = {}) {
-  const cloud = useCloudInstance();
+  const health = useDeploymentHealth();
+  const externalSignOutUrl = sanitizeExternalSignOutTarget(health?.auth?.externalSignOutUrl);
   const queryClient = useQueryClient();
 
   return useMutation({
     mutationFn: async () => {
-      // Before anything leaves the page: Cloud sign-out navigates away with the
-      // session query still populated, so the analytics identity must go now.
+      // Before anything leaves the page: external sign-out navigates away with
+      // the session query still populated, so the analytics identity must go now.
       resetProductAnalyticsIdentity();
-      if (cloud) {
+      if (externalSignOutUrl) {
         clearPersistedQueryCache(queryClient);
         clearAgentSetupHandoffs();
+        // Drafts and staged files go before the page leaves for the host logout.
+        await clearBrowserDataForSignOut();
         invalidateAccountScope(queryClient);
         onSignedOut?.();
-        navigateTopLevel(CLOUD_SIGN_OUT_PATH);
-        return "cloud" as const;
+        navigateTopLevel(externalSignOutUrl);
+        return "external" as const;
       }
 
-      await authApi.signOut();
+      const result = await authApi.signOut();
+      const redirectTo = sanitizeSameOriginRedirectPath(result?.redirectTo);
+      if (redirectTo) {
+        clearPersistedQueryCache(queryClient);
+        clearAgentSetupHandoffs();
+        await clearBrowserDataForSignOut();
+        invalidateAccountScope(queryClient);
+        onSignedOut?.();
+        navigateTopLevel(redirectTo);
+        return "external" as const;
+      }
       return "self-hosted" as const;
     },
     onSuccess: async (target) => {
-      if (target === "cloud") return;
+      if (target === "external") return;
 
       clearPersistedQueryCache(queryClient);
       // A stored agent setup token is a write credential for one checklist: never leave it for the next account.
       clearAgentSetupHandoffs();
+      // Unsent drafts and staged task files belong to the account that signed out.
+      await clearBrowserDataForSignOut();
       invalidateAccountScope(queryClient);
       onSignedOut?.();
 

@@ -14,9 +14,10 @@ import { Link } from "@/lib/router";
 export type GrokSetupStep = 0 | 1 | 2 | 3;
 export interface GrokBotSetupContentProps {
   step: GrokSetupStep; companyName: string; details: CreateGrokInvitation;
-  created: boolean; loading?: boolean; busy?: boolean; error?: string;
+  created: boolean; loading?: boolean; busy?: boolean; error?: string; accessEnded?: boolean; awaitingVerification?: boolean;
   managers: Array<{ id: string; name: string }>;
   connection?: GrokConnection; pairing: DotPairing | null; approvalHref?: string;
+  onReplacePairing?: () => void; invalidPairingExpiry?: boolean;
   webhookUrl: string; webhookKey: string; editingCredentials?: boolean;
   onEditCredentials?: () => void;
   onDetails: (details: CreateGrokInvitation) => void;
@@ -28,12 +29,12 @@ export function GrokBotSetupContent(p: GrokBotSetupContentProps) {
   const pairingCodeId = useId();
   const binding = p.connection?.binding;
   const routine = binding?.routine;
-  const exchange = routine?.lastExchange;
-  const delivered = exchange?.status === "accepted" || exchange?.status === "acknowledged";
-  const replied = !!routine?.verified && exchange?.status === "acknowledged";
-  const ready = replied && p.connection?.agentLifecycleState === "ready" && !!p.connection.canConfigureConnection && !routine?.recoveryNeeded;
-  const pending = exchange && ["prepared", "sending", "accepted"].includes(exchange.status) && Date.parse(exchange.expiresAt) > Date.now();
-  const nextDisabled = p.busy || p.loading || !!p.approvalHref
+  const exchange = routine?.lastExchange?.kind === "verify" ? routine.lastExchange : null;
+  const replied = binding?.connected && !p.awaitingVerification && !!routine?.verified;
+  const delivered = replied || !p.awaitingVerification && (exchange?.status === "accepted" || exchange?.status === "acknowledged");
+  const ready = binding?.connected && replied && p.connection?.agentLifecycleState === "ready" && !!p.connection.canConfigureConnection && !routine?.recoveryNeeded;
+  const pending = p.awaitingVerification || exchange && ["prepared", "sending", "accepted"].includes(exchange.status) && Date.parse(exchange.expiresAt) > Date.now();
+  const nextDisabled = p.busy || p.loading || p.accessEnded || !!p.approvalHref
     || p.step === 0 && (!p.details.name.trim() || !p.details.botName.trim())
     || p.step === 1 && !binding?.connected
     || p.step === 2 && ((!routine?.configured || p.editingCredentials) && (!p.webhookUrl || !p.webhookKey))
@@ -49,7 +50,7 @@ export function GrokBotSetupContent(p: GrokBotSetupContentProps) {
         {steps.map((label, index) => <li key={label} aria-current={p.step === index ? "step" : undefined} className={p.step === index ? "font-medium text-foreground" : ""}>{index + 1}. {label}</li>)}
       </ol>
       {p.error && <div role="alert" className="space-y-2 text-sm text-destructive"><p>{p.error}</p><Button variant="outline" disabled={p.busy} onClick={p.onRetry}>Try again</Button></div>}
-      {p.loading ? <p role="status" className="text-sm text-muted-foreground">Restoring saved setup…</p> : p.approvalHref ? <p className="text-sm text-muted-foreground">An organization admin needs to approve this agent. Setup is saved and will resume after approval.</p> : <>
+      {p.loading ? <p role="status" className="text-sm text-muted-foreground">Restoring saved setup…</p> : p.approvalHref ? <p className="text-sm text-muted-foreground">An organization admin needs to approve this agent. Setup is saved and will resume after approval.</p> : p.accessEnded ? <p role="status" className="text-sm text-muted-foreground">Agent access ended. Save and exit, then open this agent’s Runtime settings to disconnect the old connection and set up access again.</p> : <>
         {p.step === 0 && <div className="space-y-4">
           <label className="block space-y-2 text-sm"><span>Paperclip name</span><Input value={p.details.name} disabled={p.created} onChange={e => p.onDetails({ ...p.details, name: e.target.value })} autoComplete="off" maxLength={100} /></label>
           <label className="block space-y-2 text-sm"><span>Bot name in Grok</span><Input value={p.details.botName} disabled={p.created} onChange={e => p.onDetails({ ...p.details, botName: e.target.value })} autoComplete="off" maxLength={100} /></label>
@@ -60,7 +61,13 @@ export function GrokBotSetupContent(p: GrokBotSetupContentProps) {
         {p.step === 1 && <div className="space-y-4 text-sm">
           <p>Copy the connection instructions into your Bot’s chat. Add the custom MCP plugin and complete its browser authorization.</p>
           {p.connection?.resourceUrl && <AgentSetupPrompt prompt={buildGrokAccessPrompt(p.connection.resourceUrl, p.details.botName)} label="Copy connection instructions" title="Connect Paperclip access" description="Send these instructions to your Bot. The pairing code stays in your browser." />}
-          {!binding?.connected && p.pairing && <div className="space-y-2">
+          {p.onReplacePairing && <div className="space-y-2">
+            {p.invalidPairingExpiry
+              ? <p role="alert">The new pairing code appears expired or has an invalid expiry time. Check your device clock, then replace the code.</p>
+              : <p>Use the code from the original tab. If you lost it or it expired, replace it here. This invalidates the previous code.</p>}
+            <Button variant="outline" disabled={p.busy} onClick={p.onReplacePairing}>Replace pairing code</Button>
+          </div>}
+          {!binding?.connected && p.pairing && <div key={p.pairing.bindingId} className="space-y-2">
             <label htmlFor={pairingCodeId}>One-use pairing code</label>
             <div className="flex items-center gap-2">
               <Input id={pairingCodeId} value={p.pairing.pairingCode} readOnly type="password" autoComplete="off" />
@@ -82,8 +89,8 @@ export function GrokBotSetupContent(p: GrokBotSetupContentProps) {
           <p className="text-xs text-muted-foreground">Copy these fields directly from Grok into Paperclip. Credentials are stored securely and are never included in instructions.</p>
         </div>}
         {p.step === 3 && <section aria-label="Grok connection checks" className="space-y-4 text-sm">
-          {[{ label: "Assignment delivered", done: delivered }, { label: "Reply received", done: replied }].map(check => <p key={check.label} className="flex items-center gap-3">{check.done ? <Check className="size-4" /> : pending ? <Loader2 className="size-4 animate-spin motion-reduce:animate-none" /> : <Circle className="size-4 text-muted-foreground" />}{check.label}<span className="text-muted-foreground">{check.done ? "Complete" : "Waiting"}</span></p>)}
-          <p role="status" aria-live="polite" className="text-muted-foreground">{routine?.recoveryNeeded ? "Recovery needed. Inspect Grok’s activity in this agent’s configuration before another delivery." : ready ? "Both directions verified. Your Bot is ready for tasks." : replied ? "Both directions verified. Paperclip is finishing agent setup." : exchange?.status === "rejected" ? "The routine rejected delivery. Check its URL and key, then try again." : delivered ? "The routine accepted delivery. Waiting for an authenticated reply to Paperclip." : "Send a harmless challenge. This creates no task."}</p>
+          {[{ label: "Connection check delivered", done: delivered }, { label: "Check acknowledged", done: replied }].map(check => <p key={check.label} className="flex items-center gap-3">{check.done ? <Check className="size-4" /> : pending ? <Loader2 className="size-4 animate-spin motion-reduce:animate-none" /> : <Circle className="size-4 text-muted-foreground" />}{check.label}<span className="text-muted-foreground">{check.done ? "Complete" : "Waiting"}</span></p>)}
+          <p role="status" aria-live="polite" className="text-muted-foreground">{routine?.recoveryNeeded ? "Recovery needed. Inspect Grok’s activity in this agent’s configuration before another delivery." : p.awaitingVerification ? "Waiting for an authenticated reply to the new check." : ready ? "Both directions verified. Your Bot is ready for tasks." : replied ? "Both directions verified. Paperclip is finishing agent setup." : exchange?.status === "rejected" ? "The routine rejected delivery. Check its URL and key, then try again." : delivered ? "The routine accepted delivery. Waiting for an authenticated reply to Paperclip." : "Send a harmless challenge. This creates no task."}</p>
           <p className="text-xs text-muted-foreground">Grok runs externally. Usage and spending are not reported. Paperclip contact does not prove the Bot is continuously available.</p>
         </section>}
       </>}

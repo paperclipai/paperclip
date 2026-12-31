@@ -13,6 +13,10 @@ import {
 import { onboardingSeedRoutes } from "../routes/onboarding-seed.js";
 import { logActivity } from "../services/activity-log.js";
 import {
+  getDefaultCloudTrialInferenceController,
+  setDefaultCloudTrialInferenceController,
+} from "../services/cloud-trial-inference.js";
+import {
   describeEmbeddedPostgres,
   resetCompanyIssueFixtures,
   routeApp,
@@ -99,6 +103,7 @@ describeEmbeddedPostgres("POST /api/companies/:companyId/onboarding-seed", () =>
           "paperclipai/paperclip/paperclip-board",
           "paperclipai/paperclip/paperclip-converting-plans-to-tasks",
           "paperclipai/paperclip/paperclip-create-agent",
+          "paperclipai/paperclip/paperclip-proactive-automation",
           "paperclipai/paperclip/para-memory-files",
         ]),
       },
@@ -421,5 +426,54 @@ describeEmbeddedPostgres("POST /api/companies/:companyId/onboarding-seed", () =>
     expect(retained.title).toBe("Already accepted work");
     expect(retained.assigneeAgentId).toBeNull();
     expect(await ctx.db.select().from(projects).where(eq(projects.companyId, companyId))).toHaveLength(0);
+  });
+
+  it("passes companyId to resolveOnboardingConfig so plugin-enabled starter trial configures the seeded agent", async () => {
+    const { companyId, app } = await seedCompany();
+    const originalController = getDefaultCloudTrialInferenceController();
+    const resolveOnboardingConfig = vi.fn(async (_db: unknown, options?: { companyId?: string }) => ({
+      onboardingVariant: options?.companyId === companyId ? "free_inference_1" : "baseline",
+      trialInferenceEnabled: options?.companyId === companyId,
+      trialModel: "openrouter/openai/gpt-6-luna",
+    }));
+    setDefaultCloudTrialInferenceController({
+      ...originalController,
+      resolveOnboardingConfig,
+    });
+
+    try {
+      const response = await post(app, companyId, SEED);
+      expect(response.status).toBe(200);
+      expect(resolveOnboardingConfig).toHaveBeenCalledWith(
+        expect.anything(),
+        { companyId },
+      );
+
+      const companyAgents = await ctx.db.select().from(agents).where(eq(agents.companyId, companyId));
+      expect(companyAgents).toHaveLength(1);
+      expect(companyAgents[0]?.runtimeConfig).toMatchObject({ cloudTrialInference: true });
+      expect(companyAgents[0]?.adapterConfig).toMatchObject({
+        provider: "opencode",
+        model: "openrouter/openai/gpt-6-luna",
+      });
+    } finally {
+      setDefaultCloudTrialInferenceController(originalController);
+    }
+  });
+
+  it("rejects agent actors on onboarding-seed", async () => {
+    const { companyId } = await seedCompany();
+    const agentApp = routeApp(
+      ctx.db,
+      {
+        type: "agent",
+        agentId: randomUUID(),
+        companyId,
+        source: "agent_key",
+      } as unknown as BoardActor,
+      onboardingSeedRoutes,
+    );
+    const response = await post(agentApp, companyId, SEED);
+    expect(response.status).toBe(403);
   });
 });

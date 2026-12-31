@@ -5,7 +5,10 @@ import { agentsApi } from "@/api/agents";
 import { issuesApi } from "@/api/issues";
 import { queryKeys } from "@/lib/queryKeys";
 import { useRecentTasks } from "@/hooks/useRecentTasks";
-import { useRecentTaskOpenWarmup } from "@/hooks/useRecentTaskOpenWarmup";
+import {
+  isTaskFocusedWarmupRoute,
+  useRecentTaskOpenWarmup,
+} from "@/hooks/useRecentTaskOpenWarmup";
 import { useAccountIdentity } from "@/api/companies-query";
 import { useOptionalToastActions } from "@/context/ToastContext";
 import {
@@ -101,15 +104,23 @@ function RecentTasksList({
   userId: string | null;
   liveIssueIds: ReadonlySet<string>;
 }) {
-  const { entries } = useRecentTasks({ companyId, userId });
+  const { entries, hasMore, loadMore } = useRecentTasks({ companyId, userId });
   const { pathname } = useLocation();
+  const warmupNavigationKey = pathname.replace(/^(\/[^/]+)?\/chats(?:\/.*)?$/, "$1/chats");
   const queryClient = useQueryClient();
   const toastActions = useOptionalToastActions();
   const [renameEntry, setRenameEntry] = useState<RecentTaskEntry | null>(null);
   const [renameValue, setRenameValue] = useState("");
   const [pendingAction, setPendingAction] = useState<"rename" | "archive" | "pause" | null>(null);
   const restartRetryStorageKey = restartWakeRetryStorageKey(companyId, userId);
-  useRecentTaskOpenWarmup({ companyId, userId, tasks: entries, navigationKey: pathname });
+  const isTaskFocusedRoute = isTaskFocusedWarmupRoute(pathname);
+  useRecentTaskOpenWarmup({
+    companyId,
+    userId,
+    tasks: entries,
+    navigationKey: warmupNavigationKey,
+    enabled: isTaskFocusedRoute,
+  });
 
   if (entries.length === 0) return null;
 
@@ -304,6 +315,15 @@ function RecentTasksList({
     <>
       <SidebarSection label="Recent Tasks">
         {entries.map(renderTaskRow)}
+        {hasMore ? (
+          <button
+            type="button"
+            onClick={loadMore}
+            className="w-full px-3 py-1.5 text-left text-xs text-muted-foreground hover:text-foreground"
+          >
+            Show more
+          </button>
+        ) : null}
       </SidebarSection>
 
       <Dialog
