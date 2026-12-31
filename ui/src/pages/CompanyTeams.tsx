@@ -8,13 +8,11 @@ import { teamsApi } from "@/api/teams";
 import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
 import {
   CreateEditTeamDialog,
-  TeamBreakGlassDialog,
   TeamDetailPanel,
   TeamsSettingsPage,
   type AddablePrincipal,
   type AddTeamMemberInput,
   type CreateTeamInput,
-  type TeamBreakGlassContext,
   type TeamDetail,
   type TeamMember,
   type TeamMemberRole,
@@ -69,11 +67,6 @@ export function CompanyTeams() {
   const companyId = selectedCompanyId ?? "";
   const [createOpen, setCreateOpen] = useState(false);
   const [archiveConfirmOpen, setArchiveConfirmOpen] = useState(false);
-  const [breakGlassDialogOpen, setBreakGlassDialogOpen] = useState(false);
-  const [breakGlassTeamId, setBreakGlassTeamId] = useState<string | null>(null);
-  const [breakGlassReason, setBreakGlassReason] = useState<string | undefined>(undefined);
-
-  const isBreakGlassActive = Boolean(teamId && breakGlassTeamId === teamId);
 
   const boardAccessQuery = useQuery(
     currentBoardAccessQueryOptions({ enabled: Boolean(companyId) }),
@@ -83,9 +76,7 @@ export function CompanyTeams() {
     enabled: Boolean(companyId),
   });
   const selectedTeamQuery = useQuery({
-    ...teamDetailQueryOptions(companyId, teamId ?? "", {
-      breakGlass: isBreakGlassActive,
-    }),
+    ...teamDetailQueryOptions(companyId, teamId ?? ""),
     enabled: Boolean(companyId && teamId),
   });
   const directoryQuery = useQuery({
@@ -342,7 +333,7 @@ export function CompanyTeams() {
       );
     }
 
-    if (isForbidden && isCompanyAdmin && !isBreakGlassActive) {
+    if (isForbidden) {
       return (
         <div className="min-w-0 max-w-6xl space-y-4 py-4">
           <BackToTeamsLink />
@@ -353,34 +344,10 @@ export function CompanyTeams() {
                 Private team
               </div>
               <p className="text-xs text-muted-foreground">
-                You are not a member of this team. As a company admin, you can inspect it with
-                audited break-glass access.
+                You are not a member of this team. Ask a team lead to add you if you need access.
               </p>
             </div>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() => setBreakGlassDialogOpen(true)}
-            >
-              Inspect with break-glass
-            </Button>
           </div>
-          <TeamBreakGlassDialog
-            open={breakGlassDialogOpen}
-            onOpenChange={setBreakGlassDialogOpen}
-            context={{
-              resourceKind: "Team",
-              resourceName: "Private team",
-              ownerTeamName: "Private team",
-              teamLeadsNotified: [],
-            }}
-            onConfirm={(reason) => {
-              setBreakGlassReason(reason);
-              setBreakGlassTeamId(teamId);
-              setBreakGlassDialogOpen(false);
-            }}
-          />
         </div>
       );
     }
@@ -411,17 +378,6 @@ export function CompanyTeams() {
           : "Couldn't load the agent directory. Some names or addable agents may be missing.";
 
     const canManageTeam = isCompanyAdmin || enrichedTeamDetail.currentActorRole === "lead";
-    const breakGlassContext: TeamBreakGlassContext | null = isBreakGlassActive
-      ? {
-          resourceKind: "Team",
-          resourceName: enrichedTeamDetail.name,
-          ownerTeamName: enrichedTeamDetail.name,
-          teamLeadsNotified: enrichedTeamDetail.members
-            .filter((m) => m.principalType === "user" && m.role === "lead")
-            .map((m) => m.displayName),
-          reason: breakGlassReason,
-        }
-      : null;
 
     return (
       <div className="min-w-0 max-w-6xl space-y-4">
@@ -458,7 +414,6 @@ export function CompanyTeams() {
           canEditSettings={canManageTeam}
           canArchiveTeam={isCompanyAdmin}
           showResourcesTab={false}
-          breakGlassContext={breakGlassContext}
           onAddMember={(input) => addMemberMutation.mutateAsync(input)}
           onChangeMemberRole={async (memberId, role) => {
             await updateMemberMutation.mutateAsync({ memberId, role });
@@ -470,15 +425,6 @@ export function CompanyTeams() {
             await updateMutation.mutateAsync(input);
           }}
           onArchiveTeam={isCompanyAdmin ? () => setArchiveConfirmOpen(true) : undefined}
-          onExitBreakGlass={
-            isBreakGlassActive
-              ? () => {
-                  setBreakGlassTeamId(null);
-                  setBreakGlassReason(undefined);
-                  navigate("/company/settings/teams");
-                }
-              : undefined
-          }
         />
 
         <AlertDialog open={archiveConfirmOpen} onOpenChange={setArchiveConfirmOpen}>

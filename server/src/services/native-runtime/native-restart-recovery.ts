@@ -57,7 +57,8 @@ import { logger } from "../../middleware/logger.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { emitTerminalRunFailure, isNewTerminalRunFailure } from "../run-failure-report.js";
 import { nativeControllerAuthorityDigest, isNativeRunnerOwnershipHeld, readNativeRemoteExecutionOwnership } from "./native-runner-ownership.js";
-import { nativeRestartContinuationInFlight, nativeRestartInterruptedTurnId, type PersistedNativeSession } from "../../vendor/paperclip-runner/index.js";
+import { nativeRestartContinuationInFlight, nativeRestartInterruptedTurnId, PROVIDER_TURN_WAIT_CAP_MS, type PersistedNativeSession } from "../../vendor/paperclip-runner/index.js";
+import { nativeProviderTurnWaitStartedAt } from "./native-provider-turn-wait.js";
 import { retireSupersededNativeRetry } from "./native-superseded-retry.js";
 import { legacyWorkspaceRecoveryNotMigrated } from "../legacy-workspace-recovery-migration.js";
 import { NATIVE_INTERRUPTION_NO_PROGRESS_DEADLINE_MS } from "../fresh-continuation-fallback.js";
@@ -286,17 +287,27 @@ async function nativeExecutionStartedSince(tx: Pick<Db, "select">, runId: string
 }
 
 /**
- * Whether the run cleanly reconciled an active session (`session.reconciled`)
- * in the current attempt window since the previous recovery claim, with no
- * terminal failure/interruption event in that window and no settled terminal
- * turn on the reconciliation payload. A clean reattach ends that interruption
- * even when the continued turn runs past `NATIVE_INTERRUPTION_NO_PROGRESS_DEADLINE_MS`
+ * Whether the run cleanly reattached in the current attempt window since the
+ * previous recovery claim, with no terminal failure/interruption event in that
+ * window:
+ * - Either `session.reconciled` with an active turn and no settled terminal
+ *   turn on the reconciliation payload, OR
+ * - `session.resumed` on an adopted live runner (`reattach_*`) that is
+ *   genuinely awaiting a provider-started turn (`awaitingProviderTurn: true`)
+ *   and still within `PROVIDER_TURN_WAIT_CAP_MS` of the `turn.completed` event
+ *   that started the wait (since `session.reconcile()` is not called when there
+ *   is no active turn).
+ * A clean reattach ends that interruption even when the continued turn or
+ * bounded provider-turn wait runs past `NATIVE_INTERRUPTION_NO_PROGRESS_DEADLINE_MS`
  * before emitting a completed item or tool event.
  */
 async function cleanReattachSincePreviousClaim(
   tx: Pick<Db, "select">,
   input: {
+    companyId: string;
     runId: string;
+    awaitingProviderTurn: boolean;
+    now: Date;
     coordinator: {
       attempt: number;
       recoveryHistory: ReadonlyArray<RecoveryClaimProgressEntry>;
@@ -324,6 +335,7 @@ async function cleanReattachSincePreviousClaim(
       gt(heartbeatRunEvents.seq, window.seq),
       inArray(heartbeatRunEvents.eventType, [
         "session.reconciled",
+        "session.resumed",
         "turn.failed",
         "turn.cancelled",
         "turn.interrupted",
@@ -332,18 +344,28 @@ async function cleanReattachSincePreviousClaim(
     ))
     .orderBy(desc(heartbeatRunEvents.seq));
   if (rows.length === 0) return false;
-  if (rows.some((row) => row.eventType !== "session.reconciled")) return false;
-  const reconciled = rows[0]!;
-  const event = (reconciled.payload as Record<string, unknown> | null)?.prpEvent;
-  const eventPayload = typeof event === "object" && event !== null && !Array.isArray(event)
-    ? (event as Record<string, unknown>).payload
-    : null;
-  if (typeof eventPayload === "object" && eventPayload !== null && !Array.isArray(eventPayload)) {
-    const details = eventPayload as Record<string, unknown>;
-    if (details.terminalTurnId != null) return false;
-    if (details.activeTurnId === null || details.activeProviderTurnId === null) return false;
+  if (rows.some((row) => row.eventType !== "session.reconciled" && row.eventType !== "session.resumed")) {
+    return false;
   }
-  return true;
+  const reconciled = rows.find((row) => row.eventType === "session.reconciled");
+  if (reconciled) {
+    const event = (reconciled.payload as Record<string, unknown> | null)?.prpEvent;
+    const eventPayload = typeof event === "object" && event !== null && !Array.isArray(event)
+      ? (event as Record<string, unknown>).payload
+      : null;
+    if (typeof eventPayload === "object" && eventPayload !== null && !Array.isArray(eventPayload)) {
+      const details = eventPayload as Record<string, unknown>;
+      if (details.terminalTurnId != null) return false;
+      if (details.activeTurnId === null || details.activeProviderTurnId === null) return false;
+    }
+    return true;
+  }
+  if (!adoptedProviderWork || !input.awaitingProviderTurn) return false;
+  const waitStartedAtMs = await nativeProviderTurnWaitStartedAt(tx, {
+    companyId: input.companyId,
+    runId: input.runId,
+  });
+  return waitStartedAtMs !== null && input.now.getTime() - waitStartedAtMs < PROVIDER_TURN_WAIT_CAP_MS;
 }
 
 async function nativeRunEventWatermark(tx: Pick<Db, "select">, runId: string): Promise<number> {
@@ -2189,7 +2211,13 @@ export async function claimNativeRestartRecoveries(input: {
         : progressCredit;
       const resumeKeepsAttempt = restartCredit.keepsAttempt;
       const interruptionProgressed = progressCredit.noProgressRestarts === 0
-        || await cleanReattachSincePreviousClaim(tx, { runId: row.run.id, coordinator: row.coordinator });
+        || await cleanReattachSincePreviousClaim(tx, {
+          companyId: row.run.companyId,
+          runId: row.run.id,
+          awaitingProviderTurn: checkpointRecord.awaitingProviderTurn === true && checkpointRecord.semanticResult == null,
+          now,
+          coordinator: row.coordinator,
+        });
       const priorInterruptionStart = previousInterruptionStartedAt(row.coordinator.recoveryHistory);
       const interruptionStartedAt = !interruptionProgressed && priorInterruptionStart !== null
         ? priorInterruptionStart : now.getTime();

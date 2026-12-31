@@ -274,6 +274,28 @@ describe("company workload identity issuer", () => {
     ))).toHaveLength(0);
   });
 
+  it("allows unsaved preflight token signing only when no connection row exists yet", async () => {
+    const companyId = await company();
+    const unsavedId = randomUUID();
+    const unsavedSigned = await service().signConnectionToken({
+      companyId,
+      connectionId: unsavedId,
+      audience: "sts.amazonaws.com",
+      allowUnsavedPreflight: true,
+    });
+    expect(unsavedSigned.subject).toBe(`connection:${unsavedId}`);
+
+    const savedId = await connection(companyId);
+    await expect(
+      service().signConnectionToken({
+        companyId,
+        connectionId: savedId,
+        audience: "sts.amazonaws.com",
+        allowUnsavedPreflight: true,
+      }),
+    ).rejects.toMatchObject({ status: 403 });
+  });
+
   it("stops issuing tokens for a disabled, archived or switched-off connection, but lets setup test a draft", async () => {
     const companyId = await company();
     for (const state of [{ status: "disabled" as const }, { status: "archived" as const }, { enabled: false }]) {

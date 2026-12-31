@@ -9,6 +9,7 @@ import { displayNameOf, subjectFromCompanyArtifact } from "@/components/artifact
 import { isCsvFile } from "@/lib/csv-preview";
 import { isHtmlPreview } from "@/lib/html-preview";
 import { isMarkdownAttachment } from "@/lib/issue-attachments";
+import { safeNavigableUrl } from "@/lib/safe-url";
 import { isPatchFile } from "@/lib/patch";
 import { HTML_PREVIEW_MAX_BYTES, loadAttachmentText, TEXT_PREVIEW_MAX_BYTES } from "@/lib/text-preview";
 
@@ -27,6 +28,10 @@ export function artifactPreviewKind(artifact: CompanyArtifact): ArtifactPreviewK
   if (artifactDocumentKey(artifact)) return "text";
   if (artifact.mediaKind === "text" && artifact.contentPath && LOCAL_ATTACHMENT.test(artifact.contentPath)) return "text";
   return null;
+}
+
+export function artifactExternalUrl(artifact: CompanyArtifact): string | null {
+  return artifact.mediaKind === "pull_request" || artifact.mediaKind === "preview" ? safeNavigableUrl(artifact.url) : null;
 }
 
 const artifactKey = (artifact: CompanyArtifact) => `${artifact.source}:${artifact.id}`;
@@ -92,8 +97,11 @@ export function useArtifactPreview() {
   }, []);
 
   const openTarget = useCallback(
-    (artifact: CompanyArtifact, siblings: CompanyArtifact[]): { to?: string; onClick?: () => void } =>
-      artifactPreviewKind(artifact) ? { onClick: () => open(artifact, siblings) } : { to: artifact.href },
+    (artifact: CompanyArtifact, siblings: CompanyArtifact[]): { to?: string; onClick?: () => void } => {
+      if (artifactPreviewKind(artifact)) return { onClick: () => open(artifact, siblings) };
+      const external = artifactExternalUrl(artifact);
+      return external ? { onClick: () => { window.open(external, "_blank", "noopener,noreferrer"); } } : { to: artifact.href };
+    },
     [open],
   );
 

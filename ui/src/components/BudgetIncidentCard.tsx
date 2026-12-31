@@ -57,8 +57,10 @@ export function BudgetIncidentCard({
   const isRunCap = incident.metric === "attempted_runs";
   const effectiveObserved = policy ? policy.observedAmount : incident.amountObserved;
   const effectiveLimit = policy ? policy.amount : incident.amountLimit;
+  const reachedSharedLimit = incident.scopeType !== "agent" && !!policy && policy.observedAmount >= policy.amount;
   const isIncompleteAccountingHardStop =
     !isRunCap &&
+    !reachedSharedLimit &&
     incident.thresholdType === "hard" &&
     (policy
       ? (policy.unpricedUsageBlocked ??
@@ -94,7 +96,7 @@ export function BudgetIncidentCard({
             <CardTitle className={isWarning ? "mt-1 text-base" : uiStyle("mt-1 text-base text-red-950 dark:text-red-50", "mt-1 text-base text-destructive")}>{incident.scopeName}</CardTitle>
             <CardDescription className={isWarning ? "mt-1" : uiStyle("mt-1 text-red-900/75 dark:text-red-100/70", "mt-1 text-destructive")}>
               {isIncompleteAccountingHardStop
-                ? `${formatCents(effectiveObserved)} of ${formatCents(effectiveLimit)} spent · paused on unpriced or pending usage.`
+                ? `${formatCents(effectiveObserved)} of ${formatCents(effectiveLimit)} spent · ${incident.scopeType === "agent" ? "paused on unpriced or pending usage." : "agents with unpriced usage are paused, other agents continue."}`
                 : isRunCap
                   ? isWarning
                     ? `${formatAmount(effectiveObserved)} of ${formatAmount(effectiveLimit)} attempted · work continues.`

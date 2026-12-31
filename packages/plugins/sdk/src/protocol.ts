@@ -160,6 +160,8 @@ import type {
   ExternalObjectMentionSourceKind,
   EnvSecretRefBinding,
   WebhookBrokerChannel,
+  CompanyStorageBackendStatusResponse,
+  CompanyStorageSnapshotTarget,
 } from "@paperclipai/shared";
 export type { PluginLauncherRenderContextSnapshot } from "@paperclipai/shared";
 
@@ -2242,6 +2244,21 @@ export interface WorkerToHostMethods {
   "secrets.resolve": [
     params: { secretRef: string | EnvSecretRefBinding; companyId?: string; configPath?: string },
     result: string,
+  ];
+
+  // Company BYO storage backends
+  "storageBackends.get": [
+    params: { companyId?: string },
+    result: CompanyStorageBackendStatusResponse,
+  ];
+  "storageBackends.prepareSnapshotTarget": [
+    params: {
+      companyId?: string;
+      snapshotKey: string;
+      contentType?: string;
+      expiresInSeconds?: number;
+    },
+    result: CompanyStorageSnapshotTarget,
   ];
 
   // Activity

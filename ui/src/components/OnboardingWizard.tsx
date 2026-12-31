@@ -110,8 +110,8 @@ import {
   companyPrefixFromOnboardingPath,
   resolveRouteOnboardingOptions,
 } from "../lib/onboarding-route";
-import { useCloudInstance } from "../hooks/useCloudInstance";
-import { useCloudHarnessPolicy } from "../hooks/useCloudHarnessPolicy";
+import { useDeploymentHealth } from "../hooks/useDeploymentHealth";
+import { useHarnessPolicy } from "../hooks/useHarnessPolicy";
 import {
   AGENT_ARC_STEP_LABELS,
   AGENT_ARC_WIZARD_STEPS,
@@ -412,9 +412,13 @@ function OnboardingWizardInner({
   // kept first so a future move inside the route tree needs no change here.
   const companyPrefix =
     matchedCompanyPrefix ?? companyPrefixFromOnboardingPath(location.pathname);
-  // Managed stacks create organizations on Cloud, so the route below never
-  // resolves into the create wizard there — see resolveRouteOnboardingOptions.
-  const cloudInstance = useCloudInstance();
+  // Hosts that manage company creation externally forbid POST /companies here,
+  // so the route below never resolves into the create wizard there.
+  const deploymentHealth = useDeploymentHealth();
+  const companyCreationLocalDisabled =
+    (deploymentHealth?.features?.companyCreation?.mode ?? "local") !== "local";
+  const managedRuntime = deploymentHealth?.features?.managedRuntime === true;
+  const trialInferenceAvailable = deploymentHealth?.features?.trialInferenceAvailable === true;
   const mobileOnboardingViewport = useMobileOnboardingViewport();
 
   // Support opening the wizard from a route (e.g. /onboarding or an existing
@@ -426,7 +430,7 @@ function OnboardingWizardInner({
           pathname: location.pathname,
           companyPrefix,
           companies,
-          cloudManaged: Boolean(cloudInstance),
+          cloudManaged: companyCreationLocalDisabled,
         });
   const effectiveOnboardingOpen =
     onboardingOpen || (routeOnboardingOptions !== null && !routeDismissed);
@@ -439,7 +443,7 @@ function OnboardingWizardInner({
   // expected to reject signed-out browsers.
   const disabledTypes = useDisabledAdaptersSync({ enabled: effectiveOnboardingOpen });
   const adapterRegistryLoaded = useAdapterRegistryLoaded({ enabled: effectiveOnboardingOpen });
-  const harnessPolicy = useCloudHarnessPolicy();
+  const harnessPolicy = useHarnessPolicy();
   const { data: allAdapters } = useQuery({
     queryKey: queryKeys.adapters.all,
     queryFn: () => adaptersApi.list(),
@@ -866,7 +870,7 @@ function OnboardingWizardInner({
     step >= 3 &&
     Boolean(createdCompanyId) &&
     (cloudTrialInferenceEnabled ||
-      Boolean(cloudInstance) ||
+      trialInferenceAvailable ||
       sessionOnboardingVariant === FREE_INFERENCE_ONBOARDING_VARIANT);
   const {
     data: cloudTrialStatusRaw,
@@ -2226,7 +2230,7 @@ function OnboardingWizardInner({
           ? result.checks.find(check => check.level === "error")?.message : undefined;
         setError(
           nativeConnectionError || (result.status === "fail"
-            ? cloudInstance
+            ? managedRuntime
               ? "Paperclip couldn't finish connecting this agent. Try connecting again."
               : "The environment test failed. Fix the reported checks before you hire this agent."
             : "No working authentication was found. Fix the reported checks before you hire this agent."),
@@ -3332,13 +3336,13 @@ function OnboardingWizardInner({
                                 </div>
                                 <AdapterEnvironmentResult
                                   result={adapterEnvResult}
-                                  showHints={localLoginHealth.isSuccess && !cloudInstance}
+                                  showHints={localLoginHealth.isSuccess && !managedRuntime}
                                 />
                               </div>
                             ) : adapterEnvResult ? (
                               <AdapterEnvironmentResult
                                 result={adapterEnvResult}
-                                showHints={localLoginHealth.isSuccess && !cloudInstance}
+                                showHints={localLoginHealth.isSuccess && !managedRuntime}
                               />
                             ) : null}
 
@@ -3364,7 +3368,7 @@ function OnboardingWizardInner({
                             {adapterEnvResult &&
                               adapterEnvResult.status === "fail" &&
                               localLoginHealth.isSuccess &&
-                              !cloudInstance &&
+                              !managedRuntime &&
                               !isAntigravity && (
                                 <div className="rounded-md border border-border/70 bg-muted/20 px-2.5 py-2 text-(length:--text-micro) space-y-1.5">
                                   <p className="font-medium">Manual debug</p>

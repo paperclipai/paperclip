@@ -8,6 +8,20 @@ export const TELEGRAM_SETUP_LABELS = [
   "Try it",
 ] as const;
 
+export const TELEGRAM_SETUP_LABELS_AUTO_AVATAR = [
+  "Choose agent",
+  "Create bot & connect",
+  "Connect your Telegram account",
+  "Try it",
+] as const;
+
+export type TelegramSetupStepKind =
+  | "agent"
+  | "connect"
+  | "avatar"
+  | "identity"
+  | "try";
+
 export interface TelegramTokenValidation {
   valid: boolean;
   error: string | null;
@@ -101,7 +115,50 @@ export function telegramSetupState(input: {
     !repairing &&
     Boolean(endpoint?.providerAccountId) &&
     (endpoint?.setup?.step === "test" || endpoint?.setup?.step === "complete");
+  const avatarAutoSynced = Boolean(endpoint?.setup?.avatarSyncedAt);
 
+  if (avatarAutoSynced) {
+    const stepKinds: TelegramSetupStepKind[] = [
+      "agent",
+      "connect",
+      "identity",
+      "try",
+    ];
+    const availableStep = !endpoint
+      ? 0
+      : !connected
+        ? 1
+        : complete || identityReady || allowIdentitySkip
+          ? 3
+          : 2;
+    const defaultStep = !endpoint
+      ? 0
+      : !connected
+        ? 1
+        : complete
+          ? 3
+          : !identityReady
+            ? 2
+            : 3;
+
+    return {
+      labels: [...TELEGRAM_SETUP_LABELS_AUTO_AVATAR],
+      stepKinds,
+      avatarAutoSynced,
+      connected,
+      complete,
+      availableStep,
+      defaultStep,
+    };
+  }
+
+  const stepKinds: TelegramSetupStepKind[] = [
+    "agent",
+    "connect",
+    "avatar",
+    "identity",
+    "try",
+  ];
   const availableStep = !endpoint
     ? 0
     : !connected
@@ -124,6 +181,8 @@ export function telegramSetupState(input: {
 
   return {
     labels: [...TELEGRAM_SETUP_LABELS],
+    stepKinds,
+    avatarAutoSynced,
     connected,
     complete,
     availableStep,

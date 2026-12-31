@@ -531,7 +531,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if command == "session.open" && fault == "slow-open" {
                 std::thread::sleep(std::time::Duration::from_secs(10));
             }
-            if command == "session.open" && fault == "reject-open" {
+            if (command == "session.open" && fault == "reject-open")
+                || (command == "session.close" && fault == "reject-close")
+            {
                 response = json!({"protocolVersion":GENERATED_ACPX_SIDECAR_PROTOCOL_VERSION,"id":id,"ok":false,
                     "error":{"code":"session_open_failed","message":"The replacement provider could not open.","retryable":false}});
             }
@@ -2017,7 +2019,8 @@ fn write_padded_event(output: &mut impl Write, sequence: u64, padding: usize) ->
 }
 
 fn write_json(output: &mut impl Write, value: &Value) -> io::Result<()> {
-    serde_json::to_writer(&mut *output, value)?;
-    output.write_all(b"\n")?;
+    let mut line = serde_json::to_vec(value)?;
+    line.push(b'\n');
+    output.write_all(&line)?;
     output.flush()
 }

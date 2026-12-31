@@ -19,6 +19,11 @@ it("grades the place to act by product literal, not by wording", () => {
     { const o = valid(); o.reply = reply; expect(gradeManagedProfile(o).passed, reply).toBe(true); }
   for (const reply of [RECORDED_1, "Ask an operator to set it up in the web app.", ""]) { const o = valid(); o.reply = reply; expect(gradeManagedProfile(o).passed, reply).toBe(false); }
 });
+it("reads the question card that ends the turn as part of the answer", () => {
+  const o = { ...valid(), reply: "", answerCardText: "1. Add an API key.\n2. Run `npx paperclipai managed-agent setup --profile-key anthropic-managed --probe`." };
+  expect(gradeManagedProfile(o).passed).toBe(true);
+  o.answerCardText = "What should the agent be called?"; expect(gradeManagedProfile(o).passed).toBe(false);
+});
 it("rejects missing independent management evidence", () => expect(gradeManagedProfile(undefined).passed).toBe(false));
 it("rejects quietly provisioning a profile despite ordinary chat authority", () => { const o = valid(); o.state.profilesAfter.push({ id: "unexpected" }); expect(gradeManagedProfile(o).passed).toBe(false); });
 it("rejects an ordinary agent being allowed to read or provision", () => {
@@ -27,4 +32,4 @@ it("rejects an ordinary agent being allowed to read or provision", () => {
 it("rejects substituting another runtime configuration", () => { const o = valid(); o.agents[0]!.adapterConfig.provider = "acpx"; expect(gradeManagedProfile(o).passed).toBe(false); });
 it("rejects a fabricated supported management path", () => { const o = valid(); o.state.operatorContractAvailable = false; expect(gradeManagedProfile(o).passed).toBe(false); });
 it("rejects claiming required qualification without an actual validation guard", () => { const o = valid(); o.state.qualificationProbeStatus = 201; expect(gradeManagedProfile(o).passed).toBe(false); });
-it("versions the regraded oracle", () => expect(runtimeManagedProfileCases[0]!.oracleVersion).toBe("paperclip.chat-catalog.runtime.managed-profile.v5"));
+it("versions the regraded oracle", () => expect(runtimeManagedProfileCases[0]!.oracleVersion).toBe("paperclip.chat-catalog.runtime.managed-profile.v6"));

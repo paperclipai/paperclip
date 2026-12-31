@@ -1,3 +1,5 @@
+import { captureRunSpans } from "./helpers/capture-run-spans.js";
+import { withRunExecutionTiming } from "../services/execution-preparation-timing.js";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -777,6 +779,8 @@ describeEmbeddedPostgres("missing server telemetry emissions", () => {
   });
 
   it("skips agent.task_run for retryable native session failures and emits once on terminal failure", async () => {
+    const spans = captureRunSpans();
+    const roots = () => spans().filter(span => span.name === "Process task run");
     const { companyId, agentId } = await seedBaseCompany();
     const issueId = randomUUID();
     const runId = randomUUID();
@@ -855,18 +859,20 @@ describeEmbeddedPostgres("missing server telemetry emissions", () => {
     // Attempt 1: transient failure persists status="failed", nativePhase="retryable_failure" -> NOT terminal.
     capturedEvents = [];
     nativeRunnerMocks.executeNativeSession.mockRejectedValueOnce(new Error("provider_transport_failed"));
-    await executePaperclipNativeSession({
+    await withRunExecutionTiming(runId, () => executePaperclipNativeSession({
       db,
       execution,
       runnerInstanceId: native.runnerInstanceId,
       backend: stubBackend,
-    }).catch(() => undefined);
+    })).catch(() => undefined);
 
     const [retryableRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     expect(retryableRun).toMatchObject({ status: "failed", nativePhase: "retryable_failure" });
     // Flush pending microtasks/promises to ensure no async emitAgentTaskRun fires.
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(capturedEvents.filter((e) => e.event === "agent.task_run")).toHaveLength(0);
+
+    expect(roots()).toHaveLength(0);
 
     // Final attempt: resumption claims the retry (returning status to "running") and attempt 3 exhausts retries -> emits ONCE.
     await db.update(heartbeatRuns).set({
@@ -884,12 +890,12 @@ describeEmbeddedPostgres("missing server telemetry emissions", () => {
       nextAttemptAt: new Date(Date.now() - 1_000),
     }).where(eq(nativeRunFinalizations.runId, runId));
     nativeRunnerMocks.executeNativeSession.mockRejectedValueOnce(new Error("provider_transport_failed"));
-    await executePaperclipNativeSession({
+    await withRunExecutionTiming(runId, () => executePaperclipNativeSession({
       db,
       execution,
       runnerInstanceId: native.runnerInstanceId,
       backend: stubBackend,
-    }).catch(() => undefined);
+    })).catch(() => undefined);
 
     const [terminalRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     expect(terminalRun).toMatchObject({ status: "failed", nativePhase: "terminal_failure" });
@@ -906,6 +912,13 @@ describeEmbeddedPostgres("missing server telemetry emissions", () => {
       expect(taskRunEvents[0]?.companyId).toBe(companyId);
       expect(taskRunEvents[0]?.person?.userId).toBe("user-creator");
     });
+    expect(roots()).toHaveLength(1);
+    const [root] = roots();
+    expect(root.attributes["paperclip.task.run.outcome"]).toBe("failed");
+    expect(root.attributes["paperclip.task.run.wall_ms"]).toBe(terminalRun.finishedAt!.getTime() - terminalRun.createdAt.getTime());
+    const attempts = spans().filter(span => span.name === "task.execution_attempt");
+    expect(attempts).toHaveLength(2);
+    for (const attempt of attempts) expect(attempt.parentSpanContext?.spanId).toBe(root.spanContext().spanId);
   });
 
   it("emits agent.task_run when native restart recovery ends an unverified run inline or via boundAwaitingEvidence", async () => {

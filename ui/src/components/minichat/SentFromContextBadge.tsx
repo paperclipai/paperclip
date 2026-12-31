@@ -3,6 +3,7 @@ import type { MinichatContextKind, MinichatPageContextPayload } from "@paperclip
 import {
   Database,
   FileText,
+  Folder,
   Info,
   Link2,
   Repeat,
@@ -32,6 +33,8 @@ export function ContextKindIcon({
       return <Repeat className={className} aria-hidden="true" />;
     case "skill":
       return <Wrench className={className} aria-hidden="true" />;
+    case "project":
+      return <Folder className={className} aria-hidden="true" />;
     default:
       return <Sparkles className={className} aria-hidden="true" />;
   }

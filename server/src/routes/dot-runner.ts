@@ -1,7 +1,8 @@
-import { assertSupportSessionMayMintCredentials } from "../services/cloud-support-session.js";
+import { assertSupportSessionMayMintCredentials, isCloudSupportSession } from "../services/cloud-support-session.js";
 import { Router, type Request } from "express";
 import { z } from "zod";
 import type { Db } from "@paperclipai/db";
+import { noFieldsBodySchema } from "../middleware/validate.js";
 import { assertBoard, assertCompanyAccess } from "./authz.js";
 import { forbidden, HttpError } from "../errors.js";
 import { publicMcpConfig, McpOAuthError } from "../services/public-mcp/oauth.js";
@@ -26,8 +27,12 @@ export function dotRunnerRoutes(db: Db, resourceUrl?: LiveOrigin<string | undefi
     }
     return { companyId, operatorId: req.actor.userId! };
   }
-  function scope(req: Request, write = false) {
-    return { ...companyScope(req, write), agentId: z.uuid().parse(req.params.agentId) };
+  async function scope(req: Request, write = false) {
+    const input = { ...companyScope(req, write), agentId: z.uuid().parse(req.params.agentId) };
+    const agent = await agentService(db).getById(input.agentId);
+    if (!agent || agent.companyId !== input.companyId || agent.adapterType !== "paperclip_runner"
+        || agent.adapterConfig.provider !== "openai_dot") throw notFound("Dot agent not found");
+    return { ...input, agent };
   }
   const invitations = dotInvitationService(db);
   const invitePath = "/companies/:companyId/dot-invitations";
@@ -44,37 +49,44 @@ export function dotRunnerRoutes(db: Db, resourceUrl?: LiveOrigin<string | undefi
   router.post(invitePath, async (req, res) => {
     assertSupportSessionMayMintCredentials(req.actor);
     const { companyId, operatorId } = await inviteScope(req);
-    z.object({}).strict().parse(req.body ?? {});
+    noFieldsBodySchema.parse(req.body);
     res.set("Cache-Control", "no-store").json(await invitations.create(companyId, operatorId));
   });
   router.get(path, async (req, res) => {
-    const input = scope(req);
-    const agent = await agentService(db).getById(input.agentId);
-    if (!agent || agent.companyId !== input.companyId) throw notFound("Agent not found");
+    const { agent, ...input } = await scope(req);
     const resolvedResourceUrl = resolveLiveOrigin(resourceUrl);
     const config = resolvedResourceUrl ? null : publicMcpConfig(process.env);
-    res.json({
+    const pickupBindingId = agent.adapterConfig.dotBindingId;
+    const pickupViewer = typeof pickupBindingId === "string" && agent.lifecycleState === "ready" && agent.status !== "paused"
+      && req.actor.userId && ["session", "cloud_tenant"].includes(req.actor.source ?? "")
+      && !isCloudSupportSession(req.actor)
+      && req.actor.memberships?.find(m => m.companyId === input.companyId)?.membershipRole !== "viewer"
+      ? { operatorId: req.actor.userId, bindingId: pickupBindingId } : undefined;
+    const binding = await broker.bindingForAgent(input.companyId, input.agentId, pickupViewer);
+    res.set("Cache-Control", "no-store").json({
       agentStatus: agent.status,
       agentLifecycleState: agent.lifecycleState,
       canConfigureConnection: canConfigureAgentConnection(agent),
       enabled: await broker.enabled(),
       resourceUrl: resolvedResourceUrl ?? (config ? config.origin + "/mcp/runner" : null),
-      binding: await broker.bindingForAgent(input.companyId, input.agentId),
+      binding: binding?.providerKind === "openai_dot" ? binding : null,
     });
   });
   router.post(path, async (req, res) => {
-    const input = scope(req, true);
     assertSupportSessionMayMintCredentials(req.actor);
+    const { companyId, agentId, operatorId } = await scope(req, true);
     const body = z.object({ dotUrl: z.string().max(2048).optional(), replaceBindingId: z.uuid().optional() }).strict().parse(req.body ?? {});
-    res.set("Cache-Control", "no-store").status(201).json(await broker.createPairing({ ...input, ...body }));
+    res.set("Cache-Control", "no-store").status(201).json(await broker.createPairing({ companyId, agentId, operatorId, ...body }));
   });
   router.post(path + "/event-test", async (req, res) => {
-    const input = scope(req, true);
+    const input = await scope(req, true);
     const body = z.object({ bindingId: z.uuid().optional() }).strict().parse(req.body ?? {});
     res.json(await broker.challenge(input.companyId, input.agentId, { bindingId: body.bindingId }));
   });
   router.delete(path, async (req, res) => {
-    const input = scope(req, true); await broker.revoke(input.companyId, input.agentId, input.operatorId); res.status(204).end();
+    const input = await scope(req, true);
+    await broker.revoke(input.companyId, input.agentId, input.operatorId, undefined, undefined, "openai_dot");
+    res.status(204).end();
   });
   router.use((error: unknown, _req: Request, _res: unknown, next: (error: unknown) => void) => {
     next(error instanceof McpOAuthError ? new HttpError(error.status, error.message) : error);

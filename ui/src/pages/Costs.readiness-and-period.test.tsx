@@ -41,8 +41,8 @@ vi.mock("@/context/BreadcrumbContext", () => ({
   useBreadcrumbs: () => ({ setBreadcrumbs: vi.fn() }),
 }));
 
-vi.mock("@/hooks/useCloudInstance", () => ({
-  useCloudInstance: () => ({ managed: false }),
+vi.mock("@/hooks/useDeploymentHealth", () => ({
+  useDeploymentHealth: () => ({ status: "ok" }),
 }));
 
 vi.mock("@/hooks/useHiddenSettings", () => ({

@@ -102,7 +102,7 @@ const meta = {
   component: MobileChromeAutoHide,
   parameters: {
     layout: "fullscreen",
-    docs: { description: { component: "On a phone, the task page rests at the latest message with the composer and bottom navigation on screen. Drag back through the conversation and both slide away so the thread uses the full height. Drag back toward the latest message, or reach it, and both return. Typing with the keyboard open never hides the composer. Reduced motion switches instantly." } },
+    docs: { description: { component: "On a phone, the task page rests at the latest message with the composer and bottom navigation on screen. Drag back through the conversation and both slide away so the thread uses the full height. Scrolling down mid-thread keeps them hidden so they never rise over the text; reaching the latest message brings both back cleanly below the text. Typing with the keyboard open never hides the composer. Reduced motion switches instantly." } },
     paperclip: {
       "capabilities": [
         "tasks/discussion",
@@ -145,16 +145,24 @@ export const ReadingBack: Story = {
   },
 };
 
-/** Heading back toward the latest message brings both back without jumping the page. */
+/** Scrolling down mid-thread keeps both bars hidden over text; reaching the latest message brings them back without jumping. */
 export const HeadingBack: Story = {
-  name: "03 · Heading back restores them",
+  name: "03 · Reaching latest restores them without covering text",
   play: async ({ canvasElement }) => {
     const element = await settleAtLatest(canvasElement);
     const heightBefore = element.clientHeight;
     await dragThread(element, -480);
     await waitFor(() => expect(chromeState(canvasElement).main).toBe("hidden"));
-    const scrollTopBeforeShow = element.scrollTop;
-    await dragThread(element, 40);
+    const scrollTopBeforeMidScroll = element.scrollTop;
+    // Scrolling down mid-thread must not bring the bottom chrome back over text.
+    await dragThread(element, 80);
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+    expect(chromeState(canvasElement).main).toBe("hidden");
+    expect(element.clientHeight).toBe(heightBefore);
+    expect(Math.abs(element.scrollTop - (scrollTopBeforeMidScroll + 80))).toBeLessThanOrEqual(2);
+
+    // Reaching the latest message restores both bars cleanly in the reserved bottom space.
+    element.scrollTop = element.scrollHeight;
     await waitFor(() => {
       const state = chromeState(canvasElement);
       expect(state.main).toBe("visible");
@@ -162,7 +170,5 @@ export const HeadingBack: Story = {
       expect(state.dockVisibility).toBe("visible");
     });
     expect(element.clientHeight).toBe(heightBefore);
-    // Scroll position only moved by the 40px drag, never jumped by nav/composer height.
-    expect(Math.abs(element.scrollTop - (scrollTopBeforeShow + 40))).toBeLessThanOrEqual(2);
   },
 };

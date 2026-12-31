@@ -49,6 +49,25 @@ export function buildEffectiveAdapterConfig(
   return omitUndefinedEntries(nextAdapterConfig);
 }
 
+function personalRunnerBindingKey(agent: Agent) {
+  if (agent.adapterType !== "paperclip_runner") return null;
+  switch (agent.adapterConfig.provider) {
+    case "openai_dot": return "dotBindingId";
+    case "grok_bot":
+    case "claude_duet": return "externalBindingId";
+    case "muse": return "museBindingId";
+    default: return null;
+  }
+}
+
+export function personalRunnerFormValues(agent: Agent) {
+  const bindingKey = personalRunnerBindingKey(agent);
+  if (!bindingKey) return null;
+  const { id, companyId, name, title, reportsTo, defaultEnvironmentId, runtimeConfig } = agent;
+  const { [bindingKey]: _binding, ...adapterConfig } = agent.adapterConfig;
+  return { id, companyId, name, title, reportsTo, defaultEnvironmentId, runtimeConfig, adapterConfig };
+}
+
 export function buildAgentUpdatePatch(agent: Agent, overlay: AgentConfigOverlay) {
   const patch: Record<string, unknown> = {};
   if (overlay.runner !== undefined) patch.runner = overlay.runner;
@@ -62,8 +81,13 @@ export function buildAgentUpdatePatch(agent: Agent, overlay: AgentConfigOverlay)
   }
 
   if (overlay.adapterType !== undefined || Object.keys(overlay.adapterConfig).length > 0) {
-    patch.adapterConfig = buildEffectiveAdapterConfig(agent.adapterConfig, overlay);
-    patch.replaceAdapterConfig = true;
+    if (personalRunnerBindingKey(agent) && overlay.adapterType === undefined && overlay.runner === undefined
+      && !("provider" in overlay.adapterConfig) && !Object.values(overlay.adapterConfig).includes(undefined)) {
+      patch.adapterConfig = overlay.adapterConfig;
+    } else {
+      patch.adapterConfig = buildEffectiveAdapterConfig(agent.adapterConfig, overlay);
+      patch.replaceAdapterConfig = true;
+    }
   }
 
   Object.assign(patch, overlay.runtime);

@@ -203,9 +203,13 @@ export interface ExecutionWorkspaceSummary {
   mode: Exclude<ExecutionWorkspaceMode, "inherit" | "reuse_existing" | "agent_default"> | "adapter_managed" | "cloud_sandbox";
   status: ExecutionWorkspaceStatus;
   cwd: string | null;
+  baseRef?: string | null;
   branchName: string | null;
   projectWorkspaceId: string | null;
   lastUsedAt: Date;
+  updatedAt?: Date;
+  hasRuntimeConfig?: boolean;
+  runtimeServices?: WorkspaceRuntimeService[];
 }
 
 export interface WorkspaceOverviewLinkedIssue {

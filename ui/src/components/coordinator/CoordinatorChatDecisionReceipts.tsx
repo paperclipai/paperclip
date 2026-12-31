@@ -1,11 +1,10 @@
 import { useMemo } from "react";
 import { useInfiniteQuery, useQueryClient } from "@tanstack/react-query";
 import type { DecisionHistoryItem, DecisionHistoryPage } from "@paperclipai/shared";
-import { ArrowUpRight, Check, MessageSquare, RotateCcw, X } from "lucide-react";
-import { Link } from "@/lib/router";
+import { Check, MessageSquare, RotateCcw, X } from "lucide-react";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { resolveCanonicalIssueId } from "@/lib/issue-chat-bootstrap";
-import { CoordinatorRelativeTime } from "./CoordinatorRelativeTime";
+import { CoordinatorChatLine } from "./CoordinatorChatLine";
 import { Button } from "@/components/ui/button";
 import {
   COORDINATOR_CHAT_PROJECTION_STALE_TIME_MS,
@@ -40,17 +39,25 @@ export function useCoordinatorChatDecisionReceipts(issueId: string | null, conve
   return { ...query, receipts, enabled: active };
 }
 
+/**
+ * A closed request on a task linked to this chat. It already happened, so it is
+ * a quiet line in the feed and not a card.
+ */
 export function CoordinatorChatDecisionReceipt({ receipt }: { receipt: DecisionHistoryItem }) {
   const Icon = receipt.outcome === "answered" ? MessageSquare : receipt.outcome === "changes_requested" ? RotateCcw : receipt.outcome === "rejected" ? X : Check;
-  return <Link to={receipt.href} className="coordinator-decision-receipt" data-testid="coordinator-chat-decision-receipt">
-    <Icon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-    <span className="min-w-0 flex-1">
-      <span className="block truncate text-sm font-medium">{receipt.label}</span>
-      <span className="block truncate text-xs text-muted-foreground"><span className="font-mono">{receipt.issueIdentifier ?? receipt.issueId}</span> · {receipt.title}</span>
-    </span>
-    <CoordinatorRelativeTime value={receipt.resolvedAt} className="shrink-0 text-xs text-muted-foreground" />
-    <ArrowUpRight className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-  </Link>;
+  // The server sends `action: null` when no person decided: the request expired,
+  // was superseded or closed with its task. Italics set those apart from an answer.
+  const closedWithoutPerson = receipt.action === null;
+  return <CoordinatorChatLine
+    to={receipt.href}
+    data-testid="coordinator-chat-decision-receipt"
+    icon={<Icon className="size-3.5" aria-hidden="true" />}
+    lead={receipt.label}
+    leadClassName={closedWithoutPerson ? "italic" : undefined}
+    title={receipt.title}
+    identifier={receipt.issueIdentifier}
+    at={receipt.resolvedAt}
+  />;
 }
 
 export function CoordinatorChatReceiptStatus({ query, scroll = false }: { scroll?: boolean; query: ReturnType<typeof useCoordinatorChatDecisionReceipts> }) {

@@ -13,7 +13,6 @@ import type {
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import type { AuthorizationActor } from "./authorization.js";
 import { getActorTeamIds } from "./authorization-read-scope.js";
-import { authorizeAndAuditTeamBreakGlass } from "./team-break-glass.js";
 import { teamService } from "./teams.js";
 
 const MAX_FOLDER_DEPTH = 4;
@@ -197,14 +196,9 @@ export function folderService(db: Db, mutationLockHeld = false) {
     companyId: string,
     folder: Pick<Folder, "id" | "visibility" | "ownerTeamId">,
     actor?: AuthorizationActor,
-    opts?: { breakGlass?: boolean },
   ): Promise<boolean> {
     if (!actor || folder.visibility !== "private") return true;
-    if (
-      actor.type === "board" &&
-      (actor.source === "local_implicit" ||
-        (!actor.ignoreInstanceAdmin && Boolean(actor.isInstanceAdmin)))
-    ) {
+    if (actor.type === "board" && actor.source === "local_implicit") {
       return true;
     }
     if (folder.ownerTeamId) {
@@ -231,16 +225,6 @@ export function folderService(db: Db, mutationLockHeld = false) {
         if (userTeams.includes(folder.ownerTeamId)) return true;
       }
     }
-    if (opts?.breakGlass === true) {
-      await authorizeAndAuditTeamBreakGlass(db, {
-        companyId,
-        teamId: folder.ownerTeamId ?? null,
-        actor,
-        resourceType: "folder",
-        resourceId: folder.id,
-      });
-      return true;
-    }
     return false;
   }
 
@@ -248,12 +232,11 @@ export function folderService(db: Db, mutationLockHeld = false) {
     companyId: string,
     folderId: string,
     actor?: AuthorizationActor,
-    opts?: { breakGlass?: boolean },
   ): Promise<Folder | null> {
     const folder = await getFolder(companyId, folderId);
     if (!folder) return null;
     if (!actor) return folder;
-    if (!(await canActorReadFolder(companyId, folder, actor, opts))) return null;
+    if (!(await canActorReadFolder(companyId, folder, actor))) return null;
     if (folder.parentId) {
       const folderRows = await getRows(companyId, folder.kind);
       const views = buildFolderViews(folderRows);
@@ -263,7 +246,7 @@ export function folderService(db: Db, mutationLockHeld = false) {
         visited.add(ancestorId);
         const ancestor = views.get(ancestorId);
         if (!ancestor) break;
-        if (!(await canActorReadFolder(companyId, ancestor, actor, opts))) return null;
+        if (!(await canActorReadFolder(companyId, ancestor, actor))) return null;
         ancestorId = ancestor.parentId;
       }
     }
@@ -274,7 +257,6 @@ export function folderService(db: Db, mutationLockHeld = false) {
     companyId: string,
     kind: FolderKind,
     actor?: AuthorizationActor,
-    opts?: { breakGlass?: boolean },
   ): Promise<FolderListResult> {
     const [folderRows, countRows] = await Promise.all([
       getRows(companyId, kind),
@@ -299,7 +281,7 @@ export function folderService(db: Db, mutationLockHeld = false) {
         }
         const curView = views.get(currentId);
         if (!curView) break;
-        const allowed = await canActorReadFolder(companyId, curView, actor, opts);
+        const allowed = await canActorReadFolder(companyId, curView, actor);
         readableCache.set(currentId, allowed);
         if (!allowed) return false;
         currentId = curView.parentId;

@@ -23,7 +23,44 @@ vi.mock("@/components/FoldCurtain", () => ({
 }));
 
 vi.mock("@/components/MarkdownBody", () => ({
-  MarkdownBody: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
+  MarkdownBody: ({
+    children,
+    onImageClick,
+  }: {
+    children: React.ReactNode;
+    onImageClick?: (src: string, image: HTMLImageElement) => void;
+  }) => (
+    <div className="paperclip-markdown">
+      {children}
+      {onImageClick ? (
+        <img
+          src="/api/attachments/desc-1/content"
+          alt="Description screenshot"
+          data-testid="mock-description-image"
+          onClick={(event) => onImageClick("/api/attachments/desc-1/content", event.currentTarget)}
+        />
+      ) : null}
+    </div>
+  ),
+}));
+
+vi.mock("@/components/ImageGalleryModal", () => ({
+  ImageGalleryModal: ({
+    items,
+    initialIndex,
+    open,
+  }: {
+    items: Array<{ contentPath: string; originalFilename: string | null }>;
+    initialIndex: number;
+    open: boolean;
+  }) =>
+    open ? (
+      <div
+        data-testid="mock-image-gallery-modal"
+        data-src={items[initialIndex]?.contentPath ?? ""}
+        data-count={String(items.length)}
+      />
+    ) : null,
 }));
 
 vi.mock("@/components/SchemaBlockCard", () => ({
@@ -143,5 +180,30 @@ describe("TaskChatDescriptionBubble", () => {
 
     expect(container.querySelector('[data-testid="task-chat-description-edit"]')).not.toBeNull();
     expect(container.querySelector('button[aria-label="Copy message"]')).toBeNull();
+  });
+
+  it("opens the image gallery lightbox when an inline description image is clicked", async () => {
+    renderBubble({
+      brief: {
+        description: "![Description screenshot](/api/attachments/desc-1/content)",
+        author: "agent",
+        authorName: "Planner",
+        createdAt: "2026-12-23T13:00:00.000Z",
+        onSave: () => {},
+      },
+    });
+
+    const image = container.querySelector<HTMLImageElement>('[data-testid="mock-description-image"]');
+    expect(image).not.toBeNull();
+    expect(container.querySelector('[data-testid="mock-image-gallery-modal"]')).toBeNull();
+
+    await act(async () => {
+      image!.click();
+    });
+
+    const modal = container.querySelector('[data-testid="mock-image-gallery-modal"]');
+    expect(modal).not.toBeNull();
+    expect(modal?.getAttribute("data-src")).toBe("/api/attachments/desc-1/content");
+    expect(modal?.getAttribute("data-count")).toBe("1");
   });
 });

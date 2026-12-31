@@ -1,16 +1,13 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ShieldAlert } from "lucide-react";
 import { ApiError } from "@/api/client";
 import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
 import {
-  TeamBreakGlassDialog,
   TeamProfileView,
-  type TeamBreakGlassContext,
   type TeamDetail,
   type TeamMember,
 } from "@/components/teams";
-import { Button } from "@/components/ui/button";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useCompany } from "@/context/CompanyContext";
 import { useDialogActions } from "@/context/DialogContext";
@@ -29,19 +26,12 @@ export function TeamProfile() {
   const { teamId = "" } = useParams<{ teamId?: string }>();
 
   const companyId = selectedCompanyId ?? "";
-  const [breakGlassDialogOpen, setBreakGlassDialogOpen] = useState(false);
-  const [breakGlassTeamId, setBreakGlassTeamId] = useState<string | null>(null);
-  const [breakGlassReason, setBreakGlassReason] = useState<string | undefined>(undefined);
-
-  const isBreakGlassActive = Boolean(teamId && breakGlassTeamId === teamId);
 
   const boardAccessQuery = useQuery(
     currentBoardAccessQueryOptions({ enabled: Boolean(companyId) }),
   );
   const teamQuery = useQuery({
-    ...teamDetailQueryOptions(companyId, teamId, {
-      breakGlass: isBreakGlassActive,
-    }),
+    ...teamDetailQueryOptions(companyId, teamId),
     enabled: Boolean(companyId && teamId),
   });
   const directoryQuery = useQuery(
@@ -140,19 +130,6 @@ export function TeamProfile() {
     isCompanyAdmin || enrichedTeam?.currentActorRole === "lead",
   );
 
-  const pendingBreakGlassContext: TeamBreakGlassContext = {
-    resourceKind: "team",
-    resourceName: enrichedTeam?.name ?? "this team",
-    ownerTeamName: enrichedTeam?.name ?? "this team",
-    teamLeadsNotified: [],
-    actorName: "Company admin",
-    reason: breakGlassReason,
-  };
-
-  const breakGlassContext: TeamBreakGlassContext | null = isBreakGlassActive
-    ? pendingBreakGlassContext
-    : null;
-
   if (!companyId) {
     return (
       <div className="mx-auto max-w-4xl py-8 text-sm text-muted-foreground">
@@ -172,7 +149,7 @@ export function TeamProfile() {
   const isPrivateTeamForbidden =
     teamQuery.error instanceof ApiError && teamQuery.error.status === 403;
 
-  if (isPrivateTeamForbidden && isCompanyAdmin && !isBreakGlassActive) {
+  if (isPrivateTeamForbidden) {
     return (
       <div className="mx-auto max-w-xl py-12">
         <div className="space-y-4 rounded-lg border border-border bg-card p-6">
@@ -181,27 +158,11 @@ export function TeamProfile() {
             <div className="space-y-1">
               <h1 className="text-base font-semibold text-foreground">Private team</h1>
               <p className="text-sm text-muted-foreground">
-                You are not a member of this team. As a company admin, you can open it with an
-                audited break-glass read.
+                You are not a member of this team. Ask a team lead to add you if you need access.
               </p>
             </div>
           </div>
-          <div className="flex justify-end">
-            <Button type="button" size="sm" onClick={() => setBreakGlassDialogOpen(true)}>
-              Inspect with break-glass
-            </Button>
-          </div>
         </div>
-        <TeamBreakGlassDialog
-          open={breakGlassDialogOpen}
-          onOpenChange={setBreakGlassDialogOpen}
-          context={pendingBreakGlassContext}
-          onConfirm={(reason) => {
-            setBreakGlassReason(reason);
-            setBreakGlassTeamId(teamId);
-            setBreakGlassDialogOpen(false);
-          }}
-        />
       </div>
     );
   }
@@ -223,17 +184,12 @@ export function TeamProfile() {
       description={enrichedTeam.description}
       sharedResourcesAvailable={false}
       canManageSettings={canManageSettings}
-      breakGlassContext={breakGlassContext}
       settingsHref={`/company/settings/teams/${encodeURIComponent(enrichedTeam.id)}`}
       peopleError={directoryView.kind === "error" ? directoryView.error : null}
       onRetryPeople={directoryView.retry}
       agentsError={agentsView.kind === "error" ? agentsView.error : null}
       onRetryAgents={agentsView.retry}
       onNewTask={() => openNewIssue({})}
-      onExitBreakGlass={() => {
-        setBreakGlassTeamId(null);
-        setBreakGlassReason(undefined);
-      }}
     />
   );
 }

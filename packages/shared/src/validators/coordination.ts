@@ -19,6 +19,7 @@ import {
   type CoordinationPredicate,
 } from "../types/coordination.js";
 import { RECORD_ISSUE_LINK_RELATIONSHIPS } from "../types/records.js";
+import { taskModelOverrideFieldsSchema } from "../task-model-override.js";
 import { recordFilterClauseSchema } from "./records.js";
 
 const validCelStringSchema = z
@@ -341,6 +342,7 @@ export const createCoordinatedTaskItemSchema = z
     parentId: z.string().uuid().nullable().optional(),
     priority: z.enum(ISSUE_PRIORITIES).optional().default("medium"),
     status: z.enum(ISSUE_STATUSES).optional().default("todo"),
+    ...taskModelOverrideFieldsSchema,
     records: z
       .array(
         z

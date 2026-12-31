@@ -294,12 +294,12 @@ describe("cloud-trial-inference", () => {
     // Raw key MUST NOT be in sandbox env!
     expect(runtime.env.OPENROUTER_API_KEY).toBe("");
     expect(runtime.env.PAPERCLIP_AI_PROXY_BASE_URL).toBe("http://127.0.0.1:3100/api/internal/cloud-inference/v1");
-    expect(runtime.env.PAPERCLIP_AI_PROXY_TOKEN).toBe(runtime.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN);
-    expect(runtime.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN).toMatch(/^pctrial_/);
-    expect(runtime.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN).not.toContain("sk-or-v1-real-secret");
-    expect(runtime.env.PAPERCLIP_OPENROUTER_PROXY_URL).toBe("http://127.0.0.1:3100/api/internal/cloud-inference/v1");
+    expect(runtime.env.PAPERCLIP_AI_PROXY_TOKEN).toMatch(/^pctrial_/);
+    expect(runtime.env.PAPERCLIP_AI_PROXY_TOKEN).not.toContain("sk-or-v1-real-secret");
+    expect(runtime.env.PAPERCLIP_OPENROUTER_PROXY_URL).toBeUndefined();
+    expect(runtime.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN).toBeUndefined();
 
-    const token = runtime.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN!;
+    const token = runtime.env.PAPERCLIP_AI_PROXY_TOKEN!;
 
     // 1. Invalid token fails closed (401), unknown pctrial_ token reports distinct instance error
     const badAuth = await fetch(`${proxy.baseUrl}/api/internal/cloud-inference/v1/chat/completions`, {
@@ -534,7 +534,7 @@ describe("cloud-trial-inference", () => {
       {
         method: "POST",
         headers: {
-          authorization: `Bearer ${controlRuntime.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN!}`,
+          authorization: `Bearer ${controlRuntime.env.PAPERCLIP_AI_PROXY_TOKEN!}`,
           "content-type": "application/json",
         },
         body: JSON.stringify({ model: "openai/gpt-6-luna", messages: [] }),
@@ -911,7 +911,7 @@ describe("cloud-trial-inference", () => {
       runId: "run-1",
       model: "openrouter/openai/gpt-6-luna",
     });
-    const token1 = run1.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN!;
+    const token1 = run1.env.PAPERCLIP_AI_PROXY_TOKEN!;
     expect(token1.startsWith("pctrial_v1.")).toBe(true);
     await run1.cleanup();
 
@@ -930,7 +930,7 @@ describe("cloud-trial-inference", () => {
       runId: "run-2",
       model: "openrouter/openai/gpt-6-luna",
     });
-    expect(run2.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN).toBe(token1);
+    expect(run2.env.PAPERCLIP_AI_PROXY_TOKEN).toBe(token1);
     await run2.cleanup();
 
     // Token issued before a server restart verifies cleanly on controller2 via plugin resolution
@@ -967,7 +967,7 @@ describe("cloud-trial-inference", () => {
     const siblingRes = await fetch(`${proxy2.baseUrl}/api/internal/cloud-inference/v1/chat/completions`, {
       method: "POST",
       headers: {
-        authorization: `Bearer ${siblingRun.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN}`,
+        authorization: `Bearer ${siblingRun.env.PAPERCLIP_AI_PROXY_TOKEN}`,
         "content-type": "application/json",
       },
       body: JSON.stringify({ model: "openai/gpt-6-luna", messages: [] }),

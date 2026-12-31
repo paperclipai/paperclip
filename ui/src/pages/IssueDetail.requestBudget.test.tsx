@@ -119,6 +119,8 @@ const liveState = vi.hoisted(() => ({
   issuesByRef: new Map<string, Issue>(),
   liveRuns: [] as Array<Record<string, unknown>>,
   recentRuns: [] as Array<Record<string, unknown>>,
+  interactions: [] as Array<Record<string, unknown>>,
+  queue: null as Record<string, unknown> | null,
   pluginSlots: [] as Array<Record<string, unknown>>,
   pluginEmbeds: [] as Array<Record<string, unknown>>,
   slowCoordinatorOverlays: false,
@@ -176,10 +178,6 @@ vi.mock("../context/DesignSandboxContext", () => ({
 
 vi.mock("../hooks/useStreamlinedUiEnabled", () => ({
   useStreamlinedUiEnabled: () => ({ enabled: true, loaded: true }),
-}));
-
-vi.mock("../hooks/useClassicTaskInterfaceEnabled", () => ({
-  useClassicTaskInterfaceEnabled: () => ({ enabled: false, loaded: true }),
 }));
 
 vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({
@@ -258,6 +256,8 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
     liveState.issuesByRef = new Map();
     liveState.liveRuns = [];
     liveState.pluginEmbeds = [];
+    liveState.interactions = [];
+    liveState.queue = null;
     liveState.slowCoordinatorOverlays = false;
     liveState.slowMentionPoolResolve = null;
     liveState.recentRuns = [
@@ -350,7 +350,7 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
               commentInputFacts: [],
               recentActivity: [],
               recentRuns: liveState.recentRuns,
-              interactions: [],
+              interactions: liveState.interactions,
               attachments: [],
               liveRuns: liveState.liveRuns,
               activeRun: null,
@@ -403,8 +403,20 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
         return json([]);
       }
       if (/^\/api\/issues\/[^/]+\/queued-comments$/.test(pathname)) {
-        return json({ queues: [], items: [], entries: [], revision: "rev-1" });
+        return json(liveState.queue ?? { queues: [], items: [], entries: [], revision: "rev-1" });
       }
+      const resolution = /^\/api\/issues\/[^/]+\/interactions\/([^/]+)\/(accept|reject)$/.exec(pathname);
+      if (resolution) {
+        // The server saves the response behind the running turn before it answers.
+        const status = resolution[2] === "accept" ? "accepted" : "rejected";
+        const resolved: Record<string, unknown> = { ...liveState.interactions.find(row => row.id === resolution[1]), status, resolvedByUserId: "user-1", resolvedAt: "2026-08-01T10:03:00.000Z", result: { version: 1, outcome: status } };
+        liveState.interactions = [resolved];
+        liveState.queue = { issueId: ISSUE_UUID, queueId: "queue-1", state: "deferred", targetRunId: RUN_ID, revision: "rev-2", protocol: "paperclip_runner_v1", steeringDisposition: "unsupported",
+          entries: [{ position: 0, canEdit: false, canDiscard: false, comment: { id: resolved.id, companyId: COMPANY_ID, issueId: ISSUE_UUID, authorUserId: "user-1", authorAgentId: null, body: `Response: ${status}`, createdAt: resolved.resolvedAt, updatedAt: resolved.resolvedAt },
+            source: { kind: "interaction", interactionId: resolved.id, interactionKind: "request_confirmation", requiresFreshSession: true } }] };
+        return json(resolved);
+      }
+      if (/^\/api\/issues\/[^/]+\/interactions$/.test(pathname)) return json(liveState.interactions);
       if (/^\/api\/issues\/[^/]+\/live-runs$/.test(pathname)) {
         return json(liveState.liveRuns);
       }
@@ -994,4 +1006,24 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
     await settleUi(6);
     expect(requests.filter((r) => r.includes(`/issues/${ISSUE_UUID}/plugin-chat-embeds`))).toEqual([]);
   });
+
+  // The page reads the queue once and does not poll an empty one while connected, so the response itself must refresh it.
+  it.each(["Approve", "Decline"])("offers Interrupt as soon as a response (%s) waits behind the running turn", async action => {
+    const agent = { ...AGENT, adapterType: "paperclip_runner" };
+    liveState.issue = { ...BASE_ISSUE, status: "in_progress", completedAt: null };
+    liveState.liveRuns = [{ id: RUN_ID, status: "running", agentId: agent.id, adapterType: "paperclip_runner", runtimeMode: "native", createdAt: "2026-08-01T10:00:00.000Z", startedAt: "2026-08-01T10:00:01.000Z" }];
+    liveState.recentRuns = [{ runId: RUN_ID, status: "running", agentId: agent.id, adapterType: "paperclip_runner", runtimeMode: "native", createdAt: "2026-08-01T10:00:00.000Z", startedAt: "2026-08-01T10:00:01.000Z" }];
+    liveState.interactions = [{ id: "approval-1", companyId: COMPANY_ID, issueId: ISSUE_UUID, kind: "request_confirmation", status: "pending", continuationPolicy: "wake_assignee", createdByUserId: "user-1", createdByAgentId: null,
+      title: "Approve the simpler layout", summary: null, payload: { version: 1, prompt: "Use the simpler layout?", acceptLabel: "Approve", rejectLabel: "Decline" }, result: null, createdAt: "2026-08-01T10:02:00.000Z", updatedAt: "2026-08-01T10:02:00.000Z" }];
+    await act(async () => { root.render(renderPage()); });
+    await settleUi(10);
+    expect(requests.filter(r => r.includes("/queued-comments"))).toHaveLength(1);
+    expect(container.querySelector('[data-testid^="task-chat-queued-interrupt-"]')).toBeNull();
+    const button = () => [...container.querySelectorAll<HTMLButtonElement>('[data-testid="task-chat-composer-takeover"] button')].find(row => row.textContent?.trim() === action);
+    for (let tries = 0; !button() && tries < 400; tries += 1) await settleUi(2);
+    await act(async () => button()!.click());
+    await settleUi(10);
+    expect(liveState.queue).not.toBeNull();
+    expect(container.querySelector<HTMLButtonElement>('[data-testid="task-chat-queued-interrupt-approval-1"]')?.disabled).toBe(false);
+  }, 20_000);
 });

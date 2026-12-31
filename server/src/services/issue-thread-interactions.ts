@@ -6237,7 +6237,16 @@ export function issueThreadInteractionService(
               assigneeUserId: normalizedData.addresseeUserId, lock: true });
           }
           const [issueRow] = await tx
-            .select({ executionPolicy: issues.executionPolicy, status: issues.status, assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId, conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId, identifier: issues.identifier })
+            .select({
+              executionPolicy: issues.executionPolicy,
+              status: issues.status,
+              assigneeAgentId: issues.assigneeAgentId,
+              assigneeUserId: issues.assigneeUserId,
+              conversationAgentId: issues.conversationAgentId,
+              conversationUserId: issues.conversationUserId,
+              identifier: issues.identifier,
+              reviewPolicy: issues.reviewPolicy,
+            })
             .from(issues)
             .where(
               and(
@@ -6465,16 +6474,35 @@ export function issueThreadInteractionService(
             data.kind === "ask_user_questions"
               ? buildSupersededByNewerInteractionResult(row.id)
               : buildSupersededByNewerRequestResult(row.id);
+          const canCrossAgentSupersede =
+            Boolean(actor.agentId) &&
+            issueRow.assigneeAgentId === actor.agentId &&
+            issueRow.reviewPolicy !== "not_creator" &&
+            issueRow.reviewPolicy !== "human_only" &&
+            data.addresseeAgentId == null &&
+            !(data.kind === "request_confirmation" && data.payload.target?.type === "issue_document");
           const siblingCondition = and(
             eq(issueThreadInteractions.companyId, issue.companyId),
             eq(issueThreadInteractions.issueId, issue.id),
             eq(issueThreadInteractions.kind, data.kind),
-            eq(issueThreadInteractions.createdByAgentId, actor.agentId),
+            canCrossAgentSupersede
+              ? or(
+                  eq(issueThreadInteractions.createdByAgentId, actor.agentId),
+                  and(
+                    isNotNull(issueThreadInteractions.createdByAgentId),
+                    eq(issueThreadInteractions.effectiveResolverPolicySource, "requested"),
+                    isNull(issueThreadInteractions.addresseeAgentId),
+                    sql`not (coalesce(${issueThreadInteractions.payload}, '{}'::jsonb) ?| array['toolAction', 'secretProposal', 'connectionAuthorization', 'qualityReview', 'projectGitAuthorization'])`,
+                    sql`coalesce(${issueThreadInteractions.payload}->'target'->>'type', '') <> 'issue_document'`,
+                  ),
+                )
+              : eq(issueThreadInteractions.createdByAgentId, actor.agentId),
             eq(issueThreadInteractions.status, "pending"),
             ne(issueThreadInteractions.id, row.id),
             sql`${issueThreadInteractions.payload}->'qualityReview' IS NULL`,
             sql`not coalesce(${issueThreadInteractions.payload}->'target'->>'type' = 'custom'
-              and ${issueThreadInteractions.payload}->'target'->>'key' = 'native_completion_review', false)`,
+              and (${issueThreadInteractions.payload}->'target'->>'key' = 'native_completion_review'
+                or ${issueThreadInteractions.payload}->'target'->>'key' like 'permanent-delete:%'), false)`,
           );
           if (data.kind === "request_confirmation") {
             // The issue lock above excludes concurrent interaction creation.

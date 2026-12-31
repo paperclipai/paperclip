@@ -59,6 +59,8 @@ export const executionWorkspacesApi = {
       projectWorkspaceId?: string;
       issueId?: string;
       status?: string;
+      excludeArchived?: boolean;
+      includeRuntimeServices?: boolean;
       reuseEligible?: boolean;
       selectableForTask?: boolean;
       ids?: readonly string[];
@@ -71,6 +73,8 @@ export const executionWorkspacesApi = {
     if (filters?.projectWorkspaceId) params.set("projectWorkspaceId", filters.projectWorkspaceId);
     if (filters?.issueId) params.set("issueId", filters.issueId);
     if (filters?.status) params.set("status", filters.status);
+    if (filters?.excludeArchived) params.set("excludeArchived", "true");
+    if (filters?.includeRuntimeServices) params.set("includeRuntimeServices", "true");
     if (filters?.reuseEligible) params.set("reuseEligible", "true");
     if (filters?.selectableForTask) params.set("selectableForTask", "true");
     params.set("summary", "true");

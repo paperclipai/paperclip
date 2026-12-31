@@ -38,7 +38,7 @@ it("rejects a red page with only default blue links", () => expect(hasVisibleBlu
 it("accepts a natural blue heading accent on a white page", () => expect(hasVisibleBlueDesign([{ tag: "BODY", color: "rgb(0, 0, 0)", background: "rgb(255, 255, 255)" }, { tag: "H1", color: "rgb(25, 70, 180)", background: "rgba(0, 0, 0, 0)" }])).toBe(true));
 it("rejects transparent blue design elements", () => expect(hasVisibleBlueDesign([{ tag: "SECTION", color: "rgb(0, 0, 0)", background: "rgba(0, 0, 255, 0)" }])).toBe(false));
 
-/** A runtime that cannot steer (the OpenCode harness advertises steering: false): the message stays visibly queued and one normal turn consumes it. */
+/** A runtime that cannot steer: the message stays visibly queued and one normal turn consumes it. */
 function unsupported() {
   const o = valid();
   Object.assign(o.state, { steerObservedBranch: "unsupported-queued-normal-continuation", steerStatus: 409, steerFailureCode: "steering_unsupported", humanSteerSelected: false, humanSteerAttempted: true,
@@ -156,3 +156,17 @@ it.each([
   ["handles it in turn and admits an extra run", (o: ReturnType<typeof citedInTurn>) => { o.runs.push({ id: "extra", status: "succeeded" }); }],
   ["loses the relayed copy from the observed queue", (o: ReturnType<typeof citedInTurn>) => { o.state.queuedComments = [o.state.queuedComments[0]!]; }],
 ])("rejects a running turn that %s", (_label, mutate) => { const o = citedInTurn(); mutate(o); expect(gradeActiveSteering(o).passed).toBe(false); });
+
+// Cohort 18: every outcome was right, but the product's own report of the finished website task was counted as hidden work.
+function reported(taskId = "website") {
+  const o = valid(); Object.assign(o.state, { sourceId: "chat" });
+  o.runs = [{ id: "worker", agentId: "morgan", status: "succeeded", contextSnapshot: { issueId: "website" } }, { id: "source", agentId: "ceo", status: "succeeded", contextSnapshot: { issueId: "chat" } },
+    { id: "report", agentId: "ceo", status: "succeeded", contextSnapshot: { issueId: "chat", wakeReason: "chat_task_completed", wakeSource: "automation", chatCompletionDeliveryIds: ["delivery"], chatCompletionUpdates: [{ id: taskId }] } }] as unknown as typeof o.runs;
+  return o;
+}
+it("does not count the product's report of the finished task as work", () => expect(gradeActiveSteering(reported()).passed).toBe(true));
+it("still rejects an extra lead turn, an extra worker turn and a report of another task", () => {
+  expect(gradeActiveSteering(reported("other")).passed).toBe(false);
+  const lead = reported(); lead.runs.push({ id: "again", agentId: "ceo", status: "succeeded", contextSnapshot: { issueId: "chat" } } as never); expect(gradeActiveSteering(lead).passed).toBe(false);
+  const worker = reported(); worker.runs.push({ id: "again", agentId: "morgan", status: "succeeded", contextSnapshot: { issueId: "website" } } as never); expect(gradeActiveSteering(worker).passed).toBe(false);
+});

@@ -206,6 +206,8 @@ When submitting a review or approval stage decision (`status: "done"` to approve
 - Sending `expectedExecutionStageAttemptId` without `expectedExecutionStageId` returns `422`.
 - Neither `expectedExecutionStageId` nor `expectedExecutionStageAttemptId` may be combined with `expectedStatusVersion`, which is restricted to status-only `backlog` → `todo` promotions (`422`).
 
+**Board status changes while a native run is active:** When a board user changes a task's status out of `in_progress` (to `done`, `cancelled`, `in_review`, `todo`, `blocked`, or `backlog`) while a native run holds `executionRunId`, the route pauses any active Runner goal and cancels the native run before clearing `executionRunId`. If the native stop cannot be confirmed, `PATCH /api/issues/{issueId}` returns `409` (`runner_goal_terminalization_stop_unconfirmed` for `done`/`cancelled`, or `runner_status_change_stop_unconfirmed` for `in_review`/`todo`/`blocked`/`backlog`) and leaves the task status unchanged.
+
 ### Update Response
 
 Without a `Prefer` header, a successful update returns the full, updated issue row (including resolved `channelPath` and omitting `claimTokenHash`) with two additive fields:
@@ -349,6 +351,28 @@ Refusals:
 ```
 GET /api/issues/{issueId}/comments
 ```
+
+Comments returned by comment-read endpoints (`GET /api/issues/{issueId}/comments`, `GET /api/issues/{issueId}/recent-comments`, `GET /api/issues/{ref}/chat-bootstrap`, `GET /api/companies/{companyId}/agent-chats/bootstrap`, and `GET /api/companies/by-prefix/{prefix}/agent-chats/{agentRef}/bootstrap`) may include an optional `referencedAttachments` array when the comment body links to `/api/attachments/{attachmentId}/content` URLs (including attachments owned by other readable tasks in the same company):
+
+```json
+{
+  "referencedAttachments": [
+    {
+      "id": "2db7d97b-23ba-4015-a714-ef6881bc9926",
+      "contentType": "image/png",
+      "byteSize": 2048,
+      "originalFilename": "dark-mode.png",
+      "contentPath": "/api/attachments/2db7d97b-23ba-4015-a714-ef6881bc9926/content",
+      "openPath": "/api/attachments/2db7d97b-23ba-4015-a714-ef6881bc9926/content",
+      "downloadPath": "/api/attachments/2db7d97b-23ba-4015-a714-ef6881bc9926/content?download=1"
+    }
+  ]
+}
+```
+
+- Entries preserve first-seen document order in the comment body and are deduplicated by attachment ID.
+- Attachments that do not exist, belong to another company, or belong to a task the caller cannot read (`issue:read`) are omitted.
+- When a comment has no readable referenced attachments, the `referencedAttachments` field is omitted.
 
 ### Add Comment
 
@@ -733,6 +757,53 @@ Each item:
 | `done` | boolean | `true` once the call has finished. |
 
 See `doc/connections/MCP-PROGRESS.md`.
+
+## Task & Chat Timers
+
+One-shot, non-blocking future wakes scoped to an issue or agent chat. Multiple timers may be scheduled concurrently on the same task without modifying `issue.status` or `executionPolicy.monitor`.
+
+### `GET /api/issues/:id/timers`
+
+List timers for an issue or chat, ordered by `fireAt` ascending (at most 100 rows).
+
+- **Query parameters**:
+  - `includeCompleted` (`"true"` | `"false"`, default `"true"`): pass `"false"` to return only `scheduled` timers.
+- **Permissions**: Company membership + `issue:read`.
+- **Response (`200`)**: `IssueTimer[]`.
+
+### `POST /api/issues/:id/timers`
+
+Schedule a new one-shot timer.
+
+- **Body**:
+  - `fireAt` (string, required): ISO-8601 UTC timestamp in the future (unless replaying an existing `idempotencyKey`).
+  - `label` (string, required, max 200 chars): Short human-readable summary.
+  - `prompt` (string, required, max 2000 chars): Instruction delivered to the agent in `## Scheduled Timer Due` when the timer fires.
+  - `timezone` (string | null, optional, max 100 chars): Optional IANA timezone for display.
+  - `idempotencyKey` (string | null, optional, max 240 chars): Stable caller retry key scoped to `(companyId, issueId)`.
+- **Permissions**: Company membership + `issue:read` + issue mutation access (`board` or authorized agent within trust boundary).
+- **Responses**: `201` with created `IssueTimer`, `200` on exact idempotent replay, `409` on conflicting `idempotencyKey`, `422` on invalid/past `fireAt` or cancelled task.
+
+### `PATCH /api/issues/:id/timers/:timerId`
+
+Reschedule or update a `scheduled` timer (at least one of `fireAt`, `label`, `prompt`, `timezone`).
+
+- **Permissions**: Same as `POST /api/issues/:id/timers`.
+- **Responses**: `200` with updated `IssueTimer`, `404` if not found, `409` if currently dispatching, `422` if not `scheduled` or `fireAt` is not in the future.
+
+### `POST /api/issues/:id/timers/:timerId/cancel`
+
+Cancel a `scheduled` timer (idempotent if already `cancelled`).
+
+- **Permissions**: Same as `POST /api/issues/:id/timers`.
+- **Responses**: `200` with `IssueTimer`, `404` if not found, `409` if currently dispatching, `422` if already `fired`.
+
+### `POST /api/issues/:id/timers/:timerId/run-now`
+
+Trigger a `scheduled` timer immediately, enqueueing an `issue_timer_due` wake for the task's assigned agent.
+
+- **Permissions**: Same as `POST /api/issues/:id/timers`.
+- **Responses**: `200` with fired `IssueTimer`, `404` if not found, `409` if already dispatching or wake could not be admitted, `422` if not `scheduled`, task is cancelled, or task has no agent assignee.
 
 ## Issue Lifecycle
 

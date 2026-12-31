@@ -618,7 +618,7 @@ loading them again. Claude (ACPX) still replaces its provider process between ru
 so that no late tool call of one run can reach the next. A warm runner does this
 while it is idle: 400 ms after the finished turn is acknowledged it retires the old process,
 starts a fresh one and loads the session (`prepare_idle_provider`), and the next
-run adopts that ready process. A runner on a task host leaves this to parking.
+run adopts that ready process. A runner on a task host does the same while it waits.
 At most eight idle local sessions stay warm (`LOCAL_WARM_IDLE_SESSION_LIMIT`). The
 least recently used ones save their state and stop, and start cold on their next message.
 Remote targets without a reusable lease, other harnesses and managed providers without warm
@@ -633,6 +633,16 @@ controller dies without suspending it, runnerd proves after the grace that no
 controller re-authenticated, stops its provider, keeps its durable state for a
 cold resume, and exits. A graceful controller shutdown suspends idle warm
 sessions first. A per-turn local runner keeps its connection-lease bound.
+
+On a task host (a Paperclip sandbox or Paperclip Computer), a warm runner also stays
+up after its turn. The next message attaches to it, and no runner starts. The runner
+parks (saves its state and stops) after 15 minutes, or at the end of a shorter idle
+window. It parks earlier when the controller restarts or the tenant prepares for sleep.
+Until then it counts as idle work, so its machine stays awake. Set
+`PAPERCLIP_WARM_RUNNER_PARK_DELAY_MS` on the controller to change the 15 minutes, up to
+the idle window. A lower value uses less memory and machine time, and `0` parks right
+after each turn. After it parks, the controller keeps the session for the rest of the
+window.
 
 Only successful turns retain a live warm provider session. A structured failed
 or cancelled result must retire that session and collect its managed files before

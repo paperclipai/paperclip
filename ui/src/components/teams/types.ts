@@ -103,6 +103,8 @@ export interface ResourceAccessEntity {
   memberCount?: number;
   isLowTrustPod?: boolean;
   isOwner?: boolean;
+  /** Optional label for inherited/non-removable access rows (defaults to "Owner"). */
+  ownerLabel?: string;
   accessLevel: ResourceAccessLevel;
 }
 

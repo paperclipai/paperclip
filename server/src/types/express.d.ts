@@ -27,6 +27,8 @@ declare global {
         isInstanceAdmin?: boolean;
         ignoreInstanceAdmin?: boolean;
         canManageExperimentalSettings?: boolean;
+        /** Set only by verified tenant authentication for this request. */
+        experimentalFeatureGrants?: readonly string[];
         /**
          * Paperclip staff in a Cloud workspace through an audited admin
          * support login. Such a session never reads or uses the workspace

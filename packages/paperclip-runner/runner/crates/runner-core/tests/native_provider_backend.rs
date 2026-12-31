@@ -275,6 +275,7 @@ fn candidate_cannot_change_provider_kind_or_adopt_prior_activation() {
         "opencode",
         "openai_dot",
         "grok_bot",
+        "claude_duet",
         "muse",
         "claude_managed",
         "aws_agentcore",

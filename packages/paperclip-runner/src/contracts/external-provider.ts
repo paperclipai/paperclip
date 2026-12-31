@@ -1,6 +1,10 @@
 import { digestPaperclipSemanticContent } from "../semantic-tools/receipts.js";
 
-export type ExternalBotProviderKind = "openai_dot" | "grok_bot";
+export type ExternalBotProviderKind = "openai_dot" | "grok_bot" | "claude_duet";
+export function isExternalBotProvider(value: unknown): value is ExternalBotProviderKind {
+  return value === "openai_dot" || value === "grok_bot" || value === "claude_duet";
+}
+export const DUET_BRIDGE_REVISION = "claude-duet-mcp-v1" as const;
 export const GROK_BRIDGE_REVISION = "grok-bot-mcp-v1" as const;
 export const DOT_BRIDGE_REVISION = "dot-mcp-v1" as const;
 export const MUSE_BRIDGE_REVISION = "muse-v1" as const;

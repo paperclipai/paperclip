@@ -895,4 +895,47 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
       await runtime.close({ reason: "test" });
     }
   });
+
+  it("reports quiet backgroundTaskState ({ live: 0 }) between turns, null during an active turn or after close, and keeps agy warm in-process on turn 2 with 0 extra spawns", async () => {
+    const { logFile, openOptions } = await makeFixture("ok");
+    let spawns = 0;
+    const base = openOptions();
+    const runtime = await openAntigravityAcpRuntime(
+      {
+        ...base,
+        command: {
+          ...base.command,
+          spawn: (args, opts, fence) => {
+            spawns += 1;
+            return base.command.spawn(args, opts, fence);
+          },
+        },
+      },
+      { awaitProviderOwnership: async () => undefined },
+    );
+    try {
+      expect(spawns).toBe(1);
+      expect(runtime.backgroundTaskState?.()).toEqual({ live: 0 });
+
+      const turn1 = runtime.startTurn({ requestId: "req-warm-1", text: "first prompt" });
+      expect(runtime.backgroundTaskState?.()).toBeNull();
+      expect(await turn1.result).toMatchObject({ status: "completed" });
+      expect(runtime.backgroundTaskState?.()).toEqual({ live: 0 });
+
+      const turn2 = runtime.startTurn({ requestId: "req-warm-2", text: "second prompt" });
+      await turn2.promptStarted;
+      expect(runtime.backgroundTaskState?.()).toBeNull();
+      expect(await turn2.result).toMatchObject({ status: "completed" });
+      expect(spawns).toBe(1);
+      expect(runtime.backgroundTaskState?.()).toEqual({ live: 0 });
+
+      const rpc = (await readFile(logFile, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+      expect(rpc.filter(m => m.method === "initialize")).toHaveLength(1);
+      expect(rpc.filter(m => m.method === "session/new")).toHaveLength(1);
+      expect(rpc.filter(m => m.method === "session/prompt")).toHaveLength(2);
+    } finally {
+      await runtime.close({ reason: "test" });
+    }
+    expect(runtime.backgroundTaskState?.()).toBeNull();
+  });
 });

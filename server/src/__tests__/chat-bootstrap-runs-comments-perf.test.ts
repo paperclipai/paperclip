@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
+  activityLog,
   agents,
   applyPendingMigrations,
   authUsers,
@@ -791,5 +792,200 @@ describe.skipIf(!support.supported)("chat bootstrap cb_runs and cb_comments Post
         `expected indexed activity_log reads (< 600 buffers vs 3,400+ Seq Scan) in multi-issue inputFactsForIssues under ${mode}, got ${multiBuffers}`,
       ).toBeLessThan(600);
     }
+  }, 60_000);
+
+  it("avoids company-wide activity_log Seq Scan in forIssueWithActorNames and forIssues under force_generic_plan with exact parity", async () => {
+    const companyId = randomUUID();
+    const otherCompanyId = randomUUID();
+    const agentId = randomUUID();
+    const userId = "perf-activity-user-1";
+    await db.insert(companies).values([
+      { id: companyId, name: "ActivityPerfCo", issuePrefix: "APC" },
+      { id: otherCompanyId, name: "OtherActivityCo", issuePrefix: "OAC" },
+    ]);
+    await db.insert(authUsers).values({
+      id: userId,
+      name: "Activity Reviewer",
+      email: "activity-reviewer@example.com",
+      emailVerified: true,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "ActivityAgent",
+      role: "engineer",
+      status: "active",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    const [issueA, issueB, issueC, noiseIssue] = await db.insert(issues).values([
+      { companyId, title: "Target issue A", status: "in_progress", assigneeAgentId: agentId },
+      { companyId, title: "Target issue B", status: "in_progress", assigneeAgentId: agentId },
+      { companyId, title: "Target issue C", status: "todo" },
+      { companyId, title: "Noise issue", status: "done" },
+    ]).returning();
+
+    await db.execute(sql`
+      insert into activity_log (company_id, actor_type, actor_id, action, entity_type, entity_id, details, created_at)
+      select
+        ${companyId}::uuid,
+        'agent',
+        ${agentId}::text,
+        'issue.updated',
+        'issue',
+        ${noiseIssue!.id}::text,
+        jsonb_build_object('step', n, 'note', repeat('x', 220)),
+        '2026-01-01T00:00:00Z'::timestamptz + n * interval '1 second'
+      from generate_series(1, 12000) n
+    `);
+
+    await db.insert(activityLog).values([
+      { companyId, actorType: "agent", actorId: agentId.toUpperCase(), action: "issue.updated", entityType: "issue", entityId: issueA!.id, details: { field: "status" }, createdAt: new Date("2026-02-05T00:01:00Z") },
+      { companyId, actorType: "user", actorId: userId, action: "issue.comment_added", entityType: "issue", entityId: issueA!.id, details: { commentId: "c-1" }, createdAt: new Date("2026-02-05T00:02:00Z") },
+      { companyId, actorType: "user", actorId: "local-board", action: "project.created", entityType: "project", entityId: randomUUID(), details: { sourceIssueId: issueA!.id }, createdAt: new Date("2026-02-05T00:03:00Z") },
+      { companyId, actorType: "agent", actorId: agentId, action: "record.upserted", entityType: "record", entityId: randomUUID(), details: { sourceIssueId: issueA!.id }, createdAt: new Date("2026-02-05T00:04:00Z") },
+      { companyId, actorType: "agent", actorId: agentId, action: "record.deleted", entityType: "record", entityId: randomUUID(), details: { sourceIssueId: issueA!.id }, createdAt: new Date("2026-02-05T00:05:00Z") },
+      { companyId, actorType: "agent", actorId: agentId, action: "routine.revision_created", entityType: "routine", entityId: randomUUID(), details: { sourceIssueId: issueB!.id }, createdAt: new Date("2026-02-05T00:06:00Z") },
+      { companyId, actorType: "system", actorId: "system", action: "company.skill_created", entityType: "company_skill", entityId: randomUUID(), details: { sourceIssueId: issueB!.id }, createdAt: new Date("2026-02-05T00:07:00Z") },
+      { companyId: otherCompanyId, actorType: "system", actorId: "system", action: "issue.updated", entityType: "issue", entityId: issueA!.id, details: { foreign: true }, createdAt: new Date("2026-02-05T00:08:00Z") },
+    ]);
+
+    await db.execute(sql`analyze activity_log`);
+
+    const baselineScanPlan = await explainJson(
+      `select count(*) from "activity_log" where "company_id" = $1`,
+      [companyId],
+      "auto",
+    );
+    const baselineScanBuffers =
+      (baselineScanPlan["Shared Hit Blocks"] ?? 0) + (baselineScanPlan["Shared Read Blocks"] ?? 0);
+    expect(baselineScanBuffers).toBeGreaterThan(400);
+
+    const actSvc = activityService(db);
+
+    queries.length = 0;
+    capture = true;
+    const singleNamed = await actSvc.forIssueWithActorNames(companyId, issueA!.id, 50);
+    capture = false;
+
+    const expectedSingleNamed = await actSvc.withActorNames(await actSvc.forIssue(issueA!.id, 50, companyId));
+    expect(singleNamed).toEqual(expectedSingleNamed);
+    expect(singleNamed.map((row) => row.actorName)).toEqual([
+      "ActivityAgent",
+      "Board",
+      "Activity Reviewer",
+      "ActivityAgent",
+    ]);
+    expect(queries).toHaveLength(1);
+    const singleQuery = queries[0]!;
+
+    for (const mode of ["auto", "force_generic_plan"] as const) {
+      const plan = await explainJson(singleQuery.query, singleQuery.parameters, mode);
+      const nodes = collectPlanNodes(plan);
+      expect(
+        nodes.some((node) => node["Node Type"] === "Seq Scan" && node["Relation Name"] === "activity_log"),
+        `unexpected Seq Scan on activity_log in forIssueWithActorNames under ${mode}`,
+      ).toBe(false);
+      expect(
+        nodes.some((node) => node["Node Type"] === "WindowAgg"),
+        `unexpected WindowAgg in single-issue forIssueWithActorNames under ${mode}`,
+      ).toBe(false);
+      const buffers = (plan["Shared Hit Blocks"] ?? 0) + (plan["Shared Read Blocks"] ?? 0);
+      expect(buffers, `expected < 150 buffers in forIssueWithActorNames under ${mode}, got ${buffers}`).toBeLessThan(150);
+    }
+
+    queries.length = 0;
+    capture = true;
+    const multiByIssue = await actSvc.forIssues(companyId, [issueA!.id, issueB!.id, issueC!.id], 50);
+    capture = false;
+
+    expect(multiByIssue.get(issueA!.id)).toEqual(await actSvc.forIssue(issueA!.id, 50, companyId));
+    expect(multiByIssue.get(issueB!.id)).toEqual(await actSvc.forIssue(issueB!.id, 50, companyId));
+    expect(multiByIssue.get(issueC!.id)).toEqual([]);
+    expect(queries).toHaveLength(1);
+    const multiQuery = queries[0]!;
+
+    for (const mode of ["auto", "force_generic_plan"] as const) {
+      const plan = await explainJson(multiQuery.query, multiQuery.parameters, mode);
+      const nodes = collectPlanNodes(plan);
+      expect(
+        nodes.some((node) => node["Node Type"] === "Seq Scan" && node["Relation Name"] === "activity_log"),
+        `unexpected Seq Scan on activity_log in forIssues under ${mode}`,
+      ).toBe(false);
+      const buffers = (plan["Shared Hit Blocks"] ?? 0) + (plan["Shared Read Blocks"] ?? 0);
+      expect(buffers, `expected < 250 buffers in forIssues under ${mode}, got ${buffers}`).toBeLessThan(250);
+    }
+
+    queries.length = 0;
+    capture = true;
+    const listedPage = await actSvc.list({ companyId, limit: 500 });
+    capture = false;
+    expect(listedPage).toHaveLength(500);
+    expect(listedPage.every((row) => row.companyId === companyId)).toBe(true);
+    const listMainQuery = queries.find(({ query }) => /al_lat/i.test(query));
+    expect(listMainQuery).toBeDefined();
+
+    queries.length = 0;
+    capture = true;
+    const listedNamedPage = await actSvc.listWithActorNames({ companyId, limit: 500 });
+    capture = false;
+    expect(listedNamedPage).toEqual(await actSvc.withActorNames(listedPage));
+    const listNamedMainQuery = queries.find(({ query }) => /al_lat/i.test(query));
+    expect(listNamedMainQuery).toBeDefined();
+
+    for (const [label, capturedQuery] of [
+      ["list(limit=500)", listMainQuery!],
+      ["listWithActorNames(limit=500)", listNamedMainQuery!],
+    ] as const) {
+      for (const mode of ["auto", "force_generic_plan"] as const) {
+        const plan = await explainJson(capturedQuery.query, capturedQuery.parameters, mode);
+        const nodes = collectPlanNodes(plan);
+        expect(
+          nodes.some((node) => node["Node Type"] === "Seq Scan" && node["Relation Name"] === "activity_log"),
+          `unexpected Seq Scan on activity_log in ${label} under ${mode}`,
+        ).toBe(false);
+      }
+    }
+
+    const [privateDashboardIssue] = await db.insert(issues).values({
+      companyId,
+      title: "Private dashboard thread",
+      status: "in_progress",
+      originKind: "responsibility_dashboard",
+      originId: "other-dashboard-owner",
+    }).returning();
+    const tieHigh = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+    const tieMid = "88888888-8888-4888-8888-888888888888";
+    const tieLow = "11111111-1111-4111-8111-111111111111";
+    const subMsAfter = "22222222-2222-4222-8222-222222222222";
+    await db.execute(sql`
+      insert into activity_log (id, company_id, actor_type, actor_id, action, entity_type, entity_id, details, created_at)
+      select
+        ('aaaa0000-0000-4000-8000-' || lpad(n::text, 12, '0'))::uuid,
+        ${companyId}::uuid,
+        'system',
+        'system',
+        'issue.updated',
+        'issue',
+        ${privateDashboardIssue!.id}::text,
+        jsonb_build_object('hiddenIdx', n),
+        '2026-02-06T00:00:00.123456Z'::timestamptz
+      from generate_series(1, 134) n
+      union all
+      values
+        (${tieLow}::uuid, ${companyId}::uuid, 'user', ${userId}::text, 'tie.low', 'issue', ${issueA!.id}::text, '{}'::jsonb, '2026-02-06T00:00:00.123456Z'::timestamptz),
+        (${tieHigh}::uuid, ${companyId}::uuid, 'agent', ${agentId}::text, 'tie.high', 'issue', ${issueA!.id}::text, '{}'::jsonb, '2026-02-06T00:00:00.123456Z'::timestamptz),
+        (${tieMid}::uuid, ${companyId}::uuid, 'user', 'local-board', 'tie.mid', 'issue', ${issueA!.id}::text, '{}'::jsonb, '2026-02-06T00:00:00.123456Z'::timestamptz),
+        (${subMsAfter}::uuid, ${companyId}::uuid, 'user', 'local-board', 'tie.subms', 'issue', ${issueA!.id}::text, '{}'::jsonb, '2026-02-06T00:00:00.123100Z'::timestamptz)
+    `);
+
+    const tiedList = await actSvc.list({ companyId, limit: 10, dashboardUserId: userId });
+    const tiedNamed = await actSvc.listWithActorNames({ companyId, limit: 10, dashboardUserId: userId });
+    expect(tiedList.slice(0, 4).map((row) => row.id)).toEqual([tieHigh, tieMid, tieLow, subMsAfter]);
+    expect(tiedNamed.slice(0, 4).map((row) => row.id)).toEqual([tieHigh, tieMid, tieLow, subMsAfter]);
   }, 60_000);
 });

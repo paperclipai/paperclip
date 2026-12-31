@@ -3739,10 +3739,16 @@ describe("agent issue mutation checkout ownership", () => {
     });
 
     it("does not intercept a board user changing the status", async () => {
+      mockHeartbeatService.cancelRun.mockResolvedValueOnce({ ...nativeRun, status: "cancelled" });
       const res = await request(createApp(boardActor())).patch(`/api/issues/${issueId}`).send({ status: "in_review" });
 
       expect(res.status, JSON.stringify(res.body)).toBe(200);
       expect(res.body).toMatchObject({ status: "in_review" });
+      expect(mockHeartbeatService.cancelRun).toHaveBeenCalledWith(
+        ownerRunId,
+        "Cancelled before issue status change",
+        expect.objectContaining({ errorCode: "operator_cancelled" }),
+      );
       expect(mockIssueService.update).toHaveBeenCalledTimes(1);
       expect(mockIssueService.update.mock.calls[0]?.[1]).toMatchObject({ status: "in_review" });
     });

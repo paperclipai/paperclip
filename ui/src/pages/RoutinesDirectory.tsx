@@ -7,7 +7,6 @@ import { routineTemplatesApi } from "@/api/routine-templates";
 import { EmptyState } from "@/components/EmptyState";
 import { PageSkeleton } from "@/components/PageSkeleton";
 import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
-import { routineListQueryOptions } from "@/components/routine-page/routine-query-options";
 import { RoutineTemplateDirectory } from "@/components/routines/RoutineTemplateDirectory";
 import { RoutinesViewSwitch } from "@/components/routines/RoutinesViewSwitch";
 import { Button } from "@/components/ui/button";
@@ -68,11 +67,6 @@ export function RoutinesDirectory() {
       enabled: enableInstallableRoutines,
     }),
   );
-
-  const routinesQuery = useQuery({
-    ...routineListQueryOptions(selectedCompanyId!, { view: "list" }),
-    enabled: Boolean(selectedCompanyId) && enableInstallableRoutines,
-  });
 
   const agentsQuery = useQuery({
     ...companyAgentsQuery(selectedCompanyId!),
@@ -213,14 +207,7 @@ export function RoutinesDirectory() {
     <div className="min-w-0 max-w-full space-y-6">
       <h1 className="sr-only">Routines Directory</h1>
 
-      {/* Top toolbar: My routines | Directory switch */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <RoutinesViewSwitch
-          activeView="directory"
-          myRoutinesCount={routinesQuery.data?.length}
-          directoryCount={templatesQuery.data?.length}
-        />
-      </div>
+      <RoutinesViewSwitch activeView="directory" />
 
       {templatesView.kind === "error" ? (
         <QueryErrorState

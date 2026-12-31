@@ -1,7 +1,8 @@
-import { getRunExecutionTraceContext } from "../execution-preparation-timing.js";
+import { runParent, RUN_TRACE_VERSION } from "../../task-run-trace.js";
+import { attemptContext } from "../execution-preparation-timing.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
-import { isSpanContextValid, ROOT_CONTEXT, trace } from "@opentelemetry/api";
+import { isSpanContextValid, ROOT_CONTEXT, trace, type SpanContext } from "@opentelemetry/api";
 
 import { runWithRuntimeParent } from "@paperclipai/adapter-utils/acpx-engine/startup-timing";
 import type { AdapterRuntimeEvent } from "../../adapters/index.js";
@@ -24,6 +25,7 @@ export const NATIVE_RUN_TRACE_SCHEMA_VERSION = 3;
 export type NativeRunSpanOutcome = "ok" | "failed";
 
 export interface NativeRunHistoricalSpan {
+  preparationExport?: "callback" | "local";
   name: string;
   parentName?: string;
   startedAtMs: number;
@@ -220,6 +222,11 @@ const NOOP_SPAN: SpanHandle = {
   end() {},
 };
 
+const externalTurnTimingKeys = new Set([
+  "sessionAdmissionMs", "initialSnapshotMs", "initialCheckpointMs", "checkpointToInputsMs",
+  "firstTurnInputsMs", "sessionAppendMs", "dispatchAppendMs",
+]);
+
 const SAFE_NATIVE_RUN_SPAN_ATTRIBUTE_KEYS = new Set([
   "adapter",
   "anchor",
@@ -272,18 +279,21 @@ function hashedId(value: string): string {
 }
 
 function safeAttributes(
+  span: string,
   attributes: Record<string, string | number | boolean> | undefined,
 ): Record<string, string | number | boolean> {
   if (!attributes) return {};
   return Object.fromEntries(
     Object.entries(attributes)
-      .filter(
-        ([key, value]) =>
-          SAFE_NATIVE_RUN_SPAN_ATTRIBUTE_KEYS.has(key) &&
+      .filter(([key, value]) => {
+        if (span === "runner.turn.submit" && externalTurnTimingKeys.has(key)) {
+          return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+        }
+        return SAFE_NATIVE_RUN_SPAN_ATTRIBUTE_KEYS.has(key) &&
           (typeof value === "boolean" ||
             (typeof value === "number" && Number.isFinite(value)) ||
-            (typeof value === "string" && value.length <= 120)),
-      )
+            (typeof value === "string" && value.length <= 120));
+      })
       .slice(0, 16),
   );
 }
@@ -322,31 +332,17 @@ export function createNativeRunTrace(input: {
   /** Start times of the provider's saved-session loads (restart recovery split). */
   const providerLoadStartsMs: number[] = [];
   const runIdHash = hashedId(input.runId);
-  let rootSpan: SpanHandle;
+  let rootContext = ROOT_CONTEXT;
+  let trigger: SpanContext | undefined;
   try {
-    const owned = getRunExecutionTraceContext(input.runId);
-    const trigger = process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim()
-      ? (owned ? trace.getSpan(owned) : trace.getActiveSpan())?.spanContext()
-      : undefined;
-    rootSpan = tracing.tracer.startSpan("task.provider_session", {
-      startTime: traceStartedAtMs,
-      attributes: {
-        "paperclip.task.run.run_id": runIdHash,
-        "paperclip.task.run.runtime": "paperclip_runner",
-        "paperclip.task.run.trace_schema_version":
-          NATIVE_RUN_TRACE_SCHEMA_VERSION,
-      },
-      ...(trigger && isSpanContextValid(trigger) ? { links: [{ context: trigger }] } : {}),
-    }, ROOT_CONTEXT);
-  } catch {
-    rootSpan = NOOP_SPAN;
-  }
-  let rootContext: unknown;
-  try {
-    rootContext = tracing.contextWithSpan(rootSpan);
-  } catch {
-    rootContext = undefined;
-  }
+    if (process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim()) {
+      rootContext = attemptContext(input.runId) ?? runParent(input.runId);
+      const ambient = trace.getActiveSpan()?.spanContext();
+      if (ambient && isSpanContextValid(ambient) && ambient.traceId !== trace.getSpanContext(rootContext)?.traceId) {
+        trigger = ambient;
+      }
+    }
+  } catch {}
 
   const scopeStorage = new AsyncLocalStorage<
     NativeRunSpanScopeState | undefined
@@ -453,7 +449,7 @@ export function createNativeRunTrace(input: {
     const endedAtMs = Math.max(startedAtMs, finiteMs(span.endedAtMs));
     const durationMs = endedAtMs - startedAtMs;
     const outcome = span.outcome ?? "ok";
-    const attributes = safeAttributes(span.attributes);
+    const attributes = safeAttributes(span.name, span.attributes);
     return {
       eventType: NATIVE_RUN_SPAN_EVENT_TYPE,
       stream: "system",
@@ -505,6 +501,7 @@ export function createNativeRunTrace(input: {
   const start = (
     name: string,
     options: {
+      preparationExport?: NativeRunHistoricalSpan["preparationExport"];
       parentName?: string;
       startedAtMs?: number;
       attributes?: Record<string, string | number | boolean>;
@@ -519,17 +516,18 @@ export function createNativeRunTrace(input: {
       // The measurement can arrive before its provider span is recorded; judge now.
       if (pendingRecovery) judgeRestartRecovery();
     }
-    const attributes = safeAttributes(options.attributes);
+    const attributes = safeAttributes(name, options.attributes);
     const parent = parentFor(options.parentName);
     let span: SpanHandle;
     try {
-      span = tracing.tracer.startSpan(
+      span = options.preparationExport === "local" ? NOOP_SPAN : tracing.tracer.startSpan(
         name,
         {
           startTime: startedAtMs,
           attributes: {
             "paperclip.native.span.trace_schema_version":
-              NATIVE_RUN_TRACE_SCHEMA_VERSION,
+              RUN_TRACE_VERSION,
+            ...(options.preparationExport === "callback" && name === "execution.dispatch_admission" ? { "paperclip.task.run.dispatch_boundary": "callback" } : {}),
             ...Object.fromEntries(
               Object.entries(attributes).map(([key, value]) => [
                 `paperclip.native.span.${key}`,
@@ -561,7 +559,7 @@ export function createNativeRunTrace(input: {
     };
     scopes.add(state);
     openScopes.add(state);
-    namedScopes.set(name, state);
+    if (span !== NOOP_SPAN) namedScopes.set(name, state);
     return state;
   };
 
@@ -570,7 +568,7 @@ export function createNativeRunTrace(input: {
     attributes: Record<string, string | number | boolean>,
   ): void => {
     const state = scopeState(scope);
-    const incoming = safeAttributes(attributes);
+    const incoming = safeAttributes(state.name, attributes);
     const retained = Object.fromEntries(
       Object.entries(state.attributes).slice(
         0,
@@ -676,6 +674,7 @@ export function createNativeRunTrace(input: {
 
   const record = async (span: NativeRunHistoricalSpan, options: { persistRunLog?: boolean; deferRunLog?: boolean } = {}): Promise<void> => {
     const scope = start(span.name, {
+      preparationExport: span.preparationExport,
       parentName: span.parentName,
       startedAtMs: span.startedAtMs,
       attributes: span.attributes,
@@ -807,10 +806,21 @@ export function createNativeRunTrace(input: {
     for (const scope of [...openScopes].reverse()) {
       await end(scope, { endedAtMs, outcome });
     }
-    try { rootSpan.setAttribute("paperclip.task.run.wall_ms", endedAtMs - traceStartedAtMs); } catch {}
-    try { rootSpan.setAttribute("paperclip.task.run.outcome", outcome); } catch {}
-    if (outcome === "failed") { try { rootSpan.setStatus({ code: 2 }); } catch {} }
-    try { rootSpan.end(endedAtMs); } catch {}
+    try {
+      const marker = tracing.tracer.startSpan("Session history start", {
+        startTime: traceStartedAtMs,
+        attributes: {
+          "paperclip.task.run.run_id": runIdHash,
+          "paperclip.task.run.runtime": "paperclip_runner",
+          "paperclip.task.run.trace_schema_version": RUN_TRACE_VERSION,
+          "paperclip.task.run.wall_ms": endedAtMs - traceStartedAtMs,
+          "paperclip.task.run.outcome": outcome,
+        },
+        ...(trigger ? { links: [{ context: trigger }] } : {}),
+      }, rootContext);
+      if (outcome === "failed") { try { marker.setStatus({ code: 2 }); } catch {} }
+      marker.end(traceStartedAtMs);
+    } catch {}
     // Preserve the historical run-log record without emitting a duplicate
     // full-width child span into the OpenTelemetry waterfall.
     await emitCompletedSpanEvent({

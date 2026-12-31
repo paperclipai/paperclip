@@ -149,6 +149,208 @@ function heldScope(): SourceLockScope | undefined {
   return scope?.active ? scope : undefined;
 }
 
+/**
+ * Pre-acquires a single-issue independent workspace source lock so callers can
+ * overlap advisory-lock acquisition (and optional locked workspace metadata
+ * reads) with earlier preparation waves while guaranteeing identical lock
+ * lifetime and deterministic unlock on exit.
+ */
+export interface PrewarmedWorkspaceSourceLock {
+  companyId: string;
+  issueId: string;
+  lockedWorkspaceMetadata: ReadonlyMap<string, Record<string, unknown> | null>;
+  runInScope: <T>(action: (transaction: SourceTransaction) => Promise<T>) => Promise<T>;
+  release: () => Promise<void>;
+}
+
+export function acquirePrewarmedIndependentWorkspaceSourceLock(
+  db: Db,
+  input: {
+    companyId: string;
+    issueId: string;
+    workspaceMetadataId?: string | null;
+  },
+): Promise<PrewarmedWorkspaceSourceLock> {
+  return sourceLocks.exit(
+    () =>
+      new Promise<PrewarmedWorkspaceSourceLock>((resolveAcquire, rejectAcquire) => {
+        let releaseGate!: () => void;
+        const holdUntilReleased = new Promise<void>((resolveRelease) => {
+          releaseGate = resolveRelease;
+        });
+        let settledAcquire = false;
+        let released = false;
+
+        const holderDone = withWorkspaceSourceLocksWithLockedMetadata(
+          db,
+          input,
+          async (transaction, scope, lockedWorkspaceMetadata) => {
+            settledAcquire = true;
+            resolveAcquire({
+              companyId: input.companyId,
+              issueId: input.issueId,
+              lockedWorkspaceMetadata,
+              runInScope: <T>(action: (tx: SourceTransaction) => Promise<T>) => {
+                if (!scope.active || released) {
+                  return Promise.reject(new Error("prewarmed_workspace_source_lock_released"));
+                }
+                return sourceLocks.run(scope, () => action(transaction));
+              },
+              release: async () => {
+                if (!released) {
+                  released = true;
+                  releaseGate();
+                }
+                await holderDone;
+              },
+            });
+            await holdUntilReleased;
+          },
+        ).catch((error) => {
+          if (!settledAcquire) {
+            settledAcquire = true;
+            rejectAcquire(error);
+          }
+        });
+      }),
+  );
+}
+
+async function withWorkspaceSourceLocksWithLockedMetadata<T>(
+  db: Db,
+  input: {
+    companyId: string;
+    issueId: string;
+    workspaceMetadataId?: string | null;
+  },
+  action: (
+    transaction: SourceTransaction,
+    scope: SourceLockScope,
+    lockedWorkspaceMetadata: ReadonlyMap<string, Record<string, unknown> | null>,
+  ) => Promise<T>,
+): Promise<T> {
+  const key = `isolated_repository_source:${input.companyId}:${input.issueId}`;
+  const parseLockedMetadata = (
+    rows: ReadonlyArray<Record<string, unknown>>,
+  ): ReadonlyMap<string, Record<string, unknown> | null> => {
+    const map = new Map<string, Record<string, unknown> | null>();
+    for (const row of rows) {
+      if (typeof row.workspace_id === "string" && row.workspace_id.length > 0) {
+        const raw = row.workspace_metadata;
+        map.set(
+          row.workspace_id,
+          raw && typeof raw === "object" && !Array.isArray(raw)
+            ? (raw as Record<string, unknown>)
+            : null,
+        );
+      }
+    }
+    return map;
+  };
+
+  if (isDedicatedLockConnectionPooled(db)) {
+    return withDedicatedDbConnection(db, (connection) =>
+      connection.transaction(async (transaction) => {
+        const scope: SourceLockScope = {
+          db,
+          companyId: input.companyId,
+          transaction,
+          keys: new Set<string>(),
+          active: true,
+        };
+        try {
+          const rows = input.workspaceMetadataId
+            ? await transaction.execute(sql`
+                with locked as materialized (
+                  select
+                    pg_advisory_xact_lock(hashtextextended(${key}, 0)) as acquired,
+                    (select setting::bigint from pg_settings where name = 'idle_in_transaction_session_timeout') as idle_timeout_ms
+                )
+                select
+                  locked.idle_timeout_ms,
+                  ew.id::text as workspace_id,
+                  ew.metadata as workspace_metadata
+                from locked
+                left join execution_workspaces ew
+                  on ew.company_id = ${input.companyId}::uuid
+                 and ew.id = ${input.workspaceMetadataId}::uuid
+              `)
+            : await transaction.execute(sql`
+                select
+                  pg_advisory_xact_lock(hashtextextended(${key}, 0)),
+                  (select setting::bigint from pg_settings where name = 'idle_in_transaction_session_timeout') as idle_timeout_ms
+              `);
+          scope.keys.add(key);
+          const idleTimeoutMs = Number((rows[0] as { idle_timeout_ms?: unknown } | undefined)?.idle_timeout_ms);
+          const lockedWorkspaceMetadata = parseLockedMetadata(
+            rows as unknown as ReadonlyArray<Record<string, unknown>>,
+          );
+          return await withWorkspaceLockKeepalive(transaction, idleTimeoutMs, () =>
+            sourceLocks.run(scope, () => action(transaction, scope, lockedWorkspaceMetadata)),
+          );
+        } finally {
+          scope.active = false;
+        }
+      }),
+    );
+  }
+
+  return withReservedSessionConnection(db, async ({ dedicated, sessionDb, markDirty }) => {
+    const lockHandle = sessionDb as unknown as SourceTransaction;
+    let tracker: SessionAdvisoryLockTracker | undefined;
+    const scope: SourceLockScope = {
+      db,
+      companyId: input.companyId,
+      transaction: lockHandle,
+      keys: new Set<string>(),
+      active: true,
+    };
+    try {
+      const rows = input.workspaceMetadataId
+        ? await sessionDb.execute(sql`
+            with locked as materialized (
+              select
+                pg_advisory_lock(hashtextextended(${key}, 0)) as acquired,
+                pg_backend_pid() as pid,
+                coalesce((select setting::bigint from pg_settings where name = 'idle_session_timeout'), 0) as idle_timeout_ms
+            )
+            select
+              locked.pid,
+              locked.idle_timeout_ms,
+              ew.id::text as workspace_id,
+              ew.metadata as workspace_metadata
+            from locked
+            left join execution_workspaces ew
+              on ew.company_id = ${input.companyId}::uuid
+             and ew.id = ${input.workspaceMetadataId}::uuid
+          `)
+        : await sessionDb.execute(sql`
+            select
+              pg_advisory_lock(hashtextextended(${key}, 0)),
+              pg_backend_pid() as pid,
+              coalesce((select setting::bigint from pg_settings where name = 'idle_session_timeout'), 0) as idle_timeout_ms
+          `);
+      const pid = Number((rows[0] as { pid?: unknown } | undefined)?.pid);
+      const idleTimeoutMs = Number((rows[0] as { idle_timeout_ms?: unknown } | undefined)?.idle_timeout_ms);
+      tracker = createSessionAdvisoryLockTracker(sessionDb, dedicated, pid, [key]);
+      scope.tracker = tracker;
+      scope.keys.add(key);
+      registerSessionAdvisoryLockTracker(sessionDb, tracker);
+      const lockedWorkspaceMetadata = parseLockedMetadata(
+        rows as unknown as ReadonlyArray<Record<string, unknown>>,
+      );
+      return await withWorkspaceLockKeepalive(sessionDb, idleTimeoutMs, () =>
+        sourceLocks.run(scope, () => action(lockHandle, scope, lockedWorkspaceMetadata)),
+      );
+    } finally {
+      scope.active = false;
+      unregisterSessionAdvisoryLockTracker(sessionDb);
+      const clean = tracker ? await tracker.unlockAll() : true;
+      if (!clean) markDirty();
+    }
+  });
+}
+
 /** Acquires source locks in a new owner scope and ignores an inherited one.
  * Use it at the root of independent work, such as a run's workspace
  * preparation, that can start inside another operation's source scope.

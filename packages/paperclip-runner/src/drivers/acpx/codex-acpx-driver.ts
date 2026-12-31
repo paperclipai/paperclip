@@ -108,6 +108,8 @@ import {
   type AcpxRecoveryWorkspaceLease,
 } from "./runtime-sandbox.js";
 
+import { EarlierTurnAnswers } from "./earlier-turn-answers.js";
+import { claudeUserInputRead } from "../../governance-events.js";
 import { workspaceRootsFor } from "../../tool-file-changes.js";
 import { AcpxTurnControlLedger, parseAcpxTurnControl, type AcpxTurnControlMode } from "./turn-controls.js";
 import { claudeRateLimitSnapshot, rateLimitNoticeEvent, rateLimitSnapshotChanged, type ProviderRateLimitSnapshot } from "../provider-rate-limits.js";
@@ -823,6 +825,8 @@ class CodexAcpxSession implements HarnessSession {
   #progressText = "";
   #progressItemId: string | null = null;
   #progressSegmentCount = 0;
+  #userMessageRead = false;
+  readonly #earlierAnswers = new EarlierTurnAnswers();
   #lastFlushedMessageId: string | null = null;
   /** Tracks Claude compaction notice pairing and unproductive compaction loops. */
   readonly #compactionTracker = createClaudeCompactionTracker();
@@ -968,6 +972,8 @@ class CodexAcpxSession implements HarnessSession {
     this.#progressText = "";
     this.#progressItemId = null;
     this.#progressSegmentCount = 0;
+    this.#userMessageRead = false;
+    this.#earlierAnswers.reset();
     this.#lastFlushedMessageId = null;
     this.#assistantMessageId = null;
     this.#emit("turn.submitted", { text: input.message.text }, { turnId });
@@ -1675,7 +1681,7 @@ class CodexAcpxSession implements HarnessSession {
             : this.#semanticTurnId === turnId
               ? this.#semanticFingerprint
               : null;
-        const finalText = this.#assistantText.trim();
+        const finalText = this.#earlierAnswers.finalText(this.#assistantText.trim());
         if (finalText) {
           this.#emit(
             "item.completed",
@@ -1896,6 +1902,12 @@ class CodexAcpxSession implements HarnessSession {
     index: number,
   ): void {
     const fallbackItemId = `${turnId}:acp:${index}`;
+    if (claudeUserInputRead(event)) {
+      this.#userMessageRead = true;
+      this.#earlierAnswers.beforeNextMessage();
+      this.#emit("item.started", { kind: "userMessage" }, { turnId, itemId: `${fallbackItemId}:user-input` });
+      return;
+    }
     if (event.type === "text_delta") {
       const output = boundedText(event.text, 64 * 1024);
       const isReasoning =
@@ -1939,19 +1951,28 @@ class CodexAcpxSession implements HarnessSession {
       // The pinned Copilot mapper supplies actual native identity, including
       // empty starts. Unidentified session info/warnings remain activity only.
       if (!isReasoning && !event.piMessageHistory && !event.assistantMessageHistory && (this.#agent !== "copilot" || messageId)) {
+        if (output && this.#userMessageRead) {
+          this.#userMessageRead = false;
+          this.#flushProgress(turnId);
+          this.#assistantText = "";
+        }
         const kimiClears = this.#agent === "kimi" && kimiMessageBoundaryClears(event);
         if (kimiClears && this.#assistantText) {
           kimiCommentary = { text: this.#assistantText, itemId: this.#assistantItemId(turnId, this.#assistantMessageId) };
         }
         if (kimiClears) {
+          this.#earlierAnswers.dropText();
           this.#assistantText = "";
           this.#progressText = "";
           this.#progressItemId = null;
         } else if (piBoundaryClearsFinal(event)) {
+          this.#earlierAnswers.dropText();
           this.#flushProgress(turnId);
           this.#assistantText = "";
         }
-        if (messageId && this.#assistantMessageId && messageId !== this.#assistantMessageId) {
+        const startsNewMessage = Boolean(messageId && this.#assistantMessageId && messageId !== this.#assistantMessageId);
+        if (output) this.#earlierAnswers.observeText(output, startsNewMessage);
+        if (startsNewMessage) {
           if (this.#agent === "copilot" && this.#assistantText) {
             this.#emit("item.completed", { kind: "agentMessage", channel: "progress", providerPhase: "commentary", text: this.#assistantText },
               { turnId, itemId: this.#assistantItemId(turnId, this.#assistantMessageId) });
@@ -1994,6 +2015,7 @@ class CodexAcpxSession implements HarnessSession {
       this.#flushProgress(turnId);
     }
     if (event.type === "tool_call") {
+      this.#earlierAnswers.observeTool(event);
       this.#compactionTracker.observeProgress();
     }
     if (event.type === "status" && event.tag === "usage_update") {

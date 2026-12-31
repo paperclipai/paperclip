@@ -832,8 +832,10 @@ describe("trial-inference-plugin", () => {
         model: "openrouter/openai/gpt-6-luna",
       });
       expect(runtime.env.OPENROUTER_API_KEY).toBe("");
-      expect(runtime.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN).toMatch(/^pctrial_/);
-      expect(runtime.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN).not.toContain("sk-or-v1-plugin-secret");
+      expect(runtime.env.PAPERCLIP_AI_PROXY_TOKEN).toMatch(/^pctrial_/);
+      expect(runtime.env.PAPERCLIP_AI_PROXY_TOKEN).not.toContain("sk-or-v1-plugin-secret");
+      expect(runtime.env.PAPERCLIP_OPENROUTER_PROXY_URL).toBeUndefined();
+      expect(runtime.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN).toBeUndefined();
       expect(runtime.secretValues).toContain("sk-or-v1-plugin-secret-never-exposed");
 
       // 3. Proxy forwards through Core's ephemeral bearer proxy to plugin baseUrl with plugin apiKey & safe headers
@@ -842,7 +844,7 @@ describe("trial-inference-plugin", () => {
       const proxy = await listenExpress(proxyApp);
       closers.push(proxy.close);
 
-      const token = runtime.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN!;
+      const token = runtime.env.PAPERCLIP_AI_PROXY_TOKEN!;
       const okRes = await fetch(`${proxy.baseUrl}/api/internal/cloud-inference/v1/chat/completions`, {
         method: "POST",
         headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
@@ -935,7 +937,7 @@ describe("trial-inference-plugin", () => {
         {
           method: "POST",
           headers: {
-            authorization: `Bearer ${controlPrepared.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN!}`,
+            authorization: `Bearer ${controlPrepared.env.PAPERCLIP_AI_PROXY_TOKEN!}`,
             "content-type": "application/json",
           },
           body: JSON.stringify({ model: "openai/gpt-6-luna", messages: [] }),
@@ -1111,7 +1113,7 @@ describe("trial-inference-plugin", () => {
       const proxy = await listenExpress(proxyApp);
       closers.push(proxy.close);
 
-      const token = runtime.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN!;
+      const token = runtime.env.PAPERCLIP_AI_PROXY_TOKEN!;
       const first = await fetch(`${proxy.baseUrl}/api/internal/cloud-inference/v1/chat/completions`, {
         method: "POST",
         headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
@@ -1280,7 +1282,7 @@ describe("trial-inference-plugin", () => {
       const proxy = await listenExpress(proxyApp);
       closers.push(proxy.close);
 
-      const token = runtime.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN!;
+      const token = runtime.env.PAPERCLIP_AI_PROXY_TOKEN!;
       const req1 = await fetch(`${proxy.baseUrl}/api/internal/cloud-inference/v1/chat/completions`, {
         method: "POST",
         headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
@@ -1935,7 +1937,7 @@ describe("trial-inference-plugin", () => {
       const proxy = await listenExpress(proxyApp);
       closers.push(proxy.close);
 
-      const token = runtime.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN!;
+      const token = runtime.env.PAPERCLIP_AI_PROXY_TOKEN!;
       const first = await fetch(`${proxy.baseUrl}/api/internal/cloud-inference/v1/chat/completions`, {
         method: "POST",
         headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
@@ -2349,7 +2351,9 @@ describe("trial-inference-plugin", () => {
       expect(runtime.env.PAPERCLIP_AI_PROXY_BASE_URL).toBe(
         "http://127.0.0.1:3100/api/internal/cloud-inference/v1",
       );
-      expect(runtime.env.PAPERCLIP_AI_PROXY_TOKEN).toBe(runtime.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN);
+      expect(runtime.env.PAPERCLIP_AI_PROXY_TOKEN).toMatch(/^pctrial_/);
+      expect(runtime.env.PAPERCLIP_OPENROUTER_PROXY_URL).toBeUndefined();
+      expect(runtime.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN).toBeUndefined();
       expect(runtime.defaultModel).toBe("openrouter/anthropic/claude-sonnet-4-6");
 
       const proxyApp = express();

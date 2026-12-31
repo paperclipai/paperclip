@@ -48,6 +48,8 @@ on:
 env:
   PAPERCLIP_VITEST_RETRY: ${{ inputs.vitest_retry }}
   PAPERCLIP_CI_FULL: "1"
+  GIT_HTTP_LOW_SPEED_LIMIT: "1024"
+  GIT_HTTP_LOW_SPEED_TIME: "25"
 
 # Caller-provided refs may name unmerged PR code. AWS is eligible only when
 # the caller runs on canonical master and verifies that event's exact SHA.
@@ -84,6 +86,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
+          token: ""
           node-version-file: .nvmrc
           package-manager-cache: false
 
@@ -356,6 +359,7 @@ jobs:
         if: steps.lane_scope.outputs.run == 'true'
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
+          token: ""
           node-version-file: .nvmrc
           package-manager-cache: false
 
@@ -463,6 +467,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
+          token: ""
           node-version-file: .nvmrc
           package-manager-cache: false
 
@@ -508,6 +513,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
+          token: ""
           node-version-file: .nvmrc
           package-manager-cache: false
 
@@ -612,6 +618,7 @@ jobs:
         if: ${{ steps.lane_scope.outputs.run == 'true' }}
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
+          token: ""
           node-version-file: .nvmrc
           package-manager-cache: false
 
@@ -871,6 +878,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
+          token: ""
           node-version-file: .nvmrc
           package-manager-cache: false
 
@@ -1016,6 +1024,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
+          token: ""
           node-version-file: .nvmrc
       - name: Preserve the immutable source's platform contract
         id: targets
@@ -1087,6 +1096,7 @@ jobs:
           version: 9.15.4
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
+          token: ""
           node-version: 24.21.0
       - name: Bind immutable producer source and target
         id: identity

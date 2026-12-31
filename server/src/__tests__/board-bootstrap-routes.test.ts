@@ -18,7 +18,7 @@ describeEmbeddedPostgres("authenticated board bootstrap", () => {
     const now = new Date();
     await ctx.db.insert(authUsers).values({ id: userId, name: "Bootstrap user", email: `${userId}@example.com`, emailVerified: true, createdAt: now, updatedAt: now });
     await ctx.db.insert(companies).values([
-      { id: companyId, name: "Accessible", issuePrefix: `A${companyId.slice(0, 7)}` },
+      { id: companyId, name: "Accessible", issuePrefix: `A${companyId.slice(0, 7)}`, aiBillingPolicy: "subscription_only" },
       { id: foreignId, name: "Directory only", issuePrefix: `B${foreignId.slice(0, 7)}` },
     ]);
     const [membership] = await ctx.db.insert(companyMemberships).values({
@@ -41,13 +41,17 @@ describeEmbeddedPostgres("authenticated board bootstrap", () => {
       userId,
       coordinatorWorkspaceEnabled: true,
       timeZone: null,
+      submitWithModEnter: null,
       updatedAt: null,
     });
-    expect(readBoardBootstrap(first.body.boardBootstrap, userId)?.companies[0]?.id).toBe(companyId);
-    expect(readBoardBootstrap(first.body.boardBootstrap, userId)?.workspacePreference).toEqual({
+    const parsedBootstrap = readBoardBootstrap(first.body.boardBootstrap, userId);
+    expect(parsedBootstrap?.companies[0]?.id).toBe(companyId);
+    expect(parsedBootstrap?.companies[0]?.aiBillingPolicy).toBe("subscription_only");
+    expect(parsedBootstrap?.workspacePreference).toEqual({
       userId,
       coordinatorWorkspaceEnabled: true,
       timeZone: null,
+      submitWithModEnter: null,
       updatedAt: null,
     });
     expect(first.headers["cache-control"]).toBe("private, no-store");

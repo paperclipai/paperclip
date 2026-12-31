@@ -167,7 +167,7 @@ describe("Artifacts infinite query stability", () => {
 
     expect(getSpy).toHaveBeenCalledTimes(1);
     const [firstPath, firstOptions] = getSpy.mock.calls[0]!;
-    expect(firstPath).toBe("/companies/company-1/artifacts?limit=30");
+    expect(firstPath).toBe("/companies/company-1/artifacts?scope=library&limit=30");
     expect(firstOptions?.signal).toBeInstanceOf(AbortSignal);
     expect(firstOptions?.signal?.aborted).toBe(false);
 
@@ -185,7 +185,7 @@ describe("Artifacts infinite query stability", () => {
     expect(firstOptions?.signal?.aborted).toBe(true);
     expect(getSpy).toHaveBeenCalledTimes(2);
     const [secondPath, secondOptions] = getSpy.mock.calls[1]!;
-    expect(secondPath).toBe("/companies/company-1/artifacts?kind=image&limit=30");
+    expect(secondPath).toBe("/companies/company-1/artifacts?kind=image&scope=library&limit=30");
     expect(secondOptions?.signal).toBeInstanceOf(AbortSignal);
     expect(secondOptions?.signal?.aborted).toBe(false);
   });
@@ -241,7 +241,7 @@ describe("Artifacts infinite query stability", () => {
     });
     await flushReact();
     expect(getSpy).toHaveBeenCalledTimes(2);
-    expect(getSpy.mock.calls[1]![0]).toBe("/companies/company-1/artifacts?limit=30&cursor=cursor-2");
+    expect(getSpy.mock.calls[1]![0]).toBe("/companies/company-1/artifacts?scope=library&limit=30&cursor=cursor-2");
 
     // Trigger an active refetch (isFetching: true, isFetchingNextPage: false).
     void client.invalidateQueries({ queryKey: ["artifacts", "company-1"] });
@@ -275,7 +275,7 @@ describe("Artifacts infinite query stability", () => {
 
     const client = await renderArtifacts();
     expect(getSpy).toHaveBeenCalledTimes(1);
-    expect(getSpy.mock.calls[0]![0]).toBe("/companies/company-1/artifacts?limit=30");
+    expect(getSpy.mock.calls[0]![0]).toBe("/companies/company-1/artifacts?scope=library&limit=30");
 
     const imagesButton = Array.from(container.querySelectorAll("button")).find(
       (button) => button.textContent?.trim() === "Images",
@@ -289,7 +289,7 @@ describe("Artifacts infinite query stability", () => {
 
     expect(getSpy).toHaveBeenCalledTimes(2);
     const [imagesPath, imagesOptions] = getSpy.mock.calls[1]!;
-    expect(imagesPath).toBe("/companies/company-1/artifacts?kind=image&limit=30");
+    expect(imagesPath).toBe("/companies/company-1/artifacts?kind=image&scope=library&limit=30");
     expect(imagesOptions?.signal?.aborted).toBe(false);
 
     void client.invalidateQueries({ queryKey: ["artifacts", "company-1"] }, { cancelRefetch: false });
@@ -316,14 +316,14 @@ describe("Artifacts infinite query stability", () => {
 
     await renderArtifacts();
     expect(getSpy).toHaveBeenCalledTimes(1);
-    expect(getSpy.mock.calls[0]![0]).toBe("/companies/company-1/artifacts?limit=30");
+    expect(getSpy.mock.calls[0]![0]).toBe("/companies/company-1/artifacts?scope=library&limit=30");
 
     const tabs = [
-      { label: "Images", expectedPath: "/companies/company-1/artifacts?kind=image&limit=30" },
-      { label: "Videos", expectedPath: "/companies/company-1/artifacts?kind=video&limit=30" },
-      { label: "Text", expectedPath: "/companies/company-1/artifacts?kind=text&limit=30" },
-      { label: "Files", expectedPath: "/companies/company-1/artifacts?kind=file&limit=30" },
-      { label: "Documents", expectedPath: "/companies/company-1/artifacts?kind=document&limit=30" },
+      { label: "Images", expectedPath: "/companies/company-1/artifacts?kind=image&scope=library&limit=30" },
+      { label: "Videos", expectedPath: "/companies/company-1/artifacts?kind=video&scope=library&limit=30" },
+      { label: "Text", expectedPath: "/companies/company-1/artifacts?kind=text&scope=library&limit=30" },
+      { label: "Files", expectedPath: "/companies/company-1/artifacts?kind=file&scope=library&limit=30" },
+      { label: "Documents", expectedPath: "/companies/company-1/artifacts?kind=document&scope=library&limit=30" },
     ];
 
     for (let i = 0; i < tabs.length; i += 1) {

@@ -9,6 +9,7 @@ import { issuesApi } from "@/api/issues";
 import type { ComposerRunSettings } from "@/components/task-chat/composer-run-settings";
 import { useCompany } from "@/context/CompanyContext";
 import { useSidebar } from "@/context/SidebarContext";
+import { agentChatsListQuery } from "@/lib/agent-chats-query";
 import { queryKeys } from "@/lib/queryKeys";
 import { startIssueChatBootstrap } from "@/lib/issue-chat-bootstrap";
 import { useNavigate } from "@/lib/router";
@@ -31,13 +32,35 @@ export function useAgentChatNavigation() {
     refetchOnWindowFocus: false,
   });
   const chats = useQuery({
-    queryKey: queryKeys.agentChats.list(companyId, userId),
-    queryFn: ({ signal }) => agentChatsApi.list(companyId!, { signal }),
+    ...agentChatsListQuery(companyId ?? "", userId),
     enabled: enabled && !!companyId && sessionCurrent && chatChromeReady,
-    staleTime: 30_000,
-    refetchOnWindowFocus: false,
   });
   return { companyId, userId, enabled, loaded, agents, chats, session };
+}
+
+/**
+ * Count unread agent chats whose agent is still active (non-terminated) in the
+ * company roster — matching the agents visible in the Chat surface and picker so
+ * terminated or removed agents never leave phantom unread badges that cannot be
+ * found or cleared.
+ */
+export function countVisibleUnreadChats(
+  chats: readonly Pick<Issue, "conversationAgentId" | "isUnreadForMe">[] | undefined,
+  agents: readonly Pick<Agent, "id" | "status">[] | undefined,
+): number {
+  if (!chats?.length || !agents?.length) return 0;
+  const activeAgentIds = new Set<string>();
+  for (const agent of agents) {
+    if (agent.status !== "terminated") activeAgentIds.add(agent.id);
+  }
+  if (activeAgentIds.size === 0) return 0;
+  let count = 0;
+  for (const chat of chats) {
+    if (chat.isUnreadForMe && chat.conversationAgentId && activeAgentIds.has(chat.conversationAgentId)) {
+      count += 1;
+    }
+  }
+  return count;
 }
 
 /** Puts a resolved chat where the Chat pages read it, newest first in the list. */

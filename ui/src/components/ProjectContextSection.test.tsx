@@ -32,6 +32,7 @@ vi.mock("@/api/projects", () => ({
     removeContextFolder: vi.fn(),
     repositoryOptions: vi.fn(),
     gitAuthorization: vi.fn(),
+    gitAuthorizationOptions: vi.fn(),
     setRepositories: vi.fn(),
   },
 }));
@@ -316,15 +317,15 @@ describe("ProjectContextSection & ProjectContextPickers", () => {
 
     const MAX_MATCH_WORK = chatCount * 3;
     let matchWorkCount = 0;
-    const originalFuzzy = searchableSelect.fuzzyTextMatchesQuery;
+    const originalScoreFields = searchableSelect.scoreFuzzyTextFields;
     const matchSpy = vi
-      .spyOn(searchableSelect, "fuzzyTextMatchesQuery")
-      .mockImplementation((text, query) => {
+      .spyOn(searchableSelect, "scoreFuzzyTextFields")
+      .mockImplementation((fields, query) => {
         matchWorkCount += 1;
         if (matchWorkCount > MAX_MATCH_WORK) {
           throw new Error(`Runaway chat picker match work: ${matchWorkCount} > ${MAX_MATCH_WORK}`);
         }
-        return originalFuzzy(text, query);
+        return originalScoreFields(fields, query);
       });
 
     const harness = mountElement(<ProjectContextSection project={projectFixture} />);
@@ -344,7 +345,11 @@ describe("ProjectContextSection & ProjectContextPickers", () => {
       });
 
       // Check all 120 chats and confirm -> must batch into 100 + 20
-      const checkboxes = [...document.querySelectorAll<HTMLButtonElement>('button[role="checkbox"]')];
+      let checkboxes: HTMLButtonElement[] = [];
+      for (let attempt = 0; attempt < 50 && checkboxes.length === 0; attempt += 1) {
+        await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
+        checkboxes = [...document.querySelectorAll<HTMLButtonElement>('button[role="checkbox"]')];
+      }
       expect(checkboxes).toHaveLength(120);
       await act(async () => {
         for (const box of checkboxes) box.click();
@@ -608,15 +613,15 @@ describe("ProjectContextSection & ProjectContextPickers", () => {
 
     const MAX_MATCH_WORK = itemCount * 4;
     let matchWorkCount = 0;
-    const originalFuzzy = searchableSelect.fuzzyTextMatchesQuery;
+    const originalScoreFields = searchableSelect.scoreFuzzyTextFields;
     const matchSpy = vi
-      .spyOn(searchableSelect, "fuzzyTextMatchesQuery")
-      .mockImplementation((text, query) => {
+      .spyOn(searchableSelect, "scoreFuzzyTextFields")
+      .mockImplementation((fields, query) => {
         matchWorkCount += 1;
         if (matchWorkCount > MAX_MATCH_WORK) {
           throw new Error(`Runaway picker match work: ${matchWorkCount} > ${MAX_MATCH_WORK}`);
         }
-        return originalFuzzy(text, query);
+        return originalScoreFields(fields, query);
       });
 
     const chatsHarness = mountElement(
@@ -649,6 +654,7 @@ describe("ProjectContextSection & ProjectContextPickers", () => {
       });
       expect(matchWorkCount).toBeLessThanOrEqual(itemCount);
       expect(document.body.textContent).toContain("Thread 240");
+      await chatsHarness.unmount();
 
       await artifactsHarness.mount();
       const beforeArtifactSearch = matchWorkCount;
@@ -1143,6 +1149,76 @@ describe("ProjectContextSection & ProjectContextPickers", () => {
     }
   });
 
+  it("forces a live repository refresh when clicking the refresh button in the repository picker", async () => {
+    vi.mocked(projectsApi.repositoryOptions)
+      .mockResolvedValueOnce({
+        connectionCount: 1,
+        failedConnectionCount: 0,
+        repositories: [
+          {
+            id: "101",
+            fullName: "cryppadotta/existing",
+            url: "https://github.com/cryppadotta/existing",
+            private: true,
+            connections: ["GitHub"],
+          },
+        ],
+      })
+      .mockResolvedValueOnce({
+        connectionCount: 1,
+        failedConnectionCount: 0,
+        repositories: [
+          {
+            id: "101",
+            fullName: "cryppadotta/existing",
+            url: "https://github.com/cryppadotta/existing",
+            private: true,
+            connections: ["GitHub"],
+          },
+          {
+            id: "102",
+            fullName: "cryppadotta/paperclip-ceo",
+            url: "https://github.com/cryppadotta/paperclip-ceo",
+            private: true,
+            connections: ["GitHub"],
+          },
+        ],
+      });
+
+    const harness = mountElement(
+      <ProjectContextSection project={{ ...projectFixture, workspaces: [] } as Project} includeRepositories />,
+    );
+    try {
+      await harness.mount();
+
+      const addContextBtn = document.querySelector<HTMLButtonElement>('button[aria-label="Add project context"]')!;
+      await act(async () => {
+        addContextBtn.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+        addContextBtn.click();
+      });
+      const addRepoItem = [...document.querySelectorAll('[role="menuitem"]')].find((el) =>
+        el.textContent?.includes("Add repository"),
+      ) as HTMLElement;
+      await act(async () => {
+        addRepoItem.click();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+
+      const refreshBtn = document.querySelector<HTMLButtonElement>('button[aria-label="Refresh repositories"]')!;
+      await act(async () => {
+        refreshBtn.click();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+
+      expect(projectsApi.repositoryOptions).toHaveBeenLastCalledWith("company-1", { refresh: true });
+      await vi.waitFor(() => {
+        expect(document.body.textContent).toContain("cryppadotta/paperclip-ceo");
+      });
+    } finally {
+      await harness.unmount();
+    }
+  });
+
   it("renders navigable artifact links both for server-synthesized hrefs and missing-href fallback", async () => {
     vi.mocked(projectsApi.listContextPage).mockResolvedValue({
       items: [
@@ -1259,12 +1335,12 @@ describe("ProjectContextSection & ProjectContextPickers", () => {
     });
 
     let matchWorkCount = 0;
-    const originalFuzzy = searchableSelect.fuzzyTextMatchesQuery;
+    const originalScoreRepo = searchableSelect.scorePreparedProjectRepository;
     const matchSpy = vi
-      .spyOn(searchableSelect, "fuzzyTextMatchesQuery")
-      .mockImplementation((text, query) => {
+      .spyOn(searchableSelect, "scorePreparedProjectRepository")
+      .mockImplementation((prepared, query) => {
         matchWorkCount += 1;
-        return originalFuzzy(text, query);
+        return originalScoreRepo(prepared, query);
       });
 
     const harness = mountElement(
@@ -1314,6 +1390,92 @@ describe("ProjectContextSection & ProjectContextPickers", () => {
       expect(document.body.textContent).toContain("org/repo-119");
     } finally {
       matchSpy.mockRestore();
+      await harness.unmount();
+    }
+  });
+
+  it("auto-selects the default GitHub connection when adding a private repository in project configuration", async () => {
+    vi.mocked(projectsApi.repositoryOptions).mockResolvedValue({
+      repositories: [
+        {
+          id: "42",
+          fullName: "paperclipai/paperclip-content",
+          url: "https://github.com/paperclipai/paperclip-content",
+          private: true,
+          connections: ["Dotta's Github"],
+        },
+      ],
+      connectionCount: 1,
+      failedConnectionCount: 0,
+    });
+    vi.mocked(projectsApi.gitAuthorization).mockResolvedValue({
+      grantId: null,
+      authorizedByUserId: null,
+      authorizedRepositoryIds: [],
+      options: [],
+    });
+    vi.mocked(projectsApi.gitAuthorizationOptions).mockResolvedValue([
+      {
+        grantId: "grant-default",
+        login: "dotta",
+        connectionName: "Dotta's Github",
+        repositoryIds: ["42"],
+      },
+    ]);
+    vi.mocked(projectsApi.setRepositories).mockResolvedValue({
+      ...projectFixture,
+      workspaces: [],
+    } as Project);
+
+    const harness = mountElement(
+      <ProjectContextSection
+        project={
+          {
+            ...projectFixture,
+            workspaces: [],
+            workspaceProvider: { requiresGitAuthorization: true },
+          } as unknown as Project
+        }
+        includeRepositories
+      />,
+    );
+    try {
+      await harness.mount();
+
+      const suggestedBtn = await vi.waitFor(() => {
+        const btn = [...document.querySelectorAll("button")].find((el) =>
+          el.textContent?.includes("paperclipai/paperclip-content"),
+        ) as HTMLButtonElement | undefined;
+        expect(btn).toBeDefined();
+        return btn!;
+      });
+      await act(async () => {
+        suggestedBtn.click();
+      });
+
+      const saveBtn = await vi.waitFor(() => {
+        expect(document.body.textContent).toContain("dotta · Dotta's Github");
+        const btn = [...document.querySelectorAll("button")].find(
+          (el) => el.textContent === "Save changes",
+        ) as HTMLButtonElement | undefined;
+        expect(btn).toBeDefined();
+        expect(btn!.disabled).toBe(false);
+        return btn!;
+      });
+      expect(document.querySelector('select[aria-label="GitHub account for project"]')).toBeNull();
+
+      await act(async () => {
+        saveBtn.click();
+      });
+
+      expect(projectsApi.setRepositories).toHaveBeenCalledWith(
+        "proj-1",
+        ["42"],
+        "grant-default",
+        undefined,
+        undefined,
+      );
+    } finally {
       await harness.unmount();
     }
   });

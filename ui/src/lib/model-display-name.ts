@@ -5,6 +5,7 @@ export interface ModelDisplayName {
 
 const ROUTES: Record<string, string> = {
   "amazon-bedrock": "Amazon Bedrock",
+  "aws-agentcore": "AWS Bedrock & AgentCore",
   bedrock: "Amazon Bedrock",
   openrouter: "OpenRouter",
   "github-copilot": "GitHub Copilot",

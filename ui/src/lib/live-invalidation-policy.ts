@@ -189,6 +189,10 @@ const VISIBLE_ROW_DETAIL_DIRECT_ACTIVITY_ACTIONS = new Set([
   "issue.approval_unlinked",
   "issue.monitor_scheduled",
   "issue.monitor_cleared",
+  "issue.timer_scheduled",
+  "issue.timer_rescheduled",
+  "issue.timer_cancelled",
+  "issue.timer_triggered",
   "board.task.handed_off",
 ]);
 
@@ -426,6 +430,7 @@ export function issueListBroadcastExclusions(companyId: string) {
     queryKeys.issues.labels(companyId),
     queryKeys.issues.onboardingFirstTask(companyId),
     queryKeys.issues.starPromptDone(companyId),
+    [...queryKeys.issues.list(companyId), "project"] as const,
     [...queryKeys.issues.list(companyId), "visible-row-details"] as const,
   ];
 }
@@ -603,6 +608,9 @@ const NON_PARTICIPATION_UNTRACKED_ISSUE_ACTIONS = new Set([
   "issue.released",
   "issue.deleted",
   "issue.comment_cancelled",
+  "issue.comment_reaction_added",
+  "issue.comment_reaction_removed",
+  "issue.chat_settings_updated",
   "issue.thread_interaction_updated",
   "issue.thread_interaction_resolved",
   "issue.thread_interaction_expired",

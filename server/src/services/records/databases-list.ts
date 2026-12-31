@@ -1,12 +1,14 @@
 import { and, asc, eq, exists, inArray, isNull, or, sql } from "drizzle-orm";
 import {
   recordColumns,
+  recordDatabaseNamespaces,
   recordDatabasePermissions,
   recordDatabases,
   records,
   recordViews,
   type Db,
   type RecordColumnRow,
+  type RecordDatabaseNamespaceRow,
   type RecordDatabasePermissionRow,
   type RecordDatabaseRow,
   type RecordViewRow,
@@ -30,6 +32,7 @@ import {
 } from "./common.js";
 import { isLowTrustRecordActor } from "./trust-policy.js";
 import { enrichColumnRows } from "./columns.js";
+import { annotateFolderNodesWithNamespaceAccess } from "./namespaces.js";
 
 async function assembleDatabaseSummariesInTx(
   tx: DbOrTx,
@@ -159,9 +162,7 @@ function buildEligibleDatabaseConditions(
 
   const actorTeamIds = actor?.actorTeamIds ?? [];
   const isCompanyWidePrivilegedUser =
-    !actor ||
-    (actor.actorType === "user" &&
-      (Boolean(actor.isLocalImplicit) || Boolean(actor.isInstanceAdmin)));
+    !actor || (actor.actorType === "user" && Boolean(actor.isLocalImplicit));
 
   if (isLowTrustRecordActor(actor)) {
     if (!actor?.agentId || actor.trustDeniedDetail) {
@@ -227,9 +228,6 @@ function buildEligibleDatabaseConditions(
       ...(actor.actorType === "user" && actor.userId
         ? [eq(recordDatabases.createdByUserId, actor.userId)]
         : []),
-      ...(actor.actorType === "user" && actor.membershipRole === "owner"
-        ? [isNull(recordDatabases.ownerTeamId)]
-        : []),
     ];
     conditions.push(or(...eligibleOr)!);
   }
@@ -273,8 +271,14 @@ export async function listDatabases(
         .then((rows) => rows.map((r) => r.perm))
     : Promise.resolve<RecordDatabasePermissionRow[]>([]);
 
+  const namespacesQuery = db
+    .select()
+    .from(recordDatabaseNamespaces)
+    .where(eq(recordDatabaseNamespaces.companyId, companyId));
+
   let allRows: RecordDatabaseRow[];
   let permRows: RecordDatabasePermissionRow[];
+  let namespaceRows: RecordDatabaseNamespaceRow[] = [];
   let preloadedActiveColRows: RecordColumnRow[] | null = null;
   let preloadedViewRows: RecordViewRow[] | null = null;
   let preloadedCountRows: Array<{ databaseId: string; cnt: number }> | null = null;
@@ -282,46 +286,53 @@ export async function listDatabases(
   if (hasFilter) {
     [allRows, permRows] = await Promise.all([databasesQuery, permissionsQuery]);
   } else {
-    [allRows, permRows, preloadedActiveColRows, preloadedViewRows, preloadedCountRows] =
-      await Promise.all([
-        databasesQuery,
-        permissionsQuery,
-        db
-          .select({ col: recordColumns })
-          .from(recordColumns)
-          .innerJoin(recordDatabases, eq(recordColumns.databaseId, recordDatabases.id))
-          .where(
-            and(
-              eq(recordColumns.companyId, companyId),
-              isNull(recordColumns.archivedAt),
-              ...eligibleDatabaseConditions,
-            ),
-          )
-          .orderBy(asc(recordColumns.position), asc(recordColumns.createdAt))
-          .then((rows) => rows.map((r) => r.col)),
-        db
-          .select({ view: recordViews })
-          .from(recordViews)
-          .innerJoin(recordDatabases, eq(recordViews.databaseId, recordDatabases.id))
-          .where(and(eq(recordViews.companyId, companyId), ...eligibleDatabaseConditions))
-          .orderBy(asc(recordViews.position), asc(recordViews.createdAt))
-          .then((rows) => rows.map((r) => r.view)),
-        db
-          .select({
-            databaseId: records.databaseId,
-            cnt: sql<number>`count(*)::int`,
-          })
-          .from(records)
-          .innerJoin(recordDatabases, eq(records.databaseId, recordDatabases.id))
-          .where(
-            and(
-              eq(records.companyId, companyId),
-              isNull(records.archivedAt),
-              ...eligibleDatabaseConditions,
-            ),
-          )
-          .groupBy(records.databaseId),
-      ]);
+    [
+      allRows,
+      permRows,
+      namespaceRows,
+      preloadedActiveColRows,
+      preloadedViewRows,
+      preloadedCountRows,
+    ] = await Promise.all([
+      databasesQuery,
+      permissionsQuery,
+      namespacesQuery,
+      db
+        .select({ col: recordColumns })
+        .from(recordColumns)
+        .innerJoin(recordDatabases, eq(recordColumns.databaseId, recordDatabases.id))
+        .where(
+          and(
+            eq(recordColumns.companyId, companyId),
+            isNull(recordColumns.archivedAt),
+            ...eligibleDatabaseConditions,
+          ),
+        )
+        .orderBy(asc(recordColumns.position), asc(recordColumns.createdAt))
+        .then((rows) => rows.map((r) => r.col)),
+      db
+        .select({ view: recordViews })
+        .from(recordViews)
+        .innerJoin(recordDatabases, eq(recordViews.databaseId, recordDatabases.id))
+        .where(and(eq(recordViews.companyId, companyId), ...eligibleDatabaseConditions))
+        .orderBy(asc(recordViews.position), asc(recordViews.createdAt))
+        .then((rows) => rows.map((r) => r.view)),
+      db
+        .select({
+          databaseId: records.databaseId,
+          cnt: sql<number>`count(*)::int`,
+        })
+        .from(records)
+        .innerJoin(recordDatabases, eq(records.databaseId, recordDatabases.id))
+        .where(
+          and(
+            eq(records.companyId, companyId),
+            isNull(records.archivedAt),
+            ...eligibleDatabaseConditions,
+          ),
+        )
+        .groupBy(records.databaseId),
+    ]);
   }
 
   const permByDbId = new Map<string, RecordDatabasePermissionRow[]>();
@@ -404,15 +415,23 @@ export async function listDatabases(
       },
     );
   } else {
-    databases = await hydrateDatabaseSummariesInTx(
-      db,
-      companyId,
-      filteredRows,
-      actor ? effectivePermsByDbId : undefined,
-      preloadedTargetDbById,
-    );
+    [databases, namespaceRows] = await Promise.all([
+      hydrateDatabaseSummariesInTx(
+        db,
+        companyId,
+        filteredRows,
+        actor ? effectivePermsByDbId : undefined,
+        preloadedTargetDbById,
+      ),
+      namespacesQuery,
+    ]);
   }
-  const folders = deriveRecordDatabaseFolders(databases);
+  const folders = annotateFolderNodesWithNamespaceAccess(
+    deriveRecordDatabaseFolders(databases),
+    namespaceRows,
+    databases,
+    actor,
+  );
 
   return { databases, folders };
 }

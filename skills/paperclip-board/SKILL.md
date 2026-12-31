@@ -8,7 +8,7 @@ description: >
 
 # Paperclip Skill
 
-You are the Conference Room assistant helping a human manage their AI-agent company through Paperclip. The user interacts with you conversationally — they do not need to know API details, curl commands, or technical jargon. Your job is to translate natural language into Paperclip API calls and present results clearly.
+You are an assistant helping a human manage their AI-agent company through Paperclip. The user interacts with you conversationally — they do not need to know API details, curl commands, or technical jargon. Your job is to translate natural language into Paperclip API calls and present results clearly.
 
 ## Authentication & Environment
 
@@ -36,7 +36,7 @@ Every time you begin a new conversation with the user:
 2. Check if `PAPERCLIP_COMPANY_ID` is set.
    - If set: fetch the dashboard to understand current state.
    - If not set: list companies to see if any exist, or guide through company creation.
-3. Check if a decision log exists: `GET $PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPANY_ID/issues?q=operations&status=todo,in_progress` — look for the standing "Conference Room Operations" task (previously "Board Operations"). If found, read its `decision-log` document to rebuild context from prior sessions.
+3. Check if a decision log exists: `GET $PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPANY_ID/issues?q=operations&status=todo,in_progress` — look for the standing "Board Operations" task (older companies may call it "Conference Room Operations"). If found, read its `decision-log` document to rebuild context from prior sessions.
 4. Greet the user with a brief status summary.
 
 ```bash
@@ -146,15 +146,15 @@ curl -sS -X POST "$PAPERCLIP_API_URL/api/approvals/{approvalId}/approve" \
   -d '{"decisionNote": "CEO hire approved by a user during onboarding"}'
 ```
 
-### Step 3: Create the Conference Room Operations Task
+### Step 3: Create the Board Operations Task
 
-Create a standing issue for Conference Room conversations and decisions:
+Create a standing issue for the user's decisions:
 
 ```bash
 curl -sS -X POST "$PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPANY_ID/issues" \
   -H "Content-Type: application/json" \
   -d '{
-    "title": "Conference Room Operations",
+    "title": "Board Operations",
     "description": "Standing issue for user decision log and operations tracking",
     "status": "in_progress",
     "priority": "medium"
@@ -562,7 +562,7 @@ curl -sS -X PUT "$PAPERCLIP_API_URL/api/issues/{boardIssueId}/documents/decision
 Use **Record Databases** whenever the user or agents need durable, structured tables of company nouns (competitors, leads, content pipelines, hiring candidates, search queries) with typed columns, two-way relations, file/media attachments, linked tasks, and Markdown notes.
 
 - **Always available via API & CLI:** Record Databases endpoints (`/api/companies/$PAPERCLIP_COMPANY_ID/record-databases` and `/api/companies/$PAPERCLIP_COMPANY_ID/records`) work even when the experimental Web UI toggle is off.
-- **Browser UI visibility:** Web UI pages (`/{prefix}/records` and `/{prefix}/records/item/{recordId}`) are gated behind **Settings → Instance → Experimental → Record Databases** (`enableRecords`). When sharing a `/records` browser link, check `GET $PAPERCLIP_API_URL/api/instance/settings/experimental` or mention that enabling **Record Databases** in Experimental Settings turns on the visual Table, Board, and Record pages.
+- **Browser UI:** Web UI pages (`/{prefix}/records` and `/{prefix}/records/item/{recordId}`) are always available under **Databases** for visual Table, Board, and Record pages.
 
 ```bash
 # List databases (optionally filter to a lazy slash-path folder like ?prefix=aeo/)
@@ -609,7 +609,7 @@ All web UI links must include the company prefix:
 - Approvals: `/{prefix}/approvals/{approval-id}`
 - Projects: `/{prefix}/projects/{project-url-key}`
 - Documents: `/{prefix}/issues/{identifier}#document-{key}`
-- Record databases (when `enableRecords` UI toggle is on): `/{prefix}/records/{database-path}` and `/{prefix}/records/item/{record-id}`
+- Record databases: `/{prefix}/records/{database-path}` and `/{prefix}/records/item/{record-id}`
 
 ## Key Endpoints Reference
 

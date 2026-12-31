@@ -4,6 +4,7 @@ import {
   deriveCommentId,
   extractWakeCommentIds,
   isNonAssigneeWorkspaceBusyRetry,
+  wasAdmittedAsNonAssignee,
   isResolvedInteractionContinuationWakeContext,
   WORKSPACE_BUSY_RETRY_REASON,
 } from "./wake-context.js";
@@ -114,6 +115,17 @@ describe("wake context", () => {
   );
 });
 
+ it("keeps a mentioned agent's authority through a preparation wait only when dispatch recorded it", () => {
+   for (const reason of ["runtime_capacity_wait", "runtime_update_wait", "runner_revision_wait", "storage_unavailable_wait"]) {
+     expect(isNonAssigneeWorkspaceBusyRetry(reason, { preparationWaitDeferredWhileAssignee: false })).toBe(true);
+     expect(isNonAssigneeWorkspaceBusyRetry(reason, { preparationWaitDeferredWhileAssignee: true })).toBe(false);
+     expect(isNonAssigneeWorkspaceBusyRetry(reason, {})).toBe(false);
+   }
+   expect(wasAdmittedAsNonAssignee({ runnerProfileJson: { aiConnectionNonAssigneeCommentWake: true } })).toBe(true);
+   expect(wasAdmittedAsNonAssignee({ scheduledRetryReason: "runtime_capacity_wait",
+     contextSnapshot: { preparationWaitDeferredWhileAssignee: false } })).toBe(true);
+   expect(wasAdmittedAsNonAssignee({ runnerProfileJson: null, scheduledRetryReason: null, contextSnapshot: {} })).toBe(false);
+ });
  it("preserves non-assignee pool wait authority", () => {
    expect(isNonAssigneeWorkspaceBusyRetry("ai_connection_pool_wait", { aiConnectionBusyDeferredWhileAssignee: false })).toBe(true);
    expect(isNonAssigneeWorkspaceBusyRetry("ai_connection_pool_wait", { aiConnectionBusyDeferredWhileAssignee: true })).toBe(false);

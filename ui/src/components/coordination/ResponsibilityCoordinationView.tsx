@@ -21,6 +21,7 @@ import { PageSkeleton } from "@/components/PageSkeleton";
 import { QueryView, isQueryViewSettled, useQueryView } from "@/components/QueryView";
 import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { MetricGlance } from "@/components/responsibilities/MetricGlance";
+import { RecordReading } from "@/components/responsibilities/ResponsibilityBarCard";
 import { ResponsibilityHealthBadge } from "@/components/responsibilities/ResponsibilityHealthBadge";
 import { IssueStatusBadge } from "@/components/StatusBadge";
 import {
@@ -55,6 +56,7 @@ import { queryKeys } from "@/lib/queryKeys";
 import { Link, useNavigate } from "@/lib/router";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
+import { CoordinationBarEditorDialog } from "./CoordinationBarEditorDialog";
 import {
   DatabaseCoordinationDrawerContent,
   RecordCoordinationDrawerContent,
@@ -91,6 +93,7 @@ export function ResponsibilityCoordinationView({
   const [reviewChangesNote, setReviewChangesNote] = useState("");
   const [accessDialogOpen, setAccessDialogOpen] = useState(false);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const [editBarOpen, setEditBarOpen] = useState(false);
 
   const overviewQuery = useQuery({
     queryKey: queryKeys.coordination.responsibilityOverview(responsibilityId),
@@ -223,6 +226,8 @@ export function ResponsibilityCoordinationView({
           data;
         const canEdit = responsibility.effectivePermissions.edit;
         const canManage = responsibility.effectivePermissions.manage;
+        const canEditDetails = responsibility.detailPermissions?.edit ?? canEdit;
+        const canDelete = responsibility.detailPermissions?.delete ?? canManage;
 
         const selectedRoutine =
           drawerTarget?.kind === "routine"
@@ -251,7 +256,7 @@ export function ResponsibilityCoordinationView({
                     ) : null}
 
                     <div className="-mx-1.5">
-                      {editingTitle && canEdit ? (
+                      {editingTitle && canEditDetails ? (
                         <Input
                           value={titleDraft}
                           autoFocus
@@ -272,9 +277,12 @@ export function ResponsibilityCoordinationView({
                         />
                       ) : (
                         <h1
-                          className="flex min-h-10 cursor-text items-center rounded-md border border-transparent px-1.5 py-0.5 text-2xl font-semibold tracking-tight text-foreground pointer-coarse:min-h-11"
+                          className={cn(
+                            "flex min-h-10 items-center rounded-md border border-transparent px-1.5 py-0.5 text-2xl font-semibold tracking-tight text-foreground pointer-coarse:min-h-11",
+                            canEditDetails && "cursor-text",
+                          )}
                           onClick={() => {
-                            if (!canEdit) return;
+                            if (!canEditDetails) return;
                             setTitleDraft(responsibility.title);
                             setEditingTitle(true);
                           }}
@@ -297,6 +305,12 @@ export function ResponsibilityCoordinationView({
                       </Button>
                     </DropdownMenuTrigger>
                     <DropdownMenuContent align="end">
+                      {canEditDetails ? (
+                        <DropdownMenuItem onClick={() => setEditBarOpen(true)}>
+                          <Gauge className="h-3.5 w-3.5" />
+                          <span>{responsibility.evaluation ? "Edit the bar…" : "Set the bar…"}</span>
+                        </DropdownMenuItem>
+                      ) : null}
                       <DropdownMenuItem onClick={() => setAccessDialogOpen(true)}>
                         {responsibility.accessMode === "restricted" ? (
                           <Lock className="h-3.5 w-3.5" />
@@ -305,7 +319,7 @@ export function ResponsibilityCoordinationView({
                         )}
                         <span>Access &amp; permissions…</span>
                       </DropdownMenuItem>
-                      {canManage ? (
+                      {canDelete ? (
                         <>
                           <DropdownMenuSeparator />
                           <DropdownMenuItem
@@ -327,7 +341,7 @@ export function ResponsibilityCoordinationView({
                     <ToggleSwitch
                       aria-label="Toggle responsibility active state"
                       checked={responsibility.active}
-                      disabled={!canEdit || updateResponsibilityMutation.isPending}
+                      disabled={!canEditDetails || updateResponsibilityMutation.isPending}
                       onCheckedChange={(checked: boolean) =>
                         updateResponsibilityMutation.mutate({
                           status: checked ? "active" : "let_go",
@@ -656,7 +670,21 @@ export function ResponsibilityCoordinationView({
                       <Gauge className="h-4 w-4 text-muted-foreground" aria-hidden="true" />
                       <h2 className="text-sm font-semibold text-foreground">Evaluation</h2>
                     </div>
-                    <ResponsibilityHealthBadge health={responsibility.evaluation.health} />
+                    <div className="flex items-center gap-2">
+                      {canEditDetails ? (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="xs"
+                          className="text-muted-foreground"
+                          onClick={() => setEditBarOpen(true)}
+                        >
+                          <Pencil className="h-3 w-3" />
+                          Edit bar
+                        </Button>
+                      ) : null}
+                      <ResponsibilityHealthBadge health={responsibility.evaluation.health} />
+                    </div>
                   </div>
                   {responsibility.evaluation.metricSummary ? (
                     <MetricGlance
@@ -679,6 +707,20 @@ export function ResponsibilityCoordinationView({
                       </div>
                     </div>
                   )}
+                  {canEditDetails &&
+                  responsibility.evaluation.metricSummary &&
+                  responsibility.evaluation.source !== "metric" ? (
+                    <div className="border-t border-border/60 pt-2.5">
+                      <RecordReading
+                        responsibility={{
+                          id: responsibility.id,
+                          metricKind: responsibility.evaluation.metricSummary.kind,
+                          metricUnit: responsibility.evaluation.metricSummary.unit,
+                          metricCurrent: responsibility.evaluation.metricSummary.current,
+                        }}
+                      />
+                    </div>
+                  ) : null}
                 </section>
               ) : null}
 
@@ -887,6 +929,17 @@ export function ResponsibilityCoordinationView({
                 </DialogFooter>
               </DialogContent>
             </Dialog>
+
+            {/* Edit bar dialog */}
+            {canEditDetails ? (
+              <CoordinationBarEditorDialog
+                responsibilityId={responsibility.id}
+                companyId={companyId}
+                title={responsibility.title}
+                open={editBarOpen}
+                onOpenChange={setEditBarOpen}
+              />
+            ) : null}
 
             {/* Delete confirmation dialog */}
             <AlertDialog

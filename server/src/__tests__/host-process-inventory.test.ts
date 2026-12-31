@@ -84,7 +84,6 @@ const ELSEWHERE = [
   "packages/adapter-utils/src/github-launcher.ts",
   "packages/adapter-utils/src/local-process-sandbox.ts",
   "server/src/routes/adapters.ts",
-  "server/src/routes/board-chat.ts",
   "server/src/services/plugin-loader.ts",
   "server/src/services/plugin-worker-manager.ts",
   "server/src/services/tool-gateway.ts",

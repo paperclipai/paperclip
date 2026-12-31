@@ -678,6 +678,7 @@ export async function listRecordHistory(
             databaseId: records.databaseId,
             databaseAccessMode: recordDatabases.accessMode,
             databaseCreatedByUserId: recordDatabases.createdByUserId,
+            databaseOwnerTeamId: recordDatabases.ownerTeamId,
           })
           .from(records)
           .innerJoin(recordDatabases, eq(recordDatabases.id, records.databaseId))
@@ -717,12 +718,17 @@ export async function listRecordHistory(
     if (actor) {
       const targetDbMeta = new Map<
         string,
-        { accessMode: RecordDatabaseRow["accessMode"]; createdByUserId: string | null }
+        {
+          accessMode: RecordDatabaseRow["accessMode"];
+          createdByUserId: string | null;
+          ownerTeamId: string | null;
+        }
       >();
       for (const tr of targetRecordRows) {
         targetDbMeta.set(tr.databaseId, {
           accessMode: tr.databaseAccessMode,
           createdByUserId: tr.databaseCreatedByUserId ?? null,
+          ownerTeamId: tr.databaseOwnerTeamId ?? null,
         });
       }
       const permRows = await db

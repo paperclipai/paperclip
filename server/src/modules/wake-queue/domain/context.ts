@@ -69,18 +69,33 @@ export function hasInteractionContinuationWakeContext(contextSnapshot: Record<st
   return INTERACTION_CONTINUATION_CONTEXT_KEYS.some((key) => readNonEmptyString(contextSnapshot[key]));
 }
 
+function readIssueScope(context: unknown, explicitIssueId?: string | null): string | null {
+  const explicit = readNonEmptyString(explicitIssueId);
+  if (explicit) return explicit;
+  const parsed = parseObject(context);
+  return readNonEmptyString(parsed.issueId) ?? readNonEmptyString(parsed.taskId);
+}
+
 /**
  * Whether a wake must stay out of the active issue run. Each resolved card has
  * its own immutable decision and continuation, so it never merges with
  * comments or another card, in either arrival order. A reviewed chat run
  * attests exactly one conversation, so a reply from another conversation on
- * the same issue queues as its own wake.
+ * the same issue queues as its own wake. A wake for one issue must also never
+ * join an active run scoped to a different issue (for example when a running
+ * task checked out a secondary issue and holds its executionRunId).
  */
 export function wakeMustNotJoinActiveRun(
   activeRunContext: unknown,
   wakeContext: Record<string, unknown>,
   interactionReceipt: boolean,
+  scope?: { activeRunIssueId?: string | null; wakeIssueId?: string | null },
 ): boolean {
+  const activeIssueId = readIssueScope(activeRunContext, scope?.activeRunIssueId);
+  const wakeIssueId = readIssueScope(wakeContext, scope?.wakeIssueId);
+  if (activeIssueId && wakeIssueId && activeIssueId !== wakeIssueId) {
+    return true;
+  }
   // A context compaction run does no task work, so ordinary wakes and
   // compactions never merge, in either arrival order.
   return hasRetainedExternalChatRetry(activeRunContext) || interactionReceipt || Boolean(parseObject(activeRunContext).interactionId) ||

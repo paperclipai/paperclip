@@ -17,7 +17,9 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, authUsers, companies, companyMemberships, environmentLeases, companySkills, companySkillTestRuns, createDb, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issues, projects, plugins, environments } from "@paperclipai/db";
+import { agents, authUsers, companies, companyMemberships, connectionGrants, createDb, environmentLeases, companySkills, companySkillTestRuns, environments, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issues, plugins, projects, toolApplications, toolCatalogEntries, toolConnections } from "@paperclipai/db";
+import { createToolGatewayService } from "../services/tool-gateway.js";
+import { toolAccessService } from "../services/tool-access.js";
 import { environmentSkillConfig } from "../services/environment-skills.js";
 import { companySkillService } from "../services/company-skills.js";
 import { holdLegacySkillLock } from "./helpers/legacy-skill-lock.js";
@@ -46,9 +48,12 @@ import { executionWorkspaceService } from "../services/execution-workspaces.js";
 import { buildExecutionWorkspaceAdapterConfig } from "../services/execution-workspace-policy.js";
 import { buildNativeExecutionInput } from "../services/native-runtime/native-execution-input.js";
 import { environmentRunnerLaunchRequirementsSchema } from "@paperclipai/plugin-sdk";
-import { parseNativeRuntimeContext, runnerProviderLaunchRequirements } from "../vendor/paperclip-runner/index.js";
+import { canonicalNativeRuntimeContextDigest, parseNativeRuntimeContext, runnerProviderLaunchRequirements } from "../vendor/paperclip-runner/index.js";
 import { buildNativeRuntimeContext } from "../services/native-runtime/runtime-context.js";
 import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
+import { runAgentPrewarmWork } from "../services/heartbeat/agent-prewarm.js";
+import { prefetchHeartbeatWarmExecutionConfiguration } from "../services/heartbeat/warm-prepare-speculation.js";
+import { WarmTurnPrepareCache } from "../services/heartbeat/warm-turn-prepare-cache.js";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -402,7 +407,7 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     const resolvedInstanceSettings = await instanceSettingsService(db).get();
     const appendRunEvent = vi.fn();
     const environment = selectedEnvironmentForConfig ?? await environmentService(db).ensureLocalEnvironment();
-    return { run, agent, appendRunEvent, prepare: () => prepareHeartbeatExecutionConfiguration(db, {
+    const input: HeartbeatExecutionConfigurationInput = {
       run, agent,
       task: { issueId: f.issueId, context: { ...snapshot, issueId: f.issueId }, responsibleUserId: aiBinding ? f.userId : null, pinnedSkillTest, adoptingLiveRunner,
         acceptedPlanContinuationWake: false, acceptedPlanWakeRoutingDecision: null,
@@ -416,7 +421,10 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
           : null },
       services: { secretsSvc: secretService(db), companySkills: companySkillService(db), appendRunEvent, finalizeAiConnectionBusyDeferral: vi.fn() },
       onFailureSecretsResolved: () => {}, onManagedAiRuntimeAcquired: () => {}, onIdentityRedactorPrepared: () => {},
-    }) };
+    };
+    return { run, agent, appendRunEvent, input, prepare: (admittedInput?: HeartbeatExecutionConfigurationInput["environment"]["persistedNativeExecutionInput"]) =>
+      prepareHeartbeatExecutionConfiguration(db, { ...input, environment: { ...input.environment,
+        persistedNativeExecutionInput: admittedInput ?? input.environment.persistedNativeExecutionInput } }) };
   }
 
   it("stops the run when instructions are saved on the host outside managed storage", async () => {
@@ -819,6 +827,105 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
       skillGate.resolve();
     }
     expect(await opening).toMatchObject({ prepared: true, runtimeConfig: { homeMode: "isolated", model: "gpt-6.1-sol" } });
+  });
+
+  it("omits standing connection instructions only for fresh Muse runs", async () => {
+    const text = "Use this authorized connection for project work.";
+    const standing = { text, digest: createHash("sha256").update(text).digest("hex") };
+    const instructions = vi.spyOn(assignedMcp, "resolveAssignedConnectionInstructionsForRun").mockResolvedValue(standing);
+    const f = await seed();
+    const ordinary = await configuration(f, { provider: "codex", homeMode: "isolated" });
+    expect(await ordinary.prepare()).toMatchObject({ prepared: true, runtimeConfig: { paperclipConnectionInstructions: standing } });
+    expect(instructions).toHaveBeenCalledExactlyOnceWith(db, { companyId: f.companyId, agentId: f.agentId, runId: ordinary.run.id });
+    instructions.mockClear();
+
+    const bindingId = randomUUID();
+    const entry = "Follow the project's component naming conventions.\n";
+    const instructionsRootPath = path.join(home, f.companyId);
+    const instructionsFilePath = path.join(instructionsRootPath, "AGENTS.md");
+    await mkdir(instructionsRootPath, { recursive: true });
+    await writeFile(instructionsFilePath, entry);
+    const museConfig = { provider: "muse", museBindingId: bindingId, allowUnmeteredProvider: true,
+      instructionsBundleMode: "managed", instructionsRootPath, instructionsFilePath, instructionsEntryFile: "AGENTS.md" };
+    const settings = instanceSettingsService(db);
+    const previousSettings = await settings.get();
+    const disabled = await configuration(f, museConfig);
+    expect(await disabled.prepare()).toMatchObject({ prepared: true, runtimeConfig: { paperclipConnectionInstructions: standing } });
+    expect(instructions).toHaveBeenCalledExactlyOnceWith(db, { companyId: f.companyId, agentId: f.agentId, runId: disabled.run.id });
+    instructions.mockClear();
+
+    await settings.updateExperimental({ enableMuse: true });
+    const muse = await configuration(f, museConfig, {
+      connectionInstructions: { text: "Untrusted wake instructions" },
+    }).finally(() => settings.updateExperimental({ enableMuse: previousSettings.experimental.enableMuse }));
+    expect(muse.run.runtimeModeResolvedAt).toBeNull();
+    const fresh = await muse.prepare();
+    expect(fresh).toMatchObject({ prepared: true, runtimeConfig: { paperclipConnectionInstructions: null } });
+    expect(instructions).not.toHaveBeenCalled();
+    if (!fresh.prepared) throw new Error("Muse configuration did not finish");
+    const freshContext = await buildNativeRuntimeContext({ db, agent: muse.agent, runId: muse.run.id, appTools: "disabled",
+      runtimeConfig: fresh.runtimeConfig, runtimeSkillEntries: fresh.runtimeSkillEntries });
+    expect(await readFile(path.join(freshContext.instructions.bundle.rootPath, freshContext.instructions.entryPath), "utf8")).toBe(entry);
+
+    const existing = { text: "Originally admitted instructions", digest: createHash("sha256").update("Originally admitted instructions").digest("hex") };
+    const savedContext = { ...nativeRuntimeContextFixture(), connectionInstructions: existing };
+    savedContext.aggregateDigest = canonicalNativeRuntimeContextDigest(savedContext);
+    const admitted = buildNativeExecutionInput({
+      companyId: f.companyId, agentId: f.agentId, runId: muse.run.id, normalizedSessionId: muse.run.id, provider: "muse",
+      museBinding: { companyId: f.companyId, agentId: f.agentId, bindingId, bindingGeneration: 1,
+        acceptByUnixMs: Date.now() + 60_000, expiresAtUnixMs: Date.now() + 600_000 },
+      issue: { id: f.issueId, identifier: null, title: "Admitted task", description: null, workMode: "standard" },
+      taskPrompt: "Continue the admitted task",
+      workspace: { id: muse.run.id, cwd: home, repoUrl: null, repoRef: null, branchName: null },
+      completionContract: { id: muse.run.id, sha256: `sha256:${"a".repeat(64)}`, schemaVersion: "paperclip.run-result.v1",
+        contract: { revision: "1", objective: "Continue the admitted task", criteria: [{ id: "done", requirement: "Finish the existing task" }] } },
+      runtimeContext: savedContext,
+    });
+    muse.run.runtimeMode = "native";
+    muse.run.runtimeModeResolvedAt = new Date();
+    muse.run.driverKind = "muse_external";
+    muse.run.runnerProfileJson = { nativeExecutionInput: admitted };
+    await db.update(heartbeatRuns).set({ runtimeMode: muse.run.runtimeMode, runtimeModeResolvedAt: muse.run.runtimeModeResolvedAt,
+      driverKind: muse.run.driverKind, runnerProfileJson: muse.run.runnerProfileJson }).where(eq(heartbeatRuns.id, muse.run.id));
+    expect(await muse.prepare(admitted)).toMatchObject({ prepared: true, runtimeConfig: { paperclipConnectionInstructions: standing } });
+    expect(instructions).toHaveBeenCalledExactlyOnceWith(db, { companyId: f.companyId, agentId: f.agentId, runId: muse.run.id });
+    const [retained] = await db.select({ profile: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, muse.run.id));
+    expect(retained?.profile?.nativeExecutionInput).toEqual(admitted);
+    expect(admitted.runtimeContext.connectionInstructions).toEqual(existing);
+  });
+
+  it("reuses synthetic Muse configuration for a fresh run through warm prefetch", async () => {
+    const f = await seed();
+    const warmPrepareCache = new WarmTurnPrepareCache();
+    const instructions = vi.spyOn(assignedMcp, "resolveAssignedConnectionInstructionsForRun");
+    const settings = instanceSettingsService(db);
+    const previous = await settings.get();
+    await settings.updateExperimental({ enableMuse: true });
+    try {
+      const { input, agent } = await configuration(f, { provider: "muse", museBindingId: randomUUID(), allowUnmeteredProvider: true });
+      await db.update(agents).set({ defaultEnvironmentId: input.environment.selectedEnvironmentId }).where(eq(agents.id, agent.id));
+      await db.update(issues).set({ projectId: null, assigneeAdapterOverrides: null }).where(eq(issues.id, f.issueId));
+      await runAgentPrewarmWork(db, { warmPrepareCache }, { companyId: f.companyId, userId: f.userId, agentId: agent.id,
+        source: "composer", projectId: null, issueId: null, mentionedSkillKeys: [], signal: new AbortController().signal });
+      expect(warmPrepareCache.hasAgent(f.companyId, agent.id)).toBe(true);
+
+      input.task.responsibleUserId = f.userId;
+      input.services.warmPrepareCache = warmPrepareCache;
+      const prefetchedWarm = prefetchHeartbeatWarmExecutionConfiguration(db, {
+        ...input.task, ...input.config, run: input.run, agent, policy: input.policy, environment: input.environment,
+        warmPrepareCache, bindHomeMode: bindHeartbeatRunnerHomeMode,
+      });
+      if (!prefetchedWarm) throw new Error("Expected synthetic Muse configuration to be eligible for warm prefetch");
+      const consume = vi.spyOn(prefetchedWarm, "consume");
+      expect(await prepareHeartbeatExecutionConfiguration(db, { ...input, prefetchedWarm })).toMatchObject({ prepared: true,
+        runtimeConfig: { paperclipConnectionInstructions: null }, nativeRunnerPreparationSpans: expect.arrayContaining([
+          expect.objectContaining({ name: "warm_prepare_cache", attributes: { outcome: "hit", reason: "hit_agent_snapshot" } }),
+        ]) });
+      expect(consume).toHaveBeenCalledOnce();
+      expect(instructions).not.toHaveBeenCalled();
+    } finally {
+      await settings.updateExperimental({ enableMuse: previous.experimental.enableMuse });
+    }
   });
 
   it("settles concurrent configuration reads before exposing the first preparation failure", async () => {
@@ -1313,6 +1420,125 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     if (!repaired.prepared) throw new Error("Skill repair did not finish");
     expect(repaired.runtimeSkillEntries).toContainEqual(expect.objectContaining({ key: skill.key,
       versionId: skill.currentVersionId, sourceStatus: "available" }));
+  });
+
+  it("reconciles stale contextSnapshot.projectId when an issue moves projects or becomes project-less before setup", async () => {
+    vi.stubEnv("PAPERCLIP_API_URL", "http://127.0.0.1:3100");
+    const f = await seed();
+    const [projectB] = await db.insert(projects).values({ companyId: f.companyId, name: "Moved project" }).returning();
+    const [initialIssue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    const originalProjectId = initialIssue!.projectId!;
+
+    const [application] = await db.insert(toolApplications).values({
+      companyId: f.companyId,
+      applicationKey: `moved-project-app-${randomUUID().slice(0, 8)}`,
+      name: "Moved project app",
+      type: "mcp_http",
+      status: "active",
+    }).returning();
+    const [connection] = await db.insert(toolConnections).values({
+      companyId: f.companyId,
+      applicationId: application!.id,
+      name: "Moved project connection",
+      uid: `test/${randomUUID()}`,
+      transport: "mcp_remote",
+      status: "active",
+      enabled: true,
+      healthStatus: "ok",
+      credentialPolicy: "shared",
+      config: { url: "https://8.8.8.8/mcp" },
+      agentInstructions: { enabled: true, text: "Check moved-project connection guidance." },
+    }).returning();
+    await db.insert(connectionGrants).values({
+      companyId: f.companyId,
+      connectionId: connection!.id,
+      kind: "organization",
+      credentialSecretRefs: [],
+      status: "active",
+      isDefault: true,
+    });
+    const [catalogEntry] = await db.insert(toolCatalogEntries).values({
+      companyId: f.companyId,
+      applicationId: application!.id,
+      connectionId: connection!.id,
+      entryKind: "tool",
+      name: `read-status-${randomUUID()}`,
+      toolName: "read_status",
+      title: "Read status",
+      description: "Read status",
+      inputSchema: { type: "object", properties: {} },
+      riskLevel: "read",
+      isReadOnly: true,
+      status: "active",
+      versionHash: randomUUID(),
+      schemaHash: randomUUID(),
+    }).returning();
+    await toolAccessService(db).finishGalleryAppConnection(f.companyId, connection!.id, {
+      enabledCatalogEntryIds: [catalogEntry!.id],
+      askFirstCatalogEntryIds: [],
+      access: { agentIds: [f.agentId] },
+    });
+    assignedMcp.registerAssignedMcpGateway(db, createToolGatewayService(db));
+
+    // Issue moved from originalProjectId (captured at enqueue) to projectB before setup.
+    await db.update(issues).set({ projectId: projectB!.id }).where(eq(issues.id, f.issueId));
+    const movedRun = await heartbeat.wakeup(f.agentId, {
+      source: "on_demand",
+      triggerDetail: "manual",
+      reason: "manual",
+      payload: { issueId: f.issueId },
+      contextSnapshot: { issueId: f.issueId, projectId: originalProjectId },
+    });
+    expect(movedRun).not.toBeNull();
+    await heartbeat.drainActiveRunExecutions();
+    const [finishedMoved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, movedRun!.id));
+    expect(finishedMoved?.status, finishedMoved?.error ?? undefined).toBe("succeeded");
+    expect(finishedMoved?.contextSnapshot?.projectId).toBe(projectB!.id);
+    expect(captured.get(movedRun!.id)?.config?.paperclipConnectionInstructions).toMatchObject({
+      text: expect.stringContaining("Check moved-project connection guidance."),
+    });
+
+    // Issue cleared to project-less after a run was queued with projectB.
+    await db.update(issues).set({ projectId: null, status: "todo" }).where(eq(issues.id, f.issueId));
+    const clearedRun = await heartbeat.wakeup(f.agentId, {
+      source: "on_demand",
+      triggerDetail: "manual",
+      reason: "manual",
+      payload: { issueId: f.issueId },
+      contextSnapshot: { issueId: f.issueId, projectId: projectB!.id },
+    });
+    expect(clearedRun).not.toBeNull();
+    await heartbeat.drainActiveRunExecutions();
+    const [finishedCleared] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, clearedRun!.id));
+    expect(finishedCleared?.status, finishedCleared?.error ?? undefined).toBe("succeeded");
+    expect(finishedCleared?.contextSnapshot?.projectId).toBeUndefined();
+    expect(captured.get(clearedRun!.id)?.config?.paperclipConnectionInstructions).toMatchObject({
+      text: expect.stringContaining("Check moved-project connection guidance."),
+    });
+
+    // Recovery of an already-admitted run must preserve the admitted project pin
+    // in Postgres and fail closed if the issue changed projects after admission.
+    await db.update(issues).set({ projectId: projectB!.id }).where(eq(issues.id, f.issueId));
+    const recovery = await configuration(
+      f,
+      { provider: "codex", homeMode: "isolated" },
+      { issueId: f.issueId, projectId: projectB!.id },
+      "paperclip_runner",
+      false,
+      "shared_workspace",
+      null,
+      undefined,
+      true,
+    );
+    await db
+      .update(heartbeatRuns)
+      .set({ contextSnapshot: { issueId: f.issueId, projectId: originalProjectId } })
+      .where(eq(heartbeatRuns.id, recovery.run.id));
+    await expect(recovery.prepare()).rejects.toMatchObject({
+      message: "Project context does not match issue context",
+    });
+    const [unchangedRecoveryRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, recovery.run.id));
+    expect(unchangedRecoveryRun?.contextSnapshot?.projectId).toBe(originalProjectId);
   });
 });
 

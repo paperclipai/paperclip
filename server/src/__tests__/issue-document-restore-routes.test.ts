@@ -375,6 +375,16 @@ describe("issue document revision routes", () => {
     }));
   });
 
+  it("restores a revision when the request has no body, because the operation has no fields to send", async () => {
+    const res = await request(await createApp())
+      .post(`/api/issues/${issueId}/documents/plan/revisions/revision-1/restore`);
+
+    expect(res.status).toBe(200);
+    expect(mockDocumentsService.restoreIssueDocumentRevision).toHaveBeenCalledWith(
+      expect.objectContaining({ issueId, key: "plan", revisionId: "revision-1" }),
+    );
+  });
+
   it("blocks status-only recovery runs from restoring issue documents", async () => {
     mockIssueService.getById.mockResolvedValueOnce({
       id: issueId,

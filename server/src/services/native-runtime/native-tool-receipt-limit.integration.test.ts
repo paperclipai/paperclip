@@ -164,8 +164,8 @@ describe("native turn stopped at its tool receipt limit", () => {
     const [retry] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.retryOfRunId, runId)));
     expect(retry).toMatchObject({ status: "scheduled_retry", scheduledRetryReason: NATIVE_TOOL_RECEIPT_LIMIT_CODE });
 
-    const emitTerminalAgentTaskRun: HeartbeatLifecycleDependencies["emitTerminalAgentTaskRun"] = (run, previousStatus, failureReport) => {
-      if (previousStatus !== run.status) void reportRunFailure(db, run, failureReport);
+    const emitTerminalAgentTaskRun: HeartbeatLifecycleDependencies["emitTerminalAgentTaskRun"] = (run, before, failureReport) => {
+      if (before?.status !== run.status) void reportRunFailure(db, run, failureReport);
     };
     const lifecycle = createHeartbeatLifecycle(db, {
       getCurrentUserRedactionOptions: async () => ({ enabled: false }),

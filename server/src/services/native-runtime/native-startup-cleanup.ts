@@ -5,6 +5,7 @@ import { conflict } from "../../errors.js";
 import { persistActivity, publishActivity } from "../activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { hasRemoteTerminationReceipt } from "../remote-execution-termination.js";
+import { clearWarmPreparedLeaseIdentitySynced } from "../plugin-task-ownership.js";
 import { isNativeRunnerOwnershipHeld } from "./native-runner-ownership.js";
 
 export const NATIVE_STARTUP_CLEANUP_PENDING = "native_startup_cleanup_pending";
@@ -134,6 +135,7 @@ export async function requestNativeStartupCleanup(db: Db, input: {
     await tx.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({
       runnerTaskRetiring: true, runnerTaskStartupCleanup: { contextId: marker.contextId, requiresPreparationStop: marker.requiresPreparationStop },
     })}::jsonb`, updatedAt: new Date() }).where(eq(environmentLeases.id, lease.id));
+    clearWarmPreparedLeaseIdentitySynced(db, { companyId: input.companyId, leaseId: lease.id });
     return true;
   });
   if (publication && options.publish !== false) publishActivity(publication);

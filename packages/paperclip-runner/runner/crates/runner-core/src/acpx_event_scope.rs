@@ -38,6 +38,20 @@ impl AcpxEventScope {
         self.active_turn_id.as_deref()
     }
 
+    /// Rebinds this event scope to a new controller run while preserving its
+    /// settled turn identity tombstones for the live in-process provider epoch.
+    pub fn rebind_run(&mut self, next_run_id: impl Into<String>) -> Result<(), LocalRunnerError> {
+        if self.active_turn_id.is_some() {
+            return Err(LocalRunnerError::invalid(
+                "ACPX event scope cannot rebind run while a turn is active",
+            ));
+        }
+        let next_run_id = next_run_id.into();
+        validate_scope_id(&next_run_id, "run", SHORT_STABLE_ID_CHARS)?;
+        self.run_id = next_run_id;
+        Ok(())
+    }
+
     pub fn bind_turn(&mut self, turn_id: impl Into<String>) -> Result<(), LocalRunnerError> {
         let turn_id = turn_id.into();
         validate_scope_id(&turn_id, "turn", DURABLE_STABLE_ID_CHARS)?;

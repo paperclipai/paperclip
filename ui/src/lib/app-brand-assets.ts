@@ -18,6 +18,7 @@ export type LocalAppBrandAssets = {
 
 let manifestPromise: Promise<AppBrandManifest> | null = null;
 let cachedManifest: AppBrandManifest | null = null;
+const manifestIndexCache = new WeakMap<AppBrandManifest, Map<string, LocalAppBrandAssets>>();
 
 function normalizedProviderKey(value: string): string {
   return value
@@ -26,6 +27,36 @@ function normalizedProviderKey(value: string): string {
     .replace(/&/g, "and")
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "");
+}
+
+function buildManifestIndex(manifest: AppBrandManifest): Map<string, LocalAppBrandAssets> {
+  const index = new Map<string, LocalAppBrandAssets>();
+  for (const provider of manifest.providers) {
+    if (!isLocalAssetPath(provider.localAsset)) continue;
+    const assets: LocalAppBrandAssets = {
+      light: provider.localAsset,
+      dark: isLocalAssetPath(provider.darkAsset) ? provider.darkAsset : provider.localAsset,
+    };
+    const registerKey = (raw: string) => {
+      const key = normalizedProviderKey(raw);
+      if (key && !index.has(key)) index.set(key, assets);
+    };
+    if (provider.slug && !index.has(provider.slug)) index.set(provider.slug, assets);
+    registerKey(provider.provider);
+    if (provider.aliases) {
+      for (const alias of provider.aliases) registerKey(alias);
+    }
+  }
+  return index;
+}
+
+function getManifestIndex(manifest: AppBrandManifest): Map<string, LocalAppBrandAssets> {
+  let index = manifestIndexCache.get(manifest);
+  if (!index) {
+    index = buildManifestIndex(manifest);
+    manifestIndexCache.set(manifest, index);
+  }
+  return index;
 }
 
 function isManifest(value: unknown): value is AppBrandManifest {
@@ -68,15 +99,7 @@ export function resolveLocalAppBrandAssets(
 ): LocalAppBrandAssets | null {
   const key = normalizedProviderKey(providerName);
   if (!key) return null;
-  const provider = manifest.providers.find((candidate) =>
-    candidate.slug === key || normalizedProviderKey(candidate.provider) === key
-      || candidate.aliases?.some((alias) => normalizedProviderKey(alias) === key),
-  );
-  if (!provider || !isLocalAssetPath(provider.localAsset)) return null;
-  return {
-    light: provider.localAsset,
-    dark: isLocalAssetPath(provider.darkAsset) ? provider.darkAsset : provider.localAsset,
-  };
+  return getManifestIndex(manifest).get(key) ?? null;
 }
 
 export function getCachedAppBrandManifest(): AppBrandManifest | null {

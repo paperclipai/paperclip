@@ -3062,7 +3062,7 @@
       "planning",
       "skill_test"
     ],
-    "description": "List the company's routines (recurring work an agent runs on a schedule, webhook or request) with their agent, project, responsible person, schedules and last run. Filter by words, status, agent, project, person, a responsibility, or unfiled for routines under no responsibility; every filter applies before the limit.",
+    "description": "List the company's routines (recurring work an agent runs on a schedule, webhook or request) with their agent, project, responsible person, schedules, last run and any task still running from an earlier start (activeTask). Filter by words, status, agent, project, person, a responsibility, or unfiled for routines under no responsibility; every filter applies before the limit.",
     "effect": "read",
     "inputSchema": {
       "additionalProperties": false,
@@ -3132,7 +3132,7 @@
     "allowedModes": [
       "standard"
     ],
-    "description": "Update a routine's title, instructions, agent, project, status, schedule, event triggers, or responsibility. You may change your own routines, and those the person who directed your run is responsible for.",
+    "description": "Update a routine's title, instructions, agent, project, status, schedule, event triggers, or responsibility. You may change your own routines, and those the person who directed your run is responsible for. Pausing stops new runs only: a task that the routine already started keeps running. The result returns it as activeTask; when it is not null, tell the person and link it.",
     "effect": "write",
     "inputSchema": {
       "additionalProperties": false,
@@ -4553,6 +4553,27 @@
           "maxItems": 64,
           "type": "array"
         },
+        "model": {
+          "description": "Optional explicit model ID override for this task (for example 'claude-fable-4-7', 'gpt-6-astra', or 'gemini-4-carbon-high').",
+          "maxLength": 256,
+          "minLength": 1,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "modelTier": {
+          "description": "Optional semantic model tier for this task. Use 'frontier' to run the assignee on its highest-capability available model and reasoning effort without hardcoding a model ID.",
+          "enum": [
+            "default",
+            "frontier",
+            null
+          ],
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "priority": {
           "enum": [
             "critical",
@@ -4564,6 +4585,22 @@
         "projectId": {
           "description": "Project ID from list_projects. Set the requested project in this creation call so the task does not inherit a different project.",
           "maxLength": 20000,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reasoningEffort": {
+          "description": "Optional reasoning/thinking effort override for this task.",
+          "enum": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "ultra",
+            null
+          ],
           "type": [
             "string",
             "null"
@@ -5103,6 +5140,134 @@
     "requiredClaims": [],
     "schema": "paperclip.semantic-action.v1",
     "title": "Set task monitor",
+    "version": 1
+  },
+  {
+    "allowedModes": [
+      "standard"
+    ],
+    "description": "Schedule a non-blocking one-shot timer on the current chat or task.",
+    "effect": "write",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "fireAt": {
+          "description": "Future ISO-8601 UTC timestamp.",
+          "type": "string"
+        },
+        "idempotencyKey": {
+          "maxLength": 240,
+          "minLength": 1,
+          "type": "string"
+        },
+        "label": {
+          "maxLength": 200,
+          "minLength": 1,
+          "type": "string"
+        },
+        "prompt": {
+          "maxLength": 2000,
+          "minLength": 1,
+          "type": "string"
+        },
+        "taskId": {
+          "type": "string"
+        },
+        "timezone": {
+          "maxLength": 100,
+          "minLength": 1,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "idempotencyKey",
+        "fireAt",
+        "label",
+        "prompt"
+      ],
+      "type": "object"
+    },
+    "operationId": "schedule_timer",
+    "outputSchema": {
+      "additionalProperties": true,
+      "type": "object"
+    },
+    "placement": "optional",
+    "requiredClaims": [],
+    "schema": "paperclip.semantic-action.v1",
+    "title": "Schedule task timer",
+    "version": 1
+  },
+  {
+    "allowedModes": [
+      "standard"
+    ],
+    "description": "List scheduled (and optionally historical) timers on the current chat or task.",
+    "effect": "read",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "includeCompleted": {
+          "type": "boolean"
+        },
+        "taskId": {
+          "type": "string"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "operationId": "list_task_timers",
+    "outputSchema": {
+      "additionalProperties": true,
+      "type": "object"
+    },
+    "placement": "optional",
+    "requiredClaims": [],
+    "schema": "paperclip.semantic-action.v1",
+    "title": "List task timers",
+    "version": 1
+  },
+  {
+    "allowedModes": [
+      "standard"
+    ],
+    "description": "Cancel a scheduled timer on the current chat or task.",
+    "effect": "write",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "idempotencyKey": {
+          "maxLength": 240,
+          "minLength": 1,
+          "type": "string"
+        },
+        "taskId": {
+          "type": "string"
+        },
+        "timerId": {
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "idempotencyKey",
+        "timerId"
+      ],
+      "type": "object"
+    },
+    "operationId": "cancel_task_timer",
+    "outputSchema": {
+      "additionalProperties": true,
+      "type": "object"
+    },
+    "placement": "optional",
+    "requiredClaims": [],
+    "schema": "paperclip.semantic-action.v1",
+    "title": "Cancel task timer",
     "version": 1
   },
   {

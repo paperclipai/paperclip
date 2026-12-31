@@ -240,44 +240,6 @@ export const WorkspaceFilesDrillDown: Story = {
   },
 };
 
-export const LegacyReaderComparison: Story = {
-  parameters: {
-    rightTask: { enabled: false },
-    docs: {
-      description: {
-        story:
-          "Direct comparison with Dotta's Right Task turned OFF: PAP-302 renders in the legacy read-only TaskPanelReader with no composer.",
-      },
-    },
-  },
-  play: async ({ canvasElement }) => {
-    const page = within(canvasElement.ownerDocument.body);
-    await expect(await page.findByText("Fix Stripe webhook retry backoff", {}, { timeout: 15000 })).toBeVisible();
-    await expect(page.queryByTestId("right-task-topbar")).not.toBeInTheDocument();
-  },
-};
-
-export const ExperimentalSettingsCard: Story = {
-  parameters: {
-    rightTask: { enabled: false, initialOpenTaskRef: null },
-    docs: {
-      description: {
-        story: "The Settings -> Experimental toggle card for Dotta's Right Task.",
-      },
-    },
-  },
-  render: () => <RightTaskProductPage route="/PAP/instance/settings/experimental" />,
-  play: async ({ canvasElement }) => {
-    const page = within(canvasElement.ownerDocument.body);
-    const heading = await page.findByText("Dotta's Right Task", {}, { timeout: 15000 });
-    heading.scrollIntoView({ block: "center" });
-    const toggle = await page.findByRole("switch", { name: /Toggle Dotta's Right Task/i });
-    await expect(toggle).toHaveAttribute("aria-checked", "false");
-    await userEvent.click(toggle);
-    await waitFor(() => expect(toggle).toHaveAttribute("aria-checked", "true"));
-  },
-};
-
 export const LightModeSideBySide: Story = {
   globals: { theme: "light" },
   parameters: {

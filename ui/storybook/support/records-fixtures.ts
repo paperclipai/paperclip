@@ -50,7 +50,6 @@ import {
   RecordDatabases,
   RecordDetail,
   RecordPathRoute,
-  RecordsExperimentalGate,
 } from "@/pages/RecordDatabases";
 import { storybookAgents, storybookCompanies } from "../fixtures/paperclipData";
 import {
@@ -246,7 +245,6 @@ export interface RecordsFixtureSeedOptions {
   state?: FixtureState;
   emptyDatabases?: boolean;
   emptyRecordsForPaths?: string[];
-  enableRecords?: boolean;
   /** Override which view starts as `isDefault` on a given database path. */
   defaultViewByDatabase?: Record<string, "table" | "board" | "filtered">;
   /** Optional initial view settings override for the Blog Posts Board view. */
@@ -2321,26 +2319,13 @@ function buildInitialStore(options: RecordsFixtureSeedOptions) {
 }
 
 /**
- * Shared route host rendering the real production Record Databases pages inside
- * Paperclip's `RecordsExperimentalGate` across both company-prefixed (`/PAP/records/*`)
- * and unprefixed (`/records/*`) routes.
+ * Shared route host rendering the real production Record Databases pages
+ * across both company-prefixed (`/PAP/records/*`) and unprefixed (`/records/*`) routes.
  */
 export function RecordsStorybookHost() {
-  const gatedDatabases = createElement(
-    RecordsExperimentalGate,
-    null,
-    createElement(RecordDatabases),
-  );
-  const gatedDetail = createElement(
-    RecordsExperimentalGate,
-    null,
-    createElement(RecordDetail),
-  );
-  const gatedPathRoute = createElement(
-    RecordsExperimentalGate,
-    null,
-    createElement(RecordPathRoute),
-  );
+  const databasesEl = createElement(RecordDatabases);
+  const detailEl = createElement(RecordDetail);
+  const pathRouteEl = createElement(RecordPathRoute);
 
   return createElement(
     "div",
@@ -2351,13 +2336,13 @@ export function RecordsStorybookHost() {
       createElement(
         Route,
         { path: "/:companyPrefix" },
-        createElement(Route, { path: "records", element: gatedDatabases }),
-        createElement(Route, { path: "records/item/:recordId", element: gatedDetail }),
-        createElement(Route, { path: "records/*", element: gatedPathRoute }),
+        createElement(Route, { path: "records", element: databasesEl }),
+        createElement(Route, { path: "records/item/:recordId", element: detailEl }),
+        createElement(Route, { path: "records/*", element: pathRouteEl }),
       ),
-      createElement(Route, { path: "/records", element: gatedDatabases }),
-      createElement(Route, { path: "/records/item/:recordId", element: gatedDetail }),
-      createElement(Route, { path: "/records/*", element: gatedPathRoute }),
+      createElement(Route, { path: "/records", element: databasesEl }),
+      createElement(Route, { path: "/records/item/:recordId", element: detailEl }),
+      createElement(Route, { path: "/records/*", element: pathRouteEl }),
     ),
   );
 }
@@ -2984,7 +2969,6 @@ export function installRecordsStorybookFixtures(
   const experimentalPayload = () =>
     instanceExperimentalSettingsSchema.parse({
       enableIsolatedWorkspaces: true,
-      enableRecords: options.enableRecords !== false,
     });
 
   const routes: FixtureRoute[] = [

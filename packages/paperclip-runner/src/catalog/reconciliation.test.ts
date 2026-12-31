@@ -20,14 +20,15 @@ describe("canonical semantic-catalog reconciliation authority", () => {
   it("pins the reconciled op-set relationship between the two catalogs", () => {
     const summary = capabilityCatalogReconciliation();
     expect(summary.scenarioCount).toBe(38);
-    expect(summary.liveCount).toBe(81);
+    expect(summary.liveCount).toBe(84);
     expect(summary.sharedCount).toBe(29);
-    expect(summary.unionCount).toBe(90);
+    expect(summary.unionCount).toBe(93);
     // Any operation added to or removed from either catalog without a
     // reconciliation decision changes these exact sets and fails the gate.
     expect(summary.liveOnly).toEqual([
       "attach_record_file",
       "call_api",
+      "cancel_task_timer",
       "create_area",
       "create_coordinated_tasks",
       "create_project",
@@ -52,6 +53,7 @@ describe("canonical semantic-catalog reconciliation authority", () => {
       "list_project_repositories",
       "list_record_databases",
       "list_responsibilities",
+      "list_task_timers",
       "list_workspaces",
       "prepare_repository",
       "query_records",
@@ -59,6 +61,7 @@ describe("canonical semantic-catalog reconciliation authority", () => {
       "recommend_routine_template",
       "remove_from_responsibility",
       "restore_agent_instructions",
+      "schedule_timer",
       "schedule_wake",
       "search_api",
       "search_routine_templates",
@@ -93,7 +96,7 @@ describe("canonical semantic-catalog reconciliation authority", () => {
   });
 
   it("is the single source both catalogs derive their operation set from", () => {
-    expect(CAPABILITY_CANONICAL_OPERATIONS).toHaveLength(90);
+    expect(CAPABILITY_CANONICAL_OPERATIONS).toHaveLength(93);
     const canonicalIds = new Set(CAPABILITY_CANONICAL_OPERATIONS.map((operation) => operation.operationId));
     // Neither catalog may contain an operation absent from the canonical source.
     for (const tool of SCENARIO_CATALOG) expect(canonicalIds.has(tool.operationId)).toBe(true);
@@ -127,7 +130,7 @@ describe("canonical semantic-catalog reconciliation authority", () => {
   });
 
   it("names placement, claims, task modes, side-effect class, idempotency, redaction, mock mapping, real binding status, and PRP evidence for every operation", () => {
-    expect(CAPABILITY_CANONICAL_CATALOG).toHaveLength(90);
+    expect(CAPABILITY_CANONICAL_CATALOG).toHaveLength(93);
     for (const operation of CAPABILITY_CANONICAL_CATALOG) {
       expect(operation.placement).toMatch(/^(always|optional)_agent_tool$/);
       expect(Array.isArray(operation.requiredClaims)).toBe(true);
@@ -153,7 +156,7 @@ describe("canonical semantic-catalog reconciliation authority", () => {
   it("classifies real binding status so generic_api_request is never product coverage", () => {
     const summary = capabilityCatalogReconciliation();
     expect(summary.byRealBindingStatus).toEqual({
-      live_codex: 80,
+      live_codex: 83,
       scenario_mock: 9,
       test_only: 1,
     });

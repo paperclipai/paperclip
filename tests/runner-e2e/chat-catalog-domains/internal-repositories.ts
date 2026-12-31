@@ -1,3 +1,4 @@
+import { conversationComposer } from "../chat-task-navigation.js";
 import { expect } from "@playwright/test";
 import type { ChatCatalogCase, ChatCatalogContext } from "../chat-catalog-contract.js";
 import { pollUntil } from "../api.js";
@@ -180,14 +181,14 @@ function repositoryCase(scenarioId: string): ChatCatalogCase {
       await section.getByRole("button", { name: "Save changes", exact: true }).click();
       await pollUntil({ label: "Saved owner repository replacement", deadlineAt: Date.now() + 30_000,
         load: () => ctx.input.api.get<RepositoryProject>(`/api/projects/${p.id}`), accept: value => repositoriesOf(value).length === 1 && repositoriesOf(value)[0]?.repoUrl === `https://github.com/${requested[1]!.fullName}` });
-      await ctx.input.page.goto(source, { waitUntil: "domcontentloaded" }); await expect(ctx.input.page.getByTestId("task-chat-composer-input")).toBeVisible();
+      await ctx.input.page.goto(source, { waitUntil: "domcontentloaded" }); await expect(conversationComposer(ctx.input.page)).toBeVisible();
     } } : {}),
     async verifyResult(ctx, _state, value) {
       const o = value as RepositoryObservation; const source = ctx.input.page.url(); const section = await openProject(ctx, o);
       const desired = (o.state.requested as Array<{ fullName: string }>)[scenarioId === "projects.add-repository" ? 0 : 1]!;
       await expect(section.getByText(desired.fullName, { exact: true }).first()).toBeVisible();
       await ctx.input.evidence("chat-catalog-repository-project-opened.json", { projectId: o.repositoryProject!.id, repository: desired.fullName, url: ctx.input.page.url() });
-      await ctx.input.page.goto(source, { waitUntil: "domcontentloaded" }); await expect(ctx.input.page.getByTestId("task-chat-composer-input")).toBeVisible();
+      await ctx.input.page.goto(source, { waitUntil: "domcontentloaded" }); await expect(conversationComposer(ctx.input.page)).toBeVisible();
     },
     async cleanup(ctx, state) {
       if (state.connectionId) await ctx.input.api.delete(`/api/tool-connections/${state.connectionId}`, { allowNotFound: true });

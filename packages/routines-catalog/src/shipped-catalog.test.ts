@@ -39,7 +39,7 @@ const EXPECTED_TEMPLATES = [
     requiredConnections: ["github"],
     optionalConnections: ["slack"],
     recommendedSkills: ["paperclipai/bundled/software-development/github-pr-workflow"],
-    setupFieldKeys: ["github_author", "merge_mode"],
+    setupFieldKeys: [],
     hasSampleOutput: true,
   },
   {
@@ -52,7 +52,7 @@ const EXPECTED_TEMPLATES = [
     requiredConnections: ["github"],
     optionalConnections: [],
     recommendedSkills: ["paperclipai/bundled/quality/qa-acceptance"],
-    setupFieldKeys: ["staging_url"],
+    setupFieldKeys: [],
     hasSampleOutput: false,
   },
   {
@@ -65,7 +65,7 @@ const EXPECTED_TEMPLATES = [
     requiredConnections: ["sentry", "github"],
     optionalConnections: [],
     recommendedSkills: [],
-    setupFieldKeys: ["sentry_project"],
+    setupFieldKeys: [],
     hasSampleOutput: false,
   },
   {
@@ -182,29 +182,32 @@ describe("shipped routines catalog", () => {
     expect(readBundledRoutineTemplateContent("nonexistent")).toBeNull();
   });
 
-  it("renders all 7 templates with zero unresolved placeholders when setup values are supplied", () => {
-    const sampleSetupValues: Record<string, Record<string, string>> = {
-      "morning-open-loops": {},
-      "hourly-pr-followup": { github_author: "octocat" },
-      "daily-staging-qa-smoke": { staging_url: "https://staging.example.com" },
-      "sentry-triage-repair": { sentry_project: "paperclip-server" },
-      "daily-discord-briefing": {},
-      "support-queue-rollup": {},
-      "weekly-docs-drift-audit": {},
-    };
-
+  it("ships all 7 bundled templates with zero setupFields and zero template placeholders", () => {
     for (const template of listBundledRoutineTemplates()) {
+      expect(template.setupFields, `setupFields in ${template.slug}`).toEqual([]);
       const content = readBundledRoutineTemplateContent(template.key);
       expect(content).not.toBeNull();
-      const rendered = renderRoutineTemplateInstructions(
-        content!.instructions,
-        sampleSetupValues[template.slug] ?? {},
-        template.setupFields,
-      );
+      expect(content!.instructions, `placeholder in ${template.slug}`).not.toContain("{{");
+      expect(content!.instructions, `placeholder in ${template.slug}`).not.toContain("}}");
+      const rendered = renderRoutineTemplateInstructions(content!.instructions, {}, []);
       expect(rendered.unresolvedKeys, `unresolved placeholders in ${template.slug}`).toEqual([]);
-      expect(rendered.rendered).not.toContain("{{");
-      expect(rendered.rendered).not.toContain("}}");
+      expect(rendered.rendered).toBe(content!.instructions);
     }
+  });
+
+  it("keeps the scoped PR workflow invariants in hourly-pr-followup without template variables", () => {
+    const template = findBundledRoutineTemplate("hourly-pr-followup")!;
+    const content = readBundledRoutineTemplateContent(template.key)!;
+    expect(template.setupFields).toEqual([]);
+    expect(content.instructions).toContain("connected GitHub account");
+    expect(content.instructions).toContain("selected project's linked repositories");
+    expect(content.instructions).toContain("Skip other or unverified authors without action");
+    expect(content.instructions).toContain("Pending, failed or missing required checks or reviews block merge and queue entry");
+    expect(content.instructions).toContain("If the head changes, discard stale evidence");
+    expect(content.instructions).toContain("wait for authenticated approval");
+    expect(content.instructions).toContain("Merge or enqueue immediately once all gates pass");
+    expect(content.instructions).toContain("Requeue only after the cause clears");
+    expect(content.instructions).toContain("all its required PRs have merged and every requested outcome");
   });
 
   it("matches every manifest file inventory hash and size against disk", () => {

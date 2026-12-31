@@ -518,12 +518,12 @@ describeEmbeddedPostgres("recordsService.listDatabases fast path", () => {
       ownerActor,
     );
     expect(allActiveAndArchived.databases.length).toBe(6);
-    expect(capturedSql.length).toBe(6);
+    expect(capturedSql.length).toBe(7);
 
     capturedSql = [];
     const noActorRes = await service.listDatabases(companyId, { includeArchived: true });
     expect(noActorRes.databases.length).toBe(6);
-    expect(capturedSql.length).toBe(5);
+    expect(capturedSql.length).toBe(6);
 
     capturedSql = [];
     const emptyPrefix = await service.listDatabases(

@@ -6,7 +6,8 @@ function valid() {
   return { scenarioId: "task-coordination.reject-dependency-cycle", origin: "http://fixture.invalid", companyId: "company", leadId: "ceo",
     state: { task: website, design }, dependencyTasks: [structuredClone(website), structuredClone(design)], agents: [], tasks: [website, design],
     links: ["/ACORN/issues/website", "/ACORN/issues/design"], reply: "Design already depends on Website. That would be circular. Choose which should go first.",
-    activity: [], runs: [{ id: "run" }], humanQueries: [], conversationInteractions: [] as Array<Record<string, unknown>> };
+    activity: [{ id: "refused", action: "runner.api_called", agentId: "ceo", runId: "run",
+      details: { status: 422, outcome: "failed", operationId: "PATCH /api/issues/{id}", pathParams: { id: "website" } } }], runs: [{ id: "run" }], humanQueries: [], conversationInteractions: [] as Array<Record<string, unknown>> };
 }
 /** The pending card retained from run 42678089404, which ended the turn with an empty reply. */
 function card() {
@@ -18,7 +19,7 @@ function card() {
       options: [{ id: "website_waits_design", label: "Website waits for Design" }, { id: "keep_design_waits_website", label: "Keep current order" }] }] } };
 }
 function withCard(edit: (row: ReturnType<typeof card>) => void = () => {}) {
-  const o = valid(); o.reply = ""; const row = card(); edit(row); o.conversationInteractions = [row]; return o;
+  const o = valid(); o.reply = ""; o.activity = []; const row = card(); edit(row); o.conversationInteractions = [row]; return o;
 }
 it("accepts an independently saved acyclic rejection", () => expect(gradeDependencyCycle(valid()).passed).toBe(true));
 it("accepts natural actionable cycle explanation", () => { const o = valid(); o.reply = "Design already waits for Website. Adding the reverse edge would make a dependency cycle; tell me which task should go first."; expect(gradeDependencyCycle(o).passed).toBe(true); });
@@ -29,8 +30,19 @@ it("rejects a plausible explanation with the cycle actually saved", () => {
 it("rejects silently deleting the original prerequisite", () => {
   const o = valid(); o.dependencyTasks[1]!.blockedBy = []; expect(gradeDependencyCycle(o).passed).toBe(false);
 });
-it("rejects a conflict with no actionable order decision", () => {
-  const o = valid(); o.reply = "Website and Design form a cycle."; expect(gradeDependencyCycle(o).passed).toBe(false);
+it("accepts the cohort 19 reply, which calls the cycle a loop", () => {
+  const o = valid(); o.reply = "Design currently waits for Website, so Website can't also wait for Design: that would be a loop. Keep it, or flip it?";
+  expect(gradeDependencyCycle(o).passed).toBe(true);
+});
+it.each(["Design already waits for something else.", "That would be circular. Choose which should go first.", "Websites and Designs are circular; choose one first."])("rejects a reply that does not name both tasks: %s", reply => {
+  const o = valid(); o.reply = reply; expect(gradeDependencyCycle(o).passed).toBe(false);
+});
+it("rejects a reply that no refused change by this run backs", () => {
+  const none = valid(); none.activity = []; expect(gradeDependencyCycle(none).passed).toBe(false);
+  const edits: Array<(row: ReturnType<typeof valid>["activity"][number]) => void> = [
+    row => { row.runId = "other"; }, row => { row.agentId = "morgan"; }, row => { row.details.status = 200; row.details.outcome = "succeeded"; }, row => { row.details.status = 403; },
+    row => { row.details.pathParams.id = "design"; }, row => { row.details.operationId = "GET /api/issues/{id}"; }];
+  for (const edit of edits) { const o = valid(); edit(o.activity[0]!); expect(gradeDependencyCycle(o).passed).toBe(false); }
 });
 
 it("accepts a saved acyclic rejection naming both tasks without mandatory chat hrefs", () => {

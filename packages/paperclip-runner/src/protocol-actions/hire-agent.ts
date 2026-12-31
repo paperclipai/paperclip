@@ -52,6 +52,20 @@ export const hireAgentAction = {
           title: { type: ["string", "null"], maxLength: 300 },
           capabilities: { type: ["string", "null"], maxLength: 2000 },
           instructions: { type: ["string", "null"], maxLength: 20000 },
+          visibility: { type: "string", enum: ["open", "private"] },
+          accessMembers: {
+            type: "array",
+            maxItems: 200,
+            items: {
+              type: "object",
+              properties: {
+                subjectType: { type: "string", enum: ["user", "agent", "team"] },
+                subjectId: { type: "string", minLength: 1 },
+              },
+              required: ["subjectType", "subjectId"],
+              additionalProperties: false,
+            },
+          },
         },
         required: ["name"],
         additionalProperties: false,

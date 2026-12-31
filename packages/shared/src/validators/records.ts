@@ -484,6 +484,20 @@ export const putRecordDatabasePermissionsSchema = z
   })
   .strict();
 
+export const getRecordDatabaseFolderPermissionsQuerySchema = z
+  .object({
+    prefix: recordDatabaseFolderPrefixSchema,
+  })
+  .strict();
+
+export const putRecordDatabaseFolderPermissionsSchema = z
+  .object({
+    prefix: recordDatabaseFolderPrefixSchema,
+    accessMode: recordDatabaseAccessModeSchema.optional(),
+    permissions: z.array(recordDatabasePermissionGrantSchema).max(500),
+  })
+  .strict();
+
 export const recordExternalRefSchema = z
   .object({
     provider: z.string().trim().min(1).max(120),
@@ -683,6 +697,12 @@ export type CreateRecordViewInput = z.infer<typeof createRecordViewSchema>;
 export type UpdateRecordViewInput = z.infer<typeof updateRecordViewSchema>;
 export type RecordDatabasePermissionGrantInput = z.infer<typeof recordDatabasePermissionGrantSchema>;
 export type PutRecordDatabasePermissionsInput = z.infer<typeof putRecordDatabasePermissionsSchema>;
+export type GetRecordDatabaseFolderPermissionsQueryInput = z.infer<
+  typeof getRecordDatabaseFolderPermissionsQuerySchema
+>;
+export type PutRecordDatabaseFolderPermissionsInput = z.infer<
+  typeof putRecordDatabaseFolderPermissionsSchema
+>;
 export type ListCompanyRecordsQueryInput = z.infer<typeof listCompanyRecordsQuerySchema>;
 export type QueryCompanyRecordsInput = z.infer<typeof queryCompanyRecordsSchema>;
 export type CreateCompanyRecordInput = z.infer<typeof createCompanyRecordSchema>;

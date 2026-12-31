@@ -1,9 +1,18 @@
-import { describe, expect, it } from "vitest";
+// @vitest-environment jsdom
+
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Agent, Project } from "@paperclipai/shared";
 import type { RecentTaskEntry } from "./recent-tasks";
 import {
+  COORDINATOR_PROJECT_VISITS_STORAGE_PREFIX,
+  MAX_COORDINATOR_PROJECT_VISITS,
   buildCoordinatorRecents,
+  getCoordinatorProjectVisitsScope,
+  persistCoordinatorProjectVisit,
+  readCoordinatorProjectVisits,
   recordProjectRecentVisit,
+  resetCoordinatorProjectVisitsForTests,
+  subscribeCoordinatorProjectVisits,
   type CoordinatorProjectVisits,
 } from "./coordinator-recents";
 
@@ -78,28 +87,41 @@ const makeTask = (id: string, recordedAt: number): RecentTaskEntry => ({
 });
 
 describe("CoordinatorSidebar Recents ordering", () => {
-  it("seeds an unseen project by updatedAt and keeps the entry stable on revisit", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    resetCoordinatorProjectVisitsForTests();
+  });
+
+  afterEach(() => {
+    localStorage.clear();
+    resetCoordinatorProjectVisitsForTests();
+    vi.restoreAllMocks();
+  });
+
+  it("records an unseen project visit at visit time (or newer updatedAt) and keeps the entry stable on revisit", () => {
     const scope = "company-1:user-1";
     const initial: CoordinatorProjectVisits = { scope, entries: {} };
-    const project = makeProject("proj-1", 5_000);
+    const olderProject = makeProject("proj-1", 5_000);
 
-    const first = recordProjectRecentVisit(initial, scope, project, 10_000);
-    expect(first).toEqual({ scope, entries: { "proj-1": 5_000 } });
+    const first = recordProjectRecentVisit(initial, scope, olderProject, 10_000);
+    expect(first).toEqual({ scope, entries: { "proj-1": 10_000 } });
 
-    // Revisiting/clicking the same project must not bump its timestamp or replace state.
-    const revisit = recordProjectRecentVisit(first, scope, project, 20_000);
+    const revisit = recordProjectRecentVisit(first, scope, olderProject, 20_000);
     expect(revisit).toBe(first);
-    expect(revisit.entries["proj-1"]).toBe(5_000);
+    expect(revisit.entries["proj-1"]).toBe(10_000);
 
-    // Falls back to `now` when updatedAt is epoch 0 / invalid.
+    const aheadProject = makeProject("proj-ahead", 18_000);
+    const second = recordProjectRecentVisit(first, scope, aheadProject, 15_000);
+    expect(second.entries["proj-ahead"]).toBe(18_000);
+    expect(recordProjectRecentVisit(second, scope, aheadProject, 25_000)).toBe(second);
+
     const noTimestamp = makeProject("proj-no-ts", 0);
-    const second = recordProjectRecentVisit(first, scope, noTimestamp, 15_000);
-    expect(second.entries["proj-no-ts"]).toBe(15_000);
-    expect(recordProjectRecentVisit(second, scope, noTimestamp, 25_000)).toBe(second);
+    const third = recordProjectRecentVisit(second, scope, noTimestamp, 15_000);
+    expect(third.entries["proj-no-ts"]).toBe(15_000);
+    expect(recordProjectRecentVisit(third, scope, noTimestamp, 25_000)).toBe(third);
 
-    // Switching scopes clears prior scope entries.
-    const otherScope = recordProjectRecentVisit(second, "company-2:user-1", project, 30_000);
-    expect(otherScope).toEqual({ scope: "company-2:user-1", entries: { "proj-1": 5_000 } });
+    const otherScope = recordProjectRecentVisit(third, "company-2:user-1", olderProject, 30_000);
+    expect(otherScope).toEqual({ scope: "company-2:user-1", entries: { "proj-1": 30_000 } });
   });
 
   it("interleaves tasks, chats, and projects by activity without re-sorting on click", () => {
@@ -108,8 +130,8 @@ describe("CoordinatorSidebar Recents ordering", () => {
     const projectA = makeProject("proj-a", 1_500);
     const projectB = makeProject("proj-b", 3_500);
     let projectVisits: CoordinatorProjectVisits = { scope, entries: {} };
-    projectVisits = recordProjectRecentVisit(projectVisits, scope, projectA, 9_000);
-    projectVisits = recordProjectRecentVisit(projectVisits, scope, projectB, 9_100);
+    projectVisits = recordProjectRecentVisit(projectVisits, scope, projectA, 1_500);
+    projectVisits = recordProjectRecentVisit(projectVisits, scope, projectB, 3_500);
 
     const tasks = [makeTask("task-new", 4_000), makeTask("task-old", 1_000)];
     const chats = [{ id: "chat-1", conversationAgentId: agent.id, updatedAt: new Date(2_500) }];
@@ -160,6 +182,104 @@ describe("CoordinatorSidebar Recents ordering", () => {
       "task:task-new",
       "project:proj-b",
     ]);
+  });
+
+  it("persists visited projects per company/user scope, caps entries, and notifies subscribers", () => {
+    const scope = getCoordinatorProjectVisitsScope("company-1", "user-1");
+    const otherScope = getCoordinatorProjectVisitsScope("company-2", "user-1");
+    const listener = vi.fn();
+    const unsubscribe = subscribeCoordinatorProjectVisits(scope, listener);
+
+    const projectA = makeProject("proj-a", 1_000);
+    persistCoordinatorProjectVisit("company-1", "user-1", projectA, 5_000);
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    persistCoordinatorProjectVisit("company-1", "user-1", projectA, 9_000);
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    resetCoordinatorProjectVisitsForTests();
+    const reloaded = readCoordinatorProjectVisits(scope);
+    expect(reloaded).toEqual({ scope, entries: { "proj-a": 5_000 } });
+    expect(readCoordinatorProjectVisits(otherScope)).toEqual({ scope: otherScope, entries: {} });
+
+    expect(readCoordinatorProjectVisits(scope)).toBe(reloaded);
+
+    const storageKey = `${COORDINATOR_PROJECT_VISITS_STORAGE_PREFIX}${encodeURIComponent(scope)}`;
+    localStorage.setItem(storageKey, JSON.stringify({ "proj-a": 5_000, "proj-b": 8_000 }));
+    window.dispatchEvent(new StorageEvent("storage", { key: storageKey }));
+    expect(listener).toHaveBeenCalledTimes(2);
+    expect(readCoordinatorProjectVisits(scope).entries).toEqual({ "proj-a": 5_000, "proj-b": 8_000 });
+
+    for (let index = 0; index < MAX_COORDINATOR_PROJECT_VISITS + 5; index += 1) {
+      persistCoordinatorProjectVisit("company-1", "user-1", makeProject(`proj-cap-${index}`, 100), 10_000 + index);
+    }
+    const capped = readCoordinatorProjectVisits(scope);
+    expect(Object.keys(capped.entries)).toHaveLength(MAX_COORDINATOR_PROJECT_VISITS);
+    expect(capped.entries[`proj-cap-${MAX_COORDINATOR_PROJECT_VISITS + 4}`]).toBe(
+      10_000 + MAX_COORDINATOR_PROJECT_VISITS + 4,
+    );
+    expect(capped.entries["proj-a"]).toBeUndefined();
+
+    unsubscribe();
+  });
+
+  it("falls back to in-memory storage when localStorage throws", () => {
+    const scope = getCoordinatorProjectVisitsScope("company-1", "user-1");
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new Error("storage disabled");
+    });
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("storage disabled");
+    });
+
+    persistCoordinatorProjectVisit("company-1", "user-1", makeProject("proj-mem", 1_000), 7_000);
+    expect(readCoordinatorProjectVisits(scope)).toEqual({ scope, entries: { "proj-mem": 7_000 } });
+  });
+
+  it("keeps visits visible when storage is full (only setItem throws)", () => {
+    const scope = getCoordinatorProjectVisitsScope("company-1", "user-1");
+    const storageKey = `${COORDINATOR_PROJECT_VISITS_STORAGE_PREFIX}${encodeURIComponent(scope)}`;
+    localStorage.setItem(storageKey, JSON.stringify({ "proj-existing": 3_000 }));
+
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("QuotaExceededError", "QuotaExceededError");
+    });
+
+    persistCoordinatorProjectVisit("company-1", "user-1", makeProject("proj-new", 1_000), 8_000);
+    const visits = readCoordinatorProjectVisits(scope);
+    expect(visits).toEqual({
+      scope,
+      entries: { "proj-existing": 3_000, "proj-new": 8_000 },
+    });
+    expect(readCoordinatorProjectVisits(scope)).toBe(visits);
+  });
+
+  it("reconciles concurrent cross-tab writes without losing visits or looping", () => {
+    const scope = getCoordinatorProjectVisitsScope("company-1", "user-1");
+    const storageKey = `${COORDINATOR_PROJECT_VISITS_STORAGE_PREFIX}${encodeURIComponent(scope)}`;
+    const listener = vi.fn();
+    const unsubscribe = subscribeCoordinatorProjectVisits(scope, listener);
+
+    persistCoordinatorProjectVisit("company-1", "user-1", makeProject("proj-a", 1_000), 5_000);
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    const setItemSpy = vi.spyOn(Storage.prototype, "setItem");
+    const concurrentPayload = JSON.stringify({ "proj-b": 6_000 });
+    localStorage.setItem(storageKey, concurrentPayload);
+    setItemSpy.mockClear();
+
+    window.dispatchEvent(new StorageEvent("storage", { key: storageKey, newValue: concurrentPayload }));
+
+    expect(setItemSpy).toHaveBeenCalledTimes(1);
+    const reconciledRaw = localStorage.getItem(storageKey)!;
+    expect(JSON.parse(reconciledRaw)).toEqual({ "proj-a": 5_000, "proj-b": 6_000 });
+    expect(readCoordinatorProjectVisits(scope).entries).toEqual({ "proj-a": 5_000, "proj-b": 6_000 });
+
+    setItemSpy.mockClear();
+    window.dispatchEvent(new StorageEvent("storage", { key: storageKey, newValue: reconciledRaw }));
+    expect(setItemSpy).not.toHaveBeenCalled();
+
+    unsubscribe();
   });
 
   it("ignores other scopes, tolerates invalid chat timestamps, and scans large collections linearly", () => {
@@ -292,8 +412,8 @@ describe("CoordinatorSidebar Recents ordering", () => {
     });
 
     expect(result.map((item) => `${item.kind}:${item.id}`)).toEqual([
-      "chat:chat-speko",
       "project:proj-open",
+      "chat:chat-speko",
       "task:22222222-2222-4222-8222-222222222222",
     ]);
   });

@@ -12,6 +12,7 @@ import { createIdleDeadlineInspectionBudget, readIdleDeadlineOwners, deadlineOwn
 import type { IdleDeadlineOwners, DomainScheduledWake, IdleDeadlineReceipt } from "./idle-deadline-types.js";
 import type { IdlePluginCatalogEntry } from "./plugin-idle-catalog.js";
 import type { ApiWakeAdmission } from "./idle-api-wake-admission.js";
+import type { TelegramWakeAdmission } from "./idle-telegram-wake-admission.js";
 import {
   readIdleIncomingWakeProof,
   incomingWakeWorkQuery,
@@ -84,6 +85,7 @@ export interface IdleSleepSafety {
   deadlineProof?: IdleDeadlineReceipt;
   apiWakeAdmission?: ApiWakeAdmission;
   mcpWakeAdmission?: McpWakeAdmission;
+  telegramWakeAdmission?: TelegramWakeAdmission;
 }
 
 export type InspectIdlePlugins = (hold: { ownerId: string; expiresAt: number }) => Promise<{
@@ -163,6 +165,9 @@ const WORK_CHECKS = [
     ('preparing', 'verifying', 'pausing', 'resuming', 'terminating', 'cleaning_up')`),
   workCheck("decision_invocations", `SELECT 1 FROM decision_invocations WHERE status = 'running'`),
   workCheck("prompt_injection_invocations", `SELECT 1 FROM prompt_injection_invocations WHERE status = 'running'`),
+  // Scheduled non-blocking task/chat timers do not yet participate in the host
+  // sleep alarm catalog; keep the instance awake while any scheduled timer is pending.
+  workCheck("issue_timers", `SELECT 1 FROM issue_timers WHERE status = 'scheduled'`),
   // A pending provider task (MCP Tasks) is polled: the provider cannot wake
   // Paperclip, so the instance stays awake until the task is settled.
   // Only while the MCP Tasks setting is on; off, nothing polls these rows.
@@ -436,7 +441,8 @@ export async function readIdleSleepSafety(
     return { version: backgroundWork === "none" && (incomingProof || deadlineProof) ? 3 : backgroundWork === "none" && wake ? 2 : 1, backgroundWork,
       ...(backgroundWork === "none" && incomingProof ? { incomingWake: incomingProof.capability,
         ...(incomingProof.apiWakeAdmission ? { apiWakeAdmission: incomingProof.apiWakeAdmission } : {}),
-        ...(incomingProof.mcp ? { mcpWakeAdmission: incomingProof.mcp.ingress.admission } : {}) } : {}),
+        ...(incomingProof.mcp ? { mcpWakeAdmission: incomingProof.mcp.ingress.admission } : {}),
+        ...(incomingProof.telegramWakeAdmission ? { telegramWakeAdmission: incomingProof.telegramWakeAdmission } : {}) } : {}),
       ...(backgroundWork === "none" && deadlineProof?.generation ? { deadlineProof: {
         catalog: "domain_deadlines_v1" as const, generation: deadlineProof.generation } } : {}),
       ...(backgroundWork === "none" && wake ? { scheduledWake: wake } : {}),

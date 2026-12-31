@@ -26,6 +26,7 @@ import type {
   ListRecordHistoryQueryInput,
   ModifyRecordRelationsInput,
   PromoteCompanyRecordInput,
+  PutRecordDatabaseFolderPermissionsInput,
   PutRecordDatabasePermissionsInput,
   PutRecordDocumentBodyInput,
   PutRecordDocumentBodyResponse,
@@ -74,6 +75,7 @@ import {
   updateColumnOnDatabase,
   updateDatabase,
 } from "./records/databases.js";
+import { getFolderPermissions, putFolderPermissions } from "./records/namespaces.js";
 import {
   createRecord,
   findRecordWithDatabaseByIdOrThrow,
@@ -211,6 +213,18 @@ export function recordsService(db: Db) {
       input: RenameRecordDatabaseFolderInput,
       actor?: RecordServiceActor,
     ) => renameFolder(db, companyId, input, actor),
+
+    getFolderPermissions: (
+      companyId: string,
+      prefix: string,
+      actor?: RecordServiceActor,
+    ) => getFolderPermissions(db, companyId, prefix, actor),
+
+    putFolderPermissions: (
+      companyId: string,
+      input: PutRecordDatabaseFolderPermissionsInput,
+      actor?: RecordServiceActor,
+    ) => putFolderPermissions(db, companyId, input, actor),
 
     // Live Schema Evolution & Bidirectional Relations
     addColumn: (

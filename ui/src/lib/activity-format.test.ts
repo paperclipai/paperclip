@@ -83,6 +83,15 @@ describe("activity formatting", () => {
     expect(formatIssueActivityAction("issue.monitor_recovery_issue_created")).toBe("created a monitor recovery issue");
   });
 
+  it("formats timer activity with direct verbs", () => {
+    expect(formatActivityVerb("issue.timer_scheduled")).toBe("scheduled timer on");
+    expect(formatActivityVerb("issue.timer_rescheduled")).toBe("rescheduled timer on");
+    expect(formatActivityVerb("issue.timer_cancelled")).toBe("cancelled timer on");
+    expect(formatActivityVerb("issue.timer_triggered")).toBe("triggered timer for");
+    expect(formatIssueActivityAction("issue.timer_scheduled")).toBe("scheduled a timer");
+    expect(formatIssueActivityAction("issue.timer_cancelled")).toBe("cancelled a timer");
+  });
+
   it("labels each queued-comment queue mutation", () => {
     expect(formatActivityVerb("issue.queued_comment_edited")).toBe("edited a queued comment on");
     expect(formatActivityVerb("issue.queued_comments_reordered")).toBe("reordered queued comments on");
