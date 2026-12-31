@@ -26,7 +26,9 @@ it.each([16, 19, 36, 39])("restores an excluded session divider after reload wit
   const recent = [reply, ...Array.from({ length: count }, (_, i) => message("q" + i, i + 5)).reverse()];
   const next = { ...message("reset2", 3), conversationSessionGeneration: 2, conversationSessionStartedAt: new Date(80) };
   const second = { ...reply, id: "answer2", createdAt: new Date(70), replyToCommentId: "b" };
-  api.listComments.mockReset().mockResolvedValue([reset, message("prior", 0)]);
+  api.listComments.mockReset().mockImplementation(async (_id, options) => options.view === "session_starts"
+    ? [reset]
+    : Array.from({ length: 50 }, (_, i) => message("older" + i, 1)));
   api.getComment.mockReset().mockResolvedValueOnce(reset).mockResolvedValueOnce({
     ...reset, id: "older", conversationSessionStartedAt: new Date(1),
   });
@@ -40,6 +42,18 @@ it.each([16, 19, 36, 39])("restores an excluded session divider after reload wit
   });
   try {
     if (count === 16 || count === 36) {
+      if (count === 16) {
+        api.getComment.mockReset().mockResolvedValueOnce({ ...next, conversationSessionStartedAt: null }).mockResolvedValue(next);
+        await render(next.id, [second, ...recent, message("b", 2)]);
+        await vi.waitFor(() => expect(api.getComment).toHaveBeenCalledTimes(1));
+        await act(async () => client.invalidateQueries({ queryKey: queryKeys.issues.comments("chat") }));
+        await vi.waitFor(() => expect(rows.map(row => row.id)).toContain("reset"));
+        expect(api.getComment).toHaveBeenCalledTimes(2);
+        return;
+      }
+      await render(next.id, [second, ...recent, { ...next, conversationSessionStartedAt: null }, message("b", 2)]);
+      await vi.waitFor(() => expect(client.isFetching()).toBe(0));
+      expect(api.listComments).not.toHaveBeenCalled();
       await render(next.id, [second, ...recent, next, message("b", 2)]);
       await vi.waitFor(() => expect(rows.map(row => row.id)).toContain("reset"));
       expect(rows).toHaveLength(count + 5);
@@ -49,6 +63,9 @@ it.each([16, 19, 36, 39])("restores an excluded session divider after reload wit
         expect(order.slice(0, 6).map(([id]) => id)).toEqual(["answer", "reset", "b", "answer2", "reset2", "q0"]);
       }
       expect(api.listComments).toHaveBeenCalledTimes(1);
+      expect(api.listComments).toHaveBeenCalledWith("chat", {
+        view: "session_starts", order: "desc", after: next.id, limit: 1,
+      }, expect.objectContaining({ fresh: true }));
       expect(api.getComment).not.toHaveBeenCalled();
       return;
     }

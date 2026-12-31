@@ -29,9 +29,10 @@ export function mergeWindowComments(...windows: readonly IssueComment[][]): Issu
 }
 
 async function earlierSessionStarts(boundary: IssueComment, signal: AbortSignal) {
-  if ((boundary.conversationSessionGeneration ?? 0) <= 1) return [];
+  const generation = boundary.conversationSessionGeneration ?? 0;
+  if (generation <= 1) return [];
   const page = await issuesApi.listComments(boundary.issueId, {
-    order: "desc", after: boundary.id, limit: 50,
+    view: "session_starts", order: "desc", after: boundary.id, limit: Math.min(generation - 1, 50),
   }, { signal, fresh: true });
   return page.filter(row => row.companyId === boundary.companyId && row.issueId === boundary.issueId &&
     !row.deletedAt && isConversationSessionStartComment(row) && row.conversationSessionStartedAt);
@@ -39,7 +40,8 @@ async function earlierSessionStarts(boundary: IssueComment, signal: AbortSignal)
 
 export function sessionBoundaryQuery(reply: IssueComment | undefined, boundaryId?: string | null, loaded?: IssueComment) {
   return queryOptions({
-    queryKey: ["issues", "session-boundary", reply?.companyId, reply?.issueId, boundaryId, loaded?.id, reply?.id],
+    queryKey: [...queryKeys.issues.comments(reply?.issueId ?? ""), "session-boundary",
+      reply?.companyId, boundaryId, loaded?.id, loaded?.conversationSessionStartedAt, reply?.id],
     queryFn: async ({ signal }) => {
       if (!reply || !boundaryId) return [];
       const boundary = loaded ?? await issuesApi.getComment(reply.issueId, boundaryId, { signal, fresh: true });

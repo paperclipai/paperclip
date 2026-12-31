@@ -20329,6 +20329,7 @@ export function issueRoutes(
     const [comments, swarmMarkers] = await Promise.all([
       svc.listComments(issue.id, {
         companyId: issue.companyId,
+        ...(req.query.view === "session_starts" ? { sessionStartsOnly: true } : {}),
         afterCommentId,
         order,
         limit,

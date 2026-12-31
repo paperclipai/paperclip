@@ -579,6 +579,20 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
     expect(convRes.body.oldestCommentId).toBe(convCommentIds[2]);
     expect(convRes.body.comments[0].body).toBe("conv-21");
     expect(convRes.body.comments[19].body).toBe("conv-2");
+
+    const second = randomUUID();
+    await ctx.db.insert(issueComments).values(Array.from({ length: 60 }, (_, i) => ({
+      id: i === 59 ? second : randomUUID(), companyId: f.companyId, issueId: conversationId,
+      authorType: "user" as const, authorUserId: f.userId, body: i === 59 ? "/new" : "Queued",
+      conversationSessionGeneration: i === 59 ? 2 : null,
+      createdAt: new Date(Date.parse("2026-11-09T11:00:00.000Z") + i * 1000),
+    })));
+    const prior = await request(server).get(`/api/issues/${conversationId}/comments`)
+      .query({ view: "session_starts", order: "desc", after: second, limit: 1 }).expect(200);
+    expect(prior.body.map((row: { id: string }) => row.id)).toEqual([convCommentIds[0]]);
+    const other = await request(server).get(`/api/issues/${ordinaryId}/comments`)
+      .query({ view: "session_starts", after: second }).expect(200);
+    expect(other.body).toEqual([]);
   });
 
   it("includes project.created and company.skill_created sourceIssueId rows in bounded activity UNION ALL", async () => {
