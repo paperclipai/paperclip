@@ -474,7 +474,10 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
   }
   let running: Promise<void> | null = null;
   type Scan = { after: string | null; ids: string[] | null };
-  const tick = (scan: Scan | null = { after: null, ids: null }) => running ?? (running = (async () => {
+  const tick = (
+    scan: Scan | null = { after: null, ids: null },
+    needsNewScan?: () => boolean,
+  ) => running ?? (running = (async () => {
     if (stopped || options.isBackgroundWorkEnabled?.() === false) return;
     more = false; moreSources = false; nextPage = null;
     enabled = await oauth.isEnabled();
@@ -500,6 +503,7 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
     for (let i = 0; i < 20; i++) {
       if (stopped || options.isBackgroundWorkEnabled?.() === false || !await deliverOne()) break;
       if (i === 19) more = true;
+      if (needsNewScan?.()) break;
     }
   })().finally(() => { running = null; }));
   function start(coordinator: Pick<ReturnType<typeof createDeliveryWorkCoordinator>, "register">) {
@@ -525,7 +529,8 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
           scan = { generation: requested, after: null, ids: requestedIds ? [...requestedIds] : null };
           requestedIds = new Set();
         }
-        await tick(scan);
+        const scanGeneration = scan?.generation ?? generation;
+        await tick(scan, options.enableDotRunner ? () => requested !== scanGeneration : undefined);
         if (stopped || options.isBackgroundWorkEnabled?.() === false) return;
         nextDeadline = null;
         if (enabled) {
