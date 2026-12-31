@@ -1,10 +1,10 @@
 import { useMemo } from "react";
 import { Pin, PinOff } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
-import { agentsApi } from "@/api/agents";
 import { authApi } from "@/api/auth";
 import { useCompany } from "@/context/CompanyContext";
 import { usePinnedNavigation } from "@/hooks/usePinnedNavigation";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { agentChatPinKey } from "@/lib/navigation-pin-keys";
 import { queryKeys } from "@/lib/queryKeys";
 import { cn } from "@/lib/utils";
@@ -17,8 +17,7 @@ export function useAgentChatPins() {
   const userId = session.data?.user?.id ?? session.data?.session?.userId;
   const { selectedCompanyId } = useCompany();
   const agents = useQuery({
-    queryKey: queryKeys.agents.list(selectedCompanyId!),
-    queryFn: () => agentsApi.list(selectedCompanyId!),
+    ...companyAgentsQuery(selectedCompanyId!),
     enabled: !!selectedCompanyId,
   });
   const activeAgentIds = useMemo(() => {

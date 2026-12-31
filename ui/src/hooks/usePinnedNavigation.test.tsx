@@ -408,12 +408,19 @@ describe("usePinnedNavigation", () => {
 
       expect(view.ref.current!.pinnedAgentCount).toBe(8);
       expect(view.ref.current!.canPinAgent).toBe(true);
-      expect(view.ref.current!.pins).toEqual([...activeEight, "/apps"]);
 
+      // Non-agent pins and reorders do not destructively drop pins missing from a stale client roster.
+      await act(async () => view.ref.current!.toggle("/skills"));
+      await flush();
+      expect(api.updatePinnedNavigation).toHaveBeenLastCalledWith(COMPANY, {
+        pins: [...activeEight, deletedPin, "/apps", "/skills"],
+      });
+
+      // Adding a replacement agent at the 9-agent cap frees the stale slot and saves 9 active agents.
       await act(async () => view.ref.current!.toggle(replacementPin));
       await flush();
-      expect(api.updatePinnedNavigation).toHaveBeenCalledWith(COMPANY, {
-        pins: [...activeEight, "/apps", replacementPin],
+      expect(api.updatePinnedNavigation).toHaveBeenLastCalledWith(COMPANY, {
+        pins: [...activeEight, "/apps", "/skills", replacementPin],
       });
       expect(view.ref.current!.pinnedAgentCount).toBe(9);
       expect(view.ref.current!.canPinAgent).toBe(false);

@@ -183,14 +183,13 @@ export function usePinnedNavigation(
     },
   });
 
-  const rawPins = enabled ? pinsOf(query.data) : NO_PINS;
-  const pins = useMemo(
-    () => (activeAgentIds ? pruneStaleAgentChatPins(rawPins, activeAgentIds) : rawPins),
-    [rawPins, activeAgentIds],
-  );
+  const pins = enabled ? pinsOf(query.data) : NO_PINS;
   const keys = useMemo(() => new Set(pins), [pins]);
   const canPin = enabled && query.data !== undefined;
-  const pinnedAgentCount = useMemo(() => countAgentChatPins(pins), [pins]);
+  const pinnedAgentCount = useMemo(
+    () => countAgentChatPins(activeAgentIds ? pruneStaleAgentChatPins(pins, activeAgentIds) : pins),
+    [pins, activeAgentIds],
+  );
   const canPinAgent = canPin && pinnedAgentCount < SIDEBAR_PINNED_AGENTS_MAX;
 
   const save = useCallback((next: string[]) => {
@@ -206,10 +205,8 @@ export function usePinnedNavigation(
   // Read the cache, not the render's pins, so quick changes build on each other.
   const current = useCallback(() => {
     const cached = queryClient.getQueryData<SidebarPinnedNavigationPreference>(queryKey);
-    if (!cached) return null;
-    const list = [...pinsOf(cached)];
-    return activeAgentIds ? pruneStaleAgentChatPins(list, activeAgentIds) : list;
-  }, [activeAgentIds, queryClient, queryKey]);
+    return cached ? [...pinsOf(cached)] : null;
+  }, [queryClient, queryKey]);
 
   const toggle = useCallback((to: string) => {
     if (!enabled) return;
@@ -220,10 +217,14 @@ export function usePinnedNavigation(
       return;
     }
     if (isAgentChatPinKey(to) && countAgentChatPins(list) >= SIDEBAR_PINNED_AGENTS_MAX) {
+      if (!activeAgentIds) return;
+      const pruned = pruneStaleAgentChatPins(list, activeAgentIds);
+      if (countAgentChatPins(pruned) >= SIDEBAR_PINNED_AGENTS_MAX) return;
+      save([...pruned, to]);
       return;
     }
     save([...list, to]);
-  }, [current, enabled, save]);
+  }, [activeAgentIds, current, enabled, save]);
 
   const reorder = useCallback((visibleOrder: string[]) => {
     if (!enabled) return;
