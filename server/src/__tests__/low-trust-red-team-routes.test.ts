@@ -1995,6 +1995,15 @@ describeEmbeddedPostgres(
 
     it("prevents low-trust agents from borrowing human authority to read, hijack, or trigger routines", async () => {
       const fixture = await seedLowTrustFixture(db);
+      await db
+        .update(agents)
+        .set({
+          runtimeConfig: {
+            ...fixture.agents.lowTrust.runtimeConfig,
+            heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 },
+          },
+        })
+        .where(eq(agents.id, fixture.agents.lowTrust.id));
       const routinesSvc = routineService(db);
 
       // Give the board owner tasks:assign (as an active owner) and make the low-trust run
