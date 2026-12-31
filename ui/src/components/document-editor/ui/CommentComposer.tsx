@@ -17,6 +17,7 @@ export function CommentComposer({
   submitLabel,
   askAgent,
   startsWithAgent = false,
+  initialAgentId = null,
   autoFocus = false,
   onSubmit,
   onCancel,
@@ -26,6 +27,7 @@ export function CommentComposer({
   submitLabel: string;
   askAgent?: AskAgentController;
   startsWithAgent?: boolean;
+  initialAgentId?: string | null;
   autoFocus?: boolean;
   onSubmit: (draft: CommentDraft) => Promise<void>;
   onCancel?: () => void;
@@ -34,7 +36,7 @@ export function CommentComposer({
   const [body, setBody] = useState("");
   const [isSending, setIsSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [chosenAgentId, setAgentId] = useState<string | null | undefined>(startsWithAgent ? undefined : null);
+  const [chosenAgentId, setAgentId] = useState<string | null | undefined>(startsWithAgent ? undefined : initialAgentId);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const agents = askAgent?.agents ?? [];
   const agent = chosenAgentId === undefined

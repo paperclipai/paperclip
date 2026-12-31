@@ -195,6 +195,8 @@ test("a comment stays with its text and can go to an agent's chat", async ({ pag
     await expect(asked.getByTestId("document-question-status")).toHaveAttribute("data-state", "working");
     await expect(asked.getByText(/^Reply generation/)).toBeVisible({ timeout: 30_000 });
     await expect(asked.getByTestId("document-question-status")).toHaveCount(0);
+    await asked.click({ position: { x: 20, y: 12 } });
+    await expect(asked.getByTestId("document-comment-recipient")).toHaveText("To Editor");
 
     const chat = await json(await request.get(`/api/companies/${task.issue.companyId}/chats/${editor.id}`));
     const [message] = (await json(await request.get(`/api/issues/${chat.id}/comments`)))

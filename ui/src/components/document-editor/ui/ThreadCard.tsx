@@ -348,6 +348,7 @@ export function ThreadCard({
               placeholder="Reply"
               submitLabel="Send reply"
               askAgent={review.askAgent}
+              initialAgentId={thread.comments.findLast(({ authorType }) => authorType === "user")?.askedAgentId}
               onSubmit={(draft) => onSend(thread, draft)}
             />
           ) : null}
