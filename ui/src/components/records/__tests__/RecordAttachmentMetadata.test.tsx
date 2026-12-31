@@ -187,6 +187,282 @@ describe("Record per-file metadata UI & board preview priority", () => {
         notes: "Mastered 48kHz narration",
         durationSec: 94,
       }),
+      RECORD.generation,
+    );
+  });
+
+  it("allows editing attachment metadata from the table preview dialog", async () => {
+    const onUpdateMetadata = vi.fn().mockResolvedValue(undefined);
+    await act(async () => {
+      root!.render(
+        <RecordFilesCell
+          record={RECORD}
+          column={SOURCE_FILES_COL}
+          variant="table"
+          onUpdateAttachmentMetadata={onUpdateMetadata}
+        />,
+      );
+    });
+
+    const previewBtn = container.querySelector<HTMLButtonElement>(
+      `button[aria-label="Preview ${VOICEOVER_ATTACHMENT.filename}"]`,
+    );
+    expect(previewBtn).not.toBeNull();
+    await act(async () => {
+      previewBtn!.click();
+    });
+
+    const editBtn = Array.from(document.body.querySelectorAll("button")).find((btn) =>
+      btn.textContent?.includes("Edit metadata"),
+    );
+    expect(editBtn).toBeDefined();
+    await act(async () => {
+      editBtn!.click();
+    });
+
+    const roleInput = document.body.querySelector<HTMLInputElement>('input[aria-label="File role"]');
+    const saveBtn = Array.from(document.body.querySelectorAll("button")).find((btn) =>
+      btn.textContent?.includes("Save metadata"),
+    );
+    expect(roleInput).not.toBeNull();
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      setter.call(roleInput!, "table-vo");
+      roleInput!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      saveBtn!.click();
+    });
+
+    expect(onUpdateMetadata).toHaveBeenCalledWith(
+      RECORD,
+      "source_files",
+      VOICEOVER_ATTACHMENT.id,
+      expect.objectContaining({ role: "table-vo" }),
+      RECORD.generation,
+    );
+  });
+
+  it("sends the generation captured when the draft opened even if record.generation refreshes", async () => {
+    const onUpdateMetadata = vi.fn().mockResolvedValue(undefined);
+    const initialRecord: CompanyRecord = { ...RECORD, generation: 2 };
+    const refreshedRecord: CompanyRecord = { ...RECORD, generation: 5 };
+
+    await act(async () => {
+      root!.render(
+        <RecordFilesCell
+          record={initialRecord}
+          column={SOURCE_FILES_COL}
+          variant="detail"
+          onUpdateAttachmentMetadata={onUpdateMetadata}
+        />,
+      );
+    });
+
+    const editTrigger = container.querySelector<HTMLButtonElement>(
+      `button[aria-label="Edit metadata for ${VOICEOVER_ATTACHMENT.filename}"]`,
+    );
+    await act(async () => {
+      editTrigger!.click();
+    });
+
+    // Simulate background query refresh advancing record.generation while editor is open
+    await act(async () => {
+      root!.render(
+        <RecordFilesCell
+          record={refreshedRecord}
+          column={SOURCE_FILES_COL}
+          variant="detail"
+          onUpdateAttachmentMetadata={onUpdateMetadata}
+        />,
+      );
+    });
+
+    const saveBtn = Array.from(document.body.querySelectorAll("button")).find((btn) =>
+      btn.textContent?.includes("Save metadata"),
+    );
+    await act(async () => {
+      saveBtn!.click();
+    });
+
+    expect(onUpdateMetadata).toHaveBeenCalledWith(
+      refreshedRecord,
+      "source_files",
+      VOICEOVER_ATTACHMENT.id,
+      expect.objectContaining({ role: "voiceover" }),
+      2,
+    );
+  });
+
+  it("keeps the popover mounted and preserves draft text when a save fails while disabled toggles", async () => {
+    let rejectSave!: (err: Error) => void;
+    const onUpdateMetadata = vi.fn(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectSave = reject;
+        }),
+    );
+
+    await act(async () => {
+      root!.render(
+        <RecordFilesCell
+          record={RECORD}
+          column={SOURCE_FILES_COL}
+          variant="detail"
+          disabled={false}
+          onUpdateAttachmentMetadata={onUpdateMetadata}
+        />,
+      );
+    });
+
+    const editTrigger = container.querySelector<HTMLButtonElement>(
+      `button[aria-label="Edit metadata for ${VOICEOVER_ATTACHMENT.filename}"]`,
+    );
+    await act(async () => {
+      editTrigger!.click();
+    });
+
+    const roleInput = document.body.querySelector<HTMLInputElement>('input[aria-label="File role"]')!;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      setter.call(roleInput, "unsaved-draft");
+      roleInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    const saveBtn = Array.from(document.body.querySelectorAll("button")).find((btn) =>
+      btn.textContent?.includes("Save metadata"),
+    )!;
+    await act(async () => {
+      saveBtn.click();
+    });
+
+    // Parent sets disabled=true while mutation is pending
+    await act(async () => {
+      root!.render(
+        <RecordFilesCell
+          record={RECORD}
+          column={SOURCE_FILES_COL}
+          variant="detail"
+          disabled
+          onUpdateAttachmentMetadata={onUpdateMetadata}
+        />,
+      );
+    });
+
+    // Reject save and clear disabled
+    await act(async () => {
+      rejectSave(new Error("conflict"));
+    });
+    await act(async () => {
+      root!.render(
+        <RecordFilesCell
+          record={RECORD}
+          column={SOURCE_FILES_COL}
+          variant="detail"
+          disabled={false}
+          onUpdateAttachmentMetadata={onUpdateMetadata}
+        />,
+      );
+    });
+
+    const stillOpenInput = document.body.querySelector<HTMLInputElement>(
+      'input[aria-label="File role"]',
+    );
+    expect(stillOpenInput).not.toBeNull();
+    expect(stillOpenInput?.value).toBe("unsaved-draft");
+  });
+
+  it("rejects duplicate custom metadata keys instead of silently overwriting", async () => {
+    const onUpdateMetadata = vi.fn().mockResolvedValue(undefined);
+    await act(async () => {
+      root!.render(
+        <RecordFilesCell
+          record={RECORD}
+          column={SOURCE_FILES_COL}
+          variant="detail"
+          onUpdateAttachmentMetadata={onUpdateMetadata}
+        />,
+      );
+    });
+
+    const editTrigger = container.querySelector<HTMLButtonElement>(
+      `button[aria-label="Edit metadata for ${VOICEOVER_ATTACHMENT.filename}"]`,
+    )!;
+    await act(async () => {
+      editTrigger.click();
+    });
+
+    const addFieldBtn = Array.from(document.body.querySelectorAll("button")).find((btn) =>
+      btn.textContent?.includes("Add field"),
+    )!;
+    await act(async () => {
+      addFieldBtn.click();
+    });
+
+    const keyInputs = Array.from(
+      document.body.querySelectorAll<HTMLInputElement>('input[aria-label="Custom metadata key"]'),
+    );
+    const valInputs = Array.from(
+      document.body.querySelectorAll<HTMLInputElement>('input[aria-label="Custom metadata value"]'),
+    );
+    expect(keyInputs.length).toBeGreaterThanOrEqual(2);
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    await act(async () => {
+      setter.call(keyInputs[keyInputs.length - 1]!, "durationSec");
+      keyInputs[keyInputs.length - 1]!.dispatchEvent(new Event("input", { bubbles: true }));
+      setter.call(valInputs[valInputs.length - 1]!, "120");
+      valInputs[valInputs.length - 1]!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    const saveBtn = Array.from(document.body.querySelectorAll("button")).find((btn) =>
+      btn.textContent?.includes("Save metadata"),
+    )!;
+    await act(async () => {
+      saveBtn.click();
+    });
+
+    expect(onUpdateMetadata).not.toHaveBeenCalled();
+    expect(document.body.querySelector('[role="alert"]')?.textContent).toContain(
+      'Duplicate custom key "durationSec"',
+    );
+  });
+
+  it("blocks gallery ArrowRight navigation while metadata popover is open", async () => {
+    const onUpdateMetadata = vi.fn().mockResolvedValue(undefined);
+    await act(async () => {
+      root!.render(
+        <RecordMediaPreviewDialog
+          attachments={[VOICEOVER_ATTACHMENT, HERO_VIDEO_ATTACHMENT]}
+          open
+          onOpenChange={() => {}}
+          onUpdateMetadata={onUpdateMetadata}
+          contextLabel="Source Files"
+        />,
+      );
+    });
+
+    const editBtn = Array.from(document.body.querySelectorAll("button")).find((btn) =>
+      btn.textContent?.includes("Edit metadata"),
+    )!;
+    await act(async () => {
+      editBtn.click();
+    });
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    });
+
+    const saveBtn = Array.from(document.body.querySelectorAll("button")).find((btn) =>
+      btn.textContent?.includes("Save metadata"),
+    )!;
+    await act(async () => {
+      saveBtn.click();
+    });
+
+    expect(onUpdateMetadata).toHaveBeenCalledWith(
+      VOICEOVER_ATTACHMENT,
+      expect.objectContaining({ role: "voiceover" }),
+      undefined,
     );
   });
 

@@ -620,6 +620,7 @@ export const RECORD_ATTACHMENT_METADATA_MAX_STRING_LENGTH = 2000;
 export const RECORD_ATTACHMENT_METADATA_MAX_JSON_BYTES = 8192;
 
 const FORBIDDEN_METADATA_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const RESERVED_STRING_METADATA_KEYS = new Set(["role", "label", "notes"]);
 
 const recordAttachmentMetadataValueSchema = z.union([
   z.string().max(RECORD_ATTACHMENT_METADATA_MAX_STRING_LENGTH),
@@ -669,6 +670,15 @@ export const recordAttachmentMetadataSchema = z
       }
       seenNormalizedKeys.add(key);
 
+      if (RESERVED_STRING_METADATA_KEYS.has(key) && rawVal !== null && typeof rawVal !== "string") {
+        ctx.addIssue({
+          code: "custom",
+          path: [rawKey],
+          message: `Attachment metadata "${key}" must be a string or null`,
+        });
+        continue;
+      }
+
       if (typeof rawVal === "string") {
         const trimmed = rawVal.trim();
         if (key === "role" && trimmed.length > RECORD_ATTACHMENT_METADATA_MAX_ROLE_LENGTH) {
@@ -716,6 +726,8 @@ export function normalizeRecordAttachmentMetadata(
       const trimmed = rawVal.trim();
       if (trimmed.length === 0) continue;
       out[key] = trimmed;
+    } else if (RESERVED_STRING_METADATA_KEYS.has(key)) {
+      continue;
     } else if (typeof rawVal === "number" && Number.isFinite(rawVal)) {
       out[key] = rawVal;
     } else if (typeof rawVal === "boolean") {
@@ -748,6 +760,8 @@ export function mergeRecordAttachmentMetadata(
       } else {
         merged[key] = trimmed;
       }
+    } else if (RESERVED_STRING_METADATA_KEYS.has(key)) {
+      continue;
     } else if (typeof rawVal === "number" && Number.isFinite(rawVal)) {
       merged[key] = rawVal;
     } else if (typeof rawVal === "boolean") {

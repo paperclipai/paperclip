@@ -277,6 +277,7 @@ export interface RecordDetailContentProps {
     columnKey: string,
     attachmentId: string,
     metadata: RecordAttachmentMetadata,
+    expectedGeneration?: number,
   ) => void | Promise<void>;
   onUploadInlineAttachment?: (file: File) => Promise<RecordHydratedAttachment>;
   onRemoveInlineAttachment?: (assetId: string) => void | Promise<void>;
@@ -1088,8 +1089,8 @@ export function RecordDetailDrawer({
               onRemovePropertyAttachment={(_rec, colKey, assetId) =>
                 mutations.removePropertyAttachment(colKey, assetId)
               }
-              onUpdatePropertyAttachmentMetadata={(_rec, colKey, attachmentId, metadata) =>
-                mutations.updatePropertyAttachmentMetadata(colKey, attachmentId, metadata)
+              onUpdatePropertyAttachmentMetadata={(_rec, colKey, attachmentId, metadata, expectedGeneration) =>
+                mutations.updatePropertyAttachmentMetadata(colKey, attachmentId, metadata, expectedGeneration)
               }
               onUploadInlineAttachment={mutations.uploadInlineAttachment}
               onRemoveInlineAttachment={mutations.removeInlineAttachment}

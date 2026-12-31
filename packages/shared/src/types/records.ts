@@ -348,6 +348,17 @@ export interface RecordAttachmentMetadata {
   [key: string]: RecordAttachmentMetadataValue | undefined;
 }
 
+export interface RecordAttachmentMetadataPatch {
+  /** Short role or kind label for this file (pass null or empty string to remove). */
+  role?: string | null;
+  /** Human-friendly display label for this file (pass null or empty string to remove). */
+  label?: string | null;
+  /** Free-form notes or description (pass null or empty string to remove). */
+  notes?: string | null;
+  /** Additional custom scalar key-value attributes (pass null or empty string to remove). */
+  [key: string]: RecordAttachmentMetadataValue | undefined;
+}
+
 export interface RecordHydratedAttachment {
   id: string;
   assetId: string;
@@ -704,7 +715,7 @@ export interface UploadRecordAttachmentResponse {
 }
 
 export interface UpdateRecordAttachmentMetadataDto {
-  metadata: RecordAttachmentMetadata;
+  metadata: RecordAttachmentMetadataPatch;
   merge?: boolean;
   column?: string | null;
   expectedGeneration?: number;

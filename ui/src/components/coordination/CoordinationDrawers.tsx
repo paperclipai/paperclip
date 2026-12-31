@@ -717,8 +717,8 @@ export function RecordCoordinationDrawerContent({
       onRemovePropertyAttachment={(_rec, colKey, assetId) =>
         mutations.removePropertyAttachment(colKey, assetId)
       }
-      onUpdatePropertyAttachmentMetadata={(_rec, colKey, attachmentId, metadata) =>
-        mutations.updatePropertyAttachmentMetadata(colKey, attachmentId, metadata)
+      onUpdatePropertyAttachmentMetadata={(_rec, colKey, attachmentId, metadata, expectedGeneration) =>
+        mutations.updatePropertyAttachmentMetadata(colKey, attachmentId, metadata, expectedGeneration)
       }
       onUploadInlineAttachment={mutations.uploadInlineAttachment}
       onRemoveInlineAttachment={mutations.removeInlineAttachment}

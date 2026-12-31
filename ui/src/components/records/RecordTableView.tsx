@@ -102,6 +102,7 @@ export interface RecordTableViewProps {
     columnKey: string,
     attachmentId: string,
     metadata: RecordAttachmentMetadata,
+    expectedGeneration?: number,
   ) => void | Promise<void>;
   /** Optional deterministic instrumentation callbacks for render-cost testing. */
   onOptionIndexEntry?: () => void;
@@ -146,6 +147,7 @@ interface RecordTableRowProps {
     columnKey: string,
     attachmentId: string,
     metadata: RecordAttachmentMetadata,
+    expectedGeneration?: number,
   ) => void | Promise<void>;
   onRowRender?: (recordId: string) => void;
 }
@@ -583,6 +585,7 @@ export interface RecordFilesCellProps {
     columnKey: string,
     attachmentId: string,
     metadata: RecordAttachmentMetadata,
+    expectedGeneration?: number,
   ) => void | Promise<void>;
 }
 
@@ -607,7 +610,7 @@ export function RecordFilesCell({
   const acceptAttr = acceptAttributeForFilesColumn(column.config?.accept);
   const canUpload = !disabled && Boolean(onUploadFiles);
   const canRemove = !disabled && Boolean(onRemoveAttachment);
-  const canEditMetadata = !disabled && Boolean(onUpdateAttachmentMetadata);
+  const hasMetadataEditor = Boolean(onUpdateAttachmentMetadata);
 
   const runUpload = async (filesToSend: File[]) => {
     if (!onUploadFiles || filesToSend.length === 0) return;
@@ -746,12 +749,19 @@ export function RecordFilesCell({
                     </span>
                   </button>
 
-                  {canEditMetadata ? (
+                  {hasMetadataEditor ? (
                     <RecordAttachmentMetadataPopover
                       attachment={item}
+                      draftGeneration={record.generation}
                       disabled={disabled}
-                      onSave={(nextMetadata) =>
-                        onUpdateAttachmentMetadata?.(record, column.key, item.id || item.assetId, nextMetadata)
+                      onSave={(nextMetadata, expectedGeneration) =>
+                        onUpdateAttachmentMetadata?.(
+                          record,
+                          column.key,
+                          item.id || item.assetId,
+                          nextMetadata,
+                          expectedGeneration,
+                        )
                       }
                     />
                   ) : null}
@@ -808,12 +818,19 @@ export function RecordFilesCell({
           }
           removeDisabled={disabled}
           onUpdateMetadata={
-            canEditMetadata
-              ? (att, nextMetadata) =>
-                  onUpdateAttachmentMetadata?.(record, column.key, att.id || att.assetId, nextMetadata)
+            hasMetadataEditor
+              ? (att, nextMetadata, expectedGeneration) =>
+                  onUpdateAttachmentMetadata?.(
+                    record,
+                    column.key,
+                    att.id || att.assetId,
+                    nextMetadata,
+                    expectedGeneration,
+                  )
               : undefined
           }
           editMetadataDisabled={disabled}
+          draftGeneration={record.generation}
         />
       </div>
     );
@@ -956,6 +973,20 @@ export function RecordFilesCell({
             : undefined
         }
         removeDisabled={disabled}
+        onUpdateMetadata={
+          hasMetadataEditor
+            ? (att, nextMetadata, expectedGeneration) =>
+                onUpdateAttachmentMetadata?.(
+                  record,
+                  column.key,
+                  att.id || att.assetId,
+                  nextMetadata,
+                  expectedGeneration,
+                )
+            : undefined
+        }
+        editMetadataDisabled={disabled}
+        draftGeneration={record.generation}
       />
     </div>
   );

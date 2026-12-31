@@ -5000,5 +5000,46 @@ describeEmbeddedPostgres("Record file, image, and video attachments & private as
     );
     expect(updatedHistoryEntry).toBeDefined();
     expect(wavAttachmentId).toBeTruthy();
+
+    // 7. Reordering files via PATCH /records/:id preserves retained attachment IDs & metadata
+    const reorderedRes = await request(app)
+      .patch(`/api/companies/${companyId}/records/${recId}`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        properties: {
+          source_files: [vttUpload.body.attachment.assetId, wavAssetId],
+        },
+        expectedGeneration: replacedPatch.body.record.generation,
+      })
+      .expect(200);
+
+    const retainedAfterReorder = (
+      reorderedRes.body.properties.source_files as Array<{
+        id: string;
+        assetId: string;
+        metadata?: Record<string, unknown>;
+      }>
+    ).find((a) => a.assetId === wavAssetId);
+    expect(retainedAfterReorder?.id).toBe(wavAttachmentId);
+    expect(retainedAfterReorder?.metadata).toEqual({
+      role: "voiceover",
+      notes: "Clean replace",
+    });
+
+    // Updating metadata by the original attachment row ID still succeeds after files property sync
+    const postReorderPatch = await request(app)
+      .patch(`/api/companies/${companyId}/records/${recId}/attachments/${wavAttachmentId}`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        metadata: { notes: "Updated after reorder" },
+        merge: true,
+        expectedGeneration: reorderedRes.body.generation,
+      })
+      .expect(200);
+    expect(postReorderPatch.body.attachment.id).toBe(wavAttachmentId);
+    expect(postReorderPatch.body.attachment.metadata).toEqual({
+      role: "voiceover",
+      notes: "Updated after reorder",
+    });
   });
 });

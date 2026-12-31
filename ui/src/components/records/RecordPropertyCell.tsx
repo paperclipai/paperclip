@@ -291,6 +291,7 @@ export interface RecordPropertyCellProps {
     columnKey: string,
     attachmentId: string,
     metadata: RecordAttachmentMetadata,
+    expectedGeneration?: number,
   ) => void | Promise<void>;
 }
 

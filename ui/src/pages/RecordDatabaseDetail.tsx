@@ -782,16 +782,18 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
       columnKey,
       attachmentId,
       metadata,
+      expectedGeneration,
     }: {
       record: CompanyRecord;
       columnKey: string;
       attachmentId: string;
       metadata: import("@paperclipai/shared").RecordAttachmentMetadata;
+      expectedGeneration?: number;
     }) =>
       recordsApi.updateAttachmentMetadata(selectedCompanyId!, record.id, attachmentId, {
         metadata,
         column: columnKey,
-        expectedGeneration: record.generation,
+        expectedGeneration: expectedGeneration ?? record.generation,
       }),
     onSuccess: async () => {
       setMutationError(null);
@@ -806,9 +808,10 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
       columnKey: string,
       attachmentId: string,
       metadata: import("@paperclipai/shared").RecordAttachmentMetadata,
+      expectedGeneration?: number,
     ) =>
       updateTableAttachmentMetadataMutation
-        .mutateAsync({ record, columnKey, attachmentId, metadata })
+        .mutateAsync({ record, columnKey, attachmentId, metadata, expectedGeneration })
         .then(() => undefined),
     [updateTableAttachmentMetadataMutation],
   );

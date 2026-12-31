@@ -704,17 +704,19 @@ export function useRecordDetailMutations({
       columnKey,
       metadata,
       merge,
+      expectedGeneration,
     }: {
       attachmentId: string;
       columnKey?: string;
       metadata: RecordAttachmentMetadata;
       merge?: boolean;
+      expectedGeneration?: number;
     }) =>
       recordsApi.updateAttachmentMetadata(companyId, record!.id, attachmentId, {
         metadata,
         ...(merge !== undefined ? { merge } : {}),
         ...(columnKey ? { column: columnKey } : {}),
-        expectedGeneration: record?.generation,
+        expectedGeneration: expectedGeneration ?? record?.generation,
       }),
     onSuccess: async (result) => {
       await syncUpdatedRecord(result.record);
@@ -775,9 +777,10 @@ export function useRecordDetailMutations({
       columnKey: string,
       attachmentId: string,
       metadata: RecordAttachmentMetadata,
+      expectedGeneration?: number,
     ) =>
       updateAttachmentMetadataMutation
-        .mutateAsync({ columnKey, attachmentId, metadata })
+        .mutateAsync({ columnKey, attachmentId, metadata, expectedGeneration })
         .then(() => undefined),
     uploadInlineAttachment: (file: File) =>
       uploadInlineAttachmentMutation.mutateAsync(file),

@@ -41,8 +41,10 @@ export interface RecordMediaPreviewDialogProps {
   onUpdateMetadata?: (
     attachment: RecordHydratedAttachment,
     metadata: RecordAttachmentMetadata,
+    expectedGeneration?: number,
   ) => void | Promise<void>;
   editMetadataDisabled?: boolean;
+  draftGeneration?: number;
   contextLabel?: string;
 }
 
@@ -88,6 +90,7 @@ export function RecordMediaPreviewDialog({
   removeDisabled = false,
   onUpdateMetadata,
   editMetadataDisabled = false,
+  draftGeneration,
   contextLabel,
 }: RecordMediaPreviewDialogProps) {
   const items = useMemo<readonly RecordHydratedAttachment[]>(() => {
@@ -98,10 +101,13 @@ export function RecordMediaPreviewDialog({
   const [currentIndex, setCurrentIndex] = useState(() =>
     clampIndex(initialIndex, items.length),
   );
+  const [metadataEditorOpen, setMetadataEditorOpen] = useState(false);
 
   useEffect(() => {
     if (open) {
       setCurrentIndex(clampIndex(initialIndex, items.length));
+    } else {
+      setMetadataEditorOpen(false);
     }
     // Intentionally sync only when opening or when the caller changes initialIndex.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -114,6 +120,11 @@ export function RecordMediaPreviewDialog({
   const hasMultiple = items.length > 1;
   const safeIndex = clampIndex(currentIndex, items.length);
   const current = items[safeIndex] ?? null;
+  const currentAttachmentKey = current ? current.id || current.assetId : "";
+
+  useEffect(() => {
+    setMetadataEditorOpen(false);
+  }, [currentAttachmentKey]);
 
   const goPrev = useCallback(() => {
     if (items.length < 2) return;
@@ -126,7 +137,7 @@ export function RecordMediaPreviewDialog({
   }, [items.length]);
 
   useEffect(() => {
-    if (!open || !hasMultiple) return;
+    if (!open || !hasMultiple || metadataEditorOpen) return;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.metaKey || event.ctrlKey || event.altKey) return;
       const target = event.target;
@@ -146,7 +157,7 @@ export function RecordMediaPreviewDialog({
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [open, hasMultiple, goPrev, goNext]);
+  }, [open, hasMultiple, metadataEditorOpen, goPrev, goNext]);
 
   if (!current) return null;
 
@@ -386,14 +397,19 @@ export function RecordMediaPreviewDialog({
             >
               Close
             </Button>
-            {onUpdateMetadata && !editMetadataDisabled ? (
+            {onUpdateMetadata ? (
               <RecordAttachmentMetadataPopover
+                key={currentAttachmentKey}
                 attachment={current}
+                draftGeneration={draftGeneration}
                 disabled={editMetadataDisabled}
+                onOpenChange={setMetadataEditorOpen}
                 align="start"
-                onSave={(nextMetadata) => onUpdateMetadata(current, nextMetadata)}
+                onSave={(nextMetadata, expectedGeneration) =>
+                  onUpdateMetadata(current, nextMetadata, expectedGeneration)
+                }
                 trigger={
-                  <Button type="button" variant="ghost" size="sm">
+                  <Button type="button" variant="ghost" size="sm" disabled={editMetadataDisabled}>
                     <Tag className="size-3.5" />
                     <span>{parsedMeta.hasAny ? "Edit metadata" : "Add metadata"}</span>
                   </Button>

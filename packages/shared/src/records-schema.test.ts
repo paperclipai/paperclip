@@ -1522,13 +1522,23 @@ describe("recordAttachmentMetadataSchema & helpers", () => {
     });
   });
 
+  it("rejects non-string values for reserved role, label, and notes fields while allowing null deletions", () => {
+    expect(recordAttachmentMetadataSchema.safeParse({ notes: true }).success).toBe(false);
+    expect(recordAttachmentMetadataSchema.safeParse({ role: 42 }).success).toBe(false);
+    expect(recordAttachmentMetadataSchema.safeParse({ label: false }).success).toBe(false);
+    expect(recordAttachmentMetadataSchema.safeParse({ role: null, label: null, notes: null }).success).toBe(true);
+  });
+
   it("supports uploadAttachment metadata and updateAttachmentMetadata via in-memory SDK", async () => {
     const backend = createInMemoryPaperclipBackend({ companyId: "co-meta" });
-    const client = paperclip({ fetch: backend.fetch, companyId: "co-meta" });
+    const client = paperclip({ fetch: backend.fetch, company: "co-meta" });
     await client.records.databases.create({
       path: "marketing/assets",
       name: "Assets",
-      columns: [{ key: "source_files", name: "Source Files", kind: "files" }],
+      columns: [
+        { key: "source_files", name: "Source Files", kind: "files" },
+        { key: "deliverables", name: "Deliverables", kind: "files" },
+      ],
     });
     const created = await client.records.create("marketing/assets", { title: "Launch Video" });
 
@@ -1562,5 +1572,61 @@ describe("recordAttachmentMetadataSchema & helpers", () => {
       label: "EN Subtitles",
       notes: "Timed to final 16:9 cut",
     });
+
+    // Supports typed null deletion of reserved string keys
+    const deletedNote = await client.records.updateAttachmentMetadata(
+      created.id,
+      uploaded.attachment.id,
+      {
+        metadata: { notes: null },
+        merge: true,
+        column: "source_files",
+        expectedGeneration: updated.record.generation,
+      },
+    );
+    expect(deletedNote.attachment.metadata).toEqual({
+      role: "captions",
+      label: "EN Subtitles",
+    });
+
+    // Validates merged metadata against key-count limits
+    const fullMeta: Record<string, string> = {};
+    for (let i = 0; i < 32; i += 1) {
+      fullMeta[`k_${i}`] = `v_${i}`;
+    }
+    const filled = await client.records.updateAttachmentMetadata(
+      created.id,
+      uploaded.attachment.id,
+      { metadata: fullMeta, merge: false, column: "source_files" },
+    );
+    await expect(
+      client.records.updateAttachmentMetadata(created.id, uploaded.attachment.id, {
+        metadata: { extra_key: "overflow" },
+        merge: true,
+        column: "source_files",
+        expectedGeneration: filled.record.generation,
+      }),
+    ).rejects.toThrow();
+
+    // Rejects ambiguous assetId when the same asset is attached to two files columns
+    const sharedAssetId = uploaded.attachment.assetId;
+    await client.records.update(created.id, {
+      properties: { deliverables: [sharedAssetId] },
+    });
+    await expect(
+      client.records.updateAttachmentMetadata(created.id, sharedAssetId, {
+        metadata: { role: "ambiguous" },
+      }),
+    ).rejects.toThrow(/ambiguous|multiple/i);
+
+    // Removing an attachment and re-adding its assetId clears stale metadata
+    await client.records.update(created.id, {
+      properties: { source_files: [] },
+    });
+    const readded = await client.records.update(created.id, {
+      properties: { source_files: [sharedAssetId] },
+    });
+    const sourceFilesProp = readded.properties.source_files as Array<{ metadata?: Record<string, unknown> }>;
+    expect(sourceFilesProp[0]?.metadata).toEqual({});
   });
 });
