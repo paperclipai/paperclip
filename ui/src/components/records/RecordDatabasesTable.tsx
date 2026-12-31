@@ -302,7 +302,7 @@ export function RecordDatabasesTable({
                         </button>
                         {group.folderPath ? (
                           <Link
-                            to={`/records/${group.folderPath}`}
+                            to={`/databases/${group.folderPath}`}
                             className="inline-flex min-w-0 items-center gap-1.5 text-foreground transition-colors hover:underline"
                           >
                             {isCollapsed ? (
@@ -355,7 +355,7 @@ export function RecordDatabasesTable({
                           >
                             <div className="inline-flex items-center gap-1.5">
                               <Link
-                                to={`/records/${db.path}`}
+                                to={`/databases/${db.path}`}
                                 className="font-medium text-foreground hover:underline"
                               >
                                 {db.name}

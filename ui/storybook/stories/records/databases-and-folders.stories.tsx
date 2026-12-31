@@ -12,7 +12,7 @@ const meta = {
   component: RecordsStorybookHost,
   parameters: {
     layout: "fullscreen",
-    initialEntries: ["/PAP/records"],
+    initialEntries: ["/PAP/databases"],
     paperclip: {
       capabilities: ["records/databases-and-folders"],
       status: "current",
@@ -169,7 +169,7 @@ export const GroupedCollapseAndSearch: Story = {
 
 export const ScopedFolderView: Story = {
   parameters: {
-    initialEntries: ["/PAP/records/aeo"],
+    initialEntries: ["/PAP/databases/aeo"],
   },
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
@@ -203,7 +203,7 @@ export const InteractiveFolderFiltering: Story = {
 
 export const RenameFolderFromKebabMenu: Story = {
   parameters: {
-    initialEntries: ["/PAP/records/aeo"],
+    initialEntries: ["/PAP/databases/aeo"],
   },
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);

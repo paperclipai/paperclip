@@ -164,7 +164,7 @@ export function RecordBreadcrumbsNav({
       <nav aria-label="Database breadcrumb" className="flex flex-wrap items-center gap-1.5 text-sm">
         {crumbs.map((crumb, idx) => {
           const isLast = idx === crumbs.length - 1;
-          const isFolderSegment = idx > 0 && crumb.href?.startsWith("/records/") && !isLast;
+          const isFolderSegment = idx > 0 && crumb.href?.startsWith("/databases/") && !isLast;
           return (
             <span key={`${crumb.label}-${idx}`} className="inline-flex items-center gap-1.5">
               {idx > 0 ? (
@@ -352,7 +352,7 @@ export function RecordFolderTreeRail({
             )}
 
             <Link
-              to={`/records/${node.path}`}
+              to={`/databases/${node.path}`}
               onClick={() => onSelectFolder?.(node.path)}
               className="flex min-w-0 flex-1 items-center gap-1.5 py-0.5"
             >
@@ -435,7 +435,7 @@ export function RecordFolderTreeRail({
       <ul className="space-y-0.5">
         <li>
           <Link
-            to="/records"
+            to="/databases"
             onClick={() => onSelectFolder?.(null)}
             className={cn(
               "flex h-9 items-center gap-2 rounded-md px-2.5 text-sm transition-colors",

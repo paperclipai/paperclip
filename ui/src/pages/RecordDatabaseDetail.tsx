@@ -606,7 +606,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
   const handleOpenRecord = useCallback(
     (recordId: string) => {
       if (effectiveViewSettings.openMode === "full_page") {
-        navigate(`/records/item/${recordId}`);
+        navigate(`/databases/item/${recordId}`);
         return;
       }
       const next = new URLSearchParams(searchParams);
@@ -631,7 +631,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
       await invalidateDatabaseAndRecords();
       if (updated.path !== databasePath) {
         const qs = searchParams.toString();
-        navigate(`/records/${updated.path}${qs ? `?${qs}` : ""}`);
+        navigate(`/databases/${updated.path}${qs ? `?${qs}` : ""}`);
       }
     },
     onError: (err) => setMutationError(describeError(err).body),

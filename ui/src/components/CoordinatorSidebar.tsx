@@ -70,7 +70,7 @@ const moreDestinations: readonly {
   { label: "Projects", to: "/projects", icon: Folder, group: 0, end: true },
   { label: "Routines", to: "/routines", icon: Repeat, group: 0 },
   { label: "Library", to: "/artifacts", icon: Boxes, group: 0 },
-  { label: "Databases", to: "/records", icon: Database, group: 0 },
+  { label: "Databases", to: "/databases", icon: Database, group: 0 },
   { label: "Agents", to: "/agents/all", icon: Network, group: 1 },
   { label: "Skills", to: "/skills", icon: Boxes, group: 1 },
   { label: "Plugins", to: "/apps", icon: Unplug, group: 1 },

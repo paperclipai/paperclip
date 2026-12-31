@@ -184,10 +184,10 @@ export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
       await invalidateAllRecords();
       if (normalizedFolder) {
         if (normalizedFolder === result.fromPrefix) {
-          navigate(`/records/${result.toPrefix}`);
+          navigate(`/databases/${result.toPrefix}`);
         } else if (normalizedFolder.startsWith(`${result.fromPrefix}/`)) {
           const suffix = normalizedFolder.slice(result.fromPrefix.length);
-          navigate(`/records/${result.toPrefix}${suffix}`);
+          navigate(`/databases/${result.toPrefix}${suffix}`);
         }
       }
     },
@@ -440,7 +440,7 @@ export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
                   if (search.trim()) {
                     setSearch("");
                   } else {
-                    navigate("/records");
+                    navigate("/databases");
                   }
                 }}
               />
@@ -777,14 +777,14 @@ export function RecordPathRoute() {
   useEffect(() => {
     if (resolution?.kind === "not_found") {
       setBreadcrumbs([
-        { label: "Databases", href: "/records" },
+        { label: "Databases", href: "/databases" },
         { label: normalizedSplat },
       ]);
     }
   }, [normalizedSplat, resolution?.kind, setBreadcrumbs]);
 
   if (!normalizedSplat) {
-    return <Navigate to="/records" replace />;
+    return <Navigate to="/databases" replace />;
   }
 
   if (databasesQuery.isLoading || queryView.kind === "reconnecting") {
@@ -826,7 +826,7 @@ export function RecordPathRoute() {
       />
       <div className="flex justify-center">
         <Button asChild variant="outline">
-          <Link to="/records">
+          <Link to="/databases">
             <ArrowLeft className="size-4" />
             Back to Databases
           </Link>

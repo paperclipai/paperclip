@@ -7,7 +7,21 @@ import {
 } from "./record-link";
 
 describe("parseRecordLinkHref", () => {
-  it("recognizes company-prefixed and unprefixed /records/item/:recordId paths", () => {
+  it("recognizes company-prefixed and unprefixed /databases/item/:recordId and legacy /records/item/:recordId paths", () => {
+    expect(parseRecordLinkHref("/PAP/databases/item/rec-123")).toEqual({
+      recordId: "rec-123",
+      databasePath: null,
+      companyPrefix: "PAP",
+      href: "/PAP/databases/item/rec-123",
+    });
+
+    expect(parseRecordLinkHref("/databases/item/rec-456?tab=body#summary")).toEqual({
+      recordId: "rec-456",
+      databasePath: null,
+      companyPrefix: null,
+      href: "/databases/item/rec-456?tab=body#summary",
+    });
+
     expect(parseRecordLinkHref("/PAP/records/item/rec-123")).toEqual({
       recordId: "rec-123",
       databasePath: null,
@@ -23,7 +37,25 @@ describe("parseRecordLinkHref", () => {
     });
   });
 
-  it("recognizes database drawer URLs with ?record=:recordId", () => {
+  it("recognizes database drawer URLs with ?record=:recordId on /databases and legacy /records", () => {
+    expect(
+      parseRecordLinkHref("/PAP/databases/marketing/deliverables?record=rec-wave1"),
+    ).toEqual({
+      recordId: "rec-wave1",
+      databasePath: "marketing/deliverables",
+      companyPrefix: "PAP",
+      href: "/PAP/databases/marketing/deliverables?record=rec-wave1",
+    });
+
+    expect(
+      parseRecordLinkHref("/databases/aeo/queries?view=board&record=rec-789"),
+    ).toEqual({
+      recordId: "rec-789",
+      databasePath: "aeo/queries",
+      companyPrefix: null,
+      href: "/databases/aeo/queries?view=board&record=rec-789",
+    });
+
     expect(
       parseRecordLinkHref("/PAP/records/marketing/deliverables?record=rec-wave1"),
     ).toEqual({

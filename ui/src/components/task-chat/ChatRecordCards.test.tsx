@@ -40,7 +40,7 @@ const DB: ChatRecordDatabaseRef = {
   path: "marketing/deliverables",
   name: "Deliverables",
   singularName: "Deliverable",
-  href: "/records/marketing/deliverables",
+  href: "/databases/marketing/deliverables",
 };
 
 const COLUMNS: ChatRecordTableColumn[] = [
@@ -52,7 +52,7 @@ const ROWS: ChatRecordTableRow[] = Array.from({ length: 5 }, (_, idx) => ({
   id: `rec-${idx + 1}`,
   recordKey: `deliv-${idx + 1}`,
   title: `Launch Deliverable ${idx + 1}`,
-  href: `/records/item/rec-${idx + 1}`,
+  href: `/databases/item/rec-${idx + 1}`,
   mutation: idx === 0 ? "created" : "updated",
   status: { id: "ready", key: "ready", label: "Ready", tone: "success", group: "done" },
   cells: {
@@ -65,7 +65,7 @@ const RECORD: ChatRecordSummary = {
   id: "rec-1",
   recordKey: "slack-campaign",
   title: "Slack in Paperclip",
-  href: "/records/item/rec-1",
+  href: "/databases/item/rec-1",
   database: DB,
   status: { id: "ready", key: "ready", label: "Ready", tone: "success", group: "done" },
   generation: 2,
@@ -174,7 +174,7 @@ describe("ChatRecordCards", () => {
           path: "marketing/assets",
           name: "Assets",
           singularName: "Asset",
-          href: "/records/marketing/assets",
+          href: "/databases/marketing/assets",
         },
         createdCount: 1,
         updatedCount: 1,
@@ -195,7 +195,7 @@ describe("ChatRecordCards", () => {
           path: "marketing/waves",
           name: "Waves",
           singularName: "Wave",
-          href: "/records/marketing/waves",
+          href: "/databases/marketing/waves",
         },
         createdCount: 1,
         updatedCount: 0,
@@ -323,7 +323,7 @@ describe("ChatRecordCards", () => {
               path: "marketing/assets",
               name: "Assets",
               singularName: "Asset",
-              href: "/records/marketing/assets",
+              href: "/databases/marketing/assets",
             },
             createdCount: 5,
             updatedCount: 0,
@@ -553,8 +553,8 @@ describe("ChatRecordCards", () => {
         database={DB}
         columns={COLUMNS}
         rows={[
-          { ...ROWS[0]!, id: id1, href: `/records/item/${id1}` },
-          { ...ROWS[1]!, id: id2, href: `/records/item/${id2}` },
+          { ...ROWS[0]!, id: id1, href: `/databases/item/${id1}` },
+          { ...ROWS[1]!, id: id2, href: `/databases/item/${id2}` },
         ]}
         totalCreated={2}
       />,
@@ -563,7 +563,7 @@ describe("ChatRecordCards", () => {
     const openTableLink = links.find((a) => a.textContent?.includes("Open table"));
     const breadcrumbLink = links.find((a) => a.textContent?.includes(DB.path));
     expect(openTableLink?.getAttribute("href")).toBe(
-      `/records/${DB.path}?ids=${encodeURIComponent(`${id1},${id2}`)}&filterOverride=1`,
+      `/databases/${DB.path}?ids=${encodeURIComponent(`${id1},${id2}`)}&filterOverride=1`,
     );
     expect(breadcrumbLink?.getAttribute("href")).toBe(DB.href);
   });
@@ -576,8 +576,8 @@ describe("ChatRecordCards", () => {
         database={DB}
         columns={COLUMNS}
         rows={[
-          { ...ROWS[0]!, id: activeId, mutation: "updated", href: `/records/item/${activeId}` },
-          { ...ROWS[1]!, id: archivedId, mutation: "archived", href: `/records/item/${archivedId}` },
+          { ...ROWS[0]!, id: activeId, mutation: "updated", href: `/databases/item/${activeId}` },
+          { ...ROWS[1]!, id: archivedId, mutation: "archived", href: `/databases/item/${archivedId}` },
         ]}
         totalCreated={2}
       />,
@@ -586,7 +586,7 @@ describe("ChatRecordCards", () => {
       a.textContent?.includes("Open table"),
     );
     expect(mixedOpenTable?.getAttribute("href")).toBe(
-      `/records/${DB.path}?ids=${encodeURIComponent(activeId)}&filterOverride=1`,
+      `/databases/${DB.path}?ids=${encodeURIComponent(activeId)}&filterOverride=1`,
     );
 
     const archiveOnlyEl = mount(
@@ -594,7 +594,7 @@ describe("ChatRecordCards", () => {
         database={DB}
         columns={COLUMNS}
         rows={[
-          { ...ROWS[0]!, id: archivedId, mutation: "archived", href: `/records/item/${archivedId}` },
+          { ...ROWS[0]!, id: archivedId, mutation: "archived", href: `/databases/item/${archivedId}` },
         ]}
         totalCreated={1}
       />,
@@ -613,14 +613,14 @@ describe("ChatRecordCards", () => {
         <CreatedRecordsTableCard
           database={DB}
           columns={COLUMNS}
-          rows={[{ ...ROWS[0]!, id: id1, title: "Plain Ticket 170", href: `/records/item/${id1}` }]}
+          rows={[{ ...ROWS[0]!, id: id1, title: "Plain Ticket 170", href: `/databases/item/${id1}` }]}
           totalCreated={1}
         />
-        <SingleRecordCard record={{ ...RECORD, id: id1, title: "Spotlight Record", href: `/records/item/${id1}` }} />
+        <SingleRecordCard record={{ ...RECORD, id: id1, title: "Spotlight Record", href: `/databases/item/${id1}` }} />
       </TaskRecordPanelContext.Provider>,
     );
 
-    const recordLinks = Array.from(el.querySelectorAll(`a[href="/records/item/${id1}"]`));
+    const recordLinks = Array.from(el.querySelectorAll(`a[href="/databases/item/${id1}"]`));
     expect(recordLinks.length).toBeGreaterThanOrEqual(2);
 
     // Unmodified primary click opens in side panel
@@ -672,9 +672,9 @@ describe("ChatRecordCards", () => {
               name: "Campaigns",
               singularName: "Campaign",
               path: "marketing/campaigns",
-              href: "/records/marketing/campaigns",
+              href: "/databases/marketing/campaigns",
             },
-            tableHref: "/records/marketing/campaigns?ids=11111111-1111-4111-8111-111111111111&filterOverride=1",
+            tableHref: "/databases/marketing/campaigns?ids=11111111-1111-4111-8111-111111111111&filterOverride=1",
             createdCount: 2,
             updatedCount: 0,
             archivedCount: 1,
