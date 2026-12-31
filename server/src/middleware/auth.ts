@@ -506,7 +506,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
       ? null
       : await agentApiKeyAuthenticationStatement(db)
           .execute({ keyHash: hashToken(token) })
-          .then((rows) => rows.find((row) => !row.expiresAt || row.expiresAt.getTime() > Date.now()) ?? null); if (key) recordVerifiedHttpCaller(req, { type: "agent", agentId: key.agentId, companyId: key.companyId, userId: key.responsibleUserId ?? undefined, source: "agent_key", keyId: key.id }); if (key) recordVerifiedHttpCaller(req, { type: "agent", agentId: key.agentId, companyId: key.companyId, userId: key.responsibleUserId ?? undefined, source: "agent_key", keyId: key.id });
+          .then((rows) => rows.find((row) => !row.expiresAt || row.expiresAt.getTime() > Date.now()) ?? null); if (key) recordVerifiedHttpCaller(req, { type: "agent", agentId: key.agentId, companyId: key.companyId, userId: key.responsibleUserId ?? undefined, source: "agent_key", keyId: key.id });
 
     if (!key) {
       const claims = verifiedClaims;
