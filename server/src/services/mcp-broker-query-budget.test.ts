@@ -4,10 +4,13 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  agents,
   authUsers,
   companies,
   companyMemberships,
   createDb,
+  dotAgentBindings,
+  instanceSettings,
   mcpOauthClientMirrorState,
   mcpOauthClients,
   mcpOauthGrants,
@@ -32,6 +35,7 @@ import {
   CLOUD_RUNTIME_IDENTITY_ISSUER,
   verifyCloudControlAssertion,
 } from "./cloud-runtime-identity.js";
+import * as runtimeIdentity from "./cloud-runtime-identity.js";
 import { distributionBundleDigest } from "./distribution-plugin-catalog.js";
 import type { VerifiedIdleCapabilities } from "./idle-incoming-wake-capability.js";
 import { readIdleSleepSafety } from "./idle-sleep-safety.js";
@@ -107,7 +111,7 @@ function makeRevocationReceipt(grantId: string, instanceId: string): McpRevocati
   };
 }
 
-function makeVerifiedMcpCapability(ownerId: string, stackId: string): VerifiedIdleCapabilities {
+function makeVerifiedMcpCapability(ownerId: string, stackId: string, catalog = false): VerifiedIdleCapabilities {
   const pair = generateKeyPairSync("ed25519");
   const kid = randomUUID();
   const issued = Math.floor(Date.now() / 1000);
@@ -123,6 +127,7 @@ function makeVerifiedMcpCapability(ownerId: string, stackId: string): VerifiedId
     iat: issued,
     exp: issued + 60,
     idleCapabilities: {
+      ...(catalog ? { deadlineCatalog: "domain_deadlines_v1" } : {}),
       incomingWake: {
         version: 1,
         ownerId,
@@ -193,7 +198,7 @@ describeDb("MCP broker O(1) query budget and held-worker idle sleep proof (Postg
     return id;
   }
 
-  async function seedCompanyWithActiveGrant(index: number, instanceId: string): Promise<{
+  async function seedCompanyWithActiveGrant(index: number, instanceId: string, dot = false): Promise<{
     companyId: string;
     grantId: string;
   }> {
@@ -221,14 +226,22 @@ describeDb("MCP broker O(1) query budget and held-worker idle sleep proof (Postg
       membershipRole: "owner",
       status: "active",
     });
+    const agentId = dot ? randomUUID() : null;
+    if (agentId) {
+      await db.insert(agents).values({
+        id: agentId, companyId, name: "Dot", status: "idle", adapterType: "paperclip_runner",
+        adapterConfig: { provider: "openai_dot" },
+      });
+    }
     await db.insert(mcpOauthGrants).values({
       id: grantId,
       companyId,
       userId,
       clientId,
-      resource: PERSONAL_RESOURCE,
-      purpose: "personal",
-      scopes: ["paperclip:read"],
+      agentId,
+      resource: dot ? DOT_RESOURCE : PERSONAL_RESOURCE,
+      purpose: dot ? "agent" : "personal",
+      scopes: dot ? ["paperclip:agent"] : ["paperclip:read"],
       revokedAt: null,
       revocationRevision: 0,
       revocationIndexReceipt: makeRevocationReceipt(grantId, instanceId),
@@ -242,6 +255,11 @@ describeDb("MCP broker O(1) query budget and held-worker idle sleep proof (Postg
       revocationRevision: 0,
       expiresAt: tokenExpiry,
     });
+    if (agentId) {
+      await db.insert(dotAgentBindings).values({
+        companyId, agentId, operatorId: userId, grantId, providerKind: "openai_dot", status: "ready",
+      });
+    }
     return { companyId, grantId };
   }
 
@@ -316,6 +334,7 @@ describeDb("MCP broker O(1) query budget and held-worker idle sleep proof (Postg
     await db.delete(authUsers);
     await db.delete(pluginCompanySettings);
     await db.delete(plugins);
+    await db.delete(agents);
     await db.delete(companies);
     await rm(root, { recursive: true, force: true });
   });
@@ -451,6 +470,103 @@ describeDb("MCP broker O(1) query budget and held-worker idle sleep proof (Postg
     expect(companySettingsSelects).toHaveLength(1);
   });
 
+  async function seedPublishedMirror(now: number, dot = false) {
+    vi.spyOn(runtimeIdentity, "getCloudRuntimeIdentity").mockReturnValue({
+      stackId: STACK_ID,
+      claimId: "33333333-3333-4333-8333-333333333333",
+      previousOrigin: ORIGIN,
+      canonicalOrigin: ORIGIN,
+      stackSlug: "mcp-budget",
+      appliedAt: new Date(now - 10_000),
+    });
+    const deviceStatusKey = deriveLocalEncryptedInstanceSecret(
+      `mcp-device-status:v1:${INSTANCE_ID}`,
+      process.env,
+      { readOnly: true },
+    );
+    const keyId = mcpDeviceStatusKeyId(deviceStatusKey);
+    const mirror = {
+      version: 1 as const,
+      instanceId: INSTANCE_ID,
+      origin: ORIGIN,
+      revision: 1,
+      enabled: true,
+      frontDoor: "tenant-personal-v1" as const,
+      ...(dot ? { dotProfile: "hosted-dot-v1" as const } : {}),
+      deviceStatus: {
+        keyId,
+        generation: mcpDeviceStatusGeneration({ instanceId: INSTANCE_ID, origin: ORIGIN, revision: 1, keyId }, []),
+        count: 0,
+      },
+    };
+    await db.insert(mcpOauthClientMirrorState).values({
+      id: "public",
+      enabled: true,
+      remoteResponsibility: true,
+      revision: 1,
+      deviceCutoverStackId: STACK_ID,
+      deviceCutoverAt: new Date(now - 10_000),
+      receipt: { ...mirror, generation: mcpClientMirrorGeneration(mirror) },
+    });
+  }
+
+  it.each([
+    { mode: "ordinary", scheduled: false, catalog: false },
+    { mode: "scheduled v2", scheduled: true, catalog: false },
+    { mode: "domain deadlines", scheduled: true, catalog: true },
+  ])("requires the local Dot cutover for $mode sleep even with a published mirror", async ({ scheduled, catalog }) => {
+    const now = Date.parse("2099-08-19T00:00:00.000Z");
+    const capabilities = makeVerifiedMcpCapability(OWNER_ID, STACK_ID, catalog);
+    const hold = () => ({
+      ownerId: OWNER_ID,
+      draining: true,
+      startedAt: new Date(now - 1_000),
+      expiresAt: new Date(now + 300_000),
+      activeRuns: 0,
+      pendingWakes: 0,
+    });
+    const inspect = (collectDiagnostics = false) => readIdleSleepSafety(
+      db, hold, () => now, OWNER_ID, async () => "none", undefined, undefined, scheduled, scheduled,
+      { incomingWake: capabilities, deadlineCapability: catalog ? capabilities : undefined, collectDiagnostics },
+    );
+    const [settings] = await db.select().from(instanceSettings);
+    const experimental = { enableOpenAiDot: true };
+    await seedCompanyWithActiveGrant(1, INSTANCE_ID, true);
+    await seedPublishedMirror(now, true);
+    const unregister = registerIdleMcpOwners(db, {
+      config: { origin: ORIGIN, resource: PERSONAL_RESOURCE },
+      personal: null,
+      dot: null,
+      clientMirrorInstanceId: INSTANCE_ID,
+    });
+    try {
+      await db.insert(instanceSettings).values({ experimental })
+        .onConflictDoUpdate({ target: instanceSettings.singletonKey, set: { experimental } });
+      const incomplete = await inspect();
+      expect(incomplete.backgroundWork).toBe("present");
+      expect(incomplete.mcpWakeAdmission).toBeUndefined();
+      const diagnostic = await inspect(true);
+      expect(diagnostic.backgroundWork).toBe("present");
+      expect(diagnostic.mcpWakeAdmission).toBeUndefined();
+      expect(diagnostic.diagnostics?.checks).toContainEqual({
+        reason: catalog ? "deadlines.catalog" : "mcp.schedule",
+        state: "present",
+      });
+
+      await db.update(mcpOauthClientMirrorState).set({
+        dotDeviceCutover: { version: 1, profile: "hosted-dot-v1", stackId: STACK_ID, instanceId: INSTANCE_ID, origin: ORIGIN },
+      });
+      const ready = await inspect();
+      expect(ready.backgroundWork).toBe("none");
+      expect(ready.mcpWakeAdmission?.lanes).toMatchObject([{ profile: "dot-mcp", tokenKind: "access" }]);
+      expect(ready.mcpWakeAdmission?.lanes[0]?.keys).toHaveLength(1);
+    } finally {
+      unregister();
+      if (settings) await db.update(instanceSettings).set({ experimental: settings.experimental });
+      else await db.delete(instanceSettings);
+    }
+  });
+
   it("refreshes expired 60s plugin identities before holding workers for idle sleep so held workers do not block sleep, and fails closed on stale or invalidated snapshots", async () => {
     const pluginId = await seedPlugin(MANAGED_PLUGIN_KEY);
     const seeded = await seedCompanyWithActiveGrant(1, INSTANCE_ID);
@@ -461,47 +577,7 @@ describeDb("MCP broker O(1) query budget and held-worker idle sleep proof (Postg
     let rpcCallsWhileHeld = 0;
     let totalIdentityRpcs = 0;
 
-    // Seed published Cloud front-door mirror state so readIdleSleepSafety can return backgroundWork: "none".
-    const deviceStatusKey = deriveLocalEncryptedInstanceSecret(
-      `mcp-device-status:v1:${INSTANCE_ID}`,
-      process.env,
-      { readOnly: true },
-    );
-    const deviceStatusKeyId = mcpDeviceStatusKeyId(deviceStatusKey);
-    const deviceStatus = {
-      keyId: deviceStatusKeyId,
-      generation: mcpDeviceStatusGeneration(
-        { instanceId: INSTANCE_ID, origin: ORIGIN, revision: 1, keyId: deviceStatusKeyId },
-        [],
-      ),
-      count: 0,
-    };
-    const mirrorReceipt = {
-      version: 1 as const,
-      instanceId: INSTANCE_ID,
-      origin: ORIGIN,
-      revision: 1,
-      enabled: true,
-      frontDoor: "tenant-personal-v1" as const,
-      deviceStatus,
-      generation: mcpClientMirrorGeneration({
-        instanceId: INSTANCE_ID,
-        origin: ORIGIN,
-        revision: 1,
-        enabled: true,
-        frontDoor: "tenant-personal-v1",
-        deviceStatus,
-      }),
-    };
-    await db.insert(mcpOauthClientMirrorState).values({
-      id: "public",
-      enabled: true,
-      remoteResponsibility: true,
-      revision: 1,
-      deviceCutoverStackId: STACK_ID,
-      deviceCutoverAt: new Date(baseNow - 10_000),
-      receipt: mirrorReceipt,
-    });
+    await seedPublishedMirror(baseNow);
 
     // Real-style worker manager: tracks idle work like plugin-worker-manager.ts
     // and rejects any RPC once held for idle sleep.
