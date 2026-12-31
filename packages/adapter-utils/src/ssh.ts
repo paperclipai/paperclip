@@ -32,6 +32,54 @@ import {
 
 const SSH_STDIN_COMMAND = "IFS= read -r paperclip_ssh_command_b64 || exit 125; paperclip_ssh_command=$(printf '%s' \"$paperclip_ssh_command_b64\" | base64 -d) || exit 125; unset paperclip_ssh_command_b64; eval \"$paperclip_ssh_command\"";
 
+export const SSH_DIRECTORY_SYNC_INACTIVITY_TIMEOUT_MS = 5 * 60_000;
+const SSH_DIRECTORY_SYNC_KEEPALIVE_ARGS = [
+  "-o",
+  "ServerAliveInterval=15",
+  "-o",
+  "ServerAliveCountMax=3",
+] as const;
+
+function createDirectorySyncInactivityWatchdog(input: {
+  inactivityTimeoutMs: number | null | undefined;
+  direction: "to" | "from";
+  host: string;
+  onTimeout: (error: Error) => void;
+}) {
+  const timeoutMs =
+    input.inactivityTimeoutMs === undefined
+      ? SSH_DIRECTORY_SYNC_INACTIVITY_TIMEOUT_MS
+      : input.inactivityTimeoutMs;
+  let timer: NodeJS.Timeout | null = null;
+  const clear = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+  const touch = () => {
+    if (timeoutMs == null || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+      return;
+    }
+    clear();
+    const message =
+      input.direction === "to"
+        ? `SSH directory upload to ${input.host} stalled with no data activity for ${timeoutMs}ms.`
+        : `SSH directory restore from ${input.host} stalled with no data activity for ${timeoutMs}ms.`;
+    timer = setTimeout(() => {
+      timer = null;
+      input.onTimeout(new Error(message));
+    }, timeoutMs);
+  };
+  const monitor = new Transform({
+    transform(chunk, _encoding, callback) {
+      touch();
+      callback(null, chunk);
+    },
+  });
+  return { monitor, touch, clear };
+}
+
 export interface SshConnectionConfig {
   useHostAuth?: boolean;
   tailscaleSocket?: string;
@@ -1810,10 +1858,12 @@ export async function syncDirectoryToSsh(input: {
   followSymlinks?: boolean;
   onProgress?: RuntimeProgressSink;
   progressLabel?: string;
+  inactivityTimeoutMs?: number | null;
 }): Promise<void> {
   const auth = await createSshAuthArgs(input.spec);
   const sshArgs = [
     ...auth.args,
+    ...SSH_DIRECTORY_SYNC_KEEPALIVE_ARGS,
     "-p",
     String(input.spec.port),
     `${input.spec.username}@${input.spec.host}`,
@@ -1865,12 +1915,50 @@ export async function syncDirectoryToSsh(input: {
     let sshExited = false;
     let tarExitCode: number | null = null;
     let sshExitCode: number | null = null;
+    let killEscalation: NodeJS.Timeout | null = null;
+
+    const clearKillEscalation = () => {
+      if (killEscalation) {
+        clearTimeout(killEscalation);
+        killEscalation = null;
+      }
+    };
+
+    const fail = (error: Error) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      watchdog.clear();
+      watchdog.monitor.destroy();
+      tar.kill("SIGTERM");
+      ssh.kill("SIGTERM");
+      killEscalation = setTimeout(() => {
+        if (!tarExited) {
+          try { tar.kill("SIGKILL"); } catch { void 0; }
+        }
+        if (!sshExited) {
+          try { ssh.kill("SIGKILL"); } catch { void 0; }
+        }
+      }, 5_000);
+      killEscalation.unref?.();
+      reject(error);
+    };
+
+    const watchdog = createDirectorySyncInactivityWatchdog({
+      inactivityTimeoutMs: input.inactivityTimeoutMs,
+      direction: "to",
+      host: input.spec.host,
+      onTimeout: fail,
+    });
 
     const maybeFinish = () => {
       if (settled || !tarExited || !sshExited) {
         return;
       }
       settled = true;
+      watchdog.clear();
+      clearKillEscalation();
       if ((tarExitCode ?? 0) !== 0) {
         reject(new Error(tarStderr.trim() || `tar exited with code ${tarExitCode ?? -1}`));
         return;
@@ -1882,22 +1970,14 @@ export async function syncDirectoryToSsh(input: {
       resolve();
     };
 
-    const fail = (error: Error) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      tar.kill("SIGTERM");
-      ssh.kill("SIGTERM");
-      reject(error);
-    };
-
+    watchdog.monitor.on("error", fail);
     if (progress) {
       progress.counter.on("error", fail);
-      tar.stdout?.pipe(progress.counter).pipe(ssh.stdin ?? null);
+      tar.stdout?.pipe(watchdog.monitor).pipe(progress.counter).pipe(ssh.stdin ?? null);
     } else {
-      tar.stdout?.pipe(ssh.stdin ?? null);
+      tar.stdout?.pipe(watchdog.monitor).pipe(ssh.stdin ?? null);
     }
+    watchdog.touch();
     tar.stderr?.on("data", (chunk) => {
       tarStderr += String(chunk);
     });
@@ -1910,11 +1990,13 @@ export async function syncDirectoryToSsh(input: {
     tar.on("close", (code) => {
       tarExited = true;
       tarExitCode = code;
+      if (sshExited) clearKillEscalation();
       maybeFinish();
     });
     ssh.on("close", (code) => {
       sshExited = true;
       sshExitCode = code;
+      if (tarExited) clearKillEscalation();
       maybeFinish();
     });
     }).finally(auth.cleanup);
@@ -1932,6 +2014,7 @@ export async function syncDirectoryFromSsh(input: {
   exclude?: string[];
   onProgress?: RuntimeProgressSink;
   progressLabel?: string;
+  inactivityTimeoutMs?: number | null;
 }): Promise<void> {
   const auth = await createSshAuthArgs(input.spec);
   const stagingDir = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-ssh-sync-back-"));
@@ -1941,6 +2024,7 @@ export async function syncDirectoryFromSsh(input: {
   ].join(" && ");
   const sshArgs = [
     ...auth.args,
+    ...SSH_DIRECTORY_SYNC_KEEPALIVE_ARGS,
     "-p",
     String(input.spec.port),
     `${input.spec.username}@${input.spec.host}`,
@@ -1979,10 +2063,46 @@ export async function syncDirectoryFromSsh(input: {
       let tarExited = false;
       let sshExitCode: number | null = null;
       let tarExitCode: number | null = null;
+      let killEscalation: NodeJS.Timeout | null = null;
+
+      const clearKillEscalation = () => {
+        if (killEscalation) {
+          clearTimeout(killEscalation);
+          killEscalation = null;
+        }
+      };
+
+      const fail = (error: Error) => {
+        if (settled) return;
+        settled = true;
+        watchdog.clear();
+        watchdog.monitor.destroy();
+        ssh.kill("SIGTERM");
+        tar.kill("SIGTERM");
+        killEscalation = setTimeout(() => {
+          if (!sshExited) {
+            try { ssh.kill("SIGKILL"); } catch { void 0; }
+          }
+          if (!tarExited) {
+            try { tar.kill("SIGKILL"); } catch { void 0; }
+          }
+        }, 5_000);
+        killEscalation.unref?.();
+        reject(error);
+      };
+
+      const watchdog = createDirectorySyncInactivityWatchdog({
+        inactivityTimeoutMs: input.inactivityTimeoutMs,
+        direction: "from",
+        host: input.spec.host,
+        onTimeout: fail,
+      });
 
       const maybeFinish = () => {
         if (settled || !sshExited || !tarExited) return;
         settled = true;
+        watchdog.clear();
+        clearKillEscalation();
         if ((sshExitCode ?? 0) !== 0) {
           reject(new Error(sshStderr.trim() || `ssh exited with code ${sshExitCode ?? -1}`));
           return;
@@ -1994,20 +2114,14 @@ export async function syncDirectoryFromSsh(input: {
         resolve();
       };
 
-      const fail = (error: Error) => {
-        if (settled) return;
-        settled = true;
-        ssh.kill("SIGTERM");
-        tar.kill("SIGTERM");
-        reject(error);
-      };
-
+      watchdog.monitor.on("error", fail);
       if (progress) {
         progress.counter.on("error", fail);
-        ssh.stdout?.pipe(progress.counter).pipe(tar.stdin ?? null);
+        ssh.stdout?.pipe(watchdog.monitor).pipe(progress.counter).pipe(tar.stdin ?? null);
       } else {
-        ssh.stdout?.pipe(tar.stdin ?? null);
+        ssh.stdout?.pipe(watchdog.monitor).pipe(tar.stdin ?? null);
       }
+      watchdog.touch();
       ssh.stderr?.on("data", (chunk) => {
         sshStderr += String(chunk);
       });
@@ -2020,11 +2134,13 @@ export async function syncDirectoryFromSsh(input: {
       ssh.on("close", (code) => {
         sshExited = true;
         sshExitCode = code;
+        if (tarExited) clearKillEscalation();
         maybeFinish();
       });
       tar.on("close", (code) => {
         tarExited = true;
         tarExitCode = code;
+        if (sshExited) clearKillEscalation();
         maybeFinish();
       });
     });
