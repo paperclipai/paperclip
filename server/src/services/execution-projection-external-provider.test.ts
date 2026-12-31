@@ -430,7 +430,7 @@ const now = new Date("2026-10-13T18:36:00Z");
       const projections = await executionProjectionsForRuns(reader, companyId, [staleRun, foreignRun, ...unchanged], now);
       expect(museReceiverReads()).toHaveLength(1);
       expect(projections.get(staleRun)).toMatchObject({
-        phase: "queued", cause: "muse_receiver_wait", label: "No recent Muse detector check", canStop: true,
+        phase: "queued", cause: "muse_receiver_wait", label: "No recent Muse detector check", canStop: true, museDetectorOverdue: true,
       });
       expect(projections.has(foreignRun)).toBe(false);
       for (const id of unchanged) expect(projections.get(id)).toMatchObject({ phase: "queued", cause: null, canStop: true });

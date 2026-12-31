@@ -1072,6 +1072,7 @@ export function projectExecution(
       return set("queued", museWait === "effects" ? "Review unresolved Muse effects" : "Confirm earlier Muse worker stopped");
     }
     projection.cause = "muse_receiver_wait";
+    if (museWait === "silent") projection.museDetectorOverdue = true;
     projection.nextAction = museWait === "silent"
       ? "Paperclip hasn’t offered this request to Muse. Check the background detector’s last run and errors in Muse."
       : "Check the Muse connection on the agent's Runtime page. Paperclip keeps this run queued.";

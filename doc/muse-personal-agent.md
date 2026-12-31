@@ -82,7 +82,13 @@ For an agent assigned directly to Muse, Paperclip keeps new tasks and chats queu
 
 If checks stop while a task or chat is queued or the offer is still open, the next run status refresh shows **No recent Muse detector check**. For a queued request, Paperclip shows this warning even when the agent is busy. Freeing a slot alone cannot start the request. A fresh check clears the warning on refresh. It cannot confirm that Muse picked up the assignment. A review hold still takes priority.
 
-An operator can ask a connected Muse to check the existing assignment in the foreground. The installed client's `pickup --brief` reads the mailbox. It cannot start a queued run, restore detector contact or accept work. If Runner already offered the work and the offer is still open, Muse can inspect it and decide separately whether to accept under the existing permissions. Check for Stop, a previous decision or a private review notice first. Never use another pickup to override a review or repeat a decision.
+For a verified v11 connection, the company owner who connected Muse can choose **Offer task in Muse** on an eligible queued Todo. The owner must have created the task, be responsible for it and still have permission to configure and wake the agent. The agent must be idle. This option applies only to the original assignment with a single queued wake. Chats, combined requests and work awaiting review are excluded.
+
+1. Check the task and agent in the dialog. **Offer task** starts the selected run through Runner, subject to normal admission and budget limits. Other work stays queued.
+2. Wait for Paperclip to show an open offer. If the request times out or the task changes, refresh the original run and review its current status before deciding what to do. Use **Stop** to cancel in Paperclip. Check any outstanding worker review separately.
+3. Check Muse’s main chat for a request or private safety notice. If there is no notice, ask Muse to run `pickup --brief` with the paired Paperclip client and review the task. The client reads the mailbox. It cannot start a queued run, restore detector contact or accept work. Muse decides separately whether to accept under the existing permissions. Never use another pickup to override a review or repeat a decision.
+
+This is supervised pickup. It does not count as unattended delivery. If the action is unavailable, check the connection and any holds in Runtime and wait for detector checks to resume.
 
 If the acceptance deadline or assignment expiry passes before Muse claims the offer, the next refresh shows **Waiting for Runner to confirm Muse offer expiry**. A new detector check cannot reopen the offer. Wait for Runner to record the outcome or use **Stop**. Check the original run before sending another request.
 

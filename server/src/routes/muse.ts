@@ -1,9 +1,10 @@
-import { assertSupportSessionMayMintCredentials } from "../services/cloud-support-session.js";
+import { assertNotSupportSession, assertSupportSessionMayMintCredentials } from "../services/cloud-support-session.js";
 import express, { Router, type Request } from "express";
 import { z } from "zod";
 import type { Db } from "@paperclipai/db";
 import { MUSE_ASSET_VERSIONS, MUSE_PUBLIC_ROUTES, MUSE_MAX_BODY_BYTES, MUSE_OAUTH_SCOPES, MUSE_RESOURCE_PATH, musePairSchema, museRefreshSchema, museCommandSchema, museQuerySchema, museCleanupSchema, museDetectorCleanupSchema, museStopBoundarySchema, museDetectorCleanupAttestationSchema } from "@paperclipai/shared";
-import { museExternalAgents, requestMusePickup, musePickupSchema } from "../modules/external-agents/index.js";
+import { musePickupSchema, musePickupTargetSchema } from "@paperclipai/shared";
+import { museExternalAgents, requestMusePickup, musePickupEligibility } from "../modules/external-agents/index.js";
 import { museIdentity } from "../services/muse-identity.js";
 import { museOAuth } from "../services/muse-oauth.js";
 import { McpOAuthError } from "../services/public-mcp/oauth.js";
@@ -99,12 +100,22 @@ export function museBoardRoutes(db:Db,publicOrigin?: LiveOrigin<string | undefin
   }
   const invite="/companies/:companyId/muse-invitations",path="/companies/:companyId/agents/:agentId/muse-binding";
   const identitySchema=z.object({bindingId:z.uuid(),generation:z.number().int().positive(),expectedRevision:z.number().int().positive()}).strict();
-  router.post(path+"/pickup",async(req,res)=>{
-    const s=await scope(req,true);
-    if(req.actor.type!=="board"||req.actor.source!=="session")throw forbidden("Sign in to request a Muse pickup.");
-    const input=musePickupSchema.parse(req.body);
-    res.set("Cache-Control","no-store").json(await requestMusePickup(db,{...s,agentId:s.agentId!},
-      musePublicOrigin(publicOrigin)+MUSE_RESOURCE_PATH,input));
+  async function pickupScope(req: Request) {
+    assertNotSupportSession(req.actor);
+    const { source } = req.actor;
+    if (source !== "session" && source !== "cloud_tenant") throw forbidden("Sign in to request a Muse pickup.");
+    const s = await scope(req, true);
+    return { ...s, agentId: s.agentId!, source } as const;
+  }
+  router.get(path + "/pickup", async (req, res) => {
+    const operator = await pickupScope(req);
+    res.set("Cache-Control", "no-store").json(await musePickupEligibility(db, operator,
+      musePublicOrigin(publicOrigin) + MUSE_RESOURCE_PATH, musePickupTargetSchema.parse(req.query)));
+  });
+  router.post(path + "/pickup", async (req, res) => {
+    const operator = await pickupScope(req);
+    res.set("Cache-Control", "no-store").json(await requestMusePickup(db, operator,
+      musePublicOrigin(publicOrigin) + MUSE_RESOURCE_PATH, musePickupSchema.parse(req.body)));
   });
   router.get(invite,async(req,res)=>{const s=await scope(req,true);res.set("Cache-Control","no-store").json(await invitations.resume(s.companyId,s.operatorId));});
   router.post(invite,async(req,res)=>{assertSupportSessionMayMintCredentials(req.actor);const s=await scope(req,true),input=z.object({name:z.string().trim().min(1).max(100),role:z.string().trim().min(1).max(100)}).strict().parse(req.body);res.set("Cache-Control","no-store").json(await invitations.create(s.companyId,s.operatorId,input));});

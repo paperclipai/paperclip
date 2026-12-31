@@ -1580,6 +1580,13 @@ describe("openapi routes", () => {
       expect(operation.responses["403"]).toBeDefined();
     }
     expect(spec.paths[base].post.responses["201"]).toBeDefined();
+    const pickup = spec.paths[`${base}/pickup`];
+    for (const operation of [pickup.get, pickup.post]) {
+      expect(operation["x-paperclip-authorization"]).toEqual({ actor: "board", sessionBound: true });
+      expect(operation.security).toEqual([{ BoardSessionAuth: [] }]);
+      expect(operation.responses["409"]).toBeDefined();
+    }
+    expect(pickup.post.requestBody.content["application/json"].schema.required).toContain("confirm");
     expect(spec.paths[base].post.responses["201"].content["application/json"].schema.properties.assetVersion.enum).toEqual([MUSE_ASSET_VERSION]);
     expect(spec.paths[`${base}/revoke`].post.responses["204"]).toBeDefined();
     expect(spec.paths[`${base}/qualification`].delete.responses["204"]).toBeDefined();
