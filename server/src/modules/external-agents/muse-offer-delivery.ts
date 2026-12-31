@@ -1,4 +1,5 @@
 import { and, eq, sql } from "drizzle-orm";
+import { MUSE_TASK_ACCESS_CLIENT_VERSION } from "@paperclipai/shared";
 import { museMailboxItems as mailbox, museRunnerAssignments as assignments, museRunnerOperations as operations } from "@paperclipai/db";
 import { conflict } from "../../errors.js";
 import { externalOperationDigest } from "../../vendor/paperclip-runner/index.js";
@@ -14,7 +15,23 @@ type Offer = {
   acceptBy: Date | string;
 };
 
-export type MuseOfferAction = { kind: "present" | "oversized" } | { kind: "recover"; revision: number } | { kind: "hold"; requestId: string };
+type PresentationVersion = "10" | typeof MUSE_TASK_ACCESS_CLIENT_VERSION;
+
+export type MuseOfferAction =
+  | { kind: "present"; version: PresentationVersion }
+  | { kind: "oversized" }
+  | { kind: "recover"; revision: number }
+  | { kind: "hold"; requestId: string };
+
+export function tracksMusePresentation(version: string | null | undefined): version is PresentationVersion {
+  return version === "10" || version === MUSE_TASK_ACCESS_CLIENT_VERSION;
+}
+
+export function permitsMuseOfferAction(version: string | null | undefined, action: MuseOfferAction) {
+  if (!tracksMusePresentation(version)) return false;
+  if (action.kind === "hold") return version === MUSE_TASK_ACCESS_CLIENT_VERSION;
+  return action.kind !== "present" || action.version === version || action.version === "10";
+}
 
 export function museOfferHeldSql() {
   return sql<boolean>`${assignments.status} = 'offered' and exists (
@@ -38,14 +55,17 @@ export async function recordMuseOfferDelivery(tx: ExternalAdmissionTransaction, 
         item.references.offerHeld === true)) throw conflict("This Muse offer cannot be recovered.");
     if (item.references.offerHeld === true) return "held" as const;
     if (!(new Date(offer.acceptBy).getTime() > Date.now())) throw conflict("Muse offer expired.");
-    if (item.references.offerPresented === true) return "already_presented" as const;
+    if (action.kind === "recover" || item.references.offerPresented === true) return "already_presented" as const;
     if (action.kind === "oversized") return "offer_too_large" as const;
-    await tx.update(mailbox).set({ references: { ...item.references, offerPresented: true } })
+    await tx.update(mailbox).set({ references: { ...item.references, offerPresented: true, offerPresentedVersion: action.version } })
       .where(and(eq(mailbox.companyId, offer.companyId), eq(mailbox.id, item.id)));
     return "presented" as const;
   }
   const holdRequestId = action.requestId;
-  if (item.references.offerPresented !== true) throw conflict("Read the Muse offer before placing it on hold.");
+  if (item.references.offerPresented !== true ||
+      (item.references.offerPresentedVersion !== undefined && item.references.offerPresentedVersion !== MUSE_TASK_ACCESS_CLIENT_VERSION)) {
+    throw conflict("Only an offer presented to Muse v11 can be placed on hold. If unsure, use Stop in Paperclip.");
+  }
   const input = { command: "offer.hold", assignmentId: offer.id };
   const digest = externalOperationDigest("tool", input);
   const scope = and(eq(operations.companyId, offer.companyId), eq(operations.assignmentId, offer.id));
