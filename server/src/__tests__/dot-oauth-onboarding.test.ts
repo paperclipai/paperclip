@@ -638,6 +638,19 @@ describe("Dot onboarding with an operator-issued pairing capability", () => {
     }
   });
 
+  it("directs Dot to the inbox after OAuth consumes the one-use pairing code", async () => {
+    const f = await fixture();
+    const principal = await f.oauth.authenticate((await connect(f)).access_token);
+    const broker = dotRunnerBroker(db);
+    const { bindingId, pairingCode, instructions } = f.pairing;
+    await expect(broker.mailbox(principal, 0)).resolves.toMatchObject({ bindingId });
+    await expect(broker.pair(principal, pairingCode)).rejects.toThrow("Pairing code expired or was consumed");
+    expect(instructions).not.toContain(pairingCode);
+    expect(instructions).toContain("Approval completes pairing");
+    expect(instructions).toMatch(/paperclip_dot_pair only with an unpaired dedicated agent grant and an unused code/);
+    expect(instructions).toMatch(/paperclip_dot_inbox.*paperclip\.dot\.mailbox_updated.*companyId.*bindingId.*paperclip_dot_confirm_event/);
+  });
+
   it("invalidates setup when a broker pairing is applied or revoked", async () => {
     const f = await fixture(undefined, "verifying");
     const consent = await f.oauth.consent(f.id, { type: "board", source: "session", userId: f.userId },
@@ -646,7 +659,10 @@ describe("Dot onboarding with an operator-issued pairing capability", () => {
       redirect_uri: callback, resource: config.resource, code: new URL(consent.redirectUrl).searchParams.get("code"), code_verifier: f.verifier });
     const principal = await f.oauth.authenticate(tokens.access_token);
     const broker = dotRunnerBroker(db);
-    await broker.pair(principal, f.pairing.pairingCode);
+    expect(principal.grant.agentId).toBeNull();
+    await expect(broker.pair(principal, f.pairing.pairingCode)).resolves.toMatchObject({ bindingId: f.pairing.bindingId });
+    const connected = await f.oauth.authenticate(tokens.access_token);
+    await expect(broker.mailbox(connected, 0)).resolves.toMatchObject({ bindingId: f.pairing.bindingId });
     const [paired] = await db.select().from(agents).where(eq(agents.id, f.agent.id));
     expect(paired.adapterConfig.dotBindingId).toBe(f.pairing.bindingId);
     expect(paired.lifecycleVersion).toBe(f.agent.lifecycleVersion + 1);

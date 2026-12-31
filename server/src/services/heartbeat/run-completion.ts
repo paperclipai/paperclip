@@ -70,7 +70,7 @@ import { ChatControlRecoveryUnresolvedError } from "./queue.js";
 import { readTransientRecoveryContractFromRun, readHeartbeatRunErrorFamily, isTransientWorkspacePreparationCode } from "./retries.js";
 import { isInteractionOwnedTransientSetupCode } from "../failed-preparation-retry.js";
 import { hasPendingChatCompletionOutboxRetry } from "../chat-completion-delivery.js";
-import { RemoteWorkspacePreparationTimeoutError, REMOTE_WORKSPACE_RESTORE_FAILED_CODE, findRemoteWorkspaceRestoreError, isRemoteWorkspaceGitAuthFailedError, isRemoteWorkspaceGitNetworkFailedError, isRemoteWorkspaceSandboxDiskFullError } from "../remote-workspace-transport.js";
+import { RemoteWorkspacePreparationTimeoutError, REMOTE_WORKSPACE_RESTORE_FAILED_CODE, findRemoteWorkspaceRestoreError, isRemoteWorkspaceGitAuthFailedError, isRemoteWorkspaceGitNetworkFailedError, isRemoteWorkspaceSandboxDiskFullError, readRemoteWorkspaceGitAuthRepoUrl } from "../remote-workspace-transport.js";
 import { isPluginWorkspaceLifecycleChangedError, PLUGIN_WORKSPACE_LIFECYCLE_CHANGED_CODE } from "../plugin-workspace-lifecycle-error.js";
 import { isRemoteWorkspaceAuthorityChangedError, REMOTE_WORKSPACE_AUTHORITY_CHANGED_CODE } from "../remote-workspace-authority-error.js";
 import { escalateRemoteWorkspaceRestoreFailure } from "../remote-workspace-restore-recovery.js";
@@ -81,9 +81,8 @@ import { EnvironmentRunError } from "../environment-run-orchestrator.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE, findEnvironmentProviderUnavailableError, findTransientEnvironmentRpcUnavailableError } from "../environment-provider-unavailable-error.js";
 import { REPOSITORY_CATALOG_UNAVAILABLE_CODE, findRepositoryCatalogUnavailableError } from "../repository-catalog-unavailable-error.js";
 import { ManagedProjectAuthCheckUnavailableError } from "../managed-project-auth-check-unavailable-error.js";
-import { findPermanentWorkspaceProviderFailureCode, findRetryableWorkspaceStorageSetupCode, findWorkspaceProviderFailure,
-  findWorkspaceProviderFailureSummary, WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_RUNTIME_UPDATING_RETRY,
-  WORKSPACE_STORAGE_RETRY_CODES } from "../workspace-provider-failure.js";
+import { findPermanentWorkspaceProviderFailureCode, findRetryableWorkspaceStorageSetupCode,
+  findWorkspaceProviderFailureSummary, workspaceRuntimeWaitRetry, WORKSPACE_STORAGE_RETRY_CODES } from "../workspace-provider-failure.js";
 import { isRunnerRevisionMismatch, RUNNER_REVISION_MISMATCH_CODE, RUNNER_REVISION_MISMATCH_RETRY } from "../runner-revision-mismatch.js";
 import {
   RUNNER_REVISION_MISMATCH_EXHAUSTED_MESSAGE,
@@ -370,13 +369,20 @@ function findSecretProviderAccessDenied(error: unknown): boolean {
 }
 
 function findGitConnectionFailure(error: unknown) {
-  return mapErrorInCauseChain(error, (cause) => readGitConnectionFailure(cause));
+  const failure = mapErrorInCauseChain(error, (cause) => readGitConnectionFailure(cause));
+  if (failure) return failure;
+  if (!isRemoteWorkspaceSandboxDiskFullError(error) && isRemoteWorkspaceGitAuthFailedError(error)) {
+    return {
+      schemaVersion: 1 as const,
+      provider: "git" as const,
+      operation: "clone" as const,
+      reason: "authentication_failed" as const,
+    };
+  }
+  return null;
 }
 
 function findGitAuthenticationFailureCode(error: unknown): string | null {
-  if (isRemoteWorkspaceGitAuthFailedError(error)) {
-    return "github_auth_required";
-  }
   const failure = findGitConnectionFailure(error);
   return failure?.provider === "git" && failure.reason === "authentication_failed"
     ? "github_auth_required"
@@ -1798,7 +1804,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const providerFailure = providerFailureFromError(err);
     let preserveFailedWorkspace = false;
     let runnerRevisionWaitOutcome: string | undefined;
-    let runtimeUpdateWaitScheduled = false;
+    let runtimeWaitScheduled = false;
     let autoRetryScheduled = false;
     const currentUserRedactionOptions = await getCurrentUserRedactionOptions();
     const redactFailureText = (text: string) =>
@@ -2094,7 +2100,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         Boolean(permanentWorkspaceProviderCode) ||
         isWorkspaceSyncConflictFailure(thrownMessage) ||
         runnerRevisionWaitOutcome === "scheduled" ||
-        runtimeUpdateWaitScheduled,
+        runtimeWaitScheduled,
     });
     try {
       await setWakeupStatus(run.wakeupRequestId, "failed", {
@@ -2184,20 +2190,16 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           candidate?.outcome === "not_scheduled" &&
           "errorCode" in candidate &&
           candidate.errorCode === "chat_completion_outbox_owns_retry";
+        const runtimeWait = workspaceRuntimeWaitRetry(livenessRun.errorCode);
         const workspaceStorageWait = storageWait !== null || runnerRevisionWait !== null ? null
           : livenessRun.errorCode !== null && WORKSPACE_STORAGE_RETRY_CODES.has(livenessRun.errorCode)
             && (nativeTerminalFailureCode === null || WORKSPACE_STORAGE_RETRY_CODES.has(nativeTerminalFailureCode))
-            ? await (livenessRun.errorCode === WORKSPACE_RUNTIME_UPDATING_CODE
-              ? scheduleBoundedRetryForRun(livenessRun, agent, WORKSPACE_RUNTIME_UPDATING_RETRY)
-              : scheduleBoundedRetryForRun(livenessRun, agent)
-            ).catch((retryError) => {
+            ? await (runtimeWait ? scheduleBoundedRetryForRun(livenessRun, agent, runtimeWait) : scheduleBoundedRetryForRun(livenessRun, agent)).catch((retryError) => {
               logger.warn({ err: retryError, runId: livenessRun.id }, "failed to schedule a bounded retry after a plugin workspace storage failure");
               return null;
             })
             : null;
-        runtimeUpdateWaitScheduled =
-          livenessRun.errorCode === WORKSPACE_RUNTIME_UPDATING_CODE &&
-          workspaceStorageWait?.outcome === "scheduled";
+        runtimeWaitScheduled = runtimeWait !== null && workspaceStorageWait?.outcome === "scheduled";
         const nativePreDispatchRetry = storageWait !== null || runnerRevisionWait !== null || workspaceStorageWait !== null ? null
           : !stoppedDuringFailure && predecessorRetirementFallback
             ? await schedulePredecessorRetirementFallbackRetry(livenessRun, agent, predecessorRetirementFallback)
@@ -2477,7 +2479,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ? findPluginRunnerTaskCleanupPendingError(outerErr) : null;
     // Retryable pre-dispatch workspace storage failures (`storage_pending` and
     // `remote_incomplete`) retry the same workspace within the bootstrap budget;
-    // an updating runtime (`runtime_updating`) waits in its own lane.
+    // an updating runtime (`runtime_updating`) or a provider without free
+    // capacity (`capacity_unavailable`) waits in its own lane.
     const workspaceStorageRetryCode = !providerDispatchStarted && run.runtimeMode === "legacy"
       && run.nativeSessionId === null && run.runnerInstanceId === null
       ? findRetryableWorkspaceStorageSetupCode(outerErr) : null;
@@ -2594,7 +2597,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const remoteWorkspaceRestoreRetry = setupFailureErrorCode === REMOTE_WORKSPACE_RESTORE_FAILED_CODE
       && Boolean(remoteWorkspaceRestoreFailure?.retryable);
     // Bounded kind and reason only: a workspace provider's own text never crosses into Core.
-    const workspaceProviderFailure = findWorkspaceProviderFailure(outerErr)?.summary() ?? null;
+    const workspaceProviderFailure = findWorkspaceProviderFailureSummary(outerErr);
     // A wrapped query error hides its driver cause (for example
     // CONNECTION_CLOSED or SQLSTATE 53300). Log the bounded code only.
     const causeCode = outerErr instanceof Error ? (outerErr.cause as { code?: unknown } | undefined)?.code : undefined;
@@ -2643,6 +2646,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           )
         : null);
     const connectionFailure = findGitConnectionFailure(outerErr);
+    const connectionFailureRepoUrl = connectionFailure
+      ? readRemoteWorkspaceGitAuthRepoUrl(outerErr)
+      : null;
     const setupFailureResultJson = {
       ...setupFailureDetails,
       ...(isAiProviderBudgetExhaustedError(outerErr)
@@ -2660,6 +2666,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ...(effectiveProviderFailure ? { providerFailure: { ...effectiveProviderFailure,
         message: redactCurrentUserText(identityRedactor.redact(effectiveProviderFailure.message), currentUserRedactionOptions) } } : {}),
       ...(connectionFailure ? { connectionFailure } : {}),
+      ...(connectionFailureRepoUrl ? { repoUrl: connectionFailureRepoUrl } : {}),
       ...(pluginTaskError ? { pluginTaskError } : {}),
       ...(resolvedEnvironmentProviderUnavailable?.environmentId ? { environmentProvider: {
         environmentId: resolvedEnvironmentProviderUnavailable.environmentId,
@@ -2808,13 +2815,14 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           // carries the interaction and escalates on exhaustion.
           const interactionOwnsRetry = isInteractionOwnedTransientSetupCode(livenessRun.errorCode)
             && isResolvedInteractionContinuationWakeContext(livenessRun.contextSnapshot);
+          const runtimeWait = workspaceRuntimeWaitRetry(livenessRun.errorCode);
           const retry = await (isTransientWorkspacePreparationCode(livenessRun.errorCode) && !interactionOwnsRetry
             ? livenessRun.errorCode === RUNNER_REVISION_MISMATCH_CODE
               ? scheduleBoundedRetryForRun(livenessRun, failedAgent, RUNNER_REVISION_MISMATCH_RETRY)
               : livenessRun.errorCode === STORAGE_UNAVAILABLE_CODE
                 ? scheduleBoundedRetryForRun(livenessRun, failedAgent, STORAGE_UNAVAILABLE_RETRY)
-                : livenessRun.errorCode === WORKSPACE_RUNTIME_UPDATING_CODE
-                  ? scheduleBoundedRetryForRun(livenessRun, failedAgent, WORKSPACE_RUNTIME_UPDATING_RETRY)
+                : runtimeWait
+                  ? scheduleBoundedRetryForRun(livenessRun, failedAgent, runtimeWait)
                   : scheduleBoundedRetryForRun(livenessRun, failedAgent)
             : scheduleNativePreDispatchRetry(livenessRun, failedAgent).then(nativeRetry => nativeRetry
               ?? scheduleInteractionContinuationInfrastructureRetryIfEligible(livenessRun, failedAgent))

@@ -39,7 +39,8 @@ impl ExternalProviderCodec {
     }
     fn label(self) -> &'static str {
         match self {
-            Self::Dot | Self::Grok => "Dot",
+            Self::Dot => "Dot",
+            Self::Grok => "Grok Bot",
             Self::Duet => "Claude Duet",
             Self::Muse => "Muse",
         }
@@ -49,6 +50,17 @@ impl ExternalProviderCodec {
             Self::Dot | Self::Grok | Self::Duet => "dot_assignment_expired",
             Self::Muse => "muse_assignment_expired",
         }
+    }
+    fn assignment_expired_message(self, accepted: bool) -> String {
+        let provider = self.label();
+        if accepted {
+            return format!("{provider} accepted this assignment. The time limit expired. Check for ongoing work before retrying.");
+        }
+        let next_step = match self {
+            Self::Duet => "For a new assignment, send the pickup prompt in Claude Duet.",
+            _ => "Check the agent's connection in Runtime settings.",
+        };
+        format!("This assignment expired before {provider} accepted it. {next_step}")
     }
     fn driver(self) -> &'static str {
         match self {
@@ -1118,12 +1130,13 @@ impl CommandExecutor for ExternalCommandExecutor {
         if expired {
             let prior = self.state.clone();
             let s = self.state.as_mut().unwrap();
+            let accepted = s.lifecycle == "running";
             s.lifecycle = "fenced".to_owned();
             let expiry = (|| -> Result<(), DurableRunnerError> {
                 s.tools.settle_turn("authority_expired").map_err(|e| invalid(e.to_string()))?;
                 s.push("external_provider.dispatch_requested", json!({"binding":s.binding(),"kind":"authority_revoked","reason":"authority_expired","externalStopConfirmed":false}))?;
                 let codec = s.codec()?;
-                s.push("turn.failed", json!({"provider":s.descriptor.kind,"providerTurnId":s.turn_id,"error":{"code":codec.assignment_expired_code(),"message":format!("{} assignment acceptance or execution authority expired.", codec.label())}}))?;
+                s.push("turn.failed", json!({"provider":s.descriptor.kind,"providerTurnId":s.turn_id,"error":{"code":codec.assignment_expired_code(),"message":codec.assignment_expired_message(accepted)}}))?;
                 s.push("run.terminal", json!({"schema":"paperclip.prp.terminal.v1","turnTerminalState":"failed","runTerminalState":"failed","reportedWorkDisposition":"needs_review"}))?;
                 Ok(())
             })().and_then(|_| self.save());
@@ -1876,7 +1889,7 @@ mod tests {
     fn assert_assignment_expiry_provider(
         codec: ExternalProviderCodec,
         expected_code: &str,
-        expected_message: &str,
+        provider_name: &str,
     ) {
         for running in [false, true] {
             let dir = TestDirectory::new();
@@ -1896,6 +1909,13 @@ mod tests {
                 .filter(|event| event.event_type == "turn.failed")
                 .collect();
             assert_eq!(failed.len(), 1);
+            let expected_message = if running {
+                format!("{provider_name} accepted this assignment. The time limit expired. Check for ongoing work before retrying.")
+            } else if codec == ExternalProviderCodec::Duet {
+                "This assignment expired before Claude Duet accepted it. For a new assignment, send the pickup prompt in Claude Duet.".to_owned()
+            } else {
+                format!("This assignment expired before {provider_name} accepted it. Check the agent's connection in Runtime settings.")
+            };
             assert_eq!(
                 failed[0].payload,
                 json!({"provider":codec.kind(),"providerTurnId":"turn-1", "error":{
@@ -1936,20 +1956,12 @@ mod tests {
         }
     }
     #[test]
-    fn muse_assignment_expiry_reports_muse_and_preserves_durable_fence() {
-        assert_assignment_expiry_provider(
-            ExternalProviderCodec::Muse,
-            "muse_assignment_expired",
-            "Muse assignment acceptance or execution authority expired.",
-        );
-    }
-    #[test]
-    fn dot_assignment_expiry_preserves_exact_existing_error_and_durable_fence() {
-        assert_assignment_expiry_provider(
-            ExternalProviderCodec::Dot,
-            "dot_assignment_expired",
-            "Dot assignment acceptance or execution authority expired.",
-        );
+    fn assignment_expiry_reports_the_provider_and_phase_and_preserves_the_fence() {
+        use ExternalProviderCodec::*;
+        assert_assignment_expiry_provider(Dot, "dot_assignment_expired", "Dot");
+        assert_assignment_expiry_provider(Grok, "dot_assignment_expired", "Grok Bot");
+        assert_assignment_expiry_provider(Duet, "dot_assignment_expired", "Claude Duet");
+        assert_assignment_expiry_provider(Muse, "muse_assignment_expired", "Muse");
     }
     fn assert_assignment_authority_errors(codec: ExternalProviderCodec, expected_label: &str) {
         for condition in ["fenced", "expired", "accept_deadline"] {
@@ -1993,6 +2005,10 @@ mod tests {
     #[test]
     fn duet_assignment_rejections_name_duet_and_leave_no_receipt_or_event() {
         assert_assignment_authority_errors(ExternalProviderCodec::Duet, "Claude Duet");
+    }
+    #[test]
+    fn grok_assignment_rejections_name_grok_and_leave_no_receipt_or_event() {
+        assert_assignment_authority_errors(ExternalProviderCodec::Grok, "Grok Bot");
     }
     fn muse_question() -> Value {
         json!({"schema":"paperclip.question_set.v1","questions":[{"id":"environment","prompt":"Which environment?","required":true,"answerMode":"single_select",

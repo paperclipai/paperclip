@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 /**
  * How long a freshly confirmed/answered interaction remains eligible to play
@@ -11,32 +11,21 @@ export const INTERACTION_CELEBRATION_TTL_MS = 4000;
  */
 export const INTERACTION_CELEBRATION_DURATION_MS = 760;
 
+interface Celebration {
+  /** Infinity while the submit is in flight, so a slow save cannot outlive it. */
+  expiresAt: number;
+  /** When the first receipt played it; a later mount never replays it. */
+  playedAt: number | null;
+}
+
 // Presentation-only session memory so page reloads never replay celebrations
 // for historical receipts, while fresh confirmations/answers carry their
 // celebration smoothly from the action button into the resolved receipt.
-const celebratedInteractions = new Map<string, number>();
-const celebrationListeners = new Map<string, Set<() => void>>();
-
-function subscribeToCelebration(id: string, listener: () => void): () => void {
-  let listeners = celebrationListeners.get(id);
-  if (!listeners) {
-    listeners = new Set();
-    celebrationListeners.set(id, listeners);
-  }
-  listeners.add(listener);
-  return () => {
-    const current = celebrationListeners.get(id);
-    if (!current) return;
-    current.delete(listener);
-    if (current.size === 0) celebrationListeners.delete(id);
-  };
-}
+const celebrations = new Map<string, Celebration>();
 
 function pruneExpired(now: number) {
-  for (const [key, timestamp] of celebratedInteractions) {
-    if (now - timestamp > INTERACTION_CELEBRATION_TTL_MS) {
-      celebratedInteractions.delete(key);
-    }
+  for (const [key, celebration] of celebrations) {
+    if (now > celebration.expiresAt) celebrations.delete(key);
   }
 }
 
@@ -47,90 +36,76 @@ export function prefersReducedMotion(): boolean {
   return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 }
 
+/**
+ * Call when the user submits, before the request: the live update can show the
+ * receipt before the response returns, and the receipt must arrive with its
+ * check. Call `clearInteractionCelebration(id)` if the submit fails.
+ */
+export function armInteractionCelebration(id: string | null | undefined): void {
+  if (!id || prefersReducedMotion()) return;
+  pruneExpired(Date.now());
+  celebrations.set(id, { expiresAt: Infinity, playedAt: null });
+}
+
+/** Call when the submit succeeded. Does not restart a receipt that already shows. */
 export function markInteractionCelebrated(id: string | null | undefined): void {
   if (!id || prefersReducedMotion()) return;
   const now = Date.now();
   pruneExpired(now);
-  celebratedInteractions.set(id, now);
-  const listeners = celebrationListeners.get(id);
-  if (listeners) {
-    for (const listener of [...listeners]) {
-      listener();
-    }
-  }
+  celebrations.set(id, {
+    expiresAt: now + INTERACTION_CELEBRATION_TTL_MS,
+    playedAt: celebrations.get(id)?.playedAt ?? null,
+  });
 }
 
 export function isInteractionRecentlyCelebrated(id: string | null | undefined): boolean {
   if (!id) return false;
-  const timestamp = celebratedInteractions.get(id);
-  if (timestamp === undefined) return false;
-  if (Date.now() - timestamp > INTERACTION_CELEBRATION_TTL_MS) {
-    celebratedInteractions.delete(id);
-    return false;
-  }
-  return true;
+  pruneExpired(Date.now());
+  return celebrations.has(id);
 }
 
 export function clearInteractionCelebration(id?: string): void {
-  if (id === undefined) {
-    celebratedInteractions.clear();
-    return;
-  }
-  celebratedInteractions.delete(id);
+  if (id === undefined) celebrations.clear();
+  else celebrations.delete(id);
+}
+
+/** How much of the one-shot animation a receipt that shows now still has to play. */
+function remainingCelebrationMs(id: string | null | undefined): number {
+  if (!id || prefersReducedMotion() || !isInteractionRecentlyCelebrated(id)) return 0;
+  const playedAt = celebrations.get(id)!.playedAt;
+  return playedAt === null
+    ? INTERACTION_CELEBRATION_DURATION_MS
+    : Math.max(0, playedAt + INTERACTION_CELEBRATION_DURATION_MS - Date.now());
 }
 
 /**
  * Tracks whether a resolved interaction card or receipt should play its
- * one-shot celebratory micro-animation. Respects `prefers-reduced-motion`.
+ * one-shot celebratory micro-animation. It plays only as the receipt appears,
+ * never on one that is already showing. Respects `prefers-reduced-motion`.
  */
 export function useInteractionCelebration(
   id: string | null | undefined,
   resolved: boolean,
 ): boolean {
-  const [celebrating, setCelebrating] = useState<boolean>(() => {
-    if (!resolved || prefersReducedMotion()) return false;
-    return isInteractionRecentlyCelebrated(id);
-  });
+  const [celebrating, setCelebrating] = useState<boolean>(() => resolved && remainingCelebrationMs(id) > 0);
 
-  useEffect(() => {
-    if (!resolved || !id || prefersReducedMotion()) {
-      setCelebrating(false);
-      return;
-    }
-    let timer: number | null = null;
-    const clearTimer = () => {
-      if (timer !== null) {
-        window.clearTimeout(timer);
-        timer = null;
-      }
-    };
-    const startCelebration = () => {
-      if (prefersReducedMotion()) return;
-      clearTimer();
-      setCelebrating(true);
-      timer = window.setTimeout(() => {
-        timer = null;
-        setCelebrating(false);
-      }, INTERACTION_CELEBRATION_DURATION_MS);
-    };
+  // Before paint, so a card that resolves in place does not flash its resting icon first.
+  useLayoutEffect(() => {
+    const remainingMs = resolved ? remainingCelebrationMs(id) : 0;
+    setCelebrating(remainingMs > 0);
+    if (!id || remainingMs === 0) return;
+    const celebration = celebrations.get(id)!;
+    celebration.playedAt ??= Date.now();
 
+    const stop = () => setCelebrating(false);
+    const timer = window.setTimeout(stop, remainingMs);
     const media = window.matchMedia?.("(prefers-reduced-motion: reduce)");
     const onMotionChange = () => {
-      if (media?.matches) {
-        clearTimer();
-        setCelebrating(false);
-      }
+      if (media?.matches) stop();
     };
     media?.addEventListener?.("change", onMotionChange);
-
-    if (isInteractionRecentlyCelebrated(id)) {
-      startCelebration();
-    }
-
-    const unsubscribe = subscribeToCelebration(id, startCelebration);
     return () => {
-      unsubscribe();
-      clearTimer();
+      window.clearTimeout(timer);
       media?.removeEventListener?.("change", onMotionChange);
     };
   }, [id, resolved]);

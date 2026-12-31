@@ -56,7 +56,9 @@ For registered client 11, Paperclip records the first full authenticated offer r
 
 Client 11 reads at most 2,000,000 bytes per response. If the full mailbox page would exceed this limit, pickup returns references. Read the referenced assignment once. If the assignment itself exceeds the limit, `assignment.read` returns `offer_too_large` without task content. Paperclip leaves the offer unread and eligible for another wake until it expires or is stopped. Leave it unclaimed. Ask the operator to use Stop, confirm the run has ended and reduce the task context before trying again.
 
-A later pickup can replace the locally saved page. If a response was lost, check the original continuation and any notice in Muse. A repeated read can return `already_presented`. Never treat it as a new offer. At the operator's request, use the paired client's `query` with `{"query":"assignment.read","assignmentId":"<original UUID>","recoverRevision":1}`, substituting the exact original revision. This returns the saved projection under `original` only for a current, unclaimed, unexpired offer without a recorded hold. It omits the direct reply shortcut and the instructions Paperclip adds for fresh delivery. It uses the same worker credential. It cannot establish operator consent, restore a mailbox cursor or accept work. Keep recovery out of automatic wakes. Use Stop if the decision is uncertain.
+A later pickup can replace the locally saved page. Check Stop, the original continuation and any notice in Muse first. A duplicate v11 pickup can return `already_presented` with the matching `assignmentId` and `revision`, even when the page also contains a correction. Preserve the other items. An automatic wake must not read, accept or acknowledge the earlier offer again.
+
+Only when the operator asks to inspect a lost response, use the paired client's `query` with `{"query":"assignment.read","assignmentId":"<original UUID>","recoverRevision":1}`. Use the original assignment ID and its exact revision. The mailbox cursor is a separate value. This returns the saved projection under `original` only for a current, unclaimed, unexpired offer without a recorded hold. It omits the direct reply shortcut and the instructions Paperclip adds for fresh delivery. It uses the same worker credential. It cannot establish operator consent, restore the saved offer or cursor, or accept work. Use Stop if the decision is uncertain.
 
 When review is required before acceptance and the provider permits reporting it, use the installed client's `command` with a stable key and the exact offered assignment. Send only `{"command":"offer.hold","assignmentId":"<assignment UUID>"}`. This records a hold without private details. The first committed decision wins. A held offer cannot be accepted. Paperclip shows **Muse paused for review** only after receiving the hold. Open **Muse’s main chat** to review the notice and use **Stop** in Paperclip. Do not submit new work to bypass review.
 
@@ -70,7 +72,9 @@ A successful background check confirms setup. If Muse’s background detector mi
 
 For an agent assigned directly to Muse, Paperclip keeps new tasks and chats queued once the last saved check is more than 90 seconds old. This allows one minute of silence and 30 seconds for reporting. The queue keeps the original run and wake request without starting a Runner or spending its acceptance window.
 
-If checks stop while a task or chat is queued or waiting for Muse to accept it, the next run status refresh shows **No recent Muse detector check**. A fresh check clears that warning on refresh. It cannot confirm that Muse picked up the assignment. A review hold still takes priority.
+If checks stop while a task or chat is queued or the offer is still open, the next run status refresh shows **No recent Muse detector check**. A fresh check clears that warning on refresh. It cannot confirm that Muse picked up the assignment. A review hold still takes priority.
+
+If the acceptance deadline or assignment expiry passes before Muse claims the offer, the next refresh shows **Waiting for Runner to confirm Muse offer expiry**. A new detector check cannot reopen the offer. Wait for Runner to record the outcome or use **Stop**. Check the original run before sending another request.
 
 For that warning or **Waiting for Muse connection**, choose **View Muse connection** to check the last contact on the agent’s Runtime page. If the grant is active but checks have stopped, open Muse and check the registered hook’s last execution and any errors. Leave the original message in place. Sending it again creates another request. Use **Stop** if you no longer want the work to start.
 
@@ -88,7 +92,9 @@ Paperclip cannot restart a suspended detector. A public check alone cannot accep
 
 Approve Paperclip's hostname through Muse's permission UI. Read the permission scope shown by Muse. Its standing approval may cover a parent domain and all its subdomains. Paperclip cannot grant this permission on Muse's behalf.
 
-The authenticated `status` command reports two separate checks. `backgroundReplyVerified` confirms the worker answered the challenge. `setupComplete` also requires a ready connection and an agent that has finished setup with no lifecycle holds. Wait for both before creating a task. Each command still checks permissions. If the server lacks these fields, check the connection and agent status in Paperclip.
+The authenticated `status` command separates the verified background reply from current readiness. `backgroundReplyVerified` records that the worker answered the challenge. It stays true during a detector gap. `detectorContact` describes the last saved public check. It is `missing` before the first check, `recent` through 90 seconds and `overdue` after that. Calling `status` cannot refresh detector contact. If checks are overdue, inspect the existing detector in Muse and leave queued work in place. Check status again after contact resumes. Do not repeat the challenge.
+
+`setupComplete` requires a verified reply, recent detector contact, a ready connection and an agent that has finished setup with no lifecycle holds. An unresolved worker stop or uncertain changes from a stopped assignment keep `setupComplete` false, even after reconnecting the same agent. Check the original run in Runtime settings. An ordinary active assignment does not undo setup. Wait for both readiness checks before creating a task. A public detector check cannot grant access or prove pickup. Each command still checks permissions. If the server lacks these fields, check the connection and agent status in Paperclip.
 
 After receiver contact has committed to Paperclip, a temporary failure to create the readiness challenge is retried automatically, including after a server restart. Paperclip saves the first eligible public check immediately when the connection has active credentials. Later checks can take up to thirty seconds to appear. Only committed contact counts toward recovery. You do not need to repeat contact or select Verify to repair an ordinary transient server failure.
 
@@ -157,11 +163,53 @@ body and current revision of each comment. A lost history response leaves
 the correction pending. Earlier clients can finish the original report if
 a correction arrives too late. Unread corrections stay queued for follow-up.
 
+In a direct chat, `/new` starts a separate topic. A correction from the
+chat owner belongs to that topic even if it arrives before Muse picks up
+the assignment. The previous assignment cannot consume the reset command
+or the messages that follow it while the reset is pending.
+
 ### Testing the v11 candidate
 
-Invitations continue to install v10. Before testing v11, verify the exact manifest, client,
-detector and instructions hashes through tenant ingress. The unversioned
-`identify` response must include `"11"` in `supportedClientVersions`.
+Invitations continue to install v10. Serving the files alone does not qualify
+a new default. Before testing v11, verify the exact manifest, client, detector
+and instructions hashes through tenant ingress. The unversioned `identify`
+response must include `"11"` in `supportedClientVersions`. Check that capability
+separately on the same release. The v11 CLI declares its version even for
+`query` with `{"query":"identify"}`. Stop if this release evidence is missing.
+
+#### Fresh v11 installation
+
+Use a dedicated approved test agent with no prior work, installation or
+outstanding review. Verify the approved HTTPS origin and the current
+invitation's company, agent and binding IDs. Read `binding.generation` from
+the signed-in board at `GET /api/companies/<company-uuid>/agents/<agent-uuid>/muse-binding`.
+Require the same unused, unexpired pairing. Do not guess the generation.
+
+From an approved checkout, generate the installation instructions with
+only these nonsecret values. The script reads local release files. It
+does not create an invitation, verify the remote host or contact Muse.
+
+```sh
+node scripts/muse-fresh-install.mjs <https-origin> <binding-uuid> <generation> <company-uuid> <agent-uuid>
+```
+
+Keep the ticket and prompt out of the command, files and logs. Compare
+the four public files under `/api/muse/v1/assets/11/` with the printed
+SHA-256 values. In the private setup message, keep the original first
+three paragraphs through the OAuth instructions unchanged. Replace the
+entire section starting with `After consent, download the immutable asset10`
+through the end with the generated text. Verify all IDs, the single original
+consent request and the single v11 installation before sending. Stop on
+any discrepancy. Never send both installation procedures.
+
+The fresh client uses its own `v11/<binding-uuid>/` directory. The wrapper
+takes only the binding ID. Verify authenticated status, the expanded task
+operations and the actual registration. A separate wake must complete the
+background test. Check a new assignment and its saved result before
+qualification. A client declaration alone proves neither delivery nor readiness.
+
+#### Upgrading a v10 installation
+
 An upgrade keeps the existing v10 state directory, lock and journal. First
 check that work, questions and uncertain operations have settled. Keep the
 binding idle until both the installed client and the actual registration

@@ -3,10 +3,11 @@ import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agents, agentWakeupRequests, companies, companyMemberships, createDb, dotAgentBindings, dotMailboxItems, dotRunnerAssignments, dotRunnerOperations, heartbeatRuns,
-  authUsers, issues, mcpOauthClients, mcpOauthGrants, museAgentBindings, museRunnerAssignments, museRunnerOperations, nativeRunFinalizations,
+  authUsers, issues, issueRecoveryActions, mcpOauthClients, mcpOauthGrants, museAgentBindings, museRunnerAssignments, museRunnerOperations, nativeRunFinalizations,
 } from "@paperclipai/db";
 import { EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { executionProjectionsForRuns } from "./execution-projection.js";
+import { activityService } from "./activity.js";
 import { meterDatabaseStatements } from "../__tests__/helpers/database-statement-meter.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { accessService } from "./access.js";
@@ -77,6 +78,45 @@ const now = new Date("2026-10-13T18:36:00Z");
     await db.update(dotAgentBindings).set({ operatorId: userId, grantId, readyAt: now }).where(eq(dotAgentBindings.id, bindingId));
     return { ...offer, userId, permission };
   }
+
+  it.each(["acceptBy", "expiresAt"] as const)("closes Duet pickup at %s despite a live controller lease", async deadline => {
+    await instanceSettingsService(db).updateExperimental({ enableClaudeDuet: true });
+    const { companyId, runId, assignmentId, permission } = await readyDuet();
+    const cutoff = now.getTime() + 10_000;
+    await db.update(dotRunnerAssignments).set({ [deadline]: new Date(cutoff) }).where(eq(dotRunnerAssignments.id, assignmentId));
+    const projectAt = async (offset: number) =>
+      (await executionProjectionsForRuns(db, companyId, [runId], new Date(cutoff + offset))).get(runId);
+    expect(await projectAt(-1)).toMatchObject({
+      phase: "waiting_for_provider", label: "Waiting for Claude Duet", manualPickup: "claude_duet", canStop: true,
+      manualPickupExpiresAt: new Date(cutoff).toISOString(),
+    });
+    const expectExpired = async (offset: number) => {
+      const projection = await projectAt(offset);
+      expect.soft(projection).toMatchObject({
+        phase: "waiting_for_provider", label: "Claude Duet offer expired", cause: "duet_offer_expired",
+        canStop: true, recoveryOwner: null, nextAction: expect.stringContaining("Stop"),
+      });
+      expect.soft(projection?.manualPickup).toBeUndefined();
+      expect.soft(projection?.manualPickupExpiresAt).toBeUndefined();
+    };
+    await expectExpired(0);
+    await expectExpired(1);
+    await permission(false);
+    await expectExpired(1);
+    await db.update(nativeRunFinalizations).set({ leaseExpiresAt: new Date(cutoff) }).where(eq(nativeRunFinalizations.runId, runId));
+    expect(await projectAt(1)).toMatchObject({ phase: "reconnecting", label: "Confirming execution" });
+    await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date(cutoff + 2) }).where(eq(heartbeatRuns.id, runId));
+    expect(await projectAt(2)).toMatchObject({ phase: "failed", label: "Cancelled", canStop: false });
+  });
+
+  it("keeps accepted Duet work running after its acceptance deadline", async () => {
+    const { companyId, assignmentId, runId } = await readyDuet();
+    await db.update(dotRunnerAssignments).set({ status: "accepted", acceptedAt: now, acceptBy: new Date(now.getTime() + 1_000) })
+      .where(eq(dotRunnerAssignments.id, assignmentId));
+    const projection = (await executionProjectionsForRuns(db, companyId, [runId], new Date(now.getTime() + 1_001))).get(runId);
+    expect(projection).toMatchObject({ phase: "working", label: "Working", canStop: true });
+    expect(projection?.manualPickup).toBeUndefined();
+  });
 
   it("distinguishes a Duet offer and two uncollected runs after reload, including the busy agent's queue", async () => {
     const { agentId, companyId, bindingId, runId, issueId: offeredIssue, permission } = await readyDuet();
@@ -177,6 +217,14 @@ const now = new Date("2026-10-13T18:36:00Z");
       expect(restricted.get(a.runId)?.cause).toBe("duet_task_access");
       expect(restricted.get(a.runId)?.manualPickup).toBeUndefined();
       expect(restricted.get(b.runId)?.manualPickup).toBe("claude_duet");
+      await db.update(dotRunnerAssignments).set({ acceptBy: now }).where(eq(dotRunnerAssignments.id, a.assignmentId));
+      const beforeMixed = meter.read().statements;
+      const mixed = await executionProjectionsForRuns(reader, companyId, both, now);
+      expect(mixed.get(a.runId)?.cause).toBe("duet_offer_expired");
+      expect(mixed.get(a.runId)?.manualPickup).toBeUndefined();
+      expect(mixed.get(b.runId)?.manualPickup).toBe("claude_duet");
+      expect(mixed.get(queued[0]!)?.manualPickup).toBe("claude_duet");
+      expect(meter.read().statements - beforeMixed).toBeLessThanOrEqual(single);
       await db.update(agentWakeupRequests).set({ status: "cancelled" }).where(eq(agentWakeupRequests.runId, b.runId));
       const cancelled = await executionProjectionsForRuns(reader, companyId, both, now);
       expect(cancelled.get(b.runId)?.cause).toBe("duet_task_access");
@@ -242,6 +290,56 @@ const now = new Date("2026-10-13T18:36:00Z");
     expect(await read(accepted)).toMatchObject({ phase: "working", cause: null });
   });
 
+  it.each(["acceptBy", "expiresAt"] as const)("waits for Runner at the Muse %s deadline even if contact returns", async deadline => {
+    const stale = await fixture("muse");
+    const { companyId } = stale;
+    const fresh = await fixture("muse", { companyId });
+    const at = (ms: number) => new Date(now.getTime() + ms);
+    await db.update(nativeRunFinalizations).set({ leaseExpiresAt: at(720_000) }).where(eq(nativeRunFinalizations.companyId, companyId));
+    await db.update(museRunnerAssignments).set({
+      acceptBy: at(deadline === "acceptBy" ? 600_000 : 700_000),
+      expiresAt: at(deadline === "expiresAt" ? 600_000 : 700_000),
+    }).where(eq(museRunnerAssignments.companyId, companyId));
+    await db.update(museAgentBindings).set({ receiverContactAt: now }).where(eq(museAgentBindings.companyId, companyId));
+    const waiting = { phase: "waiting_for_provider", canStop: true, lastConfirmedActivityAt: now.toISOString() };
+    const open = { ...waiting, cause: null, label: "Waiting for Muse" };
+    const silent = { ...waiting, cause: "muse_receiver_wait", label: "No recent Muse detector check" };
+    const closing = { ...waiting, cause: "muse_offer_expiring", label: "Waiting for Runner to confirm Muse offer expiry",
+      nextAction: "Muse can no longer accept this offer. Wait for Runner to record the expiry or use Stop." };
+    for (const ms of [341_000, 599_999, 600_000, 686_000]) {
+      await db.update(museAgentBindings).set({ receiverContactAt: at(ms) }).where(eq(museAgentBindings.id, fresh.bindingId));
+      const views = await executionProjectionsForRuns(db, companyId, [stale.runId, fresh.runId], at(ms));
+      expect(views.get(stale.runId)).toMatchObject(ms < 600_000 ? silent : closing);
+      expect(views.get(fresh.runId)).toMatchObject(ms < 600_000 ? open : closing);
+    }
+    await db.update(museAgentBindings).set({ receiverContactAt: at(686_000) }).where(eq(museAgentBindings.id, stale.bindingId));
+    expect((await executionProjectionsForRuns(db, companyId, [stale.runId], at(686_000))).get(stale.runId)).toMatchObject(closing);
+  });
+
+  it("keeps Muse review, claims, acceptance and recovery authoritative past the offer deadline", async () => {
+    const held = await fixture("muse", { coordinator: false });
+    const { companyId } = held;
+    const claimed = await fixture("muse", { companyId, claimed: true });
+    const accepted = await fixture("muse", { companyId, claimed: true, nativeAccepted: true });
+    const recovering = await fixture("muse", { companyId });
+    const offers = [held, claimed, accepted, recovering];
+    const deadline = new Date(now.getTime() + 1_000);
+    await db.update(museRunnerAssignments).set({ acceptBy: deadline }).where(eq(museRunnerAssignments.companyId, companyId));
+    await db.insert(museRunnerOperations).values([
+      { companyId, assignmentId: held.assignmentId, requestId: randomUUID(), digest: "hold", command: { action: "offer.hold" }, status: "settled" },
+      { companyId, assignmentId: claimed.assignmentId, requestId: randomUUID(), digest: "claim", command: { action: "accept" }, status: "reserved" },
+    ]);
+    await db.update(nativeRunFinalizations).set({ leaseExpiresAt: deadline }).where(eq(nativeRunFinalizations.runId, recovering.runId));
+    const project = () => executionProjectionsForRuns(db, companyId, offers.map(f => f.runId), deadline);
+    const views = await project();
+    expect(views.get(held.runId)).toMatchObject({ cause: "muse_offer_held", canStop: true });
+    expect(views.get(claimed.runId)).toMatchObject({ phase: "waiting_for_provider", label: "Waiting for Muse", cause: null });
+    expect(views.get(accepted.runId)?.phase).toBe("working");
+    expect(views.get(recovering.runId)?.phase).toBe("reconnecting");
+    await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: deadline }).where(eq(heartbeatRuns.id, held.runId));
+    expect((await project()).get(held.runId)).toMatchObject({ label: "Cancelled", canStop: false });
+  });
+
   it("batches direct Muse receiver waits only for exact queued agents and bindings", async () => {
     const companyId = randomUUID(), foreignCompanyId = randomUUID();
     await db.insert(companies).values([companyId, foreignCompanyId].map(id => ({
@@ -302,6 +400,67 @@ const now = new Date("2026-10-13T18:36:00Z");
       meter.uninstall();
       await reader.$client.end({ timeout: 1 });
     }
+  });
+
+  it.each(["openai_dot", "grok_bot", "claude_duet", "muse"] as const)(
+    "distinguishes an expired %s pickup from a timeout after acceptance",
+    async provider => {
+      const f = await fixture(provider);
+      const originalFailureCode = provider === "muse" ? "muse_assignment_expired" : "dot_assignment_expired";
+      await db.update(heartbeatRuns).set({ status: "failed", errorCode: "native_provider_terminal_failed",
+        error: "private provider detail", finishedAt: now }).where(eq(heartbeatRuns.id, f.runId));
+      await db.update(nativeRunFinalizations).set({ phase: "terminal_failure",
+        failureDetail: { originalFailureCode, message: "private provider detail" } })
+        .where(eq(nativeRunFinalizations.runId, f.runId));
+      const failed = (await f.project()).get(f.runId);
+      expect(failed).toMatchObject({ pickupExpiredFor: provider, canStop: false, permittedActions: ["inspect_run", "inspect_recovery"] });
+      expect(failed?.manualPickup).toBeUndefined();
+      expect(JSON.stringify(failed)).not.toContain("private provider detail");
+
+      if (provider === "muse") await db.update(museRunnerAssignments).set({ nativeAcceptedAt: now })
+        .where(eq(museRunnerAssignments.id, f.assignmentId));
+      else await db.update(dotRunnerAssignments).set({ acceptedAt: now }).where(eq(dotRunnerAssignments.id, f.assignmentId));
+      expect((await f.project()).get(f.runId)?.pickupExpiredFor).toBeUndefined();
+    },
+  );
+
+  it("keeps the pickup explanation after recovery stops, in recent and targeted chat history", async () => {
+    const { runId, companyId, issueId, assignmentId } = await fixture("openai_dot");
+    const cause = "provider_effect_inventory_unavailable";
+    await db.update(heartbeatRuns).set({ issueId, status: "failed", finishedAt: now, errorCode: "native_provider_terminal_failed",
+      error: "private provider detail" }).where(eq(heartbeatRuns.id, runId));
+    await db.update(nativeRunFinalizations).set({ phase: "terminal_failure", failureCode: "native_provider_terminal_failed",
+      failureDetail: { originalFailureCode: "dot_assignment_expired", replacementDenied: cause } })
+      .where(eq(nativeRunFinalizations.runId, runId));
+    await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "execution_reconciliation",
+      status: "resolved", cause, fingerprint: runId, evidence: { runId, automaticRecovery: true }, nextAction: "Inspect the run." });
+    const service = activityService(db);
+    for (const ids of [undefined, [runId]]) {
+      const [row] = await service.runsForIssue(companyId, issueId, null, 10, ids, { skipLivenessBackfill: true });
+      expect(row).toMatchObject({ runId, error: null, execution: { phase: "recovery_needed", label: "Stopped", cause,
+        pickupExpiredFor: "openai_dot", permittedActions: ["inspect_run"] } });
+      expect(JSON.stringify(row)).not.toContain("private provider detail");
+    }
+    const [offer] = await db.select().from(dotRunnerAssignments).where(eq(dotRunnerAssignments.id, assignmentId));
+    await db.insert(dotRunnerAssignments).values({ ...offer!, id: randomUUID(), turnId: randomUUID(), status: "fenced" });
+    const [ambiguous] = await service.runsForIssue(companyId, issueId, null, 10, [runId], { skipLivenessBackfill: true });
+    expect(ambiguous?.execution?.pickupExpiredFor).toBeUndefined();
+  });
+
+  it("requires a matching pickup in the same company and a terminal expiry", async () => {
+    const other = await fixture("openai_dot");
+    const foreign = await fixture("openai_dot", { companyId: other.companyId, assignmentCompanyId: (await fixture("openai_dot")).companyId });
+    const failureDetail = { originalFailureCode: "dot_assignment_expired" };
+    await db.update(heartbeatRuns).set({ status: "failed", errorCode: "native_provider_terminal_failed", finishedAt: now })
+      .where(eq(heartbeatRuns.companyId, other.companyId));
+    await db.update(nativeRunFinalizations).set({ phase: "terminal_failure", failureDetail })
+      .where(eq(nativeRunFinalizations.companyId, other.companyId));
+    expect((await foreign.project()).get(foreign.runId)?.pickupExpiredFor).toBeUndefined();
+    await db.update(nativeRunFinalizations).set({ phase: "retryable_failure" }).where(eq(nativeRunFinalizations.runId, other.runId));
+    expect((await other.project()).get(other.runId)?.pickupExpiredFor).toBeUndefined();
+    await db.update(nativeRunFinalizations).set({ phase: "terminal_failure", failureDetail: { originalFailureCode: "muse_assignment_expired" } })
+      .where(eq(nativeRunFinalizations.runId, other.runId));
+    expect((await other.project()).get(other.runId)?.pickupExpiredFor).toBeUndefined();
   });
 
   it.each(["muse", "openai_dot", "grok_bot"] as const)("uses the %s native acceptance timestamp, then respects terminal status", async provider => {
