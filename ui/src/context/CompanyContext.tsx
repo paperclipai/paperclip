@@ -29,8 +29,8 @@ interface CompanyContextValue {
   loading: boolean;
   error: Error | null;
   /**
-   * There is no usable company list *and* the reason is a failed request rather
-   * than an account that owns nothing. Consumers need the two apart: an empty
+   * There is no usable company list *and* the reason is a failed or refused
+   * request rather than an account that owns nothing. Consumers need the two apart: an empty
    * list is a fact to render, this is a dead end to offer a way out of.
    */
   companyListUnavailable: boolean;
@@ -246,20 +246,28 @@ export function CompanyProvider({ children }: { children: ReactNode }) {
   // the list is unavailable after a retry had already succeeded.
   const retryCompanies = useCallback(async () => {
     try {
+      // A refusal can mean the session ended, or that the session read was
+      // refused too and is cached as "signed out". Ask again who this is, so
+      // the gate can send a signed-out user to sign in and the list is not
+      // keyed to the wrong account.
+      if (companyListUnauthorized) {
+        await queryClient.invalidateQueries({ queryKey: queryKeys.auth.session });
+      }
       await fetchCompanyListForCurrentAccount(queryClient);
     } catch {
       // Not swallowed — `fetchQuery` records it on the query, which is where
       // `companyListUnavailable` below reads it from. Caught only so the
       // rejection does not go unhandled.
     }
-  }, [queryClient]);
+  }, [companyListUnauthorized, queryClient]);
 
   // Empty because we could not find out, as opposed to empty because the account
   // owns nothing. Derived from the query rather than tracked alongside it: the
   // query is the only thing that knows whether the last attempt succeeded, and a
   // second copy of that answer drifts — it did, reporting a failure over a later
-  // empty list that was simply the truth.
-  const companyListUnavailable = companies.length === 0 && Boolean(error);
+  // empty list that was simply the truth. A refused request (401/403) counts: the
+  // query folds it into an empty result with no error.
+  const companyListUnavailable = companies.length === 0 && (Boolean(error) || companyListUnauthorized);
 
   const createMutation = useMutation({
     mutationFn: (data: {

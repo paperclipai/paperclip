@@ -69,6 +69,8 @@ import {
 import { cn } from "../lib/utils";
 import { COMPOSER_DROP_PANE_ATTRIBUTE } from "../lib/file-drop-target";
 import { NotFoundPage } from "../pages/NotFound";
+import { CompanyListUnavailable } from "./CompanyListUnavailable";
+import { useCompanyListRecovery } from "../hooks/useCompanyListRecovery";
 import { PluginSlotMount, resolveRouteSidebarSlot, usePluginSlots } from "../plugins/slots";
 import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
 
@@ -194,6 +196,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
   const {
     companies,
     loading: companiesLoading,
+    companyListUnavailable,
     selectedCompany,
     selectedCompanyId,
     selectionSource,
@@ -271,6 +274,10 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
     const requestedPrefix = companyPrefix.toUpperCase();
     return companies.find((company) => company.issuePrefix.toUpperCase() === requestedPrefix) ?? null;
   }, [companies, companyPrefix]);
+  // Without a selection no page can load. With one, the open page keeps working
+  // and may hold a draft, so it stays mounted while the list is retried.
+  const companyRequiredButUnavailable = companyListUnavailable && !selectedCompanyId;
+  useCompanyListRecovery({ enabled: !companyRequiredButUnavailable });
   const hasUnknownCompanyPrefix =
     Boolean(companyPrefix) && !companiesLoading && companies.length > 0 && !matchedCompany;
   const pluginRoutePath = useMemo(
@@ -445,7 +452,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
   const companyCreationLocalDisabled =
     (health?.features?.companyCreation?.mode ?? "local") !== "local";
   useEffect(() => {
-    if (companiesLoading || onboardingTriggered.current) return;
+    if (companiesLoading || companyListUnavailable || onboardingTriggered.current) return;
     if (health?.deploymentMode === "authenticated") return;
     // Hosts that own company creation forbid POST /companies here — auto-opening
     // the local wizard could only dead-end.
@@ -454,7 +461,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
       onboardingTriggered.current = true;
       openOnboarding();
     }
-  }, [companies, companiesLoading, openOnboarding, companyCreationLocalDisabled, health?.deploymentMode]);
+  }, [companies, companiesLoading, companyListUnavailable, openOnboarding, companyCreationLocalDisabled, health?.deploymentMode]);
 
   useEffect(() => {
     if (!companyPrefix || companiesLoading || companies.length === 0) return;
@@ -834,7 +841,9 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
                     : "overflow-auto [scrollbar-gutter:stable]",
                 )}
               >
-                {hasUnknownCompanyPrefix ? (
+                {companyRequiredButUnavailable ? (
+                  <CompanyListUnavailable />
+                ) : hasUnknownCompanyPrefix ? (
                   <NotFoundPage
                     scope="invalid_company_prefix"
                     requestedPrefix={companyPrefix ?? selectedCompany?.issuePrefix}

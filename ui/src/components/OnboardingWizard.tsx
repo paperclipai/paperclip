@@ -108,6 +108,7 @@ import {
   canGoBackFromOnboardingStep,
   canJumpToOnboardingStep,
   companyPrefixFromOnboardingPath,
+  isOnboardingPath,
   resolveRouteOnboardingOptions,
 } from "../lib/onboarding-route";
 import { useDeploymentHealth } from "../hooks/useDeploymentHealth";
@@ -401,7 +402,7 @@ function OnboardingWizardInner({
     onboardingRouteDismissed: routeDismissed,
     setOnboardingRouteDismissed: setRouteDismissed,
   } = useDialog();
-  const { companies, setSelectedCompanyId, loading: companiesLoading } = useCompany();
+  const { companies, setSelectedCompanyId, loading: companiesLoading, companyListUnavailable } = useCompany();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const location = useLocation();
@@ -423,15 +424,26 @@ function OnboardingWizardInner({
 
   // Support opening the wizard from a route (e.g. /onboarding or an existing
   // company's "add agent" entry point) in addition to the dialog context.
-  const routeOnboardingOptions =
-    companyPrefix && companiesLoading
-      ? null
-      : resolveRouteOnboardingOptions({
-          pathname: location.pathname,
-          companyPrefix,
-          companies,
-          cloudManaged: companyCreationLocalDisabled,
-        });
+  //
+  // Only an answered company list may open the wizard: read as "no companies",
+  // a pending, failed or refused one would offer to create a duplicate. A run
+  // that is already open keeps the options it opened with, so a refused refresh
+  // neither closes it nor turns it into a create run. While loading, a held
+  // company may belong to the previous account, so that one is dropped.
+  const answeredRouteOptionsRef = useRef<ReturnType<typeof resolveRouteOnboardingOptions>>(null);
+  if (!isOnboardingPath(location.pathname)) {
+    answeredRouteOptionsRef.current = null;
+  } else if (!companiesLoading && !companyListUnavailable) {
+    answeredRouteOptionsRef.current = resolveRouteOnboardingOptions({
+      pathname: location.pathname,
+      companyPrefix,
+      companies,
+      cloudManaged: companyCreationLocalDisabled,
+    });
+  } else if (companiesLoading && (companyPrefix || answeredRouteOptionsRef.current?.companyId)) {
+    answeredRouteOptionsRef.current = null;
+  }
+  const routeOnboardingOptions = answeredRouteOptionsRef.current;
   const effectiveOnboardingOpen =
     onboardingOpen || (routeOnboardingOptions !== null && !routeDismissed);
   const effectiveOnboardingOptions = onboardingOpen

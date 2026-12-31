@@ -29,6 +29,15 @@ const mockUsePluginSlots = vi.fn();
 const mockHealthGet = vi.fn();
 const mockSidebarMount = vi.fn();
 const mockSidebarUnmount = vi.fn();
+const mockOpenOnboarding = vi.fn();
+const mockRetryCompanies = vi.fn(async () => {});
+const LOADED_COMPANY_STATE = {
+  companies: [{ id: "company-1", name: "Paperclip", issuePrefix: "PAP", status: "active" }],
+  selectedCompany: { id: "company-1", name: "Paperclip", issuePrefix: "PAP", status: "active" } as object | null,
+  selectedCompanyId: "company-1" as string | null,
+  companyListUnavailable: false,
+};
+let mockCompanyState = LOADED_COMPANY_STATE;
 
 vi.mock("../api/health", () => ({
   healthApi: {
@@ -42,17 +51,17 @@ vi.mock("../context/SidebarContext", () => ({
 
 vi.mock("../context/CompanyContext", () => ({
   useCompany: () => ({
-    companies: [{ id: "company-1", name: "Paperclip", issuePrefix: "PAP", status: "active" }],
+    ...mockCompanyState,
     loading: false,
-    selectedCompany: { id: "company-1", name: "Paperclip", issuePrefix: "PAP", status: "active" },
-    selectedCompanyId: "company-1",
+    error: null,
+    retryCompanies: mockRetryCompanies,
     selectionSource: "manual",
     setSelectedCompanyId: vi.fn(),
   }),
 }));
 
 vi.mock("../context/DialogContext", () => ({
-  useDialogActions: () => ({ openNewIssue: vi.fn(), openOnboarding: vi.fn() }),
+  useDialogActions: () => ({ openNewIssue: vi.fn(), openOnboarding: mockOpenOnboarding }),
 }));
 
 vi.mock("../context/PanelContext", () => ({
@@ -209,6 +218,7 @@ describe("Layout mobile drawer & contextual navigation", () => {
     document.body.appendChild(container);
     mockSidebarState.sidebarOpen = true;
     mockSidebarState.isMobile = true;
+    mockCompanyState = LOADED_COMPANY_STATE;
     mockUsePluginSlots.mockReturnValue({ slots: [] });
     mockHealthGet.mockResolvedValue({ status: "ok", deploymentMode: "local_trusted" });
   });
@@ -272,6 +282,39 @@ describe("Layout mobile drawer & contextual navigation", () => {
     expect(drawer).not.toBeNull();
     expect(Boolean(bottomNav!.compareDocumentPosition(backdrop!) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
     expect(Boolean(backdrop!.compareDocumentPosition(drawer!) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+  });
+
+  it("shows a retry state instead of opening onboarding when the company list was refused", async () => {
+    mockCompanyState = { companies: [], selectedCompany: null, selectedCompanyId: null, companyListUnavailable: true };
+    await act(async () => {
+      renderAt("/PAP/agents/codexcoder/overview");
+    });
+
+    expect(mockOpenOnboarding).not.toHaveBeenCalled();
+    expect(container.textContent).not.toContain("Agent Page");
+    const retry = [...container.querySelectorAll("button")].find((button) => button.textContent === "Retry");
+    expect(retry).toBeDefined();
+    await act(async () => retry!.click());
+    expect(mockRetryCompanies).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the open page mounted when a later list refresh is refused", async () => {
+    mockCompanyState = { ...LOADED_COMPANY_STATE, companies: [], selectedCompany: null, companyListUnavailable: true };
+    await act(async () => {
+      renderAt("/PAP/agents/codexcoder/overview");
+    });
+
+    expect(container.textContent).toContain("Agent Page");
+    expect(mockOpenOnboarding).not.toHaveBeenCalled();
+  });
+
+  it("still opens onboarding for an account that owns no company", async () => {
+    mockCompanyState = { companies: [], selectedCompany: null, selectedCompanyId: null, companyListUnavailable: false };
+    await act(async () => {
+      renderAt("/PAP/agents/codexcoder/overview");
+    });
+
+    expect(mockOpenOnboarding).toHaveBeenCalledTimes(1);
   });
 
   it("never traps mobile drawer on plugin routeSidebar routes without inline nav: provides Workspace escape button", () => {

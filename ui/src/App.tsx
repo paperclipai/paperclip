@@ -9,6 +9,7 @@ import { Layout } from "./components/Layout";
 import { ResponsibilitiesGate } from "./components/ResponsibilitiesGate";
 import { TeamsGate } from "./components/TeamsGate";
 import { CompanyHomeRedirect } from "./components/CompanyHomeRedirect";
+import { CompanyListUnavailable } from "./components/CompanyListUnavailable";
 import { useCompanyHomePath } from "./hooks/useCompanyHomePath";
 import { instanceSettingsApi } from "./api/instanceSettings";
 import { queryKeys } from "./lib/queryKeys";
@@ -459,15 +460,7 @@ function LegacySettingsRedirect() {
     null;
 
   if (!targetCompany) {
-    if (
-      shouldRedirectCompanylessRouteToOnboarding({
-        pathname: location.pathname,
-        hasCompanies: false,
-      })
-    ) {
-      return <Navigate to="/onboarding" replace />;
-    }
-    return <NoCompaniesStartPage />;
+    return <CompanylessRoute />;
   }
 
   const normalizedPath = filterHiddenInstanceSettingsPath(
@@ -506,7 +499,7 @@ function legacyToolsRedirectTarget(tab?: string) {
 }
 
 export function OnboardingRoutePage() {
-  const { companies, loading: companiesLoading } = useCompany();
+  const { companies, loading: companiesLoading, companyListUnavailable } = useCompany();
   const { openOnboarding } = useDialogActions();
   const { t } = useTranslation();
   const location = useLocation();
@@ -532,6 +525,10 @@ export function OnboardingRoutePage() {
           companies,
           cloudManaged: companyCreationLocalDisabled,
         });
+  // The wizard waits for the company list before it opens on this route, so
+  // that an unread list is not taken for an account without organizations.
+  if (!onboardingOpen && companyListUnavailable) return <CompanyListUnavailable />;
+  if (!onboardingOpen && companiesLoading && !companyPrefix) return <PaperclipLoading />;
   // The OnboardingWizard auto-opens on this route when routeOnboardingOptions
   // resolves (and can also be opened explicitly). While it is showing it covers
   // the whole screen, so the launcher card below must not stay interactive
@@ -614,10 +611,12 @@ export function OnboardingRoutePage() {
 }
 
 function CompanyRootRedirect() {
-  const { companies, selectedCompany, loading } = useCompany();
-  const location = useLocation();
+  const { companies, selectedCompany, loading, companyListUnavailable } = useCompany();
   const home = useCompanyHomePath();
 
+  // First: the server that refused the list likely refused the settings too,
+  // and only the list retries by itself.
+  if (companyListUnavailable) return <CompanylessRoute />;
   if (!loading && home.error) {
     return <QueryErrorState error={home.error} size="page" action="load your settings" onRetry={home.retry} />;
   }
@@ -627,15 +626,7 @@ function CompanyRootRedirect() {
 
   const targetCompany = selectedCompany ?? companies[0] ?? null;
   if (!targetCompany) {
-    if (
-      shouldRedirectCompanylessRouteToOnboarding({
-        pathname: location.pathname,
-        hasCompanies: false,
-      })
-    ) {
-      return <Navigate to="/onboarding" replace />;
-    }
-    return <NoCompaniesStartPage />;
+    return <CompanylessRoute />;
   }
 
   return <Navigate to={`/${targetCompany.issuePrefix}${home.path}`} replace />;
@@ -665,15 +656,7 @@ function UnprefixedBoardRedirect() {
 
   const targetCompany = selectedCompany ?? companies[0] ?? null;
   if (!targetCompany) {
-    if (
-      shouldRedirectCompanylessRouteToOnboarding({
-        pathname: location.pathname,
-        hasCompanies: false,
-      })
-    ) {
-      return <Navigate to="/onboarding" replace />;
-    }
-    return <NoCompaniesStartPage />;
+    return <CompanylessRoute />;
   }
 
   return (
@@ -682,6 +665,23 @@ function UnprefixedBoardRedirect() {
       replace
     />
   );
+}
+
+/** What a route that needs a company shows when there is none to open. */
+function CompanylessRoute() {
+  const location = useLocation();
+  const { companyListUnavailable } = useCompany();
+  // Only an answered, empty list means the account has no company.
+  if (companyListUnavailable) return <CompanyListUnavailable />;
+  if (
+    shouldRedirectCompanylessRouteToOnboarding({
+      pathname: location.pathname,
+      hasCompanies: false,
+    })
+  ) {
+    return <Navigate to="/onboarding" replace />;
+  }
+  return <NoCompaniesStartPage />;
 }
 
 function NoCompaniesStartPage() {

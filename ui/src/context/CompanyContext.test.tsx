@@ -5,6 +5,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Company } from "@paperclipai/shared";
+import { ApiError } from "../api/client";
 import { queryKeys } from "../lib/queryKeys";
 import {
   CompanyProvider,
@@ -530,6 +531,33 @@ describe("CompanyProvider", () => {
       expect(captured?.companyListUnavailable).toBe(false);
       expect(seen).toEqual([null, "company-1", null, "company-2"]);
       expect(localStorage.getItem("paperclip.selectedCompanyId")).toBe("company-2");
+    });
+
+    // A 401/403 is folded into a successful empty result, so it carries no error.
+    it.each([401, 403])("reports a list refused with %s as unavailable and keeps the stored company", async (status) => {
+      const seen: Array<string | null> = [];
+      await bootWithFirstAccount(seen);
+      mockCompaniesApi.list.mockRejectedValue(new ApiError("User access required", status, null));
+
+      await act(async () => {
+        await captured?.reloadCompanies();
+      });
+      await flushReact();
+
+      expect(captured?.companies).toEqual([]);
+      expect(captured?.error).toBeNull();
+      expect(captured?.companyListUnavailable).toBe(true);
+      expect(localStorage.getItem("paperclip.selectedCompanyId")).toBe("company-1");
+
+      mockCompaniesApi.list.mockResolvedValue([makeCompany("company-1")]);
+      mockAuthApi.getSession.mockResolvedValue(sessionFor("user-1"));
+      await act(async () => {
+        await captured?.retryCompanies();
+      });
+      await flushReact();
+
+      expect(captured?.companyListUnavailable).toBe(false);
+      expect(captured?.selectedCompany?.id).toBe("company-1");
     });
 
     // A transient blip must not need the customer to notice and click anything.
