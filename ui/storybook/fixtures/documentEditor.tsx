@@ -75,10 +75,13 @@ export const MENTIONS: MentionOption[] = [
   { id: "project:launch", name: "Winter launch", kind: "project", projectId: "project-launch" },
 ] as MentionOption[];
 
+const NO_UNSENT_COMMENTS: ReadonlySet<string> = new Set();
+const ANSWER_DELAY_MS = 4_000;
+
 let nextId = 0;
 const createId = (prefix: string) => `${prefix}-${(nextId += 1)}`;
 
-function comment(threadId: string, body: string, author: { agentId?: string; userId?: string }): DocumentAnnotationComment {
+function comment(threadId: string, body: string, author: { agentId?: string; userId?: string }, askedAgentId?: string): DocumentAnnotationComment {
   return {
     id: createId("comment"),
     companyId: "company",
@@ -91,6 +94,7 @@ function comment(threadId: string, body: string, author: { agentId?: string; use
     authorUserId: author.userId ?? null,
     createdByRunId: null,
     issueCommentId: null,
+    askedAgentId: askedAgentId ?? null,
     reactions: [],
     createdAt: NOW,
     updatedAt: NOW,
@@ -99,7 +103,7 @@ function comment(threadId: string, body: string, author: { agentId?: string; use
 
 function thread(
   author: { agentId?: string; userId?: string },
-  input: { selector?: DocumentAnnotationAnchorSelector | null; suggestion?: DocumentSuggestionPatch; body?: string },
+  input: { selector?: DocumentAnnotationAnchorSelector | null; suggestion?: DocumentSuggestionPatch; body?: string; askedAgentId?: string },
 ): DocumentAnnotationThreadWithComments {
   const id = createId("thread");
   return {
@@ -121,7 +125,7 @@ function thread(
     createdByUserId: author.userId ?? null,
     createdAt: NOW,
     updatedAt: NOW,
-    comments: input.body ? [comment(id, input.body, author)] : [],
+    comments: input.body ? [comment(id, input.body, author, input.askedAgentId)] : [],
   } as unknown as DocumentAnnotationThreadWithComments;
 }
 
@@ -150,6 +154,38 @@ export function sampleThreads(markdown: string): DocumentAnnotationThreadWithCom
   ];
 }
 
+function withAnswer(entry: DocumentAnnotationThreadWithComments, questionId: string, body: string): DocumentAnnotationThreadWithComments {
+  const agentId = entry.comments.find(({ id }) => id === questionId)!.askedAgentId!;
+  const answer = comment(entry.id, body, { agentId });
+  return {
+    ...entry,
+    comments: [
+      ...entry.comments.map((item) =>
+        item.id === questionId ? { ...item, answerCommentId: answer.id, question: { agentId, state: "answered" as const } } : item),
+      answer,
+    ],
+  };
+}
+
+export function askedThreads(markdown: string): DocumentAnnotationThreadWithComments[] {
+  const ask = (exact: string, agent: { id: string; name: string }, text: string) => thread({ userId: VIEWER_ID }, {
+    selector: selectorFor(markdown, exact),
+    body: `[@${agent.name}](agent://${agent.id}) ${text}`,
+    askedAgentId: agent.id,
+  });
+  const withState = (entry: DocumentAnnotationThreadWithComments, state: "working" | "unanswered" | "unsent") => ({
+    ...entry,
+    comments: entry.comments.map((item) => ({ ...item, question: { agentId: item.askedAgentId!, state } })),
+  });
+  const answered = ask("under two minutes", WRITER, "Is this for the median or for everyone?");
+  return [
+    withAnswer(answered, answered.comments[0]!.id, "For the median. 9 of 10 people should finish in under four minutes."),
+    withState(ask("open questions", REVIEWER, "Which of these block the launch?"), "working"),
+    withState(ask("Check the pricing table", WRITER, "Who checked this last?"), "unanswered"),
+    withState(ask("Checklist", REVIEWER, "Is anything missing here?"), "unsent"),
+  ];
+}
+
 export function useStoryDocument(initial: string, initialThreads: DocumentAnnotationThreadWithComments[] = [], startMode: DocumentEditorMode = "editing") {
   const [value, setValue] = useState(initial);
   const [mode, setMode] = useState<DocumentEditorMode>(startMode);
@@ -168,8 +204,12 @@ export function useStoryDocument(initial: string, initialThreads: DocumentAnnota
     return {
       threads,
       currentUserId: VIEWER_ID,
-      createComment: async ({ selector, body }) => add(thread(viewer, { selector, body })),
-      reply: async (id, body) => change(id, (entry) => ({ ...entry, comments: [...entry.comments, comment(id, body, viewer)] })),
+      createComment: async (input) => add(thread(viewer, input)),
+      reply: async (id, body, askedAgentId) => {
+        const added = comment(id, body, viewer, askedAgentId);
+        change(id, (entry) => ({ ...entry, comments: [...entry.comments, added] }));
+        return added;
+      },
       setStatus: async (id, status) => change(id, (entry) => ({ ...entry, status })),
       toggleReaction: (id, commentId, reaction, present) =>
         change(id, (entry) => ({
@@ -205,7 +245,11 @@ export function useStoryDocument(initial: string, initialThreads: DocumentAnnota
         agents: AGENTS.map((agent) => ({ id: agent.id, name: agent.name, title: agent.title, status: agent.status, avatar: agent })),
         defaultAgentId: WRITER.id,
         address: (agentId, body) => `[@${AGENTS.find(({ id }) => id === agentId)?.name}](agent://${agentId}) ${body}`,
-        send: async () => new Promise((resolve) => setTimeout(resolve, 900)),
+        send: async ({ id }, question) => {
+          setTimeout(() => change(id, (entry) => withAnswer(entry, question.id, "Yes. The upgrade test ran twice this week and both runs passed.")), ANSWER_DELAY_MS);
+        },
+        unsentCommentIds: NO_UNSENT_COMMENTS,
+        chatHref: (agentId) => `/chats/${agentId}`,
       },
     };
   }, [change, threads]);

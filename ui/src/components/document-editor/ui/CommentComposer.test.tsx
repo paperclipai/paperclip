@@ -16,6 +16,8 @@ const askAgent: AskAgentController = {
   defaultAgentId: "a2",
   address: (_agentId, body) => body,
   send: async () => undefined,
+  unsentCommentIds: new Set(),
+  chatHref: (agentId) => `/chats/${agentId}`,
 };
 
 describe("CommentComposer", () => {
@@ -59,6 +61,11 @@ describe("CommentComposer", () => {
     expect(picker()?.textContent).toBe("To Editor");
     await send("Is this right?");
     expect(onSubmit).toHaveBeenCalledWith({ body: "Is this right?", agentId: "a2" });
+  });
+
+  it("asks an available agent when the task's agent can't take questions", async () => {
+    await render(true, { ...askAgent, defaultAgentId: "gone" });
+    expect(picker()?.textContent).toBe("To Writer");
   });
 
   it("hides the picker when there is no agent to ask", async () => {

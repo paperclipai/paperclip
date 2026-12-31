@@ -1,4 +1,10 @@
-import { projectMarkdownToText, type DocumentAnnotationThreadWithComments, type DocumentSuggestionPatch } from "@paperclipai/shared";
+import {
+  projectMarkdownToText,
+  type DocumentAnnotationComment,
+  type DocumentAnnotationThreadWithComments,
+  type DocumentQuestion,
+  type DocumentSuggestionPatch,
+} from "@paperclipai/shared";
 
 export interface SuggestionSummary {
   verb: "Add" | "Delete" | "Replace" | "Format";
@@ -36,4 +42,25 @@ export function threadMatches(thread: DocumentAnnotationThreadWithComments, quer
     thread.suggestion?.replacement ?? "",
     ...thread.comments.map((comment) => comment.body),
   ].some((text) => text.toLowerCase().includes(needle));
+}
+
+export interface OpenQuestion extends DocumentQuestion {
+  comment: DocumentAnnotationComment;
+}
+
+export function openQuestions(
+  thread: DocumentAnnotationThreadWithComments,
+  unsentCommentIds: ReadonlySet<string> = new Set(),
+): OpenQuestion[] {
+  const questions = new Map<string, OpenQuestion>();
+  for (const comment of thread.comments) {
+    if (!comment.askedAgentId || comment.authorType !== "user") continue;
+    const { agentId, state } = comment.question ?? { agentId: comment.askedAgentId, state: "working" as const };
+    if (state === "answered") continue;
+    const shownState = unsentCommentIds.has(comment.id) ? "unsent" : state;
+    const key = shownState === "unsent" ? comment.id : agentId;
+    questions.delete(key);
+    questions.set(key, { comment, agentId, state: shownState });
+  }
+  return [...questions.values()];
 }

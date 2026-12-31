@@ -10,6 +10,7 @@ import { queryKeys } from "@/lib/queryKeys";
 
 const AUTOSAVE_DEBOUNCE_MS = 1200;
 const MAX_SAVE_ATTEMPTS = 3;
+const RETRY_DELAYS_MS = [2_000, 5_000, 10_000, 30_000];
 const LOCKED_MESSAGE = "Document is locked. Unlock it before editing.";
 
 let nextEditorInstanceSeq = 1;
@@ -123,6 +124,7 @@ export function useDocumentTabEditor({
   const [draft, setDraftState] = useState<DocumentDraft | null>(null);
   const [saveStatus, setSaveStatus] = useState<"idle" | "saving" | "saved" | "error">("idle");
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [failedSaves, setFailedSaves] = useState(0);
   const [conflictDoc, setConflictDocState] = useState<IssueDocument | null>(null);
 
   const [instanceId] = useState(createEditorInstanceId);
@@ -242,6 +244,7 @@ export function useDocumentTabEditor({
     if (local && isMountedRef.current) {
       const body = local.body === sentFrom ? saved.body : mergeRemoteMarkdown(sentFrom, local.body, saved.body);
       setSaveError(null);
+      setFailedSaves(0);
       if (body === null) {
         storeDraft(local);
         setSaveStatus("error");
@@ -276,7 +279,6 @@ export function useDocumentTabEditor({
         return true;
       }
       setSaveStatus("saving");
-      setSaveError(null);
       try {
         const saved = await save({
           title: options.title ?? document.title ?? null,
@@ -299,6 +301,7 @@ export function useDocumentTabEditor({
         if (!(error instanceof ApiError) || error.status !== 409) {
           setSaveStatus("error");
           setSaveError(describeError(error, { action: "save the document" }).body);
+          if (!(error instanceof ApiError) || error.status >= 500 || error.status === 429) setFailedSaves((count) => count + 1);
           return false;
         }
         let remote: IssueDocument;
@@ -308,6 +311,7 @@ export function useDocumentTabEditor({
           if (!isMountedRef.current) return false;
           setSaveStatus("error");
           setSaveError("Document changed elsewhere and the latest version could not be loaded.");
+          setFailedSaves((count) => count + 1);
           return false;
         }
         if (!isMountedRef.current) return false;
@@ -333,7 +337,8 @@ export function useDocumentTabEditor({
       }
     }
     setSaveStatus("error");
-    setSaveError("Document keeps changing elsewhere. Try again.");
+    setSaveError("Document keeps changing elsewhere. Trying again.");
+    setFailedSaves((count) => count + 1);
     return false;
   }, [adoptRemote, documentKey, documentQueryKey, finishSave, instanceId, issueId, queryClient, save, setConflictDoc]);
 
@@ -388,6 +393,14 @@ export function useDocumentTabEditor({
   const isSaving = saveMutation.isPending;
 
   useEffect(() => {
+    if (!isLocked) return;
+    return () => {
+      setSaveStatus((status) => (status === "error" ? "idle" : status));
+      setSaveError((error) => (error === LOCKED_MESSAGE ? null : error));
+    };
+  }, [isLocked]);
+
+  useEffect(() => {
     if (!isLocked || !isDirty) return;
     setConflictDoc(null);
     setSaveStatus("error");
@@ -400,9 +413,23 @@ export function useDocumentTabEditor({
     return () => clearTimeout(timer);
   }, [conflictDoc, draft?.body, isDirty, isLocked, isSaving, saveDraft, saveStatus]);
 
-  const updateDraftBody = useCallback((body: string) => {
+  useEffect(() => {
+    if (failedSaves === 0 || !isDirty || isLocked || conflictDoc || saveStatus !== "error") return;
+    const retry = () => void saveDraft();
+    const timer = setTimeout(retry, RETRY_DELAYS_MS[Math.min(failedSaves, RETRY_DELAYS_MS.length) - 1]);
+    window.addEventListener("online", retry);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener("online", retry);
+    };
+  }, [conflictDoc, failedSaves, isDirty, isLocked, saveDraft, saveStatus]);
+
+  const updateDraftBody = useCallback((edited: string, previous?: string) => {
     const local = draftRef.current;
     if (!local) return;
+    const body = previous === undefined || previous === local.body
+      ? edited
+      : mergeRemoteMarkdown(previous, edited, local.body) ?? edited;
     const next = { ...local, body };
     setDraft(next);
     storeDraft(next);

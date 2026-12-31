@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   buildAgentMentionHref,
@@ -10,9 +10,9 @@ import {
 } from "@paperclipai/shared";
 import { documentAnnotationsApi, type DocumentAnnotationTarget } from "@/api/document-annotations";
 import { useCopyAnnotationLink } from "@/components/DocumentAnnotationPanel";
-import type { DocumentReviewController, EarlierComment } from "@/components/document-editor/review/types";
+import { openQuestions, threadQuote } from "@/components/document-editor/review/thread-text";
+import type { DocumentReviewController } from "@/components/document-editor/review/types";
 import { toMinichatPageContextPayload } from "@/components/minichat/types";
-import { useOptionalToastActions } from "@/context/ToastContext";
 import { useSendToAgentChat } from "@/hooks/useAgentChatNavigation";
 import { useDocumentAnnotationMutations } from "@/hooks/useDocumentAnnotationMutations";
 import { isAgentTaskTarget, type CompanyUserProfile } from "@/lib/company-members";
@@ -22,7 +22,10 @@ import { queryKeys } from "@/lib/queryKeys";
 import { agentRouteRef } from "@/lib/utils";
 
 const MAX_QUOTE_LENGTH = 600;
-const MAX_EARLIER_COMMENTS = 5;
+const DOCUMENT_RENDER_MS = 50;
+const QUESTION_POLL_MS = 2_500;
+const AUTOMATIC_SEND_MS = 10 * 60_000;
+const ADDRESSED_AGENT = /^\[@[^\]]*\]\(agent:\/\/[^)]*\)\s*/;
 
 type ReviewAgent = Pick<Agent, "id" | "name"> & Partial<Pick<Agent, "icon" | "appearance">>;
 
@@ -31,16 +34,9 @@ function quoteLines(quote: string): string {
   return text.split("\n").map((line) => `> ${line}`).join("\n");
 }
 
-export function buildDocumentMessage({ body, quote, earlier }: {
-  body: string;
-  quote: string | null;
-  earlier: readonly EarlierComment[];
-}): string {
-  return [
-    ...(quote ? [quoteLines(quote)] : []),
-    ...earlier.slice(-MAX_EARLIER_COMMENTS).map((comment) => quoteLines(`**${comment.author}:** ${comment.body}`)),
-    body,
-  ].join("\n\n");
+export function buildDocumentMessage(body: string, quote: string | null): string {
+  const text = body.replace(ADDRESSED_AGENT, "");
+  return quote ? `${quoteLines(quote)}\n\n${text}` : text;
 }
 
 export function useIssueDocumentReview({
@@ -72,7 +68,6 @@ export function useIssueDocumentReview({
 }): DocumentReviewController {
   const queryClient = useQueryClient();
   const sendToAgentChat = useSendToAgentChat(companyId);
-  const pushToast = useOptionalToastActions()?.pushToast;
   const [lastAgentId, setLastAgentId] = useState<string | null>(null);
   const target = useMemo<DocumentAnnotationTarget>(
     () => ({ kind: "issue", issueId, documentKey }),
@@ -82,7 +77,15 @@ export function useIssueDocumentReview({
     () => queryKeys.issues.documentAnnotations(issueId, documentKey, "all"),
     [documentKey, issueId],
   );
-  const { data: threads } = useQuery(documentAnnotationsQuery(target));
+  const attemptedCommentIds = useRef(new Set<string>());
+  const [unsentCommentIds, setUnsentCommentIds] = useState<ReadonlySet<string>>(new Set());
+  const { data: threads } = useQuery({
+    ...documentAnnotationsQuery(target),
+    refetchInterval: ({ state }) =>
+      state.data?.some((thread) => openQuestions(thread).some((question) => question.state === "working"))
+        ? QUESTION_POLL_MS
+        : false,
+  });
   const { addReply, updateStatus, toggleReaction, currentUser } = useDocumentAnnotationMutations({
     target,
     baseRevisionId: null,
@@ -106,9 +109,9 @@ export function useIssueDocumentReview({
   const askableAgents = useMemo(() => agents.filter(isAgentTaskTarget), [agents]);
   const canAccept = Boolean(acceptSuggestions);
 
-  return useMemo<DocumentReviewController>(() => {
+  const review = useMemo<DocumentReviewController>(() => {
     const createThread = async (
-      input: Pick<Parameters<typeof documentAnnotationsApi.create>[2], "kind" | "selector" | "suggestion" | "body">,
+      input: Pick<Parameters<typeof documentAnnotationsApi.create>[2], "kind" | "selector" | "suggestion" | "body" | "askedAgentId">,
     ) => {
       const { latestRevisionId, latestRevisionNumber } = latest.current.getDocument();
       if (!latestRevisionId) throw new Error("Save the document first, then try again.");
@@ -131,10 +134,12 @@ export function useIssueDocumentReview({
     return {
       threads: threads ?? [],
       currentUserId: currentUser.id,
-      createComment: ({ selector, body }) =>
-        createThread(selector ? { kind: "comment", selector, body } : { kind: "document", body }),
-      reply: async (threadId, body) => {
-        await addReply.mutateAsync({ threadId, body });
+      createComment: ({ selector, body, askedAgentId }) =>
+        createThread(selector ? { kind: "comment", selector, body, askedAgentId } : { kind: "document", body, askedAgentId }),
+      reply: (threadId, body, askedAgentId) => addReply.mutateAsync({ threadId, body, askedAgentId }),
+      refreshDocument: async () => {
+        await queryClient.invalidateQueries({ queryKey: queryKeys.issues.documents(issueId) });
+        await new Promise((resolve) => setTimeout(resolve, DOCUMENT_RENDER_MS));
       },
       setStatus: async (threadId, status) => {
         await updateStatus.mutateAsync({ threadId, status });
@@ -176,46 +181,42 @@ export function useIssueDocumentReview({
               const agent = askableAgents.find(({ id }) => id === agentId);
               return agent ? `[@${agent.name}](${buildAgentMentionHref(agent.id, agent.icon ?? null)}) ${body}` : body;
             },
-            send: async ({ agentId, threadId, ...message }) => {
+            unsentCommentIds,
+            chatHref: (agentId) => {
               const agent = askableAgents.find(({ id }) => id === agentId);
-              if (!agent) throw new Error("This agent can't take new work.");
+              return `/chats/${encodeURIComponent(agent ? agentRouteRef(agent) : agentId)}`;
+            },
+            send: async (thread, comment) => {
+              const agentId = comment.askedAgentId!;
               setLastAgentId(agentId);
-              const request = {
-                agentId,
-                body: buildDocumentMessage(message),
-                clientRequestId: crypto.randomUUID(),
-                pageContext: toMinichatPageContextPayload({
-                  kind: "document",
-                  kindLabel: "Document",
-                  entityTitle: title,
-                  entityId: issueId,
-                  pageUrl: `${linkPathname ?? window.location.pathname}${buildDocumentAnnotationHash({ documentKey, threadId, commentId: null })}`,
-                  params: [
-                    ...(taskRef ? [{ label: "Task", value: taskRef, mono: true }] : []),
-                    { label: "Document", value: documentKey, mono: true },
-                    { label: "Comment thread", value: threadId, mono: true },
-                  ],
-                }),
-              };
-              const deliver = async () => {
-                try {
-                  await sendToAgentChat(request);
-                  pushToast?.({
-                    tone: "success",
-                    title: `Sent to ${agent.name}`,
-                    action: { label: "Open chat", href: `/chats/${encodeURIComponent(agentRouteRef(agent))}` },
-                  });
-                } catch {
-                  pushToast?.({
-                    tone: "error",
-                    title: `Your comment was not sent to ${agent.name}`,
-                    body: "The comment is saved on the document.",
-                    ttlMs: 15_000,
-                    action: { label: "Try again", onClick: () => void deliver() },
-                  });
-                }
-              };
-              await deliver();
+              attemptedCommentIds.current.add(comment.id);
+              const setUnsent = (isUnsent: boolean) => setUnsentCommentIds((current) => {
+                const next = new Set([...current].filter((id) => id !== comment.id));
+                return isUnsent ? next.add(comment.id) : next;
+              });
+              setUnsent(false);
+              try {
+                await sendToAgentChat({
+                  agentId,
+                  body: buildDocumentMessage(comment.body, threadQuote(thread)),
+                  clientRequestId: comment.id,
+                  pageContext: toMinichatPageContextPayload({
+                    kind: "document",
+                    kindLabel: "Document",
+                    entityTitle: title,
+                    entityId: issueId,
+                    documentCommentId: comment.id,
+                    pageUrl: `${linkPathname ?? window.location.pathname}${buildDocumentAnnotationHash({ documentKey, threadId: thread.id, commentId: null })}`,
+                    params: [
+                      ...(taskRef ? [{ label: "Task", value: taskRef, mono: true }] : []),
+                      { label: "Document", value: documentKey, mono: true },
+                    ],
+                  }),
+                });
+              } catch {
+                setUnsent(true);
+              }
+              void queryClient.invalidateQueries({ queryKey });
             },
           },
         }
@@ -234,15 +235,30 @@ export function useIssueDocumentReview({
     issueId,
     linkPathname,
     lastAgentId,
-    pushToast,
+    queryClient,
+    queryKey,
     sendToAgentChat,
     target,
     taskRef,
     threads,
     title,
+    unsentCommentIds,
     toggleReaction.mutate,
     updateStatus.mutateAsync,
     updateThreads,
     userProfileMap,
   ]);
+
+  const { askAgent } = review;
+  useEffect(() => {
+    if (!askAgent || !currentUser.id) return;
+    for (const thread of threads ?? []) {
+      for (const { comment, state } of openQuestions(thread)) {
+        if (state !== "unsent" || comment.authorUserId !== currentUser.id || attemptedCommentIds.current.has(comment.id)) continue;
+        if (Date.now() - new Date(comment.createdAt).getTime() < AUTOMATIC_SEND_MS) void askAgent.send(thread, comment);
+      }
+    }
+  }, [askAgent, currentUser.id, threads]);
+
+  return review;
 }

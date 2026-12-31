@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import path from "node:path";
 import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
 
 async function json(response: Awaited<ReturnType<APIRequestContext["get"]>>) {
@@ -6,10 +7,22 @@ async function json(response: Awaited<ReturnType<APIRequestContext["get"]>>) {
   return response.json();
 }
 
-async function createTask(request: APIRequestContext, body: string) {
+const SILENT_AGENT = ["-e", "0"];
+const REPLYING_AGENT = [path.resolve("tests/e2e/fixtures/agent-chat.mjs")];
+
+function agentData(name: string, args: string[]) {
+  return {
+    name,
+    adapterType: "process",
+    adapterConfig: { command: process.execPath, args },
+    runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } },
+  };
+}
+
+async function createTask(request: APIRequestContext, body: string, agentArgs = SILENT_AGENT) {
   const company = await json(await request.post("/api/companies", { data: { name: `Document editor ${randomUUID()}` } }));
   const agent = await json(await request.post(`/api/companies/${company.id}/agents`, {
-    data: { name: "Writer", adapterType: "process", adapterConfig: { command: process.execPath, args: ["-e", "0"] } },
+    data: agentData("Writer", agentArgs),
   }));
   const issue = await json(await request.post(`/api/companies/${company.id}/issues`, {
     data: { title: "Write the launch brief", status: "backlog", assigneeAgentId: agent.id },
@@ -165,7 +178,7 @@ test("a comment stays with its text and can go to an agent's chat", async ({ pag
     await expect.poll(async () => (await task.readThreads())[0]).toMatchObject({ anchorState: "active", selectedText: "every customer" });
 
     const editor = await json(await request.post(`/api/companies/${task.issue.companyId}/agents`, {
-      data: { name: "Editor", adapterType: "process", adapterConfig: { command: process.execPath, args: ["-e", "0"] } },
+      data: agentData("Editor", REPLYING_AGENT),
     }));
     await page.reload();
     await selectText(page, "Monday");
@@ -178,10 +191,14 @@ test("a comment stays with its text and can go to an agent's chat", async ({ pag
     await expect(composer.getByTestId("document-comment-recipient")).toHaveText("To Editor");
     await composer.getByRole("textbox").fill("Check this date");
     await page.keyboard.press("ControlOrMeta+Enter");
-    await expect(page.getByText("Sent to Editor")).toBeVisible();
+    const asked = page.getByTestId("document-thread-card").filter({ hasText: "Check this date" });
+    await expect(asked.getByTestId("document-question-status")).toHaveAttribute("data-state", "working");
+    await expect(asked.getByText(/^Reply generation/)).toBeVisible({ timeout: 30_000 });
+    await expect(asked.getByTestId("document-question-status")).toHaveCount(0);
 
     const chat = await json(await request.get(`/api/companies/${task.issue.companyId}/chats/${editor.id}`));
-    const [message] = await json(await request.get(`/api/issues/${chat.id}/comments`));
+    const [message] = (await json(await request.get(`/api/issues/${chat.id}/comments`)))
+      .filter((comment: { authorUserId: string | null }) => comment.authorUserId);
     expect(message.body).toBe("> Monday\n\nCheck this date");
     expect(message.metadata.pageContext).toMatchObject({
       kind: "document",
@@ -190,14 +207,59 @@ test("a comment stays with its text and can go to an agent's chat", async ({ pag
     });
     expect(await json(await request.get(`/api/issues/${task.issue.id}/comments`))).toEqual([]);
 
+    await documentText(page).getByText("We tell").click();
+    await page.keyboard.press("End");
+    await page.keyboard.type(" Then we rest.");
+    await expect.poll(task.readBody).toContain("Then we rest.");
+    await page.reload();
+    await expect(asked.getByText(/^Reply generation/)).toBeVisible();
+
     await page.getByTestId("document-comments-toggle").click();
     const panel = page.getByTestId("document-comments-panel");
     await expect(panel.getByText("Is this right?")).toBeVisible();
-    await expect(panel.getByText("Check this date")).toBeVisible();
-    await page.getByRole("link", { name: "Open chat" }).click();
+    await expect(panel.getByText("Check this date").first()).toBeVisible();
+    await panel.getByRole("link", { name: "Open chat" }).click();
     await expect(page).toHaveURL(/\/chats\/editor/);
-    await expect(page.getByText("Check this date")).toBeVisible();
+    await expect(page.getByText("Check this date").first()).toBeVisible();
     await expect(page.getByText("Sent from document")).toBeVisible();
+  } finally {
+    await task.archive();
+  }
+});
+
+test("a question that was not sent can be sent again, and a comment on the whole document stays in view", async ({ page, request }) => {
+  const task = await createTask(request, "# Brief\n\nWe tell every customer on Monday.", REPLYING_AGENT);
+  try {
+    await openDocument(page, task.pagePath);
+    await page.route("**/api/issues/*/comments", (route) =>
+      route.request().method() === "POST" ? route.abort() : route.continue());
+    await page.getByTestId("document-comments-toggle").click();
+    const panel = page.getByTestId("document-comments-panel");
+    await panel.getByTestId("document-comment-recipient").click();
+    await page.getByPlaceholder("Send to…").fill("Writer");
+    await page.keyboard.press("Enter");
+    await panel.getByRole("textbox", { name: "Ask Writer" }).fill("Is this complete?");
+    await page.keyboard.press("ControlOrMeta+Enter");
+    const status = page.getByTestId("document-question-status");
+    await expect(status).toHaveAttribute("data-state", "unsent");
+
+    await page.unroute("**/api/issues/*/comments");
+    await status.getByRole("button", { name: "Send again" }).click();
+    await expect(panel.getByText(/^Reply generation/)).toBeVisible({ timeout: 30_000 });
+    await expect(status).toHaveCount(0);
+
+    await page.reload();
+    await expect(documentText(page)).toBeVisible();
+    await expect(page.getByTestId("document-margin-comments").getByText(/^Reply generation/)).toBeVisible();
+    const threads = await task.readThreads();
+    expect(threads).toHaveLength(1);
+    expect(threads[0].comments).toHaveLength(2);
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.reload();
+    await selectText(page, "Monday");
+    await page.getByTestId("document-selection-toolbar").getByRole("button", { name: "Ask an agent", exact: true }).click();
+    await expect(page.getByTestId("document-comment-composer").getByTestId("document-comment-recipient")).toHaveText("To Writer");
   } finally {
     await task.archive();
   }

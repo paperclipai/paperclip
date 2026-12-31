@@ -25,6 +25,7 @@ import { deriveDocumentRevisionState } from "@/lib/document-revisions";
 import { buildDocumentAnnotationHash } from "@/lib/document-annotation-hash";
 import { documentDisplayTitle, isGeneralTaskDocumentKey } from "@/lib/issue-artifacts";
 import { createIssueDetailPath } from "@/lib/issueDetailBreadcrumb";
+import { documentAnnotationsQuery } from "@/lib/document-annotations-query";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link, useLocation } from "@/lib/router";
 import { uiStyle } from "@/lib/ui-refresh";
@@ -229,6 +230,15 @@ export function TaskDocumentPanel({
     },
   });
 
+  const { data: threads } = useQuery({
+    ...documentAnnotationsQuery({ kind: "issue", issueId, documentKey }),
+    enabled: revisionMenuOpen,
+  });
+  const askedAt = useMemo(
+    () => (threads ?? []).flatMap(({ comments }) => comments.filter(({ askedAgentId }) => askedAgentId).map(({ createdAt }) => createdAt)),
+    [threads],
+  );
+
   const currentView = useQueryView(currentDocQuery);
   const pinnedView = useQueryView(pinnedRevisionQuery);
   const revisionsView = useQueryView(revisionsQuery);
@@ -429,6 +439,7 @@ export function TaskDocumentPanel({
         void editor.flush().then(() => setSelection({ mode: "revision", revisionId: revision.id }));
       }}
       onOpenDiff={() => setDiffModalOpen(true)}
+      askedAt={askedAt}
       agentMap={agentMap}
       userProfileMap={userProfileMap}
     />

@@ -387,6 +387,7 @@ export type {
   DocumentAnnotationComment,
   DocumentAnnotationCommentReactionActor,
   DocumentAnnotationCommentReactionSummary,
+  DocumentQuestion,
   DocumentAnnotationTextPositionSelector,
   DocumentAnnotationTextQuoteSelector,
   DocumentAnnotationThread,

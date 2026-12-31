@@ -31,7 +31,7 @@ const DETAILS_OPEN = /^<details(?:\s+open(?:="[^"]*")?)?\s*>/i;
 const DETAILS_CLOSE = /^<\/details\s*>$/i;
 const SUMMARY = /^\s*<summary\s*>([\s\S]*?)<\/summary\s*>\s*/i;
 const CALLOUT = /^\[!([a-z]+)\][ \t]*(?:\n|$)/i;
-const INLINE_MARK_TAGS: Record<string, string> = { u: "underline", sub: "subscript", sup: "superscript" };
+const INLINE_MARK_TAGS: Record<string, string> = { u: "underline", sub: "subscript", sup: "superscript", del: "strike", s: "strike" };
 
 function parseTree(markdown: string) {
   return fromMarkdown(markdown, { extensions: [gfm()], mdastExtensions: [gfmFromMarkdown()] });
@@ -303,11 +303,20 @@ class MarkdownReader {
       ? this.markdown.slice(start).match(/^\d+([.)])/)?.[1] ?? "."
       : this.markdown[start] ?? "-";
     const spread = Boolean(node.spread) || node.children.some((item) => item.spread);
-    const isTaskList = !node.ordered && node.children.every((item) => typeof item.checked === "boolean");
-    const items = node.children.map((item) => this.readListItem(item, isTaskList));
+    const children = node.children.map((item) => this.readEmptyTask(item));
+    const isTaskList = !node.ordered && children.every((item) => typeof item.checked === "boolean");
+    const items = children.map((item) => this.readListItem(item, isTaskList));
     if (isTaskList) return this.types.taskList!.create({ marker, spread }, items);
     if (node.ordered) return this.types.orderedList!.create({ marker, spread, start: node.start ?? 1 }, items);
     return this.types.bulletList!.create({ marker, spread }, items);
+  }
+
+  private readEmptyTask(item: ListItem): ListItem {
+    const [first, ...rest] = item.children;
+    if (typeof item.checked === "boolean" || first?.type !== "paragraph") return item;
+    const { start, end } = this.range(first);
+    const box = this.markdown.slice(start, end).match(/^\[([ xX])\]$/)?.[1];
+    return box ? { ...item, checked: box !== " ", children: rest } : item;
   }
 
   private readListItem(item: ListItem, isTask: boolean): ProseMirrorNode {
@@ -340,7 +349,11 @@ class MarkdownReader {
   private readInline(children: readonly PhrasingContent[], marks: readonly Mark[] = []): ProseMirrorNode[] {
     const output: ProseMirrorNode[] = [];
     for (let index = 0; index < children.length; index += 1) {
-      const node = children[index]!;
+      let node = children[index]!;
+      const previous = children[index - 1];
+      if (node.type === "text" && previous?.type === "html" && /^<br\s*\/?>$/i.test(previous.value)) {
+        node = { ...node, value: node.value.replace(/^\n/, "") };
+      }
       if (node.type === "html") {
         const read = this.readInlineTag(children, index, marks);
         output.push(...read.nodes);

@@ -182,7 +182,7 @@ export function ThreadPopover({
   useEffect(() => {
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target instanceof Element ? event.target : null;
-      if (target?.closest("[data-document-floating], [data-document-marker], [data-thread-id], [role='menu'], .document-content")) return;
+      if (target?.closest("[data-document-floating], [data-slot='popover-content'], [data-document-marker], [data-thread-id], [role='menu'], .document-content")) return;
       onClose();
     };
     document.addEventListener("pointerdown", onPointerDown);

@@ -1,6 +1,7 @@
 import type {
   AcceptedDocumentSuggestion,
   DocumentAnnotationAnchorSelector,
+  DocumentAnnotationComment,
   DocumentAnnotationCommentReactionName,
   DocumentAnnotationThreadStatus,
   DocumentAnnotationThreadWithComments,
@@ -18,22 +19,13 @@ export interface DocumentAuthor {
   imageUrl?: string | null;
 }
 
-export interface EarlierComment {
-  author: string;
-  body: string;
-}
-
 export interface AskAgentController {
   agents: readonly AgentRecipient[];
   defaultAgentId: string | null;
   address: (agentId: string, body: string) => string;
-  send: (input: {
-    agentId: string;
-    threadId: string;
-    body: string;
-    quote: string | null;
-    earlier: readonly EarlierComment[];
-  }) => Promise<void>;
+  send: (thread: DocumentAnnotationThreadWithComments, comment: DocumentAnnotationComment) => Promise<void>;
+  unsentCommentIds: ReadonlySet<string>;
+  chatHref: (agentId: string) => string;
 }
 
 export interface DocumentReviewController {
@@ -43,8 +35,10 @@ export interface DocumentReviewController {
   createComment: (input: {
     selector: DocumentAnnotationAnchorSelector | null;
     body: string;
+    askedAgentId?: string;
   }) => Promise<DocumentAnnotationThreadWithComments>;
-  reply: (threadId: string, body: string) => Promise<void>;
+  reply: (threadId: string, body: string, askedAgentId?: string) => Promise<DocumentAnnotationComment>;
+  refreshDocument?: () => Promise<void>;
   setStatus: (threadId: string, status: DocumentAnnotationThreadStatus) => Promise<void>;
   toggleReaction: (
     threadId: string,

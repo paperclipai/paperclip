@@ -78,6 +78,8 @@ export function useReviewAnchors({
           }
           anchors.push({ threadId: thread.id, ...range });
           positions.set(thread.id, range.from);
+        } else if (kind === "document") {
+          positions.set(thread.id, 0);
         } else if (kind === "suggestion" && thread.suggestion) {
           const changes = base
             ? resolveSuggestionChanges(base.doc, base, thread.suggestion)

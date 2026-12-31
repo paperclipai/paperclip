@@ -35,18 +35,24 @@ function collectInline(parent: ProseMirrorNode, breaksAsHtml: boolean): InlineIt
     });
   });
   if (breaksAsHtml) return items;
+  const isBreak = (item: InlineItem | undefined) => item?.node.type.name === "hardBreak";
   const isCode = (item: InlineItem) => item.marks.some((mark) => mark.type.name === "code");
   for (let index = 0; index < items.length; index += 1) {
     const item = items[index]!;
     if (item.text === null || isCode(item)) continue;
     const before = items[index - 1];
     const after = items[index + 1];
-    if (!before || before.node.type.name === "hardBreak") item.text = item.text.replace(/^[ \t]+/, "");
-    if (!after || after.node.type.name === "hardBreak") item.text = item.text.replace(/[ \t]+$/, "");
+    if (!before || isBreak(before)) item.text = item.text.replace(/^[ \t]+/, "");
+    if (!after || isBreak(after)) item.text = item.text.replace(/[ \t]+$/, "");
   }
   const kept = items.filter((item) => item.text !== "");
-  while (kept.at(-1)?.node.type.name === "hardBreak") kept.pop();
-  while (kept[0]?.node.type.name === "hardBreak") kept.shift();
+  kept.forEach((item, index) => {
+    if (isBreak(item) && item.node.attrs.soft && isBreak(kept[index - 1])) {
+      item.node = item.node.type.create({ soft: false }, null, item.node.marks);
+    }
+  });
+  while (isBreak(kept.at(-1))) kept.pop();
+  while (isBreak(kept[0])) kept.shift();
   return kept;
 }
 
@@ -133,25 +139,30 @@ function wrapMark(mark: Mark, children: PhrasingContent[]): PhrasingContent[] {
 
 function wrapAttention(type: "strong" | "emphasis" | "delete", children: PhrasingContent[]): PhrasingContent[] {
   const inner = [...children];
-  const first = inner[0];
-  const last = inner.at(-1);
-  let leading = "";
-  let trailing = "";
-  if (first?.type === "text") {
-    leading = first.value.match(/^\s+/)?.[0] ?? "";
-    inner[0] = { ...first, value: first.value.slice(leading.length) };
+  const leading: PhrasingContent[] = [];
+  const trailing: PhrasingContent[] = [];
+  const isBreak = (node: PhrasingContent | undefined) => node?.type === "break" || (node?.type === "html" && node.value === "<br>");
+  while (inner.length > 0) {
+    const first = inner[0]!;
+    const space = first.type === "text" ? first.value.match(/^\s+/)?.[0] : undefined;
+    if (!isBreak(first) && !space && !(first.type === "text" && !first.value)) break;
+    if (isBreak(first)) leading.push(first);
+    else if (space) leading.push({ type: "text", value: space });
+    const rest = first.type === "text" ? first.value.slice(space?.length ?? 0) : "";
+    if (rest) inner[0] = { type: "text", value: rest };
+    else inner.shift();
   }
-  const end = inner.at(-1);
-  if (last?.type === "text" && end?.type === "text") {
-    trailing = end.value.match(/\s+$/)?.[0] ?? "";
-    inner[inner.length - 1] = { ...end, value: end.value.slice(0, end.value.length - trailing.length) };
+  while (inner.length > 0) {
+    const last = inner.at(-1)!;
+    const space = last.type === "text" ? last.value.match(/\s+$/)?.[0] : undefined;
+    if (!isBreak(last) && !space && !(last.type === "text" && !last.value)) break;
+    if (isBreak(last)) trailing.unshift(last);
+    else if (space) trailing.unshift({ type: "text", value: space });
+    const rest = last.type === "text" ? last.value.slice(0, last.value.length - (space?.length ?? 0)) : "";
+    if (rest) inner[inner.length - 1] = { type: "text", value: rest };
+    else inner.pop();
   }
-  const kept = inner.filter((node) => node.type !== "text" || node.value);
-  return [
-    ...(leading ? [{ type: "text" as const, value: leading }] : []),
-    ...(kept.length > 0 ? [{ type, children: kept } as PhrasingContent] : []),
-    ...(trailing ? [{ type: "text" as const, value: trailing }] : []),
-  ];
+  return [...leading, ...(inner.length > 0 ? [{ type, children: inner } as PhrasingContent] : []), ...trailing];
 }
 
 function groupInline(items: InlineItem[], breaksAsHtml: boolean): PhrasingContent[] {
@@ -223,9 +234,11 @@ function listToMdast(node: ProseMirrorNode): List {
     const hasAdjacentText = children.some(
       (child, index) => index > 0 && child.type !== "list" && child.type !== "code",
     );
+    const isEmptyTask = typeof item.attrs.checked === "boolean" && isEmptyParagraph(item.firstChild!);
+    if (isEmptyTask) children.unshift({ type: "paragraph", children: [html(item.attrs.checked ? "[x]" : "[ ]")] });
     items.push({
       type: "listItem",
-      checked: item.attrs.checked ?? null,
+      checked: isEmptyTask ? null : item.attrs.checked ?? null,
       spread: Boolean(node.attrs.spread) || hasAdjacentText,
       children,
     });
@@ -369,6 +382,11 @@ function blockToMdast(node: ProseMirrorNode): RootContent[] {
 const joinFormatComment: Join = (left) =>
   left.type === "html" && parseBlockFormatComment(left.value) ? 0 : undefined;
 
+const joinEmptyNestedItem: Join = (left, right, parent) =>
+  parent.type === "listItem" && left.type === "paragraph" && right.type === "list" && right.children[0]?.children.length === 0
+    ? 1
+    : undefined;
+
 const joinTightContent: Join = (left, right, parent) =>
   parent.type === "listItem" && !parent.spread && left.type === "paragraph" && right.type !== "list" && right.type !== "code"
     ? 1
@@ -378,7 +396,9 @@ const tableHandler: Handle = (node, _parent, state, info) => {
   const rows = node.children.map((row: any) => {
     const cells = row.children.map((cell: any) => {
       const exit = state.enter("tableCell" as never);
+      const exitPhrasing = state.enter("phrasing");
       const content = state.containerPhrasing(cell, { ...info, before: "|", after: "|" });
+      exitPhrasing();
       exit();
       return content
         .replace(/\r?\n/g, " ")
@@ -394,6 +414,19 @@ const tableHandler: Handle = (node, _parent, state, info) => {
   rows.splice(1, 0, `| ${delimiter.join(" | ")} |`);
   return rows.join("\n");
 };
+
+const isPunctuation = (character: string) => /[\p{P}\p{S}]/u.test(character);
+const canTouch = (inside: string, outside: string) =>
+  !isPunctuation(inside) || !outside || /\s/.test(outside) || isPunctuation(outside);
+
+const strikeHandler: Handle & { peek?: Handle } = (node, _parent, state, info) => {
+  const exit = state.enter("strikethrough" as never);
+  const value = state.containerPhrasing(node, { ...info, before: "~", after: "~" });
+  exit();
+  const [first = "", last = ""] = [[...value][0], [...value].at(-1)];
+  return canTouch(first, info.before) && canTouch(last, info.after) ? `~~${value}~~` : `<del>${value}</del>`;
+};
+strikeHandler.peek = () => "~";
 
 const defaultLinkText = (node: any): string | null =>
   node.children.length === 1 && node.children[0].type === "text" ? node.children[0].value : null;
@@ -432,11 +465,12 @@ function serializerOptions(blocks: RootContent[]): Options {
     listItemIndent: "one",
     incrementListMarker: true,
     resourceLink: true,
-    join: [joinFormatComment, joinTightContent],
+    join: [joinFormatComment, joinTightContent, joinEmptyNestedItem],
     extensions: [gfmToMarkdown()],
     handlers: {
       table: tableHandler,
       link: linkHandler,
+      delete: strikeHandler,
     },
   };
 }

@@ -71,6 +71,7 @@ export function toMinichatPageContextPayload(
     entityTitle: clampSingleLine(context.entityTitle, 160) || "Current page",
     ...(entityId ? { entityId } : {}),
     pageUrl: safeUrl,
+    ...(context.documentCommentId ? { documentCommentId: context.documentCommentId } : {}),
     params,
   };
 }

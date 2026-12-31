@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, eq, gte, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, gte, inArray, isNull, ne, sql } from "drizzle-orm";
 import { inUuidArray } from "../database-id-filter.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import type { Db } from "@paperclipai/db";
 import {
   agentWakeupRequests,
+  agents,
   documentAnnotationAnchorSnapshots,
   documentAnnotationCommentReactions,
   documentAnnotationComments,
@@ -228,6 +229,15 @@ export function documentAnnotationService(db: Db) {
     return comment;
   }
 
+  async function requireAskedAgent(companyId: string, agentId: string | undefined, actor: ActorInput, tx: any) {
+    if (!agentId) return null;
+    if (actor.actorType !== "user") throw unprocessable("Only people can ask an agent from a document comment");
+    const [agent] = await tx.select({ id: agents.id }).from(agents)
+      .where(and(eq(agents.id, agentId), eq(agents.companyId, companyId), ne(agents.status, "terminated")));
+    if (!agent) throw unprocessable("This agent can't take new work");
+    return agent.id;
+  }
+
   return {
     listThreadsForIssueDocument: (
       issueId: string,
@@ -316,6 +326,7 @@ export function documentAnnotationService(db: Db) {
           authorUserId: actor.userId ?? null,
           createdByRunId: actor.runId ?? null,
           issueCommentId: linkedIssueComment?.id ?? null,
+          askedAgentId: await requireAskedAgent(doc.companyId, input.askedAgentId, actor, tx),
           createdAt: now,
           updatedAt: now,
         })
@@ -429,6 +440,7 @@ export function documentAnnotationService(db: Db) {
           authorUserId: actor.userId ?? null,
           createdByRunId: actor.runId ?? null,
           issueCommentId: linkedIssueComment?.id ?? null,
+          askedAgentId: await requireAskedAgent(thread.companyId, input.askedAgentId, actor, tx),
           createdAt: now,
           updatedAt: now,
         })

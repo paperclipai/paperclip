@@ -65,6 +65,7 @@ export const createDocumentAnnotationThreadSchema = z.object({
   suggestion: documentSuggestionPatchInputSchema.optional(),
   body: multilineTextSchema.pipe(z.string().min(1).max(20_000)).optional(),
   issueCommentId: z.string().guid().nullable().optional(),
+  askedAgentId: z.string().guid().optional(),
 }).strict().superRefine((value, ctx) => {
   const kind = value.kind ?? "comment";
   const require = (path: "selector" | "suggestion" | "body", present: boolean, wanted: boolean) => {
@@ -83,6 +84,7 @@ export const createDocumentAnnotationThreadSchema = z.object({
 export const createDocumentAnnotationCommentSchema = z.object({
   body: multilineTextSchema.pipe(z.string().min(1).max(20_000)),
   issueCommentId: z.string().guid().nullable().optional(),
+  askedAgentId: z.string().guid().optional(),
 }).strict();
 
 export const updateDocumentAnnotationThreadSchema = z.object({

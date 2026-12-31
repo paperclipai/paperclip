@@ -61,7 +61,7 @@ export interface DocumentFocusTarget {
 
 export interface DocumentEditorProps {
   value: string;
-  onChange: (markdown: string) => void;
+  onChange: (markdown: string, previous?: string) => void;
   mode?: DocumentEditorMode;
   readOnly?: boolean;
   layout?: "page" | "embedded";
@@ -254,7 +254,7 @@ export const DocumentEditor = forwardRef<DocumentEditorRef, DocumentEditorProps>
     setComposer(null);
     if (!editor || editor.isDestroyed) return;
     dispatchReview(editor, { pendingRange: null });
-    editor.commands.focus();
+    if (!editor.view.hasFocus()) editor.view.focus();
   }, [editor]);
 
   const startComment = useCallback((range: TextRange, asksAgent: boolean) => {

@@ -100,6 +100,11 @@ export interface DocumentAnnotationThread {
   updatedAt: Date;
 }
 
+export interface DocumentQuestion {
+  agentId: string;
+  state: "working" | "answered" | "unanswered" | "unsent";
+}
+
 export interface DocumentAnnotationComment {
   id: string;
   companyId: string;
@@ -113,6 +118,10 @@ export interface DocumentAnnotationComment {
   authorUserId: string | null;
   createdByRunId: string | null;
   issueCommentId?: string | null;
+  askedAgentId?: string | null;
+  chatCommentId?: string | null;
+  answerCommentId?: string | null;
+  question?: DocumentQuestion;
   reactions?: DocumentAnnotationCommentReactionSummary[];
   createdAt: Date;
   updatedAt: Date;
@@ -160,6 +169,7 @@ export interface CreateDocumentAnnotationThreadRequest {
   suggestion?: DocumentSuggestionPatchInput;
   body?: string;
   issueCommentId?: string | null;
+  askedAgentId?: string;
 }
 
 export interface DocumentSuggestionPatchInput {
@@ -180,6 +190,7 @@ export interface AcceptedDocumentSuggestion {
 export interface CreateDocumentAnnotationCommentRequest {
   body: string;
   issueCommentId?: string | null;
+  askedAgentId?: string;
 }
 
 export interface UpdateDocumentAnnotationThreadRequest {

@@ -16,6 +16,7 @@ import {
   type DocumentAnnotationThread,
 } from "@paperclipai/shared";
 import { notFound } from "../errors.js";
+import { attachDocumentQuestions } from "./document-questions.js";
 
 export type ReactionViewer = { actorType: "agent" | "user"; actorId: string } | null | undefined;
 export type ListThreadOptions = {
@@ -47,6 +48,7 @@ export const commentSelect = {
   routineId: c.routineId, documentId: c.documentId, body: c.body,
   authorType: c.authorType, authorAgentId: c.authorAgentId, authorUserId: c.authorUserId,
   createdByRunId: c.createdByRunId, issueCommentId: c.issueCommentId,
+  askedAgentId: c.askedAgentId, chatCommentId: c.chatCommentId, answerCommentId: c.answerCommentId,
   createdAt: c.createdAt, updatedAt: c.updatedAt,
 };
 
@@ -226,9 +228,9 @@ async function listThreadsForDocumentLink(
   if (!options.includeComments) {
     return rows.flatMap((row) => (row.thread?.id ? [row.thread] : []));
   }
-  return rows.flatMap((row) =>
+  return attachDocumentQuestions(db, rows[0]!.thread?.companyId, rows.flatMap((row) =>
     row.thread?.id ? [{ ...row.thread, comments: mapAggregatedComments(row.commentRows, options.viewer) }] : [],
-  );
+  ));
 }
 
 export async function listThreadsForIssueDocumentRead(
@@ -262,7 +264,8 @@ export async function getThreadForIssueDocumentRead(
     .where(and(eq(t.id, threadId), eq(t.issueId, issueId), eq(t.documentKey, key)))
     .limit(1);
   if (!row) return null;
-  return { ...row.thread, comments: mapAggregatedComments(row.commentRows, viewer) };
+  const thread = { ...row.thread, comments: mapAggregatedComments(row.commentRows, viewer) };
+  return (await attachDocumentQuestions(db, thread.companyId, [thread]))[0]!;
 }
 
 export async function getThreadForRoutineDocumentRead(

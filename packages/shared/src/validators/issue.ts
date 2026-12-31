@@ -1326,6 +1326,7 @@ export const minichatPageContextSchema = z
         (value) => value.startsWith("/") && !value.startsWith("//") && !/[\r\n]/.test(value),
         { message: "pageUrl must be a single-line app-relative path starting with /" },
       ),
+    documentCommentId: z.string().guid().optional(),
     params: z.array(minichatContextParamSchema).max(8),
   })
   .strict();

@@ -13342,7 +13342,11 @@ export function issueRoutes(
         title: req.body.title ?? null,
         format: req.body.format,
         body: req.body.body,
-        changeSummary: req.body.changeSummary ?? null,
+        changeSummary:
+          req.body.changeSummary ??
+          (req.body.acceptedSuggestions?.length
+            ? `Accepted ${req.body.acceptedSuggestions.length === 1 ? "a suggestion" : `${req.body.acceptedSuggestions.length} suggestions`}`
+            : null),
         baseRevisionId: req.body.baseRevisionId ?? null,
         createdByAgentId: actor.agentId ?? null,
         createdByUserId: actor.actorType === "user" ? actor.actorId : null,
@@ -13405,6 +13409,9 @@ export function issueRoutes(
           revisionId: doc.latestRevisionId,
           revisionNumber: doc.latestRevisionNumber,
           redirectedFromLockedDocument,
+          ...(acceptedSuggestions.length > 0
+            ? { acceptedSuggestionCount: acceptedSuggestions.length }
+            : {}),
           ...summarizeIssueReferenceActivityDetails({
             addedReferencedIssues: referenceDiff.addedReferencedIssues.map(
               summarizeIssueRelationForActivity,
@@ -22813,6 +22820,7 @@ export function issueRoutes(
         !isConversationReset(req.body.body) &&
         (req.body.attachmentIds?.length ?? 0) === 0 &&
         !req.body.replyToCommentId &&
+        !req.body.pageContext?.documentCommentId &&
         (req.body.schemaBlocks?.length ?? 0) === 0 &&
         scanSchemaFences(String(req.body.body ?? "")).length === 0;
 
@@ -23006,7 +23014,7 @@ export function issueRoutes(
           return;
         }
         const hasChatAttachments = (req.body.attachmentIds?.length ?? 0) > 0;
-        const hasChatReplyTarget = Boolean(req.body.replyToCommentId);
+        const hasChatReplyTarget = Boolean(req.body.replyToCommentId || req.body.pageContext?.documentCommentId);
         const actor = getActorInfo(req);
         const userId = req.actor.userId;
 

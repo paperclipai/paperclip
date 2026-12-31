@@ -4,7 +4,7 @@ import {
   locateDocumentSuggestion,
   type DocumentSuggestionPatch,
 } from "@paperclipai/shared";
-import { diffIndices, mergeDiff3 } from "node-diff3";
+import { diff3Merge, diffIndices } from "node-diff3";
 
 export interface OwnSuggestion {
   id: string;
@@ -24,6 +24,8 @@ interface TextHunk {
 }
 
 const MAX_WORD_TOKENS = 4_000;
+const MAX_SHORT_TEXT_WORDS = 2;
+const MIN_KEPT_WORDS = 0.4;
 
 function splitLines(text: string): string[] {
   return text.match(/[^\n]*\n|[^\n]+$/g) ?? [];
@@ -122,11 +124,46 @@ export function planSuggestionSync(
   return plan;
 }
 
+function joinBoth(first: string, second: string): string {
+  if (/\n$/.test(second) && !/\n$/.test(first)) return `${first}\n${second}`;
+  return /[\p{L}\p{N}]$/u.test(first) && /^[\p{L}\p{N}]/u.test(second) ? `${first} ${second}` : first + second;
+}
+
+function isRewritten(before: string, after: string): boolean {
+  const isWord = (token: string) => /[\p{L}\p{N}]/u.test(token);
+  const tokens = splitWords(before);
+  const words = tokens.filter(isWord).length;
+  if (words <= MAX_SHORT_TEXT_WORDS) return false;
+  const removed = diffIndices(tokens, splitWords(after))
+    .reduce((count, { buffer1Content }) => count + buffer1Content.filter(isWord).length, 0);
+  return (words - removed) / words < MIN_KEPT_WORDS;
+}
+
+function mergeWords(base: string, local: string, remote: string): string {
+  return diff3Merge(splitWords(local), splitWords(base), splitWords(remote), { excludeFalseConflicts: true })
+    .map(({ ok, conflict }) => {
+      if (!conflict) return ok!.join("");
+      const mine = conflict.a.join("");
+      const theirs = conflict.b.join("");
+      if (theirs.startsWith(mine)) return theirs;
+      return mine.startsWith(theirs) ? mine : joinBoth(theirs, mine);
+    })
+    .join("");
+}
+
 export function mergeRemoteMarkdown(base: string, local: string, remote: string): string | null {
   if (local === base) return remote;
   if (remote === base || remote === local) return local;
-  const { conflict, result } = mergeDiff3(splitLines(local), splitLines(base), splitLines(remote), {
-    excludeFalseConflicts: true,
-  });
-  return conflict ? null : result.join("");
+  const merged: string[] = [];
+  for (const { ok, conflict } of diff3Merge(splitLines(local), splitLines(base), splitLines(remote), { excludeFalseConflicts: true })) {
+    if (!conflict) {
+      merged.push(...ok!);
+      continue;
+    }
+    const [mine, original, theirs] = [conflict.a.join(""), conflict.o.join(""), conflict.b.join("")];
+    if ([mine, original, theirs].some((text) => splitWords(text).length > MAX_WORD_TOKENS)) return null;
+    if (isRewritten(original, mine) || isRewritten(original, theirs)) return null;
+    merged.push(mergeWords(original, mine, theirs));
+  }
+  return merged.join("");
 }

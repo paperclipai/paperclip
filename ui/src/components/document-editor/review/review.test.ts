@@ -1,12 +1,13 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from "vitest";
-import { verifyDocumentAnchorSelector } from "@paperclipai/shared";
+import { verifyDocumentAnchorSelector, type DocumentAnnotationThreadWithComments } from "@paperclipai/shared";
 import { DocumentSource } from "../markdown/document-source";
 import { documentSchema as schema } from "../schema/document-schema";
 import { diffDocuments } from "./diff-documents";
 import { resolveSuggestionChanges } from "./suggestion-changes";
 import { diffMarkdown, mergeRemoteMarkdown, planSuggestionSync, withSuggestions } from "./suggestion-patches";
 import { createSelectorForRange, locateQuote, selectedQuote } from "./text-map";
+import { openQuestions } from "./thread-text";
 
 const parse = (markdown: string) => new DocumentSource(schema, markdown);
 
@@ -93,9 +94,40 @@ describe("comment anchors", () => {
 });
 
 describe("mergeRemoteMarkdown", () => {
-  it("combines edits of different lines and refuses edits of the same line", () => {
+  it("combines edits of different lines", () => {
     expect(mergeRemoteMarkdown("a\nb\nc\n", "a2\nb\nc\n", "a\nb\nc2\n")).toBe("a2\nb\nc2\n");
-    expect(mergeRemoteMarkdown("a\nb\n", "a2\nb\n", "a3\nb\n")).toBeNull();
     expect(mergeRemoteMarkdown("a\n", "a\n", "z\n")).toBe("z\n");
+  });
+
+  it.each([
+    ["words at different places", "The fox jumps over it.\n", "The quick fox jumps over it.\n", "The fox jumps over it today.\n", "The quick fox jumps over it today.\n"],
+    ["words at the same place", "One two\n", "One two mine\n", "One two theirs\n", "One two theirs mine\n"],
+    ["the same word changed twice", "The fox jumps over it.\n", "The cat jumps over it.\n", "The dog jumps over it.\n", "The dog cat jumps over it.\n"],
+    ["a word one side deleted", "One two three four\n", "One three four\n", "One twoo three four\n", "One twoo three four\n"],
+    ["a longer version of the same text", "One\n", "One and two and three\n", "One and two\n", "One and two and three\n"],
+    ["new paragraphs at the same place", "One\n", "One\n\nMine\n", "One\n\nTheirs\n", "One\n\nTheirs\n\nMine\n"],
+  ])("keeps %s in the same line", (_name, base, local, remote, merged) => {
+    expect(mergeRemoteMarkdown(base, local, remote)).toBe(merged);
+  });
+
+  it("refuses to mix a rewritten line with other edits", () => {
+    expect(mergeRemoteMarkdown("We ship the release on Monday.\n", "We ship the big release on Monday.\n", "Nothing goes out before spring.\n")).toBeNull();
+  });
+});
+
+describe("openQuestions", () => {
+  it("shows one line per agent that has not answered and every question that was not sent", () => {
+    const ask = (id: string, agentId: string, state?: string) => ({
+      id, authorType: "user", askedAgentId: agentId, ...(state ? { question: { agentId, state } } : {}),
+    });
+    const thread = {
+      comments: [
+        ask("first", "writer", "answered"), ask("second", "writer", "working"), ask("third", "writer"),
+        ask("fourth", "editor", "unsent"), ask("fifth", "editor", "working"), ask("sixth", "editor", "unanswered"),
+      ],
+    } as unknown as DocumentAnnotationThreadWithComments;
+    const states = (unsent?: Set<string>) => openQuestions(thread, unsent).map(({ comment, state }) => [comment.id, state]);
+    expect(states()).toEqual([["third", "working"], ["fourth", "unsent"], ["sixth", "unanswered"]]);
+    expect(states(new Set(["third"]))).toContainEqual(["third", "unsent"]);
   });
 });

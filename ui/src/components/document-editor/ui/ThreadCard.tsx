@@ -4,7 +4,7 @@ import {
   type DocumentAnnotationComment,
   type DocumentAnnotationThreadWithComments,
 } from "@paperclipai/shared";
-import { Check, Link2, MoreHorizontal, RotateCcw, SmilePlus, Undo2, X } from "lucide-react";
+import { Check, Link2, Loader2, MoreHorizontal, RotateCcw, SmilePlus, Undo2, X } from "lucide-react";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { deriveInitials } from "@/components/Identity";
 import { MarkdownBody } from "@/components/MarkdownBody";
@@ -16,9 +16,10 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { Link } from "@/lib/router";
 import { cn, relativeTime } from "@/lib/utils";
 import { REACTION_DISPLAY } from "../review/reactions";
-import { summarizeSuggestion, threadQuote } from "../review/thread-text";
+import { openQuestions, summarizeSuggestion, threadQuote, type OpenQuestion } from "../review/thread-text";
 import { isOwnThread, threadKind, type DocumentAuthor, type DocumentReviewController } from "../review/types";
 import { CommentComposer } from "./CommentComposer";
 import { isEmojiOnly } from "./emoji";
@@ -58,6 +59,8 @@ function CommentRow({
   const author = review.resolveAuthor({ agentId: comment.authorAgentId, userId: comment.authorUserId });
   const reactions = comment.reactions ?? [];
   const isEmoji = isEmojiOnly(comment.body);
+  const isAnswerToMe = review.currentUserId !== null && Boolean(comment.authorAgentId)
+    && thread.comments.some(({ answerCommentId, authorUserId }) => answerCommentId === comment.id && authorUserId === review.currentUserId);
   return (
     <div data-comment-id={comment.id} className={cn("group/comment space-y-1", isFocused && "rounded-md bg-selected")}>
       <AuthorLine author={author} date={comment.createdAt}>
@@ -100,6 +103,9 @@ function CommentRow({
       ) : (
         <MarkdownBody className="text-sm">{comment.body}</MarkdownBody>
       )}
+      {isAnswerToMe && review.askAgent ? (
+        <p className="text-xs text-muted-foreground"><ChatLink href={review.askAgent.chatHref(comment.authorAgentId!)} /></p>
+      ) : null}
       {reactions.length > 0 ? (
         <div className="flex flex-wrap gap-1" role="group" aria-label="Reactions">
           {reactions.map((entry) => {
@@ -127,6 +133,67 @@ function CommentRow({
           })}
         </div>
       ) : null}
+    </div>
+  );
+}
+
+function ChatLink({ href }: { href: string }) {
+  return (
+    <Link
+      to={href}
+      className="shrink-0 rounded-sm underline underline-offset-4 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      onClick={(event) => event.stopPropagation()}
+    >
+      Open chat
+    </Link>
+  );
+}
+
+function QuestionRow({
+  question,
+  review,
+  onSendAgain,
+}: {
+  question: OpenQuestion;
+  review: DocumentReviewController;
+  onSendAgain: () => Promise<void> | undefined;
+}) {
+  const [isSending, setIsSending] = useState(false);
+  const agent = review.resolveAuthor({ agentId: question.agentId, userId: null });
+  const isMine = review.currentUserId !== null && question.comment.authorUserId === review.currentUserId;
+  const isPaused = question.state !== "unsent"
+    && review.askAgent?.agents.find(({ id }) => id === question.agentId)?.status === "paused";
+  const text = isPaused ? "Paused. Answers after someone resumes it" : {
+    working: isMine ? "Working on it in your chat" : "Working on it",
+    unanswered: "Stopped before answering here",
+    unsent: "Did not get this question",
+  }[question.state as "working" | "unanswered" | "unsent"];
+  return (
+    <div role="status" data-testid="document-question-status" data-state={question.state} className="space-y-1">
+      <div className="flex min-w-0 items-center gap-1.5 text-xs">
+        <AuthorAvatar author={agent} />
+        <span className="truncate font-medium text-foreground">{agent.name}</span>
+      </div>
+      <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm text-muted-foreground">
+        {question.state === "working" && !isPaused ? <Loader2 className="size-3.5 shrink-0 animate-spin motion-reduce:animate-none" aria-hidden /> : null}
+        <span>{text}</span>
+        {isMine && question.state !== "unsent" && review.askAgent ? <ChatLink href={review.askAgent.chatHref(question.agentId)} /> : null}
+        {isMine && question.state === "unsent" ? (
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            disabled={isSending}
+            onClick={(event) => {
+              event.stopPropagation();
+              setIsSending(true);
+              void Promise.resolve(onSendAgain()).finally(() => setIsSending(false));
+            }}
+          >
+            {isSending ? "Sending…" : "Send again"}
+          </Button>
+        ) : null}
+      </p>
     </div>
   );
 }
@@ -264,6 +331,14 @@ export function ThreadCard({
       ) : null}
       {thread.comments.map((comment) => (
         <CommentRow key={comment.id} comment={comment} thread={thread} review={review} isFocused={focusedCommentId === comment.id} />
+      ))}
+      {openQuestions(thread, review.askAgent?.unsentCommentIds).map((question) => (
+        <QuestionRow
+          key={question.comment.id}
+          question={question}
+          review={review}
+          onSendAgain={() => review.askAgent?.send(thread, question.comment)}
+        />
       ))}
       {error ? <p role="alert" className="text-xs text-destructive">{error}</p> : null}
       {isFocused ? (

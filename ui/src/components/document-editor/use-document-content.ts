@@ -2,7 +2,7 @@ import { useCallback, useLayoutEffect, useRef } from "react";
 import type { Editor, Extensions } from "@tiptap/core";
 import { useEditor } from "@tiptap/react";
 import { DocumentSource } from "./markdown/document-source";
-import { REMOTE_UPDATE, replaceDocument } from "./replace-document";
+import { readPendingInput, REMOTE_UPDATE, replaceDocument } from "./replace-document";
 import type { DocumentEditorMode } from "./review/types";
 import type { OwnSuggestion } from "./review/suggestion-patches";
 import { withSuggestions } from "./review/suggestion-patches";
@@ -20,7 +20,7 @@ export function useDocumentContent({
   extensions,
 }: {
   value: string;
-  onChange: (markdown: string) => void;
+  onChange: (markdown: string, previous: string) => void;
   mode: DocumentEditorMode;
   isEditable: boolean;
   ariaLabel: string;
@@ -58,9 +58,10 @@ export function useDocumentContent({
       if (transaction.getMeta(REMOTE_UPDATE)) return;
       const markdown = source.current!.serialize(updated.state.doc);
       if (markdown === shown.current) return;
+      const previous = shown.current;
       shown.current = markdown;
       if (latest.current.isSuggesting) sync.schedule(base.current?.markdown ?? latest.current.value, markdown);
-      else latest.current.onChange(markdown);
+      else latest.current.onChange(markdown, previous);
     },
   });
 
@@ -70,7 +71,10 @@ export function useDocumentContent({
   }, [editor, isEditable]);
 
   useLayoutEffect(() => {
-    if (!editor || editor.isDestroyed || sync.hasPending()) return;
+    if (!editor || editor.isDestroyed) return;
+    const shownBefore = shown.current;
+    if (wanted !== shownBefore) readPendingInput(editor);
+    if (sync.hasPending() || shown.current !== shownBefore) return;
     if (isSuggesting) {
       if (base.current?.markdown !== value) base.current = new DocumentSource(editor.schema, value);
     } else {

@@ -120,6 +120,7 @@ async function flushTicks() {
 }
 
 describe("TaskDocumentPanel", () => {
+  let queryClient: QueryClient;
   let container: HTMLDivElement;
   let root: Root;
 
@@ -170,7 +171,7 @@ describe("TaskDocumentPanel", () => {
   });
 
   function renderPanel(props: Partial<React.ComponentProps<typeof TaskDocumentPanel>> = {}) {
-    const queryClient = new QueryClient({
+    queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
     act(() => {
@@ -502,6 +503,26 @@ describe("TaskDocumentPanel", () => {
     expect(container.querySelector('[data-testid="document-edit-conflict-banner"]')).toBeNull();
     expect(container.querySelector('[data-testid="document-edit-error-banner"]')?.textContent).toContain("Document is locked");
     expect(editorValue()).toBe("Draft while locked");
+
+    serverDoc = { ...serverDoc, lockedAt: null };
+    await act(async () => queryClient.invalidateQueries());
+    await flushTicks();
+    expect(container.querySelector('[data-testid="document-edit-error-banner"]')).toBeNull();
+    await expect.poll(() => serverDoc.body, { timeout: 4_000 }).toBe("Draft while locked");
+  });
+
+  it("saves again by itself when the connection comes back", async () => {
+    mockIssuesApi.upsertDocument.mockRejectedValueOnce(new Error("Offline"));
+    renderPanel();
+    await flushTicks();
+    await type("Typed offline");
+    await save();
+    expect(container.querySelector('[data-testid="document-edit-error-banner"]')).not.toBeNull();
+    await act(async () => window.dispatchEvent(new Event("online")));
+    await flushTicks();
+    expect(mockIssuesApi.upsertDocument).toHaveBeenCalledTimes(2);
+    expect(serverDoc.body).toBe("Typed offline");
+    expect(container.querySelector('[data-testid="document-edit-error-banner"]')).toBeNull();
   });
 
   it("keeps edits when the tab closes and brings them back if the save failed", async () => {

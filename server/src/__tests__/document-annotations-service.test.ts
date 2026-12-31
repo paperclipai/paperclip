@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
+  activityLog,
   agents,
   agentWakeupRequests,
   authUsers,
@@ -26,7 +27,9 @@ import {
 } from "./helpers/embedded-postgres.js";
 import { createHeartbeatQueueTestDependencies } from "./helpers/heartbeat-queue.js";
 import { documentAnnotationService } from "../services/document-annotations.js";
+import { withDocumentQuestions } from "../services/document-questions.js";
 import { documentService } from "../services/documents.js";
+import { issueService } from "../services/issues.js";
 import { buildPaperclipWakePayload } from "../services/heartbeat.js";
 import { createHeartbeatQueue } from "../services/heartbeat/queue.js";
 import { buildDocumentReviewContext, buildPlanReviewContext, PLAN_REVIEW_CONTEXT_LIMITS } from "../services/plan-review-context.js";
@@ -74,6 +77,7 @@ describeEmbeddedPostgres("documentAnnotationService", () => {
     await db.delete(documents);
     await db.delete(issueComments);
     await db.update(issues).set({ executionRunId: null });
+    await db.delete(activityLog);
     await db.delete(heartbeatRuns);
     await db.delete(agentWakeupRequests);
     await db.delete(issues);
@@ -1103,6 +1107,74 @@ describeEmbeddedPostgres("documentAnnotationService", () => {
     expect(receipt).toMatchObject({ status: "coalesced", runId: run!.id });
     const allRuns = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
     expect(allRuns).toHaveLength(1);
+  });
+
+  it("gives the agent a question's context and brings its reply back into the comment once", async () => {
+    const { companyId, issueId, document, agentId, userId } = await setupAssignedAnnotatedIssue();
+    const person = { actorType: "user" as const, actorId: userId, userId };
+    const chatId = randomUUID();
+    await db.insert(issues).values({
+      id: chatId, companyId, title: "Chat", status: "in_progress", priority: "medium",
+      assigneeAgentId: agentId, conversationAgentId: agentId, conversationUserId: userId, conversationState: "waiting",
+    });
+    const service = issueService(db);
+    const thread = await annotations.createThread(issueId, "plan", {
+      kind: "comment",
+      baseRevisionId: document.latestRevisionId!,
+      baseRevisionNumber: document.latestRevisionNumber,
+      selector: {
+        quote: { exact: "selected text", prefix: "Alpha ", suffix: " omega" },
+        position: { normalizedStart: 6, normalizedEnd: 19, markdownStart: 6, markdownEnd: 19 },
+      },
+      body: "How much is this?",
+      askedAgentId: agentId,
+    }, person);
+    const question = thread.comments[0]!;
+    const readThread = async () => (await annotations.getThreadForIssueDocument(issueId, "plan", thread.id))!;
+    const send = (documentCommentId: string, body = "How much is this?") => service.addComment(chatId, body, { userId }, {
+      metadata: {
+        version: 1, sections: [],
+        pageContext: { kind: "document", kindLabel: "Document", entityTitle: "Plan", pageUrl: "/PAP/issues/PAP-1", params: [], documentCommentId },
+      },
+    });
+
+    expect((await readThread()).comments[0]!.question).toEqual({ agentId, state: "working" });
+    const old = new Date(Date.now() - 60_000);
+    await db.update(documentAnnotationComments).set({ createdAt: old }).where(eq(documentAnnotationComments.id, question.id));
+    expect((await readThread()).comments[0]!.question?.state).toBe("unsent");
+    await expect(send(randomUUID())).rejects.toMatchObject({ status: 422 });
+
+    const message = await send(question.id);
+    expect((await readThread()).comments[0]!.question?.state).toBe("working");
+    const [delivered] = await withDocumentQuestions(db, companyId, [{ id: message.id, body: message.body }]);
+    for (const part of ["selected text", "Alpha selected text omega", `document key "plan"`, thread.id, "Your final reply is also posted"]) {
+      expect(delivered!.body).toContain(part);
+    }
+    expect(delivered!.body.endsWith("How much is this?")).toBe(true);
+
+    await db.update(issueComments).set({ createdAt: old }).where(eq(issueComments.id, message.id));
+    expect((await readThread()).comments[0]!.question?.state).toBe("unanswered");
+
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: runId, companyId, agentId, issueId: chatId, status: "running", contextSnapshot: { issueId: chatId, wakeCommentId: message.id, conversationSessionGeneration: 0 },
+    });
+    const details = "The price list has more. ".repeat(60);
+    const answer = () => service.addComment(chatId, `It costs 20 euros.\n\n${details}`, { agentId, runId }, { completionReply: true });
+    const reply = await answer();
+    await answer();
+
+    const answered = await readThread();
+    expect(answered.comments).toHaveLength(2);
+    expect(answered.comments[0]).toMatchObject({ answerCommentId: answered.comments[1]!.id, question: { agentId, state: "answered" } });
+    expect(answered.comments[1]).toMatchObject({ body: "It costs 20 euros.", authorAgentId: agentId, chatCommentId: reply.id });
+  });
+
+  it("does not let an agent ask another agent from a document comment", async () => {
+    const { issueId, thread, agentId } = await setupAssignedAnnotatedIssue();
+    await expect(annotations.addComment(issueId, "plan", thread.id, { body: "Can you check?", askedAgentId: agentId }, {
+      actorType: "agent", actorId: agentId, agentId,
+    })).rejects.toMatchObject({ status: 422 });
   });
 
   it("defers a question reaction behind a running turn without coalescing or duplicating the saved receipt", async () => {

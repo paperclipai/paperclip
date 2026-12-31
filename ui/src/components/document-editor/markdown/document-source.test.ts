@@ -168,6 +168,54 @@ describe("DocumentSource", () => {
     expect(freshMarkdown(once)).toBe(once);
   });
 
+  it.each([
+    "| a |\n| --- |\n| \\&amp; \\<b> \\<!-- x --> \\_\\[a]\\(b) !\\[c] |",
+    "li<del>s</del>t and a<del>$</del>b and <s>c</s>",
+    "- [ ]\n- [x] done\n- [x]",
+    "- a\n\n  -\n- b",
+    "**Status:** ready<br>\n**Date:** today<br><br>end",
+    "one\n\\\ntwo",
+  ])("keeps %j after an edit and a reload", (markdown) => {
+    const before = new DocumentSource(schema, markdown).doc;
+    const once = freshMarkdown(markdown);
+    expect(new DocumentSource(schema, once).doc.textContent).toBe(before.textContent);
+    expect(freshMarkdown(once)).toBe(once);
+  });
+
+  it("strikes text next to letters and punctuation", () => {
+    const strike = schema.marks.strike!.create();
+    const paragraph = schema.nodes.paragraph!.create(null, [schema.text("a"), schema.text("(b)", [strike]), schema.text("c")]);
+    const markdown = serializeBlock(paragraph);
+    expect(new DocumentSource(schema, markdown).doc.firstChild!.toJSON()).toEqual(paragraph.toJSON());
+  });
+
+  it("keeps an empty task a task", () => {
+    const { taskList, taskItem, paragraph } = schema.nodes;
+    const list = taskList!.create({ marker: "-", spread: false }, [
+      taskItem!.create({ checked: false }, paragraph!.create()),
+      taskItem!.create({ checked: true }, paragraph!.create(null, schema.text("done"))),
+    ]);
+    const markdown = serializeBlock(list);
+    expect(markdown).toBe("- [ ]\n- [x] done");
+    expect(new DocumentSource(schema, markdown).doc.firstChild!.toJSON()).toEqual(list.toJSON());
+  });
+
+  it("moves a line break out of bold text", () => {
+    const bold = schema.marks.bold!.create();
+    const paragraph = schema.nodes.paragraph!.create(null, [
+      schema.text("one", [bold]),
+      schema.nodes.hardBreak!.create(null, null, [bold]),
+      schema.text("two"),
+    ]);
+    expect(serializeBlock(paragraph)).toBe("**one**\\\ntwo");
+  });
+
+  it("writes the address of a reference link when its definition is deleted", () => {
+    const source = new DocumentSource(schema, "See [the site][s].\n\n[s]: https://example.com\n");
+    const next = source.doc.copy(Fragment.from(source.doc.firstChild!));
+    expect(source.serialize(next).trim()).toBe("See [the site](https://example.com).");
+  });
+
   it("writes a table with merged or shaded cells as HTML and reads it back", () => {
     const source = new DocumentSource(schema, "| a | b |\n| --- | --- |\n| 1 | 2 |");
     const table = source.doc.firstChild!;

@@ -1,13 +1,15 @@
 import { useCallback, useMemo, useRef, useState } from "react";
 import type { Editor } from "@tiptap/core";
-import { applyDocumentSuggestions, type DocumentAnnotationThreadWithComments } from "@paperclipai/shared";
+import { applyDocumentSuggestions, type DocumentAnnotationComment, type DocumentAnnotationThreadWithComments } from "@paperclipai/shared";
+import { ApiError } from "@/api/client";
 import type { DocumentSource } from "../markdown/document-source";
 import { diffDocuments, mapThroughChanges } from "./diff-documents";
 import { reviewState } from "./review-plugin";
 import { createSelectorForRange, type TextRange } from "./text-map";
-import { threadQuote } from "./thread-text";
 import type { DocumentReviewController } from "./types";
 import { dispatchReview } from "./use-review-anchors";
+
+const MAX_CREATE_ATTEMPTS = 4;
 
 export interface ThreadDraft {
   body: string;
@@ -53,25 +55,11 @@ export function useThreadActions({
       const { askAgent } = latest.current.review!;
       return agentId && askAgent ? askAgent.address(agentId, body) : body;
     };
-    const ask = async (
-      thread: DocumentAnnotationThreadWithComments,
-      draft: ThreadDraft,
-      earlier: DocumentAnnotationThreadWithComments["comments"] = [],
-    ) => {
-      const { askAgent, resolveAuthor } = latest.current.review!;
-      if (!draft.agentId || !askAgent) return;
-      await askAgent.send({
-        agentId: draft.agentId,
-        threadId: thread.id,
-        body: draft.body,
-        quote: threadQuote(thread),
-        earlier: earlier.map(({ authorAgentId, authorUserId, body }) => ({
-          author: resolveAuthor({ agentId: authorAgentId, userId: authorUserId }).name,
-          body,
-        })),
-      });
+    const askedAgentId = ({ agentId }: ThreadDraft) => (latest.current.review!.askAgent && agentId) || undefined;
+    const ask = async (thread: DocumentAnnotationThreadWithComments, comment: DocumentAnnotationComment | undefined) => {
+      if (comment?.askedAgentId) await latest.current.review!.askAgent?.send(thread, comment);
     };
-    const create = async (range: TextRange | null, draft: ThreadDraft) => {
+    const createThread = async (range: TextRange | null, draft: ThreadDraft) => {
       await requireSaved();
       const { review: controller, getBase: base, getMarkdown: markdown } = latest.current;
       const source = base();
@@ -81,21 +69,31 @@ export function useThreadActions({
           ? createSelectorForRange(source.doc, rangeInBase(editor, source, range), source.markdown)
           : createSelectorForRange(editor.state.doc, range, markdown());
       if (range && !selector) throw new Error("Comments can't be placed here. Select some text that is already in the document.");
-      const thread = await controller!.createComment({ selector, body: commentBody(draft) });
+      return controller!.createComment({ selector, body: commentBody(draft), askedAgentId: askedAgentId(draft) });
+    };
+    const create = async (readRange: () => TextRange | null, draft: ThreadDraft) => {
+      let thread: DocumentAnnotationThreadWithComments | null = null;
+      for (let attempt = 1; !thread; attempt += 1) {
+        try {
+          thread = await createThread(readRange(), draft);
+        } catch (error) {
+          const { refreshDocument } = latest.current.review!;
+          if (!(error instanceof ApiError) || error.status !== 409 || attempt === MAX_CREATE_ATTEMPTS || !refreshDocument) throw error;
+          await refreshDocument();
+        }
+      }
       latest.current.onFocusThread(thread.id);
-      await ask(thread, draft);
+      await ask(thread, thread.comments[0]);
     };
     return {
       commentOnSelection: async (draft: ThreadDraft) => {
-        const range = editor ? reviewState(editor.state).pendingRange : null;
-        await create(range, draft);
+        await create(() => (editor ? reviewState(editor.state).pendingRange : null), draft);
         if (editor) dispatchReview(editor, { pendingRange: null });
       },
-      commentOnRange: (range: TextRange, body: string) => create(range, { body, agentId: null }),
-      commentOnDocument: (draft: ThreadDraft) => create(null, draft),
+      commentOnRange: (range: TextRange, body: string) => create(() => range, { body, agentId: null }),
+      commentOnDocument: (draft: ThreadDraft) => create(() => null, draft),
       reply: async (thread: DocumentAnnotationThreadWithComments, draft: ThreadDraft) => {
-        await latest.current.review!.reply(thread.id, commentBody(draft));
-        await ask(thread, draft, thread.comments);
+        await ask(thread, await latest.current.review!.reply(thread.id, commentBody(draft), askedAgentId(draft)));
       },
       accept: async (threadIds: readonly string[]) => {
         await requireSaved();

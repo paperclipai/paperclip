@@ -26,6 +26,10 @@ function freshBlock(node: ProseMirrorNode): string {
   return text;
 }
 
+function normalizeLabel(text: string): string {
+  return text.replace(/\s+/g, " ").toLowerCase();
+}
+
 function samePage(left: PageSettings | null, right: PageSettings | null): boolean {
   return (formatPageComment(left) ?? "") === (formatPageComment(right) ?? "");
 }
@@ -74,11 +78,13 @@ export class DocumentSource {
 
   serializeWithBlocks(doc: ProseMirrorNode): { markdown: string; blocks: SerializedBlock[] } {
     const ranges: SerializedBlock[] = [];
+    const missingLinks = this.missingLinkLabels(doc);
     let output = "";
     let previous: BlockSource | null = null;
     let first = true;
     doc.forEach((node, _offset, index) => {
-      const source = this.find(node);
+      const known = this.find(node);
+      const source = known && missingLinks.some((label) => normalizeLabel(known.text).includes(label)) ? null : known;
       const text = source?.text ?? freshBlock(node);
       if (!text) return;
       if (first) {
@@ -104,6 +110,20 @@ export class DocumentSource {
       output += comment ? `${output ? "\n\n" : ""}${comment}${ending}` : ending;
     }
     return { markdown: output, blocks: ranges };
+  }
+
+  private missingLinkLabels(doc: ProseMirrorNode): string[] {
+    const isDefinition = (node: ProseMirrorNode) => node.type.name === "rawBlock" && node.attrs.kind === "definition";
+    const defined = this.blocks.filter(({ node }) => isDefinition(node));
+    if (defined.length === 0) return [];
+    const kept = new Set<string>();
+    doc.forEach((node) => {
+      if (isDefinition(node)) kept.add(node.attrs.source);
+    });
+    return defined
+      .filter(({ node }) => !kept.has(node.attrs.source))
+      .flatMap(({ node }) => (node.attrs.source as string).match(/^\[(?:\\.|[^\]\\])+\]/)?.[0] ?? [])
+      .map(normalizeLabel);
   }
 
   private follows(previous: BlockSource, next: BlockSource): boolean {

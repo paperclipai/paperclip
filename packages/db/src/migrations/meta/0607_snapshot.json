@@ -1,6 +1,6 @@
 {
-  "id": "d512b8ef-f290-4f13-8674-46ebfff590d1",
-  "prevId": "663fdaa6-5577-4083-8bef-1819586d3e74",
+  "id": "6f702034-d402-443d-b553-75054e036239",
+  "prevId": "f5795c5b-b568-41ab-b26a-0ed48f884996",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -32597,7 +32597,7 @@
       "checkConstraints": {
         "document_annotation_comment_reactions_reaction_chk": {
           "name": "document_annotation_comment_reactions_reaction_chk",
-          "value": "\"document_annotation_comment_reactions\".\"reaction\" in ('done', 'check', 'thumbs_up', 'question')"
+          "value": "\"document_annotation_comment_reactions\".\"reaction\" in ('done', 'check', 'thumbs_up', 'question', 'plus', 'heart', 'tada', 'eyes', 'smile', 'rocket')"
         },
         "document_annotation_comment_reactions_actor_type_chk": {
           "name": "document_annotation_comment_reactions_actor_type_chk",
@@ -32685,6 +32685,24 @@
         },
         "issue_comment_id": {
           "name": "issue_comment_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "asked_agent_id": {
+          "name": "asked_agent_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "chat_comment_id": {
+          "name": "chat_comment_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "answer_comment_id": {
+          "name": "answer_comment_id",
           "type": "uuid",
           "primaryKey": false,
           "notNull": false
@@ -32861,6 +32879,21 @@
           "method": "btree",
           "with": {}
         },
+        "document_annotation_comments_chat_comment_idx": {
+          "name": "document_annotation_comments_chat_comment_idx",
+          "columns": [
+            {
+              "expression": "chat_comment_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
         "document_annotation_comments_body_search_idx": {
           "name": "document_annotation_comments_body_search_idx",
           "columns": [
@@ -32995,6 +33028,45 @@
           ],
           "onDelete": "set null",
           "onUpdate": "no action"
+        },
+        "document_annotation_comments_asked_agent_id_agents_id_fk": {
+          "name": "document_annotation_comments_asked_agent_id_agents_id_fk",
+          "tableFrom": "document_annotation_comments",
+          "tableTo": "agents",
+          "columnsFrom": [
+            "asked_agent_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        },
+        "document_annotation_comments_chat_comment_id_issue_comments_id_fk": {
+          "name": "document_annotation_comments_chat_comment_id_issue_comments_id_fk",
+          "tableFrom": "document_annotation_comments",
+          "tableTo": "issue_comments",
+          "columnsFrom": [
+            "chat_comment_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        },
+        "document_annotation_comments_answer_comment_id_document_annotation_comments_id_fk": {
+          "name": "document_annotation_comments_answer_comment_id_document_annotation_comments_id_fk",
+          "tableFrom": "document_annotation_comments",
+          "tableTo": "document_annotation_comments",
+          "columnsFrom": [
+            "answer_comment_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {},
@@ -33054,6 +33126,25 @@
           "type": "text",
           "primaryKey": false,
           "notNull": true
+        },
+        "kind": {
+          "name": "kind",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'comment'"
+        },
+        "suggestion": {
+          "name": "suggestion",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "suggestion_outcome": {
+          "name": "suggestion_outcome",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
         },
         "status": {
           "name": "status",
@@ -54595,6 +54686,40 @@
           "concurrently": true,
           "method": "btree",
           "with": {}
+        },
+        "issues_company_project_visible_updated_idx": {
+          "name": "issues_company_project_visible_updated_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "project_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "updated_at",
+              "isExpression": false,
+              "asc": false,
+              "nulls": "first"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": false,
+              "nulls": "first"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"issues\".\"hidden_at\" IS NULL AND \"issues\".\"conversation_agent_id\" IS NULL AND \"issues\".\"project_id\" IS NOT NULL",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -60870,6 +60995,13 @@
           "primaryKey": false,
           "notNull": true,
           "default": 0
+        },
+        "metadata": {
+          "name": "metadata",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'{}'::jsonb"
         },
         "created_by_user_id": {
           "name": "created_by_user_id",
@@ -78092,6 +78224,12 @@
         "time_zone": {
           "name": "time_zone",
           "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "submit_with_mod_enter": {
+          "name": "submit_with_mod_enter",
+          "type": "boolean",
           "primaryKey": false,
           "notNull": false
         },

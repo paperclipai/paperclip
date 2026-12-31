@@ -34,15 +34,23 @@ export function CommentComposer({
   const [body, setBody] = useState("");
   const [isSending, setIsSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [agentId, setAgentId] = useState<string | null>(
-    startsWithAgent ? askAgent?.defaultAgentId ?? askAgent?.agents[0]?.id ?? null : null,
-  );
+  const [chosenAgentId, setAgentId] = useState<string | null | undefined>(startsWithAgent ? undefined : null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
-  const agent = askAgent?.agents.find((option) => option.id === agentId) ?? null;
+  const agents = askAgent?.agents ?? [];
+  const agent = chosenAgentId === undefined
+    ? agents.find(({ id }) => id === askAgent?.defaultAgentId) ?? agents[0] ?? null
+    : agents.find(({ id }) => id === chosenAgentId) ?? null;
 
   useEffect(() => {
     if (autoFocus) inputRef.current?.focus({ preventScroll: true });
   }, [autoFocus]);
+
+  useEffect(() => {
+    if (!isSending) return;
+    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [isSending]);
 
   const submit = async () => {
     const text = body.trim();

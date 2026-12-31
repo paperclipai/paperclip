@@ -1878,7 +1878,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
         item: { id, kind: "interaction", interaction },
       });
     }
-    for (const entry of buildDocumentThreadEntries(documents, props.creationActivity)) {
+    for (const entry of buildDocumentThreadEntries(documents, props.creationActivity, (userId) => userProfileMap?.get(userId)?.label)) {
       entries.push(entry);
     }
     for (const workProduct of workProducts) {
