@@ -295,6 +295,13 @@ async function accept(work: Json, directReply?: unknown): Promise<unknown> {
   runIds.push(runId); assert.ok(runIds.length <= (workflowPickup ? 3 : 2), "Only the authorized native turns are allowed");
   let completionToolBytes: unknown;
   if (workflowPickup) {
+    const repeat = await query({ query: "assignment.read", assignmentId: work.assignmentId });
+    assert.equal(repeat.status, "already_presented");
+    assert.equal(repeat.assignmentId, work.assignmentId);
+    assert.equal(repeat.revision, work.revision);
+    assert.deepEqual(Object.keys(repeat).sort(), ["assignmentId", "instructions", "revision", "status"]);
+    assert.match(string(repeat.instructions), /recoverRevision/);
+    step("duplicate-read-verified", { turn: runIds.length, revision: repeat.revision, status: repeat.status });
     const receipt = await workerStep("accept", { assignmentId: work.assignmentId, cursor: assignmentMailboxCursor,
       ...(directReply ? { directReply } : {}) });
     assert.equal(receipt.status, "accepted");
@@ -445,6 +452,11 @@ try {
   if (workflowPickup) {
     const history = await workerStep("configure", { challenge: object(challenge.references).nonce,
       scope: { companyId, agentId, companyName: "Disposable workflow", agentName: "Local Muse qualification" } });
+    const registered = object(object(await board(bindingPath)).binding);
+    assert.equal(registered.id, createdBindingId);
+    assert.equal(registered.generation, pairing.generation);
+    assert.equal(registered.clientVersion, "10", "The board must record the packaged v10 client before pickup");
+    step("client-registered", { clientVersion: registered.clientVersion });
     assert.equal(typeof history.cursor, "number", "Mailbox baseline must return its durable cursor");
     assignmentMailboxCursor = assignmentMailboxStartCursor = history.cursor as number;
     evidence.worker = "Client 10 with scripted decisions and loopback HTTP transport. No real Muse, model or hooks.";
