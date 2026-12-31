@@ -413,7 +413,7 @@ export function TaskChatRunnerTurn({
   activityUnavailable?: boolean;
   workHistory?: import("./task-chat-model").TaskChatTurnItem["workHistory"];
   allowSummaryFallback?: boolean;
-  finalResponse?: TaskChatMessageItem | null;
+  finalResponse?: { item: TaskChatMessageItem | null };
   /**
    * Accepted wait/interaction authority: the turn is waiting, so an early
    * provider final that only restates the wait is not presented as a reply.
@@ -439,10 +439,10 @@ export function TaskChatRunnerTurn({
   const waitingToStart = useRunnerWaitingToStart({ runId, status, execution, startedAtMs });
   const waitingLabel = runnerWaitingLabel({ runId, status, execution, preparationLabel, startedAtMs }, waitingToStart);
   const retainedFinal = useRetainedRunnerFinalResponse({
-    turnId: finalResponse === undefined ? turnId : undefined,
+    turnId: finalResponse ? undefined : turnId,
     items: turnItems, allowFallback: terminal && allowSummaryFallback, awaitingContinuation, waitSummary,
   });
-  const final = finalResponse === undefined ? retainedFinal : finalResponse;
+  const final = finalResponse ? finalResponse.item : retainedFinal;
   const timelineItems = paperclipRunnerTimelineItems(turnItems);
   const currentActivityItems = currentActivityStatusItems(timelineItems);
   const remainingItems = omitProgressRepeatedByResponse(timelineItems, final?.text);

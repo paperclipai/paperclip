@@ -4640,7 +4640,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
                                       waitAction={waitAction}
                                       startupStage={liveRun?.id === tailRunId ? liveRun.startupStage : null}
                                       startupSessionResumed={liveRun?.id === tailRunId && liveRun.startupSessionResumed === true}
-                                      finalResponse={tailFinalResponse ?? null}
+                                      finalResponse={{ item: tailFinalResponse ?? null }}
                                       status={tailRunnerStatus}
                                       startedAtMs={tailStartedAtMs}
                                       finishedAtMs={tailFinishedAtMs}
