@@ -120,6 +120,7 @@ export function MuseConnectionChecks({ state }: { state: MuseConnectionState }) 
     { title: "Background reply verified", done: state.backgroundReplyVerified, description: "Muse replied to an independent background test." },
   ];
   const checksPassed = milestones.every(item => item.done);
+  const reviewRequired = state.problem === "worker_stop_pending" || state.problem === "effects_unresolved";
   const message = state.problem === "offline" ? "Connection updates paused. Refresh to check the latest evidence."
     : state.problem === "worker_stop_pending" ? "New assignments are blocked. Verify that the earlier Muse worker stopped before confirming it in Runtime settings. A worker report alone is insufficient."
     : state.problem === "effects_unresolved" ? "New assignments are blocked. Review the previous run and check which changes were saved before continuing."
@@ -156,7 +157,10 @@ export function MuseConnectionChecks({ state }: { state: MuseConnectionState }) 
       </li>)}
     </ol>
     <div role="status" aria-live="polite" className="space-y-2 text-sm leading-relaxed">
-      {state.receiverContactStale && <p className="text-warning">Muse’s background detector hasn’t checked in recently. Open the paired Muse chat and check that the Paperclip detector is enabled. If a task is waiting, check for a request or safety notice.</p>}
+      {state.receiverContactStale && <p className="text-warning">
+        Muse’s background detector hasn’t checked in recently.
+        {!reviewRequired && " In Muse, check that the Paperclip detector is enabled and review its last run for errors. Queued requests stay in Paperclip until checks resume."}
+      </p>}
       {message && <p className="text-muted-foreground">{message}</p>}
     </div>
   </section>;
