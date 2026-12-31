@@ -192,13 +192,14 @@ catalog. The offer lists `search_tasks`, `get_task`,
 followed by read tools for context, history, identity, instructions, and
 saved results. Without a verified exact message, the offer keeps its full
 available catalog.
-After explicit acceptance, Dot can pass the exact task identifier shown in
-Paperclip, such as `ACME-42`, directly to `get_task` or to
-`read_task_document` with a known document key. Both use the same task
-permissions and accept UUIDs. Use `search_tasks` when only a title is known
-or the offer still requires a UUID. For an identifier search, use only the
-exact match's `id` as `taskId`. If the document key is unclear, use
-`list_task_documents` with the task UUID first.
+After explicit acceptance, pass a supplied exact task identifier such as
+`ACME-42` directly to `get_task` without searching when the offered schema
+accepts it. For `read_task_document`, do the same when the schema accepts the
+identifier and the document key is known. Both tools also accept UUIDs and
+enforce task permissions. Use `search_tasks` to find an unknown identifier or
+resolve a missing UUID for a lookup that requires one. To resolve a UUID from
+an exact identifier, use only the matching task's `id`. If the document key is
+unclear, use `list_task_documents` with the task UUID first.
 For an operation in `deferredToolIds`,
 call `paperclip_dot_read` once after acceptance with the same `assignmentId`
 to get the full catalog. This includes approvals, skills, progress,
@@ -213,12 +214,6 @@ be retried under a new ID. Idle intake returns its assignment when available.
 If admission is still pending, retry `paperclip_dot_request_turn` with the same
 ID and exact prompt to inspect the same intake; no second task or human nudge
 is required. Events also notify work queued behind another active assignment.
-
-After accepting an eligible short-chat offer, pass a supplied exact task
-identifier directly to `get_task` when the advertised schema accepts it. For a
-document lookup with a known key, do the same with `read_task_document`. Use
-`search_tasks` to discover an unknown identifier or resolve the task UUID for a
-lookup tool that requires one.
 
 Follow `completionInstructions` from the current `paperclip_dot_read` response.
 For an eligible short text reply in the pairing operator's Paperclip chat,
