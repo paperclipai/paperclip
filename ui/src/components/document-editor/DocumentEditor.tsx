@@ -78,7 +78,7 @@ export interface DocumentEditorProps {
   submitKey?: ComposerSubmitKey;
   imageUploadHandler?: (file: File) => Promise<string>;
   onDropFile?: (file: File) => Promise<void>;
-  resolveMediaSource?: (source: string) => string;
+  resolveMediaSource?: (source: string) => string | null;
   openImage?: OpenDocumentImage;
   mentions?: MentionOption[];
   companyId?: string | null;

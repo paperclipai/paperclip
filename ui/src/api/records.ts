@@ -619,30 +619,9 @@ export function useRecordDetailMutations({
     onError: handleMutationError,
   });
 
-  const putDocumentMutation = useMutation({
-    mutationFn: ({
-      body,
-      changeSummary,
-    }: {
-      body: string;
-      changeSummary: string | null;
-    }) =>
-      recordsApi.putDocumentBody(companyId, record!.id, {
-        body,
-        changeSummary,
-        expectedGeneration: record?.generation,
-      }),
-    onSuccess: async (result) => {
-      await syncUpdatedRecord(result.record);
-    },
-    onError: handleMutationError,
-  });
-
   const restoreDocumentRevisionMutation = useMutation({
     mutationFn: (revisionId: string) =>
-      recordsApi.restoreDocumentRevision(companyId, record!.id, revisionId, {
-        expectedGeneration: record?.generation,
-      }),
+      recordsApi.restoreDocumentRevision(companyId, record!.id, revisionId),
     onSuccess: async (result) => {
       await syncUpdatedRecord(result.record);
     },
@@ -751,7 +730,6 @@ export function useRecordDetailMutations({
     unlinkRelationMutation.isPending ||
     linkTaskMutation.isPending ||
     unlinkTaskMutation.isPending ||
-    putDocumentMutation.isPending ||
     restoreDocumentRevisionMutation.isPending ||
     uploadPropertyFilesMutation.isPending ||
     removeAttachmentMutation.isPending ||
@@ -793,8 +771,6 @@ export function useRecordDetailMutations({
     linkTask: (issueId: string, relationship: RecordIssueLinkRelationship) =>
       linkTaskMutation.mutate({ issueId, relationship }),
     unlinkTask: (issueId: string) => unlinkTaskMutation.mutate(issueId),
-    saveDocumentBody: (body: string, changeSummary: string | null) =>
-      putDocumentMutation.mutateAsync({ body, changeSummary }).then(() => undefined),
     restoreDocumentRevision: (revisionId: string) =>
       restoreDocumentRevisionMutation.mutateAsync(revisionId).then(() => undefined),
     toggleArchive: (archived: boolean) =>

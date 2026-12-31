@@ -1,5 +1,7 @@
 import type { IssuePriority, IssueStatus } from "../constants.js";
 import type { SourceTrustMetadata } from "../trust-policy.js";
+import type { DocumentLiveStamp } from "../document-live.js";
+import type { AcceptedDocumentSuggestion } from "./document-annotation.js";
 
 export const RECORD_DATABASE_MAX_PATH_SEGMENTS = 4;
 export const RECORD_DATABASE_RESERVED_ROOT_SEGMENTS = ["item"] as const;
@@ -702,6 +704,9 @@ export interface PutRecordDocumentBodyDto {
   body: string;
   changeSummary?: string | null;
   expectedGeneration?: number;
+  baseRevisionId?: string | null;
+  live?: DocumentLiveStamp;
+  acceptedSuggestions?: AcceptedDocumentSuggestion[];
 }
 
 export interface PutRecordDocumentBodyResponse {

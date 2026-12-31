@@ -12,13 +12,12 @@ import { documentAnnotationsApi, type DocumentAnnotationTarget } from "@/api/doc
 import { useCopyAnnotationLink } from "@/components/DocumentAnnotationPanel";
 import { openQuestions, questionText, threadQuote } from "@/components/document-editor/review/thread-text";
 import type { DocumentReviewController } from "@/components/document-editor/review/types";
-import { toMinichatPageContextPayload } from "@/components/minichat/types";
+import { toMinichatPageContextPayload, type MinichatPageContext } from "@/components/minichat/types";
 import { useSendToAgentChat } from "@/hooks/useAgentChatNavigation";
 import { useDocumentAnnotationMutations } from "@/hooks/useDocumentAnnotationMutations";
 import { isAgentTaskTarget, type CompanyUserProfile } from "@/lib/company-members";
 import { buildDocumentAnnotationHash } from "@/lib/document-annotation-hash";
-import { documentAnnotationsQuery } from "@/lib/document-annotations-query";
-import { queryKeys } from "@/lib/queryKeys";
+import { documentAnnotationsQuery, documentAnnotationsQueryKey } from "@/lib/document-annotations-query";
 import { agentRouteRef } from "@/lib/utils";
 
 const MAX_QUOTE_LENGTH = 600;
@@ -38,13 +37,13 @@ export function buildDocumentMessage(body: string, quote: string | null): string
   return quote ? `${quoteLines(quote)}\n\n${text}` : text;
 }
 
-export function useIssueDocumentReview({
+export function useDocumentReview({
   companyId,
-  issueId,
-  taskRef,
-  documentKey,
+  target,
+  context,
   title,
   getDocument,
+  refreshDocument,
   agents,
   agentMap,
   userProfileMap,
@@ -53,11 +52,11 @@ export function useIssueDocumentReview({
   acceptSuggestions,
 }: {
   companyId: string;
-  issueId: string;
-  taskRef: string | null;
-  documentKey: string;
+  target: DocumentAnnotationTarget;
+  context: { entityId: string; params: NonNullable<MinichatPageContext["params"]> };
   title: string;
   getDocument: () => Pick<IssueDocument, "latestRevisionId" | "latestRevisionNumber">;
+  refreshDocument: () => Promise<void>;
   agents: readonly Agent[];
   agentMap?: ReadonlyMap<string, ReviewAgent>;
   userProfileMap?: ReadonlyMap<string, CompanyUserProfile>;
@@ -68,14 +67,8 @@ export function useIssueDocumentReview({
   const queryClient = useQueryClient();
   const sendToAgentChat = useSendToAgentChat(companyId);
   const [lastAgentId, setLastAgentId] = useState<string | null>(null);
-  const target = useMemo<DocumentAnnotationTarget>(
-    () => ({ kind: "issue", issueId, documentKey }),
-    [documentKey, issueId],
-  );
-  const queryKey = useMemo(
-    () => queryKeys.issues.documentAnnotations(issueId, documentKey, "all"),
-    [documentKey, issueId],
-  );
+  const { documentKey } = target;
+  const queryKey = useMemo(() => documentAnnotationsQueryKey(target), [target]);
   const attemptedCommentIds = useRef(new Set<string>());
   const [unsentCommentIds, setUnsentCommentIds] = useState<ReadonlySet<string>>(new Set());
   const { data: threads } = useQuery({
@@ -93,8 +86,8 @@ export function useIssueDocumentReview({
     onFocusThread: () => undefined,
   });
   const copyLink = useCopyAnnotationLink(linkPathname);
-  const latest = useRef({ getDocument, acceptSuggestions });
-  latest.current = { getDocument, acceptSuggestions };
+  const latest = useRef({ getDocument, acceptSuggestions, refreshDocument, context });
+  latest.current = { getDocument, acceptSuggestions, refreshDocument, context };
 
   const updateThreads = useCallback(
     async (update: (current: DocumentAnnotationThreadWithComments[]) => DocumentAnnotationThreadWithComments[]) => {
@@ -110,11 +103,11 @@ export function useIssueDocumentReview({
 
   const review = useMemo<DocumentReviewController>(() => {
     const createThread = async (
-      input: Pick<Parameters<typeof documentAnnotationsApi.create>[2], "kind" | "selector" | "suggestion" | "body" | "askedAgentId">,
+      input: Pick<Parameters<typeof documentAnnotationsApi.createForTarget>[1], "kind" | "selector" | "suggestion" | "body" | "askedAgentId">,
     ) => {
       const { latestRevisionId, latestRevisionNumber } = latest.current.getDocument();
       if (!latestRevisionId) throw new Error("Save the document first, then try again.");
-      const thread = await documentAnnotationsApi.create(issueId, documentKey, {
+      const thread = await documentAnnotationsApi.createForTarget(target, {
         baseRevisionId: latestRevisionId,
         baseRevisionNumber: latestRevisionNumber,
         ...input,
@@ -137,7 +130,7 @@ export function useIssueDocumentReview({
         createThread(selector ? { kind: "comment", selector, body, askedAgentId } : { kind: "document", body, askedAgentId }),
       reply: (threadId, body, askedAgentId) => addReply.mutateAsync({ threadId, body, askedAgentId }),
       refreshDocument: async () => {
-        await queryClient.invalidateQueries({ queryKey: queryKeys.issues.documents(issueId) });
+        await latest.current.refreshDocument();
         await new Promise((resolve) => setTimeout(resolve, DOCUMENT_RENDER_MS));
       },
       setStatus: async (threadId, status) => {
@@ -203,11 +196,11 @@ export function useIssueDocumentReview({
                     kind: "document",
                     kindLabel: "Document",
                     entityTitle: title,
-                    entityId: issueId,
+                    entityId: latest.current.context.entityId,
                     documentCommentId: comment.id,
                     pageUrl: `${linkPathname ?? window.location.pathname}${buildDocumentAnnotationHash({ documentKey, threadId: thread.id, commentId: null })}`,
                     params: [
-                      ...(taskRef ? [{ label: "Task", value: taskRef, mono: true }] : []),
+                      ...latest.current.context.params,
                       { label: "Document", value: documentKey, mono: true },
                     ],
                   }),
@@ -231,14 +224,12 @@ export function useIssueDocumentReview({
     currentUser,
     defaultAgentId,
     documentKey,
-    issueId,
     linkPathname,
     lastAgentId,
     queryClient,
     queryKey,
     sendToAgentChat,
     target,
-    taskRef,
     threads,
     title,
     unsentCommentIds,

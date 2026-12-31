@@ -6,6 +6,10 @@ import type { DocumentEditorMode } from "@/components/document-editor/review/typ
 import { useEditableDocument, type DocumentStore } from "@/hooks/useEditableDocument";
 import { queryKeys } from "@/lib/queryKeys";
 
+export function documentTabDraftKey(issueId: string, documentKey: string) {
+  return `paperclip:doc-tab-draft:${issueId}:${documentKey}`;
+}
+
 export interface UseDocumentTabEditorOptions {
   companyId?: string;
   issueId: string;
@@ -34,11 +38,11 @@ export function useDocumentTabEditor({
     ];
     const annotationsKey = queryKeys.issues.documentAnnotations(issueId, documentKey, "all");
     return {
-      draftKey: `paperclip:doc-tab-draft:${issueId}:${documentKey}`,
+      draftKey: documentTabDraftKey(issueId, documentKey),
       load: () => issuesApi.getDocument(issueId, documentKey),
       save: ({ document, title, body, baseRevisionId, acceptedSuggestions, live }) =>
         issuesApi.upsertDocument(issueId, documentKey, {
-          title,
+          title: title?.trim() || null,
           format: document.format || "markdown",
           body,
           baseRevisionId,
@@ -47,6 +51,8 @@ export function useDocumentTabEditor({
         }),
       cache: (document) => {
         queryClient.setQueryData<IssueDocument | null>(documentQueryKey, document);
+        queryClient.setQueryData<IssueDocument[]>(queryKeys.issues.documents(issueId), (current) =>
+          current?.map((entry) => (entry.key === documentKey ? document : entry)));
       },
       refresh: () => void queryClient.invalidateQueries({ queryKey: queryKeys.issues.documents(issueId) }),
       onSaved: () => {
