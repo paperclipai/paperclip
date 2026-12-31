@@ -71,6 +71,45 @@ describe("Duet pickup", () => {
     expect(link.textContent).toContain("claude.ai/duet");
   });
 
+  it("closes the open preview at the offer deadline without waiting for a refresh", async () => {
+    vi.useFakeTimers();
+    try {
+      const cutoff = Date.now() + 1_000;
+      const offer = { ...run, status: "running", execution: { ...run.execution, phase: "waiting_for_provider" as const,
+        manualPickupExpiresAt: new Date(cutoff).toISOString(), nextAction: "Ask Claude Duet to accept this offer." } };
+      act(() => root.render(<DuetRunPickup activeRun={offer} />));
+      await act(async () => { await vi.advanceTimersByTimeAsync(999); });
+      await act(async () => button("Copy pickup prompt").click());
+      expect(writeText).toHaveBeenCalledTimes(1);
+      expect(document.body.textContent).toContain("Only work on run queued-one");
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      expect(button("Copy pickup prompt")).toBeUndefined();
+      expect(document.querySelector("textarea[readonly]")).toBeNull();
+      expect(container.textContent).not.toContain(offer.execution.nextAction);
+      expect(container.textContent).toContain("Refresh Paperclip");
+      act(() => root.render(<DuetRunPickup activeRun={run} />));
+      expect(button("Copy pickup prompt")).toBeDefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("checks the offer deadline before copying when the timer is delayed", async () => {
+    vi.useFakeTimers();
+    try {
+      const cutoff = Date.now() + 1_000;
+      const offer = { ...run, status: "running", execution: { ...run.execution, phase: "waiting_for_provider" as const,
+        manualPickupExpiresAt: new Date(cutoff).toISOString() } };
+      act(() => root.render(<DuetRunPickup activeRun={offer} />));
+      vi.setSystemTime(cutoff);
+      await act(async () => button("Copy pickup prompt").click());
+      expect(writeText).not.toHaveBeenCalled();
+      expect(button("Copy pickup prompt")).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("dismisses a stale preview when work changes and ignores a late clipboard result", async () => {
     let finish!: () => void;
     writeText.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; }));
