@@ -538,6 +538,23 @@ describe("Dot onboarding with an operator-issued pairing capability", () => {
     await expect(broker.pair(unpaired, f.pairing.pairingCode)).rejects.toMatchObject({ code: "access_denied" });
   });
 
+  it("does not turn a failed binding lookup into a request to reconnect", async () => {
+    const f = await fixture(undefined, "ready", "grok_bot");
+    const { access_token } = await connect(f);
+    const fault = new Error("binding lookup unavailable");
+    const select = db.select.bind(db);
+    const read = vi.spyOn(db, "select").mockImplementation(((...args: Parameters<typeof db.select>) => {
+      if (args[0]?.bindingProvider === dotAgentBindings.providerKind) throw fault;
+      return select(...args);
+    }) as typeof db.select);
+    try {
+      await expect(f.oauth.authenticate(access_token)).rejects.toBe(fault);
+    } finally {
+      read.mockRestore();
+    }
+    await expect(f.oauth.authenticate(access_token)).resolves.toMatchObject({ actor: { agentId: f.agent.id } });
+  });
+
   it.each(["openai_dot", "grok_bot"] as const)("authenticates a warm %s token within three database statements", async (provider) => {
     const f = await fixture(undefined, "ready", provider);
     const tokens = await connect(f);

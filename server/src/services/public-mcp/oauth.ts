@@ -512,7 +512,12 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
           gt(mcpOauthTokens.expiresAt, new Date()), isNull(mcpOauthGrants.revokedAt)));
       if (!row) throw new McpOAuthError("invalid_token", "Connect Paperclip again.", 401);
       try { return { grant: row.grant, company: row.company, actor: await actorForGrant(row.grant), accessTokenId: row.token.id }; }
-      catch (error) { if (museAgentConnection && !(error instanceof McpOAuthError) && !(error instanceof HttpError && [401,403,404,410].includes(error.status))) throw error; throw new McpOAuthError("invalid_token", "Paperclip access is no longer available.", 401); }
+      catch (error) {
+        // A failed authority lookup must not tell an agent to reconnect.
+        if (agentConnection && !(error instanceof McpOAuthError)
+          && !(error instanceof HttpError && [401, 403, 404, 410].includes(error.status))) throw error;
+        throw new McpOAuthError("invalid_token", "Paperclip access is no longer available.", 401);
+      }
   }
 
   const authenticateAccess=(token:string)=>authenticateToken(token);
