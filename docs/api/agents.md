@@ -417,6 +417,16 @@ Manually triggers a wakeup or heartbeat for the agent.
 - `paperclip_runner` agents require task scope (`issueId`, `taskId`, or `taskKey`). A taskless wake (including a payload containing only `commentId` or an empty body) does not create a run; it records a skipped wakeup receipt with reason `heartbeat.task_required`.
 - When a taskless wake is skipped for that reason, `POST /api/agents/{agentId}/wakeup` returns `202` with `{ status: "skipped", reason: "task_required", message, issueId: null, executionRunId: null, executionAgentId: null, executionAgentName: null }`. The legacy `POST /api/agents/{agentId}/heartbeat/invoke` endpoint returns `202` with `{ status: "skipped" }`.
 
+## Personal Muse pairing
+
+`GET /api/companies/{companyId}/agents/{agentId}/muse-binding` reads connection
+status. The standard POST to that path issues a single-use v10 setup prompt.
+Only a signed-in owner on a server explicitly configured for a
+[self-hosted v11 installation](../../doc/muse-personal-agent.md#self-hosted-board-installation)
+can use the optional fresh setup review. The board verifies the release and
+submits the current review with explicit confirmation. The response contains
+the private prompt. Do not persist it or retry automatically.
+
 ## Offer a queued task to Muse
 
 ```

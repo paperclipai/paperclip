@@ -17,7 +17,18 @@ export interface MuseBinding {
   stop: { status: "none" | "cannot_confirm" | "worker_reported" | "operator_attested"; nativeEffectsUnknown: boolean; boundary: MuseStopBoundary | null; bindingRevision: number | null };
 }
 export interface MuseInvitation { agent: { id: string; name: string; status: string }; approvalId: string | null; binding: MuseBinding | null }
+export const museFreshSetupReviewSchema = z.object({
+  id: z.uuid(), companyId: z.uuid(), companyName: z.string(), operatorId: z.string().min(1),
+  agentId: z.uuid(), agentName: z.string(), origin: z.string().url(), commit: z.string().regex(/^[0-9a-f]{40}$/),
+  expiresAt: z.iso.datetime(), pendingBindingId: z.uuid().nullable(), pendingRevision: z.number().int().positive().nullable(),
+}).strict();
+export type MuseFreshSetupReview = z.infer<typeof museFreshSetupReviewSchema>;
+export const musePairingInputSchema = z.union([
+  z.object({ replaceBindingId: z.uuid().optional(), expectedRevision: z.number().int().positive().optional() }).strict(),
+  z.object({ freshSetup: museFreshSetupReviewSchema, confirm: z.literal(true) }).strict(),
+]);
 export interface MuseConnection {
+  freshSetup?: { review: MuseFreshSetupReview | null; pending: boolean; unavailable?: boolean };
   enabled: boolean; publicOrigin: string | null; agentStatus: string; agentLifecycleState: AgentLifecycleState;
   canConfigureConnection: boolean; binding: MuseBinding | null; usage: null; cost: null;
 }

@@ -200,12 +200,75 @@ or the messages that follow it while the reset is pending.
 
 ### Testing the v11 candidate
 
-Invitations continue to install v10. Serving the files alone does not qualify
+Ordinary invitations install v10. Serving the files alone does not qualify
 a new default. Before testing v11, verify the exact manifest, client, detector
 and instructions hashes through tenant ingress. The unversioned `identify`
 response must include `"11"` in `supportedClientVersions`. Check that capability
 separately on the same release. The v11 CLI declares its version even for
 `query` with `{"query":"identify"}`. Stop if this release evidence is missing.
+
+#### Self-hosted board installation
+
+A self-hosted administrator can let one company owner try the v11 candidate
+on an approved fresh agent. This is off by default. Use a dedicated test
+instance and two distinct test agents on one HTTPS origin. The administrator
+selects the release, expiry and agents. Paperclip checks those selections
+against the existing Muse connection and hire permissions.
+
+Use an existing, idle, verified v10 source
+outside any 24-hour trial. Create the destination with the existing
+`POST /api/companies/{companyId}/muse-invitations` name and role request.
+Complete any required hire approval. Check that the returned agent is fresh
+and has no binding, work or outstanding review. New Agent can resume an
+earlier hire. Do not reuse an existing connection.
+
+Use the destination ID in the invitation response. A self-hosted database
+administrator can read the source identifiers from `muse_agent_bindings`.
+Filter by the approved `company_id`, `agent_id` and `operator_id` with
+`revoked_at IS NULL`. Read only `id`, `generation` and `grant_id` for that
+one binding. Stop if the result is ambiguous or the grant is missing.
+
+At server startup, set `PAPERCLIP_MUSE_FRESH_SETUP` to one JSON object with
+the following fields. Only the trusted server administrator supplies these
+values. Never put tickets, authorization codes or credentials in this object.
+
+| Field | Required value |
+| --- | --- |
+| `commit` | Exact 40-character lowercase Core build commit from the approved release |
+| `origin` | Canonical public HTTPS origin without a trailing slash |
+| `companyId`, `operatorId` | Company UUID and the owner's user ID |
+| `agentId` | Approved fresh destination agent UUID |
+| `sourceAgentId`, `sourceBindingId`, `sourceGeneration`, `sourceGrantId` | The independent source agent, binding, positive numeric generation and OAuth grant identifiers |
+| `expiresAt` | UTC expiry in ISO 8601 format |
+
+Use an authenticated server with Muse enabled and an independently verified
+build stamp. The source worker, board and Secure Vault OAuth requests must
+all reach **the same running server process** through the initial token
+exchange. A restart or a different replica loses the compatibility evidence.
+Avoid rolling deployments during the test. Remove the configuration when
+the test ends.
+
+1. On the approved v10 source, use `query` with `{"query":"identify"}`.
+   Check that the response advertises 11. The server retains a successful
+   observation in memory for at most ten minutes and never past the configured
+   expiry. The v10 `status` command declares a version and cannot supply this check.
+2. As the owner, resume **New Agent → Muse** at the approved origin. Choose
+   **Review v11 access** and check the company, agent, site permissions and
+   task operations. Assignment can start work. **Use v10** keeps standard setup.
+3. Choose **Copy v11 prompt**. The board verifies the four pinned public
+   files and checks the current review before requesting a single prompt.
+   Paste it unchanged into the intended private Muse conversation. Never
+   paste it into a shell. A lost prompt requires an explicit new review.
+   Replacing an unused prompt invalidates the old ticket.
+4. Complete Connect and let Secure Vault finish. A spent ticket cannot be
+   reused. If the process changes or exchange fails, wait for the code to
+   expire. **Reconnect Muse** starts standard v10 repair and revokes the old
+   grant. A fresh v11 attempt after consent needs another approved destination.
+   Never replace an active installation or ignore a Stop review.
+5. Check the installed client, paired skill, actual five-second registration
+   and a later independent detector wake. The compatibility check does not
+   verify delivery. A successfully established connection uses normal refresh
+   and remains subject to existing permissions and revocation.
 
 #### Fresh v11 installation
 
