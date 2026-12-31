@@ -5,7 +5,7 @@ import {
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { isUuidLike } from "@paperclipai/shared";
 import { inUuidArray, textAsUuid } from "../../database-id-filter.js";
-import { currentChatResetCondition } from "../../services/current-chat-message.js";
+import { currentChatResetCondition, JS_TRIM_WHITESPACE_CHARS } from "../../services/current-chat-message.js";
 import { availableDuetOperators } from "../../services/external-bot-authority.js";
 import { issueTreeControlService } from "../../services/issue-tree-control.js";
 import { duetCanReadRun } from "./duet-authority.js";
@@ -39,72 +39,86 @@ export async function canResumeDuetReset(tx: Db, agentId: string, comment: typeo
   return !!current && (await availableDuetOperators(tx, companyId, [agentId])).get(agentId)?.bindingId === current.id;
 }
 
-export function localDuetResetSql() {
+export function duetResetCommandSql() {
   const context = runs.contextSnapshot;
-  return sql<boolean>`case when ${context} ->> 'duetResetBindingId' is not null then exists (
-    select 1 from ${issues}
-    join ${comments} on ${comments.issueId} = ${issues.id} and ${comments.companyId} = ${issues.companyId}
-    join ${wakes} on ${wakes.companyId} = ${issues.companyId} and ${wakes.agentId} = ${issues.conversationAgentId}
-    join ${bindings} on ${bindings.companyId} = ${issues.companyId} and ${bindings.agentId} = ${issues.conversationAgentId}
+  return sql<boolean>`case when ${context}->>'source' = 'issue.comment' then exists (
+    select 1 from ${comments}
+    join ${issues} on ${issues.companyId} = ${comments.companyId} and ${issues.id} = ${comments.issueId}
+    join ${wakes} on ${wakes.companyId} = ${comments.companyId}
     where ${runs.status} = 'queued' and ${runs.startedAt} is null and ${runs.runtimeMode} = 'legacy'
       and ${runs.invocationSource} = 'on_demand' and ${runs.triggerDetail} = 'manual'
       and ${runs.retryOfRunId} is null and ${runs.nativeIssueId} is null and ${runs.resultJson} is null
-      and ${issues.id} = ${runs.issueId} and ${issues.companyId} = ${runs.companyId}
-      and ${issues.projectId}::text is not distinct from ${context}->>'projectId'
-      and ${issues.conversationAgentId} = ${runs.agentId} and ${issues.assigneeAgentId} = ${runs.agentId}
-      and (${issues.executionRunId} is null or ${issues.executionRunId} = ${runs.id}) and ${issues.checkoutRunId} is null
-      and not exists (select 1 from ${runs} stopped where stopped.company_id = ${runs.companyId}
-        and stopped.agent_id = ${runs.agentId} and stopped.issue_id = ${issues.id}
-        and stopped.status = 'cancelled' and stopped.finished_at >= ${comments.createdAt})
-      and ${issues.conversationUserId} = ${bindings.operatorId} and ${runs.responsibleUserId} = ${bindings.operatorId}
-      and ${bindings.id}::text = ${context}->>'duetResetBindingId' and ${duetDirectReadySql(bindings.id, bindings.grantId)}
-      and ${wakes.id} = ${runs.wakeupRequestId} and ${wakes.runId} = ${runs.id} and ${wakes.status} = 'queued'
+      and ${comments.companyId} = ${runs.companyId} and ${comments.issueId} = ${runs.issueId}
+      and ${issues.conversationAgentId} = ${runs.agentId} and ${issues.conversationUserId} is not null
+      and ${comments.id} = ${textAsUuid(sql`${context}->>'wakeCommentId'`)}
+      and (${context}->>'duetResetBindingId' is not null or ${comments.metadata}->'duetReset' is not null
+        or ${comments.createdAt} <> ${comments.updatedAt})
+      and btrim(${comments.body}, ${JS_TRIM_WHITESPACE_CHARS}) = '/new'
+      and ${wakes.agentId} = ${runs.agentId} and ${wakes.id} = ${runs.wakeupRequestId}
+      and ${wakes.runId} = ${runs.id} and ${wakes.status} = 'queued'
       and ${wakes.source} = 'on_demand' and ${wakes.triggerDetail} = 'manual' and ${wakes.coalescedCount} = 0
       and ${wakes.reason} in ('issue_commented', 'issue_execution_promoted')
-      and ${wakes.requestedByActorType} = 'user' and ${wakes.requestedByActorId} = ${bindings.operatorId}
-      and ${wakes.idempotencyKey} = 'conversation-comment:' || ${comments.id}::text
-      and ${wakes.payload} - '_paperclipWakeContext' - 'grokChatFollowUpRunId' = jsonb_build_object(
-        'issueId', ${issues.id}, 'commentId', ${comments.id},
-        'interactionOrigin', jsonb_build_object('actorType', 'user', 'actorId', ${bindings.operatorId}))
+      and ${wakes.idempotencyKey} = 'conversation-comment:' || (${context}->>'wakeCommentId')
       and ${wakes.payload}->'_paperclipWakeContext' = ${context}
-      and ${context} - 'projectId' = jsonb_build_object(
-        'source', 'issue.comment', 'issueId', ${issues.id}, 'taskId', ${issues.id}, 'taskKey', ${issues.id},
+      and ${context} - 'projectId' - 'duetResetBindingId' = jsonb_build_object(
+        'source', 'issue.comment', 'issueId', ${runs.issueId}, 'taskId', ${runs.issueId}, 'taskKey', ${runs.issueId},
         'commentId', ${comments.id}, 'wakeCommentId', ${comments.id}, 'wakeCommentIds', jsonb_build_array(${comments.id}),
-        'wakeReason', 'issue_commented', 'wakeSource', 'on_demand', 'wakeTriggerDetail', 'manual',
-        'duetResetBindingId', ${bindings.id})
-      and ${comments.id} = ${textAsUuid(sql`${context}->>'wakeCommentId'`)}
-      and ${currentChatResetCondition(issues.conversationSessionGeneration)}
-      and ${comments.authorUserId} = ${bindings.operatorId} and ${comments.clientRequestId} is not null
-      and ${comments.metadata} - 'pageContext' = jsonb_build_object('version', 1, 'sections', '[]'::jsonb,
-        'duetReset', jsonb_build_object('bindingId', ${bindings.id}, 'generation', ${bindings.generation}, 'operatorId', ${bindings.operatorId}))
-      and (not (${comments.metadata} ? 'pageContext') or jsonb_typeof(${comments.metadata}->'pageContext') = 'object')
-      and ${comments.replyToCommentId} is null and ${comments.presentation} is null
-      and ${comments.schemaBlocks} = '[]'::jsonb and ${comments.kvLabels} = '{}'::jsonb
-      and not exists (select 1 from ${issueAttachments} where ${issueAttachments.companyId} = ${issues.companyId}
-        and ${issueAttachments.issueCommentId} = ${comments.id})
+        'wakeReason', 'issue_commented', 'wakeSource', 'on_demand', 'wakeTriggerDetail', 'manual')
   ) else false end`;
 }
 
 export async function queuedDuetResets(db: Db, companyId: string, agentId: string, runIds: string[]) {
   if (!runIds.length) return new Set<string>();
   const rows = await db.select({ id: runs.id }).from(runs).where(and(
-    eq(runs.companyId, companyId), eq(runs.agentId, agentId), inUuidArray(runs.id, runIds), localDuetResetSql(),
+    eq(runs.companyId, companyId), eq(runs.agentId, agentId), inUuidArray(runs.id, runIds), duetResetCommandSql(),
   ));
   return new Set(rows.map(row => row.id));
 }
 
-export async function lockDuetReset(tx: Db, run: typeof runs.$inferSelect, commentId: string, bindingId: string) {
-  if (!run.issueId || run.contextSnapshot?.wakeCommentId !== commentId) return false;
+export async function lockDuetReset(tx: Db, run: typeof runs.$inferSelect, commentId: string, bindingId: string)
+  : Promise<"apply" | "discard" | "retry"> {
+  const { companyId, agentId, issueId } = run;
+  if (!issueId || run.contextSnapshot?.wakeCommentId !== commentId) return "retry";
   const [comment] = await tx.select({ id: comments.id }).from(comments).where(and(
-    eq(comments.companyId, run.companyId), eq(comments.issueId, run.issueId), eq(comments.id, commentId),
+    eq(comments.companyId, companyId), eq(comments.issueId, issueId), eq(comments.id, commentId),
   )).for("update");
-  if (!comment) return false;
+  if (!comment || !(await queuedDuetResets(tx, companyId, agentId, [run.id])).has(run.id)) return "retry";
   const [binding] = await tx.select().from(bindings).where(and(
-    eq(bindings.id, bindingId), eq(bindings.companyId, run.companyId), eq(bindings.agentId, run.agentId),
+    eq(bindings.id, bindingId), eq(bindings.companyId, companyId), eq(bindings.agentId, agentId),
+    duetDirectReadySql(bindings.id, bindings.grantId),
   )).for("update");
-  if (!binding || run.contextSnapshot?.duetResetBindingId !== binding.id) return false;
-  const operator = (await availableDuetOperators(tx, run.companyId, [run.agentId])).get(run.agentId);
-  if (operator?.bindingId !== binding.id || !await duetCanReadRun(tx, binding, run)) return false;
-  if (await issueTreeControlService(tx).getActivePauseHoldGate(run.companyId, run.issueId)) return false;
-  return (await queuedDuetResets(tx, run.companyId, run.agentId, [run.id])).has(run.id);
+  if (!binding) return "retry";
+  const operator = (await availableDuetOperators(tx, companyId, [agentId])).get(agentId);
+  if (operator?.bindingId !== binding.id || !await duetCanReadRun(tx, binding, run)) return "retry";
+  if (await issueTreeControlService(tx).getActivePauseHoldGate(companyId, issueId)) return "retry";
+  const projectId = run.contextSnapshot.projectId;
+  if (run.contextSnapshot.duetResetBindingId !== binding.id || run.responsibleUserId !== binding.operatorId) return "discard";
+  if (projectId != null && (typeof projectId !== "string" || projectId !== projectId.trim() || !isUuidLike(projectId))) return "discard";
+  const [current] = await tx.select({ id: comments.id }).from(comments)
+    .innerJoin(issues, and(eq(issues.id, comments.issueId), eq(issues.companyId, comments.companyId)))
+    .innerJoin(wakes, and(eq(wakes.companyId, issues.companyId), eq(wakes.agentId, agentId), eq(wakes.runId, run.id)))
+    .where(and(
+      eq(comments.companyId, companyId), eq(comments.issueId, issueId), eq(comments.id, commentId),
+      eq(issues.conversationAgentId, agentId), eq(issues.assigneeAgentId, agentId),
+      eq(issues.conversationUserId, binding.operatorId), eq(comments.authorUserId, binding.operatorId),
+      eq(wakes.id, run.wakeupRequestId!), eq(wakes.requestedByActorType, "user"), eq(wakes.requestedByActorId, binding.operatorId),
+      currentChatResetCondition(issues.conversationSessionGeneration),
+      typeof projectId === "string" ? eq(issues.projectId, projectId) : isNull(issues.projectId),
+      sql`(${issues.executionRunId} is null or ${issues.executionRunId} = ${run.id}) and ${issues.checkoutRunId} is null
+        and not exists (select 1 from ${runs} stopped where stopped.company_id = ${issues.companyId}
+          and stopped.agent_id = ${issues.conversationAgentId} and stopped.issue_id = ${issues.id}
+          and stopped.status = 'cancelled' and stopped.finished_at >= ${comments.createdAt}
+          and stopped.error_code is distinct from 'conversation_reset_superseded')
+        and ${wakes.payload} - '_paperclipWakeContext' - 'grokChatFollowUpRunId' = jsonb_build_object(
+          'issueId', ${issues.id}, 'commentId', ${comments.id},
+          'interactionOrigin', jsonb_build_object('actorType', 'user', 'actorId', ${issues.conversationUserId}))
+        and ${comments.clientRequestId} is not null and ${comments.replyToCommentId} is null and ${comments.presentation} is null
+        and ${comments.metadata} - 'pageContext' = ${JSON.stringify({ version: 1, sections: [],
+          duetReset: { bindingId: binding.id, generation: binding.generation, operatorId: binding.operatorId } })}::jsonb
+        and (not (${comments.metadata} ? 'pageContext') or jsonb_typeof(${comments.metadata}->'pageContext') = 'object')
+        and ${comments.schemaBlocks} = '[]'::jsonb and ${comments.kvLabels} = '{}'::jsonb
+        and not exists (select 1 from ${issueAttachments} where ${issueAttachments.companyId} = ${issues.companyId}
+          and ${issueAttachments.issueCommentId} = ${comments.id})`,
+    ));
+  return current ? "apply" : "discard";
 }

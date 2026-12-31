@@ -23096,7 +23096,8 @@ export function issueRoutes(
         }
         const publications: ActivityPublication[] = [];
         const chatCommentMetadata = mergeCommentPageContextMetadata(
-          isChatReset && !hasChatAttachments && !hasChatReplyTarget && !req.body.metadata && !req.body.nativeCommand &&
+          isChatReset && (req.actor.source === "session" || req.actor.source === "cloud_tenant" || req.actor.source === "local_implicit") &&
+            !req.actor.supportSession && !req.actor.runId && !hasChatAttachments && !hasChatReplyTarget && !req.body.metadata && !req.body.nativeCommand &&
             !req.body.presentation && !req.actor.authorizingUserId && !req.actor.onBehalfOfUserId && !currentPluginInteractionOrigin()?.agentId
             ? await duetResetMetadata(db, chatWakePrefetch.agent, userId) : undefined,
           req.body.pageContext,

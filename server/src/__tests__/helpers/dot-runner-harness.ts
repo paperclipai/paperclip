@@ -226,11 +226,11 @@ export async function fixture(options: { cloudOrigin?: string; provider?: "opena
   return { db, company: company!, agent: agent!, userId, broker, principal, oauth, events, subscription, received, snapshot, tokens, client, tickDotEvents, verifications: () => verifications };
 }
 
-export function boardChat(f: Awaited<ReturnType<typeof fixture>>, issueId: string) {
+export function boardChat(f: Awaited<ReturnType<typeof fixture>>, issueId: string, source: "session" | "mcp_oauth" | "board_key" = "session") {
   const app = express();
   app.use(express.json());
   app.use((req, _res, next) => {
-    req.actor = { type: "board", source: "session", userId: f.userId, companyIds: [f.company.id] };
+    req.actor = { type: "board", source, userId: f.userId, companyIds: [f.company.id] };
     next();
   });
   app.use("/api", issueRoutes(f.db, createStorageService(createLocalDiskStorageProvider(root))));

@@ -35,7 +35,7 @@ import { notifyStrandedAgentStatus } from "../live-run-recovery-notifications.js
 import { notifyExternalConversationSettlement } from "../external-conversation-settlement-notifications.js";
 import { notifyRoutineExecutionStatus } from "../routine-execution-status-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
-import { collectedDuetRuns, lockDuetReset, notifyExternalAgentSettlement, queuedDuetResets } from "../../modules/external-agents/index.js";
+import { collectedDuetRuns, duetResetCommandSql, lockDuetReset, notifyExternalAgentSettlement, queuedDuetResets } from "../../modules/external-agents/index.js";
 import { completeQueuedConversationReset } from "./queued-conversation-reset.js";
 import { notifyNativeStatusReassessment } from "../native-status-reassessment-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery, notifyUnsafeWorkspaceExportRunChange } from "../unsafe-workspace-export-notifications.js";
@@ -2365,6 +2365,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                       eq(heartbeatRuns.id, run.id),
                       eq(heartbeatRuns.companyId, run.companyId),
                       eq(heartbeatRuns.agentId, run.agentId),
+                      !resetOnly && requiresManualPickup(agent) ? sql`not ${duetResetCommandSql()}` : undefined,
                     ),
                   )
                   .for("update")
@@ -2433,8 +2434,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   await assertNoExternalOverlapAndRunSlotFree(tx, lockedRun);
                 });
                 const writer = tx as unknown as Db;
-                if (!await lockDuetReset(writer, lockedRun, authoritativeIds[0]!, resetOnly)) throw new StaleClaimRollback();
-                const completed = await completeQueuedConversationReset(writer, lockedRun);
+                const decision = await lockDuetReset(writer, lockedRun, authoritativeIds[0]!, resetOnly);
+                if (decision === "retry") throw new StaleClaimRollback();
+                const completed = await completeQueuedConversationReset(writer, lockedRun, decision);
                 if (!completed) throw new StaleClaimRollback();
                 confirmRunAdmissionStillOpen(completed.run);
                 return completed;
@@ -2702,8 +2704,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       await appendRunEvent(queuedCommentClaim.run, {
         eventType: "lifecycle",
         stream: "system",
-        level: queuedCommentClaim.kind === "reset" ? "info" : "warn",
-        message: queuedCommentClaim.kind === "reset" ? "New conversation session"
+        level: queuedCommentClaim.run.status === "succeeded" ? "info" : "warn",
+        message: queuedCommentClaim.run.status === "succeeded" ? "New conversation session"
           : queuedCommentClaim.run.error ?? "Queued messages were discarded before dispatch",
       });
       publishLiveEvent({
@@ -3876,7 +3878,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         const [collected, local] = await Promise.all([
           collectedDuetRuns(db, agent.companyId, agent.id, bindingId, queuedRuns.map(run => run.id)),
           queuedDuetResets(db, agent.companyId, agent.id,
-            queuedRuns.filter(run => run.contextSnapshot?.duetResetBindingId === bindingId).map(run => run.id)),
+            queuedRuns.filter(run => bindingId && run.contextSnapshot?.wakeReason === "issue_commented").map(run => run.id)),
         ]);
         for (const id of local) resetBindings.set(id, bindingId);
         queuedRuns = queuedRuns.filter(run => collected.has(run.id) || local.has(run.id));
