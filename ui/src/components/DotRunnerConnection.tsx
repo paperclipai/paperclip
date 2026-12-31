@@ -76,7 +76,7 @@ export function DotRunnerConnection({ companyId, agentId }: {
     {resourceUrl && !pending && <p className="text-sm break-all">Private plugin MCP URL: <code>{resourceUrl}</code></p>}
     {b && updatesPaused && <p role="status" className="text-sm text-muted-foreground">Connection updates paused. Refresh to check the latest status.</p>}
     {b && !updatesPaused && <p className="text-sm">Connection: {b.subscriptionExpired ? "paired" : b.status}. Event subscription: {b.subscriptionVerified ? "verified" : b.subscriptionExpired ? "expired" : "required"}.</p>}
-    {b?.subscriptionExpired && !updatesPaused && <p role="status" className="text-sm text-muted-foreground">Dot cannot start new work. Event subscriptions last up to 24 hours. {dotSubscriptionRenewal}</p>}
+    {b?.subscriptionExpired && !updatesPaused && <p role="status" className="text-sm text-muted-foreground">Dot cannot start new work because the event subscription expired. {dotSubscriptionRenewal}</p>}
     {b?.assignment && <p className="text-sm">Assignment: {b.assignment.status === "offered" ? "waiting for Dot to accept" : "accepted by Dot"}.</p>}
     {b?.assignment?.attentionRequired && <p className="text-sm text-destructive" role="alert">Dot has not reported useful activity for 15 minutes. Inspect the Dot before assigning replacement work; Paperclip cannot confirm its external stop.</p>}
     {pairing && resourceUrl && setupPrompt && <div className="space-y-2">

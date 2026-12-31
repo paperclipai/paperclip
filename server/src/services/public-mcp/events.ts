@@ -28,6 +28,7 @@ const unsubscribeSchema = z.object(common).strict();
 const canonical = (value: unknown): string => JSON.stringify(value, (_key, v) => v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).sort().map(k => [k, v[k]])) : v);
 const hour = 3600_000;
 const lifetime = 24 * hour;
+const mailboxEnd = Date.parse("9999-12-31T23:59:59.999Z");
 const rotationMs = 5 * 60_000;
 const dotPickupGraceMs = 45_000;
 const dotPickupSourcePrefix = "dot-pickup-reminder:";
@@ -202,17 +203,23 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
         // Refreshes extend the same monitor; a shorter overlapping request must
         // not revoke a lifetime already promised to another caller. Hosted
         // authority still caps the lifetime to its current proof.
-        const expiresAt = new Date(Math.min(Math.max(retainedExpiry, now() + Math.min(Math.max(input.ttlMs ?? lifetime, 30_000), lifetime)), hosted ? Math.min(now() + rotationMs, cloud!.expiresAt) : Infinity));
+        const localMailbox = !hosted && input.name === names[4];
+        const start = now();
+        const maxLifetime = localMailbox ? mailboxEnd - start : lifetime;
+        const duration = Math.min(Math.max(input.ttlMs ?? maxLifetime, 30_000), maxLifetime);
+        const authorityEnd = hosted ? Math.min(start + rotationMs, cloud!.expiresAt) : Infinity;
+        const expiresAt = new Date(Math.min(Math.max(retainedExpiry, start + duration), authorityEnd));
+        const refreshBefore = localMailbox && input.ttlMs === null ? null : expiresAt.toISOString();
         const value = { companyId: principal.grant.companyId, grantId: principal.grant.id, name: input.name, taskId: input.arguments.taskId ?? null, bindingId: input.arguments.bindingId ?? null,
           arguments: input.arguments, deliveryMaterial: material, expiresAt, stoppedAt: null,
           verifiedAt: verify ? new Date(now()) : existing!.verifiedAt, startsAt: existing?.startsAt ?? requestedAt, scannedAt: new Date(now()) };
+        const [binding] = input.arguments.bindingId ? await tx.select().from(dotAgentBindings).where(and(
+          eq(dotAgentBindings.id, input.arguments.bindingId), eq(dotAgentBindings.companyId, principal.grant.companyId),
+          eq(dotAgentBindings.grantId, principal.grant.id), isNull(dotAgentBindings.revokedAt))).for("update") : [];
+        if (input.arguments.bindingId && !binding) throw new McpEventError(-32602, "The Dot binding was revoked. Reconnect the agent.");
         await notifyDeliveryWork(tx, queue, input.arguments.bindingId ? `binding:${input.arguments.bindingId}` : id);
         await tx.insert(subscriptions).values({ id, ...value }).onConflictDoUpdate({ target: subscriptions.id, set: value });
-        if (input.arguments.bindingId && lease) {
-          const [binding] = await tx.select().from(dotAgentBindings).where(and(
-            eq(dotAgentBindings.id, input.arguments.bindingId), eq(dotAgentBindings.companyId, principal.grant.companyId),
-            eq(dotAgentBindings.grantId, principal.grant.id), isNull(dotAgentBindings.revokedAt))).for("update");
-          if (!binding) throw new McpEventError(-32602, "The Dot binding was revoked. Reconnect the agent.");
+        if (binding && lease) {
           const outstanding = await tx.select().from(dotRunnerAssignments).where(and(
             eq(dotRunnerAssignments.bindingId, binding.id), eq(dotRunnerAssignments.bindingGeneration, binding.generation),
             gt(dotRunnerAssignments.expiresAt, new Date(now())),
@@ -225,7 +232,7 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
         }
         await logActivity(tx as unknown as Db, { companyId: principal.grant.companyId, actorType: "user", actorId: principal.grant.userId,
           action: "mcp.event_subscribed", entityType: "mcp_subscription", entityId: id, details: { name: input.name, taskId: input.arguments.taskId, expiresAt: expiresAt.toISOString() } });
-        return { id, refreshBefore: expiresAt.toISOString(), cursor: null, truncated: false };
+        return { id, refreshBefore, cursor: null, truncated: false };
       });
     } finally {
       if (lease) await db.update(admissions).set({ finishedAt: new Date(now()) }).where(and(eq(admissions.id, lease.id), isNull(admissions.finishedAt)));
