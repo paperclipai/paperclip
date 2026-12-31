@@ -169,9 +169,16 @@ test("task composer keeps focus while cross-origin embedded browser tries to ste
     const viewportContainer = frame.locator("..");
     await expect(viewportContainer).toHaveAttribute("tabindex", "0");
 
+    const browserOptionsButton = page.getByRole("button", {
+      name: "Browser options",
+    });
+    await browserOptionsButton.focus();
+    await expect(browserOptionsButton).toBeFocused();
+    await expect(frame).toHaveAttribute("inert", "");
+
     let reachedFrame = false;
-    for (let step = 0; step < 40; step += 1) {
-      await page.keyboard.press("Tab");
+    for (let step = 0; step < 10; step += 1) {
+      await page.keyboard.press("Shift+Tab");
       const activeIsFrame = await frame.evaluate(
         (el) => document.activeElement === el,
       );
