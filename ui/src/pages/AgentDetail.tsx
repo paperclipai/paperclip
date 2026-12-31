@@ -354,8 +354,9 @@ export function runDetailRefetchIntervalMs(status: HeartbeatRun["status"]): 5000
 }
 
 function hasPendingRunRecovery(run: HeartbeatRun) {
+  // A failed attempt can still be shutting down or continuing automatically.
   return (run.status === "failed" || run.status === "timed_out") &&
-    (run.execution?.phase === "reconnecting" || run.execution?.phase === "retry_scheduled");
+    ["reconnecting", "retry_scheduled", "finishing", "queued"].includes(run.execution?.phase ?? "");
 }
 
 const UNTITLED_AGENT_VIEWS: ReadonlySet<AgentDetailView> = new Set(["overview", "instructions", "budgets"]);

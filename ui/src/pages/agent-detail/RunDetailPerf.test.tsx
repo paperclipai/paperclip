@@ -353,11 +353,18 @@ describe("RunDetail and LogViewer dedup & terminal run caching", () => {
 
   it.each([
     ["openai_dot_mcp", "reconnecting", "openai_dot"],
+    ["openai_dot_mcp", "finishing", "openai_dot"],
+    ["openai_dot_mcp", "queued", "openai_dot"],
     ["grok_bot_mcp", "retry_scheduled", "grok_bot"],
     ["muse_external", "retry_scheduled", "muse"],
     ["claude_duet_mcp", "reconnecting", "claude_duet"],
   ] as const)("keeps Retry out of %s run actions while %s and preserves Stop authority", async (driverKind, phase, provider) => {
     const run = failedRun(phase, driverKind);
+    if (phase === "finishing") {
+      run.errorCode = "native_governed_wait_settlement_pending";
+      run.execution = { ...run.execution!, label: "Finishing shutdown", cause: run.errorCode, canStop: true };
+    }
+    if (phase === "queued") run.execution = { ...run.execution!, label: "Continuing automatically" };
     mockHeartbeatsApi.get.mockResolvedValue(run);
     await renderTree(<RunDetail run={run} agentRouteId="run-agent" adapterType="paperclip_runner" adapterConfig={{ provider }} />);
     await flushReact();
