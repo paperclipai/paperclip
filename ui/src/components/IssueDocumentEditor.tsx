@@ -85,6 +85,7 @@ export function IssueDocumentEditor({
     agentMap,
     userProfileMap: memberProfiles,
     defaultAgentId: issue?.conversationAgentId ?? issue?.assigneeAgentId ?? null,
+    isOpenTask: !!issue && !issue.conversationAgentId && issue.status !== "done" && issue.status !== "cancelled",
     linkPathname: pathname,
     acceptSuggestions,
   });

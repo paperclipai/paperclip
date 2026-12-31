@@ -33,18 +33,21 @@ export function buildDocumentQuestion({
   quote,
   title,
   href,
+  isOpenTask,
 }: {
   agent: { id: string; name: string; icon?: string | null };
   body: string;
   quote: string | null;
   title: string;
   href: string;
+  isOpenTask: boolean;
 }): string {
   const label = title.replace(/[[\]\\]/g, "\\$&");
   return [
     `[@${agent.name}](${buildAgentMentionHref(agent.id, agent.icon ?? null)}) ${body}`,
     ...(quote ? [quoteLines(quote)] : []),
-    `Asked in a comment on [${label}](${href}). Reply in that comment.`,
+    `Asked in a comment on [${label}](${href}). Reply in that comment, and ask anything back there too. In the task chat, only say that you replied.`,
+    ...(isOpenTask ? ["Answering this does not finish the task, so do not mark the task as done."] : []),
   ].join("\n\n");
 }
 
@@ -57,6 +60,7 @@ export function useIssueDocumentReview({
   agentMap,
   userProfileMap,
   defaultAgentId,
+  isOpenTask,
   linkPathname,
   acceptSuggestions,
 }: {
@@ -68,6 +72,7 @@ export function useIssueDocumentReview({
   agentMap?: ReadonlyMap<string, ReviewAgent>;
   userProfileMap?: ReadonlyMap<string, CompanyUserProfile>;
   defaultAgentId: string | null;
+  isOpenTask: boolean;
   linkPathname?: string;
   acceptSuggestions?: (suggestions: AcceptedDocumentSuggestion[], markdown: string) => Promise<boolean>;
 }): DocumentReviewController {
@@ -178,6 +183,7 @@ export function useIssueDocumentReview({
                 quote,
                 title,
                 href: `${linkPathname ?? window.location.pathname}${hash}`,
+                isOpenTask,
               }));
               void queryClient.invalidateQueries({ queryKey: queryKeys.issues.comments(issueId) });
             },
@@ -199,6 +205,7 @@ export function useIssueDocumentReview({
     linkPathname,
     queryClient,
     target,
+    isOpenTask,
     threads,
     title,
     toggleReaction.mutate,

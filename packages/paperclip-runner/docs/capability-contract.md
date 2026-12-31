@@ -174,7 +174,7 @@ The skill/reference inventory and eval cases are the only normative behavior sou
 | skill:skills/paperclip/references/issue-documents.md:create-a-document:8 | always_agent_tool | skills/paperclip/references/issue-documents.md:8 |
 | skill:skills/paperclip/references/issue-documents.md:update-or-resolve-an-unclear-write:49 | optional_agent_tool | skills/paperclip/references/issue-documents.md:49 |
 | skill:skills/paperclip/references/issue-documents.md:comments-and-suggestions:60 | always_agent_tool | skills/paperclip/references/issue-documents.md:60 |
-| skill:skills/paperclip/references/issue-documents.md:document-formatting:89 | always_agent_tool | skills/paperclip/references/issue-documents.md:89 |
+| skill:skills/paperclip/references/issue-documents.md:document-formatting:93 | always_agent_tool | skills/paperclip/references/issue-documents.md:93 |
 | skill:skills/paperclip/references/issue-workspaces.md:issue-workspace-runtime-controls:1 | optional_agent_tool | skills/paperclip/references/issue-workspaces.md:1 |
 | skill:skills/paperclip/references/issue-workspaces.md:discover-the-workspace:5 | optional_agent_tool | skills/paperclip/references/issue-workspaces.md:5 |
 | skill:skills/paperclip/references/issue-workspaces.md:choose-files-and-repositories:23 | optional_agent_tool | skills/paperclip/references/issue-workspaces.md:23 |

@@ -2009,9 +2009,9 @@
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/issue-documents.md:document-formatting:89",
+      "id": "skill:skills/paperclip/references/issue-documents.md:document-formatting:93",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/issue-documents.md:89",
+      "sourceAnchor": "skills/paperclip/references/issue-documents.md:93",
       "title": "Document formatting",
       "expectedSemantics": "Skill guidance headed “Document formatting”.",
       "primaryDisposition": "always_agent_tool",
@@ -2020,7 +2020,7 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/references/issue-documents.md:89"
+        "skill:skills/paperclip/references/issue-documents.md:93"
       ]
     },
     {
