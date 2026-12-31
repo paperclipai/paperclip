@@ -38,6 +38,7 @@ import { restoreSubmittedCommentDraft } from "../lib/comment-submit-draft";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { PluginSlotOutlet } from "@/plugins/slots";
 import { useComposerSubmitKey } from "@/hooks/useComposerSubmitKey";
+import { isImageAttachment } from "./task-chat/task-chat-attachments";
 
 interface CommentWithRunMeta extends IssueComment {
   runId?: string | null;
@@ -985,7 +986,12 @@ export function CommentThread({
       if (imageUploadHandler) {
         const url = await imageUploadHandler(file);
         const safeName = file.name.replace(/[[\]]/g, "\\$&");
-        const markdown = `![${safeName}](${url})`;
+        const isImage = isImageAttachment({
+          name: file.name,
+          url,
+          contentType: file.type,
+        });
+        const markdown = `${isImage ? "!" : ""}[${safeName}](${url})`;
         setBody((prev) => prev ? `${prev}\n\n${markdown}` : markdown);
       } else if (onAttachImage) {
         await onAttachImage(file);
@@ -1097,7 +1103,6 @@ export function CommentThread({
                 <input
                   ref={attachInputRef}
                   type="file"
-                  accept="image/png,image/jpeg,image/webp,image/gif"
                   className="hidden"
                   onChange={handleAttachFile}
                 />
@@ -1106,7 +1111,7 @@ export function CommentThread({
                   size="icon-sm"
                   onClick={() => attachInputRef.current?.click()}
                   disabled={attaching}
-                  title="Attach image"
+                  title="Attach file"
                 >
                   <Paperclip className="h-4 w-4" />
                 </Button>
