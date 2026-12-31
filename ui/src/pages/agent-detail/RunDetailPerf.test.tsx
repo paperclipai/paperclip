@@ -12,6 +12,7 @@ import { ToastProvider } from "@/context/ToastContext";
 import { PanelProvider } from "@/context/PanelContext";
 import { agentDetailQueryKey, fetchAgentDetailWithAliases } from "@/lib/agent-detail-query";
 import { isTerminalRunStatus } from "@/lib/heartbeat-run-cache";
+import { queryKeys } from "@/lib/queryKeys";
 import { useAgentLifecycleStatus } from "@/components/AgentLifecycleStatus";
 import { LogViewer } from "@/components/run-log/LogViewer";
 import { RunDetail } from "@/pages/AgentDetail";
@@ -352,7 +353,7 @@ describe("RunDetail and LogViewer dedup & terminal run caching", () => {
 
   const action = (label: string) => [...container.querySelectorAll("button")].find(button => button.textContent === label);
 
-  it("hides the Duet pickup through cancellation and restores it after a failed stop and fresh live read", async () => {
+  it.each(["success", "error"])("requires fresh Duet pickup after a failed stop and a refresh with %s", async outcome => {
     const run = makeRun({
       driverKind: "claude_duet_mcp", status: "queued", startedAt: null, finishedAt: null,
       execution: {
@@ -372,14 +373,21 @@ describe("RunDetail and LogViewer dedup & terminal run caching", () => {
     await flushReact();
     expect(mockHeartbeatsApi.cancel).toHaveBeenCalledWith(run.id);
     expect(pickup()).toBeNull();
-    let refresh!: (value: HeartbeatRun) => void;
-    mockHeartbeatsApi.get.mockImplementationOnce(() => new Promise<HeartbeatRun>(resolve => { refresh = resolve; }));
+    let refresh!: () => void;
+    mockHeartbeatsApi.get.mockImplementationOnce(() => new Promise<HeartbeatRun>((resolve, reject) => {
+      refresh = () => outcome === "success" ? resolve(run) : reject(new Error("Offline"));
+    }));
     await act(async () => rejectCancel(new Error("Stop declined")));
     await flushReact();
     expect(pickup()).toBeNull();
-    await act(async () => refresh(run));
+    await act(async () => refresh());
     await flushReact();
     expect(container.textContent).toContain("Stop declined");
+    if (outcome === "error") {
+      expect(pickup()).toBeNull();
+      await act(async () => queryClient.refetchQueries({ queryKey: queryKeys.runDetail(run.id) }));
+      await flushReact();
+    }
     expect(pickup()).not.toBeNull();
   });
 
