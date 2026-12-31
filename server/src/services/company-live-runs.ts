@@ -22,6 +22,7 @@ import type { heartbeatService } from "./heartbeat.js";
 import {
   buildPreloadedExecutionProjectionRun,
   executionProjectionExtraScalarColumns,
+  liveRunInputContext,
   singlePassLiveRunContextSnapshotSql,
   singlePassLiveRunResultJsonSql,
   singlePassLiveRunUsageJsonSql,
@@ -304,8 +305,7 @@ async function executeCompanyLiveRuns(
     const result = row._result ?? {};
     return {
       ...publicFields,
-      contextCommentId: typeof ctx.commentId === "string" ? ctx.commentId : null,
-      contextWakeCommentId: typeof ctx.wakeCommentId === "string" ? ctx.wakeCommentId : null,
+      ...liveRunInputContext(ctx),
       inputTokens: (usage.inputTokens ?? null) as string | number | null,
       cachedInputTokens: (usage.cachedInputTokens ?? null) as string | number | null,
       outputTokens: (usage.outputTokens ?? null) as string | number | null,

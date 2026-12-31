@@ -684,6 +684,28 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
     expect(bootstrapB.body.activeRun).toEqual(activeB.body);
   });
 
+  it("names the answered question as the input of a live answer run on every live-run read", async () => {
+    const f = await seedCompanyWithBoardAccess(ctx.db, "AnswerRun");
+    const task = await seedTask(f.companyId, { userId: f.userId });
+    const interactionId = randomUUID();
+    const wakeCommentId = task.commentIds[0]!;
+    await ctx.db.update(heartbeatRuns).set({
+      contextSnapshot: { issueId: task.issueId, wakeReason: "issue_commented", interactionId, commentId: wakeCommentId, wakeCommentId },
+    }).where(eq(heartbeatRuns.id, task.runId));
+    const server = app(f.actor);
+    const read = async (path: string) => (await request(server).get(path).expect(200)).body;
+    const single = await read(`/api/issues/${task.issueId}/chat-bootstrap`);
+    const batch = await read(`/api/companies/${f.companyId}/issues/chat-bootstrap?ids=${task.identifier}`);
+    const runs = [
+      single.activeRun, single.liveRuns[0], batch.items[0].activeRun, batch.items[0].liveRuns[0],
+      await read(`/api/issues/${task.issueId}/active-run`),
+      (await read(`/api/issues/${task.issueId}/live-runs`))[0],
+    ];
+    for (const run of runs) {
+      expect(run).toMatchObject({ id: task.runId, contextWakeCommentId: wakeCommentId, triggeringChatInputId: interactionId });
+    }
+  });
+
   it("scopes work-product, document, attachment, and run exhaustion queries by company_id and batches shared chat-bootstrap tables", async () => {
     const f = await seedCompanyWithBoardAccess(ctx.db, "ScopedReads");
     const foreign = await seedCompanyWithBoardAccess(ctx.db, "ForeignScoped");

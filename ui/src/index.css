@@ -499,6 +499,7 @@
   --motion-interaction-celebrate-check: 420ms;
   --motion-interaction-celebrate-burst: 580ms;
   --motion-interaction-celebrate-pulse: 540ms;
+  --motion-interaction-celebrate-settle: 320ms;
   --motion-interaction-celebrate-spark-distance-near: 0.875rem;
   --motion-interaction-celebrate-spark-distance-mid: 1.0625rem;
   --motion-interaction-celebrate-spark-distance-far: 1.125rem;
@@ -2164,6 +2165,19 @@ html[data-fixed-task-viewport] #root {
 }
 .interaction-celebrate-icon-slot {
   isolation: isolate;
+}
+/* The green badge fades to the quiet receipt check; the check itself stays. */
+.interaction-success-badge {
+  transition: background-color var(--motion-interaction-celebrate-settle) var(--motion-ease-standard);
+}
+.interaction-success-check {
+  transition-property: color, width, height, stroke-width;
+  transition-duration: var(--motion-interaction-celebrate-settle);
+  transition-timing-function: var(--motion-ease-standard);
+}
+@media (prefers-reduced-motion: reduce) {
+  .interaction-success-badge,
+  .interaction-success-check { transition: none; }
 }
 .interaction-celebrate-badge {
   animation: interaction-celebrate-badge-pop var(--motion-interaction-celebrate-check) var(--motion-ease-spring-pop) both;

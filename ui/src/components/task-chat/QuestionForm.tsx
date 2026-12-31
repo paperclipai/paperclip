@@ -20,7 +20,7 @@ import { IssueGalleryContext } from "@/context/IssueGalleryContext";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { InteractionSuccessIcon } from "@/components/InteractionSuccessBurst";
-import { useCelebrationTrigger } from "@/lib/interaction-celebration";
+import { armInteractionCelebration, clearInteractionCelebration, useCelebrationTrigger } from "@/lib/interaction-celebration";
 import { retireQuestionDraft, useQuestionDraft, type QuestionDraft, type QuestionView } from "@/lib/question-draft";
 import { cn } from "@/lib/utils";
 import {
@@ -476,6 +476,7 @@ function QuestionFormForRequest({
     }
     setWorking("submit");
     setError(null);
+    armInteractionCelebration(id);
     try {
       await images.send(async () => {
         const prepared = structuredClone(responseAnswers);
@@ -489,6 +490,7 @@ function QuestionFormForRequest({
       triggerCelebration(id);
       await images.clear();
     } catch (cause) {
+      clearInteractionCelebration(id);
       if (cause instanceof DOMException && cause.name === "AbortError") return;
       const rejectedIndex = questionSet.questions.findIndex((candidate) =>
         cause instanceof Error && cause.message.startsWith(`Question ${candidate.id} does not match the required format`));

@@ -178,6 +178,10 @@ vi.mock("../context/DesignSandboxContext", () => ({
 const uiMode = vi.hoisted(() => ({
   streamlined: true,
 }));
+const chat = vi.hoisted(() => ({
+  comments: [] as Array<Record<string, unknown>>,
+  liveRuns: [] as Array<Record<string, unknown>>,
+}));
 
 vi.mock("../hooks/useStreamlinedUiEnabled", () => ({
   useStreamlinedUiEnabled: () => ({ enabled: uiMode.streamlined, loaded: true }),
@@ -249,6 +253,8 @@ describe("IssueDetail activity deduplication and sub-issue caching", () => {
 
   beforeEach(() => {
     uiMode.streamlined = true;
+    chat.comments = [];
+    chat.liveRuns = [];
     resetIssueChatBootstrapsForTest();
     window.localStorage.clear();
     window.sessionStorage.clear();
@@ -300,13 +306,13 @@ describe("IssueDetail activity deduplication and sub-issue caching", () => {
             {
               ref: url.searchParams.get("ids") ?? ISSUE_KEY,
               issue: BASE_ISSUE,
-              recentComments: { comments: [], totalCount: 0, hasEarlier: false, nextCursor: null },
+              recentComments: { comments: chat.comments, totalCount: chat.comments.length, hasEarlier: false, nextCursor: null },
               recentActivity: ACTIVITY_EVENTS,
               recentRuns: [],
               interactions: [],
               attachments: [],
-              liveRuns: [],
-              activeRun: null,
+              liveRuns: chat.liveRuns,
+              activeRun: chat.liveRuns[0] ?? null,
               commentInputFacts: [],
             },
           ],
@@ -335,8 +341,11 @@ describe("IssueDetail activity deduplication and sub-issue caching", () => {
         return json([]);
       }
       if (pathname.endsWith("/comments")) {
-        return json([]);
+        return json(chat.comments);
       }
+      if (pathname.endsWith("/log")) return json({ runId: "run-2", store: "local_file", logRef: "log", content: "" });
+      if (pathname.endsWith("/live-runs")) return json(chat.liveRuns);
+      if (pathname.endsWith("/active-run")) return json(chat.liveRuns[0] ?? null);
       if (pathname.includes("/email")) {
         return json({ messages: [], publications: [] });
       }
@@ -527,5 +536,40 @@ describe("IssueDetail activity deduplication and sub-issue caching", () => {
     await flushUi(8);
 
     expect(createdFromRequests()).toHaveLength(2);
+  });
+
+  it.each([
+    { startedBy: "an answer", triggeringChatInputId: "question-1", order: ["Original request", "Agent reply"] },
+    { startedBy: "the message", triggeringChatInputId: "request-1", order: ["Agent reply", "Original request"] },
+  ])("places the wake message of a live run that $startedBy started before its activity record loads", async ({ triggeringChatInputId, order }) => {
+    const comment = (id: string, body: string, createdAt: string, agent = false) => ({
+      id, companyId: COMPANY_ID, issueId: ISSUE_UUID, body, presentation: null, metadata: null,
+      authorType: agent ? "agent" : "user", authorAgentId: agent ? AGENT.id : null, authorUserId: agent ? null : "user-1",
+      createdAt, updatedAt: createdAt,
+    });
+    chat.comments = [
+      comment("request-1", "Original request", "2026-08-01T10:02:00.000Z"),
+      comment("reply-1", "Agent reply", "2026-08-01T10:03:00.000Z", true),
+    ];
+    chat.liveRuns = [{
+      id: "run-2", status: "running", invocationSource: "automation", triggerDetail: "system",
+      contextCommentId: "request-1", contextWakeCommentId: "request-1", triggeringChatInputId,
+      createdAt: "2026-08-01T10:09:59.000Z", startedAt: "2026-08-01T10:10:00.000Z", finishedAt: null,
+      agentId: AGENT.id, agentName: AGENT.name, adapterType: AGENT.adapterType,
+    }];
+    await act(async () => {
+      root.render(
+        <Providers client={client} initialEntry={`/ACME/issues/${ISSUE_KEY}`}>
+          <Routes><Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} /></Routes>
+        </Providers>,
+      );
+    });
+    await vi.waitFor(async () => {
+      await flushUi(1);
+      expect(container.textContent).toContain("Agent reply");
+    });
+    const text = container.textContent ?? "";
+    expect(text).toContain("Original request");
+    expect(["Original request", "Agent reply"].sort((a, b) => text.indexOf(a) - text.indexOf(b))).toEqual(order);
   });
 });

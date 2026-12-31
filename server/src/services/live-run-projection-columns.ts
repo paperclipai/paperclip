@@ -168,6 +168,7 @@ export function singlePassLiveRunContextSnapshotSql(options: {
     select jsonb_build_object(
       'commentId', c."commentId",
       'wakeCommentId', c."wakeCommentId",
+      'interactionId', c."interactionId",
       'issueId', c."issueId",
       'wakeReason', c."wakeReason",
       'failureRetriesBeforeAiConnectionWait', c."failureRetriesBeforeAiConnectionWait",
@@ -181,6 +182,7 @@ export function singlePassLiveRunContextSnapshotSql(options: {
     ) as c(
       "commentId" text,
       "wakeCommentId" text,
+      "interactionId" text,
       "issueId" jsonb,
       "wakeReason" jsonb,
       "failureRetriesBeforeAiConnectionWait" jsonb,
@@ -189,6 +191,25 @@ export function singlePassLiveRunContextSnapshotSql(options: {
       ${extraCols.length ? sql`, ${sql.join(extraCols, sql`, `)}` : sql``}
     )
   ) end`;
+}
+
+/**
+ * The input a live run started from. An answered question also carries the
+ * original request's comment id, so `triggeringChatInputId` names the actual
+ * trigger, by the same rule as the finished-run projection in
+ * `activity-run-projection.ts`.
+ */
+export function liveRunInputContext(ctx: Record<string, unknown>) {
+  const text = (key: string) => typeof ctx[key] === "string" ? ctx[key] as string : null;
+  const contextCommentId = text("commentId");
+  const contextWakeCommentId = text("wakeCommentId");
+  return {
+    contextCommentId,
+    contextWakeCommentId,
+    triggeringChatInputId: ctx.wakeReason === "issue_commented"
+      ? text("interactionId") ?? contextWakeCommentId ?? contextCommentId
+      : null,
+  };
 }
 
 /**

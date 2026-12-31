@@ -1,6 +1,6 @@
 import { UndoMessageProvider } from "@/components/task-chat/UndoMessage";
 import { MessageThreadProvider, useMessageThreadControl } from "@/components/task-chat/MessageThreadControls";
-import { questionAnswerRunIds, runInputCommentIds } from "@/lib/run-input-comments";
+import { liveRunInputCommentIds, questionAnswerRunIds, runInputCommentIds } from "@/lib/run-input-comments";
 import { isRunUndone, undoableMessageId } from "@/lib/undo-message";
 import { bindTaskViewport } from "@/hooks/task-viewport";
 import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
@@ -1900,10 +1900,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       });
     }
     for (const run of startedRuns) {
-      if (!run.startedAt || answerRunIds.has(run.id)) continue;
+      if (!run.startedAt) continue;
       const anchorAt = new Date(run.startedAt).toISOString();
-      for (const commentId of [run.contextCommentId, run.contextWakeCommentId]) {
-        if (!commentId) continue;
+      for (const commentId of liveRunInputCommentIds(run, answerRunIds)) {
         const existing = inputPlacementByCommentId.get(commentId);
         const queueIds = existing?.queueIds ?? new Set<string>();
         if (run.wakeupRequestId) queueIds.add(run.wakeupRequestId);

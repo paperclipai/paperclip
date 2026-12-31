@@ -5789,6 +5789,52 @@ describe.each([true, false])("Unanswered question history (conversationMode=%s)"
     expect(props.onSubmitInteractionAnswers).toHaveBeenCalledWith(old, [{ questionId: "old-question", optionIds: ["yes"] }]);
   });
 
+  it.each([
+    { name: "that wakes the agent", policy: "wake_assignee", issueId: "issue-1", shows: true },
+    { name: "that wakes nobody", policy: "none", issueId: "issue-1", shows: false },
+    { name: "for another task", policy: "wake_assignee", issueId: "issue-2", shows: false },
+  ] as const)("shows the agent's row together with the receipt of an answer $name", async ({ policy, issueId, shows }) => {
+    const question = { ...newer, issueId, continuationPolicy: policy } as IssueThreadInteraction;
+    let respond!: () => void;
+    const onSubmit = vi.fn(() => new Promise<void>(resolve => { respond = resolve; }));
+    const agent = { id: "agent-1", name: "Assistant", status: "idle" } as Agent;
+    const show = (interaction: IssueThreadInteraction, extra = {}) => render(<TaskChatThread {...props} comments={[]}
+      interactions={[interaction]} onSubmitInteractionAnswers={onSubmit} agentMap={new Map([[agent.id, agent]])}
+      issueAssigneeAgentId={agent.id} currentAssigneeValue={`agent:${agent.id}`} issueStatus="in_progress" {...extra} />);
+    const row = () => container.querySelector('[data-testid="task-chat-live-transcript"]') !== null;
+    show(question);
+    await click("Yes");
+    await click("Submit answers");
+    // Not saved yet: nothing in the thread moves.
+    expect(onSubmit).toHaveBeenCalledOnce();
+    expect(row()).toBe(false);
+    // The live update arrives before the response.
+    const answered = { ...question, status: "answered", resolvedAt: new Date("2026-08-15T12:06:00Z"),
+      result: { version: 1, answers: [{ questionId: "new-question", optionIds: ["yes"] }], summaryMarkdown: null } } as IssueThreadInteraction;
+    show(answered);
+    expect(row()).toBe(shows);
+    await act(async () => { respond(); });
+    expect(row()).toBe(shows);
+    // A run that finished before the page saw it live ends the row.
+    show(answered, {
+      comments: [{ id: "interaction-response:new", companyId: "company-1", issueId, authorType: "user", authorAgentId: null,
+        authorUserId: "user-board", body: "Yes", presentation: null, metadata: null, consumedByRunId: "answer-run",
+        createdAt: answered.resolvedAt, updatedAt: answered.resolvedAt }],
+      linkedRuns: [{ runId: "answer-run", status: "succeeded", agentId: agent.id, agentName: agent.name, adapterType: "process",
+        createdAt: "2026-08-15T12:06:01Z", startedAt: "2026-08-15T12:06:01Z", finishedAt: "2026-08-15T12:06:02Z" }],
+    });
+    expect(container.textContent).not.toContain("Getting ready");
+  });
+
+  it("does not show the agent's row when the answer could not be saved", async () => {
+    render(<TaskChatThread {...props} comments={[]} interactions={[newer]} issueAssigneeAgentId="agent-1" issueStatus="in_progress"
+      onSubmitInteractionAnswers={async () => { throw new Error("offline"); }} />);
+    await click("Yes");
+    await click("Submit answers");
+    expect(container.querySelector('[data-testid="task-chat-live-transcript"]')).toBeNull();
+    expect(takeover()?.textContent).toContain("offline");
+  });
+
   it("unfolds the docked question when its row is clicked again, and keeps the chosen answer", async () => {
     render(<TaskChatThread {...props} comments={movedOn} interactions={[old]} />);
     const row = () => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-unanswered-question"]')!;

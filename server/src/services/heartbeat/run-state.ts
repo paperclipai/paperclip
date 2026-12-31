@@ -622,6 +622,10 @@ const heartbeatRunIssueSummaryColumns = {
   >`${heartbeatRuns.contextSnapshot} ->> 'wakeCommentId'`.as(
     "contextWakeCommentId",
   ),
+  // Same rule as `liveRunInputContext`: the answered question, not the original request it carries along.
+  triggeringChatInputId: sql<string | null>`case when ${heartbeatRuns.contextSnapshot} ->> 'wakeReason' = 'issue_commented'
+    then coalesce(${heartbeatRuns.contextSnapshot} ->> 'interactionId', ${heartbeatRuns.contextSnapshot} ->> 'wakeCommentId',
+      ${heartbeatRuns.contextSnapshot} ->> 'commentId') end`.as("triggeringChatInputId"),
   startedAt: heartbeatRuns.startedAt,
   finishedAt: heartbeatRuns.finishedAt,
   createdAt: heartbeatRuns.createdAt,
