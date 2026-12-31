@@ -81,10 +81,11 @@ describe("Duet pickup", () => {
       await act(async () => { await vi.advanceTimersByTimeAsync(999); });
       await act(async () => button("Copy pickup prompt").click());
       expect(writeText).toHaveBeenCalledTimes(1);
-      expect(document.body.textContent).toContain("Only work on run queued-one");
+      const preview = () => document.querySelector('[aria-label="Setup prompt"]');
+      expect(preview()?.textContent).toBe(duetPickupPrompt(run.agentId, run.id));
       await act(async () => { await vi.advanceTimersByTimeAsync(1); });
       expect(button("Copy pickup prompt")).toBeUndefined();
-      expect(document.querySelector("textarea[readonly]")).toBeNull();
+      expect(preview()).toBeNull();
       expect(container.textContent).not.toContain(offer.execution.nextAction);
       expect(container.textContent).toContain("Refresh Paperclip");
       act(() => root.render(<DuetRunPickup activeRun={run} />));
