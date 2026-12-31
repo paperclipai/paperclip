@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import { DOCUMENT_LIVE_MAX_LINEAGE } from "@paperclipai/shared/document-live";
 import type {
   DocumentLiveClientMessage,
@@ -10,6 +9,7 @@ import type {
   DocumentLiveStamp,
   DocumentLiveStep,
 } from "@paperclipai/shared/document-live";
+import { DocumentLiveTurns } from "./document-live-turns.js";
 
 const SAVER_IDLE_MS = 3_000;
 const MERGE_TIMEOUT_MS = 10_000;
@@ -39,6 +39,7 @@ interface LoggedStep {
   bytes: number;
 }
 
+type SeedMessage = Extract<DocumentLiveClientMessage, { type: "seed" }>;
 type StepsMessage = Extract<DocumentLiveClientMessage, { type: "steps" }>;
 
 const isBound = (mode: DocumentLiveMode) => mode !== "suggesting";
@@ -65,6 +66,7 @@ export class DocumentLiveRoom {
   private saverId: string | null = null;
   private snapshotAskedAt: number | null = null;
   private isLocked = false;
+  private readonly turns = new DocumentLiveTurns();
 
   constructor(
     private readonly now: () => number = Date.now,
@@ -107,6 +109,7 @@ export class DocumentLiveRoom {
     const { id } = member.peer;
     if (this.members.get(id) !== member) return;
     this.members.delete(id);
+    this.turns.leave(id);
     this.broadcast({ type: "left", id });
     if (this.seederId === id) this.stopSeeding();
     if (this.members.size === 0) {
@@ -123,18 +126,20 @@ export class DocumentLiveRoom {
 
   seed(
     member: DocumentLiveMember,
-    { at, lineage, doc }: Pick<Extract<DocumentLiveClientMessage, { type: "seed" }>, "at" | "lineage" | "doc">,
+    { at, lineage, doc, steps, clientIds }: Omit<SeedMessage, "type" | "revisionId">,
     revision: DocumentLiveRevision,
   ): void {
     if (this.seederId !== member.peer.id || this.isSeeded) return;
+    if (steps.length !== clientIds.length || steps.length > (at?.version ?? 0)) return;
     this.stopSeeding();
     const saved = at ? null : this.findSavedStamp(revision.id);
-    this.epoch = randomUUID();
+    this.epoch = crypto.randomUUID();
     this.lineage = (at ? [at, ...lineage] : saved ? [saved] : []).slice(0, DOCUMENT_LIVE_MAX_LINEAGE);
     this.version = at?.version ?? 0;
     this.doc = doc;
-    this.docVersion = this.version;
-    this.logStart = this.version;
+    this.docVersion = this.version - steps.length;
+    this.logStart = this.docVersion;
+    steps.forEach((step, index) => this.addToLog(step, clientIds[index]!));
     this.schema = member.schema;
     this.included = revision;
     this.includedVersion = this.version;
@@ -151,15 +156,15 @@ export class DocumentLiveRoom {
       this.send(member, { type: "rejected", version: this.version, reason: "read_only" });
       return;
     }
+    const { id, userId } = member.peer;
+    if (!this.turns.enter(id, () => this.receiveSteps(member, message))) return;
     if (message.version !== this.version) {
+      this.turns.giveNext(id);
       this.send(member, { type: "rejected", version: this.version, reason: "behind" });
       return;
     }
-    const { id, userId } = member.peer;
     for (const step of message.steps) {
-      const bytes = JSON.stringify(step).length;
-      this.log.push({ step, clientId: id, bytes });
-      this.logBytes += bytes;
+      this.addToLog(step, id);
     }
     const first = this.version + 1;
     this.version += message.steps.length;
@@ -180,6 +185,13 @@ export class DocumentLiveRoom {
     if (!message.isMerge) member.lastStepAt = this.now();
     if (this.saverId !== id && isSaverIdle && !isMerging) this.assignSaver(id);
     this.limitLog();
+    this.turns.finish(id);
+  }
+
+  private addToLog(step: DocumentLiveStep, clientId: string): void {
+    const bytes = JSON.stringify(step).length;
+    this.log.push({ step, clientId, bytes });
+    this.logBytes += bytes;
   }
 
   updatePresence(
@@ -260,9 +272,9 @@ export class DocumentLiveRoom {
   private admit(member: DocumentLiveMember): void {
     if (member.schema !== this.schema) return;
     const { at } = member;
-    const [origin] = this.lineage;
-    const isKnown = at?.epoch === this.epoch || (at !== null && at.epoch === origin?.epoch && at.version === origin.version);
-    const canResume = isKnown && at!.version >= this.logStart && at!.version <= this.version;
+    const isKnown = at !== null
+      && [{ epoch: this.epoch, version: this.version }, ...this.lineage].some(({ epoch, version }) => at.epoch === epoch && at.version <= version);
+    const canResume = isKnown && at.version >= this.logStart;
     const from = canResume ? at!.version : this.docVersion;
     const missed = this.log.slice(from - this.logStart);
     member.at = null;
@@ -355,6 +367,7 @@ export class DocumentLiveRoom {
   }
 
   private clear(): void {
+    this.turns.clear();
     this.stopSeeding();
     this.epoch = null;
     this.lineage = [];

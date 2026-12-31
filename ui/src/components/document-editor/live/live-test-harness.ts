@@ -202,6 +202,10 @@ export class TestClient {
     }, options.mode ?? "editing");
   }
 
+  focus() {
+    this.editor.emit("focus", { editor: this.editor, event: new FocusEvent("focus"), transaction: this.editor.state.tr });
+  }
+
   typeAt(text: string, needle: string) {
     let position = -1;
     this.editor.state.doc.descendants((node, offset) => {

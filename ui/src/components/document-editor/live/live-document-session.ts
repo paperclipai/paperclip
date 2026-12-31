@@ -10,7 +10,7 @@ import type {
   DocumentLiveStamp,
   DocumentLiveStep,
 } from "@paperclipai/shared/document-live";
-import { DOCUMENT_LIVE_MAX_LINEAGE, DOCUMENT_LIVE_MAX_STEPS } from "@paperclipai/shared/document-live";
+import { DOCUMENT_LIVE_MAX_LINEAGE, DOCUMENT_LIVE_MAX_SEED_STEPS, DOCUMENT_LIVE_MAX_STEPS } from "@paperclipai/shared/document-live";
 import { withLocalOperatorSocketToken } from "@/lib/local-operator";
 import { tryCreateWebSocket } from "@/lib/websocket";
 import { buildSameOriginWebSocketUrl } from "@/lib/websocket-url";
@@ -63,10 +63,11 @@ export interface LiveDocumentBinding {
   companyId: string;
   documentId: string;
   attach: (session: LiveDocumentSession | null) => LiveDocumentOwner | null;
+  openSocket?: LiveSocketFactory;
 }
 
 interface PendingInclude {
-  revisionId: string;
+  revision: DocumentLiveRevision;
   isSent: boolean;
 }
 
@@ -103,7 +104,7 @@ export class LiveDocumentSession {
   private changedRevisionNumber = 0;
   private pendingInclude: PendingInclude | null = null;
   private isJoinMerge = false;
-  private confirmedSteps: (PendingStep & { version: number })[] = [];
+  private confirmedSteps: (PendingStep & { version: number; clientId: string })[] = [];
   private lineage: DocumentLiveStamp[] = [];
   private queue: DocumentLiveServerMessage[] = [];
   private queueTimer: ReturnType<typeof setTimeout> | null = null;
@@ -254,7 +255,7 @@ export class LiveDocumentSession {
     const { host } = this;
     if (!host) return;
     if (text !== host.getText()) host.replaceText(text);
-    this.pendingInclude = { revisionId: revision.id, isSent: false };
+    this.pendingInclude = { revision, isSent: false };
     if (this.hasPendingSteps) this.scheduleSend();
     else this.sendInclude();
   }
@@ -262,7 +263,7 @@ export class LiveDocumentSession {
   private sendInclude() {
     const { stamp } = collabState(this.host!.editor.state);
     if (!this.pendingInclude || !stamp || !this.isLive) return;
-    this.send({ type: "include", version: stamp.version, revisionId: this.pendingInclude.revisionId });
+    this.send({ type: "include", version: stamp.version, revisionId: this.pendingInclude.revision.id });
   }
 
   private update(change: Partial<DocumentLiveSnapshot>) {
@@ -455,7 +456,7 @@ export class LiveDocumentSession {
         this.inFlight = 0;
         if (this.pendingInclude) this.pendingInclude.isSent = false;
         if (message.reason === "read_only") this.scheduleSend(READ_ONLY_RETRY_MS);
-        else this.scheduleSend();
+        else this.sendSteps();
         return;
       case "steps":
         this.receiveRemoteSteps(message);
@@ -508,9 +509,10 @@ export class LiveDocumentSession {
     const { state } = host.editor;
     const { stamp } = collabState(state);
     const isResumed = stamp !== null && stamp.epoch !== PROVISIONAL_EPOCH;
-    const doc = isResumed ? confirmedTransform(state).doc : state.doc;
+    const recent = isResumed ? this.confirmedSteps.slice(-DOCUMENT_LIVE_MAX_SEED_STEPS) : [];
+    const doc = isResumed ? this.undoSteps(recent) : state.doc;
     if (!isResumed) setCollab(host.editor, { stamp: { epoch: PROVISIONAL_EPOCH, version: 0 }, pending: [] });
-    this.send({ type: "seed", at: isResumed ? stamp : null, lineage: isResumed ? this.lineage : [], doc: doc.toJSON(), revisionId: this.included?.id ?? base.revisionId });
+    this.send({ type: "seed", at: isResumed ? stamp : null, lineage: isResumed ? this.lineage : [], doc: doc.toJSON(), steps: recent.map(({ step }) => step.toJSON() as DocumentLiveStep), clientIds: recent.map(({ clientId }) => clientId), revisionId: this.included?.id ?? base.revisionId });
   }
 
   private receiveState(message: Extract<DocumentLiveServerMessage, { type: "state" }>) {
@@ -538,7 +540,7 @@ export class LiveDocumentSession {
       }
       host.adopt(doc, { epoch: message.epoch, version: message.version });
       this.confirmedSteps = [];
-      this.remember(withInverses(editor.schema.nodeFromJSON(message.doc), steps), message.version);
+      this.remember(withInverses(editor.schema.nodeFromJSON(message.doc), steps), message.version, message.clientIds);
       this.isJoinMerge = merged !== theirs;
       if (merged !== theirs) host.replaceText(merged);
     } else if (stamp?.epoch === PROVISIONAL_EPOCH) {
@@ -556,13 +558,15 @@ export class LiveDocumentSession {
     this.receiveIncluded(message.included);
     this.lastSelection = "";
     this.schedulePresence();
-    this.scheduleSend();
+    if (this.pendingInclude) this.pendingInclude.isSent = false;
+    if (this.hasPendingSteps) this.scheduleSend();
+    else this.sendInclude();
   }
 
   private receiveIncluded(revision: DocumentLiveRevision) {
     if (this.included && revision.number <= this.included.number) return;
     this.included = revision;
-    if (this.pendingInclude?.revisionId === revision.id) this.pendingInclude = null;
+    if (this.pendingInclude && this.pendingInclude.revision.number <= revision.number) this.pendingInclude = null;
     this.host?.useSource(revision.body);
     this.owner?.onIncluded(revision);
     if (this.changedRevisionNumber > revision.number) this.owner?.onChanged(this.changedRevisionNumber);
@@ -573,13 +577,16 @@ export class LiveDocumentSession {
     const { editor } = this.host!;
     const { stamp, pending } = collabState(editor.state);
     const count = version - stamp!.version;
-    this.remember(pending.slice(0, count), version);
+    this.remember(pending.slice(0, count), version, Array<string>(count).fill(this.clientId));
     setCollab(editor, { stamp: { epoch: stamp!.epoch, version }, pending: pending.slice(count) });
     this.inFlight = 0;
     this.isJoinMerge = false;
-    if (this.pendingInclude?.isSent) this.sendInclude();
-    if (this.hasPendingSteps) this.scheduleSend();
-    else this.finishSettling();
+    if (this.hasPendingSteps) {
+      if (this.pendingInclude?.isSent) this.sendInclude();
+      this.scheduleSend();
+    } else {
+      this.settled();
+    }
   }
 
   private receiveRemoteSteps(message: Extract<DocumentLiveServerMessage, { type: "steps" }>) {
@@ -594,10 +601,11 @@ export class LiveDocumentSession {
       const merged = mergeRemoteMarkdown(host.textOf(before), host.getText(), host.textOf(after));
       if (merged !== null) {
         host.adopt(after, { epoch: collabState(editor.state).stamp!.epoch, version: message.version });
-        this.remember(withInverses(before, steps), message.version);
+        this.remember(withInverses(before, steps), message.version, steps.map(() => message.from));
         if (merged !== host.getText()) host.replaceText(merged);
         this.placeCursor(message.from, message.selection, message.version);
-        this.scheduleSend();
+        if (this.hasPendingSteps) this.scheduleSend();
+        else this.settled();
         return;
       }
     }
@@ -612,13 +620,18 @@ export class LiveDocumentSession {
     let own = 0;
     while (own < steps.length && own < pending.length && clientIds[own] === this.clientId) own += 1;
     const { transaction, confirmed } = receiveSteps(editor.state, steps, own, next);
-    this.remember(confirmed, next.version);
+    this.remember(confirmed, next.version, clientIds);
     editor.view.dispatch(transaction);
-    if (!this.hasPendingSteps) this.finishSettling();
+    if (!this.hasPendingSteps) this.settled();
   }
 
-  private remember(steps: readonly PendingStep[], version: number) {
-    steps.forEach((step, index) => this.confirmedSteps.push({ ...step, version: version - steps.length + index + 1 }));
+  private settled() {
+    this.sendInclude();
+    this.finishSettling();
+  }
+
+  private remember(steps: readonly PendingStep[], version: number, clientIds: readonly string[]) {
+    steps.forEach((step, index) => this.confirmedSteps.push({ ...step, version: version - steps.length + index + 1, clientId: clientIds[index]! }));
     if (this.confirmedSteps.length > KEPT_STEPS * 2) this.confirmedSteps = this.confirmedSteps.slice(-KEPT_STEPS);
   }
 
@@ -632,11 +645,15 @@ export class LiveDocumentSession {
       const version = Math.min(mine.version, match.version);
       const later = this.confirmedSteps.filter((step) => step.version > version);
       if (later.length !== stamp.version - version) return null;
-      const transform = confirmedTransform(state);
-      for (const { inverted } of later.reverse()) transform.step(inverted);
-      return transform.doc;
+      return this.undoSteps(later);
     }
     return null;
+  }
+
+  private undoSteps(steps: readonly PendingStep[]): ProseMirrorNode {
+    const transform = confirmedTransform(this.host!.editor.state);
+    for (const { inverted } of [...steps].reverse()) transform.step(inverted);
+    return transform.doc;
   }
 
   private placeCursor(id: string, selection: DocumentLiveSelection | null, version: number) {

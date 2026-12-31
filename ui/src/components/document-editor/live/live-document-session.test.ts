@@ -52,7 +52,7 @@ describe("live documents", () => {
     const [ann, ben] = [open(server, "Ann"), open(server, "Ben")];
     await run();
     ben.editor.view.focus();
-    ben.editor.emit("focus", { editor: ben.editor, event: new FocusEvent("focus"), transaction: ben.editor.state.tr });
+    ben.focus();
     ben.editor.view.dispatch(ben.editor.state.tr.setSelection(TextSelection.create(ben.editor.state.doc, 7)));
     await run();
     expect([...remoteCursors(ann.editor.state).values()]).toMatchObject([{ label: "Ben", head: 7 }]);
@@ -92,6 +92,40 @@ describe("live documents", () => {
     expect(ann.text).toBe("One a\n\nTwo b");
     expect(ben.text).toBe(ann.text);
     expect(ann.session.isLive && ben.session.isLive).toBe(true);
+  });
+
+  it("keep a word once when its confirmation was lost before a restart", async () => {
+    const server = new TestServer("One\n\nTwo");
+    const [ann, ben] = [open(server, "Ann"), open(server, "Ben")];
+    await run();
+    server.delay = () => 50;
+    ann.typeAt(" a", "One");
+    await run(120);
+    expect(ben.text).toBe("One a\n\nTwo");
+    ann.typeAt(" b", "a");
+    await run(75);
+    ann.socket!.drop();
+    server.restart();
+    await run(5_000);
+    expect(ann.text).toBe("One a b\n\nTwo");
+    expect(ben.text).toBe(ann.text);
+  });
+
+  it("keep both people's words when they rewrote the same line apart from each other", async () => {
+    const server = new TestServer("Second paragraph that is a bit longer than the first one.");
+    const [ann, ben] = [open(server, "Ann"), open(server, "Ben")];
+    await run();
+    ann.isOffline = true;
+    ann.socket!.drop();
+    ann.typeAt(" red green ", "bit lon");
+    ben.typeAt(" blue ", "bit l");
+    ben.typeAt(" black white pink ", "onger ");
+    await run(20_000);
+    ann.isOffline = false;
+    window.dispatchEvent(new Event("online"));
+    await run(2_000);
+    for (const word of ["red", "green", "blue", "black", "white", "pink"]) expect(ann.text).toContain(word);
+    expect(ben.text).toBe(ann.text);
   });
 
   it("merge a revision that an agent saved, once", async () => {

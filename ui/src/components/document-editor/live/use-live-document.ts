@@ -38,9 +38,9 @@ export function useLiveDocument({ session, binding, editor, host, mode }: {
 }
 
 export function useLiveSession(binding: LiveDocumentBinding | undefined): LiveDocumentSession | null {
-  const { companyId, documentId } = binding ?? {};
+  const { companyId, documentId, openSocket } = binding ?? {};
   return useMemo(
-    () => (companyId && documentId ? new LiveDocumentSession(documentLiveSocket(companyId, documentId)) : null),
-    [companyId, documentId],
+    () => (companyId && documentId ? new LiveDocumentSession(openSocket ?? documentLiveSocket(companyId, documentId)) : null),
+    [companyId, documentId, openSocket],
   );
 }

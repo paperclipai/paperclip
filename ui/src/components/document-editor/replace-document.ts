@@ -3,7 +3,7 @@ import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import { TextSelection, type Transaction } from "@tiptap/pm/state";
 import { Transform, type Step } from "@tiptap/pm/transform";
 import { DocumentSource } from "./markdown/document-source";
-import { changedBlocks, diffBlocks, diffDocuments, mapThroughChanges, withUnchangedBlocks } from "./review/diff-documents";
+import { changedBlocks, diffWords, diffDocuments, mapThroughChanges, withUnchangedBlocks } from "./review/diff-documents";
 
 export const REMOTE_UPDATE = "documentRemoteUpdate";
 
@@ -15,7 +15,7 @@ export function readPendingInput(editor: Editor) {
 
 function replaceText(tr: Transform, before: ProseMirrorNode, after: ProseMirrorNode, start: number): boolean {
   const trial = new Transform(tr.doc);
-  for (const { fromA, toA, fromB, toB } of [...diffBlocks(before.children, after.children, before)].reverse()) {
+  for (const { fromA, toA, fromB, toB } of [...diffWords(before, after)].reverse()) {
     trial.replace(start + fromA, start + toA, after.slice(fromB, toB));
   }
   if (!trial.doc.resolve(start).parent.content.eq(after.content)) return false;

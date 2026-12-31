@@ -79,6 +79,40 @@ test("two windows show each other's typing and cursors and save it once for all"
   }
 });
 
+test("the documents list in a task edits the same live text as the document page", async ({ browser, request }) => {
+  const company = await createCompany(request);
+  const issue = await json(await request.post(`/api/companies/${company.id}/issues`, { data: { title: "Hand over the shop", status: "backlog" } }));
+  const documentUrl = `/api/issues/${issue.id}/documents/handover`;
+  await json(await request.put(documentUrl, { data: { title: "Handover", format: "markdown", body: "Keys are in the drawer." } }));
+  const path = `/${company.issuePrefix}/issues/${issue.identifier}`;
+  const ann = await openWindow(browser, `${path}#document-handover&viewer=full`, "Edit Handover");
+  const context = await browser.newContext({ viewport: { width: 1500, height: 950 } });
+  const page = await context.newPage();
+  try {
+    await page.addInitScript(() => localStorage.setItem("paperclip:panel-visible", "true"));
+    await page.goto(path);
+    await expect(page.getByTestId("task-chat-history-content")).toBeVisible();
+    await page.getByRole("button", { name: "Show properties", exact: true }).click();
+    await page.getByRole("option", { name: "Artifacts", exact: true }).click();
+    const list = page.locator("#document-handover");
+    await list.getByRole("button", { name: "Document actions", exact: true }).click();
+    await page.getByRole("menuitem", { name: "Edit document", exact: true }).click();
+    const ben = { context, page, text: list.getByRole("textbox", { name: "Edit Handover", exact: true }) };
+    await expect(cursors(page).or(page.getByTestId("document-live-people")).first()).toBeVisible();
+    await typeAfter(ben, "Keys are", " The alarm code changed.");
+    await expect(ann.text).toContainText("The alarm code changed.", { timeout: 1_000 });
+    await typeAfter(ann, "Keys are", " Ask Kim.");
+    await expect(ben.text).toContainText("Ask Kim.", { timeout: 1_000 });
+    await list.getByRole("button", { name: "Done", exact: true }).click();
+    await expect(ben.text).toHaveCount(0);
+    await expect(list).toContainText("Keys are in the drawer. The alarm code changed. Ask Kim.");
+    expect((await json(await request.get(documentUrl))).body).toBe("Keys are in the drawer. The alarm code changed. Ask Kim.");
+  } finally {
+    await Promise.all([ann.context.close(), context.close()]);
+    await company.archive();
+  }
+});
+
 test("record notes are live, with comments and suggestions", async ({ browser, request }) => {
   const company = await createCompany(request);
   const recordsUrl = `/api/companies/${company.id}/records`;

@@ -1,6 +1,8 @@
 import { ChangeSet, simplifyChanges, type Change, type TokenEncoder } from "@tiptap/pm/changeset";
 import type { Mark, Node as ProseMirrorNode } from "@tiptap/pm/model";
 import { StepMap } from "@tiptap/pm/transform";
+import { diffIndices } from "node-diff3";
+import { MAX_WORD_TOKENS, splitWords } from "./suggestion-patches";
 
 export interface DocumentChange {
   fromA: number;
@@ -175,6 +177,42 @@ export function diffBlocks(before: readonly ProseMirrorNode[], after: readonly P
   const docB = doc.type.create(null, after);
   const map = new StepMap([0, docA.content.size, docB.content.size]);
   return ChangeSet.create(docA, undefined, encoder).addSteps(docB, [map], null).changes;
+}
+
+interface InlineToken {
+  key: string;
+  marks: string | null;
+  text: string;
+  size: number;
+}
+
+function inlineTokens(node: ProseMirrorNode): InlineToken[] {
+  return node.children.flatMap((child): InlineToken | InlineToken[] => {
+    if (!child.isText) return { key: JSON.stringify(child.toJSON()), marks: null, text: "", size: child.nodeSize } satisfies InlineToken;
+    const marks = markKey(child.marks);
+    return splitWords(child.text!).map((text) => ({ key: `${marks}\n${text}`, marks, text, size: text.length }));
+  });
+}
+
+const sizeOf = (tokens: readonly InlineToken[]) => tokens.reduce((size, token) => size + token.size, 0);
+
+export function diffWords(before: ProseMirrorNode, after: ProseMirrorNode): readonly DocumentChange[] {
+  const [a, b] = [inlineTokens(before), inlineTokens(after)];
+  if (a.length + b.length > MAX_WORD_TOKENS) return diffBlocks(before.children, after.children, before);
+  return diffIndices(a.map(({ key }) => key), b.map(({ key }) => key)).map(({ buffer1, buffer2 }) => {
+    const [removed, added] = [a.slice(buffer1[0], buffer1[0] + buffer1[1]), b.slice(buffer2[0], buffer2[0] + buffer2[1])];
+    const fromA = sizeOf(a.slice(0, buffer1[0]));
+    const fromB = sizeOf(b.slice(0, buffer2[0]));
+    const [old, next] = [removed, added].map((tokens) => tokens.map(({ text }) => text).join("")) as [string, string];
+    const [first] = removed;
+    const isPlain = first !== undefined && first.marks !== null && [...removed, ...added].every(({ marks }) => marks === first.marks);
+    const limit = isPlain ? Math.min(old.length, next.length) : 0;
+    let start = 0;
+    while (start < limit && old[start] === next[start]) start += 1;
+    let end = 0;
+    while (end < limit - start && old.at(-1 - end) === next.at(-1 - end)) end += 1;
+    return { fromA: fromA + start, toA: fromA + sizeOf(removed) - end, fromB: fromB + start, toB: fromB + sizeOf(added) - end };
+  });
 }
 
 export function diffDocuments(before: ProseMirrorNode, after: ProseMirrorNode): DocumentChange[] {

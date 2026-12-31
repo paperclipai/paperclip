@@ -48,7 +48,7 @@ describe("a live document room", () => {
     const ann = member("Ann");
     room.join(ann);
     expect(ann.of("seed")).toHaveLength(1);
-    room.seed(ann, { at: null, lineage: [], doc: { type: "doc" } }, revision(1));
+    room.seed(ann, { at: null, lineage: [], doc: { type: "doc" }, steps: [], clientIds: [] }, revision(1));
     const ben = member("Ben");
     room.join(ben);
     return { room, ann, ben };
@@ -66,6 +66,26 @@ describe("a live document room", () => {
     const cat = member("Cat");
     room.join(cat);
     expect(cat.of("state")).toMatchObject([{ version: 2, doc: { type: "doc" }, clientIds: ["Ann", "Ben"], saverId: "Ann" }]);
+  });
+
+  it("gives the next turn to a person who came too late, for a short time", () => {
+    const { room, ann, ben } = openRoom();
+    type(room, ann, 0);
+    type(room, ben, 0);
+    type(room, ann, 1);
+    expect(ann.of("ack")).toHaveLength(1);
+    type(room, ben, 1);
+    expect(ben.of("ack")).toEqual([{ type: "ack", version: 2 }]);
+    expect(ann.of("rejected")).toEqual([{ type: "rejected", version: 2, reason: "behind" }]);
+
+    type(room, ben, 2);
+    expect(ben.of("ack")).toHaveLength(1);
+    vi.advanceTimersByTime(100);
+    expect(ben.of("ack")).toHaveLength(2);
+    type(room, ann, 2);
+    room.leave(ann);
+    type(room, ben, 3);
+    expect(ben.of("ack")).toHaveLength(3);
   });
 
   it("takes no steps from readers or on a locked document", () => {
@@ -112,9 +132,20 @@ describe("a live document room", () => {
     for (const who of [ann, ben, reader]) room.join(who);
     vi.advanceTimersByTime(2_000);
     expect([ann, ben, reader].map((who) => who.of("seed").length)).toEqual([0, 1, 0]);
-    room.seed(ben, { at: ben.at, lineage: [], doc: { type: "doc" } }, revision(1));
+    room.seed(ben, { at: ben.at, lineage: [], doc: { type: "doc" }, steps: [], clientIds: [] }, revision(1));
     expect(ben.of("state")[0]).toMatchObject({ version: 7, doc: null, lineage: [{ epoch, version: 7 }] });
     expect(ann.of("state")[0]).toMatchObject({ version: 7, doc: { type: "doc" } });
+  });
+
+  it("gives windows that were behind at a restart the steps that they missed", () => {
+    const epoch = randomUUID();
+    const room = new DocumentLiveRoom(() => now);
+    const [ann, ben] = [member("Ann", { at: { epoch, version: 4 } }), member("Ben", { at: { epoch, version: 7 } })];
+    for (const who of [ann, ben]) room.join(who);
+    vi.advanceTimersByTime(2_000);
+    const steps = [5, 6, 7].map((at) => ({ ...step, at }));
+    room.seed(ben, { at: ben.at, lineage: [], doc: { type: "doc" }, steps, clientIds: ["Ann", "Ben", "Ben"] }, revision(1));
+    expect(ann.of("state")[0]).toMatchObject({ version: 7, doc: null, steps, clientIds: ["Ann", "Ben", "Ben"] });
   });
 
   it("asks someone else when the first window does not answer", () => {
@@ -188,7 +219,7 @@ describe("the live document socket", () => {
     const [ann, ben] = [connect(id), connect(id)];
     await ann.join();
     await ann.waitFor("seed");
-    ann.send({ type: "seed", at: null, lineage: [], doc: { type: "doc" }, revisionId: randomUUID() });
+    ann.send({ type: "seed", at: null, lineage: [], doc: { type: "doc" }, steps: [], clientIds: [], revisionId: randomUUID() });
     await ann.waitFor("state");
     await ben.join();
     await ben.waitFor("state");

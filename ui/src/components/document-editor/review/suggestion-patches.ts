@@ -23,7 +23,7 @@ interface TextHunk {
   replacement: string;
 }
 
-const MAX_WORD_TOKENS = 4_000;
+export const MAX_WORD_TOKENS = 4_000;
 const MAX_SHORT_TEXT_WORDS = 2;
 const MIN_KEPT_WORDS = 0.4;
 
@@ -31,7 +31,7 @@ function splitLines(text: string): string[] {
   return text.match(/[^\n]*\n|[^\n]+$/g) ?? [];
 }
 
-function splitWords(text: string): string[] {
+export function splitWords(text: string): string[] {
   return text.match(/[\p{L}\p{N}_]+|\n+|[^\S\n]+|[^\p{L}\p{N}_\s]/gu) ?? [];
 }
 

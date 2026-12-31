@@ -4,6 +4,7 @@ export const DOCUMENT_LIVE_MAX_MESSAGE_BYTES = 8 * 1024 * 1024;
 export const DOCUMENT_LIVE_MAX_STEPS = 2_000;
 
 export const DOCUMENT_LIVE_MAX_LINEAGE = 20;
+export const DOCUMENT_LIVE_MAX_SEED_STEPS = 400;
 
 export const DOCUMENT_LIVE_MODES = ["editing", "viewing", "suggesting"] as const;
 export type DocumentLiveMode = (typeof DOCUMENT_LIVE_MODES)[number];
@@ -29,6 +30,8 @@ export const documentLiveClientMessageSchema = z.discriminatedUnion("type", [
     at: documentLiveStampSchema.nullable(),
     lineage: z.array(documentLiveStampSchema).max(DOCUMENT_LIVE_MAX_LINEAGE),
     doc: jsonObjectSchema,
+    steps: z.array(jsonObjectSchema).max(DOCUMENT_LIVE_MAX_SEED_STEPS),
+    clientIds: z.array(z.string().guid()).max(DOCUMENT_LIVE_MAX_SEED_STEPS),
     revisionId: z.string().guid(),
   }).strict(),
   z.object({

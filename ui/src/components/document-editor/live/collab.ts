@@ -1,7 +1,7 @@
 import { Extension, type Editor } from "@tiptap/core";
 import type { Node as ProseMirrorNode, Schema } from "@tiptap/pm/model";
 import { Plugin, PluginKey, TextSelection, type EditorState, type Transaction } from "@tiptap/pm/state";
-import { Step, Transform } from "@tiptap/pm/transform";
+import { ReplaceStep, Step, Transform, type Mappable } from "@tiptap/pm/transform";
 import type { DocumentLiveStamp, DocumentLiveStep } from "@paperclipai/shared/document-live";
 import { stepsBetween } from "../replace-document";
 
@@ -78,15 +78,33 @@ export function readSteps(schema: Schema, steps: readonly DocumentLiveStep[]): S
   return steps.map((step) => Step.fromJSON(schema, step));
 }
 
-function rebase(transaction: Transform, pending: readonly PendingStep[], over: readonly Step[]): PendingStep[] {
+function insertionOf(step: Step, mapping: Mappable): Step | null {
+  if (!(step instanceof ReplaceStep) || step.slice.size === 0 || step.slice.openStart > 0 || step.slice.openEnd > 0) return null;
+  const position = mapping.map(step.from, -1);
+  return new ReplaceStep(position, position, step.slice);
+}
+
+function wouldRemoveMore(step: Step, mapped: Step | null): boolean {
+  return step instanceof ReplaceStep && mapped instanceof ReplaceStep && mapped.to - mapped.from > step.to - step.from;
+}
+
+function rebase(
+  transaction: Transform,
+  pending: readonly PendingStep[],
+  over: readonly Step[],
+  { keepsAdded = false }: { keepsAdded?: boolean } = {},
+): PendingStep[] {
   for (let index = pending.length - 1; index >= 0; index -= 1) transaction.step(pending[index]!.inverted);
   for (const step of over) transaction.step(step);
   const rebased: PendingStep[] = [];
   let mapFrom = pending.length;
   for (const { step } of pending) {
-    const mapped = step.map(transaction.mapping.slice(mapFrom));
+    const mapping = transaction.mapping.slice(mapFrom);
     mapFrom -= 1;
-    if (!mapped || transaction.maybeStep(mapped).failed) continue;
+    const direct = step.map(mapping);
+    const mapped = [keepsAdded && wouldRemoveMore(step, direct) ? null : direct, insertionOf(step, mapping)]
+      .find((candidate) => candidate && !transaction.maybeStep(candidate).failed);
+    if (!mapped) continue;
     (transaction.mapping as unknown as { setMirror: (from: number, to: number) => void }).setMirror(mapFrom, transaction.steps.length - 1);
     rebased.push({ step: mapped, inverted: mapped.invert(transaction.docs.at(-1)!) });
   }
@@ -95,7 +113,7 @@ function rebase(transaction: Transform, pending: readonly PendingStep[], over: r
 
 export function mergeDocuments(base: ProseMirrorNode, mine: ProseMirrorNode, theirs: ProseMirrorNode): ProseMirrorNode {
   const transform = new Transform(mine);
-  rebase(transform, withInverses(base, stepsBetween(base, mine)), stepsBetween(base, theirs));
+  rebase(transform, withInverses(base, stepsBetween(base, mine)), stepsBetween(base, theirs), { keepsAdded: true });
   return transform.doc;
 }
 
@@ -126,7 +144,7 @@ export function receiveSteps(
 
 export function describeSchema(schema: Schema): string {
   const describe = (types: Record<string, { spec: { attrs?: object; content?: string; group?: string } }>) =>
-    Object.entries(types).map(([name, { spec }]) => `${name}(${Object.keys(spec.attrs ?? {}).sort().join(",")})${spec.content ?? ""}`).join(";");
+    Object.entries(types).map(([name, { spec }]) => `${name}(${Object.keys(spec.attrs ?? {}).sort().join(",")})${spec.content ?? ""}`).sort().join(";");
   const text = `${describe(schema.nodes)}|${describe(schema.marks)}`;
   let hash = 0;
   for (let index = 0; index < text.length; index += 1) hash = (Math.imul(hash, 31) + text.charCodeAt(index)) | 0;
