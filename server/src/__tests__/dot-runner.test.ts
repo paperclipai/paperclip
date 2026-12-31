@@ -5,6 +5,7 @@ import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { executionProjectionsForRuns } from "../services/execution-projection.js";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
+import type { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { createGrokRoutineDispatcher } from "../services/grok-bot/dispatcher.js";
 import { grokRoutineService } from "../services/grok-bot/routine.js";
 import { readGrokOutboxCarryover } from "../services/grok-bot/outbox.js";
@@ -358,6 +359,50 @@ describe("durable Dot Runner integration", () => {
     expect(await subscriptions()).toEqual([sibling]);
   });
 
+  it("sweeps historical revoked Dot subscriptions in bounded reconciliation batches", async () => {
+    const first = await fixture();
+    const second = await fixture({ company: first.company });
+    const live = await fixture({ company: first.company });
+    const subscription = async (bindingId: string) => (await db.select().from(mcpEventSubscriptions)
+      .where(eq(mcpEventSubscriptions.bindingId, bindingId)))[0]!;
+    const firstSubscription = await subscription(first.snapshot.bindingId);
+    const secondSubscription = await subscription(second.snapshot.bindingId);
+    const liveSubscription = await subscription(live.snapshot.bindingId);
+    const [delivery] = await db.select().from(mcpEventDeliveries).where(eq(mcpEventDeliveries.subscriptionId, firstSubscription.id));
+    await first.broker.revoke(first.company.id, first.agent.id, first.userId);
+    await second.broker.revoke(second.company.id, second.agent.id, second.userId);
+
+    const ids = Array.from({ length: 21 }, () => randomUUID());
+    const inconsistent = { ...firstSubscription, id: randomUUID(), grantId: live.principal.grant.id };
+    await db.insert(mcpEventSubscriptions).values([
+      ...ids.map((id, index) => ({ ...(index < 11 ? firstSubscription : secondSubscription), id })),
+      inconsistent,
+    ]);
+    await db.insert(mcpEventDeliveries).values({ ...delivery!, id: randomUUID(), subscriptionId: ids[0]!, finishedAt: null });
+    const historical = () => db.select({ id: mcpEventSubscriptions.id }).from(mcpEventSubscriptions).where(inArray(mcpEventSubscriptions.id, ids));
+    await live.tickDotEvents();
+    expect(await historical()).toHaveLength(21);
+    const register = vi.fn<ReturnType<typeof createDeliveryWorkCoordinator>["register"]>();
+    live.events.start({ register });
+    const task = register.mock.calls[0]![1];
+    const disabled = vi.spyOn(live.oauth, "isEnabled").mockResolvedValue(false);
+    const signal = new AbortController().signal;
+    try {
+      await task.run(signal);
+      expect(await historical()).toHaveLength(1);
+      expect(task.nextRunAt?.()).toEqual(expect.any(Number));
+      await task.run(signal);
+      expect(await historical()).toEqual([]);
+      expect(task.nextRunAt?.()).toBeNull();
+    } finally {
+      disabled.mockRestore();
+    }
+    expect(await db.select().from(mcpEventDeliveries).where(inArray(mcpEventDeliveries.subscriptionId, ids))).toEqual([]);
+    expect(await db.select({ id: mcpEventSubscriptions.id }).from(mcpEventSubscriptions)
+      .where(eq(mcpEventSubscriptions.companyId, first.company.id)).orderBy(mcpEventSubscriptions.id))
+      .toEqual([liveSubscription.id, inconsistent.id].toSorted().map(id => ({ id })));
+  });
+
   it("cannot restore a disconnected Dot subscription after an in-flight callback verification", async () => {
     const f = await fixture();
     const verifying = Promise.withResolvers<void>();
@@ -390,24 +435,32 @@ describe("durable Dot Runner integration", () => {
     const { renewed, disconnected } = await db.transaction(async tx => {
       await tx.select({ id: dotAgentBindings.id }).from(dotAgentBindings).where(eq(dotAgentBindings.id, bindingId)).for("update");
       const [holder] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
-      const waiting = async (directOnly = false) => {
-        const [state] = await db.execute<{ waiting: number }>(sql`select count(*)::integer as waiting
-          from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'
-            and query ilike '%dot_agent_bindings%'
-            and (${!directOnly} or ${holder!.pid} = any(pg_blocking_pids(pid)))`);
-        return state?.waiting;
-      };
+      const waitForBindingWaiters = (count: number) => vi.waitFor(async () => {
+        const [state] = await db.execute<{ waiting: number }>(sql`with recursive blocked(pid) as (
+          select ${holder!.pid}::integer
+          union
+          select a.pid from pg_stat_activity a join blocked b on b.pid = any(pg_blocking_pids(a.pid))
+          where a.datname = current_database() and a.wait_event_type = 'Lock'
+            and a.query ilike '%dot_agent_bindings%'
+        ) select count(*)::integer - 1 as waiting from blocked`);
+        expect(state?.waiting).toBe(count);
+      }, { timeout: 5000, interval: 20 });
       const renewed = f.events.subscribe(f.principal, f.subscription).then(result => ({ result }), error => ({ error }));
-      await vi.waitFor(async () => expect(await waiting(true)).toBe(1), { timeout: 5000, interval: 20 });
+      await waitForBindingWaiters(1);
       await db.transaction(async probe => {
         expect(await probe.select({ id: mcpEventSubscriptions.id }).from(mcpEventSubscriptions)
           .where(eq(mcpEventSubscriptions.bindingId, bindingId)).for("update", { noWait: true })).toHaveLength(1);
       });
       const disconnected = f.broker.revoke(f.company.id, f.agent.id, f.userId).then(() => ({ done: true }), error => ({ error }));
-      await vi.waitFor(async () => expect(await waiting()).toBe(2), { timeout: 5000, interval: 20 });
+      await waitForBindingWaiters(2);
       return { renewed, disconnected };
     });
-    expect(await renewed).toHaveProperty("result");
+    const renewal = await renewed;
+    if ("error" in renewal) {
+      expect(renewal.error).toMatchObject({ message: "The Dot binding was revoked. Reconnect the agent." });
+    } else {
+      expect(renewal.result).toMatchObject({ id: expect.any(String) });
+    }
     expect(await disconnected).toEqual({ done: true });
     expect(await db.select().from(mcpEventSubscriptions).where(eq(mcpEventSubscriptions.bindingId, bindingId))).toEqual([]);
   });

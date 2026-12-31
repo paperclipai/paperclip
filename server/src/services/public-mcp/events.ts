@@ -4,7 +4,7 @@ import {cloudEventAuthoritySchema,cloudEventValidationOrigin,currentTenantEventO
 import { createHash, randomUUID } from "node:crypto";
 import { and, asc, count, getTableColumns, inArray, eq, gt, gte, isNotNull, isNull, lt, lte, or, sql } from "drizzle-orm";
 import { z } from "zod";
-import { companies, activityLog, issueComments, heartbeatRuns, dotMailboxItems, dotAgentBindings, dotRunnerAssignments, mcpEventAdmissions as admissions, mcpEventDeliveries as deliveries, mcpEventSubscriptions as subscriptions, type Db } from "@paperclipai/db";
+import { companies, activityLog, issueComments, heartbeatRuns, dotMailboxItems, dotAgentBindings, dotRunnerAssignments, mcpEventAdmissions as admissions, mcpEventDeliveries as deliveries, mcpEventSubscriptions as subscriptions, mcpOauthGrants, type Db } from "@paperclipai/db";
 import { dotRunnerBroker } from "../dot-runner-broker.js";
 import { beforePendingChatResetCondition } from "../current-chat-message.js";
 import { ISSUE_STATUSES } from "@paperclipai/shared";
@@ -30,6 +30,7 @@ const hour = 3600_000;
 const lifetime = 24 * hour;
 const rotationMs = 5 * 60_000;
 const dotPickupGraceMs = 45_000;
+const revokedDotSubscriptionBatchSize = 20;
 const dotPickupSourcePrefix = "dot-pickup-reminder:";
 const dotPickupEventPrefix = "evt_dot_pickup_";
 type Subscription = typeof subscriptions.$inferSelect;
@@ -64,6 +65,7 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
   let stopped = false;
   let more = false;
   let moreSources = false;
+  let moreRevokedDotSubscriptions = false;
   let nextPage: string | null = null;
   let enabled = false;
   const ownerGeneration = randomUUID();
@@ -480,6 +482,21 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
     return true;
   }
   let running: Promise<void> | null = null;
+  async function removeRevokedDotSubscriptions() {
+    const revoked = db.select({ id: subscriptions.id }).from(subscriptions)
+      .innerJoin(dotAgentBindings, and(eq(dotAgentBindings.id, subscriptions.bindingId),
+        eq(dotAgentBindings.companyId, subscriptions.companyId), eq(dotAgentBindings.grantId, subscriptions.grantId)))
+      .innerJoin(mcpOauthGrants, and(eq(mcpOauthGrants.id, subscriptions.grantId),
+        eq(mcpOauthGrants.companyId, subscriptions.companyId), eq(mcpOauthGrants.agentId, dotAgentBindings.agentId),
+        eq(mcpOauthGrants.userId, dotAgentBindings.operatorId)))
+      .where(and(eq(subscriptions.name, names[4]), eq(dotAgentBindings.providerKind, "openai_dot"),
+        eq(dotAgentBindings.status, "revoked"), isNotNull(dotAgentBindings.revokedAt),
+        eq(mcpOauthGrants.purpose, "agent"), isNotNull(mcpOauthGrants.revokedAt)))
+      .orderBy(asc(subscriptions.id)).limit(revokedDotSubscriptionBatchSize);
+    const removed = await db.delete(subscriptions).where(inArray(subscriptions.id, revoked)).returning({ id: subscriptions.id });
+    return removed.length === revokedDotSubscriptionBatchSize;
+  }
+
   type Scan = { after: string | null; ids: string[] | null };
   const tick = (
     scan: Scan | null = { after: null, ids: null },
@@ -488,6 +505,10 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
     if (stopped || options.isBackgroundWorkEnabled?.() === false) return;
     more = false; moreSources = false; nextPage = null;
     enabled = await oauth.isEnabled();
+    if (options.enableDotRunner && (moreRevokedDotSubscriptions || (scan?.after === null && scan.ids === null))) {
+      moreRevokedDotSubscriptions = await removeRevokedDotSubscriptions();
+      more = moreRevokedDotSubscriptions;
+    }
     if (!enabled) return;
     await db.delete(admissions).where(lte(admissions.expiresAt, new Date(now())));
     await db.delete(subscriptions).where(lt(subscriptions.expiresAt, new Date(now() - 7 * 24 * hour)));
@@ -561,6 +582,7 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
         } else {
           completed = generation; scan = null;
           if (completed === requested) requestedIds = new Set();
+          if (moreRevokedDotSubscriptions) nextDeadline = Date.now();
         }
         ownerReconciled = completed === requested && !scan && !moreSources && !more;
       },
