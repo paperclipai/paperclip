@@ -5216,7 +5216,7 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
   }
 
   async function appendRunEvents(fixture: Awaited<ReturnType<typeof seedRun>>, events: Array<{
-    eventType: string; turnId?: string; kind?: string; payload?: Record<string, unknown>;
+    eventType: string; turnId?: string; kind?: string; payload?: Record<string, unknown>; createdAt?: Date;
   }>) {
     const [last] = await fixture.db.select({ seq: sql<number>`coalesce(max(${heartbeatRunEvents.seq}), 0)::int` })
       .from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, fixture.runId));
@@ -5225,6 +5225,7 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
       seq += 1;
       await fixture.db.insert(heartbeatRunEvents).values({ companyId, runId: fixture.runId, agentId, seq,
         eventType: event.eventType, stream: "system", level: "info",
+        ...(event.createdAt ? { createdAt: event.createdAt } : {}),
         payload: event.payload ?? { prpEvent: { runId: fixture.runId, eventType: event.eventType, sourceKind: "runner",
           ...(event.turnId ? { turnId: event.turnId } : {}),
           payload: event.kind ? { kind: event.kind } : {} } } });
@@ -5708,6 +5709,115 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
         },
         { eventType: "turn.interrupted", turnId: "interrupted-turn" },
       ]);
+      expect(await claimAt(fixture, new Date(start + 10 * MINUTE))).toBe("resume_dead_runner");
+      await appendRunEvents(fixture, providerNeverStarted);
+      expect(await claimAt(fixture, new Date(start + 16 * MINUTE))).toBe("native_interruption_deadline_exceeded");
+    });
+
+    async function seedAwaitingProviderTurnReattachRun(label: string, waitStartedAt: Date) {
+      const fixture = await seedRemoteReattachRun(label, 1);
+      await fixture.db.update(heartbeatRuns).set({
+        runnerProfileJson: {
+          nativeWorkspaceSync: remotePreparedWorkspace(),
+          sessionCheckpoint: {
+            identity: {
+              companyId, agentId, issueId: fixture.issueId, runId: fixture.runId,
+              sessionId: fixture.native.normalizedSessionId,
+            },
+            providerSessionId: "provider-session",
+            awaitingProviderTurn: true,
+            semanticResult: null,
+          },
+        },
+      }).where(eq(heartbeatRuns.id, fixture.runId));
+      await appendRunEvents(fixture, [{
+        eventType: "turn.completed",
+        createdAt: waitStartedAt,
+        payload: {
+          prpEvent: {
+            runId: fixture.runId,
+            eventType: "turn.completed",
+            sourceKind: "runner",
+            turnId: "active-turn",
+            payload: { status: "completed", error: null, awaitingProviderTurn: true },
+          },
+        },
+      }]);
+      return fixture;
+    }
+
+    it("restarts the clock when a run awaiting a provider turn cleanly reattaches via session.resumed within the wait cap", async () => {
+      const start = Date.now();
+      const fixture = await seedAwaitingProviderTurnReattachRun("DEADLINE-AWAITING-PROVIDER-TURN", new Date(start));
+      expect(await claimAt(fixture, new Date(start))).toBe("reattach_remote_runner");
+      await appendRunEvents(fixture, [{ eventType: "session.resumed" }]);
+      expect(await claimAt(fixture, new Date(start + 5 * MINUTE))).toBe("reattach_remote_runner");
+      expect(await lastClaimEntry(fixture)).toMatchObject({ interruptionStartedAt: start + 5 * MINUTE });
+      await appendRunEvents(fixture, [{ eventType: "session.resumed" }]);
+      expect(await claimAt(fixture, new Date(start + 10 * MINUTE))).toBe("reattach_remote_runner");
+      expect(await lastClaimEntry(fixture)).toMatchObject({ interruptionStartedAt: start + 10 * MINUTE });
+      await appendRunEvents(fixture, [{ eventType: "session.resumed" }]);
+      expect(await claimAt(fixture, new Date(start + 16 * MINUTE))).toBe("reattach_remote_runner");
+      expect(await lastClaimEntry(fixture)).toMatchObject({ interruptionStartedAt: start + 16 * MINUTE });
+      // Once the provider-turn wait cap (30m) elapses, session.resumed no longer resets the deadline.
+      await appendRunEvents(fixture, [{ eventType: "session.resumed" }]);
+      expect(await claimAt(fixture, new Date(start + 31 * MINUTE))).toBe("native_interruption_deadline_exceeded");
+    });
+
+    it("still hits the interruption deadline when session.resumed occurs without session.reconciled or awaitingProviderTurn", async () => {
+      const start = Date.now();
+      const fixture = await seedRemoteReattachRun("DEADLINE-RESUMED-NOT-AWAITING", 1);
+      expect(await claimAt(fixture, new Date(start))).toBe("reattach_remote_runner");
+      await appendRunEvents(fixture, [{ eventType: "session.resumed" }]);
+      expect(await claimAt(fixture, new Date(start + 10 * MINUTE))).toBe("reattach_remote_runner");
+      await appendRunEvents(fixture, [{ eventType: "session.resumed" }]);
+      expect(await claimAt(fixture, new Date(start + 16 * MINUTE))).toBe("native_interruption_deadline_exceeded");
+    });
+
+    it("still hits the interruption deadline when session.resumed while awaiting a provider turn is followed by turn.failed", async () => {
+      const start = Date.now();
+      const fixture = await seedAwaitingProviderTurnReattachRun("DEADLINE-AWAITING-THEN-FAILED", new Date(start));
+      expect(await claimAt(fixture, new Date(start))).toBe("reattach_remote_runner");
+      await appendRunEvents(fixture, [
+        { eventType: "session.resumed" },
+        { eventType: "turn.failed", turnId: "provider-turn" },
+      ]);
+      expect(await claimAt(fixture, new Date(start + 10 * MINUTE))).toBe("reattach_remote_runner");
+      await appendRunEvents(fixture, [{ eventType: "session.resumed" }]);
+      expect(await claimAt(fixture, new Date(start + 16 * MINUTE))).toBe("native_interruption_deadline_exceeded");
+    });
+
+    it("still hits the interruption deadline when resume_dead_runner emits session.resumed with awaitingProviderTurn", async () => {
+      const start = Date.now();
+      const fixture = await seedInterruptedCheckpoint("DEADLINE-DEAD-RUNNER-AWAITING");
+      await fixture.db.update(heartbeatRuns).set({
+        runnerProfileJson: {
+          sessionCheckpoint: {
+            identity: {
+              companyId, agentId, issueId: fixture.issueId, runId: fixture.runId,
+              sessionId: fixture.native.normalizedSessionId,
+            },
+            providerSessionId: "provider-session",
+            awaitingProviderTurn: true,
+            semanticResult: null,
+          },
+        },
+      }).where(eq(heartbeatRuns.id, fixture.runId));
+      await appendRunEvents(fixture, [{
+        eventType: "turn.completed",
+        createdAt: new Date(start),
+        payload: {
+          prpEvent: {
+            runId: fixture.runId,
+            eventType: "turn.completed",
+            sourceKind: "runner",
+            turnId: "active-turn",
+            payload: { status: "completed", error: null, awaitingProviderTurn: true },
+          },
+        },
+      }]);
+      expect(await claimAt(fixture, new Date(start))).toBe("resume_dead_runner");
+      await appendRunEvents(fixture, providerNeverStarted);
       expect(await claimAt(fixture, new Date(start + 10 * MINUTE))).toBe("resume_dead_runner");
       await appendRunEvents(fixture, providerNeverStarted);
       expect(await claimAt(fixture, new Date(start + 16 * MINUTE))).toBe("native_interruption_deadline_exceeded");
