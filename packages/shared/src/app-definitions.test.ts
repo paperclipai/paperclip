@@ -931,6 +931,7 @@ describe("AppDefinition catalog", () => {
           app.slug === "okara" ||
           app.slug === "kitful" ||
           app.slug === "lovable" ||
+          app.slug === "higgsfield" ||
           app.slug === "greptile" ||
           (app.slug === "gmail" && method.capabilityProfile?.key === "archive")
         ) {
@@ -6816,8 +6817,8 @@ it("includes Higgsfield as a hosted MCP OAuth DCR connector", () => {
     transport: "mcp_remote",
     auth: "oauth",
     ownershipModes: ["dcr"],
-    grantKinds: ["user", "organization"],
-    riskTier: "S3",
+    grantKinds: ["user"],
+    riskTier: "S4",
     defaults: {
       serverUrl: "https://mcp.higgsfield.ai/mcp",
       discoveryUrl: "https://mcp.higgsfield.ai/.well-known/oauth-protected-resource/mcp",

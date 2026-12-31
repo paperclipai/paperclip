@@ -42,8 +42,7 @@
         "dcr"
       ],
       "grantKinds": [
-        "user",
-        "organization"
+        "user"
       ],
       "whenToUse": "Use browser sign-in for Higgsfield's official hosted MCP server.",
       "defaults": {
@@ -55,14 +54,14 @@
           "offline_access"
         ]
       },
-      "guidanceMd": "Sign in with your Higgsfield account and approve access. Paperclip registers its own OAuth client automatically, so no API key is required. Newly discovered tools are quarantined for review in Permissions before first use, and generated outputs save to your Higgsfield Assets library.",
+      "guidanceMd": "Sign in with your Higgsfield account and approve access. Paperclip registers its own OAuth client automatically, so no API key is required. Newly discovered tools are quarantined for review in Permissions before first use, write and destructive actions default to Ask first, and generated outputs save to your Higgsfield Assets library.",
       "warnings": [
         "An active paid Higgsfield web plan is required for the hosted MCP server. Every MCP generation deducts plan credits, including on plans with unlimited web generations."
       ],
       "consoleLinks": {
         "docs": "https://docs.higgsfield.ai/"
       },
-      "riskTier": "S3",
+      "riskTier": "S4",
       "capabilityProfile": {
         "key": "write",
         "label": "Read and write",
