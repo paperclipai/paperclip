@@ -108,6 +108,17 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await charges(f.run.id)).toEqual([]);
   });
 
+  it("preserves usage and books the estimate even when there is no reservation", async () => {
+    const f = await fixture();
+    await db.delete(budgetReservations).where(eq(budgetReservations.runId, f.run.id));
+    const preview = await service().settlementPreview(f.companyId, f.run.id);
+    expect(Number(preview.reservedCents)).toBe(0);
+    expect(preview.recordedCents).toBe("150.0000000");
+    await expect(post(f, preview.revision)).resolves.toMatchObject({ accounted: true, settledBy: "owner_estimate" });
+    expect(await charges(f.run.id)).toHaveLength(1);
+    expect(await readRun(f.run.id)).toMatchObject({ costAccountingPending: false, usageJson: { inputTokens: 1200 } });
+  });
+
   it("previews the recorded usage, the reservation and the best estimate without changing anything", async () => {
     const f = await fixture();
     const before = await readRun(f.run.id);
