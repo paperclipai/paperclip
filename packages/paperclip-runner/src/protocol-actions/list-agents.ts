@@ -1,5 +1,7 @@
 /** Canonical definition and documentation for `list_agents`. */
-const description = "List visible redacted actor profiles. Returns an object with an actors array, which can be empty. Code Mode example with args.name: `const { actors } = await paperclip.list_agents({}); return actors.filter(actor => actor.name === args.name);`";
+export const listAgentsCodeModeExample = "const { actors } = await paperclip.list_agents({}); return actors.filter(actor => actor.name === args.name);";
+
+const description = "List visible redacted actor profiles. Returns an object with an actors array, which can be empty. Code Mode example with args.name: `" + listAgentsCodeModeExample + "`";
 
 export const listAgentsAction = {
   "id": "list_agents",

@@ -2,6 +2,7 @@ import { runInNewContext } from "node:vm";
 import { describe, expect, it } from "vitest";
 import { createCapabilityProviderNeutralBinding } from "./provider-neutral.js";
 import { createSkillAction } from "../protocol-actions/create-skill.js";
+import { listAgentsCodeModeExample } from "../protocol-actions/list-agents.js";
 import { getTaskHistoryAction } from "../protocol-actions/get-task-history.js";
 import { getAgentInstructionHistoryAction } from "../protocol-actions/get-agent-instruction-history.js";
 import { restoreAgentInstructionsAction } from "../protocol-actions/restore-agent-instructions.js";
@@ -288,15 +289,14 @@ describe("run-scoped semantic tool authority", () => {
     });
     const { operations } = await dispatcher.discoverTools({ runId: correlation.runId, query: "list_agents" });
     const live = createCapabilityProviderNeutralBinding("live_codex").contracts.find(tool => tool.name === "list_agents")!;
-    for (const tool of [operations[0]!, live]) {
-      const example = tool.description.match(/`([^`]+)`/)?.[1];
-      expect(example).toBeDefined();
-      const filter = runInNewContext(`async (paperclip, args) => { ${example} }`);
-      const match = { id: "a", name: "Ada" };
-      for (const actors of [[], [match, { id: "b", name: "Ben" }]]) {
-        const result = await filter({ list_agents: async () => ({ actors }) }, { name: "Ada" });
-        expect(result).toEqual(actors.length ? [match] : []);
-      }
+    const discovered = operations.find(tool => tool.name === "list_agents");
+    expect(discovered?.description).toContain(listAgentsCodeModeExample);
+    expect(live.description).toContain(listAgentsCodeModeExample);
+    const filter = runInNewContext(`async (paperclip, args) => { ${listAgentsCodeModeExample} }`);
+    const match = { id: "a", name: "Ada" };
+    for (const actors of [[], [match, { id: "b", name: "Ben" }]]) {
+      const result = await filter({ list_agents: async () => ({ actors }) }, { name: "Ada" });
+      expect(result).toEqual(actors.length ? [match] : []);
     }
   });
 
