@@ -1121,6 +1121,229 @@ describeEmbeddedPostgres("same-run retry of continuation whose inherited runner 
     expect(existsSync(join(f.root, "continuity-breaks"))).toBe(true);
   });
 
+  it("rolls back unconnected replacement-bootstrap retry even when a prior release left failover-backups on disk", async () => {
+    const f = await setupContinuationRetry({
+      target: "remote_sandbox",
+      shape: "overlap_empty",
+      lifecycleMode: "warm",
+      withDiskEpoch: false,
+      withDbOwnCheckpoint: false,
+    });
+    await rm(f.root, { recursive: true, force: true });
+    const retiredDir = join(f.root, "continuity-breaks", "1000-prior", "control-plane");
+    await mkdir(retiredDir, { recursive: true, mode: 0o700 });
+    await writeFile(join(retiredDir, "control-plane-state.json"), f.priorBytes, { mode: 0o600 });
+
+    const staleBackupDir = join(f.root, "failover-backups", "current");
+    await mkdir(staleBackupDir, { recursive: true, mode: 0o700 });
+    await writeFile(
+      join(staleBackupDir, "manifest.json"),
+      JSON.stringify({
+        schema: "paperclip.native-harness-backup.v1",
+        normalizedSessionId: f.sessionId,
+        runnerInstanceId: f.runnerInstanceId,
+      }),
+      { mode: 0o600 },
+    );
+
+    const curCp = new DurablePrpControlPlane({
+      stateDirectory: join(f.root, "control-plane"),
+      identity: f.identityFor(f.currentRunId),
+      expectedRunnerVersion: "0.3.0",
+      expectedRunnerDigest: `sha256:${"a".repeat(64)}`,
+    });
+    const template = { provider: { provider: "codex", command: "fixture" }, authorizedTools: {} };
+    curCp.persistRunAttachTemplate(template);
+    curCp.queueCommand("run.prepare", template);
+    curCp.queueCommand("session.open", { reuse: "same_session" });
+    curCp.issueBootstrapTicket(60_000);
+    await curCp.flushCheckpoint();
+    await curCp.stop();
+
+    await expect(f.migrate()).resolves.toMatchObject({ priorOwnerRetired: true });
+    expect(existsSync(join(f.root, "control-plane"))).toBe(false);
+    expect(existsSync(join(f.root, "failover-backups"))).toBe(false);
+    expect(existsSync(join(f.root, "continuity-breaks"))).toBe(true);
+    const quarantines = await readdir(join(f.root, ".."));
+    expect(quarantines.some((name) => name.startsWith("quarantine"))).toBe(false);
+  });
+
+  it("claims the untouched resumed sandbox after openReplacementSession archives continuity state without restoring the retired backup", async () => {
+    const f = await setupContinuationRetry({
+      target: "remote_sandbox",
+      shape: "overlap_empty",
+      withDiskEpoch: false,
+      withDbOwnCheckpoint: false,
+      withInstructionsBundle: true,
+    });
+    f.priorCheckpoint.restoreSessionDirectory(f.root);
+    await db.insert(environmentLeases).values({
+      companyId: f.companyId,
+      issueId: f.issueId,
+      heartbeatRunId: f.priorRunId,
+      environmentId: f.environmentId,
+      provider: "daytona",
+      providerLeaseId: `sandbox-${f.leaseId}`,
+      status: "released",
+      releasedAt: new Date(),
+      cleanupStatus: "success",
+      metadata: { remoteCwd: "/workspace" },
+    });
+
+    vi.spyOn(harnessStorage, "durableNativeHarnessStorage").mockReturnValue({ provider: "s3" } as never);
+    const harnessDownloadSpy = vi
+      .spyOn(harnessStorage, "restoreDurableNativeHarnessBackup")
+      .mockImplementation(async (request) => {
+        const currentDir = join(request.backupRoot, "current");
+        await mkdir(currentDir, { recursive: true, mode: 0o700 });
+        await writeFile(
+          join(currentDir, "manifest.json"),
+          JSON.stringify({
+            schema: "paperclip.native-harness-backup.v1",
+            normalizedSessionId: f.sessionId,
+            runnerInstanceId: f.runnerInstanceId,
+            sourceProviderLeaseId: `sandbox-${f.leaseId}`,
+          }),
+          { mode: 0o600 },
+        );
+        return true;
+      });
+
+    const priorRunnerState = {
+      schema: "paperclip.runner.durable.state.v1",
+      ...f.identityFor(f.priorRunId),
+      lifecycle: "suspended",
+      outbox: [],
+    };
+    let remoteSessionArchived = false;
+    let claimedFreshRemoteSession = false;
+    const remoteRunner = {
+      execute: vi.fn(async (req: { command: string; args: string[] }) => {
+        const script = [req.command, ...(req.args ?? [])].join(" ");
+        if (script.includes("uname -s")) {
+          const osName = process.platform === "darwin" ? "Darwin" : "Linux";
+          const archName = process.arch === "arm64" ? "arm64" : "x86_64";
+          return { exitCode: 0, timedOut: false, stdout: `${osName}\n${archName}\n`, stderr: "" };
+        }
+        if (script.includes("--build-metadata")) {
+          return {
+            exitCode: 0,
+            timedOut: false,
+            stderr: "",
+            stdout: JSON.stringify({
+              schema: "paperclip-runner/runnerd-build-metadata/v1",
+              binaryName: "paperclip-runnerd",
+              packageName: "@paperclipai/paperclip-runner",
+              binaryContractVersion: 2,
+              durableSessionCapabilities: ["unlimited_runtime", "connection_lease_renewal"],
+              prpTransportModes: ["dial_ws_loopback", "dial_wss", "listen_ws"],
+            }),
+          };
+        }
+        if (script.includes("--version")) {
+          return { exitCode: 0, timedOut: false, stdout: "codex-cli 0.177.4", stderr: "" };
+        }
+        if (script.includes(".continuity-break-")) {
+          remoteSessionArchived = true;
+          return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+        }
+        if (script.includes("paperclip-runner-claim-unstarted-session")) {
+          claimedFreshRemoteSession = true;
+          return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+        }
+        if (script.includes("runner-state.json")) {
+          if (!remoteSessionArchived) {
+            return {
+              exitCode: 0,
+              timedOut: false,
+              stdout: Buffer.from(JSON.stringify(priorRunnerState)).toString("base64"),
+              stderr: "",
+            };
+          }
+          return { exitCode: 1, timedOut: false, stdout: "", stderr: "" };
+        }
+        if (script.includes("nohup")) {
+          return { exitCode: 1, timedOut: false, stdout: "", stderr: "expected_launch_stop_after_claim" };
+        }
+        return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+      }),
+    };
+
+    const apiServer = createServer((_req, res) => { res.statusCode = 404; res.end(); });
+    await new Promise<void>((resolveListen) => apiServer.listen(0, "127.0.0.1", () => resolveListen()));
+    registerLocalRuntimeApiServer(apiServer);
+    try {
+      const target = {
+        kind: "remote",
+        transport: "sandbox",
+        remoteCwd: "/workspace",
+        environmentId: f.environmentId,
+        leaseId: f.leaseId,
+        providerKey: "daytona",
+        reusableLeaseConfigured: true,
+        effectiveCapabilities: { runnerWebSocketIngress: true },
+        runner: remoteRunner as never,
+        getRunnerIngressEndpoint: async () => ({
+          url: "wss://controller.example/ingress",
+          headers: {},
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        }),
+        sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: `sandbox-${f.leaseId}` },
+      } as const;
+      const backend = await createRunnerdBackend({
+        db,
+        execution: f.currentExec,
+        runnerInstanceId: randomUUID(),
+        runnerRemoteBinaryPath: process.execPath,
+        runnerRemoteCodexPath: process.execPath,
+        runnerIngressAuthorized: true,
+        runnerPublicUrl: "wss://controller.example",
+        runnerExecutionTarget: target as never,
+      });
+
+      harnessDownloadSpy.mockClear();
+
+      const err = await backend.openReplacementSession!(
+        {
+          identity: {
+            companyId: f.companyId,
+            agentId: f.agentId,
+            issueId: f.issueId,
+            runId: f.currentRunId,
+            sessionId: f.sessionId,
+          },
+          workingDirectory: "/workspace",
+        } as never,
+        {
+          backendKind: "runner",
+          driverKind: "codex_app_server",
+          sessionId: "provider-thread",
+          providerSessionId: "provider-thread",
+          cursor: "2",
+          activeTurnId: null,
+          terminal: null,
+          pendingRuntimeRequests: [],
+          goal: null,
+          identity: {
+            companyId: f.companyId,
+            agentId: f.agentId,
+            issueId: f.issueId,
+            runId: f.priorRunId,
+            sessionId: f.sessionId,
+          },
+        } as never,
+      ).catch((caught: unknown) => caught);
+
+      expect(remoteSessionArchived).toBe(true);
+      expect(String(err)).not.toContain("runner_harness_state_mismatch: resumed_unavailable");
+      expect(harnessDownloadSpy).not.toHaveBeenCalled();
+      expect(claimedFreshRemoteSession).toBe(true);
+      expect(existsSync(join(f.root, "failover-backups"))).toBe(false);
+    } finally {
+      await new Promise<void>((resolveClose) => apiServer.close(() => resolveClose()));
+    }
+  });
+
   it("preserves durable harness download for connected same-run warm retries", async () => {
     const f = await setupContinuationRetry({
       target: "remote_sandbox",
