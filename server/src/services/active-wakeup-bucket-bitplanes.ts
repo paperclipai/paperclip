@@ -84,12 +84,12 @@ function buildCommonBucketBitPlaneCtesSql(params: {
         array(
           select mb."textIds"[g.slot]
           from ${matchedBucketsIdent} mb
-          cross join generate_series(1, 32) as g(slot)
+          cross join generate_series(1, 64) as g(slot)
           where g.slot <= coalesce(array_length(mb."textIds", 1), 0)
             and (((g.slot - 1) & (1 << b.bit)) <> 0)
           order by mb."bucketIdx" asc, g.slot asc
         ) as "sliceIds"
-      from generate_series(0, 4) as b(bit)
+      from generate_series(0, 5) as b(bit)
       where exists (select 1 from ${matchedBucketsIdent})
     ),
     ${bitOffsetsIdent} as materialized (
@@ -187,12 +187,12 @@ export function buildBlockedInboxActiveWakesBucketBitPlaneCtesSql(companyId: str
     ),
     _candidate_buckets as materialized (
       select
-        (co."idxOffset" >> 5)::int as "bucketIdx",
+        (co."idxOffset" >> 6)::int as "bucketIdx",
         min(co."issueId") as "minId",
         max(co."issueId") as "maxId",
         array_agg(co."issueId" order by co."idxOffset" asc) as "textIds"
       from _candidate_ord co
-      group by (co."idxOffset" >> 5)
+      group by (co."idxOffset" >> 6)
     ),
     ${buildCommonBucketBitPlaneCtesSql({
       companyId,
@@ -275,7 +275,7 @@ export function buildSharedAttentionActiveWakeBucketBitPlaneCtesSql(params: {
     ),
     _shared_candidate_wake_issue_buckets as materialized (
       select
-        (o."idxOffset" >> 5)::int as "bucketIdx",
+        (o."idxOffset" >> 6)::int as "bucketIdx",
         min(o."issueId") as "minId",
         max(o."issueId") as "maxId",
         array_agg(o."issueId" order by o."idxOffset" asc) as "textIds",
@@ -284,7 +284,7 @@ export function buildSharedAttentionActiveWakeBucketBitPlaneCtesSql(params: {
       from _shared_candidate_wake_issue_ord o
       where (select sample_count from _shared_active_issue_wake_bounds) > ${sql.raw(String(sparseActiveWakeThreshold))}
         and (select "len" from _shared_candidate_wake_count) > ${sql.raw(String(candidateProbeLimit))}
-      group by (o."idxOffset" >> 5)
+      group by (o."idxOffset" >> 6)
     ),
     ${buildCommonBucketBitPlaneCtesSql({
       companyId,

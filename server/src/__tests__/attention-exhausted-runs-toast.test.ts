@@ -677,13 +677,13 @@ describeAttentionEmbeddedPostgres("attention exhausted runs: zero-TOAST bound lo
         { length: 180 },
         (_, idx) => allCandidateIds[Math.round((idx * (allCandidateIds.length - 1)) / 179)]!,
       );
-      baseWakeIssueIds[1] = allCandidateIds[31]!;
-      baseWakeIssueIds[2] = allCandidateIds[32]!;
+      baseWakeIssueIds[1] = allCandidateIds[63]!;
+      baseWakeIssueIds[2] = allCandidateIds[64]!;
       const wakeIssueIds = [...new Set(baseWakeIssueIds)];
       expect(wakeIssueIds).toHaveLength(180);
       expect(wakeIssueIds[0]).toBe(allCandidateIds[0]);
-      expect(wakeIssueIds).toContain(allCandidateIds[31]);
-      expect(wakeIssueIds).toContain(allCandidateIds[32]);
+      expect(wakeIssueIds).toContain(allCandidateIds[63]);
+      expect(wakeIssueIds).toContain(allCandidateIds[64]);
       expect(wakeIssueIds[179]).toBe(allCandidateIds[allCandidateIds.length - 1]);
 
     await db.execute(sql`
@@ -821,7 +821,7 @@ describeAttentionEmbeddedPostgres("attention exhausted runs: zero-TOAST bound lo
       assertBucketRangeAndBitPlaneIndexPlan(genericPlan);
 
       const blockedToastBefore = await readWakeToastBlocks();
-      const reversedWithDupCandidates = [...allCandidateIds].reverse().concat([allCandidateIds[31]!, allCandidateIds[32]!]);
+      const reversedWithDupCandidates = [...allCandidateIds].reverse().concat([allCandidateIds[63]!, allCandidateIds[64]!]);
       const { result: blockedWakes, queries: blockedWakeQueries } = await captureClientQueries(singleConnDb, () =>
         loadBlockedInboxActiveWakes(singleConnDb, companyId, reversedWithDupCandidates),
       );
@@ -835,7 +835,7 @@ describeAttentionEmbeddedPostgres("attention exhausted runs: zero-TOAST bound lo
       const blockedGenericBuffers =
         Number(blockedGenericPlan["Shared Hit Blocks"] ?? 0) + Number(blockedGenericPlan["Shared Read Blocks"] ?? 0);
       assertBucketRangeAndBitPlaneIndexPlan(blockedGenericPlan);
-      expect(blockedGenericBuffers).toBeLessThan(750);
+      expect(blockedGenericBuffers).toBeLessThan(500);
 
       // Verify recoveryActionId parity when an active wake also carries recoveryActionId.
       const recoveryActionId = randomUUID();
