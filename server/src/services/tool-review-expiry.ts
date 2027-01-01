@@ -54,7 +54,7 @@ export function toolReviewExpiryService(db: Db, onExpired: (input: {
             eq(issueThreadInteractions.kind, "request_confirmation"), eq(issueThreadInteractions.status, "pending"),
             eq(issueThreadInteractions.sourceRunId, toolInvocations.runId),
             eq(toolActionRequests.id, textAsUuid(sql`${issueThreadInteractions.payload}->'toolAction'->>'actionRequestId'`)),
-          ));
+          )).orderBy(asc(issueThreadInteractions.id));
       const matches = candidates.filter(input.matches);
       if (!matches.length) return;
       const cards = matches.map(row => row.interactionId);

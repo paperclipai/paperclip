@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
+  activityLog,
   agents,
   chatDeliveries,
   issueThreadInteractions,
@@ -112,6 +113,13 @@ describeEmbeddedPostgres("chat channels: github review workflow", () => {
           .rejects.toMatchObject({ reasonCode: "github_review_superseded" });
         expect(await approvals()).toEqual([expired, state === "closed" ? expired : pending, pending]);
       }
+      const expected = await db.select({ interactionId: toolActionRequests.interactionId, actionRequestId: toolActionRequests.id })
+        .from(toolActionRequests).where(and(eq(toolActionRequests.companyId, f.companyId), eq(toolActionRequests.status, "expired")))
+        .orderBy(asc(toolActionRequests.interactionId));
+      const events = await db.select({ interactions: sql`${activityLog.details}->'interactions'` }).from(activityLog)
+        .where(and(eq(activityLog.companyId, f.companyId), eq(activityLog.action, "issue.thread_interaction_updated"),
+          sql`${activityLog.details}->>'executionStatus' = 'expired'`));
+      expect(events).toEqual([{ interactions: expected }]);
     } finally {
       if (state === "closed") {
         await db.execute(sql`alter table issue_thread_interactions drop constraint test_expiry_failure`);
