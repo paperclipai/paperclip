@@ -4,7 +4,9 @@ const HANDOFF_WAKE_REQUEST_NOTE =
   "Entries with bodyInWakeRequest: true are quoted in full, under the same message ID, in the wake's current request section.";
 
 export const CONTINUATION_HANDOFF_NOTE =
-  "Messages with bodyInHandoff: true have the same ID and body as an entry in the Fresh session handoff. completedWorkInHandoff names the handoff entry that holds the completed-work summary: its ID, or entries[N] (its position in the handoff entries) when it has no ID. resultInHumanResponses: true means the result is the one shown for that ID in humanResponses.";
+  "Messages with bodyInHandoff: true have the same ID and body as an entry in the Fresh session handoff. completedWorkInHandoff names the handoff entry that holds the completed-work summary: its ID, or entries[N] (its position in the handoff entries) when it has no ID.";
+export const CONTINUATION_RESULT_NOTE =
+  "resultInHumanResponses: true means the result is the one shown for that ID in humanResponses.";
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== "object") return false;

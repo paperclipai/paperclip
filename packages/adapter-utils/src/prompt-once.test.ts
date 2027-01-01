@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   CONTINUATION_HANDOFF_NOTE,
+  CONTINUATION_RESULT_NOTE,
   compactPromptData,
   freshSessionHandoffBodies,
   referToShownBodies,
@@ -130,6 +131,18 @@ describe("wake prompt shows each body once", () => {
     }
     expect(wakePrompt).not.toContain("bodyInHandoff");
     expect(wakePrompt).not.toContain("completedWorkInHandoff");
+  });
+
+  it("explains a result reference whenever it uses one, with or without a handoff", () => {
+    const ctx = context();
+    const resumed = selectPaperclipPromptSections(ctx, { resumedSession: true, includeCommunicationGuidance: false }).wakePrompt;
+    for (const prompt of [freshPrompt(ctx), resumed]) {
+      expect(prompt).toContain('"resultInHumanResponses":true');
+      expect(count(prompt, CONTINUATION_RESULT_NOTE)).toBe(1);
+    }
+    const continuation = { ...ctx.paperclipWake.executionContinuation, interactionOutcomes: [] };
+    expect(freshPrompt({ ...ctx, paperclipWake: { ...ctx.paperclipWake, executionContinuation: continuation } }))
+      .not.toContain(CONTINUATION_RESULT_NOTE);
   });
 
   it("refers to a run summary that the handoff shows without an ID", () => {

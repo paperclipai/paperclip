@@ -28,6 +28,7 @@ import { paperclipChatFilePreparationDelivery } from "./chat-file-delivery.js";
 import { withoutModelHiddenRunIds } from "./model-facing-history.js";
 import {
   CONTINUATION_HANDOFF_NOTE,
+  CONTINUATION_RESULT_NOTE,
   compactPromptData,
   freshSessionHandoffBodies,
   referToShownBodies,
@@ -2922,6 +2923,9 @@ function renderPaperclipWakePromptBody(
     const { requestContext: historyContext, evidence } = referToShownBodies(
       quotedContext, { interactionOutcomes, completedActions, completedWork, recoveryOutcomes }, handoffBodies);
     if (handoffBodies.size > 0) lines.push(CONTINUATION_HANDOFF_NOTE);
+    if (Array.isArray(evidence.interactionOutcomes) && evidence.interactionOutcomes.some((outcome) => outcome?.resultInHumanResponses === true)) {
+      lines.push(CONTINUATION_RESULT_NOTE);
+    }
     const encodeData = (data: unknown) => markdownFencedText(JSON.stringify(compactPromptData(withoutModelHiddenRunIds(data)), (_key, value) =>
       typeof value === "string" ? value.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, "") : value,
     ).replace(/</g, "\\u003c").replace(/>/g, "\\u003e"));
