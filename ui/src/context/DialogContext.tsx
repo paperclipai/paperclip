@@ -71,8 +71,14 @@ type DialogStateValue = Pick<
 
 type DialogActionsValue = Omit<DialogContextValue, keyof DialogStateValue>;
 
+type OnboardingDialogStateValue = Pick<
+  DialogContextValue,
+  "onboardingOpen" | "onboardingRouteDismissed"
+>;
+
 const DialogStateContext = createContext<DialogStateValue | null>(null);
 const DialogActionsContext = createContext<DialogActionsValue | null>(null);
+const OnboardingDialogStateContext = createContext<OnboardingDialogStateValue | null>(null);
 
 export function DialogProvider({ children }: { children: ReactNode }) {
   const [newIssueOpen, setNewIssueOpen] = useState(false);
@@ -185,13 +191,27 @@ export function DialogProvider({ children }: { children: ReactNode }) {
     ],
   );
 
+  const onboardingStateValue = useMemo<OnboardingDialogStateValue>(
+    () => ({
+      onboardingOpen,
+      onboardingRouteDismissed,
+    }),
+    [onboardingOpen, onboardingRouteDismissed],
+  );
+
   return (
     <DialogActionsContext.Provider value={actionsValue}>
-      <DialogStateContext.Provider value={stateValue}>
-        {children}
-      </DialogStateContext.Provider>
+      <OnboardingDialogStateContext.Provider value={onboardingStateValue}>
+        <DialogStateContext.Provider value={stateValue}>
+          {children}
+        </DialogStateContext.Provider>
+      </OnboardingDialogStateContext.Provider>
     </DialogActionsContext.Provider>
   );
+}
+
+export function useOptionalOnboardingDialogState() {
+  return useContext(OnboardingDialogStateContext);
 }
 
 export function useDialogActions() {

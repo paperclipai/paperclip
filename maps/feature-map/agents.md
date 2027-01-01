@@ -16,7 +16,7 @@ Agent access: [companion](../agent-access-map/agents.md).
 
 - `hire`: `agents/hire` — choose identity, harness, model, and required account settings; edit
   reporting relationships through the agent configuration afterward.
-- `grok-bot`: `agents/grok-bot` — experimental existing-Bot agent setup through remote OAuth, routine credentials, and an authenticated two-way challenge; current contact, stop and explicit recovery.
+- `grok-bot`: `agents/grok-bot` — connect an existing Grok Bot through remote OAuth, routine credentials, and an authenticated two-way challenge. Check contact, stop work, and recover the connection.
 - `instructions`: `agents/instructions` — edit agent configuration and instruction files with durable revisions.
 - `organization`: `agents/organization` — inspect and change reporting relationships through supported controls.
 - `primary-agent`: `agents/primary-agent` — choose a personal primary agent for the company, confirm replacement, and inspect its roster/sidebar and task/chat defaults.
@@ -173,7 +173,7 @@ Preconditions: follow the [baseline](./README.md#before-driving-a-journey). Use 
 
 ### `hire-agent`
 
-Automated: [configuration form](../../ui/src/components/AgentConfigForm.render.test.tsx) covers mocked configuration-form UI behavior (mocked `NewAgent` page tests were removed; verify the new-agent page flow manually).
+Automated: [agent configuration E2E](../../tests/e2e/agent-configuration.spec.ts) and [configuration helpers](../../ui/src/components/AgentConfigForm.test.ts) cover configuration persistence (verify the new-agent page flow manually).
 
 For an agent-owned plugin environment, verify preparation before connecting,
 same-agent probes, account preservation after an environment change, failed
@@ -223,9 +223,9 @@ from the hiring picker; API fixture creation does not prove this UI journey.
 
 Automated: [instruction service](../../server/src/__tests__/agent-instructions-service.test.ts) and [instruction revisions](../../server/src/__tests__/agent-instruction-revisions.test.ts) cover file/revision contracts.
 
-The [AI account field regression](../../ui/src/components/ai-connections/AiConnectionField.test.tsx)
-checks duplicate provider names, account identity in choices and adoption confirmation,
-the exact selected grant, and disabled unavailable accounts with authorized metadata fixtures.
+The [AI connection model tests](../../ui/src/components/ai-connections/model.test.ts)
+and [AI personal connection recovery E2E](../../tests/e2e/ai-personal-connection-recovery.spec.ts)
+cover provider/account compatibility and recovery.
 Manually compare a personal API key and shared subscription with the same name in
 Harness / Runtime. Confirm their method, scope and available identity before saving.
 Reload the saved choice and verify the next eligible task uses it; labels alone
@@ -261,7 +261,7 @@ The notice must stay absent for native agents, other harnesses, and unsupported
 targets. Discovery failure must not imply that an upgrade is available.
 Navigate to another agent while an upgrade is pending. Its result must stay with
 the original agent, without showing success on the new page or redirecting back.
-Focused coverage: [configuration form](../../ui/src/components/AgentConfigForm.render.test.tsx) (mocked upgrade save-receipt UI tests were removed; verify upgrade save receipts manually).
+Focused coverage: [agent configuration E2E](../../tests/e2e/agent-configuration.spec.ts) (verify upgrade save receipts manually).
 
 For an existing native agent on a Daytona snapshot or immutable sandbox image,
 use **Test** in its saved Harness or Runtime configuration after a managed
@@ -281,7 +281,7 @@ or provider execution.
 
 ### `organization`
 
-Automated: none (mocked org-chart and built-in agent configuration modal UI tests were removed; verify manually).
+Automated: none (verify manually).
 
 Manual: Inspect a manager and report, change the relationship through the offered controls, and reload both views. Exercise a rejected invalid relationship. Configure a built-in agent and verify it retains its required identity and restrictions.
 
@@ -330,7 +330,7 @@ Sources: [Managed-agent CLI](../../cli/src/commands/managed-agent.ts), [profile 
 
 Choose **Invite an external agent → Grok Bot**, identify the Bot by its desktop name, connect its remote MCP plugin, configure a webhook-only routine, and verify delivery plus authenticated reply. Save & exit resumes the same agent. Keep pairing codes in browser authorization and routine credentials in Paperclip’s fields. A working Bot web URL is not required.
 
-Prerequisites: authenticated public HTTPS, Assistant connections (MCP), Paperclip Runner and Grok Bot experimental settings. Cloud uses its normal managed Runner environment. Provider usage is unknown. Routine uncertainty blocks new assignments until explicit inspection and recovery; stopping work revokes Paperclip authority without confirming remote termination.
+Use an authenticated public HTTPS instance with Assistant connections (MCP) and Paperclip Runner. An instance administrator enables **Grok Bot** in **Settings → General**. If Paperclip Runner is off, enable it in **Settings → Experimental**. Contact the hosting operator if either required setting is managed or hidden. Cloud uses its normal managed Runner environment. Provider usage is unknown. Routine uncertainty blocks new assignments until explicit inspection and recovery. Stopping work revokes Paperclip authority without confirming remote termination.
 
 Evidence: source implementation and focused protocol tests; real provider assigned/proactive workflows and deployed managed acceptance remain release gates.
 ### Documentation scope: Agents, organization, and runtime setup

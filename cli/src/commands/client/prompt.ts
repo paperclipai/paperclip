@@ -86,11 +86,11 @@ export function registerPromptCommands(program: Command): void {
       }),
   );
 
-  const board = program.command("board").description("Board operator operations");
+  const board = program.command("board").description("User operations");
   addCommonClientOptions(
     board
       .command("prompt")
-      .description("Create/update Paperclip work for an agent using board auth")
+      .description("Create/update Paperclip work for an agent using user auth")
       .requiredOption("--agent <agent>", "Target agent ID, shortname, or name")
       .option("-C, --company-id <id>", "Company ID")
       .option("--issue <issueId>", "Append as a comment to an existing issue")
@@ -116,7 +116,7 @@ export async function runAgentPrompt(
 ): Promise<PromptResult> {
   const ctx = resolveCommandContext(opts);
   if (ctx.profile.persona && ctx.profile.persona !== "agent") {
-    throw new Error(`Profile '${ctx.profileName}' is persona=${ctx.profile.persona}; use an agent profile or board prompt.`);
+    throw new Error(`Profile '${ctx.profileName}' is persona=${ctx.profile.persona}; use an agent profile or the \`board prompt\` command.`);
   }
   const body = normalizePrompt(prompt);
   const me = await ctx.api.get<Agent>("/api/agents/me");
@@ -144,7 +144,7 @@ export async function runBoardPrompt(
 ): Promise<PromptResult> {
   const ctx = resolveCommandContext(opts, { requireCompany: true });
   if (ctx.profile.persona && ctx.profile.persona !== "board") {
-    throw new Error(`Profile '${ctx.profileName}' is persona=${ctx.profile.persona}; use an agent prompt command or a board profile.`);
+    throw new Error(`Profile '${ctx.profileName}' is persona=${ctx.profile.persona}; use an agent prompt command or a user profile.`);
   }
   const body = normalizePrompt(prompt);
   const query = new URLSearchParams({ companyId: ctx.companyId ?? "" });
@@ -255,7 +255,7 @@ function assertAgentMatchesReference(agent: Agent, reference: string): void {
   ].some((value) => value?.toLowerCase() === normalized);
   if (!matches) {
     throw new Error(
-      `Agent key belongs to ${agent.name} (${agent.id}), not '${reference}'. Use the matching agent or a board prompt.`,
+      `Agent key belongs to ${agent.name} (${agent.id}), not '${reference}'. Use the matching agent or the \`board prompt\` command.`,
     );
   }
 }

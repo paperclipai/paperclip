@@ -18,10 +18,24 @@ import {
   toolConnections,
 } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
-import { githubConnectionEventService } from "../services/github-connection-events.js";
+import { connectionEventLeaseBackoffMs, githubConnectionEventService } from "../services/github-connection-events.js";
+import { reconcilePendingSlackCloudEnrollments } from "../services/chat-channels/slack/cloud-enrollment.js";
+import { reconcileRegisteredSlackFormWork } from "../services/chat-channels/slack/form-owner.js";
+
+// Pass-through spies: the real reconcilers run, and the backoff test can see
+// that Slack work still runs while a failed lease is held.
+vi.mock("../services/chat-channels/slack/cloud-enrollment.js", async importOriginal => {
+  const actual = await importOriginal<typeof import("../services/chat-channels/slack/cloud-enrollment.js")>();
+  return { ...actual, reconcilePendingSlackCloudEnrollments: vi.fn(actual.reconcilePendingSlackCloudEnrollments) };
+});
+vi.mock("../services/chat-channels/slack/form-owner.js", async importOriginal => {
+  const actual = await importOriginal<typeof import("../services/chat-channels/slack/form-owner.js")>();
+  return { ...actual, reconcileRegisteredSlackFormWork: vi.fn(actual.reconcileRegisteredSlackFormWork) };
+});
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { logger } from "../middleware/logger.js";
-import type { PaperclipCloudConnector } from "../services/paperclip-cloud-connector.js";
+import { PaperclipCloudConnectorError } from "../services/oauth-broker-types.js";
+import type { WebhookBrokerConnector } from "../services/webhook-broker-plugin.js";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -30,6 +44,19 @@ import {
 const externalTestDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_GITHUB_EVENTS_TEST_DATABASE_URL");
 const embeddedPostgresSupport = externalTestDatabaseUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
+
+describe("connection event lease backoff", () => {
+  it("doubles from 5s to a 60s cap with equal jitter and honors a longer Retry-After", () => {
+    expect([1, 2, 3, 4, 5, 6, 20].map(failures => connectionEventLeaseBackoffMs(failures, undefined, () => 1)))
+      .toEqual([5_000, 10_000, 20_000, 40_000, 60_000, 60_000, 60_000]);
+    expect(connectionEventLeaseBackoffMs(1, undefined, () => 0)).toBe(2_500);
+    expect(connectionEventLeaseBackoffMs(4, undefined, () => 0)).toBe(20_000);
+    // A shorter Retry-After never shortens the backoff; a longer one is honored.
+    expect(connectionEventLeaseBackoffMs(3, 5_000, () => 1)).toBe(20_000);
+    expect(connectionEventLeaseBackoffMs(1, 120_000, () => 0)).toBe(120_000);
+    expect(connectionEventLeaseBackoffMs(1, 24 * 3600_000, () => 0)).toBe(300_000);
+  });
+});
 
 describeEmbeddedPostgres("GitHub connection event delivery", () => {
   let db!: ReturnType<typeof createDb>;
@@ -163,7 +190,7 @@ describeEmbeddedPostgres("GitHub connection event delivery", () => {
       setWebhookBinding: vi.fn(async () => undefined),
       leaseEvents: vi.fn(async () => ({ leaseId: `lease-${++poll}`, events: [leasedEvent], failedEventIds: ["undecryptable-delivery"] })),
       acknowledgeEvents: vi.fn(async () => 1),
-    } as unknown as PaperclipCloudConnector;
+    } as unknown as WebhookBrokerConnector;
     let currentTime = new Date("2026-09-04T12:00:05.000Z");
     const service = githubConnectionEventService(db, { connector, now: () => currentTime });
 
@@ -211,7 +238,9 @@ describeEmbeddedPostgres("GitHub connection event delivery", () => {
       statusLabel: "Merged",
       statusCategory: "succeeded",
       statusTone: "success",
+      liveness: "fresh",
       isTerminal: true,
+      nextRefreshAt: null,
       refreshToken: null,
       refreshStartedAt: null,
       remoteVersion: "2026-09-04T11:59:01.000Z",
@@ -363,7 +392,7 @@ describeEmbeddedPostgres("GitHub connection event delivery", () => {
         return ({ leaseId: `lease-${++poll}`, events: [leasedEvent] });
       }),
       acknowledgeEvents: vi.fn(async () => 1),
-    } as unknown as PaperclipCloudConnector;
+    } as unknown as WebhookBrokerConnector;
     let currentTime = new Date("2026-09-04T12:00:05.000Z");
     const service = githubConnectionEventService(db, { connector, now: () => currentTime });
 
@@ -444,5 +473,128 @@ describeEmbeddedPostgres("GitHub connection event delivery", () => {
       leasedEvent.id,
     ));
     expect(receipt).toMatchObject({ status: "processed", attempts: mode === "rollback-race" ? 2 : 1 });
+  });
+  it("backs a failed lease off exponentially instead of retrying every 5s, and resets after a success", async () => {
+    const companyId = randomUUID();
+    const applicationId = randomUUID();
+    const connectionId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Paperclip", issuePrefix: "GHB" });
+    await db.insert(toolApplications).values({ id: applicationId, companyId, applicationKey: `github-${randomUUID()}`,
+      name: "GitHub", type: "mcp_http", status: "active" });
+    await db.insert(toolConnections).values({ id: connectionId, companyId, applicationId, name: "GitHub",
+      uid: `github-${randomUUID()}`, transport: "mcp_remote", authKind: "oauth", credentialPolicy: "per_user",
+      status: "active", enabled: true, config: { sourceTemplateKey: "github", oauth: { connectorProfile: "github.code" } },
+      transportConfig: {} });
+    await db.insert(connectionGrants).values({ id: randomUUID(), companyId, connectionId, kind: "user",
+      subjectUserId: `github-owner-${randomUUID()}`, status: "active", isDefault: false,
+      providerTenant: { oauth: { strategy: "paperclip_cloud_connector", accessTokenExpiresAt: null } } });
+
+    let currentTime = new Date("2099-01-01T00:00:00.000Z");
+    const busy = () => new PaperclipCloudConnectorError("Paperclip Cloud connector rejected the request", "CONNECTOR_REQUEST_FAILED",
+      503, currentTime.getTime() + 5_000, "CONNECTOR_BUSY");
+    const connector = {
+      getCapabilities: vi.fn(async () => ["github.code" as const]),
+      setWebhookBinding: vi.fn(async () => undefined),
+      leaseEvents: vi.fn(async () => { throw busy(); }),
+      acknowledgeEvents: vi.fn(async () => 0),
+    } as unknown as WebhookBrokerConnector;
+    const service = githubConnectionEventService(db, { connector, now: () => currentTime, random: () => 1 });
+    const advance = (ms: number) => { currentTime = new Date(currentTime.getTime() + ms); };
+
+    // Each failure doubles the hold: delivery retries (forDelivery bypasses the
+    // ordinary schedule) and wakes inside it never reach the broker.
+    let calls = 0;
+    for (const backoff of [5_000, 10_000, 20_000, 40_000, 60_000, 60_000]) {
+      await expect(service.pollOnce({ forDelivery: true })).rejects.toBeInstanceOf(PaperclipCloudConnectorError);
+      expect(connector.leaseEvents).toHaveBeenCalledTimes(++calls);
+      expect(service.nextPollAt()).toBe(currentTime.getTime() + backoff);
+      advance(backoff - 1);
+      vi.mocked(reconcilePendingSlackCloudEnrollments).mockClear();
+      vi.mocked(reconcileRegisteredSlackFormWork).mockClear();
+      await expect(service.pollOnce({ forDelivery: true })).resolves.toMatchObject({ leased: 0 });
+      // The hold covers only the broker lease: Slack enrollment and form work still run.
+      expect(reconcilePendingSlackCloudEnrollments).toHaveBeenCalledTimes(1);
+      expect(reconcileRegisteredSlackFormWork).toHaveBeenCalledTimes(1);
+      await expect(service.pollOnce()).resolves.toMatchObject({ leased: 0 });
+      expect(connector.leaseEvents).toHaveBeenCalledTimes(calls);
+      advance(1);
+    }
+
+    // A success clears the backoff, so the next failure starts again at 5s.
+    vi.mocked(connector.leaseEvents).mockResolvedValueOnce(null);
+    await expect(service.pollOnce({ forDelivery: true })).resolves.toMatchObject({ leased: 0 });
+    expect(connector.leaseEvents).toHaveBeenCalledTimes(++calls);
+    await expect(service.pollOnce({ forDelivery: true })).rejects.toBeInstanceOf(PaperclipCloudConnectorError);
+    expect(service.nextPollAt()).toBe(currentTime.getTime() + 5_000);
+  });
+
+  it("keeps the verified repository snapshot when an installation only accepts new permissions", async () => {
+    // PAPERCLIP-BACKEND-3W (2026-12-23): installation.new_permissions_accepted
+    // discarded the repository list, so authorized projects asked for GitHub
+    // access again until the next access refresh.
+    const companyId = randomUUID();
+    const applicationId = randomUUID();
+    const connectionId = randomUUID();
+    const grantId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Paperclip", issuePrefix: "GHP" });
+    await db.insert(toolApplications).values({ id: applicationId, companyId, applicationKey: `github-${randomUUID()}`,
+      name: "GitHub", type: "mcp_http", status: "active" });
+    await db.insert(toolConnections).values({ id: connectionId, companyId, applicationId, name: "GitHub",
+      uid: `github-${randomUUID()}`, transport: "mcp_remote", authKind: "oauth", credentialPolicy: "per_user",
+      status: "active", enabled: true, config: { sourceTemplateKey: "github", oauth: { connectorProfile: "github.code" } },
+      transportConfig: {} });
+    const github = {
+      userId: "42",
+      login: "octocat",
+      installationCount: 1,
+      repositoryCount: 2,
+      repositorySelection: "selected" as const,
+      installationIds: ["101"],
+      installationOwnerLogins: ["paperclipai"],
+      repositories: [
+        { id: "201", fullName: "paperclipai/paperclip", installationId: "101", private: false },
+        { id: "202", fullName: "paperclipai/paperclip-cloud", installationId: "101", private: true },
+      ],
+      accessRevision: "verified-revision",
+      lastAccessRefreshAt: "2026-09-04T11:00:00.000Z",
+      webhookHealth: "pending" as const,
+    };
+    await db.insert(connectionGrants).values({ id: grantId, companyId, connectionId, kind: "user",
+      subjectUserId: `github-owner-${randomUUID()}`, status: "active", isDefault: false,
+      providerTenant: { oauth: { strategy: "paperclip_cloud_connector", accessTokenExpiresAt: null }, github } });
+
+    const leasedEvent = {
+      id: "delivery_new_permissions_101",
+      provider: "github" as const,
+      event: "installation",
+      action: "new_permissions_accepted",
+      installationId: "101",
+      repositoryId: null,
+      createdAt: "2026-09-04T12:00:00.000Z",
+      bindingIds: [`${grantId}_101`],
+      payload: {},
+    };
+    const connector = {
+      getCapabilities: vi.fn(async () => ["github.code" as const]),
+      setWebhookBinding: vi.fn(async () => undefined),
+      leaseEvents: vi.fn(async () => ({ leaseId: "lease-permissions", events: [leasedEvent] })),
+      acknowledgeEvents: vi.fn(async () => 1),
+    } as unknown as WebhookBrokerConnector;
+    const currentTime = new Date("2026-09-04T12:00:05.000Z");
+    const service = githubConnectionEventService(db, { connector, now: () => currentTime });
+
+    await service.pollOnce({ forDelivery: true });
+
+    const [delivery] = await db.select().from(connectionEventDeliveries)
+      .where(eq(connectionEventDeliveries.providerDeliveryId, leasedEvent.id));
+    expect(delivery?.status).toBe("processed");
+    const [grant] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, grantId));
+    const updated = grant!.providerTenant!.github!;
+    expect(updated.repositories).toEqual(github.repositories);
+    expect(updated.accessRevision).toBe("verified-revision");
+    expect(updated.lastAccessRefreshAt).toBe(github.lastAccessRefreshAt);
+    expect(updated.bindingSync).toBeUndefined();
+    expect(updated).toMatchObject({ installationIds: ["101"], installationCount: 1, repositoryCount: 2,
+      repositorySelection: "selected", webhookHealth: "healthy", lastWebhookAt: currentTime.toISOString() });
   });
 });

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
-import { agents, chatEndpoints, authUsers, heartbeatRuns, issues, companies, companyMemberships, principalPermissionGrants, companySecrets, companySecretBindings, companySecretProviderConfigs, connectionGrants, connectionGrantMembers, connectionGrantDelegations, userSecretDefinitions, createDb, plugins, toolApplications, toolConnections, toolCatalogEntries, toolConnectionInstalls, toolProfiles, toolProfileBindings, resourceLifecycleEvents, type Db } from "@paperclipai/db";
+import { agents, chatEndpoints, authUsers, heartbeatRuns, issues, companies, companyMemberships, principalPermissionGrants, companySecrets, companySecretBindings, companySecretProviderConfigs, connectionGrants, connectionGrantMembers, connectionGrantDelegations, userSecretDefinitions, createDb, plugins, toolApplications, toolConnections, toolCatalogEntries, toolConnectionInstalls, toolProfiles, toolProfileBindings, toolPolicies, resourceLifecycleEvents, type Db } from "@paperclipai/db";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { toolAccessService } from "../services/tool-access.js";
@@ -10,6 +10,8 @@ import { emailConnectionService } from "../services/email-connections.js";
 import { accessService } from "../services/access.js";
 import { secretService } from "../services/secrets.js";
 import { slackSearchOAuthService } from "../services/connectors/slack-search-oauth.js";
+import { grantConnectionAgentTools } from "../services/connection-agent-access.js";
+import { lockAgentRuntimeEvents } from "../services/agent-runtime-locks.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const describeDatabase = support.supported ? describe : describe.skip;
@@ -87,7 +89,7 @@ describeDatabase("connector access runtime synchronization", () => {
     const held = new Promise<void>(resolve => { locked = resolve; });
     const resume = new Promise<void>(resolve => { release = resolve; });
     const blocker = db.transaction(async tx => {
-      await tx.select().from(agents).where(eq(agents.id, agentId)).for("no key update");
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"paperclip_agent_runtime:" + agentId}, 0))`);
       locked(); await resume;
     });
     await held;
@@ -279,7 +281,7 @@ describeDatabase("connector access runtime synchronization", () => {
     const held = new Promise<void>(resolve => { locked = resolve; });
     const mayFinish = new Promise<void>(resolve => { resume = resolve; });
     const blocker = db.transaction(async tx => {
-      await tx.select().from(agents).where(eq(agents.id, peerId)).for("no key update");
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"paperclip_agent_runtime:" + peerId}, 0))`);
       locked(); await mayFinish;
     });
     await held;
@@ -328,7 +330,7 @@ describeDatabase("connector access runtime synchronization", () => {
     const held = new Promise<void>(resolve => { locked = resolve; });
     const resume = new Promise<void>(resolve => { release = resolve; });
     const blocker = db.transaction(async tx => {
-      await tx.select().from(agents).where(eq(agents.id, lower)).for("no key update");
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"paperclip_agent_runtime:" + lower}, 0))`);
       locked(); await resume;
     });
     await held;
@@ -368,7 +370,7 @@ describeDatabase("connector access runtime synchronization", () => {
     const cleanupStarted = new Promise<number>(resolve => { started = resolve; });
     const settings = db.transaction(async tx => {
       await tx.execute(sql`SET LOCAL lock_timeout = '8s'`);
-      await tx.select().from(agents).where(eq(agents.id, lower)).for("no key update");
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"paperclip_agent_runtime:" + lower}, 0))`);
       locked(); await maySave;
       return toolAccessService(tx as unknown as Db).updateApplication(applicationId, { name: "Concurrent delegation settings" });
     });
@@ -404,7 +406,7 @@ describeDatabase("connector access runtime synchronization", () => {
     const whole = db.transaction(async tx => {
       await tx.execute(sql`SET LOCAL lock_timeout = '8s'`);
       await tx.select().from(connectionGrants).where(eq(connectionGrants.id, grant.id)).for("update");
-      await tx.select().from(agents).where(eq(agents.companyId, companyId)).orderBy(agents.id).for("no key update");
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('paperclip_agent_runtime:' || id::text, 0)) FROM agents WHERE company_id = ${companyId} ORDER BY id`);
       locked(); await mayRevoke;
       return toolAccessService(tx as unknown as Db).revokeConnectionGrant(connectionId, grant.id);
     });
@@ -597,6 +599,31 @@ describeDatabase("connector access runtime synchronization", () => {
     expect((await db.select().from(companyMemberships).where(eq(companyMemberships.id, member.id)))[0].status).toBe("suspended");
     expect((await db.select().from(connectionGrantMembers).where(eq(connectionGrantMembers.grantId, organization.id))).map(row => row.subjectId)).toEqual(["bob"]);
   }, 15000);
+  it("scopes a granted ask-first tool policy to its agent without waiting on unrelated agents", async () => {
+    const [entry] = await db.insert(toolCatalogEntries).values({ companyId, applicationId, connectionId, name: "Write", toolName: "write", versionHash: "fixture", riskLevel: "write" }).returning();
+    const before = (await events()).length;
+    let locked!: () => void; let resume!: () => void;
+    const held = new Promise<void>(resolve => { locked = resolve; });
+    const mayFinish = new Promise<void>(resolve => { resume = resolve; });
+    const blocker = db.transaction(async tx => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"paperclip_agent_runtime:" + peerId}, 0))`);
+      locked(); await mayFinish;
+    });
+    await held;
+    try {
+      await db.transaction(async tx => {
+        await tx.execute(sql`SET LOCAL lock_timeout = '2s'`);
+        await lockAgentRuntimeEvents(tx, companyId, { agentIds: [agentId] });
+        await grantConnectionAgentTools(tx as unknown as Db, {
+          connection: { id: connectionId, companyId, applicationId }, agentId, userId: "alice",
+          tools: [{ catalogEntryId: entry.id, toolName: "write", versionHash: "fixture", permission: "ask_first" }],
+        });
+      });
+    } finally { resume(); await blocker; }
+    expect((await events()).slice(before).map(event => event.resourceId)).toEqual([agentId]);
+    const [policy] = await db.select().from(toolPolicies).where(and(eq(toolPolicies.companyId, companyId), eq(toolPolicies.name, `connection-intent:${agentId}:${entry.id}`)));
+    expect(policy).toMatchObject({ policyType: "require_approval", selectors: { agentId, connectionId, catalogEntryId: entry.id }, conditions: { actor: { agentId } } });
+  }, 15000);
   it("invalidates only the owner of an agent secret binding", async () => {
     const [secret] = await db.insert(companySecrets).values({ companyId, key: "binding", name: "Binding fixture" }).returning();
     const before = (await events()).length;
@@ -713,7 +740,7 @@ describeDatabase("connector access runtime synchronization", () => {
     const deletionStarted = new Promise<number>(resolve => { started = resolve; });
     const save = db.transaction(async tx => {
       await tx.execute(sql`SET LOCAL lock_timeout = '8s'`);
-      await tx.select().from(agents).where(eq(agents.id, agentId)).for("no key update");
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"paperclip_agent_runtime:" + agentId}, 0))`);
       locked(); await maySave;
       return updateAgentConfigurationInTransaction(tx as unknown as Db, agentId, { adapterConfig: { env: {} } });
     });

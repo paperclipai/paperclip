@@ -1,4 +1,4 @@
-import { useCallback, useEffect } from "react";
+import { useCallback, useEffect, useMemo } from "react";
 import { History } from "lucide-react";
 import { EmptyState } from "@/components/EmptyState";
 import { PageTabBar } from "@/components/PageTabBar";
@@ -24,13 +24,17 @@ export function AuditHub({ section }: { section: AuditSection }) {
   const { selectedCompanyId } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
   const [searchParams, setSearchParams] = useSearchParams();
-  const scope = auditScopeFromSearchParams(searchParams);
+  const searchKey = searchParams.toString();
+  const scope = useMemo(() => auditScopeFromSearchParams(new URLSearchParams(searchKey)), [searchKey]);
+  const lockedEntity = useMemo(
+    () => (scope.entityType && scope.entityId ? { type: scope.entityType, id: scope.entityId } : undefined),
+    [scope.entityId, scope.entityType],
+  );
   const mode: AuditFeedMode = scope.mode === "agents" ? "agents" : "all";
   const routineId = scope.entityType === "routine" ? scope.entityId ?? undefined : undefined;
   const actionParam = searchParams.get("action");
   const actionDomain = [
     "issue.",
-    "case.",
     "agent.",
     "heartbeat.",
     "approval.",
@@ -89,15 +93,6 @@ export function AuditHub({ section }: { section: AuditSection }) {
     }, { replace: true });
   }, [setSearchParams]);
 
-  const handleEntityIdChange = useCallback((next: string) => {
-    setSearchParams((current) => {
-      const params = new URLSearchParams(current);
-      if (next.trim()) params.set("entityId", next);
-      else params.delete("entityId");
-      return params;
-    }, { replace: true });
-  }, [setSearchParams]);
-
   const handleClearFilters = useCallback(() => {
     setSearchParams((current) => {
       const params = new URLSearchParams(current);
@@ -108,24 +103,30 @@ export function AuditHub({ section }: { section: AuditSection }) {
     }, { replace: true });
   }, [setSearchParams]);
 
+  const handleSectionChange = useCallback(
+    (value: string) => {
+      const next = value as AuditSection;
+      if (next === section) return;
+      navigate(auditSectionHref(next, scope));
+    },
+    [navigate, scope, section],
+  );
+
   if (!selectedCompanyId) {
     return <EmptyState icon={History} message="Select an organization to view Audit." />;
   }
 
   return (
-    <div className="space-y-6">
+    <div className="min-w-0 max-w-full space-y-6">
       <div>
         <h1 className="text-3xl font-semibold tracking-tight text-foreground">Audit</h1>
       </div>
 
       <Tabs
         value={section}
-        onValueChange={(value) => {
-          const next = value as AuditSection;
-          navigate(auditSectionHref(next, scope));
-        }}
+        onValueChange={handleSectionChange}
       >
-        <PageTabBar items={AUDIT_SECTIONS} value={section} align="start" />
+        <PageTabBar items={AUDIT_SECTIONS} value={section} onValueChange={handleSectionChange} align="start" />
       </Tabs>
 
       {section === "commentary" ? (
@@ -142,25 +143,22 @@ export function AuditHub({ section }: { section: AuditSection }) {
           onActionDomainChange={handleActionDomainChange}
           entityType={scope.entityType ?? "__all"}
           onEntityTypeChange={handleEntityTypeChange}
-          entityId={scope.entityId ?? ""}
-          onEntityIdChange={handleEntityIdChange}
           onClearFilters={handleClearFilters}
           lockedAgentId={scope.agentId ?? undefined}
           lockedRunId={scope.runId ?? undefined}
-          lockedEntity={
-            scope.entityType && scope.entityId
-              ? { type: scope.entityType, id: scope.entityId }
-              : undefined
-          }
+          lockedEntity={lockedEntity}
         />
       ) : section === "runs" ? (
         <AuditRuns companyId={selectedCompanyId} routineId={routineId} />
-      ) : section === "budgets" ? (
-        <Costs embedded initialTab="budgets" lockTab />
       ) : section === "timeline" ? (
         <Timeline embedded />
       ) : (
-        <Costs embedded initialTab="overview" hideBudgetsTab />
+        <Costs
+          embedded
+          initialTab={section === "budgets" ? "budgets" : "overview"}
+          lockTab={section === "budgets"}
+          hideBudgetsTab={section !== "budgets"}
+        />
       )}
     </div>
   );

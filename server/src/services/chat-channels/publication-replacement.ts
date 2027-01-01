@@ -1,4 +1,6 @@
 import { slackPublicProgressReceiptToReplace, slackPublicProgressSupersessionReason, isSlackPublicProgress, slackProgressCompletionTarget } from "./slack/public-progress.js";
+import { nativeProgressOrTeamsFastResponseToReplace, teamsFastResponseReceiptToReplace, teamsPublicProgressSupersessionReason, isTeamsNativeProgress } from "./microsoft-teams/public-progress.js";
+import { nativeProgressOrDiscordFastResponseToReplace, discordFastResponseReceiptToReplace, discordPublicProgressSupersessionReason, isDiscordNativeProgress } from "./discord/public-progress.js";
 import { imessageProgressSupersessionReason } from "./imessage-photon/publications.js";
 import { fastResponseRequests } from "@paperclipai/db";
 
@@ -124,10 +126,16 @@ export function createChatPublicationReplacement(db: Db, options: ChatPublicatio
         .for("update")
         .then((rows) => rows[0] ?? null);
     });
-    if ((await endpointRecord(publication.endpointId))?.endpoint.provider === "slack") {
-      const reason = await slackPublicProgressSupersessionReason(db, publication, runId);
-      if (reason) return reason;
-    }
+    const milestoneProvider = (await endpointRecord(publication.endpointId))?.endpoint.provider;
+    const providerSupersessionReason =
+      milestoneProvider === "slack"
+        ? await slackPublicProgressSupersessionReason(db, publication, runId)
+        : milestoneProvider === "microsoft-teams"
+          ? await teamsPublicProgressSupersessionReason(db, publication, runId)
+          : milestoneProvider === "discord"
+            ? await discordPublicProgressSupersessionReason(db, publication, runId)
+            : null;
+    if (providerSupersessionReason) return providerSupersessionReason;
     const baseProgressKey = `run:${runId}:${progress}:${publication.endpointId}`;
     const nativeProgressPrefix = `run:${runId}:working:${publication.endpointId}:native:`;
     const isTerminalizableProgress =
@@ -327,11 +335,21 @@ export function createChatPublicationReplacement(db: Db, options: ChatPublicatio
       });
   }
 
+  function isNonReplaceableAttachmentPayload(
+    payload: SafeChatPublicationPayload,
+  ): boolean {
+    return Boolean(
+      payload.attachmentIds?.length ||
+        payload.transportPart?.mode === "telegram_markdown_attachment" ||
+        payload.transportPart?.mode === "discord_markdown_attachment",
+    );
+  }
+
   async function runPublicationToReplace(
     publication: typeof chatPublications.$inferSelect,
     payload: SafeChatPublicationPayload,
   ): Promise<string | null> {
-    if (payload.attachmentIds?.length) return null;
+    if (isNonReplaceableAttachmentPayload(payload)) return null;
     const currentRunId =
       runIdFromMilestonePublication(publication) ??
       (publication.commentId
@@ -387,9 +405,10 @@ export function createChatPublicationReplacement(db: Db, options: ChatPublicatio
             row.payload.progressState !== undefined,
         );
         if (!replacement?.providerMessageId) {
-          if ((await endpointRecord(publication.endpointId))?.endpoint.provider === "slack") {
-            return slackPublicProgressReceiptToReplace(db, publication, currentRunId);
-          }
+          const provider = (await endpointRecord(publication.endpointId))?.endpoint.provider;
+          if (provider === "slack") return slackPublicProgressReceiptToReplace(db, publication, currentRunId);
+          if (provider === "microsoft-teams") return teamsFastResponseReceiptToReplace(db, publication, currentRunId);
+          if (provider === "discord") return discordFastResponseReceiptToReplace(db, publication, currentRunId);
           return null;
         }
         if (
@@ -463,7 +482,7 @@ export function createChatPublicationReplacement(db: Db, options: ChatPublicatio
     publication: typeof chatPublications.$inferSelect,
     payload: SafeChatPublicationPayload,
   ): Promise<string | null> {
-    if (payload.attachmentIds?.length) return null;
+    if (isNonReplaceableAttachmentPayload(payload)) return null;
     const notice = parseInboundWakePublicationKey(publication.idempotencyKey);
     let wakeId: string | null =
       notice && notice.state !== "queued" ? notice.wakeId : null;
@@ -684,12 +703,21 @@ export function createChatPublicationReplacement(db: Db, options: ChatPublicatio
         .then((rows) => rows[0]?.providerMessageId ?? null);
       if (providerMessageId) return providerMessageId;
     }
-    return null;
+    const provider = (await endpointRecord(publication.endpointId))?.endpoint.provider;
+    if (provider === "discord") return nativeProgressOrDiscordFastResponseToReplace(db, publication, interaction.sourceRunId);
+    return nativeProgressOrTeamsFastResponseToReplace(db, publication, interaction.sourceRunId, provider);
   }
 
   async function progressSupersededByFastResponse(publication: typeof chatPublications.$inferSelect): Promise<boolean> {
     if (!["queued", "working"].includes(publication.payload.progressState ?? "")) return false;
     if (isSlackPublicProgress(publication)) return false;
+    const fastProvider = (await endpointRecord(publication.endpointId))?.endpoint.provider;
+    if (
+      (isTeamsNativeProgress(publication) && fastProvider === "microsoft-teams") ||
+      (isDiscordNativeProgress(publication) && fastProvider === "discord")
+    ) {
+      return false;
+    }
     const runId = runIdFromMilestonePublication(publication);
     const [run] = runId ? await db.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, publication.companyId), eq(heartbeatRuns.id, runId))) : [];
     const sourceCommentId = typeof run?.context?.wakeCommentId === "string" ? run.context.wakeCommentId : typeof run?.context?.commentId === "string" ? run.context.commentId : publication.commentId;

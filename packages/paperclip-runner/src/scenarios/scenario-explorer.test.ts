@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 
-import { beforeAll, describe, expect, it } from "vitest";
+import { assert, beforeAll, describe, expect, it } from "vitest";
 
 import { CAPABILITY_SEMANTIC_TOOL_CATALOG } from "../tools/capability-semantic-tool-catalog.js";
 import { CAPABILITY_CONTROL_PLANE_OWNED_OPERATION_IDS } from "../tools/capability-semantic-tool-types.js";
@@ -45,10 +45,10 @@ function entryFor(id: string): CapabilityScenarioIndexEntry {
 }
 
 describe("capability scenario index", () => {
-  it("covers all 106 eval cases across the 16 groups", () => {
-    expect(index.entries).toHaveLength(106);
+  it("covers all 103 eval cases across the 16 groups", () => {
+    expect(index.entries).toHaveLength(103);
     expect(index.groups).toHaveLength(16);
-    expect(index.groups.reduce((total, group) => total + group.count, 0)).toBe(106);
+    expect(index.groups.reduce((total, group) => total + group.count, 0)).toBe(103);
   });
 
   it("declares an actor role, task mode, and seed for every scenario", () => {
@@ -143,13 +143,18 @@ describe("capability scenario runs", () => {
   }, 60_000);
 
   it("uses fixture time only — no wall-clock instant appears in a fake run", async () => {
-    const artifact = await capabilityRunScenario(entryFor("hb-scoped-wake-01"));
-    const currentYear = new Date().getUTCFullYear();
+    const entry = entryFor("hb-scoped-wake-01");
+    const { epochMs } = capabilityScenarioFixture(entry).seed;
+    assert.isDefined(epochMs);
+    const artifact = await capabilityRunScenario(entry);
+    expect(artifact.timeline.length).toBeGreaterThan(0);
+    // Seed history starts one hour before the run. The fixture clock advances in seconds.
     for (const item of artifact.timeline) {
-      expect(item.at).toMatch(/^2026-08-0[89]T/);
-      expect(item.at.startsWith(`${currentYear}-`) && item.at.includes(":")).toBe(
-        item.at.startsWith("2026-"),
-      );
+      const offsetSeconds = (Date.parse(item.at) - epochMs) / 1_000;
+      expect(Number.isInteger(offsetSeconds)).toBe(true);
+      expect(offsetSeconds).toBeGreaterThanOrEqual(-3_600);
+      expect(offsetSeconds).toBeLessThan(86_400);
+      expect(item.at).toBe(new Date(epochMs + offsetSeconds * 1_000).toISOString());
     }
   });
 

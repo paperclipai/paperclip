@@ -189,7 +189,7 @@ export async function startRunnerApiTestServer(options: {
         authority: new PaperclipRunnerToolAuthority(db, binding),
         async snapshot() {
           return {
-            issues: await db.select().from(issues).where(eq(issues.companyId, companyId)),
+            issues: await db.select().from(issues).where(eq(issues.companyId, companyId)).orderBy(issues.issueNumber, issues.id),
             issueDocuments: await db.select().from(issueDocuments).where(eq(issueDocuments.companyId, companyId)),
             projectWorkspaces: await db.select().from(projectWorkspaces).where(eq(projectWorkspaces.companyId, companyId)),
             projects: await db.select().from(projects).where(eq(projects.companyId, companyId)),

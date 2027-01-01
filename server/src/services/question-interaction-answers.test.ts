@@ -1,6 +1,17 @@
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
+import { questionSetToAskUserQuestionsPayload } from "@paperclipai/shared";
+import { pendingReviewQuestionPayload } from "./question-interaction-answers.js";
+
+it.each(["mcp-elicit:call", "mcp-elicitation:call", "mcp-task-input:task"])("keeps the app's enum closed for %s", key => {
+  const payload = questionSetToAskUserQuestionsPayload({
+    schema: "paperclip.question_set.v1",
+    questions: [{ id: "color", prompt: "Choose a color", required: true, answerMode: "single_select",
+      options: [{ id: "blue", label: "Blue" }, { id: "red", label: "Red" }] }],
+  });
+  expect(pendingReviewQuestionPayload(payload, key)).toEqual(payload);
+});
 
 it("isolates pathological patterns throughout canonical answer validation", () => {
   const moduleUrl = new URL("./question-interaction-answers.ts", import.meta.url).href;

@@ -233,6 +233,25 @@ a new background obligation. An uncertain acknowledgement never proves that
 files were saved. This adds no provider turn, recovery generation or retry budget,
 and the normal save and stop receipts still govern continuation.
 
+A restore of the last save can also find a full disk. When the sandbox was
+resumed from an earlier run, its own files are the cause, not the saved
+workspace. The run's lease then drops its reuse scope and records
+`reusableSandboxLeaseSuperseded` with reason `sandbox_disk_full`. The restore
+is retried within the normal bootstrap budget. That retry's acquisition treats
+the full sandbox as obsolete and cleans it up through the obsolete-lease path,
+which keeps its export and parked-file protections. Then it restores on a new
+sandbox. A sandbox created for the run has nothing from an earlier run, and a
+new one has the same disk, so a full disk there still goes to the board.
+
+When a final workspace save on a managed sandbox needs the read-only fallback
+or finishes with less than 2 GiB free, Paperclip also retires the reusable
+sandbox lease after the snapshot commits so the next run starts on a fresh
+sandbox. During disk-full save recovery on managed sandboxes, if inactive
+provider-pack reclamation does not free space, Paperclip also reclaims
+well-known package-manager caches under `$HOME` and untracked dependency
+directories (`node_modules` next to `package.json`, Python virtualenvs with
+`pyvenv.cfg`) that workspace snapshots already exclude before retrying the save.
+
 Known publication receipts and exact API mutation receipts carry forward.
 Uncertain API mutations and upstream tool mutations remain fenced across run
 replacement. Reads and independent work remain available. Generic upstream
@@ -247,6 +266,32 @@ Maintenance allows an initial attempt and five retries at 30, 60, 120, 240 and
 first failure. A longer provider cooldown takes precedence. Restarts, phase
 changes and rescans do not replenish the budget. Existing stricter execution
 retry limits remain separate.
+
+### Limit for work without a person
+
+Each recovery path has its own cap. Some of these caps start again after a
+succeeded run or when another path takes over. One more limit covers the whole
+task, whatever started its runs. It is checked each time a queued run is
+claimed (`server/src/services/recovery/unattended-work-limit.ts`). It counts
+the runs that reached a provider since a person last acted on the task:
+
+| Counted | Last 6 hours | Last 24 hours |
+| --- | --- | --- |
+| Restarts that Paperclip made (retry, continuation, repair) | 12 | 24 |
+| All runs, including monitors, other agents and child tasks | 40 | 100 |
+| Tokens of at least 4 restarts, with cached input at one tenth | 10 million | - |
+
+At a limit, the queued run is cancelled before it starts. The task becomes
+`blocked`, or keeps its review status. It gets one notice and an
+`unattended_work_limit_reached` recovery action. The activity log records
+`issue.unattended_work_limit_reached`, and the server log has a warning with
+the event `unattended_work_limit.reached`.
+
+Only a person starts the count again, with a message, **Retry** or another
+change to the task. Time alone does not. A Retry that Paperclip makes in a
+person's name, after a restart or a provider limit reset, does not count as a
+person. Automatic GitHub review requests count as chat messages, so they do
+start the count again.
 
 The maintenance sweep classifies at most 50 historical records per tick.
 Indexed source queries and durable policy markers prevent repeat adoption.

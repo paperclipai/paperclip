@@ -64,8 +64,8 @@ its contents require. The level is **derived from the files**, not self-declared
 | `scripts_executables` | Any script (`.sh`, `.js`, `.py`, `.ts`, …) | Highest scrutiny |
 
 GitHub sources support scripts after the existing content audit passes. Importing
-never executes scripts, hooks, dependency installers, or builds. Raw URL and
-`skills.sh` imports retain their existing script restrictions. Unsafe content,
+never executes scripts, hooks, dependency installers, or builds. Raw URL imports
+retain their existing script restrictions. Unsafe content,
 secrets, invalid paths, and oversized files are still rejected.
 
 ## Where skills come from (source types)
@@ -77,7 +77,7 @@ A skill in your company library records where it originated. The Store shows thi
 |---|---|---|
 | `catalog` | Paperclip / catalog | Installed from the bundled catalog |
 | `github` | GitHub | Imported from a GitHub repo (pinned to a commit) |
-| `skills_sh` | skills.sh | Imported via the [skills.sh](https://skills.sh) registry (resolves to GitHub) |
+| `skills_sh` | skills.sh | Legacy skill previously imported via skills.sh (new imports are not supported) |
 | `url` | URL | Imported from a raw markdown URL |
 | `local_path` | Local | Created in-app or scanned from a project workspace on disk |
 
@@ -242,8 +242,8 @@ identities and selections remain intact. Explicit branch and commit pins are pre
 
 Recognizable older GitHub imports are adopted into Sources without refetching or
 changing content; the first successful refresh completes their local snapshots.
-Bundled/catalog, project/local, unsupported-host, and `skills.sh` imports keep their
-existing behavior. Sync is manual and GitHub.com-only; upstream editing and pull
+Bundled/catalog, project/local, unsupported-host, and legacy `skills_sh` records keep their
+existing read/display behavior. Sync is manual and GitHub.com-only; upstream editing and pull
 requests are not part of this milestone.
 
 While finding skills, the dialog shows the scan stages, the current file, and
@@ -287,12 +287,10 @@ Source APIs live beneath `/api/companies/:companyId/skill-sources`:
 Paste a source and Paperclip fetches and imports it. Accepted forms include:
 
 - A GitHub repo or subfolder URL (`https://github.com/owner/repo/tree/<ref>/skills/foo`)
-- A short `owner/repo` or `owner/repo/skill` reference
-- A `skills.sh` URL or an `npx skills add …` command (both resolve to the GitHub source)
+- A short `owner/repo` reference
 - A raw markdown URL pointing directly at a `SKILL.md`
 
-A repo can contain many skills; the importer discovers every `SKILL.md` under the path
-(optionally filtered to a single `--skill` slug).
+A repo can contain many skills; the importer discovers every `SKILL.md` under the path.
 
 - API: `POST /companies/:companyId/skills/import`
 
@@ -312,6 +310,11 @@ The project scan walks a workspace, finds those `SKILL.md` directories, and offe
 import them into the company library, reporting any conflicts or skips.
 
 - API: `POST /companies/:companyId/skills/scan-projects`
+
+Project skills only use files from their own project. If a symbolic link replaces a
+file or folder of an imported skill, Paperclip leaves the file out, and the run log
+names it. Replace the link with a real file to use it again.
+An import stops if the skill already contains a symbolic link, and names the link.
 
 ## Living with installed skills
 
@@ -405,7 +408,7 @@ All endpoints are under the company-skills router.
 
 **Company library**
 
-- `GET /companies/:companyId/skills` — list (supports `q`, `sort`, `categories`, `scope`)
+- `GET /companies/:companyId/skills` — list (supports `q`, `sort`, `categories`, `scope`, or `view=autocomplete` for lightweight `{ id, key, name, slug, description }` slash-command items; returns `Cache-Control: private, no-cache` and weak `ETag` / `304`)
 - `GET /companies/:companyId/skills/categories` — category counts
 - `GET /companies/:companyId/skills/:skillId` — detail
 - `GET /companies/:companyId/skills/:skillId/files` — file inventory + content
@@ -413,7 +416,7 @@ All endpoints are under the company-skills router.
 - `PATCH /companies/:companyId/skills/:skillId` — edit metadata / sharing scope
 - `DELETE /companies/:companyId/skills/:skillId` — remove from the library
 - `POST /companies/:companyId/skills/install-catalog` — install a catalog skill
-- `POST /companies/:companyId/skills/import` — import from GitHub / skills.sh / URL
+- `POST /companies/:companyId/skills/import` — import from GitHub / URL / local path
 - `POST /companies/:companyId/skills/scan-projects` — scan workspaces for skills
 - `POST /companies/:companyId/skills/:skillId/fork` — fork a skill
 - `POST /companies/:companyId/skills/:skillId/versions` · `GET …/versions` · `GET …/versions/:versionId`

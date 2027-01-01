@@ -31,6 +31,8 @@ export interface DashboardSummary {
     running: number;
     paused: number;
     error: number;
+    /** Subset of `paused` agents parked in onboarding setup drafts (`pauseReason === "setup"`). */
+    setupPaused?: number;
   };
   tasks: {
     open: number;

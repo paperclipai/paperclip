@@ -1,0 +1,1 @@
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "activity_log_company_agent_files_updated_idx" ON "activity_log" USING btree ("company_id","entity_id","created_at" DESC NULLS FIRST,"id" DESC NULLS FIRST) WHERE "activity_log"."entity_type" = 'agent' AND "activity_log"."action" IN ('agent.files_updated', 'agent.instructions_file_updated');

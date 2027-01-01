@@ -10,23 +10,56 @@ import { pathToFileURL } from "node:url";
 import { gunzipSync } from "node:zlib";
 import { assertMetadata, tarManifest, versionFor } from "./preview-artifacts.mjs";
 
-export const artifactBase = "https://d1p6rlowie26tp.cloudfront.net/cloud-migrators/v1";
-export const artifactBucket = "paperclipai-runner-e2e-history-078455283791-us-east-1";
 const prefix = "cloud-migrators/v1/";
 const names = ["db", "shared"];
 const maximumBytes = 32 * 1024 * 1024;
 const integrityFor = (bytes) => `sha512-${createHash("sha512").update(bytes).digest("base64")}`;
 
-export function descriptor(bytes, extension) {
-  const hash = createHash("sha512").update(bytes).digest("hex");
-  return { url: `${artifactBase}/blobs/${hash}.${extension}`, integrity: integrityFor(bytes), size: bytes.length };
+function normalizeArtifactBase(raw) {
+  if (typeof raw !== "string" || !raw.trim()) {
+    throw new Error("CLOUD_MIGRATOR_ARTIFACT_BASE (or CLOUD_MIGRATOR_PUBLIC_BASE_URL) must be set to a credential-free HTTPS URL.");
+  }
+  let parsed;
+  try { parsed = new URL(raw.trim()); } catch {
+    throw new Error("CLOUD_MIGRATOR_ARTIFACT_BASE must be a valid credential-free HTTPS URL.");
+  }
+  if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new Error("CLOUD_MIGRATOR_ARTIFACT_BASE must be a valid credential-free HTTPS URL.");
+  }
+  return parsed.href.replace(/\/+$/, "");
 }
 
-function assertDescriptor(pin, extension) {
+export function resolveArtifactBase(env = process.env) {
+  const direct = env.CLOUD_MIGRATOR_ARTIFACT_BASE?.trim();
+  if (direct) return normalizeArtifactBase(direct);
+  const publicBase = env.CLOUD_MIGRATOR_PUBLIC_BASE_URL?.trim();
+  if (publicBase) return `${normalizeArtifactBase(publicBase)}/cloud-migrators/v1`;
+  throw new Error("CLOUD_MIGRATOR_ARTIFACT_BASE (or CLOUD_MIGRATOR_PUBLIC_BASE_URL) must be set to a credential-free HTTPS URL.");
+}
+
+export function resolveArtifactBucket(env = process.env) {
+  const bucket = env.CLOUD_MIGRATOR_S3_BUCKET?.trim();
+  if (!bucket || !/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(bucket)) {
+    throw new Error("CLOUD_MIGRATOR_S3_BUCKET must be set to a valid S3 bucket name.");
+  }
+  return bucket;
+}
+
+export function resolveArtifactRegion(env = process.env) {
+  return env.CLOUD_MIGRATOR_AWS_REGION?.trim() || env.AWS_REGION?.trim() || "us-east-1";
+}
+
+export function descriptor(bytes, extension, { artifactBase = resolveArtifactBase() } = {}) {
+  const base = normalizeArtifactBase(artifactBase);
+  const hash = createHash("sha512").update(bytes).digest("hex");
+  return { url: `${base}/blobs/${hash}.${extension}`, integrity: integrityFor(bytes), size: bytes.length };
+}
+
+function assertDescriptor(pin, extension, base) {
   if (!pin || typeof pin.integrity !== "string" || !/^sha512-[A-Za-z0-9+/]{86}==$/.test(pin.integrity) ||
       !Number.isSafeInteger(pin.size) || pin.size <= 0 || pin.size > maximumBytes) throw new Error("Invalid artifact integrity or size.");
   const digest = Buffer.from(pin.integrity.slice(7), "base64");
-  if (digest.toString("base64") !== pin.integrity.slice(7) || pin.url !== `${artifactBase}/blobs/${digest.toString("hex")}.${extension}`) {
+  if (digest.toString("base64") !== pin.integrity.slice(7) || pin.url !== `${base}/blobs/${digest.toString("hex")}.${extension}`) {
     throw new Error("Artifact URL does not match its content hash and trusted origin.");
   }
 }
@@ -120,10 +153,11 @@ function assertMigrationCompatibility(value) {
   });
 }
 
-export function assertManifest(manifest, sha) {
+export function assertManifest(manifest, sha, { artifactBase = resolveArtifactBase() } = {}) {
+  const base = normalizeArtifactBase(artifactBase);
   if (manifest?.version !== 1 || manifest.sourceSha !== sha || manifest.packageVersion !== versionFor(sha)) throw new Error("Artifact source identity mismatch.");
-  for (const name of names) assertDescriptor(manifest.packages?.[name], "tgz");
-  assertDescriptor(manifest.lockfile, "json");
+  for (const name of names) assertDescriptor(manifest.packages?.[name], "tgz", base);
+  assertDescriptor(manifest.lockfile, "json", base);
   // Additive since the classifier shipped; manifests published earlier lack it.
   if (manifest.migrationCompatibility !== undefined) assertMigrationCompatibility(manifest.migrationCompatibility);
 }
@@ -163,7 +197,8 @@ export function assertLockfile(lock, manifest) {
   }
 }
 
-export function buildBundle(directory, sha, { exec = execFileSync, classify } = {}) {
+export function buildBundle(directory, sha, { exec = execFileSync, classify, artifactBase = resolveArtifactBase() } = {}) {
+  const base = normalizeArtifactBase(artifactBase);
   versionFor(sha);
   if (typeof classify !== "function") throw new Error("buildBundle needs the migration compatibility classifier.");
   directory = path.resolve(directory);
@@ -171,7 +206,7 @@ export function buildBundle(directory, sha, { exec = execFileSync, classify } = 
   for (const name of names) {
     const bytes = readFileSync(path.join(directory, `${name}.tgz`));
     assertMetadata(tarManifest(bytes), `@paperclipai/${name}`, sha);
-    packages[name] = descriptor(bytes, "tgz");
+    packages[name] = descriptor(bytes, "tgz", { artifactBase: base });
   }
   const scratch = mkdtempSync(path.join(os.tmpdir(), "cloud-migrator-lock-"));
   try {
@@ -187,9 +222,9 @@ export function buildBundle(directory, sha, { exec = execFileSync, classify } = 
     for (const name of names) lock.packages[`node_modules/@paperclipai/${name}`].resolved = packages[name].url;
     const lockBytes = Buffer.from(JSON.stringify(lock) + "\n");
     const dbBytes = readFileSync(path.join(directory, "db.tgz"));
-    const manifest = { version: 1, sourceSha: sha, packageVersion: versionFor(sha), packages, lockfile: descriptor(lockBytes, "json"),
+    const manifest = { version: 1, sourceSha: sha, packageVersion: versionFor(sha), packages, lockfile: descriptor(lockBytes, "json", { artifactBase: base }),
       migrationCompatibility: migrationCompatibility(dbBytes, classify) };
-    assertManifest(manifest, sha);
+    assertManifest(manifest, sha, { artifactBase: base });
     assertCompatibilityMatchesPackage(manifest, dbBytes);
     assertLockfile(lock, manifest);
     writeFileSync(path.join(directory, "package-lock.json"), lockBytes);
@@ -202,9 +237,10 @@ function verifyBytes(bytes, pin) {
   if (bytes.length !== pin.size || integrityFor(bytes) !== pin.integrity) throw new Error("Artifact bytes do not match their immutable pin.");
 }
 
-export function validateBundle(directory, sha) {
+export function validateBundle(directory, sha, { artifactBase = resolveArtifactBase() } = {}) {
+  const base = normalizeArtifactBase(artifactBase);
   const manifest = JSON.parse(readFileSync(path.join(directory, "manifest.json"), "utf8"));
-  assertManifest(manifest, sha);
+  assertManifest(manifest, sha, { artifactBase: base });
   for (const name of names) {
     const bytes = readFileSync(path.join(directory, `${name}.tgz`));
     verifyBytes(bytes, manifest.packages[name]);
@@ -218,8 +254,8 @@ export function validateBundle(directory, sha) {
 }
 
 /** Exercise the real dependency graph before publishing, with no new npm versions. */
-export function verifyInstall(directory, sha, { exec = execFileSync } = {}) {
-  const manifest = validateBundle(directory, sha);
+export function verifyInstall(directory, sha, { exec = execFileSync, artifactBase = resolveArtifactBase() } = {}) {
+  const manifest = validateBundle(directory, sha, { artifactBase });
   const scratch = mkdtempSync(path.join(os.tmpdir(), "cloud-migrator-install-"));
   try {
     const lock = JSON.parse(readFileSync(path.join(directory, "package-lock.json"), "utf8"));
@@ -257,11 +293,12 @@ async function download(url, fetchImpl) {
   return Buffer.concat(chunks);
 }
 
-export async function verifyPublished(sha, fetchImpl = fetch, { verifyProvenance } = {}) {
+export async function verifyPublished(sha, fetchImpl = fetch, { verifyProvenance, artifactBase = resolveArtifactBase() } = {}) {
+  const base = normalizeArtifactBase(artifactBase);
   versionFor(sha);
-  const bytes = await download(`${artifactBase}/${sha}/manifest.json`, fetchImpl);
+  const bytes = await download(`${base}/${sha}/manifest.json`, fetchImpl);
   const manifest = JSON.parse(bytes);
-  assertManifest(manifest, sha);
+  assertManifest(manifest, sha, { artifactBase: base });
   if (verifyProvenance) await verifyProvenance(bytes, sha);
   await Promise.all(names.map(async (name) => {
     const bytes = await download(manifest.packages[name].url, fetchImpl);
@@ -275,12 +312,20 @@ export async function verifyPublished(sha, fetchImpl = fetch, { verifyProvenance
   return manifest;
 }
 
-export async function publishBundle(directory, sha, { exec = execFileSync, fetchImpl = fetch, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) } = {}) {
-  const manifest = validateBundle(directory, sha);
+export async function publishBundle(directory, sha, {
+  exec = execFileSync,
+  fetchImpl = fetch,
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  artifactBase = resolveArtifactBase(),
+  artifactBucket = resolveArtifactBucket(),
+  awsRegion = resolveArtifactRegion(),
+} = {}) {
+  const base = normalizeArtifactBase(artifactBase);
+  const manifest = validateBundle(directory, sha, { artifactBase: base });
   const key = `${prefix}${sha}/manifest.json`;
   const verifyVisible = async () => {
     for (let attempt = 0; ; attempt++) {
-      try { return await verifyPublished(sha, fetchImpl); }
+      try { return await verifyPublished(sha, fetchImpl, { artifactBase: base }); }
       catch (error) {
         // A consumer may have cached a missing-object response just before
         // publication. Wait through the CDN error TTL, never through bad bytes.
@@ -289,7 +334,7 @@ export async function publishBundle(directory, sha, { exec = execFileSync, fetch
       }
     }
   };
-  const aws = (args) => exec("aws", ["s3api", ...args, "--bucket", artifactBucket, "--region", "us-east-1"], { encoding: "utf8", maxBuffer: 1024 * 1024 });
+  const aws = (args) => exec("aws", ["s3api", ...args, "--bucket", artifactBucket, "--region", awsRegion], { encoding: "utf8", maxBuffer: 1024 * 1024 });
   // Exact prefix listing distinguishes missing objects from permission errors.
   const exists = (objectKey) => JSON.parse(aws(["list-objects-v2", "--prefix", objectKey, "--max-keys", "1"])).Contents?.some((object) => object.Key === objectKey);
   if (exists(key)) return verifyVisible();
@@ -298,8 +343,8 @@ export async function publishBundle(directory, sha, { exec = execFileSync, fetch
     aws(["put-object", "--key", objectKey, "--body", path.resolve(directory, file), "--content-type", contentType,
       "--cache-control", "public,max-age=31536000,immutable", "--if-none-match", "*"]);
   };
-  for (const name of names) upload(`${name}.tgz`, prefix + manifest.packages[name].url.slice(`${artifactBase}/`.length), "application/gzip");
-  upload("package-lock.json", prefix + manifest.lockfile.url.slice(`${artifactBase}/`.length), "application/json");
+  for (const name of names) upload(`${name}.tgz`, prefix + manifest.packages[name].url.slice(`${base}/`.length), "application/gzip");
+  upload("package-lock.json", prefix + manifest.lockfile.url.slice(`${base}/`.length), "application/json");
   // Publish the commit marker last; readers can never observe a partial bundle.
   upload("manifest.json", key, "application/json");
   return verifyVisible();

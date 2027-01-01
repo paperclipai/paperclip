@@ -995,6 +995,8 @@ describe("plugin worker replacement after a fail-closed retirement", () => {
     try {
       await handle.start();
       const retiredPid = handle.diagnostics().pid;
+      const retiredToken = handle.processToken;
+      expect(retiredToken).toBeTypeOf("symbol");
       const sibling = await handle.openDuplexChannel(duplexOpenInput({ mode: "normal" }));
       const siblingChunks: string[] = [];
       sibling.onData((chunk) => siblingChunks.push(new TextDecoder().decode(chunk)));
@@ -1007,6 +1009,8 @@ describe("plugin worker replacement after a fail-closed retirement", () => {
       const freshPid = handle.diagnostics().pid;
       expect(freshPid).not.toBeNull();
       expect(freshPid).not.toBe(retiredPid);
+      expect(handle.processToken).toBeTypeOf("symbol");
+      expect(handle.processToken).not.toBe(retiredToken);
 
       // No retired route is revived on the fresh process.
       session.write(new TextEncoder().encode("retired route stays closed"));

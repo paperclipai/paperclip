@@ -63,13 +63,17 @@ type Story = StoryObj<typeof meta>;
 function TaskScreen({
   initial = [readRequest],
   fail = false,
+  forbidden = false,
   hold = false,
   concurrent = false,
+  executedSummary = "Found 10 pages, including Roadmap and Meeting notes.",
 }: {
   initial?: RequestConfirmationInteraction[];
   fail?: boolean;
+  forbidden?: boolean;
   hold?: boolean;
   concurrent?: boolean;
+  executedSummary?: string;
 }) {
   const [interactions, setInteractions] = useState(initial);
   const [errorOnce, setErrorOnce] = useState(fail);
@@ -123,6 +127,18 @@ function TaskScreen({
           rememberAction,
         ) => {
           if (hold) await new Promise(() => {});
+          if (forbidden) {
+            throw Object.assign(
+              new Error("You do not have permission to approve this destructive action"),
+              {
+                status: 403,
+                body: {
+                  error: "You do not have permission to approve this destructive action",
+                  details: { code: "formal_approval_forbidden" },
+                },
+              },
+            );
+          }
           await new Promise((resolve) => setTimeout(resolve, 700));
           if (errorOnce) {
             setErrorOnce(false);
@@ -152,8 +168,7 @@ function TaskScreen({
                   toolAction: {
                     ...result.toolAction,
                     status: "executed",
-                    resultSummary:
-                      "Found 10 pages, including Roadmap and Meeting notes.",
+                    resultSummary: executedSummary,
                   },
                 },
               }),
@@ -356,6 +371,20 @@ export const GitHubAccessNeeded: Story = {
     } },
   }]} />,
 };
+export const GitHubRepoOutsideAppAccess: Story = {
+  render: () => <TaskScreen initial={[{
+    ...failedToolActionInteraction,
+    payload: { ...failedToolActionInteraction.payload, toolAction: {
+      ...failedToolActionInteraction.payload.toolAction!, appDisplayName: "GitHub", toolDisplayName: "Create issue",
+      previewMarkdown: "Open an issue on external-org/public-repo.",
+      argumentsSummaryJson: '{"owner":"external-org","repo":"public-repo","title":"Bug report"}',
+    } },
+    result: { ...failedToolActionInteraction.result!, toolAction: {
+      ...failedToolActionInteraction.result!.toolAction!, errorCode: "github_repo_outside_app_installations",
+      errorMessage: "failed to create issue: POST https://api.github.com/repos/external-org/public-repo/issues: 403 Resource not accessible by integration []",
+    } },
+  }]} />,
+};
 export const Declined: Story = {
   render: () => <TaskScreen initial={[declinedToolActionInteraction]} />,
 };
@@ -406,7 +435,13 @@ export const PermissionSaved: Story = {
   ),
 };
 
-function QueueScreen({ empty = false }: { empty?: boolean }) {
+function QueueScreen({
+  empty = false,
+  layout = "queue",
+}: {
+  empty?: boolean;
+  layout?: "queue" | "decisions";
+}) {
   const [ready, setReady] = useState(false);
   useEffect(() => {
     const list = toolsApi.listActionRequests;
@@ -414,32 +449,116 @@ function QueueScreen({ empty = false }: { empty?: boolean }) {
     const decline = toolsApi.declineActionRequest;
     const interactions = issuesApi.listInteractions;
     let pending = !empty;
-    const item = {
-      request: {
-        id: readRequest.payload.toolAction!.actionRequestId,
-        issueId: readRequest.issueId,
-        interactionId: readRequest.id,
-        status: "pending",
-        createdAt: new Date(),
+    const now = new Date();
+    const githubInteraction: RequestConfirmationInteraction = {
+      ...readRequest,
+      id: "interaction-github-assessment",
+      issueId: "issue-pr-assessment",
+      title: "Approve tool action",
+      summary: "This action needs your approval before it runs.",
+      payload: {
+        ...readRequest.payload,
+        prompt: "This action needs your approval before it runs.",
+        toolAction: {
+          ...readRequest.payload.toolAction!,
+          actionRequestId: "req-github-assessment",
+          toolName: "github:start_pr_assessment",
+          toolDisplayName: "Start a pull request assessment",
+          appDisplayName: "GitHub bot",
+          risk: "write",
+          previewMarkdown: "Run an automated code review and test assessment for PR #1482 on paperclipai/paperclip.",
+          argumentsSummaryJson: '{"repository":"paperclipai/paperclip","pullRequestNumber":1482,"depth":"standard"}',
+          expiresAt: null,
+        },
       },
-      toolTitle: "Read recent pages",
-      toolName: "notion.search",
-      connectionId: "notion-connection",
-      applicationName: "Notion",
-      requestedByAgentId: readRequest.createdByAgentId,
-    } as ToolActionRequestListItem;
+    };
+    const items: ToolActionRequestListItem[] = [
+      {
+        request: {
+          id: githubInteraction.payload.toolAction!.actionRequestId,
+          issueId: githubInteraction.issueId,
+          interactionId: githubInteraction.id,
+          status: "pending",
+          createdAt: new Date(now.getTime() - 4 * 60_000),
+        },
+        toolTitle: "Start a pull request assessment",
+        toolName: "github:start_pr_assessment",
+        connectionId: "github-bot-connection",
+        connectionName: "GitHub bot",
+        applicationName: "GitHub bot",
+        riskLevel: "write",
+        requestedByAgentId: githubInteraction.createdByAgentId,
+        requestedByAgent: {
+          id: githubInteraction.createdByAgentId ?? "agent-mayer",
+          name: "Mayer",
+          urlKey: "mayer",
+          status: "active",
+          appearance: null,
+          avatarUrl: null,
+        },
+        responsibleUser: {
+          id: "user-alex",
+          name: "Alex Morgan",
+          avatarUrl: null,
+        },
+        task: {
+          id: githubInteraction.issueId,
+          identifier: "PAP-16328",
+          title: "Show requesting agent, responsible user, and originating task on plugin review cards",
+          status: "in_progress",
+        },
+        runId: "run-pr-assessment-1",
+      } as ToolActionRequestListItem,
+      {
+        request: {
+          id: "req-notion-fallback",
+          issueId: "issue-notion-sync",
+          interactionId: null,
+          status: "pending",
+          previewMarkdown: "Update the **Q2 Launch Checklist** page with the latest milestone dates.",
+          createdAt: new Date(now.getTime() - 22 * 60_000),
+        },
+        toolTitle: "Update page",
+        toolName: "notion:update_page",
+        connectionId: "notion-connection",
+        connectionName: "Notion",
+        applicationName: "Notion",
+        riskLevel: "write",
+        requestedByAgentId: "agent-ops",
+        requestedByAgent: {
+          id: "agent-ops",
+          name: "Release Coordinator",
+          urlKey: "release-coordinator",
+          status: "active",
+          appearance: null,
+          avatarUrl: null,
+        },
+        responsibleUser: {
+          id: "user-sam",
+          name: "Sam Rivera",
+          avatarUrl: null,
+        },
+        task: {
+          id: "issue-notion-sync",
+          identifier: "PAP-16290",
+          title: "Refresh Q2 launch milestones in Notion",
+          status: "in_review",
+        },
+        runId: "run-notion-sync-1",
+      } as ToolActionRequestListItem,
+    ];
     toolsApi.listActionRequests = async () => ({
-      actionRequests: pending ? [item] : [],
+      actionRequests: pending ? (layout === "decisions" ? items : [items[0]]) : [],
     });
     toolsApi.approveActionRequest = async () => {
       pending = false;
-      return { ...item.request, status: "executed" };
+      return { ...items[0].request, status: "executed" };
     };
     toolsApi.declineActionRequest = async () => {
       pending = false;
-      return { ...item.request, status: "rejected" };
+      return { ...items[0].request, status: "rejected" };
     };
-    issuesApi.listInteractions = async () => [readRequest];
+    issuesApi.listInteractions = async (issueId) => (issueId === githubInteraction.issueId ? [githubInteraction] : []);
     setReady(true);
     return () => {
       toolsApi.listActionRequests = list;
@@ -447,13 +566,67 @@ function QueueScreen({ empty = false }: { empty?: boolean }) {
       toolsApi.declineActionRequest = decline;
       issuesApi.listInteractions = interactions;
     };
-  }, [empty]);
+  }, [empty, layout]);
   return (
     <div className="mx-auto max-w-3xl space-y-4 p-6">
-      <h1 className="text-2xl font-semibold">Connection reviews</h1>
-      {ready ? <ReviewQueueCard emptyState="reassure" /> : null}
+      <h1 className="text-2xl font-semibold">{layout === "decisions" ? "Reviews" : "Connection reviews"}</h1>
+      {ready ? <ReviewQueueCard layout={layout} emptyState="reassure" /> : null}
     </div>
   );
 }
+export const DestructiveSingleClickPending: Story = {
+  render: () => (
+    <TaskScreen
+      initial={[pendingToolActionDestructiveInteraction]}
+      executedSummary="Deleted 12 rows (Leads!A30:D41) from Q3 Growth Leads."
+    />
+  ),
+};
+
+export const DestructiveSingleClickExecuted: Story = {
+  render: () => (
+    <TaskScreen
+      initial={[
+        {
+          ...pendingToolActionDestructiveInteraction,
+          id: "interaction-tool-action-destructive-executed",
+          status: "accepted",
+          resolvedByUserId: "storybook-board",
+          resolvedAt: new Date("2026-04-20T15:02:00.000Z"),
+          result: {
+            version: 1,
+            outcome: "accepted",
+            toolAction: {
+              version: 1,
+              status: "executed",
+              resultSummary: "Deleted 12 rows (Leads!A30:D41) from Q3 Growth Leads.",
+              updatedAt: "2026-04-20T15:02:04.000Z",
+            },
+          },
+        },
+      ]}
+    />
+  ),
+};
+
+export const DestructivePermissionDenied: Story = {
+  render: () => (
+    <TaskScreen
+      initial={[pendingToolActionDestructiveInteraction]}
+      forbidden
+    />
+  ),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(await canvas.findByRole("button", { name: "Approve & run" }));
+    await expect(
+      await canvas.findByText("You do not have permission to approve this destructive action.", { exact: false }),
+    ).toBeVisible();
+  },
+};
+
+export const ReviewsPageDecisions: Story = {
+  render: () => <QueueScreen layout="decisions" />,
+};
 export const ConnectionsQueue: Story = { render: () => <QueueScreen /> };
 export const ConnectionsEmpty: Story = { render: () => <QueueScreen empty /> };

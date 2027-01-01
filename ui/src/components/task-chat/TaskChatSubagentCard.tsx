@@ -1,6 +1,7 @@
 import { useId } from "react";
 import { Bot, ChevronRight } from "lucide-react";
 import { MarkdownBody } from "@/components/MarkdownBody";
+import { chatReplayContent } from "@/lib/analytics/privacy";
 import { useSecondTick } from "@/hooks/useSecondTick";
 import { cn } from "@/lib/utils";
 import { useTaskChatExpansion } from "./expansion-state";
@@ -30,14 +31,15 @@ function formatElapsed(ms: number | null): string | null {
   return seconds === 0 ? `${minutes}m` : `${minutes}m ${seconds}s`;
 }
 
-const STATUS_LABEL: Record<TaskChatSubagentStatus, string> = {
+const STATUS_LABEL: Record<TaskChatSubagentStatus | "queued", string> = {
+  queued: "Waiting to start",
   running: "Running",
   completed: "Done",
   failed: "Failed",
   cancelled: "Stopped",
 };
 
-export function TaskChatSubagentStatusDot({ status }: { status: TaskChatSubagentStatus }) {
+export function TaskChatSubagentStatusDot({ status }: { status: TaskChatSubagentStatus | "queued" }) {
   return (
     <span className="relative flex size-5 shrink-0 items-center justify-center" data-subagent-status={status}>
       {status === "running" ? (
@@ -46,6 +48,7 @@ export function TaskChatSubagentStatusDot({ status }: { status: TaskChatSubagent
       <span
         className={cn(
           "relative size-2 rounded-full",
+          status === "queued" && "border border-muted-foreground",
           status === "running" && "bg-(--status-agent-running)",
           status === "completed" && "bg-(--status-task-icon-done)",
           status === "failed" && "bg-(--status-task-icon-blocked)",
@@ -101,7 +104,7 @@ function SubagentBody({ subagent }: { subagent: TaskChatSubagent }) {
       {subagent.activity.length > 0 ? <TaskChatRunnerActivityGroup item={phase} /> : null}
       {subagent.result ? (
         <div className="max-h-(--sz-subagent-result-max-h) min-w-0 overflow-y-auto border-t border-border pt-2 text-sm text-foreground/90" data-testid="task-chat-subagent-result">
-          <MarkdownBody softBreaks>{subagent.result}</MarkdownBody>
+          <MarkdownBody softBreaks replayContent={chatReplayContent({ partial: subagent.status === "running" })}>{subagent.result}</MarkdownBody>
         </div>
       ) : null}
     </div>

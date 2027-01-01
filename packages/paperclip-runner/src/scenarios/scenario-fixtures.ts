@@ -23,7 +23,7 @@ const ROLE_NAMES: Record<string, string> = {
   engineer: "Mock Engineer",
   manager: "Mock Engineering Manager",
   reviewer: "Mock Reviewer",
-  board: "Mock Board Member",
+  board: "Demo user",
 };
 
 function at(offsetSeconds: number): string {

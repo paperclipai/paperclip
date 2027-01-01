@@ -1,9 +1,9 @@
-import { STORAGE_PROVIDERS, type PaperclipConfig, type StorageProvider } from "@paperclipai/shared";
+import { INSTANCE_STORAGE_PROVIDERS, type InstanceStorageProvider, type PaperclipConfig } from "@paperclipai/shared";
 import { readConfigFile } from "../config-file.js";
 import { resolveDefaultStorageDir, resolveHomeAwarePath } from "../home-paths.js";
 
 export interface StorageConfig {
-  storageProvider: StorageProvider;
+  storageProvider: InstanceStorageProvider;
   storageLocalDiskBaseDir: string;
   storageS3Bucket: string;
   storageS3Region: string;
@@ -19,8 +19,8 @@ export function loadStorageConfig(
   const storage = fileConfig?.storage;
   const selected = env.PAPERCLIP_STORAGE_PROVIDER;
   const provider =
-    selected && STORAGE_PROVIDERS.includes(selected as StorageProvider)
-      ? (selected as StorageProvider)
+    selected && INSTANCE_STORAGE_PROVIDERS.includes(selected as InstanceStorageProvider)
+      ? (selected as InstanceStorageProvider)
       : null;
   return {
     storageProvider: provider ?? storage?.provider ?? "local_disk",

@@ -1,6 +1,7 @@
 import { sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import type { ApiEquivalent } from "@paperclipai/shared";
+import { inUuidArray } from "../database-id-filter.js";
 import type { CostDateRange } from "./cost-date-range.js";
 import { priceAtListPrice } from "./model-list-prices.js";
 
@@ -79,11 +80,11 @@ export function apiEquivalentByProject(db: Db, companyId: string, range?: CostDa
   });
 }
 
-/** Totals the events whose task is one of `issueIds` (a subquery of issue ids). */
-export async function apiEquivalentForIssues(db: Db, companyId: string, issueIds: SQL): Promise<ApiEquivalent> {
+/** Totals the events whose task is one of `issueIds`. */
+export async function apiEquivalentForIssues(db: Db, companyId: string, issueIds: readonly string[]): Promise<ApiEquivalent> {
   const grouped = await apiEquivalentGrouped(db, companyId, undefined, {
     key: sql`null::text`,
-    where: sql`and e.issue_id in (${issueIds})`,
+    where: sql`and ${inUuidArray(sql`e.issue_id`, issueIds)}`,
   });
   return sumApiEquivalents(grouped.values());
 }

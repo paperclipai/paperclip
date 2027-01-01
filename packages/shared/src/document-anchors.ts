@@ -244,10 +244,30 @@ export function remapDocumentAnchor(input: RemapDocumentAnchorInput): RemapDocum
   return { anchorState: "orphaned", confidence: "missing", anchor: null, projection, reason: "missing" };
 }
 
+const BLOCK_PREFIX = /^(?:\s*>\s?|\s{0,3}#{1,6}\s+|\s*(?:[-+*]|\d+[.)])\s+(?:\[[ xX]\]\s+)?)/;
+const CALLOUT_MARKER = /^\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*$/i;
+const FOOTNOTE_DEFINITION_PREFIX = /^\[\^[^\]\s]+\]:\s*/;
+const TABLE_DELIMITER_ROW = /^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)+\|?\s*$/;
+const DOCUMENT_FORMAT_TAG =
+  /^<(?:!--\s*(?:doc|page|toc)\b[^>]*--|\/?(?:u|sub|sup|mark|details|summary)(?:\s+[a-z-]+(?:="[^"<>]*")?)*|\/(?:span|time)|(?:span|time)(?:\s+(?:data-[a-z-]+|datetime)="[^"<>]*")+|br\s*\/?)>/i;
+
 function stripBlockSyntax(line: string, absoluteOffset: number): { text: string; sourceOffset: number } {
-  const blockMatch = line.match(/^\s{0,3}(?:(#{1,6})\s+|(?:[-+*]|\d+[.)])\s+|>\s?)/);
-  if (!blockMatch) return { text: line, sourceOffset: absoluteOffset };
-  return { text: line.slice(blockMatch[0].length), sourceOffset: absoluteOffset + blockMatch[0].length };
+  if (TABLE_DELIMITER_ROW.test(line)) return { text: "", sourceOffset: absoluteOffset + line.length };
+  let text = line;
+  let sourceOffset = absoluteOffset;
+  for (;;) {
+    const match = text.match(BLOCK_PREFIX);
+    if (!match) break;
+    text = text.slice(match[0].length);
+    sourceOffset += match[0].length;
+  }
+  if (CALLOUT_MARKER.test(text)) return { text: "", sourceOffset: sourceOffset + text.length };
+  const definition = text.match(FOOTNOTE_DEFINITION_PREFIX);
+  if (definition) {
+    text = text.slice(definition[0].length);
+    sourceOffset += definition[0].length;
+  }
+  return { text, sourceOffset };
 }
 
 function addInlineMarkdownText(builder: ProjectionBuilder, text: string, sourceOffset: number): void {
@@ -255,6 +275,21 @@ function addInlineMarkdownText(builder: ProjectionBuilder, text: string, sourceO
     const char = text[index] ?? "";
     const absolute = sourceOffset + index;
     const rest = text.slice(index);
+
+    if (char === "<") {
+      const tag = rest.match(DOCUMENT_FORMAT_TAG);
+      if (tag) {
+        if (/^<br/i.test(tag[0])) builder.addSeparator(absolute);
+        index += tag[0].length - 1;
+        continue;
+      }
+    }
+
+    const footnote = rest.match(/^\[\^[^\]\s]+\]/);
+    if (footnote) {
+      index += footnote[0].length - 1;
+      continue;
+    }
 
     const image = rest.match(/^!\[([^\]]*)\]\(([^)]*)\)/);
     if (image) {

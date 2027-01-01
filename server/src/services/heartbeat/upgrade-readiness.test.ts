@@ -12,13 +12,87 @@ import { currentNativeControllerIdentity } from "../native-runtime/native-restar
 import { DurablePrpControlPlane } from "../../vendor/paperclip-runner/index.js";
 import { nativeRunnerCheckpointWriter } from "../native-runtime/native-runner-checkpoint.js";
 import { createLocalEncryptedCipher } from "../../secrets/local-encrypted-provider.js";
-import { readUpgradeReadiness, summarizeUpgradeReadiness } from "./upgrade-readiness.js";
+import { HttpError } from "../../errors.js";
+import { CENSUS_MISS_REPORT_AFTER_MS, CENSUS_MISS_STREAK_GAP_MS, readUpgradeReadiness, summarizeUpgradeReadiness } from "./upgrade-readiness.js";
+import { isTransientUpgradeReadinessCensusMiss } from "./upgrade-readiness-census-miss.js";
 const idle = { activeRuns: 0, pendingWakes: 0, draining: false };
 const report = (patch: Partial<Parameters<typeof summarizeUpgradeReadiness>[0]> = {}) =>
   summarizeUpgradeReadiness({ rows: [{ id: "remote", recoverable: true }],
     before: { ...idle, activeRuns: 1 }, after: { ...idle, activeRuns: 1 },
     activeRunIds: ["remote"], controllerBootId: "this-boot", ...patch });
 describe("upgrade readiness", () => {
+  it("reports a census that exceeds its statement budget as temporarily unavailable, not as a crash", async () => {
+    const timeout = Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" });
+    const failedQuery = Object.assign(new Error("Failed query: select ..."), { cause: timeout });
+    const db = { transaction: async () => { throw failedQuery; } } as unknown as Db;
+    const failure = await readUpgradeReadiness(db, { activeRunIds: new Set(), counters: () => idle }).then(() => null, error => error);
+    expect(failure).toBeInstanceOf(HttpError);
+    expect(failure).toMatchObject({ status: 503, cause: failedQuery,
+      details: { code: "upgrade_readiness_census_unavailable", reason: "statement_timeout", rememberedHeaders: false } });
+    expect(Number.isFinite(failure.details.elapsedMs)).toBe(true);
+    const refused = Object.assign(new Error("Failed query: select ..."), { cause: Object.assign(new Error("relation missing"), { code: "42P01" }) });
+    const other = { transaction: async () => { throw refused; } } as unknown as Db;
+    expect(await readUpgradeReadiness(other, { activeRunIds: new Set(), counters: () => idle }).then(() => null, error => error)).toBe(refused);
+  });
+  it("treats a short streak of budget misses as transient and only a persistent streak as a fault", async () => {
+    const timeout = Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" });
+    const failedQuery = Object.assign(new Error("Failed query: select ..."), { cause: timeout });
+    const refused = Object.assign(new Error("Failed query: select ..."), { cause: Object.assign(new Error("relation missing"), { code: "42P01" }) });
+    let outcome: "miss" | "complete" | "other" = "miss";
+    const db = { transaction: async () => {
+      if (outcome === "miss") throw failedQuery;
+      if (outcome === "other") throw refused;
+      return [];
+    } } as unknown as Db;
+    const probe = () => readUpgradeReadiness(db, { activeRunIds: new Set(), counters: () => idle }).then(() => null, error => error);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const start = Date.parse("2026-12-20T23:01:00.000Z");
+      vi.setSystemTime(start);
+      const first = await probe();
+      expect(first).toMatchObject({ status: 503,
+        details: { code: "upgrade_readiness_census_unavailable", consecutiveMisses: 1, missStreakMs: 0 } });
+      expect(isTransientUpgradeReadinessCensusMiss(first)).toBe(true);
+      // Cloud probes again five seconds later: a stall of a few seconds misses twice and is still transient.
+      vi.setSystemTime(start + 5_000);
+      const second = await probe();
+      expect(second).toMatchObject({ status: 503, details: { consecutiveMisses: 2, missStreakMs: 5_000 } });
+      expect(isTransientUpgradeReadinessCensusMiss(second)).toBe(true);
+      for (let at = 10_000; at < CENSUS_MISS_REPORT_AFTER_MS; at += 5_000) {
+        vi.setSystemTime(start + at);
+        expect(isTransientUpgradeReadinessCensusMiss(await probe())).toBe(true);
+      }
+      vi.setSystemTime(start + CENSUS_MISS_REPORT_AFTER_MS);
+      const persistent = await probe();
+      expect(persistent).toMatchObject({ details: { consecutiveMisses: 13, missStreakMs: CENSUS_MISS_REPORT_AFTER_MS } });
+      expect(isTransientUpgradeReadinessCensusMiss(persistent)).toBe(false);
+      outcome = "other";
+      expect(await probe()).toBe(refused);
+      outcome = "miss";
+      vi.setSystemTime(start + CENSUS_MISS_REPORT_AFTER_MS + 5_000);
+      const stillPersistent = await probe();
+      expect(stillPersistent).toMatchObject({ details: { consecutiveMisses: 14 } });
+      expect(isTransientUpgradeReadinessCensusMiss(stillPersistent)).toBe(false);
+      outcome = "complete";
+      expect(await probe()).toBeNull();
+      outcome = "miss";
+      const afterReport = await probe();
+      expect(afterReport).toMatchObject({ details: { consecutiveMisses: 1, missStreakMs: 0 } });
+      expect(isTransientUpgradeReadinessCensusMiss(afterReport)).toBe(true);
+      // A miss long after the previous one belongs to a separate wait, not to the same streak.
+      vi.setSystemTime(Date.now() + CENSUS_MISS_STREAK_GAP_MS + 1);
+      const laterWait = await probe();
+      expect(laterWait).toMatchObject({ details: { consecutiveMisses: 1, missStreakMs: 0 } });
+      expect(isTransientUpgradeReadinessCensusMiss(laterWait)).toBe(true);
+      const otherDb = { transaction: async () => { throw failedQuery; } } as unknown as Db;
+      const separate = await readUpgradeReadiness(otherDb, { activeRunIds: new Set(), counters: () => idle }).then(() => null, error => error);
+      expect(separate).toMatchObject({ details: { consecutiveMisses: 1 } });
+      expect(isTransientUpgradeReadinessCensusMiss(separate)).toBe(true);
+      expect(isTransientUpgradeReadinessCensusMiss(new HttpError(503, "other", { code: "upgrade_readiness_census_unavailable" }))).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
   it("allows a known recoverable execution without stopping admission", () => {
     expect(report()).toMatchObject({ ready: true, activeRuns: 1, recoverableRuns: 1, blockingRuns: 0, draining: false });
   });
@@ -417,11 +491,15 @@ postgresTests("upgrade readiness persisted execution evidence", () => {
       expect(await db.execute(sql`select 1 as value`)).toMatchObject([{ value: 1 }]);
       expect(performance.now() - unrelatedStarted).toBeLessThan(1_000);
       const failure = await result;
-      expect(failure?.cause?.code ?? failure?.code).toBe("57014");
-      expect(performance.now() - started).toBeGreaterThanOrEqual(1_800);
-      expect(performance.now() - started).toBeLessThan(5_000);
+      expect(failure).toBeInstanceOf(HttpError);
+      expect(failure).toMatchObject({ status: 503, details: { code: "upgrade_readiness_census_unavailable", reason: "lock_timeout" } });
+      expect(failure.details.elapsedMs).toBeGreaterThanOrEqual(900);
+      expect(failure.cause?.cause?.code ?? failure.cause?.code).toBe("55P03");
+      expect(performance.now() - started).toBeGreaterThanOrEqual(900);
+      expect(performance.now() - started).toBeLessThan(1_800);
       // maxConnections=1 means this cannot pass if the cancelled transaction keeps its connection.
       expect(await probeDb.execute(sql`show statement_timeout`)).toMatchObject([{ statement_timeout: "0" }]);
+      expect(await probeDb.execute(sql`show lock_timeout`)).toMatchObject([{ lock_timeout: "0" }]);
       expect(await probeDb.execute(sql`select 1 as value`)).toMatchObject([{ value: 1 }]);
     } finally {
       await lock.unsafe("rollback"); lock.release(); await probeDb.$client.end();

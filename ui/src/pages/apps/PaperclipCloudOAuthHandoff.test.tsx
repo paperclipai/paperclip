@@ -8,6 +8,12 @@ import { PaperclipCloudOAuthHandoffPage } from "./PaperclipCloudOAuthHandoff";
 
 const navigateTopLevel = vi.hoisted(() => vi.fn());
 const SESSION = "cloud_session_abcdefghijklmnop";
+const HANDOFF = {
+  kind: "paperclip_cloud" as const,
+  session: SESSION,
+  handoffPath: "/_plugins/connectors/oauth/handoff",
+  reauthPath: "/_plugins/connectors/oauth/reauth",
+};
 
 vi.mock("@/lib/browserNavigation", () => ({
   navigateTopLevel: (url: string) => navigateTopLevel(url),
@@ -52,7 +58,7 @@ afterEach(() => {
 
 describe("PaperclipCloudOAuthHandoffPage", () => {
   it("keeps a tenant loading state visible until the provider URL is ready", async () => {
-    savePendingCloudHandoff(SESSION);
+    savePendingCloudHandoff(HANDOFF);
     let complete: ((response: Response) => void) | undefined;
     vi.spyOn(globalThis, "fetch").mockImplementation(() => new Promise((resolve) => {
       complete = resolve;
@@ -72,7 +78,7 @@ describe("PaperclipCloudOAuthHandoffPage", () => {
   });
 
   it("keeps terminal handoff failures in Paperclip instead of opening confirmation", async () => {
-    savePendingCloudHandoff(SESSION);
+    savePendingCloudHandoff(HANDOFF);
     vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({
       error: "SESSION_NOT_AVAILABLE",
     }, { status: 404 }));
@@ -86,10 +92,10 @@ describe("PaperclipCloudOAuthHandoffPage", () => {
   });
 
   it("does not loop when recent-login recovery remains stale", async () => {
-    savePendingCloudHandoff(SESSION);
+    savePendingCloudHandoff(HANDOFF);
     vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({
       error: "RECENT_LOGIN_REQUIRED",
-      reauthenticationUrl: `${window.location.origin}/cloud/connections/reauth?session=${SESSION}`,
+      reauthenticationUrl: `${window.location.origin}${HANDOFF.reauthPath}?session=${SESSION}`,
     }, { status: 401 }));
 
     await act(async () => root.render(<PaperclipCloudOAuthHandoffPage />));

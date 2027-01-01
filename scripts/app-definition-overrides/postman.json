@@ -1,0 +1,468 @@
+{
+  "schemaVersion": 1,
+  "slug": "postman",
+  "name": "Postman",
+  "description": "Connect Postman's provider-hosted MCP server.",
+  "categories": [
+    "developer"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/postman.svg"
+  },
+  "urlPatterns": [
+    "https://mcp.postman.com/*"
+  ],
+  "docsUrl": "https://learning.postman.com/latest-v-12/docs/reference/postman-api/postman-mcp-server/postman-mcp-remote-server",
+  "redirectConstraints": "https-or-loopback-http",
+  "methods": [
+    {
+      "key": "mcp-oauth-minimal",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "whenToUse": "Use browser sign-in for the provider-hosted MCP server.",
+      "defaults": {
+        "serverUrl": "https://mcp.postman.com/minimal"
+      },
+      "guidanceMd": "Connect Postman in the browser. A Postman account; OAuth is available for US endpoints and API keys are required for EU endpoints.",
+      "riskTier": "S3",
+      "label": "US · Browser sign-in",
+      "consoleLinks": {
+        "docs": "https://learning.postman.com/latest-v-12/docs/reference/postman-api/postman-mcp-server/postman-mcp-remote-server"
+      },
+      "warnings": [
+        "A Postman account; OAuth is available for US endpoints and API keys are required for EU endpoints."
+      ],
+      "capabilityProfile": {
+        "key": "minimal",
+        "label": "Minimal",
+        "description": "Essential workspace, collection, and environment tools with the smallest tool catalog."
+      }
+    },
+    {
+      "key": "mcp-oauth-code",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "whenToUse": "Use browser sign-in for the provider-hosted MCP server.",
+      "defaults": {
+        "serverUrl": "https://mcp.postman.com/code"
+      },
+      "guidanceMd": "Connect Postman in the browser. A Postman account; OAuth is available for US endpoints and API keys are required for EU endpoints.",
+      "riskTier": "S3",
+      "label": "US · Browser sign-in",
+      "consoleLinks": {
+        "docs": "https://learning.postman.com/latest-v-12/docs/reference/postman-api/postman-mcp-server/postman-mcp-remote-server"
+      },
+      "warnings": [
+        "A Postman account; OAuth is available for US endpoints and API keys are required for EU endpoints."
+      ],
+      "capabilityProfile": {
+        "key": "code",
+        "label": "Code",
+        "description": "Tools for generating client code from API definitions."
+      }
+    },
+    {
+      "key": "mcp-oauth-full",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "whenToUse": "Use browser sign-in for the provider-hosted MCP server.",
+      "defaults": {
+        "serverUrl": "https://mcp.postman.com/mcp"
+      },
+      "guidanceMd": "Connect Postman in the browser. A Postman account; OAuth is available for US endpoints and API keys are required for EU endpoints.",
+      "riskTier": "S3",
+      "label": "US · Browser sign-in",
+      "consoleLinks": {
+        "docs": "https://learning.postman.com/latest-v-12/docs/reference/postman-api/postman-mcp-server/postman-mcp-remote-server"
+      },
+      "warnings": [
+        "A Postman account; OAuth is available for US endpoints and API keys are required for EU endpoints."
+      ],
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Full",
+        "description": "All Postman API tools, including write-capable collaboration and advanced features."
+      }
+    },
+    {
+      "key": "mcp-eu-key-minimal",
+      "transport": "mcp_remote",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Use a restricted customer-owned key when browser sign-in is not suitable.",
+      "defaults": {
+        "serverUrl": "https://mcp.eu.postman.com/minimal"
+      },
+      "guidanceMd": "Use a customer-created Postman key. A Postman account; OAuth is available for US endpoints and API keys are required for EU endpoints.",
+      "riskTier": "S3",
+      "label": "EU · API key",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Postman API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "PMAK-...",
+          "secret": true,
+          "helperMd": "Collection/workspace/API actions supported by the selected minimal/code/full endpoint and account role. Create a key with read and write permissions for these actions; Paperclip cannot increase an existing key’s permissions."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://learning.postman.com/latest-v-12/docs/reference/postman-api/postman-mcp-server/postman-mcp-remote-server",
+        "docs": "https://learning.postman.com/latest-v-12/docs/reference/postman-api/postman-mcp-server/postman-mcp-remote-server"
+      },
+      "warnings": [
+        "A Postman account; OAuth is available for US endpoints and API keys are required for EU endpoints."
+      ],
+      "capabilityProfile": {
+        "key": "minimal",
+        "label": "Minimal",
+        "description": "Essential workspace, collection, and environment tools with the smallest tool catalog."
+      }
+    },
+    {
+      "key": "mcp-eu-key-code",
+      "transport": "mcp_remote",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Use a restricted customer-owned key when browser sign-in is not suitable.",
+      "defaults": {
+        "serverUrl": "https://mcp.eu.postman.com/code"
+      },
+      "guidanceMd": "Use a customer-created Postman key. A Postman account; OAuth is available for US endpoints and API keys are required for EU endpoints.",
+      "riskTier": "S3",
+      "label": "EU · API key",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Postman API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "PMAK-...",
+          "secret": true,
+          "helperMd": "Collection/workspace/API actions supported by the selected minimal/code/full endpoint and account role. Create a key with read and write permissions for these actions; Paperclip cannot increase an existing key’s permissions."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://learning.postman.com/latest-v-12/docs/reference/postman-api/postman-mcp-server/postman-mcp-remote-server",
+        "docs": "https://learning.postman.com/latest-v-12/docs/reference/postman-api/postman-mcp-server/postman-mcp-remote-server"
+      },
+      "warnings": [
+        "A Postman account; OAuth is available for US endpoints and API keys are required for EU endpoints."
+      ],
+      "capabilityProfile": {
+        "key": "code",
+        "label": "Code",
+        "description": "Tools for generating client code from API definitions."
+      }
+    },
+    {
+      "key": "mcp-eu-key-full",
+      "transport": "mcp_remote",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Use a restricted customer-owned key when browser sign-in is not suitable.",
+      "defaults": {
+        "serverUrl": "https://mcp.eu.postman.com/mcp"
+      },
+      "guidanceMd": "Use a customer-created Postman key. A Postman account; OAuth is available for US endpoints and API keys are required for EU endpoints.",
+      "riskTier": "S3",
+      "label": "EU · API key",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Postman API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "PMAK-...",
+          "secret": true,
+          "helperMd": "Collection/workspace/API actions supported by the selected minimal/code/full endpoint and account role. Create a key with read and write permissions for these actions; Paperclip cannot increase an existing key’s permissions."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://learning.postman.com/latest-v-12/docs/reference/postman-api/postman-mcp-server/postman-mcp-remote-server",
+        "docs": "https://learning.postman.com/latest-v-12/docs/reference/postman-api/postman-mcp-server/postman-mcp-remote-server"
+      },
+      "warnings": [
+        "A Postman account; OAuth is available for US endpoints and API keys are required for EU endpoints."
+      ],
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Full",
+        "description": "All Postman API tools, including write-capable collaboration and advanced features."
+      }
+    }
+  ],
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://learning.postman.com/latest-v-12/docs/reference/postman-api/postman-mcp-server/postman-mcp-remote-server",
+    "read": [
+      "asyncMergePullCollectionTaskStatus",
+      "getAllComponents",
+      "getAllCustomFunctions",
+      "getAllGovernanceGroups",
+      "getAllRulesets",
+      "getAllSpecs",
+      "getAllWorkspaceRoles",
+      "getAnalyticsData",
+      "getAnalyticsMetadata",
+      "getApiCatalogDiscoveryService",
+      "getApiCatalogDiscoveryServices",
+      "getApiCatalogService",
+      "getApiCatalogServiceCiRuns",
+      "getApiCatalogServiceEndpoints",
+      "getApiCatalogServiceMonitorRuns",
+      "getApiCatalogServiceSpecificationLints",
+      "getApiCatalogServices",
+      "getApiCatalogSystemEnvironment",
+      "getApiCatalogSystemEnvironmentAssociations",
+      "getApiCatalogSystemEnvironments",
+      "getApiDiscoveryInstructions",
+      "getAsyncSpecTaskStatus",
+      "getAuditLogEventActions",
+      "getAuditLogs",
+      "getAuthenticatedUser",
+      "getCodeGenerationInstructions",
+      "getCollection",
+      "getCollectionComments",
+      "getCollectionFolder",
+      "getCollectionForks",
+      "getCollectionPullRequests",
+      "getCollectionRequest",
+      "getCollectionResponse",
+      "getCollectionRoles",
+      "getCollectionTags",
+      "getCollectionUpdatesTasks",
+      "getCollections",
+      "getCollectionsForkedByUser",
+      "getComponent",
+      "getComponentDraft",
+      "getComponentVersion",
+      "getComponentVersions",
+      "getContextGraphAsk",
+      "getCustomFunction",
+      "getDetectedSecretsLocations",
+      "getDuplicateCollectionTaskStatus",
+      "getEnabledTools",
+      "getEnvironment",
+      "getEnvironmentForks",
+      "getEnvironments",
+      "getFolderComments",
+      "getGeneratedCollectionSpecs",
+      "getGovernanceGroupAssignments",
+      "getGovernanceGroupWorkspaces",
+      "getGroup",
+      "getGroups",
+      "getInstalledApiMaintenanceInstructions",
+      "getMock",
+      "getMockServerResponse",
+      "getMockServerResponses",
+      "getMocks",
+      "getMonitor",
+      "getMonitorRunResults",
+      "getMonitors",
+      "getPackage",
+      "getPackages",
+      "getPostmanContextOverview",
+      "getPullRequest",
+      "getRequestComments",
+      "getResponseComments",
+      "getRuleset",
+      "getRulesetAssignments",
+      "getSecretTypes",
+      "getSourceCollectionStatus",
+      "getSpec",
+      "getSpecCollections",
+      "getSpecDefinition",
+      "getSpecFile",
+      "getSpecFiles",
+      "getSpecVersionTag",
+      "getSpecVersionTags",
+      "getStatusOfAnAsyncApiTask",
+      "getTaggedEntities",
+      "getTeam",
+      "getTeamAccessRequests",
+      "getTeamSettings",
+      "getTeamUser",
+      "getTeamUsers",
+      "getTeams",
+      "getWorkspace",
+      "getWorkspaceActivityFeed",
+      "getWorkspaceGlobalVariables",
+      "getWorkspaceRoles",
+      "getWorkspaceTags",
+      "getWorkspaceUpdate",
+      "getWorkspaceUpdates",
+      "getWorkspaces",
+      "listMonitorExecutions",
+      "listPrivateNetworkAddRequests",
+      "listPrivateNetworkWorkspaces",
+      "listRunsForExecution",
+      "searchLearningCenter",
+      "searchPostmanElements"
+    ],
+    "write": [
+      "addApiCatalogSystemEnvironmentAssociations",
+      "addWorkspaceToPrivateNetwork",
+      "createAccessRequest",
+      "createApiCatalogSystemEnvironment",
+      "createCollection",
+      "createCollectionComment",
+      "createCollectionFolder",
+      "createCollectionFork",
+      "createCollectionPullRequest",
+      "createCollectionRequest",
+      "createCollectionResponse",
+      "createComponent",
+      "createComponentVersion",
+      "createCustomFunction",
+      "createEnvironment",
+      "createFolderComment",
+      "createGovernanceGroup",
+      "createMock",
+      "createMockServerResponse",
+      "createPackage",
+      "createRequestComment",
+      "createResponseComment",
+      "createRuleset",
+      "createRulesetAssignment",
+      "createSpec",
+      "createSpecFile",
+      "createSpecVersionTag",
+      "createTeam",
+      "createWorkspace",
+      "createWorkspaceUpdate",
+      "detectedSecretsQueries",
+      "duplicateCollection",
+      "forkEnvironment",
+      "generateCollection",
+      "generateSpecFromCollection",
+      "mergeCollectionFork",
+      "patchCollection",
+      "patchEnvironment",
+      "patchWorkspaceUpdate",
+      "postApiCatalogDiscoveryServices",
+      "publishDocumentation",
+      "publishMock",
+      "pullCollectionChanges",
+      "pullEnvironment",
+      "putEnvironment",
+      "resolveCommentThread",
+      "respondPrivateNetworkAddRequest",
+      "reviewPullRequest",
+      "submitContextGraphAsk",
+      "syncCollectionWithSpec",
+      "syncSpecWithCollection",
+      "transferCollectionFolders",
+      "transferCollectionRequests",
+      "transferCollectionResponses",
+      "updateApiCatalogSystemEnvironment",
+      "updateCollectionComment",
+      "updateCollectionFolder",
+      "updateCollectionResponse",
+      "updateComponent",
+      "updateComponentDraft",
+      "updateDetectedSecretResolutions",
+      "updateFolderComment",
+      "updateGovernanceGroup",
+      "updateMock",
+      "updateMockServerResponse",
+      "updatePackage",
+      "updatePullRequest",
+      "updateRequestComment",
+      "updateResponseComment",
+      "updateSpecFile",
+      "updateSpecProperties",
+      "updateWorkspace",
+      "updateWorkspaceGlobalVariables"
+    ],
+    "destructive": [
+      "approveDenyAccessRequest",
+      "asyncMergePullCollectionFork",
+      "createMonitor",
+      "deleteCollection",
+      "deleteCollectionComment",
+      "deleteCollectionFolder",
+      "deleteCollectionRequest",
+      "deleteCollectionResponse",
+      "deleteCustomFunction",
+      "deleteEnvironment",
+      "deleteFolderComment",
+      "deleteGovernanceGroup",
+      "deleteMock",
+      "deleteMockServerResponse",
+      "deleteMonitor",
+      "deletePackage",
+      "deleteRequestComment",
+      "deleteResponseComment",
+      "deleteRuleset",
+      "deleteRulesetAssignment",
+      "deleteSpec",
+      "deleteSpecFile",
+      "deleteWorkspace",
+      "deleteWorkspaceUpdate",
+      "managePartnerWorkspaceInvites",
+      "manageTeamMemberRoles",
+      "mergeEnvironmentFork",
+      "putCollection",
+      "removeApiCatalogSystemEnvironmentAssociations",
+      "removeTeamMembers",
+      "removeWorkspaceFromPrivateNetwork",
+      "runMonitor",
+      "transferWorkspaceElement",
+      "transferWorkspaceToTeam",
+      "unpublishDocumentation",
+      "unpublishMock",
+      "updateCollectionRequest",
+      "updateCollectionRoles",
+      "updateCollectionTags",
+      "updateCustomFunction",
+      "updateGovernanceGroupWorkspaces",
+      "updateMonitor",
+      "updateRuleset",
+      "updateSpecSyncOptions",
+      "updateTeamSettings",
+      "updateWorkspaceRoles",
+      "updateWorkspaceTags"
+    ],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "agentInstructions": {
+    "id": "postman-default-v1",
+    "version": 1,
+    "label": "Postman agent workflow guidance",
+    "text": "When working with Postman MCP, call `getAuthenticatedUser` and `getWorkspaces` first to confirm the signed-in account and locate target workspace IDs. Inspect collections (`getCollections`, `getCollection`), environments (`getEnvironments`, `getEnvironment`), or specs (`getAllSpecs`, `getSpec`) before creating or updating them. Before retrying an uncertain create (`createCollection`, `createEnvironment`, `createWorkspace`), list existing items first to avoid duplicates, and avoid destructive deletions (`deleteCollection`, `deleteEnvironment`, `deleteWorkspace`) unless explicitly requested."
+  }
+}

@@ -64,7 +64,7 @@ it("actual verifier uses only authorized fixture read and executes genuine faile
   const f = fixture(); const verifier = await startTimelineVerifier(f.ctx, "task", ["worker", "repair-worker"]);
   try {
     const failed = await f.call();
-    expect(failed.status).toBe(200); expect(failed.body.result.isError).toBe(true);
+    expect(failed.status).toBe(200); expect(failed.body.result.isError).toBe(false); expect(JSON.parse(failed.body.result.content[0].text).exitCode).toBe(1);
     expect(verifier.receipts).toHaveLength(1); expect(verifier.receipts[0]!.exitCode).toBe(1);
     expect(verifier.receipts[0]!.sha256).toBe(createHash("sha256").update(broken).digest("hex"));
     f.setBody(repaired);

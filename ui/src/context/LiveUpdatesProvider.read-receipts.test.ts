@@ -29,10 +29,10 @@ describe("live read receipts", () => {
     return read;
   }
 
-  function receipt(action: string, userId: string, actorId = userId) {
+  function receipt(action: string, userId: string, actorId = userId, extraDetails: Record<string, unknown> = {}) {
     __liveUpdatesTestUtils.invalidateActivityQueries(client, "company-1", {
       entityType: "issue", entityId: "task-1", action, actorType: "user", actorId,
-      details: { userId },
+      details: { userId, ...extraDetails },
     }, { userId: "viewer", agentId: null });
   }
 
@@ -127,7 +127,7 @@ describe("live read receipts", () => {
     const reads = [list, dashboard, detail].map(key => watch(key));
     const otherCompanyRead = watch(queryKeys.issues.list("company-2"));
 
-    receipt("issue.updated", "other-viewer");
+    receipt("issue.updated", "other-viewer", "other-viewer", { projectId: "project-1" });
 
     await vi.waitFor(() => expect(client.getQueryData(detail)).toBe("fresh"));
     reads.forEach(read => expect(read).toHaveBeenCalled());

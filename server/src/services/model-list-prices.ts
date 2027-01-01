@@ -1,3 +1,5 @@
+import { ANTHROPIC_RATE_CARDS } from "./anthropic-pricing.js";
+
 export const MODEL_LIST_PRICES_VERSION = "list-prices-2026-11-24";
 export const MODEL_LIST_PRICE_SOURCES = [
   "https://platform.claude.com/docs/en/about-claude/pricing",
@@ -7,14 +9,10 @@ export const MODEL_LIST_PRICE_SOURCES = [
 export type ListPriceRates = readonly [input: string, cachedInput: string, cacheWrite: string, output: string];
 
 export const MODEL_LIST_PRICES: Readonly<Record<string, ListPriceRates>> = {
-  "claude-fable-5-2": ["8", "0.2", "16", "40"],
-  "claude-opus-5-5": ["4", "0.2", "8", "20"],
-  "claude-opus-5": ["5", "0.5", "10", "25"],
-  "claude-sonnet-5-5": ["2", "0.1", "4", "10"],
-  "claude-sonnet-5": ["2", "0.2", "4", "10"],
-  "claude-sonnet-4-6": ["3", "0.3", "6", "15"],
+  ...Object.fromEntries(Object.entries(ANTHROPIC_RATE_CARDS).map(([model, card]) => [model, card.rates])),
+  // The shared card is the conservative rate for prompts over 100,000 tokens.
+  // An estimate uses the standard rate instead.
   "claude-haiku-5-5": ["0.1", "0.01", "0.2", "0.5"],
-  "claude-haiku-4-5": ["1", "0.1", "2", "5"],
   "gpt-6-astra": ["10", "1", "12.5", "50"],
   "gpt-6-sol": ["2", "0.2", "2.5", "10"],
   "gpt-6.1-sol": ["2", "0.1", "2.5", "10"],

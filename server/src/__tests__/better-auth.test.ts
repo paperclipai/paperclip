@@ -1,12 +1,17 @@
+import express from "express";
+import request from "supertest";
 import { afterEach, describe, expect, it } from "vitest";
 import type { BetterAuthOptions } from "better-auth";
 import { getCookies } from "better-auth/cookies";
+import * as betterAuthModule from "../auth/better-auth.js";
 import {
   buildBetterAuthAdvancedOptions,
   buildBetterAuthRateLimitOptions,
+  createBetterAuthHandler,
   deriveAuthCookiePrefix,
   deriveAuthTrustedOrigins,
   legacyAccountIssuerForCreate,
+  resolveBetterAuthSession,
   shouldDisableSecureAuthCookies,
 } from "../auth/better-auth.js";
 
@@ -49,6 +54,9 @@ describe("Better Auth cookie scoping", () => {
 
     expect(advanced).toEqual({
       cookiePrefix: "paperclip-sat-worktree",
+      ipAddress: {
+        ipAddressHeaders: ["x-paperclip-verified-client-ip"],
+      },
     });
     expect(getCookies({ advanced } as BetterAuthOptions).sessionToken.name).toMatch(
       /paperclip-sat-worktree\.session_token$/,
@@ -61,6 +69,9 @@ describe("Better Auth cookie scoping", () => {
     expect(buildBetterAuthAdvancedOptions({ disableSecureCookies: true })).toEqual({
       cookiePrefix: "paperclip-pap-worktree",
       useSecureCookies: false,
+      ipAddress: {
+        ipAddressHeaders: ["x-paperclip-verified-client-ip"],
+      },
     });
     expect(getCookies({
       advanced: buildBetterAuthAdvancedOptions({ disableSecureCookies: true }),
@@ -257,5 +268,73 @@ describe("Better Auth cookie scoping", () => {
     ]));
     expect(trustedOrigins).not.toContain("https://board.example.test:3100");
     expect(trustedOrigins).not.toContain("http://board.example.test:3100");
+  });
+});
+
+describe("Better Auth proxy-validated client IP forwarding", () => {
+  it("strips spoofed client IP headers when trust proxy is unset and forwards Express-validated req.ip behind trusted proxies", async () => {
+    const capturedHeaders: Headers[] = [];
+    const fakeAuth = {
+      handler: async (webReq: Request) => {
+        capturedHeaders.push(webReq.headers);
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+      api: {
+        getSession: async ({ headers }: { headers: Headers }) => {
+          capturedHeaders.push(headers);
+          return null;
+        },
+      },
+    };
+
+    const untrustedApp = express();
+    untrustedApp.all("/api/auth/*authPath", createBetterAuthHandler(fakeAuth as never));
+    untrustedApp.get("/session", async (req, res) => {
+      await resolveBetterAuthSession(fakeAuth as never, req);
+      res.status(204).end();
+    });
+
+    await request(untrustedApp)
+      .post("/api/auth/sign-in/email")
+      .set("X-Forwarded-For", "203.0.113.99")
+      .set("X-Paperclip-Verified-Client-Ip", "203.0.113.99")
+      .send({});
+    await request(untrustedApp)
+      .get("/session")
+      .set("X-Forwarded-For", "203.0.113.99")
+      .set("X-Paperclip-Verified-Client-Ip", "203.0.113.99");
+
+    expect(capturedHeaders).toHaveLength(2);
+    expect(["127.0.0.1", "::1"]).toContain(capturedHeaders[0]!.get("x-paperclip-verified-client-ip"));
+    expect(["127.0.0.1", "::1"]).toContain(capturedHeaders[1]!.get("x-paperclip-verified-client-ip"));
+
+    capturedHeaders.length = 0;
+    const trustedProxyApp = express();
+    trustedProxyApp.set("trust proxy", ["loopback", "uniquelocal"]);
+    trustedProxyApp.all("/api/auth/*authPath", createBetterAuthHandler(fakeAuth as never));
+
+    await request(trustedProxyApp)
+      .post("/api/auth/sign-in/email")
+      .set("X-Forwarded-For", "198.51.100.11, 10.0.0.1")
+      .set("X-Paperclip-Verified-Client-Ip", "203.0.113.1")
+      .send({});
+    await request(trustedProxyApp)
+      .post("/api/auth/sign-in/email")
+      .set("X-Forwarded-For", "198.51.100.12, 10.0.0.1")
+      .send({});
+
+    expect(capturedHeaders).toHaveLength(2);
+    expect(capturedHeaders[0]!.get("x-paperclip-verified-client-ip")).toBe("198.51.100.11");
+    expect(capturedHeaders[1]!.get("x-paperclip-verified-client-ip")).toBe("198.51.100.12");
+
+    const normalizeIp = (betterAuthModule as Record<string, unknown>).normalizeClientIpForBetterAuth as
+      | ((value: string | undefined | null) => string | null)
+      | undefined;
+    expect(normalizeIp).toEqual(expect.any(Function));
+    expect(normalizeIp!("::ffff:198.51.100.42")).toBe("198.51.100.42");
+    expect(normalizeIp!("2001:db8::1%en0")).toBe("2001:db8::1");
   });
 });

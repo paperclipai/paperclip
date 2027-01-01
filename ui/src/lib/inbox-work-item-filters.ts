@@ -1,0 +1,37 @@
+import type { InboxWorkItem } from "./inbox";
+import { getInboxWorkItemKey, isInboxEntityDismissed } from "./inbox";
+import { issueUpdatedTimeRange, type IssueFilterState } from "./issue-filters";
+
+export function filterInboxWorkItems(
+  items: InboxWorkItem[],
+  filters: IssueFilterState,
+  dismissedAtByKey: ReadonlyMap<string, number>,
+  includeApprovalHistory = false,
+  now: Date = new Date(),
+): InboxWorkItem[] {
+  const requiresTask = filters.statuses.length > 0
+    || filters.priorities.length > 0
+    || filters.assignees.length > 0
+    || filters.creators.length > 0
+    || filters.labels.length > 0
+    || filters.projects.length > 0
+    || filters.workspaces.length > 0
+    || filters.externalObjectStatuses.length > 0
+    || filters.liveOnly
+    || filters.routineTasksOnly;
+  const range = issueUpdatedTimeRange(filters, now);
+
+  return items.filter((item) => {
+    if (item.kind === "issue") return true;
+    if (requiresTask) return false;
+    if (range && (!Number.isFinite(item.timestamp)
+      || (range.start != null && item.timestamp < range.start)
+      || (range.end != null && item.timestamp >= range.end))) return false;
+
+    if (item.kind === "approval" && includeApprovalHistory) return true;
+    const activityAt = item.kind === "approval" ? item.approval.updatedAt
+      : item.kind === "join_request" ? item.joinRequest.updatedAt ?? item.joinRequest.createdAt
+        : item.run.createdAt;
+    return !isInboxEntityDismissed(dismissedAtByKey, getInboxWorkItemKey(item), activityAt);
+  });
+}

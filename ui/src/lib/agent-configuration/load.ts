@@ -72,6 +72,7 @@ export async function loadAgentConfiguration(id: string, companyId: string) {
       ...agentConfigurationSpec(core), adapterConfig,
       permissions: {
         canCreateAgents: Boolean(agent.permissions.canCreateAgents), canCreateSkills: agent.permissions.canCreateSkills !== false,
+        ...(agent.permissions.canManageRecordDatabases ? { canManageRecordDatabases: true } : {}),
         canAssignTasks: Boolean(agent.access?.canAssignTasks), trustPreset: agent.permissions.trustPreset ?? "standard",
         ...(agent.permissions.authorizationPolicy ? { authorizationPolicy: agent.permissions.authorizationPolicy } : {}),
       },
@@ -88,7 +89,7 @@ export async function loadAgentConfiguration(id: string, companyId: string) {
       },
       channels: channels.map(({ detail, resources }) => ({ id: detail.id, provider: detail.provider, settings: {
         executionDefaults: detail.executionDefaults ?? null,
-        ...(detail.provider === "slack" ? { communicationInstructions: detail.communicationInstructions ?? "" } : {}),
+        ...(detail.provider === "slack" || detail.provider === "telegram" ? { communicationInstructions: detail.communicationInstructions ?? "" } : {}),
         allowUnlinkedPeople: detail.allowUnlinkedPeople,
         ...(detail.allowDirectMessages !== undefined ? { allowDirectMessages: detail.allowDirectMessages } : {}),
         ...(detail.provider === "slack" && detail.requireAtMention !== undefined ? { requireAtMention: detail.requireAtMention } : {}),

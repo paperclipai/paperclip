@@ -58,6 +58,7 @@ export interface CompanySecret {
   companyId: string;
   scope: SecretScope;
   ownerUserId: string | null;
+  ownerTeamId?: string | null;
   userSecretDefinitionId: string | null;
   key: string;
   name: string;
@@ -373,6 +374,13 @@ export interface SecretProposalAgentRef {
   icon: string | null;
 }
 
+/** Minimal user reference surfaced on a proposal (responsible human). */
+export interface SecretProposalUserRef {
+  id: string;
+  name: string;
+  image?: string | null;
+}
+
 /** Provenance link to the issue a proposal originated from. */
 export interface SecretProposalIssueRef {
   id: string;
@@ -418,6 +426,7 @@ export interface SecretProposalView {
 
   // --- provenance ---
   proposedBy: SecretProposalAgentRef;
+  responsibleUser?: SecretProposalUserRef | null;
   originIssue: SecretProposalIssueRef | null;
   originRunId: string;
   /** ISO timestamp; pending proposals auto-expire (default 14d). */

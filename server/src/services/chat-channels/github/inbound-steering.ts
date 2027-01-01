@@ -6,13 +6,13 @@ import {
 } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { logActivity } from "../../activity-log.js";
+import { attentionNeutralWakeupUpdate } from "../../attention-live-invalidation.js";
 import { notifyChatRunMilestones } from "../../chat-run-milestone-notifications.js";
 import { assertDurableChatWakeupReceipt, createDurableChatWakeupRequest, type DurableChatWakeupRequest } from "../../durable-chat-wakeup.js";
 import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext } from "../../issue-queued-comment-queue.js";
 import { acceptSteeredIdentity, rejectSteeredIdentity, reserveSteeredIdentity, storedSteeringAcknowledgement } from "../../run-identity.js";
 import { deliverSteeredMessage, steeringDeliveryIsUncertain } from "../../queued-comment-steering.js";
 import { boundRunIssueId } from "../../run-task-binding.js";
-import { isLowTrustQuarantined } from "../../source-trust.js";
 import { NativeSessionSteeringError } from "../../native-runtime/native-session-executor.js";
 import type { createInboundWakeAuthority } from "../inbound/wakeup-authorization.js";
 import { resolveGitHubReviewInstructions } from "./review-instructions.js";
@@ -185,13 +185,12 @@ export async function steerGitHubInboundWake(
         boundRunIssueId(run) !== request.issueId || run.contextSnapshot.chatConversationId !== current.conversation.id) return null;
     const [comment] = await tx.select().from(issueComments).where(and(eq(issueComments.id, request.commentId),
       eq(issueComments.companyId, request.companyId), eq(issueComments.issueId, request.issueId), isNull(issueComments.deletedAt)));
-    const [origin] = await tx.select({ sourceTrust: issueComments.sourceTrust }).from(issueComments).where(and(
+    const [origin] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
       eq(issueComments.id, String(run.contextSnapshot.wakeCommentId)), eq(issueComments.companyId, request.companyId), eq(issueComments.issueId, request.issueId),
     ));
     const [attachment] = await tx.select({ id: issueAttachments.id }).from(issueAttachments)
       .where(and(eq(issueAttachments.companyId, request.companyId), eq(issueAttachments.issueCommentId, request.commentId))).limit(1);
-    if (!comment || comment.authorUserId !== run.responsibleUserId || !origin || attachment ||
-        isLowTrustQuarantined(comment.sourceTrust) !== isLowTrustQuarantined(origin.sourceTrust)) return null;
+    if (!comment || comment.authorUserId !== run.responsibleUserId || !origin || attachment) return null;
     const instructions = await resolveGitHubReviewInstructions({ db: tx as unknown as Db,
       companyId: request.companyId, agentId: request.agentId, issueId: request.issueId, commentIds: [request.commentId] });
     return { run, comment, message: [...instructions.map(entry => entry.instructions),
@@ -217,7 +216,7 @@ export async function steerGitHubInboundWake(
           run?.status !== "running" || run.responsibleUserId !== candidate.comment.authorUserId) return null;
       const marker: SteeringReceipt = { runId: candidate.run.id, identityId: identity.id,
         commentUpdatedAt: candidate.comment.updatedAt.toISOString(), commentDigest: commentDigest(candidate.comment.body) };
-      await tx.update(agentWakeupRequests).set({ payload: { ...wake.payload, githubSteering: marker }, updatedAt: new Date() })
+      await tx.update(agentWakeupRequests).set(attentionNeutralWakeupUpdate({ payload: { ...wake.payload, githubSteering: marker }, updatedAt: new Date() }))
         .where(eq(agentWakeupRequests.id, wake.id));
       return marker;
     });

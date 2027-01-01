@@ -1,10 +1,19 @@
+import { RENDERED_TASK_MARKDOWN_KEYS } from "./task-markdown-context.js";
 export const DEFERRED_WAKE_CONTEXT_KEY = "_paperclipWakeContext";
 export const WAKE_COMMENT_IDS_KEY = "wakeCommentIds";
+/** The external chat conversation a wake answers. An issue can have several
+ * conversations, but a batch must answer only one of them. */
+export const CHAT_CONVERSATION_ID_KEY = "chatConversationId";
 
 function parseObject(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : {};
+}
+
+export function readWakeChatConversationId(contextSnapshot: unknown): string | null {
+  const id = parseObject(contextSnapshot)[CHAT_CONVERSATION_ID_KEY];
+  return typeof id === "string" && id.trim().length > 0 ? id : null;
 }
 
 function uniqueIds(value: unknown): string[] {
@@ -79,10 +88,7 @@ export function withQueuedCommentIdsInRunContext(
   // mutation must force them to be rebuilt from the canonical comment ids.
   delete context.paperclipWake;
   delete context.paperclipWakeComment;
-  delete context.paperclipTaskMarkdown;
-  delete context.paperclipTaskMarkdownCompact;
-  delete context.paperclipTaskMarkdownAssignment;
-  delete context.paperclipTaskMarkdownAssignmentCompact;
+  for (const key of RENDERED_TASK_MARKDOWN_KEYS) delete context[key];
   delete context.paperclipTurnContext;
   return context;
 }

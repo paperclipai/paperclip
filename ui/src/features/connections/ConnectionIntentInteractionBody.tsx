@@ -8,7 +8,16 @@ import {
   RotateCcw,
   XCircle,
 } from "lucide-react";
-import { AI_CONNECTION_CAPABILITIES, aiProviderSchema, type AiAuthMethod, type ConnectionIntentInteraction } from "@paperclipai/shared";
+import {
+  AI_CONNECTION_CAPABILITIES,
+  aiProviderSchema,
+  isSatisfiedConnectionIntent,
+  projectRepairedAiAuthInterruption,
+  type AiAuthMethod,
+  type ConnectionIntentInteraction,
+  type Issue,
+} from "@paperclipai/shared";
+import { queryKeys } from "@/lib/queryKeys";
 import { AgentMailIntentSetup } from "./AgentMailIntentSetup";
 import { connectionIntentsApi } from "@/api/connection-intents";
 import { aiConnectionsApi } from "@/api/ai-connections";
@@ -71,6 +80,8 @@ export function ConnectionIntentInteractionBody({
   const closeSetup = () => {
     setupGeneration.current += 1;
     selectAiAccountMutation.reset();
+    usePersonalAiAccountMutation.reset();
+    switchToResponsibleDefaultMutation.reset();
     setOpen(false);
   };
   const queryClient = useQueryClient();
@@ -112,13 +123,41 @@ export function ConnectionIntentInteractionBody({
               : candidate,
           ),
       );
+      if (
+        Boolean(updatedInteraction.sourceRunId)
+        && isSatisfiedConnectionIntent(updatedInteraction, { purpose: "ai", excludeAgentSetup: true })
+      ) {
+        queryClient.setQueriesData<Issue>(
+          { queryKey: ["issues", "detail"] },
+          (current) => {
+            if (
+              !current
+              || !current.interruption
+              || current.id !== updatedInteraction.issueId
+              || current.interruption.observedRunId !== updatedInteraction.sourceRunId
+            ) {
+              return current;
+            }
+            return {
+              ...current,
+              interruption: projectRepairedAiAuthInterruption(current.interruption),
+            };
+          },
+        );
+      }
     }
     await Promise.all([
       // Task routes may key these caches by either UUID or human identifier.
       // Prefix invalidation reaches the mounted task without requiring that
       // routing identity to leak into the reusable interaction card.
+      queryClient.invalidateQueries({ queryKey: ["connection-intent", interaction.id, "setup-options"] }),
       queryClient.invalidateQueries({ queryKey: ["issues", "interactions"] }),
       queryClient.invalidateQueries({ queryKey: ["issues", "detail"] }),
+      queryClient.invalidateQueries({ queryKey: ["issues", "live-runs"] }),
+      queryClient.invalidateQueries({ queryKey: ["issues", "active-run"] }),
+      queryClient.invalidateQueries({ queryKey: ["issues", "runs"] }),
+      queryClient.invalidateQueries({ queryKey: queryKeys.issues.allRecoveryActions(interaction.issueId) }),
+      queryClient.invalidateQueries({ queryKey: queryKeys.issues.list(interaction.companyId) }),
     ]);
   };
   const returnFocusToCard = () => {
@@ -143,6 +182,7 @@ export function ConnectionIntentInteractionBody({
     queryKey: ["connection-intent", interaction.id, "setup-options"],
     queryFn: () => connectionIntentsApi.setupOptions(interaction.id),
     enabled: isAddressee && isPending,
+    staleTime: 30_000,
     refetchInterval: isPending && (open || interaction.payload.phase === "authorizing") ? 2_000 : false,
   });
   const setupView = useQueryView(setupQuery);
@@ -173,7 +213,11 @@ export function ConnectionIntentInteractionBody({
       interaction.payload.requestingAgentId, interaction.id, connectionId, interaction.companyId,
     ),
     onSuccess: async (updatedInteraction) => {
-      await invalidateTask(updatedInteraction);
+      await Promise.all([
+        invalidateTask(updatedInteraction),
+        queryClient.invalidateQueries({ queryKey: ["agents"] }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.aiConnections.all(interaction.companyId) }),
+      ]);
       setAdoptionConnectionId(null);
       setOpen(false);
       returnFocusToCard();
@@ -244,21 +288,72 @@ export function ConnectionIntentInteractionBody({
             runtimeConfig: { ...agent.runtimeConfig, aiConnection: { ...binding, method: result.method, connectionId: result.connectionId, grantId: result.grantId } },
           }, interaction.companyId);
         }
-        await queryClient.invalidateQueries({ queryKey: ["ai-connections", interaction.companyId] });
+        await queryClient.invalidateQueries({ queryKey: queryKeys.aiConnections.all(interaction.companyId) });
       }
       if (result.generation === setupGeneration.current) await finishNewConnection(result);
     },
   });
 
+  const usePersonalAiAccountMutation = useMutation({
+    mutationFn: async (account: { id: string; grantId: string; isDefault: boolean }) => {
+      if (!account.isDefault) {
+        await aiConnectionsApi.setDefault(interaction.companyId, account.grantId);
+        await queryClient.invalidateQueries({ queryKey: queryKeys.aiConnections.all(interaction.companyId) });
+      }
+      return connectionIntentsApi.complete(interaction.id, account.id);
+    },
+    onSuccess: async (updatedInteraction) => {
+      await invalidateTask(updatedInteraction);
+      setOpen(false);
+      returnFocusToCard();
+    },
+  });
+
+  const switchToResponsibleDefaultMutation = useMutation({
+    mutationFn: async () => {
+      const binding = setupQuery.data?.aiConnection;
+      const personalDefault = setupQuery.data?.aiAccessMismatch?.availableConnections.find(
+        (c) => c.ownership === "personal" && c.isDefault,
+      );
+      if (!binding || binding.mode === "responsible_user" || !personalDefault) return;
+      // Complete first so the server installs the requesting agent on the user's
+      // personal default before PATCH /agents/:id validates the responsible_user binding.
+      const updatedInteraction = await connectionIntentsApi.complete(interaction.id, personalDefault.id);
+      const agent = await agentsApi.get(interaction.payload.requestingAgentId, interaction.companyId);
+      await agentsApi.update(agent.id, {
+        runtimeConfig: {
+          ...agent.runtimeConfig,
+          aiConnection: {
+            provider: binding.provider,
+            method: personalDefault.method,
+            mode: "responsible_user",
+          },
+        },
+      }, interaction.companyId);
+      await queryClient.invalidateQueries({ queryKey: ["agents"] });
+      return updatedInteraction;
+    },
+    onSuccess: async (updatedInteraction) => {
+      if (updatedInteraction) {
+        await invalidateTask(updatedInteraction);
+        setOpen(false);
+        returnFocusToCard();
+      }
+    },
+  });
+
+  const isLowTrustRequester = setupQuery.data?.requestedAgentLowTrust === true;
   const setupProps: ConnectionSetupFlowProps | null = setupQuery.data ? {
     host: "dialog",
     upstreamServiceName: interaction.payload.upstreamService?.name,
     serviceSlug: interaction.payload.serviceSlug.startsWith("connection:") ? undefined : interaction.payload.serviceSlug,
     configuredConnection: interaction.payload.serviceSlug.startsWith("connection:") ? setupQuery.data.existingConnections[0] : undefined,
-    // Tool setup uses the same audience defaults and controls as Apps.
+    // Tool setup uses the same audience defaults and controls as Apps, except
+    // low-trust requesters must always receive a dedicated per-agent connection.
     // Runtime authentication and inboxes still belong to the requesting agent.
-    requestedAgentId: interaction.payload.purpose ? setupQuery.data.requestedAgentId : undefined,
-    requiredAgentId: interaction.payload.purpose ? undefined : setupQuery.data.requestedAgentId,
+    requestedAgentId: interaction.payload.purpose || isLowTrustRequester ? setupQuery.data.requestedAgentId : undefined,
+    requiredAgentId: interaction.payload.purpose || isLowTrustRequester ? undefined : setupQuery.data.requestedAgentId,
+    forceNewConnection: !interaction.payload.purpose && isLowTrustRequester ? true : undefined,
     setupAccess: setupQuery.data.interaction?.payload.setupAccess,
     aiConnection: setupQuery.data.aiConnection,
     interactionId: interaction.id,
@@ -449,8 +544,13 @@ export function ConnectionIntentInteractionBody({
                 renderSetup ? renderSetup(setupProps) : <ConnectionSetupFlow {...setupProps} />
               ) : null;
   const aiConnection = setupQuery.data?.aiConnection;
-  const needsOwnAiConnection = isAi && (!repair || setupQuery.data?.aiConnectionRequiresAdoption) && aiConnection?.mode === "responsible_user";
+  const accessMismatch = isAi ? setupQuery.data?.aiAccessMismatch : undefined;
+  const personalMismatchConnections = accessMismatch?.availableConnections.filter((c) => c.ownership === "personal") ?? [];
+  const personalDefaultMismatchConnection = personalMismatchConnections.find((c) => c.isDefault);
+  const hasNonDefaultPersonalMismatchConnection = personalMismatchConnections.some((c) => !c.isDefault);
+  const needsOwnAiConnection = isAi && !accessMismatch && (!repair || setupQuery.data?.aiConnectionRequiresAdoption) && aiConnection?.mode === "responsible_user";
   const aiProviderName = aiConnection ? AI_CONNECTION_CAPABILITIES[aiConnection.provider].name : serviceName;
+  const aiMismatchBusy = usePersonalAiAccountMutation.isPending || switchToResponsibleDefaultMutation.isPending || completeMutation.isPending;
   const inlineContent = setupUnavailable ? setupContent
     : readyForAdoption ? <div className="space-y-3">
         <p className="text-sm">
@@ -466,6 +566,64 @@ export function ConnectionIntentInteractionBody({
         <Button disabled={completeMutation.isPending} onClick={() => completeMutation.mutate(repair.connection.id)}>
           {completeMutation.isPending ? "Continuing…" : "Continue task"}
         </Button>
+      </div>
+    : accessMismatch && aiConnection ? <div className="space-y-3" data-testid="ai-connection-access-mismatch">
+        {personalMismatchConnections.length > 0 ? (
+          <div className="space-y-2">
+            <p className="text-sm text-muted-foreground">
+              Choose one of your {aiProviderName} accounts to run {interaction.payload.requestingAgentName}.
+              {hasNonDefaultPersonalMismatchConnection
+                ? ` Setting an account as your ${aiProviderName} default also applies to your other agents that use Responsible user’s default.`
+                : ""}
+            </p>
+            <div className="flex flex-wrap gap-2">
+              {personalMismatchConnections.map((account) => (
+                <Button
+                  key={account.id}
+                  type="button"
+                  disabled={aiMismatchBusy}
+                  onClick={() => usePersonalAiAccountMutation.mutate({ id: account.id, grantId: account.grantId, isDefault: account.isDefault })}
+                >
+                  <span className={ANALYTICS_MASK_CLASS}>
+                    {usePersonalAiAccountMutation.isPending && usePersonalAiAccountMutation.variables?.id === account.id
+                      ? "Continuing…"
+                      : account.isDefault
+                        ? `Use ${account.name}`
+                        : `Set ${account.name} as my default and use`}
+                  </span>
+                </Button>
+              ))}
+            </div>
+          </div>
+        ) : (
+          <AiConnectionCredentialStep
+            companyId={interaction.companyId}
+            provider={aiConnection.provider}
+            name={defaultAiConnectionName(addresseeName ?? addresseeLabel, aiConnection.provider, "subscription")}
+            hideName
+            nameForMethod={(method) => defaultAiConnectionName(addresseeName ?? addresseeLabel, aiConnection.provider, method)}
+            ownership="personal"
+            agentIds={[interaction.payload.requestingAgentId]}
+            allAgents={false}
+            onComplete={(result) => usePersonalAiAccountMutation.mutate({ id: result.connectionId, grantId: result.grantId, isDefault: false })}
+            onCancel={() => { closeSetup(); returnFocusToCard(); }}
+          />
+        )}
+        {accessMismatch.canSwitchToResponsibleUserDefault && personalDefaultMismatchConnection ? (
+          <div className="pt-1">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={aiMismatchBusy}
+              onClick={() => switchToResponsibleDefaultMutation.mutate()}
+            >
+              {switchToResponsibleDefaultMutation.isPending
+                ? "Updating agent…"
+                : `Switch ${interaction.payload.requestingAgentName} to Responsible user’s default`}
+            </Button>
+          </div>
+        ) : null}
       </div>
     : repair ? repair.canReconnect ? repair.connection.routing ? <AiProviderSetup
         companyId={interaction.companyId}
@@ -506,16 +664,29 @@ export function ConnectionIntentInteractionBody({
           onCancel={() => { closeSetup(); returnFocusToCard(); }}
         /> : setupContent;
 
-  const headline = readyForAdoption ? `Use your ${aiProviderName} account` : needsOwnAiConnection ? `Connect your ${aiProviderName} account` : isAi ? `${aiProviderName} authentication required` : `${interaction.payload.requestingAgentName} needs ${interaction.payload.serviceName}`;
+  const headline = readyForAdoption
+    ? `Use your ${aiProviderName} account`
+    : accessMismatch
+      ? `You don’t have access to ${interaction.payload.requestingAgentName}’s ${aiProviderName} account`
+      : needsOwnAiConnection
+        ? `Connect your ${aiProviderName} account`
+        : isAi
+          ? `${aiProviderName} authentication required`
+          : `${interaction.payload.requestingAgentName} needs ${interaction.payload.serviceName}`;
   const description = readyForAdoption
     ? `Your account is connected. Use it for ${interaction.payload.requestingAgentName} to resume this task.`
-    : needsOwnAiConnection
-    ? `${interaction.payload.requestingAgentName} needs your own AI connection. Connect here and the task will resume automatically.`
-    : interaction.payload.purpose === "ai"
-    ? "This task can’t run until the agent has a valid AI connection. Connect here and the task will resume automatically."
-    : isChatHandoff ? "Complete the human sign-in step in the saved setup. Your task continues when the connection is ready."
-    : isEmail ? "Connect AgentMail to create an email address for this agent."
-    : "New connections default to all agents; you can choose fewer during setup. Reusing an account adds access for this agent.";
+    : accessMismatch
+      ? personalMismatchConnections.length > 0
+        ? `${interaction.payload.requestingAgentName} is configured to use a ${aiProviderName} account that isn’t shared with you. Use your own ${aiProviderName} connection to continue this task.`
+        : `${interaction.payload.requestingAgentName} is configured to use a ${aiProviderName} account that isn’t shared with you. Connect your own ${aiProviderName} account or ask the owner for access.`
+      : needsOwnAiConnection
+        ? `${interaction.payload.requestingAgentName} needs your own AI connection. Connect here and the task will resume automatically.`
+        : interaction.payload.purpose === "ai"
+          ? "This task can’t run until the agent has a valid AI connection. Connect here and the task will resume automatically."
+          : isChatHandoff ? "Complete the human sign-in step in the saved setup. Your task continues when the connection is ready."
+          : isEmail ? "Connect AgentMail to create an email address for this agent."
+          : isLowTrustRequester ? "Low-trust agents can’t use company-wide connections. Connect a dedicated account assigned explicitly to this agent."
+          : "New connections default to all agents; you can choose fewer during setup. Reusing an account adds access for this agent.";
   // Paper "Connect a service": a plain connect names the service and its state
   // in the panel; AI, email and chat setups keep their own headline there.
   const plainConnect = !isAi && !isEmail && !isChatHandoff;
@@ -587,8 +758,8 @@ export function ConnectionIntentInteractionBody({
             >
               Not now
             </Button>}
-            {isAi ? <Button type="button" disabled={completeMutation.isPending || adoptMutation.isPending || selectAiAccountMutation.isPending} onClick={() => open ? closeSetup() : setOpen(true)}>
-              <Plug className="h-4 w-4" />{open ? "Close setup" : readyForAdoption ? "Continue setup" : needsOwnAiConnection ? `Connect ${aiProviderName}` : "Fix connection"}
+            {isAi ? <Button type="button" disabled={completeMutation.isPending || adoptMutation.isPending || selectAiAccountMutation.isPending || aiMismatchBusy} onClick={() => open ? closeSetup() : setOpen(true)}>
+              <Plug className="h-4 w-4" />{open ? "Close setup" : readyForAdoption ? "Continue setup" : accessMismatch ? (personalMismatchConnections.length > 0 ? `Use my ${aiProviderName} connection` : `Connect ${aiProviderName}`) : needsOwnAiConnection ? `Connect ${aiProviderName}` : "Fix connection"}
             </Button> : <Dialog open={open} onOpenChange={setOpen}>
               <DialogTrigger asChild>
                 <Button type="button">
@@ -631,6 +802,8 @@ export function ConnectionIntentInteractionBody({
 
         {(!isEmail && completeMutation.error) ||
         (selectAiAccountMutation.error && selectAiAccountMutation.variables?.generation === generation) ||
+        usePersonalAiAccountMutation.error ||
+        switchToResponsibleDefaultMutation.error ||
         adoptMutation.error ||
         declineMutation.error ||
         phaseMutation.error ? (
@@ -638,6 +811,8 @@ export function ConnectionIntentInteractionBody({
             {describeError(
               completeMutation.error ??
                 selectAiAccountMutation.error ??
+                usePersonalAiAccountMutation.error ??
+                switchToResponsibleDefaultMutation.error ??
                 adoptMutation.error ??
                 declineMutation.error ??
                 phaseMutation.error,

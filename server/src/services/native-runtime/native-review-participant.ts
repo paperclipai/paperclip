@@ -1,4 +1,3 @@
-import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
 import { notifyIssueAttentionRetentionWork } from "../retention-work-notifications.js";
 import {
   agents,
@@ -8,8 +7,11 @@ import {
   statusDecisions,
   type Db,
 } from "@paperclipai/db";
-import { and, eq, isNull, or } from "drizzle-orm";
-import { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
+import { and, eq, isNull, or, sql } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
+import { inUuidArray, textAsUuid } from "../../database-id-filter.js";
+import { agentReportingChainJsonbSubquery, type AgentReportingChainRow } from "../../lib/agent-reporting-chain.js";
+import { evaluateAgentInvokability, evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
 import { canonicalizeStoredResolverPolicy } from "../issue-thread-interaction-resolution.js";
 
 export type NativeReviewAssignmentContext = {
@@ -141,6 +143,56 @@ export function validateNativeReviewAssignmentFacts(input: NativeReviewAssignmen
     && interaction.resolvedByAgentId === input.agentId;
 }
 
+export async function activeNativeReviewRunIds(db: Db, companyId: string, runIds: string[]): Promise<Set<string>> {
+  const source = alias(heartbeatRuns, "review_source");
+  const rows = await db.select({
+    actingRun: {
+      id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
+      status: heartbeatRuns.status, nativeIssueId: heartbeatRuns.nativeIssueId, contextSnapshot: heartbeatRuns.contextSnapshot,
+    },
+    issueId: issues.id, issueStatus: issues.status, issueStatusVersion: issues.statusVersion,
+    issueAssigneeAgentId: issues.assigneeAgentId, issueLastStatusDecisionId: issues.lastStatusDecisionId,
+    executionRunId: issues.executionRunId,
+    reviewer: { id: agents.id, companyId: agents.companyId, name: agents.name, status: agents.status, reportsTo: agents.reportsTo },
+    chain: agentReportingChainJsonbSubquery(sql`${agents.companyId}`, sql`${agents.reportsTo}`),
+    sourceRun: { id: source.id, companyId: source.companyId, agentId: source.agentId, nativeIssueId: source.nativeIssueId },
+    decision: { id: statusDecisions.id, companyId: statusDecisions.companyId, issueId: statusDecisions.issueId,
+      runId: statusDecisions.runId, applicationState: statusDecisions.applicationState, decisionJson: statusDecisions.decisionJson },
+    interaction: {
+      id: issueThreadInteractions.id, companyId: issueThreadInteractions.companyId, issueId: issueThreadInteractions.issueId,
+      kind: issueThreadInteractions.kind, status: issueThreadInteractions.status, sourceRunId: issueThreadInteractions.sourceRunId,
+      addresseeAgentId: issueThreadInteractions.addresseeAgentId, addresseeUserId: issueThreadInteractions.addresseeUserId,
+      effectiveResolverPolicy: issueThreadInteractions.effectiveResolverPolicy,
+      resolverPolicyProvenance: issueThreadInteractions.resolverPolicyProvenance,
+      resolvedByAgentId: issueThreadInteractions.resolvedByAgentId, resolvedByRunId: issueThreadInteractions.resolvedByRunId,
+      payload: issueThreadInteractions.payload,
+    },
+  }).from(heartbeatRuns)
+    .innerJoin(issues, and(eq(issues.companyId, heartbeatRuns.companyId), eq(issues.id, heartbeatRuns.nativeIssueId)))
+    .innerJoin(agents, and(eq(agents.companyId, heartbeatRuns.companyId), eq(agents.id, heartbeatRuns.agentId)))
+    .innerJoin(issueThreadInteractions, and(
+      eq(issueThreadInteractions.companyId, issues.companyId), eq(issueThreadInteractions.issueId, issues.id),
+      eq(issueThreadInteractions.id, textAsUuid(sql`${heartbeatRuns.contextSnapshot} ->> 'nativeReviewInteractionId'`)),
+    ))
+    .innerJoin(statusDecisions, and(
+      eq(statusDecisions.companyId, issues.companyId), eq(statusDecisions.issueId, issues.id),
+      eq(statusDecisions.id, textAsUuid(sql`${heartbeatRuns.contextSnapshot} ->> 'nativeReviewDecisionId'`)),
+    ))
+    .innerJoin(source, and(eq(source.companyId, issues.companyId), eq(source.id, statusDecisions.runId), eq(source.nativeIssueId, issues.id)))
+    .where(and(eq(heartbeatRuns.companyId, companyId), inUuidArray(heartbeatRuns.id, runIds)));
+  const valid = new Set<string>();
+  for (const { reviewer, chain, executionRunId, interaction, ...facts } of rows) {
+    const managers = typeof chain === "string" ? JSON.parse(chain) as AgentReportingChainRow[] : chain;
+    if (validateNativeReviewAssignmentFacts({
+      ...facts, companyId, agentId: reviewer.id, agentInvokable: evaluateAgentInvokability(reviewer, managers).invokable,
+      issueStatusVersion: Number(facts.issueStatusVersion), interaction: interaction as InteractionFacts,
+      issueExecutionRunId: interaction.status === "pending" ? executionRunId : undefined,
+      allowResolvedByRunId: facts.actingRun.id,
+    })) valid.add(facts.actingRun.id);
+  }
+  return valid;
+}
+
 export async function getNativeReviewAssignment(
   db: Db,
   input: {
@@ -151,6 +203,7 @@ export async function getNativeReviewAssignment(
     actingRunId?: string;
     issueExecutionRunId?: string | null;
     allowResolvedByRunId?: string;
+    requireAgentInvokable?: boolean;
   },
 ): Promise<NativeReviewAssignment | null> {
   const context = readNativeReviewAssignmentContext(input.contextSnapshot);
@@ -188,7 +241,9 @@ export async function getNativeReviewAssignment(
       )).limit(1).then((rows) => rows[0] ?? null)
     : undefined;
   if (input.actingRunId && !actingRun) return null;
-  const invokability = await evaluateAgentInvokabilityFromDb(db, agent);
+  const invokability = input.requireAgentInvokable === false
+    ? { invokable: true }
+    : await evaluateAgentInvokabilityFromDb(db, agent);
   const valid = validateNativeReviewAssignmentFacts({
     companyId: input.companyId,
     issueId: input.issueId,
@@ -242,7 +297,6 @@ export async function claimNativeReviewExecutionLock(db: Db, input: {
     if (!run || !["queued", "running"].includes(run.status) || !admitted || !expected
       || admitted.nativeReviewInteractionId !== expected.nativeReviewInteractionId
       || admitted.nativeReviewDecisionId !== expected.nativeReviewDecisionId) return false;
-    await notifyStatusCardIssueChange(tx, input.companyId);
     await notifyIssueAttentionRetentionWork(tx, { companyId: input.companyId, issueId: input.issueId, runId: input.runId });
     const claimed = await tx.update(issues).set({
       executionRunId: input.runId,

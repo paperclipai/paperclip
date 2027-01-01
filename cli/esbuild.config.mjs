@@ -5,7 +5,7 @@
  * External npm packages remain as regular dependencies.
  */
 
-import { readFileSync } from "node:fs";
+import { cpSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -65,14 +65,42 @@ if (bundledCliNpmDependencies.has("embedded-postgres")) {
   }
 }
 
+export function emitSdkTypes() {
+  const sharedDist = resolve(repoRoot, "packages/shared/dist");
+  const cliDist = resolve(__dirname, "dist");
+  const sdkTypesDir = resolve(cliDist, "sdk-types");
+  rmSync(sdkTypesDir, { recursive: true, force: true });
+  mkdirSync(resolve(sdkTypesDir, "headless"), { recursive: true });
+  mkdirSync(resolve(sdkTypesDir, "sdk"), { recursive: true });
+
+  cpSync(resolve(sharedDist, "constants.d.ts"), resolve(sdkTypesDir, "constants.d.ts"));
+  cpSync(resolve(sharedDist, "headless"), resolve(sdkTypesDir, "headless"), {
+    recursive: true,
+    filter: (src) =>
+      statSync(src).isDirectory() ||
+      (src.endsWith(".d.ts") && !src.endsWith(".test.d.ts")),
+  });
+  for (const name of ["client.d.ts", "env.d.ts", "lite.d.ts", "sse.d.ts", "types.d.ts"]) {
+    cpSync(resolve(sharedDist, "sdk", name), resolve(sdkTypesDir, "sdk", name));
+  }
+  writeFileSync(
+    resolve(cliDist, "sdk.d.ts"),
+    'export * from "./sdk-types/sdk/lite.js";\n',
+    "utf8",
+  );
+}
+
 /** @type {import('esbuild').BuildOptions} */
 export default {
-  entryPoints: ["src/index.ts"],
+  entryPoints: {
+    index: "src/index.ts",
+    sdk: "src/sdk.ts",
+  },
   bundle: true,
   platform: "node",
   target: "node24",
   format: "esm",
-  outfile: "dist/index.js",
+  outdir: "dist",
   banner: { js: "#!/usr/bin/env node" },
   external: [...externals].sort(),
   treeShaking: true,

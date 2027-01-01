@@ -14,10 +14,16 @@ export function readRecentSelectionIds(storageKey: string): string[] {
 
 export function trackRecentSelectionId(storageKey: string, id: string): void {
   if (!id) return;
-  const recent = readRecentSelectionIds(storageKey).filter((candidate) => candidate !== id);
+  const previous = readRecentSelectionIds(storageKey);
+  if (previous[0] === id) return;
+  const recent = previous.filter((candidate) => candidate !== id);
   recent.unshift(id);
   if (recent.length > MAX_STORED_RECENT_SELECTIONS) recent.length = MAX_STORED_RECENT_SELECTIONS;
-  localStorage.setItem(storageKey, JSON.stringify(recent));
+  try {
+    localStorage.setItem(storageKey, JSON.stringify(recent));
+  } catch {
+    return;
+  }
 }
 
 export function orderItemsBySelectedAndRecent<T extends { id: string }>(

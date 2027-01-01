@@ -55,6 +55,26 @@ export async function captureQueuedCommentQuery(db: Db, fixture: Awaited<ReturnT
           if (getTableName(table as typeof issueComments) === "issue_comments" && candidate.sql.includes("consumed")) query = candidate;
           return execute();
         };
+        const prepare = selection.prepare.bind(selection);
+        selection.prepare = ((...prepareArgs: Parameters<typeof prepare>) => {
+          const prepared = prepare(...prepareArgs);
+          const preparedExecute = prepared.execute.bind(prepared);
+          prepared.execute = async (placeholderValues?: Record<string, unknown>) => {
+            const candidate = selection.toSQL();
+            if (getTableName(table as typeof issueComments) === "issue_comments" && candidate.sql.includes("consumed")) {
+              query = {
+                sql: candidate.sql,
+                params: candidate.params.map((param) =>
+                  param && typeof param === "object" && "name" in param && placeholderValues
+                    ? placeholderValues[(param as { name: string }).name]
+                    : param,
+                ),
+              };
+            }
+            return preparedExecute(placeholderValues);
+          };
+          return prepared;
+        }) as typeof selection.prepare;
         return selection;
       }) as typeof builder.from;
       return builder;

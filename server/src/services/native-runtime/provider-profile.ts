@@ -1,8 +1,34 @@
 import { resolveGrokDisableWebSearch } from "../../vendor/paperclip-runner/index.js";
-import { agentHarnessType, normalizeClaudeRunnerOptions } from "@paperclipai/shared";
+import {
+  agentHarnessType,
+  isAwsAgentCoreRuntimeAgentConfig,
+  normalizeClaudeRunnerOptions,
+} from "@paperclipai/shared";
+import {
+  optionalString,
+  PaperclipRunnerProviderProfileError,
+  validatePaperclipRunnerDotConfig,
+  validatePaperclipRunnerDuetConfig,
+  validatePaperclipRunnerGrokConfig,
+  validatePaperclipRunnerMuseConfig,
+} from "./provider-profile-validation.js";
+import {
+  buildAzureFoundryNativeProviderInput,
+  parseAzureFoundryProviderProfile,
+  type AzureFoundryRunnerNativeProviderInput,
+  type AzureFoundryRunnerProviderProfile,
+} from "./azure-foundry-profile.js";
+import {
+  buildAwsAgentCoreRuntimeNativeProviderInput,
+  parseAwsAgentCoreRuntimeProviderProfile,
+  type AwsAgentCoreRuntimeNativeProviderInput,
+  type AwsAgentCoreRuntimeRunnerProviderProfile,
+} from "./aws-agentcore-runtime-profile.js";
 import { resolveClaudeEffort, resolveGrokEffort, resolveQualifiedAcpxProfile } from "../../vendor/paperclip-runner/index.js";
 import {
   isPaperclipRunnerProvider,
+  PAPERCLIP_RUNNER_DEFAULT_ACPX_GROK_MODEL,
+  PAPERCLIP_RUNNER_DEFAULT_MODELS,
   PAPERCLIP_RUNNER_PERMISSION_CAPABILITIES,
   PAPERCLIP_RUNNER_ACPX_PROFILES,
   resolvePaperclipRunnerPermissionMode,
@@ -21,6 +47,7 @@ import {
   CLAUDE_MANAGED_QUALIFIED_MODEL,
 } from "../provider-profile-qualification.js";
 import { resolveAcpxQualification, resolveAntigravityCandidateAdmission, resolveKimiCandidateAdmission, type AcpxQualificationCandidate } from "./acpx-qualification.js";
+import { antigravityReleasePending } from "./antigravity-release.js";
 import { compatibleCodexModel } from "./codex-model-fallback.js";
 import {
   claudeCliVersionAtLeast,
@@ -35,23 +62,25 @@ export const DEFAULT_OPENCODE_RUNNER_MODEL =
 export const CLAUDE_MANAGED_BETA_VERSION = "managed-agents-2026-04-01" as const;
 
 export const DEFAULT_ACPX_RUNNER_MODELS = {
-  grok: "grok-4.7",
-  claude: "claude-opus-5-5",
+  grok: PAPERCLIP_RUNNER_DEFAULT_ACPX_GROK_MODEL,
+  claude: PAPERCLIP_RUNNER_DEFAULT_MODELS.acpx,
   // These profiles require explicit configuration. Admission belongs to the runner.
   codex: null,
   cursor: null,
   copilot: null,
   pi: null,
   kimi: null,
+  antigravity: null,
 } as const;
 
 export type QualifiedPaperclipRunnerAcpxAgent =
   keyof typeof DEFAULT_ACPX_RUNNER_MODELS;
-type AdmittedPaperclipRunnerAcpxAgent = QualifiedPaperclipRunnerAcpxAgent | AcpxQualificationCandidate | "antigravity";
+type AdmittedPaperclipRunnerAcpxAgent = QualifiedPaperclipRunnerAcpxAgent | AcpxQualificationCandidate;
 
 export type PaperclipRunnerProviderProfile =
   | { provider: "cursor_cloud"; backend: "cursor_cloud_api"; model: string }
   | { provider: "muse"; backend: "muse_external"; model: null; museBindingId: string }
+  | { provider: "claude_duet"; backend: "claude_duet_mcp"; model: null; externalBindingId: string }
   | { provider: "grok_bot"; backend: "grok_bot_mcp"; model: null; externalBindingId: string }
   | { provider: "openai_dot"; backend: "openai_dot_mcp"; model: null; dotBindingId: string }
   | {
@@ -78,6 +107,8 @@ export type PaperclipRunnerProviderProfile =
       model: string | null;
       maxEstimatedSessionCostUsd: number | null;
     }
+  | AwsAgentCoreRuntimeRunnerProviderProfile
+  | AzureFoundryRunnerProviderProfile
   | {
       provider: "acpx";
       backend: "acpx_runtime";
@@ -88,6 +119,7 @@ export type PaperclipRunnerProviderProfile =
 export type PaperclipRunnerNativeProviderInput =
   | { provider: "cursor_cloud"; model: string; cursorCloud: NativeCursorCloudConfig }
   | { provider: "muse"; model: null; museBinding: import("../../vendor/paperclip-runner/index.js").MuseBindingSnapshot }
+  | { provider: "claude_duet"; model: null; dotBinding: import("../../vendor/paperclip-runner/index.js").DotBindingSnapshot }
   | { provider: "grok_bot"; model: null; dotBinding: import("../../vendor/paperclip-runner/index.js").DotBindingSnapshot }
   | { provider: "openai_dot"; model: null; dotBinding: import("../../vendor/paperclip-runner/index.js").DotBindingSnapshot }
   | {
@@ -143,6 +175,8 @@ export type PaperclipRunnerNativeProviderInput =
         timeoutSeconds: number;
       };
     }
+  | AwsAgentCoreRuntimeNativeProviderInput
+  | AzureFoundryRunnerNativeProviderInput
   | {
       provider: "acpx";
       model: string;
@@ -156,26 +190,18 @@ export type PaperclipRunnerNativeProviderInput =
       grokDisableWebSearch?: boolean;
     };
 
-export class PaperclipRunnerProviderProfileError extends Error {
-  constructor(
-    readonly code: string,
-    message: string,
-  ) {
-    super(message);
-    this.name = "PaperclipRunnerProviderProfileError";
-  }
-}
+export {
+  PaperclipRunnerProviderProfileError,
+  validatePaperclipRunnerDotConfig,
+  validatePaperclipRunnerDuetConfig,
+  validatePaperclipRunnerGrokConfig,
+  validatePaperclipRunnerMuseConfig,
+};
 
 function asRecord(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? value as Record<string, unknown>
     : {};
-}
-
-function optionalString(value: unknown): string | null {
-  return typeof value === "string" && value.trim().length > 0
-    ? value.trim()
-    : null;
 }
 
 export function resolvePaperclipRunnerCursorCloudConfig(config: Record<string, unknown>): NativeCursorCloudConfig {
@@ -211,39 +237,6 @@ export function resolvePaperclipRunnerCursorCloudConfig(config: Record<string, u
   }
 }
 
-/** Configuration can be saved before pairing; task admission requires a binding. */
-export function validatePaperclipRunnerDotConfig(config: Record<string, unknown>, requireBinding = true): string | null {
-  const bindingId = optionalString(config.dotBindingId);
-  if ((requireBinding && !bindingId) || (bindingId && !/^[0-9a-f-]{36}$/i.test(bindingId))
-      || config.allowUnmeteredProvider !== true || (config.lifecycleMode && config.lifecycleMode !== "per_turn")
-      || optionalString(config.model)) {
-    throw new PaperclipRunnerProviderProfileError("paperclip_runner_dot_config_invalid", "Dot requires per-turn lifecycle and explicit externally billed, unmetered-provider acknowledgement. Pair a binding before assigning work.");
-  }
-  return bindingId;
-}
-
-/** Closed personal runtime configuration; model and workspace grants are excluded. */
-export function validatePaperclipRunnerMuseConfig(config: Record<string, unknown>, requireBinding = true): string | null {
-  const bindingId = optionalString(config.museBindingId);
-  if ((requireBinding && !bindingId) || (bindingId && !/^[0-9a-f-]{36}$/i.test(bindingId))
-      || config.allowUnmeteredProvider !== true || (config.lifecycleMode && config.lifecycleMode !== "per_turn")
-      || optionalString(config.model) || config.dotWorkspaceAccess === true || config.dotAttachmentAccess === true) {
-    throw new PaperclipRunnerProviderProfileError("paperclip_runner_muse_config_invalid", "Muse requires a paired personal-agent binding, per-turn lifecycle and unavailable-usage acknowledgement.");
-  }
-  return bindingId;
-}
-
-export function validatePaperclipRunnerGrokConfig(config: Record<string, unknown>, requireBinding = true): string | null {
-  const bindingId = optionalString(config.externalBindingId);
-  if ((requireBinding && !bindingId) || (bindingId && !/^[0-9a-f-]{36}$/i.test(bindingId))
-      || config.allowUnmeteredProvider !== true || (config.lifecycleMode && config.lifecycleMode !== "per_turn")
-      || optionalString(config.model) || config.dotWorkspaceAccess === true || config.dotAttachmentAccess === true
-      || optionalString(config.cwd) || optionalString(config.command)) {
-    throw new PaperclipRunnerProviderProfileError("paperclip_runner_grok_config_invalid", "Grok Bot requires a bound per-turn work session and an explicit acknowledgement of unreported provider spending. Paperclip workspace, shell and third-party app tools are unavailable.");
-  }
-  return bindingId;
-}
-
 /** A task may change a Runner model (and supported effort), but not provider identity. */
 export function projectPaperclipRunnerTaskConfig(
   backend: "codex_app_server" | "opencode_server" | "acpx_runtime" | "cursor_cloud_api",
@@ -257,8 +250,10 @@ export function projectPaperclipRunnerTaskConfig(
   // The server resolves a connection's model namespace after task overrides.
   // Carry that model into durable input without allowing routing to change the harness.
   const model = optionalString(managedModel) ?? optionalString(task.model);
-  const grok = backend === "acpx_runtime" && agentHarnessType("paperclip_runner", base) === "grok_local";
-  const supportsEffort = backend === "codex_app_server" || grok || (backend === "acpx_runtime" && agentHarnessType("paperclip_runner", base) === "claude_local");
+  const harness = agentHarnessType("paperclip_runner", base);
+  const grok = backend === "acpx_runtime" && harness === "grok_local";
+  const pi = backend === "acpx_runtime" && harness === "pi_local";
+  const supportsEffort = backend === "codex_app_server" || grok || (backend === "acpx_runtime" && harness === "claude_local");
   const effortKey = supportsEffort
     ? ["modelReasoningEffort", "reasoningEffort", "effort"].find((key) => key in task)
     : undefined;
@@ -269,6 +264,9 @@ export function projectPaperclipRunnerTaskConfig(
   }
   if (model !== null) config.model = model;
   if (effortKey !== undefined) config[grok ? "reasoningEffort" : "modelReasoningEffort"] = task[effortKey];
+  if (pi && "piThinkingLevel" in task && task.piThinkingLevel !== undefined) {
+    config.piThinkingLevel = task.piThinkingLevel;
+  }
   return config;
 }
 
@@ -481,6 +479,9 @@ export function resolvePaperclipRunnerProviderProfile(
     const bindingId = validatePaperclipRunnerMuseConfig(config)!;
     return { provider: "muse", backend: "muse_external", model: null, museBindingId: bindingId };
   }
+  if (candidate === "claude_duet") {
+    return { provider: "claude_duet", backend: "claude_duet_mcp", model: null, externalBindingId: validatePaperclipRunnerDuetConfig(config)! };
+  }
   if (candidate === "grok_bot") {
     return { provider: "grok_bot", backend: "grok_bot_mcp", model: null, externalBindingId: validatePaperclipRunnerGrokConfig(config)! };
   }
@@ -571,6 +572,11 @@ export function resolvePaperclipRunnerProviderProfile(
   }
 
   if (candidate === "aws_agentcore") {
+    if (isAwsAgentCoreRuntimeAgentConfig(config)) {
+      return parseAwsAgentCoreRuntimeProviderProfile(config, (code, message) => {
+        throw new PaperclipRunnerProviderProfileError(code, message);
+      });
+    }
     const agentCoreProfileId = optionalString(config.agentCoreProfileId);
     if (!agentCoreProfileId) {
       throw new PaperclipRunnerProviderProfileError(
@@ -603,11 +609,22 @@ export function resolvePaperclipRunnerProviderProfile(
     };
   }
 
+  if (candidate === "azure_foundry") {
+    return parseAzureFoundryProviderProfile(config, (code, message) => {
+      throw new PaperclipRunnerProviderProfileError(code, message);
+    });
+  }
+
   const acpxAgent = config.acpxAgent ?? "claude";
   if (acpxAgent === "copilot" && (!model || ["auto", "default"].includes(model.toLowerCase()))) {
     throw new PaperclipRunnerProviderProfileError("paperclip_runner_acpx_model_required", "GitHub Copilot requires an explicit model ID; there is no default model.");
   }
-  const pendingAcpxProfile = PAPERCLIP_RUNNER_ACPX_PROFILES.find(profile => profile.value === acpxAgent && !profile.qualified);
+  if (acpxAgent === "antigravity" && (!model || ["auto", "default"].includes(model.toLowerCase()))) {
+    throw new PaperclipRunnerProviderProfileError("paperclip_runner_acpx_model_required", "Google Antigravity requires an explicit model ID; there is no default model.");
+  }
+  const pendingAcpxProfile = acpxAgent === "antigravity"
+    ? (antigravityReleasePending() ? PAPERCLIP_RUNNER_ACPX_PROFILES.find(profile => profile.value === "antigravity") : undefined)
+    : PAPERCLIP_RUNNER_ACPX_PROFILES.find(profile => profile.value === acpxAgent && !profile.qualified);
   if (pendingAcpxProfile) {
     if (!model) throw new PaperclipRunnerProviderProfileError("paperclip_runner_acpx_model_required", `${pendingAcpxProfile.label} requires an explicit model ID; there is no default model.`);
     if (pendingAcpxProfile.value === "antigravity") {
@@ -641,10 +658,10 @@ export function resolvePaperclipRunnerProviderProfile(
     }
     throw new PaperclipRunnerProviderProfileError("paperclip_runner_acpx_agent_unavailable", `${pendingAcpxProfile.label} is awaiting native Runner acceptance. Its profile is not enabled for production runs.`);
   }
-  if ((acpxAgent === "cursor" || acpxAgent === "pi" || acpxAgent === "kimi") && !model) {
+  if ((acpxAgent === "cursor" || acpxAgent === "pi" || acpxAgent === "kimi" || acpxAgent === "antigravity") && !model) {
     throw new PaperclipRunnerProviderProfileError("paperclip_runner_acpx_model_required", "This ACPX agent requires an explicit model ID; there is no default model.");
   }
-  if (acpxAgent !== "claude" && acpxAgent !== "codex" && acpxAgent !== "grok" && acpxAgent !== "cursor" && acpxAgent !== "copilot" && acpxAgent !== "pi" && acpxAgent !== "kimi") {
+  if (acpxAgent !== "claude" && acpxAgent !== "codex" && acpxAgent !== "grok" && acpxAgent !== "cursor" && acpxAgent !== "copilot" && acpxAgent !== "pi" && acpxAgent !== "kimi" && acpxAgent !== "antigravity") {
     throw new PaperclipRunnerProviderProfileError(
       "paperclip_runner_acpx_agent_unavailable",
       "Paperclip Runner ACPX requires a qualified agent profile.",
@@ -729,6 +746,14 @@ export function resolvePaperclipRunnerNativeProviderInput(input: {
     profileKey: string;
     configuration: Record<string, unknown>;
   } | null;
+  azureFoundryConnection?: {
+    id: string;
+    projectEndpoint: string;
+  } | null;
+  awsAgentCoreConnection?: {
+    id: string;
+    region: string;
+  } | null;
 }): PaperclipRunnerNativeProviderInput {
   const config = asRecord(input.adapterConfig);
   const profile = resolvePaperclipRunnerProviderProfile(config, { companyId: input.companyId });
@@ -757,6 +782,12 @@ export function resolvePaperclipRunnerNativeProviderInput(input: {
   if (profile.provider === "muse") {
     if (!input.museBinding || input.museBinding.bindingId !== profile.museBindingId) throw new PaperclipRunnerProviderProfileError("paperclip_runner_muse_binding_unavailable", "Muse binding must be resolved by the server after normal admission.");
     return { provider: "muse", model: null, museBinding: input.museBinding };
+  }
+  if (profile.provider === "claude_duet") {
+    if (!input.dotBinding || input.dotBinding.bindingId !== profile.externalBindingId) {
+      throw new PaperclipRunnerProviderProfileError("paperclip_runner_duet_binding_unavailable", "The Claude Duet binding must be resolved by the server after normal admission.");
+    }
+    return { provider: "claude_duet", model: null, dotBinding: input.dotBinding };
   }
   if (profile.provider === "grok_bot") {
     if (!input.dotBinding || input.dotBinding.bindingId !== profile.externalBindingId) throw new PaperclipRunnerProviderProfileError("paperclip_runner_grok_binding_unavailable", "The Grok binding must be resolved by the server after normal admission.");
@@ -848,6 +879,15 @@ export function resolvePaperclipRunnerNativeProviderInput(input: {
       maxSessionListCostUsd,
     };
   }
+  if (profile.provider === "aws_agentcore" && profile.backend === "aws_agentcore_runtime_api") {
+    return buildAwsAgentCoreRuntimeNativeProviderInput(
+      profile,
+      input.awsAgentCoreConnection,
+      (code, message) => {
+        throw new PaperclipRunnerProviderProfileError(code, message);
+      },
+    );
+  }
   if (profile.provider === "aws_agentcore") {
     const stored = input.agentCoreProfile;
     if (
@@ -921,29 +961,16 @@ export function resolvePaperclipRunnerNativeProviderInput(input: {
       },
       maxEstimatedSessionCostUsd,
       invocationLimits: {
-        maxIterations: boundedPositiveInteger(
-          config.maxIterations,
-          8,
-          8,
-          "paperclip_runner_aws_agentcore_max_iterations_invalid",
-          "AWS AgentCore maxIterations",
-        ),
-        maxOutputTokens: boundedPositiveInteger(
-          config.maxOutputTokens,
-          4_096,
-          4_096,
-          "paperclip_runner_aws_agentcore_max_output_tokens_invalid",
-          "AWS AgentCore maxOutputTokens",
-        ),
-        timeoutSeconds: boundedPositiveInteger(
-          config.timeoutSeconds,
-          300,
-          300,
-          "paperclip_runner_aws_agentcore_timeout_invalid",
-          "AWS AgentCore timeoutSeconds",
-        ),
+        maxIterations: boundedPositiveInteger(config.maxIterations, 8, 8, "paperclip_runner_aws_agentcore_max_iterations_invalid", "AWS AgentCore maxIterations"),
+        maxOutputTokens: boundedPositiveInteger(config.maxOutputTokens, 4_096, 4_096, "paperclip_runner_aws_agentcore_max_output_tokens_invalid", "AWS AgentCore maxOutputTokens"),
+        timeoutSeconds: boundedPositiveInteger(config.timeoutSeconds, 300, 300, "paperclip_runner_aws_agentcore_timeout_invalid", "AWS AgentCore timeoutSeconds"),
       },
     };
+  }
+  if (profile.provider === "azure_foundry") {
+    return buildAzureFoundryNativeProviderInput(profile, input.azureFoundryConnection, (code, message) => {
+      throw new PaperclipRunnerProviderProfileError(code, message);
+    });
   }
   const effort = config.modelReasoningEffort ?? config.reasoningEffort ?? config.effort;
   const allowedEfforts = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];

@@ -1,18 +1,21 @@
-import { useMemo, type ReactNode } from "react";
+import { useEffect, useMemo, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Loader2 } from "lucide-react";
 import type { Agent } from "@paperclipai/shared";
+import type { CompanyUserProfile } from "@/lib/company-members";
 import { issuesApi } from "../api/issues";
 import { queryKeys } from "../lib/queryKeys";
 import { invalidateInteractionRecordViews } from "../lib/attention-record-views";
 import {
   interactionReadinessRefetchInterval,
+  isInteractionPreparingApproval,
   isIssueThreadInteraction,
   type AskUserQuestionsAnswer,
   type AskUserQuestionsInteraction,
   type IssueThreadInteraction,
   type RequestCheckboxConfirmationInteraction,
   type RequestConfirmationInteraction,
+  type RequestDecisionViewInteraction,
   type RequestItemVerdictsInteraction,
   type RequestItemVerdictValue,
   type SuggestTasksInteraction,
@@ -28,6 +31,7 @@ interface AttentionInteractionResolverProps {
   agentMap?: Map<string, Agent>;
   currentUserId?: string | null;
   userLabelMap?: ReadonlyMap<string, string> | null;
+  userProfileMap?: ReadonlyMap<string, CompanyUserProfile> | null;
   footerSlot?: ReactNode;
   /** A ready-made panel row for the decision's artifact, first in the compact
    * card's context panel (PAP-775). */
@@ -35,11 +39,83 @@ interface AttentionInteractionResolverProps {
   /** The same decision is shown in another view (card + Review side panel):
    * share one Revise… draft between them (PAP-773). */
   shareReviseDraft?: boolean;
-  presentation?: "default" | "coordinator-decision";
+  presentation?: "default" | "coordinator-decision" | "task-question";
   /** The card's audience line already names who may answer (PAP-767). */
   audienceStated?: boolean;
+  /** Called synchronously when a terminal resolution mutation starts, for optimistic UI. */
+  onResolving?: (optimistic?: { label?: string; outcome?: string }) => void;
+  /** Called if an optimistic resolution mutation fails so the card can roll back. */
+  onResolveFailed?: (error?: unknown) => void;
   /** Successful updates include partial item reviews; inspect status before settling the whole card. */
   onResolved?: (interaction?: IssueThreadInteraction) => void;
+  /** Optional hydrated interaction already loaded by a batched endpoint (e.g. pending-questions). */
+  initialInteraction?: IssueThreadInteraction | null;
+}
+
+function interactionTimestampMs(value: Date | string | null | undefined): number | null {
+  if (!value) return null;
+  const parsed = value instanceof Date ? value.getTime() : Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/**
+ * Pick the fresher projection of an interaction between the shared per-issue
+ * React Query cache and a batched hydrated feed record.
+ *
+ * Workspace finalization readiness (`acceptanceBlocker: "workspace_sync_pending"` -> ready)
+ * is a read-time projection that clears without bumping `updated_at`, so a ready
+ * record supersedes an older preparing record of the same version.
+ */
+export function pickFreshestInteraction(
+  cached: IssueThreadInteraction | null | undefined,
+  hydrated: IssueThreadInteraction | null | undefined,
+  options?: {
+    cachedUpdatedAt?: number;
+    hydratedReceivedAt?: number;
+  },
+): IssueThreadInteraction | null {
+  const validCached = cached && isIssueThreadInteraction(cached) ? cached : null;
+  const validHydrated = hydrated && isIssueThreadInteraction(hydrated) ? hydrated : null;
+  if (!validCached) return validHydrated;
+  if (!validHydrated) return validCached;
+
+  const cachedSettled = validCached.status !== "pending";
+  const hydratedSettled = validHydrated.status !== "pending";
+  if (cachedSettled !== hydratedSettled) {
+    return cachedSettled ? validCached : validHydrated;
+  }
+
+  const cachedUpdatedMs = interactionTimestampMs(validCached.updatedAt);
+  const hydratedUpdatedMs = interactionTimestampMs(validHydrated.updatedAt);
+  if (cachedUpdatedMs !== null && hydratedUpdatedMs !== null && cachedUpdatedMs !== hydratedUpdatedMs) {
+    return cachedUpdatedMs > hydratedUpdatedMs ? validCached : validHydrated;
+  }
+
+  const cachedDismissedMs = interactionTimestampMs(validCached.dismissedAt);
+  const hydratedDismissedMs = interactionTimestampMs(validHydrated.dismissedAt);
+  if (cachedDismissedMs !== hydratedDismissedMs) {
+    if (cachedDismissedMs === null) return validHydrated;
+    if (hydratedDismissedMs === null) return validCached;
+    return cachedDismissedMs > hydratedDismissedMs ? validCached : validHydrated;
+  }
+
+  const cachedPreparing = isInteractionPreparingApproval(validCached);
+  const hydratedPreparing = isInteractionPreparingApproval(validHydrated);
+  if (cachedPreparing !== hydratedPreparing) {
+    return cachedPreparing ? validHydrated : validCached;
+  }
+
+  if (
+    typeof options?.cachedUpdatedAt === "number"
+    && options.cachedUpdatedAt > 0
+    && typeof options?.hydratedReceivedAt === "number"
+    && options.hydratedReceivedAt > 0
+    && options.cachedUpdatedAt !== options.hydratedReceivedAt
+  ) {
+    return options.cachedUpdatedAt >= options.hydratedReceivedAt ? validCached : validHydrated;
+  }
+
+  return validCached;
 }
 
 export function replaceResolvedInteraction(
@@ -71,27 +147,67 @@ export function AttentionInteractionResolver({
   agentMap,
   currentUserId,
   userLabelMap,
+  userProfileMap,
   presentation,
   audienceStated,
   footerSlot,
   artifactRow,
   shareReviseDraft,
+  onResolving,
+  onResolveFailed,
   onResolved,
+  initialInteraction,
 }: AttentionInteractionResolverProps) {
   const queryClient = useQueryClient();
   const confirmAction = useAttentionActionConfirmation();
 
-  const { data: interactions, isLoading, error } = useQuery({
+  const hydratedInitialInteraction = useMemo<IssueThreadInteraction | null>(() => {
+    return initialInteraction && initialInteraction.id === interactionId && isIssueThreadInteraction(initialInteraction)
+      ? initialInteraction
+      : null;
+  }, [initialInteraction, interactionId]);
+  const hydratedReceivedAt = useMemo(
+    () => (hydratedInitialInteraction ? Date.now() : 0),
+    [hydratedInitialInteraction],
+  );
+
+  const shouldFetchInteractions = Boolean(issueId) && (
+    !hydratedInitialInteraction
+    || isInteractionPreparingApproval(hydratedInitialInteraction)
+  );
+  const { data: interactions, dataUpdatedAt, isLoading } = useQuery({
     queryKey: queryKeys.issues.interactions(issueId),
     queryFn: () => issuesApi.listInteractions(issueId),
-    enabled: !!issueId,
-    refetchInterval: (query) => interactionReadinessRefetchInterval(query.state.data),
+    enabled: shouldFetchInteractions,
+    refetchInterval: (query) =>
+      interactionReadinessRefetchInterval(
+        query.state.data ?? (hydratedInitialInteraction ? [hydratedInitialInteraction] : undefined),
+      ),
   });
 
-  const interaction = useMemo<IssueThreadInteraction | null>(() => {
-    const match = (interactions ?? []).find((entry) => entry.id === interactionId);
-    return match && isIssueThreadInteraction(match) ? match : null;
-  }, [interactions, interactionId]);
+  const cachedMatch = useMemo(
+    () => (interactions ?? []).find((entry) => entry.id === interactionId) ?? null,
+    [interactions, interactionId],
+  );
+
+  const interaction = useMemo<IssueThreadInteraction | null>(
+    () =>
+      pickFreshestInteraction(cachedMatch, hydratedInitialInteraction, {
+        cachedUpdatedAt: dataUpdatedAt,
+        hydratedReceivedAt,
+      }),
+    [cachedMatch, dataUpdatedAt, hydratedInitialInteraction, hydratedReceivedAt],
+  );
+
+  useEffect(() => {
+    if (!issueId || !cachedMatch || !hydratedInitialInteraction) return;
+    if (interaction === hydratedInitialInteraction && interaction !== cachedMatch) {
+      queryClient.setQueryData<IssueThreadInteraction[] | undefined>(
+        queryKeys.issues.interactions(issueId),
+        (current) => (current ? replaceResolvedInteraction(current, hydratedInitialInteraction) : current),
+      );
+    }
+  }, [cachedMatch, hydratedInitialInteraction, interaction, issueId, queryClient]);
 
   const invalidate = (resolvedInteraction?: IssueThreadInteraction) => {
     // Cancel old reads before publishing the write's canonical response.
@@ -121,18 +237,24 @@ export function AttentionInteractionResolver({
         selectedOptionIds: input.selectedOptionIds,
         rememberAction: input.rememberAction,
       }),
+    onMutate: () => onResolving?.({ label: "Approved", outcome: "accepted" }),
+    onError: (err) => onResolveFailed?.(err),
     onSuccess: invalidate,
   });
 
   const rejectMutation = useMutation({
     mutationFn: (input: { interactionId: string; reason?: string }) =>
       issuesApi.rejectInteraction(issueId, input.interactionId, input.reason),
+    onMutate: () => onResolving?.({ label: "Rejected", outcome: "rejected" }),
+    onError: (err) => onResolveFailed?.(err),
     onSuccess: invalidate,
   });
 
   const respondMutation = useMutation({
     mutationFn: (input: { interactionId: string; answers: AskUserQuestionsAnswer[] }) =>
       issuesApi.respondToInteraction(issueId, input.interactionId, { answers: input.answers }),
+    onMutate: () => onResolving?.({ label: "Answered", outcome: "answered" }),
+    onError: (err) => onResolveFailed?.(err),
     onSuccess: invalidate,
   });
 
@@ -144,7 +266,25 @@ export function AttentionInteractionResolver({
     onSuccess: invalidate,
   });
 
-  if (isLoading) {
+  const decisionMutation = useMutation({
+    mutationFn: (input: {
+      interactionId: string;
+      decision: { value: unknown; summary: string };
+    }) => issuesApi.submitInteractionDecision(issueId, input.interactionId, input.decision),
+    onMutate: () => onResolving?.({ label: "Submitted", outcome: "answered" }),
+    onError: (err) => onResolveFailed?.(err),
+    onSuccess: invalidate,
+  });
+
+  const cancelMutation = useMutation({
+    mutationFn: (input: { interactionId: string }) =>
+      issuesApi.cancelInteraction(issueId, input.interactionId),
+    onMutate: () => onResolving?.({ label: "Cancelled", outcome: "cancelled" }),
+    onError: (err) => onResolveFailed?.(err),
+    onSuccess: invalidate,
+  });
+
+  if (!interaction && isLoading) {
     return (
       <div className="space-y-3 py-3">
         <div className="flex items-center gap-2 text-xs text-muted-foreground">
@@ -155,7 +295,7 @@ export function AttentionInteractionResolver({
     );
   }
 
-  if (error || !interaction) {
+  if (!interaction) {
     return (
       <div className="space-y-3 py-3">
         <p className="text-xs text-muted-foreground">
@@ -168,6 +308,7 @@ export function AttentionInteractionResolver({
 
   return (
     <IssueThreadInteractionCard
+      questionView="inbox"
       interaction={interaction}
       presentationVariant={presentation}
       audienceStated={audienceStated}
@@ -178,6 +319,7 @@ export function AttentionInteractionResolver({
       agentMap={agentMap}
       currentUserId={currentUserId}
       userLabelMap={userLabelMap}
+      userProfileMap={userProfileMap}
       onAcceptInteraction={async (target, selectedClientKeys, selectedOptionIds, rememberAction) => {
         await confirmAction();
         await acceptMutation.mutateAsync({ interaction: target, selectedClientKeys, selectedOptionIds, rememberAction });
@@ -193,6 +335,14 @@ export function AttentionInteractionResolver({
       onSubmitInteractionVerdicts={async (target: RequestItemVerdictsInteraction, verdicts) => {
         await confirmAction();
         await verdictsMutation.mutateAsync({ interactionId: target.id, verdicts });
+      }}
+      onSubmitInteractionDecision={async (target: RequestDecisionViewInteraction, decision) => {
+        await confirmAction();
+        await decisionMutation.mutateAsync({ interactionId: target.id, decision });
+      }}
+      onCancelInteraction={async (target) => {
+        await confirmAction();
+        await cancelMutation.mutateAsync({ interactionId: target.id });
       }}
     />
   );

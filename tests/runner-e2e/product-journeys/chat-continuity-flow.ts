@@ -83,7 +83,12 @@ export async function runChatContinuity(context: JourneyContext, session: Target
       if (state) {
         const providerRuns = state.runs.filter(run => !chatContinuityResetRun(run));
         const resetRuns = state.runs.filter(chatContinuityResetRun);
-        if (providerRuns.length > providerCount || resetRuns.length > resetCount) throw new JourneyError("failed", "chat_continuity_extra_run");
+        // Reset identity is written during preparation. A queued/running reset
+        // has no marker yet, so classify excess work only after it settles.
+        const completedProviderRuns = providerRuns.filter(run => run.status === "succeeded");
+        if (completedProviderRuns.length > providerCount || resetRuns.length > resetCount) {
+          throw new JourneyError("failed", "chat_continuity_extra_run");
+        }
         const ready = providerRuns.length === providerCount && resetRuns.length === resetCount
           && state.runs.every(run => run.status === "succeeded")
           && providerRuns.every(run => run.nativePhase === "committed")
@@ -139,18 +144,18 @@ export async function runChatContinuity(context: JourneyContext, session: Target
     await session.own({ kind: "issue", name: `Chat with ${agent.name}`, journeyId: "chat-continuity", freshChat });
     await context.page.goto(chatUrl, { waitUntil: "domcontentloaded", timeout: remaining() });
     await expect(context.page.getByTestId("task-chat-composer-input")).toBeVisible({ timeout: remaining() });
-    await sendChatMessage(context.page, scenario.remember);
+    await sendChatMessage(context.page, scenario.remember, remaining);
     const first = await wait(1, 0), initial = await snapshot("initial", first, newProviderRun(first).id);
     await context.page.goto(`${context.api.origin}/${encodeURIComponent(context.company.issuePrefix)}/issues`, { waitUntil: "domcontentloaded", timeout: remaining() });
     await context.page.goto(chatUrl, { waitUntil: "domcontentloaded", timeout: remaining() });
     await context.page.reload({ waitUntil: "domcontentloaded", timeout: remaining() });
     await expect(context.page.getByTestId("task-chat-composer-input")).toBeVisible({ timeout: remaining() });
     await snapshot("returned", await wait(1, 0), initial.reply!.runId);
-    await sendChatMessage(context.page, scenario.recall);
+    await sendChatMessage(context.page, scenario.recall, remaining);
     const second = await wait(2, 0), recalled = await snapshot("recalled", second, newProviderRun(second, initial.runs).id);
-    await sendChatMessage(context.page, scenario.reset);
+    await sendChatMessage(context.page, scenario.reset, remaining);
     await snapshot("reset", await wait(2, 1));
-    await sendChatMessage(context.page, scenario.fresh);
+    await sendChatMessage(context.page, scenario.fresh, remaining);
     const third = await wait(3, 1), freshRun = newProviderRun(third, recalled.runs);
     await snapshot("fresh", third, freshRun.id);
     await context.page.goto(chatUrl, { waitUntil: "domcontentloaded", timeout: remaining() });

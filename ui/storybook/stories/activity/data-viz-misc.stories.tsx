@@ -36,7 +36,7 @@ import {
   PackageFileTree,
   parseFrontmatter,
   type FileTreeNode,
-} from "@/components/PackageFileTree";
+} from "../../support/PackageFileTree";
 import { PageSkeleton } from "@/components/PageSkeleton";
 import { StatusBadge } from "@/components/StatusBadge";
 import { SwipeToArchive } from "@/components/SwipeToArchive";

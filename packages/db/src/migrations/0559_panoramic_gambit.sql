@@ -1,0 +1,1 @@
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "heartbeat_runs_company_id_agent_responsible_user_idx" ON "heartbeat_runs" USING btree ("agent_id","company_id","id","responsible_user_id");

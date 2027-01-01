@@ -1,6 +1,11 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
 import type { AcpRuntimeEvent } from "acpx/runtime";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { MAX_INLINE_IMAGES_PER_TURN } from "./acp-inline-images.js";
 import {
   CLAUDE_PROVIDER_TURN_PROCESS_LOST,
   CLAUDE_PROVIDER_TURN_SILENT,
@@ -227,5 +232,53 @@ describe("Claude provider-started turns", () => {
     await vi.waitFor(() => expect(adopted).toHaveLength(2));
     expect(await adopted[1]!.done).toMatchObject({ status: "completed" });
     expect(cycles.retired).toBe(false);
+  });
+
+  it("deduplicates replayed inline images by messageId and enforces MAX_INLINE_IMAGES_PER_TURN in provider turns", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "claude-provider-inline-img-"));
+    try {
+      const { cycles, adopted } = harness({ cwd });
+      const pngBase64 =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
+
+      // Same image emitted twice with the same messageId (streamed + consolidated replay).
+      const dupImage = update({
+        sessionUpdate: "agent_message_chunk",
+        messageId: "msg-dup",
+        content: { type: "image", mimeType: "image/png", data: pngBase64 },
+      });
+      expect(cycles.observe("inbound", dupImage)).toBe(true);
+      expect(cycles.observe("inbound", dupImage)).toBe(true);
+
+      // Emit more unique URI images than the per-turn cap.
+      for (let i = 0; i < MAX_INLINE_IMAGES_PER_TURN + 5; i += 1) {
+        expect(
+          cycles.observe(
+            "inbound",
+            update({
+              sessionUpdate: "agent_message_chunk",
+              messageId: `msg-${i}`,
+              content: { type: "image", uri: `https://cdn.example.test/img-${i}.png` },
+            }),
+          ),
+        ).toBe(true);
+      }
+
+      expect(cycles.observe("inbound", endMarker())).toBe(true);
+      await vi.waitFor(() => expect(adopted).toHaveLength(1));
+      expect(await adopted[0]!.done).toMatchObject({ status: "completed" });
+
+      const imageTextDeltas = adopted[0]!.events.filter(
+        (event): event is Extract<AcpRuntimeEvent, { type: "text_delta" }> =>
+          event.type === "text_delta" && event.text.includes("!["),
+      );
+      expect(imageTextDeltas).toHaveLength(MAX_INLINE_IMAGES_PER_TURN);
+      const stagedCount = imageTextDeltas.filter((event) =>
+        event.text.includes(".paperclip/inline-images/"),
+      ).length;
+      expect(stagedCount).toBe(1);
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
   });
 });

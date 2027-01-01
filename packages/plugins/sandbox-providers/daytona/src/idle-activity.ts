@@ -81,6 +81,12 @@ export class DaytonaIdleActivity {
   }
 
   private bumpScope(scope: Scope): void {
+    if (scope.resources.size === 0) return;
+    if (scope.resources.size === 1) {
+      const onlyKey = scope.resources.values().next().value!;
+      for (const resource of this.resources.get(onlyKey) ?? []) this.bump(resource, scope);
+      return;
+    }
     const touched = new Set<Resource>();
     for (const key of scope.resources) for (const resource of this.resources.get(key) ?? []) touched.add(resource);
     for (const resource of touched) this.bump(resource, scope);

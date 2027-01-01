@@ -1,3 +1,8 @@
+import { looksLikeCredentialToken } from "@paperclipai/shared";
+import { stripSecretBearingUrlParts } from "../credential-names.js";
+
+export { stripSecretBearingUrlParts };
+
 // Redaction for HTTP log payloads.
 //
 // `customProps` in logger.ts copies `req.body` / `req.params` / `req.query`
@@ -50,6 +55,11 @@ const SENSITIVE_KEYS = new Set<string>([
   "secret",
   "client_secret",
   "clientsecret",
+  "oauthclientsecret",
+  "oauth_client_secret",
+  "x-api-key",
+  "x-auth-token",
+  "x-access-token",
   "access_token",
   "accesstoken",
   "refresh_token",
@@ -85,10 +95,13 @@ const SENSITIVE_KEYS = new Set<string>([
   "webhookkey",
   "webhookurl",
   "paperclip_capability",
-  // The Claude setup-token login fields. `browserCode` carries the one-time
-  // sign-in code and `authorization_code` carries the OAuth code; neither may
-  // reach a log line.
+  // The Claude setup-token and hosted Google redirect login fields.
+  // `browserCode` carries a one-time sign-in code or loopback redirect URL,
+  // `redirectUrl` carries an OAuth callback URL, and `authorization_code`
+  // carries the OAuth code; none may reach a log line.
   "browsercode",
+  "redirecturl",
+  "redirect_url",
   "authorization_code",
   "code_verifier",
   "codeverifier",
@@ -128,32 +141,39 @@ const URLISH_KEYS = new Set<string>([
 ]);
 
 function isSensitiveKey(key: string): boolean {
-  return SENSITIVE_KEYS.has(key.toLowerCase());
+  const lowered = key.toLowerCase();
+  if (SENSITIVE_KEYS.has(lowered)) return true;
+  if (!lowered.includes(".")) return false;
+  const segments = lowered.split(".");
+  if (segments[0] === "headers" && segments.length > 1) return true;
+  return segments.some((segment) => SENSITIVE_KEYS.has(segment));
 }
 
 function isUrlishKey(key: string): boolean {
   return URLISH_KEYS.has(key.toLowerCase());
 }
 
-export function stripSecretBearingUrlParts(value: string): string {
-  const suffixStart = value.search(/[?#]/);
-  const withoutQueryOrFragment =
-    (suffixStart === -1 ? value : value.slice(0, suffixStart)).replace(
-      /(^|^[a-z][a-z\d+.-]*:\/\/[^/]*)(\/(?:(?:api\/)?invites\/(?![^/]+\/revoke(?:\/|$))|invite\/))[^/]+/i,
-      "$1$2[REDACTED]",
-    );
+function isCredentialShapedKey(key: string): boolean {
+  if (looksLikeCredentialToken(key)) return true;
+  if (key.startsWith("access.") && looksLikeCredentialToken(key.slice("access.".length))) return true;
+  return false;
+}
 
-  try {
-    const url = new URL(withoutQueryOrFragment);
-    if (!url.username && !url.password) return withoutQueryOrFragment;
-    url.username = "";
-    url.password = "";
-    return url.toString();
-  } catch {
-    // Request URLs are normally origin-form paths rather than absolute URLs.
-    // They still need the same query/fragment policy as URL-valued payloads.
-    return withoutQueryOrFragment;
-  }
+function createRedactedKeyAllocator(existingKeys: ReadonlySet<string>): () => string {
+  let usedBase = false;
+  let nextSuffix = 2;
+  return () => {
+    if (!usedBase) {
+      usedBase = true;
+      if (!existingKeys.has(REDACTED)) return REDACTED;
+    }
+    while (existingKeys.has(`${REDACTED}_${nextSuffix}`)) {
+      nextSuffix += 1;
+    }
+    const allocated = `${REDACTED}_${nextSuffix}`;
+    nextSuffix += 1;
+    return allocated;
+  };
 }
 
 export function redactSensitive(value: unknown, depth = 0): unknown {
@@ -163,8 +183,17 @@ export function redactSensitive(value: unknown, depth = 0): unknown {
     if (depth + 1 > MAX_DEPTH) return undefined;
     return value.map((entry) => redactSensitive(entry, depth + 1));
   }
+  const entries = Object.entries(value as Record<string, unknown>);
+  let allocateRedactedKey: (() => string) | null = null;
   const out: Record<string, unknown> = {};
-  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+  for (const [key, entry] of entries) {
+    if (isCredentialShapedKey(key)) {
+      if (!allocateRedactedKey) {
+        allocateRedactedKey = createRedactedKeyAllocator(new Set(entries.map(([k]) => k)));
+      }
+      out[allocateRedactedKey()] = REDACTED;
+      continue;
+    }
     if (isSensitiveKey(key)) {
       out[key] = REDACTED;
       continue;
@@ -197,10 +226,12 @@ function collectSensitiveStringValuesInto(
     return;
   }
   for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    const credentialKey = isCredentialShapedKey(key);
+    if (credentialKey) values.add(key);
     collectSensitiveStringValuesInto(
       entry,
       values,
-      collectAll || isSensitiveKey(key),
+      collectAll || isSensitiveKey(key) || credentialKey,
       depth + 1,
     );
   }

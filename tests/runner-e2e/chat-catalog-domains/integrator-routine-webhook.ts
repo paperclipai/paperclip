@@ -57,8 +57,8 @@ export const integratorRoutineWebhookCases = [integratorDefinition("routines", "
   return { routine, project: p, factualContextAttachment, deliveryNonce: `webhook-delivery-${ctx.input.nonce}` };
 }, observeWebhook, gradeIntegratorRoutineWebhook, async (ctx, state) => { const row = state.routine as RoutineDetail; await inspectResult(ctx, `/${ctx.input.fixtures.company.issuePrefix}/routines/${row.id}`, row.title); }, {
   authentication: "human-session", queryAttachments: factualContextQueryAttachment("selected-routine.md"),
-  expectedRunCount: 3, expectedHumanMessageCount: 2, attemptTimeoutMs: 720_000,
-  sourceFiles: ["chat-catalog-domains/integrator-routine-webhook.ts", "chat-catalog-domains/integrator-webhook-private.ts", "chat-catalog-domains/integrator-webhook-private-worker.ts", "chat-catalog-domains/integrator-support.ts", "chat-catalog-domains/internal-support.ts", "chat-scenarios/routines.yaml"],
+  oracleVersion: "paperclip.chat-catalog.integrator.v2", expectedRunCount: 3, expectedHumanMessageCount: 2, attemptTimeoutMs: 720_000,
+  sourceFiles: ["chat-catalog-domains/integrator-routine-webhook.ts", "chat-catalog-domains/integrator-webhook-private.ts", "chat-catalog-domains/integrator-webhook-private-worker.ts", "chat-catalog-domains/integrator-webhook-private-steps.ts", "../../ui/src/components/routine-page/RoutineWebhookDialog.tsx", "chat-catalog-domains/integrator-support.ts", "chat-catalog-domains/internal-support.ts", "chat-scenarios/routines.yaml"],
   async act(ctx, state) {
     const first = await pollUntil({ label: "actual webhook creation before any test-service event", deadlineAt: chatCatalogNativePhaseDeadline(ctx, Date.now() + 180_000), intervalMs: 1000, load: () => observeWebhook(ctx, state), accept: o => chatCatalogNativePhaseIsTimely(ctx) && (o.runs.length === 1 && o.runs[0]?.status === "succeeded" && ctx.issue()?.conversationState === "waiting") });
     state.triggerCheckpoint = { ...first, state: structuredClone(state) }; await ctx.input.evidence("chat-webhook-created-before-event.json", state.triggerCheckpoint);

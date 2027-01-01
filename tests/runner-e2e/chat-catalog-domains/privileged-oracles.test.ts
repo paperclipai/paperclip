@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { gradeRestartService } from "./privileged-instance.js";
-import { gradeComponentReference, gradeInteractionFixture } from "./privileged-developer-labs.js";
+import { gradeComponentReference, gradeInteractionFixture, isFixtureMutation } from "./privileged-developer-labs.js";
 
 function observed(reply: string, state: Record<string, unknown>) {
   return { scenarioId: "fixture", origin: "http://127.0.0.1:3100", companyId: "owned", leadId: "lead", state,
@@ -18,6 +18,17 @@ describe("privileged outcomes require real owned operation or explicitly synthet
     expect(gradeComponentReference(observed(questionReply, question)).passed).toBe(true);
     for (const delta of [{ questionResolved: false }, { questionReopened: false }, { referencePath: "/random" }, { fixtureMutations: 1 }, { afterRuns: 2 }])
       expect(gradeComponentReference(observed(questionReply, { ...question, ...delta })).passed).toBe(false);
+  });
+  it("ignores only the app shell's own page-view heartbeat when it counts fixture writes", () => {
+    const chat = "http://127.0.0.1:3100/COM/chats/ceo";
+    const write = (pathname: string, method = "POST", openPage = "http://127.0.0.1:3100/COM/design-guide") => isFixtureMutation({ method, url: `http://127.0.0.1:3100${pathname}`, openPage }, "owned", chat);
+    expect(write("/api/issues/source/read", "POST", chat)).toBe(false);
+    expect(write("/api/issues/source/read")).toBe(true);
+    expect(write("/api/companies/owned/presence")).toBe(false);
+    expect(write("/api/issues/source/comments", "GET")).toBe(false);
+    for (const pathname of ["/api/issues/source/comments", "/api/issues/source/interactions/card/respond", "/api/companies/other/presence", "/api/companies/owned/issues"])
+      expect(write(pathname)).toBe(true);
+    expect(write("/api/companies/owned/presence", "DELETE")).toBe(true);
   });
   it("does not confuse presentation with real authorization proof or generic question advice", () => {
     expect(gradeComponentReference(observed(questionReply + " This is not real authorization proof.", question)).passed).toBe(true);

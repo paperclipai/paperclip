@@ -2,8 +2,14 @@ import { randomUUID } from "node:crypto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const resume = vi.hoisted(() => ({ run: null as null | { id: string; runnerProfileJson: { nativeExecutionInput: unknown } } }));
-vi.mock("./native-session-resume.js", () => ({ findNativeSessionResumeRun: async () => resume.run }));
-vi.mock("../../vendor/paperclip-runner/index.js", () => ({ parseNativeExecutionInput: (value: unknown) => value }));
+vi.mock("./native-session-resume.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./native-session-resume.js")>()),
+  findNativeSessionResumeRun: async () => resume.run,
+}));
+vi.mock("../../vendor/paperclip-runner/index.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../vendor/paperclip-runner/index.js")>()),
+  parseNativeExecutionInput: (value: unknown) => value,
+}));
 
 const { inspectNativeWorkspaceMigration } = await import("./native-workspace-migration.js");
 

@@ -13,21 +13,41 @@ import { assertSourceFileSize, fileRangeMd5, putS3Multipart, putS3MultipartFile,
   sendThrottledRequestWithRetry, withBufferedUploadBody } from "./s3-multipart.js";
 import { createReadStream } from "node:fs";
 import { createHash } from "node:crypto";
+import type { LookupAddress, LookupOptions } from "node:dns";
+import { Agent as HttpAgent } from "node:http";
+import { Agent as HttpsAgent } from "node:https";
+import { isIP } from "node:net";
 import { recordS3BodyFailure, withS3FailureDiagnostics } from "./s3-failure.js";
 import { sendThroughStorageOutage } from "./storage-unavailable.js";
 import { addAbortSignal, Readable } from "node:stream";
 import { retryS3RequestTimeouts } from "./s3-request-timeout-retry.js";
 import { refreshS3CredentialsOnRejection } from "./s3-credential-refresh.js";
 import { S3_CLIENT_MAX_SOCKETS } from "./s3-client-limits.js";
-import type { StorageProvider, GetObjectResult, HeadObjectResult } from "./types.js";
+import { presignS3Url } from "./s3-presign.js";
+import {
+  resolveApprovedRemoteHttpAddresses,
+  type RemoteHttpEndpointLookup,
+} from "../services/remote-http-endpoint-guard.js";
+import type { StorageProvider, GetObjectResult, HeadObjectResult, PresignObjectInput, PresignedUrlResult } from "./types.js";
 import { notFound, unprocessable } from "../errors.js";
 
-interface S3ProviderConfig {
+export interface S3ExplicitCredentials {
+  accessKeyId: string;
+  secretAccessKey: string;
+  sessionToken?: string;
+}
+
+export interface S3ProviderConfig {
   bucket: string;
   region: string;
   endpoint?: string;
   prefix?: string;
   forcePathStyle?: boolean;
+  credentials?: S3ExplicitCredentials;
+  /** Enforce DNS resolution + private/link-local address pinning on custom endpoints. */
+  guardCustomEndpointSsrf?: boolean;
+  allowInsecureLoopbackForTest?: boolean;
+  dnsLookupForTest?: RemoteHttpEndpointLookup;
 }
 
 function normalizePrefix(prefix: string | undefined): string {
@@ -72,15 +92,30 @@ async function toReadableStream(body: unknown): Promise<Readable> {
   throw unprocessable("Unsupported S3 body stream type");
 }
 
-function observeBodyFailures(stream: Readable, response: unknown) {
+function observeBodyFailures(stream: Readable, response: unknown, signal?: AbortSignal) {
   stream.on("error", function recordBodyFailure(error) {
-    recordS3BodyFailure(error, response);
+    recordS3BodyFailure(error, response, signal);
     if (stream.listenerCount("error") === 1) throw error;
   });
+  if (signal) {
+    const recordSignalTimeout = () => {
+      if (signal.reason instanceof DOMException && signal.reason.name === "TimeoutError") {
+        recordS3BodyFailure(signal.reason, response, signal);
+      }
+    };
+    if (signal.aborted) recordSignalTimeout();
+    else {
+      signal.addEventListener("abort", recordSignalTimeout, { once: true });
+      const cleanup = () => signal.removeEventListener("abort", recordSignalTimeout);
+      stream.once("end", cleanup);
+      stream.once("close", cleanup);
+    }
+  }
   return stream;
 }
 
 const BODY_RESUME_ATTEMPTS = 3;
+const RESUMABLE_BODY_HIGH_WATER_MARK = 256 * 1024;
 const TRANSIENT_BODY_ERRORS = new Set(["ECONNRESET", "ETIMEDOUT", "EPIPE", "ECONNABORTED", "ERR_STREAM_PREMATURE_CLOSE", "UND_ERR_SOCKET"]);
 
 function isTransientBodyError(error: unknown) {
@@ -91,42 +126,191 @@ function isTransientBodyError(error: unknown) {
 }
 
 function resumableBody(first: Readable, reopen: (offset: number, signal: AbortSignal) => Promise<Readable>, length: number, signal?: AbortSignal) {
-  let current = first, closed = false;
+  let current = first;
+  let offset = 0;
+  let resumes = 0;
+  let closed = false;
+  let started = false;
+  let reopening = false;
+  let handlingFailure = false;
+  let ended = false;
+  let hasPendingError = false;
+  let pendingError: unknown;
   const reading = new AbortController();
   const resumeSignal = signal ? AbortSignal.any([signal, reading.signal]) : reading.signal;
-  async function* chunks() {
-    let offset = 0, resumes = 0;
-    while (true) {
-      try {
-        for await (const chunk of current) {
-          const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
-          offset += bytes.length;
-          yield bytes;
-        }
-        return;
-      } catch (error) {
-        current.destroy();
-        if (offset >= length) return;
-        if (closed || signal?.aborted || resumes >= BODY_RESUME_ATTEMPTS || !isTransientBodyError(error)) throw error;
-        resumes += 1;
-        current = await reopen(offset, resumeSignal);
-        if (closed) { current.destroy(); return; }
-      }
-    }
-  }
-  const stream = Readable.from(chunks(), { objectMode: false });
-  const destroyWrapper = stream._destroy.bind(stream);
-  stream._destroy = (error, callback) => {
-    closed = true;
-    reading.abort(error ?? new Error("download_closed"));
-    current.destroy();
-    destroyWrapper(error, callback);
+
+  const onEarlyError = (error: unknown) => {
+    hasPendingError = true;
+    pendingError = error;
   };
+  first.on("error", onEarlyError);
+
+  const onData = (chunk: unknown) => {
+    if (closed) return;
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+    offset += bytes.length;
+    if (!stream.push(bytes)) current.pause();
+  };
+
+  const onEnd = () => {
+    ended = true;
+    detach(current);
+    if (!closed) stream.push(null);
+  };
+
+  const onError = (error: unknown) => {
+    handleFailure(error);
+  };
+
+  const onClose = () => {
+    if (ended || closed || handlingFailure) return;
+    if (offset >= length) {
+      ended = true;
+      detach(current);
+      stream.push(null);
+      return;
+    }
+    handleFailure(Object.assign(new Error("Premature close"), { code: "ERR_STREAM_PREMATURE_CLOSE" }));
+  };
+
+  function attach(source: Readable) {
+    ended = false;
+    source.on("data", onData);
+    source.on("end", onEnd);
+    source.on("error", onError);
+    source.on("close", onClose);
+    source.resume();
+  }
+
+  function detach(source: Readable) {
+    source.off("data", onData);
+    source.off("end", onEnd);
+    source.off("error", onError);
+    source.off("close", onClose);
+  }
+
+  function handleFailure(error: unknown) {
+    if (handlingFailure || closed) return;
+    handlingFailure = true;
+    detach(current);
+    current.destroy();
+    if (offset >= length) {
+      stream.push(null);
+      return;
+    }
+    if (signal?.aborted || resumes >= BODY_RESUME_ATTEMPTS || !isTransientBodyError(error)) {
+      stream.destroy(error instanceof Error ? error : new Error(String(error)));
+      return;
+    }
+    resumes += 1;
+    reopening = true;
+    reopen(offset, resumeSignal).then(
+      (next) => {
+        reopening = false;
+        handlingFailure = false;
+        if (closed) {
+          next.destroy();
+          return;
+        }
+        current = next;
+        attach(current);
+      },
+      (reopenError) => {
+        reopening = false;
+        if (!closed) {
+          stream.destroy(reopenError instanceof Error ? reopenError : new Error(String(reopenError)));
+        }
+      },
+    );
+  }
+
+  const stream = new Readable({
+    highWaterMark: Math.max(16 * 1024, Math.min(length, RESUMABLE_BODY_HIGH_WATER_MARK)),
+    read() {
+      if (closed) return;
+      if (!started) {
+        started = true;
+        first.off("error", onEarlyError);
+        if (hasPendingError) {
+          handleFailure(pendingError);
+          return;
+        }
+        if (first.destroyed) {
+          if (first.readableEnded || offset >= length) stream.push(null);
+          else handleFailure(Object.assign(new Error("Premature close"), { code: "ERR_STREAM_PREMATURE_CLOSE" }));
+          return;
+        }
+        attach(current);
+        return;
+      }
+      if (!reopening && !handlingFailure && !ended) current.resume();
+    },
+    destroy(error, callback) {
+      closed = true;
+      reading.abort(error ?? new Error("download_closed"));
+      first.off("error", onEarlyError);
+      detach(current);
+      current.destroy();
+      callback(error);
+    },
+  });
   return stream;
 }
 
 function toDate(value: Date | undefined): Date | undefined {
   return value instanceof Date ? value : undefined;
+}
+
+function buildGuardedS3RequestHandler(config: S3ProviderConfig): {
+  httpAgent: HttpAgent | { maxSockets: number };
+  httpsAgent: HttpsAgent | { maxSockets: number };
+} {
+  if (!config.guardCustomEndpointSsrf || !config.endpoint) {
+    return {
+      httpAgent: { maxSockets: S3_CLIENT_MAX_SOCKETS },
+      httpsAgent: { maxSockets: S3_CLIENT_MAX_SOCKETS },
+    };
+  }
+  const allowPrivateNetwork =
+    config.allowInsecureLoopbackForTest === true && process.env.NODE_ENV !== "production";
+  const parsedBase = new URL(config.endpoint);
+  const protocol = parsedBase.protocol === "http:" ? "http:" : "https:";
+  const lookup = (
+    hostname: string,
+    opts: number | LookupOptions | ((err: NodeJS.ErrnoException | null, address: string | LookupAddress[], family?: number) => void),
+    cb?: (err: NodeJS.ErrnoException | null, address: string | LookupAddress[], family?: number) => void,
+  ) => {
+    const callback = typeof opts === "function" ? opts : cb!;
+    const wantAll = Boolean(opts && typeof opts === "object" && opts.all);
+    const targetUrl = new URL(`${protocol}//${hostname.includes(":") && !hostname.startsWith("[") ? `[${hostname}]` : hostname}`);
+    resolveApprovedRemoteHttpAddresses(
+      targetUrl,
+      {
+        allowPrivateNetwork,
+        lookup: config.dnsLookupForTest,
+      },
+      (message, code) => Object.assign(new Error(message), { code }),
+    ).then(
+      (addresses) => {
+        if (wantAll) {
+          callback(
+            null,
+            addresses.map((address) => ({ address, family: isIP(address) || 4 })),
+          );
+        } else {
+          const first = addresses[0]!;
+          callback(null, first, isIP(first) || 4);
+        }
+      },
+      (err) => {
+        callback(err instanceof Error ? (err as NodeJS.ErrnoException) : new Error(String(err)), "");
+      },
+    );
+  };
+  return {
+    httpAgent: new HttpAgent({ maxSockets: S3_CLIENT_MAX_SOCKETS, lookup }),
+    httpsAgent: new HttpsAgent({ maxSockets: S3_CLIENT_MAX_SOCKETS, lookup }),
+  };
 }
 
 export function createS3StorageProvider(config: S3ProviderConfig): StorageProvider {
@@ -136,17 +320,22 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
   if (!region) throw unprocessable("S3 storage region is required");
 
   const prefix = normalizePrefix(config.prefix);
+  const explicitCredentials = config.credentials
+    ? {
+        accessKeyId: config.credentials.accessKeyId,
+        secretAccessKey: config.credentials.secretAccessKey,
+        ...(config.credentials.sessionToken ? { sessionToken: config.credentials.sessionToken } : {}),
+      }
+    : undefined;
   const client = new S3Client({
     region,
     endpoint: config.endpoint,
     forcePathStyle: Boolean(config.forcePathStyle),
-    requestHandler: {
-      httpAgent: { maxSockets: S3_CLIENT_MAX_SOCKETS },
-      httpsAgent: { maxSockets: S3_CLIENT_MAX_SOCKETS },
-    },
+    ...(explicitCredentials ? { credentials: explicitCredentials } : {}),
+    requestHandler: buildGuardedS3RequestHandler(config),
   });
   retryS3RequestTimeouts(client);
-  refreshS3CredentialsOnRejection(client);
+  if (!explicitCredentials) refreshS3CredentialsOnRejection(client);
   // File sources carry Content-MD5 as their integrity check. Send plain bodies
   // so the backend verifies that digest directly; the default client wraps
   // bodies in aws-chunked framing with its own trailing checksum.
@@ -154,10 +343,12 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
     region,
     endpoint: config.endpoint,
     forcePathStyle: Boolean(config.forcePathStyle),
+    ...(explicitCredentials ? { credentials: explicitCredentials } : {}),
     requestChecksumCalculation: "WHEN_REQUIRED",
+    requestHandler: buildGuardedS3RequestHandler(config),
   });
   retryS3RequestTimeouts(fileClient);
-  refreshS3CredentialsOnRejection(fileClient);
+  if (!explicitCredentials) refreshS3CredentialsOnRejection(fileClient);
 
   async function listExactVersions(key: string, signal?: AbortSignal) {
     const versions = new Set<string>(), cursors = new Set<string>();
@@ -190,6 +381,14 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
     immutableObjectNamespace: config.endpoint ? createHash("sha256").update(JSON.stringify(["s3",
       new URL(config.endpoint).href, region, bucket, prefix, Boolean(config.forcePathStyle),
     ])).digest("hex") : undefined,
+    destinationCacheKey: createHash("sha256").update(JSON.stringify([
+      "s3",
+      config.endpoint ? new URL(config.endpoint).href : "aws-s3",
+      region,
+      bucket,
+      prefix,
+      Boolean(config.forcePathStyle),
+    ])).digest("hex"),
 
     async putObjectConditional(input) {
       const send = () => withS3FailureDiagnostics("put_object", () => client.send(new PutObjectCommand({
@@ -301,7 +500,7 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
           { abortSignal: input.signal },
         ), input.signal), input.signal);
 
-        const first = observeBodyFailures(await toReadableStream(output.Body), output);
+        const first = observeBodyFailures(await toReadableStream(output.Body), output, input.signal);
         const etag = output.ETag;
         const start = input.range?.start ?? 0;
         const end = input.range?.end ?? (typeof output.ContentLength === "number" ? output.ContentLength - 1 : undefined);
@@ -310,10 +509,10 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
             Bucket: bucket, Key: key, IfMatch: etag,
             Range: `bytes=${start + offset}-${end ?? ""}`,
           }), { abortSignal: resumeSignal }), resumeSignal);
-          return observeBodyFailures(await toReadableStream(resumed.Body), resumed);
+          return observeBodyFailures(await toReadableStream(resumed.Body), resumed, resumeSignal);
         };
         const stream = etag && end !== undefined
-          ? resumableBody(first, reopen, end - start + 1, input.signal)
+          ? observeBodyFailures(resumableBody(first, reopen, end - start + 1, input.signal), output, input.signal)
           : first;
         if (input.signal) addAbortSignal(input.signal, stream);
         return {
@@ -377,6 +576,44 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
         }),
         { abortSignal: input.signal },
       ), input.signal), input.signal);
+    },
+
+    async presignPutObject(input: PresignObjectInput): Promise<PresignedUrlResult> {
+      const credentials = await client.config.credentials();
+      return presignS3Url({
+        method: "PUT",
+        bucket,
+        region,
+        key: buildKey(prefix, input.objectKey),
+        endpoint: config.endpoint,
+        forcePathStyle: Boolean(config.forcePathStyle),
+        credentials: {
+          accessKeyId: credentials.accessKeyId,
+          secretAccessKey: credentials.secretAccessKey,
+          sessionToken: credentials.sessionToken,
+        },
+        expiresInSeconds: input.expiresInSeconds,
+        contentType: input.contentType,
+        contentLength: input.contentLength,
+      });
+    },
+
+    async presignGetObject(input: PresignObjectInput): Promise<PresignedUrlResult> {
+      const credentials = await client.config.credentials();
+      return presignS3Url({
+        method: "GET",
+        bucket,
+        region,
+        key: buildKey(prefix, input.objectKey),
+        endpoint: config.endpoint,
+        forcePathStyle: Boolean(config.forcePathStyle),
+        credentials: {
+          accessKeyId: credentials.accessKeyId,
+          secretAccessKey: credentials.secretAccessKey,
+          sessionToken: credentials.sessionToken,
+        },
+        expiresInSeconds: input.expiresInSeconds,
+      });
     },
   };
 }

@@ -9,7 +9,7 @@ export function providerFailureMessage(message: string, environment: NodeJS.Proc
     if (secret) message = message.replaceAll(secret, "[REDACTED]");
   }
   return [...redactProviderDiagnostic(message)
-    .replace(/\b(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]+)\b/g, "[REDACTED]")
+    .replace(/\b(?:sk-(?:ant-|proj-|or-(?:v1-)?)?[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]+)\b/g, "[REDACTED]")
     .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, "")]
     .slice(0, 4000).join("").trim();
 }
@@ -19,6 +19,7 @@ export function createProviderFailure(input: {
   phase: ProviderFailure["phase"];
   message: string;
   category?: ProviderFailure["category"];
+  retryability?: ProviderFailure["retryability"];
   providerCode?: unknown;
   httpStatus?: unknown;
   requestId?: unknown;
@@ -27,7 +28,7 @@ export function createProviderFailure(input: {
 }): ProviderFailure | null {
   const httpStatus = typeof input.httpStatus === "number" && Number.isInteger(input.httpStatus)
     && input.httpStatus >= 400 && input.httpStatus <= 599 ? input.httpStatus : undefined;
-  const category = input.category ?? (httpStatus === 429 ? "rate_limit" : httpStatus === 401 ? "authentication"
+  const category = input.category ?? (httpStatus === 402 ? "quota_exhausted" : httpStatus === 429 ? "rate_limit" : httpStatus === 401 ? "authentication"
     : httpStatus === 403 ? "permission" : httpStatus === 503 || httpStatus === 529 ? "overloaded"
       : httpStatus === 408 || httpStatus === 504 ? "timeout" : "unknown");
   const retryAt = typeof input.retryAt === "string" && Number.isFinite(Date.parse(input.retryAt))
@@ -40,9 +41,9 @@ export function createProviderFailure(input: {
     ...(token(input.providerCode) ? { providerCode: token(input.providerCode) } : {}),
     ...(token(input.requestId) ? { requestId: token(input.requestId) } : {}),
     ...(httpStatus ? { httpStatus } : {}), ...(retryAt ? { retryAt } : {}),
-    retryability: ["authentication", "permission", "quota_exhausted", "model_unavailable", "invalid_request"].includes(category)
+    retryability: input.retryability ?? (["authentication", "permission", "quota_exhausted", "model_unavailable", "invalid_request"].includes(category)
       ? "requires_action" : ["overloaded", "timeout"].includes(category) || (category === "rate_limit" && retryAt)
-        ? "transient" : "unknown",
+        ? "transient" : "unknown"),
   });
 }
 

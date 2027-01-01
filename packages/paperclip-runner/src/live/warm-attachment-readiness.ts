@@ -1,6 +1,7 @@
 /** Require two fresh authenticated barriers before rotating a warm run authority. */
 export async function waitForWarmAttachmentReadiness(input: {
   graceMs: number;
+  confirmationGraceMs?: number;
   waitForConnection: (deadline: number) => Promise<void>;
   snapshot: (deadline: number) => Promise<Record<string, unknown>>;
   onBlocked?: (blockers: unknown) => void;
@@ -15,9 +16,11 @@ export async function waitForWarmAttachmentReadiness(input: {
   // interval is proportional to the deadline, so a short local deadline never
   // inherits a one-second delay after a transient readiness regression.
   const blockedDelayMs = Math.max(25, Math.ceil(input.graceMs / 160));
-  while (Date.now() < deadline) {
-    await input.waitForConnection(deadline);
-    const snapshot = await input.snapshot(deadline);
+  while (Date.now() < deadline || (consecutiveReadyProbes === 1 && input.confirmationGraceMs)) {
+    const probeDeadline = consecutiveReadyProbes === 1
+      ? Math.max(deadline, Date.now() + (input.confirmationGraceMs ?? 0)) : deadline;
+    await input.waitForConnection(probeDeadline);
+    const snapshot = await input.snapshot(probeDeadline);
     probes += 1;
     if (snapshot.warmAttachReady !== true && JSON.stringify(snapshot.warmAttachBlockers) !== JSON.stringify(lastBlockers)) {
       input.onBlocked?.(snapshot.warmAttachBlockers);

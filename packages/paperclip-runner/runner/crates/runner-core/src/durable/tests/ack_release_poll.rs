@@ -23,6 +23,31 @@ fn restorable_provider_ack_keeps_the_read_timeout_before_the_provider_poll() {
     acknowledged_prefix_releases_provider_output(AckRelease::NotLive);
 }
 
+#[test]
+fn retained_command_output_does_not_need_a_direct_event_or_an_ack() {
+    acknowledged_prefix_releases_provider_output(AckRelease::RetainedOnly);
+}
+
+#[test]
+fn retained_command_output_gets_one_short_read_after_ack_even_if_the_poll_is_empty() {
+    acknowledged_prefix_releases_provider_output(AckRelease::RetainedEmptyPoll);
+}
+
+#[test]
+fn retained_command_output_waits_for_ack_and_queued_stop() {
+    acknowledged_prefix_releases_provider_output(AckRelease::RetainedStop);
+}
+
+#[test]
+fn retained_command_output_does_not_overtake_suspend_queued_behind_ack() {
+    acknowledged_prefix_releases_provider_output(AckRelease::RetainedSuspend);
+}
+
+#[test]
+fn retained_command_output_from_a_previous_connection_does_not_shorten_the_read() {
+    acknowledged_prefix_releases_provider_output(AckRelease::RetainedReplay);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum AckRelease {
     Idle,
@@ -30,13 +55,19 @@ enum AckRelease {
     Replayed,
     NotLive,
     WelcomeCommand,
+    RetainedOnly,
+    RetainedEmptyPoll,
+    RetainedStop,
+    RetainedSuspend,
+    RetainedReplay,
 }
 
 fn acknowledged_prefix_releases_provider_output(mode: AckRelease) {
     struct PollingExecutor {
-        live: bool,
+        mode: AckRelease,
         opened: bool,
         emitted: bool,
+        empty_poll_at: Option<Instant>,
         control_frame_read_at: Option<Instant>,
         poll_delay: Arc<std::sync::Mutex<Option<Duration>>>,
         log: Arc<std::sync::Mutex<Vec<String>>>,
@@ -54,6 +85,11 @@ fn acknowledged_prefix_releases_provider_output(mode: AckRelease) {
                 ));
             }
             self.opened = true;
+            if self.mode == AckRelease::RetainedOnly {
+                return Ok(super::super::CommandExecution::result(
+                    json!({"status": "completed"}),
+                ));
+            }
             Ok(super::super::CommandExecution {
                 result: json!({"status": "completed"}),
                 events: vec![(
@@ -68,9 +104,17 @@ fn acknowledged_prefix_releases_provider_output(mode: AckRelease) {
             if !self.opened || self.emitted {
                 return Ok(Vec::new());
             }
+            if let Some(empty_poll_at) = self.empty_poll_at {
+                assert!(empty_poll_at.elapsed() >= RUNTIME_READ_TIMEOUT / 2);
+            } else {
+                *self.poll_delay.lock().unwrap() =
+                    self.control_frame_read_at.map(|read_at| read_at.elapsed());
+                if self.mode == AckRelease::RetainedEmptyPoll {
+                    self.empty_poll_at = Some(Instant::now());
+                    return Ok(Vec::new());
+                }
+            }
             self.emitted = true;
-            *self.poll_delay.lock().unwrap() =
-                self.control_frame_read_at.map(|read_at| read_at.elapsed());
             self.log.lock().unwrap().push("poll".to_owned());
             Ok(vec![super::super::PolledEvent {
                 executor_event_id: "provider_event_1".to_owned(),
@@ -86,7 +130,28 @@ fn acknowledged_prefix_releases_provider_output(mode: AckRelease) {
         }
 
         fn provider_poll_is_live(&self) -> bool {
-            self.live && self.opened
+            self.opened
+                && matches!(
+                    self.mode,
+                    AckRelease::Idle
+                        | AckRelease::QueuedCommand
+                        | AckRelease::Replayed
+                        | AckRelease::WelcomeCommand
+                )
+        }
+
+        fn retained_output_command_seq(&self) -> Option<u64> {
+            (self.opened
+                && !self.emitted
+                && matches!(
+                    self.mode,
+                    AckRelease::RetainedOnly
+                        | AckRelease::RetainedEmptyPoll
+                        | AckRelease::RetainedStop
+                        | AckRelease::RetainedSuspend
+                        | AckRelease::RetainedReplay
+                ))
+            .then_some(1)
         }
     }
 
@@ -115,9 +180,21 @@ fn acknowledged_prefix_releases_provider_output(mode: AckRelease) {
     let server_config = config.clone();
     let server_state = state.clone();
     let open_command = command(1, "session.open");
-    let snapshot_command = command(2, "session.snapshot");
-    let fast_poll = matches!(mode, AckRelease::Idle | AckRelease::WelcomeCommand);
-    let shutdown_seq = if fast_poll { 2 } else { 3 };
+    let queued_type = match mode {
+        AckRelease::RetainedStop => "turn.stop",
+        AckRelease::RetainedSuspend => "runner.suspend",
+        _ => "session.snapshot",
+    };
+    let queued_command = command(2, queued_type);
+    let fast_poll = matches!(
+        mode,
+        AckRelease::Idle
+            | AckRelease::WelcomeCommand
+            | AckRelease::RetainedOnly
+            | AckRelease::RetainedEmptyPoll
+    );
+    let suspend = mode == AckRelease::RetainedSuspend;
+    let shutdown_seq = if fast_poll || suspend { 2 } else { 3 };
     let shutdown_command = command(shutdown_seq, "runner.shutdown");
     let server = thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
@@ -166,10 +243,13 @@ fn acknowledged_prefix_releases_provider_output(mode: AckRelease) {
         }
         let open_result = receive_secure(&mut socket, &mut secure, &server_config);
         assert_eq!(open_result["kind"], "command_result");
-        let open_event = receive_secure(&mut socket, &mut secure, &server_config);
-        assert_eq!(open_event["kind"], "event");
+        let open_event = (mode != AckRelease::RetainedOnly).then(|| {
+            let event = receive_secure(&mut socket, &mut secure, &server_config);
+            assert_eq!(event["kind"], "event");
+            event
+        });
         let mut connection = "connection_1";
-        if mode == AckRelease::Replayed {
+        if matches!(mode, AckRelease::Replayed | AckRelease::RetainedReplay) {
             drop(socket);
             let (stream, _) = listener.accept().unwrap();
             socket = accept(stream).unwrap();
@@ -205,7 +285,7 @@ fn acknowledged_prefix_releases_provider_output(mode: AckRelease) {
             );
             assert_eq!(
                 receive_secure(&mut socket, &mut secure, &server_config),
-                open_event
+                open_event.unwrap()
             );
         }
         let ack = control(
@@ -214,13 +294,14 @@ fn acknowledged_prefix_releases_provider_output(mode: AckRelease) {
             "ack",
             json!({"ackedSourceSeq": 1}),
         );
-        let snapshot = control(&server_state, connection, "command", snapshot_command);
+        let queued = control(&server_state, connection, "command", queued_command);
         match mode {
-            AckRelease::Idle | AckRelease::WelcomeCommand => {
+            AckRelease::RetainedOnly => {}
+            AckRelease::Idle | AckRelease::WelcomeCommand | AckRelease::RetainedEmptyPoll => {
                 send_secure(&mut socket, &mut secure, &server_config, &ack)
             }
-            AckRelease::QueuedCommand => {
-                for value in [ack, snapshot] {
+            AckRelease::QueuedCommand | AckRelease::RetainedStop | AckRelease::RetainedSuspend => {
+                for value in [ack, queued] {
                     let encrypted = secure
                         .encrypt(&serde_json::to_vec(&value).unwrap(), true)
                         .unwrap();
@@ -233,39 +314,41 @@ fn acknowledged_prefix_releases_provider_output(mode: AckRelease) {
                 }
                 socket.flush().unwrap();
             }
-            AckRelease::Replayed | AckRelease::NotLive => {
+            AckRelease::Replayed | AckRelease::RetainedReplay | AckRelease::NotLive => {
                 send_secure(&mut socket, &mut secure, &server_config, &ack);
                 thread::sleep(Duration::from_millis(50));
-                send_secure(&mut socket, &mut secure, &server_config, &snapshot);
+                send_secure(&mut socket, &mut secure, &server_config, &queued);
             }
         }
         if !fast_poll {
             let result = receive_secure(&mut socket, &mut secure, &server_config);
             assert_eq!(result["kind"], "command_result");
-            assert_eq!(result["payload"]["commandType"], "session.snapshot");
+            assert_eq!(result["payload"]["commandType"], queued_type);
         }
-        let polled = receive_secure(&mut socket, &mut secure, &server_config);
-        assert_eq!(polled["kind"], "event");
-        assert_eq!(polled["payload"]["payload"]["message"], "started");
-        send_secure(
-            &mut socket,
-            &mut secure,
-            &server_config,
-            &control(
-                &server_state,
-                connection,
-                "ack",
-                json!({"ackedSourceSeq": 2}),
-            ),
-        );
-        send_secure(
-            &mut socket,
-            &mut secure,
-            &server_config,
-            &control(&server_state, connection, "command", shutdown_command),
-        );
-        let shutdown_result = receive_secure(&mut socket, &mut secure, &server_config);
-        assert_eq!(shutdown_result["kind"], "command_result");
+        if !suspend {
+            let polled = receive_secure(&mut socket, &mut secure, &server_config);
+            assert_eq!(polled["kind"], "event");
+            assert_eq!(polled["payload"]["payload"]["message"], "started");
+            send_secure(
+                &mut socket,
+                &mut secure,
+                &server_config,
+                &control(
+                    &server_state,
+                    connection,
+                    "ack",
+                    json!({"ackedSourceSeq": if mode == AckRelease::RetainedOnly { 1 } else { 2 }}),
+                ),
+            );
+            send_secure(
+                &mut socket,
+                &mut secure,
+                &server_config,
+                &control(&server_state, connection, "command", shutdown_command),
+            );
+            let shutdown_result = receive_secure(&mut socket, &mut secure, &server_config);
+            assert_eq!(shutdown_result["kind"], "command_result");
+        }
         send_secure(
             &mut socket,
             &mut secure,
@@ -276,7 +359,7 @@ fn acknowledged_prefix_releases_provider_output(mode: AckRelease) {
                 "command_result_ack",
                 json!({
                     "commandId": format!("command_{shutdown_seq}"),
-                    "commandType": "runner.shutdown",
+                    "commandType": if suspend { "runner.suspend" } else { "runner.shutdown" },
                     "controllerSeq": shutdown_seq,
                     "status": "completed",
                 }),
@@ -290,9 +373,10 @@ fn acknowledged_prefix_releases_provider_output(mode: AckRelease) {
         config,
         BootstrapTicket::new("bootstrap-secret".to_owned()).unwrap(),
         PollingExecutor {
-            live: mode != AckRelease::NotLive,
+            mode,
             opened: false,
             emitted: false,
+            empty_poll_at: None,
             control_frame_read_at: None,
             poll_delay: poll_delay.clone(),
             log: log.clone(),
@@ -300,22 +384,19 @@ fn acknowledged_prefix_releases_provider_output(mode: AckRelease) {
     )
     .unwrap();
     server.join().unwrap();
-    let expected: &[&str] = if fast_poll {
+    let expected: &[&str] = if suspend {
+        &["session.open", "runner.suspend"]
+    } else if fast_poll {
         &["session.open", "poll", "runner.shutdown"]
     } else {
-        &[
-            "session.open",
-            "session.snapshot",
-            "poll",
-            "runner.shutdown",
-        ]
+        &["session.open", queued_type, "poll", "runner.shutdown"]
     };
     assert_eq!(*log.lock().unwrap(), expected);
     if fast_poll {
         let delay = poll_delay.lock().unwrap().unwrap();
         assert!(
             delay < RUNTIME_READ_TIMEOUT,
-            "the provider poll waited {delay:?} after its ACK was read"
+            "the provider poll waited {delay:?} after the control frame"
         );
     }
     std::fs::remove_dir_all(directory).unwrap();

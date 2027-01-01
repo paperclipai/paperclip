@@ -1,3 +1,38 @@
+export const GOOGLE_WORKSPACE_OFFICIAL_SLUG = "google-workspace";
+export const GOOGLE_WORKSPACE_CLOSED_BETA_SLUG = "google-workspace-closed-beta";
+export const GOOGLE_WORKSPACE_UNIFIED_SLUGS = [
+  GOOGLE_WORKSPACE_OFFICIAL_SLUG,
+  GOOGLE_WORKSPACE_CLOSED_BETA_SLUG,
+] as const;
+
+export function isGoogleWorkspaceUnifiedSlug(slug: unknown): boolean {
+  return slug === GOOGLE_WORKSPACE_OFFICIAL_SLUG || slug === GOOGLE_WORKSPACE_CLOSED_BETA_SLUG;
+}
+
+export const GOOGLE_WORKSPACE_CLOSED_BETA_ALPHA_NOTICE =
+  "This connector is in alpha, you will have to reconnect when the official Paperclip Google Connector is released.";
+
+const WORKSPACE_GROUP_APIS: Record<keyof GoogleWorkspaceServiceSelection, readonly string[]> = {
+  gmail: ["Gmail API", "Gmail MCP API"],
+  drive: [
+    "Google Drive API",
+    "Drive MCP API",
+    "Google Docs API",
+    "Docs MCP API",
+    "Google Sheets API",
+    "Sheets MCP API",
+    "Google Slides API",
+    "Slides MCP API",
+  ],
+  calendar: ["Google Calendar API", "Calendar MCP API"],
+};
+
+export function googleWorkspaceApisForSelection(selection: GoogleWorkspaceServiceSelection): string[] {
+  return GOOGLE_WORKSPACE_SERVICE_GROUPS.flatMap((group) =>
+    selection[group.id] ? [...WORKSPACE_GROUP_APIS[group.id]] : [],
+  );
+}
+
 export const GOOGLE_WORKSPACE_CONNECTOR_PROFILE_IDS = [
   "gmail.read", "gmail.draft", "gmail.archive", "drive.read", "drive.write", "docs.read", "docs.write",
   "sheets.read", "sheets.write", "slides.read", "slides.write", "calendar.read",
@@ -136,8 +171,8 @@ export type GoogleWorkspaceService = keyof typeof GOOGLE_WORKSPACE_SERVICES;
 export type GoogleWorkspaceToolTransport = "google_mcp" | "paperclip_rest";
 
 export const GOOGLE_WORKSPACE_TOOL_TRANSPORT: Record<GoogleWorkspaceService, GoogleWorkspaceToolTransport> = {
-  gmail: "paperclip_rest", drive: "paperclip_rest", docs: "paperclip_rest", sheets: "paperclip_rest",
-  slides: "paperclip_rest", calendar: "paperclip_rest", chat: "google_mcp",
+  gmail: "google_mcp", drive: "google_mcp", docs: "google_mcp", sheets: "google_mcp",
+  slides: "google_mcp", calendar: "google_mcp", chat: "google_mcp",
   people: "google_mcp", search: "google_mcp",
 };
 
@@ -244,6 +279,30 @@ export function googleWorkspaceGrantedScopes(grant: { providerTenant?: unknown }
 
 export function isGoogleWorkspaceConnectorProfileId(value: string): value is GoogleWorkspaceConnectorProfileId {
   return Object.prototype.hasOwnProperty.call(GOOGLE_WORKSPACE_CONNECTOR_PROFILES, value);
+}
+
+export const GOOGLE_WORKSPACE_APP_SLUGS: readonly string[] = Object.freeze([
+  ...new Set([
+    ...Object.values(GOOGLE_WORKSPACE_CONNECTOR_PROFILES).map((profile) => profile.appSlug),
+    GOOGLE_WORKSPACE_CLOSED_BETA_SLUG,
+  ]),
+]);
+
+export function isGoogleWorkspaceSourceTemplateKey(key: unknown): boolean {
+  return typeof key === "string" && GOOGLE_WORKSPACE_APP_SLUGS.includes(key);
+}
+
+function asConfigRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+export function isGoogleWorkspaceConnectionConfig(config: unknown, transportConfig?: unknown, applicationMetadata?: unknown): boolean {
+  const record = asConfigRecord(config);
+  const metadata = asConfigRecord(applicationMetadata);
+  const key = record.sourceTemplateKey ?? asConfigRecord(transportConfig).sourceTemplateKey ?? metadata.sourceTemplateKey ?? metadata.source;
+  if (isGoogleWorkspaceSourceTemplateKey(key)) return true;
+  const profile = asConfigRecord(record.oauth).connectorProfile;
+  return typeof profile === "string" && isGoogleWorkspaceConnectorProfileId(profile);
 }
 
 function def(appSlug: string, serverUrl: string, scopes: readonly string[], writeTools: readonly string[] = []) {

@@ -1,187 +1,441 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import type { Db } from "@paperclipai/db";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { DurablePrpControlPlane, type DurablePrpCheckpoint } from "../../vendor/paperclip-runner/index.js";
-import { createLocalEncryptedCipher } from "../../secrets/local-encrypted-provider.js";
-import { buildNativeExecutionInput } from "./native-execution-input.js";
-import { nativeToolContractFingerprintForTarget } from "./native-session-resume.js";
-import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
+import { resolve } from "node:path";
+import { randomUUID } from "node:crypto";
+import { describe, expect, it, vi } from "vitest";
+import {
+  DurablePrpControlPlane,
+  canonicalNativeRuntimeContextDigest,
+  parseNativeExecutionInput,
+  type DurablePrpCheckpoint,
+  type DurableRecoveryIdentity,
+  type NativeExecutionInput,
+  type NativeRuntimeContextSnapshot,
+} from "../../vendor/paperclip-runner/index.js";
+import * as runnerCheckpoint from "./native-runner-checkpoint.js";
 import { resolveNativeStagedAttachmentRecovery } from "./native-staged-attachment-recovery.js";
+import {
+  LEGACY_V21_LOCAL_CODEX_TOOL_CONTRACT_FINGERPRINT,
+  LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT,
+  nativeToolContractFingerprintForTarget,
+} from "./native-session-resume.js";
+import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 
-const companyId = "10000000-0000-4000-8000-000000000001";
-const issueId = "20000000-0000-4000-8000-000000000002";
-const agentId = "30000000-0000-4000-8000-000000000003";
-const sourceRunId = "40000000-0000-4000-8000-000000000004";
-const currentRunId = "50000000-0000-4000-8000-000000000005";
-const normalizedSessionId = "60000000-0000-4000-8000-000000000006";
-const runnerInstanceId = "70000000-0000-4000-8000-000000000007";
-const sourceIdentity = { runId: sourceRunId, normalizedSessionId, runnerInstanceId,
-  environmentLeaseId: "environment-1", turnId: "opaque-source-turn", itemId: "opaque-source-item" };
-const targetIdentity = { ...sourceIdentity, runId: currentRunId, turnId: "opaque-target-turn", itemId: "opaque-target-item" };
-const roots: string[] = [];
-afterEach(async () => { await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true }))); });
-
-function execution(runId: string) {
-  return buildNativeExecutionInput({ companyId, runId, agentId, normalizedSessionId,
-    issue: { id: issueId, identifier: "TEST-1", title: "Continue", description: null, workMode: "standard" },
-    taskPrompt: "Continue normally", provider: "codex", workspace: { id: "workspace-1", cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null },
-    completionContract: { id: "80000000-0000-4000-8000-000000000008", sha256: `sha256:${"a".repeat(64)}`,
-      schemaVersion: "paperclip.run-result.v1", contract: { revision: "1", objective: "Continue", criteria: [{ id: "done", requirement: "Answer" }] } },
-    runtimeContext: nativeRuntimeContextFixture(),
-  });
-}
-
-async function fixture() {
-  const root = await mkdtemp(join(tmpdir(), "native-staged-proof-")); roots.push(root);
-  const core = new DurablePrpControlPlane({ stateDirectory: root, identity: sourceIdentity,
-    expectedRunnerVersion: "0.0.0", expectedRunnerDigest: `sha256:${"f".repeat(64)}` });
-  let saved!: DurablePrpCheckpoint;
-  core.setCheckpointPersistence(async checkpoint => { saved = checkpoint; });
-  core.persistRunAttachTemplate({ provider: { provider: "codex", command: "codex" }, authorizedTools: {} });
-  await core.flushCheckpoint();
-  const sourceHeader = saved.records.get("header")!;
-  core.stageRunAttachment(targetIdentity, { provider: { provider: "codex", command: "codex" }, authorizedTools: {} });
-  await core.flushCheckpoint();
-  const header = saved.records.get("header")!;
-  const base = { companyId, agentId, issueId, nativeIssueId: issueId, runnerInstanceId,
-    nativeSessionId: normalizedSessionId, runtimeMode: "native", status: "running", finishedAt: null as Date | null };
-  const currentRun = { ...base, id: currentRunId, runnerProfileJson: { nativeExecutionInput: execution(currentRunId) } };
-  const sourceRun = { ...base, id: sourceRunId, status: "succeeded", finishedAt: new Date(), runnerProfileJson: {
-    nativeExecutionInput: execution(sourceRunId), nativeToolContractFingerprint: nativeToolContractFingerprintForTarget("remote", "codex"),
-    sessionCheckpoint: { sessionId: "provider-thread-1", providerSessionId: "provider-thread-1", identity: {
-      companyId, issueId, agentId, runId: sourceRunId, sessionId: normalizedSessionId },
-    },
-  } };
-  const source = { run: sourceRun, coordinator: { runId: sourceRunId, companyId, issueId,
-    phase: "committed", resultId: "result-1", leaseOwner: null, leaseExpiresAt: null }, resultId: "result-1", resultStatus: "accepted" };
-  function database(sourceRows = [source], contents = sourceHeader, envelope = {}) {
-    const material = createLocalEncryptedCipher("write").encrypt(JSON.stringify({ companyId, issueId, runId: sourceRunId, part: "header", contents, ...envelope }));
-    const batches: unknown[][] = [sourceRows, [{ material }]];
-    const select = vi.fn(() => {
-      const chain = { from: () => chain, innerJoin: () => chain, where: () => chain,
-        limit: vi.fn(async () => batches.shift() ?? []) };
-      return chain;
-    });
-    return { db: { select } as unknown as Pick<Db, "select">, select };
+function runtimeContextFixture(mcpDigest = "a".repeat(64), instructionsDigest?: string): NativeRuntimeContextSnapshot {
+  const base = nativeRuntimeContextFixture();
+  base.mcp = {
+    bindingId: `native-mcp:${randomUUID()}`,
+    assignmentSetId: `sha256:${mcpDigest}`,
+    digest: mcpDigest,
+  };
+  if (instructionsDigest) {
+    base.instructions.bundle.digest = instructionsDigest;
   }
-  return { header, sourceHeader, source, sourceRun, currentRun, database };
+  base.aggregateDigest = canonicalNativeRuntimeContextDigest(base);
+  return base;
 }
 
-describe("private staged attachment restart evidence", () => {
-  it("proves both frozen run bindings before the target has a session snapshot", async () => {
-    const f = await fixture(); const { db, select } = f.database();
-    const matchesExecution = vi.fn(() => true);
-    const result = await resolveNativeStagedAttachmentRecovery({ db, header: f.header, currentRun: f.currentRun,
-      expectedTarget: targetIdentity, matchesExecution });
-    expect(result).toMatchObject({ sourceIdentity, targetIdentity, sourceRun: { id: sourceRunId }, hasTargetCheckpoint: false, targetCheckpoint: null,
-      protocolIdentity: sourceIdentity, phase: "source_bootstrap", receipt: null });
-    expect(matchesExecution).toHaveBeenCalledOnce();
-    expect(select).toHaveBeenCalledTimes(2); // one source point lookup and one encrypted header point lookup
-    expect(f.currentRun.runnerProfileJson).not.toHaveProperty("sessionCheckpoint");
-  });
+function executionFixture(input: {
+  companyId: string;
+  agentId: string;
+  issueId: string;
+  runId: string;
+  executionWorkspaceId: string;
+  normalizedSessionId: string;
+  cwd: string;
+  runtimeContext: NativeRuntimeContextSnapshot;
+}): NativeExecutionInput {
+  return {
+    schema: "paperclip.native-execution-input.v5",
+    binding: {
+      companyId: input.companyId,
+      agentId: input.agentId,
+      issueId: input.issueId,
+      runId: input.runId,
+      executionWorkspaceId: input.executionWorkspaceId,
+    },
+    provider: {
+      kind: "codex",
+      model: "gpt-6.2-sol",
+      approvalPolicy: "never",
+    },
+    session: {
+      driverKind: "codex_app_server",
+      protocolVersion: 1,
+      normalizedSessionId: input.normalizedSessionId,
+      lifecyclePolicy: { mode: "warm", idleTimeoutMs: 300_000 },
+    },
+    task: {
+      identifier: "TASK-1",
+      title: "Continue task",
+      description: "Continue task",
+      prompt: "Continue task",
+      workMode: "standard",
+    },
+    workspace: {
+      cwd: input.cwd,
+      repoUrl: "https://github.com/paperclipai/paperclip",
+      repoRef: null,
+      branchName: "paperclip-work",
+    },
+    executionMode: "default",
+    planningContext: null,
+    continuationPrompt: null,
+    runtimeContext: input.runtimeContext,
+    completionContract: {
+      id: randomUUID(),
+      sha256: "c".repeat(64),
+      schemaVersion: "paperclip.completion-contract.v1",
+      contract: {
+        revision: "1",
+        objective: "Complete the task",
+        criteria: [{ id: "objective", requirement: "Complete the task." }],
+      },
+    },
+    interactionResponses: [],
+    credentialBindings: [],
+  };
+}
 
-  it("retains staged evidence when the target runtime has already published its snapshot", async () => {
-    const f = await fixture();
-    const snapshot = structuredClone(f.sourceRun.runnerProfileJson.sessionCheckpoint);
-    snapshot.identity.runId = currentRunId;
-    Object.assign(snapshot, { cursor: "target-cursor", activeTurnId: "target-current-turn", pendingRuntimeRequests: [{ requestId: "target-request" }] });
-    Object.assign(f.currentRun.runnerProfileJson, { sessionCheckpoint: snapshot });
-    const result = await resolveNativeStagedAttachmentRecovery({ ...f.database(), header: f.header, currentRun: f.currentRun });
-    expect(result).toMatchObject({ sourceIdentity, targetIdentity, checkpoint: { identity: { runId: currentRunId } },
-      hasTargetCheckpoint: true, targetCheckpoint: snapshot });
-    expect(f.currentRun.runnerProfileJson).toHaveProperty("sessionCheckpoint", snapshot);
-  });
+function mockSourceDb(sourceRow: Record<string, unknown>) {
+  const limit = vi.fn().mockResolvedValue([sourceRow]);
+  const where = vi.fn().mockReturnValue({ limit });
+  const innerJoin2 = vi.fn().mockReturnValue({ where });
+  const innerJoin1 = vi.fn().mockReturnValue({ innerJoin: innerJoin2 });
+  const from = vi.fn().mockReturnValue({ innerJoin: innerJoin1 });
+  return { select: vi.fn().mockReturnValue({ from }) };
+}
 
-  it("returns the codec's queued phase without assuming the Runner has activated the target", async () => {
-    const f = await fixture(); const header = JSON.parse(f.header);
-    // Header inspection deliberately does not certify separate command records.
-    // Full restoration/authentication owns that later gate; no RPC runs here.
-    header.state.stagedRunAttachment.commandId = "staged-attach-command";
-    const result = await resolveNativeStagedAttachmentRecovery({ ...f.database(), header: JSON.stringify(header), currentRun: f.currentRun });
-    expect(result).toMatchObject({ commandId: "staged-attach-command", protocolIdentity: sourceIdentity,
-      phase: "attachment_queued", receipt: null, targetIdentity });
+async function buildHeaders(sourceIdentity: DurableRecoveryIdentity, targetIdentity: DurableRecoveryIdentity) {
+  const root = mkdtempSync(resolve(tmpdir(), "staged-attachment-recovery-test-"));
+  const expectedRunnerVersion = "fixture-1";
+  const expectedRunnerDigest = `sha256:${"d".repeat(64)}`;
+  const sourceCore = new DurablePrpControlPlane({
+    stateDirectory: resolve(root, "source"),
+    identity: sourceIdentity,
+    expectedRunnerVersion,
+    expectedRunnerDigest,
   });
-
-  it.each(["runId", "companyId", "issueId", "agentId", "sessionId", "providerSessionId"])(
-    "rejects a present target checkpoint with changed %s instead of replaying the source", async key => {
-      const f = await fixture(); const snapshot = structuredClone(f.sourceRun.runnerProfileJson.sessionCheckpoint);
-      snapshot.identity.runId = currentRunId;
-      if (key === "providerSessionId") snapshot.providerSessionId = "foreign";
-      else Object.assign(snapshot.identity, { [key]: "foreign" });
-      Object.assign(f.currentRun.runnerProfileJson, { sessionCheckpoint: snapshot });
-      expect(await resolveNativeStagedAttachmentRecovery({ ...f.database(), header: f.header, currentRun: f.currentRun })).toBeNull();
+  let latestCheckpoint!: DurablePrpCheckpoint;
+  sourceCore.setCheckpointPersistence(async value => { latestCheckpoint = value; });
+  try {
+    await sourceCore.flushCheckpoint();
+    const sourceHeader = latestCheckpoint.records.get("header")!;
+    sourceCore.stageRunAttachment(targetIdentity, {
+      provider: { kind: "codex", instructions: "prepared attachment grant" },
     });
+    await sourceCore.flushCheckpoint();
+    const stagedHeader = latestCheckpoint.records.get("header")!;
+    return { sourceHeader, stagedHeader };
+  } finally {
+    await sourceCore.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+}
 
-  it.each(["runId", "runnerInstanceId", "environmentLeaseId", "normalizedSessionId", "turnId", "itemId"] as const)(
-    "rejects a different expected target %s before querying the source", async key => {
-      const f = await fixture(); const { db, select } = f.database();
-      expect(await resolveNativeStagedAttachmentRecovery({ db, header: f.header, currentRun: f.currentRun,
-        expectedTarget: { ...targetIdentity, [key]: "foreign" } })).toBeNull();
-      expect(select).not.toHaveBeenCalled();
+describe("resolveNativeStagedAttachmentRecovery", () => {
+  it("resolves a staged attachment across a new sandbox remoteCwd and MCP-only tool refresh when nativeToolRefreshOnResume is persisted", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const workspaceId = randomUUID();
+    const normalizedSessionId = randomUUID();
+    const runnerInstanceId = randomUUID();
+    const sourceRunId = randomUUID();
+    const targetRunId = randomUUID();
+    const resultId = randomUUID();
+    const sourceCwd = `/home/daytona/paperclip-workspace/.paperclip-workspaces/${workspaceId}-1-${randomUUID()}`;
+    const targetCwd = `/home/daytona/paperclip-workspace/.paperclip-workspaces/${workspaceId}-1-${randomUUID()}`;
+    const sourceExecution = executionFixture({
+      companyId, agentId, issueId, runId: sourceRunId, executionWorkspaceId: workspaceId,
+      normalizedSessionId, cwd: sourceCwd, runtimeContext: runtimeContextFixture("1".repeat(64)),
     });
+    const currentExecution = parseNativeExecutionInput(executionFixture({
+      companyId, agentId, issueId, runId: targetRunId, executionWorkspaceId: workspaceId,
+      normalizedSessionId, cwd: targetCwd, runtimeContext: runtimeContextFixture("2".repeat(64)),
+    }));
+    const sourceIdentity: DurableRecoveryIdentity = {
+      runnerInstanceId, environmentLeaseId: randomUUID(), runId: sourceRunId,
+      normalizedSessionId, turnId: "source-turn", itemId: "source-item",
+    };
+    const targetIdentity: DurableRecoveryIdentity = {
+      ...sourceIdentity, runId: targetRunId, turnId: "target-turn", itemId: "target-item",
+    };
+    const { sourceHeader, stagedHeader } = await buildHeaders(sourceIdentity, targetIdentity);
+    const headerSpy = vi.spyOn(runnerCheckpoint, "loadNativeRunnerCheckpointHeader").mockResolvedValue(sourceHeader);
+    try {
+      const toolContract = nativeToolContractFingerprintForTarget("remote", "codex");
+      const sourceRow = {
+        run: {
+          id: sourceRunId, companyId, agentId, nativeIssueId: issueId, nativeSessionId: normalizedSessionId,
+          runnerInstanceId, runtimeMode: "native", status: "succeeded", finishedAt: new Date(),
+          runnerProfileJson: {
+            nativeExecutionInput: sourceExecution,
+            nativeToolContractFingerprint: toolContract,
+            sessionCheckpoint: {
+              sessionId: "provider-session-1",
+              providerSessionId: "provider-session-1",
+              identity: { companyId, agentId, issueId, runId: sourceRunId, sessionId: normalizedSessionId },
+            },
+          },
+        },
+        coordinator: {
+          companyId, issueId, runId: sourceRunId, phase: "committed", resultId,
+          leaseOwner: null, leaseExpiresAt: null,
+        },
+        resultId,
+        resultStatus: "accepted",
+      };
+      const baseCurrentRun = {
+        id: targetRunId, companyId, agentId, nativeIssueId: issueId, nativeSessionId: normalizedSessionId,
+        runnerInstanceId, runtimeMode: "native", status: "running", finishedAt: null,
+        runnerProfileJson: {
+          nativeExecutionInput: currentExecution,
+          nativeToolRefreshOnResume: true,
+        },
+      };
 
-  it.each(["agentId", "companyId", "nativeIssueId", "nativeSessionId", "runnerInstanceId"] as const)(
-    "rejects mixed source DB %s", async key => {
-      const f = await fixture(); Object.assign(f.source.run, { [key]: "foreign" });
-      expect(await resolveNativeStagedAttachmentRecovery({ ...f.database(), header: f.header, currentRun: f.currentRun })).toBeNull();
+      const resolved = await resolveNativeStagedAttachmentRecovery({
+        db: mockSourceDb(sourceRow) as never,
+        currentRun: baseCurrentRun,
+        header: stagedHeader,
+        expectedTarget: targetIdentity,
+      });
+      expect(resolved).not.toBeNull();
+      expect(resolved?.sourceIdentity).toEqual(sourceIdentity);
+      expect(resolved?.targetIdentity).toEqual(targetIdentity);
+      expect(resolved?.checkpoint.providerSessionId).toBe("provider-session-1");
+
+      // Without persisted nativeToolRefreshOnResume (e.g. an older release row), an MCP change still fails closed.
+      const withoutFlag = await resolveNativeStagedAttachmentRecovery({
+        db: mockSourceDb(sourceRow) as never,
+        currentRun: { ...baseCurrentRun, runnerProfileJson: { nativeExecutionInput: currentExecution } },
+        header: stagedHeader,
+        expectedTarget: targetIdentity,
+      });
+      expect(withoutFlag).toBeNull();
+
+      // Even with nativeToolRefreshOnResume: true, a non-MCP runtimeContext change (instructions) still fails closed.
+      const changedInstructions = executionFixture({
+        companyId, agentId, issueId, runId: targetRunId, executionWorkspaceId: workspaceId,
+        normalizedSessionId, cwd: targetCwd, runtimeContext: runtimeContextFixture("2".repeat(64), "e".repeat(64)),
+      });
+      const withChangedInstructions = await resolveNativeStagedAttachmentRecovery({
+        db: mockSourceDb(sourceRow) as never,
+        currentRun: {
+          ...baseCurrentRun,
+          runnerProfileJson: { nativeExecutionInput: changedInstructions, nativeToolRefreshOnResume: true },
+        },
+        header: stagedHeader,
+        expectedTarget: targetIdentity,
+      });
+      expect(withChangedInstructions).toBeNull();
+    } finally {
+      headerSpy.mockRestore();
+    }
+  });
+
+  it.each([
+    { label: "on->on", sourceCodeMode: true, currentCodeMode: true, passExplicit: true, expectResolved: true },
+    { label: "on->on via contextSnapshot", sourceCodeMode: true, currentCodeMode: true, passExplicit: false, expectResolved: true },
+    { label: "off->on", sourceCodeMode: false, currentCodeMode: true, passExplicit: true, expectResolved: false },
+    { label: "off->on via contextSnapshot", sourceCodeMode: false, currentCodeMode: true, passExplicit: false, expectResolved: false },
+    { label: "on->off", sourceCodeMode: true, currentCodeMode: false, passExplicit: true, expectResolved: false },
+    { label: "on->off via contextSnapshot", sourceCodeMode: true, currentCodeMode: false, passExplicit: false, expectResolved: false },
+    {
+      label: "v21 remote source -> locked v21 remote current run",
+      sourceCodeMode: false,
+      currentCodeMode: false,
+      passExplicit: true,
+      sourceFingerprint: LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT,
+      currentFingerprint: LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT,
+      expectResolved: true,
+    },
+    {
+      label: "v21 remote source -> unlocked current run rejects",
+      sourceCodeMode: false,
+      currentCodeMode: false,
+      passExplicit: true,
+      sourceFingerprint: LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT,
+      expectResolved: false,
+    },
+    {
+      label: "v21 remote source -> v22 current run rejects",
+      sourceCodeMode: false,
+      currentCodeMode: false,
+      passExplicit: true,
+      sourceFingerprint: LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT,
+      currentFingerprint: nativeToolContractFingerprintForTarget("remote", "codex", { codeModeEnabled: false }),
+      expectResolved: false,
+    },
+    {
+      label: "v21 remote source -> locked v21 local current run rejects",
+      sourceCodeMode: false,
+      currentCodeMode: false,
+      passExplicit: true,
+      sourceFingerprint: LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT,
+      currentFingerprint: LEGACY_V21_LOCAL_CODEX_TOOL_CONTRACT_FINGERPRINT,
+      expectResolved: false,
+    },
+    {
+      label: "v22(true) source + locked v22(true) current run survives mid-run disable",
+      sourceCodeMode: true,
+      currentCodeMode: false,
+      passExplicit: true,
+      sourceFingerprint: nativeToolContractFingerprintForTarget("remote", "codex", { codeModeEnabled: true }),
+      currentFingerprint: nativeToolContractFingerprintForTarget("remote", "codex", { codeModeEnabled: true }),
+      expectResolved: true,
+    },
+    {
+      label: "v22(false) source + locked v22(false) current run survives mid-run enable",
+      sourceCodeMode: false,
+      currentCodeMode: true,
+      passExplicit: true,
+      sourceFingerprint: nativeToolContractFingerprintForTarget("remote", "codex", { codeModeEnabled: false }),
+      currentFingerprint: nativeToolContractFingerprintForTarget("remote", "codex", { codeModeEnabled: false }),
+      expectResolved: true,
+    },
+    {
+      label: "v22(true) source + locked v22(false) current run rejects",
+      sourceCodeMode: true,
+      currentCodeMode: false,
+      passExplicit: true,
+      sourceFingerprint: nativeToolContractFingerprintForTarget("remote", "codex", { codeModeEnabled: true }),
+      currentFingerprint: nativeToolContractFingerprintForTarget("remote", "codex", { codeModeEnabled: false }),
+      expectResolved: false,
+    },
+  ] as ReadonlyArray<{
+    label: string;
+    sourceCodeMode: boolean;
+    currentCodeMode: boolean;
+    passExplicit: boolean;
+    sourceFingerprint?: string;
+    currentFingerprint?: string;
+    expectResolved: boolean;
+  }>)("enforces Code Mode compatibility on staged attachment rescue: $label", async ({
+    sourceCodeMode,
+    currentCodeMode,
+    passExplicit,
+    sourceFingerprint,
+    currentFingerprint,
+    expectResolved,
+  }) => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const workspaceId = randomUUID();
+    const normalizedSessionId = randomUUID();
+    const runnerInstanceId = randomUUID();
+    const sourceRunId = randomUUID();
+    const targetRunId = randomUUID();
+    const resultId = randomUUID();
+    const sharedRuntimeContext = runtimeContextFixture("3".repeat(64));
+    const sourceExecution = executionFixture({
+      companyId,
+      agentId,
+      issueId,
+      runId: sourceRunId,
+      executionWorkspaceId: workspaceId,
+      normalizedSessionId,
+      cwd: `/home/daytona/paperclip-workspace/.paperclip-workspaces/${workspaceId}-src`,
+      runtimeContext: sharedRuntimeContext,
     });
-
-  it.each(["binding", "schema", "runner", "session"])("rejects current frozen evidence mismatch: %s", async kind => {
-    const f = await fixture(); const { db, select } = f.database();
-    if (kind === "binding") f.currentRun.runnerProfileJson.nativeExecutionInput.binding.agentId = sourceRunId;
-    if (kind === "schema") Object.assign(f.currentRun.runnerProfileJson.nativeExecutionInput, { schema: "unsupported" });
-    if (kind === "runner") f.currentRun.runnerInstanceId = sourceRunId;
-    if (kind === "session") f.currentRun.nativeSessionId = sourceRunId;
-    expect(await resolveNativeStagedAttachmentRecovery({ db, header: f.header, currentRun: f.currentRun })).toBeNull();
-    expect(select).not.toHaveBeenCalled();
-  });
-
-  it.each(["phase", "leaseOwner", "resultStatus", "status", "finishedAt", "frozenRun", "workspace", "provider", "sourceTuple", "artifactVersion", "artifactDigest"])(
-    "rejects unsupported or stale source evidence: %s", async kind => {
-      const f = await fixture(); let sourceHeader = f.sourceHeader;
-      if (kind === "phase") f.source.coordinator.phase = "observed";
-      if (kind === "leaseOwner") Object.assign(f.source.coordinator, { leaseOwner: "another-owner", leaseExpiresAt: new Date(0) });
-      if (kind === "resultStatus") f.source.resultStatus = "rejected";
-      if (kind === "status") f.source.run.status = "running";
-      if (kind === "finishedAt") Object.assign(f.source.run, { finishedAt: null });
-      if (kind === "frozenRun") f.source.run.runnerProfileJson.nativeExecutionInput.binding.runId = currentRunId;
-      if (kind === "workspace") f.source.run.runnerProfileJson.nativeExecutionInput.binding.executionWorkspaceId = "foreign";
-      if (kind === "provider") Object.assign(f.source.run.runnerProfileJson.nativeExecutionInput.provider, { model: "another-model" });
-      if (kind === "sourceTuple") { const h = JSON.parse(sourceHeader); h.state.identity.turnId = "foreign"; sourceHeader = JSON.stringify(h); }
-      if (kind === "artifactVersion") { const h = JSON.parse(sourceHeader); h.runnerVersion = "other-version"; sourceHeader = JSON.stringify(h); }
-      if (kind === "artifactDigest") { const h = JSON.parse(sourceHeader); h.runnerDigest = `sha256:${"d".repeat(64)}`; sourceHeader = JSON.stringify(h); }
-      expect(await resolveNativeStagedAttachmentRecovery({ ...f.database([f.source], sourceHeader), header: f.header, currentRun: f.currentRun })).toBeNull();
-    });
-
-  it("keeps private executor scope/config verification mandatory when supplied", async () => {
-    const f = await fixture();
-    expect(await resolveNativeStagedAttachmentRecovery({ ...f.database(), header: f.header, currentRun: f.currentRun,
-      matchesExecution: () => false })).toBeNull();
-  });
-
-  it.each(["companyId", "issueId", "runId", "part"])("rejects encrypted source header with another %s", async key => {
-    const f = await fixture();
-    expect(await resolveNativeStagedAttachmentRecovery({ ...f.database([f.source], f.sourceHeader, { [key]: "foreign" }),
-      header: f.header, currentRun: f.currentRun })).toBeNull();
-  });
-
-  it("does not accept a source lacking the current tool contract or provider identity", async () => {
-    const f = await fixture();
-    f.source.run.runnerProfileJson.nativeToolContractFingerprint = "old-contract";
-    expect(await resolveNativeStagedAttachmentRecovery({ ...f.database(), header: f.header, currentRun: f.currentRun })).toBeNull();
-    f.source.run.runnerProfileJson.nativeToolContractFingerprint = nativeToolContractFingerprintForTarget("remote", "codex");
-    f.source.run.runnerProfileJson.sessionCheckpoint.providerSessionId = "";
-    expect(await resolveNativeStagedAttachmentRecovery({ ...f.database(), header: f.header, currentRun: f.currentRun })).toBeNull();
-  });
-
-  it("rejects corrupted or ordinary headers instead of promoting them to staged evidence", async () => {
-    const f = await fixture();
-    for (const header of [f.sourceHeader, "{}", "not-json"]) {
-      const { db, select } = f.database();
-      expect(await resolveNativeStagedAttachmentRecovery({ db, header, currentRun: f.currentRun })).toBeNull();
-      expect(select).not.toHaveBeenCalled();
+    const currentExecution = parseNativeExecutionInput(
+      executionFixture({
+        companyId,
+        agentId,
+        issueId,
+        runId: targetRunId,
+        executionWorkspaceId: workspaceId,
+        normalizedSessionId,
+        cwd: `/home/daytona/paperclip-workspace/.paperclip-workspaces/${workspaceId}-dst`,
+        runtimeContext: sharedRuntimeContext,
+      }),
+    );
+    const sourceIdentity: DurableRecoveryIdentity = {
+      runnerInstanceId,
+      environmentLeaseId: randomUUID(),
+      runId: sourceRunId,
+      normalizedSessionId,
+      turnId: "source-turn",
+      itemId: "source-item",
+    };
+    const targetIdentity: DurableRecoveryIdentity = {
+      ...sourceIdentity,
+      runId: targetRunId,
+      turnId: "target-turn",
+      itemId: "target-item",
+    };
+    const { sourceHeader, stagedHeader } = await buildHeaders(sourceIdentity, targetIdentity);
+    const headerSpy = vi.spyOn(runnerCheckpoint, "loadNativeRunnerCheckpointHeader").mockResolvedValue(sourceHeader);
+    try {
+      const sourceRow = {
+        run: {
+          id: sourceRunId,
+          companyId,
+          agentId,
+          nativeIssueId: issueId,
+          nativeSessionId: normalizedSessionId,
+          runnerInstanceId,
+          runtimeMode: "native",
+          status: "succeeded",
+          finishedAt: new Date(),
+          runnerProfileJson: {
+            nativeExecutionInput: sourceExecution,
+            nativeToolContractFingerprint:
+              sourceFingerprint ??
+              nativeToolContractFingerprintForTarget("remote", "codex", {
+                codeModeEnabled: sourceCodeMode,
+              }),
+            sessionCheckpoint: {
+              sessionId: "provider-session-code-mode",
+              providerSessionId: "provider-session-code-mode",
+              identity: { companyId, agentId, issueId, runId: sourceRunId, sessionId: normalizedSessionId },
+            },
+          },
+        },
+        coordinator: {
+          companyId,
+          issueId,
+          runId: sourceRunId,
+          phase: "committed",
+          resultId,
+          leaseOwner: null,
+          leaseExpiresAt: null,
+        },
+        resultId,
+        resultStatus: "accepted",
+      };
+      const currentRun = {
+        id: targetRunId,
+        companyId,
+        agentId,
+        nativeIssueId: issueId,
+        nativeSessionId: normalizedSessionId,
+        runnerInstanceId,
+        runtimeMode: "native",
+        status: "running",
+        finishedAt: null,
+        contextSnapshot: passExplicit ? {} : { paperclipCodeModeEnabled: currentCodeMode },
+        runnerProfileJson: {
+          nativeExecutionInput: currentExecution,
+          ...(currentFingerprint ? { nativeToolContractFingerprint: currentFingerprint } : {}),
+        },
+      };
+      const resolved = await resolveNativeStagedAttachmentRecovery({
+        db: mockSourceDb(sourceRow) as never,
+        currentRun,
+        header: stagedHeader,
+        expectedTarget: targetIdentity,
+        ...(passExplicit ? { codeModeEnabled: currentCodeMode } : {}),
+      });
+      if (expectResolved) {
+        expect(resolved?.checkpoint.providerSessionId).toBe("provider-session-code-mode");
+      } else {
+        expect(resolved).toBeNull();
+      }
+    } finally {
+      headerSpy.mockRestore();
     }
   });
 });

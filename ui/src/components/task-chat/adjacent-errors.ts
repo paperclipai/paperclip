@@ -27,14 +27,14 @@ export function isNoLiveExecutionPathNotice(item: TaskChatMessageItem): boolean 
 
 function errorKind(item: TaskChatItem): "run" | "recovery" | null {
   if (item.kind === "marker" && item.variant === "interrupted"
-    && item.tone !== "neutral" && !item.credentialAccess) return "run";
+    && item.tone !== "neutral" && !item.credentialAccess && !item.expiredPickup) return "run";
   if (item.kind === "message" && isNoLiveExecutionPathNotice(item)) return "recovery";
   return null;
 }
 
 /** Keep the last row when adjacent run and recovery errors describe a stop.
  * The caller supplies conversation order; saved comments and run history stay intact.
- * Messages, inputs, session boundaries and actionable credential denials break a group.
+ * Messages, inputs, session boundaries, credential denials and expired pickups break a group.
  */
 export function compactAdjacentErrors(items: readonly TaskChatItem[]): {
   items: TaskChatItem[];
@@ -71,7 +71,7 @@ export function compactAdjacentErrors(items: readonly TaskChatItem[]): {
   return { items: result, retryMarkers };
 }
 
-const RETRYABLE_FAILURE_LABELS = new Set(["Run failed", "Usage limit reached", "Model unavailable"]);
+const RETRYABLE_FAILURE_LABELS = new Set(["Run failed", "Usage limit reached", "Model unavailable", "Swarm did not finish"]);
 
 export function isRetryableFailureMarker(marker: Pick<TaskChatMarkerItem, "variant" | "label">) {
   return marker.variant === "interrupted" && RETRYABLE_FAILURE_LABELS.has(marker.label);

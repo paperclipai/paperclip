@@ -32,6 +32,11 @@ export function splitSecretPath(path: string): string[] {
   return path.split("/").filter((segment) => segment.length > 0);
 }
 
+/** The last segment of a slash-delimited secret name: what the secret is called inside its folder. */
+export function secretLeafName(name: string): string {
+  return splitSecretPath(name).at(-1) ?? name;
+}
+
 export function normalizeSecretPath(path: string): string {
   return splitSecretPath(path).join("/");
 }

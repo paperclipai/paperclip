@@ -68,7 +68,8 @@ export function getCurrentFileViewerSearch(fallbackSearch: string): string {
   return window.location.search;
 }
 
-export function shouldNavigateFileViewerSearch(nextSearch: string, fallbackSearch: string): boolean {
+export function shouldNavigateFileViewerSearch(nextSearch: string, fallbackSearch: string, pathname: string): boolean {
+  if (typeof window !== "undefined" && window.location.pathname !== pathname) return false;
   return nextSearch !== getCurrentFileViewerSearch(fallbackSearch);
 }
 
@@ -198,18 +199,113 @@ export function writeBrowseStateToSearch(current: string, next: Partial<FileView
   return str ? `?${str}` : "";
 }
 
+export interface EmbeddedFileViewerHandler {
+  openFile(ref: FileViewerUrlState): void;
+  openBrowse(opts?: Partial<FileViewerBrowseState>): void;
+}
+
 interface FileViewerProviderProps {
   issueId: string;
   children: ReactNode;
   enabled?: boolean;
+  /** When provided, route file/browse actions to this callback instead of URL search params. */
+  embeddedHandler?: EmbeddedFileViewerHandler;
+  onOpen?: () => void;
 }
 
-export function FileViewerProvider({ issueId, children, enabled = true }: FileViewerProviderProps) {
+export function FileViewerProvider({ issueId, children, enabled = true, embeddedHandler, onOpen }: FileViewerProviderProps) {
   if (!enabled) return <>{children}</>;
-  return <EnabledFileViewerProvider issueId={issueId}>{children}</EnabledFileViewerProvider>;
+  if (embeddedHandler) {
+    return (
+      <EmbeddedFileViewerProvider issueId={issueId} handler={embeddedHandler}>
+        {children}
+      </EmbeddedFileViewerProvider>
+    );
+  }
+  return <EnabledFileViewerProvider issueId={issueId} onOpen={onOpen}>{children}</EnabledFileViewerProvider>;
 }
 
-function EnabledFileViewerProvider({ issueId, children }: Omit<FileViewerProviderProps, "enabled">) {
+function EmbeddedFileViewerProvider({
+  issueId,
+  handler,
+  children,
+}: {
+  issueId: string;
+  handler: EmbeddedFileViewerHandler;
+  children: ReactNode;
+}) {
+  const availability = useWorkspaceFileAvailability(issueId);
+
+  const open = useCallback<FileViewerContextValue["open"]>(
+    (ref) => {
+      handler.openFile({
+        path: ref.path,
+        line: ref.line ?? null,
+        column: ref.column ?? null,
+        workspace: ref.workspace ?? "auto",
+        projectId: ref.projectId ?? null,
+        workspaceId: ref.workspaceId ?? null,
+      });
+    },
+    [handler],
+  );
+
+  const openBrowse = useCallback<FileViewerContextValue["openBrowse"]>(
+    (opts) => {
+      handler.openBrowse({ q: opts?.q ?? null, folderPath: null, projectId: null, workspaceId: null });
+    },
+    [handler],
+  );
+
+  const updateBrowseState = useCallback<FileViewerContextValue["updateBrowseState"]>(
+    (opts) => {
+      handler.openBrowse(opts);
+    },
+    [handler],
+  );
+
+  const openFolder = useCallback<FileViewerContextValue["openFolder"]>(
+    (ref) => {
+      handler.openBrowse({
+        q: null,
+        folderPath: ref.path,
+        projectId: ref.projectId ?? null,
+        workspaceId: ref.workspaceId ?? null,
+      });
+    },
+    [handler],
+  );
+
+  const backToFiles = useCallback(() => {
+    handler.openBrowse({});
+  }, [handler]);
+
+  const close = useCallback(() => {}, []);
+
+  const value = useMemo<FileViewerContextValue>(
+    () => ({
+      issueId,
+      availability,
+      state: null,
+      browse: false,
+      query: null,
+      browseProjectId: null,
+      browseWorkspaceId: null,
+      folderPath: null,
+      open,
+      openBrowse,
+      updateBrowseState,
+      openFolder,
+      backToFiles,
+      close,
+    }),
+    [issueId, availability, open, openBrowse, updateBrowseState, openFolder, backToFiles, close],
+  );
+
+  return <FileViewerContext.Provider value={value}>{children}</FileViewerContext.Provider>;
+}
+
+function EnabledFileViewerProvider({ issueId, children, onOpen }: Omit<FileViewerProviderProps, "enabled" | "embeddedHandler">) {
   const location = useLocation();
   const navigate = useNavigate();
   const state = useMemo(() => readFileViewerStateFromSearch(location.search), [location.search]);
@@ -218,7 +314,7 @@ function EnabledFileViewerProvider({ issueId, children }: Omit<FileViewerProvide
 
   const navigateSearch = useCallback(
     (nextSearch: string, opts?: Partial<NavigateOptions>) => {
-      if (!shouldNavigateFileViewerSearch(nextSearch, location.search)) return;
+      if (!shouldNavigateFileViewerSearch(nextSearch, location.search, location.pathname)) return;
       navigate(
         { pathname: location.pathname, hash: location.hash, search: nextSearch },
         { ...FILE_VIEWER_NAVIGATE_OPTIONS, ...opts, state: location.state },
@@ -229,6 +325,7 @@ function EnabledFileViewerProvider({ issueId, children }: Omit<FileViewerProvide
 
   const open = useCallback<FileViewerContextValue["open"]>(
     (ref, opts) => {
+      onOpen?.();
       let nextSearch = writeFileViewerStateToSearch(location.search, {
         path: ref.path,
         line: ref.line ?? null,
@@ -257,11 +354,12 @@ function EnabledFileViewerProvider({ issueId, children }: Omit<FileViewerProvide
       }
       navigateSearch(nextSearch);
     },
-    [location.search, navigateSearch],
+    [location.search, navigateSearch, onOpen],
   );
 
   const openBrowse = useCallback<FileViewerContextValue["openBrowse"]>(
     (opts) => {
+      onOpen?.();
       const params = new URLSearchParams(location.search);
       params.delete("file");
       params.delete("line");
@@ -272,7 +370,7 @@ function EnabledFileViewerProvider({ issueId, children }: Omit<FileViewerProvide
       else params.delete("q");
       navigateSearch(params.toString() ? `?${params.toString()}` : "");
     },
-    [location.search, navigateSearch],
+    [location.search, navigateSearch, onOpen],
   );
 
   const updateBrowseState = useCallback<FileViewerContextValue["updateBrowseState"]>(
@@ -284,6 +382,7 @@ function EnabledFileViewerProvider({ issueId, children }: Omit<FileViewerProvide
 
   const openFolder = useCallback<FileViewerContextValue["openFolder"]>(
     (ref) => {
+      onOpen?.();
       const nextSearch = writeFolderViewerStateToSearch(location.search, {
         path: ref.path,
         projectId: ref.projectId ?? null,
@@ -291,7 +390,7 @@ function EnabledFileViewerProvider({ issueId, children }: Omit<FileViewerProvide
       });
       navigateSearch(nextSearch);
     },
-    [location.search, navigateSearch],
+    [location.search, navigateSearch, onOpen],
   );
 
   const backToFiles = useCallback(() => {

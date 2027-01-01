@@ -1,0 +1,75 @@
+{
+  "schemaVersion": 1,
+  "slug": "dataforseo",
+  "name": "DataForSEO",
+  "description": "Query live Google SERP rankings, Google Ads keyword search volumes, domain technology stacks, and account balance via the DataForSEO v3 REST API.",
+  "categories": [
+    "analytics",
+    "data"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/dataforseo.png"
+  },
+  "urlPatterns": [
+    "https://api.dataforseo.com/*",
+    "https://app.dataforseo.com/*"
+  ],
+  "docsUrl": "https://docs.dataforseo.com/v3/",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "dataforseo_domain_technologies",
+      "dataforseo_get_account_info",
+      "dataforseo_google_ads_search_volume",
+      "dataforseo_google_serp_live"
+    ]
+  },
+  "agentInstructions": {
+    "id": "dataforseo-default-v1",
+    "version": 1,
+    "text": "When working with DataForSEO: check account balance first when credit budgets are tight, keep SERP depth and keyword batches focused to conserve API credits, and use only public search queries and domain names—never private user data, credentials, or internal secrets. All tools are strictly read-only. If an endpoint returns 403 (account verification or insufficient balance) or 429 (rate limit), report the error clearly instead of retrying in a tight loop."
+  },
+  "methods": [
+    {
+      "key": "api-key",
+      "label": "API Credentials",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect using your DataForSEO API Basic Auth token or login:password credential from the API Access page.",
+      "defaults": {
+        "serverUrl": "https://api.dataforseo.com"
+      },
+      "credentialFields": [
+        {
+          "key": "apiKey",
+          "label": "API Basic Auth token or login:password",
+          "type": "password",
+          "required": true,
+          "secret": true,
+          "placeholder": "Paste your DataForSEO Base64 token or login:password",
+          "helperMd": "Copy the Base64 Basic Auth token (or enter api_login:api_password) from the DataForSEO API Access page. Paperclip stores it in the vault and probes at zero credit cost."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "guidanceMd": "Copy your Base64 API token (or `login:password`) from [DataForSEO API Access](https://app.dataforseo.com/api-access). Paperclip connects over HTTPS to `https://api.dataforseo.com` for read-only SEO, keyword, and domain technology lookups.",
+      "riskTier": "S1",
+      "consoleLinks": {
+        "docs": "https://docs.dataforseo.com/v3/",
+        "keys": "https://app.dataforseo.com/api-access"
+      }
+    }
+  ]
+}

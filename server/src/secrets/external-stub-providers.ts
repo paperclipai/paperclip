@@ -3,7 +3,7 @@ import type { PreparedSecretVersion, SecretProviderModule } from "./types.js";
 import { createHash } from "node:crypto";
 
 function unavailableProvider(
-  id: "aws_secrets_manager" | "gcp_secret_manager" | "vault",
+  id: "gcp_secret_manager" | "vault",
   label: string,
 ): SecretProviderModule {
   function externalFingerprint(externalRef: string, providerVersionRef: string | null): string {
@@ -76,10 +76,6 @@ function unavailableProvider(
   };
 }
 
-export const awsSecretsManagerProvider = unavailableProvider(
-  "aws_secrets_manager",
-  "AWS Secrets Manager",
-);
 export const gcpSecretManagerProvider = unavailableProvider(
   "gcp_secret_manager",
   "GCP Secret Manager",

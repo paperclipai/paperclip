@@ -15,6 +15,7 @@ import {
   SetupTokenSessionError,
   assessConfidentialStartup,
   evaluateConfidentialTransport,
+  SETUP_TOKEN_ACTIVE_STATES,
   isTerminalSessionState,
   toSanitizedLoginUrl,
   SETUP_TOKEN_SESSION_NOT_FOUND,
@@ -239,7 +240,7 @@ class FakeStore implements SetupTokenCleanupStore {
         row.companyId === key.companyId &&
         row.ownerUserId === key.ownerUserId &&
         row.adapterType === key.adapterType &&
-        !isTerminalSessionState(row.state) &&
+        SETUP_TOKEN_ACTIVE_STATES.includes(row.state) &&
         row.deadline > now
       ) {
         return { ...row };
@@ -842,6 +843,10 @@ describe("SetupTokenSessionService.completeSession", () => {
     // The durable row stays as the stored-session claim, not removed.
     expect(store.rows.get(sessionId)?.state).toBe("stored");
 
+    expect(await service.findActiveByScope(OWNER_SCOPE)).toBeNull();
+    const restarted = buildService({ store }).service;
+    expect(await restarted.findActiveByScope(OWNER_SCOPE)).toBeNull();
+
     // The completion returns the non-secret storedSessionId and carries no token.
     const completion = service.completeSession(sessionId, OWNER_SCOPE);
     expect(completion.storedSessionId).toBe(sessionId);
@@ -1412,6 +1417,11 @@ describeEmbeddedPostgres("durable setup-token cleanup store (embedded postgres)"
     const identity = await seedScope();
     await insertRecord(identity, "stored", Date.now() + 60_000);
     const store = createDbSetupTokenCleanupStore(db);
+
+    expect(await store.findActiveDurable(identity, Date.now())).toBeNull();
+    const next = { ...identity, sessionId: randomUUID() };
+    await insertRecord(next, "starting", Date.now() + 60_000);
+    expect((await store.findActiveDurable(identity, Date.now()))?.sessionId).toBe(next.sessionId);
 
     const first = await store.consumeStoredClaim(identity);
     expect(first).not.toBeNull();

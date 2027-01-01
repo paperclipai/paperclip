@@ -1,0 +1,76 @@
+{
+  "schemaVersion": 1,
+  "slug": "urlbox",
+  "name": "Urlbox",
+  "description": "Capture webpage screenshots, PDFs, Markdown, HTML, and page metadata for public URLs via the Urlbox REST API.",
+  "categories": [
+    "content",
+    "developer"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/urlbox.png"
+  },
+  "urlPatterns": [
+    "https://api.urlbox.com/*",
+    "https://urlbox.com/*"
+  ],
+  "docsUrl": "https://urlbox.com/docs/overview",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "urlbox_get_render",
+      "urlbox_render_sync"
+    ],
+    "write": [
+      "urlbox_render_async"
+    ]
+  },
+  "agentInstructions": {
+    "id": "urlbox-default-v1",
+    "version": 1,
+    "text": "When working with Urlbox: render only public web pages using compact image formats (such as webp) and small thumbnail widths when previews suffice to conserve render credits, and poll existing render IDs rather than re-rendering the same page. Never pass private or internal network URLs, credentials, or sensitive query parameters in target URLs. If an asynchronous render times out with an unknown outcome, report the uncertainty clearly rather than blindly re-queuing duplicate renders."
+  },
+  "methods": [
+    {
+      "key": "api-key",
+      "label": "API Key",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect using your Urlbox Secret API Key from your Urlbox dashboard.",
+      "defaults": {
+        "serverUrl": "https://api.urlbox.com"
+      },
+      "credentialFields": [
+        {
+          "key": "apiKey",
+          "label": "Secret API key",
+          "type": "password",
+          "required": true,
+          "secret": true,
+          "placeholder": "Paste your Urlbox Secret API Key",
+          "helperMd": "Copy your Secret API Key from the Urlbox Dashboard under Projects -> API Keys. Paperclip stores it in the vault and probes at zero render cost."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "guidanceMd": "Copy your Secret API Key from the [Urlbox Dashboard](https://urlbox.com/dashboard). Paperclip connects over HTTPS to `https://api.urlbox.com` for webpage screenshot, PDF, and metadata rendering.",
+      "riskTier": "S1",
+      "consoleLinks": {
+        "docs": "https://urlbox.com/docs/overview",
+        "keys": "https://urlbox.com/dashboard"
+      }
+    }
+  ]
+}

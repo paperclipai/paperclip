@@ -120,3 +120,19 @@ it.each(["pending", "error"] as const)("keeps polling a %s browser read while co
   expect(taskBrowsersRefetchInterval(true, { status, data: [] })).toBe(TASK_BROWSERS_REFETCH_MS);
   expect(taskBrowsersRefetchInterval(true, { status, data: undefined })).toBe(TASK_BROWSERS_REFETCH_MS);
 });
+it("deduplicates remounts within the 5s staleTime window", async () => {
+  vi.useFakeTimers();
+  const list = vi.spyOn(browserUseApi, "list").mockResolvedValue([]);
+  const client = new QueryClient();
+  const taskId = "12345678-1234-4234-8234-123456789def";
+  const first = renderHook(() => useTaskBrowsers(taskId, "company-1"), { initialProps: undefined, client });
+  await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+  expect(list).toHaveBeenCalledTimes(1);
+  first.unmount();
+
+  const second = renderHook(() => useTaskBrowsers(taskId, "company-1"), { initialProps: undefined, client });
+  await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+  expect(list).toHaveBeenCalledTimes(1);
+  second.unmount();
+  client.clear();
+});

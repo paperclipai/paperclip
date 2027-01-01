@@ -48,17 +48,22 @@ export async function slackBoardAuthor(db: Reader, endpoint: Endpoint, userId: s
   return links.length === 1 ? links[0]!.principal : null;
 }
 
-/** Recheck the author of a durable Board receipt immediately before transport.
- * The source comment/run supplies identity; publication text never does. */
-export async function authorizeSlackBoardPublication(
+export type BoardPublicationSourceResolution =
+  | { kind: "not_applicable" }
+  | { kind: "denied" }
+  | {
+      kind: "source";
+      comment: typeof issueComments.$inferSelect;
+      userId: string;
+      commentIds: string[];
+    };
+
+export async function resolveBoardPublicationSource(
   db: Reader,
-  endpoint: Endpoint,
-  conversation: typeof chatConversations.$inferSelect,
-  publication: typeof chatPublications.$inferSelect,
-  botToken: string,
-  fetchImpl: typeof fetch,
-) {
-  if (!publication.commentId) return true;
+  endpoint: Pick<Endpoint, "companyId">,
+  publication: Pick<typeof chatPublications.$inferSelect, "commentId" | "issueId">,
+): Promise<BoardPublicationSourceResolution> {
+  if (!publication.commentId) return { kind: "not_applicable" };
   const [source] = await db
     .select({ comment: issueComments, run: heartbeatRuns })
     .from(issueComments)
@@ -71,11 +76,11 @@ export async function authorizeSlackBoardPublication(
       eq(issueComments.companyId, endpoint.companyId),
       eq(issueComments.issueId, publication.issueId),
     ));
-  if (!source) return false;
+  if (!source) return { kind: "denied" };
   let userId = source.comment.authorUserId;
   let commentIds = [source.comment.id];
   if (source.comment.authorType !== "user") {
-    if (!source.run) return true;
+    if (!source.run) return { kind: "not_applicable" };
     // Use immutable attribution as of this response, not the run's mutable
     // current user or a newer Board receipt on the same task. Recovery contexts
     // inherit their original message through parentContextId.
@@ -103,7 +108,24 @@ export async function authorizeSlackBoardPublication(
         .filter((id): id is string => typeof id === "string");
     }
   }
-  if (!userId || !commentIds.length) return true;
+  if (!userId || !commentIds.length) return { kind: "not_applicable" };
+  return { kind: "source", comment: source.comment, userId, commentIds };
+}
+
+/** Recheck the author of a durable Board receipt immediately before transport.
+ * The source comment/run supplies identity; publication text never does. */
+export async function authorizeSlackBoardPublication(
+  db: Reader,
+  endpoint: Endpoint,
+  conversation: typeof chatConversations.$inferSelect,
+  publication: typeof chatPublications.$inferSelect,
+  botToken: string,
+  fetchImpl: typeof fetch,
+) {
+  const source = await resolveBoardPublicationSource(db, endpoint, publication);
+  if (source.kind === "not_applicable") return true;
+  if (source.kind === "denied") return false;
+  const { userId, commentIds } = source;
   const [receipt] = await db
     .select({ payload: chatActions.payload, status: chatActions.status })
     .from(chatActions)

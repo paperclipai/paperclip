@@ -37,4 +37,21 @@ describe("redactNativeFailureError", () => {
     expect(redacted.message).toBe("provider rejected [redacted]");
     expect(redacted.stack).not.toContain("agent-secret");
   });
+
+  it("recursively redacts Error causes while preserving typed error properties", () => {
+    const rootCause = Object.assign(new Error("raw token agent-secret in cause"), {
+      data: { schema: "paperclip/environment-task-error-code/v1", errorCode: "runner_revision_mismatch" },
+    });
+    const wrapper = new Error("native_session_recovery_failed: Error: redacted", { cause: rootCause });
+
+    const redacted = redactNativeFailureError(wrapper, redact);
+
+    expect(redacted).toBe(wrapper);
+    expect((redacted.cause as Error).message).toBe("raw token [redacted] in cause");
+    expect((redacted.cause as Error).stack ?? "").not.toContain("agent-secret");
+    expect((redacted.cause as { data?: unknown }).data).toEqual({
+      schema: "paperclip/environment-task-error-code/v1",
+      errorCode: "runner_revision_mismatch",
+    });
+  });
 });

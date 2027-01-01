@@ -18,6 +18,10 @@ export interface NativeReplacementEvidence {
   }>;
   apiReceipts: Record<string, unknown>;
   uncertainProviderActions: string[];
+  contextWindowExhausted?: {
+    resumedPriorSession: boolean;
+    providerToolWorkStarted: boolean;
+  };
 }
 export type NativeReplacementDecision =
   | { allowed: true; remainingAttempts: number }
@@ -39,6 +43,23 @@ export function decideNativeReplacement(
       "provider_failure_meaning_unverified",
       "Inspect the original provider failure and reconcile its action history. An unclassified transport failure cannot prove that a fresh session is safe.",
     );
+  if (evidence.contextWindowExhausted) {
+    if (evidence.attempts >= 2)
+      return stop(
+        "context_window_exhausted",
+        "This agent's context window filled up even in a fresh session. Switch to a larger-context model (such as Claude Sonnet 5.5 1M), unpin unused skills, or break the task into smaller steps, then press Retry.",
+      );
+    if (evidence.contextWindowExhausted.providerToolWorkStarted)
+      return stop(
+        "context_window_exhausted",
+        "This session's context window filled up after work started. The session has been reset so your next reply or Retry will continue fresh with a summary of progress.",
+      );
+    if (!evidence.contextWindowExhausted.resumedPriorSession)
+      return stop(
+        "context_window_exhausted",
+        "This agent's context window filled up even in a fresh session. Switch to a larger-context model (such as Claude Sonnet 5.5 1M), unpin unused skills, or break the task into smaller steps, then press Retry.",
+      );
+  }
   if (evidence.attempts >= 3)
     return stop(
       "execution_recovery_budget_exhausted",
@@ -102,5 +123,10 @@ export function decideNativeReplacement(
       "uncertain_provider_action",
       `Reconcile provider action ${evidence.uncertainProviderActions[0]} before continuing. Provider-native commands have no reliable outcome receipt.`,
     );
-  return { allowed: true, remainingAttempts: 3 - evidence.attempts };
+  return {
+    allowed: true,
+    remainingAttempts: evidence.contextWindowExhausted
+      ? Math.max(0, 2 - evidence.attempts)
+      : 3 - evidence.attempts,
+  };
 }

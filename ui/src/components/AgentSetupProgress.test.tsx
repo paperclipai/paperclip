@@ -7,6 +7,7 @@ import type { AgentSetupProgress, AgentSetupProgressHandoff } from "@paperclipai
 import {
   AgentSetupProgressPanel,
   agentSetupProgressInstructions,
+  consumeAgentSetupHandoff,
   useAgentSetupProgress,
   type AgentSetupProgressClient,
 } from "./AgentSetupProgress";
@@ -169,6 +170,44 @@ describe("agent setup progress", () => {
   const flush = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
   const token = () => container.querySelector('[data-testid="token"]')?.textContent;
 
+  it("keeps a finished checklist on screen when the app refreshes every query", async () => {
+    const done: AgentSetupProgress = { ...WAITING, status: "done", summary: "Role ARN: arn:aws:iam::123456789012:role/paperclip-conn-1",
+      items: [{ key: "create-role", title: "Create the role", status: "done", detail: null }] };
+    const create = vi.fn().mockResolvedValue(HANDOFF);
+    let status: "waiting" | "done" = "waiting";
+    const client: AgentSetupProgressClient = { create, get: vi.fn(async () => status === "done" ? done : WAITING) };
+    await act(async () => { root.render(<QueryClientProvider client={queryClient}><Full client={client} /></QueryClientProvider>); });
+    await flush();
+    status = "done";
+    await act(async () => { await queryClient.invalidateQueries({ queryKey: queryKeys.agentSetupProgress(ID) }); });
+    await vi.waitFor(() => expect(container.textContent).toContain("Your agent set up AWS"));
+    // The live connection reconnects or the tab returns: the app refreshes every query on screen.
+    await act(async () => { await queryClient.invalidateQueries({ type: "active" }); });
+    await flush();
+    expect(create).toHaveBeenCalledOnce();
+    expect(token()).toBe("pcsp_token");
+    expect(container.textContent).toContain("Your agent set up AWS");
+    expect(container.textContent).toContain("Role ARN: arn:aws:iam::123456789012:role/paperclip-conn-1");
+  });
+
+  it("still creates a fresh checklist when Start again's first create fails and its retry succeeds", async () => {
+    const failedAttempt: AgentSetupProgress = { ...WAITING, status: "failed", summary: "Stopped: no permission",
+      items: [{ key: "deploy", title: "Create the role", status: "failed", detail: "iam:CreateRole denied" }] };
+    const second: AgentSetupProgressHandoff = { ...HANDOFF, token: "pcsp_after_retry", progress: { ...WAITING, id: "88888888-8888-4888-8888-888888888888" } };
+    const create = vi.fn().mockResolvedValueOnce(HANDOFF).mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce(second);
+    const client: AgentSetupProgressClient = { create, get: vi.fn(async (id: string) => id === ID ? failedAttempt : second.progress) };
+    // The app's queries retry a failed request; this one retries once, at once.
+    const retrying = new QueryClient({ defaultOptions: { queries: { retry: 1, retryDelay: 0 } } });
+    await act(async () => { root.render(<QueryClientProvider client={retrying}><Full client={client} /></QueryClientProvider>); });
+    await flush();
+    await act(async () => { await retrying.invalidateQueries({ queryKey: queryKeys.agentSetupProgress(ID) }); });
+    await vi.waitFor(() => expect(container.textContent).toContain("Your agent couldn’t finish setting up AWS"));
+    const startAgain = [...container.querySelectorAll("button")].find((b) => b.textContent === "Start again")!;
+    await act(async () => { startAgain.click(); });
+    await vi.waitFor(() => expect(token()).toBe("pcsp_after_retry"));
+    expect(create).toHaveBeenCalledTimes(3);
+  });
+
   it("offers a fresh checklist after a failed attempt, and opening the step again later starts fresh", async () => {
     const failedAttempt: AgentSetupProgress = { ...WAITING, status: "failed", summary: "Stopped: no permission",
       items: [{ key: "deploy", title: "Create the role", status: "failed", detail: "iam:CreateRole denied" }] };
@@ -305,5 +344,72 @@ describe("agent setup progress", () => {
     expect(state!.error).toBe("Paperclip couldn’t confirm who is signed in.");
     await act(async () => { state!.renew(); });
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ["auth", "session"] });
+  });
+
+  it("preserves a completed checklist across visits when keepFinishedResult is true until credentials are saved", async () => {
+    window.sessionStorage.setItem("paperclip:agent-setup-progress:user-1:company-1:aws_connection:conn-1", JSON.stringify(HANDOFF));
+    const done: AgentSetupProgress = {
+      ...WAITING,
+      status: "done",
+      summary: "Delivered bot credentials",
+      items: [{ key: "connect-paperclip", title: "Send credentials", status: "done", detail: null }],
+    };
+    const create = vi.fn().mockResolvedValue(HANDOFF);
+    const client: AgentSetupProgressClient = { create, get: vi.fn(async () => done) };
+
+    function Kept({ keep }: { keep: boolean }) {
+      const state = useAgentSetupProgress({
+        companyId: "company-1",
+        purpose: "aws_connection",
+        subjectId: "conn-1",
+        keepFinishedResult: keep,
+        client,
+      });
+      return state.handoff ? (
+        <>
+          <span data-testid="token">{state.handoff.token}</span>
+          <AgentSetupProgressPanel progress={state.progress} subject="Discord" />
+        </>
+      ) : null;
+    }
+
+    await act(async () => {
+      root.render(<QueryClientProvider client={queryClient}><Kept keep={true} /></QueryClientProvider>);
+    });
+    await flush();
+    expect(create).not.toHaveBeenCalled();
+    expect(token()).toBe("pcsp_token");
+    await vi.waitFor(() => expect(container.textContent).toContain("Your agent set up Discord"));
+    expect(window.sessionStorage.getItem("paperclip:agent-setup-progress:user-1:company-1:aws_connection:conn-1")).not.toBeNull();
+
+    // Once the caller saves credentials (keepFinishedResult becomes false), storage is cleared so a later reconnect starts fresh.
+    await act(async () => {
+      root.render(<QueryClientProvider client={queryClient}><Kept keep={false} /></QueryClientProvider>);
+    });
+    await flush();
+    expect(window.sessionStorage.getItem("paperclip:agent-setup-progress:user-1:company-1:aws_connection:conn-1")).toBeNull();
+  });
+
+  it("consumeAgentSetupHandoff does not erase a newer checklist stored under the same subject key", () => {
+    const newerHandoff: AgentSetupProgressHandoff = {
+      ...HANDOFF,
+      token: "pcsp_newer",
+      progress: { ...WAITING, id: "99999999-9999-4999-8999-999999999999" },
+    };
+    const storageKey = "paperclip:agent-setup-progress:user-1:company-1:aws_connection:conn-1";
+    window.sessionStorage.setItem(storageKey, JSON.stringify(newerHandoff));
+    const handoffKey = ["agent-setup-progress-handoff", "user-1", "company-1", "aws_connection", "conn-1"] as const;
+    queryClient.setQueryData(handoffKey, { handoff: newerHandoff, fromEarlierVisit: false });
+
+    consumeAgentSetupHandoff(queryClient, {
+      accountId: "user-1",
+      companyId: "company-1",
+      purpose: "aws_connection",
+      subjectId: "conn-1",
+      progressId: ID,
+    });
+
+    expect(window.sessionStorage.getItem(storageKey)).toContain("99999999-9999-4999-8999-999999999999");
+    expect(queryClient.getQueryData(handoffKey)).toBeDefined();
   });
 });

@@ -24,6 +24,14 @@ it("invalidates shared, selected and transitive dependencies while ignoring an u
     f.write(target, "export const changed = true;"); expect(f.fingerprint()).not.toBe(before);
   }
 });
+it("binds the file behind an import with a bundler query, and still rejects a missing file", () => {
+  const f = fixture(); f.write("tokens.css", ":root { --speed: 1s; }");
+  f.write("selected.ts", 'import tokens from "./tokens.css?raw"; export const result = tokens;');
+  const before = f.fingerprint();
+  f.write("tokens.css", ":root { --speed: 2s; }"); expect(f.fingerprint()).not.toBe(before);
+  f.write("selected.ts", 'import tokens from "./absent.css?raw"; export const result = tokens;');
+  expect(f.fingerprint).toThrow("Unresolved fingerprint dependency: ./absent.css?raw");
+});
 it("binds actual spawned supervisor, entry and sandbox bytes even when launch refers to them only by path", () => {
   expect(chatCatalogSpawnedSourceEntries).toEqual(["tests/runner-e2e/server.ts", "tests/runner-e2e/server-entry.ts", "tests/runner-e2e/agent-filesystem-sandbox.py"]);
   for (const changed of chatCatalogSpawnedSourceEntries) {

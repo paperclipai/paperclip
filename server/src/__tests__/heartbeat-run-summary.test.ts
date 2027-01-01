@@ -113,6 +113,40 @@ describe("selectHeartbeatRunFinalAgentMessage", () => {
     });
   });
 
+  describe("with several final messages in one turn", () => {
+    const final = (seq: number, text: string, turnId = "turn-1") =>
+      ({ seq, text, turnId, sourceEventId: `runner:${seq}`, channel: "final" as const });
+    const taglines = final(10, "Work that runs itself. Less chasing, more shipping.");
+    const sum = final(30, "17 times 23 is 391.");
+    const textOf = (candidates: ReturnType<typeof final>[], messageReadSeqs: number[]) =>
+      selectHeartbeatRunFinalAgentMessage({ candidates, messageReadSeqs })?.text;
+
+    it("keeps an answer written before a further message was read", () => {
+      expect(textOf([sum, taglines], [1, 20])).toBe(`${taglines.text}\n\n${sum.text}`);
+    });
+
+    it("keeps only the last text when no message was read in between", () => {
+      expect(textOf([sum, taglines], [1])).toBe(sum.text);
+    });
+
+    it("does not repeat an answer that the last text contains", () => {
+      const all = final(30, `${taglines.text} ${sum.text}`);
+      expect(textOf([all, taglines], [20])).toBe(all.text);
+    });
+
+    it("drops a repeated list with its lead-in and closing question, and keeps the rest", () => {
+      const list = "- Work that runs itself\n- Less chasing, more shipping";
+      const last = final(30, `Taglines\n\n${list}\n\nThe task is under way.`);
+      const earlier = (rest: string) => final(10, `Here are two:\n\n${list}\n\n${rest}Who should they speak to?`);
+      expect(textOf([last, earlier("")], [20])).toBe(last.text);
+      expect(textOf([last, earlier("17 times 23 is 391. ")], [20])).toContain("391");
+    });
+
+    it("leaves out the answer of another turn", () => {
+      expect(textOf([sum, final(10, taglines.text, "turn-0")], [20])).toBe(sum.text);
+    });
+  });
+
   it("prefers an explicit final over a newer unknown-channel assistant message", () => {
     expect(
       selectHeartbeatRunFinalAgentMessage({
@@ -696,6 +730,140 @@ describe("resolveHeartbeatRunResponse", () => {
     })).toMatchObject({
       text: "Which project should own this?",
       decision: { commentAction: "create", sourceEventId: "chat-final-1" },
+    });
+  });
+
+  it.each([
+    { boardResponseTurnFinished: true, channel: "final" as const, visible: true },
+    { boardResponseTurnFinished: true, channel: "unknown" as const, visible: true },
+    { boardResponseTurnFinished: false, channel: "unknown" as const, visible: false },
+  ])("presents a yielded Board comment response when server-authorized: %j", ({ boardResponseTurnFinished, channel, visible }) => {
+    const resolved = resolveHeartbeatRunResponse({
+      boardResponseTurnFinished,
+      resultJson: {
+        finalizationPhase: "committed",
+        finalizationReasonCode: "board_response_wait_superseded",
+        nativeResult: {
+          schema: "paperclip.run_result.v1",
+          reportedWorkDisposition: "yielded",
+          summary: "Both the launch blog and docs are live.",
+          continuation: {
+            kind: "response_wake",
+            summary: "Waiting for user decision on Wave 1 go-live.",
+            idempotencyKey: "stage6-yield-v2",
+          },
+        },
+      },
+      finalAgentMessage: {
+        text: "Yes — both the blog and docs are live in production.",
+        sourceEventId: "acpx-final-1",
+        channel,
+      },
+    });
+    expect(resolved.text).toBe(visible ? "Yes — both the blog and docs are live in production." : null);
+    expect(resolved.decision.commentAction).toBe(visible ? "create" : "none");
+    if (!visible) {
+      expect(resolved.decision.reasonCodes).toEqual(["yielded_control_plane_wait"]);
+    }
+  });
+
+  it("never lets boardResponseTurnFinished bypass external-chat response authorization", () => {
+    const resolved = resolveHeartbeatRunResponse({
+      boardResponseTurnFinished: true,
+      preferFinalResponseOverExistingComment: true,
+      externalChatResponseWakeSummaryAuthorized: false,
+      resultJson: {
+        finalizationPhase: "committed",
+        finalizationReasonCode: "board_response_waiting",
+        nativeResult: {
+          schema: "paperclip.run_result.v1",
+          reportedWorkDisposition: "yielded",
+          summary: "Internal summary.",
+          continuation: {
+            kind: "response_wake",
+            summary: "Waiting for next reply.",
+            idempotencyKey: "resp-1",
+          },
+        },
+      },
+      finalAgentMessage: {
+        text: "Internal prose that must not leak to external chat.",
+        sourceEventId: "ext-1",
+        channel: "final",
+      },
+    });
+    expect(resolved).toMatchObject({
+      text: null,
+      decision: {
+        chosenSource: "none",
+        commentAction: "none",
+        reasonCodes: ["yielded_control_plane_wait"],
+      },
+    });
+  });
+
+  it("falls back to nativeResult.summary for a server-authorized Board yielded turn when no complete assistant message exists", () => {
+    const nativeResult = {
+      schema: "paperclip.run_result.v1",
+      reportedWorkDisposition: "yielded",
+      summary: "Both the launch blog and docs are live in production.",
+      continuation: {
+        kind: "response_wake",
+        summary: "Waiting for user decision on Wave 1 go-live.",
+        idempotencyKey: "stage6-yield-v2",
+      },
+    };
+    const boardYieldResult = {
+      finalizationPhase: "committed",
+      finalizationReasonCode: "board_response_wait_superseded",
+      nativeResult,
+    };
+
+    expect(resolveHeartbeatRunResponse({
+      boardResponseTurnFinished: true,
+      resultJson: boardYieldResult,
+    })).toMatchObject({
+      text: nativeResult.summary,
+      decision: {
+        chosenSource: "semantic_result_summary",
+        commentAction: "create",
+        reasonCodes: ["accepted_semantic_result_summary"],
+      },
+    });
+
+    expect(resolveHeartbeatRunResponse({
+      boardResponseTurnFinished: true,
+      resultJson: boardYieldResult,
+      finalAgentMessage: {
+        text: JSON.stringify(nativeResult),
+        sourceEventId: "serialized-1",
+        channel: "final",
+      },
+    })).toMatchObject({
+      text: nativeResult.summary,
+      decision: {
+        chosenSource: "semantic_result_summary",
+        commentAction: "create",
+        reasonCodes: ["accepted_semantic_result_summary"],
+      },
+    });
+
+    expect(resolveHeartbeatRunResponse({
+      boardResponseTurnFinished: true,
+      resultJson: boardYieldResult,
+      finalAgentMessage: {
+        text: "Yes — both the launch blog and docs...",
+        sourceEventId: "bounded-1",
+        channel: "final",
+        bounded: true,
+      },
+    })).toMatchObject({
+      text: nativeResult.summary,
+      decision: {
+        chosenSource: "semantic_result_summary",
+        commentAction: "create",
+        reasonCodes: ["bounded_final_agent_message_replaced_by_semantic_summary"],
+      },
     });
   });
 
