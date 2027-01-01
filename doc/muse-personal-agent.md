@@ -64,6 +64,8 @@ A later pickup can replace the locally saved page. Check Stop, the original cont
 
 Only when the operator asks to inspect a lost response, use the paired client's `query` with `{"query":"assignment.read","assignmentId":"<original UUID>","recoverRevision":1}`. Use the original assignment ID and its exact revision. The mailbox cursor is a separate value. This returns the saved projection under `original` only for a current, unclaimed, unexpired offer without a recorded hold. It omits the direct reply shortcut and the instructions Paperclip adds for fresh delivery. It uses the same worker credential. It cannot establish operator consent, restore the saved offer or cursor, or accept work. Use Stop if the decision is uncertain.
 
+**Muse claimed the task. Runner acceptance unconfirmed** means offer inspection is closed. Use **Stop** if the original acceptance receipt never arrives or you’re unsure.
+
 If an explicit `accept-offer` was interrupted, use `receipt --key "accept:<assignment UUID>"` to inspect its journaled request without resending it. On both clients, `accept-offer` and `complete` can send a previously journaled acceptance if Paperclip confirms the request is missing. Never use them just to check status.
 
 If the receipt confirms acceptance but a later pickup replaced the original batch, check Stop, the current lease and the saved continuation. Only when authorized to resume, repeat `accept-offer` for the same assignment without the old `--ack`. Handle the current batch before acknowledging its exact cursor. If the continuation is missing or the decision is unclear, use Stop.

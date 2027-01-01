@@ -1,9 +1,8 @@
 import { budgetServiceInTransaction } from "../../services/budgets.js";
 import { renderAgentChatDirective } from "../../services/agent-conversations.js";
 import { recordMuseHandoff } from "../../services/muse-handoff-timing.js";
-import { publishLiveEvent } from "../../services/live-events.js";
 import { museDetectorCheckOverdue, museStopHold, notifyWaitingMuseRuns } from "./muse-dispatch.js";
-import { fitsMuseOfferResponse, heldMuseOffer, oversizedMuseOffer, previousMuseOffer, repeatedMuseRead, tracksMusePresentation } from "./muse-offer-delivery.js";
+import { fitsMuseOfferResponse, heldMuseOffer, oversizedMuseOffer, previousMuseOffer, publishMuseOfferChange, repeatedMuseRead, tracksMusePresentation } from "./muse-offer-delivery.js";
 import { pendingMuseTerminalAssignmentCondition, releaseCommittedMuseResult, releaseSettledMuseWorker } from "./muse-terminal-settlement.js";
 import { DIRECT_CHAT_INSTRUCTIONS, isDirectOperatorChatMessage } from "./direct-chat.js";
 import { assignmentStopFieldsSql, assignmentStopRequested } from "./dot-assignment-fencing.js";
@@ -13,7 +12,7 @@ import { and, asc, desc, eq, getTableColumns, gt, inArray, isNotNull, isNull, sq
 import { isCanonicalUuid } from "../../database-id-filter.js";
 import { alias } from "drizzle-orm/pg-core";
 import { z } from "zod";
-import { afterTransactionCommit, agents, companies, activityLog, heartbeatRuns, issues, issueComments, issueDocuments, documents, nativeRunFinalizations,
+import { agents, companies, activityLog, heartbeatRuns, issues, issueComments, issueDocuments, documents, nativeRunFinalizations,
   museAgentBindings as bindings, museCredentials as credentials, museRunnerAssignments as assignments, museRunnerOperations as operations,
   museMailboxItems as mailbox, museInputDeliveries as inputs, externalAgentHolds as holds,
   museReceiverContactBuckets, mcpOauthGrants, mcpOauthTokens, type Db } from "@paperclipai/db";
@@ -305,11 +304,6 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
     };
   }
 
-  function publishOfferChange({ a, issue }: Awaited<ReturnType<typeof authorizeAssignment>>) {
-    if (issue) afterTransactionCommit(() => publishLiveEvent({ companyId: a.companyId, type: "heartbeat.run.progress",
-      payload: { issueId: issue.id, runId: a.runId, agentId: a.agentId, executionProjectionChanged: true } }));
-  }
-
   async function pickupOffer(s: AgentConnectionSubject, item: typeof mailbox.$inferSelect,
       page: { bindingId: string; generation: number; items: (typeof mailbox.$inferSelect)[]; nextCursor: number }) {
     const ref = item.references;
@@ -328,7 +322,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
       if (tracksMusePresentation(current.b.clientVersion)) {
         const delivery = await nativeBroker.museOfferDelivery(s, current.a, { kind: "present", version: current.b.clientVersion });
         if (delivery !== "presented") return { ...page, ...(delivery === "held" ? heldMuseOffer : repeatedMuseRead(a)) };
-        publishOfferChange(current);
+        publishMuseOfferChange(a, current.issue?.id);
       }
       recordMuseHandoff("inline", item.references.runId, item.createdAt, item.signalAttempt);
       return result;
@@ -715,7 +709,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
         const current = await authorizeAssignment(s, c.assignmentId);
         const receipt = await nativeBroker.museOfferDelivery(s, current.a, { kind: "hold", requestId: c.requestId });
         if (typeof receipt === "string") throw conflict("Muse offer hold receipt is unavailable.");
-        if (receipt.inserted) publishOfferChange(current);
+        if (receipt.inserted) publishMuseOfferChange(current.a, current.issue?.id);
         return receipt.outcome;
       }
       if(c.command==="feedback.consume") return nativeBroker.feedbackConsume(s,c);
@@ -739,7 +733,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
             if (delivery === "offer_too_large") return oversizedMuseOffer;
             if (delivery === "held") return { ...heldMuseOffer, assignmentId: current.a.id, revision: current.a.revision };
             if (delivery !== "presented") return repeatedMuseRead(current.a);
-            publishOfferChange(current);
+            publishMuseOfferChange(current.a, current.issue?.id);
           } else if (!current.a.claimedAt && !current.a.nativeAcceptedAt && !(current.a.acceptBy.getTime() > Date.now())) {
             throw conflict("Muse offer expired.");
           }

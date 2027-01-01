@@ -3225,8 +3225,9 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     && (provider === "grok_bot" || provider === "muse" || provider === "openai_dot")
     ? provider : null;
   const waitingForProvider = tailStatus === "running" && liveRun?.execution?.phase === "waiting_for_provider";
-  const museOfferExpiring = waitingForProvider && liveRun?.execution?.cause === "muse_offer_expiring";
-  const delayedExternalPickup = waitingForProvider && !!externalProvider && !museOfferExpiring;
+  const musePickupClosed = waitingForProvider
+    && (liveRun?.execution?.cause === "muse_offer_expiring" || liveRun?.execution?.cause === "muse_claimed");
+  const delayedExternalPickup = waitingForProvider && !!externalProvider && !musePickupClosed;
   const museOfferHeld = delayedExternalPickup && externalProvider === "muse" && liveRun?.execution?.cause === "muse_offer_held";
   const museOfferPresented = liveRun?.execution?.cause === "muse_offer_presented";
   const workingGrok = externalProvider === "grok_bot" && tailStatus === "running" && liveRun?.execution?.phase === "working";
@@ -3692,7 +3693,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
           item.optimistic === "pending",
       ));
   const showLiveRunPill = tailRunSource?.adapterType !== "paperclip_runner" && !optimisticRunnerStartup
-    && liveRun?.execution?.cause !== "muse_stopping" && !museOfferExpiring && !(waitingForProvider && externalProvider === "muse");
+    && liveRun?.execution?.cause !== "muse_stopping" && !musePickupClosed && !(waitingForProvider && externalProvider === "muse");
   const renderRunnerTurn = tailRunSource?.adapterType === "paperclip_runner" ||
     optimisticRunnerStartup ||
     (tailOpening && tailItems.some(item => item.kind === "message" && item.channel === "final" && item.text.trim()));

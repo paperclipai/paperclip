@@ -6,7 +6,7 @@ export { museExternalAgents, withMuseQuestionGuidance } from "./muse.js";
 export {
   requestMusePickup, musePickupEligibility, authorizeSelectedClaim, selectedRunMatchesAgent, type SelectedQueuedRun,
 } from "./muse-foreground.js";
-export { museOfferHeldSql, museOfferPresentedSql } from "./muse-offer-delivery.js";
+export { museOfferGuidance, museOfferStateSql, type MuseOfferState } from "./muse-offer-delivery.js";
 export { expiredPickupProvider, unacceptedExpirySql } from "./pickup-expiry.js";
 export {
   excludeWaitingMuseRuns, isReturningMuseReceiver, museDetectorCheckOverdue, museDispatchMustWait, museQueueWaitsByAgent, type MuseQueueWait,

@@ -197,7 +197,7 @@ describe("personal Muse control plane",()=>{
       await f.detach();
     }
   }, 10_000);
-  it("refreshes Muse chat after committed offer and acceptance only once each", async () => {
+  it("refreshes Muse chat once per offer, full response, claim and native acceptance", async () => {
     const connection = await fixture();
     const updates: Array<Record<string, unknown>> = [];
     const unsubscribe = subscribeCompanyLiveEvents(connection.company.id, event => {
@@ -205,17 +205,39 @@ describe("personal Muse control plane",()=>{
         updates.push(event.payload);
     });
     const f = await active(connection);
+    let release!: () => void;
+    const allowSettle = new Promise<void>(done => { release = done; });
+    const settle = f.port.settle.bind(f.port);
+    f.port.settle = async event => { await allowSettle; await settle(event); };
     try {
       const signal = { issueId: f.issue.id, runId: f.runId, agentId: f.agent.id, executionProjectionChanged: true };
       expect(updates).toEqual([signal]);
+      await db.update(nativeRunFinalizations).set({ phase: "observed" }).where(eq(nativeRunFinalizations.runId, f.runId));
+      const offer = offerControls(f);
+      await offer.identify("10");
+      await offer.pickup();
+      expect(updates).toEqual([signal, signal]);
       const requestId = randomUUID();
       const accept = { version: 1, command: "accept", assignmentId: f.assignment.id, requestId } as const;
+      const operation = f.broker.act(f.subject, accept);
+      await expect.poll(() => f.sent.length).toBe(1);
+      await expect(offer.recover()).rejects.toThrow();
+      const pending = await executionProjectionForRun(db, f.company.id, f.runId);
+      const beforeSettlement = [...updates];
+      release();
+      expect(await operation).toMatchObject({ status: "accepted" });
+      expect(pending).toMatchObject({ phase: "waiting_for_provider", label: "Muse claimed the task. Runner acceptance unconfirmed",
+        cause: "muse_claimed", canStop: true });
+      expect(beforeSettlement).toEqual([signal, signal, signal]);
       expect(await f.broker.act(f.subject, accept)).toMatchObject({ status: "accepted" });
       await f.port.settle({ sourceEventId: "settle_" + requestId, payload: {
         binding: f.ref, requestId, outcome: { status: "accepted" },
       } });
-      expect(updates).toEqual([signal, signal]);
+      expect(updates).toEqual([signal, signal, signal, signal]);
+      expect(f.sent).toHaveLength(1);
+      expect(await executionProjectionForRun(db, f.company.id, f.runId)).toMatchObject({ phase: "working", cause: null });
     } finally {
+      release();
       unsubscribe();
       await f.detach();
     }

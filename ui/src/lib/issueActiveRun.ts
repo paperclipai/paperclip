@@ -7,9 +7,15 @@ export function issueRunQueueOrder(run: Pick<ActiveRunForIssue, "status" | "exec
   return run.execution?.agentQueue?.position ?? Number.MAX_SAFE_INTEGER;
 }
 
-function stoppingExternalRun(run: ActiveRunForIssue) {
+function preferActiveExecution(run: ActiveRunForIssue, live: LiveRunForIssue) {
+  if (run.id !== live.id || isTerminalRunStatus(live.status)) return false;
   const cause = run.execution?.cause;
-  return cause === "duet_stopping" || cause === "muse_stopping";
+  if (cause === "duet_stopping" || cause === "muse_stopping") return true;
+  if (live.execution?.phase !== "waiting_for_provider"
+    || run.execution?.lastConfirmedActivityAt !== live.execution.lastConfirmedActivityAt) return false;
+  const prior = live.execution.cause;
+  return (cause === "muse_claimed" && prior === "muse_offer_presented")
+    || ((cause === "muse_claimed" || cause === "muse_offer_presented") && (!prior || prior === "muse_receiver_wait"));
 }
 
 export function excludeSettledIssueRuns(
@@ -17,9 +23,14 @@ export function excludeSettledIssueRuns(
   liveRuns: LiveRunForIssue[] | undefined,
   history: readonly { runId: string; status: string }[],
 ) {
-  const runs = activeRun && stoppingExternalRun(activeRun)
-    ? (liveRuns ?? []).map(run => run.id === activeRun.id ? { ...run, execution: activeRun.execution } : run)
-    : liveRuns ?? [];
+  let runs = liveRuns ?? [];
+  if (activeRun?.execution?.cause) {
+    const index = runs.findIndex(run => preferActiveExecution(activeRun, run));
+    if (index >= 0) {
+      runs = runs.slice();
+      runs[index] = { ...runs[index], execution: activeRun.execution };
+    }
+  }
   if (!activeRun && !runs.length) return { activeRun, liveRuns: runs };
   const settled = new Set<string>();
   for (const run of history) {
@@ -47,7 +58,7 @@ export function resolveIssueActiveRun(
   // Prefer the task's current execution identity when its cached run is stale.
   const runId = issue?.executionRunId ?? activeRun?.id;
   if (!runId) return null;
-  if (activeRun?.id === runId && stoppingExternalRun(activeRun)) return activeRun;
-  return liveRuns?.find((run) => run.id === runId)
-    ?? (activeRun?.id === runId ? activeRun : null);
+  const live = liveRuns?.find((run) => run.id === runId);
+  if (activeRun?.id === runId && (!live || preferActiveExecution(activeRun, live))) return activeRun;
+  return live ?? null;
 }
