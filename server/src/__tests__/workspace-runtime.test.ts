@@ -4345,6 +4345,74 @@ process.stderr.write(${JSON.stringify(stderr)}, () => { process.exitCode = ${cod
     );
   });
 
+  it("reopens a saved worktree when the base folder name ends with a space", async () => {
+    const repoRoot = await createTempRepo();
+    const baseCwd = path.join(repoRoot, "packages ");
+    await fs.mkdir(baseCwd);
+    const branchName = "PAP-462-spaced-base-checkout";
+    const worktreePath = path.join(repoRoot, ".paperclip", "worktrees", branchName);
+    await fs.mkdir(path.dirname(worktreePath), { recursive: true });
+    await runGit(repoRoot, ["worktree", "add", "-b", branchName, worktreePath, "HEAD"]);
+    const commit = (await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: repoRoot })).stdout.trim();
+    const repoUrl = "https://example.invalid/acme/spaced-base.git";
+    const workspaceId = "execution-workspace-spaced-base";
+
+    const reopened = await ensurePersistedExecutionWorkspaceAvailable({
+      base: {
+        baseCwd,
+        source: "project_primary",
+        projectId: "project-1",
+        workspaceId: "workspace-1",
+        repoUrl,
+        repoRef: "HEAD",
+      },
+      workspace: {
+        id: workspaceId,
+        mode: "isolated_workspace",
+        strategyType: "git_worktree",
+        cwd: worktreePath,
+        providerRef: worktreePath,
+        projectId: "project-1",
+        projectWorkspaceId: "workspace-1",
+        repoUrl,
+        baseRef: "HEAD",
+        branchName,
+        metadata: {
+          ...RUNTIME_OWNED_GIT_BRANCH_METADATA,
+          gitCacheRestoration: {
+            schema: "paperclip.git-cache-restoration.v1",
+            companyId: "company-1",
+            workspaceId,
+            sourceIssueId: "issue-spaced-base",
+            repoUrl,
+            commit,
+            branchName,
+            sourceKind: "isolated_remote",
+            projectId: null,
+            sourcePath: baseCwd,
+            worktreePath,
+            gitBranchOwnershipVersion: 1,
+            restoredAt: new Date().toISOString(),
+          },
+        },
+      },
+      issue: {
+        id: "issue-spaced-base",
+        identifier: "PAP-462",
+        title: "Base checkout folder ends with a space",
+      },
+      agent: {
+        id: "agent-1",
+        name: "Codex Coder",
+        companyId: "company-1",
+      },
+      skipHostProvision: true,
+    });
+
+    expect(reopened?.cwd).toBe(worktreePath);
+    expect(reopened?.baseCwd).toBe(baseCwd);
+  }, 15_000);
+
   it("auto-detects the default branch when baseRef is not configured", async () => {
     // Create a repo with "master" as default branch (not "main")
     const repoRoot = await createTempRepo("master");
