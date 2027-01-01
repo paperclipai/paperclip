@@ -1,3 +1,4 @@
+import { externalChatRetryIsCurrent, EXTERNAL_CHAT_RETRY_CHANGED } from "./chat-preparation-retry.js";
 import { collectedDuetRuns } from "./duet-pickup.js";
 import { duetCanReadRun } from "./duet-authority.js";
 import { assignmentStopFieldsSql, assignmentStopRequested } from "./dot-assignment-fencing.js";
@@ -128,7 +129,7 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
       }
     }
   }
-  async function authorizeController(database: Database, a: Assignment, generation: number, binding: Binding) {
+  async function authorizeController(database: Database, a: Assignment, generation: number, binding: Binding, dispatch = false) {
     const validLease = and(
       eq(nativeRunFinalizations.controllerGeneration, generation),
       gt(nativeRunFinalizations.leaseExpiresAt, new Date()),
@@ -167,11 +168,13 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
             authorizingUserId: binding?.operatorId, onBehalfOfUserId: run.responsibleUserId,
           }),
         )) : [];
-        return { run, issue };
+        return { run, issue, isRetry: run.runnerProfileJson?.externalChatRetry !== undefined };
       }
 
       const [snapshot] = await database.select({
         stopFields: assignmentStopFieldsSql,
+        isRetry: dispatch ? sql<boolean>`case when ${heartbeatRuns.retryOfRunId} is not null
+          then ${heartbeatRuns.runnerProfileJson} ? 'externalChatRetry' else false end` : sql<boolean>`false`,
         run: { id: heartbeatRuns.id, nativeSessionId: heartbeatRuns.nativeSessionId,
           nativePhase: heartbeatRuns.nativePhase, contextSnapshot: heartbeatRuns.contextSnapshot },
         issue: { id: issues.id, assigneeAgentId: issues.assigneeAgentId,
@@ -182,9 +185,13 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
         .leftJoin(issues, and(eq(issues.id, heartbeatRuns.nativeIssueId), eq(issues.companyId, heartbeatRuns.companyId)))
         .where(activeRun);
       if (assignmentStopRequested(snapshot?.stopFields ?? null)) throw forbidden("Native controller no longer owns this exact assignment.");
-      return { run: requireCurrentRun(snapshot?.run), issue: snapshot?.issue };
+      return { run: requireCurrentRun(snapshot?.run), issue: snapshot?.issue, isRetry: snapshot?.isRetry };
     };
-    const { run, issue } = await readControllerTask();
+    const { run, issue, isRetry } = await readControllerTask();
+    if (dispatch && isRetry && (!issue || !await externalChatRetryIsCurrent(db, database as Db,
+      { id: run.id, companyId: a.companyId, agentId: a.agentId }, { binding, issueId: issue.id }))) {
+      throw forbidden(EXTERNAL_CHAT_RETRY_CHANGED);
+    }
     const reviewContext = readNativeReviewAssignmentContext(run.contextSnapshot);
     const review = issue && reviewContext ? await getNativeReviewAssignment(database as Db, {
       companyId: a.companyId, issueId: issue.id, agentId: a.agentId,
@@ -567,7 +574,7 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
           await assertCurrentAuthority(tx,binding);
           const [owner]=await tx.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId,runId));
           if(!owner?.leaseExpiresAt||owner.leaseExpiresAt<=new Date())throw forbidden("Runner dispatch controller unavailable.");
-          await authorizeController(tx,{runId,companyId:b.companyId,agentId:b.agentId,bindingId:b.bindingId,normalizedSessionId:b.normalizedSessionId} as Assignment,owner.controllerGeneration,binding);
+          await authorizeController(tx,{runId,companyId:b.companyId,agentId:b.agentId,bindingId:b.bindingId,normalizedSessionId:b.normalizedSessionId} as Assignment,owner.controllerGeneration,binding,true);
           const [old]=await tx.execute<Assignment & {projection:Record<string,unknown>}>(sql`select ${assignmentColumns},projection from ${assignmentTable} where run_id=${runId}::uuid and turn_id=${b.turnId}`);
           const projection={...p,binding:b};
           if(old&&externalOperationDigest("tool",old.projection)!==externalOperationDigest("tool",projection))throw conflict("Assignment event changed its immutable projection.");

@@ -146,6 +146,9 @@ type Execution = {binding:{companyId:string;agentId:string;runId:string;issueId?
 const iso=(value:Date|null)=>value?.toISOString()??null;
 const instances=new WeakMap<Db,ReturnType<typeof createMuseBroker>>();
 const heartbeatContexts=new WeakMap<Db,Heartbeat>();
+export function configuredMuseResource(db: Db) {
+  return instances.get(db)?.connectionResource();
+}
 export function museExternalAgents(db:Db, options?:{heartbeat?:Heartbeat;publicOrigin?: LiveOrigin<string | undefined>}) {
   if(options?.heartbeat) heartbeatContexts.set(db,options.heartbeat);
   let broker=instances.get(db);
@@ -391,6 +394,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
     return b.status==="revoked"&&!!b.revokedAt&&(!b.qualificationId||!!b.qualificationExpiresAt&&b.qualificationExpiresAt<=new Date()&&!!b.deadlineEnforcedAt&&b.deadlineEnforcedAt>=b.qualificationExpiresAt&&b.revokedAt>=b.qualificationExpiresAt);
   }
   const broker={
+    connectionResource,
     enabled:identity.enabled,
     async createPairing(input: {
       companyId: string; agentId: string; operatorId: string; replaceBindingId?: string; expectedRevision?: number;

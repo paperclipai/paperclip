@@ -20,6 +20,7 @@ import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { MUSE_PUBLIC_ROUTES, MUSE_CLIENT_VERSION, MUSE_TASK_ACCESS_CLIENT_VERSION, type MuseCredentials } from "@paperclipai/shared";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { registerMusePickupCases } from "./helpers/muse-foreground-cases.js";
+import { preparationFailureFixture } from "./helpers/recovery-preparation-failure.js";
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { captureTransactionQueries, explainGenericPlan } from "./helpers/query-plan.js";
 import { canStartNewExternalBotWork } from "../services/heartbeat/external-bot-admission.js";
@@ -92,6 +93,171 @@ describe("personal Muse control plane",()=>{
     return {...f,binding,ticket,oauth,client,verifier,input,authorizationUrl,tokenInput,tokens,subject};
   }
   registerMusePickupCases(async () => ({ db, ...await oauthFixture(true) }), oauthOrigin);
+  it.each(["recover", "refresh during backoff", "exhaust", "stop preparing", "user Stop preparing", "stale Stop", "stop scheduled", "discard",
+    "grant revoked", "expired credential", "repaired before claim"] as const)("bounded Muse chat retry after a sandbox worker refusal (%s)", async action => {
+    const { company, agent, operatorId, binding, oauth, client, tokens } = await oauthFixture(true);
+    const companyId = company.id, agentId = agent.id;
+    const settings = instanceSettingsService(db);
+    const { enableAgentChat } = await settings.getExperimental();
+    const control = await preparationFailureFixture(db, agentId);
+    const stop = (runId: string): Promise<unknown> => heartbeat.cancelRun(runId, "Cancelled by a user", {
+      resultJson: { cancelledByActorType: "user", cancelledByUserId: operatorId },
+    });
+    const selection = vi.fn(async (runId: string) => { await stop(runId); });
+    const heartbeat = heartbeatService(db, { environmentRuntime: control.runtime, runtimeEnv: {}, beforeNativeRuntimeSelection: selection });
+    if (action !== "stop preparing" && action !== "user Stop preparing") control.unblock();
+    const originKeys = ["PAPERCLIP_PUBLIC_URL", "PAPERCLIP_AUTH_PUBLIC_BASE_URL", "PAPERCLIP_MANAGED_RUNTIME_PUBLIC_URL"] as const;
+    const prior = originKeys.map(key => [key, process.env[key]] as const);
+    try {
+      for (const key of originKeys) vi.stubEnv(key, undefined);
+      await settings.updateExperimental({ enableAgentChat: true });
+      await ensureHumanRoleDefaultGrants(db, { companyId, principalId: operatorId, membershipRole: "owner", grantedByUserId: operatorId });
+      await db.update(companies).set({ defaultResponsibleUserId: operatorId }).where(eq(companies.id, companyId));
+      await db.update(agents).set({ status: "idle", runtimeConfig: { heartbeat: { wakeOnDemand: true } } }).where(eq(agents.id, agentId));
+      const [chat] = await db.insert(issues).values({
+        companyId, assigneeAgentId: agentId, conversationAgentId: agentId, conversationUserId: operatorId,
+        createdByUserId: operatorId, responsibleUserId: operatorId, status: "in_progress", conversationState: "active",
+        title: "Sandbox start",
+      }).returning();
+      const issueId = chat.id;
+      const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorUserId: operatorId, body: "One answer please" }).returning();
+      const wake = heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
+        idempotencyKey: `conversation-comment:${comment.id}`, requestedByActorType: "user", requestedByActorId: operatorId,
+        payload: { issueId, commentId: comment.id }, contextSnapshot: { issueId, source: "issue.comment", wakeCommentId: comment.id } });
+      const runs = () => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId)).orderBy(heartbeatRuns.createdAt);
+      if (action === "user Stop preparing") {
+        await control.preparing.promise;
+        const [preparing] = await runs();
+        expect(preparing).toMatchObject({ status: "running", executionStage: "preparing", runtimeModeResolvedAt: null });
+        await expect(stop(preparing.id)).resolves.toMatchObject({ id: preparing.id, status: "cancelled", resultJson: {
+          executionCancellation: { state: "requested" }, startupCancellation: { beforeNativeSelection: true },
+        } });
+        control.unblock();
+        await expect(vi.mocked(control.runtime.acquireRunLease).mock.results[0].value).rejects.toMatchObject({
+          code: "plugin_worker_unavailable", pluginId: control.pluginId,
+        });
+      } else if (action === "stop preparing") {
+        await control.preparing.promise;
+        const [preparing] = await runs();
+        const transaction = db.transaction.bind(db);
+        let failure: typeof preparing | undefined;
+        const observe = vi.spyOn(db, "transaction").mockImplementation(async (work, options) => {
+          const result = await transaction(work, options);
+          const [current] = await runs();
+          if (current.status === "failed") failure ??= current;
+          return result;
+        }).mockImplementationOnce(async (work, options) => {
+          const result = await transaction(work, options);
+          expect((await runs())[0]).toMatchObject({ status: "running", resultJson: {
+            cancelledByActorType: "user", cancelledByUserId: operatorId, executionCancellation: { state: "requested" },
+          } });
+          control.unblock();
+          await vi.waitFor(() => expect(failure).toBeDefined(), { timeout: 5_000 });
+          return result;
+        });
+        try {
+          await stop(preparing.id);
+          expect(failure).toMatchObject({ status: "failed", errorCode: "plugin_worker_unavailable", resultJson: {
+            cancelledByActorType: "user", cancelledByUserId: operatorId, executionCancellation: { state: "requested" },
+            executionRecovery: { kind: "bootstrap", providerWorkStarted: false }, autoRetryDecisionPending: true,
+          } });
+        } finally {
+          observe.mockRestore();
+        }
+      }
+      const source = await wake;
+      await heartbeat.drainActiveRunExecutions();
+      const [failed, retry] = await runs();
+      if (action === "stop preparing" || action === "user Stop preparing") {
+        expect(retry).toBeUndefined();
+        expect(selection).not.toHaveBeenCalled();
+        expect(control.call).not.toHaveBeenCalled();
+        expect(await db.select().from(assignments).where(eq(assignments.bindingId, binding.id))).toHaveLength(0);
+        expect(failed).toMatchObject({ id: source?.id, runtimeMode: "legacy", nativeSessionId: null, runnerInstanceId: null,
+          resultJson: { cancelledByActorType: "user", executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
+        if (action === "user Stop preparing") {
+          expect(failed).toMatchObject({ status: "cancelled", errorCode: "cancelled", resultJson: {
+            cancelledByUserId: operatorId, cancellation: { source: "operator", initiator: { type: "user", id: operatorId } },
+            executionCancellation: { state: "acknowledged", proof: "preparation_settled" },
+          } });
+        } else {
+          expect(failed).toMatchObject({ status: "failed", errorCode: "plugin_worker_unavailable",
+            resultJson: { executionCancellation: { state: "requested" } } });
+        }
+        return;
+      }
+      expect(failed).toMatchObject({ id: source?.id, status: "failed", errorCode: "plugin_worker_unavailable", executionStage: "preparing",
+        runtimeMode: "legacy", nativeSessionId: null, runnerInstanceId: null, resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
+      expect(await db.select().from(assignments).where(eq(assignments.bindingId, binding.id))).toHaveLength(0);
+      expect(retry).toMatchObject({ status: "scheduled_retry", retryOfRunId: failed.id, scheduledRetryAttempt: 1 });
+      expect(await executionProjectionForRun(db, companyId, retry.id)).toMatchObject({ phase: "retry_scheduled" });
+      const promote = () => heartbeat.promoteDueScheduledRetries(new Date(Date.now() + 180000));
+      if (action === "recover" || action === "refresh during backoff") {
+        if (action === "refresh during backoff") {
+          const revision = async () => (await db.select({ value: mcpOauthGrants.revocationRevision })
+            .from(mcpOauthGrants).where(and(eq(mcpOauthGrants.companyId, companyId), eq(mcpOauthGrants.id, binding.grantId!))))[0].value;
+          const before = await revision();
+          await oauth.token({ grant_type: "refresh_token", client_id: client.client_id, refresh_token: tokens!.refresh_token });
+          expect(await revision()).toBeGreaterThan(before);
+        }
+        await control.useLocalEnvironment();
+        const results = await Promise.all([promote(), promote()]);
+        expect(results.flatMap(result => result.runIds)).toEqual([retry.id]);
+        await heartbeat.resumeQueuedRunsForAgent(companyId, agentId);
+        await heartbeat.drainActiveRunExecutions();
+        expect(selection.mock.calls).toEqual([[retry.id]]);
+        expect(await runs()).toMatchObject([{ status: "failed" }, { status: "cancelled", nativeSessionId: null }]);
+        return;
+      }
+      if (action !== "exhaust") {
+        if (action === "stale Stop") {
+          await expect(stop(failed.id)).rejects.toMatchObject({ status: 409, details: { code: "chat_retry_stop_target_changed" } });
+          expect((await runs())[1]).toMatchObject({ id: retry.id, status: "scheduled_retry" });
+          await stop(retry.id);
+        } else if (action === "stop scheduled") await stop(retry.id);
+        else if (action === "grant revoked") {
+          await db.update(mcpOauthGrants).set({ revokedAt: new Date() }).where(eq(mcpOauthGrants.id, binding.grantId!));
+        } else if (action === "expired credential") {
+          const expired = await db.update(mcpOauthTokens).set({ expiresAt: new Date(Date.now() - 1) })
+            .where(and(eq(mcpOauthTokens.grantId, binding.grantId!), eq(mcpOauthTokens.kind, "refresh")))
+            .returning({ id: mcpOauthTokens.id });
+          expect(expired).toHaveLength(1);
+        } else if (action === "repaired before claim") {
+          expect((await promote()).runIds).toEqual([retry.id]);
+          await db.update(bindings).set({ generation: binding.generation + 1 }).where(eq(bindings.id, binding.id));
+        } else await db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.id, comment.id));
+        await promote();
+        await heartbeat.resumeQueuedRunsForAgent(companyId, agentId);
+        await heartbeat.drainActiveRunExecutions();
+        expect(await runs()).toMatchObject([{ status: "failed" }, { status: "cancelled", startedAt: null }]);
+        expect((await promote()).runIds).not.toContain(retry.id);
+        if (action === "grant revoked" || action === "expired credential" || action === "repaired before claim") {
+          expect((await runs())[1].errorCode).toBe("agent_interaction_delivery_denied");
+          expect(await db.select().from(assignments).where(eq(assignments.bindingId, binding.id))).toHaveLength(0);
+        }
+        return;
+      }
+      for (let i = 0; i < 2; i++) {
+        if (i === 1) await expect(stop(failed.id)).rejects.toMatchObject({ status: 409 });
+        const results = await Promise.all([promote(), promote()]);
+        expect(results.flatMap(result => result.runIds)).toEqual([(await runs())[i + 1].id]);
+        await heartbeat.resumeQueuedRunsForAgent(companyId, agentId);
+        await heartbeat.drainActiveRunExecutions();
+      }
+      expect((await runs()).map(run => [run.status, run.scheduledRetryAttempt])).toEqual([
+        ["failed", 0], ["failed", 1], ["failed", 2],
+      ]);
+      await expect(stop(failed.id)).resolves.toMatchObject({ id: failed.id, status: "failed" });
+      expect(control.call).not.toHaveBeenCalled();
+      expect(await db.select().from(assignments).where(eq(assignments.bindingId, binding.id))).toHaveLength(0);
+    } finally {
+      for (const [key, value] of prior) vi.stubEnv(key, value);
+      control.unblock();
+      await heartbeat.drainActiveRunExecutions();
+      await control.dispose();
+      await settings.updateExperimental({ enableAgentChat });
+    }
+  }, 30000);
   it("signals maintenance from real qualification, assignment, and OAuth revocation producers", async () => {
     const events: string[] = [];
     const unsubscribe = subscribeDatabaseWork(db, DELIVERY_QUEUES.museMaintenance, event => events.push(event));
