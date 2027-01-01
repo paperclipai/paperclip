@@ -36,6 +36,11 @@ import {
   resolveDatabaseCreateAccessModeInTx,
   resolveDatabaseUpdateNamespacePolicyInTx,
 } from "./low-trust-db-policy.js";
+import {
+  applyAgentCreatorRestrictedGrantsInTx,
+  enforceUpdatedDatabaseManagerInvariantInTx,
+  resolveDatabaseCreatedByUserIdInTx,
+} from "./agent-database-ownership.js";
 import { resolveActorResponsibleUserIds } from "../authorization-read-scope.js";
 import {
   assertCanCreateRecordDatabase,
@@ -365,11 +370,13 @@ export async function createDatabase(
       effectiveAccessMode === "restricted" && actor?.actorType === "agent"
         ? resolveActorResponsibleUserIds(toAuthorizationActorForRecords(actor, companyId))
         : [];
-    const createdByUserId =
-      actor?.userId ??
-      (effectiveAccessMode === "restricted" && actor?.actorType === "agent"
-        ? (agentResponsibleUserIds[0] ?? null)
-        : null);
+    const createdByUserId = await resolveDatabaseCreatedByUserIdInTx(tx, {
+      companyId,
+      effectiveAccessMode,
+      ownerTeamId,
+      actor,
+      agentResponsibleUserIds,
+    });
 
     const now = new Date();
     let createdDb: RecordDatabaseRow;
@@ -427,69 +434,13 @@ export async function createDatabase(
         .onConflictDoNothing();
     }
 
-    if (
-      createdDb.accessMode === "restricted" &&
-      actor?.actorType === "agent" &&
-      actor.agentId
-    ) {
-      const canManageSchemaForAgent = isLowTrustRecordActor(actor)
-        ? Boolean(actor.canManageRecordDatabases && !actor.unverifiedRun)
-        : true;
-      await tx
-        .insert(recordDatabasePermissions)
-        .values({
-          companyId,
-          databaseId: createdDb.id,
-          principalType: "agent",
-          principalId: actor.agentId,
-          canRead: true,
-          canCreate: true,
-          canUpdate: true,
-          canDelete: true,
-          canManageSchema: canManageSchemaForAgent,
-          createdAt: now,
-          updatedAt: now,
-        })
-        .onConflictDoUpdate({
-          target: [
-            recordDatabasePermissions.databaseId,
-            recordDatabasePermissions.principalType,
-            recordDatabasePermissions.principalId,
-          ],
-          set: {
-            canRead: true,
-            canCreate: true,
-            canUpdate: true,
-            canDelete: true,
-            canManageSchema: canManageSchemaForAgent,
-            updatedAt: now,
-          },
-        });
-
-      const explicitResponsibleUserIds = createdDb.ownerTeamId
-        ? agentResponsibleUserIds
-        : agentResponsibleUserIds.filter((userId) => userId !== createdDb.createdByUserId);
-      if (explicitResponsibleUserIds.length > 0) {
-        await tx
-          .insert(recordDatabasePermissions)
-          .values(
-            explicitResponsibleUserIds.map((userId) => ({
-              companyId,
-              databaseId: createdDb.id,
-              principalType: "user" as const,
-              principalId: userId,
-              canRead: true,
-              canCreate: true,
-              canUpdate: true,
-              canDelete: true,
-              canManageSchema: true,
-              createdAt: now,
-              updatedAt: now,
-            })),
-          )
-          .onConflictDoNothing();
-      }
-    }
+    await applyAgentCreatorRestrictedGrantsInTx(tx, {
+      companyId,
+      database: createdDb,
+      actor,
+      agentResponsibleUserIds,
+      now,
+    });
 
     const createdColumns: RecordColumnRow[] = [];
     for (const colInput of input.columns ?? []) {
@@ -765,8 +716,30 @@ export async function updateDatabase(
           createdAt: now,
           updatedAt: now,
         })
-        .onConflictDoNothing();
+        .onConflictDoUpdate({
+          target: [
+            recordDatabasePermissions.databaseId,
+            recordDatabasePermissions.principalType,
+            recordDatabasePermissions.principalId,
+          ],
+          set: {
+            canRead: true,
+            canCreate: true,
+            canUpdate: true,
+            canDelete: true,
+            canManageSchema: true,
+            updatedAt: now,
+          },
+        });
     }
+
+    await enforceUpdatedDatabaseManagerInvariantInTx(tx, {
+      companyId,
+      existing,
+      updatedDb: updatedDb!,
+      actor,
+      now,
+    });
 
     if (naturalKeyChanged) {
       const activeRecords = await tx
