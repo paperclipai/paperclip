@@ -146,4 +146,42 @@ describe("grantAgentsSecretAccess", () => {
       "agent-conflict already has an env var named OPENAI_API_KEY.",
     );
   });
+
+  it("returns granted and failed results in stable ID order regardless of input or settlement order", async () => {
+    const delays: Record<string, number> = {
+      "agent-a": 15,
+      "agent-b": 5,
+      "agent-c": 10,
+      "agent-d": 0,
+    };
+    const failing = new Set(["agent-b", "agent-d"]);
+    vi.mocked(agentsApi.get).mockImplementation(async (agentId) => {
+      await new Promise((resolve) => setTimeout(resolve, delays[agentId] ?? 0));
+      if (failing.has(agentId)) {
+        return agent(agentId, { env: { OPENAI_API_KEY: { type: "plain", value: "existing" } } }) as never;
+      }
+      return agent(agentId, { env: {} }) as never;
+    });
+    vi.mocked(agentsApi.update).mockImplementation(async (agentId, payload) =>
+      agent(agentId, (payload.adapterConfig ?? {}) as Record<string, unknown>) as never,
+    );
+
+    const first = await grantAgentsSecretAccess({
+      companyId: "company-1",
+      agentIds: ["agent-d", "agent-c", "agent-b", "agent-a"],
+      envKey: "OPENAI_API_KEY",
+      reference,
+    });
+    const second = await grantAgentsSecretAccess({
+      companyId: "company-1",
+      agentIds: ["agent-b", "agent-a", "agent-d", "agent-c"],
+      envKey: "OPENAI_API_KEY",
+      reference,
+    });
+
+    expect(first.granted.map((entry) => entry.id)).toEqual(["agent-a", "agent-c"]);
+    expect(first.failed.map((entry) => entry.agentId)).toEqual(["agent-b", "agent-d"]);
+    expect(second.granted.map((entry) => entry.id)).toEqual(first.granted.map((entry) => entry.id));
+    expect(second.failed.map((entry) => entry.agentId)).toEqual(first.failed.map((entry) => entry.agentId));
+  });
 });

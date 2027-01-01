@@ -270,4 +270,90 @@ describe("AgentAccessSection", () => {
     expect(document.body.textContent).toContain("Every agent already has access.");
     expect(findButton("Give access")?.disabled).toBe(true);
   });
+
+  it("keeps picker opening, filtering, and selection linear on a large company roster", async () => {
+    const TOTAL_AGENTS = 300;
+    const EXISTING_COUNT = 100;
+    const MAX_ID_READS = TOTAL_AGENTS * 25;
+    const MAX_NAME_READS = TOTAL_AGENTS * 15;
+    let idReads = 0;
+    let nameReads = 0;
+
+    const agents = Array.from({ length: TOTAL_AGENTS }, (_, index) => {
+      const padded = String(index).padStart(3, "0");
+      const rawId = `agent-${padded}`;
+      const rawName = `Agent ${padded}`;
+      const hasAccess = index < EXISTING_COUNT;
+      const base = makeAgent({
+        id: rawId,
+        name: rawName,
+        title: hasAccess ? "Existing access" : `Team ${index % 10}`,
+        adapterConfig: hasAccess
+          ? { env: { OPENAI_API_KEY: { type: "secret_ref", secretId: secret.id } } }
+          : {},
+      });
+      Object.defineProperty(base, "id", {
+        enumerable: true,
+        get() {
+          idReads += 1;
+          if (idReads > MAX_ID_READS) {
+            throw new Error(`read agent.id ${idReads} times; linear limit is ${MAX_ID_READS}`);
+          }
+          return rawId;
+        },
+      });
+      Object.defineProperty(base, "name", {
+        enumerable: true,
+        get() {
+          nameReads += 1;
+          if (nameReads > MAX_NAME_READS) {
+            throw new Error(`read agent.name ${nameReads} times; linear limit is ${MAX_NAME_READS}`);
+          }
+          return rawName;
+        },
+      });
+      return base;
+    });
+
+    await renderSection(agents);
+
+    await act(async () => {
+      findButton("Add agent")!.click();
+    });
+    await flushUi();
+
+    const filterInput = document.body.querySelector('input[placeholder="Filter agents"]') as HTMLInputElement;
+    expect(filterInput).not.toBeNull();
+
+    // Filter down to a single agent, check it, then switch filter and check another.
+    await act(async () => {
+      setInputValue(filterInput, "Agent 150");
+    });
+    expect(findCheckbox("Select Agent 150")).not.toBeNull();
+    expect(findCheckbox("Select Agent 050")).toBeNull();
+    await act(async () => {
+      findCheckbox("Select Agent 150")!.click();
+    });
+
+    await act(async () => {
+      setInputValue(filterInput, "Agent 245");
+    });
+    await act(async () => {
+      findCheckbox("Select Agent 245")!.click();
+    });
+
+    // Clear filter and toggle one more selection.
+    await act(async () => {
+      setInputValue(filterInput, "");
+    });
+    await act(async () => {
+      findCheckbox("Select Agent 200")!.click();
+    });
+
+    expect(findButton("Give access (3)")?.disabled).toBe(false);
+    expect(idReads).toBeGreaterThanOrEqual(TOTAL_AGENTS);
+    expect(idReads).toBeLessThanOrEqual(MAX_ID_READS);
+    expect(nameReads).toBeGreaterThanOrEqual(TOTAL_AGENTS);
+    expect(nameReads).toBeLessThanOrEqual(MAX_NAME_READS);
+  });
 });

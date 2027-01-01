@@ -78,6 +78,18 @@ export function buildSecretAgentUsage(agents: readonly Agent[]): SecretAgentUsag
   return usage;
 }
 
+export class AgentSecretConflictError extends Error {
+  readonly agentName: string;
+  readonly envKey: string;
+
+  constructor(agentName: string, envKey: string) {
+    super(`${agentName} already has an env var named ${envKey}.`);
+    this.name = "AgentSecretConflictError";
+    this.agentName = agentName;
+    this.envKey = envKey;
+  }
+}
+
 /** Give one agent the secret as an environment variable, merged into its freshest config. */
 export async function grantAgentSecretAccess(input: {
   companyId: string;
@@ -89,7 +101,7 @@ export async function grantAgentSecretAccess(input: {
   const adapterConfig = { ...((detail.adapterConfig ?? {}) as Record<string, unknown>) };
   const env = { ...((adapterConfig.env ?? {}) as Record<string, unknown>) };
   if (env[input.envKey] !== undefined) {
-    throw new Error(`${detail.name} already has an env var named ${input.envKey}.`);
+    throw new AgentSecretConflictError(detail.name, input.envKey);
   }
   env[input.envKey] =
     input.reference.kind === "company"
@@ -108,14 +120,14 @@ export interface GrantAgentsSecretAccessResult {
   failed: GrantAgentsSecretAccessFailure[];
 }
 
-/** Give multiple agents the secret under the same env var, reporting per-agent successes and failures. */
+/** Give multiple agents the secret under the same env var, reporting per-agent successes and failures in stable ID order. */
 export async function grantAgentsSecretAccess(input: {
   companyId: string;
   agentIds: readonly string[];
   envKey: string;
   reference: AgentAccessReference;
 }): Promise<GrantAgentsSecretAccessResult> {
-  const uniqueAgentIds = [...new Set(input.agentIds)];
+  const uniqueAgentIds = [...new Set(input.agentIds)].sort();
   const settled = await Promise.allSettled(
     uniqueAgentIds.map((agentId) =>
       grantAgentSecretAccess({

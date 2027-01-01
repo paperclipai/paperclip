@@ -1,19 +1,19 @@
 import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Loader2, Plus, X } from "lucide-react";
-import { agentsApi } from "../../api/agents";
 import { describeError } from "@/api/errors";
 import { AgentAvatar } from "../../components/AgentAvatar";
+import { AgentChecklist, type AgentMultiSelectOption } from "../../components/AgentMultiSelect";
 import { envKeyFromSecretName } from "../../components/environment-variables-editor/model";
 import { useQueryView } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { useToastActions } from "../../context/ToastContext";
+import { companyAgentsQuery } from "../../lib/company-agents-query";
 import { queryKeys } from "../../lib/queryKeys";
-import { SECRETS_READ_QUERY_OPTIONS } from "../../lib/secrets-queries";
 import {
+  AgentSecretConflictError,
   ENV_KEY_PATTERN,
   apiAliasesReferencingSecret,
   envKeysReferencingSecret,
@@ -21,21 +21,15 @@ import {
   revokeAgentSecretAccess,
   type AgentAccessReference,
 } from "./agent-secret-access";
-import { splitSecretPath } from "./secret-path";
+import { secretLeafName } from "./secret-path";
 
-const detailSectionTitle = "text-xs font-medium text-muted-foreground";
-
-function secretLeafName(name: string): string {
-  return splitSecretPath(name).at(-1) ?? name;
-}
-
-function readableErrorMessage(error: unknown): string {
-  return describeError(error).body;
+function selectAgentAriaLabel(agent: AgentMultiSelectOption): string {
+  return `Select ${agent.name}`;
 }
 
 function formatGrantFailure(agentName: string | undefined, error: unknown): string {
-  const message = readableErrorMessage(error);
-  if (!agentName || message.toLowerCase().includes(agentName.toLowerCase())) {
+  const message = describeError(error).body;
+  if (!agentName || error instanceof AgentSecretConflictError) {
     return message;
   }
   return `${agentName}: ${message}`;
@@ -60,11 +54,7 @@ export function AgentAccessSection({
   const referenceId = reference.kind === "company" ? reference.secret.id : reference.definition.id;
   const referenceName = reference.kind === "company" ? reference.secret.name : reference.definition.name;
 
-  const agentsQuery = useQuery({
-    queryKey: queryKeys.agents.list(companyId),
-    queryFn: () => agentsApi.list(companyId),
-    ...SECRETS_READ_QUERY_OPTIONS,
-  });
+  const agentsQuery = useQuery(companyAgentsQuery(companyId));
   const agentsView = useQueryView(agentsQuery);
   const agents = useMemo(
     () => (agentsQuery.data ?? []).filter((agent) => agent.status !== "terminated"),
@@ -88,12 +78,13 @@ export function AgentAccessSection({
         .filter((entry) => entry.envKeys.length > 0 || entry.apiAliases.length > 0),
     [agents, reference],
   );
+  const agentAccessIds = useMemo(
+    () => new Set(agentAccess.map((entry) => entry.agent.id)),
+    [agentAccess],
+  );
   const grantableAgents = useMemo(
-    () =>
-      agents
-        .filter((agent) => !agentAccess.some((entry) => entry.agent.id === agent.id))
-        .sort((a, b) => a.name.localeCompare(b.name)),
-    [agents, agentAccess],
+    () => agents.filter((agent) => !agentAccessIds.has(agent.id)),
+    [agents, agentAccessIds],
   );
   const grantableAgentIds = useMemo(
     () => new Set(grantableAgents.map((agent) => agent.id)),
@@ -102,14 +93,6 @@ export function AgentAccessSection({
   const validSelectedAgentIds = useMemo(
     () => [...selectedAgentIds].filter((id) => grantableAgentIds.has(id)),
     [selectedAgentIds, grantableAgentIds],
-  );
-  const normalizedFilter = agentFilter.trim().toLowerCase();
-  const filteredGrantableAgents = useMemo(
-    () =>
-      grantableAgents.filter((agent) =>
-        `${agent.name} ${agent.title ?? ""}`.toLowerCase().includes(normalizedFilter),
-      ),
-    [grantableAgents, normalizedFilter],
   );
 
   const effectiveEnvKey = envKeyDirty
@@ -179,7 +162,7 @@ export function AgentAccessSection({
       }
     },
     onError: (error) => {
-      setGrantErrors([readableErrorMessage(error)]);
+      setGrantErrors([describeError(error).body]);
     },
   });
 
@@ -190,7 +173,7 @@ export function AgentAccessSection({
       invalidateAfterChanges([variables.agentId]);
       pushToast({ title: "Access removed", body: agent.name, tone: "info" });
     },
-    onError: (error) => setAccessError(readableErrorMessage(error)),
+    onError: (error) => setAccessError(describeError(error).body),
   });
 
   const selectedCount = validSelectedAgentIds.length;
@@ -211,7 +194,7 @@ export function AgentAccessSection({
   return (
     <section className="flex flex-col gap-2" aria-label="Agents that can use it">
       <div className="flex min-h-7 items-center justify-between gap-2">
-        <h3 className={detailSectionTitle}>Agents that can use it</h3>
+        <h3 className="text-xs font-medium text-muted-foreground">Agents that can use it</h3>
         {!loading && !unavailable ? (
           <Popover
             open={addOpen}
@@ -254,51 +237,21 @@ export function AgentAccessSection({
                   </p>
                 ) : (
                   <div className="overflow-hidden rounded-md border border-border">
-                    <div className="border-b border-border p-2">
-                      <Input
-                        id="agent-access-filter"
-                        value={agentFilter}
-                        onChange={(event) => setAgentFilter(event.target.value)}
-                        placeholder="Filter agents"
-                        className="h-8"
-                        disabled={grantMutation.isPending}
-                        autoFocus
-                      />
-                    </div>
-                    <div className="max-h-52 overflow-y-auto py-1" role="group" aria-label="Eligible agents">
-                      {filteredGrantableAgents.map((agent) => {
-                        const checked = selectedAgentIds.has(agent.id);
-                        return (
-                          <label
-                            key={agent.id}
-                            className="flex cursor-pointer items-start gap-2 px-2.5 py-2 hover:bg-accent/30"
-                          >
-                            <Checkbox
-                              checked={checked}
-                              disabled={grantMutation.isPending}
-                              aria-label={`Select ${agent.name}`}
-                              onCheckedChange={(nextChecked) =>
-                                toggleAgentSelection(agent.id, nextChecked === true)
-                              }
-                            />
-                            <AgentAvatar
-                              agent={agent}
-                              size={16}
-                              className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground"
-                            />
-                            <span className="flex min-w-0 flex-col">
-                              <span className="truncate text-sm font-medium text-foreground">{agent.name}</span>
-                              {agent.title ? (
-                                <span className="truncate text-xs text-muted-foreground">{agent.title}</span>
-                              ) : null}
-                            </span>
-                          </label>
-                        );
-                      })}
-                      {filteredGrantableAgents.length === 0 ? (
-                        <div className="px-3 py-3 text-sm text-muted-foreground">No matches.</div>
-                      ) : null}
-                    </div>
+                    <AgentChecklist
+                      agents={grantableAgents}
+                      selectedAgentIds={selectedAgentIds}
+                      onToggleAgent={toggleAgentSelection}
+                      filter={agentFilter}
+                      onFilterChange={setAgentFilter}
+                      filterInputId="agent-access-filter"
+                      filterContainerClassName="border-b border-border p-2"
+                      listClassName="max-h-52"
+                      listAriaLabel="Eligible agents"
+                      disabled={grantMutation.isPending}
+                      getCheckboxAriaLabel={selectAgentAriaLabel}
+                      pinSelectedToTop={false}
+                      emptyMessage="Every agent already has access."
+                    />
                   </div>
                 )}
               </div>

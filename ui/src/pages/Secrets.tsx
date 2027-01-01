@@ -152,6 +152,7 @@ import {
   buildSecretPathListing,
   getSecretPathRowName,
   normalizeSecretPath,
+  secretLeafName,
   splitSecretPath,
   validateSecretFolderSegment,
   type SecretPathFolder,
@@ -174,11 +175,6 @@ type ProvidedByFilter = "all" | SecretValueProvider;
 type SecretsTab = "secrets" | "my-secrets" | "vaults" | "proposals";
 /** "current" is everything still in play: active and disabled, not archived. */
 type SecretStatusFilter = "current" | "disabled" | "archived";
-
-/** The last segment of a slash-delimited secret name: what the secret is called inside its folder. */
-function secretLeafName(name: string): string {
-  return splitSecretPath(name).at(-1) ?? name;
-}
 
 /** "12 secrets · 3 folders" — folder part omitted when there are no subfolders. */
 function formatSecretPathCounts(secretCount: number, folderCount: number): string {
