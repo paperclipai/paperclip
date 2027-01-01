@@ -503,6 +503,28 @@ describe("IssueProperties lazy query gating", () => {
     await flush();
 
     expect(onUpdate).toHaveBeenCalledWith({ workMode: "standard" });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <IssueProperties issue={makeIssue({ workMode: "ask" })} onUpdate={onUpdate} />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+
+    const updatedTrigger = container.querySelector<HTMLButtonElement>('[data-testid="issue-properties-work-mode"]');
+    await act(async () => {
+      updatedTrigger!.click();
+    });
+    await flush();
+
+    const selectedAskOption = document.body.querySelector<HTMLButtonElement>('[data-testid="issue-properties-work-mode-option-ask"]');
+    expect(selectedAskOption?.className.split(" ")).toContain("bg-selected");
+    expect(selectedAskOption?.className.split(" ")).toContain("text-foreground");
+    expect(selectedAskOption?.className.split(" ")).not.toContain("bg-accent");
   });
 });
 

@@ -266,6 +266,7 @@
   --secondary-foreground: oklch(0.205 0 0);
   --muted: oklch(0.97 0 0);
   --muted-highlight: var(--muted);
+  --selected: var(--muted-highlight);
   --muted-foreground: oklch(0.556 0 0);
   --accent: oklch(0.97 0 0);
   --accent-foreground: oklch(0.205 0 0);
@@ -913,6 +914,7 @@
   --secondary-foreground: oklch(0.985 0 0);
   --muted: oklch(0.269 0 0);
   --muted-highlight: #333333; /* Paper: --dark-color-muted-highlight. */
+  --selected: var(--muted-highlight);
   --background-alt: oklch(0.145 0 0); /* Paper: --dark-color-background-alt. */
   --muted-foreground: oklch(0.708 0 0);
   --accent: oklch(0.269 0 0);

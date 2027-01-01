@@ -366,6 +366,11 @@ describe("IssueDetail workMode visibility and switching", () => {
     });
     await flush();
 
+    const askHeaderOption = document.querySelector<HTMLButtonElement>('[data-testid="issue-header-work-mode-option-ask"]');
+    expect(askHeaderOption?.className.split(" ")).toContain("bg-selected");
+    expect(askHeaderOption?.className.split(" ")).toContain("text-foreground");
+    expect(askHeaderOption?.className.split(" ")).not.toContain("bg-accent");
+
     const autoHeaderOption = document.querySelector<HTMLButtonElement>('[data-testid="issue-header-work-mode-option-standard"]');
     expect(autoHeaderOption).not.toBeNull();
     await act(async () => {
@@ -379,6 +384,11 @@ describe("IssueDetail workMode visibility and switching", () => {
       moreButton.click();
     });
     await flush();
+
+    const standardMenuOption = document.querySelector<HTMLButtonElement>('[data-testid="issue-more-work-mode-standard"]');
+    expect(standardMenuOption?.className.split(" ")).toContain("bg-selected");
+    expect(standardMenuOption?.className.split(" ")).toContain("text-foreground");
+    expect(standardMenuOption?.className.split(" ")).not.toContain("bg-accent");
 
     const planMenuOption = document.querySelector<HTMLButtonElement>('[data-testid="issue-more-work-mode-planning"]');
     expect(planMenuOption).not.toBeNull();

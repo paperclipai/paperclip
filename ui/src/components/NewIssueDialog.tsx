@@ -1990,8 +1990,8 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
                                   type="button"
                                   data-testid={`new-issue-work-mode-option-${option.value}`}
                                   className={cn(
-                                    "flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs hover:bg-accent/50",
-                                    selected && "bg-accent",
+                                    "flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs transition-colors",
+                                    selected ? "bg-selected text-foreground" : "text-foreground hover:bg-muted",
                                   )}
                                   onClick={() => {
                                     setWorkMode(option.value);

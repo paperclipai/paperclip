@@ -264,6 +264,11 @@ describe("NewIssueDialog", () => {
       modeTrigger!.click();
     });
 
+    const standardOption = document.body.querySelector<HTMLElement>('[data-testid="new-issue-work-mode-option-standard"]');
+    expect(standardOption?.className.split(" ")).toContain("bg-selected");
+    expect(standardOption?.className.split(" ")).toContain("text-foreground");
+    expect(standardOption?.className.split(" ")).not.toContain("bg-accent");
+
     const askOption = document.body.querySelector<HTMLElement>('[data-testid="new-issue-work-mode-option-ask"]');
     expect(askOption).not.toBeNull();
     await act(async () => {

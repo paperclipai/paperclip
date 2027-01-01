@@ -8409,8 +8409,8 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
                           type="button"
                           data-testid={`issue-header-work-mode-option-${option.value}`}
                           className={cn(
-                            "flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs hover:bg-accent/50",
-                            selected && "bg-accent",
+                            "flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs transition-colors",
+                            selected ? "bg-selected text-foreground" : "text-foreground hover:bg-muted",
                           )}
                           onClick={() => {
                             if (option.value !== currentWorkMode) {
@@ -8711,7 +8711,10 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
                         key={option.value}
                         type="button"
                         data-testid={`issue-more-work-mode-${option.value}`}
-                        className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-xs hover:bg-accent/50"
+                        className={cn(
+                          "flex w-full items-center gap-2 rounded px-2 py-1.5 text-xs transition-colors",
+                          selected ? "bg-selected text-foreground" : "text-foreground hover:bg-muted",
+                        )}
                         onClick={() => {
                           if (option.value !== currentWorkMode) {
                             if (conversation && (!conversation.issue || pendingDraftWorkMode.current !== null)) {

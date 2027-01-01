@@ -38,11 +38,12 @@ describe("work mode metadata", () => {
     expect(meta.classes.badge).not.toBe("");
   });
 
-  it("defines semantic review tokens in both base light and dark themes", () => {
+  it("defines semantic review and selected tokens in both base light and dark themes", () => {
     for (const selector of [":root", ".dark"] as const) {
       const block = cssBlock(selector);
       expect(block).toMatch(/^\s*--review:\s*[^;]+;/m);
       expect(block).toMatch(/^\s*--review-surface:\s*[^;]+;/m);
+      expect(block).toMatch(/^\s*--selected:\s*[^;]+;/m);
     }
   });
 });
