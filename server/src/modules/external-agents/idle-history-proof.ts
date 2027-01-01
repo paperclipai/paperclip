@@ -1,12 +1,25 @@
 import { finishedIdleRun } from "../../services/idle-work-proof.js";
 
+function grokCompletionReceipts(alias: string) {
+  return `AND (${alias}.id, ${alias}.company_id) IN (
+      SELECT op.assignment_id, op.company_id FROM dot_runner_operations op
+      WHERE op.source_event_id IS NOT NULL AND op.status = 'completed'
+      GROUP BY op.assignment_id, op.company_id
+      HAVING bool_or(op.command->>'action' = 'accept' AND op.outcome->>'status' = 'accepted')
+        AND bool_or(op.command->>'action' = 'finish' AND op.outcome->>'status' = 'completed'))`;
+}
+
 function completedAssignment(alias: string, provider: "dot" | "muse"): string {
   const muse = provider === "muse";
   const identity = muse ? 'muse' : 'openai_dot';
   return `EXISTS (SELECT 1 FROM ${provider}_agent_bindings binding JOIN heartbeat_runs run
       ON run.id = ${alias}.run_id AND run.company_id = binding.company_id AND run.agent_id = binding.agent_id
       WHERE binding.id = ${alias}.binding_id AND binding.company_id = ${alias}.company_id
-        ${muse ? '' : "AND binding.provider_kind = 'openai_dot'"}
+        ${muse ? '' : `AND (binding.provider_kind = 'openai_dot' OR (
+          binding.provider_kind = 'grok_bot' AND ${alias}.binding_generation = binding.generation
+          AND ${alias}.status = 'settled' AND ${alias}.accepted_at IS NOT NULL
+          AND run.status = 'succeeded' AND run.driver_kind = 'grok_bot_mcp'
+          ${grokCompletionReceipts(alias)}))`}
         AND binding.agent_id = ${alias}.agent_id AND ${alias}.binding_generation > 0
         AND ${alias}.binding_generation <= binding.generation AND ${finishedIdleRun('run')}
         AND ((${alias}.status = 'settled' AND ${muse
@@ -26,9 +39,13 @@ function completedAssignment(alias: string, provider: "dot" | "muse"): string {
             OR h.released_at IS NULL OR h.worker_unknown OR h.native_effects_unknown)))`;
 }
 
-function completedOperation(alias: string, provider: "dot" | "muse"): string {
+function terminalOperation(alias: string, provider: "dot" | "muse"): string {
   return `${alias}.status IN (${provider === 'dot' ? "'completed', 'rejected'" : "'settled', 'rejected'"})
-    AND jsonb_typeof(${alias}.outcome) = 'object'
+    AND jsonb_typeof(${alias}.outcome) = 'object'`;
+}
+
+function completedOperation(alias: string, provider: "dot" | "muse"): string {
+  return `${terminalOperation(alias, provider)}
     AND EXISTS (SELECT 1 FROM ${provider}_runner_assignments a WHERE a.id = ${alias}.assignment_id
       AND a.company_id = ${alias}.company_id AND (${completedAssignment('a', provider)}))`;
 }
@@ -36,7 +53,7 @@ function completedOperation(alias: string, provider: "dot" | "muse"): string {
 function assignmentCheck(provider: "dot" | "muse") {
   return { reason: `${provider}_runner_assignments`, query: `SELECT 1 FROM ${provider}_runner_assignments a WHERE (
     (${completedAssignment('a', provider)}) AND NOT EXISTS (SELECT 1 FROM ${provider}_runner_operations o
-      WHERE o.assignment_id = a.id AND (o.company_id <> a.company_id OR (${completedOperation('o', provider)}) IS NOT TRUE))) IS NOT TRUE` };
+      WHERE o.assignment_id = a.id AND (o.company_id <> a.company_id OR (${terminalOperation('o', provider)}) IS NOT TRUE))) IS NOT TRUE` };
 }
 
 function mailboxCheck(provider: "dot" | "muse") {
@@ -59,6 +76,18 @@ export const idleExternalAgentHistoryChecks = [
     AND (b.grant_id IS NULL OR EXISTS (SELECT 1 FROM mcp_oauth_grants g
       WHERE g.id = b.grant_id AND g.company_id = b.company_id AND g.user_id = b.operator_id
         AND g.agent_id = b.agent_id AND g.purpose = 'agent' AND g.revoked_at IS NOT NULL))) IS NOT TRUE` },
+  { reason: "grok_bot_routines", query: "SELECT 1 FROM grok_bot_routines r" },
+  { reason: "grok_bot_dispatches", query: `SELECT 1 FROM grok_bot_dispatches d WHERE (
+    EXISTS (SELECT 1 FROM grok_bot_routines r
+      WHERE r.id = d.routine_id AND r.binding_id = d.binding_id AND r.binding_generation = d.binding_generation
+        AND r.company_id = d.company_id AND r.verified_grant_id = d.grant_id
+        AND d.routine_revision > 0 AND d.routine_revision <= r.revision)
+    AND ((d.status = 'acknowledged' AND d.sent_at IS NOT NULL AND d.acknowledged_at IS NOT NULL)
+      OR (d.status IN ('rejected', 'cancelled') AND d.acknowledged_at IS NULL))
+    AND ((d.kind = 'verify' AND d.assignment_id IS NULL) OR (d.kind = 'mailbox_updated' AND EXISTS (
+      SELECT 1 FROM dot_runner_assignments a WHERE a.id = d.assignment_id AND a.company_id = d.company_id
+        AND a.binding_id = d.binding_id AND a.binding_generation = d.binding_generation
+        AND a.status = 'settled' AND a.settled_at IS NOT NULL)))) IS NOT TRUE` },
   { reason: "muse_agent_bindings", query: `SELECT 1 FROM muse_agent_bindings b WHERE (
     b.status = 'revoked' AND b.revoked_at IS NOT NULL AND b.ticket_hash IS NULL AND b.challenge_hash IS NULL
     AND ((b.qualification_id IS NULL AND b.detector_removal_requested_at IS NULL)

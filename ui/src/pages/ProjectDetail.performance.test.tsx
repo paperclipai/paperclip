@@ -1024,6 +1024,32 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     });
   });
 
+  it.each([PROJECT_ID, "platform-core"])("uses an invalidated project list only as a placeholder for %s", async (ref) => {
+    route.params.projectId = ref;
+    route.pathname = `/ACME/projects/${ref}/issues/all`;
+    const listKey = queryKeys.projects.list(COMPANY_ID, { includeArchived: true });
+    client.setQueryData(listKey, [makeProject({ workspaces: [] })]);
+    await client.invalidateQueries({ queryKey: listKey });
+    let resolveProject!: (project: Project) => void;
+    api.getProject.mockReturnValue(new Promise<Project>((resolve) => { resolveProject = resolve; }));
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ProjectDetail />
+        </QueryClientProvider>,
+      );
+    });
+
+    expect(breadcrumbState.breadcrumbs[0]?.label).toBe("Platform Core");
+    expect(api.getProject).toHaveBeenCalledWith(ref, COMPANY_ID);
+    const detailKey = [...queryKeys.projects.detail(ref), COMPANY_ID];
+    expect(client.getQueryData(detailKey)).toBeUndefined();
+    const current = makeProject();
+    await act(async () => resolveProject(current));
+    expect(client.getQueryData<Project>(detailKey)?.workspaces).toEqual(current.workspaces);
+  });
+
   it("revalidates projectsApi.get in the background when cached projects.list data is stale", async () => {
     const project = makeProject();
     client.setQueryData(

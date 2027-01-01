@@ -25,12 +25,13 @@ import {
 } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import { MoreVertical, Pin, PinOff, Plus, Search, Settings, User } from "lucide-react";
-import type { Agent, Issue } from "@paperclipai/shared";
+import { SIDEBAR_PINNED_AGENTS_MAX, type Agent, type Issue } from "@paperclipai/shared";
 import type { Sample } from "@paperclipai/shared/cliplab/model";
 import { Link, NavLink } from "@/lib/router";
 import { useSidebar } from "@/context/SidebarContext";
 import { useCoarsePointer } from "@/hooks/useCoarsePointer";
 import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
+import { useScrollbarWhileScrolling } from "./side-panel/use-scrollbar-while-scrolling";
 import { useTouchLongPress } from "@/hooks/useTouchLongPress";
 import { motionCssValue, motionEase, motionMilliseconds, motionNumber } from "@/lib/onboarding-motion-tokens";
 import {
@@ -55,10 +56,9 @@ import {
   DropdownMenuTrigger,
 } from "./ui/dropdown-menu";
 import { Flyout, FlyoutContent, FlyoutTrigger } from "./ui/flyout";
-import { useScrollbarWhileScrolling } from "./side-panel/use-scrollbar-while-scrolling";
 
 export const PIN_PICKER_PAGE_SIZE = 24;
-export const PINNED_AGENT_GRID_PAGE_SIZE = 24;
+export const PINNED_AGENT_GRID_PAGE_SIZE = SIDEBAR_PINNED_AGENTS_MAX;
 export const PINNED_AGENT_GRID_COLUMNS = 3;
 
 const POST_DRAG_CLICK_GUARD_MS = 100;
@@ -189,10 +189,13 @@ export function buildPinnedAgentGridItems(
 
   const items: SidebarPinnedAgentItem[] = [];
   const includedAgentIds = new Set<string>();
+  let pinnedCount = 0;
   for (const key of pins) {
+    if (pinnedCount >= SIDEBAR_PINNED_AGENTS_MAX) break;
     const agent = agentByPinKey.get(key);
     if (!agent || includedAgentIds.has(agent.id)) continue;
     includedAgentIds.add(agent.id);
+    pinnedCount += 1;
     items.push(
       makeGridItem(key, agent, chatByAgentId.get(agent.id), {
         isPinned: true,
@@ -364,6 +367,7 @@ function SortableAgentGridTile({
   ref,
   item,
   canPin,
+  canPinMore,
   touchMode,
   editMode,
   isAnyDragging,
@@ -383,6 +387,7 @@ function SortableAgentGridTile({
   ref?: Ref<HTMLDivElement>;
   item: SidebarPinnedAgentItem;
   canPin: boolean;
+  canPinMore: boolean;
   touchMode: boolean;
   editMode: boolean;
   isAnyDragging: boolean;
@@ -631,12 +636,13 @@ function SortableAgentGridTile({
                   </DropdownMenuItem>
                 ) : (
                   <DropdownMenuItem
+                    disabled={!canPinMore}
                     onSelect={() => {
-                      onPin(item.key);
+                      if (canPinMore) onPin(item.key);
                     }}
                   >
                     <Pin className="size-4" />
-                    <span>Pin</span>
+                    <span>{canPinMore ? "Pin" : `Pin (max ${SIDEBAR_PINNED_AGENTS_MAX})`}</span>
                   </DropdownMenuItem>
                 )}
               </>
@@ -645,7 +651,7 @@ function SortableAgentGridTile({
         </DropdownMenu>
       )}
 
-      {canPin && !item.isPinned && !isAnyDragging && isPresent && (!touchMode || editMode) && (
+      {canPinMore && !item.isPinned && !isAnyDragging && isPresent && (!touchMode || editMode) && (
         <button
           type="button"
           aria-label={`Pin ${item.agent.name}`}
@@ -883,6 +889,7 @@ export function SidebarPinnedAgentGrid({
   items,
   availableAgents,
   canPin,
+  canPinMore,
   touchMode,
   editMode = false,
   onPin,
@@ -892,6 +899,7 @@ export function SidebarPinnedAgentGrid({
   items: readonly SidebarPinnedAgentItem[];
   availableAgents: readonly Agent[];
   canPin: boolean;
+  canPinMore?: boolean;
   touchMode?: boolean;
   editMode?: boolean;
   onPin: (pinKey: string) => void;
@@ -953,7 +961,6 @@ export function SidebarPinnedAgentGrid({
       setWasNonEmpty(false);
     }
   }, [items.length]);
-  const handleScroll = useScrollbarWhileScrolling();
   const sensors = useSensors(
     useSensor(MouseSensor, { activationConstraint: { distance: 6 } }),
     useSensor(TouchSensor, { activationConstraint: { delay: 250, tolerance: 5 } }),
@@ -976,11 +983,20 @@ export function SidebarPinnedAgentGrid({
   const inertiaSnapshotRef = useRef<DragInertiaSnapshot>(createNeutralDragInertiaSnapshot());
   const overlayMotionRef = useRef<HTMLDivElement | null>(null);
 
+  const handleScroll = useScrollbarWhileScrolling();
   const visibleItems = useMemo(() => items.slice(0, visibleCount), [items, visibleCount]);
   const remainingItemCount = Math.max(0, items.length - visibleItems.length);
   const pinnedKeys = useMemo(
     () => items.filter((item) => item.isPinned).map((item) => item.key),
     [items],
+  );
+  const canPinAgent = canPin && (canPinMore ?? pinnedKeys.length < SIDEBAR_PINNED_AGENTS_MAX);
+  const handlePin = useCallback(
+    (pinKey: string) => {
+      if (!canPinAgent) return;
+      onPin(pinKey);
+    },
+    [canPinAgent, onPin],
   );
   const visiblePinnedKeys = useMemo(
     () => visibleItems.filter((item) => item.isPinned).map((item) => item.key),
@@ -1062,10 +1078,10 @@ export function SidebarPinnedAgentGrid({
   }, [clearPostDragClickGuard]);
 
   useEffect(() => {
-    if (pickerOpen && (!canPin || availableAgents.length === 0 || items.length === 0)) {
+    if (pickerOpen && (!canPinAgent || availableAgents.length === 0 || items.length === 0)) {
       setPickerOpen(false);
     }
-  }, [pickerOpen, canPin, availableAgents.length, items.length]);
+  }, [pickerOpen, canPinAgent, availableAgents.length, items.length]);
 
   useEffect(() => {
     return () => {
@@ -1122,12 +1138,12 @@ export function SidebarPinnedAgentGrid({
   }
 
   if (items.length === 0 && !wasNonEmpty) {
-    if (!canPin || availableAgents.length === 0) return null;
+    if (!canPinAgent || availableAgents.length === 0) return null;
     return (
       <div className="mx-2 mb-1.5" data-slot="pinned-agent-grid-empty">
         <PinAgentFlyout
           availableAgents={availableAgents}
-          onPin={onPin}
+          onPin={handlePin}
           isMobile={isMobile}
           trigger={
             <button
@@ -1145,13 +1161,14 @@ export function SidebarPinnedAgentGrid({
 
   const isAnyDragging = activeDragKey !== null;
   const disableLayoutAnimation = prefersReducedMotion || isAnyDragging || justDroppedKey !== null;
-  const isPickerOpen = pickerOpen && canPin && availableAgents.length > 0;
+  const isPickerOpen = pickerOpen && canPinAgent && availableAgents.length > 0;
   const showAddTile = shouldShowPinnedAgentGridAddTile(
     visibleItems.length,
-    canPin,
+    canPinAgent,
     availableAgents.length,
   );
   const mountAddFlyout = showAddTile || isPickerOpen;
+  const isExpandedOverflow = visibleItems.length > SIDEBAR_PINNED_AGENTS_MAX;
 
   return (
     <section
@@ -1161,8 +1178,8 @@ export function SidebarPinnedAgentGrid({
       className="group/agent-grid mx-2 mb-2 flex flex-col"
     >
       <div
-        onScroll={handleScroll}
-        className="max-h-60 overflow-y-auto scrollbar-while-scrolling"
+        className={isExpandedOverflow ? "max-h-(--sidebar-pinned-agent-grid-overflow-max-height) overflow-y-auto scrollbar-while-scrolling" : undefined}
+        onScroll={isExpandedOverflow ? handleScroll : undefined}
       >
         <DndContext
           sensors={sensors}
@@ -1181,6 +1198,7 @@ export function SidebarPinnedAgentGrid({
                       key={item.key}
                       item={item}
                       canPin={canPin}
+                      canPinMore={canPinAgent}
                       touchMode={resolvedTouchMode}
                       editMode={editMode}
                       isAnyDragging={isAnyDragging}
@@ -1193,7 +1211,7 @@ export function SidebarPinnedAgentGrid({
                       tileTransition={tileTransition}
                       exitTransition={exitTransition}
                       shouldSuppressClick={shouldSuppressClick}
-                      onPin={onPin}
+                      onPin={handlePin}
                       onUnpin={onUnpin}
                       onNavigate={handleNavigate}
                     />
@@ -1202,7 +1220,7 @@ export function SidebarPinnedAgentGrid({
                     <PinAgentGridAddTile
                       key="pin-agent-tile"
                       availableAgents={availableAgents}
-                      onPin={onPin}
+                      onPin={handlePin}
                       isMobile={isMobile}
                       open={isPickerOpen}
                       onOpenChange={setPickerOpen}

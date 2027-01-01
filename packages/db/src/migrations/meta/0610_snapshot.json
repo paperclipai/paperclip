@@ -1,6 +1,6 @@
 {
-  "id": "406b4d6a-1800-4315-bbfa-1b3066efb478",
-  "prevId": "c894e1a9-3854-43bb-a0f5-ee72d8a504d9",
+  "id": "ea0f446c-36fc-44f9-8180-df3eeec14aa7",
+  "prevId": "d2071e40-5158-40cb-9f71-30e13a0d3d60",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -17134,12 +17134,6 @@
           "primaryKey": false,
           "notNull": true
         },
-        "client_request_id": {
-          "name": "client_request_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -17149,34 +17143,6 @@
         }
       },
       "indexes": {
-        "chat_shares_creator_request_uq": {
-          "name": "chat_shares_creator_request_uq",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "created_by_user_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "client_request_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "where": "\"chat_shares\".\"client_request_id\" is not null",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
         "chat_shares_company_issue_idx": {
           "name": "chat_shares_company_issue_idx",
           "columns": [
@@ -83058,6 +83024,28 @@
           ],
           "isUnique": false,
           "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "muse_mailbox_offer_idx": {
+          "name": "muse_mailbox_offer_idx",
+          "columns": [
+            {
+              "expression": "assignment_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"muse_mailbox_items\".\"kind\" = 'assignment'",
+          "concurrently": true,
           "method": "btree",
           "with": {}
         }

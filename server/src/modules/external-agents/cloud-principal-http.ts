@@ -112,12 +112,25 @@ export function dotPrincipalControlRoutes(
           before.canonicalOrigin + "/mcp/runner"
       )
         throw new Error();
-      const principal = await readDotOriginalTokenPrincipal(owner, body);
+      const principal = await readDotOriginalTokenPrincipal(owner, body).catch((error: unknown) => {
+        if (error instanceof McpOAuthError) return error;
+        throw error;
+      });
       if (
         !sameDotPrincipalControlAuthority(before, await readAuthority()) ||
         claims.exp * 1000 <= now().getTime()
       )
         throw new Error();
+      if (principal instanceof McpOAuthError) {
+        if (
+          (principal.status === 401 && principal.code === "invalid_token") ||
+          (principal.status === 400 && principal.code === "invalid_grant")
+        ) {
+          res.set("X-Paperclip-Principal-Decision", "denied-v1");
+        }
+        res.status(principal.status).json({ error: principal.code });
+        return;
+      }
       res.json({
         version: 1,
         requestId: claims.requestId,
@@ -126,11 +139,7 @@ export function dotPrincipalControlRoutes(
         canonicalOrigin: before.canonicalOrigin,
         principal,
       });
-    } catch (error) {
-      if (error instanceof McpOAuthError) {
-        res.status(error.status).json({ error: error.code });
-        return;
-      }
+    } catch {
       res.status(503).json({ error: "temporarily_unavailable" });
     }
   });

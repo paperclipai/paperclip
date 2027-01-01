@@ -129,6 +129,13 @@ export async function localProcessFamily(pid: number): Promise<LocalProcess[]> {
   return root ? runningLocalProcessFamily([root]) : [];
 }
 
+export async function runningLocalProcessGroup(pgid: number, known: readonly LocalProcess[]): Promise<LocalProcess[]> {
+  const running = await runningLocalProcessFamily(known);
+  const groupReused = running.some(({ pid, startedAt }) => pid === pgid
+    && !known.some(member => member.pid === pid && member.startedAt === startedAt));
+  return groupReused ? [] : running.filter(member => member.pgid === pgid);
+}
+
 function groupAbsent(pgid: number): boolean {
   try { process.kill(-pgid, 0); return false; }
   catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }

@@ -4,6 +4,10 @@ import { agentWakeupRequests, issues, type Db } from "@paperclipai/db";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { persistActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 
+export function executionRecoveryWait() {
+  return { reason: "execution_recovery", message: "Waiting for execution recovery. Your message is saved." };
+}
+
 /** Admission has saved this refusal on the caller's durable deferred receipt.
  * HTTP callers still receive the existing 409; receipt recovery waits for its
  * owning gate producer instead of treating the refusal as infrastructure debt. */

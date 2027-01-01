@@ -5,6 +5,7 @@ import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { executionProjectionsForRuns } from "../services/execution-projection.js";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
+import type { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { createGrokRoutineDispatcher } from "../services/grok-bot/dispatcher.js";
 import { grokRoutineService } from "../services/grok-bot/routine.js";
 import { readGrokOutboxCarryover } from "../services/grok-bot/outbox.js";
@@ -32,6 +33,8 @@ import { assets, authUsers, budgetPolicies, costEvents, grokBotRoutines, grokBot
 import { ISSUE_REFERENCE_IDENTIFIER_RE } from "@paperclipai/shared";
 import { createPublicMcpOAuth, DEVICE_GRANT } from "../services/public-mcp/oauth.js";
 import { createPublicMcpEvents } from "../services/public-mcp/events.js";
+import { idleMcpHistoryChecks } from "../services/public-mcp/idle-history-proof.js";
+import { readIdleMcpEventSchedule } from "../services/public-mcp/idle-event-schedule.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { createDotRunnerMcpTools, dotRunnerBroker } from "../services/dot-runner-broker.js";
 import { grokIntakeOfferSignals } from "../modules/external-agents/grok-intake-offer-wait.js";
@@ -40,6 +43,7 @@ import { pickUpDuetRun } from "../modules/external-agents/duet-pickup.js";
 import { resolveLocalRuntimeApiUrl } from "../runtime-api.js";
 import { explicitlyRequestsFileOutput } from "../services/native-runtime/native-deliverable-feedback.js";
 import { deliverConversationComments } from "../services/agent-conversations.js";
+import { executionRecoveryWait } from "../services/deferred-execution-wait.js";
 import { resolveHeartbeatNativeRuntimeMode, resolveNativeRuntimeMode } from "../services/native-runtime/runtime-mode.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { requestedRunCancellation } from "../services/run-cancellation.js";
@@ -320,6 +324,190 @@ describe("durable Dot Runner integration", () => {
     expect(target.received).toHaveLength(1);
     expect(target.received[0]?.data).toMatchObject({ kind: "readiness_challenge", bindingId: target.snapshot.bindingId });
   }, 30_000);
+
+  it("retires only the disconnected Dot subscription and its deliveries from idle history", async () => {
+    const f = await fixture();
+    const other = await fixture({ company: f.company });
+    const subscriptions = () => db.select({ id: mcpEventSubscriptions.id, bindingId: mcpEventSubscriptions.bindingId })
+      .from(mcpEventSubscriptions).where(eq(mcpEventSubscriptions.companyId, f.company.id));
+    const before = await subscriptions();
+    const id = before.find(row => row.bindingId === f.snapshot.bindingId)!.id;
+    const sibling = before.find(row => row.bindingId === other.snapshot.bindingId)!;
+    const deliveries = () => db.select().from(mcpEventDeliveries).where(eq(mcpEventDeliveries.subscriptionId, id));
+    const [delivery] = await deliveries();
+    await db.update(mcpEventDeliveries).set({ finishedAt: null }).where(eq(mcpEventDeliveries.id, delivery!.id));
+    const subscriptionCheck = idleMcpHistoryChecks.find(row => row.reason === "mcp_event_subscriptions")!;
+    const deliveryCheck = idleMcpHistoryChecks.find(row => row.reason === "mcp_event_deliveries")!;
+    const subscriptionBlockers = () => db.execute(sql`${sql.raw(subscriptionCheck.query)} AND s.id = ${id}`);
+    const deliveryBlockers = () => db.execute(sql`${sql.raw(deliveryCheck.query)} AND d.id = ${delivery!.id}`);
+    const schedule = () => readIdleMcpEventSchedule(db, {
+      now: Date.now(), coveredGrantIds: [other.principal.grant.id],
+      personal: { reconciled: true, revision: "personal" }, dot: { reconciled: true, revision: "dot" },
+    });
+    expect(await subscriptionBlockers()).toHaveLength(1);
+    expect(await deliveryBlockers()).toHaveLength(1);
+    expect(await schedule()).toMatchObject({ blocked: true });
+
+    await f.broker.revoke(f.company.id, f.agent.id, f.userId);
+    expect(await subscriptions()).toEqual([sibling]);
+    expect(await deliveries()).toEqual([]);
+    expect(await subscriptionBlockers()).toHaveLength(0);
+    expect(await deliveryBlockers()).toHaveLength(0);
+    expect(await schedule()).toMatchObject({ blocked: false, deadlines: [] });
+    await expect(f.oauth.authenticate(f.tokens.access_token)).rejects.toThrow();
+    await expect(f.events.subscribe(f.principal, f.subscription)).rejects.toThrow();
+    await expect(other.events.subscribe(other.principal, other.subscription)).resolves.toMatchObject({ id: sibling.id });
+    expect(await subscriptions()).toEqual([sibling]);
+  });
+
+  it("delivers a sibling Dot event when a scanned subscription is removed before insertion", async () => {
+    const first = await fixture();
+    const second = await fixture({ company: first.company });
+    const byBinding = await db.select({ id: mcpEventSubscriptions.id, bindingId: mcpEventSubscriptions.bindingId })
+      .from(mcpEventSubscriptions).where(eq(mcpEventSubscriptions.companyId, first.company.id)).orderBy(mcpEventSubscriptions.id);
+    const [removed, sibling] = byBinding;
+    await first.broker.challenge(first.company.id, first.agent.id);
+    await second.broker.challenge(second.company.id, second.agent.id);
+    const called: string[] = [];
+    const worker = createPublicMcpEvents(db, first.oauth, async () => { throw new Error("Unexpected personal dispatch"); }, {
+      enableDotRunner: true,
+      fetch: async (_url, init) => {
+        called.push(JSON.parse(String(init.body)).data.bindingId);
+        return new Response(null, { status: 204 });
+      },
+    });
+    try {
+      const { scan } = await db.transaction(async tx => {
+        await tx.select({ id: mcpEventSubscriptions.id }).from(mcpEventSubscriptions)
+          .where(eq(mcpEventSubscriptions.id, removed!.id)).for("update");
+        const [holder] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+        const scan = worker.tick({ after: null, ids: [removed!.id, sibling!.id] })
+          .then(() => ({ done: true }), error => ({ error }));
+        await vi.waitFor(async () => {
+          const [state] = await db.execute<{ waiting: boolean }>(sql`select exists (
+            select 1 from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'
+              and query ilike '%mcp_event_%' and ${holder!.pid}=any(pg_blocking_pids(pid))
+          ) as waiting`);
+          expect(state?.waiting).toBe(true);
+        }, { timeout: 5000, interval: 20 });
+        await tx.delete(mcpEventSubscriptions).where(eq(mcpEventSubscriptions.id, removed!.id));
+        return { scan };
+      });
+      expect(await scan).toEqual({ done: true });
+      expect(called).toEqual([sibling!.bindingId]);
+    } finally {
+      await worker.stop();
+    }
+  });
+
+  it("sweeps historical revoked Dot subscriptions in bounded reconciliation batches", async () => {
+    const first = await fixture();
+    const second = await fixture({ company: first.company });
+    const live = await fixture({ company: first.company });
+    const subscription = async (bindingId: string) => (await db.select().from(mcpEventSubscriptions)
+      .where(eq(mcpEventSubscriptions.bindingId, bindingId)))[0]!;
+    const firstSubscription = await subscription(first.snapshot.bindingId);
+    const secondSubscription = await subscription(second.snapshot.bindingId);
+    const liveSubscription = await subscription(live.snapshot.bindingId);
+    const [delivery] = await db.select().from(mcpEventDeliveries).where(eq(mcpEventDeliveries.subscriptionId, firstSubscription.id));
+    await first.broker.revoke(first.company.id, first.agent.id, first.userId);
+    await second.broker.revoke(second.company.id, second.agent.id, second.userId);
+
+    const ids = Array.from({ length: 21 }, () => randomUUID());
+    const inconsistent = { ...firstSubscription, id: randomUUID(), grantId: live.principal.grant.id };
+    onTestFinished(async () => {
+      await db.delete(mcpEventSubscriptions).where(eq(mcpEventSubscriptions.id, inconsistent.id));
+    });
+    await db.insert(mcpEventSubscriptions).values([
+      ...ids.map((id, index) => ({ ...(index < 11 ? firstSubscription : secondSubscription), id })),
+      inconsistent,
+    ]);
+    await db.insert(mcpEventDeliveries).values({ ...delivery!, id: randomUUID(), subscriptionId: ids[0]!, finishedAt: null });
+    const historical = () => db.select({ id: mcpEventSubscriptions.id }).from(mcpEventSubscriptions).where(inArray(mcpEventSubscriptions.id, ids));
+    await live.tickDotEvents();
+    expect(await historical()).toHaveLength(21);
+    const register = vi.fn<ReturnType<typeof createDeliveryWorkCoordinator>["register"]>();
+    live.events.start({ register });
+    const task = register.mock.calls[0]![1];
+    const disabled = vi.spyOn(live.oauth, "isEnabled").mockResolvedValue(false);
+    const signal = new AbortController().signal;
+    try {
+      await task.run(signal);
+      expect(await historical()).toHaveLength(1);
+      expect(task.nextRunAt?.()).toEqual(expect.any(Number));
+      await task.run(signal);
+      expect(await historical()).toEqual([]);
+      expect(task.nextRunAt?.()).toBeNull();
+    } finally {
+      disabled.mockRestore();
+    }
+    expect(await db.select().from(mcpEventDeliveries).where(inArray(mcpEventDeliveries.subscriptionId, ids))).toEqual([]);
+    expect(await db.select({ id: mcpEventSubscriptions.id }).from(mcpEventSubscriptions)
+      .where(eq(mcpEventSubscriptions.companyId, first.company.id)).orderBy(mcpEventSubscriptions.id))
+      .toEqual([liveSubscription.id, inconsistent.id].toSorted().map(id => ({ id })));
+  });
+
+  it("cannot restore a disconnected Dot subscription after an in-flight callback verification", async () => {
+    const f = await fixture();
+    const verifying = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const worker = createPublicMcpEvents(db, f.oauth, async () => { throw new Error("Unexpected personal dispatch"); }, {
+      enableDotRunner: true,
+      fetch: async (_url, init) => {
+        verifying.resolve();
+        await release.promise;
+        return Response.json({ challenge: JSON.parse(String(init.body)).challenge });
+      },
+    });
+    const renewed = worker.subscribe(f.principal, f.subscription).then(result => ({ result }), error => ({ error }));
+    try {
+      await verifying.promise;
+      await f.broker.revoke(f.company.id, f.agent.id, f.userId);
+      release.resolve();
+      expect(await renewed).toHaveProperty("error");
+      expect(await db.select().from(mcpEventSubscriptions).where(eq(mcpEventSubscriptions.bindingId, f.snapshot.bindingId))).toEqual([]);
+    } finally {
+      release.resolve();
+      await renewed;
+      await worker.stop();
+    }
+  });
+
+  it("locks the Dot binding before updating the event subscription during a concurrent disconnect", async () => {
+    const f = await fixture();
+    const bindingId = f.snapshot.bindingId;
+    const { renewed, disconnected } = await db.transaction(async tx => {
+      await tx.select({ id: dotAgentBindings.id }).from(dotAgentBindings).where(eq(dotAgentBindings.id, bindingId)).for("update");
+      const [holder] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+      const waitForBindingWaiters = (count: number) => vi.waitFor(async () => {
+        const [state] = await db.execute<{ waiting: number }>(sql`with recursive blocked(pid) as (
+          select ${holder!.pid}::integer
+          union
+          select a.pid from pg_stat_activity a join blocked b on b.pid = any(pg_blocking_pids(a.pid))
+          where a.datname = current_database() and a.wait_event_type = 'Lock'
+            and a.query ilike '%dot_agent_bindings%'
+        ) select count(*)::integer - 1 as waiting from blocked`);
+        expect(state?.waiting).toBe(count);
+      }, { timeout: 5000, interval: 20 });
+      const renewed = f.events.subscribe(f.principal, f.subscription).then(result => ({ result }), error => ({ error }));
+      await waitForBindingWaiters(1);
+      await db.transaction(async probe => {
+        expect(await probe.select({ id: mcpEventSubscriptions.id }).from(mcpEventSubscriptions)
+          .where(eq(mcpEventSubscriptions.bindingId, bindingId)).for("update", { noWait: true })).toHaveLength(1);
+      });
+      const disconnected = f.broker.revoke(f.company.id, f.agent.id, f.userId).then(() => ({ done: true }), error => ({ error }));
+      await waitForBindingWaiters(2);
+      return { renewed, disconnected };
+    });
+    const renewal = await renewed;
+    if ("error" in renewal) {
+      expect(renewal.error).toMatchObject({ message: "The Dot binding was revoked. Reconnect the agent." });
+    } else {
+      expect(renewal.result).toMatchObject({ id: expect.any(String) });
+    }
+    expect(await disconnected).toEqual({ done: true });
+    expect(await db.select().from(mcpEventSubscriptions).where(eq(mcpEventSubscriptions.bindingId, bindingId))).toEqual([]);
+  });
 
   it("anchors Grok assignment inbox checks at the first correction without advancing the binding-wide cursor", async () => {
     const f = await fixture({ provider: "grok_bot" });
@@ -3097,7 +3285,10 @@ describe("durable Dot Runner integration", () => {
     }, 30_000,
   );
 
+  const rejectedWaits = ["an unpromoted wait", "a promoted recovery action", "a different wait", "a wait for another chat"] as const;
+  const promotedWaits = ["a promoted recovery wait", "a promoted recovery wait with saved fields"] as const;
   it.each(["edit", "Stop", "inherited pause", "wrong owner", "old binding", "old boundary", "unstamped", "prior turn stopped",
+    ...rejectedWaits, ...promotedWaits,
     "an earlier user Stop settles", "an earlier user Stop fails", "a later user Stop fails", "an unrelated failure"] as const)(
     "rechecks a waiting Duet board reset before claim after %s", async change => {
       const f = await fixture({ provider: "claude_duet" });
@@ -3110,7 +3301,9 @@ describe("durable Dot Runner integration", () => {
       }).returning();
       const earlierStop = change === "an earlier user Stop settles" || change === "an earlier user Stop fails";
       const failed = change === "an earlier user Stop fails" || change === "a later user Stop fails" || change === "an unrelated failure";
-      const shouldApply = earlierStop || change === "an unrelated failure";
+      const promotedWait = promotedWaits.some(value => value === change);
+      const rejectWait = rejectedWaits.some(value => value === change);
+      const shouldApply = earlierStop || change === "an unrelated failure" || promotedWait;
       try {
         const parent = await service.create(companyId, { title: "Parent", createdByUserId: f.userId });
         const chat = await service.create(companyId, {
@@ -3131,6 +3324,18 @@ describe("durable Dot Runner integration", () => {
           await heartbeat.cancelRun(run!.id, "Stop", { suppressImmediateRecovery: true });
         } else if (change === "inherited pause") {
           await db.insert(issueTreeHolds).values({ companyId, rootIssueId: parent.id, mode: "pause" });
+        } else if (promotedWait || rejectWait) {
+          const wait = {
+            ...executionRecoveryWait(),
+            ...(change === "a different wait" ? { reason: "agent_paused" } : {}),
+            ...(change === "a promoted recovery action" ? { recoveryActionId: randomUUID() } : {}),
+            ...(change === "a promoted recovery wait with saved fields" ? { recoveryActionId: null, issueId: chat.id, trigger: "pause_lifted" } : {}),
+            ...(change === "a wait for another chat" ? { issueId: randomUUID() } : {}),
+          };
+          await db.update(agentWakeupRequests).set({
+            reason: change === "an unpromoted wait" ? "issue_commented" : "issue_execution_promoted",
+            payload: sql`jsonb_set(${agentWakeupRequests.payload}, '{executionWait}', ${JSON.stringify(wait)}::jsonb)`,
+          }).where(eq(agentWakeupRequests.runId, run!.id));
         } else if (change === "wrong owner") {
           await db.update(agentWakeupRequests).set({ requestedByActorId: randomUUID() }).where(eq(agentWakeupRequests.runId, run!.id));
         } else if (change === "old binding") {
@@ -3155,7 +3360,8 @@ describe("durable Dot Runner integration", () => {
         } else {
           await db.update(issueComments).set({ metadata: null }).where(eq(issueComments.id, command.body.id));
         }
-        const superseded = ["old binding", "old boundary", "wrong owner", "prior turn stopped", "unstamped", "a later user Stop fails"].includes(change);
+        const superseded = rejectWait ||
+          ["old binding", "old boundary", "wrong owner", "prior turn stopped", "unstamped", "a later user Stop fails"].includes(change);
         expect(await db.transaction(tx => lockDuetReset(tx as unknown as typeof db, run!, command.body.id, f.snapshot.bindingId)))
           .toBe(shouldApply ? "apply" : superseded ? "discard" : "retry");
         if (superseded) {
@@ -3191,22 +3397,27 @@ describe("durable Dot Runner integration", () => {
     try {
       const command = await send("/new");
       const queued = timing === "before" ? await send("What is six plus one?") : null;
+      const secondReset = queued ? await send("/new") : null;
+      const last = queued ? await send("What is eight plus one?") : null;
       expect(await service.getById(issueId)).toMatchObject({
         executionRunId: assignment.runId, conversationSessionGeneration: 0, conversationBoundaryCommentId: null,
       });
-      const report = await call("paperclip_duet_tool", {
-        assignmentId, requestId: randomUUID(), name: "paperclip_finish",
-        arguments: {
-          reportedWorkDisposition: "completed", summary: "Four.",
-          completionClaim: { contractRevision: work.completionContract.revision, objectiveSatisfied: true,
-            criteria: work.completionContract.criterionIds.map((criterionId: string) => ({ criterionId, status: "passed", evidenceRefs: [] })),
-            remainingWork: [] }, evidence: [], verification: [],
-        },
-      });
-      expect(report.status).toBe("completed");
-      await call("paperclip_duet_finish", { assignmentId, requestId: randomUUID(), result: report.result.completionReport });
-      await heartbeat.waitForRunExecutionDrain(assignment.runId, { timeoutMs: 8_000 });
-      await heartbeat.drainActiveRunExecutions();
+      const finish = async (runId: string, assignmentId: string, input: typeof work, summary: string) => {
+        const report = await call("paperclip_duet_tool", {
+          assignmentId, requestId: randomUUID(), name: "paperclip_finish",
+          arguments: {
+            reportedWorkDisposition: "completed", summary,
+            completionClaim: { contractRevision: input.completionContract.revision, objectiveSatisfied: true,
+              criteria: input.completionContract.criterionIds.map((criterionId: string) => ({ criterionId, status: "passed", evidenceRefs: [] })),
+              remainingWork: [] }, evidence: [], verification: [],
+          },
+        });
+        expect(report.status).toBe("completed");
+        await call("paperclip_duet_finish", { assignmentId, requestId: randomUUID(), result: report.result.completionReport });
+        await heartbeat.waitForRunExecutionDrain(runId, { timeoutMs: 8_000 });
+        await heartbeat.drainActiveRunExecutions();
+      };
+      await finish(assignment.runId, assignmentId, work, "Four.");
       expect(await service.getById(issueId)).toMatchObject({
         conversationSessionGeneration: 1, conversationBoundaryCommentId: command.body.id,
       });
@@ -3228,6 +3439,23 @@ describe("durable Dot Runner integration", () => {
       expect(offer.text).toContain("What is six plus one?");
       expect(offer.text).not.toContain("What is two plus two?");
       expect(offer.text).not.toContain("Four.");
+      if (secondReset && last) {
+        expect(offer.text).not.toContain("What is eight plus one?");
+        await call("paperclip_duet_accept", { assignmentId: newOffer.id, requestId: randomUUID() });
+        await finish(runId, newOffer.id, offer, "Seven.");
+        const [wake] = await db.select({ reason: agentWakeupRequests.reason, payload: agentWakeupRequests.payload })
+          .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.company.id),
+            eq(agentWakeupRequests.agentId, f.agent.id), eq(agentWakeupRequests.idempotencyKey, "conversation-comment:" + secondReset.body.id)));
+        expect(wake).toMatchObject({ reason: "issue_execution_promoted", payload: { executionWait: executionRecoveryWait() } });
+        expect(await service.getById(issueId)).toMatchObject({
+          conversationSessionGeneration: 2, conversationBoundaryCommentId: secondReset.body.id,
+        });
+        const pending = await call("paperclip_duet_inbox", {});
+        expect(await heartbeat.getRun(pending.pendingPickup.runId)).toMatchObject({
+          status: "queued", startedAt: null, contextSnapshot: { wakeCommentId: last.body.id },
+        });
+        expect(await db.select().from(dotRunnerAssignments).where(eq(dotRunnerAssignments.agentId, f.agent.id))).toHaveLength(2);
+      }
     } finally { await close(); }
   }, 60_000);
 
