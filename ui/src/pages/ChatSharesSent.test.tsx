@@ -139,7 +139,8 @@ describe("ChatSharesSent", () => {
     const more = [...container.querySelectorAll("button")].find((button) => button.textContent === "Show more");
     await act(async () => { more!.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
     await vi.waitFor(() => expect(container.querySelector('[data-sent-share-row="share-old"]')).not.toBeNull());
-    expect(api.sent).toHaveBeenLastCalledWith("company-1", "2026-11-01T00:00:00.000Z");
+    // The query's signal goes with the request, so a switch of company cancels it.
+    expect(api.sent).toHaveBeenLastCalledWith("company-1", "2026-11-01T00:00:00.000Z", { signal: expect.any(AbortSignal) });
   });
 
   it("shows a failed read of the settings with a retry, not as the feature being off", async () => {
