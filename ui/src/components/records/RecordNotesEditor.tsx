@@ -22,7 +22,8 @@ import { useRecordNotes } from "./useRecordNotes";
 const DOCUMENT_KEY = "notes";
 
 export interface RecordNotesEditorProps
-  extends Omit<RecordDocumentHistoryMenuProps, "latestRevNumber"> {
+  extends Omit<RecordDocumentHistoryMenuProps, "latestRevNumber" | "onRestoreRevision"> {
+  onRestoreRevision?: (revisionId: string, baseRevisionId: string | null) => void | Promise<void>;
   recordTitle: string;
   document: RecordDocumentSummary | null;
   body: string | null;
@@ -149,7 +150,7 @@ export function RecordNotesEditor({
                   latestRevNumber={notes.latestRevisionNumber}
                   onRestoreRevision={onRestoreRevision
                     ? async (revisionId) => {
-                      if (await flush()) await onRestoreRevision(revisionId);
+                      if (await flush()) await onRestoreRevision(revisionId, editor.getDocument().latestRevisionId);
                     }
                     : undefined}
                 />

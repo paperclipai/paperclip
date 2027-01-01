@@ -2,6 +2,7 @@ import { useMemo } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import type { CompanyRecordDetail, DocumentAnnotationThreadWithComments, RecordDocumentSummary } from "@paperclipai/shared";
 import { recordsApi } from "@/api/records";
+import { useDraftOwner } from "@/hooks/useDraftOwner";
 import { useEditableDocument, type DocumentStore, type EditableDocument } from "@/hooks/useEditableDocument";
 import { queryKeys } from "@/lib/queryKeys";
 
@@ -30,6 +31,7 @@ export function useRecordNotes({
   isReadOnly: boolean;
 }) {
   const queryClient = useQueryClient();
+  const draftOwner = useDraftOwner();
   const store = useMemo<DocumentStore<EditableDocument>>(() => {
     const detailKey = queryKeys.records.detail(companyId, recordId);
     const annotationsKey = queryKeys.records.documentAnnotations(recordId, "notes");
@@ -38,7 +40,7 @@ export function useRecordNotes({
         current && current.generation > record.generation ? current : record);
     };
     return {
-      draftKey: `paperclip:record-notes-draft:${recordId}`,
+      draftKey: draftOwner === undefined ? null : `paperclip:record-notes-draft:${draftOwner}:${recordId}`,
       load: async () => {
         const record = await recordsApi.getRecord(companyId, recordId);
         cacheRecord(record);
@@ -78,7 +80,7 @@ export function useRecordNotes({
       },
       onSuggestionsRefused: () => void queryClient.invalidateQueries({ queryKey: annotationsKey }),
     };
-  }, [companyId, queryClient, recordId]);
+  }, [companyId, draftOwner, queryClient, recordId]);
   const currentDoc = useMemo(() => toNotes(companyId, document, body ?? ""), [body, companyId, document]);
   return useEditableDocument({ store, currentDoc, isReadOnly });
 }

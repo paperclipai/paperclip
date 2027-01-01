@@ -620,8 +620,8 @@ export function useRecordDetailMutations({
   });
 
   const restoreDocumentRevisionMutation = useMutation({
-    mutationFn: (revisionId: string) =>
-      recordsApi.restoreDocumentRevision(companyId, record!.id, revisionId),
+    mutationFn: ({ revisionId, baseRevisionId }: { revisionId: string; baseRevisionId: string | null }) =>
+      recordsApi.restoreDocumentRevision(companyId, record!.id, revisionId, { baseRevisionId }),
     onSuccess: async (result) => {
       await syncUpdatedRecord(result.record);
     },
@@ -771,8 +771,8 @@ export function useRecordDetailMutations({
     linkTask: (issueId: string, relationship: RecordIssueLinkRelationship) =>
       linkTaskMutation.mutate({ issueId, relationship }),
     unlinkTask: (issueId: string) => unlinkTaskMutation.mutate(issueId),
-    restoreDocumentRevision: (revisionId: string) =>
-      restoreDocumentRevisionMutation.mutateAsync(revisionId).then(() => undefined),
+    restoreDocumentRevision: (revisionId: string, baseRevisionId: string | null) =>
+      restoreDocumentRevisionMutation.mutateAsync({ revisionId, baseRevisionId }).then(() => undefined),
     toggleArchive: (archived: boolean) =>
       updateRecordMutation.mutate({ archived }),
   };

@@ -1141,6 +1141,16 @@ export async function restoreRecordDocumentRevision(
     if (!targetRev) {
       throw notFound("Document revision not found");
     }
+    if (input.baseRevisionId !== undefined && input.baseRevisionId !== docRow.latestRevisionId) {
+      throw new RecordGenerationConflictError(await hydrateCompanyRecordDetailInTx({
+        tx,
+        companyId,
+        database: databaseRow,
+        recordRow,
+        activeColumns,
+        actor,
+      }));
+    }
     if (docRow.latestRevisionId === targetRev.id) {
       throw conflict("Selected revision is already the latest revision", {
         currentRevisionId: docRow.latestRevisionId,

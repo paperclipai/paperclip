@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, isNull, ne } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import {
   agents,
@@ -18,7 +18,8 @@ import { logActivitiesBatch } from "./activity-log.js";
 import { listActorReadableIssueIds } from "./authorization.js";
 import { loadRunningTaskIds, loadTaskIdsWithWaitingWake } from "./chat-update-timing.js";
 import { turnMessageIds } from "./comment-replies.js";
-import { evaluateEffectivePermissionsForActor, loadDatabasePermissionRowsByDatabaseIds, resolveRecordServiceActorFromAuthorizationActor } from "./records/common.js";
+import { computeHasStandardTrustReadersByDatabaseId, evaluateEffectivePermissions, loadDatabasePermissionRowsByDatabaseIds, resolveRecordServiceActorFromAuthorizationActor } from "./records/common.js";
+import { isLowTrustRecordActor } from "./records/trust-policy.js";
 
 const MAX_DOCUMENT_CHARS = 8_000;
 const MAX_QUOTE_CHARS = 1_000;
@@ -81,8 +82,12 @@ async function listAgentReadableRecordIds(db: Db, companyId: string, agentId: st
       .where(and(eq(records.companyId, companyId), inArray(records.id, recordIds), isNull(records.archivedAt), isNull(recordDatabases.archivedAt))),
   ]);
   const permissions = await loadDatabasePermissionRowsByDatabaseIds(db, companyId, rows.map(({ database }) => database.id));
+  const standardReaders = isLowTrustRecordActor(actor)
+    ? await computeHasStandardTrustReadersByDatabaseId(db, companyId, rows.map(({ database }) => database), permissions)
+    : null;
   for (const { id, database } of rows) {
-    if ((await evaluateEffectivePermissionsForActor(db, actor, database, permissions.get(database.id) ?? [])).read) readable.add(id);
+    const access = standardReaders ? { hasStandardTrustReaders: standardReaders.get(database.id) ?? false } : undefined;
+    if (evaluateEffectivePermissions(actor, database, permissions.get(database.id) ?? [], access).read) readable.add(id);
   }
   return readable;
 }
@@ -195,17 +200,24 @@ export function shortenAnswer(reply: string): string {
 }
 
 async function findAskedMessageIds(tx: Tx, companyId: string, runId: string): Promise<string[]> {
-  let nextRunId: string | null = runId;
-  for (let depth = 0; nextRunId && depth <= MAX_RETRIES_BACK; depth += 1) {
-    const [run]: Pick<typeof heartbeatRuns.$inferSelect, "contextSnapshot" | "resultJson" | "retryOfRunId">[] = await tx
-      .select({ contextSnapshot: heartbeatRuns.contextSnapshot, resultJson: heartbeatRuns.resultJson, retryOfRunId: heartbeatRuns.retryOfRunId })
-      .from(heartbeatRuns)
-      .where(and(eq(heartbeatRuns.id, nextRunId), eq(heartbeatRuns.companyId, companyId)));
-    if (!run) return [];
-    const messageIds = turnMessageIds(run);
+  const attempts = await tx.execute<Pick<typeof heartbeatRuns.$inferSelect, "contextSnapshot" | "resultJson">>(sql`
+    WITH RECURSIVE attempts AS (
+      SELECT run.id, run.retry_of_run_id, run.context_snapshot, run.result_json, 0 AS depth
+      FROM heartbeat_runs run
+      WHERE run.id = ${runId}::uuid AND run.company_id = ${companyId}::uuid
+      UNION ALL
+      SELECT earlier.id, earlier.retry_of_run_id, earlier.context_snapshot, earlier.result_json, later.depth + 1
+      FROM attempts later
+      JOIN heartbeat_runs earlier ON earlier.id = coalesce(
+        later.retry_of_run_id,
+        CASE WHEN later.context_snapshot->>'retryOfRunId' ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+          THEN (later.context_snapshot->>'retryOfRunId')::uuid END)
+      WHERE earlier.company_id = ${companyId}::uuid AND later.depth < ${MAX_RETRIES_BACK}
+    )
+    SELECT context_snapshot AS "contextSnapshot", result_json AS "resultJson" FROM attempts ORDER BY depth`);
+  for (const attempt of attempts) {
+    const messageIds = turnMessageIds(attempt);
     if (messageIds.length > 0) return messageIds;
-    const original: unknown = run.retryOfRunId ?? run.contextSnapshot?.retryOfRunId;
-    nextRunId = typeof original === "string" && isUuidLike(original) ? original : null;
   }
   return [];
 }

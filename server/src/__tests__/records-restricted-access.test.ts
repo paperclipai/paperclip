@@ -751,6 +751,8 @@ describeEmbeddedPostgres("Restricted record databases explicit permissions enfor
     };
     await reader(request(app).put(notesPath)).send(accepted).expect(403);
     const { body: saved } = await owner(request(app).put(notesPath)).send(accepted).expect(200);
+    const { body: history } = await owner(request(app).get(`${notesPath}/revisions`)).expect(200);
+    expect(history.revisions[0].changeSummary).toBe("Accepted a suggestion");
     await owner(request(app).put(notesPath)).send({ body: "Too late", baseRevisionId: latestRevisionId }).expect(409);
     const { body: threads } = await reader(request(app).get(`${notesPath}/annotations?status=all&includeComments=true`)).expect(200);
     expect(threads.find(({ id }: { id: string }) => id === suggested.id)).toMatchObject({ status: "resolved", suggestionOutcome: "accepted" });
@@ -783,7 +785,7 @@ describeEmbeddedPostgres("Restricted record databases explicit permissions enfor
       .send({ title: "Town hall", expectedGeneration: saved.record.generation }).expect(200);
     await owner(request(app).patch(recordPath)).send({ title: "Hall", expectedGeneration: saved.record.generation }).expect(409);
     await owner(request(app).put(notesPath)).send({ body: "Over it", expectedGeneration: renamed.generation - 1 }).expect(409);
-    expect(second.sent.map((text) => JSON.parse(text)).at(-1)).toMatchObject({ type: "included", version: 2, revision: { number: 3, body: "Typed together." } });
+    expect(second.sent.map((text) => JSON.parse(text)).at(-1)).toMatchObject({ type: "included", savedVersion: 2, revision: { number: 3, body: "Typed together." } });
     lease.release();
   });
 });

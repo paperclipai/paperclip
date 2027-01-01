@@ -16,6 +16,8 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
+import { documentLiveRooms } from "../services/document-live-rooms.js";
+import { mergeDocumentBodies } from "../services/document-merge.js";
 import { documentService } from "../services/documents.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
@@ -288,6 +290,47 @@ describeEmbeddedPostgres("documentService system issue documents", () => {
     }
     expect(await svc.getIssueDocumentByKey(issueId, "plan")).toMatchObject({ body: "# First writer", latestRevisionNumber: 2 });
     expect((await svc.listIssueDocumentRevisions(issueId, "plan")).map((revision) => revision.revisionNumber)).toEqual([2, 1]);
+  });
+
+  it("merges an agent's change into a document that people have open, and only then", async () => {
+    const { issueId, companyId } = await createIssueWithDocuments();
+    const agentId = await createAgent(companyId);
+    const plan = (await svc.getIssueDocumentByKey(issueId, "plan"))!;
+    const write = (body: string, baseRevisionId: string | null, by: object) =>
+      svc.upsertIssueDocument({ issueId, key: "plan", title: "Plan", format: "markdown", body, baseRevisionId, ...by });
+    const people = { createdByUserId: "board-user" };
+    const agent = { createdByAgentId: agentId, mergesIntoOpenDocument: true };
+    const base = (await write("# Plan\n\nFirst\n\nLast", plan.latestRevisionId, people)).document;
+    const typed = (await write("# Plan\n\nFirst line typed\n\nLast", base.latestRevisionId, people)).document;
+    const changed = "# Plan\n\nFirst\n\nLast\n\nAdded by the agent";
+    const refusal = { status: 409, message: "Document was updated by someone else" };
+    await expect(write(changed, base.latestRevisionId, agent)).rejects.toMatchObject(refusal);
+
+    const { room, release } = documentLiveRooms.open(companyId, plan.id, () => () => undefined);
+    room.join({
+      peer: { id: "window", userId: "board-user", name: "Ann", imageUrl: null, color: 0, mode: "editing" },
+      schema: "1", canWrite: true, at: null, isWaiting: true, selection: null, lastStepAt: 0, send: () => undefined, close: () => undefined,
+    });
+    await expect(write(changed, base.latestRevisionId, people)).rejects.toMatchObject(refusal);
+    await expect(write("# Plan\n\nRewritten\n\nLast", base.latestRevisionId, agent)).rejects.toMatchObject(refusal);
+    expect(await write(changed, base.latestRevisionId, agent)).toMatchObject({
+      hasMergedEdits: true,
+      document: { body: "# Plan\n\nFirst line typed\n\nLast\n\nAdded by the agent", latestRevisionNumber: typed.latestRevisionNumber + 1 },
+    });
+    room.closeAll("done");
+    release();
+  });
+
+  it.each([
+    ["a\nb\nc", "a\nB\nc", "a\nb\nc\nd", "a\nB\nc\nd"],
+    ["a\nb\nc", "a\nb\nc\nmine", "a\nb\nc\ntheirs", "a\nb\nc\ntheirs\nmine"],
+    ["a\nb\nc", "a\nc", "a\nb\nc\nd", "a\nc\nd"],
+    ["a\nb\nc\nd\ne", "A\nb\nc\nd\nE", "a\nb\nC\nd\ne", "A\nb\nC\nd\nE"],
+    ["a\nb\nc", "a\nx\nc", "a\nx\nc", "a\nx\nc"],
+    ["a\nb\nc", "a\nx\nc", "a\ny\nc", null],
+    ["a\nb\nc\nd", "a\nd", "a\nb\nnew\nc\nd", null],
+  ])("merges two changes of %j line by line", (base, own, latest, merged) => {
+    expect(mergeDocumentBodies(base, own, latest)).toBe(merged);
   });
 
   it("numbers a restore after a concurrent update instead of colliding with its revision", async () => {

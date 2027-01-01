@@ -210,7 +210,7 @@ export class DocumentLiveRoom {
   }
 
   private addToLog(step: DocumentLiveStep, clientId: string): void {
-    const bytes = JSON.stringify(step).length;
+    const bytes = Buffer.byteLength(JSON.stringify(step));
     this.log.push({ step, clientId, bytes });
     this.logBytes += bytes;
   }

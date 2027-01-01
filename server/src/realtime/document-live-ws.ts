@@ -21,6 +21,7 @@ const ACCESS_ACTION = /access|archived|member|participant|permission|privacy|rol
 const PING_INTERVAL_MS = 30_000;
 const MAX_BUFFERED_BYTES = 16 * 1024 * 1024;
 const MAX_QUEUED_MESSAGES = 500;
+const MAX_QUEUED_BYTES = 2 * DOCUMENT_LIVE_MAX_MESSAGE_BYTES;
 const PATH = /^\/api\/companies\/([^/]+)\/documents\/([^/]+)\/live$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -235,15 +236,22 @@ export function setupDocumentLiveWebSocketServer(
     }
 
     let queued = 0;
+    let queuedBytes = 0;
     let queue: Promise<void> = Promise.resolve();
     socket.on("message", (data, isBinary) => {
       if (isBinary) {
         socket.close(1003, "text messages required");
         return;
       }
+      const text = data.toString();
+      const bytes = Buffer.byteLength(text);
+      if (queued >= MAX_QUEUED_MESSAGES || queuedBytes + bytes > MAX_QUEUED_BYTES) {
+        socket.close(1013, "too many messages");
+        return;
+      }
       let input: unknown;
       try {
-        input = JSON.parse(data.toString());
+        input = JSON.parse(text);
       } catch {
         socket.close(1007, "invalid message");
         return;
@@ -253,11 +261,8 @@ export function setupDocumentLiveWebSocketServer(
         socket.close(1007, "invalid message");
         return;
       }
-      if (queued >= MAX_QUEUED_MESSAGES) {
-        socket.close(1013, "too many messages");
-        return;
-      }
       queued += 1;
+      queuedBytes += bytes;
       queue = queue
         .then(ensureAccess)
         .then(() => (socket.readyState === socket.OPEN ? handle(parsed.data) : undefined))
@@ -267,6 +272,7 @@ export function setupDocumentLiveWebSocketServer(
         })
         .finally(() => {
           queued -= 1;
+          queuedBytes -= bytes;
         });
     });
     socket.on("pong", () => {

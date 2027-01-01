@@ -48,6 +48,10 @@ export const documentLiveRooms = {
     };
   },
 
+  isOpen(companyId: string, documentId: string): boolean {
+    return (rooms.get(roomKey(companyId, documentId))?.room.size ?? 0) > 0;
+  },
+
   contributorsOf({ companyId, documentId, stamp }: DocumentLiveSave): string[] {
     return rooms.get(roomKey(companyId, documentId))?.room.contributorsOf(stamp) ?? [];
   },

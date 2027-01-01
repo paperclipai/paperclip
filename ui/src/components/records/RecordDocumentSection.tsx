@@ -48,7 +48,7 @@ interface RecordDocumentSectionProps {
   pending?: boolean;
   readOnly?: boolean;
   externalDiffRequest?: RecordDocumentDiffRequest | null;
-  onRestoreRevision?: (revisionId: string) => void | Promise<void>;
+  onRestoreRevision?: (revisionId: string, baseRevisionId: string | null) => void | Promise<void>;
   onUploadInlineAttachment?: (file: File) => Promise<RecordHydratedAttachment>;
   onRemoveInlineAttachment?: (assetId: string) => void | Promise<void>;
 }

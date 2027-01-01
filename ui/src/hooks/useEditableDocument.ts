@@ -6,6 +6,7 @@ import { describeError, isConnectivityError } from "@/api/errors";
 import type { DocumentLiveStatus, LiveDocumentBinding, LiveDocumentOwner, LiveDocumentSession } from "@/components/document-editor/live/live-document-session";
 import { mergeRemoteMarkdown } from "@/components/document-editor/review/suggestion-patches";
 import type { DocumentEditorMode } from "@/components/document-editor/review/types";
+import { clearStoredTabDraftIfMatches, isStoredDraftOwnedBy, loadStoredTabDraft, saveStoredTabDraft } from "@/lib/document-drafts";
 
 const AUTOSAVE_DEBOUNCE_MS = 1200;
 const MAX_SAVE_WAIT_MS = 8_000;
@@ -35,7 +36,7 @@ export interface DocumentSaveInput<T extends EditableDocument> {
 }
 
 export interface DocumentStore<T extends EditableDocument> {
-  draftKey: string;
+  draftKey: string | null;
   load: () => Promise<T>;
   save: (input: DocumentSaveInput<T>) => Promise<T>;
   cache: (document: T) => void;
@@ -58,61 +59,6 @@ function createEditorInstanceId(): string {
   const id = `doc-tab-editor-${nextEditorInstanceSeq}`;
   nextEditorInstanceSeq += 1;
   return id;
-}
-
-type StoredDocumentTabDraft = {
-  body: string;
-  baseRevisionId: string | null;
-  baseBody?: string;
-  ownerId?: string;
-};
-
-export function loadStoredTabDraft(draftKey: string): StoredDocumentTabDraft | null {
-  try {
-    const raw = window.localStorage.getItem(draftKey);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<StoredDocumentTabDraft>;
-    if (typeof parsed.body !== "string") return null;
-    return {
-      body: parsed.body,
-      baseRevisionId: typeof parsed.baseRevisionId === "string" ? parsed.baseRevisionId : null,
-      baseBody: typeof parsed.baseBody === "string" ? parsed.baseBody : undefined,
-      ownerId: typeof parsed.ownerId === "string" ? parsed.ownerId : undefined,
-    };
-  } catch {
-    return null;
-  }
-}
-
-export function saveStoredTabDraft(draftKey: string, draft: StoredDocumentTabDraft): void {
-  try {
-    window.localStorage.setItem(draftKey, JSON.stringify(draft));
-  } catch {
-    // Ignore storage quota or private-mode errors.
-  }
-}
-
-export function clearStoredTabDraft(draftKey: string): void {
-  try {
-    window.localStorage.removeItem(draftKey);
-  } catch {
-    // Ignore storage errors.
-  }
-}
-
-function isStoredDraftOwnedBy(stored: StoredDocumentTabDraft | null, ownerId: string): boolean {
-  return !stored || !stored.ownerId || stored.ownerId === ownerId;
-}
-
-function clearStoredTabDraftIfMatches(
-  draftKey: string,
-  options: { ownerId: string; expectedBody?: string },
-): void {
-  const stored = loadStoredTabDraft(draftKey);
-  if (!stored) return;
-  if (stored.ownerId && stored.ownerId !== options.ownerId) return;
-  if (options.expectedBody !== undefined && stored.body !== options.expectedBody) return;
-  clearStoredTabDraft(draftKey);
 }
 
 function isLockedDocumentApiError(error: unknown): boolean {
@@ -168,6 +114,7 @@ export function useEditableDocument<T extends EditableDocument>({
   const [live, setLive] = useState<{ status: DocumentLiveStatus; isSaver: boolean }>({ status: "off", isSaver: false });
   const latestDocRef = useRef(currentDoc);
   const dirtySinceRef = useRef<number | null>(null);
+  const readDraftKeyRef = useRef<string | null>(null);
   const liveSession = () => (liveRef.current?.isLive ? liveRef.current : null);
 
   const olderBaseRevisionIdRef = useRef<string | null>(null);
@@ -223,7 +170,10 @@ export function useEditableDocument<T extends EditableDocument>({
     const previous = currentDocRef.current;
     currentDocRef.current = currentDoc;
     if (!currentDoc) return;
-    if (draftRef.current) {
+    const isUnread = draftKey !== readDraftKeyRef.current;
+    readDraftKeyRef.current = draftKey;
+    const isUntouched = draftRef.current?.body === draftRef.current?.baseBody;
+    if (draftRef.current && !(isUnread && isUntouched)) {
       const isOlder = previous !== null && currentDoc.latestRevisionNumber < previous.latestRevisionNumber;
       if (!savingRef.current && !conflictDocRef.current && !isOlder) adoptRemote(currentDoc);
       return;
@@ -309,7 +259,10 @@ export function useEditableDocument<T extends EditableDocument>({
     if (isSaved && wasDirty) setSaveStatus((status) => (status === "error" ? status : "saved"));
   }, [draftKey, instanceId, setConflictDoc, setDraft, store, storeDraft]);
 
-  const mergeLatest = useCallback(async (revisionNumber: number) => {
+  const mergeTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(mergeTimerRef.current), []);
+  const mergeLatest = useCallback(async (revisionNumber: number, failures = 0): Promise<void> => {
+    clearTimeout(mergeTimerRef.current);
     const session = liveSession();
     if (!session?.getSnapshot().isSaver || conflictDocRef.current) return;
     try {
@@ -320,7 +273,9 @@ export function useEditableDocument<T extends EditableDocument>({
       setConflictDoc(remote);
       setSaveStatus("error");
     } catch {
-      if (isMountedRef.current) setFailedSaves((count) => count + 1);
+      if (!isMountedRef.current) return;
+      const delay = RETRY_DELAYS_MS[Math.min(failures, RETRY_DELAYS_MS.length - 1)];
+      mergeTimerRef.current = setTimeout(() => void mergeLatest(revisionNumber, failures + 1), delay);
     }
   }, [setConflictDoc, store]);
 
@@ -357,15 +312,26 @@ export function useEditableDocument<T extends EditableDocument>({
 
   const runLiveSave = useCallback(async (session: LiveDocumentSession, options: SaveOptions): Promise<boolean> => {
     let isApplied = options.body === undefined;
+    let shared: { before: string; after: string } | null = null;
+    const takeBack = async () => {
+      if (!shared || !session.isLive) return;
+      await session.settle();
+      const local = draftRef.current;
+      const restored = local && mergeRemoteMarkdown(shared.after, local.body, shared.before);
+      if (typeof restored === "string") session.changeText(restored);
+      await session.settle();
+    };
     setSaveStatus("saving");
     for (let attempt = 0; attempt < MAX_LIVE_SAVE_ATTEMPTS; attempt += 1) {
       await session.settle();
       if (!isApplied && session.isLive) {
         const merged = mergeRemoteMarkdown(draftRef.current!.baseBody, draftRef.current!.body, options.body!);
         if (merged === null) break;
+        const before = draftRef.current!.body;
         session.changeText(merged);
         isApplied = true;
         await session.settle();
+        if (options.acceptedSuggestions) shared = { before, after: merged };
       }
       const confirmed = session.confirmed();
       const local = draftRef.current;
@@ -403,18 +369,21 @@ export function useEditableDocument<T extends EditableDocument>({
       } catch (error) {
         if (!isMountedRef.current) return false;
         if (isLockedDocumentApiError(error)) {
+          await takeBack();
           setSaveStatus("error");
           setSaveError(LOCKED_MESSAGE);
           store.refresh();
           return false;
         }
         if (!(error instanceof ApiError) || error.status !== 409) {
+          if (error instanceof ApiError && !isConnectivityError(error)) await takeBack();
           setSaveStatus("error");
           setSaveError(isConnectivityError(error) ? WAITING_MESSAGE : describeError(error, { action: "save the document" }).body);
           if (!(error instanceof ApiError) || error.status >= 500 || error.status === 429) setFailedSaves((count) => count + 1);
           return false;
         }
         await session.waitForIncluded(local.baseRevisionId);
+        if (options.acceptedSuggestions) await takeBack();
         if (conflictDocRef.current) return false;
         if (options.acceptedSuggestions) {
           store.onSuggestionsRefused();

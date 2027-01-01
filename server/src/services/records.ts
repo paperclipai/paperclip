@@ -1,5 +1,6 @@
 import { documentLiveRooms, type DocumentLiveSave } from "./document-live-rooms.js";
-import { acceptSuggestions } from "./document-suggestions.js";
+import { MERGED_EDITS_NOTICE, mergeIntoOpenDocument } from "./document-merge.js";
+import { acceptSuggestions, describeAcceptedSuggestions } from "./document-suggestions.js";
 import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import {
   documents,
@@ -457,7 +458,15 @@ export function recordsService(db: Db) {
               .then((rows) => rows[0] ?? null)
           : null;
 
-        if (input.baseRevisionId !== undefined && input.baseRevisionId !== (beforeDocMeta?.latestRevisionId ?? null)) {
+        const isStale = input.baseRevisionId !== undefined && input.baseRevisionId !== (beforeDocMeta?.latestRevisionId ?? null);
+        const merged = isStale && input.baseRevisionId && beforeDocMeta && actor?.agentId
+          ? await mergeIntoOpenDocument(
+            tx,
+            { companyId, id: recordRow.documentId!, title: recordRow.title, body: beforeDocMeta.latestBody },
+            { baseRevisionId: input.baseRevisionId, title: recordRow.title, body: input.body },
+          )
+          : null;
+        if (isStale && !merged) {
           throw new RecordGenerationConflictError(await hydrateCompanyRecordDetailInTx({
             tx,
             companyId,
@@ -480,14 +489,15 @@ export function recordsService(db: Db) {
             actor: { agentId: actor?.agentId, userId: actor?.userId },
           });
         }
+        const changeSummary = input.changeSummary ?? describeAcceptedSuggestions(input.acceptedSuggestions);
         const contributorUserIds = liveSave ? documentLiveRooms.contributorsOf(liveSave) : [];
         const { documentId, document, revisionId, revisionNumber, changed } = await upsertRecordDocumentInTx({
           tx,
           companyId,
           existingDocumentId: recordRow.documentId,
           title: recordRow.title,
-          body: input.body,
-          changeSummary: input.changeSummary ?? null,
+          body: merged?.body ?? input.body,
+          changeSummary,
           contributorUserIds,
           actor,
         });
@@ -541,7 +551,7 @@ export function recordsService(db: Db) {
                 field: "document",
                 fromRevisionNumber: beforeDocMeta?.latestRevisionNumber ?? null,
                 toRevisionNumber: revisionNumber,
-                ...(input.changeSummary ? { changeSummary: input.changeSummary } : {}),
+                ...(changeSummary ? { changeSummary } : {}),
                 ...(contributorUserIds.length > 0 ? { contributorUserIds } : {}),
               },
             ],
@@ -573,6 +583,7 @@ export function recordsService(db: Db) {
         return {
           record: recordDetail,
           document,
+          ...(merged ? { notice: MERGED_EDITS_NOTICE } : {}),
         };
       });
       const { latestRevisionId, latestRevisionNumber, body } = res.document;

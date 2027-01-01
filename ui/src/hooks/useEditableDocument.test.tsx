@@ -1,0 +1,111 @@
+// @vitest-environment jsdom
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ApiError } from "@/api/client";
+import type { LiveDocumentOwner, LiveDocumentSession } from "@/components/document-editor/live/live-document-session";
+import { useEditableDocument, type DocumentStore, type EditableDocument } from "./useEditableDocument";
+
+const saved: EditableDocument = {
+  id: "document", companyId: "company", title: null, body: "Old text", latestRevisionId: "revision-1", latestRevisionNumber: 1,
+};
+
+function createStore(draftKey: string | null): DocumentStore<EditableDocument> {
+  return {
+    draftKey, load: vi.fn(async () => saved), save: vi.fn(async ({ body }) => ({ ...saved, body, latestRevisionId: "revision-2", latestRevisionNumber: 2 })), cache: vi.fn(), refresh: vi.fn(), onSaved: vi.fn(),
+    onSuggestionsAccepted: vi.fn(), onSuggestionsRefused: vi.fn(),
+  };
+}
+
+describe("an editable document", () => {
+  let root: Root;
+  let editor: ReturnType<typeof useEditableDocument<EditableDocument>>;
+
+  function Editor({ store }: { store: DocumentStore<EditableDocument> }) {
+    editor = useEditableDocument({ store, currentDoc: saved });
+    return null;
+  }
+  const show = (store: DocumentStore<EditableDocument>) => act(async () => root.render(<Editor store={store} />));
+
+  function goLive() {
+    const shared: string[] = [];
+    const session = {
+      isLive: true,
+      includedRevision: { id: "revision-1", number: 1, body: "Old text" },
+      getSnapshot: () => ({ status: "live", isSaver: true }),
+      settle: async () => undefined,
+      waitForIncluded: async () => undefined,
+      changeText: (text: string) => {
+        shared.push(text);
+        editor.updateDraftBody(text);
+      },
+      confirmed: () => ({ body: shared.at(-1) ?? "Old text", stamp: { epoch: "epoch", version: shared.length } }),
+      mergeRevision: vi.fn(() => true),
+      closeAfter: vi.fn(),
+    };
+    let owner: LiveDocumentOwner | null = null;
+    act(() => {
+      owner = editor.live!.attach(session as unknown as LiveDocumentSession);
+      owner!.onState({ status: "live", isSaver: true } as Parameters<LiveDocumentOwner["onState"]>[0]);
+    });
+    return { session, shared, owner: owner! as LiveDocumentOwner };
+  }
+
+  beforeEach(() => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    vi.useFakeTimers();
+    window.localStorage.clear();
+    root = createRoot(document.createElement("div"));
+  });
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("keeps unsaved text for the account that typed it", async () => {
+    const ann = createStore("draft:ann");
+    vi.mocked(ann.save).mockRejectedValue(new TypeError("Failed to fetch"));
+    await show(ann);
+    act(() => editor.updateDraftBody("Ann's private draft"));
+    await act(async () => root.unmount());
+
+    root = createRoot(document.createElement("div"));
+    const ben = createStore("draft:ben");
+    await show(ben);
+    expect(editor.draftBody).toBe("Old text");
+    await act(async () => root.unmount());
+
+    root = createRoot(document.createElement("div"));
+    await show(createStore(null));
+    expect(editor.draftBody).toBe("Old text");
+    await show(ann);
+    expect(editor.draftBody).toBe("Ann's private draft");
+    expect(ben.save).not.toHaveBeenCalled();
+  });
+
+  it("takes a suggestion out of the shared text again when it was already decided", async () => {
+    const store = createStore("draft:ann");
+    vi.mocked(store.save).mockImplementationOnce(async () => {
+      editor.updateDraftBody("New text\n\nTyped meanwhile");
+      throw new ApiError("This suggestion was already decided", 409, null);
+    });
+    await show(store);
+    const { shared } = goLive();
+    await act(async () => void await editor.acceptSuggestions([{ id: "suggestion", original: "Old", replacement: "New", start: 0 }], "New text"));
+    expect(shared).toEqual(["New text", "Old text\n\nTyped meanwhile"]);
+    expect(store.onSuggestionsRefused).toHaveBeenCalled();
+  });
+
+  it("reads another revision again after a failed read, also without unsaved text", async () => {
+    const store = createStore("draft:ann");
+    const next = { ...saved, body: "Agent text", latestRevisionId: "revision-2", latestRevisionNumber: 2 };
+    vi.mocked(store.load).mockRejectedValueOnce(new TypeError("Failed to fetch")).mockResolvedValue(next);
+    await show(store);
+    const { session, owner } = goLive();
+    await act(async () => owner.onChanged(2));
+    expect(session.mergeRevision).not.toHaveBeenCalled();
+    await act(async () => void await vi.advanceTimersByTimeAsync(2_000));
+    expect(session.mergeRevision).toHaveBeenCalledWith({ id: "revision-2", number: 2, body: "Agent text" });
+  });
+});

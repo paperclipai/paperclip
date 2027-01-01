@@ -15,7 +15,7 @@ import { isArtifactReviewDocumentKey, isSystemIssueDocumentKey } from "@papercli
 import { useLocation } from "@/lib/router";
 import { ApiError } from "../api/client";
 import { issuesApi } from "../api/issues";
-import { loadStoredTabDraft, saveStoredTabDraft } from "../hooks/useEditableDocument";
+import { loadStoredTabDraft, saveStoredTabDraft } from "../lib/document-drafts";
 import { describeError } from "../api/errors";
 import { loadStructuredDraft, saveStructuredDraft } from "../lib/composer-draft";
 import { copyTextToClipboard } from "../lib/clipboard";
@@ -459,7 +459,7 @@ function AccountIssueDocumentsSection({
       const retained = loadStoredNewDocumentDraft(newDraftScope);
       const hasLaterText = retained !== null && retained.key.trim().toLowerCase() === key && retained.body !== draft.body;
       if (hasLaterText) {
-        saveStoredTabDraft(documentTabDraftKey(issue.id, key), {
+        saveStoredTabDraft(documentTabDraftKey(draftOwner, issue.id, key), {
           body: retained.body,
           baseRevisionId: saved.latestRevisionId,
           baseBody: saved.body,
@@ -637,7 +637,7 @@ function AccountIssueDocumentsSection({
     const stored = loadStoredNewDocumentDraft(newDraftScope);
     if (stored) setDraft((current) => current ?? stored);
     const findUnsaved = () => sortedDocumentsRef.current.find((doc) => {
-      const edit = loadStoredTabDraft(documentTabDraftKey(issue.id, doc.key));
+      const edit = loadStoredTabDraft(documentTabDraftKey(draftOwner, issue.id, doc.key));
       return edit !== null && edit.body !== doc.body;
     });
     if (!findUnsaved()) return;
@@ -646,7 +646,7 @@ function AccountIssueDocumentsSection({
       if (unsaved) setEditingKey((current) => current ?? unsaved.key);
     }, UNSAVED_EDIT_RECHECK_MS);
     return () => clearTimeout(timer);
-  }, [areDocumentsLoaded, issue.id, newDraftScope]);
+  }, [areDocumentsLoaded, draftOwner, issue.id, newDraftScope]);
 
   const documentBodyShellClassName = "mt-3";
   const documentBodyPaddingClassName = "";

@@ -712,6 +712,7 @@ export interface PutRecordDocumentBodyDto {
 export interface PutRecordDocumentBodyResponse {
   record: CompanyRecordDetail;
   document: RecordDocumentSummary;
+  notice?: string;
 }
 
 export interface UploadRecordAttachmentResponse {
@@ -868,6 +869,7 @@ export interface ListRecordDocumentRevisionsResponse {
 }
 
 export interface RestoreRecordDocumentRevisionDto {
+  baseRevisionId?: string | null;
   expectedGeneration?: number;
 }
 

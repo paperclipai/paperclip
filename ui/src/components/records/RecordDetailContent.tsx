@@ -286,7 +286,7 @@ export interface RecordDetailContentProps {
   onUnlinkRelation?: (columnKey: string, targetRecordId: string) => void;
   onLinkTask: (taskIdentifierOrId: string, relationship: RecordIssueLinkRelationship) => void;
   onUnlinkTask: (taskId: string) => void;
-  onRestoreDocumentRevision?: (revisionId: string) => void | Promise<void>;
+  onRestoreDocumentRevision?: (revisionId: string, baseRevisionId: string | null) => void | Promise<void>;
   onToggleArchive: (archived: boolean) => void;
 }
 

@@ -1,4 +1,6 @@
 import { documentLiveRooms } from "../services/document-live-rooms.js";
+import { MERGED_EDITS_NOTICE } from "../services/document-merge.js";
+import { describeAcceptedSuggestions } from "../services/document-suggestions.js";
 import { changeCommentReactionSchema, updateChatSettingsSchema } from "@paperclipai/shared";
 import { changeCommentReaction, withCommentReactions } from "../services/comment-reactions.js";
 import { filterActorReadableAssetIds } from "../services/asset-content-access.js";
@@ -13355,9 +13357,7 @@ export function issueRoutes(
         body: req.body.body,
         changeSummary:
           req.body.changeSummary ??
-          (req.body.acceptedSuggestions?.length
-            ? `Accepted ${req.body.acceptedSuggestions.length === 1 ? "a suggestion" : `${req.body.acceptedSuggestions.length} suggestions`}`
-            : null),
+          describeAcceptedSuggestions(req.body.acceptedSuggestions),
         baseRevisionId: req.body.baseRevisionId ?? null,
         createdByAgentId: actor.agentId ?? null,
         createdByUserId: actor.actorType === "user" ? actor.actorId : null,
@@ -13365,6 +13365,7 @@ export function issueRoutes(
         createdByRunId: actor.runId ?? null,
         lockedDocumentStrategy:
           req.actor.type === "agent" ? "create_new_document" : "conflict",
+        mergesIntoOpenDocument: req.actor.type === "agent",
         beforeRevisionWrite: req.body.acceptedSuggestions?.length
           ? async (tx, documentId) => {
               acceptedSuggestions =
@@ -13528,7 +13529,9 @@ export function issueRoutes(
         documentChanged: true,
       });
 
-      res.status(result.created ? 201 : 200).json(doc);
+      res.status(result.created ? 201 : 200).json(
+        "hasMergedEdits" in result && result.hasMergedEdits ? { ...doc, notice: MERGED_EDITS_NOTICE } : doc,
+      );
     },
   );
 

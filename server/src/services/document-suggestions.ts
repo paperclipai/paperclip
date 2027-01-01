@@ -61,6 +61,11 @@ export async function changeSuggestion(
   return updated;
 }
 
+export function describeAcceptedSuggestions(suggestions: readonly AcceptedDocumentSuggestion[] | undefined): string | null {
+  if (!suggestions?.length) return null;
+  return suggestions.length === 1 ? "Accepted a suggestion" : `Accepted ${suggestions.length} suggestions`;
+}
+
 export async function acceptSuggestions(
   tx: any,
   input: {
@@ -74,6 +79,7 @@ export async function acceptSuggestions(
   const expected = new Map(input.suggestions.map((suggestion) => [suggestion.id, suggestion]));
   if (expected.size === 0) return [];
   const ids = [...expected.keys()];
+  await tx.select({ id: documents.id }).from(documents).where(eq(documents.id, input.documentId)).for("update");
   const current: Array<Pick<DocumentAnnotationThread, "id" | "suggestion">> = await tx
     .select({ id: documentAnnotationThreads.id, suggestion: documentAnnotationThreads.suggestion })
     .from(documentAnnotationThreads)

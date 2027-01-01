@@ -818,6 +818,7 @@ export const listRecordDocumentRevisionsQuerySchema = z.object({
 
 export const restoreRecordDocumentRevisionSchema = z
   .object({
+    baseRevisionId: z.string().guid().nullable().optional(),
     expectedGeneration: z.number().int().min(1).optional(),
   })
   .strict();

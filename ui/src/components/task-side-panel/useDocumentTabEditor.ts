@@ -3,11 +3,12 @@ import { useQueryClient } from "@tanstack/react-query";
 import type { DocumentAnnotationThreadWithComments, IssueDocument } from "@paperclipai/shared";
 import { issuesApi } from "@/api/issues";
 import type { DocumentEditorMode } from "@/components/document-editor/review/types";
+import { useDraftOwner } from "@/hooks/useDraftOwner";
 import { useEditableDocument, type DocumentStore } from "@/hooks/useEditableDocument";
 import { queryKeys } from "@/lib/queryKeys";
 
-export function documentTabDraftKey(issueId: string, documentKey: string) {
-  return `paperclip:doc-tab-draft:${issueId}:${documentKey}`;
+export function documentTabDraftKey(ownerId: string | undefined, issueId: string, documentKey: string) {
+  return ownerId === undefined ? null : `paperclip:doc-tab-draft:v2:${ownerId}:${issueId}:${documentKey}`;
 }
 
 export interface UseDocumentTabEditorOptions {
@@ -30,6 +31,7 @@ export function useDocumentTabEditor({
   defaultMode,
 }: UseDocumentTabEditorOptions) {
   const queryClient = useQueryClient();
+  const draftOwner = useDraftOwner();
   const store = useMemo<DocumentStore<IssueDocument>>(() => {
     const documentQueryKey = [
       ...queryKeys.issues.documents(issueId),
@@ -38,7 +40,7 @@ export function useDocumentTabEditor({
     ];
     const annotationsKey = queryKeys.issues.documentAnnotations(issueId, documentKey, "all");
     return {
-      draftKey: documentTabDraftKey(issueId, documentKey),
+      draftKey: documentTabDraftKey(draftOwner, issueId, documentKey),
       load: () => issuesApi.getDocument(issueId, documentKey),
       save: ({ document, title, body, baseRevisionId, acceptedSuggestions, live }) =>
         issuesApi.upsertDocument(issueId, documentKey, {
@@ -69,6 +71,6 @@ export function useDocumentTabEditor({
       },
       onSuggestionsRefused: () => void queryClient.invalidateQueries({ queryKey: annotationsKey }),
     };
-  }, [companyId, documentIssueId, documentKey, issueId, queryClient]);
+  }, [companyId, documentIssueId, documentKey, draftOwner, issueId, queryClient]);
   return useEditableDocument({ store, currentDoc, isHistoricalPreview, defaultMode });
 }

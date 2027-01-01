@@ -10,8 +10,8 @@ memory between two saves.
 `/api/companies/:companyId/documents/:documentId/live` is a WebSocket. The
 server checks access to the company and to the task or record that owns the
 document. It checks again after a change of members or permissions, and at least
-every 10 seconds while messages arrive. Messages wait until the check is done. A person without write access receives the
-text but cannot send steps.
+every 10 seconds while messages arrive. Messages wait until the check is done.
+A person without write access receives the text but cannot send steps.
 
 Each open document has one room in the server process. The room does not read
 the document. It puts ProseMirror steps in one order and keeps a log for windows
@@ -20,7 +20,10 @@ rejection, applies the steps that it missed, and sends its own steps again. A
 window that was too late has the next turn for a short time, so many writers do
 not block each other.
 
-The room closes after its last window leaves. An open socket does not prevent
+The room ends its live text when the last person who can write leaves. Readers
+then see the saved document, because nobody can merge new revisions into the
+live text. It starts again with the next writer. The room closes after its last
+window leaves. An open socket does not prevent
 idle sleep.
 
 ## Saving
@@ -33,6 +36,15 @@ session as one entry.
 
 When an agent or another client saves the document, the window that saves merges
 that revision into the live text.
+
+An agent needs some seconds between reading and writing, and people save new
+revisions in that time. While people have the document open, the server merges
+the agent's change line by line into the latest revision. The answer then has a
+notice, and its document holds the merged text. If both changed the same lines,
+the agent gets the usual 409.
+
+If the server refuses an accepted suggestion, the window takes its text out of
+the live text again.
 
 ## Reconnect and restart
 

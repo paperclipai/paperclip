@@ -141,6 +141,20 @@ describe("a live document room", () => {
     expect(room.contributorsOf(stamp)).toEqual([]);
   });
 
+  it("leaves the live text when only readers remain, and starts again with the next writer", () => {
+    const { room, ann, ben } = openRoom();
+    const reader = member("Reader", { canWrite: false });
+    room.join(reader);
+    room.leave(ann);
+    expect(reader.of("reset")).toHaveLength(0);
+    room.leave(ben);
+    expect(reader.of("reset")).toHaveLength(1);
+    expect(room.isSeeded).toBe(false);
+    const cam = member("Cam");
+    room.join(cam);
+    expect(cam.of("seed")).toHaveLength(1);
+  });
+
   it("goes on from the most advanced window after a restart", () => {
     const epoch = randomUUID();
     const room = new DocumentLiveRoom(() => now);
@@ -283,5 +297,16 @@ describe("the live document socket", () => {
     ben.send({ type: "steps", version: -1, steps: "no" });
     expect(await ben.closed).toBe(1007);
     await ann.waitFor("left");
+  });
+
+  it("limits how much text waits for an access check", async () => {
+    const ann = connect(randomUUID());
+    await ann.join();
+    await ann.waitFor("seed");
+    access.readAccess.mockImplementation(() => new Promise(() => undefined));
+    publishLiveEvent({ companyId, type: "activity.logged", payload: { entityId: ownerId } });
+    const steps = [{ stepType: "replace", text: "x".repeat(6 * 1024 * 1024) }];
+    for (let count = 0; count < 3; count += 1) ann.send({ type: "steps", version: count, steps, selection: null, isMerge: false });
+    expect(await ann.closed).toBe(1013);
   });
 });

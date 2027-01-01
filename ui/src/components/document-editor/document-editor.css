@@ -588,16 +588,16 @@
 .document-live-selection { background: color-mix(in oklab, var(--doc-person) 22%, transparent); }
 .document-live-caret {
   position: relative;
-  margin-inline: -1px;
-  border-inline-start: 2px solid var(--doc-person);
+  margin-inline: calc(var(--doc-caret-width) / -2);
+  border-inline-start: var(--doc-caret-width) solid var(--doc-person);
   user-select: none;
   word-break: normal;
 }
-.document-live-caret::after { position: absolute; inset: -0.3em -0.4em; content: ""; }
+.document-live-caret::after { position: absolute; inset: calc(var(--doc-caret-reach) * -1); content: ""; }
 .document-live-caret-label {
   position: absolute;
   bottom: 100%;
-  inset-inline-start: -2px;
+  inset-inline-start: calc(var(--doc-caret-width) * -1);
   z-index: 2;
   max-width: calc(var(--spacing) * 48);
   overflow: hidden;
@@ -608,21 +608,21 @@
   font-family: var(--font-sans);
   font-size: var(--doc-text-note);
   font-style: normal;
-  font-weight: 500;
-  line-height: 1.4;
+  font-weight: var(--font-weight-medium);
+  line-height: var(--doc-leading-1-15);
   letter-spacing: normal;
   text-decoration: none;
   text-overflow: ellipsis;
   white-space: nowrap;
   opacity: 0;
   pointer-events: none;
-  transition: opacity 150ms;
+  transition: opacity var(--doc-caret-label-duration);
 }
 .document-live-caret:is([data-active], :hover) .document-live-caret-label { opacity: 1; }
 .document-live-people { display: flex; align-items: center; gap: calc(var(--spacing) * 1); padding-inline: calc(var(--spacing) * 1); }
 .document-live-people li { display: flex; }
-.document-live-person { border-radius: 9999px; outline: 2px solid var(--doc-person); outline-offset: 1px; cursor: pointer; }
-.document-live-person:focus-visible { outline: 2px solid var(--ring); outline-offset: 3px; }
+.document-live-person { border-radius: var(--doc-radius-round); outline: var(--doc-person-ring) solid var(--doc-person); outline-offset: var(--doc-person-gap); cursor: pointer; }
+.document-live-person:focus-visible { outline-color: var(--ring); }
 .document-live-more { color: var(--muted-foreground); font-size: var(--doc-text-note); }
 
 @container document (max-width: 30rem) {
