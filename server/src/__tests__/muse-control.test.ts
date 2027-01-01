@@ -21,6 +21,7 @@ import { MUSE_PUBLIC_ROUTES, MUSE_CLIENT_VERSION, MUSE_TASK_ACCESS_CLIENT_VERSIO
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { registerMusePickupCases } from "./helpers/muse-foreground-cases.js";
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
+import { captureTransactionQueries, explainGenericPlan } from "./helpers/query-plan.js";
 import { canStartNewExternalBotWork } from "../services/heartbeat/external-bot-admission.js";
 import { museOAuth } from "../services/muse-oauth.js";
 import { createPublicMcpOAuth, hashMcpSecret } from "../services/public-mcp/oauth.js";
@@ -3918,13 +3919,16 @@ describe("personal Muse control plane",()=>{
     try {
       await offer.identify("10");
       await db.execute(sql`analyze muse_mailbox_items`);
-      const plan = await db.execute(sql`explain (format json)
-        select id, "references" from muse_mailbox_items
-        where company_id = ${f.company.id}::uuid and binding_id = ${f.binding.id}::uuid
-          and binding_generation = ${f.binding.generation} and assignment_id = ${f.assignment.id}::uuid
-          and kind = 'assignment' order by id limit 1 for update`);
-      expect(JSON.stringify(plan)).toContain("muse_mailbox_offer_idx");
-      expect(await offer.read()).toMatchObject({ assignmentId: f.assignment.id, status: "offered" });
+      const { result, queries } = await captureTransactionQueries(db, wrappedDb => {
+        const reader: typeof db = Object.create(wrappedDb);
+        const broker = museRunnerBroker(reader, { publicOrigin: oauthOrigin });
+        return offerControls({ ...f, broker }).read();
+      });
+      expect(result).toMatchObject({ assignmentId: f.assignment.id, status: "offered" });
+      const lookup = queries.find(({ query }) => /from "muse_mailbox_items".*for update/is.test(query));
+      expect(lookup).toBeDefined();
+      const plan = await explainGenericPlan(db, lookup!);
+      expect(plan).toContainEqual(expect.objectContaining({ index: "muse_mailbox_offer_idx" }));
       expect(await offer.read()).toMatchObject({ status: "already_presented", revision: f.assignment.revision });
       expect(f.sent).toHaveLength(0);
     } finally {
