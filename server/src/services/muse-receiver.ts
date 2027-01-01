@@ -228,7 +228,7 @@ function createReceiver(db:Db) {
       if ("pending" in access) return idle;
       if (!("stopOnly" in access)) return access;
       const item = await nextItem(tx, current, access.stopOnly);
-      if (!item) return undefined;
+      if (!item) return access.ready ? undefined : idle;
       if (item.kind !== "authority_revoked" && (!access.ready || current.status !== "ready" ||
           !current.verifiedReplyAt || !current.receiverContactAt || isReturningMuseReceiver(current, Date.now()) ||
           !await museExternalAgents(db).canSignalReturningOffer(tx, current, item))) return idle;
@@ -240,13 +240,14 @@ function createReceiver(db:Db) {
       result = await recordContact();
       if (contacted && persistedContactAt !== undefined) previous.set(contacted.id, persistedContactAt);
       if (observation && contacted) {
-        await observation.wait(Math.max(0, Math.ceil(deadline - performance.now())));
-        const offer = await recheckOffer(contacted);
-        if (offer) result = offer;
-        else if (performance.now() < deadline) {
-          await observation.wait(Math.ceil(deadline - performance.now()));
-          result = await recheckOffer(contacted) ?? idle;
-        }
+        do {
+          await observation.wait(Math.max(0, Math.ceil(deadline - performance.now())));
+          const offer = await recheckOffer(contacted);
+          if (offer) {
+            result = offer;
+            break;
+          }
+        } while (performance.now() < deadline);
       }
     } finally {
       observation?.unsubscribe();

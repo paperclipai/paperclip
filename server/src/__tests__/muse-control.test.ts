@@ -185,11 +185,13 @@ describe("personal Muse control plane",()=>{
           expect(release).not.toHaveBeenCalled();
         }
         if (change === "rolled back") {
-          await expect(db.transaction(async tx => {
-            await notifyExternalAgentSettlement(tx, { companyId, bindingId });
-            throw new Error("No committed offer");
-          })).rejects.toThrow("No committed offer");
-          await vi.waitFor(() => expect(waiting).toHaveBeenCalledTimes(2));
+          for (let rollbacks = 1; rollbacks <= 2; rollbacks++) {
+            await expect(db.transaction(async tx => {
+              await notifyExternalAgentSettlement(tx, { companyId, bindingId });
+              throw new Error("No committed offer");
+            })).rejects.toThrow("No committed offer");
+            await vi.waitFor(() => expect(waiting).toHaveBeenCalledTimes(rollbacks + 1));
+          }
         }
         const runId = run.id, nativeSessionId = randomUUID();
         const [issue] = await db.insert(issues).values({ companyId, title: "Returning", assigneeAgentId: agentId,
