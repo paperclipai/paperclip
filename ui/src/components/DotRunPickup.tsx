@@ -7,6 +7,17 @@ import { dotPickupPrompt } from "@/lib/dot-setup-prompt";
 import { AgentSetupPrompt } from "./AgentSetupPrompt";
 import { QueryErrorState, useQueryView } from "./QueryView";
 
+export function DotChatApprovalHint({ beforePickup = false }: { beforePickup?: boolean }) {
+  return (
+    <span className="text-xs text-muted-foreground">
+      Check your Dot conversation in{" "}
+      <a href="https://chatgpt.com/" target="_blank" rel="noopener noreferrer" className="underline underline-offset-2 hover:text-foreground">ChatGPT</a>
+      {beforePickup ? " for an approval request before using the pickup prompt."
+        : " for any approval request."}
+    </span>
+  );
+}
+
 export function DotRunPickup({ companyId, issueId, agentId, runId, userId }: {
   companyId: string; issueId: string; agentId: string; runId: string; userId: string;
 }) {
@@ -63,6 +74,7 @@ export function DotRunPickup({ companyId, issueId, agentId, runId, userId }: {
   };
   return <>
     {retryStatus}
+    <DotChatApprovalHint beforePickup />
     <AgentSetupPrompt key={assignmentId}
       prompt={dotPickupPrompt({ companyId, agentId, runId, userId, bindingId, generation, assignmentId })}
       label="Copy Dot pickup prompt" title="Resume this chat in Dot"

@@ -70,7 +70,7 @@ const moreDestinations: readonly {
   { label: "Projects", to: "/projects", icon: Folder, group: 0, end: true },
   { label: "Routines", to: "/routines", icon: Repeat, group: 0 },
   { label: "Library", to: "/artifacts", icon: Boxes, group: 0 },
-  { label: "Databases", to: "/records", icon: Database, group: 0 },
+  { label: "Databases", to: "/databases", icon: Database, group: 0 },
   { label: "Agents", to: "/agents/all", icon: Network, group: 1 },
   { label: "Skills", to: "/skills", icon: Boxes, group: 1 },
   { label: "Plugins", to: "/apps", icon: Unplug, group: 1 },
@@ -257,7 +257,15 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
     () => countVisibleUnreadChats(chats.data, agents.data),
     [chats.data, agents.data],
   );
-  const pinnedNavigation = usePinnedNavigation(companyId, userId);
+  const activeAgentIds = useMemo(() => {
+    if (!agents.data) return null;
+    const ids = new Set<string>();
+    for (const agent of agents.data) {
+      if (agent.status !== "terminated") ids.add(agent.id);
+    }
+    return ids;
+  }, [agents.data]);
+  const pinnedNavigation = usePinnedNavigation(companyId, userId, { activeAgentIds });
   const pinnedTaskIds = useMemo(() => {
     if (!companyId || !session.isSuccess) return [];
     const prefix = taskPinKey(companyId, "");
@@ -469,6 +477,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
       items={pinnedAgentGridItems}
       availableAgents={unpinnedGridAgents}
       canPin={pinnedNavigation.canPin}
+      canPinMore={pinnedNavigation.canPinAgent}
       touchMode={isTouchOrMobile}
       editMode={editMode}
       onPin={pinnedNavigation.toggle}

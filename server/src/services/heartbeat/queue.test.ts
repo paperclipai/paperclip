@@ -11,6 +11,7 @@ import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { errorHandler } from "../../middleware/error-handler.js";
 import { museTransportRoutes } from "../../routes/muse.js";
+import type { SelectedQueuedRun } from "../../modules/external-agents/index.js";
 import { createFreshIssueRunStore, createPostgresWakeQueueAdapter, createWakeAdmissionWriter } from "../../modules/wake-queue/adapters/postgres.js";
 import { createReleaseIssueExecution } from "../../modules/wake-queue/application/use-cases.js";
 import { canStartNewExternalBotWork } from "./external-bot-admission.js";
@@ -2371,6 +2372,34 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     expect((await db.select().from(issues).where(eq(issues.id, issue.id)))[0].status).toBe("todo");
     expect(deps.executeRun).not.toHaveBeenCalled();
     expect(deps.setRunStatusFromLive).not.toHaveBeenCalled();
+  });
+
+  it("keeps two selections separate from the ordinary drain behind an active pass", async () => {
+    const { run, agent, issue } = await fixture("queued");
+    await db.update(heartbeatRuns).set({ responsibleUserId: "queue-test-user" }).where(eq(heartbeatRuns.id, run.id));
+    const deps = callbacks(db);
+    const current = { ...agent, adapterType: "paperclip_runner" as const, adapterConfig: { provider: "grok_bot" } };
+    deps.getAgent.mockResolvedValue(current);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    deps.getSchedulingSuppression.mockImplementationOnce(async () => {
+      await gate;
+      return { suppressed: true, reason: "task_drain" } as const;
+    });
+    const queue = createHeartbeatQueue(db, deps);
+    const pick = (runId: string) => queue.startNextQueuedRunForAgent(agent.id, false, false, undefined, {
+      companyId: agent.companyId, agentId: agent.id, runId, issueId: issue.id, bindingId: randomUUID(),
+    } as SelectedQueuedRun);
+    const active = queue.startNextQueuedRunForAgent(agent.id);
+    const stale = pick(randomUUID());
+    const drain = queue.startNextQueuedRunForAgent(agent.id);
+    const other = pick(run.id);
+    release();
+    expect(await Promise.all([active, stale, other])).toEqual([[], [], []]);
+    expect(await drain).toEqual([expect.objectContaining({ id: run.id, status: "running" })]);
+    expect(deps.canStartNewExternalBotWork).toHaveBeenCalledWith(current);
+    expect(deps.canStartNewExternalBotWork).toHaveBeenCalledWith(current, run.id);
+    expect(deps.executeRun).toHaveBeenCalledExactlyOnceWith(run.id);
   });
 
   it("admits the same queued input after the external connection is repaired", async () => {

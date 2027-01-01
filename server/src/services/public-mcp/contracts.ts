@@ -16,6 +16,12 @@ export class McpApiError extends Error {
 /** Messages intentionally safe to return across the public tool boundary. */
 export class McpCapabilityError extends Error {}
 
+export const GROK_RUNNER_RECONNECTING = "grok_runner_reconnecting";
+
+export function isGrokRunnerReconnecting(error: { code?: unknown; status?: unknown; reason?: unknown }) {
+  return error.code === "temporarily_unavailable" && error.status === 409 && error.reason === GROK_RUNNER_RECONNECTING;
+}
+
 export type ApiDispatch = (principal: McpPrincipal, method: "GET" | "POST" | "PATCH" | "PUT", path: string, body?: unknown) => Promise<unknown>;
 
 export const company = { companyId: z.uuid().describe("The company explicitly authorized by this connection. Copy the exact companyId from paperclip_connection and wait for that result before dependent tool calls. Never guess an ID or use a placeholder.") };

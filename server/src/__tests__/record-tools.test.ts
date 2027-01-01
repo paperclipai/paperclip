@@ -149,15 +149,15 @@ describe("record tools", () => {
       { ...base, name: "list_record_databases", arguments: { prefix: "marketing", search: "camp" } },
       api.fetcher,
     )) as Record<string, any>;
-    expect(listed.href).toBe("/ACME/records");
-    expect(listed.databases[0].href).toBe("/ACME/records/marketing/campaigns");
+    expect(listed.href).toBe("/ACME/databases");
+    expect(listed.databases[0].href).toBe("/ACME/databases/marketing/campaigns");
     expect(api.calls[0]?.runId).toBe(RUN_ID);
 
     const compact = (await callRecordTool(
       { ...base, name: "get_record_database", arguments: { database: "marketing/campaigns" } },
       api.fetcher,
     )) as Record<string, any>;
-    expect(compact.href).toBe("/ACME/records/marketing/campaigns");
+    expect(compact.href).toBe("/ACME/databases/marketing/campaigns");
     expect(compact).not.toHaveProperty("derivedJsonSchema");
 
     const withSchema = (await callRecordTool(
@@ -208,7 +208,7 @@ describe("record tools", () => {
       ],
     });
     expect(created.accessMode).toBe("restricted");
-    expect(created.href).toBe("/ACME/records/hiring/candidates");
+    expect(created.href).toBe("/ACME/databases/hiring/candidates");
 
     await expect(
       callRecordTool(
@@ -519,14 +519,14 @@ describe("record tools", () => {
       },
       api.fetcher,
     )) as Record<string, any>;
-    expect(queried.records[0].href).toBe(`/ACME/records/item/${RECORD_ID}`);
+    expect(queried.records[0].href).toBe(`/ACME/databases/item/${RECORD_ID}`);
 
     const forTask = (await callRecordTool(
       { ...base, name: "query_records", arguments: {} },
       api.fetcher,
     )) as Record<string, any>;
     expect(forTask.taskId).toBe(ISSUE_ID);
-    expect(forTask.records[0].href).toBe(`/ACME/records/item/${RECORD_ID}`);
+    expect(forTask.records[0].href).toBe(`/ACME/databases/item/${RECORD_ID}`);
   });
 
   it("upserts records and threads expectedGeneration across update_record relations, task unlink, and removeAttachments", async () => {
@@ -567,7 +567,7 @@ describe("record tools", () => {
       api.fetcher,
     )) as Record<string, any>;
     expect(upserted.created).toBe(true);
-    expect(upserted.record.href).toBe(`/ACME/records/item/${RECORD_ID}`);
+    expect(upserted.record.href).toBe(`/ACME/databases/item/${RECORD_ID}`);
 
     const updated = (await callRecordTool(
       {
@@ -827,5 +827,101 @@ describe("record tools", () => {
       ),
     ).rejects.toMatchObject({ status: 422, details: { code: "record_attachment_too_large" } } satisfies Partial<HttpError>);
     expect(failCleaned).toBe(true);
+  });
+
+  it("attach_record_file sends per-file metadata JSON and update_record supports updateAttachments", async () => {
+    const api = fakeApi({
+      [`POST /companies/${COMPANY}/records/${RECORD_ID}/attachments`]: {
+        status: 201,
+        body: {
+          attachment: {
+            id: "44444444-4444-4444-8444-444444444444",
+            assetId: ASSET_ID,
+            columnId: "55555555-5555-4555-8555-555555555555",
+            filename: "voiceover.wav",
+            contentType: "audio/wav",
+            byteSize: 12,
+            mediaKind: "audio",
+            contentPath: `/api/assets/${ASSET_ID}/content`,
+            metadata: { role: "voiceover", label: "Launch VO" },
+            createdAt: "2026-04-01T00:00:00.000Z",
+          },
+          record: recDetail({ databasePath: "marketing/assets", recordKey: "launch-video", generation: 2 }),
+        },
+      },
+      [`PATCH /companies/${COMPANY}/records/${RECORD_ID}/attachments/44444444-4444-4444-8444-444444444444`]: {
+        status: 200,
+        body: {
+          attachment: {
+            id: "44444444-4444-4444-8444-444444444444",
+            assetId: ASSET_ID,
+            columnId: "55555555-5555-4555-8555-555555555555",
+            filename: "voiceover.wav",
+            contentType: "audio/wav",
+            byteSize: 12,
+            mediaKind: "audio",
+            contentPath: `/api/assets/${ASSET_ID}/content`,
+            metadata: { role: "voiceover", label: "Launch VO", notes: "Mastered take 2" },
+            createdAt: "2026-04-01T00:00:00.000Z",
+          },
+          record: recDetail({ databasePath: "marketing/assets", recordKey: "launch-video", generation: 3 }),
+        },
+      },
+    });
+
+    const uploadRes = (await callRecordTool(
+      {
+        ...base,
+        name: "attach_record_file",
+        arguments: {
+          record: RECORD_ID,
+          path: "voiceover.wav",
+          column: "source_files",
+          metadata: { role: "voiceover", label: "Launch VO" },
+          expectedGeneration: 1,
+        },
+        readFile: async () => ({
+          filename: "voiceover.wav",
+          contentType: "audio/wav",
+          bytes: Buffer.from("RIFFDATA1234"),
+        }),
+      },
+      api.fetcher,
+    )) as Record<string, any>;
+
+    expect(uploadRes.attachment.metadata).toEqual({ role: "voiceover", label: "Launch VO" });
+    expect(JSON.parse(String(api.calls[0]?.formData?.get("metadata")))).toEqual({
+      role: "voiceover",
+      label: "Launch VO",
+    });
+
+    const updateRes = (await callRecordTool(
+      {
+        ...base,
+        name: "update_record",
+        arguments: {
+          record: RECORD_ID,
+          updateAttachments: [
+            {
+              attachmentId: "44444444-4444-4444-8444-444444444444",
+              column: "source_files",
+              metadata: { notes: "Mastered take 2" },
+              merge: true,
+            },
+          ],
+          expectedGeneration: 2,
+        },
+      },
+      api.fetcher,
+    )) as Record<string, any>;
+
+    expect(updateRes.generation).toBe(3);
+    expect(api.calls[1]?.method).toBe("PATCH");
+    expect(api.calls[1]?.body).toEqual({
+      metadata: { notes: "Mastered take 2" },
+      merge: true,
+      column: "source_files",
+      expectedGeneration: 2,
+    });
   });
 });

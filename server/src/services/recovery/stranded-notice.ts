@@ -72,6 +72,8 @@ const STRANDED_RECOVERY_NOTICE_TITLES_BY_RUN_ERROR_CODE: Record<string, string> 
   acpx_auth_required: "Error: agent login required",
   context_window_exhausted: "Context window full — session reset",
   project_access_denied: "Project access required",
+  github_auth_required: "GitHub authorization required",
+  github_repo_not_accessible: "GitHub repository not accessible",
 };
 
 const TEMPORARY_SETUP_NEXT_ACTION = "Setting up the workspace took too long, so no agent work started. "
@@ -129,6 +131,18 @@ const SETUP_FAILURE_NOTICES: Record<string, StrandedRecoveryNoticeSeed> = {
     title: "Project access required",
     body: "This agent does not have access to this project, so the agent did not start. Running it again without granting access will fail the same way.",
     nextAction: "Grant this agent access to the project, then press Retry.",
+    tone: "danger",
+  },
+  github_auth_required: {
+    title: "GitHub authorization required",
+    body: "GitHub refused repository access while preparing the workspace, so the agent did not start. Running it again without GitHub authorization will fail the same way.",
+    nextAction: "Connect or authorize GitHub access for this project's repository, then press Retry.",
+    tone: "danger",
+  },
+  github_repo_not_accessible: {
+    title: "GitHub repository not accessible",
+    body: "The configured GitHub repository could not be accessed while preparing the workspace, so the agent did not start. Running it again without repository access will fail the same way.",
+    nextAction: "Verify the repository exists and that your GitHub connection can access it, then press Retry.",
     tone: "danger",
   },
 };
@@ -606,7 +620,7 @@ export function buildStrandedRecoveryEscalationNotice(input: {
     metadata: {
       version: 1,
       recoveryResponsibility: input.recoveryCause === "configuration_incomplete" ||
-        ["provider_quota", "claude_auth_required", "acpx_auth_required", "binding_not_allowed", "project_access_denied", "workspace_provider_failed"].includes(input.sourceRun?.errorCode ?? "")
+        ["provider_quota", "claude_auth_required", "acpx_auth_required", "binding_not_allowed", "project_access_denied", "workspace_provider_failed", "github_auth_required", "github_repo_not_accessible"].includes(input.sourceRun?.errorCode ?? "")
         ? "user" : "system",
       sourceRunId: input.sourceRun?.id ?? null,
       sections,

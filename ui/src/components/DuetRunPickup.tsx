@@ -51,14 +51,16 @@ function PickupRow({ run, agentRef, multiple }: { run: PickupRun; agentRef: stri
 }
 
 /** The run projection, not the agent's current settings, identifies work still awaiting pickup. */
-export function DuetRunPickup({ activeRun, liveRuns = [], agentMap }: {
+export function DuetRunPickup({ activeRun, liveRuns = [], agentMap, stoppingRunId }: {
   activeRun?: PickupRun | null;
   liveRuns?: readonly PickupRun[];
   agentMap?: ReadonlyMap<string, Agent>;
+  stoppingRunId?: string | null;
 }) {
   const runs = liveRuns.filter(run => run.id !== activeRun?.id);
   if (activeRun) runs.unshift(activeRun);
-  const waiting = runs.filter(run => run.execution && (run.execution.manualPickup === "claude_duet" || pickupBlocker(run)) &&
+  const waiting = runs.filter(run => run.id !== stoppingRunId && run.execution &&
+    (run.execution.manualPickup === "claude_duet" || pickupBlocker(run)) &&
     ((run.status === "queued" && !run.startedAt && run.execution.phase === "queued") ||
       (run.status === "running" && run.execution.phase === "waiting_for_provider")));
   if (!waiting.length) return null;

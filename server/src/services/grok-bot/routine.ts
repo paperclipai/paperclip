@@ -101,21 +101,25 @@ export function grokRoutineService(db: Db, deliver: Delivery = deliverGrokRoutin
   }
 
   async function state(companyId: string, agentId: string, bindingId: string) {
-    const [routine] = await db.select().from(routines).where(and(eq(routines.companyId, companyId),
-      eq(routines.agentId, agentId), eq(routines.bindingId, bindingId)));
-    if (!routine) return null;
-    const [last] = await db.select({ id: dispatches.id, kind: dispatches.kind, status: dispatches.status,
+    const last = db.select({ id: dispatches.id, kind: dispatches.kind, status: dispatches.status,
       httpStatus: dispatches.httpStatus, sentAt: dispatches.sentAt, acknowledgedAt: dispatches.acknowledgedAt, expiresAt: dispatches.expiresAt })
-      .from(dispatches).where(and(eq(dispatches.companyId, companyId), eq(dispatches.routineId, routine.id),
-        eq(dispatches.routineRevision, routine.revision))).orderBy(desc(dispatches.createdAt)).limit(1);
-    const [binding] = await db.select().from(bindings).where(and(eq(bindings.id, bindingId), eq(bindings.companyId, companyId),
-      eq(bindings.agentId, agentId), eq(bindings.generation, routine.bindingGeneration), isNull(bindings.revokedAt)));
-    const [grant] = binding?.grantId ? await db.select().from(mcpOauthGrants)
-      .where(and(eq(mcpOauthGrants.id, binding.grantId), isNull(mcpOauthGrants.revokedAt), grokGrantAccessIsCurrent)) : [];
-    return { bindingId, botName: routine.botName, revision: routine.revision, configured: true,
-      verified: !!routine.verifiedAt && !!binding && !!grant && binding.grantId === routine.verifiedGrantId,
-      verifiedAt: routine.verifiedAt, lastContactAt: routine.lastContactAt,
-      recoveryNeeded: await recoveryNeeded(companyId, agentId), lastExchange: last ?? null };
+      .from(dispatches).where(and(eq(dispatches.companyId, companyId), eq(dispatches.routineId, routines.id),
+        eq(dispatches.routineRevision, routines.revision))).orderBy(desc(dispatches.createdAt)).limit(1).as("last_exchange");
+    const [routine] = await db.select({
+      bindingId: routines.bindingId, botName: routines.botName, revision: routines.revision,
+      verifiedAt: routines.verifiedAt, lastContactAt: routines.lastContactAt,
+      verified: sql<boolean>`${routines.verifiedAt} is not null and ${mcpOauthGrants.id} is not null`,
+      lastExchange: { id: last.id, kind: last.kind, status: last.status, httpStatus: last.httpStatus,
+        sentAt: last.sentAt, acknowledgedAt: last.acknowledgedAt, expiresAt: last.expiresAt },
+    }).from(routines)
+      .leftJoin(bindings, and(eq(bindings.id, routines.bindingId), eq(bindings.companyId, routines.companyId),
+        eq(bindings.agentId, routines.agentId), eq(bindings.generation, routines.bindingGeneration), isNull(bindings.revokedAt)))
+      .leftJoin(mcpOauthGrants, and(eq(mcpOauthGrants.id, bindings.grantId), eq(mcpOauthGrants.id, routines.verifiedGrantId),
+        isNull(mcpOauthGrants.revokedAt), grokGrantAccessIsCurrent))
+      .leftJoinLateral(last, sql`true`)
+      .where(and(eq(routines.companyId, companyId), eq(routines.agentId, agentId), eq(routines.bindingId, bindingId)));
+    if (!routine) return null;
+    return { ...routine, configured: true, recoveryNeeded: await recoveryNeeded(companyId, agentId) };
   }
 
   async function configure(input: { companyId: string; agentId: string; bindingId: string; operatorId: string;

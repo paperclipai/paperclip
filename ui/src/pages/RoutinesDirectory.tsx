@@ -207,18 +207,20 @@ export function RoutinesDirectory() {
     <div className="min-w-0 max-w-full space-y-6">
       <h1 className="sr-only">Routines Directory</h1>
 
-      <RoutinesViewSwitch activeView="directory" />
-
       {templatesView.kind === "error" ? (
-        <QueryErrorState
-          error={templatesView.error}
-          action="load routine templates"
-          onRetry={templatesView.retry}
-          retrying={templatesView.isFetching}
-        />
+        <>
+          <RoutinesViewSwitch activeView="directory" />
+          <QueryErrorState
+            error={templatesView.error}
+            action="load routine templates"
+            onRetry={templatesView.retry}
+            retrying={templatesView.isFetching}
+          />
+        </>
       ) : (
         <RoutineTemplateDirectory
           key={selectedCompanyId}
+          scope={<RoutinesViewSwitch activeView="directory" />}
           templates={templatesQuery.data ?? []}
           agents={agentOptions}
           projects={projectOptions}

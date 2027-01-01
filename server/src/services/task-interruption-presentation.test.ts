@@ -328,6 +328,18 @@ it("keeps Retry for a Retry declined for its requester's access, since a new cli
     .toMatchObject({ state: "failed", canRetry: true, retryWait: { reason: "retry_authority_denied" } });
 });
 
+it("preserves the Duet expiry warning when a Retry waits for new authority", () => {
+  const failed = { ...run, errorCode: "native_provider_terminal_failed", resultJson: null, expiredAcceptedAssignment: "claude_duet" as const };
+  const state = { run: failed, agent, paused: false, approval: false };
+  for (const [executionWaitReason, canRetry] of [["retry_authority_denied", true], ["previous_execution_unverified", false]] as const) {
+    const retryWait = { id: "retry", requestedAt: new Date(), sourceRunId: failed.id, executionWaitReason };
+    expect(projectTaskInterruption(issue, { ...state, retryWait })).toMatchObject({
+      state: "failed", canRetry, expiredAcceptedAssignment: "claude_duet", retryWait: { reason: executionWaitReason },
+    });
+  }
+  expect(projectTaskInterruption({ ...issue, status: "done" }, state)).not.toHaveProperty("expiredAcceptedAssignment");
+});
+
 it("preserves the actual workspace preparation error without changing retry authority", () => {
   const failedRun = { ...run, errorCode: "workspace_validation_failed",
     error: "The selected project has no repository source for a remote workspace.", resultJson: null };
@@ -676,6 +688,50 @@ describe("task project-access interruption", () => {
       paused: false,
       approval: false,
     })).not.toHaveProperty("retryWait");
+  });
+
+  it("explains github_auth_required and github_repo_not_accessible failures instead of showing a generic retry banner", () => {
+    const githubAuthRun = {
+      ...run,
+      errorCode: "github_auth_required",
+      error: "remote_workspace_operation_failed: operation=prepare exit=1; remote_workspace_prepare_failed: stage=clone git=auth_failed exit=128 program=git",
+      resultJson: {
+        executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+        connectionFailure: {
+          schemaVersion: 1,
+          provider: "git",
+          operation: "clone",
+          reason: "authentication_failed",
+        },
+      },
+    };
+    expect(projectTaskInterruption(issue, { run: githubAuthRun, agent, paused: false, approval: false }))
+      .toMatchObject({
+        state: "failed",
+        canRetry: true,
+        retryWait: {
+          reason: "github_auth_required",
+          message: expect.stringContaining("GitHub"),
+        },
+      });
+    const repoNotAccessibleRun = { ...githubAuthRun, errorCode: "github_repo_not_accessible" };
+    expect(projectTaskInterruption(issue, { run: repoNotAccessibleRun, agent, paused: false, approval: false }))
+      .toMatchObject({
+        state: "failed",
+        canRetry: true,
+        retryWait: {
+          reason: "github_repo_not_accessible",
+          message: expect.stringContaining("GitHub"),
+        },
+      });
+    // Old assignee failures do not blame the current assignee.
+    expect(projectTaskInterruption(issue, { run: { ...githubAuthRun, agentId: "previous-agent" }, agent, paused: false, approval: false }))
+      .not.toHaveProperty("retryWait");
+    // Higher-priority user gates still win over the failed run banner.
+    expect(projectTaskInterruption(issue, { run: githubAuthRun, agent, paused: false, approval: true }))
+      .toMatchObject({ userAction: "approval" });
+    expect(projectTaskInterruption(issue, { run: githubAuthRun, agent, paused: true, approval: false }))
+      .toMatchObject({ userAction: "resume" });
   });
 
   it("keeps approval, pause, running and completed states authoritative", () => {

@@ -162,9 +162,9 @@ describe("routine template native tools", () => {
           installedRoutines: [{ id: ROUTINE, title: "Hourly PR Follow-up", status: "active" }],
         }),
         templateSummary({
-          key: "paperclipai/routines/daily-staging-qa-smoke",
-          slug: "daily-staging-qa-smoke",
-          name: "Daily Staging QA Smoke",
+          key: "paperclipai/routines/morning-open-loops",
+          slug: "morning-open-loops",
+          name: "Morning open-loops briefing",
         }),
       ],
     });

@@ -1,11 +1,14 @@
+import { createHash } from "node:crypto";
+import { verifiedIdleGrokRoutine } from "./grok-bot/eligibility.js";
 import { and, eq, isNull, ne, or, sql } from "drizzle-orm";
 import {
-  agents, authUsers, companyMemberships, dotAgentBindings, heartbeatRuns, instanceUserRoles, mcpOauthGrants,
-  mcpOauthTokens, principalPermissionGrants, type Db,
+  agents, authUsers, companies, companyMemberships, dotAgentBindings, heartbeatRuns, instanceUserRoles, mcpOauthGrants,
+  grokBotRoutines, mcpOauthTokens, principalPermissionGrants, type Db,
 } from "@paperclipai/db";
+import type { InstanceExperimentalSettings } from "@paperclipai/shared";
 import { canConfigureAgentConnection } from "../modules/agent-lifecycle/index.js";
 import { inUuidArray } from "../database-id-filter.js";
-import { conflict } from "../errors.js";
+import { conflict, forbidden } from "../errors.js";
 import { agentVisibleToUserSql } from "./agent-privacy.js";
 import type { AgentConfigurationPatch, AgentConfigurationRecord } from "../lib/agent-records.js";
 import { authorizationServiceWithRetainedRows, type RetainedAuthorizationRows } from "./authorization.js";
@@ -59,6 +62,10 @@ export async function externalBotEnabled(db: Db, provider: ExternalBotProvider, 
   const experimental = queryOwner
     ? await settings.getExperimentalReadOnly(queryOwner)
     : await settings.getExperimental();
+  return externalBotEnabledIn(experimental, provider);
+}
+
+export function externalBotEnabledIn(experimental: InstanceExperimentalSettings, provider: ExternalBotProvider) {
   if (provider === "claude_duet") return experimental.enableClaudeDuet === true;
   return provider === "openai_dot" ? experimental.enableOpenAiDot : provider === "grok_bot" && experimental.enableGrokBot;
 }
@@ -140,6 +147,46 @@ export async function availableDuetOperators(db: Db, companyId?: string, agentId
   return available;
 }
 
+export async function readIdleGrokBindings(db: Pick<Db, "select">, checkBudget: () => void) {
+  const rows = await db.select({
+    bindingId: dotAgentBindings.id, generation: dotAgentBindings.generation, readyAt: dotAgentBindings.readyAt,
+    grantId: mcpOauthGrants.id, agentId: agents.id, routineId: grokBotRoutines.id,
+    externalBindingId: sql<string | null>`${agents.adapterConfig}->>'externalBindingId'`,
+    revision: grokBotRoutines.revision, verifiedAt: grokBotRoutines.verifiedAt, lastContactAt: grokBotRoutines.lastContactAt,
+    secretId: grokBotRoutines.secretId, secretVersion: grokBotRoutines.secretVersion,
+    ...operatorColumns,
+  }).from(dotAgentBindings)
+    .innerJoin(companies, and(eq(companies.id, dotAgentBindings.companyId), eq(companies.status, "active")))
+    .innerJoin(agents, and(eq(agents.id, dotAgentBindings.agentId), eq(agents.companyId, companies.id),
+      eq(agents.status, "idle"), eq(agents.lifecycleState, "ready"), eq(agents.adapterType, "paperclip_runner"),
+      sql`${agents.adapterConfig}->>'provider' = 'grok_bot'`))
+    .innerJoin(mcpOauthGrants, and(eq(mcpOauthGrants.id, dotAgentBindings.grantId), eq(mcpOauthGrants.companyId, companies.id),
+      eq(mcpOauthGrants.agentId, agents.id), eq(mcpOauthGrants.userId, dotAgentBindings.operatorId), isNull(mcpOauthGrants.revokedAt)))
+    .innerJoin(authUsers, eq(authUsers.id, mcpOauthGrants.userId))
+    .innerJoin(companyMemberships, and(eq(companyMemberships.companyId, companies.id), eq(companyMemberships.principalType, "user"),
+      eq(companyMemberships.principalId, authUsers.id), eq(companyMemberships.status, "active")))
+    .leftJoin(instanceUserRoles, operatorAdminJoin)
+    .leftJoin(principalPermissionGrants, operatorGrantJoin)
+    .innerJoin(grokBotRoutines, and(eq(grokBotRoutines.bindingId, dotAgentBindings.id),
+      eq(grokBotRoutines.companyId, companies.id), eq(grokBotRoutines.agentId, agents.id),
+      eq(grokBotRoutines.bindingGeneration, dotAgentBindings.generation), eq(grokBotRoutines.verifiedGrantId, mcpOauthGrants.id),
+      isNull(grokBotRoutines.recoveryRequiredAt), isNull(grokBotRoutines.recoveryReason), verifiedIdleGrokRoutine()))
+    .where(and(eq(dotAgentBindings.providerKind, "grok_bot"), eq(dotAgentBindings.status, "ready"),
+      isNull(dotAgentBindings.revokedAt), isNull(dotAgentBindings.pairingCodeHash), isNull(dotAgentBindings.challengeHash)))
+    .orderBy(dotAgentBindings.id).limit(1001);
+  if (rows.length > 1000) throw new Error("Too many Grok bindings for wake inspection");
+  const ready = new Map<string, { grantId: string; bindingId: string; generation: string }>();
+  for (const row of rows) {
+    checkBudget();
+    if (row.externalBindingId === row.bindingId && row.membership.membershipRole !== "viewer" && row.generation > 0 && row.revision > 0
+      && row.verifiedAt && row.readyAt && row.lastContactAt && (await operatorPermissionDecision(db as Db, row)).allowed) {
+      ready.set(row.grantId, { grantId: row.grantId, bindingId: row.bindingId,
+        generation: createHash("sha256").update(JSON.stringify(row)).digest("hex") });
+    }
+  }
+  return ready;
+}
+
 /** Persistent agent authority, distinct from task/run authority enforced by the broker. */
 export async function authorizeExternalBotBinding(db: Db, principal: McpPrincipal, options: {
   requireReady?: boolean; allowPaused?: boolean; provider?: ExternalBotProvider;
@@ -207,6 +254,45 @@ export async function authorizeExternalBotBinding(db: Db, principal: McpPrincipa
     else await authorizeExternalBotOperator(db, binding.companyId, binding.operatorId);
   }
   return binding;
+}
+
+export async function authorizeGrokExecution(db: Db, binding: Pick<typeof dotAgentBindings.$inferSelect,
+  "id" | "companyId" | "agentId" | "operatorId" | "grantId">) {
+  const [row] = await db.select({
+    status: agents.status,
+    adapterType: agents.adapterType,
+    adapterConfig: agents.adapterConfig,
+    oauthGrantId: mcpOauthGrants.id,
+    ...operatorColumns,
+  }).from(agents)
+    .innerJoin(companies, and(eq(companies.id, agents.companyId), eq(companies.status, "active")))
+    .innerJoin(companyMemberships, and(
+      eq(companyMemberships.companyId, agents.companyId),
+      eq(companyMemberships.principalType, "user"),
+      eq(companyMemberships.principalId, binding.operatorId),
+      eq(companyMemberships.status, "active"),
+    ))
+    .innerJoin(authUsers, eq(authUsers.id, companyMemberships.principalId))
+    .leftJoin(instanceUserRoles, operatorAdminJoin)
+    .leftJoin(principalPermissionGrants, operatorGrantJoin)
+    .leftJoin(mcpOauthGrants, and(
+      binding.grantId ? eq(mcpOauthGrants.id, binding.grantId) : sql`false`,
+      eq(mcpOauthGrants.companyId, agents.companyId),
+      eq(mcpOauthGrants.agentId, agents.id),
+      eq(mcpOauthGrants.userId, companyMemberships.principalId),
+      eq(mcpOauthGrants.purpose, "agent"),
+      sql`${mcpOauthGrants.scopes} @> '["paperclip:agent"]'::jsonb`,
+      grokGrantAccessIsCurrent,
+      isNull(mcpOauthGrants.revokedAt),
+    ))
+    .where(and(eq(agents.id, binding.agentId), eq(agents.companyId, binding.companyId)));
+  if (!row || row.membership.membershipRole === "viewer" || ["paused", "terminated", "pending_approval"].includes(row.status) ||
+      row.adapterType !== "paperclip_runner" || row.adapterConfig.provider !== "grok_bot" ||
+      row.adapterConfig.externalBindingId !== binding.id) {
+    throw forbidden("Current external agent or authorizer authority is unavailable.");
+  }
+  if (!row.oauthGrantId) throw forbidden("External agent grant authority is unavailable.");
+  await checkOperatorPermission(db, row);
 }
 
 export async function authorizeExternalBotOperator(db: Db, companyId: string, operatorId: string, agentId?: string) {

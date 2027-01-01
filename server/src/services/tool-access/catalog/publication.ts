@@ -218,7 +218,9 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
         ? googleProfileValue
         : null;
     const connectorPolicy = connectorToolPolicy(sourceTemplateKey, connection);
-    const preserveReviewedCatalog = connectorPolicy.quarantineNewEntries && existingRows.length > 0;
+    const preserveReviewedCatalog =
+      connectorPolicy.quarantineNewEntries &&
+      (existingRows.length > 0 || connectorPolicy.quarantineInitialDiscovery);
     const quarantineOnRefresh =
       (!refreshOptions.enableAllByDefault || preserveReviewedCatalog) &&
       (connectorPolicy.quarantineNewEntries || shouldQuarantineNewEntries(connection)) &&

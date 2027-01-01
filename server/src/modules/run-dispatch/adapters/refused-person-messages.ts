@@ -4,6 +4,7 @@ import { textAsUuid } from "../../../database-id-filter.js";
 import { parseObject } from "../../../adapters/utils.js";
 import { queuedCommentIdsFromRunContext, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../../../lib/queued-comment-context.js";
 import { notifyDeferredExecutionWork } from "../../../services/deferred-execution-notifications.js";
+import { executionRecoveryWait } from "../../../services/deferred-execution-wait.js";
 import { isUserCommentContinuationReason } from "../../../services/explicit-native-continuation.js";
 import { isPreDispatchExecutionWaitVerified } from "../../../services/pre-dispatch-execution-wait.js";
 import { undeliveredPersonCommentIds } from "../../../services/queued-comment-delivery.js";
@@ -68,8 +69,7 @@ export async function saveRefusedPersonMessages(tx: Db, run: HeartbeatRun, issue
       status: "deferred_issue_execution", runId: null, claimedAt: null, finishedAt: null, error: null, reason: wakeReason, updatedAt: now,
       payload: withQueuedCommentIdsInWakePayload({ ...payload,
         _paperclipWakeContext: withQueuedCommentIdsInRunContext(context, [commentId]),
-        executionWait: { ...parseObject(run.resultJson?.executionWait), reason: "execution_recovery",
-          message: "Waiting for execution recovery. Your message is saved." } }, [commentId]),
+        executionWait: { ...parseObject(run.resultJson?.executionWait), ...executionRecoveryWait() } }, [commentId]),
     }).where(and(eq(agentWakeupRequests.id, receipt.id), eq(agentWakeupRequests.companyId, run.companyId),
       eq(agentWakeupRequests.runId, run.id)));
   }

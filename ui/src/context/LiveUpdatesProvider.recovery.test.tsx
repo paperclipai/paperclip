@@ -470,6 +470,38 @@ describe("LiveUpdatesProvider connection recovery", () => {
     expect(container.textContent).not.toContain("new-run");
   });
 
+  it.each(["first socket open", "disconnected reconciliation"])("refreshes an idle external chat on %s without its own polling", async (recovery) => {
+    vi.stubGlobal("WebSocket", Socket);
+    const issueId = "external-chat";
+    const queryKey = queryKeys.issues.liveRuns(issueId);
+    const runRead = vi.fn<() => Promise<unknown>>().mockResolvedValue([]);
+    function ExternalChat() {
+      useTaskRunLiveUpdates({
+        companyId: "company-1", issueId, issueQueryRef: issueId, assigneeAgentId: "agent-1", reconcileOnFirstConnect: true,
+      });
+      const { data } = useQuery({ queryKey, queryFn: runRead });
+      return <span>{JSON.stringify(data)}</span>;
+    }
+    await act(async () => root.render(
+      <QueryClientProvider client={client}><LiveUpdatesProvider><ExternalChat /></LiveUpdatesProvider></QueryClientProvider>,
+    ));
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    const socket = Socket.instances[0]!;
+    expect(client.getQueryData(queryKey)).toEqual([]);
+    expect(runRead).toHaveBeenCalledTimes(1);
+    runRead.mockResolvedValue([{ id: "new-run", status: "running" }]);
+
+    if (recovery === "first socket open") {
+      await act(async () => socket.onopen?.());
+    } else {
+      await act(async () => socket.onclose?.());
+      await act(async () => vi.advanceTimersByTimeAsync(15_000));
+    }
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    expect(runRead).toHaveBeenCalledTimes(2);
+    expect(container.textContent).toContain("new-run");
+  });
+
   it.each(["initial", "background", "connection setup"])("refetches after an older empty %s read settles when run events arrive during it", async (phase) => {
     vi.stubGlobal("WebSocket", Socket);
     vi.spyOn(document, "hasFocus").mockReturnValue(false);
@@ -506,6 +538,36 @@ describe("LiveUpdatesProvider connection recovery", () => {
     expect(runRead).toHaveBeenCalledTimes(2);
     expect(client.getQueryData(queryKey)).toEqual([{ id: "new-run", status: "running" }]);
     expect(container.textContent).toContain("new-run");
+  });
+
+  it.each([true, false])("checks the pending queue read when another task frees a slot (manual pickup: %s)", async manual => {
+    vi.stubGlobal("WebSocket", Socket);
+    const queryKey = queryKeys.issues.liveRuns("DEMO-1");
+    const runRead = vi.fn<() => Promise<unknown>>().mockResolvedValue([]);
+    function TaskRuns() {
+      useTaskRunLiveUpdates({ companyId: "company-1", issueId: "issue-1", issueQueryRef: "DEMO-1", assigneeAgentId: "agent-1" });
+      useQuery({ queryKey, queryFn: runRead });
+      return null;
+    }
+    await act(async () => root.render(<QueryClientProvider client={client}><LiveUpdatesProvider><TaskRuns /></LiveUpdatesProvider></QueryClientProvider>));
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    const socket = Socket.instances[0];
+    await act(async () => socket.onopen?.());
+    const run = { id: "answer", agentId: "agent-1", status: "queued" };
+    const waiting = { ...run, execution: { agentQueue: { position: 1 }, manualPickup: manual ? "claude_duet" : undefined } };
+    const ready = { ...run, execution: { manualPickup: "claude_duet" } };
+    let resolveRead!: (rows: unknown[]) => void;
+    const pending = new Promise<unknown[]>(resolve => { resolveRead = resolve; });
+    runRead.mockClear().mockResolvedValueOnce(pending).mockResolvedValue([ready]);
+    await act(async () => { void client.invalidateQueries({ queryKey }); });
+    await act(async () => socket.onmessage?.({ data: JSON.stringify({ id: 1, companyId: "company-1",
+      type: "heartbeat.run.status", createdAt: new Date().toISOString(),
+      payload: { issueId: "other-task", agentId: run.agentId, runId: "other-run", status: "succeeded" } }) }));
+    expect(runRead).toHaveBeenCalledTimes(1);
+    await act(async () => resolveRead([waiting]));
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    expect(runRead).toHaveBeenCalledTimes(manual ? 2 : 1);
+    expect(client.getQueryData(queryKey)).toEqual([manual ? ready : waiting]);
   });
 
   it.each(["unmount", "disconnect", "company", "session", "task"])("discards the old follow-up refresh after %s during an older read", async (change) => {

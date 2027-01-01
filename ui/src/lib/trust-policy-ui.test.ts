@@ -18,10 +18,26 @@ describe("trust-policy-ui low-trust boundary helpers", () => {
     );
     expect(demoted.canCreateAgents).toBe(false);
     expect(demoted.canCreateSkills).toBe(true);
+    expect(demoted.canManageRecordDatabases).toBe(false);
 
     const restored = buildPermissionsForTrustPreset(demoted, "standard");
     expect(restored.canCreateAgents).toBe(false);
     expect(restored.trustPreset).toBe("standard");
+  });
+
+  it("resets record database management off when demoting to low-trust, and preserves opt-in when editing boundary", () => {
+    const demoted = buildPermissionsForTrustPreset(
+      { canCreateAgents: true, canCreateSkills: true, canManageRecordDatabases: true, trustPreset: "standard" },
+      "low_trust_review",
+    );
+    expect(demoted.canManageRecordDatabases).toBe(false);
+
+    const boundaryUpdated = setSingleLowTrustBoundaryTarget(
+      { ...demoted, canManageRecordDatabases: true },
+      "company-1",
+      { type: "project", id: "project-1" },
+    );
+    expect(boundaryUpdated.canManageRecordDatabases).toBe(true);
   });
 
   it("clears containment across a JSON permissions patch when restoring standard trust", () => {

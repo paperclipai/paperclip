@@ -937,6 +937,55 @@ async function awaitProviderDrainBarrier(input: {
   return false;
 }
 
+function closeDrainCompletedBeforeSuspend(input: {
+  commands: readonly {
+    commandId: string;
+    controllerSeq: number;
+    type: string;
+    status: string;
+    result?: unknown;
+  }[];
+  drainCommandId: string | null;
+  suspendCommandId: string | null;
+}): boolean {
+  if (input.drainCommandId === null) return false;
+  const drainCommand = input.commands.find(
+    (candidate) =>
+      candidate.commandId === input.drainCommandId &&
+      candidate.type === "runner.drain",
+  );
+  if (
+    drainCommand?.status !== "completed" ||
+    record(record(drainCommand.result).result).retainedEventsDrained !== true
+  ) {
+    return false;
+  }
+  const suspendCommand =
+    input.suspendCommandId !== null
+      ? input.commands.find(
+          (candidate) =>
+            candidate.commandId === input.suspendCommandId &&
+            candidate.type === "runner.suspend" &&
+            candidate.status === "completed",
+        )
+      : [...input.commands]
+          .reverse()
+          .find(
+            (candidate) =>
+              candidate.type === "runner.suspend" &&
+              candidate.status === "completed",
+          );
+  if (!suspendCommand || drainCommand.controllerSeq >= suspendCommand.controllerSeq) {
+    return false;
+  }
+  return !input.commands.some(
+    (candidate) =>
+      candidate.controllerSeq > drainCommand.controllerSeq &&
+      candidate.controllerSeq < suspendCommand.controllerSeq &&
+      candidate.type !== "runner.suspend",
+  );
+}
+
 const RECOVERY_BINDING_PASSTHROUGH_EVENT_TYPES: ReadonlySet<string> = new Set([
   "harness.ready", "session.started", "session.resumed",
 ]);
@@ -6705,6 +6754,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   async #drainSettledProviderEventsBeforeSuspend(
     timeoutMs = coldAdmissionTimeoutMs(this.options.provider ?? "codex", this.options.acpxAgent, false),
     providerStopConfirmed = false,
+    onDrainQueued?: (commandId: string) => void,
   ): Promise<boolean> {
     const core = this.#core;
     if (!core) return false;
@@ -6715,6 +6765,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           || (this.options.recoveryPurpose === "stop_cleanup" && providerStopConfirmed),
         commands: () => core.store.state.commands,
         queueDrain: (commandId) => {
+          onDrainQueued?.(commandId);
           core.queueCommand("runner.drain", {}, commandId, true);
         },
         pump: () => this.#pumpEventsSafely(),
@@ -7097,6 +7148,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     // `unsettled` and preserve its original bootstrap diagnostic.
     let runnerSuspended = false;
     let providerDrained = false;
+    let closeDrainCommandId: string | null = null;
+    let closeSuspendCommandId: string | null = null;
     let cleanupProviderStopConfirmed = false;
     let suspensionRequired = false;
     // runnerd exited on its own, unsuspended, while the session was open: it
@@ -7175,6 +7228,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           providerDrained = await this.#drainSettledProviderEventsBeforeSuspend(
             Math.min(drainCapMs, Math.max(0, preparationDeadline - Date.now())),
             cleanupProviderStopConfirmed,
+            (commandId) => { closeDrainCommandId = commandId; },
           );
         }
         timings.drainMs = Date.now() - drainStartedAt;
@@ -7203,6 +7257,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           commands: () => this.#core?.store.state.commands ?? [],
           queueSuspend: (commandId) => {
             timings.suspendQueuedAfterMs ??= Date.now() - closeStartedAt;
+            closeSuspendCommandId = commandId;
             this.#core?.queueCommand("runner.suspend", {}, commandId, true);
           },
           readRunnerState: async () => {
@@ -7240,6 +7295,19 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         proofWindowEnd = runnerSuspended ? "proven" : !suspensionExitCommitted ? "suspend_not_completed"
           : suspensionProofRefutation === "identity" ? "wrong_identity"
             : suspensionProofRefutation === "lifecycle" ? "not_suspended_after_settle" : "unreadable_after_window";
+      }
+      if (!providerDrained && closeDrainCommandId !== null && this.#core !== null) {
+        this.#pumpEventsSafely();
+        if (
+          closeDrainCompletedBeforeSuspend({
+            commands: this.#core.store.state.commands,
+            drainCommandId: closeDrainCommandId,
+            suspendCommandId: closeSuspendCommandId,
+          })
+        ) {
+          providerDrained = true;
+          this.#diagnostic("close drain proof completed before runner suspension");
+        }
       }
       runnerLost = !runnerSuspended && runnerAlreadyGone;
       if (!runnerSuspended) {
@@ -11873,6 +11941,7 @@ export const runnerdRecoveryInternals = Object.freeze({
   completedMaintenanceTerminalReplayMatches,
   readControlPlaneState,
   awaitProviderDrainBarrier,
+  closeDrainCompletedBeforeSuspend,
   awaitAdoptedRunnerAuthentication,
   awaitRunnerSuspensionBarrier,
   RunnerSuspensionProofRefutedError,

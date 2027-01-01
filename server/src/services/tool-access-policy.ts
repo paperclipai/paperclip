@@ -848,12 +848,60 @@ function riskRank(value: ToolRiskLevel | null): number {
   return 0;
 }
 
+const LOW_TRUST_ALLOWED_GITHUB_CHAT_TOOLS = new Set([
+  "begin_review",
+  "submit_review",
+  "comment",
+  "update_comment",
+  "publish_artifact",
+]);
+
 function isLowTrustReadOnlyTool(
   riskLevel: ToolRiskLevel | null,
   sideEffecting?: boolean,
 ): boolean {
   if (sideEffecting === true) return false;
   return riskLevel === "read" || riskLevel === "low";
+}
+
+function isLowTrustAutoAllowedTool(
+  ctx: Pick<ToolAccessContext, "riskLevel" | "providerType" | "upstreamToolName">,
+  sideEffecting?: boolean,
+): boolean {
+  if (isLowTrustReadOnlyTool(ctx.riskLevel, sideEffecting)) return true;
+  return (
+    ctx.providerType === "paperclip_github_chat"
+    && ctx.riskLevel === "write"
+    && typeof ctx.upstreamToolName === "string"
+    && LOW_TRUST_ALLOWED_GITHUB_CHAT_TOOLS.has(ctx.upstreamToolName)
+  );
+}
+
+function isExplicitHumanAgentToolPolicy(
+  policy: Pick<typeof toolPolicies.$inferSelect, "createdByUserId" | "createdByAgentId" | "selectors">,
+  ctx: Pick<ToolAccessContext, "agentId" | "connectionId" | "catalogEntryId" | "toolName" | "upstreamToolName">,
+): boolean {
+  if (!policy.createdByUserId || policy.createdByAgentId) return false;
+  if (!ctx.agentId || !ctx.connectionId) return false;
+  const s = policy.selectors ?? {};
+  const agentTargeted =
+    s.agentId === ctx.agentId
+    || listValues(s.agentIds).includes(ctx.agentId);
+  if (!agentTargeted) return false;
+  const connectionTargeted =
+    s.connectionId === ctx.connectionId
+    || listValues(s.connectionIds).includes(ctx.connectionId);
+  if (!connectionTargeted) return false;
+  const catalogTargeted =
+    Boolean(ctx.catalogEntryId) && (
+      s.catalogEntryId === ctx.catalogEntryId
+      || listValues(s.catalogEntryIds).includes(ctx.catalogEntryId!)
+    );
+  const toolNames = [ctx.toolName, ctx.upstreamToolName].filter((v): v is string => Boolean(v));
+  const toolNameTargeted =
+    (typeof s.toolName === "string" && toolNames.includes(s.toolName))
+    || listValues(s.toolNames).some((name) => toolNames.includes(name));
+  return catalogTargeted || toolNameTargeted;
 }
 
 function boolCondition(value: unknown): boolean | null {
@@ -1825,6 +1873,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         managementContext: input.managementContext,
       });
       const now = new Date();
+      const agentEdited = input.managementContext?.actor.type === "agent";
       const [policy] = await tx
         .update(toolPolicies)
         .set({
@@ -1836,6 +1885,12 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           ...(input.body.selectors !== undefined ? { selectors: input.body.selectors ?? {} } : {}),
           ...(input.body.conditions !== undefined ? { conditions: input.body.conditions ?? null } : {}),
           ...(input.body.config !== undefined ? { config: input.body.config ?? null } : {}),
+          ...(agentEdited
+            ? {
+                createdByUserId: null,
+                createdByAgentId: input.managementContext?.actor.agentId ?? existing.createdByAgentId,
+              }
+            : {}),
           updatedAt: now,
         })
         .where(eq(toolPolicies.id, existing.id))
@@ -3165,7 +3220,11 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
               { redactionPlan: redaction.redactionPlan, policyExplanation },
             );
           }
-          if (ctx.lowTrust && !isLowTrustReadOnlyTool(ctx.riskLevel, input.request.sideEffecting)) {
+          if (
+            ctx.lowTrust
+            && !isLowTrustAutoAllowedTool(ctx, input.request.sideEffecting)
+            && !isExplicitHumanAgentToolPolicy(policy, ctx)
+          ) {
             return decision(
               "require_approval",
               "requires_approval_policy",
@@ -3210,7 +3269,11 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         }
         if (policy.policyType === "allow") {
           if (ctx.lowTrust && blockedByConnectionInstall) continue;
-          if (ctx.lowTrust && !isLowTrustReadOnlyTool(ctx.riskLevel, input.request.sideEffecting)) {
+          if (
+            ctx.lowTrust
+            && !isLowTrustAutoAllowedTool(ctx, input.request.sideEffecting)
+            && !isExplicitHumanAgentToolPolicy(policy, ctx)
+          ) {
             return decision(
               "require_approval",
               "requires_approval_policy",
@@ -3272,7 +3335,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       }
     }
     if (grantedExplicitly) {
-      if (ctx.lowTrust && !isLowTrustReadOnlyTool(ctx.riskLevel, input.request.sideEffecting)) {
+      if (ctx.lowTrust && !isLowTrustAutoAllowedTool(ctx, input.request.sideEffecting)) {
         return decision(
           "require_approval",
           "requires_approval_policy",
@@ -3293,7 +3356,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       ? selectPermittingProfiles(profileState.profiles, profileState.entriesByProfile, ctx).length > 0
       : permittedByProfile;
     if (allowedByProfile) {
-      if (ctx.lowTrust && !isLowTrustReadOnlyTool(ctx.riskLevel, input.request.sideEffecting)) {
+      if (ctx.lowTrust && !isLowTrustAutoAllowedTool(ctx, input.request.sideEffecting)) {
         return decision(
           "require_approval",
           "requires_approval_policy",

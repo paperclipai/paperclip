@@ -33,6 +33,7 @@ function findCachedProjectFromList(
     const items = state?.data ?? [];
     for (const item of items) {
       if (!matchesProjectRef(item, lookupCompanyId, routeProjectRef)) continue;
+      if (state?.isInvalidated) return undefined;
       if (item.id === routeProjectRef) {
         return { project: normalizeProject(item), dataUpdatedAt: state?.dataUpdatedAt };
       }
@@ -75,6 +76,32 @@ export function canFetchProjectDetail(
   lookupCompanyId: string | undefined,
 ): boolean {
   return projectRef.length > 0 && (isUuidLike(projectRef) || Boolean(lookupCompanyId));
+}
+
+export function seedCreatedProjectCache(
+  queryClient: QueryClient,
+  companyId: string,
+  project: Project,
+): void {
+  const normalized = normalizeProject(project);
+  const routeRef = projectRouteRef(normalized);
+  queryClient.setQueryData([...queryKeys.projects.detail(routeRef), companyId], normalized);
+  if (routeRef !== normalized.id) {
+    queryClient.setQueryData([...queryKeys.projects.detail(normalized.id), companyId], normalized);
+  }
+  for (const includeArchived of [true, false]) {
+    queryClient.setQueryData<Project[]>(
+      queryKeys.projects.list(companyId, { includeArchived }),
+      (existing) => {
+        if (!existing) return existing;
+        const index = existing.findIndex((item) => item.id === normalized.id);
+        if (index === -1) return [...existing, normalized];
+        const next = existing.slice();
+        next[index] = normalized;
+        return next;
+      },
+    );
+  }
 }
 
 export function projectDetailQueryOptions(

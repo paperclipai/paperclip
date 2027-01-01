@@ -1,5 +1,5 @@
 {
-  "id": "15d873a7-a755-4f4d-8415-f0b5c78f5363",
+  "id": "e2b2c426-5462-4227-9ff5-a3df72b78239",
   "prevId": "3a5cc43d-fe45-43be-819d-54e9e08e0195",
   "version": "7",
   "dialect": "postgresql",
@@ -44722,28 +44722,6 @@
           "method": "btree",
           "with": {}
         },
-        "heartbeat_runs_company_retry_of_idx": {
-          "name": "heartbeat_runs_company_retry_of_idx",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "retry_of_run_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"heartbeat_runs\".\"retry_of_run_id\" IS NOT NULL",
-          "concurrently": true,
-          "method": "btree",
-          "with": {}
-        },
         "heartbeat_runs_company_retry_of_active_idx": {
           "name": "heartbeat_runs_company_retry_of_active_idx",
           "columns": [
@@ -60926,6 +60904,13 @@
           "primaryKey": false,
           "notNull": true,
           "default": 0
+        },
+        "metadata": {
+          "name": "metadata",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'{}'::jsonb"
         },
         "created_by_user_id": {
           "name": "created_by_user_id",

@@ -174,6 +174,7 @@ import {
   notifyOtherAgentsQueuedOnSettledIssue,
   unsavedWakeAdmissionCount,
 } from "./heartbeat/queue.js";
+import type { SelectedQueuedRun } from "../modules/external-agents/index.js";
 export {
   shouldDeferFollowupWakeForSameIssue,
   shouldQueueFollowupForRunningIssueWake,
@@ -6248,10 +6249,10 @@ export function heartbeatService(
 
     resumeFreshQueuedRunsAtStartup,
 
-    resumeQueuedRunsForAgent: async (companyId: string, agentId: string) => {
+    resumeQueuedRunsForAgent: async (companyId: string, agentId: string, selected?: SelectedQueuedRun) => {
       const agent = await getAgent(agentId);
       if (!agent || agent.companyId !== companyId) return [];
-      return startNextQueuedRunForAgent(agentId);
+      return startNextQueuedRunForAgent(agentId, false, false, undefined, selected);
     },
 
     scheduleBoundedRetry,

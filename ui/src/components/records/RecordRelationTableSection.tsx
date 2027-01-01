@@ -449,7 +449,7 @@ export function RecordRelationTableSection({
         onOpenRecord(targetRecordId);
         return;
       }
-      navigate(`/records/item/${targetRecordId}`);
+      navigate(`/databases/item/${targetRecordId}`);
     },
     [navigate, onOpenRecord],
   );

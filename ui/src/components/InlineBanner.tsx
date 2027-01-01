@@ -26,6 +26,7 @@ export interface InlineBannerProps {
   /** Denser padding for embedding inside modals/dialogs. */
   compact?: boolean;
   className?: string;
+  "data-testid"?: string;
 }
 
 /**
@@ -44,11 +45,13 @@ export function InlineBanner({
   actions,
   compact = false,
   className,
+  "data-testid": dataTestId,
 }: InlineBannerProps) {
   const Icon = icon === false ? null : (icon ?? TONE_ICON[tone]);
   return (
     <div
       role="note"
+      data-testid={dataTestId}
       className={cn(
         "flex flex-col gap-2 rounded-lg border sm:flex-row sm:items-start sm:justify-between",
         compact ? "p-3" : "p-4",

@@ -6,6 +6,7 @@ import {
   budgetPolicies,
   companies,
   companyMemberships,
+  dotAgentBindings,
   environmentLeases,
   instanceUserRoles,
   issueRelations,
@@ -229,6 +230,13 @@ export function readWarmBoardChatPreflight(
         eq(issues.id, issueId),
         eq(issues.conversationUserId, userId),
         isNotNull(issues.conversationAgentId),
+        sql`not exists (
+          select 1 from ${dotAgentBindings} dab
+          where dab.company_id = ${issues.companyId}
+            and dab.agent_id = ${issues.conversationAgentId}
+            and dab.revoked_at is null
+            and dab.provider_kind in ('grok_bot', 'openai_dot', 'claude_duet')
+        )`,
       ),
     )
     .limit(1)

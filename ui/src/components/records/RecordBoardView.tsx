@@ -169,7 +169,7 @@ function renderCardPropertyValue(params: {
           ) : (
             <Link
               key={`${col.id}-${item.id}`}
-              to={`/records/item/${item.id}`}
+              to={`/databases/item/${item.id}`}
               onClick={(e) => e.stopPropagation()}
               className="inline-flex min-w-0 max-w-full items-center gap-1 truncate rounded px-1 py-0.5 text-xs text-foreground/90 transition-colors hover:bg-accent"
             >

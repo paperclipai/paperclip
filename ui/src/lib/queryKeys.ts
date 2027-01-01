@@ -653,6 +653,8 @@ export const queryKeys = {
       q?: string,
       groupBy?: string,
       groupIssueId?: string,
+      projectId?: string,
+      agentId?: string,
     ) =>
       [
         "artifacts",
@@ -661,6 +663,8 @@ export const queryKeys = {
         q ?? "",
         groupBy ?? "none",
         groupIssueId ?? "",
+        projectId ?? "",
+        agentId ?? "",
       ] as const,
     byAgent: (companyId: string, agentId: string) =>
       ["artifacts", companyId, "by-agent", agentId] as const,
@@ -750,6 +754,8 @@ export const queryKeys = {
       ["my-user-secrets", companyId] as const,
     proposals: (companyId: string, status: string = "pending") =>
       ["secret-proposals", companyId, status] as const,
+    proposalsForIssue: (companyId: string, issueId: string) =>
+      ["secret-proposals", companyId, "issue", issueId] as const,
   },
   companySearch: {
     search: (

@@ -23,6 +23,7 @@ import {
   documentAnnotationThreads,
   documentRevisions,
   documents,
+  executionWorkspaces,
   externalObjectMentions,
   externalObjects,
   folders,
@@ -42,6 +43,8 @@ import {
   principalPermissionGrants,
   projects,
   routines,
+  teamMembers,
+  teams,
 } from "@paperclipai/db";
 import {
   ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY,
@@ -909,8 +912,11 @@ describeEmbeddedPostgres(
       await db.delete(companyMemberships);
       await db.delete(authUsers);
       await db.delete(routines);
+      await db.delete(executionWorkspaces);
       await db.delete(folders);
       await db.delete(projects);
+      await db.delete(teamMembers);
+      await db.delete(teams);
       await db.delete(goals);
       await db.delete(agents);
       await deleteCompanySkillsAfterLateHeartbeatWritesDrain(db);
@@ -1989,6 +1995,15 @@ describeEmbeddedPostgres(
 
     it("prevents low-trust agents from borrowing human authority to read, hijack, or trigger routines", async () => {
       const fixture = await seedLowTrustFixture(db);
+      await db
+        .update(agents)
+        .set({
+          runtimeConfig: {
+            ...fixture.agents.lowTrust.runtimeConfig,
+            heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 },
+          },
+        })
+        .where(eq(agents.id, fixture.agents.lowTrust.id));
       const routinesSvc = routineService(db);
 
       // Give the board owner tasks:assign (as an active owner) and make the low-trust run
@@ -2044,6 +2059,83 @@ describeEmbeddedPostgres(
           description: "Review untrusted PRs",
           projectId: fixture.projects.allowed.id,
           assigneeAgentId: fixture.agents.lowTrust.id,
+          priority: "medium",
+          status: "active",
+          concurrencyPolicy: "always_enqueue",
+          catchUpPolicy: "skip_missed",
+          variables: [],
+        },
+        { userId: "board-user" },
+      );
+
+      // Low-trust agent's own routine in an out-of-scope project.
+      const ownOutOfScopeRoutine = await routinesSvc.create(
+        fixture.company.id,
+        {
+          title: "Own routine in out-of-scope project",
+          description: "Should not be triggerable by low-trust agent",
+          projectId: fixture.projects.outOfScope.id,
+          assigneeAgentId: fixture.agents.lowTrust.id,
+          priority: "medium",
+          status: "active",
+          concurrencyPolicy: "skip_if_active",
+          catchUpPolicy: "skip_missed",
+          variables: [],
+        },
+        { userId: "board-user" },
+      );
+
+      // Low-trust agent's own routine with no project (projectId == null).
+      const ownNoProjectRoutine = await routinesSvc.create(
+        fixture.company.id,
+        {
+          title: "Own routine without project",
+          description: "Fails closed without project scope",
+          projectId: null,
+          assigneeAgentId: fixture.agents.lowTrust.id,
+          priority: "medium",
+          status: "active",
+          concurrencyPolicy: "skip_if_active",
+          catchUpPolicy: "skip_missed",
+          variables: [],
+        },
+        { userId: "board-user" },
+      );
+
+      // Private project without agent access, plus own routine inside it.
+      const [privateInaccessibleProject] = await db
+        .insert(projects)
+        .values({
+          companyId: fixture.company.id,
+          name: "Private Inaccessible Project",
+          status: "in_progress",
+          visibility: "private",
+        })
+        .returning();
+      const ownPrivateProjectRoutine = await routinesSvc.create(
+        fixture.company.id,
+        {
+          title: "Own routine in private inaccessible project",
+          description: "Must be rejected when agent lacks private project access",
+          projectId: privateInaccessibleProject!.id,
+          assigneeAgentId: fixture.agents.lowTrust.id,
+          priority: "medium",
+          status: "active",
+          concurrencyPolicy: "skip_if_active",
+          catchUpPolicy: "skip_missed",
+          variables: [],
+        },
+        { userId: "board-user" },
+      );
+
+      // Another agent's routine inside the low-trust agent's allowed project.
+      const otherInAllowedProjectRoutine = await routinesSvc.create(
+        fixture.company.id,
+        {
+          title: "Standard agent routine in allowed project",
+          description: "Must remain denied even though project is allowed",
+          projectId: fixture.projects.allowed.id,
+          assigneeAgentId: fixture.agents.standard.id,
           priority: "medium",
           status: "active",
           concurrencyPolicy: "skip_if_active",
@@ -2139,7 +2231,8 @@ describeEmbeddedPostgres(
       const standardAfter = await routinesSvc.get(standardRoutine.id);
       expect(standardAfter?.description).toContain(standardCanary);
 
-      // 4. Low-trust agent CAN read its own in-boundary routine, but CANNOT create/mutate/trigger routines.
+      // 4. Low-trust agent CAN read and trigger its own in-boundary routine,
+      //    but CANNOT create/mutate routines or trigger routines outside its assignment/project access.
       const getOwnRes = await request(lowTrustApp).get(
         `/api/routines/${ownRoutine.id}`,
       );
@@ -2162,9 +2255,270 @@ describeEmbeddedPostgres(
       const runOwnRes = await request(lowTrustApp)
         .post(`/api/routines/${ownRoutine.id}/run`)
         .send({});
-      expect(runOwnRes.status).toBe(403);
+      expect(runOwnRes.status).toBe(202);
+      expect(runOwnRes.body.routineId).toBe(ownRoutine.id);
+      expect(runOwnRes.body.linkedIssueId).toBeTruthy();
 
-      // 5. Positive control: a standard-trust agent directed by board-user can still update board-user's routine.
+      // The created execution issue must be private with low-trust containment policy,
+      // readable/checkoutable by the low-trust assignee, and hidden from standard-trust agents.
+      const [httpTriggeredIssue] = await db
+        .select()
+        .from(issues)
+        .where(eq(issues.id, runOwnRes.body.linkedIssueId))
+        .limit(1);
+      expect(httpTriggeredIssue?.visibility).toBe("private");
+      expect(httpTriggeredIssue?.executionPolicy).toMatchObject({
+        authorizationPolicy: {
+          trustPreset: LOW_TRUST_REVIEW_PRESET,
+          trustBoundary: {
+            projectIds: expect.arrayContaining([fixture.projects.allowed.id]),
+          },
+        },
+      });
+      const lowTrustReadTriggeredIssue = await request(lowTrustApp).get(
+        `/api/issues/${runOwnRes.body.linkedIssueId}`,
+      );
+      expect(lowTrustReadTriggeredIssue.status).toBe(200);
+      const lowTrustUpdateTriggeredIssue = await request(lowTrustApp)
+        .patch(`/api/issues/${runOwnRes.body.linkedIssueId}`)
+        .send({ description: "Updated by low-trust assignee on its own private routine task" });
+      expect(lowTrustUpdateTriggeredIssue.status).toBe(200);
+
+      const standardReadTriggeredIssue = await request(
+        createApp(db, agentActor(fixture, fixture.agents.standard.id)),
+      ).get(`/api/issues/${runOwnRes.body.linkedIssueId}`);
+      expect(standardReadTriggeredIssue.status).toBe(404);
+
+      // Cannot override assigneeAgentId, projectId, or executionWorkspaceId (prevents private branch leaks).
+      const runOwnOverrideAssigneeRes = await request(lowTrustApp)
+        .post(`/api/routines/${ownRoutine.id}/run`)
+        .send({ assigneeAgentId: fixture.agents.standard.id });
+      expect(runOwnOverrideAssigneeRes.status).toBe(403);
+
+      const runOwnOverrideProjectRes = await request(lowTrustApp)
+        .post(`/api/routines/${ownRoutine.id}/run`)
+        .send({ projectId: fixture.projects.outOfScope.id });
+      expect(runOwnOverrideProjectRes.status).toBe(403);
+
+      const secretBranchCanary = `secret-branch-${randomUUID()}`;
+      const [outOfScopeWorkspace] = await db
+        .insert(executionWorkspaces)
+        .values({
+          companyId: fixture.company.id,
+          projectId: fixture.projects.outOfScope.id,
+          mode: "isolated_workspace",
+          strategyType: "git_worktree",
+          name: "Out-of-scope workspace",
+          status: "active",
+          providerType: "git_worktree",
+          branchName: secretBranchCanary,
+        })
+        .returning();
+      const runOwnOverrideWorkspaceRes = await request(lowTrustApp)
+        .post(`/api/routines/${ownRoutine.id}/run`)
+        .send({ executionWorkspaceId: outOfScopeWorkspace!.id });
+      expect(runOwnOverrideWorkspaceRes.status).toBe(403);
+      expectNoCanary(runOwnOverrideWorkspaceRes.body, secretBranchCanary);
+
+      // Cannot trigger its own routine in an out-of-scope project, private inaccessible project, or null project.
+      const runOwnOutOfScopeRes = await request(lowTrustApp)
+        .post(`/api/routines/${ownOutOfScopeRoutine.id}/run`)
+        .send({});
+      expect(runOwnOutOfScopeRes.status).toBe(403);
+
+      const runOwnPrivateRes = await request(lowTrustApp)
+        .post(`/api/routines/${ownPrivateProjectRoutine.id}/run`)
+        .send({});
+      expect([403, 404]).toContain(runOwnPrivateRes.status);
+
+      const runOwnNoProjectRes = await request(lowTrustApp)
+        .post(`/api/routines/${ownNoProjectRoutine.id}/run`)
+        .send({});
+      expect(runOwnNoProjectRes.status).toBe(403);
+
+      // Cannot trigger another agent's routine even inside the allowed project.
+      const runOtherInAllowedRes = await request(lowTrustApp)
+        .post(`/api/routines/${otherInAllowedProjectRoutine.id}/run`)
+        .send({});
+      expect(runOtherInAllowedRes.status).toBe(403);
+
+      // Service-layer runRoutine enforces the exact same low-trust boundary and containment.
+      const serviceOwnRun = await routinesSvc.runRoutine(
+        ownRoutine.id,
+        { source: "manual" },
+        { agentId: fixture.agents.lowTrust.id, runId: fixture.runs.lowTrust.id },
+      );
+      expect(serviceOwnRun.routineId).toBe(ownRoutine.id);
+      expect(serviceOwnRun.linkedIssueId).toBeTruthy();
+      const [serviceTriggeredIssue] = await db
+        .select()
+        .from(issues)
+        .where(eq(issues.id, serviceOwnRun.linkedIssueId!))
+        .limit(1);
+      expect(serviceTriggeredIssue?.visibility).toBe("private");
+      expect(serviceTriggeredIssue?.executionPolicy).toMatchObject({
+        authorizationPolicy: {
+          trustPreset: LOW_TRUST_REVIEW_PRESET,
+          trustBoundary: {
+            projectIds: expect.arrayContaining([fixture.projects.allowed.id]),
+          },
+        },
+      });
+
+      await expect(
+        routinesSvc.runRoutine(
+          ownRoutine.id,
+          { source: "manual", executionWorkspaceId: outOfScopeWorkspace!.id },
+          { agentId: fixture.agents.lowTrust.id, runId: fixture.runs.lowTrust.id },
+        ),
+      ).rejects.toMatchObject({ status: 403 });
+
+      await expect(
+        routinesSvc.runRoutine(
+          ownOutOfScopeRoutine.id,
+          { source: "manual" },
+          { agentId: fixture.agents.lowTrust.id, runId: fixture.runs.lowTrust.id },
+        ),
+      ).rejects.toMatchObject({ status: 403 });
+
+      await expect(
+        routinesSvc.runRoutine(
+          ownNoProjectRoutine.id,
+          { source: "manual" },
+          { agentId: fixture.agents.lowTrust.id, runId: fixture.runs.lowTrust.id },
+        ),
+      ).rejects.toMatchObject({ status: 403 });
+
+      await expect(
+        routinesSvc.runRoutine(
+          ownPrivateProjectRoutine.id,
+          { source: "manual" },
+          { agentId: fixture.agents.lowTrust.id, runId: fixture.runs.lowTrust.id },
+        ),
+      ).rejects.toMatchObject({ status: 403 });
+
+      await expect(
+        routinesSvc.runRoutine(
+          otherInAllowedProjectRoutine.id,
+          { source: "manual" },
+          { agentId: fixture.agents.lowTrust.id, runId: fixture.runs.lowTrust.id },
+        ),
+      ).rejects.toMatchObject({ status: 403 });
+
+      // Team-derived low-trust boundary: a low-trust agent without an explicit agent project boundary
+      // can trigger its own routine in a project owned by its team, and is denied outside that team.
+      const [supportTeam] = await db
+        .insert(teams)
+        .values({
+          companyId: fixture.company.id,
+          name: "Low-Trust Support Team",
+          slug: `low-trust-support-${randomUUID().slice(0, 8)}`,
+        })
+        .returning();
+      const [teamLowTrustAgent] = await db
+        .insert(agents)
+        .values({
+          companyId: fixture.company.id,
+          name: "Team Low-Trust Support",
+          role: "general",
+          status: "idle",
+          adapterType: "process",
+          permissions: { trustPreset: LOW_TRUST_REVIEW_PRESET },
+        })
+        .returning();
+      await db.insert(teamMembers).values({
+        companyId: fixture.company.id,
+        teamId: supportTeam!.id,
+        subjectType: "agent",
+        subjectId: teamLowTrustAgent!.id,
+        role: "member",
+      });
+      const [teamOwnedProject] = await db
+        .insert(projects)
+        .values({
+          companyId: fixture.company.id,
+          name: "Team Owned Project",
+          status: "in_progress",
+          ownerTeamId: supportTeam!.id,
+        })
+        .returning();
+      const teamOwnRoutine = await routinesSvc.create(
+        fixture.company.id,
+        {
+          title: "Team low-trust own routine",
+          description: "Triggerable via team-derived low-trust boundary",
+          projectId: teamOwnedProject!.id,
+          assigneeAgentId: teamLowTrustAgent!.id,
+          priority: "medium",
+          status: "active",
+          concurrencyPolicy: "always_enqueue",
+          catchUpPolicy: "skip_missed",
+          variables: [],
+        },
+        { userId: "board-user" },
+      );
+      const teamOutOfScopeRoutine = await routinesSvc.create(
+        fixture.company.id,
+        {
+          title: "Team low-trust out-of-team routine",
+          description: "Denied outside team-derived project boundary",
+          projectId: fixture.projects.outOfScope.id,
+          assigneeAgentId: teamLowTrustAgent!.id,
+          priority: "medium",
+          status: "active",
+          concurrencyPolicy: "skip_if_active",
+          catchUpPolicy: "skip_missed",
+          variables: [],
+        },
+        { userId: "board-user" },
+      );
+      const teamLowTrustApp = createApp(db, {
+        type: "agent",
+        agentId: teamLowTrustAgent!.id,
+        companyId: fixture.company.id,
+        source: "agent_key",
+      });
+      const teamOwnRunRes = await request(teamLowTrustApp)
+        .post(`/api/routines/${teamOwnRoutine.id}/run`)
+        .send({});
+      expect(teamOwnRunRes.status).toBe(202);
+      expect(teamOwnRunRes.body.linkedIssueId).toBeTruthy();
+      const [teamTriggeredIssue] = await db
+        .select()
+        .from(issues)
+        .where(eq(issues.id, teamOwnRunRes.body.linkedIssueId))
+        .limit(1);
+      expect(teamTriggeredIssue?.visibility).toBe("private");
+      expect(teamTriggeredIssue?.executionPolicy).toMatchObject({
+        authorizationPolicy: {
+          trustPreset: LOW_TRUST_REVIEW_PRESET,
+          trustBoundary: {
+            projectIds: expect.arrayContaining([teamOwnedProject!.id]),
+          },
+        },
+      });
+      const teamOutOfScopeRunRes = await request(teamLowTrustApp)
+        .post(`/api/routines/${teamOutOfScopeRoutine.id}/run`)
+        .send({});
+      expect(teamOutOfScopeRunRes.status).toBe(403);
+
+      // 5. Positive controls: standard-trust agent and board user routine trigger/update behavior remain unchanged.
+      const boardApp = createApp(db, boardActor(fixture));
+      const boardRunRes = await request(boardApp)
+        .post(`/api/routines/${standardRoutine.id}/run`)
+        .send({});
+      expect(boardRunRes.status).toBe(202);
+
+      const standardSelfApp = createApp(db, {
+        type: "agent",
+        agentId: fixture.agents.standard.id,
+        companyId: fixture.company.id,
+        source: "agent_jwt",
+      });
+      const standardRunSelfRes = await request(standardSelfApp)
+        .post(`/api/routines/${otherInAllowedProjectRoutine.id}/run`)
+        .send({});
+      expect(standardRunSelfRes.status).toBe(202);
       await db
         .update(issues)
         .set({ createdByUserId: "board-user", responsibleUserId: "board-user" })
