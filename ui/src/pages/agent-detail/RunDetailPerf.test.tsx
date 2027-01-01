@@ -383,6 +383,8 @@ describe("RunDetail and LogViewer dedup & terminal run caching", () => {
       expect(action("Retry")).toBeUndefined();
       expect(container.querySelector('[aria-label="Copy pickup prompt"]')).toBeNull();
       expect(replacementLinks()).toHaveLength(1);
+      await act(async () => { await queryClient.invalidateQueries({ queryKey: queryKeys.runDetail(replacementId) }); });
+      expect(mockHeartbeatsApi.get.mock.calls.map(([id]) => id)).toEqual([run.id, replacementId]);
 
       let finish!: (run: HeartbeatRun) => void;
       mockHeartbeatsApi.get.mockImplementationOnce(() => new Promise<HeartbeatRun>(resolve => { finish = resolve; }));
@@ -421,6 +423,24 @@ describe("RunDetail and LogViewer dedup & terminal run caching", () => {
       expect(container.textContent).toContain("replacement run is unavailable");
       expect(replacementLinks()).toHaveLength(0);
       expect(action("Retry")).toBeUndefined();
+    });
+
+    it("distinguishes a temporary Duet lookup failure from a missing replacement after backoff", async () => {
+      vi.useFakeTimers();
+      try {
+        const run = duetAttempt();
+        mockHeartbeatsApi.get.mockImplementation(async id => {
+          if (id === run.id) return run;
+          throw new ApiError("Too many requests", 429, {});
+        });
+        await renderTree(<RunDetail run={run} agentRouteId="run-agent" adapterType="paperclip_runner" adapterConfig={{}} />);
+        await act(async () => { await vi.advanceTimersByTimeAsync(32_000); });
+        expect(container.textContent).toContain("could not check the replacement run");
+        expect(replacementLinks()).toHaveLength(0);
+        expect(action("Retry")).toBeUndefined();
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it("keeps only the winning recovery notice for a superseded Duet replacement", async () => {

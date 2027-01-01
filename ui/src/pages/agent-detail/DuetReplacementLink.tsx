@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { isUuidLike, type HeartbeatRun } from "@paperclipai/shared";
+import { classifyError } from "@/api/errors";
 import { heartbeatsApi } from "@/api/heartbeats";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link } from "@/lib/router";
@@ -14,11 +15,17 @@ export function DuetReplacementLink({ run, runs, agentRouteId, successorId }: {
   const matches = (candidate: HeartbeatRun) => candidate.id === successorId && !candidate.redacted
     && candidate.companyId === run.companyId && candidate.agentId === run.agentId;
   const check = useQuery({
-    queryKey: [...queryKeys.runDetail(successorId), "duet-replacement", run.companyId, run.agentId],
+    queryKey: queryKeys.runReplacementCheck(successorId, run.companyId, run.agentId),
     queryFn: async ({ signal }) => isUuidLike(successorId) && matches(await heartbeatsApi.get(successorId, { signal })),
     enabled: !listed,
   });
   if (!listed && check.isPending) return null;
+  if (!listed && check.isError) {
+    const kind = classifyError(check.error);
+    if (kind !== "forbidden" && kind !== "not_found") {
+      return <>Paperclip could not check the replacement run. Reload this page to try again.{" "}</>;
+    }
+  }
   if (listed ? !matches(listed) : check.isError || !check.data) {
     return <>The replacement run is unavailable for this agent.{" "}</>;
   }
