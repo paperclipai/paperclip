@@ -24,9 +24,11 @@ function sanitizeSegment(value: string): string {
     .trim()
     .replace(/[^a-zA-Z0-9._-]+/g, "_")
     .replace(/_{2,}/g, "_")
-    .replace(/^_+|_+$/g, "");
-  if (!cleaned) return "file";
-  return cleaned.slice(0, MAX_SEGMENT_LENGTH);
+    .replace(/\.{2,}/g, ".")
+    .replace(/^[._]+/, "")
+    .slice(0, MAX_SEGMENT_LENGTH)
+    .replace(/[._]+$/, "");
+  return cleaned || "file";
 }
 
 function normalizeNamespace(namespace: string): string {

@@ -44,6 +44,29 @@ describe("local disk storage provider", () => {
     expect(stored.sha256).toHaveLength(64);
   });
 
+  it.each([
+    ["ends with a dot before the extension", "Invoice for Example Inc..pdf", /-Invoice_for_Example_Inc\.pdf$/],
+    ["contains an ellipsis", "draft...final.txt", /-draft\.final\.txt$/],
+    ["has a dot at the length limit", `${"a".repeat(119)}.b.txt`, /-a{119}\.txt$/],
+  ])("stores a file whose name %s", async (_label, originalFilename, expectedKey) => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-storage-"));
+    tempRoots.push(root);
+
+    const service = createStorageService(createLocalDiskStorageProvider(root));
+    const stored = await service.putFile({
+      companyId: "company-1",
+      namespace: "issues/issue-1",
+      originalFilename,
+      contentType: "application/octet-stream",
+      body: Buffer.from("content"),
+    });
+
+    expect(stored.objectKey).toMatch(expectedKey);
+    expect(stored.originalFilename).toBe(originalFilename);
+    const fetched = await service.getObject("company-1", stored.objectKey);
+    expect((await readStreamToBuffer(fetched.stream)).toString("utf8")).toBe("content");
+  });
+
   it("writes streamed files with exact metadata", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-storage-"));
     tempRoots.push(root);
