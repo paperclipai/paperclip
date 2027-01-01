@@ -1,10 +1,16 @@
 import type { Issue } from "@paperclipai/shared";
 import type { ActiveRunForIssue, LiveRunForIssue } from "../api/heartbeats";
 import { isTerminalRunStatus } from "./heartbeat-run-cache";
+import { preferMuseExecution } from "./muse-offer";
 
 export function issueRunQueueOrder(run: Pick<ActiveRunForIssue, "status" | "execution">) {
   if (run.status === "running") return 0;
   return run.execution?.agentQueue?.position ?? Number.MAX_SAFE_INTEGER;
+}
+
+function preferActiveExecution(run: ActiveRunForIssue, live: LiveRunForIssue) {
+  if (run.id !== live.id || isTerminalRunStatus(live.status)) return false;
+  return run.execution?.cause === "duet_stopping" || preferMuseExecution(run.execution, live.execution);
 }
 
 export function excludeSettledIssueRuns(
@@ -12,9 +18,14 @@ export function excludeSettledIssueRuns(
   liveRuns: LiveRunForIssue[] | undefined,
   history: readonly { runId: string; status: string }[],
 ) {
-  const runs = activeRun?.execution?.cause === "duet_stopping"
-    ? (liveRuns ?? []).map(run => run.id === activeRun.id ? { ...run, execution: activeRun.execution } : run)
-    : liveRuns ?? [];
+  let runs = liveRuns ?? [];
+  if (activeRun?.execution?.cause) {
+    const index = runs.findIndex(run => preferActiveExecution(activeRun, run));
+    if (index >= 0) {
+      runs = runs.slice();
+      runs[index] = { ...runs[index], execution: activeRun.execution };
+    }
+  }
   if (!activeRun && !runs.length) return { activeRun, liveRuns: runs };
   const settled = new Set<string>();
   for (const run of history) {
@@ -42,7 +53,7 @@ export function resolveIssueActiveRun(
   // Prefer the task's current execution identity when its cached run is stale.
   const runId = issue?.executionRunId ?? activeRun?.id;
   if (!runId) return null;
-  if (activeRun?.id === runId && activeRun.execution?.cause === "duet_stopping") return activeRun;
-  return liveRuns?.find((run) => run.id === runId)
-    ?? (activeRun?.id === runId ? activeRun : null);
+  const live = liveRuns?.find((run) => run.id === runId);
+  if (activeRun?.id === runId && (!live || preferActiveExecution(activeRun, live))) return activeRun;
+  return live ?? null;
 }
