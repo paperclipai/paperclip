@@ -211,7 +211,9 @@ describe("personal Muse control plane",()=>{
       }
       if (action !== "exhaust") {
         if (action === "stale Stop") {
-          await expect(stop(failed.id)).rejects.toMatchObject({ status: 409, details: { code: "chat_retry_stop_target_changed" } });
+          await expect(stop(failed.id)).rejects.toMatchObject({ status: 409, details: {
+            code: "chat_retry_stop_target_changed", runId: failed.id, retryRunId: retry.id,
+          } });
           expect((await runs())[1]).toMatchObject({ id: retry.id, status: "scheduled_retry" });
           await stop(retry.id);
         } else if (action === "stop scheduled") await stop(retry.id);

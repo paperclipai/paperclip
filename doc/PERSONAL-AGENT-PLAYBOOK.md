@@ -196,8 +196,10 @@ retry setup for a single direct chat message to Dot, Muse or Claude Duet.
 The usual limit is two retries. Paperclip must confirm the original message
 and connection are current and that no provider work began. The retry
 remains automated. Paperclip checks the original sender again for a
-direct reply, including after a correction. Stop targets one run. If that attempt ended before Stop arrived, refresh the chat and
-stop the current run when it queues or starts. Claude Duet still requires
+direct reply, including after a correction. During the countdown, use Stop
+in the chat composer to cancel the pending retry and keep the message.
+Stop targets one run. If that attempt ended before Stop arrived, check
+the current attempt and use Stop again. Claude Duet still requires
 pickup of the new run. A scheduled retry does not mean the provider
 received a request.
 

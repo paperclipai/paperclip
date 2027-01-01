@@ -46,7 +46,7 @@ export interface ExecutionAgentQueue {
 
 /** Presentation of existing execution records, not a second task status machine. */
 export interface ExecutionProjection {
-  /** The board can Stop this run now: any queued or running run, or a failed native run whose retry is still pending. */
+  /** Whether the board can stop this run, including an unstarted scheduled retry. */
   canStop?: boolean;
   phase:
     | "working"
@@ -149,6 +149,7 @@ export interface ExecutionReconciliation {
 /** A task-level view of one interruption. Diagnostics keep the underlying runs
  * and recovery records; ordinary product surfaces render this projection. */
 export interface TaskInterruptionPresentation {
+  retryStoppedBeforeStart?: true;
   expiredAcceptedAssignment?: "openai_dot" | "grok_bot" | "claude_duet";
   providerFailure?: import("../provider-failure.generated.js").ProviderFailure;
   workspaceFailure?: { message: string };
