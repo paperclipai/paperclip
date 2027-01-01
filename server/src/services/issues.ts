@@ -12831,22 +12831,26 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
                 for update`,
           );
 
-          // Read the open children with the claim so remapping blockers below
-          // needs no extra query per child.
-          const openChildren = tx
-            .select({ ids: sql`coalesce(jsonb_agg(${issues.id}), '[]'::jsonb)` })
+          // Read the children that can still block with the claim so remapping
+          // blockers below needs no extra query per child.
+          const blockingChildren = tx
+            .select({ rows: sql`coalesce(jsonb_agg(jsonb_build_object(
+              'id', ${issues.id},
+              'status', ${issues.status},
+              'executionWorkspaceId', ${issues.executionWorkspaceId}
+            )), '[]'::jsonb)` })
             .from(issues)
             .where(and(
               sql`${issues.id} = any(array(
                 select value::uuid
                 from jsonb_array_elements_text(${issuePlanDecompositions.childIssueIds})
               ))`,
-              notInArray(issues.status, ["done", "cancelled"]),
+              ne(issues.status, "cancelled"),
             ));
           const claimRow = await tx
             .select({
               claim: issuePlanDecompositions,
-              openChildIssueIds: sql<string[]>`${openChildren}`,
+              blockingChildren: sql<Array<{ id: string; status: string; executionWorkspaceId: string | null }>>`${blockingChildren}`,
             })
             .from(issuePlanDecompositions)
             .where(eq(issuePlanDecompositions.id, currentClaim.id))
@@ -12930,11 +12934,22 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
             actualIdByRequestedId.size > 0 &&
             requestedBlockers?.some((id) => actualIdByRequestedId.has(id))
           ) {
-            const openChildIds = new Set(claimRow.openChildIssueIds);
+            // A done child stays a blocker until its workspace is finalized.
+            const pendingFinalizeIds = await listPendingFinalizeBlockerIssueIds(
+              tx,
+              sourceIssue.companyId,
+              claimRow.blockingChildren.flatMap((child) =>
+                child.status === "done" && child.executionWorkspaceId
+                  ? [{ blockerIssueId: child.id, executionWorkspaceId: child.executionWorkspaceId }]
+                  : []),
+            );
+            const blockingChildIds = new Set(claimRow.blockingChildren
+              .filter((child) => child.status !== "done" || pendingFinalizeIds.has(child.id))
+              .map((child) => child.id));
             const blockedByIssueIds = [...new Set(requestedBlockers.flatMap((id) => {
               const actualId = actualIdByRequestedId.get(id);
               if (!actualId) return [id];
-              return openChildIds.has(actualId) ? [actualId] : [];
+              return blockingChildIds.has(actualId) ? [actualId] : [];
             }))];
             blockerPatch = {
               blockedByIssueIds,

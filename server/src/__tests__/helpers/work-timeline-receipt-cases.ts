@@ -3,7 +3,7 @@ import type { Express } from "express";
 import { eq } from "drizzle-orm";
 import request from "supertest";
 import { expect, it } from "vitest";
-import { activityLog, agents, authUsers, companies, companyMemberships, createDb, documents, documentRevisions, heartbeatRuns, issueComments, issueDocuments, issueThreadInteractions, issues } from "@paperclipai/db";
+import { activityLog, agents, authUsers, companies, companyMemberships, createDb, documents, documentRevisions, executionWorkspaces, heartbeatRuns, issueComments, issueDocuments, issueThreadInteractions, issues, projects, workspaceOperations } from "@paperclipai/db";
 
 import { childCreatedByRequest } from "../../services/issue-creation-source.js";
 import { issueService } from "../../services/issues.js";
@@ -113,6 +113,38 @@ export function registerTimelineReceiptBoundaryCases(f: Fixture) {
     const waiting = await svc.getById(waitingId!);
     expect(waiting).toMatchObject({ status: "blocked", unblockDescriptor });
     expect((await svc.getRelationSummaries(waitingId!)).blockedBy).toEqual([]);
+  });
+
+  it.each([
+    { finalize: "failed", blocks: true },
+    { finalize: "succeeded", blocks: false },
+  ])("waits for workspace finalize on a reused done child ($finalize)", async ({ finalize, blocks }) => {
+    const db = f.getDb(); const ctx = await acceptedPlanContext(); const svc = issueService(db);
+    const keyed = { id: randomUUID(), title: "Finishing keyed child", status: "todo" as const, assigneeAgentId: ctx.agentBId, idempotencyKey: randomUUID() };
+    const existing = await svc.createChild(ctx.sourceId, { ...keyed, id: undefined, createdByUserId: ctx.userId });
+    const projectId = randomUUID(), executionWorkspaceId = randomUUID();
+    await db.insert(projects).values({ id: projectId, companyId: ctx.companyId, name: "Workspace project" });
+    await db.insert(executionWorkspaces).values({ id: executionWorkspaceId, companyId: ctx.companyId, projectId,
+      name: "Child workspace", mode: "isolated_workspace", strategyType: "git_worktree" });
+    try {
+      await db.update(issues).set({ status: "done", executionWorkspaceId }).where(eq(issues.id, existing.issue.id));
+      await db.insert(workspaceOperations).values({ companyId: ctx.companyId, executionWorkspaceId, issueId: existing.issue.id,
+        phase: "workspace_finalize", status: finalize });
+      const result = await svc.decomposeAcceptedPlan(ctx.sourceId, { acceptedPlanRevisionId: ctx.revisionId, actorUserId: ctx.userId, children: [keyed,
+        { id: randomUUID(), title: "Dependent child", status: "blocked", assigneeAgentId: ctx.agentBId, blockedByIssueIds: [keyed.id] }] });
+      const [reusedId, dependentId] = result.childIssueIds;
+      expect(reusedId).toBe(existing.issue.id);
+      expect((await svc.getById(dependentId!))!.status).toBe(blocks ? "blocked" : "todo");
+      expect((await svc.getRelationSummaries(dependentId!)).blockedBy).toEqual(blocks ? [expect.objectContaining({ id: existing.issue.id })] : []);
+      expect(await svc.getDependencyReadiness(dependentId!)).toMatchObject({
+        isDependencyReady: !blocks, pendingFinalizeBlockerIssueIds: blocks ? [existing.issue.id] : [],
+      });
+    } finally {
+      await db.delete(workspaceOperations).where(eq(workspaceOperations.executionWorkspaceId, executionWorkspaceId));
+      await db.update(issues).set({ executionWorkspaceId: null }).where(eq(issues.executionWorkspaceId, executionWorkspaceId));
+      await db.delete(executionWorkspaces).where(eq(executionWorkspaces.id, executionWorkspaceId));
+      await db.delete(projects).where(eq(projects.id, projectId));
+    }
   });
 
   it("keeps a plan child blocked on a remapped blocker that is still in backlog", async () => {
