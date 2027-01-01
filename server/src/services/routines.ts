@@ -120,11 +120,11 @@ import { createFireDispatchQueue, fireDispatchInlineFromEnv, fireDispatchQueueDe
 
 const fireDispatchSleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-// Bounded FIFO for dispatching accepted public webhook fires after the fire
-// route has answered 202. Concurrency, depth and retry backoff live in
-// fire-dispatch-queue.ts; queue overflow degrades to inline synchronous
-// dispatch (the pre-queue behavior) instead of dropping the delivery.
 const fireDispatchQueue = createFireDispatchQueue({ depthLimit: fireDispatchQueueDepthFromEnv() });
+
+export function shutdownFireDispatchQueue(timeoutMs?: number): Promise<void> {
+  return fireDispatchQueue.shutdown(timeoutMs);
+}
 
 export type RoutineVisibilityActor = {
   subjectType: "user" | "agent";
@@ -143,9 +143,6 @@ const ACTIVITY_GATE_IGNORED_ACTIONS = [
   "issue.inbox_archived",
   "issue.inbox_unarchived",
   "issue.inbox_touched",
-  // The async fire-dispatch failure marker must never satisfy an activity
-  // gate, which could otherwise refire routines in a loop on repeated
-  // dispatch failures.
   "routine.webhook_dispatch_failed",
 ];
 const WEEKDAY_INDEX: Record<string, number> = {
@@ -778,7 +775,6 @@ function isRoutineUuidInput(id: string): boolean {
   return /^(?:[0-9a-f]{4}-?){7}[0-9a-f]{4}$/i.test(value);
 }
 
-// Authentication and transport inputs for the public webhook fire endpoint.
 export type PublicWebhookFireInput = {
   sourceRunToken?: string | null;
   idempotencyScope?: "trigger" | "routine";
@@ -792,9 +788,6 @@ export type PublicWebhookFireInput = {
   payload?: Record<string, unknown> | null;
 };
 
-// Outcome of classifying a public webhook fire. Classification (authentication,
-// receipt persistence, dedupe) commits in its own transaction before dispatch;
-// only the accepted variant is dispatched, asynchronously on the fire route.
 type ClassifiedWebhookFire =
   | {
     routine: typeof routines.$inferSelect;
@@ -2742,16 +2735,7 @@ export function routineService(
     return conditions;
   }
 
-  // Public webhook fire pipeline, split into classification and dispatch.
-  // Classification (authentication, receipt persistence, dedupe) commits in
-  // its own transaction; accepted contexts are dispatched afterwards. The
-  // public fire route classifies, answers 202, then enqueues dispatch through
-  // a bounded FIFO so a dispatch transaction abort can never silently lose an
-  // accepted delivery; firePublicTrigger keeps the synchronous dispatch for
-  // callers that dispatch inline.
   const classifyTriggerFire = async (publicId: string, input: PublicWebhookFireInput): Promise<ClassifiedWebhookFire> => {
-    // Explicit return type keeps per-statement contextual checking against the
-    // ClassifiedWebhookFire union; an inferred callback union fails assignability.
     const accepted = await db.transaction(async (tx): Promise<ClassifiedWebhookFire> => {
       const txDb = tx as unknown as Db;
       const found = await txDb.select().from(routineTriggers)
@@ -2768,7 +2752,6 @@ export function routineService(
       const recordDelivery = async (status: "received" | "rejected") => {
         const receivedAt = new Date().toISOString();
         const last = trigger.lastWebhookDelivery;
-        // While testing, carry the last real delivery so finishing the test can restore it.
         const delivery: RoutineWebhookDelivery = trigger.setupPending
           ? { status, receivedAt, test: true, previous: last ? (last.test ? last.previous ?? null : last) : null }
           : { status, receivedAt, test: false };
@@ -2784,9 +2767,7 @@ export function routineService(
       let appDelivery: ReturnType<typeof verifyAppWebhook> = null;
       let createdByRunId: string | null = null;
       try {
-        if (trigger.signingMode === "none") {
-          // No authentication — the publicId in the URL acts as a shared secret.
-        } else if (trigger.signingMode === "app_webhook") {
+        if (trigger.signingMode === "app_webhook") {
           appDelivery = verifyAppWebhook({
             secret: await resolveTriggerSecret(trigger, routine.companyId),
             publicId, authorization: input.authorizationHeader,
@@ -2803,9 +2784,6 @@ export function routineService(
         } else if (trigger.signingMode === "github_hmac") {
           const secretValue = await resolveTriggerSecret(trigger, routine.companyId);
           const rawBody = input.rawBody ?? Buffer.from(JSON.stringify(input.payload ?? {}));
-          // Accept X-Hub-Signature-256 (GitHub/Sentry) or fall back to the
-          // generic X-Paperclip-Signature header so operators can use github_hmac
-          // mode with either header convention.
           const providedSignature = (input.hubSignatureHeader ?? input.signatureHeader)?.trim() ?? "";
           if (!providedSignature) throw unauthorized();
           const expectedHmac = crypto
@@ -2832,7 +2810,7 @@ export function routineService(
           if (!valid) {
             throw unauthorized();
           }
-        } else {
+        } else if (trigger.signingMode !== "none") {
           const secretValue = await resolveTriggerSecret(trigger, routine.companyId);
           const rawBody = input.rawBody ?? Buffer.from(JSON.stringify(input.payload ?? {}));
           const providedSignature = input.signatureHeader?.trim() ?? "";
@@ -2957,15 +2935,8 @@ export function routineService(
     accepted: ClassifiedWebhookFire,
     input: PublicWebhookFireInput,
   ): Promise<void> | null => {
-    // Only accepted, non-test contexts are dispatched. Returns null when the
-    // delivery was queued; on queue overflow returns the inline synchronous
-    // dispatch promise (lossless fallback — the caller awaits it before
-    // responding).
     if (!accepted || "error" in accepted || "ignored" in accepted || accepted.testReceived) return null;
     const delays = fireDispatchRetryDelaysMs();
-    // Kill-switch (PAPERCLIP_FIRE_DISPATCH_INLINE): bypass the queue and run
-    // inline. Errors propagate to the caller (the route awaits before
-    // responding), restoring pre-respond-early request semantics.
     if (fireDispatchInlineFromEnv()) {
       return (async () => {
         try {
@@ -2995,10 +2966,6 @@ export function routineService(
           try {
             return await dispatchAcceptedFire(accepted, input);
           } catch (error) {
-            // Deterministic client-class failures (the 409 "Webhook replay
-            // detected" conflict, 4xx validation) cannot succeed on retry —
-            // fail fast to the marker instead of pinning a queue slot for
-            // the full backoff. 429 and 5xx/transient errors keep backoff.
             if (isDeterministicDispatchFailure(error) || attempt > delays.length) {
               (error as { dispatchAttempts?: number }).dispatchAttempts = attemptsUsed;
               throw error;
@@ -3009,10 +2976,6 @@ export function routineService(
         }
       },
       onFailure: async (error: unknown) => {
-        // Fail-securely: an accepted delivery that exhausts retries becomes a
-        // visible, committed failure marker activity. It is exempt from
-        // activity gates (see ACTIVITY_GATE_IGNORED_ACTIONS). No key material
-        // in details.
         await logActivity(db, {
           companyId: accepted.routine.companyId, actorType: "system", actorId: "routine-webhook",
           action: "routine.webhook_dispatch_failed",
@@ -4881,11 +4844,6 @@ export function routineService(
     },
 
     firePublicTrigger: async (publicId: string, input: PublicWebhookFireInput) =>
-      // Backward-compatible synchronous path: classify, then dispatch inline.
-      // The public fire route instead classifies, answers 202, and hands
-      // accepted contexts to enqueueAcceptedFireDispatch, so a dispatch
-      // transaction abort can no longer roll the whole request (and its
-      // receipt) back.
       dispatchAcceptedFire(await classifyTriggerFire(publicId, input), input),
 
     classifyTriggerFire,

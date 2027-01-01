@@ -70,6 +70,48 @@ describe("fire dispatch queue", () => {
     await inline!;
     expect(onFailure).toHaveBeenCalledTimes(1);
   });
+
+  it("flushes queued tasks with failure markers on shutdown and awaits active work", async () => {
+    const q = createFireDispatchQueue({ depthLimit: 10, concurrency: 1 });
+    const order: string[] = [];
+    let release: (() => void) | null = null;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const activeOnFailure = vi.fn().mockImplementation(async () => { order.push("active-marker"); });
+    const abandonedOnFailure = vi.fn().mockImplementation(async () => { order.push("abandoned-marker"); });
+
+    expect(q.enqueue({ run: async () => { await gate; order.push("active-done"); }, onFailure: activeOnFailure })).toBeNull();
+    expect(q.enqueue({ run: async () => { order.push("never-started"); }, onFailure: abandonedOnFailure })).toBeNull();
+    await vi.waitFor(() => expect(q.activeCount()).toBe(1));
+
+    const shutdown = q.shutdown(5_000);
+    expect(q.pendingCount()).toBe(0);
+    release!();
+    await shutdown;
+
+    expect(order).toEqual(["abandoned-marker", "active-done"]);
+    expect(abandonedOnFailure).toHaveBeenCalledWith(expect.objectContaining({ message: "fire dispatch cancelled: server shutdown before dispatch" }));
+    expect(activeOnFailure).not.toHaveBeenCalled();
+    expect(q.activeCount()).toBe(0);
+  });
+
+  it("resolves shutdown within the timeout when active work keeps retrying", async () => {
+    const q = createFireDispatchQueue({ depthLimit: 10, concurrency: 1 });
+    expect(q.enqueue({ run: () => new Promise(() => undefined) })).toBeNull();
+    await vi.waitFor(() => expect(q.activeCount()).toBe(1));
+    const started = Date.now();
+    await q.shutdown(30);
+    expect(Date.now() - started).toBeLessThan(5_000);
+  });
+
+  it("runs deliveries inline after shutdown instead of queueing them", async () => {
+    const q = createFireDispatchQueue({ depthLimit: 10, concurrency: 1 });
+    q.shutdown(1_000);
+    const ran: string[] = [];
+    const inline = q.enqueue({ run: async () => { ran.push("inline-after-shutdown"); } });
+    expect(inline).toBeInstanceOf(Promise);
+    await inline!;
+    expect(ran).toEqual(["inline-after-shutdown"]);
+  });
 });
 
 describe("isDeterministicDispatchFailure", () => {
