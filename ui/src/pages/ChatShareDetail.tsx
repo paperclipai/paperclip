@@ -34,7 +34,7 @@ export function ChatShareDetail() {
 
   const shareQuery = useQuery({
     queryKey: queryKeys.chatShares.detail(selectedCompanyId ?? "", shareId ?? ""),
-    queryFn: () => chatSharesApi.get(selectedCompanyId!, shareId!),
+    queryFn: ({ signal }) => chatSharesApi.get(selectedCompanyId!, shareId!, { signal }),
     enabled: sharingEnabled && !!selectedCompanyId && !!shareId,
     staleTime: 30_000,
     refetchOnWindowFocus: false,
