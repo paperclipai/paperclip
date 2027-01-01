@@ -109,7 +109,8 @@ describe("ChatShareDetail", () => {
     await render();
     await vi.waitFor(() => expect(container.textContent).toContain("Quarterly budget"));
 
-    expect(api.getShare).toHaveBeenCalledWith("company-1", "share-1");
+    // The query's signal goes with the request, so leaving the page cancels it.
+    expect(api.getShare).toHaveBeenCalledWith("company-1", "share-1", { signal: expect.any(AbortSignal) });
     await vi.waitFor(() => expect(container.textContent).toContain("Dana Sender"));
     expect(container.textContent).toContain("Worth a look before Friday");
     expect(container.textContent).toContain("2 messages and 1 artifact");
