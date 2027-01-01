@@ -329,19 +329,28 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     expect(guide?.textContent).not.toContain("fake-code");
 
     guide!.open = true;
-    mocks.getDotConnection.mockResolvedValue({ enabled: true, resourceUrl, canConfigureConnection: true,
-      binding: { id: "pending-1", generation: 2, status: "connected", connected: true, subscriptionVerified: false, setupVerification: "available" } });
+    const authorized = { enabled: true, resourceUrl, canConfigureConnection: true,
+      binding: { id: "pending-1", generation: 2, status: "connected", connected: true, subscriptionVerified: false, setupVerification: "available" } };
+    mocks.getDotConnection.mockResolvedValue(authorized);
     await client.invalidateQueries({ queryKey: ["dot-binding", "company-1", "agent-1"] });
     await flushReact();
 
-    const finishingGuide = document.querySelector<HTMLDetailsElement>("[role=dialog] details");
-    expect(finishingGuide?.open).toBe(true);
-    expect(finishingGuide?.textContent).toContain("attach the plugin if needed");
-    expect(finishingGuide?.textContent).not.toContain("Enter the one-use code");
+    const finish = () => document.querySelector<HTMLButtonElement>('[role="dialog"] footer button[aria-label="Copy verification prompt"]');
+    expect(finish()).toBeTruthy();
+    expect(document.querySelector('[role="dialog"] details')).toBeNull();
+    expect(document.body.textContent).toContain("Send the verification prompt in your Dot conversation with the private plugin attached");
+    expect(document.body.textContent).not.toContain("Enter the one-use code");
     expect(document.querySelector('button[aria-label="Copy setup prompt"]')).toBeNull();
-    const finish = finishingGuide?.querySelector<HTMLButtonElement>('button[aria-label="Copy verification prompt"]');
-    expect(finish).toBeTruthy();
-    flushSync(() => finish!.click());
+    expect(copyTextToClipboard).not.toHaveBeenCalled();
+
+    mocks.getDotConnection.mockResolvedValue({ ...authorized, binding: { ...authorized.binding,
+      subscriptionVerified: true, hasPendingChallenge: true, challengeExpiresAt: new Date(Date.now() + 300_000).toISOString() } });
+    await client.invalidateQueries({ queryKey: ["dot-binding", "company-1", "agent-1"] });
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Test event confirmed: in progress"));
+    expect(finish()).toBeTruthy();
+    expect(document.querySelectorAll('button[aria-label="Copy verification prompt"]')).toHaveLength(1);
+    expect(document.querySelector('[role="dialog"] details')).toBeNull();
+    flushSync(() => finish()!.click());
     await vi.waitFor(() => expect(copyTextToClipboard).toHaveBeenCalledOnce());
     const prompt = vi.mocked(copyTextToClipboard).mock.calls[0]![0];
     for (const value of ["companyId=company-1", "agentId=agent-1", "responsibleUser.id=user-1", "bindingId=pending-1", "generation=2",

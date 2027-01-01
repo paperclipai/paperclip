@@ -36,13 +36,14 @@ for request routing and qualification across providers.
    cannot execute as Dot.
    If Dot cannot add the plugin, expand **Set up the plugin manually** in the
    invitation or runtime settings. Follow the ChatGPT Plugins and OAuth steps
-   there, then return to your Dot conversation to finish setup. If you connected
-   manually before sending the setup prompt, expand **Finish setup in Dot** and
-   choose **Copy verification prompt**. Send it with the connected plugin
-   attached. It verifies event delivery without another pairing code, avatar
-   import or standing permission to reply in chat. Only the signed-in person
-   who paired this Dot can copy that prompt. Other operators can see the
-   connection status and ask that person to finish verification. If Paperclip
+   there. Once you allow access, the invitation shows **Copy verification prompt**
+   while it waits for Dot to enable or confirm task updates. In Runtime settings,
+   find this action under **Finish setup in Dot**. Send the prompt in your Dot
+   conversation with the connected plugin attached. It verifies event delivery
+   without another pairing code, avatar import or standing permission to reply
+   in chat. Only the signed-in person who paired this Dot can copy that prompt.
+   Other operators can see the connection status and ask that person to finish
+   verification. If Paperclip
    reports that authorization is no longer valid, open this agent’s
    **Harness / Runtime** settings. Choose **Revoke connection**, then **Pair Dot**
    to authorize a new connection before retrying any expired test event.
