@@ -2,7 +2,7 @@ import { performance } from "node:perf_hooks";
 import { authorizeDotCloudEvent, currentDotEventNamespace } from "./dot-cloud-event-authority.js";
 import {cloudEventAuthoritySchema,cloudEventValidationOrigin,currentTenantEventOrigin,type CloudEventAuthority} from "./cloud-event-authority.js";
 import { createHash, randomUUID } from "node:crypto";
-import { and, asc, count, getTableColumns, inArray, eq, gt, gte, isNotNull, isNull, lt, lte, or, sql } from "drizzle-orm";
+import { and, asc, count, getTableColumns, inArray, eq, gt, gte, isNotNull, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { companies, activityLog, issueComments, heartbeatRuns, dotMailboxItems, dotAgentBindings, dotRunnerAssignments, mcpEventAdmissions as admissions, mcpEventDeliveries as deliveries, mcpEventSubscriptions as subscriptions, mcpOauthGrants, type Db } from "@paperclipai/db";
 import { dotRunnerBroker, noPendingDotAcceptance } from "../../modules/external-agents/index.js";
@@ -403,11 +403,17 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
     return true;
   }
 
-  async function deliverOne() {
-    const claim = await db.transaction(async tx => {
-      const [row] = await tx.select().from(deliveries).where(and(isNull(deliveries.finishedAt), lte(deliveries.nextAttemptAt, new Date(now())), inArray(deliveries.subscriptionId, db.select({ id: subscriptions.id }).from(subscriptions).where(options.enableDotRunner ? isNotNull(subscriptions.bindingId) : isNotNull(subscriptions.taskId)))))
-        .orderBy(asc(deliveries.nextAttemptAt)).limit(1).for("update", { skipLocked: true });
+  async function claimOne(busyBinding?: string) {
+    return db.transaction(async tx => {
+      const [row] = await tx.select({ ...getTableColumns(deliveries), bindingId: subscriptions.bindingId })
+        .from(deliveries).innerJoin(subscriptions, eq(subscriptions.id, deliveries.subscriptionId))
+        .where(and(
+          isNull(deliveries.finishedAt), busyBinding ? undefined : lte(deliveries.nextAttemptAt, new Date(now())),
+          options.enableDotRunner ? isNotNull(subscriptions.bindingId) : isNotNull(subscriptions.taskId),
+          busyBinding ? ne(subscriptions.bindingId, busyBinding) : undefined,
+        )).orderBy(asc(deliveries.nextAttemptAt)).limit(1).for("update", { of: deliveries, skipLocked: true });
       if (!row) return null;
+      if (busyBinding && row.nextAttemptAt.getTime() > now()) return row.nextAttemptAt.getTime();
       if (row.outcome === waitingForDotPickup) {
         await tx.update(deliveries).set({ nextAttemptAt: new Date(now() + 30_000) }).where(eq(deliveries.id, row.id));
         return { ...row, timing: null };
@@ -423,7 +429,8 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
       await tx.update(deliveries).set({ attempts: row.attempts + 1, nextAttemptAt: new Date(claimedAtMs + 30_000) }).where(eq(deliveries.id, row.id));
       return { ...row, attempts: row.attempts + 1, timing };
     });
-    if (!claim) return false;
+  }
+  async function deliver(claim: Exclude<Awaited<ReturnType<typeof claimOne>>, number | null>) {
     if (claim.attempts > 6) return true;
     const finish = (outcome: string) => db.update(deliveries).set({ finishedAt: new Date(now()), outcome }).where(eq(deliveries.id, claim.id));
     const eventData = claim.event.data as { kind?: string; bindingGeneration?: number } | undefined;
@@ -535,11 +542,17 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
   }
 
   type Scan = { after: string | null; ids: string[] | null };
+  type DeliveryWake = {
+    signal: AbortSignal;
+    nextScan: (preservePage: boolean) => Scan | null;
+    waitForChange: (pending: Promise<void>, deadline: number | null) => Promise<void>;
+  };
   const tick = (
     scan: Scan | null = { after: null, ids: null },
-    needsNewScan?: () => boolean,
+    wake?: DeliveryWake,
   ) => running ?? (running = (async () => {
-    if (stopped || options.isBackgroundWorkEnabled?.() === false) return;
+    const canRun = () => !stopped && !wake?.signal.aborted && options.isBackgroundWorkEnabled?.() !== false;
+    if (!canRun()) return;
     more = false; moreSources = false; nextPage = null;
     enabled = await oauth.isEnabled();
     if (options.enableDotRunner && (moreRevokedDotSubscriptions || (scan?.after === null && scan.ids === null))) {
@@ -549,7 +562,8 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
     if (!enabled) return;
     await db.delete(admissions).where(lte(admissions.expiresAt, new Date(now())));
     await db.delete(subscriptions).where(lt(subscriptions.expiresAt, new Date(now() - 7 * 24 * hour)));
-    if (scan) {
+    async function enqueuePage(scan: Scan, preservePage = false) {
+      const hadMoreSources = moreSources;
       const active = await db.select().from(subscriptions).where(and(isNull(subscriptions.stoppedAt), gt(subscriptions.expiresAt, new Date(now())),
         options.enableDotRunner ? isNotNull(subscriptions.bindingId) : isNotNull(subscriptions.taskId),
         scan.after ? gt(subscriptions.id, scan.after) : undefined,
@@ -560,25 +574,71 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
           inArray(subscriptions.companyId, scan.ids.filter(id => id.startsWith("company:")).map(id => id.slice(8))),
         ) : undefined)).orderBy(asc(subscriptions.id)).limit(20);
       for (const s of active) {
-        if (stopped || options.isBackgroundWorkEnabled?.() === false) return;
+        if (!canRun()) return;
         await enqueue(s);
       }
-      if (active.length === 20) nextPage = active[active.length - 1].id;
+      if (preservePage) moreSources = hadMoreSources;
+      else if (active.length === 20) nextPage = active[active.length - 1].id;
     }
-    for (let i = 0; i < 20; i++) {
-      if (stopped || options.isBackgroundWorkEnabled?.() === false || !await deliverOne()) break;
-      if (i === 19) more = true;
-      if (needsNewScan?.()) break;
+    if (scan) await enqueuePage(scan);
+    const inFlight = new Map<string, Promise<void>>();
+    const failures: unknown[] = [];
+    let paused = false;
+    try {
+      for (let budget = 20; budget > 0 && canRun() && !paused && !failures.length;) {
+        if (inFlight.size === 2) {
+          await Promise.race(inFlight.values());
+          continue;
+        }
+        const preservePage = moreSources || nextPage !== null;
+        const incoming = options.enableDotRunner && wake?.nextScan(preservePage);
+        if (incoming) {
+          if (!incoming.ids) {
+            moreRevokedDotSubscriptions = await removeRevokedDotSubscriptions();
+            more ||= moreRevokedDotSubscriptions;
+          }
+          await enqueuePage(incoming, preservePage);
+          if (!canRun() || paused || failures.length) break;
+        }
+        const [busy] = inFlight.keys();
+        const claim = await claimOne(busy);
+        if (claim === null || typeof claim === "number") {
+          if (incoming && --budget === 0) { more = true; break; }
+          if (!busy) break;
+          const pending = inFlight.get(busy);
+          if (pending) await (wake ? wake.waitForChange(pending, claim) : pending);
+          continue;
+        }
+        if (--budget === 0) more = true;
+        const binding = claim.bindingId;
+        if (!options.enableDotRunner || !binding) {
+          if (!await deliver(claim)) break;
+          continue;
+        }
+        inFlight.set(binding, deliver(claim).then(
+          sent => { if (!sent) paused = true; },
+          error => { failures.push(error); },
+        ).finally(() => inFlight.delete(binding)));
+      }
+    } finally {
+      await Promise.all(inFlight.values());
     }
+    if (failures.length) throw new AggregateError(failures, "Dot delivery interrupted");
   })().finally(() => { running = null; }));
   function start(coordinator: Pick<ReturnType<typeof createDeliveryWorkCoordinator>, "register">) {
     let requested = 0, completed = -1;
     let nextDeadline: number | null = null;
     let requestedIds: Set<string> | null = null;
     let scan: (Scan & { generation: number }) | null = null;
+    let onChange: (() => void) | undefined;
+    function beginScan() {
+      scan = { generation: requested, after: null, ids: requestedIds ? [...requestedIds] : null };
+      requestedIds = new Set();
+      return scan;
+    }
     return coordinator.register(queue, {
       retryMs: 2_000,
-      // Dot offers have an acceptance deadline. Keep one serialized worker
+      // Dot offers have an acceptance deadline. Keep one worker
       // available even while unrelated delivery queues occupy every shared slot.
       bypassConcurrencyLimit: options.enableDotRunner === true,
       pausePassiveMaintenance: true,
@@ -588,18 +648,34 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
         requested++;
         if (!hints || hints.has("*")) requestedIds = null;
         else if (requestedIds) for (const id of hints) requestedIds.add(id);
+        onChange?.();
       },
-      async run() {
+      async run(signal, waitUntil) {
         invalidate();
         if (stopped || options.isBackgroundWorkEnabled?.() === false) return;
         const generation = requested;
-        if (!scan && completed !== requested) {
-          scan = { generation: requested, after: null, ids: requestedIds ? [...requestedIds] : null };
-          requestedIds = new Set();
-        }
-        const scanGeneration = scan?.generation ?? generation;
-        await tick(scan, options.enableDotRunner ? () => requested !== scanGeneration : undefined);
-        if (stopped || options.isBackgroundWorkEnabled?.() === false) return;
+        if (!scan && completed !== requested) beginScan();
+        let observed = scan?.generation ?? generation;
+        await tick(scan, {
+          signal,
+          nextScan(preservePage) {
+            if (observed === requested) return null;
+            observed = requested;
+            if (!preservePage) return beginScan();
+            return requestedIds ? { after: null, ids: [...requestedIds] } : null;
+          },
+          async waitForChange(pending, deadline) {
+            if (observed !== requested) return;
+            try {
+              const change = Promise.race([pending, new Promise<void>(resolve => { onChange = resolve; })]);
+              if (deadline !== null && waitUntil) await waitUntil(Date.now() + Math.max(0, deadline - now()), change);
+              else await change;
+            } finally {
+              onChange = undefined;
+            }
+          },
+        });
+        if (signal.aborted || stopped || options.isBackgroundWorkEnabled?.() === false) return;
         nextDeadline = null;
         if (enabled) {
           const [row] = await db.select({ nextAt: sql<Date | string | null>`min(${deliveries.nextAttemptAt})` })

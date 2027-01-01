@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { createDb, dotMailboxItems, dotRunnerAssignments, heartbeatRuns, issues, mcpEventDeliveries, nativeRunFinalizations } from "@paperclipai/db";
+import { createDb, dotMailboxItems, dotRunnerAssignments, heartbeatRuns, issues, mcpEventDeliveries, mcpEventSubscriptions, nativeRunFinalizations } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { createDeliveryWorkCoordinator, DEFAULT_DELIVERY_WORK_MAX_CONCURRENT_RUNS } from "../services/delivery-work-coordinator.js";
@@ -67,8 +67,8 @@ async function offer(f: Awaited<ReturnType<typeof fixture>>) {
   };
 }
 
-it.each(["already due", "with a later retry"] as const)(
-  "materializes a newly committed offer between callbacks (%s)",
+it.each(["already due", "with a later retry", "during pagination"] as const)(
+  "delivers an independent Dot offer while preserving same-binding callback order (%s)",
   async scenario => {
     const older = await fixture({}, db);
     const newer = await fixture({}, db);
@@ -84,7 +84,7 @@ it.each(["already due", "with a later retry"] as const)(
     const olderBindingId = older.snapshot.bindingId;
     const newerBindingId = newer.snapshot.bindingId;
     const retryingBindingId = retrying?.snapshot.bindingId;
-    const recentCalls = [olderBindingId, olderBindingId, newerBindingId];
+    const recentCalls = [olderBindingId, newerBindingId, olderBindingId];
     const expected = retryingBindingId ? [retryingBindingId, ...recentCalls, retryingBindingId] : recentCalls;
     const olderCallbacks: string[] = [];
     const retryEvents: Array<{ id: string; at: number }> = [];
@@ -115,8 +115,19 @@ it.each(["already due", "with a later retry"] as const)(
     });
     const delivered = { attempts: 1, outcome: "delivered_waiting_for_pickup" };
     try {
-      await events.start(coordinator).ready;
-      expect(coordinator.nextWakeAt()).toBeNull();
+      const lastId = "zz_" + randomUUID();
+      if (scenario === "during pagination") {
+        const spare = await fixture({}, db);
+        const [subscription] = await db.select().from(mcpEventSubscriptions)
+          .where(eq(mcpEventSubscriptions.bindingId, spare.snapshot.bindingId));
+        await db.insert(mcpEventSubscriptions).values([
+          ...Array.from({ length: 16 }, () => ({ ...subscription!, id: randomUUID() })),
+          { ...subscription!, id: lastId, scannedAt: new Date(0) },
+        ]);
+      } else {
+        await events.start(coordinator).ready;
+        expect(coordinator.nextWakeAt()).toBeNull();
+      }
       if (retryingOffer) {
         await retryingOffer.publish();
         await vi.waitFor(async () => {
@@ -125,17 +136,26 @@ it.each(["already due", "with a later retry"] as const)(
       }
       now += 100;
       await olderOffer.publish();
+      if (scenario === "during pagination") events.start(coordinator);
       await vi.waitFor(() => expect(olderCallbacks).toHaveLength(1), { interval: 10, timeout: 3000 });
 
       now += 100;
       await newerOffer.publish();
-      expect(await newerOffer.deliveries()).toEqual([]);
-      expect(calls).toEqual(retryingBindingId ? [retryingBindingId, olderBindingId] : [olderBindingId]);
+      await vi.waitFor(async () => {
+        expect(await newerOffer.deliveries()).toEqual([delivered]);
+      }, { interval: 20, timeout: 1800 });
+      expect(olderCallbacks).toHaveLength(1);
+      expect(events.reconciliationSnapshot().reconciled).toBe(false);
       finishFirst();
       await vi.waitFor(() => expect(olderCallbacks).toHaveLength(2), { interval: 10, timeout: 3000 });
-      const materializedDuringSecond = await newerOffer.deliveries();
 
-      now = startedAt + 2000;
+      if (retryingOffer) {
+        await vi.waitFor(() => expect(coordinator.nextWakeAt()).toEqual(expect.any(Number)), { interval: 10, timeout: 1000 });
+        now = startedAt + 2000;
+        await vi.waitFor(async () => {
+          expect(await retryingOffer.deliveries()).toEqual([{ ...delivered, attempts: 2 }]);
+        }, { interval: 20, timeout: 3000 });
+      }
       finishSecond();
       await vi.waitFor(async () => {
         expect(await olderOffer.deliveries()).toEqual([delivered, delivered]);
@@ -143,7 +163,6 @@ it.each(["already due", "with a later retry"] as const)(
         if (retryingOffer) expect(await retryingOffer.deliveries()).toEqual([{ ...delivered, attempts: 2 }]);
       }, { interval: 10, timeout: 3000 });
       expect(calls).toEqual(expected);
-      expect(materializedDuringSecond).toEqual([{ attempts: 0, outcome: null }]);
       if (retryingOffer) {
         expect(retryEvents).toEqual([
           { id: expect.any(String), at: startedAt },
@@ -151,6 +170,12 @@ it.each(["already due", "with a later retry"] as const)(
         ]);
       }
       expect(new Set(olderCallbacks).size).toBe(2);
+      if (scenario === "during pagination") {
+        await vi.waitFor(async () => {
+          const [last] = await db.select().from(mcpEventSubscriptions).where(eq(mcpEventSubscriptions.id, lastId));
+          expect(last?.scannedAt?.getTime()).toBeGreaterThan(0);
+        }, { interval: 20, timeout: 3000 });
+      }
       expect(workerErrors).toEqual([]);
     } finally {
       finishFirst();
@@ -161,6 +186,78 @@ it.each(["already due", "with a later retry"] as const)(
   },
   15000,
 );
+
+it("starts a Dot callback before a burst of subscription scans can spend the entire batch", async () => {
+  const owner = await fixture({}, db);
+  await (await offer(owner)).publish();
+  const register = vi.fn<ReturnType<typeof createDeliveryWorkCoordinator>["register"]>();
+  const fetch = vi.fn().mockResolvedValue(new Response(null, { status: 204 }));
+  const worker = createPublicMcpEvents(db, owner.oauth, async () => { throw new Error("Unexpected personal dispatch"); }, {
+    enableDotRunner: true, fetch,
+  });
+  worker.start({ register });
+  const task = register.mock.calls[0]![1];
+  const signal = new AbortController().signal;
+  const select = db.select.bind(db);
+  let scans = 0;
+  const spy = vi.spyOn(db, "select").mockImplementation(((...args: Parameters<typeof db.select>) => {
+    if (!args.length && ++scans <= 1000) task.onSettled?.(new Set(["binding:" + owner.snapshot.bindingId]));
+    return select(...args);
+  }) as typeof db.select);
+  try {
+    await task.run(signal);
+    expect(scans).toBeGreaterThan(1);
+    expect(fetch).toHaveBeenCalledOnce();
+  } finally {
+    spy.mockRestore();
+    await worker.stop();
+  }
+}, 15_000);
+
+it("drains two active Dot callbacks at shutdown and delivers the third after restart", async () => {
+  const first = await fixture({}, db);
+  const owners = [first, await fixture({}, db), await fixture({}, db)];
+  const offers = await Promise.all(owners.map(offer));
+  for (const assignment of offers) await assignment.publish();
+  const onError = vi.fn();
+  const coordinator = () => createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError });
+  const slots = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  const calls: string[] = [];
+  const service = () => createPublicMcpEvents(db, first.oauth, async () => { throw new Error("Unexpected personal dispatch"); }, {
+    enableDotRunner: true,
+    fetch: async (_url, init) => {
+      const slot = slots[calls.length];
+      calls.push(JSON.parse(String(init.body)).data.bindingId);
+      if (slot) await slot.promise;
+      return new Response(null, { status: 204 });
+    },
+  });
+  const worker = service(), current = coordinator();
+  const restarted = service(), next = coordinator();
+  try {
+    const { ready } = worker.start(current);
+    await vi.waitFor(() => expect(calls).toHaveLength(2), { interval: 10, timeout: 3000 });
+    let stopped = false;
+    const shutdown = current.stop().then(() => { stopped = true; });
+    slots[0]!.resolve();
+    const completed = owners.findIndex(f => f.snapshot.bindingId === calls[0]);
+    const delivered = { attempts: 1, outcome: "delivered_waiting_for_pickup" };
+    await vi.waitFor(async () => expect(await offers[completed]!.deliveries()).toEqual([delivered]));
+    expect(stopped).toBe(false);
+    slots[1]!.resolve();
+    await Promise.all([ready, shutdown, worker.stop()]);
+    expect(calls).toHaveLength(2);
+    const remaining = owners.findIndex(f => !calls.includes(f.snapshot.bindingId));
+    expect(await offers[remaining]!.deliveries()).toEqual([{ attempts: 0, outcome: null }]);
+    await restarted.start(next).ready;
+    expect(calls.toSorted()).toEqual(owners.map(f => f.snapshot.bindingId).toSorted());
+    for (const assignment of offers) expect(await assignment.deliveries()).toEqual([delivered]);
+    expect(onError).not.toHaveBeenCalled();
+  } finally {
+    for (const slot of slots) slot.resolve();
+    await Promise.all([current.stop(), next.stop(), worker.stop(), restarted.stop()]);
+  }
+}, 15_000);
 
 it("delivers a committed Dot offer while every shared delivery slot is occupied", async () => {
   const f = await fixture({}, db);
