@@ -13,10 +13,12 @@ import { isApprovalVisibleInMine, type InboxIssueColumn } from "./inbox";
  * this record per user and company (`persistedQueryScope`).
  *
  * Only what Mine renders is kept: approvals visible in Mine, pending join
- * requests, and the dismissals of those items and of Mine's failed runs. When
- * that is larger than MINE_REVEAL_SOURCES_MAX_BYTES, an empty record marked
- * `incomplete` replaces any older one, so a returning visit waits as a first
- * visit does.
+ * requests, and the dismissals of those items and of Mine's failed runs. The
+ * dismissals of shared messages and of conversations with people are kept
+ * too: Mine reads those rows apart from this record, and hides an archived or
+ * snoozed one by its dismissal. When that is larger than
+ * MINE_REVEAL_SOURCES_MAX_BYTES, an empty record marked `incomplete` replaces
+ * any older one, so a returning visit waits as a first visit does.
  */
 export type MineRevealSources = {
   userId: string;
@@ -31,6 +33,9 @@ export const MINE_REVEAL_SOURCES_MAX_BYTES = 256 * 1024;
 
 export const mineRevealSourcesQueryKey = (companyId: string, userId: string | null) =>
   ["inbox", companyId, "mine-reveal-sources", userId] as const;
+
+/** Rows that Mine reads apart from this record and hides by their dismissals. */
+const SEPARATELY_READ_ROW_KEY_PREFIXES = ["share:", "dm:"] as const;
 
 export function buildMineRevealSources(input: {
   userId: string;
@@ -47,7 +52,8 @@ export function buildMineRevealSources(input: {
     ...joinRequests.map((request) => `join:${request.id}`),
     ...input.failedRunIds.map((id) => `run:${id}`),
   ]);
-  const dismissals = input.dismissals.filter((dismissal) => itemKeys.has(dismissal.itemKey));
+  const dismissals = input.dismissals.filter((dismissal) =>
+    itemKeys.has(dismissal.itemKey) || SEPARATELY_READ_ROW_KEY_PREFIXES.some((prefix) => dismissal.itemKey.startsWith(prefix)));
   const sources: MineRevealSources = { userId: input.userId, companyId: input.companyId, approvals, joinRequests, dismissals };
   return JSON.stringify(sources).length <= MINE_REVEAL_SOURCES_MAX_BYTES ? sources
     : { userId: input.userId, companyId: input.companyId, approvals: [], joinRequests: [], dismissals: [], incomplete: true };
