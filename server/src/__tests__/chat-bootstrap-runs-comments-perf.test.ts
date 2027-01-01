@@ -32,6 +32,7 @@ import { activityService } from "../services/activity.js";
 import { loadAntigravitySwarmCommentMarkersForIssues } from "../services/antigravity-swarm.js";
 import { readRecentCommentWindowsWithSidecarsForIssues } from "../services/issue-chat-bootstrap.js";
 import { createIssueRunsTiming } from "../services/issue-runs-timing.js";
+import { queryWorkPreviewsForRuns, runWorkPreview } from "../services/heartbeat/run-work-preview.js";
 import {
   backfillMissingRunLivenessForIssue,
   missingRunLivenessCandidatesQuery,
@@ -1963,5 +1964,197 @@ describe.skipIf(!support.supported)("chat bootstrap cb_runs and cb_comments Post
     ).rejects.toThrow("simulated query failure");
     expect(recordedSpans.every((s) => s.ended)).toBe(true);
     expect(recordedSpans.every((s) => (s.status as { code?: number } | undefined)?.code === SpanStatusCode.ERROR)).toBe(true);
+  }, 60_000);
+
+  it("eliminates foldable-activity Values Scan loops and large item/text jsonb_to_record extraction in queryWorkPreviewsForRuns and runWorkPreview while preserving WorkMark parity", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "WorkPreviewPerfCo", issuePrefix: "WPP" });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "PreviewAgent",
+      role: "engineer",
+      status: "active",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    const [task] = await db.insert(issues).values({
+      companyId,
+      title: "Task with 60 runs and large tool_result / output payloads",
+      status: "in_progress",
+      assigneeAgentId: agentId,
+    }).returning();
+
+    const runRows = await db.insert(heartbeatRuns).values(
+      Array.from({ length: 60 }, (_, idx) => ({
+        companyId,
+        agentId,
+        issueId: task!.id,
+        nativeIssueId: task!.id,
+        runtimeMode: "native" as const,
+        status: "succeeded",
+        createdAt: new Date(Date.UTC(2026, 5, 1, 0, idx, 0)),
+      })),
+    ).returning({ id: heartbeatRuns.id });
+    const runIds = runRows.map((r) => r.id);
+
+    const largeBlob = makeIncompressibleBlob(16);
+    for (const runId of runIds.slice(0, 59)) {
+      await db.execute(sql`
+        insert into heartbeat_run_events (company_id, run_id, agent_id, seq, event_type, payload)
+        select
+          ${companyId}::uuid,
+          ${runId}::uuid,
+          ${agentId}::uuid,
+          g,
+          case
+            when g % 3 = 1 then 'tool.execution.started'
+            when g % 3 = 2 then 'tool.execution.completed'
+            else 'item.completed'
+          end,
+          case
+            when g % 3 = 1 then jsonb_build_object(
+              'prpEvent', jsonb_build_object(
+                'schema', 'paperclip.prp.event.v1',
+                'schemaVersion', 1,
+                'runId', ${runId}::text,
+                'emittedAt', '2026-06-01T00:00:01.000Z',
+                'eventType', 'tool.execution.started',
+                'payload', jsonb_build_object(
+                  'schema', 'paperclip.tool.execution.v1',
+                  'executionId', 'exec-' || g::text,
+                  'transport', 'process',
+                  'operation', 'read',
+                  'target', 'src/index.ts'
+                )
+              )
+            )
+            when g % 3 = 2 then jsonb_build_object(
+              'prpEvent', jsonb_build_object(
+                'schema', 'paperclip.prp.event.v1',
+                'schemaVersion', 1,
+                'runId', ${runId}::text,
+                'emittedAt', '2026-06-01T00:00:02.000Z',
+                'eventType', 'tool.execution.completed',
+                'payload', jsonb_build_object(
+                  'schema', 'paperclip.tool.execution.v1',
+                  'executionId', 'exec-' || (g - 1)::text,
+                  'transport', 'process',
+                  'operation', 'read',
+                  'target', 'src/index.ts',
+                  'output', ${largeBlob}::text
+                )
+              )
+            )
+            else jsonb_build_object(
+              'prpEvent', jsonb_build_object(
+                'schema', 'paperclip.prp.event.v1',
+                'schemaVersion', 1,
+                'runId', ${runId}::text,
+                'emittedAt', '2026-06-01T00:00:03.000Z',
+                'eventType', 'item.completed',
+                'payload', jsonb_build_object(
+                  'item', jsonb_build_object(
+                    'type', 'tool_result',
+                    'tool_use_id', 'tu-' || g::text,
+                    'name', 'Grep',
+                    'text', ${largeBlob}::text
+                  )
+                )
+              )
+            )
+          end
+        from generate_series(1, 15) g
+      `);
+    }
+
+    // Seed runIds[59] with every semantic edge case (foldable provider activities, terminal/memory tool kinds,
+    // verification.recorded + item.completed verification, reasoning/progress/commentary empty vs non-empty text,
+    // process operations search/read/list/bash, bridge call pairing, and paperclip_finish filtering).
+    const parityRunId = runIds[59]!;
+    const mkEv = (seq: number, eventType: string, emittedAt: string, payload: Record<string, unknown>, itemId?: string) => ({
+      companyId,
+      runId: parityRunId,
+      agentId,
+      seq,
+      eventType,
+      payload: {
+        prpEvent: {
+          schema: "paperclip.prp.event.v1",
+          schemaVersion: 1,
+          runId: parityRunId,
+          emittedAt,
+          ...(itemId ? { itemId } : {}),
+          eventType,
+          payload,
+        },
+      },
+    });
+    await db.insert(heartbeatRunEvents).values([
+      mkEv(1, "research.started", "2026-06-01T01:00:01.000Z", { schema: "paperclip.research.v1", researchId: "r-1" }),
+      mkEv(2, "research.completed", "2026-06-01T01:00:02.000Z", { schema: "paperclip.research.v1", researchId: "r-1" }),
+      mkEv(3, "terminal.input.sent", "2026-06-01T01:00:03.000Z", { schema: "paperclip.terminal.input_sent.v1", executionId: "term-1" }),
+      mkEv(4, "memory.citation.referenced", "2026-06-01T01:00:04.000Z", { schema: "paperclip.memory.citation.v1", citationId: "cit-1" }),
+      mkEv(5, "plan.updated", "2026-06-01T01:00:05.000Z", { schema: "paperclip.plan.updated.v1", planId: "plan-1" }),
+      // Unmatched activity schema or empty idKey must NOT match as foldable activity:
+      mkEv(6, "plan.updated", "2026-06-01T01:00:06.000Z", { schema: "paperclip.plan.updated.v1", planId: "" }),
+      mkEv(7, "verification.recorded", "2026-06-01T01:00:07.000Z", { name: "pnpm test" }, "ver-1"),
+      mkEv(8, "item.completed", "2026-06-01T01:00:08.000Z", { kind: "verification", id: "ver-2", name: "typecheck" }),
+      mkEv(9, "item.completed", "2026-06-01T01:00:09.000Z", { kind: "reasoning", id: "reas-empty", text: "   " }),
+      mkEv(10, "item.completed", "2026-06-01T01:00:10.000Z", { kind: "reasoning", id: "reas-ok", text: "Thinking through plan" }),
+      mkEv(11, "item.completed", "2026-06-01T01:00:11.000Z", { channel: "commentary", item: { id: "comm-ok", name: "Update", text: "Checking logs" } }),
+      mkEv(12, "tool.execution.started", "2026-06-01T01:00:12.000Z", { schema: "paperclip.tool.execution.v1", executionId: "p-list", transport: "process", operation: "list", target: "src" }),
+      mkEv(13, "tool.execution.started", "2026-06-01T01:00:13.000Z", { schema: "paperclip.tool.execution.v1", executionId: "p-bash", transport: "process", operation: "read", target: "" }),
+      mkEv(14, "item.started", "2026-06-01T01:00:14.000Z", { item: { type: "tool_use", id: "fin-1", name: "paperclip_finish" } }),
+    ]);
+
+    await db.execute(sql`analyze heartbeat_runs, heartbeat_run_events`);
+
+    queries.length = 0;
+    capture = true;
+    const batchPreviews = await queryWorkPreviewsForRuns(db, companyId, runIds);
+    capture = false;
+
+    const previewQueries = queries.filter((q) => /from heartbeat_run_events/i.test(q.query));
+    expect(previewQueries).toHaveLength(1);
+
+    // Inline `runWorkPreview` SQL expression must return identical WorkMark[] for parityRunId.
+    const [inlineRow] = await db
+      .select({ preview: runWorkPreview })
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, parityRunId));
+    const expectedParityMarks = [
+      { at: "2026-06-01T01:00:01.000Z", kind: "progress", name: "research" },
+      { at: "2026-06-01T01:00:03.000Z", kind: "tool", name: "terminal" },
+      { at: "2026-06-01T01:00:04.000Z", kind: "tool", name: "memory" },
+      { at: "2026-06-01T01:00:05.000Z", kind: "progress", name: "plan" },
+      { at: "2026-06-01T01:00:07.000Z", kind: "check", name: "pnpm test" },
+      { at: "2026-06-01T01:00:08.000Z", kind: "check", name: "typecheck" },
+      { at: "2026-06-01T01:00:10.000Z", kind: "progress", name: null },
+      { at: "2026-06-01T01:00:11.000Z", kind: "progress", name: "Update" },
+      { at: "2026-06-01T01:00:12.000Z", kind: "tool", name: "Glob" },
+      { at: "2026-06-01T01:00:13.000Z", kind: "tool", name: "Bash" },
+    ];
+    expect(batchPreviews.get(parityRunId)).toEqual(expectedParityMarks);
+    expect(inlineRow?.preview).toEqual(expectedParityMarks);
+
+    for (const mode of ["auto", "force_generic_plan"] as const) {
+      const plan = await explainJson(previewQueries[0]!.query, previewQueries[0]!.parameters, mode);
+      const nodes = collectPlanNodes(plan) as Array<ExplainPlanNode & { Alias?: string; "Actual Loops"?: number }>;
+      // Must not join a 20-row VALUES table per event (`Values Scan` across 900 events = 18,000 loops).
+      expect(
+        nodes.some((node) => node["Node Type"] === "Values Scan"),
+        `unexpected Values Scan in queryWorkPreviewsForRuns under ${mode}`,
+      ).toBe(false);
+      // `_ir` jsonb_to_record lateral must be gated by a Result One-Time Filter so it only runs on item.* events with an `item` object (<= 310 loops, not all ~900 events).
+      const irNode = nodes.find(
+        (node) => node["Node Type"] === "Function Scan" && (node.Alias === "_ir" || node.Alias === "ir"),
+      );
+      expect(irNode, `expected lateral Function Scan _ir under ${mode}`).toBeDefined();
+      expect(irNode?.["Actual Loops"] ?? 0).toBeLessThanOrEqual(310);
+    }
   }, 60_000);
 });
