@@ -86,7 +86,7 @@ export function ChatSharesSent() {
 
   const sent = useInfiniteQuery({
     queryKey: queryKeys.chatShares.sent(selectedCompanyId ?? "__disabled__"),
-    queryFn: ({ pageParam }) => chatSharesApi.listSentPage(selectedCompanyId!, pageParam),
+    queryFn: ({ pageParam, signal }) => chatSharesApi.listSentPage(selectedCompanyId!, pageParam, { signal }),
     initialPageParam: null as string | null,
     getNextPageParam: (last) => last.nextBefore,
     enabled: sharingEnabled && !!selectedCompanyId,
