@@ -20,6 +20,7 @@ export {
 } from "./oauthFailureMessages";
 import { bindAccount } from "@/lib/account-scope";
 import { StepHeader } from "./ConnectionSetupHeader";
+import { CustomerOAuthAgentSetup } from "./CustomerOAuthAgentSetup";
 import { GoogleOAuthAgentSetup } from "./GoogleOAuthAgentSetup";
 import { GoogleWorkspaceServicesDialog } from "./GoogleWorkspaceServices";
 import type { GenericMcpProbeResult, GoogleWorkspaceServiceSelection } from "@paperclipai/shared";
@@ -4317,15 +4318,37 @@ function KeyStep({
                 }
               />
             ) : (
-              <OAuthClientFields
+              <CustomerOAuthAgentSetup
                 entry={entry}
                 method={method}
                 callbackUrl={oauthCallbackUrl}
-                clientId={oauthClientId}
-                onClientIdChange={onOAuthClientIdChange}
-                clientSecret={oauthClientSecret}
-                onClientSecretChange={onOAuthClientSecretChange}
-                required
+                companyId={companyId}
+                onAgentOAuthClientReceived={handleAgentOAuthClientReceived}
+                hasCredentials={
+                  !oauthClientFromAgent
+                  && (oauthClientId.trim().length > 0 || oauthClientSecret.trim().length > 0)
+                }
+                error={error}
+                manualFields={
+                  <OAuthClientFields
+                    entry={entry}
+                    method={method}
+                    callbackUrl={oauthCallbackUrl}
+                    clientId={oauthClientId}
+                    onClientIdChange={(next) => {
+                      setOauthClientEditedByUser(true);
+                      setOauthClientFromAgent(false);
+                      onOAuthClientIdChange(next);
+                    }}
+                    clientSecret={oauthClientSecret}
+                    onClientSecretChange={(next) => {
+                      setOauthClientEditedByUser(true);
+                      setOauthClientFromAgent(false);
+                      onOAuthClientSecretChange(next);
+                    }}
+                    required
+                  />
+                }
               />
             )}
           </div>
