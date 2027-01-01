@@ -620,9 +620,11 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
             // the same fact must preserve later work and its original evidence.
             return;
           }
-          if (provider === "muse") await notifyExternalAgentSettlement(tx, { companyId: a.companyId, bindingId: a.bindingId });
+          const retiredRead = provider === "muse" && a.status === "fenced" && op.status === "retired_read";
+          if (provider === "muse" && !retiredRead) await notifyExternalAgentSettlement(tx, { companyId: a.companyId, bindingId: a.bindingId });
           if (provider === "openai_dot") await notifyDeliveryWork(tx, DELIVERY_QUEUES.dotEvents, `binding:${a.bindingId}`);
           await tx.execute(sql`update ${operationTable} set status=${provider==="muse"&&outcome.status==="rejected"?"rejected":store.completed},outcome=${JSON.stringify(outcome)}::jsonb,source_event_id=${event.sourceEventId},updated_at=now() where id=${op.id}::uuid`);
+          if (retiredRead) return;
           if (binding.providerKind === "claude_duet" && (binding.generation !== a.bindingGeneration || binding.revokedAt
               || duetRun?.status !== "running" || assignmentStopRequested(duetRun.resultJson))) {
             if (a.status === "offered" || a.status === "accepted") {
