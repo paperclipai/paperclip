@@ -9,6 +9,8 @@ import { MediaView } from "../nodes/MediaViews";
 import { DocumentImage, DocumentVideo, RawBlock, TableOfContents, Toggle, ToggleSummary } from "../schema/block-nodes";
 import { DocumentCodeBlock, documentSchemaExtensions } from "../schema/document-schema";
 import { DateChip, DropdownChip, MentionChip } from "../schema/inline-nodes";
+import { DocumentCollab } from "../live/collab";
+import { DocumentRemoteCursors } from "../live/remote-cursors";
 import { DocumentReview } from "../review/review-plugin";
 import { DocumentClipboard } from "./clipboard";
 import { DocumentCollapse } from "./collapse";
@@ -50,6 +52,8 @@ export function createDocumentExtensions(handlers: DocumentExtensionHandlers): E
     TriggerMenu.configure({ handlers: handlers.trigger }),
     DocumentKeymap.configure({ handlers: handlers.keymap }),
     DocumentCollapse,
+    DocumentCollab,
+    DocumentRemoteCursors,
     DocumentReview,
     DocumentReferences.configure({ taskPrefixes: handlers.taskPrefixes }),
     DocumentClipboard.configure({ onFiles: handlers.onFiles }),

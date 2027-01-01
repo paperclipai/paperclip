@@ -1,0 +1,2 @@
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "agent_wakeup_requests_external_work_key_idx" ON "agent_wakeup_requests" USING btree ("company_id",lower("idempotency_key"),"agent_id") WHERE "agent_wakeup_requests"."idempotency_key" LIKE 'muse-work:%' OR "agent_wakeup_requests"."idempotency_key" LIKE 'dot-work:%';--> statement-breakpoint
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "issues_external_intake_key_idx" ON "issues" USING btree ("company_id",lower("origin_id")) WHERE "issues"."origin_id" LIKE 'dot-intake:%';

@@ -93,6 +93,7 @@ describe("DotRunnerConnection", () => {
     await act(async () => { disconnect()!.click(); });
     expect(apiMock.delete).toHaveBeenCalledExactlyOnceWith(`${path}?expectedBindingId=${originalId}`);
     await vi.waitFor(() => expect(el.querySelector('[role="alert"]')?.textContent).toContain(message));
+    expect(el.textContent).not.toContain("Paperclip revoked this connection");
     expect(apiMock.get).toHaveBeenCalledTimes(2);
     await act(async () => { disconnect()!.click(); });
     expect(apiMock.delete).toHaveBeenNthCalledWith(2, `${path}?expectedBindingId=${replacementId}`);
@@ -196,6 +197,40 @@ describe("DotRunnerConnection", () => {
       status: "ready", connected: true, subscriptionVerified: true, hasPendingChallenge: false },
   };
 
+  it("shows ChatGPT task cleanup after revoke, reload and re-pairing", async () => {
+    apiMock.get.mockResolvedValue(idle);
+    apiMock.delete.mockImplementationOnce(async () => {
+      apiMock.get.mockResolvedValue({ ...idle, binding: null });
+    });
+    const el = await renderConnection();
+    const button = (label: string) => [...el.querySelectorAll("button")].find(item => item.textContent === label);
+    const checkCleanup = (view: HTMLElement) => {
+      const summary = [...view.querySelectorAll("summary")].find(item => item.textContent === "ChatGPT cleanup");
+      expect(summary).toBeDefined();
+      const details = summary!.closest("details")!;
+      expect(details.querySelector("a")?.getAttribute("href")).toBe("https://chatgpt.com/");
+      expect(details.textContent).toContain("Settings → Notifications → Manage tasks");
+      expect(details.textContent).toContain("Pause its mailbox listener and renewal tasks");
+      expect(details.textContent).toContain("Leave tasks for other pairings running");
+    };
+    await act(async () => button("Revoke connection")!.click());
+    await vi.waitFor(() => expect(button("Pair Dot")?.disabled).toBe(false));
+    await vi.waitFor(() => expect(el.querySelector('[role="status"]')?.textContent ?? "").toContain("Paperclip revoked this connection"));
+    checkCleanup(el);
+    act(() => root!.unmount());
+    el.remove();
+    const reloaded = await renderConnection();
+    checkCleanup(reloaded);
+    expect(reloaded.textContent).not.toContain("Paperclip revoked this connection");
+
+    apiMock.get.mockResolvedValue({ ...idle, binding: { ...idle.binding, id: "replacement", generation: 8 } });
+    await act(async () => [...reloaded.querySelectorAll("button")].find(item => item.textContent === "Refresh connection")!.click());
+    await vi.waitFor(() => expect(reloaded.textContent).toContain("Event subscription: verified"));
+    checkCleanup(reloaded);
+    expect(apiMock.delete).toHaveBeenCalledOnce();
+    expect(apiMock.post).not.toHaveBeenCalled();
+  });
+
   it("lets the operator copy just the chat instructions for an existing Dot without pairing again", async () => {
     apiMock.get.mockResolvedValue(idle);
     const el = await renderConnection();
@@ -296,6 +331,7 @@ describe("DotRunnerConnection", () => {
     const prompt = copy.mock.calls[0]![0] as string;
     expect(prompt).toContain(`bindingId=${nextId}`);
     expect(prompt).toContain("paperclip_dot_confirm_event");
+    expect(prompt).toContain("Reuse scheduled tasks for this exact binding");
     expect(prompt).not.toMatch(/fake-renewed-code|paperclip_dot_pair|paperclip_dot_set_avatar|I authorize|https?:/i);
     expect(apiMock.post).toHaveBeenCalledOnce();
     apiMock.get.mockResolvedValue({ ...state, binding: { ...connected, status: "ready", subscriptionVerified: true } });
@@ -425,8 +461,11 @@ describe("DotRunnerConnection", () => {
     expect(prompt).toContain("Check the company, agent, and permissions");
     expect(prompt.split("\n\n")[0]).toMatch(/I authorize you to .*copy your current Dot profile picture to this agent during setup/);
     expect(prompt).toContain("refreshBefore");
-    expect(prompt).toContain("Subscribe again with the same arguments before then");
+    expect(prompt).toContain("Renew with the same arguments by refreshBefore or after expiry");
     expect(prompt).toContain("without a new pairing");
+    expect(prompt).toContain("Reuse scheduled tasks for this exact binding");
+    expect(prompt).toContain("at most one listener and one renewal");
+    expect(prompt).toContain("Never schedule inbox polling");
     expect(prompt.indexOf("paperclip_dot_set_avatar")).toBeGreaterThan(prompt.lastIndexOf("paperclip_dot_confirm_event"));
     expect(prompt).toContain("I authorize routine text-only replies in the same Paperclip chat where I send you requests directly.");
     expect(prompt).toContain("I also authorize checking task status, assignees, or comment counts in that chat when I ask.");

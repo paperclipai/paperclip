@@ -52,6 +52,11 @@ import {
   recordPermissionRowGrantsStandardTrustExposure,
 } from "../low-trust-privacy.js";
 import {
+  fullManageGrant,
+  isOwnerlessRestrictedDatabase,
+  reconcileRestrictedManagerInvariant,
+} from "./agent-database-ownership.js";
+import {
   buildAgentRecordServiceActor,
   evaluateLowTrustRecordDatabasePermissions,
   evaluateResponsibleUserDatabasePermissions,
@@ -788,11 +793,21 @@ const NO_PERMS: Record<RecordPermissionAction, boolean> = {
   manage_schema: false,
 };
 
+export function isOrphanedRestrictedDatabase(
+  database: Pick<RecordDatabaseRow, "accessMode" | "createdByUserId"> & { ownerTeamId?: string | null },
+  permissionRows: readonly EvaluableRecordDatabasePermission[],
+): boolean {
+  return (
+    isOwnerlessRestrictedDatabase(database) &&
+    !permissionRows.some((row) => row.canManageSchema)
+  );
+}
+
 export function evaluateEffectivePermissions(
   actor: RecordServiceActor | undefined,
   database: Pick<RecordDatabaseRow, "accessMode" | "createdByUserId"> & { ownerTeamId?: string | null },
   permissionRows: readonly EvaluableRecordDatabasePermission[],
-  options?: { hasStandardTrustReaders?: boolean },
+  options?: { hasStandardTrustReaders?: boolean; allowOrphanRecovery?: boolean },
 ): Record<RecordPermissionAction, boolean> {
   if (!actor) return { ...ALL_PERMS };
   if (actor.authActor?.type === "agent" && actor.authActor.keyScope && actor.authActor.keyScope.kind !== "standard") {
@@ -812,6 +827,9 @@ export function evaluateEffectivePermissions(
   const isTeamScopedRestricted =
     database.accessMode === "restricted" &&
     (Boolean(database.ownerTeamId) || permissionRows.some((row) => row.principalType === "team"));
+  const orphanedRestricted =
+    options?.allowOrphanRecovery !== false &&
+    isOrphanedRestrictedDatabase(database, permissionRows);
   const actorTeamIds = actor.actorTeamIds ?? [];
   const responsibleUserIds =
     actor.actorType === "agent" && actor.authActor?.type === "agent"
@@ -826,6 +844,14 @@ export function evaluateEffectivePermissions(
   const responsibleUserTeamIds = actor.responsibleUserTeamIds ?? [];
   const finalize = (perms: Record<RecordPermissionAction, boolean>) => {
     let capped = applyViewerReadOnlyCap(actor, perms);
+    if (
+      orphanedRestricted &&
+      actor.actorType === "user" &&
+      actor.membershipRole === "owner" &&
+      capped.read
+    ) {
+      capped = { ...capped, manage_schema: true };
+    }
     if (!isTeamScopedRestricted || responsibleUserIds.length === 0) return capped;
     for (const uid of responsibleUserIds) {
       const uidTeams = actor.responsibleUserTeamsByUserId?.[uid] ?? responsibleUserTeamIds;
@@ -1374,7 +1400,13 @@ export async function putPermissionsForDatabase(
       throw notFound("Record database not found");
     }
 
-    await assertDatabasePermission(tx, lockedDatabase, actor, "manage_schema");
+    const existingPermRows = await loadDatabasePermissionRows(
+      tx,
+      lockedDatabase.companyId,
+      lockedDatabase.id,
+    );
+    const wasOrphanedRestricted = isOrphanedRestrictedDatabase(lockedDatabase, existingPermRows);
+    await assertDatabasePermission(tx, lockedDatabase, actor, "manage_schema", existingPermRows);
 
     const seenPrincipals = new Set<string>();
     const teamGrantIds: string[] = [];
@@ -1494,18 +1526,11 @@ export async function putPermissionsForDatabase(
         actor,
         { ...lockedDatabase, accessMode: nextAccessMode },
         candidateRows,
+        { allowOrphanRecovery: false },
       ).manage_schema;
       if (wouldLockOutSelf) {
         seenPrincipals.add(`user:${actor.userId}`);
-        grantsToInsert.push({
-          principalType: "user",
-          principalId: actor.userId,
-          canRead: true,
-          canCreate: true,
-          canUpdate: true,
-          canDelete: true,
-          canManageSchema: true,
-        });
+        grantsToInsert.push(fullManageGrant("user", actor.userId));
       }
     }
     if (
@@ -1515,15 +1540,7 @@ export async function putPermissionsForDatabase(
     ) {
       if (!seenPrincipals.has(`agent:${actor.agentId}`)) {
         seenPrincipals.add(`agent:${actor.agentId}`);
-        grantsToInsert.push({
-          principalType: "agent",
-          principalId: actor.agentId,
-          canRead: true,
-          canCreate: true,
-          canUpdate: true,
-          canDelete: true,
-          canManageSchema: true,
-        });
+        grantsToInsert.push(fullManageGrant("agent", actor.agentId));
       }
       const responsibleUserIds = resolveActorResponsibleUserIds(
         toAuthorizationActorForRecords(actor, lockedDatabase.companyId),
@@ -1549,25 +1566,26 @@ export async function putPermissionsForDatabase(
         }
         for (const userId of responsibleUserIds) {
           if (
-            userId === lockedDatabase.createdByUserId ||
+            (!lockedDatabase.ownerTeamId && userId === lockedDatabase.createdByUserId) ||
             seenPrincipals.has(`user:${userId}`) ||
             coveredUsers.has(userId)
           ) {
             continue;
           }
           seenPrincipals.add(`user:${userId}`);
-          grantsToInsert.push({
-            principalType: "user",
-            principalId: userId,
-            canRead: true,
-            canCreate: true,
-            canUpdate: true,
-            canDelete: true,
-            canManageSchema: true,
-          });
+          grantsToInsert.push(fullManageGrant("user", userId));
         }
       }
     }
+
+    reconcileRestrictedManagerInvariant({
+      database: lockedDatabase,
+      nextAccessMode,
+      actor,
+      grantsToInsert,
+      seenPrincipals,
+      wasOrphanedRestricted,
+    });
 
     let insertedRows: RecordDatabasePermissionRow[] = [];
     if (grantsToInsert.length > 0) {

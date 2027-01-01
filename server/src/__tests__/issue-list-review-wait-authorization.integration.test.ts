@@ -1,13 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { chatConversations, chatDeliveries, chatEndpoints, chatGitHubReviews, chatMessageLinks, createDb,
-  heartbeatRuns, issueComments, issues, runIdentityContexts, statusDecisions, toolApplications, toolConnections,
-  type Db } from "@paperclipai/db";
+import { agents, chatConversations, chatDeliveries, chatEndpointResources, chatEndpoints,
+  chatExternalPrincipals, chatGitHubReviews, chatIdentityLinks, chatMessageLinks, companies,
+  companyMemberships, createDb, heartbeatRuns, issueComments, issues, runIdentityContexts,
+  statusDecisions, toolApplications, toolConnections, type Db } from "@paperclipai/db";
 import { defaultGitHubReviewPolicy } from "@paperclipai/shared";
 import { seedBoundChatAuthorization } from "./helpers/bound-chat-authorization.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import { captureClientQueries, explainGenericPlan } from "./helpers/query-plan.js";
+import { captureClientQueries, explainGenericPlan, explainGenericPlanTree, flattenRawPlan } from "./helpers/query-plan.js";
 import { issueService } from "../services/issues.js";
 import { listExternalReviewWaits } from "../services/native-runtime/external-review-wait.js";
 
@@ -396,6 +397,299 @@ describePostgres("issue list review-wait authorization", () => {
       expect(preloadedCaptured.result.map((wait) => wait.issueId).sort()).toEqual([...targetIssueIds].sort());
       expect(preloadedCaptured.queries).toHaveLength(captured.queries.length - 1);
       expect(preloadedCaptured.queries.some((q) => q.query.includes('from "chat_endpoints"'))).toBe(false);
+    } finally {
+      await planDb.$client.end({ timeout: 1 });
+    }
+  });
+
+  it("uses primary and unique index probes across candidates, bound-run authorization, and recursive run-origin checks under force_generic_plan at 120+ active conversations", async () => {
+    const companyId = randomUUID();
+    const bgCompanyId = randomUUID();
+    const userId = `wait-scale-user-${randomUUID()}`;
+    const agentId = randomUUID();
+    const bgAgentId = randomUUID();
+    const appId = randomUUID();
+    const connId = randomUUID();
+    const endpointId = randomUUID();
+    const resourceId = randomUUID();
+    const bgAppId = randomUUID();
+    const bgConnId = randomUUID();
+    const bgEndpointId = randomUUID();
+    const principalId = randomUUID();
+
+    await db.insert(companies).values([
+      { id: companyId, name: "Wait Generic Scale Co", issuePrefix: `WG${companyId.slice(0, 4).toUpperCase()}` },
+      { id: bgCompanyId, name: "Wait Generic BG Co", issuePrefix: `WB${bgCompanyId.slice(0, 4).toUpperCase()}` },
+    ]);
+    await db.insert(agents).values([
+      { id: agentId, companyId, name: "Channel Worker", role: "engineer", status: "active", adapterType: "process" },
+      { id: bgAgentId, companyId: bgCompanyId, name: "BG Worker", role: "engineer", status: "active", adapterType: "process" },
+    ]);
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: userId,
+      status: "active",
+      membershipRole: "owner",
+    });
+    await db.execute(sql`
+      INSERT INTO ${companyMemberships} (id, company_id, principal_type, principal_id, status, membership_role)
+      SELECT gen_random_uuid(),
+        CASE WHEN g % 2 = 0 THEN ${companyId}::uuid ELSE ${bgCompanyId}::uuid END,
+        'user', 'bg-member-' || g, 'active', 'member'
+      FROM generate_series(1, 600) AS g
+    `);
+    await db.insert(toolApplications).values([
+      { id: appId, companyId, applicationKey: `chat:slack:${endpointId}`, name: "Slack", type: "chat", status: "active" },
+      { id: bgAppId, companyId: bgCompanyId, applicationKey: `chat:slack:${bgEndpointId}`, name: "BG Slack", type: "chat", status: "active" },
+    ]);
+    await db.insert(toolConnections).values([
+      { id: connId, companyId, applicationId: appId, name: "Slack", uid: `slk-${endpointId}`, connectionPurpose: "channel", transport: "chat_sdk", status: "active", enabled: true },
+      { id: bgConnId, companyId: bgCompanyId, applicationId: bgAppId, name: "BG Slack", uid: `slk-${bgEndpointId}`, connectionPurpose: "channel", transport: "chat_sdk", status: "active", enabled: true },
+    ]);
+    await db.insert(chatEndpoints).values([
+      { id: endpointId, companyId, connectionId: connId, provider: "slack", publicId: randomUUID(), assignedAgentId: agentId, status: "active", providerAccountId: "T-GENERIC" },
+      { id: bgEndpointId, companyId: bgCompanyId, connectionId: bgConnId, provider: "slack", publicId: randomUUID(), assignedAgentId: bgAgentId, status: "active", providerAccountId: "T-BG" },
+    ]);
+    await db.insert(chatEndpointResources).values({
+      id: resourceId, companyId, endpointId, type: "channel", providerResourceId: "C-MAIN", label: "#eng", availability: "available", enabled: true,
+    });
+    await db.execute(sql`
+      INSERT INTO ${chatEndpointResources} (id, company_id, endpoint_id, type, provider_resource_id, label, availability, enabled)
+      SELECT gen_random_uuid(),
+        CASE WHEN g % 2 = 0 THEN ${companyId}::uuid ELSE ${bgCompanyId}::uuid END,
+        CASE WHEN g % 2 = 0 THEN ${endpointId}::uuid ELSE ${bgEndpointId}::uuid END,
+        'channel', 'C-NOISE-' || g, '#noise-' || g, 'available', true
+      FROM generate_series(1, 500) AS g
+    `);
+    await db.insert(chatExternalPrincipals).values({
+      id: principalId, companyId, provider: "slack", providerAccountId: "T-GENERIC", externalId: "U-GENERIC", kind: "user",
+    });
+    await db.insert(chatIdentityLinks).values({
+      companyId, endpointId, principalId, paperclipUserId: userId, status: "linked",
+    });
+    await db.execute(sql`
+      INSERT INTO ${issues} (id, company_id, identifier, title, status, assignee_agent_id)
+      SELECT gen_random_uuid(), ${companyId}::uuid, 'WG-I-' || g, 'Review #' || g, 'in_review', ${agentId}::uuid
+      FROM generate_series(1, 800) AS g
+    `);
+    const targetIssues = await db
+      .select({ id: issues.id })
+      .from(issues)
+      .where(sql`${issues.companyId} = ${companyId} AND ${issues.status} = 'in_review'`)
+      .limit(120);
+
+    await db.transaction(async (tx) => {
+      await tx.execute(sql`set local session_replication_role = replica`);
+      const commentRows: (typeof issueComments.$inferInsert)[] = [];
+      const runRows: (typeof heartbeatRuns.$inferInsert)[] = [];
+      const ctxRows: (typeof runIdentityContexts.$inferInsert)[] = [];
+      const convRows: (typeof chatConversations.$inferInsert)[] = [];
+      const delivRows: (typeof chatDeliveries.$inferInsert)[] = [];
+      const linkRows: (typeof chatMessageLinks.$inferInsert)[] = [];
+      const decisionRows: (typeof statusDecisions.$inferInsert)[] = [];
+      const issIds: string[] = [];
+      const decIds: string[] = [];
+
+      for (let i = 0; i < targetIssues.length; i += 1) {
+        const issueId = targetIssues[i]!.id;
+        const parentRunId = randomUUID();
+        const parentCtxId = randomUUID();
+        const runId = randomUUID();
+        const ctxId = randomUUID();
+        const commentId = randomUUID();
+        const convId = randomUUID();
+        const delivId = randomUUID();
+        const decId = randomUUID();
+        const useParentHop = i % 6 === 0;
+
+        commentRows.push({ id: commentId, companyId, issueId, authorUserId: userId, authorType: "user", body: `inbound-${i}` });
+        if (useParentHop) {
+          runRows.push({
+            id: parentRunId, companyId, agentId, scopeKind: "issue", issueId, nativeIssueId: issueId,
+            status: "succeeded", runtimeMode: "native", responsibleUserId: userId, activeIdentityContextId: parentCtxId,
+          });
+          ctxRows.push({
+            id: parentCtxId, companyId, runId: parentRunId, revision: 1, cause: "chat_message",
+            correlationId: `parent-corr-${i}`, status: "accepted", responsibleUserId: userId, messageId: commentId,
+          });
+        }
+        runRows.push({
+          id: runId, companyId, agentId, scopeKind: "issue", issueId, nativeIssueId: issueId,
+          status: "succeeded", runtimeMode: "native", responsibleUserId: userId, activeIdentityContextId: ctxId,
+          contextSnapshot: {
+            source: "chat:slack", issueId, wakeCommentId: commentId, wakeCommentIds: [commentId],
+            paperclipHarnessCheckedOut: true, paperclipExternalChatExecutionBound: true,
+          },
+        });
+        ctxRows.push({
+          id: ctxId, companyId, runId, revision: 1, cause: useParentHop ? "continuation" : "chat_message",
+          correlationId: `corr-${i}`, status: "accepted", responsibleUserId: userId,
+          messageId: useParentHop ? null : commentId, parentContextId: useParentHop ? parentCtxId : null,
+        });
+        convRows.push({
+          id: convId, companyId, endpointId, resourceId, issueId,
+          externalConversationId: `C-GEN-${i}`, externalThreadId: `T-GEN-${i}`, externalLabel: `#eng-${i}`,
+          isDirectMessage: false, state: i % 2 === 0 ? "waiting" : "active",
+        });
+        delivRows.push({
+          id: delivId, companyId, endpointId, conversationId: convId, principalId,
+          providerEventId: `gen-ev-${i}`, deduplicationKey: `gen-dk-${i}`, eventKind: "message",
+          normalizedEvent: {}, state: "processed", processedAt: new Date(),
+        });
+        linkRows.push({
+          companyId, endpointId, conversationId: convId, deliveryId: delivId,
+          commentId, direction: "inbound", providerMessageId: `gen-pm-${i}`,
+        });
+        decisionRows.push({
+          id: decId, companyId, issueId, runId, assessmentId: randomUUID(), decisionVersion: 1, policyVersion: "v1",
+          fromStatus: "in_progress", toStatus: "in_review", reasonCode: "external_chat_response_waiting",
+          decisionJson: {}, decisionDigest: `gen-ddig-${i}`, applicationState: "applied", appliedAt: new Date(),
+        });
+        issIds.push(issueId);
+        decIds.push(decId);
+      }
+
+      await tx.insert(issueComments).values(commentRows);
+      await tx.insert(heartbeatRuns).values(runRows);
+      await tx.insert(runIdentityContexts).values(ctxRows);
+      await tx.insert(chatConversations).values(convRows);
+      await tx.insert(chatDeliveries).values(delivRows);
+      await tx.insert(chatMessageLinks).values(linkRows);
+      await tx.insert(statusDecisions).values(decisionRows);
+      await tx.execute(sql`
+        UPDATE ${issues} SET last_status_decision_id = u.dec_id
+        FROM unnest(${sql.param(issIds)}::uuid[], ${sql.param(decIds)}::uuid[]) AS u(iss_id, dec_id)
+        WHERE ${issues.id} = u.iss_id
+      `);
+      await tx.execute(sql`
+        INSERT INTO ${statusDecisions} (
+          id, company_id, issue_id, run_id, assessment_id, decision_version, policy_version,
+          from_status, to_status, reason_code, decision_json, decision_digest, application_state, applied_at
+        )
+        SELECT gen_random_uuid(), ${bgCompanyId}::uuid, gen_random_uuid(), gen_random_uuid(), gen_random_uuid(),
+          1, 'v1', 'in_progress', 'done', 'work_completed', '{}'::jsonb, 'bg-dec-' || g, 'applied', now()
+        FROM generate_series(1, 1500) AS g
+      `);
+      await tx.execute(sql`
+        INSERT INTO ${runIdentityContexts} (
+          id, company_id, run_id, revision, cause, correlation_id, status, responsible_user_id
+        )
+        SELECT gen_random_uuid(), ${bgCompanyId}::uuid, gen_random_uuid(), 1, 'chat_message', 'bg-ctx-' || g, 'accepted', 'bg-user'
+        FROM generate_series(1, 1000) AS g
+      `);
+      await tx.execute(sql`
+        INSERT INTO ${heartbeatRuns} (id, company_id, agent_id, scope_kind, status, runtime_mode, issue_id, native_issue_id)
+        SELECT gen_random_uuid(), ${companyId}::uuid, ${agentId}::uuid, 'issue', 'succeeded', 'native',
+          ${targetIssues[0]!.id}::uuid, ${targetIssues[0]!.id}::uuid
+        FROM generate_series(1, 1500) AS g
+      `);
+      await tx.execute(sql`
+        INSERT INTO ${issueComments} (id, company_id, issue_id, author_user_id, author_type, body)
+        SELECT gen_random_uuid(), ${companyId}::uuid, ${targetIssues[0]!.id}::uuid, 'bg-commenter', 'user', 'comment noise ' || g
+        FROM generate_series(1, 1000) AS g
+      `);
+      await tx.execute(sql`
+        WITH bg_issue AS (
+          INSERT INTO ${issues} (id, company_id, identifier, title, status, assignee_agent_id)
+          VALUES (gen_random_uuid(), ${bgCompanyId}::uuid, 'WB-NOISE-1', 'BG Noise', 'done', ${bgAgentId}::uuid)
+          RETURNING id
+        ),
+        bg_conv AS (
+          INSERT INTO ${chatConversations} (id, company_id, endpoint_id, issue_id, external_conversation_id, external_thread_id, external_label, state)
+          SELECT gen_random_uuid(), ${bgCompanyId}::uuid, ${bgEndpointId}::uuid, bg_issue.id, 'C-BG-' || g, 'T-BG-' || g, '#bg', 'completed'
+          FROM bg_issue, generate_series(1, 400) AS g
+          RETURNING id
+        )
+        INSERT INTO ${chatMessageLinks} (company_id, endpoint_id, conversation_id, provider_message_id, direction)
+        SELECT ${bgCompanyId}::uuid, ${bgEndpointId}::uuid, bg_conv.id, 'bg-pm-' || g, 'inbound'
+        FROM bg_conv
+        CROSS JOIN generate_series(1, 3) AS g
+      `);
+    });
+
+    await db.$client.unsafe(
+      "VACUUM ANALYZE issues, status_decisions, chat_conversations, chat_endpoints, chat_endpoint_resources, company_memberships, chat_message_links, run_identity_contexts, issue_comments, heartbeat_runs",
+    );
+
+    const allInReviewRows = await db
+      .select({ id: issues.id })
+      .from(issues)
+      .where(sql`${issues.companyId} = ${companyId} AND ${issues.status} = 'in_review'`);
+    const allInReviewIds = allInReviewRows.map((row) => row.id);
+    expect(allInReviewIds).toHaveLength(800);
+
+    const planDb = createDb(temporary.connectionString, { maxConnections: 1 });
+    try {
+      const capturedScale = await captureClientQueries(planDb, () =>
+        listExternalReviewWaits(planDb, companyId, allInReviewIds, {
+          activeEndpoints: [{ id: endpointId, assignedAgentId: agentId }],
+        }),
+      );
+      expect(capturedScale.result.map((row) => row.issueId).sort()).toEqual(
+        targetIssues.map((row) => row.id).sort(),
+      );
+      expect(capturedScale.queries).toHaveLength(3);
+
+      const bannedSeqScanRelations = new Set([
+        "status_decisions", "chat_conversations", "chat_endpoint_resources", "company_memberships",
+        "chat_message_links", "run_identity_contexts", "issue_comments", "heartbeat_runs",
+      ]);
+      const bannedSecondaryIndexes = new Set([
+        "heartbeat_runs_company_native_issue_created_idx",
+        "issue_comments_agent_client_request_uq",
+        "issue_comments_client_request_uq",
+        "issue_comments_issue_idx",
+        "run_identity_contexts_company_run_idx",
+        "chat_endpoint_resources_endpoint_idx",
+        "company_memberships_company_status_idx",
+      ]);
+
+      let totalGenericBuffers = 0;
+      const seenIndexes = new Set<string>();
+      for (const q of capturedScale.queries) {
+        const genericTree = await explainGenericPlanTree(planDb, q);
+        totalGenericBuffers +=
+          Number(genericTree["Shared Hit Blocks"] ?? 0) + Number(genericTree["Shared Read Blocks"] ?? 0);
+        const nodes = flattenRawPlan(genericTree);
+        for (const n of nodes) {
+          if (typeof n["Index Name"] === "string") seenIndexes.add(n["Index Name"]);
+        }
+        const offendingSeqScans = nodes.filter(
+          (n) => n["Node Type"] === "Seq Scan" && bannedSeqScanRelations.has(String(n["Relation Name"] ?? "")),
+        );
+        const offendingIndexes = nodes.filter(
+          (n) => bannedSecondaryIndexes.has(String(n["Index Name"] ?? "")),
+        );
+        expect(offendingSeqScans, `Seq Scan in ${q.query.slice(0, 80)}`).toEqual([]);
+        expect(offendingIndexes, `Wrong secondary index in ${q.query.slice(0, 80)}`).toEqual([]);
+      }
+
+      for (const requiredIdx of [
+        "chat_conversations_company_active_issue_idx",
+        "status_decisions_company_external_wait_idx",
+        "chat_message_links_company_comment_idx",
+        "run_identity_contexts_pkey",
+      ]) {
+        expect(seenIndexes.has(requiredIdx), `expected ${requiredIdx} in ${[...seenIndexes].join(", ")}`).toBe(true);
+      }
+      expect(
+        seenIndexes.has("company_memberships_company_principal_unique_idx") ||
+          seenIndexes.has("company_memberships_principal_status_idx"),
+      ).toBe(true);
+      expect(
+        seenIndexes.has("heartbeat_runs_pkey") ||
+          seenIndexes.has("heartbeat_runs_company_id_agent_responsible_user_idx"),
+      ).toBe(true);
+      expect(
+        seenIndexes.has("chat_endpoint_resources_pkey") || seenIndexes.has("chat_endpoint_resources_company_id_uq"),
+      ).toBe(true);
+      expect(
+        seenIndexes.has("issue_comments_pkey") || seenIndexes.has("issue_comments_company_id_uq"),
+      ).toBe(true);
+      // Without indexed lateral probes, 120 nested-loop/hash scans across the
+      // populated multi-tenant tables above read ~40,000+ shared buffers.
+      expect(totalGenericBuffers).toBeLessThan(5_500);
     } finally {
       await planDb.$client.end({ timeout: 1 });
     }

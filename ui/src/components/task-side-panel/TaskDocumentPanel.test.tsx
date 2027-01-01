@@ -22,6 +22,8 @@ vi.mock("@/api/issues", () => ({
   issuesApi: mockIssuesApi,
 }));
 
+vi.mock("@/hooks/useDraftOwner", () => ({ useDraftOwner: () => "user-1" }));
+
 vi.mock("@/components/IssueDocumentAnnotations", () => ({
   IssueDocumentAnnotations: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
 }));
@@ -323,7 +325,7 @@ describe("TaskDocumentPanel", () => {
   }
   const currentMode = () => container.querySelector('[data-testid="doc-mode"]')?.getAttribute("data-mode");
   const storedDraft = () => {
-    const stored = window.localStorage.getItem("paperclip:doc-tab-draft:issue-1:teams-design-v1");
+    const stored = window.localStorage.getItem("paperclip:doc-tab-draft:v2:user-1:issue-1:teams-design-v1");
     return stored ? JSON.parse(stored) as { body: string } : null;
   };
 

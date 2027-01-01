@@ -1,3 +1,6 @@
+import { documentLiveRooms } from "../services/document-live-rooms.js";
+import { MERGED_EDITS_NOTICE } from "../services/document-merge.js";
+import { describeAcceptedSuggestions } from "../services/document-suggestions.js";
 import { changeCommentReactionSchema, updateChatSettingsSchema } from "@paperclipai/shared";
 import { changeCommentReaction, withCommentReactions } from "../services/comment-reactions.js";
 import { filterActorReadableAssetIds } from "../services/asset-content-access.js";
@@ -13356,6 +13359,14 @@ export function issueRoutes(
       let acceptedSuggestions: Awaited<
         ReturnType<typeof documentAnnotationsSvc.acceptSuggestions>
       > = [];
+      const { live } = req.body;
+      const liveDocument = live && req.actor.type === "board"
+        ? await documentsSvc.getIssueDocumentByKey(issue.id, keyParsed.data)
+        : null;
+      const liveSave = liveDocument
+        ? { companyId: issue.companyId, documentId: liveDocument.id, stamp: live }
+        : null;
+      const contributorUserIds = liveSave ? documentLiveRooms.contributorsOf(liveSave) : [];
       const result = await documentsSvc.upsertIssueDocument({
         issueId: issue.id,
         key: keyParsed.data,
@@ -13364,15 +13375,17 @@ export function issueRoutes(
         body: req.body.body,
         changeSummary:
           req.body.changeSummary ??
-          (req.body.acceptedSuggestions?.length
-            ? `Accepted ${req.body.acceptedSuggestions.length === 1 ? "a suggestion" : `${req.body.acceptedSuggestions.length} suggestions`}`
-            : null),
+          describeAcceptedSuggestions(req.body.acceptedSuggestions),
         baseRevisionId: req.body.baseRevisionId ?? null,
         createdByAgentId: actor.agentId ?? null,
         createdByUserId: actor.actorType === "user" ? actor.actorId : null,
+        contributorUserIds,
         createdByRunId: actor.runId ?? null,
         lockedDocumentStrategy:
           req.actor.type === "agent" ? "create_new_document" : "conflict",
+        mergesIntoOpenDocument: req.actor.type === "agent",
+        live: liveSave?.stamp,
+        includesLive: req.actor.type === "board" ? req.body.includesLive : undefined,
         beforeRevisionWrite: req.body.acceptedSuggestions?.length
           ? async (tx, documentId) => {
               acceptedSuggestions =
@@ -13386,6 +13399,9 @@ export function issueRoutes(
           : undefined,
       });
       const doc = result.document;
+      if (liveSave && doc.latestRevisionId) {
+        documentLiveRooms.recordSave(liveSave, { id: doc.latestRevisionId, number: doc.latestRevisionNumber, body: doc.body });
+      }
       const redirectedFromLockedDocument =
         "redirectedFromLockedDocument" in result
           ? result.redirectedFromLockedDocument
@@ -13429,6 +13445,7 @@ export function issueRoutes(
           revisionId: doc.latestRevisionId,
           revisionNumber: doc.latestRevisionNumber,
           redirectedFromLockedDocument,
+          ...(contributorUserIds.length > 0 ? { contributorUserIds } : {}),
           ...(acceptedSuggestions.length > 0
             ? { acceptedSuggestionCount: acceptedSuggestions.length }
             : {}),
@@ -13532,7 +13549,9 @@ export function issueRoutes(
         documentChanged: true,
       });
 
-      res.status(result.created ? 201 : 200).json(doc);
+      res.status(result.created ? 201 : 200).json(
+        "hasMergedEdits" in result && result.hasMergedEdits ? { ...doc, notice: MERGED_EDITS_NOTICE } : doc,
+      );
     },
   );
 

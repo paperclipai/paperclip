@@ -1,3 +1,5 @@
+import { documentLiveStampSchema, documentLiveTypedStampSchema } from "../document-live.js";
+import { acceptedDocumentSuggestionsSchema } from "./document-annotation.js";
 import { z } from "zod";
 import {
   RECORD_COLUMN_KINDS,
@@ -601,6 +603,10 @@ export const putRecordDocumentBodySchema = z
     body: z.string().max(500_000),
     changeSummary: z.string().trim().max(1000).nullable().optional(),
     expectedGeneration: z.number().int().min(1).optional(),
+    baseRevisionId: z.string().guid().nullable().optional(),
+    live: documentLiveStampSchema.optional(),
+    includesLive: documentLiveTypedStampSchema.optional(),
+    acceptedSuggestions: acceptedDocumentSuggestionsSchema.optional(),
   })
   .strict();
 
@@ -813,6 +819,7 @@ export const listRecordDocumentRevisionsQuerySchema = z.object({
 
 export const restoreRecordDocumentRevisionSchema = z
   .object({
+    baseRevisionId: z.string().guid().nullable().optional(),
     expectedGeneration: z.number().int().min(1).optional(),
   })
   .strict();

@@ -127,12 +127,28 @@ describe("execution truth projection", () => {
     if (state === "continued") expect(projected.successorRunId).toBe("new");
   });
 
+  it("preserves legacy failure deadlines but excludes historical deadlines after retry promotion or Stop", () => {
+    const scheduledRetryAt = new Date(now.getTime() + 30_000);
+    const deadline = (status: string, scheduledRetryReason: string | null) =>
+      projectExecution(run({ status, scheduledRetryAt, scheduledRetryReason }), undefined, [], undefined, now).retryAt;
+    expect(deadline("failed", null)).toBe(scheduledRetryAt.toISOString());
+    expect(deadline("scheduled_retry", "transient_failure")).toBe(scheduledRetryAt.toISOString());
+    for (const status of ["queued", "running", "cancelled", "failed", "succeeded"]) {
+      expect(deadline(status, "transient_failure")).toBeNull();
+    }
+  });
+
   it("offers Stop for every live run, including a long-silent native turn", () => {
     const silentSince = new Date(now.getTime() - 35 * 60_000);
     const silent = run({ lastUsefulActionAt: silentSince, startedAt: silentSince });
     expect(project(silent)).toMatchObject({ phase: "working", canStop: true });
     expect(project(run({ runtimeMode: "legacy" }), undefined).canStop).toBe(true);
     expect(projectExecution(run({ status: "queued", startedAt: null }), undefined, [], undefined, now).canStop).toBe(true);
+    const retry = run({ status: "scheduled_retry", runtimeMode: "legacy", startedAt: null,
+      retryOfRunId: "previous", scheduledRetryReason: "transient_failure", scheduledRetryAt: new Date(now.getTime() + 30_000) });
+    expect(projectExecution(retry, undefined, [], undefined, now)).toMatchObject({ phase: "retry_scheduled", canStop: true });
+    expect(projectExecution(retry, undefined, [], undefined, new Date(now.getTime() + 31_000)))
+      .toMatchObject({ phase: "reconnecting", canStop: true });
     for (const status of ["succeeded", "cancelled", "timed_out", "failed"] as const) {
       expect(project(run({ status }), undefined).canStop).toBe(false);
     }

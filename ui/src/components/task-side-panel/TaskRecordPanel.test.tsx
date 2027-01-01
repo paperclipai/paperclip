@@ -38,7 +38,6 @@ vi.mock("@/api/records", () => ({
     unlinkRelation: vi.fn(),
     linkTask: vi.fn(),
     unlinkTask: vi.fn(),
-    saveDocumentBody: vi.fn(),
     restoreDocumentRevision: vi.fn(),
     toggleArchive: vi.fn(),
   }),

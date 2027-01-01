@@ -312,6 +312,11 @@ export const queryKeys = {
     history: (companyId: string, recordId: string, filters?: object) =>
       ["records", companyId, "history", recordId, filters ?? {}] as const,
     forIssue: (issueId: string) => ["records", "for-issue", issueId] as const,
+    documentAnnotations: (
+      recordId: string,
+      key: "notes",
+      status: "open" | "resolved" | "all" = "all",
+    ) => ["records", "document-annotations", recordId, key, status] as const,
   },
   mcpApps: {
     views: (issueId: string) => ["mcp-app-views", issueId] as const,
