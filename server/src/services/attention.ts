@@ -1556,9 +1556,31 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       if (options.all && !options.queue && !options.allowUnscopedAll) {
         throw badRequest("all requires a queue filter");
       }
+      const activitySince = parseActivityBoundary(options.activitySince, "activitySince");
+      const activityUntil = parseActivityBoundary(options.activityUntil, "activityUntil");
+      if (activitySince != null && activityUntil != null && activitySince > activityUntil) {
+        throw badRequest("activitySince must be before or equal to activityUntil");
+      }
+      const summaryOnly = options.summaryOnly === true;
+      const requestedSort = options.sort;
+      let effectiveLimit = ATTENTION_PAGE_DEFAULT_LIMIT;
+      if (!summaryOnly) {
+        if (requestedSort !== undefined && requestedSort !== "activity" && requestedSort !== "decide" && requestedSort !== "priority") {
+          throw badRequest("sort must be 'activity', 'decide', or 'priority'");
+        }
+        if (options.all) {
+          if (options.cursor || options.limit !== undefined) {
+            throw badRequest("all cannot be combined with cursor or limit");
+          }
+        } else {
+          effectiveLimit = options.limit ?? ATTENTION_PAGE_DEFAULT_LIMIT;
+          if (!Number.isInteger(effectiveLimit) || effectiveLimit < 1 || effectiveLimit > ATTENTION_PAGE_MAX_LIMIT) {
+            throw badRequest(`limit must be an integer between 1 and ${ATTENTION_PAGE_MAX_LIMIT}`);
+          }
+        }
+      }
       const includeDismissed = options.includeDismissed === true;
       const now = serviceOptions.now?.() ?? Date.now();
-      const summaryOnly = options.summaryOnly === true;
       const includeQueues = !summaryOnly || Boolean(options.queue?.trim());
       const view: AttentionFeedView = options.view ?? "all";
       const timing = options.timing ?? createAttentionReadTiming();
@@ -2434,11 +2456,6 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         return resolvedItems;
       });
 
-      const activitySince = parseActivityBoundary(options.activitySince, "activitySince");
-      const activityUntil = parseActivityBoundary(options.activityUntil, "activityUntil");
-      if (activitySince != null && activityUntil != null && activitySince > activityUntil) {
-        throw badRequest("activitySince must be before or equal to activityUntil");
-      }
       const queueKey = options.queue?.trim() || null;
       const hiddenForViewer = (item: AttentionItem) => item.dismissal?.isActive === true;
       const automatic = (item: AttentionItem) => Boolean(item.providerLimit && item.providerLimit.state !== "needs_retry");
@@ -2563,10 +2580,6 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         return { ...summary, nextCursor: null, items: visibleItems };
       }
 
-      const requestedSort = options.sort;
-      if (requestedSort !== undefined && requestedSort !== "activity" && requestedSort !== "decide" && requestedSort !== "priority") {
-        throw badRequest("sort must be 'activity', 'decide', or 'priority'");
-      }
       const prioritizationSvc = options.userId && (requestedSort === "priority" || options.view === "mine")
         ? decisionPrioritizationService(db)
         : null;
@@ -2578,17 +2591,6 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       let prioritization = attachedPrioritization?.meta;
       const sort: AttentionSortMode = requestedSort
         ?? (options.view === "mine" && prioritization?.active ? "priority" : "activity");
-      let effectiveLimit = ATTENTION_PAGE_DEFAULT_LIMIT;
-      if (options.all) {
-        if (options.cursor || options.limit !== undefined) {
-          throw badRequest("all cannot be combined with cursor or limit");
-        }
-      } else {
-        effectiveLimit = options.limit ?? ATTENTION_PAGE_DEFAULT_LIMIT;
-        if (!Number.isInteger(effectiveLimit) || effectiveLimit < 1 || effectiveLimit > ATTENTION_PAGE_MAX_LIMIT) {
-          throw badRequest(`limit must be an integer between 1 and ${ATTENTION_PAGE_MAX_LIMIT}`);
-        }
-      }
 
       const loadPresentationFor = (targetItems: readonly AttentionItem[]) =>
         timing.time("presentation", () =>
