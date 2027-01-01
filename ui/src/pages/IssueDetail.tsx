@@ -4455,8 +4455,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
       mergeIssueComments(comments ?? [], optimisticComments)
       .filter(comment => !(comment.authorType === "system" && comment.metadata?.recoveryResponsibility === "system"))
       .map((comment) => {
-        if ("clientId" in comment && comment.clientId)
-          commentRenderKeys.current.set(comment.id, comment.clientId);
+        if ("clientId" in comment && comment.clientId) return comment;
         const clientId = commentRenderKeys.current.get(comment.id);
         return clientId ? { ...comment, clientId } : comment;
       }),
@@ -5329,7 +5328,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
         replyToCommentId,
       );
     },
-    onMutate: async ({ body, reopen, interrupt, replyToCommentId }) => {
+    onMutate: async ({ body, reopen, interrupt, clientRequestId, replyToCommentId }) => {
       // Start cache cancellation immediately but do not put it in front of the
       // optimistic echo. The new-runner startup placeholder must paint in the
       // same frame as send, even when an in-flight comments query is slow to
@@ -5353,6 +5352,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
             companyId: issue.companyId,
             issueId: issue.id,
             body,
+            clientRequestId,
             authorUserId: currentUserId,
             clientStatus: queuedComment ? "queued" : "pending",
             queueTargetRunId: queuedComment?.id ?? null,
@@ -5888,7 +5888,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
         ...(interrupt ? { interrupt } : {}),
       });
     },
-    onMutate: async ({ body, reopen, reassignment, interrupt, replyToCommentId }) => {
+    onMutate: async ({ body, reopen, reassignment, interrupt, clientRequestId, replyToCommentId }) => {
       // Cache cancellation can wait on an active request for several seconds.
       // Start it now, but paint the optimistic echo before awaiting it so a
       // reassignment never clears the composer into an empty thread.
@@ -5911,6 +5911,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
             companyId: issue.companyId,
             issueId: issue.id,
             body,
+            clientRequestId,
             authorUserId: currentUserId,
             clientStatus: queuedComment ? "queued" : "pending",
             queueTargetRunId: queuedComment?.id ?? null,
