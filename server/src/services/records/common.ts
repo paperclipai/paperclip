@@ -788,6 +788,18 @@ const NO_PERMS: Record<RecordPermissionAction, boolean> = {
   manage_schema: false,
 };
 
+export function isOrphanedRestrictedDatabase(
+  database: Pick<RecordDatabaseRow, "accessMode" | "createdByUserId"> & { ownerTeamId?: string | null },
+  permissionRows: readonly EvaluableRecordDatabasePermission[],
+): boolean {
+  return (
+    database.accessMode === "restricted" &&
+    !database.createdByUserId &&
+    !database.ownerTeamId &&
+    !permissionRows.some((row) => row.canManageSchema)
+  );
+}
+
 export function evaluateEffectivePermissions(
   actor: RecordServiceActor | undefined,
   database: Pick<RecordDatabaseRow, "accessMode" | "createdByUserId"> & { ownerTeamId?: string | null },
@@ -812,6 +824,7 @@ export function evaluateEffectivePermissions(
   const isTeamScopedRestricted =
     database.accessMode === "restricted" &&
     (Boolean(database.ownerTeamId) || permissionRows.some((row) => row.principalType === "team"));
+  const orphanedRestricted = isOrphanedRestrictedDatabase(database, permissionRows);
   const actorTeamIds = actor.actorTeamIds ?? [];
   const responsibleUserIds =
     actor.actorType === "agent" && actor.authActor?.type === "agent"
@@ -826,6 +839,14 @@ export function evaluateEffectivePermissions(
   const responsibleUserTeamIds = actor.responsibleUserTeamIds ?? [];
   const finalize = (perms: Record<RecordPermissionAction, boolean>) => {
     let capped = applyViewerReadOnlyCap(actor, perms);
+    if (
+      orphanedRestricted &&
+      actor.actorType === "user" &&
+      actor.membershipRole === "owner" &&
+      capped.read
+    ) {
+      capped = { ...capped, manage_schema: true };
+    }
     if (!isTeamScopedRestricted || responsibleUserIds.length === 0) return capped;
     for (const uid of responsibleUserIds) {
       const uidTeams = actor.responsibleUserTeamsByUserId?.[uid] ?? responsibleUserTeamIds;
@@ -1374,7 +1395,13 @@ export async function putPermissionsForDatabase(
       throw notFound("Record database not found");
     }
 
-    await assertDatabasePermission(tx, lockedDatabase, actor, "manage_schema");
+    const existingPermRows = await loadDatabasePermissionRows(
+      tx,
+      lockedDatabase.companyId,
+      lockedDatabase.id,
+    );
+    const wasOrphanedRestricted = isOrphanedRestrictedDatabase(lockedDatabase, existingPermRows);
+    await assertDatabasePermission(tx, lockedDatabase, actor, "manage_schema", existingPermRows);
 
     const seenPrincipals = new Set<string>();
     const teamGrantIds: string[] = [];
@@ -1566,6 +1593,50 @@ export async function putPermissionsForDatabase(
             canManageSchema: true,
           });
         }
+      }
+    }
+
+    if (
+      nextAccessMode === "restricted" &&
+      !lockedDatabase.createdByUserId &&
+      !lockedDatabase.ownerTeamId &&
+      !grantsToInsert.some((grant) => grant.canManageSchema === true)
+    ) {
+      if (
+        wasOrphanedRestricted &&
+        actor?.actorType === "user" &&
+        actor.userId &&
+        !actor.isLocalImplicit
+      ) {
+        const existingActorGrantIdx = grantsToInsert.findIndex(
+          (grant) => grant.principalType === "user" && grant.principalId.trim() === actor.userId,
+        );
+        if (existingActorGrantIdx >= 0) {
+          grantsToInsert[existingActorGrantIdx] = {
+            ...grantsToInsert[existingActorGrantIdx]!,
+            canRead: true,
+            canCreate: true,
+            canUpdate: true,
+            canDelete: true,
+            canManageSchema: true,
+          };
+        } else {
+          seenPrincipals.add(`user:${actor.userId}`);
+          grantsToInsert.push({
+            principalType: "user",
+            principalId: actor.userId,
+            canRead: true,
+            canCreate: true,
+            canUpdate: true,
+            canDelete: true,
+            canManageSchema: true,
+          });
+        }
+      } else {
+        throw badRequest(
+          "A private database without a human owner must retain at least one principal with manage access.",
+          { code: "record_database_missing_manager" },
+        );
       }
     }
 

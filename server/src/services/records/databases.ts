@@ -360,6 +360,17 @@ export async function createDatabase(
       companyId, actor, requestedAccessMode: resolvedAccessMode, ownerTeamId, ownerTeamDefaultVisibility, inheritedNamespacePolicy,
     });
 
+    const effectiveAccessMode = resolvedAccessMode ?? "company_open";
+    const agentResponsibleUserIds =
+      effectiveAccessMode === "restricted" && actor?.actorType === "agent"
+        ? resolveActorResponsibleUserIds(toAuthorizationActorForRecords(actor, companyId))
+        : [];
+    const createdByUserId =
+      actor?.userId ??
+      (effectiveAccessMode === "restricted" && actor?.actorType === "agent"
+        ? (agentResponsibleUserIds[0] ?? null)
+        : null);
+
     const now = new Date();
     let createdDb: RecordDatabaseRow;
     try {
@@ -375,10 +386,10 @@ export async function createDatabase(
           instructions: input.instructions ?? null,
           useTitleInNaturalKey: input.useTitleInNaturalKey ?? false,
           naturalKeyColumnIds: [],
-          accessMode: resolvedAccessMode ?? "company_open",
+          accessMode: effectiveAccessMode,
           ownerTeamId,
           schemaVersion: 1,
-          createdByUserId: actor?.userId ?? null,
+          createdByUserId,
           createdByAgentId: actor?.agentId ?? null,
           createdAt: now,
           updatedAt: now,
@@ -421,11 +432,12 @@ export async function createDatabase(
       actor?.actorType === "agent" &&
       actor.agentId
     ) {
-      const responsibleUserIds = resolveActorResponsibleUserIds(
-        toAuthorizationActorForRecords(actor, companyId),
-      );
-      const creatorGrants: Array<typeof recordDatabasePermissions.$inferInsert> = [
-        {
+      const canManageSchemaForAgent = isLowTrustRecordActor(actor)
+        ? Boolean(actor.canManageRecordDatabases && !actor.unverifiedRun)
+        : true;
+      await tx
+        .insert(recordDatabasePermissions)
+        .values({
           companyId,
           databaseId: createdDb.id,
           principalType: "agent",
@@ -434,28 +446,49 @@ export async function createDatabase(
           canCreate: true,
           canUpdate: true,
           canDelete: true,
-          canManageSchema: true,
+          canManageSchema: canManageSchemaForAgent,
           createdAt: now,
           updatedAt: now,
-        },
-        ...responsibleUserIds.map((userId) => ({
-          companyId,
-          databaseId: createdDb.id,
-          principalType: "user" as const,
-          principalId: userId,
-          canRead: true,
-          canCreate: true,
-          canUpdate: true,
-          canDelete: true,
-          canManageSchema: true,
-          createdAt: now,
-          updatedAt: now,
-        })),
-      ];
-      await tx
-        .insert(recordDatabasePermissions)
-        .values(creatorGrants)
-        .onConflictDoNothing();
+        })
+        .onConflictDoUpdate({
+          target: [
+            recordDatabasePermissions.databaseId,
+            recordDatabasePermissions.principalType,
+            recordDatabasePermissions.principalId,
+          ],
+          set: {
+            canRead: true,
+            canCreate: true,
+            canUpdate: true,
+            canDelete: true,
+            canManageSchema: canManageSchemaForAgent,
+            updatedAt: now,
+          },
+        });
+
+      const explicitResponsibleUserIds = createdDb.ownerTeamId
+        ? agentResponsibleUserIds
+        : agentResponsibleUserIds.filter((userId) => userId !== createdDb.createdByUserId);
+      if (explicitResponsibleUserIds.length > 0) {
+        await tx
+          .insert(recordDatabasePermissions)
+          .values(
+            explicitResponsibleUserIds.map((userId) => ({
+              companyId,
+              databaseId: createdDb.id,
+              principalType: "user" as const,
+              principalId: userId,
+              canRead: true,
+              canCreate: true,
+              canUpdate: true,
+              canDelete: true,
+              canManageSchema: true,
+              createdAt: now,
+              updatedAt: now,
+            })),
+          )
+          .onConflictDoNothing();
+      }
     }
 
     const createdColumns: RecordColumnRow[] = [];
