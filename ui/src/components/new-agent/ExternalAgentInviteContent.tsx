@@ -10,7 +10,7 @@ import { AgentSetupPrompt } from "../AgentSetupPrompt";
 import { DotManualPairingGuide } from "../DotManualPairingGuide";
 import { Button } from "../ui/button";
 import { DialogDescription, DialogTitle } from "../ui/dialog";
-import { dotSubscriptionRenewal, type DotVerificationTarget } from "@/lib/dot-setup-prompt";
+import { dotSubscriptionRenewal, type DotVerification } from "@/lib/dot-setup-prompt";
 import { cn } from "@/lib/utils";
 
 export type ExternalAgentPreset = "dot" | "grok_bot" | "muse" | "claude_duet" | "hermes" | "other";
@@ -62,7 +62,8 @@ export function DotConnectionChecks({ state }: { state: DotConnectionState }) {
     : state.problem === "prompt_unavailable" ? "Use your existing setup prompt if it’s still valid. Creating a new prompt replaces any previous code."
     : state.problem === "prompt_expiry_invalid" ? "The new setup code is expired or has an invalid expiry. Check your device’s date and time, then create a new prompt."
     : state.problem === "subscription_expired" ? dotSubscriptionRenewal
-    : state.problem === "event_timeout" ? "Your Dot connected, but hasn’t confirmed the test event. Ask it to check Paperclip, then retry."
+    : state.problem === "event_timeout" ? state.phase === "connected" ? dotSubscriptionRenewal
+      : "The test event expired. Retry the test before copying the verification prompt."
     : state.phase === "finishing" ? "Your Dot confirmed the test event. Paperclip is finishing agent setup."
     : state.phase === "ready" ? "Your Dot is ready for tasks. Messages can travel both ways."
     : state.phase === "waiting" ? "Watching for your Dot. Updates will appear here automatically."
@@ -183,7 +184,7 @@ export function ExternalAgentInviteContent({
   onMuseContinue?: () => void;
   dotDisabledReason?: string;
   dotResourceUrl?: string | null;
-  dotVerification?: DotVerificationTarget;
+  dotVerification?: DotVerification;
   grokDisabledReason?: string;
   busy?: boolean;
   error?: string;
@@ -246,6 +247,7 @@ export function ExternalAgentInviteContent({
               : ready ? `Your Dot can now receive assignments from ${companyName}. Dot may ask for approval in ChatGPT before reading a task or document.`
               : connection.problem === "agent_unavailable" ? "Your Dot is connected. This agent must be available in Paperclip before it can receive assignments."
               : connection.phase === "finishing" ? "Your Dot has connected and confirmed task updates. Paperclip is preparing it for assignments."
+              : connection.problem === "event_timeout" ? "Your Dot is connected. The last test event expired."
               : connecting ? "Your Dot has connected. We’re checking that task updates can travel both ways."
               : dotNeedsPrompt ? "Finish connecting your Dot in ChatGPT."
               : dot ? "Copy the setup prompt and send it to your Dot in ChatGPT. If Dot needs help adding the plugin, follow the manual steps below."
@@ -287,11 +289,11 @@ export function ExternalAgentInviteContent({
           <p className="text-xs text-muted-foreground">Receiver contact is persisted in batches and may lag. Setup never creates a task. Provider usage and cost are unavailable.</p>
         </>
         : busy && !prompt && connection.phase === "waiting" && !(dot && dotResourceUrl) ? <p role="status" className="text-sm text-muted-foreground">Preparing your invitation…</p> : dot ? <>
-        {!expired && !dotUnavailable && connection.phase !== "ready" && connection.phase !== "finishing" && dotResourceUrl &&
+        {!expired && !dotUnavailable && connection.problem !== "event_timeout" && connection.phase !== "ready" && connection.phase !== "finishing" && dotResourceUrl &&
           <DotManualPairingGuide resourceUrl={dotResourceUrl} connected={connecting} verification={dotVerification} />}
         <div className="border-t pt-6"><DotConnectionChecks state={connection} />
           {connection.phase === "waiting" && <p className="mt-4 text-xs text-muted-foreground">Dot uses your OpenAI account. Provider usage and cost aren’t reported to Paperclip.</p>}</div>
-        {connection.problem === "event_timeout" && <Button variant="outline" disabled={busy} onClick={onRetry}>Retry test event</Button>}
+        {connection.problem === "event_timeout" && connection.phase === "subscribed" && <Button variant="outline" disabled={busy} onClick={onRetry}>Retry test event</Button>}
         {connection.problem === "offline" && <Button variant="outline" disabled={busy} onClick={onRetry}>Reconnect updates</Button>}
       </> : <p className="text-sm leading-relaxed text-muted-foreground">The invitation includes everything your agent needs to join {companyName}. You can review its request before granting access.</p>}
     </div>

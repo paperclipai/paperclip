@@ -14,6 +14,7 @@ const mocks = vi.hoisted(() => ({
   resumeDotInvite: vi.fn(),
   getDotConnection: vi.fn(),
   pairDot: vi.fn(),
+  retryDot: vi.fn(),
 }));
 
 vi.mock("@/context/CompanyContext", () => ({
@@ -30,7 +31,7 @@ vi.mock("@/api/dotInvitations", () => ({
     resume: mocks.resumeDotInvite,
     connection: mocks.getDotConnection,
     pair: mocks.pairDot,
-    retry: vi.fn(),
+    retry: mocks.retryDot,
   },
 }));
 
@@ -115,6 +116,57 @@ describe("Dot invitation", () => {
     });
     return { first, next, active: () => activePrompt, setActive: (prompt: typeof first | null) => { activePrompt = prompt; } };
   }
+
+  it.each(["on open", "on copy"])("retries an expired Dot test event %s before copying verification", async when => {
+    mocks.createDotInvite.mockResolvedValue({ agent: { id: "agent-1" } });
+    const connection = (pending: boolean) => ({
+      enabled: true, resourceUrl: "https://paperclip.example/mcp/runner", canConfigureConnection: true,
+      agentLifecycleState: "verifying", agentStatus: "paused",
+      binding: { id: "connected-1", generation: 1, status: "connected", connected: true, canVerifySetup: true,
+        subscriptionVerified: true, hasPendingChallenge: pending, challengeExpiresAt: new Date(pending ? Date.now() + 600_000 : 0).toISOString() },
+    });
+    mocks.getDotConnection.mockResolvedValue(connection(when === "on copy"));
+    mocks.retryDot.mockImplementationOnce(async () => { mocks.getDotConnection.mockResolvedValue(connection(true)); });
+    await renderDialog();
+    dotButton()!.click();
+    const verify = () => document.querySelector<HTMLButtonElement>('button[aria-label="Copy verification prompt"]');
+    if (when === "on copy") {
+      await vi.waitFor(() => expect(verify()).not.toBeNull());
+      mocks.getDotConnection.mockResolvedValue(connection(false));
+      verify()!.click();
+    }
+    const retry = () => [...document.querySelectorAll("button")].find(button => button.textContent === "Retry test event");
+    await vi.waitFor(() => expect(retry()?.disabled).toBe(false));
+    expect(verify()).toBeNull();
+    expect(document.body.textContent).not.toContain("Ask the person who paired");
+    expect(copyTextToClipboard).not.toHaveBeenCalled();
+    retry()!.click();
+    await vi.waitFor(() => expect(verify()).not.toBeNull());
+    expect(mocks.retryDot).toHaveBeenCalledExactlyOnceWith("company-1", "agent-1", "connected-1");
+    verify()!.click();
+    await vi.waitFor(() => expect(copyTextToClipboard).toHaveBeenCalledOnce());
+    const [prompt] = vi.mocked(copyTextToClipboard).mock.calls[0]!;
+    expect(prompt).toContain("newest readiness_challenge");
+    expect(prompt).toContain("Retry test event");
+    expect(prompt).toContain("Test event delivery");
+  });
+
+  it("keeps manual setup guidance while the pairing account is being checked", async () => {
+    mocks.createDotInvite.mockResolvedValue({ agent: { id: "agent-1" } });
+    const state = { enabled: true, resourceUrl: "https://paperclip.example/mcp/runner", canConfigureConnection: true,
+      agentLifecycleState: "verifying", binding: { id: "connected-1", generation: 1, status: "connected", connected: true, canVerifySetup: true } };
+    mocks.getDotConnection.mockResolvedValue(state);
+    const client = await renderDialog();
+    dotButton()!.click();
+    const verify = () => document.querySelector('button[aria-label="Copy verification prompt"]');
+    await vi.waitFor(() => expect(verify()).not.toBeNull());
+    mocks.accountIdentity.mockReturnValue({ userId: "user-1", current: false, settled: false, failed: false });
+    mocks.getDotConnection.mockResolvedValue({ ...state, binding: { ...state.binding, subscriptionVerified: true } });
+    await client.invalidateQueries({ queryKey: ["dot-binding", "company-1", "agent-1"] });
+    await vi.waitFor(() => expect(verify()).toBeNull());
+    expect(document.body.textContent).not.toContain("person who paired");
+    expect(document.querySelector("[role=dialog] details")?.textContent).toContain("attach the plugin if needed");
+  });
 
   it("copies the full Dot setup prompt only while its connection and code are current", async () => {
     const pairing = mockDotPairing();

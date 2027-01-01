@@ -1,16 +1,28 @@
-import type { DotConnection } from "@paperclipai/shared";
+import type { DotBinding, DotConnection } from "@paperclipai/shared";
 
 export const dotSubscriptionRenewal = "Ask the Dot to subscribe again to paperclip.dot.mailbox_updated with the same company and binding ID. You do not need to pair it again.";
 
-export function dotVerificationTarget(connection: DotConnection | undefined, companyId?: string, agentId?: string, userId?: string) {
-  const binding = connection?.binding;
-  if (!companyId || !agentId || !userId || !connection?.enabled || !connection.canConfigureConnection ||
-      !binding?.connected || binding.canVerifySetup !== true || binding.status !== "connected" || binding.subscriptionExpired || binding.assignment ||
-      binding.generation == null) return;
-  return { companyId, agentId, userId, bindingId: binding.id, generation: binding.generation };
+export function dotTestExpired(binding?: DotBinding | null) {
+  return binding?.status === "connected" && !!binding.challengeExpiresAt && !binding.hasPendingChallenge;
 }
 
-export type DotVerificationTarget = NonNullable<ReturnType<typeof dotVerificationTarget>>;
+export type DotVerificationTarget = {
+  companyId: string; agentId: string; userId: string; bindingId: string; generation: number;
+};
+
+export type DotVerification = DotVerificationTarget | "operator_required";
+
+export function dotVerificationTarget(
+  connection: DotConnection | undefined, companyId?: string, agentId?: string, userId?: string,
+): DotVerification | undefined {
+  const binding = connection?.binding;
+  if (!companyId || !agentId || !userId || !connection?.enabled || !connection.canConfigureConnection ||
+      !binding?.connected || binding.status !== "connected" || binding.subscriptionExpired || binding.assignment ||
+      dotTestExpired(binding) || binding.generation == null) return;
+  if (binding.canVerifySetup === false) return "operator_required";
+  if (binding.canVerifySetup !== true) return;
+  return { companyId, agentId, userId, bindingId: binding.id, generation: binding.generation };
+}
 
 export function dotVerificationPrompt({ companyId, agentId, userId, bindingId, generation }: DotVerificationTarget) {
   return [
@@ -18,7 +30,8 @@ export function dotVerificationPrompt({ companyId, agentId, userId, bindingId, g
     `Check paperclip_dot_capabilities for provider=openai_dot, companyId=${companyId}, agentId=${agentId}, responsibleUser.id=${userId} and no assignment. If any check fails, stop and tell me. If already ready, report that and stop.`,
     `Call paperclip_dot_inbox from your last cursor for this exact binding and generation (after=0 if none). Require bindingId=${bindingId} and generation=${generation}. Stop on any mismatch or fence.`,
     "Reuse the active paperclip.dot.mailbox_updated subscription or subscribe with that company and binding ID and verify the callback. Renew before refreshBefore. On events, drain from your last cursor.",
-    "Confirm the current readiness_challenge from the inbox with paperclip_dot_confirm_event. Check paperclip_dot_capabilities again and tell me whether the agent is ready or still preparing.",
+    "Use paperclip_dot_confirm_event only for the newest readiness_challenge in the inbox for this exact binding and generation. Ignore older challenges, even if the cursor stays at 0. If the event expires or never arrives, ask me to choose Retry test event in the invitation or Test event delivery in Runtime. Then check for a new challenge.",
+    "After confirmation, check paperclip_dot_capabilities again and tell me whether the agent is ready or still preparing.",
   ].join("\n\n");
 }
 

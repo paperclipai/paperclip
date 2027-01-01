@@ -1,6 +1,10 @@
 import { queryOptions } from "@tanstack/react-query";
 import { dotInvitationsApi } from "@/api/dotInvitations";
 
+export function dotConnectionKey(companyId: string | undefined, agentId: string | undefined, userId: string | null) {
+  return ["dot-binding", companyId, agentId, ...(userId ? [userId] : [])] as const;
+}
+
 export function dotConnectionQuery(
   companyId: string | undefined,
   agentId: string | undefined,
@@ -8,7 +12,7 @@ export function dotConnectionQuery(
   userId: string | null,
 ) {
   return queryOptions({
-    queryKey: ["dot-binding", companyId, agentId, ...(userId ? [userId] : [])] as const,
+    queryKey: dotConnectionKey(companyId, agentId, userId),
     enabled: !!companyId && !!agentId,
     ...(surface === "invitation" ? { staleTime: 0 } : {}),
     refetchOnWindowFocus: "always",

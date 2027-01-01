@@ -309,6 +309,61 @@ describe("DotRunnerConnection", () => {
     binding: { id: "original", generation: 1, connected: true, status: "connected", subscriptionVerified: false, canVerifySetup: true,
       hasPendingChallenge: false, pairingExpiresAt: null, challengeExpiresAt: null } };
 
+  it.each(["on open", "on copy"])("retries an expired Dot test event %s before copying verification", async when => {
+    const connection = (pending: boolean) => ({ ...verifying, binding: { ...verifying.binding,
+      subscriptionVerified: true, hasPendingChallenge: pending, challengeExpiresAt: new Date(pending ? Date.now() + 600_000 : 0).toISOString() } });
+    apiMock.get.mockResolvedValue(connection(when === "on copy"));
+    apiMock.post.mockImplementationOnce(async () => { apiMock.get.mockResolvedValue(connection(true)); });
+    const el = await renderConnection();
+    const verify = () => el.querySelector<HTMLButtonElement>('button[aria-label="Copy verification prompt"]');
+    const retry = () => [...el.querySelectorAll("button")].find(button => button.textContent === "Test event delivery");
+    if (when === "on copy") {
+      apiMock.get.mockResolvedValue(connection(false));
+      await act(async () => verify()!.click());
+    }
+    await vi.waitFor(() => expect(retry()?.disabled).toBe(false));
+    expect(verify()).toBeNull();
+    expect(el.textContent).toContain("test event expired");
+    expect(el.textContent).not.toContain("Ask the person who paired");
+    expect(copy).not.toHaveBeenCalled();
+    await act(async () => retry()!.click());
+    await vi.waitFor(() => expect(verify()).not.toBeNull());
+    expect(retry()?.disabled).toBe(true);
+    await act(async () => verify()!.click());
+    await vi.waitFor(() => expect(copy).toHaveBeenCalledOnce());
+    expect(copy.mock.calls[0]![0]).toContain("newest readiness_challenge");
+    expect(copy.mock.calls[0]![0]).toContain("bindingId=original");
+  });
+
+  it("keeps manual setup guidance for the pairing operator during a failed refresh and revocation", async () => {
+    apiMock.get.mockResolvedValue(verifying);
+    const el = await renderConnection();
+    const verify = () => el.querySelector('button[aria-label="Copy verification prompt"]');
+    const button = (label: string) => [...el.querySelectorAll("button")].find(b => b.textContent === label)!;
+    const expectPaused = () => {
+      expect(verify()).toBeNull();
+      expect(el.textContent).not.toContain("person who paired");
+      expect(el.querySelector("details")?.textContent).toContain("attach the plugin if needed");
+    };
+    expect(verify()).not.toBeNull();
+    apiMock.get.mockRejectedValueOnce(new ApiError("Unavailable", 403, {}));
+    await act(async () => button("Refresh connection").click());
+    await vi.waitFor(() => expect(el.textContent).toContain("Connection updates paused"));
+    expectPaused();
+    await act(async () => button("Refresh connection").click());
+    await vi.waitFor(() => expect(verify()).not.toBeNull());
+    let finish!: () => void;
+    apiMock.delete.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+    await act(async () => button("Revoke connection").click());
+    try {
+      await vi.waitFor(() => expect(button("Revoke connection").disabled).toBe(true));
+      expectPaused();
+    } finally {
+      apiMock.get.mockResolvedValue({ ...verifying, binding: null });
+      await act(async () => finish());
+    }
+  });
+
   it("directs a teammate to the pairing operator instead of offering verification", async () => {
     const client = runtimeQueryClient();
     const prior = dotConnectionQuery("11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222", "runtime", "original-operator");

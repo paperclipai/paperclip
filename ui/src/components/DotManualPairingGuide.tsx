@@ -1,10 +1,13 @@
 import { useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { dotInvitationsApi } from "../api/dotInvitations";
-import { dotVerificationPrompt, dotVerificationTarget, type DotVerificationTarget } from "../lib/dot-setup-prompt";
+import { dotConnectionKey } from "../lib/dot-connection-query";
+import { dotTestExpired, dotVerificationPrompt, dotVerificationTarget, type DotVerification, type DotVerificationTarget } from "../lib/dot-setup-prompt";
 import { AgentSetupPrompt } from "./AgentSetupPrompt";
 import { CopyText } from "./CopyText";
 
 function VerificationPrompt({ target }: { target: DotVerificationTarget }) {
+  const client = useQueryClient();
   const [blocked, setBlocked] = useState(false);
   const { companyId, agentId, userId, bindingId, generation } = target;
   return <div className="mt-3 space-y-2">
@@ -16,20 +19,24 @@ function VerificationPrompt({ target }: { target: DotVerificationTarget }) {
       prompt={dotVerificationPrompt(target)}
       validatePrompt={async () => {
         const state = await dotInvitationsApi.connection(companyId, agentId, undefined, true).catch(() => undefined);
+        if (dotTestExpired(state?.binding)) {
+          await client.invalidateQueries({ queryKey: dotConnectionKey(companyId, agentId, userId) });
+          return false;
+        }
         const current = dotVerificationTarget(state, companyId, agentId, userId);
-        const matches = current?.bindingId === bindingId && current.generation === generation;
+        const matches = current !== "operator_required" && current?.bindingId === bindingId && current.generation === generation;
         setBlocked(!matches);
         return matches;
       }}
     />
-    {blocked && <p role="status">Refresh the connection. Only the person who paired this Dot can copy the verification prompt.</p>}
+    {blocked && <p role="status">Couldn’t verify this connection. Refresh the connection before copying.</p>}
   </div>;
 }
 
 export function DotManualPairingGuide({ resourceUrl, connected, verification }: {
-  resourceUrl: string; connected: boolean; verification?: DotVerificationTarget;
+  resourceUrl: string; connected: boolean; verification?: DotVerification;
 }) {
-  if (connected && !verification) {
+  if (verification === "operator_required") {
     return <p className="text-sm text-muted-foreground">Ask the person who paired this Dot to finish verification in their ChatGPT conversation.</p>;
   }
   return (
