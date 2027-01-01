@@ -2855,6 +2855,10 @@ export function createToolGatewayService(
   async function assertHumanMayActOnToolReview(
     actionRequest: typeof toolActionRequests.$inferSelect,
     userId: string | null | undefined,
+    preloaded?: {
+      interaction?: typeof issueThreadInteractions.$inferSelect | null;
+      issue?: typeof issues.$inferSelect | null;
+    },
   ) {
     if (!userId) {
       throw new ToolGatewayHttpError(403, "Only a human can resolve a tool review", "human_review_required");
@@ -2864,20 +2868,26 @@ export function createToolGatewayService(
         || [actionRequest.requestedByUserId, actionRequest.decidedByUserId, actionRequest.resolvedByUserId].includes(userId)) return;
       throw new ToolGatewayHttpError(404, "Tool action request not found", "action_request_not_found");
     }
-    const [interaction] = await db
-      .select()
-      .from(issueThreadInteractions)
-      .where(and(
-        eq(issueThreadInteractions.id, actionRequest.interactionId),
-        eq(issueThreadInteractions.companyId, actionRequest.companyId),
-        eq(issueThreadInteractions.issueId, actionRequest.issueId),
-      ))
-      .limit(1);
-    const [issue] = await db
-      .select()
-      .from(issues)
-      .where(and(eq(issues.id, actionRequest.issueId), eq(issues.companyId, actionRequest.companyId)))
-      .limit(1);
+    const [interaction, issue] = preloaded
+      ? [preloaded.interaction ?? undefined, preloaded.issue ?? undefined]
+      : await Promise.all([
+          db
+            .select()
+            .from(issueThreadInteractions)
+            .where(and(
+              eq(issueThreadInteractions.id, actionRequest.interactionId),
+              eq(issueThreadInteractions.companyId, actionRequest.companyId),
+              eq(issueThreadInteractions.issueId, actionRequest.issueId),
+            ))
+            .limit(1)
+            .then((rows) => rows[0]),
+          db
+            .select()
+            .from(issues)
+            .where(and(eq(issues.id, actionRequest.issueId), eq(issues.companyId, actionRequest.companyId)))
+            .limit(1)
+            .then((rows) => rows[0]),
+        ]);
     if (!interaction || !issue) {
       throw new ToolGatewayHttpError(404, "Tool action request not found", "action_request_not_found");
     }
@@ -15608,6 +15618,7 @@ export function createToolGatewayService(
       companyId: string;
       recoveringApprovedReview?: boolean;
       rememberAction?: boolean;
+      deferExecution?: boolean;
       issueId?: string;
       interactionId?: string;
       actionRequestId: string;
@@ -15637,12 +15648,65 @@ export function createToolGatewayService(
           "action_request_not_found",
         );
       }
-      if (!input.recoveringApprovedReview) await assertHumanMayActOnToolReview(actionRequest, input.actor.userId);
-      const [invocation] = await db
-        .select()
-        .from(toolInvocations)
-        .where(eq(toolInvocations.id, actionRequest.invocationId))
-        .limit(1);
+      const [invocation, preloadedInteraction, preloadedIssue, preloadedFormalApproval] = await Promise.all([
+        db
+          .select()
+          .from(toolInvocations)
+          .where(eq(toolInvocations.id, actionRequest.invocationId))
+          .limit(1)
+          .then((rows) => rows[0]),
+        actionRequest.issueId && actionRequest.interactionId
+          ? db
+              .select()
+              .from(issueThreadInteractions)
+              .where(
+                and(
+                  eq(issueThreadInteractions.id, actionRequest.interactionId),
+                  eq(issueThreadInteractions.companyId, actionRequest.companyId),
+                  eq(issueThreadInteractions.issueId, actionRequest.issueId),
+                ),
+              )
+              .limit(1)
+              .then((rows) => rows[0])
+          : Promise.resolve(undefined),
+        actionRequest.issueId
+          ? db
+              .select()
+              .from(issues)
+              .where(
+                and(
+                  eq(issues.id, actionRequest.issueId),
+                  eq(issues.companyId, actionRequest.companyId),
+                ),
+              )
+              .limit(1)
+              .then((rows) => rows[0])
+          : Promise.resolve(undefined),
+        actionRequest.approvalId
+          ? db
+              .select({
+                id: approvals.id,
+                status: approvals.status,
+                type: approvals.type,
+                requestedByAgentId: approvals.requestedByAgentId,
+              })
+              .from(approvals)
+              .where(
+                and(
+                  eq(approvals.id, actionRequest.approvalId),
+                  eq(approvals.companyId, input.companyId),
+                ),
+              )
+              .limit(1)
+              .then((rows) => rows[0])
+          : Promise.resolve(undefined),
+      ]);
+      if (!input.recoveringApprovedReview) {
+        await assertHumanMayActOnToolReview(actionRequest, input.actor.userId, {
+          interaction: preloadedInteraction ?? null,
+          issue: preloadedIssue ?? null,
+        });
+      }
       if (!invocation || invocation.companyId !== input.companyId) {
         throw new ToolGatewayHttpError(
           404,
@@ -15671,18 +15735,7 @@ export function createToolGatewayService(
             "action_context_mismatch",
           );
         }
-        const [originatingInteraction] = await db
-          .select({ id: issueThreadInteractions.id })
-          .from(issueThreadInteractions)
-          .where(
-            and(
-              eq(issueThreadInteractions.id, input.interactionId),
-              eq(issueThreadInteractions.companyId, input.companyId),
-              eq(issueThreadInteractions.issueId, input.issueId),
-            ),
-          )
-          .limit(1);
-        if (!originatingInteraction) {
+        if (!preloadedInteraction) {
           throw new ToolGatewayHttpError(
             409,
             "Tool action request does not belong to this interaction",
@@ -15694,6 +15747,15 @@ export function createToolGatewayService(
         ["executing", "executed", "failed"].includes(actionRequest.status) &&
         actionRequest.decidedAt
       ) {
+        if (input.deferExecution) {
+          void options.onToolActionSettled?.(actionRequest.id).catch((error) =>
+            logger.warn(
+              { err: error, actionRequestId: actionRequest.id },
+              "Tool review continuation will be retried",
+            ),
+          );
+          return actionRequest;
+        }
         await options.onToolActionSettled?.(actionRequest.id);
         return actionRequestResolution(actionRequest);
       }
@@ -15746,21 +15808,7 @@ export function createToolGatewayService(
         );
       }
       if (actionRequest.approvalId) {
-        const [formalApproval] = await db
-          .select({
-            id: approvals.id,
-            status: approvals.status,
-            type: approvals.type,
-            requestedByAgentId: approvals.requestedByAgentId,
-          })
-          .from(approvals)
-          .where(
-            and(
-              eq(approvals.id, actionRequest.approvalId),
-              eq(approvals.companyId, input.companyId),
-            ),
-          )
-          .limit(1);
+        const formalApproval = preloadedFormalApproval;
         if (!formalApproval) {
           throw new ToolGatewayHttpError(
             409,
@@ -15862,11 +15910,42 @@ export function createToolGatewayService(
           }
         }
       }
+      const dispatchApprovedInBackground = (
+        approvedRequest: typeof toolActionRequests.$inferSelect,
+        approvedInvocation: typeof toolInvocations.$inferSelect,
+      ) => {
+        if (isTestOriginInvocation(approvedInvocation)) {
+          void runApprovedTestInvocation(
+            { ...approvedInvocation, approvalState: "approved" },
+            signedPayload!,
+            approvedRequest.id,
+          ).catch((error) =>
+            logger.warn(
+              { err: error, actionRequestId: approvedRequest.id },
+              "Deferred approved test tool execution failed",
+            ),
+          );
+        } else if (signedPayload!.executionOnApprove === true) {
+          void executeApprovedAgentInvocation({
+            actionRequest: approvedRequest,
+            invocation: approvedInvocation,
+          }).catch((error) =>
+            logger.warn(
+              { err: error, actionRequestId: approvedRequest.id },
+              "Deferred approved tool execution failed",
+            ),
+          );
+        }
+      };
       if (actionRequest.status === "approved") {
         if (invocation.errorCode === TOOL_APPROVAL_CONNECTION_REQUIRED &&
           !await toolApprovalConnectionCanResume(db, invocation.companyId, invocation.connectionId,
             signedPayload.approvalSnapshot, invocation.policyExplanation?.approvalConnectionWait))
           return actionRequest;
+        if (input.deferExecution) {
+          dispatchApprovedInBackground(actionRequest, invocation);
+          return actionRequest;
+        }
         await reflectToolActionInteractionLifecycle({
           actionRequestId: actionRequest.id,
           status: "approved",
@@ -15903,16 +15982,21 @@ export function createToolGatewayService(
         signedPayload.executionOnApprove === true
       ) {
         try {
-          const [issue] = await db
-            .select()
-            .from(issues)
-            .where(
-              and(
-                eq(issues.id, invocation.issueId!),
-                eq(issues.companyId, input.companyId),
-              ),
-            )
-            .limit(1);
+          const issue =
+            preloadedIssue && invocation.issueId === actionRequest.issueId
+              ? preloadedIssue
+              : (
+                  await db
+                    .select()
+                    .from(issues)
+                    .where(
+                      and(
+                        eq(issues.id, invocation.issueId!),
+                        eq(issues.companyId, input.companyId),
+                      ),
+                    )
+                    .limit(1)
+                )[0];
           if (!issue || issue.status === "done" || issue.status === "cancelled")
             throw new ToolGatewayHttpError(
               409,
@@ -15978,11 +16062,12 @@ export function createToolGatewayService(
       const updated = await commitToolActionReview(db, {
         ...input,
         decision: "approved",
+        prefetchedActionRequest: actionRequest,
       });
-      await reflectToolActionInteractionLifecycle({
-        actionRequestId: updated.id,
-        status: "approved",
-      });
+      if (input.deferExecution) {
+        dispatchApprovedInBackground(updated, invocation);
+        return updated;
+      }
       // A test-tab ask-first request has no agent run to carry out the parked
       // call, so approving it is what runs it. Execute against the signed
       // arguments and record the result on the invocation for the live panel.
@@ -16017,18 +16102,21 @@ export function createToolGatewayService(
       interactionId?: string;
       actionRequestId: string;
       reason?: string;
+      deferExecution?: boolean;
       actor: {
         agentId?: string | null;
         userId?: string | null;
         canApproveFormalApproval?: boolean;
       };
     }) {
+      let prefetchedActionRequest: typeof toolActionRequests.$inferSelect | undefined;
       if (!input.actor.agentId) {
         const [actionRequest] = await db
           .select()
           .from(toolActionRequests)
           .where(and(eq(toolActionRequests.id, input.actionRequestId), eq(toolActionRequests.companyId, input.companyId)))
           .limit(1);
+        prefetchedActionRequest = actionRequest;
         if (actionRequest) {
           await assertHumanMayActOnToolReview(actionRequest, input.actor.userId);
           if (actionRequest.approvalId) {
@@ -16042,8 +16130,9 @@ export function createToolGatewayService(
       const updated = await commitToolActionReview(db, {
         ...input,
         decision: "rejected",
+        prefetchedActionRequest,
       });
-      await options
+      const settlePromise = options
         .onToolActionSettled?.(updated.id)
         .catch((error) =>
           logger.warn(
@@ -16051,6 +16140,9 @@ export function createToolGatewayService(
             "Tool review continuation will be retried",
           ),
         );
+      if (!input.deferExecution) {
+        await settlePromise;
+      }
       return updated;
     },
 

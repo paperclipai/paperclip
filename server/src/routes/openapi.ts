@@ -15700,7 +15700,11 @@ registerCurrentRoute({
   tags: ["tool-gateway"],
   summary: "Approve a deferred tool gateway action request",
   query: toolGatewayCompanyQuerySchema,
-  body: z.object({ companyId: z.string().optional() }),
+  body: z.object({
+    companyId: z.string().optional(),
+    rememberAction: z.boolean().optional(),
+    deferExecution: z.boolean().optional(),
+  }),
 });
 
 registerCurrentRoute({
@@ -15709,7 +15713,11 @@ registerCurrentRoute({
   tags: ["tool-gateway"],
   summary: "Decline a deferred tool gateway action request",
   query: toolGatewayCompanyQuerySchema,
-  body: z.object({ companyId: z.string().optional() }),
+  body: z.object({
+    companyId: z.string().optional(),
+    reason: z.string().max(4000).optional(),
+    deferExecution: z.boolean().optional(),
+  }),
 });
 
 registerCurrentRoute({

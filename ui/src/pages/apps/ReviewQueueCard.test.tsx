@@ -6,6 +6,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RequestConfirmationInteraction, ToolActionRequestListItem } from "@paperclipai/shared";
 import { ReviewQueueCard } from "./ReviewQueueCard";
+import { useReviewCount } from "./useReviewCount";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -17,6 +18,7 @@ const api = vi.hoisted(() => ({
   declineActionRequest: vi.fn(),
   listInteractions: vi.fn(),
   listAgents: vi.fn(),
+  pushToast: vi.fn(),
 }));
 
 vi.mock("@/api/tools", () => ({
@@ -43,7 +45,7 @@ vi.mock("@/context/CompanyContext", () => ({
 }));
 vi.mock("@/context/ToastContext", () => ({
   useToast: () => ({
-    pushToast: vi.fn(),
+    pushToast: api.pushToast,
   }),
 }));
 vi.mock("@/lib/router", () => ({
@@ -183,6 +185,7 @@ describe("ReviewQueueCard provenance and polish", () => {
     api.declineActionRequest.mockReset();
     api.listInteractions.mockReset();
     api.listAgents.mockReset();
+    api.pushToast.mockReset();
   });
 
   afterEach(() => {
@@ -332,5 +335,235 @@ describe("ReviewQueueCard provenance and polish", () => {
     const agentLink = container.querySelector<HTMLAnchorElement>('[data-review-requester-agent="agent-fallback"]');
     expect(agentLink?.getAttribute("href")).toBe("/agents/fallback-bot");
     expect(agentLink?.textContent).toContain("Fallback Bot");
+  });
+});
+
+function ReviewPageHarness() {
+  const count = useReviewCount();
+  return (
+    <div>
+      <span data-testid="pending-count">{count}</span>
+      <ReviewQueueCard layout="decisions" />
+    </div>
+  );
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function findButton(root: ParentNode, label: string): HTMLButtonElement {
+  const match = Array.from(root.querySelectorAll("button")).find(
+    (btn) => btn.textContent?.trim() === label,
+  );
+  if (!match) {
+    throw new Error(`Button "${label}" not found. Found: ${Array.from(root.querySelectorAll("button")).map((b) => b.textContent?.trim()).join(", ")}`);
+  }
+  return match;
+}
+
+describe("ReviewQueueCard optimistic decisions and rollback", () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    api.listActionRequests.mockReset();
+    api.approveActionRequest.mockReset();
+    api.declineActionRequest.mockReset();
+    api.listInteractions.mockReset();
+    api.listAgents.mockReset();
+    api.pushToast.mockReset();
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+  });
+
+  it("optimistically removes linked interaction card and decrements count on Allow once before roundtrip completes", async () => {
+    const item1 = makeItem({
+      request: { ...makeItem().request, id: "req-1", interactionId: "interaction-1", createdAt: new Date("2026-12-31T18:05:00.000Z") },
+    });
+    const item2 = makeItem({
+      request: { ...makeItem().request, id: "req-2", interactionId: null, createdAt: new Date("2026-12-31T18:04:00.000Z") },
+      toolTitle: "Second action",
+    });
+    const pendingApprove = deferred<unknown>();
+    api.listActionRequests.mockResolvedValue({ actionRequests: [item1, item2] });
+    api.listInteractions.mockResolvedValue([makeInteraction()]);
+    api.approveActionRequest.mockReturnValue(pendingApprove.promise);
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <ReviewPageHarness />
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="pending-count"]')?.textContent).toBe("2");
+      expect(container.querySelectorAll("article")).toHaveLength(2);
+    });
+
+    const firstArticle = container.querySelectorAll("article")[0]!;
+    await act(async () => {
+      findButton(firstArticle, "Allow once").click();
+    });
+
+    // Immediately removed from DOM and count decremented while approve request is still in-flight
+    await vi.waitFor(() => {
+      expect(container.querySelectorAll("article")).toHaveLength(1);
+      expect(container.querySelector('[data-testid="pending-count"]')?.textContent).toBe("1");
+    });
+    expect(api.approveActionRequest).toHaveBeenCalledWith(COMPANY_ID, "req-1", false, { deferExecution: true });
+    // Should not trigger an immediate full-list refetch while in-flight
+    expect(api.listActionRequests).toHaveBeenCalledTimes(1);
+
+    api.listActionRequests.mockResolvedValue({ actionRequests: [item2] });
+    await act(async () => {
+      pendingApprove.resolve({ ...item1.request, status: "approved" });
+    });
+    await flush();
+
+    expect(container.querySelectorAll("article")).toHaveLength(1);
+    expect(container.querySelector('[data-testid="pending-count"]')?.textContent).toBe("1");
+  });
+
+  it("restores card, restores count, and shows error toast when Allow once fails", async () => {
+    const item = makeItem({
+      request: { ...makeItem().request, id: "req-fail", interactionId: "interaction-1" },
+    });
+    const pendingApprove = deferred<unknown>();
+    api.listActionRequests.mockResolvedValue({ actionRequests: [item] });
+    api.listInteractions.mockResolvedValue([makeInteraction({ actionRequestId: "req-fail" })]);
+    api.approveActionRequest.mockReturnValue(pendingApprove.promise);
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <ReviewPageHarness />
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelectorAll("article")).toHaveLength(1);
+      expect(container.querySelector('[aria-busy="true"]')).toBeNull();
+    });
+
+    await act(async () => {
+      findButton(container, "Allow once").click();
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelectorAll("article")).toHaveLength(0);
+      expect(container.querySelector('[data-testid="pending-count"]')?.textContent).toBe("0");
+    });
+
+    await act(async () => {
+      pendingApprove.reject(new Error("Upstream connection changed"));
+    });
+    await flush();
+
+    await vi.waitFor(() => {
+      expect(container.querySelectorAll("article")).toHaveLength(1);
+      expect(container.querySelector('[data-testid="pending-count"]')?.textContent).toBe("1");
+    });
+    expect(api.pushToast).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: "Couldn’t save that",
+        tone: "error",
+      }),
+    );
+  });
+
+  it("supports rapid consecutive clicks without refetch storms, flicker, or cross-item rollback clobbering", async () => {
+    const item1 = makeItem({
+      request: { ...makeItem().request, id: "req-1", interactionId: null, createdAt: new Date("2026-12-31T18:05:00.000Z") },
+      toolTitle: "First action",
+    });
+    const item2 = makeItem({
+      request: { ...makeItem().request, id: "req-2", interactionId: null, createdAt: new Date("2026-12-31T18:04:00.000Z") },
+      toolTitle: "Second action",
+    });
+    const item3 = makeItem({
+      request: { ...makeItem().request, id: "req-3", interactionId: null, createdAt: new Date("2026-12-31T18:03:00.000Z") },
+      toolTitle: "Third action",
+    });
+    const pending1 = deferred<unknown>();
+    const pending2 = deferred<unknown>();
+    api.listActionRequests.mockResolvedValue({ actionRequests: [item1, item2, item3] });
+    api.listInteractions.mockResolvedValue([]);
+    api.approveActionRequest.mockReturnValueOnce(pending1.promise);
+    api.declineActionRequest.mockReturnValueOnce(pending2.promise);
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <ReviewPageHarness />
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelectorAll("article")).toHaveLength(3);
+    });
+
+    // Rapid click 1: Allow once on item1
+    await act(async () => {
+      findButton(container.querySelectorAll("article")[0]!, "Allow once").click();
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelectorAll("article")).toHaveLength(2);
+      expect(container.querySelector('[data-testid="pending-count"]')?.textContent).toBe("2");
+    });
+
+    // Rapid click 2: Decline on item2 while item1 is still in-flight
+    await act(async () => {
+      findButton(container.querySelectorAll("article")[0]!, "Decline").click();
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelectorAll("article")).toHaveLength(1);
+      expect(container.querySelector('[data-testid="pending-count"]')?.textContent).toBe("1");
+    });
+    expect(api.declineActionRequest).toHaveBeenCalledWith(COMPANY_ID, "req-2", undefined, { deferExecution: true });
+
+    // Item1 succeeds while item2 is still in-flight: must NOT refetch full list yet
+    await act(async () => {
+      pending1.resolve({ ...item1.request, status: "approved" });
+    });
+    await flush();
+    expect(api.listActionRequests).toHaveBeenCalledTimes(1);
+    expect(container.querySelectorAll("article")).toHaveLength(1);
+
+    // Item2 fails: ONLY item2 is restored, item1 stays dismissed
+    api.listActionRequests.mockResolvedValue({ actionRequests: [item2, item3] });
+    await act(async () => {
+      pending2.reject(new Error("Decline failed"));
+    });
+    await flush();
+
+    await vi.waitFor(() => {
+      expect(container.querySelectorAll("article")).toHaveLength(2);
+      expect(container.querySelector('[data-testid="pending-count"]')?.textContent).toBe("2");
+    });
+    expect(container.textContent).toContain("Second action");
+    expect(container.textContent).toContain("Third action");
+    expect(container.textContent).not.toContain("First action");
+    expect(api.pushToast).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: "Couldn’t save that",
+        tone: "error",
+      }),
+    );
   });
 });

@@ -931,4 +931,163 @@ describeToolGatewayEmbeddedPostgres("tool gateway service: action approvals", ()
       },
     });
   });
+
+  it("returns immediately after durable commit when deferExecution is true on approve and decline, then completes execution in the background", async () => {
+    let releaseRemote!: () => void;
+    let remoteStartedResolve!: () => void;
+    const remoteStarted = new Promise<void>((resolve) => { remoteStartedResolve = resolve; });
+    const remoteGate = new Promise<void>((resolve) => { releaseRemote = resolve; });
+    let remoteCalls = 0;
+
+    const { company, agent, issue, run } = await createRunFixture(db);
+    const { connection, catalogEntry } = await createRemoteMcpToolFixture(db, company.id);
+    await db.insert(toolPolicies).values({
+      companyId: company.id,
+      name: "Review slow write note",
+      policyType: "require_approval",
+      selectors: { connectionId: connection.id, catalogEntryId: catalogEntry.id },
+      priority: 10,
+    });
+    const settledIds: string[] = [];
+    let declineReqId = "";
+    let releaseDeclineDelivery!: () => void;
+    const declineDeliveryGate = new Promise<void>((resolve) => { releaseDeclineDelivery = resolve; });
+    let declineDeliveryStartedResolve!: () => void;
+    const declineDeliveryStarted = new Promise<void>((resolve) => { declineDeliveryStartedResolve = resolve; });
+
+    const gateway = createTestToolGatewayService(db, {
+      remoteHttpRequest: async (_url, init) => {
+        const body = JSON.parse(String(init.body));
+        if (body.method === "tools/call") {
+          remoteCalls += 1;
+          remoteStartedResolve();
+          await remoteGate;
+        }
+        return new Response(
+          JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: "ok" }] } }),
+          { headers: { "content-type": "application/json" } },
+        );
+      },
+      onToolActionSettled: async (id) => {
+        settledIds.push(id);
+        if (id === declineReqId) {
+          declineDeliveryStartedResolve();
+          await declineDeliveryGate;
+        }
+      },
+    });
+    const session = await gateway.createSession(runSessionInput(company, agent, run));
+    const slowTool = (await gateway.listToolsForSession(session.token)).find(
+      (t) => t.connectionId === connection.id,
+    )!;
+    expect(slowTool).toBeTruthy();
+
+    // Create two pending action requests
+    await expect(gateway.executeTool({
+      sessionToken: session.token,
+      tool: slowTool.name,
+      parameters: { noteId: "defer-approve", body: "hello" },
+    })).rejects.toMatchObject({ reasonCode: "approval_required" });
+    await expect(gateway.executeTool({
+      sessionToken: session.token,
+      tool: slowTool.name,
+      parameters: { noteId: "defer-decline", body: "bye" },
+    })).rejects.toMatchObject({ reasonCode: "approval_required" });
+
+    const pendingRequests = await db
+      .select()
+      .from(toolActionRequests)
+      .where(eq(toolActionRequests.companyId, company.id));
+    expect(pendingRequests).toHaveLength(2);
+    const [approveReq, declineReq] = pendingRequests;
+    declineReqId = declineReq!.id;
+
+    // 1. Deferred approve returns while remote MCP execution is still blocked
+    const approved = await gateway.approveActionRequest({
+      companyId: company.id,
+      actionRequestId: approveReq!.id,
+      deferExecution: true,
+      actor: { userId: "reviewer" },
+    });
+    expect(approved.status).toBe("approved");
+    expect(approved.decidedByUserId).toBe("reviewer");
+
+    // Durable interaction state is already accepted
+    const [acceptedInteraction] = await db
+      .select()
+      .from(issueThreadInteractions)
+      .where(eq(issueThreadInteractions.id, approveReq!.interactionId!));
+    expect(acceptedInteraction?.status).toBe("accepted");
+
+    // Background execution starts and finishes once remote call unblocks
+    await remoteStarted;
+    expect(remoteCalls).toBe(1);
+    releaseRemote();
+
+    await vi.waitFor(async () => {
+      const [row] = await db
+        .select()
+        .from(toolActionRequests)
+        .where(eq(toolActionRequests.id, approveReq!.id));
+      expect(row?.status).toBe("executed");
+      expect(settledIds).toContain(approveReq!.id);
+    });
+
+    // 2. Deferred decline returns before slow onToolActionSettled finishes
+    const declined = await gateway.declineActionRequest({
+      companyId: company.id,
+      actionRequestId: declineReq!.id,
+      reason: "Not needed",
+      deferExecution: true,
+      actor: { userId: "reviewer" },
+    });
+    expect(declined.status).toBe("rejected");
+    const [rejectedInteraction] = await db
+      .select()
+      .from(issueThreadInteractions)
+      .where(eq(issueThreadInteractions.id, declineReq!.interactionId!));
+    expect(rejectedInteraction?.status).toBe("rejected");
+
+    await declineDeliveryStarted;
+    releaseDeclineDelivery();
+    await vi.waitFor(() => {
+      expect(settledIds).toContain(declineReq!.id);
+    });
+    expect(issue.id).toBeTruthy();
+  });
+
+  it("still rejects invalid approvals synchronously when deferExecution is true", async () => {
+    const { company, agent, issue, run } = await createRunFixture(db);
+    await db.insert(toolPolicies).values(reviewNotePolicyRow(company));
+    const gateway = createTestToolGatewayService(db);
+    const session = await gateway.createSession(runSessionInput(company, agent, run));
+
+    await expect(gateway.executeTool({
+      sessionToken: session.token,
+      tool: "mcp-remote-fixture:update_note",
+      parameters: { noteId: "n1", body: "stale-check" },
+    })).rejects.toMatchObject({ reasonCode: "approval_required" });
+
+    const [req] = await db
+      .select()
+      .from(toolActionRequests)
+      .where(eq(toolActionRequests.companyId, company.id));
+    await db
+      .update(issues)
+      .set({ status: "done" })
+      .where(eq(issues.id, issue.id));
+
+    await expect(gateway.approveActionRequest({
+      companyId: company.id,
+      actionRequestId: req!.id,
+      deferExecution: true,
+      actor: { userId: "reviewer" },
+    })).rejects.toMatchObject({ reasonCode: "action_task_closed" });
+
+    const [stillPending] = await db
+      .select()
+      .from(toolActionRequests)
+      .where(eq(toolActionRequests.id, req!.id));
+    expect(stillPending?.status).toBe("pending");
+  });
 });
