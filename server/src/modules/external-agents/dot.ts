@@ -799,7 +799,7 @@ function createBroker(db: Db) {
           limitations: [b.providerKind === "grok_bot" ? "Model and persistent context managed by Grok Bot" : "Model managed by Dot", "External interruption unconfirmed", "Provider spend unmetered"] };
       }));
     },
-    async bindingForAgent(companyId: string, agentId: string, pickupViewer?: { operatorId: string; bindingId: string; idle?: boolean }) {
+    async bindingForAgent(companyId: string, agentId: string, viewer?: { operatorId: string; bindingId: string; agentReady: boolean; idle: boolean }) {
       const [row] = await dotActiveBindingStatement(db).execute({ companyId, agentId });
       if (!row) return null;
       const { binding: b } = row;
@@ -814,9 +814,11 @@ function createBroker(db: Db) {
         }
       }
       const now = new Date();
-      const operator = b.providerKind === "openai_dot" && pickupViewer?.operatorId === b.operatorId
-        && pickupViewer.bindingId === b.id && b.status === "ready" && b.readyAt && connected;
-      const [activeSubscriptions, [active], routineState, [chatGrant]] = await Promise.all([
+      const operator = b.providerKind === "openai_dot" && connected && viewer?.operatorId === b.operatorId && viewer.bindingId === b.id;
+      const readyOperator = operator && viewer.agentReady && b.status === "ready" && !!b.readyAt;
+      const verifying = b.providerKind === "openai_dot" && b.status === "connected" && !b.readyAt && viewer?.bindingId === b.id;
+      const checkGrant = operator && (verifying || (readyOperator && viewer.idle));
+      const [activeSubscriptions, [active], routineState, [operatorGrant]] = await Promise.all([
         b.providerKind === "openai_dot" && b.grantId
           ? dotActiveSubscriptionStatement(db).execute({ grantId: b.grantId, bindingId: b.id, now })
           : Promise.resolve([]),
@@ -824,9 +826,7 @@ function createBroker(db: Db) {
         b.providerKind === "grok_bot"
           ? grokRoutineService(db).state(companyId, agentId, b.id)
           : Promise.resolve(null),
-        // Only the signed-in pairing operator can retrieve chat instructions.
-        // Worker and invitation reads have no viewer and skip this lookup.
-        operator && pickupViewer.idle && b.grantId
+        checkGrant && b.grantId
           ? db.select({ id: mcpOauthGrants.id }).from(mcpOauthGrants).where(and(
             eq(mcpOauthGrants.id, b.grantId), eq(mcpOauthGrants.companyId, companyId), eq(mcpOauthGrants.agentId, agentId),
             eq(mcpOauthGrants.userId, b.operatorId), eq(mcpOauthGrants.purpose, "agent"), isNull(mcpOauthGrants.revokedAt),
@@ -834,11 +834,14 @@ function createBroker(db: Db) {
           )).limit(1)
           : Promise.resolve([]),
       ]);
+      const setupVerification = !verifying || active ? undefined
+        : viewer.operatorId !== b.operatorId ? "operator_required"
+        : operatorGrant ? "available" : "reconnect";
       const routine = routineState && !connected ? { ...routineState, verified: false } : routineState;
       const nowMs = Date.now();
       const expiresAt = activeSubscriptions[0]?.expiresAt.getTime();
       const subscriptionVerified = expiresAt !== undefined && expiresAt > nowMs;
-      const [offered] = operator && b.grantId && subscriptionVerified
+      const [offered] = readyOperator && b.grantId && subscriptionVerified
         && active?.status === "offered"
         ? await db.select({ assignmentId: assignments.id, runId: assignments.runId,
           acceptBy: assignments.acceptBy, expiresAt: assignments.expiresAt })
@@ -858,7 +861,8 @@ function createBroker(db: Db) {
         ? Math.min(offered.acceptBy.getTime(), offered.expiresAt.getTime(), expiresAt) - Date.now() : 0;
       return { id: b.id, companyId: b.companyId, agentId: b.agentId, generation: b.generation, status: b.status, providerKind: b.providerKind, dotUrl: b.dotUrl,
         readyAt: b.readyAt, pairingExpiresAt: b.pairingExpiresAt, challengeExpiresAt: b.challengeExpiresAt, connected, subscriptionVerified,
-        ...(chatGrant && subscriptionVerified && !active ? { chatOperatorId: b.operatorId } : {}),
+        ...(setupVerification && { setupVerification }),
+        ...(readyOperator && operatorGrant && subscriptionVerified && !active ? { chatOperatorId: b.operatorId } : {}),
         ...(offered && pickupExpiresInMs > 0 ? { pickupOffer: {
           assignmentId: offered.assignmentId, runId: offered.runId, operatorId: b.operatorId, expiresInMs: pickupExpiresInMs,
         } } : {}),
