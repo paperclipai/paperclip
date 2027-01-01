@@ -4047,6 +4047,26 @@
       "liveProof": "verified-live: Connected live via browser OAuth DCR against `https://mcp.launchdarkly.com/mcp`, discovered all MCP tools with explicit reviewedTools classification and quarantineNewEntries enabled, confirmed all actions default to Allowed, and executed a real Paperclip Runner agent task returning live project and environment metadata. (write mutations and token refresh not separately exercised in automated run)"
     },
     {
+      "app": "lemongraph",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "openid",
+        "profile",
+        "offline_access"
+      ],
+      "capability": "write",
+      "supportedActions": "Read daily plan and full task briefs/timelines (today, task), read and drain agent inbox (inbox), create, update, message, assign, and complete tasks (create, update, message, assign, done), approve pending suggestions that may trigger external actions such as sending email (approve), and inspect or update agent wakeup channels (channel, connect) across 11 reviewed MCP tools (2 read, 6 write, 3 destructive).",
+      "evidence": [
+        "https://www.lemongraph.dev/docs/mcp/reference",
+        "https://api.lemongraph.dev/.well-known/oauth-protected-resource/mcp",
+        "https://api.lemongraph.dev/.well-known/oauth-authorization-server"
+      ],
+      "reviewedAt": "2027-01-01",
+      "liveProof": "protocol-only-probe: Verified live GET https://api.lemongraph.dev/mcp (HTTP 401 + WWW-Authenticate pointing to /.well-known/oauth-protected-resource/mcp), RFC 9728 PRM (resource https://api.lemongraph.dev/mcp, authorization_servers [https://api.lemongraph.dev/api/auth]), RFC 8414 AS metadata on insertion, suffix, root, and OIDC paths (HTTP 200; PKCE S256, CIMD, RFC 7591 DCR, RFC 9207 iss), and live anonymous Streamable HTTP initialize + tools/list returning all 11 tools with exact readOnlyHint/destructiveHint/openWorldHint annotations. Authenticated account tool execution not run; write and destructive actions default to Ask first and reviewedTools.quarantineNewEntries=true gates any newly added unlisted tools."
+    },
+    {
       "app": "linear",
       "method": "mcp-api-key",
       "auth": "api_key",

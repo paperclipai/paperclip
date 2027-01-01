@@ -1155,6 +1155,12 @@
       "darkAsset": "/brands/apps/launch-darkly-dark.png"
     },
     {
+      "slug": "lemongraph",
+      "provider": "Lemongraph",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/lemongraph.svg"
+    },
+    {
       "slug": "linear",
       "provider": "Linear",
       "catalogVisible": true,
