@@ -14,6 +14,7 @@ import { Button } from "@/components/ui/button";
 import { useToast } from "@/context/ToastContext";
 import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { isAgentTaskTarget } from "@/lib/company-members";
+import { createUuid } from "@/lib/uuid";
 import { companyUserDirectoryQueryOptions } from "@/lib/companyUserDirectoryQuery";
 import { issueDetailQueryOptions } from "@/lib/issueDetailQuery";
 import { queryKeys } from "@/lib/queryKeys";
@@ -242,7 +243,7 @@ export function ChatShareComposer({
         owed = rest;
       }
       for (const agent of toAgents) {
-        const requestId = done.requestIds.get(agent.id) ?? crypto.randomUUID();
+        const requestId = done.requestIds.get(agent.id) ?? createUuid();
         done.requestIds.set(agent.id, requestId);
         const chat = await agentChatsApi.ensure(companyId, agent.id);
         await issuesApi.addComment(chat.id, done.messages.get(agent.id) ?? body, undefined, undefined, undefined, requestId);
