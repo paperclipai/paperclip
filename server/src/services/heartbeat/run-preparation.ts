@@ -2567,6 +2567,7 @@ export async function buildPaperclipWakePayload(input: {
     executionPolicy?: unknown;
   } | null;
   exposeLowTrustRaw?: boolean;
+  loopGuardNotice?: string | null;
   // Experimental: agents write user-interaction content in ASD-STE100
   // Simplified Technical English (rendered as a prompt directive downstream).
   simplifiedEnglishInteractions?: boolean;
@@ -3180,6 +3181,7 @@ export async function buildPaperclipWakePayload(input: {
     taskTimer: (input.contextSnapshot.taskTimer ?? null) as unknown,
     taskTimers: (input.contextSnapshot.taskTimers ?? null) as unknown,
     skillTest: (input.contextSnapshot.paperclipSkillTest ?? null) as unknown,
+    loopGuardNotice: readNonEmptyString(input.loopGuardNotice) ?? null,
     continuationSummary: safeContinuationSummary
       ? {
           key: safeContinuationSummary.key,
