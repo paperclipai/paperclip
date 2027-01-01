@@ -323,10 +323,11 @@ describe("RunDetail and LogViewer dedup & terminal run caching", () => {
   });
 
   it.each([
-    { driverKind: "grok_bot_mcp", status: "running", showGuidance: true },
-    { driverKind: "grok_bot_mcp", status: "succeeded", showGuidance: false },
-    { driverKind: null, status: "running", showGuidance: false },
-  ] as const)("shows desktop approval guidance for $driverKind in $status status when applicable", async ({ driverKind, status, showGuidance }) => {
+    { driverKind: "grok_bot_mcp", status: "running", showGuidance: true, label: "Stop Paperclip work" },
+    { driverKind: "grok_bot_mcp", status: "succeeded", showGuidance: false, label: null },
+    { driverKind: "claude_duet_mcp", status: "running", showGuidance: false, label: "Stop" },
+    { driverKind: null, status: "running", showGuidance: false, label: "Cancel" },
+  ] as const)("shows approval guidance and controls for $driverKind in $status status", async ({ driverKind, status, showGuidance, label }) => {
     const run = makeRun({ driverKind, status, ...(status === "running" ? { finishedAt: null } : {}) });
     mockHeartbeatsApi.get.mockResolvedValue(run);
 
@@ -335,7 +336,7 @@ describe("RunDetail and LogViewer dedup & terminal run caching", () => {
 
     const guidance = "If work stalls, check the Grok Bot desktop app for pending approvals, especially during file uploads.";
     expect(container.textContent?.includes(guidance)).toBe(showGuidance);
-    if (status === "running") expect(action(driverKind === "grok_bot_mcp" ? "Stop Paperclip work" : "Cancel")).toBeDefined();
+    if (label) expect(action(label)).toBeDefined();
     if (driverKind === "grok_bot_mcp") {
       expect(container.textContent).toContain("Usage not reported");
       expect(container.textContent).toContain("remote execution may continue");
@@ -480,7 +481,7 @@ describe("RunDetail and LogViewer dedup & terminal run caching", () => {
       mockHeartbeatsApi.get.mockResolvedValue(run);
     });
 
-    it.each(["refresh", "remount"])("requires a successful read after a failed %s with cached pickup", async mode => {
+    it.each(["refresh", "remount", "stop"])("requires a successful read after a %s with a failed refresh", async mode => {
       await renderTree(detail);
       await flushReact();
       await act(async () => pickup()!.click());
@@ -491,6 +492,10 @@ describe("RunDetail and LogViewer dedup & terminal run caching", () => {
         await renderTree(null);
         await renderTree(detail);
         expect(pickup()).toBeNull();
+      } else if (mode === "stop") {
+        mockHeartbeatsApi.cancel.mockResolvedValueOnce(makeRun({ status: "cancelled" }));
+        await act(async () => action("Stop")!.click());
+        await flushReact();
       } else {
         await act(async () => { void queryClient.invalidateQueries({ queryKey: key }); });
         await flushReact();
@@ -503,20 +508,20 @@ describe("RunDetail and LogViewer dedup & terminal run caching", () => {
       expect(pickup()).toBeNull();
       expect(container.textContent).not.toContain(run.execution!.nextAction);
       expect(action("Reload details")).toBeDefined();
+      if (mode === "stop") {
+        expect(action("Stop")).toBeUndefined();
+        expect(container.textContent).toContain("cancelled");
+      }
       await act(async () => { queryClient.setQueryData(key, { ...run, status: "queued" }); });
       await flushReact();
       expect(pickup()).toBeNull();
-      if (mode === "remount") mockHeartbeatsApi.get.mockResolvedValue(makeRun({ status: "cancelled" }));
+      if (mode !== "refresh") mockHeartbeatsApi.get.mockResolvedValue(makeRun({ status: "cancelled" }));
       await act(async () => action("Reload details")!.click());
       await flushReact();
       expect(mockHeartbeatsApi.get).toHaveBeenCalledTimes(3);
       expect(action("Reload details")).toBeUndefined();
-      if (mode === "remount") {
-        expect(container.textContent).toContain("cancelled");
-        expect(pickup()).toBeNull();
-      } else {
-        expect(pickup()).not.toBeNull();
-      }
+      expect(container.textContent).toContain(mode === "refresh" ? "queued" : "cancelled");
+      expect(Boolean(pickup())).toBe(mode === "refresh");
     });
 
     it("never unlocks a cached prompt between a cancelled response and its observer update", async () => {

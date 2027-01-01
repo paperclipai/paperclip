@@ -4,21 +4,8 @@ import type { HeartbeatRun } from "@paperclipai/shared";
 import { DuetRunPickup } from "@/components/DuetRunPickup";
 import { InlineBanner } from "@/components/InlineBanner";
 import { Button } from "@/components/ui/button";
+import { hasDuetPickupInstructions, matchesVisibleRun } from "@/lib/duet-run";
 import { queryKeys } from "@/lib/queryKeys";
-
-export function isDuetRun(run: HeartbeatRun) {
-  return run.driverKind === "claude_duet_mcp" || hasPickupInstructions(run);
-}
-
-function hasPickupInstructions(run: HeartbeatRun) {
-  return run.execution?.manualPickup === "claude_duet" || run.execution?.cause === "duet_task_access"
-    || run.execution?.cause === "duet_offer_expired";
-}
-
-function matchesRun(run: HeartbeatRun, expected: HeartbeatRun) {
-  return !run.redacted && !run.execution?.successorRunId && run.id === expected.id &&
-    run.agentId === expected.agentId && run.companyId === expected.companyId;
-}
 
 export function DuetRunDetailPickup({ initialRun, detail, stopping }: {
   initialRun: HeartbeatRun;
@@ -40,17 +27,20 @@ export function DuetRunDetailPickup({ initialRun, detail, stopping }: {
   }, [client, initialRun.id]);
 
   const run = detail.data ?? initialRun;
-  if (stopping || !hasPickupInstructions(run) || !matchesRun(run, initialRun)) return null;
+  if (!hasDuetPickupInstructions(run) || !matchesVisibleRun(run, initialRun) || run.execution?.successorRunId) return null;
   if (read === "failed" || detail.isError || detail.isPaused) {
     return <InlineBanner tone="warning" compact actions={
       <Button size="sm" variant="outline" disabled={detail.isFetching} onClick={() => void detail.refetch()}>
         {detail.isFetching ? "Checking…" : "Reload details"}
       </Button>
     }>
-      Paperclip couldn’t refresh this run. The status may be out of date. Reload details before sending a saved pickup prompt.
+      {stopping
+        ? "Paperclip couldn’t refresh this run after Stop. Don’t send a saved pickup prompt."
+        : "Paperclip couldn’t refresh this run. The status may be out of date. Reload details before sending a saved pickup prompt."}
     </InlineBanner>;
   }
-  if (!read || !matchesRun(read, run) || read.status !== run.status || read.execution?.phase !== run.execution?.phase ||
+  if (stopping || !read || !matchesVisibleRun(read, run) || read.execution?.successorRunId ||
+    read.status !== run.status || read.execution?.phase !== run.execution?.phase ||
     read.execution?.manualPickup !== run.execution?.manualPickup) return null;
   return <DuetRunPickup activeRun={read} />;
 }
