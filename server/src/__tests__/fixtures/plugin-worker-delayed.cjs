@@ -18,14 +18,22 @@ rl.on("line", (line) => {
   const method = message && typeof message.method === "string" ? message.method : null;
 
   if (method === "initialize") {
-    send({
-      jsonrpc: "2.0",
-      id: message.id,
-      result: {
-        ok: true,
-        supportedMethods: ["environmentExecute", "configChanged", "environmentInspectLease", "health"],
-      },
-    });
+    const delayMs = Number(message.params?.config?.initializeDelayMs ?? 0);
+    const reply = () => {
+      send({
+        jsonrpc: "2.0",
+        id: message.id,
+        result: {
+          ok: true,
+          supportedMethods: ["environmentExecute", "configChanged", "environmentInspectLease", "health"],
+        },
+      });
+    };
+    if (delayMs > 0) {
+      setTimeout(reply, delayMs);
+    } else {
+      reply();
+    }
     return;
   }
 

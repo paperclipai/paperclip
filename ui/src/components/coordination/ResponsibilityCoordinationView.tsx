@@ -819,9 +819,9 @@ export function ResponsibilityCoordinationView({
                 selectedRoutine
                   ? `/routines/${encodeURIComponent(selectedRoutine.id)}`
                   : selectedDatabase
-                    ? `/records/${selectedDatabase.path}`
+                    ? `/databases/${selectedDatabase.path}`
                     : drawerTarget?.kind === "record"
-                      ? `/records/item/${encodeURIComponent(drawerTarget.recordId)}`
+                      ? `/databases/item/${encodeURIComponent(drawerTarget.recordId)}`
                       : undefined
               }
               expandLabel={

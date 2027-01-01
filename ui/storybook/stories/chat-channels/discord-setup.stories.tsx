@@ -119,6 +119,48 @@ function DiscordStoryFixture({
       if (path === "/api/companies/company-storybook/agents") {
         return Response.json(agents);
       }
+      if (path === "/api/companies/company-storybook/agent-setup-progress") {
+        return Response.json(
+          {
+            token: "pcsp_storybook_discord_token",
+            progress: {
+              id: "discord-progress-story",
+              companyId: "company-storybook",
+              purpose: "discord_bot_connection",
+              subjectId: "discord-story",
+              status: "waiting",
+              items: [],
+              summary: null,
+              hasDiscordBot: false,
+              expiresAt: "2099-01-01T00:00:00.000Z",
+              createdAt: "2026-12-01T00:00:00.000Z",
+              updatedAt: "2026-12-01T00:00:00.000Z",
+            },
+            urls: {
+              checklist: `${window.location.origin}/api/agent-setup-progress/discord-progress-story/checklist`,
+              item: `${window.location.origin}/api/agent-setup-progress/discord-progress-story/items/{key}`,
+              finish: `${window.location.origin}/api/agent-setup-progress/discord-progress-story/finish`,
+              discordBot: `${window.location.origin}/api/agent-setup-progress/discord-progress-story/discord-bot`,
+            },
+          },
+          { status: 201 },
+        );
+      }
+      if (path === "/api/agent-setup-progress/discord-progress-story") {
+        return Response.json({
+          id: "discord-progress-story",
+          companyId: "company-storybook",
+          purpose: "discord_bot_connection",
+          subjectId: "discord-story",
+          status: "waiting",
+          items: [],
+          summary: null,
+          hasDiscordBot: false,
+          expiresAt: "2099-01-01T00:00:00.000Z",
+          createdAt: "2026-12-01T00:00:00.000Z",
+          updatedAt: "2026-12-01T00:00:00.000Z",
+        });
+      }
       if (path === `/api/agents/${agent.id}`) {
         return Response.json(agent);
       }
@@ -285,6 +327,26 @@ export const Step2CreateAndInstallBot: Story = {
   },
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
+    await expect(
+      await canvas.findByRole("button", { name: "Copy prompt" }),
+    ).toBeInTheDocument();
+  },
+};
+
+export const Step2ManualAdvancedSetup: Story = {
+  args: { scenario: "credentials" },
+  parameters: {
+    initialEntries: [
+      "/PAP/apps/chat/connect?provider=discord&purpose=chat&resume=discord-story",
+    ],
+  },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(
+      await canvas.findByRole("button", { name: "Copy prompt" }),
+    ).toBeInTheDocument();
+    const advancedToggle = await canvas.findByTestId("discord-advanced-toggle");
+    await userEvent.click(advancedToggle);
     const tokenInput = await canvas.findByLabelText("Bot token");
     await userEvent.type(tokenInput, "0123456789abcdef".repeat(4));
     await expect(

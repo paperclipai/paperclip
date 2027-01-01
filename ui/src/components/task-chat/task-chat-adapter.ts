@@ -1,4 +1,6 @@
 import { messageExcerpt } from "@/lib/message-thread";
+import { isConversationSessionStartComment } from "@/lib/chat-session-order";
+export { isConversationSessionStartComment } from "@/lib/chat-session-order";
 import type { TaskChatReplyTarget } from "./task-chat-model";
 /**
  * Live adapter: normalize the existing IssueChatComment stream (including
@@ -68,16 +70,6 @@ export function formatTaskChatCommentTimestamp(
   _kind: TaskChatAuthorKind,
 ): string | undefined {
   return formatTaskChatTimestamp(comment.createdAt);
-}
-
-export function isConversationSessionStartComment(
-  comment: Pick<IssueChatComment, "conversationSessionGeneration" | "origin">,
-): boolean {
-  return (
-    comment.origin !== "fast_response" &&
-    typeof comment.conversationSessionGeneration === "number" &&
-    comment.conversationSessionGeneration > 0
-  );
 }
 
 const REPLY_PREVIEW_LENGTH = 400;
@@ -190,6 +182,7 @@ export function commentsToTaskChatItems(
       agent: effectiveAgentId(comment) ? ctx.agentMap?.get(effectiveAgentId(comment)!) ?? { id: effectiveAgentId(comment)! } : undefined,
       text: comment.body,
       ...(comment.questionReceipt ? { questionReceipt: comment.questionReceipt } : {}),
+      ...(comment.deliveryFailed ? { deliveryFailed: true } : {}),
       origin: comment.origin ?? "comment",
       chatMessage: comment.metadata?.chatMessage,
       sourceChannel: kind === "human" ? comment.metadata?.sourceChannel : undefined,

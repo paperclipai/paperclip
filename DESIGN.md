@@ -107,7 +107,7 @@ Let rows share hairlines. Reserve `--shadow-segment` for the active segment, `--
 
 Give each inbox decision one raised surface. Apply `--shadow-decision` to the outer card only. In dark mode, `--decision-surface` is a step lighter than the page and a fine edge replaces the shadow. Use `--decision-inset` for supporting questions and documents. Selected answers use `--selected` and a filled marker.
 
-Task and chat composers keep the production 16px corner, padding and light shadow. The dark composer uses a borderless `--composer-surface` one step above decisions. Keep the send action neutral. A multiline input that sends on Enter uses `useComposerSubmit` or `useComposerSubmitKey`, so it follows the person's send shortcut and adds a line on mobile Return.
+Task and chat composers keep the production 16px corner, padding and light shadow. The dark composer uses a borderless `--composer-surface` one step above decisions. Keep the send action neutral. A multiline input that sends on Enter uses `useComposerSubmit` or `useComposerSubmitKey`, so it follows the person's send shortcut and adds a line on mobile Return. Text that names a key uses `enterKeyLabel()` (Return on Apple devices, Enter elsewhere) and `commandKeyLabel()`.
 
 ## Shapes
 
@@ -314,6 +314,11 @@ run's creation when the worker claims it. Start a new clock at the latest
 steering message's conversation anchor or at the next run's creation.
 Keep provider pickup, connection guidance and reported run durations on
 their own clocks.
+For Grok Bot, show setup help immediately on a named setup hold. After
+30 seconds on the current turn, link to run details during preparation or
+reconnection and to Runtime during pickup or work. Keep that deadline
+through claim, offer delivery and reload. The pickup timer still measures
+time since the offer.
 A queued turn's hold is named once, in the turn header; the turn body adds no
 second line for it. This also applies to `Taking longer than usual…` while
 the submitted message is still waiting for a run.

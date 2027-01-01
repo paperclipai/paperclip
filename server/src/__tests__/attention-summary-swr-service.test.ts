@@ -6,6 +6,7 @@ import { logActivity } from "../services/activity-log.js";
 import { attentionNeutralRunUpdate, attentionNeutralWakeupUpdate } from "../services/attention-live-invalidation.js";
 import { attentionService, invalidateAttentionSummaryCache } from "../services/attention.js";
 import { createAttentionReadTiming } from "../services/attention-read-timing.js";
+import { writeDeferredExecutionWait } from "../services/deferred-execution-wait.js";
 import { publishLiveEvent } from "../services/live-events.js";
 import { withQueuedCommentIdsInWakePayload } from "../services/issue-queued-comment-queue.js";
 import { idleWorkSnapshot, subscribeIdleWorkSettled } from "../services/task-admission.js";
@@ -13,6 +14,7 @@ import {
   createAttentionServiceHarness,
   describeAttentionEmbeddedPostgres,
 } from "./helpers/attention-service-harness.js";
+import { captureClientQueries } from "./helpers/query-plan.js";
 
 function waitForIdleWorkSettled(): Promise<void> {
   if (idleWorkSnapshot().active === 0) return Promise.resolve();
@@ -117,7 +119,10 @@ describeAttentionEmbeddedPostgres("attentionService summary SWR lifecycle", () =
     const svc = attentionService(db, { now: () => currentNow });
 
     const coldTiming = createAttentionReadTiming();
-    await svc.summary(companyId, { userId, timing: coldTiming });
+    const { queries: coldSummaryQueries } = await captureClientQueries(db, () =>
+      svc.summary(companyId, { userId, timing: coldTiming }),
+    );
+    expect(coldSummaryQueries.length).toBeGreaterThan(0);
     expect(coldTiming.header()).toContain("attention_sources;");
 
     await db.insert(heartbeatRunEvents).values([
@@ -204,7 +209,10 @@ describeAttentionEmbeddedPostgres("attentionService summary SWR lifecycle", () =
     const svc = attentionService(db, { now: () => currentNow });
 
     const coldTiming = createAttentionReadTiming();
-    await svc.summary(companyId, { userId, timing: coldTiming });
+    const { queries: coldSummaryQueries } = await captureClientQueries(db, () =>
+      svc.summary(companyId, { userId, timing: coldTiming }),
+    );
+    expect(coldSummaryQueries.length).toBeGreaterThan(0);
     expect(coldTiming.header()).toContain("attention_sources;");
 
     const [asset] = await db
@@ -298,7 +306,10 @@ describeAttentionEmbeddedPostgres("attentionService summary SWR lifecycle", () =
     const svc = attentionService(db, { now: () => currentNow });
 
     const coldTiming = createAttentionReadTiming();
-    await svc.summary(companyId, { userId, timing: coldTiming });
+    const { queries: coldSummaryQueries } = await captureClientQueries(db, () =>
+      svc.summary(companyId, { userId, timing: coldTiming }),
+    );
+    expect(coldSummaryQueries.length).toBeGreaterThan(0);
     expect(coldTiming.header()).toContain("attention_sources;");
 
     await logActivity(db, {
@@ -369,12 +380,62 @@ describeAttentionEmbeddedPostgres("attentionService summary SWR lifecycle", () =
         )
         .where(eq(agentWakeupRequests.id, wake!.id)),
     );
+    await writeDeferredExecutionWait(
+      db,
+      { companyId, requestId: wake!.id },
+      { reason: "budget_paused", message: "Paused while waiting for budget" },
+    );
+    await writeDeferredExecutionWait(
+      db,
+      { companyId, requestId: wake!.id },
+      { reason: "budget_paused", message: "Paused while waiting for budget", retryAt: "2026-09-01T15:05:00.000Z" },
+    );
+    await db.transaction((tx) =>
+      tx
+        .update(agentWakeupRequests)
+        .set(
+          attentionNeutralWakeupUpdate({
+            payload: sql`coalesce(${agentWakeupRequests.payload}, '{}'::jsonb) - 'executionWait'`,
+            updatedAt: new Date(currentNow),
+          }),
+        )
+        .where(eq(agentWakeupRequests.id, wake!.id)),
+    );
+    for (const neutralMetadata of [
+      { dotAssignmentFollowUp: { assignmentId: randomUUID(), commentIds: ["comment-2"] } },
+      { museAssignmentFollowUp: { assignmentId: randomUUID(), commentIds: ["comment-2"] } },
+      { githubSteering: { deliveryId: randomUUID(), commentIds: ["comment-2"] } },
+      { queuedCommentInterrupt: { continuation: { runId: run!.id, commentIds: ["comment-2"] } } },
+    ]) {
+      await db.transaction((tx) =>
+        tx
+          .update(agentWakeupRequests)
+          .set(
+            attentionNeutralWakeupUpdate({
+              payload: { ...initialWakePayload, ...neutralMetadata },
+              updatedAt: new Date(currentNow),
+            }),
+          )
+          .where(eq(agentWakeupRequests.id, wake!.id)),
+      );
+    }
 
     currentNow += 300;
     const warmTiming = createAttentionReadTiming();
-    await svc.summary(companyId, { userId, timing: warmTiming });
+    const { queries: warmSummaryQueries } = await captureClientQueries(db, () =>
+      svc.summary(companyId, { userId, timing: warmTiming }),
+    );
+    expect(warmSummaryQueries).toHaveLength(0);
     expect(warmTiming.header()).not.toContain("attention_sources;");
     expect(warmTiming.header()).not.toContain("attention_cleared;");
+
+    const warmTaskIndexTiming = createAttentionReadTiming();
+    const { queries: warmTaskIndexQueries } = await captureClientQueries(db, () =>
+      svc.taskIndex(companyId, { userId, timing: warmTaskIndexTiming }),
+    );
+    expect(warmTaskIndexQueries).toHaveLength(0);
+    expect(warmTaskIndexTiming.header()).not.toContain("attention_sources;");
+    expect(warmTaskIndexTiming.header()).not.toContain("attention_cleared;");
 
     // Negative control 1: budget threshold crossing activity still invalidates immediately.
     await logActivity(db, {
@@ -414,5 +475,55 @@ describeAttentionEmbeddedPostgres("attentionService summary SWR lifecycle", () =
     await svc.summary(companyId, { userId, timing: afterUnmarkedPayloadTiming });
     expect(afterUnmarkedPayloadTiming.header()).toContain("attention_sources;");
     expect(afterUnmarkedPayloadTiming.header()).toContain("agent_wakeup_requests.update(payload)");
+  });
+
+  it("rejects invalid list pagination, sort, and activity boundaries upfront before running any SQL", async () => {
+    const { companyId } = await h.seedCompany("VAL");
+    const svc = attentionService(db);
+
+    const { queries: validListQueries } = await captureClientQueries(db, () =>
+      svc.list(companyId, { limit: 5 }),
+    );
+    expect(validListQueries.length).toBeGreaterThan(0);
+
+    const invalidCases: Array<{
+      options: Parameters<typeof svc.list>[1];
+      message: RegExp;
+    }> = [
+      {
+        options: { all: true, limit: 50 },
+        message: /all requires a queue filter/,
+      },
+      {
+        options: { all: true, allowUnscopedAll: true, limit: 50 },
+        message: /all cannot be combined with cursor or limit/,
+      },
+      {
+        options: { all: true, queue: "reviews", cursor: "abc" },
+        message: /all cannot be combined with cursor or limit/,
+      },
+      {
+        options: { limit: 0 },
+        message: /limit must be an integer between 1 and/,
+      },
+      {
+        options: { sort: "bogus" as never },
+        message: /sort must be 'activity', 'decide', or 'priority'/,
+      },
+      {
+        options: {
+          activitySince: "2026-09-02T00:00:00.000Z",
+          activityUntil: "2026-09-01T00:00:00.000Z",
+        },
+        message: /activitySince must be before or equal to activityUntil/,
+      },
+    ];
+
+    for (const testCase of invalidCases) {
+      const { queries } = await captureClientQueries(db, async () => {
+        await expect(svc.list(companyId, testCase.options)).rejects.toThrow(testCase.message);
+      });
+      expect(queries).toHaveLength(0);
+    }
   });
 });

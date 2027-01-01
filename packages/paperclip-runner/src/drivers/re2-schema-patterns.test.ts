@@ -159,6 +159,31 @@ it("compacts tools/list schemas below agy's MCP budget while preserving property
   const setTaskMonitor = listed.find(tool => tool.name === "set_task_monitor");
   expect(JSON.stringify(setTaskMonitor?.inputSchema)).toContain('"null"');
 
+  // Oversized string enums (like create_project.icon's 363-icon catalog) are omitted from tools/list
+  // to stay within MCP schema budgets, while tools/call still enforces the full original enum.
+  const createProject = listed.find(tool => tool.name === "create_project");
+  const createProjectIcon = (createProject?.inputSchema as { properties?: Record<string, Record<string, unknown>> })
+    ?.properties?.icon;
+  expect(createProjectIcon).toEqual({ type: ["string", "null"] });
+  const acceptedIcon = await rpc(bridge, {
+    id: 8,
+    method: "tools/call",
+    params: {
+      name: "create_project",
+      arguments: { idempotencyKey: "icon-valid-1", name: "Marketing", icon: "megaphone" },
+    },
+  });
+  expect(acceptedIcon.result.isError).not.toBe(true);
+  const rejectedIcon = await rpc(bridge, {
+    id: 9,
+    method: "tools/call",
+    params: {
+      name: "create_project",
+      arguments: { idempotencyKey: "icon-invalid-1", name: "Marketing", icon: "not-a-real-icon" },
+    },
+  });
+  expect(rejectedIcon.result.isError).toBe(true);
+
   // paperclip_finish, paperclip_block, and request_human_input must be present, compacted, and canonical-only.
   const finish = listed.find(tool => tool.name === "paperclip_finish") as { description?: string; inputSchema: Record<string, unknown> } | undefined;
   const block = listed.find(tool => tool.name === "paperclip_block") as { description?: string; inputSchema: Record<string, unknown> } | undefined;

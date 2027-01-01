@@ -76,7 +76,7 @@ import {
 } from "./trust-preset-resolver.js";
 import { resolveAgentTrustForRecords } from "./records/trust-policy.js";
 import { logger } from "../middleware/logger.js";
-import { normalizeAgentPermissions } from "../lib/agent-permissions.js";
+import { hasExplicitTaskAssignDenial, normalizeAgentPermissions } from "../lib/agent-permissions.js";
 import { grantsForHumanRole, normalizeHumanRole } from "./company-member-roles.js";
 import { isRunPhaseActive, measureRunPhase, type ExecutionPhase } from "./execution-preparation-timing.js";
 
@@ -1000,6 +1000,18 @@ export async function canActorReadIssuePrivacy(db: Db | DbTransaction, actor: Au
   return db.select({ id: issues.id }).from(issues)
     .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId), issuePrivacyCondition(actor)))
     .limit(1).then(rows => rows.length > 0);
+}
+
+export async function listActorReadableIssueIds(
+  db: Db | DbTransaction,
+  actor: AuthorizationActor,
+  companyId: string,
+  issueIds: string[],
+): Promise<Set<string>> {
+  if (issueIds.length === 0) return new Set();
+  const rows = await db.select({ id: issues.id }).from(issues)
+    .where(and(inArray(issues.id, issueIds), eq(issues.companyId, companyId), issuePrivacyCondition(actor)));
+  return new Set(rows.map(({ id }) => id));
 }
 
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -3981,6 +3993,16 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
           reason: "deny_company_boundary",
           explanation: "Task assignment target agent is not active in the target company.",
         });
+      }
+      if (
+        actorAgent.role !== "ceo" &&
+        !canCreateAgentsLegacy(actorAgent) &&
+        hasExplicitTaskAssignDenial(actorAgent.permissions)
+      ) {
+        const grantDecision = await decideWithTaskAssignmentGrants("agent", actorAgentId);
+        if (!grantDecision.allowed) {
+          return grantDecision;
+        }
       }
       const policyEffect = await requestedAssignmentPolicy();
       const policyDeny = await denyForAssignmentPolicyIfNeeded(policyEffect);

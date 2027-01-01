@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import {
   classifyNativeWorkspaceFailure,
+  isTransientPluginWorkspaceFinalizationCause,
   isWorkspaceGitOperationInProgress,
   workspaceSaveRestCause,
 } from "./native-workspace-failure.js";
@@ -73,5 +74,41 @@ describe("native workspace failure classification and save-rest policy", () => {
     expect(text).toContain("Retry");
     expect(text).not.toContain("git_operation_in_progress");
     expect(text).not.toMatch(/administrator|\bowner\b|board member|inspect the run|environment/i);
+  });
+
+  it("classifies transient vs non-retryable plugin workspace finalization causes", () => {
+    for (const transient of [
+      "plugin_workspace_inspection_failed: kind=provider reason=remote_incomplete",
+      "plugin_workspace_inspection_failed: kind=provider reason=runtime_unavailable",
+      "plugin_workspace_inspection_failed: kind=provider reason=runtime_updating",
+      "plugin_workspace_inspection_failed: kind=provider reason=storage_pending",
+      "plugin_workspace_inspection_failed: kind=provider reason=capacity_unavailable",
+      "plugin_workspace_inspection_failed: kind=provider reason=context_changed",
+      "plugin_workspace_inspection_failed: kind=provider reason=deadline_exceeded",
+      "plugin_workspace_inspection_failed: kind=provider",
+      "plugin_workspace_inspection_failed: kind=worker_unavailable",
+      "plugin_workspace_inspection_failed: kind=timeout",
+      "plugin_workspace_inspection_failed: kind=worker_exited",
+      "plugin_workspace_inspection_failed: kind=transport",
+    ]) {
+      expect(isTransientPluginWorkspaceFinalizationCause(transient), transient).toBe(true);
+    }
+
+    for (const nonTransient of [
+      "plugin_workspace_inspection_failed: kind=provider reason=binding_mismatch",
+      "plugin_workspace_inspection_failed: kind=provider reason=credential_unavailable",
+      "plugin_workspace_inspection_failed: kind=provider reason=configuration_unavailable",
+      "plugin_workspace_inspection_failed: kind=provider reason=storage_grant_unavailable",
+      "plugin_workspace_inspection_failed: kind=provider reason=runtime_connection_invalid",
+      "plugin_workspace_inspection_failed: kind=provider reason=unsupported_operation",
+      "plugin_workspace_inspection_failed: kind=provider reason=unknown_reason",
+      "plugin_workspace_inspection_failed: status=409",
+      "plugin_workspace_branch_mismatch",
+      "plugin_workspace_owner_mismatch",
+      "remote_workspace_save_failed: transport=http status=503",
+      null,
+    ]) {
+      expect(isTransientPluginWorkspaceFinalizationCause(nonTransient), String(nonTransient)).toBe(false);
+    }
   });
 });

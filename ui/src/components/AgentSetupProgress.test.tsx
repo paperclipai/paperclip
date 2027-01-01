@@ -7,6 +7,7 @@ import type { AgentSetupProgress, AgentSetupProgressHandoff } from "@paperclipai
 import {
   AgentSetupProgressPanel,
   agentSetupProgressInstructions,
+  consumeAgentSetupHandoff,
   useAgentSetupProgress,
   type AgentSetupProgressClient,
 } from "./AgentSetupProgress";
@@ -343,5 +344,72 @@ describe("agent setup progress", () => {
     expect(state!.error).toBe("Paperclip couldn’t confirm who is signed in.");
     await act(async () => { state!.renew(); });
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ["auth", "session"] });
+  });
+
+  it("preserves a completed checklist across visits when keepFinishedResult is true until credentials are saved", async () => {
+    window.sessionStorage.setItem("paperclip:agent-setup-progress:user-1:company-1:aws_connection:conn-1", JSON.stringify(HANDOFF));
+    const done: AgentSetupProgress = {
+      ...WAITING,
+      status: "done",
+      summary: "Delivered bot credentials",
+      items: [{ key: "connect-paperclip", title: "Send credentials", status: "done", detail: null }],
+    };
+    const create = vi.fn().mockResolvedValue(HANDOFF);
+    const client: AgentSetupProgressClient = { create, get: vi.fn(async () => done) };
+
+    function Kept({ keep }: { keep: boolean }) {
+      const state = useAgentSetupProgress({
+        companyId: "company-1",
+        purpose: "aws_connection",
+        subjectId: "conn-1",
+        keepFinishedResult: keep,
+        client,
+      });
+      return state.handoff ? (
+        <>
+          <span data-testid="token">{state.handoff.token}</span>
+          <AgentSetupProgressPanel progress={state.progress} subject="Discord" />
+        </>
+      ) : null;
+    }
+
+    await act(async () => {
+      root.render(<QueryClientProvider client={queryClient}><Kept keep={true} /></QueryClientProvider>);
+    });
+    await flush();
+    expect(create).not.toHaveBeenCalled();
+    expect(token()).toBe("pcsp_token");
+    await vi.waitFor(() => expect(container.textContent).toContain("Your agent set up Discord"));
+    expect(window.sessionStorage.getItem("paperclip:agent-setup-progress:user-1:company-1:aws_connection:conn-1")).not.toBeNull();
+
+    // Once the caller saves credentials (keepFinishedResult becomes false), storage is cleared so a later reconnect starts fresh.
+    await act(async () => {
+      root.render(<QueryClientProvider client={queryClient}><Kept keep={false} /></QueryClientProvider>);
+    });
+    await flush();
+    expect(window.sessionStorage.getItem("paperclip:agent-setup-progress:user-1:company-1:aws_connection:conn-1")).toBeNull();
+  });
+
+  it("consumeAgentSetupHandoff does not erase a newer checklist stored under the same subject key", () => {
+    const newerHandoff: AgentSetupProgressHandoff = {
+      ...HANDOFF,
+      token: "pcsp_newer",
+      progress: { ...WAITING, id: "99999999-9999-4999-8999-999999999999" },
+    };
+    const storageKey = "paperclip:agent-setup-progress:user-1:company-1:aws_connection:conn-1";
+    window.sessionStorage.setItem(storageKey, JSON.stringify(newerHandoff));
+    const handoffKey = ["agent-setup-progress-handoff", "user-1", "company-1", "aws_connection", "conn-1"] as const;
+    queryClient.setQueryData(handoffKey, { handoff: newerHandoff, fromEarlierVisit: false });
+
+    consumeAgentSetupHandoff(queryClient, {
+      accountId: "user-1",
+      companyId: "company-1",
+      purpose: "aws_connection",
+      subjectId: "conn-1",
+      progressId: ID,
+    });
+
+    expect(window.sessionStorage.getItem(storageKey)).toContain("99999999-9999-4999-8999-999999999999");
+    expect(queryClient.getQueryData(handoffKey)).toBeDefined();
   });
 });

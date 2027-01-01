@@ -86,7 +86,8 @@ const TEMPLATES: RoutineTemplateDetail[] = [
     slug: "morning-open-loops",
     name: "Morning open-loops briefing",
     tagline: "Scans inbox and pending approvals into a concise morning summary.",
-    category: "chief-of-staff",
+    category: "management",
+    featured: true,
     icon: "sunrise",
     tags: ["briefing", "inbox"],
     recommendedRole: "general",
@@ -125,7 +126,8 @@ const TEMPLATES: RoutineTemplateDetail[] = [
     slug: "hourly-pr-followup",
     name: "Hourly PR follow-up",
     tagline: "Fixes failing CI and merges green pull requests.",
-    category: "engineering",
+    category: "coding",
+    featured: true,
     icon: "git-pull-request",
     tags: ["github", "pr"],
     recommendedRole: "engineer",
@@ -170,11 +172,12 @@ const TEMPLATES: RoutineTemplateDetail[] = [
     defaultPolicies: DEFAULT_POLICIES,
   },
   {
-    key: "paperclipai/routines/sentry-triage-repair",
-    slug: "sentry-triage-repair",
-    name: "Sentry triage and repair",
-    tagline: "Triages new Sentry spikes and drafts fixes.",
+    key: "company/custom-ops-check",
+    slug: "custom-ops-check",
+    name: "Custom ops check",
+    tagline: "Triages custom alerts and drafts fixes.",
     category: "quality-ops",
+    featured: false,
     icon: "bug",
     tags: ["sentry"],
     recommendedRole: "qa",
@@ -204,9 +207,9 @@ const TEMPLATES: RoutineTemplateDetail[] = [
       reason: "QA",
     },
     hasSampleOutput: false,
-    contentHash: "hash-sentry",
+    contentHash: "hash-ops",
     instructions: "Triage Sentry issues.",
-    rawMarkdown: "---\nname: Sentry triage and repair\n---\n\nTriage Sentry issues.",
+    rawMarkdown: "---\nname: Custom ops check\n---\n\nTriage Sentry issues.",
     sampleOutput: null,
     setupFields: [],
     defaultPolicies: DEFAULT_POLICIES,
@@ -241,12 +244,13 @@ describe("RoutineTemplateDirectory", () => {
     vi.clearAllMocks();
   });
 
-  it("shows creator credits and installed-by avatars, omits Ready now/category pills/timers, and filters by creator and search", async () => {
+  it("renders Plugin-style Most Used and category sections, shows creator credits and installed-by avatars, and filters cleanly", async () => {
     const onInstall = vi.fn();
 
     await act(async () => {
       root.render(
         <RoutineTemplateDirectory
+          scope={<nav aria-label="Routines view">My routines | Directory</nav>}
           templates={TEMPLATES}
           agents={AGENTS}
           projects={PROJECTS}
@@ -258,14 +262,44 @@ describe("RoutineTemplateDirectory", () => {
       );
     });
 
-    expect(container.querySelectorAll('[role="listitem"]')).toHaveLength(3);
-    // Removed UI elements: no Ready now filter, no readiness indicators, no cadence timers, no category pills
+    const toolbar = container.querySelector('[data-canonical-toolbar="routine-directory"]');
+    expect(toolbar).not.toBeNull();
+    expect(toolbar?.querySelector('nav[aria-label="Routines view"]')).not.toBeNull();
+    const controls = toolbar?.querySelector('[data-testid="routine-directory-controls"]');
+    expect(controls).not.toBeNull();
+    expect(controls?.className).toContain("ml-auto");
+    expect(controls?.querySelector('input[aria-label="Search routine templates"]')).not.toBeNull();
+    expect(controls?.querySelector('button[aria-label="Filter templates"]')).not.toBeNull();
+
+    const sectionHeadings = Array.from(container.querySelectorAll("section h2")).map((el) =>
+      el.textContent?.replace(/\s+/g, " ").trim(),
+    );
+    expect(sectionHeadings).toEqual([
+      "Most Used",
+      "Management (1)",
+      "Coding (1)",
+      "Quality & Ops (1)",
+    ]);
+
+    const mostUsedSlugs = Array.from(
+      container.querySelectorAll('#routines-most-used [role="listitem"]'),
+    ).map((el) => el.getAttribute("data-template-slug"));
+    expect(mostUsedSlugs).toEqual(["morning-open-loops", "hourly-pr-followup"]);
+
+    const managementSlugs = Array.from(
+      container.querySelectorAll('#routines-category-management [role="listitem"]'),
+    ).map((el) => el.getAttribute("data-template-slug"));
+    expect(managementSlugs).toEqual(["morning-open-loops"]);
+
+    const codingSlugs = Array.from(
+      container.querySelectorAll('#routines-category-coding [role="listitem"]'),
+    ).map((el) => el.getAttribute("data-template-slug"));
+    expect(codingSlugs).toEqual(["hourly-pr-followup"]);
+
     expect(container.textContent).not.toContain("Ready now");
     expect(container.textContent).not.toContain("Needs Sentry");
     expect(container.textContent).not.toContain("Every hour");
     expect(container.textContent).not.toContain("Weekdays at 7:30 AM");
-    expect(container.textContent).not.toContain("Chief of Staff");
-    expect(container.textContent).not.toContain("Engineering");
 
     // Creator credits and installed-by social proof avatars are shown
     const creators = Array.from(container.querySelectorAll('[data-testid="template-creator"]')).map(
@@ -277,7 +311,6 @@ describe("RoutineTemplateDirectory", () => {
     expect(installedBy).not.toBeNull();
     expect(installedBy?.getAttribute("aria-label")).toContain("Alice Chen");
 
-    // Open Filter dropdown and filter by creator "Codie"
     const filterBtn = container.querySelector<HTMLButtonElement>('button[aria-label="Filter templates"]');
     expect(filterBtn).not.toBeNull();
     await act(async () => {
@@ -291,6 +324,7 @@ describe("RoutineTemplateDirectory", () => {
     await act(async () => {
       codieOption!.click();
     });
+    expect(container.querySelector('[data-testid="routine-directory-sections"]')).toBeNull();
     expect(container.querySelectorAll('[role="listitem"]')).toHaveLength(1);
     expect(container.textContent).toContain("Hourly PR follow-up");
 
@@ -316,7 +350,8 @@ describe("RoutineTemplateDirectory", () => {
     await act(async () => {
       resetBtn!.click();
     });
-    expect(container.querySelectorAll('[role="listitem"]')).toHaveLength(3);
+    expect(container.querySelector('[data-testid="routine-directory-sections"]')).not.toBeNull();
+    expect(container.querySelectorAll('#routines-most-used [role="listitem"]')).toHaveLength(2);
   });
 
   it("opens centered Install Dialog with primary agent default, always-visible Project, normal MarkdownEditor, and no Raw/Sample/slop text", async () => {
@@ -430,11 +465,11 @@ describe("RoutineTemplateDirectory", () => {
   it("defaults to Install paused when a required connection is missing", async () => {
     const onInstall = vi.fn(async () => ({
       routine: {
-        id: "routine-sentry-paused",
-        title: "Sentry triage and repair",
+        id: "routine-ops-paused",
+        title: "Custom ops check",
         status: "paused",
         originKind: "catalog_template",
-        originId: "paperclipai/routines/sentry-triage-repair",
+        originId: "company/custom-ops-check",
       },
       triggerId: "trigger-2",
       cadenceLabel: "Every 6 hours",
@@ -447,7 +482,7 @@ describe("RoutineTemplateDirectory", () => {
         <RoutineTemplateDirectory
           templates={TEMPLATES}
           agents={AGENTS}
-          initialSelectedSlug="sentry-triage-repair"
+          initialSelectedSlug="custom-ops-check"
           onInstall={onInstall}
           onOpenRoutine={vi.fn()}
           onConnectService={vi.fn()}
@@ -466,7 +501,7 @@ describe("RoutineTemplateDirectory", () => {
     });
 
     expect(onInstall).toHaveBeenCalledWith(
-      expect.objectContaining({ slug: "sentry-triage-repair" }),
+      expect.objectContaining({ slug: "custom-ops-check" }),
       expect.objectContaining({ startPaused: true }),
     );
     expect(document.body.textContent).toContain("Installed as a paused routine");

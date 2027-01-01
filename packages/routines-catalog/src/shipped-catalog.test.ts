@@ -19,7 +19,8 @@ const EXPECTED_TEMPLATES = [
   {
     slug: "morning-open-loops",
     key: "paperclipai/routines/morning-open-loops",
-    category: "chief-of-staff",
+    category: "management",
+    featured: true,
     icon: "sunrise",
     cron: "30 7 * * 1-5",
     cadence: "Weekdays at 7:30 AM",
@@ -32,7 +33,8 @@ const EXPECTED_TEMPLATES = [
   {
     slug: "hourly-pr-followup",
     key: "paperclipai/routines/hourly-pr-followup",
-    category: "engineering",
+    category: "coding",
+    featured: true,
     icon: "git-pull-request",
     cron: "0 * * * *",
     cadence: "Every hour",
@@ -42,71 +44,14 @@ const EXPECTED_TEMPLATES = [
     setupFieldKeys: [],
     hasSampleOutput: true,
   },
-  {
-    slug: "daily-staging-qa-smoke",
-    key: "paperclipai/routines/daily-staging-qa-smoke",
-    category: "engineering",
-    icon: "flask-conical",
-    cron: "30 6 * * *",
-    cadence: "Daily at 6:30 AM",
-    requiredConnections: ["github"],
-    optionalConnections: [],
-    recommendedSkills: ["paperclipai/bundled/quality/qa-acceptance"],
-    setupFieldKeys: [],
-    hasSampleOutput: false,
-  },
-  {
-    slug: "sentry-triage-repair",
-    key: "paperclipai/routines/sentry-triage-repair",
-    category: "quality-ops",
-    icon: "bug",
-    cron: "0 */6 * * *",
-    cadence: "Every 6 hours",
-    requiredConnections: ["sentry", "github"],
-    optionalConnections: [],
-    recommendedSkills: [],
-    setupFieldKeys: [],
-    hasSampleOutput: false,
-  },
-  {
-    slug: "daily-discord-briefing",
-    key: "paperclipai/routines/daily-discord-briefing",
-    category: "community",
-    icon: "message-square",
-    cron: "0 6 * * *",
-    cadence: "Daily at 6:00 AM",
-    requiredConnections: ["discord"],
-    optionalConnections: [],
-    recommendedSkills: [],
-    setupFieldKeys: [],
-    hasSampleOutput: false,
-  },
-  {
-    slug: "support-queue-rollup",
-    key: "paperclipai/routines/support-queue-rollup",
-    category: "support",
-    icon: "life-buoy",
-    cron: "0 9 * * 1-5",
-    cadence: "Weekdays at 9:00 AM",
-    requiredConnections: ["plain"],
-    optionalConnections: [],
-    recommendedSkills: [],
-    setupFieldKeys: [],
-    hasSampleOutput: false,
-  },
-  {
-    slug: "weekly-docs-drift-audit",
-    key: "paperclipai/routines/weekly-docs-drift-audit",
-    category: "engineering",
-    icon: "file-text",
-    cron: "0 9 * * 1",
-    cadence: "Mondays at 9:00 AM",
-    requiredConnections: ["github"],
-    optionalConnections: [],
-    recommendedSkills: ["paperclipai/bundled/docs/doc-maintenance"],
-    setupFieldKeys: [],
-    hasSampleOutput: false,
-  },
+] as const;
+
+const REMOVED_TEMPLATE_SLUGS = [
+  "daily-staging-qa-smoke",
+  "sentry-triage-repair",
+  "daily-discord-briefing",
+  "support-queue-rollup",
+  "weekly-docs-drift-audit",
 ] as const;
 
 describe("shipped routines catalog", () => {
@@ -115,10 +60,10 @@ describe("shipped routines catalog", () => {
     expect(result.errors).toEqual([]);
     expect(result.manifest.schemaVersion).toBe(1);
     expect(result.manifest.packageName).toBe("@paperclipai/routines-catalog");
-    expect(result.manifest.templates).toHaveLength(7);
+    expect(result.manifest.templates).toHaveLength(2);
   });
 
-  it("exposes all 7 bundled templates with the exact contracted metadata", () => {
+  it("exposes only the 2 bundled templates with the exact contracted metadata", () => {
     const manifest = getBundledRoutineCatalog();
     expect(manifest.schemaVersion).toBe(1);
     expect(manifest.packageName).toBe("@paperclipai/routines-catalog");
@@ -133,6 +78,7 @@ describe("shipped routines catalog", () => {
 
       expect(actual.key).toBe(expected.key);
       expect(actual.category).toBe(expected.category);
+      expect(actual.featured).toBe(expected.featured);
       expect(actual.icon).toBe(expected.icon);
       expect(actual.defaultCronExpression).toBe(expected.cron);
       expect(routineTemplateScheduleToCron(actual.defaultSchedule)).toBe(expected.cron);
@@ -143,6 +89,10 @@ describe("shipped routines catalog", () => {
       expect(actual.setupFields.map((field) => field.key)).toEqual([...expected.setupFieldKeys]);
       expect(actual.hasSampleOutput).toBe(expected.hasSampleOutput);
       expect(actual.contentHash).toMatch(/^sha256:[a-f0-9]{64}$/);
+    }
+
+    for (const removedSlug of REMOVED_TEMPLATE_SLUGS) {
+      expect(findBundledRoutineTemplate(removedSlug)).toBeNull();
     }
   });
 
@@ -155,8 +105,8 @@ describe("shipped routines catalog", () => {
     expect(findBundledRoutineTemplate("PAPERCLIPAI/ROUTINES/HOURLY-PR-FOLLOWUP")?.slug).toBe(
       "hourly-pr-followup",
     );
-    expect(findBundledRoutineTemplate("paperclipai:routines:sentry-triage-repair")?.slug).toBe(
-      "sentry-triage-repair",
+    expect(findBundledRoutineTemplate("paperclipai:routines:hourly-pr-followup")?.slug).toBe(
+      "hourly-pr-followup",
     );
     expect(findBundledRoutineTemplate("")).toBeNull();
     expect(findBundledRoutineTemplate("does-not-exist")).toBeNull();
@@ -176,13 +126,10 @@ describe("shipped routines catalog", () => {
     const prContent = readBundledRoutineTemplateContent("hourly-pr-followup");
     expect(prContent?.sampleOutput).toContain("PR follow-up");
 
-    const docsContent = readBundledRoutineTemplateContent("weekly-docs-drift-audit");
-    expect(docsContent?.sampleOutput).toBeNull();
-
     expect(readBundledRoutineTemplateContent("nonexistent")).toBeNull();
   });
 
-  it("ships all 7 bundled templates with zero setupFields and zero template placeholders", () => {
+  it("ships all 2 bundled templates with zero setupFields and zero template placeholders", () => {
     for (const template of listBundledRoutineTemplates()) {
       expect(template.setupFields, `setupFields in ${template.slug}`).toEqual([]);
       const content = readBundledRoutineTemplateContent(template.key);
@@ -193,6 +140,25 @@ describe("shipped routines catalog", () => {
       expect(rendered.unresolvedKeys, `unresolved placeholders in ${template.slug}`).toEqual([]);
       expect(rendered.rendered).toBe(content!.instructions);
     }
+  });
+
+  it("keeps the morning-open-loops briefing invariants and clean sample output", () => {
+    const template = findBundledRoutineTemplate("morning-open-loops")!;
+    const content = readBundledRoutineTemplateContent(template.key)!;
+    expect(template.setupFields).toEqual([]);
+    expect(content.instructions).toContain("Available connections (with memory overrides)");
+    expect(content.instructions).toContain("user preferences and exclusions saved in memory");
+    expect(content.instructions).toContain("Let old open loops fall off unless important");
+    expect(content.instructions).toContain("Group related loops clearly");
+    expect(content.instructions).toContain("Never show raw UUIDs in user-facing text");
+    expect(content.instructions).toContain("Mirror the exact briefing in both Chat and this routine task");
+
+    const sample = content.sampleOutput!;
+    expect(sample).toContain("Morning open loops");
+    expect(sample).toContain("**Billing reliability rollout**");
+    expect(sample).toContain("**Operations & access**");
+    expect(sample).toContain("**Recommendations**");
+    expect(sample).not.toMatch(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i);
   });
 
   it("keeps the scoped PR workflow invariants in hourly-pr-followup without template variables", () => {

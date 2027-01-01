@@ -972,6 +972,12 @@
       "localAsset": "/brands/apps/healthchecks.png"
     },
     {
+      "slug": "higgsfield",
+      "provider": "Higgsfield",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/higgsfield.png"
+    },
+    {
       "slug": "hightouch",
       "provider": "Hightouch",
       "catalogVisible": true,
@@ -2197,6 +2203,13 @@
       "catalogVisible": true,
       "localAsset": "/brands/apps/xai.svg",
       "darkAsset": "/brands/apps/xai-dark.svg"
+    },
+    {
+      "slug": "x",
+      "provider": "X",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/x.svg",
+      "darkAsset": "/brands/apps/x-dark.svg"
     },
     {
       "slug": "xero",

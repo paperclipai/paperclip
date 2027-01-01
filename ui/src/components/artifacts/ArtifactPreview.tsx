@@ -36,7 +36,7 @@ export function artifactExternalUrl(artifact: CompanyArtifact): string | null {
 
 const artifactKey = (artifact: CompanyArtifact) => `${artifact.source}:${artifact.id}`;
 
-function TextFilePreview({ artifact, name }: { artifact: CompanyArtifact; name: string }) {
+export function TextFilePreview({ artifact, name }: { artifact: CompanyArtifact; name: string }) {
   const contentPath = artifact.contentPath ?? "";
   const contentType = artifact.contentType ?? "";
   const isHtml = isHtmlPreview(contentType, name);

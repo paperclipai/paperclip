@@ -8,11 +8,11 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MuseRunnerConnection } from "./MuseRunnerConnection";
 
-const { connection, pair, attestStop, attestDetectorCleanup } = vi.hoisted(() => ({
-  connection: vi.fn(), pair: vi.fn(), attestStop: vi.fn(), attestDetectorCleanup: vi.fn(),
+const { connection, pair, attestStop, attestDetectorCleanup, reconcileReads } = vi.hoisted(() => ({
+  connection: vi.fn(), pair: vi.fn(), attestStop: vi.fn(), attestDetectorCleanup: vi.fn(), reconcileReads: vi.fn(),
 }));
-vi.mock("@/api/museInvitations", () => ({ museInvitationsApi: { connection, pair, attestStop, attestDetectorCleanup } }));
-vi.mock("@/api/companies-query", () => ({ useAccountIdentity: () => ({ userId: "user", settled: true, failed: false }) }));
+vi.mock("@/api/museInvitations", () => ({ museInvitationsApi: { connection, pair, attestStop, attestDetectorCleanup, reconcileReads } }));
+vi.mock("@/api/companies-query", () => ({ useAccountIdentity: () => ({ userId: "user", settled: true, current: true, failed: false }) }));
 vi.mock("@/context/CompanyContext", () => ({ useCompany: () => ({ selectedCompany: { issuePrefix: "QA" } }) }));
 
 const bindingId = "10000000-0000-4000-8000-000000000001";
@@ -33,6 +33,19 @@ const snapshot: MuseConnection = {
     stop: { status: "none", nativeEffectsUnknown: false, boundary: null, bindingRevision: null },
   },
 };
+const readReviewBoundary = {
+  bindingId, generation: 1, assignmentId: "10000000-0000-4000-8000-000000000002",
+  runId: "10000000-0000-4000-8000-000000000003", turnId: "turn",
+  assignmentRevision: 3, stopNonce: "10000000-0000-4000-8000-000000000004", operationBoundary: "operation",
+};
+const readReviewConnection = {
+  ...snapshot,
+  binding: {
+    ...snapshot.binding!, status: "ready", credentialState: "active",
+    stop: { status: "operator_attested", nativeEffectsUnknown: true, boundary: readReviewBoundary, bindingRevision: 2 },
+  },
+  readReview: { reviewId: `sha256:${"a".repeat(64)}`, documentReads: 2, wakeCommentReads: 1 },
+} satisfies MuseConnection;
 
 describe("Muse connection settings", () => {
   let host: HTMLDivElement;
@@ -45,6 +58,7 @@ describe("Muse connection settings", () => {
     pair.mockReset();
     attestStop.mockReset();
     attestDetectorCleanup.mockReset().mockResolvedValue(undefined);
+    reconcileReads.mockReset().mockResolvedValue(undefined);
     host = document.body.appendChild(document.createElement("div"));
     root = createRoot(host);
     queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -90,6 +104,34 @@ describe("Muse connection settings", () => {
     });
   }
 
+  it("directs operators to the detector when there is no assignment to pick up", async () => {
+    expect(host.textContent).not.toContain("request or safety notice");
+    const binding = {
+      ...snapshot.binding!, status: "ready", credentialState: "active",
+      lastReceiverContactAt: new Date(Date.now() - 341_000).toISOString(),
+      cleanup: { ...snapshot.binding!.cleanup, pending: false, attestationEligible: false },
+    } satisfies NonNullable<MuseConnection["binding"]>;
+    connection.mockResolvedValue({ ...snapshot, agentStatus: "idle", binding });
+    await act(async () => button("Refresh").click());
+    await vi.waitFor(() => expect(host.textContent).toContain("Queued requests stay in Paperclip"));
+    expect(host.textContent).toContain("last run");
+    expect(host.textContent).toContain("Offer task in Muse");
+    expect(host.textContent).not.toContain("request or safety notice");
+
+    connection.mockResolvedValue({ ...snapshot, agentStatus: "idle", binding: { ...binding, clientVersion: "10" } });
+    await act(async () => button("Refresh").click());
+    await vi.waitFor(() => expect(host.textContent).toContain("v10 waits for detector checks"));
+    expect(host.textContent).not.toContain("Offer task in Muse");
+    expect(host.querySelector('a[href$="#testing-the-v11-candidate"]')?.textContent).toContain("v11");
+
+    connection.mockResolvedValue({ ...snapshot, agentStatus: "running", binding: { ...binding, liveAssignments: 1 } });
+    await act(async () => button("Refresh").click());
+    await vi.waitFor(() => expect(host.textContent).toContain("request or safety notice"));
+    expect(host.textContent).not.toContain("Offer task in Muse");
+    expect(pair).not.toHaveBeenCalled();
+    expect(attestStop).not.toHaveBeenCalled();
+  });
+
   it("requires independent worker confirmation and keeps unresolved effects visible after attestation", async () => {
     const boundary = {
       bindingId, generation: 1, assignmentId: "10000000-0000-4000-8000-000000000002",
@@ -98,6 +140,7 @@ describe("Muse connection settings", () => {
     };
     const binding: NonNullable<MuseConnection["binding"]> = {
       ...snapshot.binding!, status: "ready", credentialState: "active",
+      lastReceiverContactAt: new Date(Date.now() - 686_000).toISOString(), liveAssignments: 1,
       cleanup: { ...snapshot.binding!.cleanup, pending: false, attestationEligible: false },
       stop: { status: "worker_reported", nativeEffectsUnknown: true, boundary, bindingRevision: 2 },
     };
@@ -111,6 +154,9 @@ describe("Muse connection settings", () => {
     await act(async () => button("Refresh").click());
     await vi.waitFor(() => expect(button("Attest this worker stopped")).toBeDefined());
     expect(host.textContent).toContain("blocked until an operator confirms");
+    expect(host.textContent).toContain("hasn’t checked in recently");
+    expect(host.textContent).not.toMatch(/Offer task in Muse|v11 test/);
+    expect(host.textContent).not.toMatch(/check that the Paperclip detector is enabled|request or safety notice/);
     expect(attestStop).not.toHaveBeenCalled();
     const checkRun = () => {
       const run = host.querySelector(`a[href="/QA/agents/agent/runs/${boundary.runId}"]`);
@@ -125,8 +171,9 @@ describe("Muse connection settings", () => {
     await act(async () => checkbox().click());
     await act(async () => button("Confirm worker stopped").click());
     expect(attestStop).toHaveBeenCalledExactlyOnceWith("company", "agent", { boundary, expectedRevision: 2, workerStopped: true });
-    await vi.waitFor(() => expect(host.textContent).toContain("You attested that this assignment’s Muse worker stopped."));
+    await vi.waitFor(() => expect(host.textContent).toContain("An operator attested that this assignment’s Muse worker stopped."));
     expect(host.textContent).toContain("New Muse assignments stay blocked after worker confirmation");
+    expect(host.textContent).not.toMatch(/check that the Paperclip detector is enabled|request or safety notice/);
     expect(button("Attest this worker stopped")).toBeUndefined();
     checkRun();
 
@@ -135,6 +182,68 @@ describe("Muse connection settings", () => {
     await vi.waitFor(() => expect(host.textContent).not.toContain(boundary.runId));
     expect(host.textContent).not.toContain(boundary.assignmentId);
     expect(pair).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { ...readReviewConnection, readReview: undefined },
+    { ...readReviewConnection, binding: { ...readReviewConnection.binding,
+      stop: { ...readReviewConnection.binding.stop, status: "worker_reported" as const } } },
+    { ...readReviewConnection, binding: { ...readReviewConnection.binding,
+      stop: { ...readReviewConnection.binding.stop, bindingRevision: null } } },
+  ])("keeps interrupted reads unavailable without a valid review scope (%#)", async unavailable => {
+    connection.mockResolvedValue(unavailable);
+    await act(async () => button("Refresh").click());
+    await vi.waitFor(() => expect(host.textContent).toContain("New Muse assignments stay blocked after worker confirmation"));
+    expect(button("Review interrupted reads")).toBeUndefined();
+    expect(reconcileReads).not.toHaveBeenCalled();
+  });
+
+  it("closes interrupted Muse reads only after reviewing the exact counts and confirming", async () => {
+    connection.mockResolvedValue(readReviewConnection);
+    await act(async () => button("Refresh").click());
+    await vi.waitFor(() => expect(button("Review interrupted reads")).toBeDefined());
+    await act(async () => button("Review interrupted reads").click());
+    const review = host.querySelector('section[aria-label="Review interrupted Muse reads"]');
+    expect(Array.from(review!.querySelectorAll("dd"), count => count.textContent)).toEqual(["2", "1"]);
+    expect(review?.textContent).toContain("Eligible queued work can start after confirmation");
+    expect(review?.textContent).toContain("leave the read results unknown and close the review without resending these reads");
+    expect(reconcileReads).not.toHaveBeenCalled();
+
+    reconcileReads.mockImplementation(async () => {
+      connection.mockResolvedValue({ ...readReviewConnection, readReview: undefined,
+        binding: { ...readReviewConnection.binding, stop: { ...readReviewConnection.binding.stop, nativeEffectsUnknown: false } } });
+    });
+    await act(async () => button("Close read review").click());
+    expect(reconcileReads).toHaveBeenCalledExactlyOnceWith("company", "agent", {
+      boundary: readReviewBoundary, expectedRevision: 2, reviewId: readReviewConnection.readReview.reviewId, confirm: true,
+    });
+    await vi.waitFor(() => expect(host.textContent).not.toContain("New Muse assignments stay blocked after worker confirmation"));
+    expect(button("Review interrupted reads")).toBeUndefined();
+    expect(attestStop).not.toHaveBeenCalled();
+  });
+
+  it("requires a new interrupted read review after a change or failed submission", async () => {
+    connection.mockResolvedValue(readReviewConnection);
+    await act(async () => button("Refresh").click());
+    await vi.waitFor(() => expect(button("Review interrupted reads")).toBeDefined());
+    await act(async () => button("Review interrupted reads").click());
+    const changedReview = { ...readReviewConnection.readReview, reviewId: `sha256:${"b".repeat(64)}`, documentReads: 3 };
+    connection.mockResolvedValue({ ...readReviewConnection, readReview: changedReview });
+    await act(async () => button("Refresh").click());
+    await vi.waitFor(() => expect(button("Close read review")).toBeUndefined());
+    expect(reconcileReads).not.toHaveBeenCalled();
+
+    await act(async () => button("Review interrupted reads").click());
+    expect(host.querySelector('section[aria-label="Review interrupted Muse reads"] dd')?.textContent).toBe("3");
+    const previousReads = connection.mock.calls.length;
+    reconcileReads.mockRejectedValue(new Error("The interrupted reads changed."));
+    await act(async () => button("Close read review").click());
+    await vi.waitFor(() => expect(host.querySelector('[role="alert"]')?.textContent).toContain("Couldn’t close the Muse read review"));
+    expect(connection.mock.calls.length).toBeGreaterThan(previousReads);
+    expect(reconcileReads).toHaveBeenCalledExactlyOnceWith("company", "agent", {
+      boundary: readReviewBoundary, expectedRevision: 2, reviewId: changedReview.reviewId, confirm: true,
+    });
+    expect(button("Close read review")).toBeUndefined();
   });
 
   it("distinguishes OAuth issuance from client registration and waits for detector contact before testing", async () => {
@@ -174,25 +283,40 @@ describe("Muse connection settings", () => {
     expect(host.textContent).not.toContain("Muse is connected");
   });
 
-  it("hides the setup prompt on a failed refresh until the same pending invitation is confirmed", async () => {
+  it.each(["Connect Muse", "Repair connection"])("shows the scope before copying and hides the prompt on a failed refresh for %s", async action => {
+    if (action === "Repair connection") {
+      connection.mockResolvedValue({ ...snapshot, agentStatus: "idle",
+        binding: { ...snapshot.binding!, status: "ready", credentialState: "active" } });
+      await act(async () => button("Refresh").click());
+      await vi.waitFor(() => expect(button(action)).toBeDefined());
+    }
+    const nextBindingId = "10000000-0000-4000-8000-000000000005";
     const expiresAt = new Date(Date.now() + 600_000).toISOString();
     const pending: MuseConnection = {
       ...snapshot, agentStatus: "idle",
       binding: {
-        ...snapshot.binding!, status: "pairing", credentialState: "pending", paired: false,
+        ...snapshot.binding!, id: nextBindingId, generation: 2, status: "pairing", credentialState: "pending", paired: false,
         receiverDetected: false, backgroundReplyVerified: false, clientVersion: null, pairingExpiresAt: expiresAt,
         cleanup: { ...snapshot.binding!.cleanup, pending: false, attestationEligible: false },
       },
     };
-    pair.mockResolvedValue({ bindingId, generation: 1, revision: 2, setupInstruction: "test setup", expiresAt });
+    pair.mockResolvedValue({ bindingId: nextBindingId, generation: 2, revision: 2, setupInstruction: "test setup", expiresAt });
     connection.mockResolvedValue(pending);
-    await act(async () => button("Connect Muse").click());
+    await act(async () => button(action).click());
     await vi.waitFor(() => expect(button("Copy setup prompt")).toBeDefined());
+    expect(pair).toHaveBeenCalledExactlyOnceWith("company", "agent",
+      action === "Repair connection" ? { replaceBindingId: bindingId, expectedRevision: 2 } : {});
+    const scope = Array.from(host.querySelectorAll("p")).find(p => p.textContent?.includes("Always allow"));
+    expect(scope?.textContent).toMatch(/may cover a parent domain and all its subdomains/);
+    expect(scope?.textContent).toMatch(/accept tasks assigned to this agent in this company without asking again/);
+    expect(scope?.textContent).toContain("Muse tool permissions and Paperclip approvals still apply");
+    expect(scope?.compareDocumentPosition(button("Copy setup prompt"))).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
 
     connection.mockRejectedValueOnce(new Error("Connection unavailable"));
     await act(async () => button("Refresh").click());
     await vi.waitFor(() => expect(host.textContent).toContain("Connection updates paused"));
     expect(button("Copy setup prompt")).toBeUndefined();
+    expect(host.textContent).not.toContain("Always allow");
 
     await act(async () => button("Refresh").click());
     await vi.waitFor(() => expect(button("Copy setup prompt")).toBeDefined());

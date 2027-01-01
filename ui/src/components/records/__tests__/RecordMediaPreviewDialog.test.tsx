@@ -11,8 +11,16 @@ import { RecordMediaPreviewDialog } from "@/components/records/RecordMediaPrevie
 import { RecordDocumentSection } from "@/components/records/RecordDocumentSection";
 import { RecordFilesCell } from "@/components/records/RecordTableView";
 
+vi.mock("@/hooks/useDocumentLinks", () => ({
+  useDocumentLinks: () => ({ openHref: vi.fn(), resolveHref: (href: string) => href }),
+}));
+
 vi.mock("@/components/MarkdownEditor", () => ({
   MarkdownEditor: ({ value }: { value: string }) => <div>{value}</div>,
+}));
+
+vi.mock("@/components/records/RecordNotesEditor", () => ({
+  RecordNotesEditor: ({ fallback }: { fallback: import("react").ReactNode }) => fallback,
 }));
 
 vi.mock("@/components/MarkdownBody", () => ({
@@ -472,11 +480,12 @@ describe("RecordMediaPreviewDialog gallery", () => {
     await act(async () => {
       root!.render(
         <RecordDocumentSection
+          companyId="company-1"
+          recordTitle="Record"
           recordId="rec-1"
           body="See ![diagram](/api/assets/embedded-1/content)"
           document={null}
           attachments={notesAttachments}
-          onSaveBody={vi.fn()}
         />,
       );
     });

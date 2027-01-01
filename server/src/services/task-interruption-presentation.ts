@@ -42,6 +42,7 @@ import { isAcknowledgedLegacyUserStop, isQueuedDependencyWait } from "./run-canc
 import {
   heldRetryOffersRetry,
   isSuppressedDispositionRepairRun,
+  pendingRunRetryAt,
 } from "./task-retry-eligibility.js";
 import { AI_CONNECTION_BUSY_RETRY_REASON, AI_CONNECTION_POOL_WAIT_RETRY_REASON, PROVIDER_LIMIT_WAIT_RETRY_REASON, RUNNER_REVISION_WAIT_RETRY_REASON,
   RUNTIME_CAPACITY_WAIT_RETRY_REASON, RUNTIME_UPDATE_WAIT_RETRY_REASON, WORKSPACE_BUSY_RETRY_REASON } from "../modules/run-dispatch/index.js";
@@ -53,6 +54,7 @@ import type {
 import {
   loadActiveInterruptionContextAndGates,
   loadAdmissionWaits,
+  loadDeferredInterruptionWaits,
   loadInterruptWaits,
   loadPersonRequestedRunIds,
   loadWaitingOnOpenSubtasks,
@@ -118,6 +120,7 @@ type ProjectionRun = Pick<typeof heartbeatRuns.$inferSelect,
   nativeResumeAt?: Date | null;
   /** When the native coordinator saved this run's terminal failure, if it did. */
   nativeFailedAt?: Date | null;
+  expiredAcceptedAssignment?: TaskInterruptionPresentation["expiredAcceptedAssignment"] | null;
   /** When native recovery of this run's provider failure last moved, while that recovery is still undecided. */
   providerRecoveryAt?: Date | null;
   /** A succeeded native run whose accepted result ran out of finalization retries; Retry applies it again. */
@@ -337,6 +340,8 @@ export function projectTaskInterruption(issue: ProjectionIssue, input: Projectio
     return { intentId: input.wait?.id ?? null, responsibility: "user", state: "waiting_for_user", userAction: "question",
       canRetry: presentation?.canRetry === true && presentation.retryAction !== "move_forward" && !input.wait && !input.retryWait,
       nextRetryAt: null, sourceRunIds: input.run ? [input.run.id] : [], observedRunId: input.run?.id ?? null };
+  if (presentation?.state === "failed" && input.run?.expiredAcceptedAssignment)
+    presentation.expiredAcceptedAssignment = input.run.expiredAcceptedAssignment;
   if (!presentation?.canRetry || input.run?.errorCode !== NATIVE_SESSION_CLEANUP_QUARANTINED || !input.cleanupSettling)
     return presentation;
   return { ...presentation, canRetry: false };
@@ -429,7 +434,11 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   if (!action && !retryWait?.preparationStatus
     && (isQueuedDependencyWait(run) || isSuppressedDispositionRepairRun(run))) return base;
   if (!action && !retryWait && isVerifiedPreDispatchTaskWaitRun(run)) return base;
-  if (!wait && !action && isAcknowledgedLegacyUserStop(run)) return base;
+  if (!wait && !retryWait && !action && isAcknowledgedLegacyUserStop(run)) {
+    return run.startedAt === null && run.scheduledRetryReason
+      ? { ...base, retryStoppedBeforeStart: true }
+      : base;
+  }
   // Intentional Stop is not an unsuccessful attempt. This is presentation only;
   // physical containment and pending cleanup keep their execution-side gates.
   if (!wait && run.runtimeMode === "native" && run.companyId === issue.companyId && run.nativeIssueId === issue.id
@@ -525,7 +534,7 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   // would race it, so show the resume until it is due and briefly while its
   // dispatch runs. A resume that never ran falls through to one Retry.
   const nativeResumeAt = run.nativeResumeAt?.getTime();
-  const retryAt = system?.nextAttemptAt ?? nativeResumeAt ?? run.scheduledRetryAt?.getTime();
+  const retryAt = system?.nextAttemptAt ?? nativeResumeAt ?? pendingRunRetryAt(run)?.getTime();
   if (run.runtimeMode === "native" && run.errorCode === "native_governed_wait_settlement_pending") {
     const settling = recoveryRunning || Boolean(retryAt && now - retryAt < NATIVE_RESUME_DISPATCH_GRACE_MS);
     return { ...base, state: settling ? "working" : "failed", canRetry: false,
@@ -619,6 +628,20 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
       retryWait: {
         reason: "private_project_access_denied",
         message: "This agent does not have access to this private project. Add the agent to the project’s access members, then retry.",
+      },
+    };
+  }
+  if (run.status === "failed" && run.agentId === issue.assigneeAgentId
+      && (run.errorCode === "github_auth_required" || run.errorCode === "github_repo_not_accessible")) {
+    return {
+      ...base,
+      state: "failed",
+      canRetry: true,
+      retryWait: {
+        reason: run.errorCode,
+        message: run.errorCode === "github_auth_required"
+          ? "GitHub refused repository access while preparing the workspace. Connect or authorize GitHub access for this project's repository, then retry."
+          : "The configured GitHub repository could not be accessed while preparing the workspace. Verify repository access on your GitHub connection, then retry.",
       },
     };
   }
@@ -941,7 +964,6 @@ export async function taskInterruptionPresentations(
   const terminalIssueIds = new Set(selected.filter(isTerminalIssue).map(issue => issue.id));
   const blockedIssueIds = new Set(activeIssues.filter(issue => issue.status === "blocked").map(issue => issue.id));
   const wakeIssue = sql<string>`${agentWakeupRequests.payload}->>'issueId'`;
-  const isRetryWait = sql<boolean>`coalesce(jsonb_typeof(${agentWakeupRequests.payload}#>'{taskRetry,sourceRunId}') = 'string', false)`;
   const agentIds = [...new Set(activeIssues.flatMap(issue => issue.assigneeAgentId ? [issue.assigneeAgentId] : []))];
   const projectIds = [...new Set(activeIssues.flatMap(issue => issue.projectId ? [issue.projectId] : []))];
   const [runs, waits, activeContext] = await Promise.all([
@@ -950,27 +972,7 @@ export async function taskInterruptionPresentations(
       () => loadLatestInterruptionRuns(db, companyId, ids, { terminalIssueIds, blockedIssueIds }),
       { "paperclip.issue_list.issue_count": ids.length },
     ),
-    observe("wave1_waits", () => db.selectDistinctOn([wakeIssue, isRetryWait], { issueId: wakeIssue, id: agentWakeupRequests.id, requestedAt: agentWakeupRequests.requestedAt,
-      requestedByActorId: agentWakeupRequests.requestedByActorId,
-      sourceRunId: boundedJsonString(sql`${agentWakeupRequests.payload}#>'{taskRetry,sourceRunId}'`, 160),
-      executionWaitReason: boundedJsonString(sql`to_jsonb(${unpricedUsageWait(sql`${agentWakeupRequests.payload}#>>'{executionWait,reason}'`,
-        sql`${agentWakeupRequests.payload}#>>'{executionWait,message}'`)})`, 80),
-      preparationStatus: chatActions.status, preparationRetryAt: chatActionDeadline("failed_run_retry"),
-      preparationUpdatedAt: chatActions.updatedAt,
-      queuedComment: sql<boolean>`coalesce(jsonb_typeof(${agentWakeupRequests.payload}->'commentId') = 'string'
-        or jsonb_array_length(case when jsonb_typeof(${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}') = 'array'
-          then ${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}' end) > 0, false)` })
-      .from(agentWakeupRequests).leftJoin(chatActions, and(eq(chatActions.companyId, agentWakeupRequests.companyId),
-        eq(chatActions.id, canonicalExecutionUuid(sql`${agentWakeupRequests.payload}#>>'{taskRetry,chatActionId}'`)),
-        sql`${chatActions.kind} = 'failed_run_retry'`, sql`${chatActions.payload}->>'taskRetryIntentId' = ${agentWakeupRequests.id}::text`,
-        sql`${chatActions.payload}->>'issueId' = ${wakeIssue}`,
-        sql`${chatActions.payload}->>'agentId' = ${agentWakeupRequests.agentId}::text`,
-        sql`${chatActions.payload}->>'failedRunId' = ${agentWakeupRequests.payload}#>>'{taskRetry,sourceRunId}'`,
-        sql`${chatActions.status} in ('issued', 'processing', 'failed', 'cancelled')`))
-      .where(and(eq(agentWakeupRequests.companyId, companyId), inArray(wakeIssue, ids),
-        sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`,
-        sql`${agentWakeupRequests.requestedByActorType} = 'user'`))
-      .orderBy(wakeIssue, isRetryWait, desc(agentWakeupRequests.requestedAt), desc(agentWakeupRequests.id))),
+    observe("wave1_waits", () => loadDeferredInterruptionWaits(db, companyId, ids, unpricedUsageWait)),
     observe("wave1_gates", () => loadActiveInterruptionContextAndGates(db, companyId, { activeIds, agentIds, projectIds })),
   ]);
   const agentRows = activeContext.agentRows;

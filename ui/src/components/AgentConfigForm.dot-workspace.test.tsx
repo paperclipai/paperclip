@@ -270,7 +270,7 @@ describe("AgentConfigForm Dot workspace access draft environment", () => {
     const button = Array.from(form.container.querySelectorAll("button")).find(b => b.textContent === "Revoke connection");
     await act(() => button!.click());
     await flushReact();
-    expect(revoke).toHaveBeenCalledWith("/companies/company-1/agents/agent-1/dot-binding");
+    expect(revoke).toHaveBeenCalledWith(`/companies/company-1/agents/agent-1/dot-binding?expectedBindingId=${form.binding.id}`);
     expect(form.container.textContent).toContain("Pair Dot");
     expect(form.onDirtyChange).not.toHaveBeenCalledWith(true);
   });

@@ -141,7 +141,7 @@ test("referenced record tables on record pages scroll full-bleed without page ov
     }),
   );
 
-  await page.goto(`/${company.issuePrefix}/records/item/${campaignRecord.id}`);
+  await page.goto(`/${company.issuePrefix}/databases/item/${campaignRecord.id}`);
 
   const relatedSection = page.locator('section[aria-label="Related records"]');
   await expect(relatedSection.getByText("Launch Day Announcement Post")).toBeVisible();

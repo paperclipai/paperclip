@@ -1,7 +1,7 @@
 import { runUndoneFrom } from "./message-undo.js";
 import { GIT_CACHE_RESTORATION_FAILED_CODE } from "./git-workspace-restoration.js";
 import { and, desc, eq, inArray, isNull, notExists, or, sql, type SQL } from "drizzle-orm";
-import { alias, union } from "drizzle-orm/pg-core";
+import { alias } from "drizzle-orm/pg-core";
 import {
   connectionIntentDeliveries,
   heartbeatRuns,
@@ -14,7 +14,8 @@ import {
 } from "@paperclipai/db";
 import { EXECUTION_RECONCILIATION_CAUSES } from "@paperclipai/shared";
 import { LEGACY_CLAUDE_CLI_VERSION_ERROR_MARKER } from "@paperclipai/adapter-claude-local";
-import { isAiAuthenticationFailure } from "./ai-auth-failure.js";
+import { expiredAcceptedAssignmentSql } from "../modules/external-agents/index.js";
+import { isAiAuthenticationFailure, isAiAuthenticationFailureSql } from "./ai-auth-failure.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { authorizationService } from "./authorization.js";
 import { ENVIRONMENT_PROVIDER_WAIT_KEY, ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON } from "./environment-provider-wait.js";
@@ -40,17 +41,10 @@ export function boundedJsonString(value: SQL, limit: number) {
 
 /**
  * Loads the latest observed run per requested issue for `taskInterruptionPresentations`.
- *
  * Uses a direct `issues.execution_run_id` live-owner join followed by chained
  * `LEFT JOIN LATERAL` probes (`native` -> `first_class` -> `legacy`) bounded by
- * `created_at >= coalesce(prior.created_at, '-infinity'::timestamptz)` so
- * PostgreSQL pushes the timestamp floor into `heartbeat_runs_company_issue_created_idx`
- * and `heartbeat_runs_company_ctx_issue_created_idx` instead of scanning every
- * historical native run on those indexes. Also consolidates the 5 correlated
- * `native_run_finalizations` and 2 predecessor subqueries into single `LEFT JOIN`s,
- * and extracts `result_json` in one `jsonb_to_record` pass only for statuses or
- * liveness states that consult it (skipping TOAST reads for healthy succeeded,
- * running, and queued runs).
+ * `created_at >= coalesce(prior.created_at, '-infinity'::timestamptz)`, single-join
+ * finalization/predecessor lookups, and gated single-detoast JSON projections.
  */
 const INTERRUPTION_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
@@ -153,6 +147,7 @@ export async function loadLatestInterruptionRuns(
     "cancellation" jsonb,
     "executionCancellation" jsonb,
     "configurationIncomplete" jsonb,
+    "aiProviderBudgetExhausted" jsonb,
     "claudeCodeEngine" jsonb,
     "requiredClaudeCodeVersion" jsonb,
     "detectedClaudeCodeVersion" jsonb,
@@ -176,6 +171,7 @@ export async function loadLatestInterruptionRuns(
     "nativePreDispatchFailure" jsonb
   )`;
   const rjCol = (name: string) => sql.raw(`"rj"."${name}"`);
+  const ctxCol = (name: string) => sql.raw(`"ctx"."${name}"`);
 
   const predNeedsProvider = sql`${heartbeatRuns.status} = 'scheduled_retry' and ${rjCol("providerFailure")} is null and ${predecessorRun.id} is not null`;
   const predNeedsSetup = sql`${heartbeatRuns.status} = 'scheduled_retry' and ${rjCol("setupCommandFailure")} is null and ${predecessorRun.id} is not null and ${predecessorRun.errorCode} = 'setup_failed'`;
@@ -183,6 +179,22 @@ export async function loadLatestInterruptionRuns(
     "providerFailure" jsonb,
     "setupCommandFailure" jsonb
   )`;
+
+  const predHasDisclosure = sql`((${predNeedsProvider} and "pred_rj"."providerFailure" is not null) or (${predNeedsSetup} and "pred_rj"."setupCommandFailure" is not null))`;
+  const needsAiConnectionContext = sql`(${heartbeatRuns.status} = 'failed' and (${rjCol("providerFailure")} is not null
+    or ${rjCol("aiProviderBudgetExhausted")} is not null
+    or ${heartbeatRuns.errorCode} in ('configuration_incomplete', 'ai_provider_budget_exhausted')
+    or ${isAiAuthenticationFailureSql(sql`${heartbeatRuns.errorCode}`)}))`;
+  const needsDisclosureRedactionContext = sql`(${heartbeatRuns.status} in ('failed', 'scheduled_retry') and (${rjCol("providerFailure")} is not null
+    or ${rjCol("setupCommandFailure")} is not null or ${predHasDisclosure}
+    or ${heartbeatRuns.errorCode} in ('workspace_validation_failed', 'setup_failed')
+    or ${rjCol("failureCause")} = to_jsonb(${GIT_CACHE_RESTORATION_FAILED_CODE}::text)))`;
+  const needsContextSnapshot = sql`(${heartbeatRuns.id} is not null and (${heartbeatRuns.errorCode} = 'claude_cli_version_incompatible'
+    or ${heartbeatRuns.scheduledRetryReason} = ${ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON}
+    or ${needsAiConnectionContext} or ${needsDisclosureRedactionContext}))`;
+  const ctxTable = sql`jsonb_to_record(case when ${needsContextSnapshot} then jsonb_path_query_first(${heartbeatRuns.contextSnapshot}, 'strict $ ? (@.type() == "object")') else null end) as ctx(
+    "executionPolicy" jsonb, ${sql.raw(`"${ENVIRONMENT_PROVIDER_WAIT_KEY}"`)} jsonb,
+    "aiRouterSelection" jsonb, "aiConnection" jsonb, "paperclipSecretRedactions" jsonb)`;
 
   const agentBlockerDecision = db
     .select({ runId: statusDecisions.runId })
@@ -252,7 +264,7 @@ export async function loadLatestInterruptionRuns(
         else null end`,
       errorCode: heartbeatRuns.errorCode,
       claudeExecutionPolicy: sql<unknown>`case when ${heartbeatRuns.errorCode} = 'claude_cli_version_incompatible'
-        then ${heartbeatRuns.contextSnapshot}->'executionPolicy' end`,
+        then ${ctxCol("executionPolicy")} end`,
       livenessState: heartbeatRuns.livenessState,
       scheduledRetryAt: heartbeatRuns.scheduledRetryAt,
       // The model this run asked the provider for; configuration, not provider text.
@@ -267,7 +279,7 @@ export async function loadLatestInterruptionRuns(
         then ${boundedJsonString(sql`${heartbeatRuns.runnerProfileJson}->'nativeExecutionInput'->'provider'->'model'`, 200)} end`,
       scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
       environmentProviderWaitName: sql<string | null>`case when ${heartbeatRuns.scheduledRetryReason} = ${ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON}
-        then ${boundedJsonString(sql`${heartbeatRuns.contextSnapshot}->${ENVIRONMENT_PROVIDER_WAIT_KEY}->'environmentName'`, 200)} end`,
+        then ${boundedJsonString(sql`${ctxCol(ENVIRONMENT_PROVIDER_WAIT_KEY)}->'environmentName'`, 200)} end`,
       // Candidate only: the coordinator also pushes nextAttemptAt forward while
       // it defers an ineligible run. The scheduler's own admission check in Wave 2
       // decides whether this resume is real.
@@ -284,6 +296,7 @@ export async function loadLatestInterruptionRuns(
         and coalesce(${nrf.failureDetail}->>'successorRunId', '') = ''
         then ${nrf.updatedAt} end`.mapWith((value) => (value == null ? null : new Date(value))),
       nativeFinalizationRetry: exhaustedNativeFinalizationJoinedSql(nrf),
+      expiredAcceptedAssignment: expiredAcceptedAssignmentSql(nrf),
       nativeFinalizationRetryPending: savedResultRetryPendingJoinedSql(nrf),
       // The run whose resultJson supplied providerFailure. A scheduled retry
       // shows its predecessor's reason, so redaction must use that run's registry.
@@ -295,17 +308,18 @@ export async function loadLatestInterruptionRuns(
         and ${rjCol("setupCommandFailure")} is null
         then ${heartbeatRuns.retryOfRunId} else ${selectedRunId} end`,
       undone: sql<boolean>`case when ${needsResultJson} then coalesce(${runUndoneFrom()} <= ${heartbeatRuns.createdAt}, false) else false end`,
-      aiConnectionId: sql<string | null>`case when ${needsResultJson} then coalesce(${boundedJsonString(sql`${heartbeatRuns.contextSnapshot}->'aiRouterSelection'->'poolId'`, 160)}, ${boundedJsonString(sql`${heartbeatRuns.contextSnapshot}->'aiConnection'->'connectionId'`, 160)}, ${boundedJsonString(sql`${rjCol("configurationIncomplete")}->'selectionFailure'->'connectionId'`, 160)}, ${boundedJsonString(sql`${heartbeatRuns.resultJson}->'aiProviderBudgetExhausted'->'connectionId'`, 160)}) else null end`,
+      aiConnectionId: sql<string | null>`case when ${needsAiConnectionContext} then coalesce(${boundedJsonString(sql`${ctxCol("aiRouterSelection")}->'poolId'`, 160)}, ${boundedJsonString(sql`${ctxCol("aiConnection")}->'connectionId'`, 160)}, ${boundedJsonString(sql`${rjCol("configurationIncomplete")}->'selectionFailure'->'connectionId'`, 160)}, ${boundedJsonString(sql`${rjCol("aiProviderBudgetExhausted")}->'connectionId'`, 160)}) else null end`,
       agentBlockerHandoff: sql<boolean>`${agentBlockerDecision.runId} is not null`,
       liveOwnerStopRequired: sql<boolean>`${liveOwnerStop.id} is not null`,
-      redactionRegistry: sql<unknown>`case when ${needsResultJson}
-        then ${heartbeatRuns.contextSnapshot}->'paperclipSecretRedactions'
+      redactionRegistry: sql<unknown>`case when ${needsDisclosureRedactionContext}
+        then ${ctxCol("paperclipSecretRedactions")}
         else null end`,
-      predecessorRedactionRegistry: sql<unknown>`case when (${predNeedsProvider} or ${predNeedsSetup})
+      predecessorRedactionRegistry: sql<unknown>`case when ${predHasDisclosure}
         then ${predecessorRun.contextSnapshot}->'paperclipSecretRedactions'
         else null end`,
       resultJson: sql<Record<string, unknown>>`case when ${needsResultJson} then ${runStopPresentationFieldsJson(rjCol("cancellation"), rjCol("executionCancellation"))} || jsonb_build_object(
         'configurationIncomplete', ${rjCol("configurationIncomplete")},
+        'aiProviderBudgetExhausted', ${rjCol("aiProviderBudgetExhausted")},
         'claudeCodeEngine', ${boundedJsonString(rjCol("claudeCodeEngine"), 3)},
         'requiredClaudeCodeVersion', ${boundedJsonString(rjCol("requiredClaudeCodeVersion"), 32)},
         'detectedClaudeCodeVersion', ${boundedJsonString(rjCol("detectedClaudeCodeVersion"), 32)},
@@ -388,6 +402,7 @@ export async function loadLatestInterruptionRuns(
     )
     .leftJoin(sql`lateral ${rjTable}`, sql`true`)
     .leftJoin(sql`lateral ${predRjTable}`, sql`true`)
+    .leftJoin(sql`lateral ${ctxTable}`, sql`true`)
     .leftJoinLateral(agentBlockerDecision, sql`true`)
     .leftJoinLateral(liveOwnerStop, sql`true`)
     .where(sql`${selectedRunId} is not null`)
@@ -437,6 +452,42 @@ const RECONCILIATION_CAUSE_SET: ReadonlySet<string> = new Set<string>(EXECUTION_
 const SYSTEM_RECOVERY_ACTIVE_STATES: ReadonlySet<string> = new Set(["scheduled", "running", "awaiting_evidence"]);
 const SYSTEM_RECOVERY_TERMINAL_STATES: ReadonlySet<string> = new Set(["complete", "exhausted"]);
 
+function dedupeIssueRunPairs(
+  pairs: ReadonlyArray<{ issueId: string; runId: string }>,
+): { issueIds: string[]; runIds: string[] } {
+  const issueIds: string[] = [];
+  const runIds: string[] = [];
+  const seen = new Set<string>();
+  for (const pair of pairs) {
+    if (!INTERRUPTION_UUID_RE.test(pair.issueId)) continue;
+    const key = `${pair.issueId}:${pair.runId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    issueIds.push(pair.issueId);
+    runIds.push(pair.runId);
+  }
+  return { issueIds, runIds };
+}
+
+function buildPairProbeBranchSql(
+  companyId: string,
+  pairs: ReadonlyArray<{ issueId: string; runId: string }>,
+  evidenceMatchSql: SQL,
+): SQL | null {
+  const deduped = dedupeIssueRunPairs(pairs);
+  if (!deduped.issueIds.length) return null;
+  return sql`select ira.id as id
+    from unnest(${sql.param(deduped.issueIds)}::uuid[], ${sql.param(deduped.runIds)}::text[]) as p(issue_id, run_id)
+    cross join lateral (
+      select ${issueRecoveryActions.id} as id
+      from ${issueRecoveryActions}
+      where ${issueRecoveryActions.companyId} = ${companyId}
+        and ${issueRecoveryActions.sourceIssueId} = p.issue_id
+        and ${evidenceMatchSql}
+      offset 0
+    ) ira`;
+}
+
 export async function loadBatchedRecoveryActions(
   db: Db,
   companyId: string,
@@ -447,75 +498,30 @@ export async function loadBatchedRecoveryActions(
     queuedContinuationPairs: ReadonlyArray<{ issueId: string; runId: string }>;
   },
 ): Promise<BatchedRecoveryActionRow[]> {
-  const branches = [];
+  const restoreHoldUuidIds = [...new Set(params.restoreHoldIssueIds.filter((id) => INTERRUPTION_UUID_RE.test(id)))];
+  const branchSqls = [
+    buildPairProbeBranchSql(companyId, params.runPairs, sql`(${issueRecoveryActions.evidence}->>'runId') = p.run_id`),
+    restoreHoldUuidIds.length
+      ? sql`select ${issueRecoveryActions.id} as id from ${issueRecoveryActions} where ${issueRecoveryActions.companyId} = ${companyId} and ${inArray(issueRecoveryActions.sourceIssueId, restoreHoldUuidIds)} and ${restoreHoldCandidateSql()}`
+      : null,
+    buildPairProbeBranchSql(
+      companyId,
+      params.unfinishedPairs,
+      sql`(${issueRecoveryActions.evidence}->>'runId') is null and ${issueRecoveryActions.evidence}->>'sourceRunId' = p.run_id`,
+    ),
+    buildPairProbeBranchSql(
+      companyId,
+      params.queuedContinuationPairs,
+      sql`${issueRecoveryActions.evidence} ? 'freshContinuation' and ${issueRecoveryActions.evidence}->>'continuationDelivery' = 'delivered' and ${issueRecoveryActions.evidence}->>'continuationRunId' = p.run_id`,
+    ),
+  ].filter((branch): branch is SQL => branch !== null);
 
-  if (params.runPairs.length) {
-    const pairIssueIds = [...new Set(params.runPairs.map((pair) => pair.issueId))];
-    const pairRunIds = [...new Set(params.runPairs.map((pair) => pair.runId))];
-    branches.push(
-      db
-        .select({ id: issueRecoveryActions.id })
-        .from(issueRecoveryActions)
-        .where(and(
-          eq(issueRecoveryActions.companyId, companyId),
-          inArray(issueRecoveryActions.sourceIssueId, pairIssueIds),
-          inArray(sql<string>`(${issueRecoveryActions.evidence}->>'runId')`, pairRunIds),
-        )),
-    );
-  }
+  if (!branchSqls.length) return [];
 
-  if (params.restoreHoldIssueIds.length) {
-    branches.push(
-      db
-        .select({ id: issueRecoveryActions.id })
-        .from(issueRecoveryActions)
-        .where(and(
-          eq(issueRecoveryActions.companyId, companyId),
-          inArray(issueRecoveryActions.sourceIssueId, [...params.restoreHoldIssueIds]),
-          restoreHoldCandidateSql(),
-        )),
-    );
-  }
-
-  if (params.unfinishedPairs.length) {
-    const unfinishedIssueIds = [...new Set(params.unfinishedPairs.map((pair) => pair.issueId))];
-    const unfinishedRunIds = [...new Set(params.unfinishedPairs.map((pair) => pair.runId))];
-    branches.push(
-      db
-        .select({ id: issueRecoveryActions.id })
-        .from(issueRecoveryActions)
-        .where(and(
-          eq(issueRecoveryActions.companyId, companyId),
-          inArray(issueRecoveryActions.sourceIssueId, unfinishedIssueIds),
-          sql`${issueRecoveryActions.evidence}->>'runId' is null`,
-          inArray(sql<string>`${issueRecoveryActions.evidence}->>'sourceRunId'`, unfinishedRunIds),
-        )),
-    );
-  }
-
-  if (params.queuedContinuationPairs.length) {
-    const queuedIssueIds = [...new Set(params.queuedContinuationPairs.map((pair) => pair.issueId))];
-    const queuedRunIds = [...new Set(params.queuedContinuationPairs.map((pair) => pair.runId))];
-    branches.push(
-      db
-        .select({ id: issueRecoveryActions.id })
-        .from(issueRecoveryActions)
-        .where(and(
-          eq(issueRecoveryActions.companyId, companyId),
-          inArray(issueRecoveryActions.sourceIssueId, queuedIssueIds),
-          sql`${issueRecoveryActions.evidence} ? 'freshContinuation'`,
-          sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'delivered'`,
-          inArray(sql<string>`${issueRecoveryActions.evidence}->>'continuationRunId'`, queuedRunIds),
-        )),
-    );
-  }
-
-  if (!branches.length) return [];
-
-  const matchedQuery = branches.length === 1
-    ? branches[0]!
-    : union(branches[0]!, branches[1]!, ...branches.slice(2));
-  const matched = db.$with("matched_recovery_actions").as(matchedQuery);
+  const matched = db.$with("matched_recovery_actions").as(
+    db.select({ id: sql<string>`matched_ids.id`.as("id") })
+      .from(sql`(${sql.join(branchSqls, sql` union `)}) as matched_ids(id)`),
+  );
 
   return db
     .with(matched)
@@ -550,14 +556,11 @@ export async function loadBatchedRecoveryActions(
       workspaceRestoreFailure: sql<string | null>`${issueRecoveryActions.evidence}->>'workspaceRestoreFailure'`,
       workspaceRestoreRecoverySchema: sql<string | null>`${issueRecoveryActions.evidence}->'workspaceRestoreRecovery'->>'schema'`,
     })
-    .from(matched)
-    .innerJoin(
-      issueRecoveryActions,
-      and(
-        eq(issueRecoveryActions.companyId, companyId),
-        eq(issueRecoveryActions.id, matched.id),
-      ),
-    )
+    .from(issueRecoveryActions)
+    .where(and(
+      eq(issueRecoveryActions.companyId, companyId),
+      sql`${issueRecoveryActions.id} = any(array(select "matched_recovery_actions"."id" from "matched_recovery_actions"))`,
+    ))
     .orderBy(issueRecoveryActions.sourceIssueId, desc(issueRecoveryActions.createdAt));
 }
 

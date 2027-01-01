@@ -65,6 +65,10 @@ export function createMemoryRecordsState(ctx: MemoryRecordsContext) {
       createdAt: string;
     }
   >();
+  const recordAttachmentMeta = new Map<
+    string,
+    { id: string; metadata: import("../types/records.js").RecordAttachmentMetadata; createdAt: string }
+  >();
   const inlineRecordAttachments = new Map<string, RecordHydratedAttachment[]>();
 
   const activeDatabases = () =>
@@ -560,9 +564,10 @@ export function createMemoryRecordsState(ctx: MemoryRecordsContext) {
           : [];
       const items: RecordHydratedAttachment[] = ids.map((assetId) => {
         const meta = uploadedAssets.get(assetId);
+        const binding = recordAttachmentMeta.get(`${row.id}:${col.id}:${assetId}`);
         const contentType = meta?.contentType ?? "application/octet-stream";
         return {
-          id: assetId,
+          id: binding?.id ?? assetId,
           assetId,
           columnId: col.id,
           filename: meta?.filename ?? assetId,
@@ -570,7 +575,8 @@ export function createMemoryRecordsState(ctx: MemoryRecordsContext) {
           byteSize: meta?.byteSize ?? 0,
           mediaKind: classifyRecordAttachmentMediaKind(contentType),
           contentPath: `/api/assets/${assetId}/content`,
-          createdAt: meta?.createdAt ?? row.updatedAt,
+          metadata: binding?.metadata ? { ...binding.metadata } : {},
+          createdAt: binding?.createdAt ?? meta?.createdAt ?? row.updatedAt,
         };
       });
       attachmentsByColumnId[col.id] = items;
@@ -954,6 +960,7 @@ export function createMemoryRecordsState(ctx: MemoryRecordsContext) {
     relations,
     issueLinks,
     uploadedAssets,
+    recordAttachmentMeta,
     inlineRecordAttachments,
     activeDatabases,
     findDatabase,

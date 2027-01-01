@@ -498,8 +498,8 @@ describeEmbeddedPostgres("routine template offers lifecycle", () => {
     const strandedOffer = await request(agentApp)
       .post(`/api/issues/${issue.id}/routine-template-offers`)
       .send({
-        templateRef: "daily-discord-briefing",
-        reason: "Daily Discord summary.",
+        templateRef: "morning-open-loops",
+        reason: "Morning open-loops summary.",
       });
     expect(strandedOffer.status).toBe(201);
     const strandedId = strandedOffer.body.id as string;
@@ -510,8 +510,8 @@ describeEmbeddedPostgres("routine template offers lifecycle", () => {
       .values({
         companyId: company.id,
         projectId: project.id,
-        title: "Daily Discord briefing",
-        description: "Summarize Discord.",
+        title: "Morning open-loops briefing",
+        description: "Summarize open loops.",
         assigneeAgentId: agent.id,
         priority: "medium",
         status: "active",
@@ -519,7 +519,7 @@ describeEmbeddedPostgres("routine template offers lifecycle", () => {
         catchUpPolicy: "skip_missed",
         responsibleUserId: OWNER,
         originKind: ROUTINE_ORIGIN_KIND_CATALOG_TEMPLATE,
-        originId: "paperclipai/routines/daily-discord-briefing",
+        originId: "paperclipai/routines/morning-open-loops",
         createdByUserId: OWNER,
         updatedByUserId: OWNER,
       })

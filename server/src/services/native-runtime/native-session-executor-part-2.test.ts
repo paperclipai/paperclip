@@ -290,13 +290,13 @@ const state = vi.hoisted(() => ({
 
 vi.mock("../../runtime-api.js", async importOriginal => ({ ...await importOriginal<typeof import("../../runtime-api.js")>(), resolveLocalRuntimeApiUrl: state.localRuntimeApiUrl }));
 
-const accountingEvents = vi.hoisted(() => ({ committed: undefined as undefined | ((event: PrpEvent) => Promise<void>), duplicate: undefined as undefined | ((event: PrpEvent) => Promise<void>), secrets: undefined as undefined | readonly string[] }));
+const accountingEvents = vi.hoisted(() => ({ committed: undefined as undefined | ((event: PrpEvent, appendMs?: number) => Promise<void>), duplicate: undefined as undefined | ((event: PrpEvent) => Promise<void>), secrets: undefined as undefined | readonly string[] }));
 vi.mock("./paperclip-control-plane-port.js", async importOriginal => {
   const original = await importOriginal<typeof import("./paperclip-control-plane-port.js")>();
   return { ...original, PaperclipControlPlanePort: class extends original.PaperclipControlPlanePort {
     constructor(...args: ConstructorParameters<typeof original.PaperclipControlPlanePort>) {
       super(...args);
-      accountingEvents.committed = args[2]?.onCommittedEvent ? event => args[2]!.onCommittedEvent!(event, 1) : undefined;
+      accountingEvents.committed = args[2]?.onCommittedEvent ? (event, appendMs = 0) => args[2]!.onCommittedEvent!(event, 1, appendMs) : undefined;
       accountingEvents.duplicate = args[2]?.onDuplicateEvent ? event => args[2]!.onDuplicateEvent!(event, 1) : undefined;
       accountingEvents.secrets = args[2]?.secrets;
     }
@@ -2071,7 +2071,13 @@ describe("reused plugin task lease rotation without same_provider_task", () => {
     60_000,
   );
 
-  it.each(["resumed_new_task", "resumed_replaced_task", "per_turn_resumed_new_task", "fail_closed_read_state_unconfirmed_not_stopped"] as const)(
+  it.each([
+    "resumed_new_task",
+    "resumed_replaced_task",
+    "per_turn_resumed_new_task",
+    "fail_closed_read_state_unconfirmed_not_stopped",
+    "resumed_new_task_saved_state_read_succeeds",
+  ] as const)(
     "retires stale durableBinding when prior run succeeded with runnerTaskSessionRetained=false on resumed environment (%s)",
     async mode => {
       const runnerInstanceId = randomUUID();
@@ -2111,6 +2117,13 @@ describe("reused plugin task lease rotation without same_provider_task", () => {
               if (params.taskId === "task-2") task2Stopped = true;
               return { kind: "accepted", taskId: params.taskId };
             case "read_state":
+              if (mode === "resumed_new_task_saved_state_read_succeeds") {
+                return {
+                  kind: "state",
+                  taskId: params.taskId,
+                  state: "persisted-state-payload",
+                };
+              }
               throw environmentTaskRuntime.createUnconfirmedPluginCheckpointError({
                 executionStopped: mode !== "fail_closed_read_state_unconfirmed_not_stopped",
                 sessionStateAvailable: false,

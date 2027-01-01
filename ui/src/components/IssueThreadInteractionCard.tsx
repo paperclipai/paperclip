@@ -56,7 +56,7 @@ import { PromptText } from "./PromptText";
 import { Button } from "./ui/button";
 import { Checkbox } from "./ui/checkbox";
 import { InteractionSuccessIcon } from "./InteractionSuccessBurst";
-import { useCelebrationTrigger, useInteractionCelebration } from "@/lib/interaction-celebration";
+import { armInteractionCelebration, clearInteractionCelebration, useCelebrationTrigger, useInteractionCelebration } from "@/lib/interaction-celebration";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "./ui/collapsible";
 import { PriorityIcon } from "./PriorityIcon";
 import { SHOW_TASK_PRIORITY_UI } from "../lib/ui-flags";
@@ -1548,6 +1548,7 @@ function AskUserQuestionsCard({
     if (!onSubmitInteractionAnswers || !canSubmit) return;
     setWorking(true);
     setActionError(null);
+    armInteractionCelebration(interaction.id);
     try {
       await images.send(async () => {
         const { answers: currentAnswers, customActive } = latestDraft();
@@ -1566,6 +1567,7 @@ function AskUserQuestionsCard({
       triggerCelebration(interaction.id);
       await images.clear();
     } catch (error) {
+      clearInteractionCelebration(interaction.id);
       if (error instanceof DOMException && error.name === "AbortError") return;
       setActionError(resolutionErrorMessage(error));
     } finally {
@@ -2348,7 +2350,7 @@ function RequestToolActionCard({
             </details> : <p className="text-xs text-muted-foreground">Request arguments are unavailable.</p> : null}
             {isPending ? (
               <NeedsYouPanelNote>
-                {payload.risk === "destructive" ? "Destructive action. " : ""}Runs once when you allow it · {payload.expiresAt ? <>Expires {formatShortDate(payload.expiresAt)}</> : null}
+                {payload.risk === "destructive" ? "Destructive action. " : ""}Runs once when you allow it{payload.expiresAt ? <> · Expires {formatShortDate(payload.expiresAt)}</> : null}
               </NeedsYouPanelNote>
             ) : null}
           </DecisionPanel>
@@ -2478,8 +2480,10 @@ function secretProposalStatusClasses(state: SecretProposalCardState) {
 
 function SecretProposalIdentityHeader({
   state,
+  isSecretKind = false,
 }: {
   state: SecretProposalCardState;
+  isSecretKind?: boolean;
 }) {
   const dimmed = state === "declined" || state === "expired";
   return (
@@ -2492,7 +2496,7 @@ function SecretProposalIdentityHeader({
       </div>
       <div className="min-w-0 flex-1">
         <div className="text-base font-bold leading-tight text-foreground">
-          Bind an existing secret
+          {isSecretKind ? "Save a suggested company secret" : "Bind an existing secret"}
         </div>
       </div>
     </div>
@@ -2504,6 +2508,64 @@ function SecretProposalDetails({
 }: {
   payload: NonNullable<RequestConfirmationInteraction["payload"]["secretProposal"]>;
 }) {
+  const isSecretKind = payload.proposalKind === "secret";
+  if (isSecretKind) {
+    return (
+      <dl className="grid gap-3 rounded-sm border border-border/70 bg-muted/30 p-3 sm:grid-cols-2">
+        <div className="min-w-0 space-y-1">
+          <dt className="text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) text-muted-foreground">
+            Secret name
+          </dt>
+          <dd className="truncate font-mono text-sm font-medium text-foreground">{payload.sourceSecretLabel}</dd>
+        </div>
+        <div className="min-w-0 space-y-1">
+          <dt className="text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) text-muted-foreground">
+            Scope
+          </dt>
+          <dd className="truncate text-sm font-medium text-foreground">Company-wide (value hidden)</dd>
+        </div>
+        {payload.proposedByAgentName ? (
+          <div className="min-w-0 space-y-1">
+            <dt className="text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) text-muted-foreground">
+              Suggested by
+            </dt>
+            <dd className="truncate text-sm font-medium text-foreground">{payload.proposedByAgentName}</dd>
+          </div>
+        ) : null}
+        {payload.proposedKey && payload.proposedKey !== payload.sourceSecretLabel ? (
+          <div className="min-w-0 space-y-1">
+            <dt className="text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) text-muted-foreground">
+              Secret key
+            </dt>
+            <dd className="truncate font-mono text-sm text-foreground">{payload.proposedKey}</dd>
+          </div>
+        ) : null}
+        {payload.selfEnvVarName ? (
+          <div className="min-w-0 space-y-1 sm:col-span-2">
+            <dt className="text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) text-muted-foreground">
+              Self-access env var
+            </dt>
+            <dd className="text-sm text-foreground">
+              Approving will also grant{" "}
+              <span className="font-medium">
+                {payload.proposedByAgentName ?? "the proposing agent"}
+              </span>{" "}
+              access as environment variable{" "}
+              <code className="font-mono">{payload.selfEnvVarName}</code>.
+            </dd>
+          </div>
+        ) : null}
+        {payload.proposedDescription ? (
+          <div className="min-w-0 space-y-1 sm:col-span-2">
+            <dt className="text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) text-muted-foreground">
+              Description
+            </dt>
+            <dd className="text-sm text-foreground">{payload.proposedDescription}</dd>
+          </div>
+        ) : null}
+      </dl>
+    );
+  }
   return (
     <dl className="grid gap-3 rounded-sm border border-border/70 bg-muted/30 p-3 sm:grid-cols-2">
       <div className="min-w-0 space-y-1">
@@ -2537,6 +2599,9 @@ function SecretProposalResolution({
   state: SecretProposalCardState;
   resolvedByLabel: string | null;
 }) {
+  const secretProposal = interaction.payload.secretProposal ?? null;
+  const isSecretKind = secretProposal?.proposalKind === "secret";
+  const selfEnvVarName = isSecretKind ? (secretProposal?.selfEnvVarName ?? null) : null;
   const result = interaction.result?.secretProposal ?? null;
   const who = resolvedByLabel ?? "a user";
   const when = interaction.resolvedAt
@@ -2550,7 +2615,9 @@ function SecretProposalResolution({
       <div aria-live="polite" className={`flex items-start gap-2 rounded-sm border ${uiStyle("border-amber-500/50 bg-amber-500/10 px-4 py-3 text-sm text-amber-900 dark:text-amber-100", "border-warning/40 bg-warning-surface px-4 py-3 text-sm text-warning")}`}>
         <Loader2 className="mt-0.5 h-4 w-4 shrink-0 animate-spin" />
         <div>
-          <div className="font-medium">Approved by {who} — creating the binding</div>
+          <div className="font-medium">
+            Approved by {who} — {isSecretKind ? "saving the company secret" : "creating the binding"}
+          </div>
           <p className={uiStyle("mt-1 text-amber-900/80 dark:text-amber-100/80", "mt-1 text-warning")}>
             Paperclip is re-checking authority and the proposal snapshot before writing.
           </p>
@@ -2564,9 +2631,20 @@ function SecretProposalResolution({
       <div aria-live="polite" className={`flex items-start gap-2 rounded-sm border ${uiStyle("border-green-500/50 bg-green-500/10 px-4 py-3 text-sm text-green-900 dark:text-green-100", "border-success/40 bg-success-surface px-4 py-3 text-sm text-success")}`}>
         <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
         <div>
-          <div className="font-medium">Binding created · approved by {who}</div>
+          <div className="font-medium">
+            {isSecretKind
+              ? selfEnvVarName
+                ? "Secret saved & access granted"
+                : "Secret saved"
+              : "Binding created"}{" "}
+            · approved by {who}
+          </div>
           <p className={uiStyle("mt-1 text-green-900/80 dark:text-green-100/80", "mt-1 text-success")}>
-            The target agent can now use the proposed config path{when ? ` · ${when}` : ""}.
+            {isSecretKind
+              ? selfEnvVarName
+                ? `The suggested secret is now stored in Company Secrets and granted to ${secretProposal?.proposedByAgentName ?? "the proposing agent"} as ${selfEnvVarName}${when ? ` · ${when}` : ""}.`
+                : `The suggested secret is now stored in Company Secrets${when ? ` · ${when}` : ""}.`
+              : `The target agent can now use the proposed config path${when ? ` · ${when}` : ""}.`}
           </p>
         </div>
       </div>
@@ -2581,7 +2659,7 @@ function SecretProposalResolution({
           <XCircle className="mt-0.5 h-4 w-4 shrink-0" />
           <div>
             <div className="font-semibold uppercase tracking-(--tracking-eyebrow)">
-              FAILED · binding was not created
+              FAILED · {isSecretKind ? "secret was not saved" : "binding was not created"}
             </div>
             <p className={uiStyle("mt-1 text-red-900/80 dark:text-red-100/80", "mt-1 text-destructive")}>
               The request was accepted, but execution failed closed. No secret value was exposed.
@@ -2608,7 +2686,9 @@ function SecretProposalResolution({
           <XCircle className="mt-0.5 h-4 w-4 shrink-0" />
           <div>
             <div className="font-medium">Rejected by {who}</div>
-            <p className={uiStyle("mt-1 text-red-900/80 dark:text-red-100/80", "mt-1 text-destructive")}>The binding was not created.</p>
+            <p className={uiStyle("mt-1 text-red-900/80 dark:text-red-100/80", "mt-1 text-destructive")}>
+              {isSecretKind ? "The secret was not saved." : "The binding was not created."}
+            </p>
           </div>
         </div>
         {reason ? (
@@ -2625,7 +2705,9 @@ function SecretProposalResolution({
       <Clock className="mt-0.5 h-4 w-4 shrink-0" />
       <div>
         <div className="font-medium text-foreground">Proposal expired{when ? ` · ${when}` : ""}</div>
-        <p className="mt-1">The binding was not created. A fresh proposal is required.</p>
+        <p className="mt-1">
+          {isSecretKind ? "The secret was not saved." : "The binding was not created."} A fresh proposal is required.
+        </p>
       </div>
     </div>
   );
@@ -2667,10 +2749,12 @@ function RequestSecretProposalCard({
     if (!onAcceptInteraction) return;
     setWorking("accept");
     setActionError(null);
+    armInteractionCelebration(interaction.id);
     try {
       await onAcceptInteraction(interaction);
       triggerCelebration(interaction.id);
     } catch (error) {
+      clearInteractionCelebration(interaction.id);
       setActionError(resolutionErrorMessage(error));
     } finally {
       setWorking(null);
@@ -2690,12 +2774,22 @@ function RequestSecretProposalCard({
     }
   }
 
+  const isSecretKind = payload.proposalKind === "secret";
+
   if (compact) {
     const denyLabel = interaction.payload.rejectLabel ?? "Deny";
     return (
       <div className="space-y-4">
         <DecisionPanel>
-          <NeedsYouPanelRow icon={<Lock />} title={`Bind ${payload.sourceSecretLabel}`} meta={`${payload.targetAgentName} · ${payload.configPath}`} />
+          <NeedsYouPanelRow
+            icon={<Lock />}
+            title={isSecretKind ? `Save ${payload.sourceSecretLabel}` : `Bind ${payload.sourceSecretLabel}`}
+            meta={
+              isSecretKind
+                ? `Company secret${payload.proposedByAgentName ? ` · suggested by ${payload.proposedByAgentName}` : ""}${payload.selfEnvVarName ? ` · grants ${payload.proposedByAgentName ?? "agent"} ${payload.selfEnvVarName}` : ""}`
+                : `${payload.targetAgentName ?? "Agent"} · ${payload.configPath ?? ""}`
+            }
+          />
           <NeedsYouPanelNote>
             Credential: {payload.sourceSecretLabel} (hidden). Reason given: “{payload.justification}” · {payload.expiresAt ? <>Expires {formatShortDate(payload.expiresAt)}</> : null}
           </NeedsYouPanelNote>
@@ -2704,14 +2798,19 @@ function RequestSecretProposalCard({
           <ConfirmationActionRow
             footerSlot={footerSlot}
             resetKey={`${interaction.id}:${interaction.status}`}
-            approveLabel={interaction.payload.acceptLabel ?? "Approve & bind"}
+            approveLabel={interaction.payload.acceptLabel ?? (isSecretKind ? "Approve secret" : "Approve & bind")}
             rejectLabel={denyLabel}
             reviseLabel={`${denyLabel}…`}
             sendLabel={denyLabel}
             compact
             allowRevise={interaction.payload.rejectRequiresReason === true}
             rejectRequiresReason={interaction.payload.rejectRequiresReason === true}
-            reasonPlaceholder={interaction.payload.declineReasonPlaceholder ?? "Optional: explain why this binding should not be created."}
+            reasonPlaceholder={
+              interaction.payload.declineReasonPlaceholder ??
+              (isSecretKind
+                ? "Optional: explain why this secret should not be saved."
+                : "Optional: explain why this binding should not be created.")
+            }
             working={working}
             actionError={actionError}
             preparingApproval={isInteractionPreparingApproval(interaction)}
@@ -2729,7 +2828,7 @@ function RequestSecretProposalCard({
 
   return (
     <div className="space-y-4">
-      <SecretProposalIdentityHeader state={state} />
+      <SecretProposalIdentityHeader state={state} isSecretKind={isSecretKind} />
       <SecretProposalDetails payload={payload} />
       <ProposalJustification justification={payload.justification} />
       <div className="flex items-center gap-2 text-(length:--text-micro) text-muted-foreground">
@@ -2741,13 +2840,18 @@ function RequestSecretProposalCard({
         <ConfirmationActionRow
           footerSlot={footerSlot}
           resetKey={`${interaction.id}:${interaction.status}`}
-          approveLabel={interaction.payload.acceptLabel ?? "Approve & bind"}
+          approveLabel={interaction.payload.acceptLabel ?? (isSecretKind ? "Approve secret" : "Approve & bind")}
           reviseLabel="Add reason…"
           rejectLabel={interaction.payload.rejectLabel ?? "Reject"}
           approveVariant="cta"
           allowRevise={interaction.payload.allowDeclineReason !== false}
           rejectRequiresReason={interaction.payload.rejectRequiresReason === true}
-          reasonPlaceholder={interaction.payload.declineReasonPlaceholder ?? "Optional: explain why this binding should not be created."}
+          reasonPlaceholder={
+            interaction.payload.declineReasonPlaceholder ??
+            (isSecretKind
+              ? "Optional: explain why this secret should not be saved."
+              : "Optional: explain why this binding should not be created.")
+          }
           working={working}
           celebrating={celebrating}
           actionError={actionError}
@@ -3425,11 +3529,13 @@ function RequestConfirmationCard({
     if (draftKey && !claimReviseDraftWork(draftKey, "accept")) return;
     setWorking("accept");
     setActionError(null);
+    armInteractionCelebration(interaction.id);
     try {
       await onAcceptInteraction(interaction);
       if (draftKey) clearReviseDraft(draftKey);
       triggerCelebration(interaction.id);
     } catch (error) {
+      clearInteractionCelebration(interaction.id);
       setActionError(resolutionErrorMessage(error));
     } finally {
       setWorking(null);
@@ -3814,10 +3920,12 @@ function RequestCheckboxConfirmationCard({
     if (!onAcceptInteraction || !selectionValid) return;
     setWorking("accept");
     setActionError(null);
+    armInteractionCelebration(interaction.id);
     try {
       await onAcceptInteraction(interaction, undefined, [...selectedOptionIds]);
       triggerCelebration(interaction.id);
     } catch (error) {
+      clearInteractionCelebration(interaction.id);
       setActionError(resolutionErrorMessage(error));
     } finally {
       setWorking(null);

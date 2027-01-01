@@ -117,6 +117,14 @@ describe("run_paperclip_script sandbox runtime", () => {
     expect(envelope.result).toBe("API GET failed (400)" + suffix);
   }, SANDBOX_TEST_TIMEOUT_MS);
 
+  it("explains how to resolve display keys for task list filters", () => {
+    const { description } = scriptDefinitionWithTools([{ name: "call_api", description: "API", readOnly: true }]);
+    expect(description).toMatch(/ids.*parentIds.*100 comma-separated.*UUIDs/);
+    expect(description).toMatch(/view=index.*view=rows.*without attention/);
+    expect(description).toContain("GET /api/issues/{id}");
+    expect(description).toContain("data.id");
+  });
+
   it("reports task sort validation and accepts the documented creation sort", async () => {
     const message = "sortField must be 'updated', 'created', or 'id' when provided";
     const server = createServer((req, res) => {

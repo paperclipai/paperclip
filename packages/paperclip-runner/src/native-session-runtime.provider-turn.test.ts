@@ -368,6 +368,27 @@ describe("the controller consumer with provider-started turn sequences", () => {
     expect(outcome.appended.filter(value => value.payload.origin === "provider").map(value => value.turnId)).toEqual(["provider-1", "provider-2"]);
   });
 
+  const workflowProgress = (workflow: boolean) => event("turn-1", "delegation.updated", {
+    schema: "paperclip.delegation.v1", delegationId: "workflow-1", action: "spawn", status: "running", children: [],
+    ...(workflow ? { workflow: { name: "review", description: null, startedAtMs: 1, phases: [],
+      agents: { total: 0, running: 0, completed: 0, failed: 0 }, totalTokens: 0, toolCalls: 0 } } : {}),
+  });
+
+  it.each([true, false])("counts the wait cap from the latest workflow report, and from nothing else (workflow: %s)", async (workflow) => {
+    const outcome = await run({
+      stream: turnOne(true), providerTurnWait: { capMs: 250 },
+      after: async (control) => {
+        for (let report = 0; report < 4; report += 1) {
+          await new Promise(resolve => setTimeout(resolve, 100));
+          control.push(workflowProgress(workflow));
+        }
+        control.push(...providerTurn("provider-1", { result: true }));
+      },
+    });
+    expect(outcome.outcome === "finalized").toBe(workflow);
+    expect(outcome.interrupt).toHaveBeenCalledTimes(workflow ? 0 : 1);
+  });
+
   it("does not reuse a pre-restart wait start time for a later wait after a provider-started turn", async () => {
     const outcome = await run({
       stream: turnOne(true), providerTurnWait: { capMs: 200, startedAtMs: Date.now() - 150 },

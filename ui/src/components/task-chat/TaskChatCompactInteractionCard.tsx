@@ -48,7 +48,7 @@ import type { MentionOption } from "@/components/MarkdownEditor";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { InteractionSuccessIcon } from "@/components/InteractionSuccessBurst";
-import { useCelebrationTrigger, useInteractionCelebration } from "@/lib/interaction-celebration";
+import { armInteractionCelebration, clearInteractionCelebration, useCelebrationTrigger, useInteractionCelebration } from "@/lib/interaction-celebration";
 import { Textarea } from "@/components/ui/textarea";
 import { Input } from "@/components/ui/input";
 import { describeInteractionAudience } from "@/lib/interaction-audience";
@@ -704,15 +704,22 @@ function ReceiptDisclosure({
           <dl className="grid gap-1 rounded-sm bg-muted/45 px-3 py-2.5 text-sm">
             <div>
               <dt className="text-xs text-muted-foreground">Secret</dt>
-              <dd>{interaction.payload.secretProposal.sourceSecretLabel}</dd>
+              <dd className="font-mono text-xs">{interaction.payload.secretProposal.sourceSecretLabel}</dd>
             </div>
-            <div>
-              <dt className="text-xs text-muted-foreground">Binding</dt>
-              <dd className="font-mono text-xs">
-                {interaction.payload.secretProposal.configPath} →{" "}
-                {interaction.payload.secretProposal.targetAgentName}
-              </dd>
-            </div>
+            {interaction.payload.secretProposal.proposalKind === "secret" ? (
+              <div>
+                <dt className="text-xs text-muted-foreground">Scope</dt>
+                <dd>Company secret (value hidden)</dd>
+              </div>
+            ) : (
+              <div>
+                <dt className="text-xs text-muted-foreground">Binding</dt>
+                <dd className="font-mono text-xs">
+                  {interaction.payload.secretProposal.configPath} →{" "}
+                  {interaction.payload.secretProposal.targetAgentName}
+                </dd>
+              </div>
+            )}
             <div>
               <dt className="text-xs text-muted-foreground">Why</dt>
               <dd>{interaction.payload.secretProposal.justification}</dd>
@@ -748,12 +755,9 @@ function ReceiptDisclosure({
     </div>
   );
 
-  const celebrating = useInteractionCelebration(
-    interaction.id,
-    interaction.status === "accepted" || interaction.status === "answered",
-  );
+  const succeeded = interaction.status === "accepted" || interaction.status === "answered";
+  const celebrating = useInteractionCelebration(interaction.id, succeeded);
   if (compact) {
-    const Icon = KIND_COPY[interaction.kind].icon;
     const summary =
       interaction.kind === "ask_user_questions" &&
       interaction.status === "answered"
@@ -776,18 +780,11 @@ function ReceiptDisclosure({
             className="flex w-6 shrink-0 items-center justify-center"
             data-testid="task-chat-interaction-receipt-icon-slot"
           >
-            {celebrating ? (
-              <InteractionSuccessIcon
-                celebrating
-                icon={Icon}
-              />
-            ) : (
-              <Icon
-                aria-hidden
-                className="h-3.5 w-3.5 shrink-0 text-muted-foreground"
-                data-testid="task-chat-interaction-receipt-icon"
-              />
-            )}
+            <InteractionSuccessIcon
+              celebrating={celebrating}
+              icon={succeeded ? Check : KIND_COPY[interaction.kind].icon}
+              className="size-3.5 shrink-0 text-muted-foreground"
+            />
           </span>
           <span>{summary}</span>
           <ChevronRight
@@ -874,6 +871,7 @@ function ConfirmationCard({
       return;
     if (!claimReviseDraftWork(sharedKey, action)) return;
     setActionError(null);
+    if (action === "accept") armInteractionCelebration(interaction.id);
     try {
       if (action === "accept") {
         await onAcceptInteraction?.(interaction);
@@ -884,6 +882,7 @@ function ConfirmationCard({
       if (draftKey) clearDraft(draftKey);
       clearReviseDraft(sharedKey);
     } catch (error) {
+      clearInteractionCelebration(interaction.id);
       setActionError(errorMessage(error));
     } finally {
       releaseReviseDraftWork(sharedKey);
@@ -958,15 +957,22 @@ function ConfirmationCard({
         <dl className="mt-3 grid gap-2 rounded-sm bg-muted/45 px-3 py-2.5 text-sm">
           <div>
             <dt className="text-xs text-muted-foreground">Secret</dt>
-            <dd>{interaction.payload.secretProposal.sourceSecretLabel}</dd>
+            <dd className="font-mono text-xs">{interaction.payload.secretProposal.sourceSecretLabel}</dd>
           </div>
-          <div>
-            <dt className="text-xs text-muted-foreground">Binding</dt>
-            <dd className="font-mono text-xs">
-              {interaction.payload.secretProposal.configPath} →{" "}
-              {interaction.payload.secretProposal.targetAgentName}
-            </dd>
-          </div>
+          {interaction.payload.secretProposal.proposalKind === "secret" ? (
+            <div>
+              <dt className="text-xs text-muted-foreground">Scope</dt>
+              <dd>Company secret (value hidden)</dd>
+            </div>
+          ) : (
+            <div>
+              <dt className="text-xs text-muted-foreground">Binding</dt>
+              <dd className="font-mono text-xs">
+                {interaction.payload.secretProposal.configPath} →{" "}
+                {interaction.payload.secretProposal.targetAgentName}
+              </dd>
+            </div>
+          )}
           <div>
             <dt className="text-xs text-muted-foreground">Why</dt>
             <dd>{interaction.payload.secretProposal.justification}</dd>
@@ -1177,6 +1183,7 @@ function CheckboxConfirmationCard({
       return;
     setWorking(action);
     setActionError(null);
+    if (action === "accept") armInteractionCelebration(interaction.id);
     try {
       if (action === "accept") {
         await onAcceptInteraction?.(interaction, undefined, [...selected]);
@@ -1186,6 +1193,7 @@ function CheckboxConfirmationCard({
       }
       if (draftKey) clearDraft(draftKey);
     } catch (error) {
+      clearInteractionCelebration(interaction.id);
       setActionError(errorMessage(error));
     } finally {
       setWorking(null);

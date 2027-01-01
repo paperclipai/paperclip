@@ -14,7 +14,7 @@ const meta = {
   component: RecordsStorybookHost,
   parameters: {
     layout: "fullscreen",
-    initialEntries: [`/PAP/records/item/${AUTONOMOUS_COMPANY_POST_RECORD_ID}`],
+    initialEntries: [`/PAP/databases/item/${AUTONOMOUS_COMPANY_POST_RECORD_ID}`],
     paperclip: {
       capabilities: ["records/record-documents-and-tasks", "records/schema-and-relations"],
       status: "current",
@@ -52,7 +52,7 @@ export const FullPageRecordDetail: Story = {
 export const SlideOverDetailDrawerOverTable: Story = {
   parameters: {
     initialEntries: [
-      `/PAP/records/aeo/blog-posts?record=${AUTONOMOUS_COMPANY_POST_RECORD_ID}`,
+      `/PAP/databases/aeo/blog-posts?record=${AUTONOMOUS_COMPANY_POST_RECORD_ID}`,
     ],
   },
   play: async ({ canvasElement }) => {
@@ -72,7 +72,7 @@ export const SlideOverDetailDrawerOverTable: Story = {
 export const CampaignDrawerWithRelationTables: Story = {
   parameters: {
     initialEntries: [
-      `/PAP/records/marketing/campaigns?record=${GOOGLE_ANTIGRAVITY_CAMPAIGN_RECORD_ID}`,
+      `/PAP/databases/marketing/campaigns?record=${GOOGLE_ANTIGRAVITY_CAMPAIGN_RECORD_ID}`,
     ],
     recordsFixture: {
       seedMarketingCampaign: true,
@@ -105,20 +105,11 @@ export const MarkdownDocumentEditMode: Story = {
       name: "How to run an autonomous software company",
     });
 
-    await userEvent.click(canvas.getByRole("button", { name: "Edit notes" }));
-
-    const editor = await canvas.findByRole("textbox", {
-      name: "Record document Markdown body",
-    });
+    const editor = await canvas.findByRole("textbox", { name: "Record notes" });
     await expect(editor).toHaveTextContent(
       /How to run an autonomous software company/i,
     );
-    await expect(
-      canvasElement.querySelector(".paperclip-mdxeditor"),
-    ).not.toBeNull();
-    await expect(
-      canvas.getByRole("button", { name: "Save" }),
-    ).toBeEnabled();
+    await expect(canvas.getByTestId("document-mode-trigger")).toHaveTextContent("Editing");
   },
 };
 

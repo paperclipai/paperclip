@@ -1,4 +1,5 @@
 import { preserveAcceptedRunUsageProjectionSql } from "../usage-receipts.js";
+import { answerDocumentQuestions } from "../document-questions.js";
 import { isContextCompactionRun } from "../context-compaction.js";
 import { isProviderInputLimitError, PROVIDER_INPUT_LIMIT_ERROR_CODE } from "../provider-input-limit.js";
 import { providerFailureFromError } from "../../vendor/paperclip-runner/index.js";
@@ -70,7 +71,7 @@ import { ChatControlRecoveryUnresolvedError } from "./queue.js";
 import { readTransientRecoveryContractFromRun, readHeartbeatRunErrorFamily, isTransientWorkspacePreparationCode } from "./retries.js";
 import { isInteractionOwnedTransientSetupCode } from "../failed-preparation-retry.js";
 import { hasPendingChatCompletionOutboxRetry } from "../chat-completion-delivery.js";
-import { RemoteWorkspacePreparationTimeoutError, REMOTE_WORKSPACE_RESTORE_FAILED_CODE, findRemoteWorkspaceRestoreError, isRemoteWorkspaceGitAuthFailedError, isRemoteWorkspaceGitNetworkFailedError, isRemoteWorkspaceSandboxDiskFullError } from "../remote-workspace-transport.js";
+import { RemoteWorkspacePreparationTimeoutError, REMOTE_WORKSPACE_RESTORE_FAILED_CODE, findRemoteWorkspaceRestoreError, isRemoteWorkspaceGitAuthFailedError, isRemoteWorkspaceGitNetworkFailedError, isRemoteWorkspaceSandboxDiskFullError, readRemoteWorkspaceGitAuthRepoUrl } from "../remote-workspace-transport.js";
 import { isPluginWorkspaceLifecycleChangedError, PLUGIN_WORKSPACE_LIFECYCLE_CHANGED_CODE } from "../plugin-workspace-lifecycle-error.js";
 import { isRemoteWorkspaceAuthorityChangedError, REMOTE_WORKSPACE_AUTHORITY_CHANGED_CODE } from "../remote-workspace-authority-error.js";
 import { escalateRemoteWorkspaceRestoreFailure } from "../remote-workspace-restore-recovery.js";
@@ -369,13 +370,20 @@ function findSecretProviderAccessDenied(error: unknown): boolean {
 }
 
 function findGitConnectionFailure(error: unknown) {
-  return mapErrorInCauseChain(error, (cause) => readGitConnectionFailure(cause));
+  const failure = mapErrorInCauseChain(error, (cause) => readGitConnectionFailure(cause));
+  if (failure) return failure;
+  if (!isRemoteWorkspaceSandboxDiskFullError(error) && isRemoteWorkspaceGitAuthFailedError(error)) {
+    return {
+      schemaVersion: 1 as const,
+      provider: "git" as const,
+      operation: "clone" as const,
+      reason: "authentication_failed" as const,
+    };
+  }
+  return null;
 }
 
 function findGitAuthenticationFailureCode(error: unknown): string | null {
-  if (isRemoteWorkspaceGitAuthFailedError(error)) {
-    return "github_auth_required";
-  }
   const failure = findGitConnectionFailure(error);
   return failure?.provider === "git" && failure.reason === "authentication_failed"
     ? "github_auth_required"
@@ -392,6 +400,20 @@ function findConfigurationIncompleteFailure(error: unknown): ConfigurationIncomp
   return mapErrorInCauseChain(error, (value) =>
     value instanceof ConfigurationIncompleteFailure ? value : null,
   );
+}
+
+function findEnvironmentInactiveOrNotFoundFailure(error: unknown): ConfigurationIncompleteFailure | null {
+  return mapErrorInCauseChain(error, (value) => {
+    if (value instanceof EnvironmentRunError && (value.code === "environment_inactive" || value.code === "environment_not_found")) {
+      return new ConfigurationIncompleteFailure(value.message, {
+        configurationIncomplete: {
+          reason: value.code,
+          environmentId: value.environmentId ?? null,
+        },
+      });
+    }
+    return null;
+  });
 }
 
 function findWorkspaceValidationFailure(error: unknown) {
@@ -1305,6 +1327,13 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           };
         }
 
+        if (existingRunComment && isConversation(issueContext) && livenessRun.status === "succeeded") {
+          await db.transaction((tx) => answerDocumentQuestions(tx, {
+            id: existingRunComment.id, body: existingRunComment.body, companyId: livenessRun.companyId,
+            agentId: agent.id, runId: livenessRun.id,
+          }));
+        }
+
         await recordRunPresentationDecision(db, { companyId: livenessRun.companyId,
           runId: livenessRun.id, issueId: issueId ?? undefined, decision: presentationDecision });
         await appendRunEvent(livenessRun, {
@@ -1812,7 +1841,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       redactFailureText(err instanceof Error ? err.message : "Unknown adapter failure"), thrownFailureCause);
     const workspaceValidationFailure = findWorkspaceValidationFailure(err);
     const configurationIncompleteFailure =
-      findConfigurationIncompleteFailure(err) ?? dotConfigIncompleteFailure(err, run);
+      findConfigurationIncompleteFailure(err) ??
+      findEnvironmentInactiveOrNotFoundFailure(err) ??
+      dotConfigIncompleteFailure(err, run);
     const recordedRun = await getRun(run.id).catch(() => null);
     const recordedResponsibleUserDenialCode =
       normalizeResponsibleUserDenialCode(recordedRun?.errorCode);
@@ -2424,6 +2455,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     );
     const configurationIncompleteSetupFailure =
       findConfigurationIncompleteFailure(outerErr) ??
+      findEnvironmentInactiveOrNotFoundFailure(outerErr) ??
       dotConfigIncompleteFailure(outerErr, run);
     const unresolvedBaseRefSetupFailure = isUnresolvedWorkspaceBaseRefError(
       outerErr,
@@ -2639,6 +2671,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           )
         : null);
     const connectionFailure = findGitConnectionFailure(outerErr);
+    const connectionFailureRepoUrl = connectionFailure
+      ? readRemoteWorkspaceGitAuthRepoUrl(outerErr)
+      : null;
     const setupFailureResultJson = {
       ...setupFailureDetails,
       ...(isAiProviderBudgetExhaustedError(outerErr)
@@ -2656,6 +2691,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ...(effectiveProviderFailure ? { providerFailure: { ...effectiveProviderFailure,
         message: redactCurrentUserText(identityRedactor.redact(effectiveProviderFailure.message), currentUserRedactionOptions) } } : {}),
       ...(connectionFailure ? { connectionFailure } : {}),
+      ...(connectionFailureRepoUrl ? { repoUrl: connectionFailureRepoUrl } : {}),
       ...(pluginTaskError ? { pluginTaskError } : {}),
       ...(resolvedEnvironmentProviderUnavailable?.environmentId ? { environmentProvider: {
         environmentId: resolvedEnvironmentProviderUnavailable.environmentId,

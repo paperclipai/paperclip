@@ -1,4 +1,5 @@
 import type { McpAppToolUi, McpIcon } from "../mcp-apps.js";
+import type { AgentAppearance } from "../agent-appearance.js";
 import type {
   ConnectionTokenIssuanceOutcome,
   ConnectionTokenIssuancePath,
@@ -126,6 +127,15 @@ export interface ToolRedactedValueSummary {
   redactedFields?: string[];
   artifactId?: string | null;
   contentDeletedAt?: string;
+  structuredDetails?: {
+    targetLabel: string | null;
+    targetSecondary: string | null;
+    targetUrl: string | null;
+    rationale: string | null;
+    contentPreview: { label: string; value: string } | null;
+    parameters: Array<{ label: string; value: string; rawKey: string; isContentBlock?: boolean }>;
+    diffFields: Array<{ label: string; rawKey: string; before: string | null; after: string | null }>;
+  } | null;
 }
 
 export type VercelConnectPrincipalMode = "app" | "user";
@@ -1248,10 +1258,33 @@ export interface ToolConnectionActivityResponse {
   >;
 }
 
+export interface ToolActionRequestAgentSummary {
+  id: string;
+  name: string;
+  urlKey: string;
+  status: string;
+  appearance: AgentAppearance | null;
+  avatarUrl: string | null;
+}
+
+export interface ToolActionRequestUserSummary {
+  id: string;
+  name: string;
+  avatarUrl: string | null;
+}
+
+export interface ToolActionRequestTaskSummary {
+  id: string;
+  identifier: string | null;
+  title: string;
+  status: string | null;
+  projectId?: string | null;
+}
+
 /**
  * A pending (or recently resolved) "Ask first" request, enriched with the
- * connection/app context the review-queue card needs to render a prosumer
- * sentence without extra round-trips.
+ * connection/app and provenance context the review-queue card needs to render
+ * without extra round-trips.
  */
 export interface ToolActionRequestListItem {
   request: ToolActionRequest;
@@ -1262,6 +1295,10 @@ export interface ToolActionRequestListItem {
   applicationName: string | null;
   riskLevel: ToolRiskLevel | null;
   requestedByAgentId: string | null;
+  requestedByAgent?: ToolActionRequestAgentSummary | null;
+  responsibleUser?: ToolActionRequestUserSummary | null;
+  task?: ToolActionRequestTaskSummary | null;
+  runId?: string | null;
 }
 
 export interface ToolActionRequestsResponse {
@@ -1598,6 +1635,12 @@ export interface ToolActionRequest {
   resolvedAt: Date | null;
   createdAt: Date;
   updatedAt: Date;
+}
+
+export interface ApproveToolActionRequestResponse extends ToolActionRequest {
+  resultSummary?: string | null;
+  error?: string | null;
+  autoApprovedActionRequestIds?: string[];
 }
 
 export interface ToolCallEvent {

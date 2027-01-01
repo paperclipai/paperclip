@@ -374,6 +374,13 @@ export interface SecretProposalAgentRef {
   icon: string | null;
 }
 
+/** Minimal user reference surfaced on a proposal (responsible human). */
+export interface SecretProposalUserRef {
+  id: string;
+  name: string;
+  image?: string | null;
+}
+
 /** Provenance link to the issue a proposal originated from. */
 export interface SecretProposalIssueRef {
   id: string;
@@ -398,6 +405,8 @@ export interface SecretProposalView {
   proposedName: string | null;
   proposedKey: string | null;
   proposedDescription: string | null;
+  /** Optional env var name to grant the proposing agent itself in the same approval. */
+  selfEnvVarName?: string | null;
   valueFingerprintSha256: string | null;
   valueLength: number | null;
 
@@ -419,6 +428,7 @@ export interface SecretProposalView {
 
   // --- provenance ---
   proposedBy: SecretProposalAgentRef;
+  responsibleUser?: SecretProposalUserRef | null;
   originIssue: SecretProposalIssueRef | null;
   originRunId: string;
   /** ISO timestamp; pending proposals auto-expire (default 14d). */

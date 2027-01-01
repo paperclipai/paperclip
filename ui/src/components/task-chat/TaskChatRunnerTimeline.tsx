@@ -8,7 +8,8 @@ import { groupImageResources } from "./image-resources";
 import type { TaskChatActivityPhaseItem, TaskChatTurnChildItem, TaskChatTurnItem } from "./task-chat-model";
 
 function isRunnerWorkRow(row: TaskChatTurnChildItem) {
-  return row.kind === "activity_phase" || row.kind === "subagent_group";
+  // A workflow that is still running stays in view below the reply's fold.
+  return row.kind === "activity_phase" || row.kind === "subagent_group" || (row.kind === "workflow" && row.status !== "running");
 }
 
 type Activity = TaskChatActivityPhaseItem["items"][number];
@@ -52,7 +53,7 @@ export function TaskChatRunnerTimeline({ turnId, rows, completed, keepText = fal
   const activities = phases.flatMap(phase => phase.items);
   const names = activities.map(callName).filter((name): name is string => Boolean(name));
   const checks = activities.some(item => item.kind === "protocol" && item.surface === "provider_activity" && item.family === "verification");
-  const localLabel = phases.some(phase => (phase.interstitial && !keepText) || phase.items.length) || rows.some(row => row.kind === "subagent_group")
+  const localLabel = phases.some(phase => (phase.interstitial && !keepText) || phase.items.length) || rows.some(row => row.kind !== "activity_phase" && isRunnerWorkRow(row))
     ? commandLabel(names.length, names[0], checks) : null;
   const label = history?.label ?? localLabel;
   const fold = completed && Boolean(label);
