@@ -15,7 +15,7 @@ function fixture(t) {
   return { root, pack };
 }
 
-for (const platform of ["darwin-arm64", "darwin-x64", "linux-x64"]) {
+for (const platform of ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]) {
   test(`relocates the installed ${platform} Copilot command and preserves arguments and exit status`, (t) => {
     const { root, pack } = fixture(t);
     const name = `copilot-${platform}`;
@@ -47,7 +47,7 @@ for (const platform of ["darwin-arm64", "darwin-x64", "linux-x64"]) {
 test("does not create commands for absent optional platform packages", (t) => {
   const { pack } = fixture(t);
   writePortableCopilotShims(pack);
-  for (const platform of ["darwin-arm64", "darwin-x64", "linux-x64"]) {
+  for (const platform of ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]) {
     assert.equal(existsSync(join(pack, "node_modules", ".bin", `copilot-${platform}`)), false);
   }
 });
@@ -79,31 +79,33 @@ function providerAsset(pack, platform, executable) {
   writeFileSync(join(directory, "copilot"), executable, { mode: 0o755 });
 }
 
-test("points the Copilot command at the identical provider asset and drops the npm copy", (t) => {
-  const { root, pack } = fixture(t);
-  const executable = '#!/bin/sh\nprintf "asset %s\\n" "$@"\nexit 17\n';
-  const { name, entry } = pnpmCopilot(pack, "linux-x64", executable);
-  providerAsset(pack, "linux-x64", executable);
+for (const platform of ["linux-x64", "linux-arm64"]) {
+  test(`points the ${platform} Copilot command at the identical provider asset and drops the npm copy`, (t) => {
+    const { root, pack } = fixture(t);
+    const executable = '#!/bin/sh\nprintf "asset %s\\n" "$@"\nexit 17\n';
+    const { name, entry } = pnpmCopilot(pack, platform, executable);
+    providerAsset(pack, platform, executable);
 
-  writePortableCopilotShims(pack);
-  assert.equal(existsSync(entry), false);
-  assert.equal(existsSync(join(pack, "node_modules", "@github")), false);
-  const relocated = join(root, "relocated pack");
-  renameSync(pack, relocated);
-  const result = spawnSync(join(relocated, "node_modules", ".bin", name), ["one argument"], {
-    cwd: root, env: { PATH: "/usr/bin:/bin" }, encoding: "utf8", timeout: 5_000,
+    writePortableCopilotShims(pack);
+    assert.equal(existsSync(entry), false);
+    assert.equal(existsSync(join(pack, "node_modules", "@github")), false);
+    const relocated = join(root, "relocated pack");
+    renameSync(pack, relocated);
+    const result = spawnSync(join(relocated, "node_modules", ".bin", name), ["one argument"], {
+      cwd: root, env: { PATH: "/usr/bin:/bin" }, encoding: "utf8", timeout: 5_000,
+    });
+    assert.equal(result.status, 17);
+    assert.equal(result.stdout, "asset one argument\n");
   });
-  assert.equal(result.status, 17);
-  assert.equal(result.stdout, "asset one argument\n");
-});
 
-test("keeps the npm Copilot copy when the provider asset differs", (t) => {
-  const { pack } = fixture(t);
-  const { name, entry } = pnpmCopilot(pack, "linux-x64", "#!/bin/sh\necho npm\n");
-  providerAsset(pack, "linux-x64", "#!/bin/sh\necho asset\n");
+  test(`keeps the ${platform} npm Copilot copy when the provider asset differs`, (t) => {
+    const { pack } = fixture(t);
+    const { name, entry } = pnpmCopilot(pack, platform, "#!/bin/sh\necho npm\n");
+    providerAsset(pack, platform, "#!/bin/sh\necho asset\n");
 
-  writePortableCopilotShims(pack);
-  assert.equal(existsSync(entry), true);
-  const result = spawnSync(join(pack, "node_modules", ".bin", name), [], { env: { PATH: "/usr/bin:/bin" }, encoding: "utf8", timeout: 5_000 });
-  assert.equal(result.stdout, "npm\n");
-});
+    writePortableCopilotShims(pack);
+    assert.equal(existsSync(entry), true);
+    const result = spawnSync(join(pack, "node_modules", ".bin", name), [], { env: { PATH: "/usr/bin:/bin" }, encoding: "utf8", timeout: 5_000 });
+    assert.equal(result.stdout, "npm\n");
+  });
+}
