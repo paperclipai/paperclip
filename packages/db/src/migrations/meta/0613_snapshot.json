@@ -1,6 +1,6 @@
 {
-  "id": "6f702034-d402-443d-b553-75054e036239",
-  "prevId": "f5795c5b-b568-41ab-b26a-0ed48f884996",
+  "id": "6fff2c29-d926-421c-8f4c-d8b92bb8a8e3",
+  "prevId": "40c8bf3b-4aeb-427e-9363-a30fcb639472",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -4997,6 +4997,34 @@
           ],
           "isUnique": false,
           "where": "\"agent_wakeup_requests\".\"idempotency_key\" IS NOT NULL",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "agent_wakeup_requests_external_work_key_idx": {
+          "name": "agent_wakeup_requests_external_work_key_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "lower(\"idempotency_key\")",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "agent_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"agent_wakeup_requests\".\"idempotency_key\" LIKE 'muse-work:%' OR \"agent_wakeup_requests\".\"idempotency_key\" LIKE 'dot-work:%'",
           "concurrently": true,
           "method": "btree",
           "with": {}
@@ -20645,6 +20673,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "self_env_var_name": {
+          "name": "self_env_var_name",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "justification": {
           "name": "justification",
           "type": "text",
@@ -32647,6 +32681,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "record_id": {
+          "name": "record_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
         "document_id": {
           "name": "document_id",
           "type": "uuid",
@@ -32909,6 +32949,21 @@
           "concurrently": false,
           "method": "gin",
           "with": {}
+        },
+        "document_annotation_comments_record_idx": {
+          "name": "document_annotation_comments_record_idx",
+          "columns": [
+            {
+              "expression": "record_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -32970,6 +33025,19 @@
           "tableTo": "cases",
           "columnsFrom": [
             "case_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "document_annotation_comments_record_id_records_id_fk": {
+          "name": "document_annotation_comments_record_id_records_id_fk",
+          "tableFrom": "document_annotation_comments",
+          "tableTo": "records",
+          "columnsFrom": [
+            "record_id"
           ],
           "columnsTo": [
             "id"
@@ -33075,7 +33143,7 @@
       "checkConstraints": {
         "document_annotation_comments_exactly_one_owner_chk": {
           "name": "document_annotation_comments_exactly_one_owner_chk",
-          "value": "num_nonnulls(\"document_annotation_comments\".\"issue_id\", \"document_annotation_comments\".\"routine_id\", \"document_annotation_comments\".\"case_id\") = 1"
+          "value": "num_nonnulls(\"document_annotation_comments\".\"issue_id\", \"document_annotation_comments\".\"routine_id\", \"document_annotation_comments\".\"case_id\", \"document_annotation_comments\".\"record_id\") = 1"
         }
       },
       "isRLSEnabled": false
@@ -33111,6 +33179,12 @@
         },
         "case_id": {
           "name": "case_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "record_id": {
+          "name": "record_id",
           "type": "uuid",
           "primaryKey": false,
           "notNull": false
@@ -33448,6 +33522,21 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
+        },
+        "document_annotation_threads_record_idx": {
+          "name": "document_annotation_threads_record_idx",
+          "columns": [
+            {
+              "expression": "record_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -33496,6 +33585,19 @@
           "tableTo": "cases",
           "columnsFrom": [
             "case_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "document_annotation_threads_record_id_records_id_fk": {
+          "name": "document_annotation_threads_record_id_records_id_fk",
+          "tableFrom": "document_annotation_threads",
+          "tableTo": "records",
+          "columnsFrom": [
+            "record_id"
           ],
           "columnsTo": [
             "id"
@@ -33575,7 +33677,7 @@
       "checkConstraints": {
         "document_annotation_threads_exactly_one_owner_chk": {
           "name": "document_annotation_threads_exactly_one_owner_chk",
-          "value": "num_nonnulls(\"document_annotation_threads\".\"issue_id\", \"document_annotation_threads\".\"routine_id\", \"document_annotation_threads\".\"case_id\") = 1"
+          "value": "num_nonnulls(\"document_annotation_threads\".\"issue_id\", \"document_annotation_threads\".\"routine_id\", \"document_annotation_threads\".\"case_id\", \"document_annotation_threads\".\"record_id\") = 1"
         }
       },
       "isRLSEnabled": false
@@ -33802,6 +33904,12 @@
         "created_by_user_id": {
           "name": "created_by_user_id",
           "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "contributor_user_ids": {
+          "name": "contributor_user_ids",
+          "type": "jsonb",
           "primaryKey": false,
           "notNull": false
         },
@@ -53937,6 +54045,28 @@
           ],
           "isUnique": false,
           "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "issues_external_intake_key_idx": {
+          "name": "issues_external_intake_key_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "lower(\"origin_id\")",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"issues\".\"origin_id\" LIKE 'dot-intake:%'",
+          "concurrently": true,
           "method": "btree",
           "with": {}
         },
@@ -82306,6 +82436,28 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
+        },
+        "muse_mailbox_offer_idx": {
+          "name": "muse_mailbox_offer_idx",
+          "columns": [
+            {
+              "expression": "assignment_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"muse_mailbox_items\".\"kind\" = 'assignment'",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -86688,6 +86840,109 @@
           ]
         }
       },
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.tool_invocation_result_artifacts": {
+      "name": "tool_invocation_result_artifacts",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "invocation_id": {
+          "name": "invocation_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "content": {
+          "name": "content",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "tool_invocation_result_artifacts_invocation_uq": {
+          "name": "tool_invocation_result_artifacts_invocation_uq",
+          "columns": [
+            {
+              "expression": "invocation_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "tool_invocation_result_artifacts_company_idx": {
+          "name": "tool_invocation_result_artifacts_company_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "tool_invocation_result_artifacts_company_id_companies_id_fk": {
+          "name": "tool_invocation_result_artifacts_company_id_companies_id_fk",
+          "tableFrom": "tool_invocation_result_artifacts",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "tool_invocation_result_artifacts_invocation_id_tool_invocations_id_fk": {
+          "name": "tool_invocation_result_artifacts_invocation_id_tool_invocations_id_fk",
+          "tableFrom": "tool_invocation_result_artifacts",
+          "tableTo": "tool_invocations",
+          "columnsFrom": [
+            "invocation_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {},
       "isRLSEnabled": false

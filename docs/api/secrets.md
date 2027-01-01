@@ -79,7 +79,26 @@ GET /api/agents/me/secret-proposals
 DELETE /api/agents/me/secret-proposals/{proposalId}
 ```
 
-An agent can ask Paperclip to bind an existing secret under a new path without
+An agent can also propose creating a new company secret (`kind: "secret"`) and optionally request **self-access** to that secret as an environment variable in the same single approval:
+
+```json
+POST /api/agents/me/secret-proposals
+{
+  "kind": "secret",
+  "name": "integrations/xai/api-key",
+  "value": "xai-live-...",
+  "justification": "Needed to run Grok research queries",
+  "grantSelfAccess": true,
+  "envVarName": "XAI_API_KEY"
+}
+```
+
+- `grantSelfAccess` (optional boolean, defaults to `false`): when `true` (or when `envVarName` is provided), approving the secret proposal creates the company secret and binds `env.<ENV_VAR_NAME>` on the proposing agent in one atomic approval.
+- `envVarName` (optional string, must match `/^[A-Za-z_][A-Za-z0-9_]*$/`): overrides the environment variable name bound to the proposing agent. When omitted with `grantSelfAccess: true`, Paperclip derives a default uppercase `SNAKE_CASE` env var name from the proposed secret's leaf name (or normalized key).
+- **Self-only boundary:** `kind: "secret"` proposals can only request access for the proposing agent itself. Any attempt to specify another agent (`targetAgentId`, `targetAgentIds`, `agentIds`, `grantAgentIds`, or `targetType`) is rejected with `403 Forbidden`. Granting secrets to other agents requires a separate `kind: "binding"` proposal.
+- **No undisclosed cascade grants:** A dependent `kind: "binding"` proposal cannot cascade-approve (`cascade: true`) a pending `kind: "secret"` proposal that requests `selfEnvVarName` (`409 Conflict`); the prerequisite secret proposal must be approved directly first so the self-access grant is explicitly reviewed.
+
+An agent can also ask Paperclip to bind an existing secret under a new path without
 knowing a secret ID. Set `kind` to `binding` and identify the source by the
 agent's own existing `env.*` or `access.*` config path:
 
@@ -140,7 +159,7 @@ Query parameters for `GET /api/companies/{companyId}/secret-proposals`:
 - `order`: optional sort order, `created` (default) or `resolved`. Other values return `422 Unprocessable Entity`.
 - `limit` / `offset`: optional pagination bounds (returned with `X-Pagination-*` headers).
 
-Responses return non-secret metadata only (never raw secret values), including provenance (`proposedByAgentId`, `originIssueId`, `originIssueIdentifier`, `originIssueTitle`, and responsible user metadata). Approving or rejecting a `secret`-kind proposal requires company admin access; resolving a `binding`-kind proposal requires `agent_config:update` permission on the target agent.
+Responses return non-secret metadata only (never raw secret values), including provenance (`proposedByAgentId`, `originIssueId`, `originIssueIdentifier`, `originIssueTitle`, `selfEnvVarName`, and responsible user metadata). Approving or rejecting a `secret`-kind proposal requires company admin access; when a `secret`-kind proposal also requests self-access (`selfEnvVarName`), approving additionally requires `agent_config:update` permission on the proposing agent. Resolving a `binding`-kind proposal requires `agent_config:update` permission on the target agent.
 
 ## List Secrets
 
