@@ -2109,6 +2109,10 @@ export function pluginLoader(
 
       log.info("plugin-loader: loading all ready plugins");
 
+      if (shuttingDown) {
+        return { total: 0, succeeded: 0, failed: 0, results: [] };
+      }
+
       // Fetch all plugins in ready status, ordered by installOrder
       const readyPlugins = (await registry.listByStatus("ready")) as PluginRecord[];
 
@@ -2125,6 +2129,7 @@ export function pluginLoader(
       const erroredPlugins = (await registry.listByStatus("error")) as PluginRecord[];
       const retriedPlugins: PluginRecord[] = [];
       for (const plugin of erroredPlugins) {
+        if (shuttingDown) break;
         try {
           const flipped = (await registry.updateStatus(plugin.id, { status: "ready" })) as PluginRecord | null;
           if (flipped) retriedPlugins.push(flipped);
@@ -2472,35 +2477,45 @@ export function pluginLoader(
     } = runtimeServices;
 
     try {
-      // Recheck current registry status once a concurrency slot is acquired so
-      // plugins disabled or uninstalled while queued never spawn a worker.
-      const currentRecord = (await registry.getById(pluginId)) as PluginRecord | null | undefined;
-      if (currentRecord !== undefined) {
-        if (!currentRecord || currentRecord.status !== "ready") {
-          const statusLabel = currentRecord?.status ?? "deleted";
-          log.info(
-            { pluginId, pluginKey, status: statusLabel },
-            "plugin-loader: skipping activation because plugin is no longer ready",
-          );
-          return {
-            plugin: currentRecord ?? activePlugin,
-            success: false,
-            error: `Plugin status changed to '${statusLabel}' before activation`,
-            registered,
-          };
+      const abortIfUnavailable = async (
+        phase: "before" | "during",
+      ): Promise<PluginLoadResult | null> => {
+        const currentRecord = shuttingDown
+          ? null
+          : ((await registry.getById(pluginId)) as PluginRecord | null);
+        if (!shuttingDown && currentRecord && currentRecord.status === "ready") {
+          activePlugin = currentRecord;
+          manifest = activePlugin.manifestJson;
+          return null;
         }
-        activePlugin = currentRecord;
-        manifest = activePlugin.manifestJson;
-      }
-
-      if (shuttingDown) {
+        const statusLabel = shuttingDown ? "shutting_down" : (currentRecord?.status ?? "deleted");
+        log.info(
+          { pluginId, pluginKey, status: statusLabel, phase },
+          registered.worker
+            ? "plugin-loader: tearing down worker because loader is shutting down or plugin status changed during activation"
+            : "plugin-loader: skipping activation because loader is shutting down or plugin is no longer ready",
+        );
+        if (registered.worker) {
+          await teardownPluginRuntime(pluginId, pluginKey);
+          registered.worker = false;
+          registered.jobs = 0;
+          registered.eventSubscriptions = 0;
+          registered.tools = 0;
+        }
         return {
-          plugin: activePlugin,
+          plugin: currentRecord ?? activePlugin,
           success: false,
-          error: "Plugin loader is shutting down",
+          error: shuttingDown
+            ? "Plugin loader is shutting down"
+            : `Plugin status changed to '${statusLabel}' ${phase} activation`,
           registered,
         };
-      }
+      };
+
+      // Recheck shutdown and current registry status once a concurrency slot is
+      // acquired so plugins disabled or uninstalled while queued never spawn a worker.
+      const preStartAbort = await abortIfUnavailable("before");
+      if (preStartAbort) return preStartAbort;
 
       log.info(
         { pluginId, pluginKey, version: activePlugin.version },
@@ -2624,30 +2639,9 @@ export function pluginLoader(
 
       // Recheck shutdown and registry status right after worker start so a
       // plugin disabled/uninstalled or interrupted by shutdown during cold
-      // start is torn down before registering jobs, events, or tools.
-      const postStartRecord = shuttingDown
-        ? null
-        : ((await registry.getById(pluginId)) as PluginRecord | null | undefined);
-      if (
-        shuttingDown
-        || (postStartRecord !== undefined && (!postStartRecord || postStartRecord.status !== "ready"))
-      ) {
-        const statusLabel = shuttingDown ? "shutting_down" : (postStartRecord?.status ?? "deleted");
-        log.info(
-          { pluginId, pluginKey, status: statusLabel },
-          "plugin-loader: tearing down worker because loader is shutting down or plugin status changed during activation",
-        );
-        await teardownPluginRuntime(pluginId, pluginKey);
-        registered.worker = false;
-        return {
-          plugin: postStartRecord ?? activePlugin,
-          success: false,
-          error: shuttingDown
-            ? "Plugin loader is shutting down"
-            : `Plugin status changed to '${statusLabel}' during activation`,
-          registered,
-        };
-      }
+      // start is torn down before config replay or job/event/tool registration.
+      const postStartAbort = await abortIfUnavailable("during");
+      if (postStartAbort) return postStartAbort;
 
       log.info(
         { pluginId, pluginKey },
@@ -2674,6 +2668,7 @@ export function pluginLoader(
       // worker's proactive company scopes before startup); no second listConfigs
       // round-trip is needed here.
       for (const row of configRows) {
+        if (shuttingDown) break;
         try {
           await workerManager.call(pluginId, "configChanged", {
             config: (row.configJson ?? {}) as Record<string, unknown>,
@@ -2704,12 +2699,28 @@ export function pluginLoader(
         }
       }
 
+      if (shuttingDown || configRows.length > 0) {
+        const postConfigAbort = await abortIfUnavailable("during");
+        if (postConfigAbort) return postConfigAbort;
+      }
+
       // ------------------------------------------------------------------
       // 6. Sync job declarations and register with scheduler
       // ------------------------------------------------------------------
       const jobDeclarations = manifest.jobs ?? [];
       await jobStore.syncJobDeclarations(pluginId, jobDeclarations);
+      if (shuttingDown) {
+        const postSyncAbort = await abortIfUnavailable("during");
+        if (postSyncAbort) return postSyncAbort;
+      }
       await jobScheduler.registerPlugin(pluginId);
+
+      // Final shutdown/status check after all async setup awaits and before
+      // synchronous event/tool registration so a plugin disabled or shut down
+      // mid-registration is torn down cleanly and never leaves live jobs/tools.
+      const preRegisterAbort = await abortIfUnavailable("during");
+      if (preRegisterAbort) return preRegisterAbort;
+
       if (jobDeclarations.length > 0) {
         registered.jobs = jobDeclarations.length;
 
