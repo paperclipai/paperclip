@@ -13,7 +13,7 @@ import { reportTaskInterruptionFailure } from "../error-reporter.js";
 import { isAiAuthenticationActionRequired, isAiAuthenticationBlocked, isAiAuthenticationRepairable } from "./ai-auth-failure.js";
 import { CLAUDE_CODE_VERSION_FAILURE, claudeCodeRetryBlocks, describeClaudeCodeVersionFailure } from "./claude-code-version-failure.js";
 import { isProviderQuotaActionRequired } from "./provider-quota-reset.js";
-import { DOT_SUBSCRIPTION_EXPIRED, isDotSubscriptionExpiredConfiguration } from "../modules/external-agents/dot-subscription.js";
+import { DOT_SUBSCRIPTION_EXPIRED, isDotSubscriptionExpiredConfiguration } from "./configuration-incomplete.js";
 import { buildConfigurationIncompleteRecoveryNoticeSeed, describeUnavailableCompanySecret } from "./recovery/stranded-notice.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";

@@ -1,4 +1,4 @@
-import { DOT_SUBSCRIPTION_EXPIRED, isDotSubscriptionExpiredConfiguration } from "../../modules/external-agents/dot-subscription.js";
+import { DOT_SUBSCRIPTION_EXPIRED, isDotSubscriptionExpiredConfiguration } from "../configuration-incomplete.js";
 import { ENV_VAR_NAME_RE, type IssueCommentMetadata, type IssueCommentPresentation } from "@paperclipai/shared";
 import type { PluginWorkspaceOperationFailureReason } from "@paperclipai/plugin-sdk";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";

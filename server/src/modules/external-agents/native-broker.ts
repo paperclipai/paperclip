@@ -20,8 +20,8 @@ import { agents, companies, issues, authUsers, companyMemberships, heartbeatRuns
 import { issueReadSqlCondition } from "../../services/authorization.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "../../services/native-runtime/native-review-participant.js";
 import { conflict, forbidden } from "../../errors.js";
-import { ConfigurationIncompleteFailure } from "../../services/configuration-incomplete.js";
-import { dotSubscriptionExpiredConfiguration, dotSubscriptionScope } from "./dot-subscription.js";
+import { ConfigurationIncompleteFailure, dotSubscriptionExpiredConfiguration } from "../../services/configuration-incomplete.js";
+import { dotSubscriptionScope } from "./dot-subscription.js";
 import { externalOperationDigest, digestPaperclipSemanticContent, parsePaperclipQuestionSet, type ExternalProviderOperation, type ExternalProviderPort, type DotBindingSnapshot } from "../../vendor/paperclip-runner/index.js";
 import { consumeDotHistoryReceipt } from "../../services/dot-assignment-follow-up.js";
 import { grokRoutineService, isGrokProactiveRequest, lockGrokRoutineAcceptance } from "../../services/grok-bot/routine.js";

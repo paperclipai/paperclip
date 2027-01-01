@@ -1,8 +1,8 @@
-import { ConfigurationIncompleteFailure, configurationIncompleteRecoveryFingerprint } from "../configuration-incomplete.js";
-import { isDotSubscriptionExpiredConfiguration } from "../../modules/external-agents/dot-subscription.js";
+import { ConfigurationIncompleteFailure, configurationIncompleteRecoveryFingerprint, isDotSubscriptionExpiredConfiguration } from "../configuration-incomplete.js";
 import { currentControllerProcess } from "../controller-process-identity.js";
 import { assertHostProcessAllowed, hostProcessesRestricted } from "@paperclipai/adapter-utils/host-process-policy";
 import { isConfirmedStoppedUnavailablePluginCheckpoint } from "../environment-task-runtime.js";
+import { buildConfigurationIncompleteRecoveryNoticeSeed } from "../recovery/stranded-notice.js";
 import { remoteExecutionHasStopped } from "../remote-execution-termination.js";
 import { isAntigravitySwarmExecution } from "../antigravity-swarm.js";
 import { applyNativeAcceptedOutcome, nativeRetainsWarmSession, readNativeAcceptedOutcome, type NativeAcceptedOutcome } from "./native-accepted-outcome.js";
@@ -20692,6 +20692,7 @@ async function executePaperclipNativeSessionAttempt(
             } } : {}),
             coordinatorAttempt: attempt,
             sourceFailureCode,
+            ...(dotSubscriptionFailure ? { configurationIncompleteReason: dotSubscriptionFailure.reason } : {}),
             ...(remoteRunnerRecovery ? { remoteRunnerRecovery } : {}),
             ...(pluginTaskError ? { pluginTaskError } : {}),
             recoveryDisposition: failureCode,
@@ -20708,7 +20709,7 @@ async function executePaperclipNativeSessionAttempt(
             } } : {}),
           },
           nextAction:
-            dotSubscriptionFailure ? message
+            dotSubscriptionFailure ? buildConfigurationIncompleteRecoveryNoticeSeed(dotSubscriptionFailure).nextAction
               : providerLimit
               ? providerLimit.nextAction
               : sourceFailureCode === "native_permission_declined"

@@ -1470,7 +1470,8 @@ describe("durable Dot Runner integration", () => {
       expect(actions).toContainEqual(expect.objectContaining({
         kind: "configuration_validation", ownerType: "board",
         fingerprint: `source_scoped_recovery:${company.id}:${chat.id}:configuration_incomplete:dot_subscription_expired:${agent.id}`,
-        nextAction: expect.stringContaining("Open Runtime, renew task updates, and retry"),
+        evidence: expect.objectContaining({ configurationIncompleteReason: "dot_subscription_expired" }),
+        nextAction: expect.stringContaining("Copy renewal prompt"),
       }));
       await request(board).get(`/api/companies/${company.id}/agents/${agent.id}/dot-binding`).expect(200).expect(({ body }) => {
         expect(body).toMatchObject({ agentStatus: "idle", binding: {
@@ -1604,6 +1605,7 @@ describe("durable Dot Runner integration", () => {
         kind: "configuration_validation",
         cause: "configuration_incomplete",
         ownerType: "board",
+        evidence: { configurationIncompleteReason: "dot_subscription_expired" },
         nextAction: expect.stringContaining("paperclip.dot.mailbox_updated"),
       });
       expect(expiredAction?.nextAction).not.toContain("secret");
