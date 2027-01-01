@@ -289,7 +289,11 @@ export class LiveDocumentSession {
   }
 
   changeText(markdown: string) {
-    this.host?.replaceText(markdown);
+    const { host } = this;
+    if (!host) return;
+    const before = host.editor.state;
+    host.replaceText(markdown);
+    restoreTypedSpace(host.editor, before);
   }
 
   mergeRevision(revision: DocumentLiveRevision): boolean {

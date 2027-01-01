@@ -344,7 +344,7 @@ describe("live documents", () => {
     expect([...ann.text.matchAll(/cat/g)]).toHaveLength(isReceived ? 1 : 2);
   });
 
-  it.each(["a full merge", "a saved revision"])("keep the space that someone just typed when %s arrives", async (kind) => {
+  it.each(["a full merge", "a saved revision", "an accepted suggestion"])("keep the space that someone just typed when %s arrives", async (kind) => {
     const server = new TestServer("One\n\nTwo");
     const ann = open(server, "Ann");
     const ben = open(server, "Ben");
@@ -364,7 +364,8 @@ describe("live documents", () => {
       ann.isOffline = false;
     } else {
       await run();
-      server.saveOutside("The One\n\nTwo");
+      if (kind === "a saved revision") server.saveOutside("The One\n\nTwo");
+      else ann.session.changeText("The One cat\n\nTwo");
     }
     await run(40_000);
     for (const letter of "dog") ann.typeAt(letter, null);
