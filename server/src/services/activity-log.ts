@@ -11,7 +11,7 @@ import type { Db } from "@paperclipai/db";
 
 /** Activity persistence needs query/transaction capability, not a pool client. */
 type ActivityDb = Pick<Db, "select" | "insert" | "update" | "transaction">;
-import { activityLog, agentApiKeys, agents, companies, heartbeatRuns, issues } from "@paperclipai/db";
+import { activityLog, afterTransactionCommit, agentApiKeys, agents, companies, heartbeatRuns, issues } from "@paperclipai/db";
 import { isUuidLike, PLUGIN_EVENT_TYPES, type PluginEventType } from "@paperclipai/shared";
 import type { PluginEvent } from "@paperclipai/plugin-sdk";
 import { publishLiveEvent } from "./live-events.js";
@@ -365,6 +365,11 @@ export async function persistActivity(
       prepared.responsibleUserId,
     ),
   };
+}
+
+export async function logActivityAfterCommit(tx: ActivityDb, input: LogActivityInput) {
+  const { publication } = await persistActivity(tx, input);
+  afterTransactionCommit(() => publishActivity(publication));
 }
 
 export async function logActivity(

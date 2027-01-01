@@ -432,6 +432,7 @@ export function headlessQueuesEventsRoutes(
       db,
       issue.id,
       actor,
+      req.actor,
       req.body,
       req.header("x-paperclip-claim-token") ?? undefined,
     );

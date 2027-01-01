@@ -7,6 +7,7 @@ import {
   describe,
   expect,
   it,
+  onTestFinished,
   vi,
 } from "vitest";
 import { and, eq } from "drizzle-orm";
@@ -16,12 +17,15 @@ import {
   companies,
   companyMemberships,
   createDb,
+  issueThreadInteractions,
   type Db,
 } from "@paperclipai/db";
 import { paperclip } from "@paperclipai/shared/sdk";
 import { errorHandler } from "../middleware/error-handler.js";
 import { headlessChannelsSchemasRoutes } from "../routes/headless-channels-schemas.js";
 import { headlessQueuesEventsRoutes } from "../routes/headless-queues-events.js";
+import * as headless from "../services/headless-common.js";
+import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import type { heartbeatService } from "../services/heartbeat.js";
 import {
   getEmbeddedPostgresTestSupport,
@@ -390,6 +394,36 @@ describeEmbeddedPostgres("headless task workflows, claim filters, and channel ad
       releaseLease: true,
     });
     expect(unclaimedDeps.blockedBy.map((d) => d.id)).toContain(taskA.id);
+  });
+
+  it("expires and announces a pending confirmation only when cancellation commits", async () => {
+    const board = makeBoardClient();
+    const task = await board.tasks.create("ops/cancel", "Check the rollout");
+    const claim = await board.tasks.claim(task.identifier);
+    if (!claim) throw new Error("Expected to claim the task");
+    const card = await claim.confirm("Proceed?", { humanOnly: true });
+    const readCard = () => db.select().from(issueThreadInteractions)
+      .where(eq(issueThreadInteractions.id, card.id)).then(([row]) => row);
+
+    const expired = vi.fn();
+    const unsubscribe = subscribeCompanyLiveEvents(companyId, (event) => {
+      if (event.type === "activity.logged" && event.payload?.entityId === task.id
+        && event.payload.action === "issue.thread_interaction_expired") expired();
+    });
+    const append = vi.spyOn(headless, "appendBoardEvent").mockRejectedValueOnce(new Error("event write failed"));
+    onTestFinished(() => {
+      append.mockRestore();
+      unsubscribe();
+    });
+
+    await expect(board.tasks.cancel(task.identifier)).rejects.toMatchObject({ status: 500 });
+    expect(await readCard()).toMatchObject({ status: "pending" });
+    expect(expired).not.toHaveBeenCalled();
+
+    const cancelled = await board.tasks.cancel(task.identifier);
+    expect(cancelled.status).toBe("cancelled");
+    expect(await readCard()).toMatchObject({ status: "expired", result: { outcome: "issue_closed" } });
+    expect(expired).toHaveBeenCalledTimes(1);
   });
 
   it("supports channel update, private channel members, and managedPool auto-dispatch", async () => {

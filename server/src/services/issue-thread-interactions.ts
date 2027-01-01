@@ -184,6 +184,7 @@ import { isCloudManagedInstance } from "./cloud-instance.js";
 import { resolveDeploymentMode } from "../config-file.js";
 import {
   logActivity,
+  logActivityAfterCommit,
   publishActivity,
   type ActivityPublication,
 } from "./activity-log.js";
@@ -1811,7 +1812,7 @@ async function resolveLinkedSecretProposal(
     resolvedByUserId: outcome.actor.userId ?? null,
     now: outcome.now,
   });
-  await logActivity(db, {
+  await logActivityAfterCommit(db, {
     companyId: interaction.companyId,
     actorType,
     actorId,
@@ -2699,6 +2700,60 @@ export function isAcceptClaimLost(error: unknown): boolean {
 
 function claimIdMatches(claimId: string) {
   return sql`${issueThreadInteractions.result} ->> 'claimId' = ${claimId}`;
+}
+
+export async function closeTerminalIssueInteractions(
+  tx: Db,
+  issue: Pick<typeof issues.$inferSelect, "companyId" | "id" | "identifier" | "status">,
+  postCommitActions: IssuePostCommitAction[] | undefined,
+  actor: InteractionActor,
+) {
+  if (issue.status !== "done" && issue.status !== "cancelled") return;
+
+  const pendingQuestions = await tx.select().from(issueThreadInteractions).where(and(
+    eq(issueThreadInteractions.companyId, issue.companyId),
+    eq(issueThreadInteractions.issueId, issue.id),
+    eq(issueThreadInteractions.kind, "ask_user_questions"),
+    eq(issueThreadInteractions.status, "pending"),
+  ));
+  const expired = await issueThreadInteractionService(tx).expirePendingInteractionsForTerminalIssue(issue, actor);
+  if (pendingQuestions.length) {
+    const { nativeQuestionCancellationIdentity, requestNativeQuestionRunCancellation } =
+      await import("./native-runtime/native-question-bridge.js");
+    for (const question of pendingQuestions) {
+      const identity = nativeQuestionCancellationIdentity(question);
+      if (!identity) continue;
+      if (!postCommitActions) {
+        throw new Error("Terminal native question updates in an external transaction require a post-commit action queue");
+      }
+      const runId = await requestNativeQuestionRunCancellation(tx, identity, {
+        kind: "issue_terminal", issueStatus: issue.status,
+      });
+      if (runId) postCommitActions.push({
+        type: "cancel_native_question_run", runId, issueId: issue.id, issueStatus: issue.status,
+      });
+    }
+  }
+
+  for (const interaction of expired) {
+    await logActivityAfterCommit(tx, {
+      companyId: issue.companyId,
+      actorType: actor.agentId ? "agent" : actor.userId ? "user" : "system",
+      actorId: actor.agentId ?? actor.userId ?? "issue_service",
+      agentId: actor.agentId ?? null,
+      action: "issue.thread_interaction_expired",
+      entityType: "issue",
+      entityId: issue.id,
+      details: {
+        identifier: issue.identifier ?? null,
+        interactionId: interaction.id,
+        interactionKind: interaction.kind,
+        interactionStatus: interaction.status,
+        source: "issue.status_transition.issue_closed",
+        result: interaction.result ?? null,
+      },
+    });
+  }
 }
 
 export function issueThreadInteractionService(

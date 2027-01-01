@@ -15201,77 +15201,12 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
             // historical questions remain answerable after completion.
             // Dynamic import breaks the module
             // cycle (issue-thread-interactions.js imports issueService).
-            const { issueThreadInteractionService } =
-              await import("./issue-thread-interactions.js");
-            // Stop live question requests independently of card expiry. A
-            // historical question retained in the feed must not keep its
-            // source run waiting after the task closes.
-            const pendingQuestions = await tx
-              .select()
-              .from(issueThreadInteractions)
-              .where(and(
-                eq(issueThreadInteractions.companyId, updated.companyId),
-                eq(issueThreadInteractions.issueId, updated.id),
-                eq(issueThreadInteractions.kind, "ask_user_questions"),
-                eq(issueThreadInteractions.status, "pending"),
-              ));
-            const expiredInteractions = await issueThreadInteractionService(
-              tx,
-            ).expirePendingInteractionsForTerminalIssue(updated, {
+            const { closeTerminalIssueInteractions } = await import("./issue-thread-interactions.js");
+            const actions = dbOrTx === db ? queuedPostCommitActions : postCommitActions;
+            await closeTerminalIssueInteractions(tx, updated, actions, {
               agentId: actorAgentId ?? null,
               userId: actorUserId ?? null,
             });
-            const {
-              nativeQuestionCancellationIdentity,
-              requestNativeQuestionRunCancellation,
-            } = await import("./native-runtime/native-question-bridge.js");
-            for (const interaction of pendingQuestions) {
-              const nativeQuestion =
-                nativeQuestionCancellationIdentity(interaction);
-              if (nativeQuestion) {
-                if (dbOrTx !== db && !postCommitActions) {
-                  throw new Error(
-                    "Terminal native question updates in an external transaction require a post-commit action queue",
-                  );
-                }
-                const runId = await requestNativeQuestionRunCancellation(
-                  tx,
-                  nativeQuestion,
-                  { kind: "issue_terminal", issueStatus: updated.status },
-                );
-                if (runId) {
-                  queuedPostCommitActions.push({
-                    type: "cancel_native_question_run",
-                    runId,
-                    issueId: updated.id,
-                    issueStatus: updated.status,
-                  });
-                }
-              }
-            }
-            for (const interaction of expiredInteractions) {
-              await logActivity(tx as unknown as Db, {
-                companyId: updated.companyId,
-                actorType: actorAgentId
-                  ? "agent"
-                  : actorUserId
-                    ? "user"
-                    : "system",
-                actorId: actorAgentId ?? actorUserId ?? "issue_service",
-                agentId: actorAgentId ?? null,
-                action: "issue.thread_interaction_expired",
-                entityType: "issue",
-                entityId: updated.id,
-                details: {
-                  identifier: updated.identifier ?? null,
-                  interactionId: interaction.id,
-                  interactionKind: interaction.kind,
-                  interactionStatus: interaction.status,
-                  source: "issue.status_transition.issue_closed",
-                  result: interaction.result ?? null,
-                },
-              });
-            }
           }
         }
         if (nextLabelIds !== undefined) {
