@@ -55,10 +55,16 @@ for (const viewport of VIEWPORTS) {
     const attachedAgentCommentId = "33333333-3333-4333-8333-333333333333";
     const followUpCommentId = "44444444-4444-4444-8444-444444444444";
 
+    // Anchor mock timestamps slightly after page-open time so AgentChat's
+    // compactHistory deferral (`toMs(run.createdAt) <= openedAt`) does not skip
+    // fetching the settled attached turn's persisted log on initial render.
+    const baseMs = Date.now() + 60_000;
+    const isoAt = (offsetSeconds: number) => new Date(baseMs + offsetSeconds * 1000).toISOString();
+
     const settledRunLogContent =
       [
         JSON.stringify({
-          ts: "2026-12-29T05:00:07.000Z",
+          ts: isoAt(7),
           stream: "stdout",
           chunk: `${JSON.stringify({
             type: "assistant",
@@ -75,7 +81,7 @@ for (const viewport of VIEWPORTS) {
           })}\n`,
         }),
         JSON.stringify({
-          ts: "2026-12-29T05:00:08.000Z",
+          ts: isoAt(8),
           stream: "stdout",
           chunk: `${JSON.stringify({
             type: "user",
@@ -100,15 +106,16 @@ for (const viewport of VIEWPORTS) {
       status: "succeeded",
       invocationSource: "assignment",
       adapterType: "claude_local",
-      startedAt: "2026-12-29T05:00:06.000Z",
-      finishedAt: "2026-12-29T05:00:09.000Z",
-      createdAt: "2026-12-29T05:00:06.000Z",
-      updatedAt: "2026-12-29T05:00:09.000Z",
+      startedAt: isoAt(6),
+      finishedAt: isoAt(9),
+      createdAt: isoAt(6),
+      updatedAt: isoAt(9),
       usageJson: null,
       resultJson: null,
+      hasStoredOutput: true,
       hasLog: true,
       logBytes: new TextEncoder().encode(settledRunLogContent).byteLength,
-      workPreview: [{ at: "2026-12-29T05:00:07.000Z", name: "Read", kind: "tool" as const }],
+      workPreview: [{ at: isoAt(7), name: "Read", kind: "tool" as const }],
       contextSnapshot: { issueId: chat.id },
     };
 
@@ -126,8 +133,8 @@ for (const viewport of VIEWPORTS) {
         authorAgentId: null,
         authorUserId: viewerUserId,
         body: "Check this layout when reactions appear.",
-        createdAt: "2026-12-29T05:00:00.000Z",
-        updatedAt: "2026-12-29T05:00:00.000Z",
+        createdAt: isoAt(0),
+        updatedAt: isoAt(0),
         authorType: "user",
         reactions: reactionsByComment.get(userCommentId) ?? [],
       },
@@ -138,8 +145,8 @@ for (const viewport of VIEWPORTS) {
         authorAgentId: agent.id,
         authorUserId: null,
         body: "Runless response that should not shift tools or messages below it.",
-        createdAt: "2026-12-29T05:00:05.000Z",
-        updatedAt: "2026-12-29T05:00:05.000Z",
+        createdAt: isoAt(5),
+        updatedAt: isoAt(5),
         authorType: "agent",
         reactions: reactionsByComment.get(agentCommentId) ?? [],
       },
@@ -151,8 +158,8 @@ for (const viewport of VIEWPORTS) {
         authorUserId: null,
         runId: attachedTurnRunId,
         body: "Attached-turn response whose summary row and expanded tools should not shift.",
-        createdAt: "2026-12-29T05:00:09.000Z",
-        updatedAt: "2026-12-29T05:00:09.000Z",
+        createdAt: isoAt(9),
+        updatedAt: isoAt(9),
         authorType: "agent",
         reactions: reactionsByComment.get(attachedAgentCommentId) ?? [],
       },
@@ -163,8 +170,8 @@ for (const viewport of VIEWPORTS) {
         authorAgentId: null,
         authorUserId: viewerUserId,
         body: "Following message sentinel.",
-        createdAt: "2026-12-29T05:00:12.000Z",
-        updatedAt: "2026-12-29T05:00:12.000Z",
+        createdAt: isoAt(12),
+        updatedAt: isoAt(12),
         authorType: "user",
         reactions: reactionsByComment.get(followUpCommentId) ?? [],
       },
