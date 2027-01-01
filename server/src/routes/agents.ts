@@ -3342,7 +3342,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     allowHostCommands = false,
   ) {
     if (allowHostCommands) return;
-    if (req.actor.type !== "agent" || (!adapterType.endsWith("_local") && adapterType !== "paperclip_runner")) return;
+    if (req.actor.type !== "agent" || (!adapterType.endsWith("_local") && adapterType !== "paperclip_runner" && adapterType !== "cursor")) return;
     const harness = agentHarnessType(adapterType, harnessConfig);
     const changedKeys = LOCAL_ADAPTER_HOST_COMMAND_KEYS.filter((key) =>
       adapterConfig[key] !== undefined &&

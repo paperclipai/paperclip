@@ -1093,6 +1093,8 @@ describe("agent permission routes", () => {
     ["hermes_local", { hermesCommand: "/tmp/untrusted" }],
     ["gemini_local", { cwd: "/tmp" }],
     ["opencode_local", { filesystemSandboxCommand: "/tmp/untrusted" }],
+    ["cursor", { command: "/tmp/untrusted" }],
+    ["cursor", { extraArgs: ["--force"] }],
   ])("blocks agent-authenticated host settings for %s", async (adapterType, adapterConfig) => {
     mockAgentService.getById.mockResolvedValue({ ...baseAgent, adapterType });
     const app = await createApp({
