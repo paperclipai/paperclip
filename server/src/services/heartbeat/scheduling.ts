@@ -97,7 +97,6 @@ export interface HeartbeatSchedulingDependencies
   monitorFingerprintProvider: MonitorFingerprintProvider;
 }
 
-
 function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
@@ -728,7 +727,6 @@ export function createHeartbeatScheduling(
     const publications: ActivityPublication[] = [];
     await db.transaction(async (tx) => {
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
-      await notifyStatusCardIssueChange(tx, claimed.companyId);
       const rescheduled = await tx.update(issues).set({
         monitorNextCheckAt: nextCheckAt,
         monitorWakeRequestedAt: null,

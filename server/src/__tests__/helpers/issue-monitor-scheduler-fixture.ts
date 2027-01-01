@@ -261,6 +261,9 @@ export function useIssueMonitorSchedulerDatabase() {
     get db() {
       return db;
     },
+    databaseUrl() {
+      return external ?? tempDb!.connectionString;
+    },
     seededAgentIds,
     seedFixture,
     waitForHeartbeatIdle,

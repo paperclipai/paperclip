@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { beforeAll, expect, it, vi } from "vitest";
 import { PROVIDER_QUOTA_MONITOR_SERVICE_NAME } from "@paperclipai/shared";
 import {
@@ -50,7 +50,7 @@ vi.mock("../services/company-skills.js", async importOriginal => {
 
 describeIssueMonitorDatabase("issue monitor scheduler", () => {
   const fixture = useIssueMonitorSchedulerDatabase();
-  const { seededAgentIds, seedFixture, waitForHeartbeatIdle } = fixture;
+  const { databaseUrl, seededAgentIds, seedFixture, waitForHeartbeatIdle } = fixture;
   let db!: IssueMonitorTestDb;
   beforeAll(() => {
     db = fixture.db;
@@ -291,7 +291,7 @@ describeIssueMonitorDatabase("issue monitor scheduler", () => {
     const boundary = { mode: "low_trust_review", companyId, rootIssueId } as Parameters<
       typeof issueWithinResolvedLowTrustBoundary>[0]["boundary"];
     // A dedicated client so the meter is installed before its first statement.
-    const url = external ?? tempDb!.connectionString;
+    const url = databaseUrl();
     const metered = createDb(url);
     const meter = meterDatabaseStatements(metered, url);
     const covers = (id: string, scope = boundary) =>
@@ -1238,7 +1238,7 @@ describeIssueMonitorDatabase("issue monitor scheduler", () => {
 
     // 5. Batch dispatch fires multiple due timers in deterministic deadline order
     //    with constant O(1) PostgreSQL statements and waits regardless of batch size.
-    const url = external ?? tempDb!.connectionString;
+    const url = databaseUrl();
     const meteredDb = createDb(url);
     const meter = meterDatabaseStatements(meteredDb, url);
     const meteredTimersSvc = issueTimerService(meteredDb);
