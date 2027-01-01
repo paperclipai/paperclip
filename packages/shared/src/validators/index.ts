@@ -420,6 +420,8 @@ export {
   projectContextArtifactLinkSchema,
   projectContextInputSchema,
   createProjectSchema,
+  createProjectToolInputSchema,
+  createProjectToolInputJsonSchema,
   updateProjectSchema,
   projectChatTimelineQuerySchema,
   createProjectChatMessageSchema,
