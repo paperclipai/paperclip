@@ -386,7 +386,7 @@ function renderItem(
               <MessageReactions
                 messageId={item.id}
                 reactions={item.reactions}
-                className="shrink-0 px-0"
+                className="min-w-0 px-0"
               />
             )
           }

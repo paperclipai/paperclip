@@ -229,11 +229,14 @@ it("keeps reactions inside the existing min-h-7 footer row without adding a new 
   expect(ownBubbleAfter.children.length).toBe(ownDirectChildrenBefore);
   expect(agentBubbleAfter.children.length).toBe(agentDirectChildrenBefore);
 
-  // Own-message reactions share the same min-h-7 row as task-chat-bubble-footer.
+  // Own-message reactions share the same min-h-7 row as task-chat-bubble-footer and allow wrapping (min-w-0, not shrink-0).
   const ownFooter = ownBubbleAfter.querySelector<HTMLElement>('[data-testid="task-chat-bubble-footer"]')!;
   const ownReactions = ownBubbleAfter.querySelector<HTMLElement>('[data-testid="task-chat-reactions"]')!;
   expect(ownReactions.parentElement).toBe(ownFooter.parentElement);
   expect(ownReactions.parentElement?.className).toContain("min-h-7");
+  expect(ownReactions.className).toContain("min-w-0");
+  expect(ownReactions.className).not.toContain("shrink-0");
+  expect(ownFooter.className).toContain("shrink-0");
 
   // Agent-response reactions share the same min-h-7 row as task-chat-bubble-footer and sit below afterBody (tools).
   const agentFooter = agentBubbleAfter.querySelector<HTMLElement>('[data-testid="task-chat-bubble-footer"]')!;
@@ -241,7 +244,44 @@ it("keeps reactions inside the existing min-h-7 footer row without adding a new 
   const toolBlock = agentBubbleAfter.querySelector<HTMLElement>('[data-testid="fake-tool-block"]')!;
   expect(agentReactions.parentElement).toBe(agentFooter.parentElement);
   expect(agentReactions.parentElement?.className).toContain("min-h-7");
+  expect(agentReactions.className).toContain("min-w-0");
   expect(toolBlock.compareDocumentPosition(agentReactions) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+});
+
+it("keeps saved reactions visible and removable when an agent reply gains hasContinuation", async () => {
+  const control = createThreadControl();
+  const createdAt = "2026-12-29T04:00:00.000Z";
+  const savedReactions = [{ emoji: "👍", actors: [{ type: "user" as const, id: "me", createdAt }] }];
+
+  const renderReply = (hasContinuation: boolean) =>
+    act(async () => root.render(
+      <MemoryRouter><QueryClientProvider client={new QueryClient()}><MessageThreadProvider control={control}>
+        <TaskChatBubble
+          item={{
+            id: "msg-fast-reply",
+            kind: "message",
+            author: "agent",
+            authorName: "Mayer",
+            text: "Working on it now.",
+            timestamp: "Just now",
+            hasContinuation,
+            reactions: savedReactions,
+          }}
+        />
+      </MessageThreadProvider></QueryClientProvider></MemoryRouter>,
+    ));
+
+  await renderReply(false);
+  expect(container.querySelector('[data-testid="task-chat-reactions"] button')?.textContent).toContain("👍");
+
+  await renderReply(true);
+  const pill = container.querySelector<HTMLButtonElement>('[data-testid="task-chat-reactions"] button');
+  expect(pill).not.toBeNull();
+  expect(pill?.textContent).toContain("👍");
+  expect(container.querySelector('[data-testid="task-chat-bubble-footer"]')).toBeNull();
+
+  act(() => pill!.click());
+  expect(control.react).toHaveBeenCalledWith("msg-fast-reply", savedReactions, "👍");
 });
 
 it("renders attached-turn reactions inline on the turn summary row without adding a separate row above it", async () => {
@@ -262,7 +302,7 @@ it("renders attached-turn reactions inline on the turn summary row without addin
           item={turnItem}
           timestampPrefix="2m ago"
           leading={<TaskChatBubbleActions copyText="Done" message={{ id: "6f1c1c52-0a5e-4c39-9f0e-0f4b8d1c2a77", text: "Done" }} />}
-          reactions={<MessageReactions messageId="msg-turn" reactions={withReactions ? reactions : []} className="shrink-0 px-0" />}
+          reactions={withReactions ? <MessageReactions messageId="msg-turn" reactions={reactions} className="min-w-0 px-0" /> : undefined}
           renderChild={() => null}
         />
       </MessageThreadProvider></QueryClientProvider></MemoryRouter>,
@@ -272,12 +312,15 @@ it("renders attached-turn reactions inline on the turn summary row without addin
   const turnRootBefore = container.querySelector<HTMLElement>('[data-testid="task-chat-turn"]')!;
   const childrenBefore = turnRootBefore.children.length;
   expect(turnRootBefore.querySelector('[data-testid="task-chat-reactions"]')).toBeNull();
+  expect(turnRootBefore.querySelector('[data-testid="task-chat-turn-summary"]')?.closest("div.min-h-7")).not.toBeNull();
 
   await renderTurn(true);
   const turnRootAfter = container.querySelector<HTMLElement>('[data-testid="task-chat-turn"]')!;
   expect(turnRootAfter.children.length).toBe(childrenBefore);
   const summary = turnRootAfter.querySelector<HTMLElement>('[data-testid="task-chat-turn-summary"]')!;
   const reactionBar = turnRootAfter.querySelector<HTMLElement>('[data-testid="task-chat-reactions"]')!;
+  expect(reactionBar.className).toContain("min-w-0");
+  expect(reactionBar.className).not.toContain("shrink-0");
   const summaryRow = reactionBar.closest("div.min-h-7");
   expect(summaryRow).not.toBeNull();
   expect(summaryRow?.contains(summary)).toBe(true);

@@ -174,11 +174,10 @@ export function TaskChatTurn({
       onClick={() => setOpen((o) => !o)}
       aria-expanded={open}
       className={cn(
-        "group flex w-full items-center gap-2 px-1 text-muted-foreground transition-colors hover:text-foreground",
+        "group flex min-w-0 items-center gap-2 px-1 text-muted-foreground transition-colors hover:text-foreground",
         item.standaloneHeader
-          ? "border-b border-border/70 py-2 text-sm"
+          ? "w-full border-b border-border/70 py-2 text-sm"
           : "py-0.5 text-xs",
-        streamlined && "min-w-0",
       )}
       data-testid="task-chat-turn-summary"
     >
@@ -240,19 +239,19 @@ export function TaskChatTurn({
       data-testid="task-chat-turn"
       data-settled={item.settled ? "true" : "false"}
     >
-      {leading || reactions ? (
+      {showSettledHeader || leading || reactions ? (
         streamlined ? (
           <div className="flex min-h-7 w-full items-center justify-between gap-2">
-            <div className="flex min-w-0 items-center gap-2">
+            <div className="flex min-w-0 flex-1 items-center gap-2">
               {header ? <div className="min-w-0">{header}</div> : null}
               {reactions}
             </div>
             {leading ? <div className="shrink-0">{leading}</div> : null}
           </div>
         ) : (
-          <div className="flex min-h-7 items-center gap-1.5">
-            {leading}
-            {header}
+          <div className="flex min-h-7 w-full items-center gap-1.5">
+            {leading ? <div className="shrink-0">{leading}</div> : null}
+            {header ? <div className="min-w-0">{header}</div> : null}
             {reactions}
           </div>
         )
