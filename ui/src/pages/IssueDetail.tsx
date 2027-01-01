@@ -3503,7 +3503,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
       : flattenIssueCommentPages(commentPages?.pages), acknowledgedComments),
     [paginatedConversation, earlierChatComments.data?.pages, commentPages?.pages, recentComments.data?.comments, acknowledgedComments],
   );
-  const windowComments = useWindowSessionBoundary(loadedComments,
+  const { comments: windowComments, error: boundaryError, refetch: retryBoundary } = useWindowSessionBoundary(loadedComments,
     paginatedConversation && recentComments.data?.hasMore ? recentComments.data.conversationBoundaryCommentId : null);
   const linkedComment = useQuery({
     queryKey: [...queryKeys.issues.comments(issueId!), "linked", linkedCommentId],
@@ -5293,7 +5293,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
 
   const addComment = useAccountBoundMutation({
     mutationFn: async ({ body, reopen, interrupt, attachmentIds, clientRequestId, runSettings, nativeCommand, replyToCommentId }: {
-      body: string; reopen?: boolean; interrupt?: boolean; attachmentIds?: string[]; clientRequestId?: string; runSettings?: ComposerRunSettings; nativeCommand?: "swarm"; replyToCommentId?: string;
+      body: string; reopen?: boolean; interrupt?: boolean; attachmentIds?: string[]; clientRequestId: string; runSettings?: ComposerRunSettings; nativeCommand?: "swarm"; replyToCommentId?: string;
     }, { assertCurrentAccount }) => {
       if (issue?.conversationAgentId) clearLegacyChatMessageRequests(`${issue.companyId}:${currentUserId}:${issue.conversationAgentId}`);
       const writableIssueId = await resolveWritableIssueId();
@@ -5322,7 +5322,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
         reopen,
         interrupt,
         attachmentIds,
-        clientRequestId ?? createUuid(),
+        clientRequestId,
         nativeCommand,
         conversation?.pageContext ?? null,
         replyToCommentId,
@@ -5857,7 +5857,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
       interrupt?: boolean;
       reassignment?: CommentReassignment;
       attachmentIds?: string[];
-      clientRequestId?: string;
+      clientRequestId: string;
       runSettings?: ComposerRunSettings;
       replyToCommentId?: string;
     }, { assertCurrentAccount }) => {
@@ -7544,7 +7544,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
       reopen?: boolean,
       reassignment?: CommentReassignment,
       attachmentIds?: string[],
-      clientRequestId?: string,
+      clientRequestId = createUuid(),
       runSettings?: ComposerRunSettings,
       nativeCommand?: "swarm",
       replyToCommentId?: string,
@@ -9158,11 +9158,13 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
                   }
                   initialHistoryError={
                     (historyExpanded ? commentsError : recentComments.isError || linkedComment.isError) ||
+                    !!boundaryError ||
                     interactionsError ||
                     attachmentsError ||
                     workProductsError
                   }
                   onRetryInitialHistory={() => {
+                    if (boundaryError) void retryBoundary();
                     void (historyExpanded ? refetchComments() : recentComments.refetch());
                     if (linkedCommentId && !historyExpanded) void linkedComment.refetch();
                     void refetchInteractions();

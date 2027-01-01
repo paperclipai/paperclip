@@ -53,7 +53,6 @@ export function sessionBoundaryQuery(reply: IssueComment | undefined, boundaryId
       if (!loaded) starts.push(boundary);
       return starts;
     },
-    enabled: !!reply && !!boundaryId,
   });
 }
 

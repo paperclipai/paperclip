@@ -7,6 +7,7 @@ import { QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { agentChatsApi } from "@/api/agentChats";
 import { issuesApi } from "@/api/issues";
+import { ApiError } from "@/api/client";
 import * as companyContext from "@/context/CompanyContext";
 import { __liveUpdatesTestUtils } from "@/context/LiveUpdatesProvider";
 import { createConnectivityStore } from "@/lib/connectivity";
@@ -248,7 +249,7 @@ describe("MinichatProvider and SentFromContextBadge", () => {
     expect(sortCalls).toBe(1);
   });
 
-  it("refreshes the open minichat session divider after 41 later messages and an unlinked reply", async () => {
+  it.each([false, true])("refreshes the open minichat session divider after 41 later messages (retry: %s)", async retry => {
     const connectivity = createConnectivityStore({ browserOnline: true });
     const client = createAppQueryClient({ connectivity });
     const chat = { id: "chat", companyId: "company", conversationAgentId: "agent" } as Issue;
@@ -265,8 +266,9 @@ describe("MinichatProvider and SentFromContextBadge", () => {
     const reply = { ...queued[0]!, id: "reply", body: "Old answer", authorType: "agent" as const,
       authorAgentId: "agent", authorUserId: null, createdAt: new Date(50) };
     vi.spyOn(issuesApi, "listComments").mockResolvedValueOnce(queued.slice(0, 40)).mockResolvedValue([reply, ...queued.slice(0, 39)]);
-    vi.spyOn(issuesApi, "getComment").mockResolvedValue({ ...queued[0]!, id: "reset", body: "/new", createdAt: new Date(1),
+    const getComment = vi.spyOn(issuesApi, "getComment").mockResolvedValue({ ...queued[0]!, id: "reset", body: "/new", createdAt: new Date(1),
       conversationSessionGeneration: 1, conversationSessionStartedAt: new Date(51) });
+    if (retry) getComment.mockRejectedValueOnce(new ApiError("Not found", 404, null));
     let state: ReturnType<typeof useMinichat>;
     function Host() {
       state = useMinichat();
@@ -285,8 +287,15 @@ describe("MinichatProvider and SentFromContextBadge", () => {
           { entityType: "issue", entityId: "chat", action: "issue.conversation_session_started", actorType: "system" },
           { userId: "reader", agentId: null }, { pathname: "/PAP/routines", isForegrounded: true });
       });
+      if (retry) {
+        const retryButton = () => container.querySelector<HTMLButtonElement>('[role="alert"] button');
+        await vi.waitFor(() => expect(retryButton()?.textContent).toBe("Retry"));
+        expect(thread()).toContain("Old answer");
+        await act(async () => retryButton()!.click());
+      }
       await vi.waitFor(() => expect(thread()).toMatch(/Old answer.*New session.*Question 2.*Question 40/s));
-      expect(issuesApi.getComment).toHaveBeenCalledTimes(1);
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+      expect(getComment).toHaveBeenCalledTimes(retry ? 2 : 1);
     } finally {
       await act(async () => root?.unmount());
       root = null;

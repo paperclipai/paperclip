@@ -200,7 +200,9 @@ export function MinichatHost() {
   const raw = Array.isArray(commentsQuery.data) ? commentsQuery.data : [];
   const boundaryId = chatsListQuery.data?.find(chat => chat.id === chatIssue?.id)?.conversationBoundaryCommentId
     ?? chatIssue?.conversationBoundaryCommentId;
-  const windowComments = useWindowSessionBoundary(raw, minichat?.open && raw.length === MINICHAT_RECENT_LIMIT ? boundaryId : null);
+  const { comments: windowComments, error: boundaryError, refetch: retryBoundary } = useWindowSessionBoundary(
+    raw, minichat?.open && raw.length === MINICHAT_RECENT_LIMIT ? boundaryId : null,
+  );
   const serverMessages = useMemo(() => minichatMessages(windowComments), [windowComments]);
 
   const messages = useMemo(() => {
@@ -292,7 +294,8 @@ export function MinichatHost() {
     if (agentsQuery.isError) void agentsQuery.refetch();
     if (ensureChatQuery.isError) void ensureChatQuery.refetch();
     if (commentsQuery.isError) void commentsQuery.refetch();
-  }, [agentsQuery, ensureChatQuery, commentsQuery]);
+    if (boundaryError) void retryBoundary();
+  }, [agentsQuery, ensureChatQuery, commentsQuery, boundaryError, retryBoundary]);
 
   if (!minichat || !minichat.open || !minichat.context) {
     return null;
@@ -303,7 +306,7 @@ export function MinichatHost() {
     return null;
   }
 
-  const loadError = agentsQuery.error ?? ensureChatQuery.error ?? commentsQuery.error;
+  const loadError = agentsQuery.error ?? ensureChatQuery.error ?? commentsQuery.error ?? boundaryError;
   const displayedError = sendError ?? (loadError ? describeError(loadError).body : null);
 
   const companyPrefix = selectedCompany?.issuePrefix;

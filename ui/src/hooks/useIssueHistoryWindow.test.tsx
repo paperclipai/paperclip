@@ -34,7 +34,7 @@ it.each([16, 19, 36, 39])("restores an excluded session divider after reload wit
   });
   let rows: IssueComment[] = [];
   function Probe({ boundary, comments }: { boundary: string; comments: IssueComment[] }) {
-    rows = useWindowSessionBoundary(comments, boundary);
+    rows = useWindowSessionBoundary(comments, boundary).comments;
     return null;
   }
   const render = (boundary: string, comments: IssueComment[]) => act(async () => {
@@ -66,12 +66,17 @@ it.each([16, 19, 36, 39])("restores an excluded session divider after reload wit
       expect(api.listComments).toHaveBeenCalledWith("chat", {
         view: "session_starts", order: "desc", after: next.id, limit: 1,
       }, expect.objectContaining({ fresh: true }));
+      await render(next.id, [second, ...recent, next, message("b", 2), message("prior", 0)]);
+      expect(rows.filter(row => row.id === "reset")).toHaveLength(1);
+      expect(api.listComments).toHaveBeenCalledTimes(1);
       expect(api.getComment).not.toHaveBeenCalled();
       return;
     }
     await render("reset", recent);
     await vi.waitFor(() => expect(rows.map(row => row.id)).toContain("reset"));
     expect(recent).toHaveLength(count + 1);
+    await render("reset", [...recent, message("prior", 0)]);
+    expect(rows.filter(row => row.id === "reset")).toHaveLength(1);
     await render("reset", [...recent, reset]);
     expect(rows.filter(row => row.id === "reset")).toHaveLength(1);
     await render("older", [{ ...reply, replyToCommentId: "prior" }, message("prior", 2)]);
