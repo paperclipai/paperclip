@@ -53,6 +53,7 @@ import { currentNativeControllerIdentity } from "../services/native-runtime/nati
 import { setNativeExecutionActive } from "../services/native-runtime/native-active-runs.js";
 import { consumeDotHistoryReceipt, publishActiveDotComment } from "../services/dot-assignment-follow-up.js";
 import { dotReplyAcceptanceId, dotShortReply } from "../modules/external-agents/dot-short-reply.js";
+import { CONNECTED_RECEIPT_WAIT_MS } from "../modules/external-agents/native-broker.js";
 import { createPostgresWakeQueueAdapter } from "../modules/wake-queue/adapters/postgres.js";
 import { createReleaseIssueExecution } from "../modules/wake-queue/application/use-cases.js";
 import { classifyAdapterFailureForRecovery, classifyContinuationFailure } from "../services/recovery/service.js";
@@ -4116,14 +4117,15 @@ describe("durable Dot Runner integration", () => {
     }, 70_000,
   );
 
-  it.each(["one call", "inbox offer", "slow connected report", "slow connected finish", "nonlocal report",
+  it.each(["one call", "inbox offer", "slow connected report", "slow connected finish", "shared deadline", "nonlocal report",
     "pending with correction", "late correction", "lost response", "Stop", "Stop while reporting",
     "revoke while reporting", "unknown report", "managed task"] as const)(
     "handles an inline Dot reply through MCP and Runner (%s)",
     async scenario => {
       const reportRequestId = randomUUID();
       const requestId = randomUUID();
-      const held = holdDotRunnerOperation(scenario === "slow connected finish" ? requestId : reportRequestId);
+      const sharedDeadline = scenario === "shared deadline";
+      const held = holdDotRunnerOperation(scenario === "slow connected finish" || sharedDeadline ? requestId : reportRequestId);
       const slowConnected = scenario === "slow connected report" || scenario === "slow connected finish";
       const holdReport = scenario === "pending with correction" || scenario === "late correction";
       const interruptReport = scenario === "Stop while reporting" || scenario === "revoke while reporting" || scenario === "unknown report";
@@ -4164,7 +4166,7 @@ describe("durable Dot Runner integration", () => {
           return `Read the saved report on task ${identifier} and reply with its result.`;
         } : "Reply with ten plus one.", scenario === "managed task" ? "task" : "paperclip",
           undefined, scenario === "inbox offer", false, 25_000,
-          holdReport || slowConnected || interruptReport || scenario === "nonlocal report" ? held.install : undefined);
+          holdReport || slowConnected || sharedDeadline || interruptReport || scenario === "nonlocal report" ? held.install : undefined);
       const input = (summary: string, feedbackReceipts?: string[]) => ({
         assignmentId, requestId, reportRequestId, feedbackReceipts,
         report: { name: "paperclip_finish", arguments: { summary, reportedWorkDisposition: "completed",
@@ -4438,6 +4440,29 @@ describe("durable Dot Runner integration", () => {
           });
           expect(await outcomes()).toEqual([{ requestId: reportRequestId }]);
           held.release();
+          response = await finish(summary);
+        } else if (sharedDeadline) {
+          const operation = f.broker.dotFeedbackAwareOperation.bind(f.broker);
+          const now = performance.now.bind(performance);
+          const clock = vi.spyOn(performance, "now");
+          const spendBudget = vi.spyOn(f.broker, "dotFeedbackAwareOperation").mockImplementationOnce(async (...args) => {
+            const completedReport = await operation(...args);
+            expect(completedReport).toMatchObject({ status: "completed" });
+            clock.mockImplementation(() => now() + CONNECTED_RECEIPT_WAIT_MS);
+            return completedReport;
+          });
+          try {
+            const [pending] = await Promise.all([
+              call.send("paperclip_dot_finish", input(summary)).timeout(5_000), held.waitForForward(),
+            ]);
+            expect(pending.body.result.structuredContent.result).toMatchObject({ phase: "finish", status: "pending", requestId });
+            expect(await replies()).toEqual([]);
+          } finally {
+            spendBudget.mockRestore();
+            clock.mockRestore();
+          }
+          held.release();
+          await receipt(requestId, { status: "completed" });
           response = await finish(summary);
         } else if (slowConnected) {
           const reply = finish(summary);
