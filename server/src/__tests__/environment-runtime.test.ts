@@ -1330,6 +1330,23 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     expect(manager.call).not.toHaveBeenCalled();
   });
 
+  it.each([true, false])("keeps lease cleanup on hold during activation cooldown (pinned: %s)", async pinned => {
+    const { pluginId, environment, reusableLease } = await seedReusablePluginSandboxLease();
+    await db.update(plugins).set({ status: "error", lastError: "Activation timed out after 4 retries: initialize" })
+      .where(eq(plugins.id, pluginId));
+    await db.update(environmentLeases).set({
+      status: "pending_cleanup",
+      metadata: { ...reusableLease.metadata, ...(pinned ? { creationOperationId: randomUUID() } : {}) },
+    }).where(eq(environmentLeases.id, reusableLease.id));
+    const lease = (await environmentService(db).getLeaseById(reusableLease.id))!;
+    const requestActivationTimeoutRecovery = vi.fn(() => "cooldown");
+    const manager = { isRunning: () => false, call: vi.fn(), requestActivationTimeoutRecovery } as unknown as PluginWorkerManager;
+    const service = environmentRuntimeService(db, { pluginWorkerManager: manager });
+    await expect(service.retryPendingSandboxTeardown({ environment, lease })).rejects.toThrow("is not_ready");
+    expect(requestActivationTimeoutRecovery).toHaveBeenCalledWith(expect.objectContaining({ id: pluginId }));
+    expect(manager.call).not.toHaveBeenCalled();
+  });
+
   it("retains a successful reusable sandbox lease without stopping the provider resource", async () => {
     const { pluginId, runId, reusableLease } = await seedReusablePluginSandboxLease();
     const workerManager = {
