@@ -19,7 +19,8 @@ import { agentHarnessVerificationService } from "../services/agent-harness-verif
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { MUSE_PUBLIC_ROUTES, MUSE_CLIENT_VERSION, MUSE_TASK_ACCESS_CLIENT_VERSION, type MuseCredentials } from "@paperclipai/shared";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import { registerMusePickupCases } from "./helpers/muse-foreground-cases.js";
+import { createMuseTestQueue, registerMusePickupCases } from "./helpers/muse-foreground-cases.js";
+import { registerQueuedRunDispatchWork } from "../services/heartbeat/dispatch-work.js";
 import { preparationFailureFixture } from "./helpers/recovery-preparation-failure.js";
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { captureClientQueries, captureTransactionQueries, explainGenericPlan } from "./helpers/query-plan.js";
@@ -31,6 +32,7 @@ import { inspectMuseConnectionCredential, assertMuseSubjectCredential } from "..
 import { sql } from "drizzle-orm";
 import { museIdentity, museCredentialHash } from "../services/muse-identity.js";
 import * as museIdentityModule from "../services/muse-identity.js";
+import * as settlementModule from "../modules/external-agents/muse-terminal-settlement.js";
 import { museTransportRoutes, museBoardRoutes } from "../routes/muse.js";
 import { projectRoutes } from "../routes/projects.js";
 import { activityRoutes } from "../routes/activity.js";
@@ -46,7 +48,7 @@ import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { nativeCompletionFeedback } from "../services/native-runtime/native-completion-feedback.js";
 import { documentService } from "../services/documents.js";
-import { assertNoExternalOverlap, pendingMuseTerminalBindings, withExternalAdmissionGuard } from "../modules/external-agents/index.js";
+import { assertNoExternalOverlap, notifyExternalAgentSettlement, pendingMuseTerminalBindings, withExternalAdmissionGuard } from "../modules/external-agents/index.js";
 import { digestPaperclipSemanticContent, externalOperationDigest, parseNativeExecutionInput, canonicalNativeRuntimeContextDigest, nativeRuntimePromptDigest, NATIVE_RUNTIME_ASSET_SCHEMA, PAPERCLIP_EXECUTION_PROMPT, PAPERCLIP_EXECUTION_PROMPT_REVISION, type ExternalProviderOperation } from "../vendor/paperclip-runner/index.js";
 import { actorMiddleware } from "../middleware/auth.js";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
@@ -93,6 +95,163 @@ describe("personal Muse control plane",()=>{
     return {...f,binding,ticket,oauth,client,verifier,input,authorizationUrl,tokenInput,tokens,subject};
   }
   registerMusePickupCases(async () => ({ db, ...await oauthFixture(true) }), oauthOrigin);
+
+  it.each(["10", "11"] as const)("returns the first queued offer on the returning v%s detector request", async clientVersion => {
+    const f = await oauthFixture(true);
+    const companyId = f.company.id, agentId = f.agent.id, bindingId = f.binding.id;
+    await f.broker.inspect(f.subject, { version: 1, query: "identify", clientVersion });
+    await db.update(agents).set({ status: "idle" }).where(eq(agents.id, agentId));
+    await db.update(bindings).set({ receiverContactAt: new Date(Date.now() - 686_000) }).where(eq(bindings.id, bindingId));
+    const [issue] = await db.insert(issues).values({ companyId, assigneeAgentId: agentId, responsibleUserId: f.operatorId,
+      createdByUserId: f.operatorId, title: "Returning detector", status: "todo" }).returning();
+    const issueId = issue.id;
+    const { queue, execute } = createMuseTestQueue(db);
+    const queued = await queue.enqueueWakeup(agentId, { source: "assignment", triggerDetail: "system", reason: "issue_assigned",
+      contextSnapshot: { issueId }, payload: { issueId }, requestedByActorType: "user", requestedByActorId: f.operatorId });
+    expect(queued).toMatchObject({ status: "queued", startedAt: null });
+    const errors: unknown[] = [];
+    const sourceEventId = randomUUID();
+    execute.mockImplementation(async runId => {
+      const nativeSessionId = randomUUID();
+      await db.update(heartbeatRuns).set({ runtimeMode: "native", driverKind: "muse_external", nativeIssueId: issueId,
+        nativeSessionId, nativePhase: "turn_running" }).where(eq(heartbeatRuns.id, runId));
+      await db.update(issues).set({ status: "in_progress", checkoutRunId: runId, executionRunId: runId }).where(eq(issues.id, issueId));
+      await db.insert(nativeRunFinalizations).values({ companyId, runId, issueId, phase: "running", controllerGeneration: 1,
+        leaseExpiresAt: new Date(Date.now() + 600_000) });
+      const binding = await f.broker.snapshot(companyId, agentId, bindingId);
+      const port = f.broker.port({ binding: { companyId, agentId, issueId, runId }, provider: { binding } });
+      await port.dispatch({ sourceEventId, payload: { kind: "assignment", tools: [], acceptByUnixMs: Date.now() + 600_000,
+        expiresAtUnixMs: Date.now() + 3_600_000, binding: { ...binding, runId, normalizedSessionId: nativeSessionId,
+          turnId: randomUUID(), assignmentRevision: 1 } } });
+    });
+    const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: e => errors.push(e) });
+    const worker = registerQueuedRunDispatchWork(coordinator, {
+      schedulingSuppressed: async () => false, resumeQueuedRunsAfterDrain: () => queue.resumeQueuedRunsAfterDrain({ companyId }),
+    }, () => true);
+    try {
+      await worker.ready;
+      await vi.waitFor(() => expect(worker.reconciliationSnapshot().reconciled).toBe(true));
+      expect(execute).not.toHaveBeenCalled();
+      const poll = () => request(transport()).get("/api/muse/v1/signal").set("X-Paperclip-Muse-Binding", bindingId).expect(200);
+      const first = await poll();
+      expect(first.body).toEqual({ version: 1, signal: { reference: "sha256:" + createHash("sha256")
+        .update(`${bindingId}:${f.binding.generation}:${sourceEventId}:1`).digest("hex") } });
+      expect(await db.select().from(museReceiverContactBuckets).where(eq(museReceiverContactBuckets.bindingId, bindingId)))
+        .toMatchObject([{ contacts: 1 }]);
+      expect((await poll()).body).toEqual(first.body);
+      expect(await db.select().from(assignments).where(eq(assignments.agentId, agentId)))
+        .toMatchObject([{ runId: queued!.id, status: "offered", claimedAt: null, nativeAcceptedAt: null }]);
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect(errors).toEqual([]);
+    } finally {
+      await worker.stop();
+      await coordinator.stop();
+      await Promise.allSettled(execute.mock.results.map(result => result.value));
+    }
+  });
+
+  it.each(["correction", "presented", "held", "Stop", "stopping", "unresolved", "expired", "paused", "revoked", "delayed",
+    "lost checkout", "hidden task", "concurrent", "other run stopped", "binding revoked", "nonboolean flag", "rolled back"])(
+    "rechecks a returning detector after dispatch commits (%s)", async change => {
+      const f = await oauthFixture(true);
+      const companyId = f.company.id, agentId = f.agent.id, bindingId = f.binding.id;
+      const scope = { companyId, bindingId, bindingGeneration: f.binding.generation };
+      await db.update(bindings).set({ clientVersion: "11", receiverContactAt: new Date(Date.now() - 341_000) })
+        .where(eq(bindings.id, bindingId));
+      if (change === "other run stopped") await db.insert(heartbeatRuns).values({
+        companyId, agentId, status: "queued", resultJson: { operatorInterrupted: true } });
+      const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "queued",
+        resultJson: change === "nonboolean flag" ? { operatorInterrupted: "false" } : null }).returning();
+      let dispatched!: () => void;
+      const committed = new Promise<void>(resolve => { dispatched = resolve; });
+      const unsubscribe = subscribeDatabaseWork(db, DELIVERY_QUEUES.queuedRunDispatch, (event, hints) => {
+        if (event === "settled" && hints?.has(JSON.stringify({ companyId }))) dispatched();
+      });
+      const subscribe = settlementModule.observeMuseBindingSettlement;
+      const release = vi.fn();
+      const waiting = vi.fn();
+      const observe = vi.spyOn(settlementModule, "observeMuseBindingSettlement").mockImplementation((...args) => {
+        const listener = subscribe(...args);
+        return {
+          wait(ms) { waiting(); return listener.wait(ms); },
+          unsubscribe() { listener.unsubscribe(); release(); },
+        };
+      });
+      try {
+        const poll = museReceiver(db).signal(bindingId, oauthResource);
+        await Promise.race([committed, poll.then(() => { throw new Error("Receiver returned before queue notification"); })]);
+        if (change === "concurrent") {
+          expect(await museReceiver(db).signal(bindingId, oauthResource)).toEqual({ version: 1, signal: null });
+          expect(release).not.toHaveBeenCalled();
+        }
+        if (change === "rolled back") {
+          for (let rollbacks = 1; rollbacks <= 2; rollbacks++) {
+            await expect(db.transaction(async tx => {
+              await notifyExternalAgentSettlement(tx, { companyId, bindingId });
+              throw new Error("No committed offer");
+            })).rejects.toThrow("No committed offer");
+            await vi.waitFor(() => expect(waiting).toHaveBeenCalledTimes(rollbacks + 1));
+          }
+        }
+        const runId = run.id, nativeSessionId = randomUUID();
+        const [issue] = await db.insert(issues).values({ companyId, title: "Returning", assigneeAgentId: agentId,
+          status: "in_progress", executionRunId: change === "lost checkout" ? null : runId,
+          hiddenAt: change === "hidden task" ? new Date() : null }).returning();
+        const event = randomUUID();
+        if (change === "correction") await db.transaction(tx => notifyExternalAgentSettlement(tx, { companyId, bindingId: randomUUID() }));
+        if (change === "delayed") expect(await poll).toEqual({ version: 1, signal: null });
+        await db.transaction(async tx => {
+          await tx.select({ id: bindings.id }).from(bindings).where(eq(bindings.id, bindingId)).for("update", { noWait: true });
+          await notifyExternalAgentSettlement(tx, { companyId, bindingId });
+          await tx.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", nativeSessionId, nativeIssueId: issue.id,
+            nativePhase: change === "stopping" ? "turn_stopping" : "turn_running",
+            resultJson: change === "Stop" ? { operatorInterrupted: true } : null }).where(eq(heartbeatRuns.id, runId));
+          const expiresAt = new Date(Date.now() + 600_000);
+          await tx.insert(nativeRunFinalizations).values({ companyId, runId, issueId: issue.id,
+            phase: "running", controllerGeneration: 1, leaseExpiresAt: expiresAt });
+          const [offer] = await tx.insert(assignments).values({ ...scope, runId, agentId, normalizedSessionId: nativeSessionId,
+            turnId: randomUUID(), controllerGeneration: 1, catalogDigest: "fixture", status: "offered", projection: {},
+            acceptBy: change === "expired" ? new Date() : expiresAt, expiresAt }).returning();
+          const assignmentId = offer.id;
+          await tx.insert(mailbox).values({ ...scope, assignmentId, kind: "assignment", sourceEventId: randomUUID(),
+            references: { assignmentId, runId, revision: offer.revision, offerPresented: change === "presented", offerHeld: change === "held" } });
+          await tx.insert(mailbox).values({ ...scope, assignmentId, kind: "follow_up", sourceEventId: event,
+            references: { assignmentId, commentId: randomUUID() } });
+          if (change === "unresolved") await tx.insert(externalAgentHolds).values({
+            ...scope, runId, agentId, assignmentId, provider: "muse", workerUnknown: false, nativeEffectsUnknown: true });
+          if (change === "paused") await tx.update(agents).set({ status: "paused" }).where(eq(agents.id, agentId));
+          if (change === "binding revoked") await tx.update(bindings).set({ revokedAt: new Date() }).where(eq(bindings.id, bindingId));
+          if (change === "revoked") await tx.update(mcpOauthGrants).set({ revokedAt: new Date() }).where(eq(mcpOauthGrants.id, f.binding.grantId!));
+        });
+        const expected = { version: 1, signal: { reference: "sha256:" + createHash("sha256")
+          .update(`${bindingId}:${scope.bindingGeneration}:${event}:1`).digest("hex") } };
+        const signaled = ["correction", "concurrent", "other run stopped", "nonboolean flag", "rolled back"].includes(change);
+        if (change === "revoked" || change === "binding revoked") await expect(poll).rejects.toMatchObject({ status: 410 });
+        else if (signaled) expect(await poll).toEqual(expected);
+        else expect(await poll).toEqual({ version: 1, signal: null });
+        expect(observe).toHaveBeenCalledTimes(1);
+        expect(release).toHaveBeenCalledTimes(1);
+        if (change === "delayed" || signaled) expect(await museReceiver(db).signal(bindingId, oauthResource)).toEqual(expected);
+        const items = await db.select().from(mailbox).where(eq(mailbox.bindingId, bindingId)).orderBy(mailbox.id);
+        expect(items.map(i => i.signalAttempt)).toEqual([0, signaled || change === "delayed" ? 1 : 0]);
+      } finally { observe.mockRestore(); unsubscribe(); }
+    });
+
+  it.each(["idle", "review", "stopped"])("skips a second authority read on detector return (%s)", async state => {
+    const f = await oauthFixture(true);
+    const companyId = f.company.id, agentId = f.agent.id, bindingId = f.binding.id;
+    await db.update(bindings).set({ receiverContactAt: new Date(Date.now() - 341_000) }).where(eq(bindings.id, bindingId));
+    if (state !== "idle") await db.insert(heartbeatRuns).values({ companyId, agentId, status: "queued",
+      resultJson: state === "stopped" ? { operatorInterrupted: true } : null });
+    if (state === "review") await db.insert(externalAgentHolds).values({ companyId, agentId, provider: "muse",
+      bindingId: randomUUID(), bindingGeneration: 1, assignmentId: randomUUID(), runId: randomUUID(), workerUnknown: true });
+    const check = vi.spyOn(museIdentityModule, "inspectMuseConnectionCredential");
+    try {
+      expect(await museReceiver(db).signal(bindingId, oauthResource)).toEqual({ version: 1, signal: null });
+      expect(check).toHaveBeenCalledTimes(1);
+    } finally { check.mockRestore(); }
+  });
+
   it.each(["recover", "refresh during backoff", "exhaust", "stop preparing", "user Stop preparing", "stale Stop", "stop scheduled", "discard",
     "grant revoked", "expired credential", "repaired before claim"] as const)("bounded Muse chat retry after a sandbox worker refusal (%s)", async action => {
     const { company, agent, operatorId, binding, oauth, client, tokens } = await oauthFixture(true);

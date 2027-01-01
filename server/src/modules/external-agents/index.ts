@@ -14,7 +14,7 @@ export { museOfferGuidance, museOfferStateSql, type MuseOfferState } from "./mus
 export { expiredAcceptedAssignmentSql, expiredPickupProvider, unacceptedExpirySql } from "./pickup-expiry.js";
 export {
   excludeWaitingMuseRuns, isReturningMuseReceiver, museDetectorCheckOverdue, museDispatchMustWait, museQueueWaitsByAgent, type MuseQueueWait,
-  MUSE_CONTACT_PERSISTENCE_LAG_MS, notifyWaitingMuseRuns,
+  MUSE_CONTACT_PERSISTENCE_LAG_MS, notifyWaitingMuseRuns, canWaitForMuseDispatch,
 } from "./muse-dispatch.js";
 export {
   withExternalAdmissionGuard,
@@ -36,7 +36,7 @@ export { dotDirectReadySql } from "./dot-direct-readiness.js";
 export { assignmentStopFieldsSql, assignmentStopRequested } from "./dot-assignment-fencing.js";
 export { hasAcknowledgedExternalReplyDecline } from "./grok-chat-decline.js";
 
-export { notifyExternalAgentSettlement, pendingMuseTerminalBindings, type ExternalAgentSettlementScope } from "./muse-terminal-settlement.js";
+export { notifyExternalAgentSettlement, observeMuseBindingSettlement, pendingMuseTerminalBindings, type ExternalAgentSettlementScope } from "./muse-terminal-settlement.js";
 
 export { idleExternalAgentHistoryChecks } from "./idle-history-proof.js";
 
