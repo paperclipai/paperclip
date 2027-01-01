@@ -1,3 +1,4 @@
+import { runInNewContext } from "node:vm";
 import { describe, expect, it } from "vitest";
 import { createCapabilityProviderNeutralBinding } from "./provider-neutral.js";
 import { createSkillAction } from "../protocol-actions/create-skill.js";
@@ -277,6 +278,26 @@ describe("run-scoped semantic tool authority", () => {
     expect(JSON.stringify(dispatcher.authorizationRecords())).not.toContain(
       "list_agents",
     );
+  });
+
+  it("publishes a working Code Mode filter for visible agents", async () => {
+    const claims = ["discovery:agents:read"];
+    const dispatcher = new PaperclipSemanticDispatcher({
+      contextProvider: () => runContext({ actorClaims: claims, delegatedClaims: claims }),
+      bindings: [binding("list_agents", { actors: [] })],
+    });
+    const { operations } = await dispatcher.discoverTools({ runId: correlation.runId, query: "list_agents" });
+    const live = createCapabilityProviderNeutralBinding("live_codex").contracts.find(tool => tool.name === "list_agents")!;
+    for (const tool of [operations[0]!, live]) {
+      const example = tool.description.match(/`([^`]+)`/)?.[1];
+      expect(example).toBeDefined();
+      const filter = runInNewContext(`async (paperclip, args) => { ${example} }`);
+      const match = { id: "a", name: "Ada" };
+      for (const actors of [[], [match, { id: "b", name: "Ben" }]]) {
+        const result = await filter({ list_agents: async () => ({ actors }) }, { name: "Ada" });
+        expect(result).toEqual(actors.length ? [match] : []);
+      }
+    }
   });
 
   it("identifies active-task comments and discovers separate progress audit tools in registered history contracts", async () => {

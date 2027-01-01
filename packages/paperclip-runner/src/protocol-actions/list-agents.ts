@@ -1,4 +1,6 @@
 /** Canonical definition and documentation for `list_agents`. */
+const description = "List visible redacted actor profiles. Returns an object with an actors array, which can be empty. Code Mode example with args.name: `const { actors } = await paperclip.list_agents({}); return actors.filter(actor => actor.name === args.name);`";
+
 export const listAgentsAction = {
   "id": "list_agents",
   "canonical": {
@@ -31,7 +33,7 @@ export const listAgentsAction = {
   },
   "documentation": {
     "title": "List company agents",
-    "description": "List redacted actor profiles.",
+    "description": description,
     "note": null
   },
   "examples": {
@@ -42,7 +44,7 @@ export const listAgentsAction = {
     "success": {
       "ok": true,
       "operationId": "list_agents",
-      "result": {}
+      "result": { "actors": [] }
     }
   },
   "live": {
@@ -52,7 +54,7 @@ export const listAgentsAction = {
       "operationId": "list_agents",
       "version": 1,
       "title": "List company agents",
-      "description": "List redacted actor profiles.",
+      "description": description,
       "exposure": "optional",
       "requiredClaims": [
         "discovery:agents:read"
