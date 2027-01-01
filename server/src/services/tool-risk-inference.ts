@@ -17,3 +17,14 @@ export function inferToolRisk(toolName: string): "read" | "write" | "destructive
   }
   return "read";
 }
+
+/** Higher of a plugin's declared minimum risk and the risk inferred from its name. */
+export function pluginToolRisk(
+  toolName: string,
+  declaredRisk?: "read" | "write" | "destructive",
+): "read" | "write" | "destructive" {
+  const inferred = inferToolRisk(toolName);
+  if (declaredRisk === "destructive" || inferred === "destructive") return "destructive";
+  if (declaredRisk === "write" || inferred === "write") return "write";
+  return "read";
+}
