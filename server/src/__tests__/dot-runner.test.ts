@@ -1,7 +1,8 @@
 import { context, ROOT_CONTEXT, trace, TraceFlags } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
 import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
-import { DATABASE_WORK_CHANNEL, enableDatabaseWorkNotifications, installDatabaseWorkSignals, receiveDatabaseWorkNotification, subscribeDatabaseWork } from "@paperclipai/db/work-signals";
+import { DATABASE_WORK_CHANNEL, enableDatabaseWorkNotifications, installDatabaseWorkSignals, receiveDatabaseWorkNotification,
+  reconcileDatabaseWorkNotifications, subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { environmentTaskErrorCodeData, JsonRpcCallError, PluginEnvironmentTaskError } from "@paperclipai/plugin-sdk";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { executionProjectionsForRuns } from "../services/execution-projection.js";
@@ -2965,6 +2966,36 @@ describe("durable Dot Runner integration", () => {
     return { f, run, assignment, issueId };
   }
 
+  it("checks for remote Grok reservations when the notification listener reconnects", async () => {
+    const { f, run, assignment, issueId } = await grokAdmissionFixture();
+    const replica = createDb(externalUrl ?? temporary.connectionString);
+    const port = f.broker.port({
+      binding: { companyId: f.company.id, agentId: f.agent.id, runId: run.id, issueId },
+      provider: { kind: "grok_bot", binding: f.snapshot },
+    });
+    const requestId = randomUUID();
+    const send = vi.fn(async () => {});
+    let detach: (() => Promise<void>) | undefined;
+    // Keep the periodic drain asleep. A reconnect carries no receipt ID.
+    const timers = vi.spyOn(globalThis, "setTimeout");
+    const drainTimer = () => timers.mock.calls.findIndex(([callback, ms]) =>
+      ms === 2_000 && typeof callback === "function" && callback.name === "kick");
+    try {
+      detach = await port.attach(send, undefined, true);
+      await vi.waitFor(() => expect(drainTimer()).toBeGreaterThanOrEqual(0), { timeout: 5_000 });
+      clearTimeout(timers.mock.results[drainTimer()]!.value);
+      timers.mockRestore();
+      await dotRunnerBroker(replica).operation(f.principal, assignment.id, requestId, "accept", {}, undefined, { deadline: 0 });
+      expect(send).not.toHaveBeenCalled();
+      reconcileDatabaseWorkNotifications(db);
+      await vi.waitFor(() => expect(send).toHaveBeenCalledWith(expect.objectContaining({ requestId })), { timeout: 5_000 });
+    } finally {
+      timers.mockRestore();
+      await detach?.();
+      await replica.$client.end({ timeout: 2 });
+    }
+  }, 30_000);
+
   it("delivers a remote Grok reservation without replaying other sends on that run", async () => {
     const { f, run, assignment, issueId } = await grokAdmissionFixture();
     const replica = createDb(externalUrl ?? temporary.connectionString);
@@ -2990,13 +3021,16 @@ describe("durable Dot Runner integration", () => {
         expect(row?.status).toBe("admitted");
       });
       await progress(f.broker, sending);
-      await vi.waitFor(() => expect(sent).toEqual([admitted, sending]));
+      await vi.waitFor(() => expect(sent).toContain(sending), { timeout: 5_000 });
       enableDatabaseWorkNotifications(replica);
       await replica.$client.listen(DATABASE_WORK_CHANNEL, payload => receiveDatabaseWorkNotification(db, payload));
       await progress(remote, fresh);
-      // The hint must skip earlier commands. A slow hinted send must not
-      // block the scheduled replay of an older, unacknowledged command.
-      await vi.waitFor(() => expect(sent.slice(0, 4)).toEqual([admitted, sending, fresh, admitted]), { timeout: 7_000 });
+      // The drain blocks at "sending", so only the hint can deliver "fresh".
+      // Both paths must make progress before we release either send.
+      await vi.waitFor(() => {
+        expect(sent).toContain(fresh);
+        expect(sent.filter(id => id === admitted).length).toBeGreaterThanOrEqual(2);
+      }, { timeout: 7_000 });
     } finally {
       pending.resolve();
       await detach?.();

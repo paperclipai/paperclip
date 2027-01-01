@@ -75,6 +75,8 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
   const receiptSignals = createReceiptSignals();
   const store=STORES[provider];
   const operationHint = provider === "muse" ? "muse-native-operations" : "dot-native-operations";
+  const operationKey = (companyId: string, runId: string, receiptId = "") =>
+    provider === "muse" ? `${companyId}:${runId}` : `${companyId}:${runId}:${receiptId}`;
   const bindingTable=sql.raw(store.binding),assignmentTable=sql.raw(store.assignment),operationTable=sql.raw(store.operation),mailboxTable=sql.raw(store.mailbox);
   const ports=new Map<string,{
     token:symbol;
@@ -399,8 +401,7 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
       // shared listener publishes on outer commit, and forward rechecks all
       // authority. The existing drain still recovers missed notifications.
       if (!ports.has(a.runId)) {
-        const runHint = `${a.companyId}:${a.runId}`;
-        publishDatabaseWorkSettled(tx, operationHint, provider === "muse" ? runHint : `${runHint}:${created.id}`);
+        publishDatabaseWorkSettled(tx, operationHint, operationKey(a.companyId, a.runId, created.id));
       }
       return {reserved:created, inserted:true};
     }));
@@ -540,7 +541,7 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
             }
           }
         };
-        const runHint = `${execution.binding.companyId}:${runId}`;
+        const runHint = operationKey(execution.binding.companyId, runId);
         // A hinted Dot command follows the direct path. A slow send must
         // neither replay other commands nor hold up the periodic drain.
         const deliverReservation = async (id: string) => {
@@ -550,13 +551,15 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
         };
         const unsubscribe = subscribeDatabaseWork(db, operationHint, (event, hints) => {
           if (event !== "settled") return;
+          // A reconnect or oversized notification has no per-run hints.
+          if (!hints) { kick(); return; }
           if (provider === "muse") {
-            if (!hints || hints.has(runHint)) kick();
+            if (hints.has(runHint)) kick();
             return;
           }
-          for (const hint of hints ?? []) {
-            if (!hint.startsWith(`${runHint}:`)) continue;
-            const id = z.uuid().safeParse(hint.slice(runHint.length + 1));
+          for (const hint of hints) {
+            if (!hint.startsWith(runHint)) continue;
+            const id = z.uuid().safeParse(hint.slice(runHint.length));
             if (id.success) void deliverReservation(id.data).catch(() => {});
           }
         });
