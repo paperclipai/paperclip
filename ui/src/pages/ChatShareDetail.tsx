@@ -5,6 +5,7 @@ import { MessageSquareShare, Paperclip } from "lucide-react";
 import { chatSharesApi } from "@/api/chatShares";
 import { experimentalSettingsQueryOptions, useAccountSessionQuery } from "@/api/companies-query";
 import { AgentIdentity } from "@/components/AgentIdentity";
+import { resolveSharedMessageImageSrc } from "@/components/chat-sharing/share-image-src";
 import { Identity } from "@/components/Identity";
 import { MarkdownBody } from "@/components/MarkdownBody";
 import { PageSkeleton } from "@/components/PageSkeleton";
@@ -54,7 +55,9 @@ function SharedComment({
           <span className="shrink-0 text-xs text-muted-foreground">{new Date(snapshot.createdAt).toLocaleString()}</span>
         ) : null}
       </div>
-      <MarkdownBody className={cn("text-sm", ANALYTICS_WORK_CONTENT_CLASS)}>{snapshot.body ?? ""}</MarkdownBody>
+      <MarkdownBody className={cn("text-sm", ANALYTICS_WORK_CONTENT_CLASS)} resolveImageSrc={resolveSharedMessageImageSrc}>
+        {snapshot.body ?? ""}
+      </MarkdownBody>
       {snapshot.attachments.length > 0 ? (
         <ul className="mt-2 space-y-1" aria-label="Attachments">
           {snapshot.attachments.map((attachment, index) => (
