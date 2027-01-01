@@ -195,7 +195,6 @@ async function evictSeedGenerations(company: string, root: string, input: {
   return true;
 }
 
-// Leave room for merge locks and archive reads while other publishers scan.
 let cacheDirectorySlots = 20;
 const waitingForDirectory: Array<() => void> = [];
 
