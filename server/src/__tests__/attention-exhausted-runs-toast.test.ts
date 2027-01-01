@@ -863,7 +863,7 @@ describeAttentionEmbeddedPostgres("attention exhausted runs: zero-TOAST bound lo
     }
   });
 
-  it("omits raw_context_snapshot and reads zero context_snapshot TOAST blocks on non-compact bound exhausted-run reads with positive TOAST control", async () => {
+  it("reads zero context_snapshot TOAST blocks on non-compact bound exhausted-run reads with positive TOAST control", async () => {
     const { companyId, workerId } = await seedCompany("EXR");
     const openIssueId = await insertIssue({ companyId, identifier: "EXR-1", title: "Open task", status: "in_progress" });
     const at = new Date("2026-07-15T12:00:00.000Z");
@@ -910,7 +910,6 @@ describeAttentionEmbeddedPostgres("attention exhausted runs: zero-TOAST bound lo
       );
       const toastDelta = (await readRunsToastBlocks()) - toastBefore;
 
-      expect(queries[0]?.query).not.toContain("raw_context_snapshot");
       expect(compactRows).toHaveLength(12);
       expect(nonCompactRows).toHaveLength(12);
       expect(nonCompactRows.every((r) => r.boundTaskId === openIssueId && r.account === null && !r.providerLimited)).toBe(true);

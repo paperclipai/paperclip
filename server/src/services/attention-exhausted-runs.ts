@@ -132,11 +132,6 @@ export function listAttentionExhaustedRuns(
         'taskId', ${heartbeatRuns.contextSnapshot} -> 'taskId'
       )`;
 
-  const innerUsageLimit = usageLimitFailureSql({
-    errorCode: heartbeatRuns.errorCode,
-    providerFailureCategory: sql`"heartbeat_runs"."_provider_failure" ->> 'category'`,
-  });
-
   const runRowsSubquery = sql`(
     select
       ${heartbeatRuns.id} as "id",
@@ -148,15 +143,8 @@ export function listAttentionExhaustedRuns(
       ${heartbeatRuns.errorCode} as "error_code",
       ${heartbeatRuns.issueId} as "issue_id",
       ${heartbeatRuns.nativeIssueId} as "native_issue_id",
-      "heartbeat_runs"."_provider_failure" as "provider_failure",
-      case
-        when ${innerUsageLimit}
-          then coalesce(
-            nullif(${heartbeatRuns.contextSnapshot}#>>'{aiConnection,subscriptionId}', ''),
-            nullif(${heartbeatRuns.contextSnapshot}#>>'{aiConnection,connectionId}', '')
-          )
-        else null
-      end as "account",
+      ${heartbeatRuns.contextSnapshot} as "raw_context_snapshot",
+      ${heartbeatRuns.resultJson} -> 'providerFailure' as "provider_failure",
       case
         when ${heartbeatRuns.errorCode} = 'native_provider_usage_limit'
           and coalesce(${heartbeatRuns.issueId}, ${heartbeatRuns.nativeIssueId}) is not null
@@ -176,7 +164,7 @@ export function listAttentionExhaustedRuns(
       ${options.compact ? sql`null::text` : sql`"candidate_runs"."exhaustion_message"`} as "exhaustion_message"
     from ${candidateRunsSubquery}
     inner join lateral (
-      select *, ${heartbeatRuns.resultJson} -> 'providerFailure' as "_provider_failure"
+      select *
       from ${heartbeatRuns}
       where ${heartbeatRuns.id} = "candidate_runs"."run_id"
         and ${heartbeatRuns.companyId} = ${companyId}
@@ -223,7 +211,14 @@ export function listAttentionExhaustedRuns(
           then "run_rows"."provider_failure" ->> 'retryAt'
         else null
       end`,
-      account: sql<string | null>`"run_rows"."account"`,
+      account: sql<string | null>`case
+        when ${runRowUsageLimit}
+          then coalesce(
+            nullif("run_rows"."raw_context_snapshot"#>>'{aiConnection,subscriptionId}', ''),
+            nullif("run_rows"."raw_context_snapshot"#>>'{aiConnection,connectionId}', '')
+          )
+        else null
+      end`,
       settledProviderHold: sql<boolean>`"run_rows"."settled_provider_hold"`,
       boundTaskId: sql<string | null>`"run_rows"."bound_task_id"`,
       contextSnapshot: sql<Record<string, unknown>>`"run_rows"."context_snapshot"`,
