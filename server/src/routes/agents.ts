@@ -3300,6 +3300,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
 
   const LOCAL_ADAPTER_CREDENTIAL_ENV_KEYS: Record<string, readonly string[]> = {
     ...INHERITABLE_AGENT_CREDENTIAL_ENV_KEYS,
+    cursor: ["CURSOR_API_KEY", "CURSOR_AUTH_TOKEN", "OPENAI_API_KEY"],
     gemini_local: ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
     kimi_local: ["KIMI_MODEL_API_KEY"],
     opencode_local: [
