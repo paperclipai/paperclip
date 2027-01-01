@@ -23,6 +23,7 @@ import { describeChatShareItems } from "@/lib/inbox";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link, useParams, useSearchParams } from "@/lib/router";
 import { cn } from "@/lib/utils";
+import { createUuid } from "@/lib/uuid";
 
 function SharedInChat({
   message,
@@ -90,7 +91,7 @@ function DirectChatComposer({
   const submittedRef = useRef<{ body: string; id: string } | null>(null);
   const send = useMutation({
     mutationFn: (body: string) => {
-      if (submittedRef.current?.body !== body) submittedRef.current = { body, id: crypto.randomUUID() };
+      if (submittedRef.current?.body !== body) submittedRef.current = { body, id: createUuid() };
       return directChatsApi.send(companyId, otherUserId, { body, clientRequestId: submittedRef.current.id });
     },
     onSuccess: (_message, body) => {
