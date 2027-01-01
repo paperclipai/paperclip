@@ -273,7 +273,10 @@ describe("interaction resolution replay", () => {
     mockApi.get.mockResolvedValue([accepted]);
     await expect(issuesApi.acceptInteraction("issue-1", "interaction-1")).rejects.toMatchObject({ status: 503 });
     await expect(issuesApi.acceptInteraction("issue-1", "interaction-1")).resolves.toEqual(accepted);
-    expect(mockApi.get).toHaveBeenCalledWith("/issues/issue-1/interactions");
+    expect(mockApi.get).toHaveBeenCalledWith(
+      "/issues/issue-1/interactions",
+      expect.objectContaining({ timeoutMs: expect.any(Number) }),
+    );
   });
 
   it("retries the verification when reading the card back also hits the outage", async () => {
@@ -348,6 +351,34 @@ describe("interaction resolution replay", () => {
     mockApi.get.mockResolvedValue([{ id: "interaction-3", status: "answered" }]);
     await expect(issuesApi.respondToInteraction("issue-1", "interaction-3", { answers: [] })).rejects.toMatchObject({ status: 409 });
     expect(mockApi.get).not.toHaveBeenCalled();
+  });
+
+  it("applies a finite request deadline to interaction resolution requests", async () => {
+    mockApi.post.mockResolvedValue({ id: "interaction-1", status: "accepted" });
+    await issuesApi.acceptInteraction("issue-1", "interaction-1");
+    expect(mockApi.post).toHaveBeenCalledWith(
+      "/issues/issue-1/interactions/interaction-1/accept",
+      {},
+      expect.objectContaining({ timeoutMs: expect.any(Number) }),
+    );
+  });
+
+  it("retries when verification read after timeout -> already-resolved times out", async () => {
+    const timedOut = () => new ApiError("Request timed out", 408, { error: "TIMEOUT" });
+    const accepted = { id: "interaction-7", status: "accepted" };
+    mockApi.post
+      .mockRejectedValueOnce(timedOut())
+      .mockRejectedValueOnce(alreadyResolved())
+      .mockRejectedValueOnce(alreadyResolved());
+    mockApi.get.mockRejectedValueOnce(timedOut()).mockResolvedValue([accepted]);
+
+    await expect(issuesApi.acceptInteraction("issue-1", "interaction-7")).rejects.toMatchObject({ status: 408 });
+    await expect(issuesApi.acceptInteraction("issue-1", "interaction-7")).rejects.toMatchObject({ status: 408 });
+    await expect(issuesApi.acceptInteraction("issue-1", "interaction-7")).resolves.toEqual(accepted);
+    expect(mockApi.get).toHaveBeenCalledWith(
+      "/issues/issue-1/interactions",
+      expect.objectContaining({ timeoutMs: expect.any(Number) }),
+    );
   });
 });
 

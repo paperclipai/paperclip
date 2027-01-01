@@ -1,5 +1,6 @@
 import { useEffect, useMemo, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useAccountBoundMutation } from "../hooks/useAccountBoundMutation";
 import { Loader2 } from "lucide-react";
 import type { Agent } from "@paperclipai/shared";
 import type { CompanyUserProfile } from "@/lib/company-members";
@@ -225,7 +226,8 @@ export function AttentionInteractionResolver({
     onResolved?.(resolvedInteraction);
   };
 
-  const acceptMutation = useMutation({
+  const acceptMutation = useAccountBoundMutation({
+    meta: { replay: "idempotent" },
     mutationFn: (input: {
       interaction: SuggestTasksInteraction | RequestConfirmationInteraction | RequestCheckboxConfirmationInteraction;
       selectedClientKeys?: string[];
@@ -242,7 +244,8 @@ export function AttentionInteractionResolver({
     onSuccess: invalidate,
   });
 
-  const rejectMutation = useMutation({
+  const rejectMutation = useAccountBoundMutation({
+    meta: { replay: "idempotent" },
     mutationFn: (input: { interactionId: string; reason?: string }) =>
       issuesApi.rejectInteraction(issueId, input.interactionId, input.reason),
     onMutate: () => onResolving?.({ label: "Rejected", outcome: "rejected" }),
@@ -250,7 +253,8 @@ export function AttentionInteractionResolver({
     onSuccess: invalidate,
   });
 
-  const respondMutation = useMutation({
+  const respondMutation = useAccountBoundMutation({
+    meta: { replay: "idempotent" },
     mutationFn: (input: { interactionId: string; answers: AskUserQuestionsAnswer[] }) =>
       issuesApi.respondToInteraction(issueId, input.interactionId, { answers: input.answers }),
     onMutate: () => onResolving?.({ label: "Answered", outcome: "answered" }),
@@ -258,7 +262,8 @@ export function AttentionInteractionResolver({
     onSuccess: invalidate,
   });
 
-  const verdictsMutation = useMutation({
+  const verdictsMutation = useAccountBoundMutation({
+    meta: { replay: "idempotent" },
     mutationFn: (input: {
       interactionId: string;
       verdicts: { id: string; verdict: RequestItemVerdictValue; reason?: string }[];

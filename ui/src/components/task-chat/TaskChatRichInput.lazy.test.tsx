@@ -88,6 +88,7 @@ vi.mock("@/api/issues", () => ({
 import "@/components/AttentionInteractionResolver";
 import { CoordinatorChatPendingQuestion } from "@/components/coordinator/CoordinatorChatPendingQuestions";
 import { ThemeProvider } from "@/context/ThemeContext";
+import { queryKeys } from "@/lib/queryKeys";
 import { TaskChatRichInput } from "./TaskChatRichInput";
 
 function makePendingTextQuestionItem(index: number): AttentionItem {
@@ -193,6 +194,7 @@ describe("TaskChatRichInput lazy MarkdownEditor mounting", () => {
     document.body.appendChild(container);
     root = createRoot(container);
     queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    queryClient.setQueryData(queryKeys.auth.session, { user: { id: "user-1" } });
     vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
       cb(0);
       return 1;
