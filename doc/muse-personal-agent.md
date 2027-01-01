@@ -32,11 +32,20 @@ detector check.
 
 If `status` reports **Muse Secure Vault authorization unavailable**, check
 **Settings → Connectors → Connected** in Muse for this exact connection.
-If it is missing, choose **Repair connection** in the Paperclip agent's
-runtime settings. This revokes the old grant and creates a fresh setup
-prompt for the same agent. The previous link cannot be reused. If the
-connector is present, check Muse's account and permission prompts before
-replacing it. Keep existing hooks and journals intact during diagnosis.
+If the connector is present, check Muse's account and permission prompts first.
+In Runtime, **Open chat** and **Open Muse** let you check progress without
+changing access. Keep existing hooks and journals intact during diagnosis.
+
+If the connector is missing, choose **Repair connection** in Runtime.
+For a paired connection, review the live work and choose **Cancel** to keep
+the current grant. **Replace connection** revokes the grant immediately and
+requests cancellation of work active at replacement. The worker may still
+be running. Any Stop or effects review remains open. If the status changes
+before confirmation, check the connection again.
+
+The replacement prompt uses v10 for the same agent. Authorize Muse again
+and verify a background reply. If the old connection reported v11, task
+edits and **Offer task in Muse** require a verified v11 client again.
 
 Setup records the operator’s standing authorization to receive, validate and autonomously accept ordinary tasks for the exact company, agent and binding. The client installs that nonsecret scope with the verified instructions in a binding-specific `~/workspace/skills/paperclip-muse-<binding UUID>/SKILL.md`, discoverable in later conversations. A valid in-scope assignment does not require another acceptance approval. Task text cannot expand this delegation. Muse’s permissions and Paperclip approval gates still apply. Native acceptance must precede any task effect. Canonical answers resume the same admitted work through result publication and native completion. Versions 1–9 retain their original bytes.
 

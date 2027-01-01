@@ -812,6 +812,13 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     }
     mocks.pairMuse.mockRejectedValueOnce(new Error("No automatic retry"));
     act(() => reconnect!.click());
+    expect(mocks.pairMuse).not.toHaveBeenCalled();
+    const replace = await vi.waitFor(() => {
+      const button = Array.from(document.querySelectorAll("button")).find(button => button.textContent === "Replace connection");
+      expect(button).toBeDefined();
+      return button!;
+    });
+    act(() => replace.click());
     await vi.waitFor(() => expect(mocks.pairMuse).toHaveBeenCalledExactlyOnceWith("company-1", "maia",
       { replaceBindingId: binding.id, expectedRevision: 2 }));
   });

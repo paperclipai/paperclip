@@ -69,6 +69,14 @@ export function museBindingRevision(binding: MuseBinding) {
   return { bindingId: binding.id, generation: binding.generation, expectedRevision: binding.revision };
 }
 
+function repairTarget(scope: string, connection?: MuseConnection) {
+  const b = connection?.binding;
+  if (!b || b.status === "revoked" || !connection?.enabled || !connection.canConfigureConnection || !connection.publicOrigin) return null;
+  return JSON.stringify([scope, connection.publicOrigin, connection.agentStatus, b.id, b.generation, b.revision, b.status,
+    b.paired, b.credentialState, b.clientVersion, b.liveAssignments, b.pendingInputs, b.uncertainOperations,
+    b.stop?.status, b.stop?.nativeEffectsUnknown, b.stop?.boundary?.stopNonce]);
+}
+
 /** Read queries contain only public evidence. Pairing results live in this mounted hook. */
 export function useMuseConnection(companyId: string | undefined, agentId: string | undefined, enabled = true) {
   const cache = useQueryClient();
@@ -82,12 +90,30 @@ export function useMuseConnection(companyId: string | undefined, agentId: string
     refetchInterval: query => query.state.error ? false
       : query.state.data?.binding || query.state.data?.agentStatus === "pending_approval" ? 5000 : false });
   const refresh = () => cache.invalidateQueries({ queryKey: key });
-  const pair = useMutation({ mutationFn: async (input: MusePairingInput) => {
-    const requestScope = scope;
-    const result = await museInvitationsApi.pair(companyId!, agentId!, input);
-    if (currentScope.current === requestScope) setPairing(result);
-    // Returning void prevents the transient capability entering the mutation cache.
-  }, onSuccess: () => { void refresh(); }, onError: () => { setPairing(null); void state.refetch(); }, gcTime: 0 });
+  const [review, setReview] = useState<string | null>(null);
+  const target = enabled && identity.current && state.isSuccess ? repairTarget(scope, state.data) : null;
+  const currentTarget = useRef(target);
+  useEffect(() => {
+    currentTarget.current = target;
+    setReview(null);
+    return () => { currentTarget.current = null; };
+  }, [target]);
+  const pair = useMutation({
+    mutationKey: [...key, "pair"], networkMode: "always", gcTime: 0,
+    mutationFn: async ({ reviewed, ...input }: MusePairingInput & { reviewed?: string }) => {
+      const requestScope = scope;
+      if (reviewed) {
+        const current = await state.refetch({ throwOnError: true });
+        if (currentTarget.current !== reviewed || repairTarget(requestScope, current.data) !== reviewed) {
+          throw new Error("Muse status changed. Review the connection again before replacing it.");
+        }
+      }
+      const result = await museInvitationsApi.pair(companyId!, agentId!, input);
+      if (currentScope.current === requestScope) setPairing(result);
+    },
+    onSuccess: () => { void refresh(); },
+    onError: () => { setPairing(null); void state.refetch(); },
+  });
   const verify = useMutation({ mutationFn: async (binding: MuseBinding) => {
     await museInvitationsApi.verify(companyId!, agentId!, museBindingRevision(binding));
   }, onSuccess: () => { void refresh(); }, onError: () => { void state.refetch(); } });
@@ -124,7 +150,23 @@ export function useMuseConnection(companyId: string | undefined, agentId: string
     && binding?.status === "pairing" && binding.credentialState === "pending" && !binding.paired
     && pairing.bindingId === binding.id && pairing.generation === binding.generation
     && pairing.revision === binding.revision && Date.parse(pairing.expiresAt) > Date.now() ? pairing : null;
-  return { state, binding, pairing: currentPairing, pair, verify, revoke, attest, attestDetector, reconcileReads,
-    repair: () => pair.mutate(binding && binding.status !== "revoked" ? { replaceBindingId: binding.id, expectedRevision: binding.revision } : {}),
+  const replacement = binding && binding.status !== "revoked"
+    ? { replaceBindingId: binding.id, expectedRevision: binding.revision } : {};
+  const repair = () => {
+    if (binding && binding.status !== "revoked" && (binding.paired || binding.status !== "pairing")) {
+      setReview(target);
+    } else {
+      pair.mutate(replacement);
+    }
+  };
+  const repairReview = binding && review && review === target && !pair.isPending ? {
+    binding,
+    onCancel: () => setReview(null),
+    onConfirm: () => {
+      setReview(null);
+      pair.mutate({ ...replacement, reviewed: review });
+    },
+  } : null;
+  return { state, binding, pairing: currentPairing, pair, verify, revoke, attest, attestDetector, reconcileReads, repair, repairReview,
     key, identity, refresh };
 }
