@@ -116,7 +116,7 @@ it.skipIf(!appUrl || !cloudUrl || !cloudDist)("normal notifications enroll the f
     const fetchImpl: typeof fetch = async input => {
       const url = input instanceof Request ? new URL(input.url) : new URL(String(input));
       if (url.href === "https://slack.com/api/auth.test") return Response.json({ ok: true, team_id: "TTEST", user_id: "UBOT", user: "fixture" }, { headers: { "x-oauth-scopes": SLACK_CHAT_BOT_SCOPES.join(",") } });
-      if (url.origin === "https://slack.com" && url.pathname === "/api/conversations.list") return Response.json({ ok: true, channels: [], response_metadata: {} });
+      if (url.origin === "https://slack.com" && url.pathname === "/api/users.conversations") return Response.json({ ok: true, channels: [], response_metadata: {} });
       throw new Error(`Unexpected transition provider request ${url}`);
     };
     heartbeat = heartbeatService(db);
