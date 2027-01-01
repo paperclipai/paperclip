@@ -1,6 +1,7 @@
 import { DOCUMENT_LIVE_MAX_LINEAGE } from "@paperclipai/shared/document-live";
 import type {
   DocumentLiveClientMessage,
+  DocumentLiveLineageStamp,
   DocumentLiveMode,
   DocumentLivePeer,
   DocumentLiveRevision,
@@ -52,7 +53,7 @@ const isBound = (mode: DocumentLiveMode) => mode !== "suggesting";
 
 export class DocumentLiveRoom {
   private epoch: string | null = null;
-  private lineage: DocumentLiveStamp[] = [];
+  private lineage: DocumentLiveLineageStamp[] = [];
   private continuedFrom: DocumentLiveStamp | null = null;
   private version = 0;
   private doc: Record<string, unknown> | null = null;
@@ -65,6 +66,7 @@ export class DocumentLiveRoom {
   private savedVersion = 0;
   private knownRevisionNumber = 0;
   private typed: DocumentLiveTypedText | null = null;
+  private earlySave: { revisionNumber: number; save: DocumentLiveTypedSave } | null = null;
   private changedAt = 0;
   private contributions = new Map<string, { first: number; last: number }>();
   private unsavedBefore = new Map<string, { first: number; last: number }>();
@@ -140,7 +142,7 @@ export class DocumentLiveRoom {
 
   seed(
     member: DocumentLiveMember,
-    { at, lineage, doc, steps, clientIds, merges, savedVersion }: Omit<SeedMessage, "type" | "revisionId">,
+    { at, lineage, doc, steps, clientIds, merges, savedVersion, hasDraft }: Omit<SeedMessage, "type" | "revisionId">,
     revision: DocumentLiveRevision,
   ): void {
     if (this.seederId !== member.peer.id || !member.canWrite || this.isLocked || this.isSeeded) return;
@@ -148,9 +150,11 @@ export class DocumentLiveRoom {
     this.stopSeeding();
     const saved = at ? null : this.findSavedStamp(revision.id);
     this.epoch = crypto.randomUUID();
-    this.lineage = (at ? [at, ...lineage] : saved ? [saved] : []).slice(0, DOCUMENT_LIVE_MAX_LINEAGE);
+    const typed = at || saved || hasDraft ? null : this.findTypedSave(revision.id);
+    const start = at ?? lineage[0] ?? saved ?? (typed && { epoch: typed.epoch, version: typed.version, windowId: typed.windowId });
+    this.lineage = (at ? [at, ...lineage] : start ? [start] : []).slice(0, DOCUMENT_LIVE_MAX_LINEAGE);
     this.continuedFrom = at;
-    this.version = (at ?? saved)?.version ?? 0;
+    this.version = start ? start.version + (at || (start === saved && !hasDraft) ? 0 : 1) : 0;
     this.doc = doc;
     this.docVersion = this.version - steps.length;
     this.logStart = this.docVersion;
@@ -169,7 +173,13 @@ export class DocumentLiveRoom {
     this.changedAt = this.now();
     this.saverId = member.peer.id;
     member.at = { epoch: this.epoch, version: this.version };
+    const early = this.earlySave;
+    this.earlySave = null;
+    if (early && early.revisionNumber > revision.number && early.revisionNumber === this.knownRevisionNumber) {
+      this.typed = this.readTypedSave(early.revisionNumber, early.save);
+    }
     for (const other of this.members.values()) if (other.isWaiting) this.admit(other);
+    this.endTypedWindow();
   }
 
   receiveSteps(member: DocumentLiveMember, message: StepsMessage): void {
@@ -287,7 +297,13 @@ export class DocumentLiveRoom {
     if (revisionNumber <= this.knownRevisionNumber) return;
     this.knownRevisionNumber = revisionNumber;
     this.changedAt = this.now();
-    this.noteTypedText(revisionNumber, revisionId ? this.findTypedSave(revisionId) : null);
+    const save = revisionId ? this.findTypedSave(revisionId) : null;
+    this.earlySave = save && !this.isSeeded ? { revisionNumber, save } : null;
+    const typed = save && this.readTypedSave(revisionNumber, save);
+    if (typed) {
+      this.typed = typed;
+      this.endTypedWindow();
+    }
     this.broadcast({ type: "changed", revisionNumber, typed: this.typed }, undefined, true);
   }
 
@@ -303,12 +319,19 @@ export class DocumentLiveRoom {
     }
   }
 
-  private noteTypedText(revisionNumber: number, save: DocumentLiveTypedSave | null): void {
-    if (!save || save.epoch !== this.epoch || save.version > this.version) return;
-    const { version, windowId, userId } = save;
-    if (this.windowOwners.get(windowId) !== userId) return;
-    this.typed = { revisionNumber, version, windowId };
-    const member = this.members.get(windowId);
+  private readTypedSave(revisionNumber: number, { epoch, version, windowId, userId }: DocumentLiveTypedSave): DocumentLiveTypedText | null {
+    const owner = this.windowOwners.get(windowId);
+    if (epoch === this.epoch) {
+      return version <= this.version && owner === userId ? { revisionNumber, version, windowId } : null;
+    }
+    const before = this.lineage.find((stamp) => stamp.epoch === epoch);
+    if (!before || (owner !== undefined && owner !== userId)) return null;
+    const isStart = before.windowId === windowId && version <= before.version;
+    return { revisionNumber, version: isStart ? before.version + 1 : Math.min(version, before.version), windowId };
+  }
+
+  private endTypedWindow(): void {
+    const member = this.typed && this.members.get(this.typed.windowId);
     if (!member) return;
     this.leave(member);
     member.close("saved its last text");
@@ -441,6 +464,7 @@ export class DocumentLiveRoom {
     this.epoch = null;
     this.lineage = [];
     this.continuedFrom = null;
+    this.earlySave = null;
     this.version = 0;
     this.doc = null;
     this.docVersion = 0;

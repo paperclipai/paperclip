@@ -2,6 +2,7 @@ import type { Editor } from "@tiptap/core";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import type {
   DocumentLiveClientMessage,
+  DocumentLiveLineageStamp,
   DocumentLiveMode,
   DocumentLivePeer,
   DocumentLiveRevision,
@@ -19,8 +20,8 @@ import { buildSameOriginWebSocketUrl } from "@/lib/websocket-url";
 import { DocumentSource } from "../markdown/document-source";
 import { readPendingInput, restoreSelection } from "../replace-document";
 import { diffDocuments } from "../review/diff-documents";
-import { mergeRemoteMarkdown } from "../review/suggestion-patches";
-import { withInverses, applySteps, collabState, confirmedTransform, describeSchema, mergeDocuments, readSteps, receiveSteps, setCollab, type PendingStep } from "./collab";
+import { keepLonger, mergeRemoteMarkdown } from "../review/suggestion-patches";
+import { withInverses, applySteps, collabState, compactPending, confirmedTransform, describeSchema, mergeDocuments, readSteps, receiveSteps, setCollab, type PendingStep } from "./collab";
 import { peerLabel, remoteCursors, setRemoteCursors, type RemoteCursor } from "./remote-cursors";
 
 const SEND_INTERVAL_MS = 40;
@@ -98,12 +99,13 @@ function countLeading(ids: readonly string[], id: string): number {
 function docWithTyped(
   start: ProseMirrorNode,
   steps: ReturnType<typeof readSteps>,
-  { epoch, version, lineage, clientIds }: { epoch: string; version: number; lineage: DocumentLiveStamp[]; clientIds: readonly string[] },
+  { epoch, version, lineage, clientIds }: { epoch: string; version: number; lineage: DocumentLiveLineageStamp[]; clientIds: readonly string[] },
   typed: DocumentLiveTypedStamp,
 ): ProseMirrorNode | null {
-  const count = typed.version - (version - steps.length);
-  const isKnown = [{ epoch, version }, ...lineage].some((stamp) => stamp.epoch === typed.epoch && typed.version <= stamp.version);
-  if (!isKnown || count < 0 || count > steps.length) return null;
+  const known = [{ epoch, version } as DocumentLiveLineageStamp, ...lineage].find((stamp) => stamp.epoch === typed.epoch);
+  const isStart = known?.windowId === typed.windowId;
+  const count = (isStart ? known!.version + 1 : Math.min(typed.version, known?.version ?? 0)) - (version - steps.length);
+  if (!known || count < 0 || count > steps.length) return null;
   return applySteps(start, steps.slice(0, count + countLeading(clientIds.slice(count), typed.windowId)));
 }
 
@@ -127,6 +129,7 @@ export class LiveDocumentSession {
   private presenceTimer: ReturnType<typeof setTimeout> | null = null;
   private lastSentAt = 0;
   private inFlight = 0;
+  private unconfirmedCount = 0;
   private hasFocused = false;
   private lastSelection = "";
   private included: DocumentLiveRevision | null = null;
@@ -136,7 +139,7 @@ export class LiveDocumentSession {
   private isJoinMerge = false;
   private savedVersion: number | null = null;
   private confirmedSteps: (PendingStep & { version: number; clientId: string })[] = [];
-  private lineage: DocumentLiveStamp[] = [];
+  private lineage: DocumentLiveLineageStamp[] = [];
   private queue: DocumentLiveServerMessage[] = [];
   private queueTimer: ReturnType<typeof setTimeout> | null = null;
   private settleWaiters = new Set<() => void>();
@@ -289,7 +292,10 @@ export class LiveDocumentSession {
     if (!host || !included || revision.number <= included.number || this.pendingInclude) return true;
     const text = host.getText();
     const shared = this.docWithTypedText(revision);
-    const merged = mergeRemoteMarkdown(shared ? host.textOf(shared) : included.body, text, revision.body);
+    const merged = shared
+      ? mergeRemoteMarkdown(host.textOf(shared), text, revision.body, keepLonger)
+        ?? host.textOf(mergeDocuments(shared, host.editor.state.doc, new DocumentSource(host.editor.schema, revision.body).doc))
+      : mergeRemoteMarkdown(included.body, text, revision.body);
     if (merged === null) return false;
     this.includeAs(revision, merged);
     return true;
@@ -458,6 +464,7 @@ export class LiveDocumentSession {
     this.typedText = null;
     this.isJoinMerge = false;
     this.savedVersion = null;
+    this.unconfirmedCount = 0;
     this.confirmedSteps = [];
     this.lineage = [];
     if (this.editor && !this.editor.isDestroyed && collabState(this.editor.state).stamp) {
@@ -539,6 +546,7 @@ export class LiveDocumentSession {
         return;
       case "rejected":
         this.inFlight = 0;
+        this.unconfirmedCount = 0;
         if (this.pendingInclude) this.pendingInclude.isSent = false;
         if (message.reason === "read_only") this.scheduleSend(READ_ONLY_RETRY_MS);
         else this.sendSteps();
@@ -598,8 +606,9 @@ export class LiveDocumentSession {
     const isResumed = stamp !== null && stamp.epoch !== PROVISIONAL_EPOCH;
     const recent = isResumed ? this.confirmedSteps.slice(-DOCUMENT_LIVE_MAX_SEED_STEPS) : [];
     const doc = isResumed ? this.undoSteps(recent) : state.doc;
+    const typed = !isResumed && base.typed?.body === host.getText() ? base.typed.stamp : null;
     if (!isResumed) setCollab(host.editor, { stamp: { epoch: PROVISIONAL_EPOCH, version: 0 }, pending: [] });
-    this.send({ type: "seed", at: isResumed ? stamp : null, lineage: isResumed ? this.lineage : [], doc: doc.toJSON(), steps: recent.map(({ step }) => step.toJSON() as DocumentLiveStep), clientIds: recent.map(({ clientId }) => clientId), merges: recent.map(({ isMerge }) => isMerge === true), savedVersion: isResumed ? this.savedVersion : null, revisionId: this.included?.id ?? base.revisionId });
+    this.send({ type: "seed", at: isResumed ? stamp : null, lineage: isResumed ? this.lineage : typed ? [typed] : [], doc: doc.toJSON(), steps: recent.map(({ step }) => step.toJSON() as DocumentLiveStep), clientIds: recent.map(({ clientId }) => clientId), merges: recent.map(({ isMerge }) => isMerge === true), savedVersion: isResumed ? this.savedVersion : null, revisionId: this.included?.id ?? base.revisionId, hasDraft: !isResumed && host.getText() !== base.body });
   }
 
   private receiveState(message: Extract<DocumentLiveServerMessage, { type: "state" }>) {
@@ -607,6 +616,7 @@ export class LiveDocumentSession {
     if (!host || !owner) return;
     const { editor } = host;
     readPendingInput(editor);
+    compactPending(editor, this.unconfirmedCount);
     const { stamp, pending } = collabState(editor.state);
     const steps = readSteps(editor.schema, message.steps);
     this.attempts = 0;
@@ -619,8 +629,9 @@ export class LiveDocumentSession {
       const theirs = host.textOf(doc);
       const shared = typedOn ?? this.sharedDoc(message);
       const base = shared ? host.textOf(shared) : owner.getBase()?.body ?? mine;
-      const merged = mergeRemoteMarkdown(base, mine, theirs)
-        ?? (shared && host.textOf(mergeDocuments(shared, myDoc, doc)));
+      const merged = shared
+        ? mergeRemoteMarkdown(base, mine, theirs, keepLonger) ?? host.textOf(mergeDocuments(shared, myDoc, doc))
+        : mergeRemoteMarkdown(base, mine, theirs);
       if (merged === null) {
         this.closeSocket();
         this.detach();
@@ -645,6 +656,7 @@ export class LiveDocumentSession {
     } else if (stamp) {
       this.applyConfirmed(steps, message.clientIds, message.merges, { epoch: message.epoch, version: message.version });
     }
+    this.unconfirmedCount = 0;
     this.savedVersion = message.savedVersion;
     this.lineage = message.lineage.slice(0, DOCUMENT_LIVE_MAX_LINEAGE - 1);
     if (this.graceTimer) clearTimeout(this.graceTimer);
@@ -679,6 +691,7 @@ export class LiveDocumentSession {
     this.remember(pending.slice(0, count), version, Array<string>(count).fill(this.peerId));
     setCollab(editor, { stamp: { epoch: stamp!.epoch, version }, pending: pending.slice(count) });
     this.inFlight = 0;
+    this.unconfirmedCount = 0;
     this.isJoinMerge = false;
     if (this.hasPendingSteps) {
       if (this.pendingInclude?.isSent) this.sendInclude();
@@ -736,7 +749,7 @@ export class LiveDocumentSession {
     if (this.confirmedSteps.length > KEPT_STEPS * 2) this.confirmedSteps = this.confirmedSteps.slice(-KEPT_STEPS);
   }
 
-  private sharedDoc(theirs: { epoch: string; version: number; lineage: DocumentLiveStamp[] }): ProseMirrorNode | null {
+  private sharedDoc(theirs: DocumentLiveLineageStamp & { lineage: DocumentLiveLineageStamp[] }): ProseMirrorNode | null {
     const { state } = this.host!.editor;
     const { stamp } = collabState(state);
     if (!stamp) return null;
@@ -746,7 +759,8 @@ export class LiveDocumentSession {
       const version = Math.min(mine.version, match.version);
       const later = this.confirmedSteps.filter((step) => step.version > version);
       if (later.length !== stamp.version - version) return null;
-      return this.undoSteps(later);
+      const own = match.windowId && match.version === version ? countLeading(later.map(({ clientId }) => clientId), match.windowId) : 0;
+      return this.undoSteps(later.slice(own));
     }
     return null;
   }
@@ -801,11 +815,13 @@ export class LiveDocumentSession {
   private sendSteps() {
     const { host } = this;
     if (!host || !this.isLive || !this.isJoined || !this.canWrite || this.inFlight > 0) return;
+    compactPending(host.editor, 0);
     const { stamp, pending } = collabState(host.editor.state);
     if (!stamp || pending.length === 0) return;
     const batch = pending.slice(0, DOCUMENT_LIVE_MAX_STEPS);
     const isWhole = batch.length === pending.length;
     this.inFlight = batch.length;
+    this.unconfirmedCount = batch.length;
     this.lastSentAt = Date.now();
     if (this.pendingInclude && isWhole) this.pendingInclude.isSent = true;
     const selection = isWhole ? this.ownSelection() : null;

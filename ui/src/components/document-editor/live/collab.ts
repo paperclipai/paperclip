@@ -16,9 +16,11 @@ export interface CollabState {
   stamp: DocumentLiveStamp | null;
   pending: readonly PendingStep[];
   ownTextEnd?: number | null;
+  isCompact?: boolean;
 }
 
 const collabKey = new PluginKey<CollabState>("documentCollab");
+const MAX_LOOSE_STEPS = 100;
 const DETACHED: CollabState = { stamp: null, pending: [] };
 
 export const DocumentCollab = Extension.create({
@@ -33,14 +35,14 @@ export const DocumentCollab = Extension.create({
           apply(transaction, state) {
             const next = transaction.getMeta(collabKey) as CollabState | undefined;
             const ownTextEnd = state.ownTextEnd == null ? null : transaction.mapping.map(state.ownTextEnd, -1);
-            if (next) return { ...next, ownTextEnd };
+            if (next) return { ...next, ownTextEnd, isCompact: next.pending.length > 0 && (next.isCompact ?? state.isCompact) };
             if (!state.stamp || !transaction.docChanged) return state;
             const added = transaction.steps.map((step, index) => ({
               step,
               inverted: step.invert(transaction.docs[index]!),
               continuesOwnText: index > 0 || (step instanceof ReplaceStep && step.from === state.ownTextEnd),
             }));
-            return { stamp: state.stamp, pending: [...state.pending, ...added], ownTextEnd: transaction.selection.head };
+            return { ...state, pending: [...state.pending, ...added], ownTextEnd: transaction.selection.head };
           },
         },
       } as ConstructorParameters<typeof Plugin<CollabState>>[0]),
@@ -58,6 +60,28 @@ export function withCollab(transaction: Transaction, next: CollabState): Transac
 
 export function setCollab(editor: Editor, next: CollabState) {
   editor.view.dispatch(withCollab(editor.state.tr, next).setMeta("addToHistory", false));
+}
+
+function joinSteps(first: PendingStep, second: PendingStep): PendingStep | null {
+  const steps = [first.step, second.step];
+  if (!steps.every((step): step is ReplaceStep => step instanceof ReplaceStep) || Boolean(first.isMerge) !== Boolean(second.isMerge)) return null;
+  const isTyping = steps.every(({ from, to, slice }) => from === to && slice.openStart === 0 && slice.openEnd === 0);
+  if (!isTyping && !steps.every(({ slice }) => slice.size === 0)) return null;
+  const step = first.step.merge(second.step);
+  const inverted = second.inverted.merge(first.inverted);
+  return step && inverted && { ...first, step, inverted };
+}
+
+export function compactPending(editor: Editor, sentCount: number) {
+  const { stamp, pending } = collabState(editor.state);
+  if (pending.length - sentCount <= MAX_LOOSE_STEPS) return;
+  const compact = pending.slice(0, sentCount);
+  for (const entry of pending.slice(sentCount)) {
+    const joined = compact.length > sentCount ? joinSteps(compact.at(-1)!, entry) : null;
+    if (joined) compact[compact.length - 1] = joined;
+    else compact.push(entry);
+  }
+  setCollab(editor, { stamp, pending: compact, isCompact: true });
 }
 
 export function confirmedTransform(state: EditorState): Transform {
@@ -137,23 +161,27 @@ export function receiveSteps(
   ownCount: number,
   stamp: DocumentLiveStamp,
 ): { transaction: Transaction; confirmed: readonly PendingStep[] } {
-  const { pending: all, ownTextEnd } = collabState(state);
+  const { pending: all, ownTextEnd, isCompact: wasCompact } = collabState(state);
   const pending = all.slice(ownCount);
   const over = steps.slice(ownCount);
   const { tr } = state;
-  const next = (rest: readonly PendingStep[]): CollabState => ({ stamp, pending: rest });
+  const isCompact = wasCompact || pending.length + over.length > MAX_LOOSE_STEPS;
+  const next = (rest: readonly PendingStep[]): CollabState => ({ stamp, pending: rest, isCompact });
   const own = all.slice(0, ownCount);
   if (over.length === 0) return { transaction: withCollab(tr, next(pending)).setMeta("addToHistory", false), confirmed: own };
-  const rebased = rebase(tr, pending, over);
+  const transform = isCompact ? new Transform(state.doc) : tr;
+  const rebased = rebase(transform, pending, over);
+  if (isCompact) for (const step of stepsBetween(state.doc, transform.doc)) tr.step(step);
   if (state.selection instanceof TextSelection) {
     const { anchor, head } = state.selection;
     const side = state.selection.empty && head !== ownTextEnd ? 1 : -1;
-    const place = (position: number) => tr.doc.resolve(tr.mapping.map(position, side));
+    const place = (position: number) => tr.doc.resolve(transform.mapping.map(position, side));
     tr.setSelection(TextSelection.between(place(anchor), place(head), 1));
   }
+  if (!isCompact) tr.setMeta("rebased", pending.length);
   return {
-    transaction: withCollab(tr, next(rebased)).setMeta("rebased", pending.length).setMeta("addToHistory", false),
-    confirmed: [...own, ...over.map((step, index) => ({ step, inverted: step.invert(tr.docs[pending.length + index]!) }))],
+    transaction: withCollab(tr, next(rebased)).setMeta("addToHistory", false),
+    confirmed: [...own, ...over.map((step, index) => ({ step, inverted: step.invert(transform.docs[pending.length + index]!) }))],
   };
 }
 

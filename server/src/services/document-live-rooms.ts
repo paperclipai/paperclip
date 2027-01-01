@@ -73,11 +73,8 @@ export const documentLiveRooms = {
     keep(savedStamps, revisionId, stamp);
   },
 
-  noteTypedSave(
-    { companyId, documentId, stamp, userId }: { companyId: string; documentId: string; stamp: DocumentLiveTypedStamp; userId: string },
-    revisionId: string,
-  ): void {
-    if (rooms.get(roomKey(companyId, documentId))?.room.isAt(stamp.epoch)) keep(typedSaves, revisionId, { ...stamp, userId });
+  noteTypedSave({ stamp, userId }: { stamp: DocumentLiveTypedStamp; userId: string }, revisionId: string): void {
+    keep(typedSaves, revisionId, { ...stamp, userId });
   },
 
   includesRevision(companyId: string, documentId: string, stamp: DocumentLiveStamp | undefined, revisionId: string | null): boolean {

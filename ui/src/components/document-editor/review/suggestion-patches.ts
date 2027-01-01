@@ -129,6 +129,11 @@ function joinBoth(first: string, second: string): string {
   return /[\p{L}\p{N}]$/u.test(first) && /^[\p{L}\p{N}]/u.test(second) ? `${first} ${second}` : first + second;
 }
 
+export function keepLonger(first: string, second: string): string | null {
+  if (first.startsWith(second)) return first;
+  return second.startsWith(first) ? second : null;
+}
+
 function isRewritten(before: string, after: string): boolean {
   const isWord = (token: string) => /[\p{L}\p{N}]/u.test(token);
   const tokens = splitWords(before);
@@ -145,19 +150,19 @@ function isWithin(part: string, whole: string): boolean {
   return all.some((_, start) => words.every((word, index) => all[start + index] === word));
 }
 
-function mergeWords(base: string, local: string, remote: string): string {
-  return diff3Merge(splitWords(local), splitWords(base), splitWords(remote), { excludeFalseConflicts: true })
+function mergeWords(base: string, local: string, remote: string, join: typeof keepLonger): string | null {
+  const merged = diff3Merge(splitWords(local), splitWords(base), splitWords(remote), { excludeFalseConflicts: true })
     .map(({ ok, conflict }) => {
       if (!conflict) return ok!.join("");
       const mine = conflict.a.join("");
       const theirs = conflict.b.join("");
       if (isWithin(mine, theirs)) return theirs;
-      return isWithin(theirs, mine) ? mine : joinBoth(theirs, mine);
-    })
-    .join("");
+      return isWithin(theirs, mine) ? mine : join(theirs, mine);
+    });
+  return merged.includes(null) ? null : merged.join("");
 }
 
-export function mergeRemoteMarkdown(base: string, local: string, remote: string): string | null {
+export function mergeRemoteMarkdown(base: string, local: string, remote: string, join: typeof keepLonger = joinBoth): string | null {
   if (local === base) return remote;
   if (remote === base || remote === local) return local;
   const merged: string[] = [];
@@ -169,7 +174,9 @@ export function mergeRemoteMarkdown(base: string, local: string, remote: string)
     const [mine, original, theirs] = [conflict.a.join(""), conflict.o.join(""), conflict.b.join("")];
     if ([mine, original, theirs].some((text) => splitWords(text).length > MAX_WORD_TOKENS)) return null;
     if (isRewritten(original, mine) || isRewritten(original, theirs)) return null;
-    merged.push(mergeWords(original, mine, theirs));
+    const words = mergeWords(original, mine, theirs, join);
+    if (words === null) return null;
+    merged.push(words);
   }
   return merged.join("");
 }

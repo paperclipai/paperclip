@@ -629,7 +629,7 @@ export function documentService(db: Db) {
             if (input.live) documentLiveRooms.noteSave({ companyId: issue.companyId, documentId: existing.id, stamp: input.live }, revision.id);
             else if (input.includesLive && input.createdByUserId) {
               documentLiveRooms.noteTypedSave(
-                { companyId: issue.companyId, documentId: existing.id, stamp: input.includesLive, userId: input.createdByUserId },
+                { stamp: input.includesLive, userId: input.createdByUserId },
                 revision.id,
               );
             }

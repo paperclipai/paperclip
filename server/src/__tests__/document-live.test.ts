@@ -294,6 +294,46 @@ describe("a live document room", () => {
     }
   });
 
+  describe("when a window saved its last text before the others were back", () => {
+    const [before, windowId] = [randomUUID(), randomUUID()];
+    const seed = { at: null, lineage: [], doc: { type: "doc" }, steps: [], clientIds: [], merges: [], savedVersion: null };
+    const openWith = (save: Partial<DocumentLiveTypedSave> = {}) =>
+      new DocumentLiveRoom(() => now, () => null, () => ({ epoch: before, version: 4, windowId, userId: "Ben", ...save }));
+
+    it("starts from that text and says which window wrote it", () => {
+      const room = openWith();
+      const ben = member("Ben");
+      room.join(ben);
+      room.seed(ben, seed, revision(2));
+      const ann = member("Ann", { at: { epoch: before, version: 6 } });
+      room.join(ann);
+      expect(ann.of("state")[0]).toMatchObject({ version: 5, doc: { type: "doc" }, lineage: [{ epoch: before, version: 4, windowId }] });
+    });
+
+    it("tells the window that starts the room where the text belongs", () => {
+      const room = openWith();
+      room.noteDocument({ revisionNumber: 2, revisionId: "revision-2", isLocked: false });
+      const ann = member("Ann", { at: { epoch: before, version: 3 } });
+      room.join(ann);
+      vi.advanceTimersByTime(2_000);
+      room.seed(ann, { ...seed, at: ann.at }, revision(1));
+      expect(ann.of("changed").at(-1)).toMatchObject({ revisionNumber: 2, typed: { revisionNumber: 2, version: 3, windowId } });
+    });
+
+    it.each([["of another person", { userId: "Eve" }], ["from an unknown session", { epoch: randomUUID() }]])("ignores a text %s", (_, save) => {
+      const room = openWith(save);
+      const ann = member("Ann", { at: { epoch: before, version: 4 } });
+      const ben = member("Ben", { at: { epoch: before, version: 4 } });
+      ben.peer = { ...ben.peer, id: windowId };
+      for (const who of [ann, ben]) room.join(who);
+      vi.advanceTimersByTime(2_000);
+      const first = [ann, ben].find((who) => who.of("seed").length > 0)!;
+      room.seed(first, { ...seed, at: first.at }, revision(1));
+      room.noteDocument({ revisionNumber: 2, revisionId: "revision-2", isLocked: false });
+      expect(ann.of("changed").at(-1)).toMatchObject({ revisionNumber: 2, typed: null });
+    });
+  });
+
   it("gives windows that were behind at a restart the steps that they missed", () => {
     const epoch = randomUUID();
     const room = new DocumentLiveRoom(() => now);

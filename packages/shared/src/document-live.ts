@@ -12,6 +12,7 @@ export type DocumentLiveMode = (typeof DOCUMENT_LIVE_MODES)[number];
 const versionSchema = z.number().int().nonnegative();
 export const documentLiveStampSchema = z.object({ epoch: z.string().guid(), version: versionSchema }).strict();
 export const documentLiveTypedStampSchema = documentLiveStampSchema.extend({ windowId: z.string().guid() }).strict();
+const lineageStampSchema = documentLiveStampSchema.extend({ windowId: z.string().guid().optional() }).strict();
 const jsonObjectSchema = z.record(z.string(), z.unknown());
 const selectionSchema = z.object({
   anchor: z.number().int().nonnegative(),
@@ -29,13 +30,14 @@ export const documentLiveClientMessageSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("seed"),
     at: documentLiveStampSchema.nullable(),
-    lineage: z.array(documentLiveStampSchema).max(DOCUMENT_LIVE_MAX_LINEAGE),
+    lineage: z.array(lineageStampSchema).max(DOCUMENT_LIVE_MAX_LINEAGE),
     doc: jsonObjectSchema,
     steps: z.array(jsonObjectSchema).max(DOCUMENT_LIVE_MAX_SEED_STEPS),
     clientIds: z.array(z.string().guid()).max(DOCUMENT_LIVE_MAX_SEED_STEPS),
     merges: z.array(z.boolean()).max(DOCUMENT_LIVE_MAX_SEED_STEPS),
     savedVersion: versionSchema.nullable(),
     revisionId: z.string().guid(),
+    hasDraft: z.boolean().optional(),
   }).strict(),
   z.object({
     type: z.literal("steps"),
@@ -74,6 +76,7 @@ export interface DocumentLiveRevision {
 }
 
 export type DocumentLiveStamp = z.infer<typeof documentLiveStampSchema>;
+export type DocumentLiveLineageStamp = z.infer<typeof lineageStampSchema>;
 export type DocumentLiveTypedStamp = z.infer<typeof documentLiveTypedStampSchema>;
 
 export interface DocumentLiveTypedText {
@@ -90,7 +93,7 @@ export type DocumentLiveServerMessage =
     type: "state";
     epoch: string;
     version: number;
-    lineage: DocumentLiveStamp[];
+    lineage: DocumentLiveLineageStamp[];
     doc: Record<string, unknown> | null;
     steps: DocumentLiveStep[];
     clientIds: string[];

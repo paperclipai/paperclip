@@ -78,7 +78,17 @@ connects again, it takes the steps that it missed.
 After a server restart the room is empty. The window with the newest version
 gives its text and its recent steps to the new room. The other windows continue
 from there. If a window cannot continue from the steps, it merges its text.
-A merge keeps all words. In rare cases a word can then show twice.
+
+A window that closes or reloads before the others are back saves text that
+belongs to the room before the restart. That save names the old room and its
+version. The new room keeps this, so the other windows know which letters they
+already have. A merge keeps all words. If a window reloads while letters are on
+the way, a word can in rare cases show twice.
+
+Each typed letter is one step. Before a window sends more than 100 waiting
+steps, it joins letters that follow each other into one step. Otherwise a long
+outage would give every window thousands of steps at once, and the page would
+not react for some seconds.
 
 ## Limits
 

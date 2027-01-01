@@ -226,6 +226,84 @@ describe("live documents", () => {
     expect(cat.text).toBe(again.text);
   });
 
+  describe.each(["while the server is away", "before the other window is back", "after both are back"])("when one window reloads %s", (when) => {
+    it.each([0, 20, 40, 60, 80, 100])("keep the other person's word once that the outage cut (%i ms)", async (wait) => {
+      const server = new TestServer("One\n\nTwo");
+      const ann = open(server, "Ann");
+      const ben = open(server, "Ben");
+      await run();
+      server.delay = () => 20;
+      const typeWord = async (word: string, from: number) => {
+        for (let index = 0; index < word.length; index += 1) {
+          const end = word.slice(0, index);
+          ann.typeAt(word[index]!, from + index === 0 ? "One" : `${end.slice(-1) || "x"}`);
+          ben.typeAt(word[index]!.toUpperCase(), from + index === 0 ? "Two" : `${end.slice(-1).toUpperCase() || "X"}`);
+          await run(30);
+        }
+      };
+      await typeWord("lark", 0);
+      await run(wait);
+      server.stop();
+      ann.typeAt("vwx", "k");
+      ben.typeAt("VWX", "K");
+      await run(20_000);
+      if (when !== "while the server is away") server.isDown = false;
+      if (when === "after both are back") await run(6_000);
+      if (when === "before the other window is back") ann.isOffline = true;
+      const closed = ben.closePage();
+      server.isDown = false;
+      await run(40);
+      server.saveTyped(closed);
+      const again = open(server, "Ben");
+      await run(100);
+      ann.isOffline = false;
+      await run(12_000);
+      expect(ann.text).toBe("Onelarkvwx\n\nTwoLARKVWX");
+      expect(again.text).toBe(ann.text);
+      expect(ann.conflicts + again.conflicts).toBe(0);
+    });
+  });
+
+  it.each([false, true])("send a long text typed while the connection was gone in few steps and keep undo (restart: %s)", async (isRestart) => {
+    const server = new TestServer("One\n\nTwo");
+    const ann = open(server, "Ann");
+    const ben = open(server, "Ben");
+    await run();
+    server.delay = () => 20;
+    ann.typeAt("sent", "One");
+    await run(10);
+    if (isRestart) server.stop();
+    else {
+      server.isDown = true;
+      for (const socket of [...server.sockets]) socket.drop();
+    }
+    const typed = Array.from({ length: 600 }, (_, index) => String(index % 10)).join("");
+    for (let index = 0; index < typed.length; index += 1) {
+      ann.editor.view.dispatch(ann.editor.state.tr.insertText(typed[index]!, 8 + index));
+      ben.editor.view.dispatch(ben.editor.state.tr.insertText(typed[index]!, ben.editor.state.doc.content.size - 1));
+    }
+    const before = server.room["version"];
+    server.isDown = false;
+    for (let index = 0; index < 100; index += 1) {
+      ben.typeAt("b", "Two");
+      await run(50);
+    }
+    const text = `Onesent${typed}\n\nTwo${"b".repeat(100)}${typed}`;
+    await run(8_000);
+    expect(ann.text).toBe(text);
+    expect(ben.text).toBe(text);
+    expect(server.room["version"] - before).toBeLessThan(150);
+    ann.typeAt("X", "One");
+    await run();
+    undo(ann.editor.state, ann.editor.view.dispatch);
+    await run();
+    expect(ben.text).toBe(text);
+    undo(ann.editor.state, ann.editor.view.dispatch);
+    await run();
+    expect(ann.text).toBe(`One\n\nTwo${"b".repeat(100)}${typed}`);
+    expect(ben.text).toBe(ann.text);
+  });
+
   it("keep a word once when its confirmation was lost before a restart", async () => {
     const server = new TestServer("One\n\nTwo");
     const [ann, ben] = [open(server, "Ann"), open(server, "Ben")];

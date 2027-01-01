@@ -50,6 +50,7 @@ export function useDocumentContent({
 
   const editor = useEditor({
     extensions,
+    enableCoreExtensions: { delete: false },
     editable: isEditable,
     immediatelyRender: true,
     shouldRerenderOnTransaction: false,
