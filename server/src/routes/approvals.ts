@@ -388,7 +388,7 @@ export function approvalRoutes(
     if (!(await assertApprovalAccessAllowed(req, res, companyId))) return;
     const status = req.query.status as string | undefined;
     const rows = await svc.list(companyId, status, await readConditionPromise);
-    const hydrated = await hydrateToolActionApprovals(db, rows);
+    const hydrated = await hydrateToolActionApprovals(db, rows, { actor: req.actor });
     res.json(hydrated.map((approval) => redactApprovalPayload(approval)));
   });
 
@@ -397,7 +397,7 @@ export function approvalRoutes(
     const approval = await getAccessibleResource(req, res, svc.getById(id), "Approval not found");
     if (!approval) return;
     if (!(await assertApprovalAccessAllowed(req, res, approval.companyId))) return;
-    const [hydrated] = await hydrateToolActionApprovals(db, [approval]);
+    const [hydrated] = await hydrateToolActionApprovals(db, [approval], { actor: req.actor });
     res.json(redactApprovalPayload(hydrated ?? approval));
   });
 

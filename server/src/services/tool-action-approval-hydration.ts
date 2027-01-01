@@ -1,4 +1,4 @@
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, isNull, or, sql, type SQL } from "drizzle-orm";
 import {
   issueApprovals,
   issues,
@@ -12,8 +12,11 @@ import {
   extractToolActionApprovalMetadata,
   isToolGatewayApprovalPayload,
 } from "@paperclipai/shared";
+import { inUuidArray } from "../database-id-filter.js";
+import { issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
 import {
   buildHumanizedActionPreview,
+  buildPersistedToolActionApprovalPayload,
   buildToolActionApprovalPayload,
 } from "./tool-action-preview.js";
 
@@ -24,10 +27,20 @@ type HydratableApproval = {
   payload: Record<string, unknown>;
 };
 
+export interface HydrateToolActionApprovalsOptions {
+  actor?: AuthorizationActor;
+}
+
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function isUuid(value: unknown): value is string {
   return typeof value === "string" && UUID_RE.test(value.trim());
+}
+
+function isContentDeletedSummary(summary: unknown): boolean {
+  if (!summary || typeof summary !== "object" || Array.isArray(summary)) return false;
+  const deletedAt = (summary as Record<string, unknown>).contentDeletedAt;
+  return typeof deletedAt === "string" && deletedAt.trim().length > 0;
 }
 
 function needsActionRequestHydration(payload: Record<string, unknown>): boolean {
@@ -45,16 +58,25 @@ function needsIssueHydration(payload: Record<string, unknown>): boolean {
 
 /**
  * Hydrate `tool_gateway` board approvals on read so both legacy approvals
- * (which only stored raw slugs + `actionRequestId`) and newly enriched
- * approvals (which may still need linked task `issueIdentifier`/`issueTitle`
- * for Inbox batch grouping) render cleanly with zero raw slugs.
+ * (which only stored raw slugs + `actionRequestId`) and newly persisted
+ * approvals (which keep sensitive arguments/previews in `tool_action_requests`
+ * so connection content deletion remains authoritative) render cleanly with
+ * zero raw slugs.
  *
- * Fast path: returns immediately with 0 DB queries when no `tool_gateway`
- * approvals are present.
+ * Security & performance invariants:
+ * - Fast path: returns immediately with 0 DB queries when no `tool_gateway`
+ *   approvals are present.
+ * - Uses `inUuidArray` (single Postgres `uuid[]` parameter) for all lookups.
+ * - Requires `toolActionRequests.approvalId === approval.id` and checks
+ *   `issueReadSqlCondition` when `actor` is supplied so a forged approval
+ *   payload cannot read another task's private tool action request.
+ * - Respects `canonicalArgumentsSummary.contentDeletedAt` so deleted
+ *   connection content is never re-exposed.
  */
 export async function hydrateToolActionApprovals<T extends HydratableApproval>(
   db: Db,
   approvalRows: T[],
+  options?: HydrateToolActionApprovalsOptions,
 ): Promise<T[]> {
   if (approvalRows.length === 0) return approvalRows;
 
@@ -64,14 +86,16 @@ export async function hydrateToolActionApprovals<T extends HydratableApproval>(
   if (toolApprovals.length === 0) return approvalRows;
 
   const companyIds = Array.from(new Set(toolApprovals.map((row) => row.companyId)));
+  const approvalsNeedingActionRequest = toolApprovals.filter(
+    (row) => needsActionRequestHydration(row.payload) && isUuid(row.id) && isUuid(row.payload.actionRequestId),
+  );
   const actionRequestIdsToFetch = Array.from(
     new Set(
-      toolApprovals
-        .filter((row) => needsActionRequestHydration(row.payload))
-        .map((row) => row.payload.actionRequestId)
-        .filter(isUuid)
-        .map((id) => id.trim()),
+      approvalsNeedingActionRequest.map((row) => (row.payload.actionRequestId as string).trim()),
     ),
+  );
+  const approvalIdsForActionRequests = Array.from(
+    new Set(approvalsNeedingActionRequest.map((row) => row.id)),
   );
   const approvalIdsNeedingIssues = Array.from(
     new Set(
@@ -82,13 +106,18 @@ export async function hydrateToolActionApprovals<T extends HydratableApproval>(
     ),
   );
 
+  const issueReadCondition: SQL<boolean> | null = options?.actor
+    ? await issueReadSqlCondition(db, options.actor)
+    : null;
+
   type ActionRequestHydrationRow = {
     actionRequestId: string;
+    approvalId: string | null;
     companyId: string;
     invocationId: string;
     issueId: string | null;
     canonicalArgumentsHash: string;
-    canonicalArgumentsSummary: { summary: string } | null;
+    canonicalArgumentsSummary: ({ summary: string; contentDeletedAt?: string } & Record<string, unknown>) | null;
     previewMarkdown: string | null;
     toolName: string | null;
     riskLevel: string | null;
@@ -106,11 +135,32 @@ export async function hydrateToolActionApprovals<T extends HydratableApproval>(
     title: string;
   };
 
+  const actionRequestConditions = [
+    inUuidArray(toolActionRequests.companyId, companyIds),
+    inUuidArray(toolActionRequests.id, actionRequestIdsToFetch),
+    inUuidArray(toolActionRequests.approvalId, approvalIdsForActionRequests),
+    ...(issueReadCondition
+      ? [
+          or(
+            isNull(toolActionRequests.issueId),
+            sql`exists (select 1 from ${issues} where ${issues.id} = ${toolActionRequests.issueId} and ${issueReadCondition})`,
+          )!,
+        ]
+      : []),
+  ];
+
+  const issueLinkConditions = [
+    inUuidArray(issueApprovals.companyId, companyIds),
+    inUuidArray(issueApprovals.approvalId, approvalIdsNeedingIssues),
+    ...(issueReadCondition ? [issueReadCondition] : []),
+  ];
+
   const [actionRequestRows, issueLinkRows] = await Promise.all([
-    actionRequestIdsToFetch.length > 0
+    actionRequestIdsToFetch.length > 0 && approvalIdsForActionRequests.length > 0
       ? db
           .select({
             actionRequestId: toolActionRequests.id,
+            approvalId: toolActionRequests.approvalId,
             companyId: toolActionRequests.companyId,
             invocationId: toolActionRequests.invocationId,
             issueId: toolActionRequests.issueId,
@@ -128,12 +178,7 @@ export async function hydrateToolActionApprovals<T extends HydratableApproval>(
           .leftJoin(toolInvocations, eq(toolActionRequests.invocationId, toolInvocations.id))
           .leftJoin(toolApplications, eq(toolInvocations.applicationId, toolApplications.id))
           .leftJoin(toolCatalogEntries, eq(toolInvocations.catalogEntryId, toolCatalogEntries.id))
-          .where(
-            and(
-              inArray(toolActionRequests.companyId, companyIds),
-              inArray(toolActionRequests.id, actionRequestIdsToFetch),
-            ),
-          )
+          .where(and(...actionRequestConditions))
       : Promise.resolve([] as ActionRequestHydrationRow[]),
     approvalIdsNeedingIssues.length > 0
       ? db
@@ -146,18 +191,14 @@ export async function hydrateToolActionApprovals<T extends HydratableApproval>(
           })
           .from(issueApprovals)
           .innerJoin(issues, eq(issueApprovals.issueId, issues.id))
-          .where(
-            and(
-              inArray(issueApprovals.companyId, companyIds),
-              inArray(issueApprovals.approvalId, approvalIdsNeedingIssues),
-            ),
-          )
+          .where(and(...issueLinkConditions))
       : Promise.resolve([] as IssueLinkRow[]),
   ]);
 
   const actionByKey = new Map<string, ActionRequestHydrationRow>();
   for (const row of actionRequestRows) {
-    actionByKey.set(`${row.companyId}:${row.actionRequestId}`, row);
+    if (!row.approvalId) continue;
+    actionByKey.set(`${row.companyId}:${row.approvalId}:${row.actionRequestId}`, row);
   }
 
   const issueByKey = new Map<string, IssueLinkRow>();
@@ -181,17 +222,63 @@ export async function hydrateToolActionApprovals<T extends HydratableApproval>(
       ? payload.actionRequestId.trim()
       : null;
     const actionRow = actionRequestId
-      ? actionByKey.get(`${approval.companyId}:${actionRequestId}`) ?? null
+      ? actionByKey.get(`${approval.companyId}:${approval.id}:${actionRequestId}`) ?? null
       : null;
     const issueRow = issueByKey.get(`${approval.companyId}:${approval.id}`) ?? null;
 
-    if (actionRow && needsActionRequestHydration(payload)) {
+    if (actionRow && actionRow.approvalId === approval.id && needsActionRequestHydration(payload)) {
       const toolName =
         actionRow.toolName ??
         (typeof payload.tool === "string" ? payload.tool : "tool_action");
       const risk =
         actionRow.riskLevel ??
         (typeof payload.risk === "string" ? payload.risk : "destructive");
+      const resolvedIssueId =
+        issueRow?.issueId ??
+        actionRow.issueId ??
+        (typeof payload.issueId === "string" ? payload.issueId : null);
+      const resolvedIssueIdentifier =
+        issueRow?.identifier ??
+        (typeof payload.issueIdentifier === "string" ? payload.issueIdentifier : null);
+      const resolvedIssueTitle =
+        issueRow?.title ??
+        (typeof payload.issueTitle === "string" ? payload.issueTitle : null);
+
+      if (isContentDeletedSummary(actionRow.canonicalArgumentsSummary)) {
+        const structural = buildPersistedToolActionApprovalPayload({
+          tool: {
+            name: toolName,
+            displayName: actionRow.catalogTitle,
+            risk,
+            applicationDisplayName: actionRow.applicationName,
+            applicationKey: actionRow.applicationKey ?? actionRow.invocationApplicationKey,
+          },
+          invocationId: actionRow.invocationId,
+          actionRequestId: actionRow.actionRequestId,
+          argumentsHash: actionRow.canonicalArgumentsHash,
+          issueId: resolvedIssueId,
+          issueIdentifier: resolvedIssueIdentifier,
+        });
+
+        return {
+          ...approval,
+          payload: {
+            ...payload,
+            ...structural,
+            ...(resolvedIssueTitle ? { issueTitle: resolvedIssueTitle } : {}),
+            parameters: [],
+            diffFields: [],
+            targetLabel: null,
+            targetSecondary: null,
+            targetUrl: null,
+            rationale: null,
+            contentPreview: null,
+            previewMarkdown: null,
+            argumentsSummaryJson: null,
+          },
+        };
+      }
+
       const argumentsSummary = actionRow.canonicalArgumentsSummary ?? { summary: "{}" };
       const previewMarkdown =
         actionRow.previewMarkdown?.trim() ||
@@ -213,9 +300,9 @@ export async function hydrateToolActionApprovals<T extends HydratableApproval>(
         argumentsHash: actionRow.canonicalArgumentsHash,
         argumentsSummary,
         previewMarkdown,
-        issueId: issueRow?.issueId ?? actionRow.issueId ?? (typeof payload.issueId === "string" ? payload.issueId : null),
-        issueIdentifier: issueRow?.identifier ?? (typeof payload.issueIdentifier === "string" ? payload.issueIdentifier : null),
-        issueTitle: issueRow?.title ?? (typeof payload.issueTitle === "string" ? payload.issueTitle : null),
+        issueId: resolvedIssueId,
+        issueIdentifier: resolvedIssueIdentifier,
+        issueTitle: resolvedIssueTitle,
       });
 
       return {

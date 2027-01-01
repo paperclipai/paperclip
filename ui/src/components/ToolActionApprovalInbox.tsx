@@ -11,93 +11,39 @@ import {
 import {
   extractToolActionApprovalMetadata,
   type Approval,
-  type ToolActionApprovalMetadata,
 } from "@paperclipai/shared";
 import { uiStyle } from "@/lib/ui-refresh";
 import { cn } from "@/lib/utils";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { timeAgo } from "@/lib/timeAgo";
 import { Link } from "@/lib/router";
-import { ACTIONABLE_APPROVAL_STATUSES, type InboxWorkItem } from "@/lib/inbox";
+import {
+  ACTIONABLE_APPROVAL_STATUSES,
+  groupInboxItemsWithToolActionBatches,
+  type InboxDisplayWorkEntry,
+  type ToolActionApprovalBatchEntry,
+} from "@/lib/inbox";
 import { AppLogo } from "@/pages/apps/AppLogo";
 import { ToolActionRiskPill } from "@/components/ToolActionApprovalCard";
 import { Button, buttonVariants } from "@/components/ui/button";
 
-export interface ToolActionApprovalBatchEntry {
-  kind: "tool_action_batch";
-  batchKey: string;
-  timestamp: number;
-  approvals: Approval[];
-  meta: ToolActionApprovalMetadata;
-  /** Nav index of the first approval in this batch so keyboard selection stays aligned. */
-  firstNavIndex: number;
-}
+export {
+  groupInboxItemsWithToolActionBatches,
+  type InboxDisplayWorkEntry,
+  type ToolActionApprovalBatchEntry,
+};
 
-export type InboxDisplayWorkEntry =
-  | {
-      kind: "single";
-      item: InboxWorkItem;
-      navIndex: number;
-    }
-  | ToolActionApprovalBatchEntry;
-
-/**
- * Group ≥2 actionable `tool_gateway` approvals sharing `(task, app, action)`
- * (via `meta.batchKey`) into a single collapsible Batch Decision Card,
- * positioned at the most recent item in the group.
- */
-export function groupInboxItemsWithToolActionBatches(
-  items: InboxWorkItem[],
-  startNavIndex = 0,
-): InboxDisplayWorkEntry[] {
-  const countsByBatchKey = new Map<string, number>();
-  const metaByApprovalId = new Map<string, ToolActionApprovalMetadata>();
-
-  for (const item of items) {
-    if (item.kind !== "approval") continue;
-    if (!ACTIONABLE_APPROVAL_STATUSES.has(item.approval.status)) continue;
-    const meta = extractToolActionApprovalMetadata(item.approval.payload);
-    if (!meta) continue;
-    metaByApprovalId.set(item.approval.id, meta);
-    countsByBatchKey.set(meta.batchKey, (countsByBatchKey.get(meta.batchKey) ?? 0) + 1);
+function resolvedApprovalStatusLabel(status: Approval["status"]): string {
+  switch (status) {
+    case "approved":
+      return "Approved";
+    case "rejected":
+      return "Rejected";
+    case "revision_requested":
+      return "Revision requested";
+    default:
+      return status.replace(/_/g, " ");
   }
-
-  const batchByKey = new Map<string, ToolActionApprovalBatchEntry>();
-  const entries: InboxDisplayWorkEntry[] = [];
-
-  for (let i = 0; i < items.length; i += 1) {
-    const item = items[i]!;
-    const navIndex = startNavIndex + i;
-    if (item.kind === "approval") {
-      const meta = metaByApprovalId.get(item.approval.id);
-      if (meta && (countsByBatchKey.get(meta.batchKey) ?? 0) >= 2) {
-        const existing = batchByKey.get(meta.batchKey);
-        if (existing) {
-          existing.approvals.push(item.approval);
-        } else {
-          const entry: ToolActionApprovalBatchEntry = {
-            kind: "tool_action_batch",
-            batchKey: meta.batchKey,
-            timestamp: item.timestamp,
-            approvals: [item.approval],
-            meta,
-            firstNavIndex: navIndex,
-          };
-          batchByKey.set(meta.batchKey, entry);
-          entries.push(entry);
-        }
-        continue;
-      }
-    }
-
-    entries.push({
-      kind: "single",
-      item,
-      navIndex,
-    });
-  }
-
-  return entries;
 }
 
 export function ToolActionApprovalInboxRow({
@@ -194,9 +140,23 @@ export function ToolActionApprovalInboxRow({
           </span>
         </Link>
 
-        {(archiveButton || allowInlineApprove || requireDetailReview) && (
+        {(archiveButton || allowInlineApprove || requireDetailReview || !isActionable) && (
           <div className="hidden shrink-0 items-center gap-2 sm:flex">
             {archiveButton}
+            {!isActionable && (
+              <span
+                className={cn(
+                  "inline-flex items-center rounded-full border px-2 py-0.5 text-(length:--text-micro) font-medium",
+                  approval.status === "approved"
+                    ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                    : approval.status === "rejected"
+                      ? "border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-300"
+                      : "border-border bg-muted/60 text-muted-foreground",
+                )}
+              >
+                {resolvedApprovalStatusLabel(approval.status)}
+              </span>
+            )}
             {allowInlineApprove && (
               <>
                 <Button
@@ -293,12 +253,20 @@ export function ToolActionApprovalBatchCard({
   requesterName,
   onApproveApproval,
   onRejectApproval,
+  onBatchStart,
+  onBatchFinish,
+  onDismissPinned,
+  isPinned = false,
   selected = false,
 }: {
   batch: ToolActionApprovalBatchEntry;
   requesterName: string | null;
   onApproveApproval: (approvalId: string) => Promise<void>;
   onRejectApproval: (approvalId: string) => Promise<void>;
+  onBatchStart?: (batch: ToolActionApprovalBatchEntry) => void;
+  onBatchFinish?: (batchKey: string, outcome: { hadErrors: boolean }) => void;
+  onDismissPinned?: (batchKey: string) => void;
+  isPinned?: boolean;
   selected?: boolean;
 }) {
   const [expanded, setExpanded] = useState(true);
@@ -367,6 +335,8 @@ export function ToolActionApprovalBatchCard({
     if (activeSelectedIds.length === 0 || runningBatchAction) return;
 
     setRunningBatchAction(action);
+    onBatchStart?.(batch);
+    let hadErrors = false;
     try {
       for (const id of activeSelectedIds) {
         setItemStates((prev) => ({
@@ -382,6 +352,7 @@ export function ToolActionApprovalBatchCard({
             setItemStates((prev) => ({ ...prev, [id]: { status: "rejected" } }));
           }
         } catch (err) {
+          hadErrors = true;
           const message = err instanceof Error ? err.message : `Failed to ${action}`;
           setItemStates((prev) => ({
             ...prev,
@@ -391,6 +362,7 @@ export function ToolActionApprovalBatchCard({
       }
     } finally {
       setRunningBatchAction(null);
+      onBatchFinish?.(batch.batchKey, { hadErrors });
     }
   };
 
@@ -591,6 +563,15 @@ export function ToolActionApprovalBatchCard({
                   Reversible actions — review targets above, then resolve in one step.
                 </span>
                 <div className="flex flex-wrap items-center gap-2">
+                  {isPinned && runningBatchAction === null && onDismissPinned && (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => onDismissPinned(batch.batchKey)}
+                    >
+                      Dismiss
+                    </Button>
+                  )}
                   <Button
                     size="sm"
                     variant="destructive"

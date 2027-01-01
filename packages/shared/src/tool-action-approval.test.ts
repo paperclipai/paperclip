@@ -3,6 +3,7 @@ import {
   classifyToolActionRiskTier,
   extractToolActionApprovalMetadata,
   hasRichToolActionInspectorContent,
+  humanizeToolActionName,
   isToolGatewayApprovalPayload,
   parseToolSlug,
 } from "./tool-action-approval.js";
@@ -38,6 +39,72 @@ describe("tool-action-approval helpers", () => {
         toolName: "mcp.app-gallery-cloudflare-1234:delete_dns_record",
       }),
     ).toBe("destructive");
+
+    // Never downgrade explicit destructive risk via broad verb heuristics
+    expect(
+      classifyToolActionRiskTier({
+        risk: "destructive",
+        toolName: "mcp.app-gallery-stripe-1234:move_funds",
+      }),
+    ).toBe("destructive");
+    expect(
+      classifyToolActionRiskTier({
+        risk: "destructive",
+        toolName: "mcp.app-gallery-stripe-1234:close_account",
+      }),
+    ).toBe("destructive");
+    expect(
+      classifyToolActionRiskTier({
+        risk: "destructive",
+        toolName: "mcp.app-gallery-notion-1234:archive_workspace",
+      }),
+    ).toBe("destructive");
+    expect(
+      classifyToolActionRiskTier({
+        risk: "destructive",
+        toolName: "mcp.app-gallery-gmail-1234:send_draft",
+        actionDisplayName: "Send draft",
+      }),
+    ).toBe("external_public");
+    expect(
+      classifyToolActionRiskTier({
+        risk: "destructive",
+        toolName: "mcp.app-gallery-gmail-1234:send_email",
+      }),
+    ).toBe("external_public");
+    expect(
+      classifyToolActionRiskTier({
+        risk: "destructive",
+        toolName: "mcp.app-gallery-custom-1234:mystery_operation",
+      }),
+    ).toBe("destructive");
+  });
+
+  it("humanizes bare action slugs even when supplied as displayName", () => {
+    expect(
+      humanizeToolActionName(
+        "mcp.app-gallery-plain-1234:markthreadasdone",
+        "markthreadasdone",
+      ),
+    ).toBe("Mark thread as done");
+    expect(
+      humanizeToolActionName(
+        "mcp.app-gallery-cloudflare-1234:delete_dns_record",
+        "delete_dns_record",
+      ),
+    ).toBe("Delete DNS record");
+    expect(
+      humanizeToolActionName(
+        "mcp.app-gallery-gmail-1234:sendEmail",
+        "sendEmail",
+      ),
+    ).toBe("Send email");
+    expect(
+      humanizeToolActionName(
+        "mcp.app-gallery-plain-1234:markthreadasdone",
+        "Mark thread as done",
+      ),
+    ).toBe("Mark thread as done");
   });
 
   it("extracts humanized metadata from legacy unhydrated tool_gateway payloads", () => {

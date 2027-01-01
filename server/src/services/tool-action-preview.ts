@@ -462,6 +462,33 @@ function extractDiffFields(obj: Record<string, unknown>): ToolActionApprovalDiff
   return [];
 }
 
+function extractFullTargetUrl(
+  obj: Record<string, unknown>,
+  depth = 0,
+): string | null {
+  if (depth > 2) return null;
+  for (const [key, value] of Object.entries(obj)) {
+    const normalized = normalizeFieldKey(key);
+    if (typeof value === "string" && TARGET_URL_KEYS.has(normalized)) {
+      const sanitized = sanitizeRedactedText(value.trim());
+      if (/^https?:\/\//i.test(sanitized)) {
+        try {
+          const parsed = new URL(sanitized);
+          if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+            return parsed.toString();
+          }
+        } catch {
+          // Ignore malformed URLs
+        }
+      }
+    } else if (isPlainObject(value) && depth < 2) {
+      const nested = extractFullTargetUrl(value, depth + 1);
+      if (nested) return nested;
+    }
+  }
+  return null;
+}
+
 export interface StructuredToolActionDetails {
   targetLabel: string | null;
   targetSecondary: string | null;
@@ -524,13 +551,7 @@ export function extractStructuredToolActionDetails(input: {
       : identifierHint.value;
   }
 
-  let targetUrl: string | null = null;
-  for (const field of collected) {
-    if (TARGET_URL_KEYS.has(field.normalizedKey) && /^https?:\/\//i.test(field.value)) {
-      targetUrl = field.value;
-      break;
-    }
-  }
+  const targetUrl = extractFullTargetUrl(unwrapped);
 
   let rationale: string | null = null;
   let rationaleRawKey: string | null = null;
@@ -591,6 +612,69 @@ export function extractStructuredToolActionDetails(input: {
   };
 }
 
+/**
+ * Build the non-sensitive structural payload persisted in `approvals.payload`
+ * for `tool_gateway` formal approvals.
+ *
+ * Sensitive tool arguments, targets, rationale, and outbound content previews
+ * remain exclusively in `tool_action_requests` / `tool_invocations` (which are
+ * scrubbed by the connection content-deletion workflow) and are hydrated on
+ * read via `hydrateToolActionApprovals`.
+ */
+export function buildPersistedToolActionApprovalPayload(input: {
+  tool: {
+    name: string;
+    displayName?: string | null;
+    risk: string;
+    applicationDisplayName?: string | null;
+    applicationKey?: string | null;
+  };
+  invocationId: string;
+  actionRequestId: string;
+  argumentsHash: string;
+  issueId?: string | null;
+  issueIdentifier?: string | null;
+}): Record<string, unknown> {
+  const parsedSlug = parseToolSlug(input.tool.name);
+  const rawAppName = input.tool.applicationDisplayName?.trim();
+  const appDisplayName =
+    rawAppName && !looksLikeRawToolSlug(rawAppName) ? rawAppName : parsedSlug.appDisplayName;
+  const appKey = input.tool.applicationKey?.trim().toLowerCase() || parsedSlug.appKey;
+  const actionDisplayName = humanizeToolActionName(input.tool.name, input.tool.displayName);
+
+  const riskTier: ToolActionApprovalRiskTier = classifyToolActionRiskTier({
+    risk: input.tool.risk,
+    toolName: input.tool.name,
+    actionDisplayName,
+  });
+  const impactSummary = defaultImpactSummary(riskTier, actionDisplayName);
+  const batchScope = input.issueId ?? input.issueIdentifier ?? "unlinked";
+  const batchKey = `${batchScope}:${appKey}:${parsedSlug.actionKey}`;
+
+  return {
+    title: `${appDisplayName}: ${actionDisplayName}`,
+    summary: impactSummary,
+    source: "tool_gateway",
+    appDisplayName,
+    appKey,
+    actionDisplayName,
+    riskTier,
+    impactSummary,
+    batchKey,
+    issueId: input.issueId ?? null,
+    ...(input.issueIdentifier ? { issueIdentifier: input.issueIdentifier } : {}),
+    invocationId: input.invocationId,
+    actionRequestId: input.actionRequestId,
+    tool: input.tool.name,
+    risk: input.tool.risk,
+    argumentsHash: input.argumentsHash,
+  };
+}
+
+/**
+ * Build the read-hydrated payload for a `tool_gateway` approval by combining
+ * structural metadata with sanitized arguments/previews from `tool_action_requests`.
+ */
 export function buildToolActionApprovalPayload(input: {
   tool: ToolActionPreviewTool & {
     applicationDisplayName?: string | null;

@@ -364,7 +364,7 @@ import { extendApprovedExecutionWaitDeadline } from "./approved-execution-wait.j
 import { agentGrantPreference, agentGrantScope } from "./tool-access/connections/agent-grant.js";
 import {
   buildHumanizedActionPreview,
-  buildToolActionApprovalPayload,
+  buildPersistedToolActionApprovalPayload,
 } from "./tool-action-preview.js";
 
 export { buildHumanizedActionPreview };
@@ -3980,14 +3980,11 @@ export function createToolGatewayService(
 
     let formalApprovalId: string | null = null;
     if (toolRequiresFormalApproval(input.tool)) {
-      const approvalPayload = buildToolActionApprovalPayload({
+      const approvalPayload = buildPersistedToolActionApprovalPayload({
         tool: input.tool,
         invocationId: input.invocation.id,
         actionRequestId: actionRequest.id,
         argumentsHash: canonicalArgumentsHash,
-        argumentsSummary: input.argumentsSummary,
-        parameters: input.parameters,
-        previewMarkdown,
         issueId: input.session.issueId,
       });
       const [approval] = await writeApprovalChange(db, input.session.companyId, tx => tx

@@ -1,9 +1,11 @@
-import type {
-  Approval,
-  HeartbeatRun,
-  InboxDismissal,
-  Issue,
-  JoinRequest,
+import {
+  extractToolActionApprovalMetadata,
+  type Approval,
+  type HeartbeatRun,
+  type InboxDismissal,
+  type Issue,
+  type JoinRequest,
+  type ToolActionApprovalMetadata,
 } from "@paperclipai/shared";
 import {
   applyIssueFilters,
@@ -1131,10 +1133,142 @@ export function getInboxWorkItemKey(item: InboxWorkItem): string {
   return `join:${item.joinRequest.id}`;
 }
 
+export interface ToolActionApprovalBatchEntry {
+  kind: "tool_action_batch";
+  batchKey: string;
+  timestamp: number;
+  approvals: Approval[];
+  meta: ToolActionApprovalMetadata;
+  /** First approval work item in this batch (for stable keyboard nav key alignment). */
+  firstItem: InboxWorkItem;
+  /** Nav index of the first approval in this batch so keyboard selection stays aligned. */
+  firstNavIndex: number;
+}
+
+export type InboxDisplayWorkEntry =
+  | {
+      kind: "single";
+      item: InboxWorkItem;
+      navIndex: number;
+    }
+  | ToolActionApprovalBatchEntry;
+
+function toolActionBatchGroupKey(approval: Approval, meta: ToolActionApprovalMetadata): string {
+  const requesterKey = approval.requestedByAgentId ?? approval.requestedByUserId ?? "unknown";
+  return `${meta.batchKey}:${requesterKey}`;
+}
+
+/**
+ * Group ≥2 actionable `tool_gateway` approvals sharing `(task, app, action, requester)`
+ * into a single collapsible Batch Decision Card, positioned at the most recent item
+ * in the group.
+ *
+ * When `pinnedBatches` contains an active/errored batch snapshot, that batch stays
+ * mounted even if live refetches reduce its pending item count below 2, ensuring
+ * mid-batch progress and per-item errors never disappear.
+ */
+export function groupInboxItemsWithToolActionBatches(
+  items: InboxWorkItem[],
+  startNavIndex = 0,
+  pinnedBatches?: Readonly<Record<string, ToolActionApprovalBatchEntry>>,
+): InboxDisplayWorkEntry[] {
+  const countsByBatchKey = new Map<string, number>();
+  const metaByApprovalId = new Map<string, ToolActionApprovalMetadata>();
+  const groupKeyByApprovalId = new Map<string, string>();
+  const pinnedApprovalIds = new Set<string>();
+
+  if (pinnedBatches) {
+    for (const pinned of Object.values(pinnedBatches)) {
+      for (const approval of pinned.approvals) {
+        pinnedApprovalIds.add(approval.id);
+      }
+    }
+  }
+
+  for (const item of items) {
+    if (item.kind !== "approval") continue;
+    if (!ACTIONABLE_APPROVAL_STATUSES.has(item.approval.status)) continue;
+    const meta = extractToolActionApprovalMetadata(item.approval.payload);
+    if (!meta) continue;
+    const groupKey = toolActionBatchGroupKey(item.approval, meta);
+    metaByApprovalId.set(item.approval.id, meta);
+    groupKeyByApprovalId.set(item.approval.id, groupKey);
+    countsByBatchKey.set(groupKey, (countsByBatchKey.get(groupKey) ?? 0) + 1);
+  }
+
+  const batchByKey = new Map<string, ToolActionApprovalBatchEntry>();
+  const emittedPinnedKeys = new Set<string>();
+  const entries: InboxDisplayWorkEntry[] = [];
+
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i]!;
+    const navIndex = startNavIndex + i;
+    if (item.kind === "approval") {
+      // Check if this approval belongs to a pinned active/errored batch first
+      if (pinnedBatches && pinnedApprovalIds.has(item.approval.id)) {
+        const pinnedMatch = Object.values(pinnedBatches).find((p) =>
+          p.approvals.some((a) => a.id === item.approval.id),
+        );
+        if (pinnedMatch) {
+          if (!emittedPinnedKeys.has(pinnedMatch.batchKey)) {
+            emittedPinnedKeys.add(pinnedMatch.batchKey);
+            entries.push({
+              ...pinnedMatch,
+              firstNavIndex: navIndex,
+            });
+          }
+          continue;
+        }
+      }
+
+      const meta = metaByApprovalId.get(item.approval.id);
+      const groupKey = groupKeyByApprovalId.get(item.approval.id);
+      if (meta && groupKey && (countsByBatchKey.get(groupKey) ?? 0) >= 2) {
+        const existing = batchByKey.get(groupKey);
+        if (existing) {
+          existing.approvals.push(item.approval);
+        } else {
+          const entry: ToolActionApprovalBatchEntry = {
+            kind: "tool_action_batch",
+            batchKey: groupKey,
+            timestamp: item.timestamp,
+            approvals: [item.approval],
+            meta,
+            firstItem: item,
+            firstNavIndex: navIndex,
+          };
+          batchByKey.set(groupKey, entry);
+          entries.push(entry);
+        }
+        continue;
+      }
+    }
+
+    entries.push({
+      kind: "single",
+      item,
+      navIndex,
+    });
+  }
+
+  // Keep any pinned batch whose items have all resolved/left `items` mounted until dismissed
+  if (pinnedBatches) {
+    for (const pinned of Object.values(pinnedBatches)) {
+      if (!emittedPinnedKeys.has(pinned.batchKey)) {
+        emittedPinnedKeys.add(pinned.batchKey);
+        entries.unshift(pinned);
+      }
+    }
+  }
+
+  return entries;
+}
+
 export function buildInboxKeyboardNavEntries(
   groupedSections: ReadonlyArray<InboxKeyboardGroupSection>,
   collapsedGroupKeys: ReadonlySet<string>,
   collapsedInboxParents: ReadonlySet<string>,
+  pinnedToolActionBatches?: Readonly<Record<string, ToolActionApprovalBatchEntry>>,
 ): InboxKeyboardNavEntry[] {
   const entries: InboxKeyboardNavEntry[] = [];
 
@@ -1167,7 +1301,22 @@ export function buildInboxKeyboardNavEntries(
       }
     };
 
-    for (const item of group.displayItems) {
+    const displayEntries = groupInboxItemsWithToolActionBatches(
+      group.displayItems,
+      0,
+      pinnedToolActionBatches,
+    );
+    for (const displayEntry of displayEntries) {
+      if (displayEntry.kind === "tool_action_batch") {
+        entries.push({
+          type: "top",
+          itemKey: `${group.key}:${getInboxWorkItemKey(displayEntry.firstItem)}`,
+          item: displayEntry.firstItem,
+        });
+        continue;
+      }
+
+      const item = displayEntry.item;
       entries.push({
         type: "top",
         itemKey: `${group.key}:${getInboxWorkItemKey(item)}`,

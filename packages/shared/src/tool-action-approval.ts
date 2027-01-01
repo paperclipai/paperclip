@@ -132,14 +132,41 @@ const KNOWN_ACTION_PHRASES: Record<string, string> = {
   createrecord: "Create record",
 };
 
+const SAFE_REVERSIBLE_ACTION_KEYS = new Set<string>([
+  "markthreadasdone",
+  "markthreadastodo",
+  "markasdone",
+  "markasread",
+  "markasunread",
+  "snoozethread",
+  "unsnoozethread",
+  "addlabel",
+  "addlabels",
+  "removelabel",
+  "removelabels",
+  "assignthread",
+  "unassignthread",
+  "closethread",
+  "reopenthread",
+  "closeissue",
+  "reopenissue",
+  "closeticket",
+  "reopenticket",
+  "addnote",
+  "addinternalnote",
+  "createnote",
+  "updatethreadpriority",
+  "setthreadpriority",
+]);
+
 const REVERSIBLE_ACTION_RE =
-  /(?:^|[\s._:-])(mark(?:thread)?asdone|markasdone|mark(?:thread)?astodo|markasread|markasunread|archive|unarchive|snooze|label|unlabel|tag|untag|assign|unassign|draft|bookmark|star|pin|unpin|mute|unmute|toggle|move|categorize|triage|addnote|createnote|addinternalnote|close(?:thread|issue|ticket)?)(?:$|[\s._:-])/i;
+  /(?:^|[\s._:-])(mark(?:thread)?asdone|markasdone|mark(?:thread)?astodo|markasread|markasunread|snooze|unsnooze|addlabel|addlabels|removelabel|removelabels|assignthread|unassignthread|bookmark|star|pin|unpin|mute|unmute|categorize|triage|addnote|createnote|addinternalnote|closethread|closeissue|closeticket)(?:$|[\s._:-])/i;
 
 const EXTERNAL_PUBLIC_ACTION_RE =
-  /(?:^|[\s._:-])(publish|post|tweet|share|broadcast|send(?:new)?email|replyto(?:email|thread)|send(?:slack)?message|postmessage|createpost|schedulepost|announce|invite|notify|dispatch|comment|reply|createcomment|addcomment)(?:$|[\s._:-])/i;
+  /(?:^|[\s._:-])(publish|post|tweet|share|broadcast|send|send(?:new)?email|replyto(?:email|thread)|send(?:slack)?message|postmessage|createpost|schedulepost|announce|invite|notify|dispatch|comment|reply|createcomment|addcomment)(?:$|[\s._:-])/i;
 
 const DESTRUCTIVE_ACTION_RE =
-  /(?:^|[\s._:-])(delete|remove|destroy|purge|drop|revoke|terminate|wipe|cancel_subscription|cancelsubscription|refund|charge|transfer|forcepush|force_push|merge(?:thread|threads|pullrequest|pr)|lockthread|reset|truncate|ban|kick|suspend)(?:$|[\s._:-])/i;
+  /(?:^|[\s._:-])(delete|remove|destroy|purge|drop|revoke|terminate|wipe|cancel_subscription|cancelsubscription|refund|charge|transfer|move_funds|movefunds|close_account|closeaccount|archive_workspace|archiveworkspace|forcepush|force_push|merge(?:thread|threads|pullrequest|pr)|lockthread|reset|truncate|ban|kick|suspend)(?:$|[\s._:-])/i;
 
 function nonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
@@ -165,23 +192,37 @@ function sentenceCaseWords(raw: string): string {
   return lower.charAt(0).toUpperCase() + lower.slice(1);
 }
 
-export function humanizeToolActionName(rawAction: string, displayName?: string | null): string {
-  const explicit = nonEmptyString(displayName);
-  if (explicit && !looksLikeRawToolSlug(explicit)) {
-    return explicit;
+function looksLikeBareActionSlug(value: string, leaf: string): boolean {
+  if (looksLikeRawToolSlug(value)) return true;
+  if (/[_:]/.test(value)) return true;
+  if (!/\s/.test(value)) {
+    const compact = value.replace(/[._-]+/g, "").toLowerCase();
+    if (KNOWN_ACTION_PHRASES[compact]) return true;
+    if (leaf && !/\s/.test(leaf) && value.toLowerCase() === leaf.toLowerCase()) return true;
+    if (/[a-z][A-Z]/.test(value)) return true;
+    if (value === value.toLowerCase()) return true;
   }
+  return false;
+}
+
+export function humanizeToolActionName(rawAction: string, displayName?: string | null): string {
   const leaf = rawAction.includes(":")
     ? rawAction.slice(rawAction.lastIndexOf(":") + 1).trim()
     : rawAction.trim();
-  if (!leaf) return "Run tool action";
-  const compact = leaf.replace(/[\s._-]+/g, "").toLowerCase();
+  const explicit = nonEmptyString(displayName);
+  if (explicit && !looksLikeBareActionSlug(explicit, leaf)) {
+    return explicit;
+  }
+  const source = explicit && !looksLikeRawToolSlug(explicit) ? explicit : leaf;
+  if (!source) return "Run tool action";
+  const compact = source.replace(/[\s._-]+/g, "").toLowerCase();
   if (KNOWN_ACTION_PHRASES[compact]) {
     return KNOWN_ACTION_PHRASES[compact];
   }
-  if (/[A-Z._\s-]/.test(leaf)) {
-    return sentenceCaseWords(leaf);
+  if (/[A-Z._\s-]/.test(source)) {
+    return sentenceCaseWords(source);
   }
-  return sentenceCaseWords(humanizeConnectionDisplayName(leaf));
+  return sentenceCaseWords(humanizeConnectionDisplayName(source));
 }
 
 export function looksLikeRawToolSlug(value: string): boolean {
@@ -244,6 +285,7 @@ export function classifyToolActionRiskTier(input: {
 
   const toolSlug = input.toolName?.trim() ?? "";
   const actionLeaf = toolSlug.includes(":") ? toolSlug.slice(toolSlug.lastIndexOf(":") + 1) : toolSlug;
+  const compactLeaf = actionLeaf.replace(/[\s._-]+/g, "").toLowerCase();
   const combined = `${actionLeaf} ${input.actionDisplayName ?? ""}`.trim();
 
   if (DESTRUCTIVE_ACTION_RE.test(combined)) {
@@ -252,11 +294,16 @@ export function classifyToolActionRiskTier(input: {
   if (EXTERNAL_PUBLIC_ACTION_RE.test(combined)) {
     return "external_public";
   }
-  if (REVERSIBLE_ACTION_RE.test(combined)) {
-    return "reversible";
-  }
   if (input.risk === "destructive") {
+    // Only downgrade an explicit destructive gateway risk to reversible for
+    // curated, known-safe triage/status actions; never via broad verb heuristics.
+    if (SAFE_REVERSIBLE_ACTION_KEYS.has(compactLeaf)) {
+      return "reversible";
+    }
     return "destructive";
+  }
+  if (SAFE_REVERSIBLE_ACTION_KEYS.has(compactLeaf) || REVERSIBLE_ACTION_RE.test(combined)) {
+    return "reversible";
   }
   return "reversible";
 }

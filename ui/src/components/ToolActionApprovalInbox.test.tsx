@@ -5,7 +5,7 @@ import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Approval } from "@paperclipai/shared";
-import type { InboxWorkItem } from "@/lib/inbox";
+import { buildInboxKeyboardNavEntries, type InboxWorkItem } from "@/lib/inbox";
 
 const mockCompany = {
   selectedCompanyId: "company-1",
@@ -261,5 +261,161 @@ describe("ToolActionApprovalInbox (Direction C)", () => {
     );
     expect(reviewLinks).toHaveLength(2);
     expect(container.textContent).toContain("External or destructive actions cannot be bulk-approved");
+  });
+
+  it("never merges approvals from different requesters into one batch", () => {
+    const a1 = { ...makeToolApproval("a1", { targetLabel: "Thread 1" }), requestedByAgentId: "agent-1" };
+    const a2 = { ...makeToolApproval("a2", { targetLabel: "Thread 2" }), requestedByAgentId: "agent-2" };
+
+    const grouped = groupInboxItemsWithToolActionBatches([
+      { kind: "approval", timestamp: 200, approval: a1 },
+      { kind: "approval", timestamp: 100, approval: a2 },
+    ]);
+    expect(grouped).toHaveLength(2);
+    expect(grouped[0]?.kind).toBe("single");
+    expect(grouped[1]?.kind).toBe("single");
+  });
+
+  it("aligns keyboard navigation entries 1-to-1 with batched Inbox display entries", () => {
+    const a1 = makeToolApproval("a1", { targetLabel: "Thread 1" });
+    const a2 = makeToolApproval("a2", { targetLabel: "Thread 2" });
+    const other = makeToolApproval("a3", {
+      appDisplayName: "Buffer",
+      appKey: "buffer",
+      actionDisplayName: "Publish post",
+      riskTier: "external_public",
+      tool: "buffer:publish_post",
+    });
+
+    const navEntries = buildInboxKeyboardNavEntries(
+      [
+        {
+          key: "__all__",
+          label: null,
+          displayItems: [
+            { kind: "approval", timestamp: 300, approval: a1 },
+            { kind: "approval", timestamp: 200, approval: a2 },
+            { kind: "approval", timestamp: 100, approval: other },
+          ],
+          childrenByIssueId: new Map(),
+        },
+      ],
+      new Set(),
+      new Set(),
+    );
+
+    expect(navEntries).toHaveLength(2);
+    expect(navEntries[0]).toMatchObject({ type: "top", itemKey: "__all__:approval:a1" });
+    expect(navEntries[1]).toMatchObject({ type: "top", itemKey: "__all__:approval:a3" });
+  });
+
+  it("keeps pinned batches mounted when items resolve mid-batch and reports per-item errors", async () => {
+    const a1 = makeToolApproval("a1", { targetLabel: "Thread 1" });
+    const a2 = makeToolApproval("a2", { targetLabel: "Thread 2" });
+    const grouped = groupInboxItemsWithToolActionBatches([
+      { kind: "approval", timestamp: 200, approval: a1 },
+      { kind: "approval", timestamp: 100, approval: a2 },
+    ]);
+    const batch = grouped[0]!;
+    if (batch.kind !== "tool_action_batch") throw new Error("Expected batch");
+
+    // Simulate live refetch leaving only 1 pending item while batch is pinned
+    const afterFirstResolved = groupInboxItemsWithToolActionBatches(
+      [{ kind: "approval", timestamp: 100, approval: a2 }],
+      0,
+      { [batch.batchKey]: batch },
+    );
+    expect(afterFirstResolved).toHaveLength(1);
+    expect(afterFirstResolved[0]?.kind).toBe("tool_action_batch");
+
+    let finishOutcome: { hadErrors: boolean } | null = null;
+    const { container } = renderWithRouter(
+      <ToolActionApprovalBatchCard
+        batch={batch}
+        requesterName="Plain Support"
+        isPinned
+        onApproveApproval={async (id) => {
+          if (id === "a2") throw new Error("Upstream rate limit");
+        }}
+        onRejectApproval={async () => {}}
+        onBatchFinish={(_key, outcome) => {
+          finishOutcome = outcome;
+        }}
+        onDismissPinned={vi.fn()}
+      />,
+    );
+
+    const approveAllBtn = Array.from(container.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.trim() === "Approve all 2",
+    );
+    expect(approveAllBtn).toBeTruthy();
+
+    await act(async () => {
+      approveAllBtn!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(finishOutcome).toEqual({ hadErrors: true });
+    expect(container.textContent).toContain("Approved");
+    expect(container.textContent).toContain("Upstream rate limit");
+    expect(container.textContent).toContain("Dismiss");
+  });
+
+  it("renders resolved status labels for approved and rejected tool-action rows", () => {
+    const approved = makeToolApproval("done-1", { targetLabel: "Resolved thread" }, "approved");
+    const rejected = makeToolApproval("rej-1", { targetLabel: "Declined thread" }, "rejected");
+
+    const { container, root } = renderWithRouter(
+      <ToolActionApprovalInboxRow
+        approval={approved}
+        requesterName="Plain Support"
+        onApprove={vi.fn()}
+        onReject={vi.fn()}
+        isPending={false}
+      />,
+    );
+    expect(container.textContent).toContain("Approved");
+
+    act(() => {
+      root.render(
+        <QueryClientProvider client={new QueryClient()}>
+          <MemoryRouter>
+            <ToolActionApprovalInboxRow
+              approval={rejected}
+              requesterName="Plain Support"
+              onApprove={vi.fn()}
+              onReject={vi.fn()}
+              isPending={false}
+            />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    expect(container.textContent).toContain("Rejected");
+  });
+
+  it("groups 400 approvals in bounded linear time with stable batch counts", () => {
+    const items: InboxWorkItem[] = [];
+    for (let i = 0; i < 400; i += 1) {
+      const groupIdx = i % 20;
+      items.push({
+        kind: "approval",
+        timestamp: 1000 - i,
+        approval: makeToolApproval(`bulk-${i}`, {
+          issueId: `issue-${groupIdx}`,
+          issueIdentifier: `PAP-${16000 + groupIdx}`,
+          targetLabel: `Customer thread #${i}`,
+        }),
+      });
+    }
+
+    const start = performance.now();
+    const grouped = groupInboxItemsWithToolActionBatches(items);
+    const elapsedMs = performance.now() - start;
+
+    expect(grouped).toHaveLength(20);
+    expect(grouped.every((entry) => entry.kind === "tool_action_batch" && entry.approvals.length === 20)).toBe(true);
+    expect(elapsedMs).toBeLessThan(250);
   });
 });

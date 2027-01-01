@@ -136,12 +136,12 @@ function StructuredParametersTable({
       {meta.parameters.map((param) => (
         <div
           key={`${param.rawKey}-${param.label}`}
-          className="grid grid-cols-1 gap-1 py-2 first:pt-0 last:pb-0 sm:grid-cols-[minmax(7.5rem,auto)_1fr] sm:gap-3"
+          className="grid grid-cols-1 gap-1 py-2 first:pt-0 last:pb-0 sm:grid-cols-12 sm:gap-3"
         >
-          <dt className="font-medium text-muted-foreground">{param.label}</dt>
+          <dt className="font-medium text-muted-foreground sm:col-span-4">{param.label}</dt>
           <dd
             className={cn(
-              "min-w-0 break-words text-foreground",
+              "min-w-0 break-words text-foreground sm:col-span-8",
               param.isContentBlock ? "whitespace-pre-wrap" : "",
               ANALYTICS_MASK_CLASS,
             )}
