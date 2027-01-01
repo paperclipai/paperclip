@@ -3290,6 +3290,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
 
   const LOCAL_ADAPTER_HOST_COMMAND_KEYS = [
     "command",
+    "agentCommand",
+    "acpAgentCommand",
     "hermesCommand",
     "args",
     "extraArgs",

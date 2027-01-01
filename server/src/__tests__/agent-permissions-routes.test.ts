@@ -1088,6 +1088,9 @@ describe("agent permission routes", () => {
 
   it.each([
     ["claude_local", { engine: "cli", command: "/tmp/untrusted" }],
+    ["claude_local", { agentCommand: "/tmp/untrusted" }],
+    ["claude_local", { acpAgentCommand: "/tmp/untrusted" }],
+    ["codex_local", { agentCommand: "/tmp/untrusted" }],
     ["codex_local", { args: ["-c", "id"] }],
     ["cursor_local", { env: { PATH: "/tmp" } }],
     ["hermes_local", { hermesCommand: "/tmp/untrusted" }],
