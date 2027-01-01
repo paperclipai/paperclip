@@ -712,16 +712,22 @@ describe("AgentChat desktop side panel toggle", () => {
   });
 
   it.each([
-    ["queued", "both"], ["running", "both"], ["queued", "active"], ["queued", "live"], ["running", "live", ""],
+    ["queued", "both", "paperclip_runner"],
+    ["running", "both", "paperclip_runner"],
+    ["queued", "active", "paperclip_runner"],
+    ["queued", "live", "paperclip_runner"],
+    ["running", "live", ""],
   ])("shows a recorded Duet Stop on reload while the run is still %s (%s)", async (status, source, adapterType) => {
     const { agent, first, second } = duetQueue();
     testState.isMobile = source === "live";
     testState.issue = { ...CHAT_ISSUE, executionRunId: first.id };
-    testState.activeRun = { ...first, status, adapterType: adapterType ?? agent.adapterType,
-      startedAt: status === "running" ? first.createdAt : null, execution: {
-      phase: "finishing", label: "Stopping in Paperclip", canStop: false, cause: "duet_stopping",
-      nextAction: "Paperclip is stopping this run. Check Claude Duet for work that may still be running.",
-    } };
+    testState.activeRun = {
+      ...first, status, adapterType, startedAt: status === "running" ? first.createdAt : null,
+      execution: {
+        phase: "finishing", label: "Stopping in Paperclip", canStop: false, cause: "duet_stopping",
+        nextAction: "Paperclip is stopping this run. Check Claude Duet for work that may still be running.",
+      },
+    };
     testState.liveRuns = [source === "active" ? first : testState.activeRun];
     if (source === "live") testState.activeRun = first;
     await renderChat(testState.issue, { agent });
