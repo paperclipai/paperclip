@@ -54,37 +54,70 @@ function version(root, env, command, args) {
   catch { return "unavailable"; }
 }
 
-function cleanTrackedFileIndex(root) {
-  const index = new Map();
-  const stageOutput = git(root, "ls-files", "--stage", "-z");
+function hasAutoCrlf(root) {
+  let autocrlf = "";
+  for (const entry of git(root, "config", "--list", "-z").split("\0")) {
+    if (!entry) continue;
+    const newline = entry.indexOf("\n");
+    const key = (newline === -1 ? entry : entry.slice(0, newline)).toLowerCase();
+    if (key === "core.autocrlf") autocrlf = newline === -1 ? "true" : entry.slice(newline + 1).trim().toLowerCase();
+  }
+  return Boolean(autocrlf) && !["false", "no", "off", "0"].includes(autocrlf);
+}
+
+function cleanTrackedFileIndex(root, candidateFiles) {
+  const clean = new Map();
+  const trackedModes = new Map();
+  const stageOutput = git(root, "ls-files", "-v", "--stage", "-z");
   for (const entry of stageOutput.split("\0")) {
     if (!entry) continue;
     const tab = entry.indexOf("\t");
     if (tab === -1) continue;
-    const [mode, oid, stage] = entry.slice(0, tab).split(" ");
+    const [tag, mode, oid, stage] = entry.slice(0, tab).split(" ");
     if (stage !== "0" || (mode !== "100644" && mode !== "100755")) continue;
-    index.set(entry.slice(tab + 1), { mode, oid });
+    const file = entry.slice(tab + 1);
+    trackedModes.set(file, mode);
+    if (tag === "H") clean.set(file, { mode, oid });
   }
-  const diffArgs = ["-c", "core.trustctime=true"];
+  if (hasAutoCrlf(root)) return { clean: new Map(), trackedModes };
+  const diffArgs = ["-c", "core.trustctime=true", "-c", "core.ignoreStat=false", "-c", "core.checkStat=default"];
   if (process.platform !== "win32") diffArgs.push("-c", "core.fileMode=true");
   diffArgs.push("diff-files", "--name-only", "-z");
   for (const file of git(root, ...diffArgs).split("\0")) {
-    if (file) index.delete(file);
+    if (file) clean.delete(file);
   }
-  return index;
+  const checkPaths = candidateFiles.filter(file => clean.has(file));
+  if (checkPaths.length > 0) {
+    const attrOutput = execFileSync("git", ["check-attr", "--stdin", "-z", "text", "eol", "filter", "ident", "working-tree-encoding"], {
+      cwd: root,
+      input: `${checkPaths.join("\0")}\0`,
+      encoding: "utf8",
+      maxBuffer: 64 * 1024 * 1024,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const parts = attrOutput.split("\0");
+    for (let i = 0; i + 2 < parts.length; i += 3) {
+      const value = parts[i + 2];
+      if (value !== "unspecified" && value !== "unset") clean.delete(parts[i]);
+    }
+  }
+  return { clean, trackedModes };
 }
 
 export function snapshot(root, env = localEnvironment(), options = {}) {
   root = realpathSync(root);
   const files = sourceFiles(root);
-  const cleanIndex = cleanTrackedFileIndex(root);
+  const inputs = productInputs(files);
+  const { clean: cleanIndex, trackedModes } = cleanTrackedFileIndex(root, inputs);
   const hash = createHash("sha256");
   const append = record => hash.update(`${JSON.stringify(record)}\n`);
   const digest = file => {
     const content = readFileSync(file);
     return createHash("sha1").update(`blob ${content.length}\0`).update(content).digest("hex");
   };
-  const fileMode = stat => (process.platform !== "win32" && (stat.mode & 0o111) !== 0 ? "100755" : "100644");
+  const fileMode = (stat, file) => (process.platform === "win32"
+    ? trackedModes.get(file) ?? "100644"
+    : ((stat.mode & 0o100) !== 0 ? "100755" : "100644"));
   let cacheable = true;
   const addFile = file => {
     const absolute = path.join(root, file);
@@ -96,14 +129,14 @@ export function snapshot(root, env = localEnvironment(), options = {}) {
         const targetStat = lstatSync(target), regular = targetStat.isFile();
         if (!regular && !targetStat.isDirectory()) cacheable = false;
         append(["link", file, stat.mode, readlinkSync(absolute), target, regular ? digest(target) : "directory"]);
-      } else if (stat.isFile()) append(["file", file, fileMode(stat), digest(absolute)]);
+      } else if (stat.isFile()) append(["file", file, fileMode(stat, file), digest(absolute)]);
       else { cacheable = false; append(["special", file, stat.mode]); }
     } catch (error) {
       if (error.code !== "ENOENT") throw error;
       append(["missing", file]);
     }
   };
-  for (const file of productInputs(files)) {
+  for (const file of inputs) {
     const tracked = cleanIndex.get(file);
     if (tracked) append(["file", file, tracked.mode, tracked.oid]);
     else addFile(file);

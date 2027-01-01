@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { comparison, FUSE_SUPER_MAGIC, isFuseFilesystem, snapshot } from "../local-verify/inputs.mjs";
@@ -213,5 +213,75 @@ test("snapshot detects tracked, staged, unstaged, deleted, untracked, and mode c
   rmSync(path.join(f.root, "ui/src/new-untracked.ts"));
 
   rmSync(path.join(f.root, "ui/src/other.ts"));
+  assert.notEqual(snapshot(f.root, f.env).hash, clean);
+});
+
+test("snapshot detects edits and deletions on assume-unchanged and skip-worktree files", t => {
+  const f = fixture(t);
+  f.write("ui/src/leaf.ts", "export const value = 1;\n");
+  f.git("add", "ui/src/leaf.ts");
+  const clean = snapshot(f.root, f.env).hash;
+
+  f.git("update-index", "--assume-unchanged", "ui/src/leaf.ts");
+  f.write("ui/src/leaf.ts", "export const value = 99;\n");
+  assert.notEqual(snapshot(f.root, f.env).hash, clean);
+  f.git("update-index", "--no-assume-unchanged", "ui/src/leaf.ts");
+  f.write("ui/src/leaf.ts", "export const value = 1;\n");
+  assert.equal(snapshot(f.root, f.env).hash, clean);
+
+  f.git("update-index", "--skip-worktree", "ui/src/leaf.ts");
+  f.write("ui/src/leaf.ts", "export const value = 100;\n");
+  assert.notEqual(snapshot(f.root, f.env).hash, clean);
+  rmSync(path.join(f.root, "ui/src/leaf.ts"));
+  const missing = snapshot(f.root, f.env).hash;
+  assert.notEqual(missing, clean);
+  f.git("update-index", "--no-skip-worktree", "ui/src/leaf.ts");
+});
+
+test("snapshot hashes raw working-tree bytes when core.autocrlf or .gitattributes eol applies", t => {
+  const f = fixture(t);
+  f.write(".gitattributes", "*.txt eol=crlf\n");
+  f.write("ui/src/fixture.txt", "line1\r\nline2\r\n");
+  f.git("add", ".gitattributes", "ui/src/fixture.txt");
+  f.git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "crlf fixture");
+  const crlfClean = snapshot(f.root, f.env).hash;
+
+  // Stat-only touch must not change the fingerprint.
+  const future = new Date(Date.now() + 60_000);
+  utimesSync(path.join(f.root, "ui/src/fixture.txt"), future, future);
+  assert.equal(snapshot(f.root, f.env).hash, crlfClean);
+
+  // Changing CRLF to LF must change the fingerprint.
+  f.write("ui/src/fixture.txt", "line1\nline2\n");
+  const lfHash = snapshot(f.root, f.env).hash;
+  assert.notEqual(lfHash, crlfClean);
+
+  // core.autocrlf=true: LF vs CRLF working trees must not share a fingerprint.
+  f.git("config", "core.autocrlf", "true");
+  f.write("ui/src/leaf.ts", "export const value = 1;\n");
+  f.git("add", "ui/src/leaf.ts");
+  const autoLf = snapshot(f.root, f.env).hash;
+  f.write("ui/src/leaf.ts", "export const value = 1;\r\n");
+  const autoCrlf = snapshot(f.root, f.env).hash;
+  assert.notEqual(autoCrlf, autoLf);
+  f.git("add", "ui/src/leaf.ts");
+  assert.equal(snapshot(f.root, f.env).hash, autoCrlf);
+});
+
+test("snapshot uses owner execute bit (0o100) matching Git index mode", { skip: process.platform === "win32" }, t => {
+  const f = fixture(t);
+  f.write("ui/src/leaf.ts", "export const value = 1;\n");
+  chmodSync(path.join(f.root, "ui/src/leaf.ts"), 0o644);
+  f.git("add", "ui/src/leaf.ts");
+  const clean = snapshot(f.root, f.env).hash;
+
+  // Group/other execute bits (0o655) are indexed as 100644 by Git; touching must not flip mode to 100755.
+  chmodSync(path.join(f.root, "ui/src/leaf.ts"), 0o655);
+  const future = new Date(Date.now() + 60_000);
+  utimesSync(path.join(f.root, "ui/src/leaf.ts"), future, future);
+  assert.equal(snapshot(f.root, f.env).hash, clean);
+
+  // Owner execute bit (0o755) changes mode to 100755.
+  chmodSync(path.join(f.root, "ui/src/leaf.ts"), 0o755);
   assert.notEqual(snapshot(f.root, f.env).hash, clean);
 });
