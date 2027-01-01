@@ -71,6 +71,7 @@ export interface DocumentAnnotationThread {
   companyId: string;
   issueId: string | null;
   routineId?: string | null;
+  recordId?: string | null;
   documentId: string;
   documentKey: string;
   kind?: DocumentAnnotationThreadKind;
@@ -111,6 +112,7 @@ export interface DocumentAnnotationComment {
   threadId: string;
   issueId: string | null;
   routineId?: string | null;
+  recordId?: string | null;
   documentId: string;
   body: string;
   authorType: IssueCommentAuthorType;

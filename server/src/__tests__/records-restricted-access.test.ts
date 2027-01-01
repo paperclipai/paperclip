@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import express from "express";
+import { and, eq } from "drizzle-orm";
 import request from "supertest";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
@@ -9,8 +10,14 @@ import {
   companies,
   companyMemberships,
   createDb,
+  documentAnnotationComments,
+  documentRevisions,
+  heartbeatRuns,
   instanceUserRoles,
+  issueComments,
   issues,
+  recordDatabasePermissions,
+  recordDatabases,
   teamMembers,
   teams,
   type Db,
@@ -18,6 +25,9 @@ import {
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { recordRoutes } from "../routes/records.js";
+import { documentLiveAccessService } from "../services/document-live-access.js";
+import { documentLiveRooms } from "../services/document-live-rooms.js";
+import { withDocumentQuestions } from "../services/document-questions.js";
 import { redactUnauthorizedRecordActivityRows } from "../services/records/activity-redaction.js";
 import {
   evaluateEffectivePermissions,
@@ -681,5 +691,144 @@ describeEmbeddedPostgres("Restricted record databases explicit permissions enfor
       .get(`/api/companies/${companyId}/record-databases/${dbRes.body.id}`)
       .set("x-test-user-id", ownerOutsideId)
       .expect(403);
+  });
+
+  it("lets readers comment on and suggest changes to record notes, and only writers accept or type live", async () => {
+    const app = createTestApp();
+    const as = (userId: string) => (req: request.Test) => req.set("x-test-user-id", userId);
+    const [owner, reader, outsider] = [as(ownerInTeamId), as(memberOutsideId), as(ownerOutsideId)];
+    const { body: database } = await owner(request(app).post(`/api/companies/${companyId}/record-databases`))
+      .send({ path: "notes/venues", name: "Venues" }).expect(201);
+    const { body: record } = await owner(request(app).post(`/api/companies/${companyId}/record-databases/${database.id}/records`))
+      .send({ title: "City hall", body: "The hall has 200 seats.\n\nDoors open at nine." }).expect(201);
+    const permission = (principalType: string, principalId: string, canWrite: boolean) => ({
+      principalType, principalId, canRead: true, canCreate: canWrite, canUpdate: canWrite, canDelete: canWrite, canManageSchema: canWrite,
+    });
+    await owner(request(app).put(`/api/companies/${companyId}/record-databases/${database.id}/permissions`)).send({
+      accessMode: "restricted",
+      permissions: [permission("user", ownerInTeamId, true), permission("user", memberOutsideId, false), permission("agent", agentId, false)],
+    }).expect(200);
+
+    const notesPath = `/api/companies/${companyId}/records/${record.id}/document`;
+    const { latestRevisionId, documentId } = record.document;
+    const base = { baseRevisionId: latestRevisionId, baseRevisionNumber: 1 };
+    const suggestion = { original: "200 seats", replacement: "250 seats" };
+    await outsider(request(app).get(`${notesPath}/annotations`)).expect(403);
+    await outsider(request(app).post(`${notesPath}/annotations`)).send({ kind: "document", body: "Hi", ...base }).expect(403);
+    const { body: suggested } = await reader(request(app).post(`${notesPath}/annotations`))
+      .send({ kind: "suggestion", suggestion, ...base }).expect(201);
+    const { body: commented } = await owner(request(app).post(`${notesPath}/annotations`)).send({
+      kind: "comment",
+      selector: {
+        quote: { exact: "Doors", prefix: "seats. ", suffix: " open" },
+        position: { normalizedStart: 24, normalizedEnd: 29, markdownStart: 25, markdownEnd: 30 },
+      },
+      body: "Is this still right?",
+      askedAgentId: agentId,
+      ...base,
+    }).expect(201);
+    const question = commented.comments[0];
+    const change = (as: typeof reader, id: string, payload: object) => as(request(app).patch(`${notesPath}/annotations/${id}`)).send(payload);
+    const { body: ownerSuggestion } = await owner(request(app).post(`${notesPath}/annotations`))
+      .send({ kind: "suggestion", suggestion: { original: "nine", replacement: "ten" }, ...base }).expect(201);
+    await change(reader, commented.id, { status: "resolved" }).expect(403);
+    await change(reader, ownerSuggestion.id, { suggestionOutcome: "rejected" }).expect(403);
+    await change(reader, ownerSuggestion.id, { status: "resolved" }).expect(403);
+    const { body: ownSuggestion } = await reader(request(app).post(`${notesPath}/annotations`))
+      .send({ kind: "suggestion", suggestion: { original: "open", replacement: "close" }, ...base }).expect(201);
+    await change(reader, ownSuggestion.id, { suggestionOutcome: "withdrawn" }).expect(200);
+    const { body: ownComment } = await reader(request(app).post(`${notesPath}/annotations`)).send({ kind: "document", body: "Done", ...base }).expect(201);
+    await change(reader, ownComment.id, { status: "resolved" }).expect(200);
+    await change(reader, ownComment.id, { status: "open" }).expect(403);
+    await change(owner, ownerSuggestion.id, { suggestionOutcome: "rejected" }).expect(200);
+    await reader(request(app).post(`${notesPath}/annotations/${commented.id}/comments`)).send({ body: "I think so." }).expect(201);
+    await reader(request(app).put(`${notesPath}/annotations/${commented.id}/comments/${question.id}/reactions/eyes`)).send({}).expect(200);
+
+    const [chat] = await db.insert(issues).values({
+      companyId, title: "Chat", status: "in_progress", priority: "medium", createdByUserId: ownerInTeamId,
+    }).returning();
+    const [message] = await db.insert(issueComments).values({ companyId, issueId: chat!.id, body: "Is this still right?", authorUserId: ownerInTeamId }).returning();
+    await db.update(documentAnnotationComments).set({ chatCommentId: message!.id }).where(eq(documentAnnotationComments.id, question.id));
+    const askInRun = async (contextSnapshot: Record<string, unknown> | null) => {
+      const [run] = contextSnapshot
+        ? await db.insert(heartbeatRuns).values({ companyId, agentId, issueId: chat!.id, status: "running", contextSnapshot }).returning()
+        : [];
+      const [asked] = await withDocumentQuestions(db, companyId, run?.id ?? null, [{ id: message!.id, body: message!.body }]);
+      return asked!.body;
+    };
+    const asked = await askInRun({});
+    expect(asked).toContain(`record ID ${record.id}`);
+    expect(asked).toContain("The hall has 200 seats.");
+    await db.delete(recordDatabasePermissions).where(and(eq(recordDatabasePermissions.databaseId, database.id), eq(recordDatabasePermissions.principalId, agentId)));
+    await db.update(recordDatabases).set({ accessMode: "company_open" }).where(eq(recordDatabases.id, database.id));
+    expect(await askInRun({})).toContain("The hall has 200 seats.");
+    for (const body of [await askInRun(null), await askInRun({ executionPolicy: { authorizationPolicy: { trustPreset: "low_trust_review" } } })]) {
+      expect(body).toContain("do not have access");
+      expect(body).not.toContain("200 seats");
+    }
+    await db.update(recordDatabases).set({ accessMode: "restricted" }).where(eq(recordDatabases.id, database.id));
+
+    const live = documentLiveAccessService(db);
+    const person = (userId: string) => ({ type: "board" as const, userId, source: "session" as const, companyIds: [companyId] });
+    expect(await live.readAccess(companyId, documentId, person(ownerInTeamId))).toEqual({ owner: { kind: "record", id: record.id }, canWrite: true });
+    expect(await live.readAccess(companyId, documentId, person(memberOutsideId))).toMatchObject({ canWrite: false });
+    expect(await live.readAccess(companyId, documentId, person(ownerOutsideId))).toBeNull();
+    expect(await live.readAccess(randomUUID(), documentId, person(ownerInTeamId))).toBeNull();
+
+    const accepted = {
+      body: "The hall has 250 seats.\n\nDoors open at nine.",
+      baseRevisionId: latestRevisionId,
+      acceptedSuggestions: [{ id: suggested.id, ...suggestion, start: suggested.suggestion.start }],
+    };
+    await reader(request(app).put(notesPath)).send(accepted).expect(403);
+    const { body: saved } = await owner(request(app).put(notesPath)).send(accepted).expect(200);
+    const { body: history } = await owner(request(app).get(`${notesPath}/revisions`)).expect(200);
+    expect(history.revisions[0].changeSummary).toBe("Accepted a suggestion");
+    await owner(request(app).put(notesPath)).send({ body: "Too late", baseRevisionId: latestRevisionId }).expect(409);
+    const { body: threads } = await reader(request(app).get(`${notesPath}/annotations?status=all&includeComments=true`)).expect(200);
+    expect(threads.find(({ id }: { id: string }) => id === suggested.id)).toMatchObject({ status: "resolved", suggestionOutcome: "accepted" });
+    expect(threads.find(({ id }: { id: string }) => id === commented.id)).toMatchObject({
+      currentRevisionId: saved.document.latestRevisionId,
+      anchorState: "active",
+      comments: [{ reactions: [{ reaction: "eyes", count: 1, reactedByMe: true }] }, { body: "I think so." }],
+    });
+
+    const lease = documentLiveRooms.open(companyId, documentId, () => () => undefined);
+    const member = (userId: string) => ({
+      peer: { id: randomUUID(), userId, name: userId, imageUrl: null, color: 0, mode: "editing" as const },
+      schema: "1", canWrite: true, at: null, isWaiting: true, selection: null, lastStepAt: 0, sent: [] as string[],
+      send(text: string) { this.sent.push(text); }, close: () => undefined,
+    });
+    const [first, second] = [member(ownerInTeamId), member(instanceAdminOutsideId)];
+    lease.room.join(first);
+    lease.room.seed(first, { at: null, lineage: [], doc: {}, steps: [], clientIds: [], merges: [], savedVersion: null }, { id: saved.document.latestRevisionId, number: 2, body: accepted.body });
+    lease.room.join(second);
+    const { epoch } = first.sent.map((text) => JSON.parse(text)).find(({ type }) => type === "state");
+    lease.room.receiveSteps(first, { type: "steps", version: 0, steps: [{ stepType: "replace" }], selection: null, isMerge: false });
+    lease.room.receiveSteps(second, { type: "steps", version: 1, steps: [{ stepType: "replace" }], selection: null, isMerge: false });
+    const { body: typed } = await owner(request(app).put(notesPath)).send({
+      body: "Typed together.", baseRevisionId: saved.document.latestRevisionId, live: { epoch, version: 2 },
+    }).expect(200);
+    const [revision] = await db.select().from(documentRevisions).where(eq(documentRevisions.id, typed.document.latestRevisionId));
+    expect(revision!.contributorUserIds).toEqual([ownerInTeamId, instanceAdminOutsideId]);
+    const windowId = first.peer.id;
+    const typedBeforeSaving = { body: "Typed together. Last words.", baseRevisionId: saved.document.latestRevisionId };
+    await owner(request(app).put(notesPath)).send({ ...typedBeforeSaving, includesLive: { epoch, version: 1, windowId } }).expect(409);
+    await owner(request(app).put(notesPath)).send({ ...typedBeforeSaving, includesLive: { epoch: randomUUID(), version: 2, windowId } }).expect(409);
+    const recordPath = `/api/companies/${companyId}/records/${record.id}`;
+    const { body: renamed } = await owner(request(app).patch(recordPath))
+      .send({ title: "Town hall", expectedGeneration: saved.record.generation }).expect(200);
+    await owner(request(app).patch(recordPath)).send({ title: "Hall", expectedGeneration: saved.record.generation }).expect(409);
+    await owner(request(app).put(notesPath)).send({ body: "Over it", expectedGeneration: renamed.generation - 1 }).expect(409);
+    expect(second.sent.map((text) => JSON.parse(text)).at(-1)).toMatchObject({ type: "included", savedVersion: 2, revision: { number: 3, body: "Typed together." } });
+    const { body: last } = await owner(request(app).put(notesPath)).send({ ...typedBeforeSaving, includesLive: { epoch, version: 2, windowId } }).expect(200);
+    expect(last.document.body).toBe("Typed together. Last words.");
+    lease.room.noteDocument({ revisionNumber: 4, revisionId: last.document.latestRevisionId, isLocked: false });
+    expect(second.sent.map((text) => JSON.parse(text)).slice(-3)).toMatchObject([
+      { type: "left", id: windowId },
+      { type: "saver", id: second.peer.id },
+      { type: "changed", typed: { revisionNumber: 4, version: 2, windowId } },
+    ]);
+    lease.release();
   });
 });
