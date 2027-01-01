@@ -19,6 +19,15 @@ const DEFAULT_STARTING_RUN_TIMEOUT_MS = 5_000;
 export const STARTING_RUN_NOT_FOUND_MESSAGE =
   "Could not find a starting run to stop yet. Try Stop again if the agent starts.";
 
+export function refreshIssueAfterStop(client: QueryClient, refs: readonly string[]) {
+  return Promise.all([...new Set(refs)].flatMap(ref => [
+    client.invalidateQueries({ queryKey: queryKeys.issues.detail(ref) }),
+    client.invalidateQueries({ queryKey: queryKeys.issues.runs(ref) }),
+    client.invalidateQueries({ queryKey: queryKeys.issues.liveRuns(ref) }),
+    client.invalidateQueries({ queryKey: queryKeys.issues.activeRun(ref) }),
+  ]));
+}
+
 export function scheduledRetryStopTarget(
   executionRunId: string | null,
   assigneeId: string | null,

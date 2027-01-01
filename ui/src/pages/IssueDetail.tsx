@@ -31,6 +31,7 @@ import { liveRunRefetchInterval } from "../lib/live-runs-cache";
 import { useTaskRetry } from "../hooks/useTaskRetry";
 import {
   readIssueRunStateFromCache,
+  refreshIssueAfterStop,
   resolveInterruptibleIssueRun,
   scheduledRetryStopTarget,
   useStopStartingRun,
@@ -1814,8 +1815,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   const stopGrokWork = useMutation({
     mutationFn: (run: { id: string; agentId: string }) => grokBotApi.stop(companyId, run.agentId, run.id),
     onSettled: (_data, _error, run) => Promise.all([
-      queryClient.invalidateQueries({ queryKey: queryKeys.issues.detail(issueId) }),
-      queryClient.invalidateQueries({ queryKey: queryKeys.issues.runs(issueId) }),
+      refreshIssueAfterStop(queryClient, [issueId, issueQueryRef]),
       queryClient.invalidateQueries({ queryKey: ["grok-binding", companyId, run.agentId] }),
     ]),
   });
@@ -5061,12 +5061,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
       await waitForStoppedRuns([runId], { initialRuns: [stoppedRun] });
     },
     onSettled: async (_result, error, runId) => {
-      await Promise.all(issueCacheRefs.flatMap((ref) => [
-        queryClient.invalidateQueries({ queryKey: queryKeys.issues.detail(ref) }),
-        queryClient.invalidateQueries({ queryKey: queryKeys.issues.runs(ref) }),
-        queryClient.invalidateQueries({ queryKey: queryKeys.issues.liveRuns(ref) }),
-        queryClient.invalidateQueries({ queryKey: queryKeys.issues.activeRun(ref) }),
-      ]));
+      await refreshIssueAfterStop(queryClient, issueCacheRefs);
       if (error) return;
       // A lagging live read must not retarget Stop or restore pickup after a confirmed stop.
       for (const ref of issueCacheRefs) {

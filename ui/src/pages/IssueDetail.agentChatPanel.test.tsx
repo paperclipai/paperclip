@@ -617,10 +617,20 @@ describe("AgentChat desktop side panel toggle", () => {
   it("targets the unstarted Grok retry from task chat through Grok Stop", async ({ onTestFinished }) => {
     const agent: Agent = { ...AGENT, adapterType: "paperclip_runner", adapterConfig: { provider: "grok_bot" } };
     testState.agent = agent;
-    const stopGrok = vi.spyOn(grokBotApi, "stop").mockResolvedValue({ stopped: true, remoteTerminationConfirmed: false });
-    onTestFinished(() => stopGrok.mockRestore());
     const runId = "scheduled-grok";
-    testState.issue = { ...BASE_ISSUE, executionRunId: runId };
+    const stopGrok = vi.spyOn(grokBotApi, "stop").mockImplementation(async () => {
+      testState.runs[0] = { ...testState.runs[0], status: "cancelled", finishedAt: new Date().toISOString(), execution: null };
+      testState.issue = { ...BASE_ISSUE, executionRunId: null, scheduledRetry: null, interruption: {
+        intentId: null, observedRunId: runId, observedRunStatus: "cancelled", sourceRunIds: [runId], responsibility: "system",
+        state: "resolved", retryStoppedBeforeStart: true, nextRetryAt: null, canRetry: false, userAction: null,
+      } };
+      return { stopped: true, remoteTerminationConfirmed: false };
+    });
+    onTestFinished(() => stopGrok.mockRestore());
+    testState.issue = { ...BASE_ISSUE, executionRunId: runId, interruption: {
+      intentId: null, observedRunId: runId, observedRunStatus: "scheduled_retry", sourceRunIds: [runId], responsibility: "system",
+      state: "retry_scheduled", nextRetryAt: new Date(Date.now() + 60_000).toISOString(), canRetry: false, userAction: null,
+    } };
     testState.runs = [{ runId, status: "scheduled_retry", agentId: agent.id, adapterType: agent.adapterType, startedAt: null,
       createdAt: new Date().toISOString(), scheduledRetryReason: "transient_failure", retryOfRunId: "failed-grok",
       execution: { phase: "retry_scheduled", label: "Retry scheduled", canStop: true } }];
@@ -632,10 +642,21 @@ describe("AgentChat desktop side panel toggle", () => {
     await flush();
     const stop = () => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]');
     await vi.waitFor(() => expect(stop()).not.toBeNull());
+    await vi.waitFor(() => expect(container.textContent).toContain("Trying again in"));
+    await vi.waitFor(() => expect(client.isFetching()).toBe(0));
+    const invalidate = vi.spyOn(client, "invalidateQueries");
     await act(async () => stop()!.click());
     await flush();
     expect(stopGrok).toHaveBeenCalledExactlyOnceWith(COMPANY_ID, agent.id, runId);
     expect(testState.cancelledRunIds).toEqual([]);
+    for (const ref of [BASE_ISSUE.identifier!, BASE_ISSUE.id]) {
+      for (const key of ["detail", "runs", "liveRuns", "activeRun"] as const) {
+        expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.issues[key](ref) });
+      }
+    }
+    await vi.waitFor(() => expect(container.textContent).toContain("Retry stopped before it started."));
+    expect(container.textContent).not.toContain("Trying again in");
+    expect(stop()).toBeNull();
   });
 
   function duetQueue() {
