@@ -304,6 +304,23 @@ describe("live documents", () => {
     expect(ben.text).toBe(ann.text);
   });
 
+  it("keep text written inside a long deletion, and a new page setting, after a connection loss", async () => {
+    const long = "0123456789".repeat(60);
+    const server = new TestServer(`One${long}\n\nTwo`);
+    const ann = open(server, "Ann");
+    const ben = open(server, "Ben");
+    await run();
+    ann.socket!.drop();
+    for (let position = 4 + long.length; position > 4; position -= 1) ann.editor.view.dispatch(ann.editor.state.tr.delete(position - 1, position));
+    ben.editor.view.dispatch(ben.editor.state.tr.insertText("KEPT", 300));
+    ben.editor.view.dispatch(ben.editor.state.tr.setDocAttribute("page", { ...ben.editor.state.doc.attrs.page, font: "serif" }));
+    await run(40_000);
+    for (const { editor } of [ann, ben]) {
+      expect(editor.state.doc.textBetween(0, editor.state.doc.content.size, "|")).toBe("OneKEPT|Two");
+      expect(editor.state.doc.attrs.page).toMatchObject({ font: "serif" });
+    }
+  });
+
   it("keep a word once when its confirmation was lost before a restart", async () => {
     const server = new TestServer("One\n\nTwo");
     const [ann, ben] = [open(server, "Ann"), open(server, "Ben")];

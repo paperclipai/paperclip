@@ -65,8 +65,7 @@ export function setCollab(editor: Editor, next: CollabState) {
 function joinSteps(first: PendingStep, second: PendingStep): PendingStep | null {
   const steps = [first.step, second.step];
   if (!steps.every((step): step is ReplaceStep => step instanceof ReplaceStep) || Boolean(first.isMerge) !== Boolean(second.isMerge)) return null;
-  const isTyping = steps.every(({ from, to, slice }) => from === to && slice.openStart === 0 && slice.openEnd === 0);
-  if (!isTyping && !steps.every(({ slice }) => slice.size === 0)) return null;
+  if (!steps.every(({ from, to, slice }) => from === to && slice.openStart === 0 && slice.openEnd === 0)) return null;
   const step = first.step.merge(second.step);
   const inverted = second.inverted.merge(first.inverted);
   return step && inverted && { ...first, step, inverted };

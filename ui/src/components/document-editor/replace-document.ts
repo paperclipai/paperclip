@@ -32,9 +32,14 @@ function replaceChildren(tr: Transform, before: ProseMirrorNode, after: ProseMir
   }
 }
 
+function replacePage(tr: Transform, before: ProseMirrorNode, after: ProseMirrorNode) {
+  if (JSON.stringify(before.attrs.page) !== JSON.stringify(after.attrs.page)) tr.setDocAttribute("page", after.attrs.page);
+}
+
 export function stepsBetween(before: ProseMirrorNode, after: ProseMirrorNode): Step[] {
   const transform = new Transform(before);
   replaceChildren(transform, before, after, 0);
+  replacePage(transform, before, after);
   return transform.steps;
 }
 
@@ -64,7 +69,7 @@ export function replaceDocument(
     if (!tr.doc.content.eq(next.content)) tr.replaceWith(0, tr.doc.content.size, next.content);
     placeSelection(tr, selection, changes);
   }
-  if (JSON.stringify(doc.attrs.page) !== JSON.stringify(next.attrs.page)) tr.setDocAttribute("page", next.attrs.page);
+  replacePage(tr, doc, next);
   options.prepare?.(tr);
   if (!tr.docChanged && !options.prepare) return;
   tr.setMeta(REMOTE_UPDATE, true);
