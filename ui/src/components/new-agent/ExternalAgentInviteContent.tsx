@@ -8,8 +8,7 @@ import { ArrowLeft, Bot, Check, Circle, CircleAlert, Loader2 } from "lucide-reac
 import { AdapterMark } from "../AdapterMark";
 import { AgentSetupPrompt } from "../AgentSetupPrompt";
 import { DotManualPairingGuide } from "../DotManualPairingGuide";
-import { DotVerificationPrompt } from "../DotVerificationPrompt";
-import { DotSubscriptionRenewalPrompt } from "../DotSubscriptionRenewalPrompt";
+import { DotConnectionPrompt } from "../DotConnectionPrompt";
 import { Button } from "../ui/button";
 import { DialogDescription, DialogTitle } from "../ui/dialog";
 import { dotExpiredSubscriptionHelp, dotReconnect, dotSubscriptionRenewal, type DotVerification, type DotVerificationTarget } from "@/lib/dot-setup-prompt";
@@ -326,8 +325,8 @@ export function ExternalAgentInviteContent({
           : <Button asChild><a href="https://muse.ai" target="_blank" rel="noopener noreferrer">Open Muse</a></Button>
         : dotReconnectAgentId ? <Button asChild><Link to={agentDetailHref(dotReconnectAgentId, "runtime")} onClick={onClose}>Open Runtime settings</Link></Button>
         : dotUnavailable ? <Button disabled={busy} onClick={onRetry}>Refresh connection</Button>
-        : expired && dotRenewal ? <DotSubscriptionRenewalPrompt key={JSON.stringify(dotRenewal)} target={dotRenewal} align="end" />
-        : verificationTarget ? <DotVerificationPrompt key={`${verificationTarget.bindingId}:${verificationTarget.generation}`} target={verificationTarget} align="end" />
+        : expired && dotRenewal ? <DotConnectionPrompt purpose="renew" key={JSON.stringify(dotRenewal)} target={dotRenewal} align="end" />
+        : verificationTarget ? <DotConnectionPrompt purpose="verify" key={`${verificationTarget.bindingId}:${verificationTarget.generation}`} target={verificationTarget} align="end" />
         : connecting ? <Button disabled aria-live="polite">
           {!connection.problem && <Loader2 className="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />}
           {progressLabel}

@@ -20,6 +20,7 @@ import { GrokBotSetup } from "./GrokBotSetup";
 import { DuetSetup } from "./DuetSetup";
 import { MuseFreshSetup } from "./MuseFreshSetup";
 import { AnimatedDialogContent } from "../AnimatedDialogContent";
+import { useQueryView } from "../QueryView";
 import { Dialog } from "../ui/dialog";
 import { ExternalAgentInviteContent, type DotConnectionState, type ExternalAgentPreset } from "./ExternalAgentInviteContent";
 
@@ -113,6 +114,7 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
   const options = dotConnectionQuery(companyId, preset === "dot" ? invitation?.agent.id : undefined, "invitation", dotUserId);
   const key = options.queryKey;
   const state = useQuery(options);
+  const dotConnectionView = useQueryView(state);
   const generate = useMutation({
     mutationFn: async (kind: ExternalAgentPreset) => {
       if (kind === "dot") {
@@ -217,7 +219,7 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
   }, [pairing]);
   const verification = dotIdentityReady && state.isSuccess && state.isFetchedAfterMount && !pair.isPending
     ? dotVerificationTarget(state.data, companyId, invitation?.agent.id, dotUserId ?? undefined) : undefined;
-  const renewal = dotIdentityReady && state.isSuccess && state.isFetchedAfterMount && !pair.isPending
+  const renewal = dotIdentityReady && state.isSuccess && state.isFetchedAfterMount && dotConnectionView.kind === "ready" && !pair.isPending
     ? dotSubscriptionRenewalTarget(state.data, companyId, invitation?.agent.id, dotUserId ?? undefined) : undefined;
   const connectionUnavailable = state.data?.enabled === false || verification === "reconnect"
     || (binding?.connected === false && (binding.status === "ready" || binding.status === "connected"));

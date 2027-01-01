@@ -1,7 +1,7 @@
 import type { DotBinding, DotConnection } from "@paperclipai/shared";
 
 export const dotSubscriptionRenewal = "Ask the Dot to subscribe again to paperclip.dot.mailbox_updated with the same company and binding ID. You do not need to pair it again.";
-export const dotExpiredSubscriptionHelp = "The person who paired this Dot can renew task updates from Runtime when the agent is idle.";
+export const dotExpiredSubscriptionHelp = "Renewal requires an idle agent and a valid authorization. If the plugin lost access, the person who paired this Dot can reconnect it from Runtime.";
 export const dotReconnect = "This Dot’s authorization is no longer valid. To reconnect, choose Revoke connection, then Pair Dot in this agent’s Runtime settings.";
 
 const dotScheduleInstructions = "Reuse scheduled tasks for this exact binding. If needed, use at most one listener and one renewal named for it. Never schedule inbox polling.";

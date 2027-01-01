@@ -6,7 +6,7 @@ import { focusManager, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DotRunnerConnection } from "./DotRunnerConnection";
 import { ApiError } from "../api/api-error";
-import { createConnectivityStore } from "../lib/connectivity";
+import { ConnectivityProvider, createConnectivityStore, type ConnectivityStore } from "../lib/connectivity";
 import { dotConnectionQuery } from "../lib/dot-connection-query";
 import { isVisibilityReconciledQuery } from "../lib/live-reconcile";
 import { createAppQueryClient } from "../lib/query-client";
@@ -57,24 +57,23 @@ describe("DotRunnerConnection", () => {
     );
   }
 
-  async function renderRuntime(queryClient: ReturnType<typeof runtimeQueryClient>) {
+  async function renderRuntime(queryClient: ReturnType<typeof runtimeQueryClient>, store?: ConnectivityStore) {
+    const connection = <QueryClientProvider client={queryClient}>
+      <DotRunnerConnection
+        companyId="11111111-1111-4111-8111-111111111111"
+        agentId="22222222-2222-4222-8222-222222222222"
+      />
+    </QueryClientProvider>;
     await act(async () => {
-      root!.render(
-        <QueryClientProvider client={queryClient}>
-          <DotRunnerConnection
-            companyId="11111111-1111-4111-8111-111111111111"
-            agentId="22222222-2222-4222-8222-222222222222"
-          />
-        </QueryClientProvider>,
-      );
+      root!.render(store ? <ConnectivityProvider store={store}>{connection}</ConnectivityProvider> : connection);
     });
   }
 
-  async function renderConnection(queryClient = runtimeQueryClient()) {
+  async function renderConnection(queryClient = runtimeQueryClient(), store?: ConnectivityStore) {
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
-    await renderRuntime(queryClient);
+    await renderRuntime(queryClient, store);
     for (let i = 0; i < 10 && !container.textContent?.includes("Event subscription:"); i++) {
       await act(async () => {
         if (vi.isFakeTimers()) await vi.advanceTimersByTimeAsync(0);
@@ -192,7 +191,8 @@ describe("DotRunnerConnection", () => {
     });
     const el = await renderConnection();
     expect(el.textContent).toContain("Event subscription: expired");
-    expect(el.textContent).toContain("The person who paired this Dot can renew task updates from Runtime when the agent is idle.");
+    expect(el.textContent).toContain("Renewal requires an idle agent and a valid authorization.");
+    expect(el.textContent).toContain("If the plugin lost access");
     expect(el.querySelector('button[aria-label="Copy renewal prompt"]')).toBeNull();
     expect(el.textContent).not.toContain("Create a new prompt");
   });
@@ -245,6 +245,16 @@ describe("DotRunnerConnection", () => {
     expect(copy).not.toHaveBeenCalled();
     expect(document.body.textContent).not.toContain("Restore task updates only for my existing Paperclip connection");
     expect(apiMock.post).not.toHaveBeenCalled();
+  });
+
+  it("hides the renewal action while connection updates are paused", async () => {
+    const store = createConnectivityStore({ browserOnline: true });
+    apiMock.get.mockResolvedValue(expiredConnection);
+    const el = await renderConnection(runtimeQueryClient(), store);
+    expect(el.querySelector('button[aria-label="Copy renewal prompt"]')).not.toBeNull();
+    await act(async () => store.setBrowserOnline(false));
+    expect(el.textContent).toContain("Connection updates paused");
+    expect(el.querySelector('button[aria-label="Copy renewal prompt"]')).toBeNull();
   });
 
   it("does not offer renewal based on a cached expired binding before the board read", async () => {

@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { queryKeys } from "@/lib/queryKeys";
 import { api } from "@/api/client";
 import { copyTextToClipboard } from "@/lib/clipboard";
-import { createConnectivityStore } from "@/lib/connectivity";
+import { ConnectivityProvider, createConnectivityStore, type ConnectivityStore } from "@/lib/connectivity";
 import { createAppQueryClient } from "@/lib/query-client";
 import type { ExternalAgentPreset } from "./ExternalAgentInviteContent";
 import { ExternalAgentInviteDialog } from "./ExternalAgentInviteDialog";
@@ -110,6 +110,7 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     hiddenSettings,
     initialPreset = null,
     initialDuetName,
+    store,
     client = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
   }: {
     experimental: Record<string, unknown>;
@@ -117,25 +118,23 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     initialPreset?: ExternalAgentPreset | null;
     initialDuetName?: string;
     client?: QueryClient;
+    store?: ConnectivityStore;
   }) {
     mocks.getExperimental.mockResolvedValue(experimental);
     if (hiddenSettings !== undefined) {
       client.setQueryData(queryKeys.health, { status: "ok", hiddenSettings });
     }
     root = createRoot(host);
-    flushSync(() => {
-      root!.render(
-        <QueryClientProvider client={client}>
-          <ExternalAgentInviteDialog
-            companyId="company-1"
-            initialPreset={initialPreset}
-            initialDuetName={initialDuetName}
-            onClose={vi.fn()}
-            onBack={vi.fn()}
-          />
-        </QueryClientProvider>,
-      );
-    });
+    const dialog = <QueryClientProvider client={client}>
+      <ExternalAgentInviteDialog
+        companyId="company-1"
+        initialPreset={initialPreset}
+        initialDuetName={initialDuetName}
+        onClose={vi.fn()}
+        onBack={vi.fn()}
+      />
+    </QueryClientProvider>;
+    flushSync(() => root!.render(store ? <ConnectivityProvider store={store}>{dialog}</ConnectivityProvider> : dialog));
     await flushReact();
     return client;
   }
@@ -283,7 +282,8 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
       .mockResolvedValueOnce({ ...connection, binding: { ...binding, subscriptionVerified: false, subscriptionExpired: true,
         subscriptionRenewalOperatorId: "user-1", hasPendingChallenge: true } })
       .mockResolvedValue(ready);
-    await renderDialog({ experimental: { enableOpenAiDot: true } });
+    const store = createConnectivityStore({ browserOnline: true, probe: async () => ({ reachable: true }) });
+    await renderDialog({ experimental: { enableOpenAiDot: true }, store });
     Array.from(document.querySelectorAll("button")).find(button => button.textContent?.includes("Your Dot in ChatGPT"))!.click();
     await flushReact();
     expect(document.body.textContent).toContain("Done");
@@ -299,6 +299,9 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     expect(document.body.textContent).not.toContain("Done");
     expect(document.body.textContent).not.toContain("Set up the plugin manually");
     expect(document.querySelector('footer button[aria-label="Copy renewal prompt"]')).not.toBeNull();
+    await act(async () => store.setBrowserOnline(false));
+    expect(document.querySelector('footer button[aria-label="Copy renewal prompt"]')).toBeNull();
+    await act(async () => store.setBrowserOnline(true));
     await vi.advanceTimersByTimeAsync(2500);
     await flushReact();
     expect(document.body.textContent).toContain("Done");
