@@ -15,6 +15,7 @@ for (const viewport of VIEWPORTS) {
   test(`toggling emoji reactions on user, runless agent, and attached-turn messages causes 0px vertical layout shift (${viewport.name})`, async ({ page, request }) => {
     test.setTimeout(90_000);
     await page.setViewportSize({ width: viewport.width, height: viewport.height });
+    await page.emulateMedia({ reducedMotion: "reduce" });
 
     const company = await json(await request.post("/api/companies", {
       data: { name: `Reaction Layout ${viewport.name} ${Date.now()}` },
@@ -54,21 +55,6 @@ for (const viewport of VIEWPORTS) {
     const attachedAgentCommentId = "33333333-3333-4333-8333-333333333333";
     const followUpCommentId = "44444444-4444-4444-8444-444444444444";
 
-    const settledRun = {
-      id: attachedTurnRunId,
-      companyId: company.id,
-      agentId: agent.id,
-      agentName: agent.name,
-      status: "succeeded",
-      invocationSource: "assignment",
-      adapterType: "claude_local",
-      startedAt: "2026-12-29T05:00:06.000Z",
-      finishedAt: "2026-12-29T05:00:09.000Z",
-      createdAt: "2026-12-29T05:00:06.000Z",
-      updatedAt: "2026-12-29T05:00:09.000Z",
-      contextSnapshot: { issueId: chat.id },
-    };
-
     const settledRunLogContent =
       [
         JSON.stringify({
@@ -105,6 +91,26 @@ for (const viewport of VIEWPORTS) {
           })}\n`,
         }),
       ].join("\n") + "\n";
+
+    const settledRun = {
+      runId: attachedTurnRunId,
+      companyId: company.id,
+      agentId: agent.id,
+      agentName: agent.name,
+      status: "succeeded",
+      invocationSource: "assignment",
+      adapterType: "claude_local",
+      startedAt: "2026-12-29T05:00:06.000Z",
+      finishedAt: "2026-12-29T05:00:09.000Z",
+      createdAt: "2026-12-29T05:00:06.000Z",
+      updatedAt: "2026-12-29T05:00:09.000Z",
+      usageJson: null,
+      resultJson: null,
+      hasLog: true,
+      logBytes: new TextEncoder().encode(settledRunLogContent).byteLength,
+      workPreview: [{ at: "2026-12-29T05:00:07.000Z", name: "Read", kind: "tool" as const }],
+      contextSnapshot: { issueId: chat.id },
+    };
 
     type MockReaction = {
       emoji: string;
@@ -207,6 +213,10 @@ for (const viewport of VIEWPORTS) {
       if (route.request().method() !== "GET") return route.continue();
       return route.fulfill({ json: [settledRun] });
     });
+    await page.route(new RegExp(`/api/heartbeat-runs/${attachedTurnRunId}/events(?:\\?|$)`), (route) => {
+      if (route.request().method() !== "GET") return route.continue();
+      return route.fulfill({ json: [] });
+    });
     await page.route(new RegExp(`/api/heartbeat-runs/${attachedTurnRunId}/log(?:\\?|$)`), (route) => {
       if (route.request().method() !== "GET") return route.continue();
       const url = new URL(route.request().url());
@@ -252,6 +262,16 @@ for (const viewport of VIEWPORTS) {
     const expandedFold = attachedAgentRow.locator('.tc-turn-fold[data-folded="false"]');
     await expect(expandedFold).toBeVisible();
     await expect(attachedAgentRow).toContainText("TaskChatBubble.tsx");
+
+    // Wait for any CSS transition / layout pass on the expanded tool fold to settle before capturing baseline.
+    await expect
+      .poll(async () => {
+        const a = await followUpRow.evaluate((el) => el.getBoundingClientRect().top);
+        await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        const b = await followUpRow.evaluate((el) => el.getBoundingClientRect().top);
+        return Math.abs(b - a);
+      })
+      .toBeLessThanOrEqual(0.5);
 
     const measure = () =>
       page.evaluate(() => {

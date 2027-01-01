@@ -660,11 +660,13 @@ function TaskChatBubbleContent({
       {afterBody ? startedTasks : null}
       {coordinator && recordedTimestamp && attachedTurn ? <span className="px-1 text-(length:--text-micro) text-muted-foreground"><CoordinatorRelativeTime value={recordedTimestamp!} /></span> : null}
       {item.hasContinuation ? (
-        <MessageReactions
-          messageId={item.id}
-          reactions={item.reactions}
-          className="min-w-0 px-1"
-        />
+        <div className="flex min-h-7 w-full items-center gap-2 px-1">
+          <MessageReactions
+            messageId={item.id}
+            reactions={item.reactions}
+            className="min-w-0 px-0"
+          />
+        </div>
       ) : item.optimistic ? (
         <span className="flex min-h-7 items-center gap-1 px-1 text-(length:--text-micro) text-muted-foreground">
           <span>{item.optimistic === "queued" ? queuedLabel : "Sending…"}</span>

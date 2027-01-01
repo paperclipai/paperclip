@@ -253,7 +253,10 @@ it("keeps saved reactions visible and removable when an agent reply gains hasCon
   const createdAt = "2026-12-29T04:00:00.000Z";
   const savedReactions = [{ emoji: "👍", actors: [{ type: "user" as const, id: "me", createdAt }] }];
 
-  const renderReply = (hasContinuation: boolean) =>
+  const renderReply = (
+    hasContinuation: boolean,
+    reactions: typeof savedReactions = savedReactions,
+  ) =>
     act(async () => root.render(
       <MemoryRouter><QueryClientProvider client={new QueryClient()}><MessageThreadProvider control={control}>
         <TaskChatBubble
@@ -265,7 +268,7 @@ it("keeps saved reactions visible and removable when an agent reply gains hasCon
             text: "Working on it now.",
             timestamp: "Just now",
             hasContinuation,
-            reactions: savedReactions,
+            reactions,
           }}
         />
       </MessageThreadProvider></QueryClientProvider></MemoryRouter>,
@@ -279,9 +282,18 @@ it("keeps saved reactions visible and removable when an agent reply gains hasCon
   expect(pill).not.toBeNull();
   expect(pill?.textContent).toContain("👍");
   expect(container.querySelector('[data-testid="task-chat-bubble-footer"]')).toBeNull();
+  const reservedSlotWithReaction = pill!.closest("div.min-h-7");
+  expect(reservedSlotWithReaction).not.toBeNull();
+  const bubbleColumnChildCount = reservedSlotWithReaction!.parentElement!.children.length;
 
   act(() => pill!.click());
   expect(control.react).toHaveBeenCalledWith("msg-fast-reply", savedReactions, "👍");
+
+  await renderReply(true, []);
+  expect(container.querySelector('[data-testid="task-chat-reactions"]')).toBeNull();
+  const reservedSlotAfterRemoval = container.querySelector<HTMLElement>("div.min-h-7");
+  expect(reservedSlotAfterRemoval).not.toBeNull();
+  expect(reservedSlotAfterRemoval!.parentElement!.children.length).toBe(bubbleColumnChildCount);
 });
 
 it("renders attached-turn reactions inline on the turn summary row without adding a separate row above it", async () => {
