@@ -4,7 +4,7 @@ import { describeError } from "../api/errors";
 import { useSelectedHeartbeatRun } from "../hooks/useSelectedHeartbeatRun";
 import { grokBotApi } from "@/api/grokBot";
 import { GROK_BOT_APPROVAL_GUIDANCE } from "@/components/GrokBotWorkSummary";
-import { DuetRunPickup } from "@/components/DuetRunPickup";
+import { DuetRunDetailPickup, isDuetRun } from "./agent-detail/DuetRunDetailPickup";
 import { DuetReplacementLink } from "./agent-detail/DuetReplacementLink";
 import { PrimaryAgentCrownButton } from "@/components/primary-agent/PrimaryAgentPresentation";
 import { AiConnectionPoolRunDetails } from "@/components/ai-connections/AiConnectionPoolRunDetails";
@@ -3659,7 +3659,7 @@ export function RunAccountingMetrics({ run }: { run: HeartbeatRun }) {
 export function RunDetail({ run: initialRun, runs = [], agentRouteId, adapterType, adapterConfig, recoveredByRunId = null }: { run: HeartbeatRun; runs?: HeartbeatRun[]; agentRouteId: string; adapterType: string; adapterConfig: Record<string, unknown>; recoveredByRunId?: string | null }) {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
-  const { data: hydratedRun, refetch, error: detailError } = useQuery({
+  const detail = useQuery({
     queryKey: queryKeys.runDetail(initialRun.id),
     queryFn: ({ signal }) => heartbeatsApi.get(initialRun.id, { signal }),
     enabled: Boolean(initialRun.id),
@@ -3673,6 +3673,7 @@ export function RunDetail({ run: initialRun, runs = [], agentRouteId, adapterTyp
     ),
     refetchIntervalInBackground: false,
   });
+  const { data: hydratedRun, refetch, error: detailError } = detail;
   const run = hydratedRun ?? initialRun;
   const recoveryPending = hasPendingRunRecovery(run);
   const failed = run.status === "failed" || run.status === "timed_out";
@@ -3941,8 +3942,8 @@ export function RunDetail({ run: initialRun, runs = [], agentRouteId, adapterTyp
         </InlineBanner>
       )}
       <AiConnectionPoolRunDetails context={run.contextSnapshot} />
-      {(cancelRun.isIdle || (cancelRun.isError && !detailError)) && ( // query-error-ok: Stop mutation result gates pickup after a successful run refresh
-        <DuetRunPickup activeRun={run} />
+      {!isTerminalRun && !recoveredByRunId && (!run.driverKind || isDuetRun(run)) && (
+        <DuetRunDetailPickup key={initialRun.id} initialRun={initialRun} detail={detail} stopping={cancelRun.isPending || cancelRun.isSuccess} />
       )}
       {grokWork && <p className="text-sm text-muted-foreground">Runs in Grok Bot. Usage not reported. Stopping this session revokes Paperclip authority; remote execution may continue. This view contains Paperclip-reported activity. {isRunning ? GROK_BOT_APPROVAL_GUIDANCE : "Open the Grok Bot desktop app to inspect it."}</p>}
       {run.driverKind === "claude_duet_mcp" && (
@@ -3974,7 +3975,7 @@ export function RunDetail({ run: initialRun, runs = [], agentRouteId, adapterTyp
                   onClick={() => cancelRun.mutate()}
                   disabled={cancelRun.isPending}
                 >
-                  {runCancellationLabel({ grokWork, isFailed: run.status === "failed", isPending: cancelRun.isPending })}
+                  {runCancellationLabel({ grokWork, duetWork: isDuetRun(run), isFailed: run.status === "failed", isPending: cancelRun.isPending })}
                 </Button>
               )}
               {canResumeLostRun && (
