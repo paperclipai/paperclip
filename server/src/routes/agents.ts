@@ -5440,6 +5440,9 @@ function inlineAgentFileMimeType(filename: string): string | null {
       }
     }
     const hiredAgentId = setupAgentId ?? randomUUID();
+    if (req.actor.type === "agent" && req.body.permissions?.canManageRecordDatabases === true) {
+      throw forbidden("Only human board users can grant record database schema and creation permissions");
+    }
     const requestedHireConfig = (hireInput.adapterConfig ?? {}) as Record<string, unknown>;
     assertProviderTraceSettingTransition(req, hireInput.runtimeConfig);
     assertNoAgentAdapterConfigMutation(req, requestedHireConfig);
@@ -5827,6 +5830,9 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const companyId = req.params.companyId as string;
     await assertCanCreateAgentsForCompany(req, companyId, { hiring: true });
     if (req.body.budgetMonthlyCents > 0) assertBoard(req, COMPANY_BUDGETS_PAGE);
+    if (req.actor.type === "agent" && req.body.permissions?.canManageRecordDatabases === true) {
+      throw forbidden("Only human board users can grant record database schema and creation permissions");
+    }
 
     const company = await db
       .select()
@@ -6108,9 +6114,18 @@ function inlineAgentFileMimeType(filename: string): string | null {
       // Hiring authority is granted only by an actor that holds it. A CEO the
       // board denied hiring must not restore it for itself or pass it to
       // another agent to hire through.
-      const savedCanCreateAgents = normalizeAgentPermissions(existing.permissions, { role: existing.role }).canCreateAgents;
-      if (typeof req.body.canCreateAgents === "boolean" && req.body.canCreateAgents !== savedCanCreateAgents) {
+      const savedPermissions = normalizeAgentPermissions(existing.permissions, { role: existing.role });
+      if (typeof req.body.canCreateAgents === "boolean" && req.body.canCreateAgents !== savedPermissions.canCreateAgents) {
         await assertCanCreateAgentsForCompany(req, existing.companyId, { hiring: true });
+      }
+      if (
+        typeof req.body.canManageRecordDatabases === "boolean" &&
+        req.body.canManageRecordDatabases !== savedPermissions.canManageRecordDatabases
+      ) {
+        res.status(403).json({
+          error: "Only human board users can change record database schema and creation permissions",
+        });
+        return;
       }
     } else {
       await assertBoardCanManageAgentsForCompany(req, existing.companyId);
@@ -6163,6 +6178,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       details: {
         canCreateAgents: agent.permissions?.canCreateAgents ?? false,
         canCreateSkills: agent.permissions?.canCreateSkills ?? true,
+        canManageRecordDatabases: agent.permissions?.canManageRecordDatabases ?? false,
         canAssignTasks: effectiveCanAssignTasks,
         trustPreset: agent.permissions?.trustPreset ?? "standard",
       },

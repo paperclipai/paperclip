@@ -203,6 +203,9 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
         const willBeLowTrust =
           trustResolution.kind === "low_trust_review" ||
           trustResolution.sourcePresets.agent === LOW_TRUST_REVIEW_PRESET;
+        if (!wasLowTrust && willBeLowTrust && permissions.canManageRecordDatabases !== true) {
+          nextPermissions.canManageRecordDatabases = false;
+        }
 
         let activeTeamIds: string[] = [];
         if (willBeLowTrust || wasLowTrust) {

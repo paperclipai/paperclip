@@ -77,6 +77,7 @@ export interface RecordServiceActor {
   authActor?: AuthorizationActor;
   trustPreset?: "standard" | "low_trust_review";
   isPositivelyLowTrust?: boolean;
+  canManageRecordDatabases?: boolean;
   unverifiedRun?: boolean;
   sourceIssueId?: string | null;
   trustDeniedDetail?: string | null;
@@ -126,10 +127,16 @@ export function toAuthorizationActorForRecords(
 
 export function assertCanCreateRecordDatabase(actor: RecordServiceActor | undefined): void {
   if (isLowTrustRecordActor(actor)) {
-    throw forbidden("Permission denied: low-trust agents cannot create record databases", {
-      code: "record_database_permission_denied",
-      action: "create",
-    });
+    if (
+      !actor?.canManageRecordDatabases ||
+      actor.trustDeniedDetail ||
+      actor.unverifiedRun
+    ) {
+      throw forbidden("Permission denied: low-trust agents cannot create record databases", {
+        code: "record_database_permission_denied",
+        action: "create",
+      });
+    }
   }
   if (
     actor?.actorType === "user" &&
@@ -973,6 +980,7 @@ const LOW_TRUST_WRITE_ACTIONS: ReadonlySet<RecordPermissionAction> = new Set([
   "create",
   "update",
   "delete",
+  "manage_schema",
 ]);
 
 export async function computeLowTrustWriteLockWarning(
@@ -986,7 +994,7 @@ export async function computeLowTrustWriteLockWarning(
         .filter(
           (row) =>
             row.principalType === "agent" &&
-            (row.canCreate || row.canUpdate || row.canDelete),
+            (row.canCreate || row.canUpdate || row.canDelete || row.canManageSchema),
         )
         .map((row) => row.principalId),
     ),
@@ -1407,6 +1415,54 @@ export async function putPermissionsForDatabase(
     let nextAccessMode = lockedDatabase.accessMode;
     if (input.accessMode && input.accessMode !== lockedDatabase.accessMode) {
       nextAccessMode = input.accessMode;
+    }
+
+    if (isLowTrustRecordActor(actor)) {
+      if (nextAccessMode !== "restricted") {
+        throw forbidden(
+          "Low-trust agents cannot open a record database to company-wide access",
+          {
+            code: "low_trust_mixed_trust_db_write_blocked",
+            databaseId: lockedDatabase.id,
+            databasePath: lockedDatabase.path,
+            action: "manage_schema",
+          },
+        );
+      }
+      const candidatePermissionRows: EvaluableRecordDatabasePermission[] = input.permissions.map(
+        (grant) => ({
+          principalType: grant.principalType,
+          principalId: grant.principalId.trim(),
+          canRead: grant.canRead ?? true,
+          canCreate: grant.canCreate ?? true,
+          canUpdate: grant.canUpdate ?? true,
+          canDelete: grant.canDelete ?? true,
+          canManageSchema: grant.canManageSchema ?? false,
+        }),
+      );
+      const grantsStandardTrustReader = await hasStandardTrustAgentReaderOnDatabase(
+        tx,
+        lockedDatabase.companyId,
+        {
+          accessMode: nextAccessMode,
+          ownerTeamId: lockedDatabase.ownerTeamId,
+        },
+        candidatePermissionRows,
+      );
+      if (grantsStandardTrustReader) {
+        throw forbidden(
+          "Low-trust agents cannot grant standard-trust agents read access to a record database",
+          {
+            code: "low_trust_mixed_trust_db_write_blocked",
+            databaseId: lockedDatabase.id,
+            databasePath: lockedDatabase.path,
+            action: "manage_schema",
+          },
+        );
+      }
+    }
+
+    if (nextAccessMode !== lockedDatabase.accessMode) {
       await tx
         .update(recordDatabases)
         .set({ accessMode: nextAccessMode, updatedAt: now })

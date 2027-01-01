@@ -126,4 +126,29 @@ describe("agent permissions service", () => {
       canAssignTasks: false,
     }).canCreateSkills).toBe(false);
   });
+
+  it("defaults low-trust record database management off and preserves explicit opt-in", () => {
+    expect(defaultAgentPermissions().canManageRecordDatabases).toBe(false);
+    expect(defaultAgentPermissions({ lowTrust: true, context: "create" }).canManageRecordDatabases).toBe(false);
+    expect(normalizeAgentPermissions({}).canManageRecordDatabases).toBe(false);
+    expect(
+      normalizeAgentPermissions({ trustPreset: LOW_TRUST_REVIEW_PRESET }, { context: "create" })
+        .canManageRecordDatabases,
+    ).toBe(false);
+    expect(
+      normalizeAgentPermissions({
+        trustPreset: LOW_TRUST_REVIEW_PRESET,
+        canManageRecordDatabases: true,
+      }).canManageRecordDatabases,
+    ).toBe(true);
+    expect(agentPermissionsSchema.parse({}).canManageRecordDatabases).toBeUndefined();
+    expect(agentPermissionsSchema.parse({ canManageRecordDatabases: true }).canManageRecordDatabases).toBe(true);
+    expect(
+      updateAgentPermissionsSchema.parse({
+        canCreateAgents: false,
+        canAssignTasks: false,
+        canManageRecordDatabases: true,
+      }).canManageRecordDatabases,
+    ).toBe(true);
+  });
 });

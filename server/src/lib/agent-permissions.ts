@@ -31,6 +31,7 @@ export function newStandardAgentGrantScope(
 export type NormalizedAgentPermissions = Record<string, unknown> & {
   canCreateAgents: boolean;
   canCreateSkills: boolean;
+  canManageRecordDatabases: boolean;
 };
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -81,6 +82,7 @@ export function defaultAgentPermissions(
     // authority, so reads report what enforcement allows.
     canCreateAgents: (options?.context === "create" || options?.role === "ceo") && options?.lowTrust !== true,
     canCreateSkills: true,
+    canManageRecordDatabases: false,
   };
 }
 
@@ -129,5 +131,9 @@ export function normalizeAgentPermissions(
       typeof record.canCreateSkills === "boolean"
         ? record.canCreateSkills
         : defaults.canCreateSkills,
+    canManageRecordDatabases:
+      typeof record.canManageRecordDatabases === "boolean"
+        ? record.canManageRecordDatabases
+        : defaults.canManageRecordDatabases,
   };
 }

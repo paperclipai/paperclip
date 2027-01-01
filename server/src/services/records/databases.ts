@@ -28,7 +28,14 @@ import {
 } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, notFound, unprocessable } from "../../errors.js";
 import { isUniqueViolation } from "../../db-errors.js";
-import { isLowTrustRecordActor } from "./trust-policy.js";
+import {
+  hasStandardTrustAgentReaderOnDatabase,
+  teamContainsStandardTrustAgents,
+} from "../low-trust-privacy.js";
+import {
+  evaluateLowTrustRecordDatabasePermissions,
+  isLowTrustRecordActor,
+} from "./trust-policy.js";
 import { resolveActorResponsibleUserIds } from "../authorization-read-scope.js";
 import { teamService } from "../teams.js";
 import {
@@ -318,6 +325,14 @@ export async function createDatabase(
       );
     }
 
+    const lowTrustCreator = isLowTrustRecordActor(actor);
+    if (lowTrustCreator && input.accessMode === "company_open") {
+      throw forbidden("Low-trust agents can only create restricted record databases", {
+        code: "record_database_permission_denied",
+        action: "create",
+      });
+    }
+
     let resolvedAccessMode = input.accessMode;
     const ownerTeamId = input.ownerTeamId ?? null;
     let ownerTeamDefaultVisibility: string | null = null;
@@ -344,22 +359,72 @@ export async function createDatabase(
           target: { resourceType: "record_database", via: "owner_team" },
         });
       }
+      if (lowTrustCreator && (await teamContainsStandardTrustAgents(tx, companyId, [ownerTeamId]))) {
+        throw forbidden(
+          "Low-trust agents cannot create a record database owned by a team with standard-trust agents",
+          {
+            code: "low_trust_mixed_trust_db_write_blocked",
+            action: "create",
+          },
+        );
+      }
       ownerTeamDefaultVisibility = ownerTeam.defaultResourceVisibility;
     }
 
     // Resolve nearest ancestor namespace policy before falling back to team defaults,
     // so creating a team-owned database inside a private namespace without an explicit
     // accessMode override inherits the namespace's privacy policy and grants.
-    const inheritedNamespacePolicy =
-      resolvedAccessMode === undefined
+    let inheritedNamespacePolicy =
+      resolvedAccessMode === undefined || lowTrustCreator
         ? await findNearestNamespacePolicyInTx(tx, companyId, input.path)
         : null;
-    if (resolvedAccessMode === undefined && inheritedNamespacePolicy) {
-      resolvedAccessMode = inheritedNamespacePolicy.namespace.accessMode;
-    }
-    if (resolvedAccessMode === undefined && ownerTeamDefaultVisibility !== null) {
-      resolvedAccessMode =
-        ownerTeamDefaultVisibility === "team_private" ? "restricted" : "company_open";
+    if (lowTrustCreator) {
+      if (inheritedNamespacePolicy?.namespace.accessMode === "restricted") {
+        const nsHasStandardReaders = await hasStandardTrustAgentReaderOnDatabase(
+          tx,
+          companyId,
+          { accessMode: "restricted", ownerTeamId },
+          inheritedNamespacePolicy.permissions,
+        );
+        if (nsHasStandardReaders) {
+          throw forbidden(
+            `Low-trust agents cannot create a record database inside namespace "${inheritedNamespacePolicy.namespace.path}" while it is readable by standard-trust agents`,
+            {
+              code: "low_trust_mixed_trust_db_write_blocked",
+              action: "create",
+            },
+          );
+        }
+        const nsPerms = evaluateLowTrustRecordDatabasePermissions(
+          actor!,
+          inheritedNamespacePolicy.permissions,
+          {
+            accessMode: "restricted",
+            ownerTeamId,
+            hasStandardTrustReaders: false,
+          },
+        );
+        if (!nsPerms.manage_schema) {
+          throw forbidden(
+            `Permission denied: missing "manage_schema" permission on restricted namespace "${inheritedNamespacePolicy.namespace.path}"`,
+            {
+              code: "record_database_permission_denied",
+              action: "create",
+            },
+          );
+        }
+      } else {
+        inheritedNamespacePolicy = null;
+      }
+      resolvedAccessMode = "restricted";
+    } else {
+      if (resolvedAccessMode === undefined && inheritedNamespacePolicy) {
+        resolvedAccessMode = inheritedNamespacePolicy.namespace.accessMode;
+      }
+      if (resolvedAccessMode === undefined && ownerTeamDefaultVisibility !== null) {
+        resolvedAccessMode =
+          ownerTeamDefaultVisibility === "team_private" ? "restricted" : "company_open";
+      }
     }
 
     const now = new Date();
@@ -565,6 +630,17 @@ export async function updateDatabase(
       throw notFound(`Record database "${dbRef}" not found`);
     }
     await assertDatabasePermission(tx, existing, actor, "manage_schema");
+    if (isLowTrustRecordActor(actor) && input.accessMode === "company_open") {
+      throw forbidden(
+        "Low-trust agents cannot open a record database to company-wide access",
+        {
+          code: "low_trust_mixed_trust_db_write_blocked",
+          databaseId: existing.id,
+          databasePath: existing.path,
+          action: "manage_schema",
+        },
+      );
+    }
 
     const nextPath = input.path ?? existing.path;
     const willBeActive =
@@ -645,6 +721,20 @@ export async function updateDatabase(
           actor: toAuthorizationActorForRecords(actor, companyId),
           target: { resourceType: "record_database", resourceId: existing.id, via: "owner_team" },
         });
+        if (
+          isLowTrustRecordActor(actor) &&
+          (await teamContainsStandardTrustAgents(tx, companyId, [input.ownerTeamId]))
+        ) {
+          throw forbidden(
+            "Low-trust agents cannot assign a record database to a team with standard-trust agents",
+            {
+              code: "low_trust_mixed_trust_db_write_blocked",
+              databaseId: existing.id,
+              databasePath: existing.path,
+              action: "manage_schema",
+            },
+          );
+        }
       }
     }
 
