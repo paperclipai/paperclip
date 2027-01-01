@@ -295,12 +295,15 @@ for (const viewport of VIEWPORTS) {
         if (!runlessAgent || !attachedAgent || !agentFooter || !summary || !toolFold || humans.length < 2) {
           throw new Error("Expected two human messages, one runless agent message, and one expanded attached-turn agent message");
         }
+        // Measure relative to the first message in the thread so scroll-into-view during hover/click on narrow viewports
+        // does not masquerade as a vertical layout shift.
+        const anchorTop = humans[0]!.getBoundingClientRect().top;
         return {
-          runlessAgentTop: runlessAgent.getBoundingClientRect().top,
-          runlessFooterTop: agentFooter.getBoundingClientRect().top,
-          attachedSummaryTop: summary.getBoundingClientRect().top,
-          attachedToolFoldTop: toolFold.getBoundingClientRect().top,
-          followUpTop: humans[humans.length - 1]!.getBoundingClientRect().top,
+          runlessAgentTop: runlessAgent.getBoundingClientRect().top - anchorTop,
+          runlessFooterTop: agentFooter.getBoundingClientRect().top - anchorTop,
+          attachedSummaryTop: summary.getBoundingClientRect().top - anchorTop,
+          attachedToolFoldTop: toolFold.getBoundingClientRect().top - anchorTop,
+          followUpTop: humans[humans.length - 1]!.getBoundingClientRect().top - anchorTop,
         };
       });
 
