@@ -41,6 +41,7 @@ const HARNESS_PACKAGES = new Set([
   '@anthropic-ai/claude-agent-sdk-win32-x64',
   '@github/copilot-darwin-arm64',
   '@github/copilot-darwin-x64',
+  '@github/copilot-linux-arm64',
   '@github/copilot-linux-x64',
   '@openai/codex',
   'opencode-ai',

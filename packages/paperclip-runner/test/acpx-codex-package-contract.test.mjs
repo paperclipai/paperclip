@@ -58,6 +58,7 @@ test("the runner pins every qualified ACPX production dependency", () => {
   assert.deepEqual(runnerPackage.optionalDependencies, {
     "@github/copilot-darwin-arm64": "1.0.88",
     "@github/copilot-darwin-x64": "1.0.88",
+    "@github/copilot-linux-arm64": "1.0.88",
     "@github/copilot-linux-x64": "1.0.88",
   });
   assert.equal(runnerPackage.dependencies.node, undefined);

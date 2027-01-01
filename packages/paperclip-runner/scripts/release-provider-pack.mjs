@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import profiles from "../acpx-profiles.json" with { type: "json" };
 import distributions from "../cursor-distributions.json" with { type: "json" };
 import antigravityDistributions from "../antigravity-distributions.json" with { type: "json" };
+import { COPILOT_CLOSURE_SHA256 as copilotClosures } from "../src/drivers/acpx/copilot-closure-pins.ts";
 import { KIMI_DISTRIBUTION_CLOSURE_SHA256 as kimiClosures } from "../src/drivers/acpx/kimi-closure-pins.ts";
 
 const canonical = value => Array.isArray(value) ? `[${value.map(canonical).join(",")}]`
@@ -9,7 +10,7 @@ const canonical = value => Array.isArray(value) ? `[${value.map(canonical).join(
     : JSON.stringify(value);
 
 /** Release assembly must reject a self-consistent pack built for another release. */
-export function verifyReleaseProviderPack(identity, sourceRevision, target = "linux-x64", expected = { profiles, distributions, kimiClosures, antigravityDistributions }) {
+export function verifyReleaseProviderPack(identity, sourceRevision, target = "linux-x64", expected = { profiles, distributions, copilotClosures, kimiClosures, antigravityDistributions }) {
   const { profiles: releaseProfiles, distributions: releaseDistributions } = expected;
   const payload = identity?.payload;
   if (identity?.schema !== "paperclip-runner/remote-provider-pack/v1" || !payload
@@ -24,9 +25,11 @@ export function verifyReleaseProviderPack(identity, sourceRevision, target = "li
     throw new Error("Remote provider-pack ACPX profiles do not match this release");
   }
   if (target === "linux-arm64") {
-    if (Object.keys(payload.providers ?? {}).length || Object.keys(payload.candidateProviders ?? {}).length) {
+    const closure = expected.copilotClosures?.[target] ?? (releaseProfiles.profiles.copilot.commandDigest === profiles.profiles.copilot.commandDigest ? copilotClosures[target] : undefined);
+    if (Object.keys(payload.providers ?? {}).some(provider => provider !== "copilot" || !closure) || Object.keys(payload.candidateProviders ?? {}).length) {
       throw new Error("Linux ARM64 pack must not expand other providers qualification");
     }
+    if (closure) verifyReleaseCopilot(payload, releaseProfiles.profiles.copilot, target, closure);
     return identity;
   }
   const current = releaseProfiles.profiles.cursor;
@@ -38,16 +41,7 @@ export function verifyReleaseProviderPack(identity, sourceRevision, target = "li
       throw new Error("Remote provider-pack Cursor identity does not match this release");
     }
   }
-  const copilot = payload.providers?.copilot;
-  const copilotProfile = releaseProfiles.profiles.copilot;
-  if (Object.hasOwn(payload.candidateProviders ?? {}, "copilot") || !copilot
-    || copilot.version !== copilotProfile.agentServerVersion || copilot.profileDigest !== copilotProfile.commandDigest
-    || copilot.closureDigest !== "sha256:a3d8f4367cfa1694d79e3f8b7930b6fbfe42a229c272b375b11951d631db8d07"
-    || copilot.qualification !== "qualified" || copilot.path !== "provider-assets/copilot/linux-x64"
-    || Object.keys(copilot).sort().join(",") !== "closureDigest,path,profileDigest,qualification,sha256,version"
-    || !/^sha256:[a-f0-9]{64}$/.test(copilot.sha256 ?? "")) {
-    throw new Error("Remote provider-pack Copilot identity does not match this release");
-  }
+  verifyReleaseCopilot(payload, releaseProfiles.profiles.copilot, target, "a3d8f4367cfa1694d79e3f8b7930b6fbfe42a229c272b375b11951d631db8d07");
   const kimiProfile = releaseProfiles.profiles.kimi;
   if (kimiProfile && kimiProfile.qualificationStatus !== "pending") {
     const releaseKimiClosures = expected.kimiClosures
@@ -67,6 +61,18 @@ export function verifyReleaseProviderPack(identity, sourceRevision, target = "li
   verifyReleaseAntigravity(payload, antigravityProfile, expected.antigravityDistributions
     ?? (antigravityProfile?.commandDigest === profiles.profiles.antigravity.commandDigest ? antigravityDistributions : undefined));
   return identity;
+}
+
+function verifyReleaseCopilot(payload, copilotProfile, target, closure) {
+  const copilot = payload.providers?.copilot;
+  if (Object.hasOwn(payload.candidateProviders ?? {}, "copilot") || !copilot
+    || copilot.version !== copilotProfile.agentServerVersion || copilot.profileDigest !== copilotProfile.commandDigest
+    || copilot.closureDigest !== `sha256:${closure}`
+    || copilot.qualification !== "qualified" || copilot.path !== `provider-assets/copilot/${target}`
+    || Object.keys(copilot).sort().join(",") !== "closureDigest,path,profileDigest,qualification,sha256,version"
+    || !/^sha256:[a-f0-9]{64}$/.test(copilot.sha256 ?? "")) {
+    throw new Error("Remote provider-pack Copilot identity does not match this release");
+  }
 }
 
 /** A released profile requires exactly one ordinary entry; a pending one at

@@ -71,7 +71,8 @@ test("the attestations bind no Paperclip source beyond the Grok launcher", async
     const { declaration } = await acpxReleaseAttestation(agent, packageRoot);
     assert.deepEqual(Object.keys(declaration).filter(key => /source/iu.test(key)), [], agent);
     assert.deepEqual(Object.keys(declaration.closure).sort(), agent === "kimi"
-      ? ["darwin-arm64", "linux-x64"] : ["darwin-arm64", "darwin-x64", "linux-x64"]);
+      ? ["darwin-arm64", "linux-x64"] : agent === "copilot"
+        ? ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"] : ["darwin-arm64", "darwin-x64", "linux-x64"]);
   }
 });
 

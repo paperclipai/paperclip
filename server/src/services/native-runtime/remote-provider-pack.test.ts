@@ -253,7 +253,15 @@ describe("remote provider pack entry expectation", () => {
 
   it("checks Copilot against the Runner's canonical closure pins", () => {
     expect(COPILOT_PROVIDER_PACK_CLOSURES).toEqual(COPILOT_CLOSURE_SHA256);
-    expect(Object.keys(COPILOT_PROVIDER_PACK_CLOSURES).sort()).toEqual(["darwin-arm64", "darwin-x64", "linux-x64"]);
+    expect(Object.keys(COPILOT_PROVIDER_PACK_CLOSURES).sort()).toEqual(["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]);
+  });
+
+  it("admits only the ARM64 Copilot closure on an ARM64 target", () => {
+    const armTarget = { platform: "linux", architecture: "arm64" };
+    const armEntry = { ...entry("copilot", "qualified", "p1", digest("2"), COPILOT_PROVIDER_PACK_CLOSURES["linux-arm64"]!), path: "provider-assets/copilot/linux-arm64" };
+    const checkArm = (value: unknown) => remoteProviderPackEntryRefusal({ provider: "copilot", inventory: "providers", allowedProviders: all, target: armTarget, entry: value, listed: { providers: true, candidateProviders: false }, release });
+    expect(checkArm(armEntry)).toBeNull();
+    expect(checkArm({ ...armEntry, closureDigest: `sha256:${COPILOT_PROVIDER_PACK_CLOSURES["linux-x64"]}` })).toBe("Copilot profile or closure does not match this release");
   });
 
   it("admits each provider's entry only with this release's inventory, qualification, profile and closure", () => {

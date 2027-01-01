@@ -70,7 +70,7 @@ test("Kimi's candidate builder rejects invalid paths before any public download"
   await assert.rejects(materializeCandidateProviderPack({ provider: "kimi", outputRoot: "relative-kimi-output" }), /Kimi distribution output must be absolute/);
   assert.equal(requests, 0);
 });
-test("normal packs include Cursor and Copilot on their three pinned targets without breaking other hosts", () => {
+test("normal packs include Copilot on Linux ARM64 without expanding Cursor or Pi support", () => {
   for (const [platform, architecture] of [["darwin", "arm64"], ["darwin", "x64"], ["linux", "x64"]]) {
     assert.deepEqual(providerPackProviders(platform, architecture, []), [
       "pi", "cursor", "copilot",
@@ -79,9 +79,10 @@ test("normal packs include Cursor and Copilot on their three pinned targets with
     ]);
     assert.deepEqual(providerPackProviders(platform, architecture, ["cursor"]), providerPackProviders(platform, architecture, []));
   }
-  assert.deepEqual(providerPackProviders("linux", "arm64", []), []);
+  assert.deepEqual(providerPackProviders("linux", "arm64", []), ["copilot"]);
   assert.deepEqual(providerPackProviders("win32", "x64", []), []);
-  assert.deepEqual(providerPackProviders("linux", "arm64", ["cursor"]), ["cursor"]);
+  assert.deepEqual(providerPackProviders("linux", "arm64", ["cursor"]), ["copilot", "cursor"]);
+  assert.deepEqual(providerPackProviders("linux", "arm64", ["copilot"]), ["copilot"]);
 });
 test("candidate builder cannot admit unknown providers, options or duplicate assets", async () => {
   for (const args of [["--candidate-providers=cursor,cursor"], ["--candidate-providers=other"], ["--executable=/tmp/x"], ["/one", "/two"]]) {

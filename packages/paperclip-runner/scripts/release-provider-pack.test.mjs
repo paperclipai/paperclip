@@ -65,7 +65,7 @@ test("release assembly rejects rehashed stale or missing packs before staging an
   const source = dirname(dirname(fileURLToPath(import.meta.url)));
   try {
     // Run the actual assembler in an isolated layout so it cannot overwrite built artifacts.
-    for (const file of ["scripts/stage-release-runner-binaries.mjs", "scripts/release-provider-pack.mjs", "src/live/runner-binary.ts", "src/drivers/acpx/kimi-closure-pins.ts", "acpx-profiles.json", "cursor-distributions.json", "antigravity-distributions.json", "release-runner-targets.json"]) {
+    for (const file of ["scripts/stage-release-runner-binaries.mjs", "scripts/release-provider-pack.mjs", "src/live/runner-binary.ts", "src/drivers/acpx/kimi-closure-pins.ts", "src/drivers/acpx/copilot-closure-pins.ts", "acpx-profiles.json", "cursor-distributions.json", "antigravity-distributions.json", "release-runner-targets.json"]) {
       mkdirSync(dirname(join(root, file)), { recursive: true }); cpSync(join(source, file), join(root, file));
     }
     const platforms = {};
@@ -124,7 +124,7 @@ test("rejects omitted Copilot and a duplicate candidate inventory", () => {
 function armFixture() {
   const payload = fixture();
   payload.target.architecture = "arm64";
-  delete payload.providers;
+  payload.providers = { copilot: { ...payload.providers.copilot, path: "provider-assets/copilot/linux-arm64", closureDigest: "sha256:e7b4b4505f00cb3247963d60da8938abb67fc157c3a90370519511ce73e0e829" } };
   return payload;
 }
 test("ARM pack binds its own target and preserves other providers qualification limits", () => {
@@ -132,10 +132,22 @@ test("ARM pack binds its own target and preserves other providers qualification 
   assert.equal(verifyReleaseProviderPack(pack, revision, "linux-arm64"), pack);
   assert.throws(() => verifyReleaseProviderPack(pack, revision), /Linux x64 target/);
   assert.throws(() => verifyReleaseProviderPack(seal(fixture()), revision, "linux-arm64"), /linux-arm64 target/);
+  const missing = armFixture(); delete missing.providers.copilot;
+  assert.throws(() => verifyReleaseProviderPack(seal(missing), revision, "linux-arm64"), /Copilot identity/);
+  const wrongPlatform = armFixture(); wrongPlatform.providers.copilot = fixture().providers.copilot;
+  assert.throws(() => verifyReleaseProviderPack(seal(wrongPlatform), revision, "linux-arm64"), /Copilot identity/);
   for (const inventory of ["providers", "candidateProviders"]) {
     const payload = armFixture(); payload[inventory] = { pi: {} };
     assert.throws(() => verifyReleaseProviderPack(seal(payload), revision, "linux-arm64"), /must not expand/);
   }
+});
+test("an older ARM pack does not inherit the new Copilot qualification", () => {
+  const historical = structuredClone(profiles);
+  historical.profiles.copilot.commandDigest = "sha256:" + "e".repeat(64);
+  const payload = armFixture(); delete payload.providers;
+  const pack = seal(payload);
+  assert.equal(verifyReleaseProviderPack(pack, revision, "linux-arm64", { profiles: historical, distributions }), pack);
+  assert.throws(() => verifyReleaseProviderPack(seal(armFixture()), revision, "linux-arm64", { profiles: historical, distributions }), /must not expand/);
 });
 test("both remote pack identities bind one source and remain separated during assembly", () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "release-provider-targets-")));

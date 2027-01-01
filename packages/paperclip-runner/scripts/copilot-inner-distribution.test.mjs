@@ -40,7 +40,8 @@ test("inner reader rejects corrupt checksums, truncated framing and hidden paddi
 test("pinned archive and source refuse unknown upstream bytes before patching", () => {
   assert.throws(() => patchPinnedCopilotMessageIdentity(Buffer.from(COPILOT_MESSAGE_MAPPING_REPLACEMENT)), /source digest/);
   assert.throws(() => readPinnedCopilotInnerDistribution(Buffer.alloc(1), "darwin-arm64"), /framing/);
-  assert.throws(() => readPinnedCopilotInnerDistribution(Buffer.alloc(1), "linux-arm64"), /target/);
+  assert.throws(() => readPinnedCopilotInnerDistribution(Buffer.alloc(1), "linux-arm64"), /framing/);
+  assert.throws(() => readPinnedCopilotInnerDistribution(Buffer.alloc(1), "win32-arm64"), /target/);
 });
 
 test("ordered mapping retains native IDs including an empty start and never echoes completion text", () => {

@@ -50,6 +50,20 @@ test("builder uses only exact pinned registry URL and refuses a corrupt download
   await assert.rejects(buildPinnedCopilotDistribution({ outputRoot: "relative", platform: "linux", architecture: "x64" }), /normalized absolute/);
 });
 
+test("ARM64 builder uses its own pinned archive and fails closed on corruption", async () => {
+  let requests = 0;
+  await assert.rejects(buildPinnedCopilotDistribution({ outputRoot: "/unused-copilot-build", platform: "linux", architecture: "arm64" }, {
+    fetchImpl: async (url, options) => {
+      requests++;
+      assert.equal(url, "https://registry.npmjs.org/@github/copilot-linux-arm64/-/copilot-linux-arm64-1.0.88.tgz");
+      assert.equal(options.redirect, "error");
+      assert.equal(options.credentials, "omit");
+      return new Response("corrupt");
+    },
+  }), /integrity mismatch/);
+  assert.equal(requests, 1);
+});
+
 test("builder bounds download metadata before streaming", async () => {
   await assert.rejects(buildPinnedCopilotDistribution({ outputRoot: "/unused-copilot-build", platform: "linux", architecture: "x64" }, {
     fetchImpl: async () => new Response("small", { headers: { "content-length": String(129 * 1024 * 1024) } }),

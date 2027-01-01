@@ -8,7 +8,7 @@ import { COPILOT_LAUNCH_ARGUMENTS } from "./copilot-profile.js";
 import { QUALIFIED_ACPX_PROFILES } from "./qualified-profiles.js";
 import { isSupportedAcpxProfileVersion } from "./profile-compatibility.js";
 
-async function withCopilotTestPlatform<T>(arch: "x64" | "arm64", run: () => Promise<T>): Promise<T> {
+async function withCopilotTestPlatform<T>(arch: "x64" | "arm64" | "arm", run: () => Promise<T>): Promise<T> {
   const platformDescriptor = Object.getOwnPropertyDescriptor(process, "platform");
   const archDescriptor = Object.getOwnPropertyDescriptor(process, "arch");
   if (!platformDescriptor || !archDescriptor) throw new Error("Missing process platform descriptors");
@@ -683,8 +683,8 @@ describe("Copilot build-owned installation", () => {
   it("pins the unchanged executable plus complete patched distribution on every target platform", () => {
     const fixture = JSON.parse(readFileSync(new URL("../../../test/fixtures/copilot-message-identity-distributions-1.0.88.json", import.meta.url), "utf8"));
     const script = readFileSync(new URL("../../../scripts/materialize-copilot-binary.mjs", import.meta.url), "utf8");
-    const records = [...script.matchAll(/"(darwin-arm64|darwin-x64|linux-x64)": Object\.freeze\(\{ packageName: "[^"]+", executableDigest: "([a-f0-9]+)", size: (\d+)/g)];
-    expect(records).toHaveLength(3);
+    const records = [...script.matchAll(/"(darwin-arm64|darwin-x64|linux-arm64|linux-x64)": Object\.freeze\(\{ packageName: "[^"]+", executableDigest: "([a-f0-9]+)", size: (\d+)/g)];
+    expect(records).toHaveLength(4);
     for (const [, platform, sha256, size] of records) {
       const platformFixture = fixture.platforms[platform!];
       expect(platformFixture.executableSha256).toBe(sha256);
@@ -696,7 +696,7 @@ describe("Copilot build-owned installation", () => {
       expect(COPILOT_CLOSURE_SHA256[platform as keyof typeof COPILOT_CLOSURE_SHA256]).toBe(digest);
     }
   });
-  it("ignores ambient executable selection and supplies only pinned native launch inputs", () => withCopilotTestPlatform("x64", async () => {
+  it.each(["x64", "arm64"] as const)("ignores ambient executable selection and supplies only pinned native launch inputs (%s)", (arch) => withCopilotTestPlatform(arch, async () => {
     const openCommand = vi.fn();
     vi.mocked(verifyNativeAcpxInstallation).mockResolvedValueOnce({ commandDigest: "sha256:closure", agentServerPackageJsonPath: "/verified/closure.json", agentRuntimePackageJsonPath: null, openCommand });
     const before = process.env.COPILOT_PATH;
@@ -714,9 +714,9 @@ describe("Copilot build-owned installation", () => {
       expect(result.openCommand).toBe(openCommand);
     } finally { if (before === undefined) delete process.env.COPILOT_PATH; else process.env.COPILOT_PATH = before; }
   }));
-  it("rejects an unpinned linux-arm64 distribution before native file access", () => withCopilotTestPlatform("arm64", async () => {
+  it("rejects an unpinned linux platform before native file access", () => withCopilotTestPlatform("arm", async () => {
     vi.mocked(verifyNativeAcpxInstallation).mockClear();
-    await expect(verifyCopilotInstallation(QUALIFIED_ACPX_PROFILES.copilot)).rejects.toThrow(/^Copilot native distribution is not pinned for linux-arm64$/);
+    await expect(verifyCopilotInstallation(QUALIFIED_ACPX_PROFILES.copilot)).rejects.toThrow(/^Copilot native distribution is not pinned for linux-arm$/);
     expect(verifyNativeAcpxInstallation).not.toHaveBeenCalled();
   }));
   it("rejects changed profile identities before native file access", async () => {

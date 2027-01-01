@@ -178,6 +178,7 @@ test('gives only named harness releases an exception to the minimum age', async 
     '@anthropic-ai/claude-agent-sdk@0.3.328',
     '@anthropic-ai/claude-agent-sdk-linux-x64-musl@0.3.328',
     '@github/copilot-darwin-arm64@1.0.88',
+    '@github/copilot-linux-arm64@1.0.88',
     '@openai/codex@0.170.0',
     '@openai/codex@0.170.0-win32-arm64',
     'opencode-ai@1.18.34',
