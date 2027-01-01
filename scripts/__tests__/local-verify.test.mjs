@@ -238,20 +238,26 @@ test("snapshot detects edits and deletions on assume-unchanged and skip-worktree
   f.git("update-index", "--no-skip-worktree", "ui/src/leaf.ts");
 });
 
-test("snapshot hashes raw working-tree bytes when core.autocrlf or .gitattributes eol applies", t => {
+test("snapshot hashes raw working-tree bytes when core.autocrlf or .gitattributes eol/crlf applies", t => {
   const f = fixture(t);
-  f.write(".gitattributes", "*.txt eol=crlf\n");
+  f.write(".gitattributes", "*.txt eol=crlf\n*.legacy crlf\n");
   f.write("ui/src/fixture.txt", "line1\r\nline2\r\n");
-  f.git("add", ".gitattributes", "ui/src/fixture.txt");
+  f.write("ui/src/legacy.legacy", "line1\r\nline2\r\n");
+  f.git("add", ".gitattributes", "ui/src/fixture.txt", "ui/src/legacy.legacy");
   f.git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "crlf fixture");
   const crlfClean = snapshot(f.root, f.env).hash;
 
   // Stat-only touch must not change the fingerprint.
   const future = new Date(Date.now() + 60_000);
   utimesSync(path.join(f.root, "ui/src/fixture.txt"), future, future);
+  utimesSync(path.join(f.root, "ui/src/legacy.legacy"), future, future);
   assert.equal(snapshot(f.root, f.env).hash, crlfClean);
 
-  // Changing CRLF to LF must change the fingerprint.
+  // Changing CRLF to LF must change the fingerprint (both eol=crlf and legacy crlf).
+  f.write("ui/src/legacy.legacy", "line1\nline2\n");
+  assert.notEqual(snapshot(f.root, f.env).hash, crlfClean);
+  f.write("ui/src/legacy.legacy", "line1\r\nline2\r\n");
+  assert.equal(snapshot(f.root, f.env).hash, crlfClean);
   f.write("ui/src/fixture.txt", "line1\nline2\n");
   const lfHash = snapshot(f.root, f.env).hash;
   assert.notEqual(lfHash, crlfClean);

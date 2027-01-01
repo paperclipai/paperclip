@@ -88,7 +88,7 @@ function cleanTrackedFileIndex(root, candidateFiles) {
   }
   const checkPaths = candidateFiles.filter(file => clean.has(file));
   if (checkPaths.length > 0) {
-    const attrOutput = execFileSync("git", ["check-attr", "--stdin", "-z", "text", "eol", "filter", "ident", "working-tree-encoding"], {
+    const attrOutput = execFileSync("git", ["check-attr", "--stdin", "-z", "text", "eol", "crlf", "filter", "ident", "working-tree-encoding"], {
       cwd: root,
       input: `${checkPaths.join("\0")}\0`,
       encoding: "utf8",
