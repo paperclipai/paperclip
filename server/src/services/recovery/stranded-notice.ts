@@ -468,8 +468,8 @@ export function buildConfigurationIncompleteRecoveryNoticeSeed(
   if (readNonEmptyStringField(configurationIncomplete, "reason") === "dot_subscription_expired") {
     return {
       title: "Dot event subscription expired",
-      body: "Paperclip stopped before starting the run because this Dot's event subscription expired. Event subscriptions last up to 24 hours; the existing pairing is still valid.",
-      nextAction: "Ask the Dot to subscribe to paperclip.dot.mailbox_updated again (no new pairing is needed), then press Retry.",
+      body: "Paperclip could not offer work because this Dot’s event subscription expired or stopped. Event subscriptions last up to 24 hours, and the pairing is still valid.",
+      nextAction: "Open the Dot agent’s Runtime settings and choose Copy renewal prompt. If needed, ask the connected Dot to renew paperclip.dot.mailbox_updated. After it reconnects to task updates, press Retry.",
       tone: "danger",
     };
   }

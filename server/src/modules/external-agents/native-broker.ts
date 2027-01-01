@@ -16,10 +16,11 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { sql, and, eq, isNull, gt, inArray } from "drizzle-orm";
 import { agents, companies, issues, authUsers, companyMemberships, heartbeatRuns, nativeRunFinalizations, mcpOauthGrants,
-  dotAgentBindings, dotRunnerOperations, grokBotRoutines, museAgentBindings, museRunnerOperations, externalAgentHolds, type Db } from "@paperclipai/db";
+  dotAgentBindings, dotRunnerOperations, grokBotRoutines, mcpEventSubscriptions, museAgentBindings, museRunnerOperations, externalAgentHolds, type Db } from "@paperclipai/db";
 import { issueReadSqlCondition } from "../../services/authorization.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "../../services/native-runtime/native-review-participant.js";
 import { conflict, forbidden } from "../../errors.js";
+import { ConfigurationIncompleteFailure } from "../../services/configuration-incomplete.js";
 import { externalOperationDigest, digestPaperclipSemanticContent, parsePaperclipQuestionSet, type ExternalProviderOperation, type ExternalProviderPort, type DotBindingSnapshot } from "../../vendor/paperclip-runner/index.js";
 import { consumeDotHistoryReceipt } from "../../services/dot-assignment-follow-up.js";
 import { grokRoutineService, isGrokProactiveRequest, lockGrokRoutineAcceptance } from "../../services/grok-bot/routine.js";
@@ -622,8 +623,38 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
           const projection={...p,binding:b};
           if(old&&externalOperationDigest("tool",old.projection)!==externalOperationDigest("tool",projection))throw conflict("Assignment event changed its immutable projection.");
           if (!old && provider === "muse") await notifyExternalAgentSettlement(tx, { companyId: b.companyId, bindingId: b.bindingId });
-          const [a]=old?[old]:await tx.execute<Assignment>(sql`insert into ${assignmentTable} (company_id,binding_id,binding_generation,run_id,agent_id,normalized_session_id,turn_id,revision,controller_generation,catalog_digest,status,projection,accept_by,expires_at) values (${b.companyId}::uuid,${b.bindingId}::uuid,${b.bindingGeneration},${runId}::uuid,${b.agentId}::uuid,${b.normalizedSessionId},${b.turnId},${b.assignmentRevision},${owner.controllerGeneration},${externalOperationDigest("tool",{tools:p.tools})},'offered',${JSON.stringify(projection)}::jsonb,${new Date(Number(p.acceptByUnixMs)).toISOString()}::timestamptz,${new Date(Number(p.expiresAtUnixMs)).toISOString()}::timestamptz) returning ${assignmentColumns}`);
-          if(!a)throw conflict("Assignment creation failed.");
+          const needsDotSubscription = binding.providerKind === "openai_dot";
+          const subscriptionGuard = needsDotSubscription ? sql`
+            where exists (
+              select 1 from ${mcpEventSubscriptions}
+              where ${mcpEventSubscriptions.companyId} = ${b.companyId}::uuid
+                and ${mcpEventSubscriptions.bindingId} = ${b.bindingId}::uuid
+                and ${mcpEventSubscriptions.grantId} = ${binding.grantId}::uuid
+                and ${mcpEventSubscriptions.name} = 'paperclip.dot.mailbox_updated'
+                and ${mcpEventSubscriptions.stoppedAt} is null
+                and ${mcpEventSubscriptions.expiresAt} > statement_timestamp()
+            )` : sql``;
+          const [a] = old ? [old] : await tx.execute<Assignment>(sql`
+            insert into ${assignmentTable} (
+              company_id,binding_id,binding_generation,run_id,agent_id,normalized_session_id,turn_id,revision,
+              controller_generation,catalog_digest,status,projection,accept_by,expires_at
+            )
+            select ${b.companyId}::uuid,${b.bindingId}::uuid,${b.bindingGeneration},${runId}::uuid,${b.agentId}::uuid,
+              ${b.normalizedSessionId},${b.turnId},${b.assignmentRevision},${owner.controllerGeneration},
+              ${externalOperationDigest("tool",{tools:p.tools})},'offered',${JSON.stringify(projection)}::jsonb,
+              ${new Date(Number(p.acceptByUnixMs)).toISOString()}::timestamptz,${new Date(Number(p.expiresAtUnixMs)).toISOString()}::timestamptz
+            ${subscriptionGuard}
+            returning ${assignmentColumns}`);
+          if (!a && needsDotSubscription) {
+            throw new ConfigurationIncompleteFailure(
+              "Dot's event subscription expired or stopped before work was offered. Open Runtime, renew task updates, and retry this run.",
+              { configurationIncomplete: {
+                reason: "dot_subscription_expired", companyId: b.companyId, agentId: b.agentId,
+                actionUrl: `/agents/${b.agentId}/runtime`, fingerprint: `dot_subscription_expired:${b.agentId}`,
+              } },
+            );
+          }
+          if (!a) throw conflict("Assignment creation failed.");
           if (provider === "openai_dot") await notifyDeliveryWork(tx, DELIVERY_QUEUES.dotEvents, `binding:${a.bindingId}`);
           await tx.execute(sql`insert into ${mailboxTable} (company_id,binding_id,binding_generation,assignment_id,kind,source_event_id,"references") values (${a.companyId}::uuid,${a.bindingId}::uuid,${a.bindingGeneration},${a.id}::uuid,'assignment',${event.sourceEventId},${JSON.stringify({assignmentId:a.id,runId,revision:a.revision})}::jsonb) on conflict do nothing`);
           if (provider === "muse" && !old) await publishDeferredMuseChatFeedback(tx, binding, a);

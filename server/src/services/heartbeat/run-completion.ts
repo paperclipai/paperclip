@@ -2120,6 +2120,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run),
       keepIdleOnFailure:
         autoRetryScheduled ||
+        parseObject(configurationIncompleteFailure?.resultJson.configurationIncomplete).reason === "dot_subscription_expired" ||
         Boolean(nonRetryablePreflightCode) ||
         Boolean(permanentWorkspaceProviderCode) ||
         isWorkspaceSyncConflictFailure(thrownMessage) ||

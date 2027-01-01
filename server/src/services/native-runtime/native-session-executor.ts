@@ -1,3 +1,4 @@
+import { ConfigurationIncompleteFailure } from "../configuration-incomplete.js";
 import { currentControllerProcess } from "../controller-process-identity.js";
 import { assertHostProcessAllowed, hostProcessesRestricted } from "@paperclipai/adapter-utils/host-process-policy";
 import { isConfirmedStoppedUnavailablePluginCheckpoint } from "../environment-task-runtime.js";
@@ -20303,6 +20304,9 @@ async function executePaperclipNativeSessionAttempt(
       const originalMessage = redactOutputText(
         error instanceof Error ? error.message : String(error),
       ).slice(0, 2_000);
+      const dotSubscriptionFailure = input.execution.provider.kind === "openai_dot" &&
+        error instanceof ConfigurationIncompleteFailure &&
+        record(error.resultJson.configurationIncomplete).reason === "dot_subscription_expired" ? error : null;
       const message = nativeStartupFailureMessage(sourceFailureCode,
         redactOutputText(attemptFailure.message).slice(0, 2_000), providerFailure);
       // The stderr tail keeps the error that ended the attempt for diagnostics.
@@ -20593,6 +20597,7 @@ async function executePaperclipNativeSessionAttempt(
               || ${JSON.stringify({
                 ...(remoteRunnerRecovery ? { remoteRunnerRecovery } : {}),
                 ...(pluginTaskError ? { pluginTaskError } : {}),
+                ...(dotSubscriptionFailure ? { configurationIncomplete: dotSubscriptionFailure.resultJson.configurationIncomplete } : {}),
               })}::jsonb
               || ${providerFailure ? sql`jsonb_build_object('providerFailure', coalesce(${heartbeatRuns.resultJson}->'providerFailure', ${JSON.stringify(providerFailure)}::jsonb))` : sql`'{}'::jsonb`}
               || ${startupProviderLimit && phase === "terminal_failure"
@@ -20670,7 +20675,7 @@ async function executePaperclipNativeSessionAttempt(
         ).upsertSourceScoped({
           companyId: input.execution.binding.companyId,
           sourceIssueId: input.execution.binding.issueId,
-          kind: "active_run_watchdog",
+          kind: dotSubscriptionFailure ? "configuration_validation" : "active_run_watchdog",
           ownerType: recoveryProjection.recoveryActionOwnerType,
           ownerAgentId: recoveryProjection.recoveryActionOwnerAgentId,
           returnOwnerAgentId: input.execution.binding.agentId,
@@ -20702,7 +20707,8 @@ async function executePaperclipNativeSessionAttempt(
             } } : {}),
           },
           nextAction:
-            providerLimit
+            dotSubscriptionFailure ? message
+              : providerLimit
               ? providerLimit.nextAction
               : sourceFailureCode === "native_permission_declined"
               ? "Provider permission was declined. Inspect the task and give explicit direction before starting further provider work. Automatic recovery is stopped."

@@ -7,7 +7,7 @@ import type { NativeExecutionInputV6, NativeExecutionInputV8 } from "../../contr
 import { DUET_BRIDGE_REVISION, type ExternalProviderPort, type ExternalBotProviderKind } from "../../contracts/external-provider.js";
 import type { PrpEvent } from "../../protocol/replay-contract.js";
 import { validatePrpStructuredRunResult } from "../../protocol/replay-contract.js";
-import { DurablePrpControlPlane, spawnRunner, type RunnerProcessHandle, type DurablePrpControlPlaneOptions } from "../../control-plane/durable-prp-control-plane.js";
+import { DurablePrpControlPlane, spawnRunner, waitForProcess, type RunnerProcessHandle, type DurablePrpControlPlaneOptions } from "../../control-plane/durable-prp-control-plane.js";
 import type { DurableRecoveryIdentity } from "../../contracts/durable-recovery.js";
 import { authorizedToolSetForProvider, defaultCapabilityRunnerdBinary, readRunnerdArtifactBinding, type CapabilityRunnerdCodexTransportOptions } from "../../live/runnerd-codex-transport.js";
 import { codexSemanticToolSpecs } from "../codex/codex-driver-values.js";
@@ -155,6 +155,7 @@ class RunnerdExternalSession implements HarnessSession {
   #detachPort: (() => Promise<void>) | null = null;
   #closed = false;
   #failure: Error | null = null;
+  #dispatchRefusal: Error | null = null;
   #resolvingRequests = new Set<string>();
   readonly handoffRuntimeRequest?: NonNullable<HarnessSession["handoffRuntimeRequest"]>;
   constructor(readonly options: RunnerdExternalDriverOptions, readonly codec: ExternalProviderCodec) {
@@ -226,7 +227,20 @@ class RunnerdExternalSession implements HarnessSession {
       connectionLeaseTtlMs: Math.min(7_200_000, Math.max(60_000, o.execution.provider.binding.expiresAtUnixMs - Date.now())),
       onProtocolIntegrityError: error => { this.#failure = error; this.#wake(); },
       onCommittedEvent: async event => {
-        if (event.eventType === "external_provider.dispatch_requested") await o.port.dispatch(event);
+        if (event.eventType === "external_provider.dispatch_requested") {
+          if (this.#dispatchRefusal && event.payload.kind !== "authority_revoked") throw this.#dispatchRefusal;
+          try {
+            await o.port.dispatch(event);
+          } catch (error) {
+            if (this.codec.provider === "openai_dot" && error instanceof Error &&
+                "code" in error && error.code === "configuration_incomplete") {
+              this.#dispatchRefusal = error;
+              this.#failure ??= error;
+              this.#wake();
+            }
+            throw error;
+          }
+        }
         if (event.eventType === "external_provider.operation_settled") await o.port.settle(event);
         if (event.eventType === "external_provider.input_available") {
           if (!o.port.inputAvailable) throw new Error("external_input_delivery_unavailable");
@@ -438,6 +452,12 @@ class RunnerdExternalSession implements HarnessSession {
   }
   async close(input: { reason: string; force?: boolean }) {
     if (this.#closed) return;
+    if (this.#dispatchRefusal && this.#process) {
+      this.#process.child.kill("SIGTERM");
+      await waitForProcess(this.#process);
+      await this.detachControllerForRestart();
+      return;
+    }
     if (input.force) await this.interrupt();
     await this.#command("session.close", {}, `${this.codec.commandPrefix}_close`);
     await this.#command("runner.shutdown", {}, `${this.codec.commandPrefix}_shutdown`);
