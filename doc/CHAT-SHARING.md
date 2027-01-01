@@ -93,6 +93,15 @@ Routes, all under `/api/companies/:companyId`:
 | `POST` | `/direct-chats/:userId/messages` | Send a text message; `clientRequestId` makes a retry safe |
 | `POST` | `/direct-chats/:userId/read` | Mark the conversation and its shares read |
 
+A text message from a person is announced in three places. The Inbox shows one
+row for each conversation that holds unread text, with the number of messages
+and the newest one; the row opens the conversation and leaves the Inbox when
+the conversation is read. The Inbox badge counts each such conversation once
+(`directChats` in the sidebar badges). A toast names the person who wrote, but
+not in that person's own tabs and not in a tab that has the conversation open.
+The live event carries the author and no text. A share in a conversation is
+not counted as a text message, because it has its own Inbox row.
+
 Not built: attachments and mentions in a conversation, group conversations,
-an Inbox row or toast for a plain text message, and a share record for agent
-recipients (an agent still receives the share as a message in its own chat).
+and a share record for agent recipients (an agent still receives the share as
+a message in its own chat).

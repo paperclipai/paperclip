@@ -1,6 +1,6 @@
 import { and, desc, eq, inArray, isNull, not, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agents, approvals, chatShareRecipients, heartbeatRuns } from "@paperclipai/db";
+import { agents, approvals, chatShareRecipients, directChatMessages, directChats, heartbeatRuns, inboxDismissals } from "@paperclipai/db";
 import type { SidebarBadges } from "@paperclipai/shared";
 import { authorizationService, type AuthorizationActor } from "./authorization.js";
 import { getHeartbeatRunReadDecisions } from "./heartbeat-run-privacy.js";
@@ -99,6 +99,64 @@ export function countUndismissedSidebarChatShares(
   ).length;
 }
 
+export type SidebarUnreadDirectChat = { userId: string; latestAt: Date | string };
+
+const UNREAD_DIRECT_CHAT_LIMIT = 100;
+
+/**
+ * The people whose conversation with this user holds a text message the user
+ * has not read, with the time of the newest one, newest first. Shares in a
+ * conversation are not counted here: each has its own Inbox row.
+ *
+ * A conversation archived since its newest unread message, or snoozed until a
+ * time still ahead, is left out in the statement, before the limit, so hidden
+ * rows never push a live one out of the count.
+ */
+export function loadUnreadSidebarDirectChats(
+  db: Db,
+  companyId: string,
+  userId: string,
+): Promise<SidebarUnreadDirectChat[]> {
+  const otherUserId = sql<string>`case when ${directChats.userLowId} = ${userId} then ${directChats.userHighId} else ${directChats.userLowId} end`;
+  const latestAt = sql<Date | string>`max(${directChatMessages.createdAt})`;
+  return db
+    .select({ userId: otherUserId, latestAt })
+    .from(directChats)
+    .innerJoin(directChatMessages, eq(directChatMessages.chatId, directChats.id))
+    .leftJoin(
+      inboxDismissals,
+      and(
+        eq(inboxDismissals.companyId, companyId),
+        eq(inboxDismissals.userId, userId),
+        sql`${inboxDismissals.itemKey} = 'dm:' || ${otherUserId}`,
+      ),
+    )
+    .where(
+      and(
+        eq(directChats.companyId, companyId),
+        or(eq(directChats.userLowId, userId), eq(directChats.userHighId, userId)),
+        sql`${directChatMessages.authorUserId} <> ${userId}`,
+        sql`${directChatMessages.body} is not null`,
+        sql`${directChatMessages.createdAt} > coalesce(case when ${directChats.userLowId} = ${userId} then ${directChats.userLowLastReadAt} else ${directChats.userHighLastReadAt} end, '-infinity'::timestamptz)`,
+      ),
+    )
+    .groupBy(directChats.id, inboxDismissals.kind, inboxDismissals.dismissedAt, inboxDismissals.snoozedUntil)
+    // The same rule the route applies to the other kinds: an archive hides the
+    // row until a newer message, a snooze hides it only until it ends.
+    .having(sql`${inboxDismissals.dismissedAt} is null or case when ${inboxDismissals.kind} = 'snooze'
+      then ${inboxDismissals.snoozedUntil} is null or ${inboxDismissals.snoozedUntil} <= now()
+      else ${latestAt} > ${inboxDismissals.dismissedAt} end`)
+    .orderBy(desc(latestAt))
+    .limit(UNREAD_DIRECT_CHAT_LIMIT);
+}
+
+export function countUndismissedSidebarDirectChats(
+  rows: ReadonlyArray<SidebarUnreadDirectChat>,
+  dismissedAtByKey: ReadonlyMap<string, number>,
+): number {
+  return rows.filter((row) => !isSidebarBadgeItemDismissed(dismissedAtByKey, `dm:${row.userId}`, row.latestAt)).length;
+}
+
 async function loadFailureCandidates(
   db: Db,
   companyId: string,
@@ -183,6 +241,7 @@ export function sidebarBadgeService(db: Db) {
         unreadTouchedIssues?: number;
         /** Unread received shares; leave undefined when Chat sharing is off. */
         unreadChatShares?: ReadonlyArray<SidebarUnreadChatShare>;
+        unreadDirectChats?: ReadonlyArray<SidebarUnreadDirectChat>;
         approvalReadCondition?: SQL<boolean>;
         actor?: AuthorizationActor;
         verifiedCompanyScopeReadId?: string;
@@ -252,12 +311,17 @@ export function sidebarBadgeService(db: Db) {
         ? countUndismissedSidebarChatShares(extra.unreadChatShares, dismissals)
         : undefined;
 
+      const directChatCount = extra?.unreadDirectChats
+        ? countUndismissedSidebarDirectChats(extra.unreadDirectChats, dismissals)
+        : undefined;
+
       return {
-        inbox: actionableApprovals + failedRuns + joinRequests + unreadTouchedIssues + (chatShares ?? 0),
+        inbox: actionableApprovals + failedRuns + joinRequests + unreadTouchedIssues + (chatShares ?? 0) + (directChatCount ?? 0),
         approvals: actionableApprovals,
         failedRuns,
         joinRequests,
         ...(chatShares === undefined ? {} : { chatShares }),
+        ...(directChatCount === undefined ? {} : { directChats: directChatCount }),
       };
     },
   };

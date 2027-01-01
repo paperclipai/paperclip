@@ -7,6 +7,8 @@ import {
   approvals,
   chatShareRecipients,
   chatShares,
+  directChatMessages,
+  directChats,
   companyMemberships,
   createDb,
   heartbeatRuns,
@@ -26,7 +28,7 @@ import {
 import { cacheInvalidationBus } from "../services/cache-invalidation-bus.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { issueService } from "../services/issues.js";
-import { hiddenSidebarChatShareIds, loadUnreadSidebarChatShares, sidebarBadgeService } from "../services/sidebar-badges.js";
+import { hiddenSidebarChatShareIds, loadUnreadSidebarChatShares, loadUnreadSidebarDirectChats, sidebarBadgeService } from "../services/sidebar-badges.js";
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import {
   describeEmbeddedPostgres,
@@ -729,6 +731,27 @@ describeEmbeddedPostgres("sidebar-badges route fast path", () => {
       itemKey: `share:${shareIds.dismissed}`,
       dismissedAt: new Date("2026-10-02T00:00:00.000Z"),
     });
+    // One conversation with an unread text message, and one whose only unread message is a share.
+    const chatWith = async (peer: string, message: { body?: string; chatShareId?: string }) => {
+      const [low, high] = [userId, peer].sort();
+      const [chat] = await ctx.db.insert(directChats).values({ companyId, userLowId: low!, userHighId: high! }).returning();
+      await ctx.db.insert(directChatMessages).values({ companyId, chatId: chat!.id, authorUserId: peer, createdAt: t0, ...message });
+    };
+    await chatWith("writer", { body: "Lunch?" });
+    await chatWith("sharer", { chatShareId: shareIds.unread });
+    // Archived after its message: left out by the statement, before its limit.
+    await chatWith("archived", { body: "Old news" });
+    await ctx.db.insert(inboxDismissals).values({
+      companyId, userId, itemKey: "dm:archived", dismissedAt: new Date("2026-10-02T00:00:00.000Z"),
+    });
+    // A snooze hides a conversation only until it ends.
+    await chatWith("snoozed", { body: "Later" });
+    await chatWith("woken", { body: "Now again" });
+    await ctx.db.insert(inboxDismissals).values([
+      { companyId, userId, itemKey: "dm:snoozed", kind: "snooze", dismissedAt: new Date(), snoozedUntil: new Date(Date.now() + 3_600_000) },
+      { companyId, userId, itemKey: "dm:woken", kind: "snooze", dismissedAt: new Date(), snoozedUntil: new Date(Date.now() - 3_600_000) },
+    ]);
+    expect((await loadUnreadSidebarDirectChats(ctx.db, companyId, userId)).map((row) => row.userId).sort()).toEqual(["woken", "writer"]);
 
     // The statement leaves out the shares the route's dismissals hide: the
     // archived one and the one whose snooze has not ended.
@@ -758,17 +781,18 @@ describeEmbeddedPostgres("sidebar-badges route fast path", () => {
       await request(app).get(url).expect(200);
       const off = await metered();
       expect(off.body).toEqual({ inbox: 0, approvals: 0, failedRuns: 0, joinRequests: 0, unreadIssueIds: [] });
-      expect(off.statements.filter((q) => q.includes('"chat_share_recipients"') || q.includes('"instance_settings"'))).toHaveLength(0);
+      expect(off.statements.filter((q) => q.includes('"chat_share_recipients"') || q.includes('"direct_chats"') || q.includes('"instance_settings"'))).toHaveLength(0);
 
       await settings.updateExperimental({ enableChatSharing: true });
       const warm = await request(app).get(url).expect(200);
-      expect(warm.body).toEqual({ inbox: 2, approvals: 0, failedRuns: 0, joinRequests: 0, chatShares: 2, unreadIssueIds: [] });
+      expect(warm.body).toEqual({ inbox: 4, approvals: 0, failedRuns: 0, joinRequests: 0, chatShares: 2, directChats: 2, unreadIssueIds: [] });
 
       const on = await metered();
       expect(on.body).toEqual(warm.body);
       expect(on.statements.filter((q) => q.includes('"chat_share_recipients"'))).toHaveLength(1);
       expect(on.statements.filter((q) => q.includes('"instance_settings"'))).toHaveLength(0);
-      expect(on.statements.length).toBe(off.statements.length + 1);
+      expect(on.statements.filter((q) => q.includes('"direct_chats"'))).toHaveLength(1);
+      expect(on.statements.length).toBe(off.statements.length + 2);
 
       const joins = await request(app).get(`${url}?scope=joins`).expect(200);
       expect(joins.body).toEqual({ inbox: 0, approvals: 0, failedRuns: 0, joinRequests: 0, unreadIssueIds: [] });

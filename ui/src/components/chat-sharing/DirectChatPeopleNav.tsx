@@ -8,12 +8,13 @@ import { QueryErrorState } from "@/components/QueryView";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { useChatSharingEnabled } from "@/hooks/useChatSharingEnabled";
-import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
+import { ANALYTICS_MASK_CLASS, ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { companyUserDirectoryQueryOptions } from "@/lib/companyUserDirectoryQuery";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link, useLocation } from "@/lib/router";
 import { cn } from "@/lib/utils";
 import { directChatPath } from "@/lib/direct-chat-path";
+import { directChatListQueryOptions, directChatUnreadCountQueryOptions } from "@/lib/directChatsQuery";
 
 /** The name shown for a person who is no longer in the company directory. */
 export const FORMER_TEAMMATE = "Former teammate";
@@ -43,6 +44,8 @@ export interface DirectChatPerson {
   /** The last message as a short line, or an invitation to start. Work content when `hasMessages`. */
   preview: string;
   hasMessages: boolean;
+  /** True when the preview is only the start of the message: it is masked in session replay. */
+  previewCut: boolean;
   unread: number;
 }
 
@@ -59,12 +62,7 @@ export function useDirectChatPeople(companyId: string | null, search = "") {
   const { data: session } = useAccountSessionQuery();
   const currentUserId = session?.user.id ?? session?.session.userId ?? null;
   const directoryQuery = useQuery(companyUserDirectoryQueryOptions(companyId, { enabled }));
-  const chatsQuery = useQuery({
-    queryKey: queryKeys.directChats.list(companyId ?? ""),
-    queryFn: () => directChatsApi.list(companyId!),
-    enabled,
-    staleTime: 30_000,
-  });
+  const chatsQuery = useQuery(directChatListQueryOptions(companyId, { enabled }));
   // The first page holds the most recent conversations. Older ones are read a
   // page at a time, on request, so a long history stays reachable.
   const firstCursor = chatsQuery.data ? olderDirectChatsCursor(chatsQuery.data) : null;
@@ -87,6 +85,9 @@ export function useDirectChatPeople(companyId: string | null, search = "") {
       previousQuery?.queryKey[1] === (companyId ?? "") ? previous : undefined,
     staleTime: 30_000,
   });
+  // The count behind the Chat badge in the navigation. It is read here too,
+  // from the same cache entry, so a failure of it is shown where the badge points.
+  const countQuery = useQuery(directChatUnreadCountQueryOptions(companyId, { enabled }));
   const directory = directoryQuery.data;
   const olderPages = olderQuery.data?.pages;
   const chats = useMemo(() => {
@@ -137,6 +138,7 @@ export function useDirectChatPeople(companyId: string | null, search = "") {
             ? `${last.authorUserId === currentUserId ? "You: " : ""}${last.shareId ? "Shared messages" : (last.body ?? "")}`
             : "Start a conversation",
           hasMessages: !!last,
+          previewCut: !!last?.bodyCut,
           unread: chat?.unreadCount ?? 0,
         };
       });
@@ -153,15 +155,20 @@ export function useDirectChatPeople(companyId: string | null, search = "") {
   const refetchChats = chatsQuery.refetch;
   const olderError = olderQuery.error;
   const olderRetrying = olderQuery.isFetching;
+  const countError = countQuery.data === undefined ? countQuery.error : null;
+  const countRetrying = countQuery.isFetching;
+  const refetchCount = countQuery.refetch;
   const failure = useMemo(() => {
     if (directoryError) return { error: directoryError, action: "load people", retry: () => void refetchDirectory(), retrying: directoryRetrying };
     if (chatsError) return { error: chatsError, action: "load your conversations with people", retry: () => void refetchChats(), retrying: chatsRetrying };
     if (olderError) return { error: olderError, action: "load older conversations", retry: () => void fetchOlder(), retrying: olderRetrying };
+    if (countError) return { error: countError, action: "count your unread conversations", retry: () => void refetchCount(), retrying: countRetrying };
     return null;
   }, [
     directoryError, directoryRetrying, refetchDirectory,
     chatsError, chatsRetrying, refetchChats,
     olderError, olderRetrying, fetchOlder,
+    countError, countRetrying, refetchCount,
   ]);
   // With Chat sharing off, what an earlier read left in the cache is not
   // offered: every action on it would call an API that is now disabled.
@@ -228,7 +235,7 @@ export function DirectChatPeopleNav({
             </span>
             <span className="flex min-w-0 flex-1 flex-col gap-0.5">
               <span className="truncate text-sm font-semibold">{person.name}</span>
-              <span className={cn("truncate text-xs", unread > 0 ? "text-foreground" : "text-muted-foreground", person.hasMessages ? ANALYTICS_WORK_CONTENT_CLASS : null)}>
+              <span className={cn("truncate text-xs", unread > 0 ? "text-foreground" : "text-muted-foreground", person.hasMessages ? (person.previewCut ? ANALYTICS_MASK_CLASS : ANALYTICS_WORK_CONTENT_CLASS) : null)}>
                 {preview}
               </span>
             </span>

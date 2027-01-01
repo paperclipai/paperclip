@@ -6,15 +6,19 @@ import { assertCompanyAccess, getActorInfo } from "./authz.js";
 import { parseOptionalUserIdQuery, resolveUserInboxReadContext } from "./user-inbox-read-authz.js";
 import { inboxDismissalService, logActivity } from "../services/index.js";
 
-const ITEM_KEY_RE = /^(approval|join|run|attention|share):.+$/;
+const ITEM_KEY_RE = /^(approval|join|run|attention|share|dm):.+$/;
+
+/** Kinds of item whose key ends in an id that only the people concerned may see. */
+const PRIVATE_ITEM_KEY_KINDS = ["share", "dm"] as const;
 
 /**
  * The item key as the activity log records it. A `share:` key ends in the id
- * of a share, which belongs to its sender and recipients only, and the entry
- * is readable by the company, so only the kind is recorded for it.
+ * of a share, which belongs to its sender and recipients only, and a `dm:`
+ * key ends in the id of the person the user talks to in private. The entry is
+ * readable by the company, so only the kind is recorded for them.
  */
 function activityItemKey(itemKey: string): string {
-  return itemKey.startsWith("share:") ? "share" : itemKey;
+  return PRIVATE_ITEM_KEY_KINDS.find((kind) => itemKey.startsWith(`${kind}:`)) ?? itemKey;
 }
 
 const inboxDismissalSchema = z.object({
@@ -71,7 +75,9 @@ export function inboxDismissalRoutes(db: Db) {
     const ctx = await resolveUserInboxReadContext(db, req, companyId, { requestedUserId });
 
     const dismissals = await svc.list(companyId, ctx.userId);
-    res.json(dismissals);
+    // A `dm:` key ends in the id of the person the user talks to in private.
+    // A conversation is for its two people only, so an agent is not told of it.
+    res.json(ctx.isAgent ? dismissals.filter((dismissal) => !dismissal.itemKey.startsWith("dm:")) : dismissals);
   });
 
   router.post(

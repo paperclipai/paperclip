@@ -98,7 +98,8 @@ import {
 import { useConnectivityStore } from "../lib/connectivity";
 import { activeProjectChatLane, isVisibleProjectChatLane } from "../lib/project-chat-active-lane";
 import { queryKeys } from "../lib/queryKeys";
-import { extractCompanyPrefixFromPath, toCompanyRelativePath } from "../lib/company-routes";
+import { directChatPath } from "../lib/direct-chat-path";
+import { applyCompanyPrefix, extractCompanyPrefixFromPath, toCompanyRelativePath } from "../lib/company-routes";
 import { useLocation } from "../lib/router";
 import { agentRouteRef } from "../lib/utils";
 import { buildSameOriginWebSocketUrl } from "../lib/websocket-url";
@@ -2309,6 +2310,38 @@ function buildJoinRequestToast(
   };
 }
 
+/**
+ * A text message from a person. The event names its author and nothing of
+ * the message, so the toast says who wrote and links to the conversation.
+ * The author's own tabs get no toast, nor does a tab with that conversation open.
+ */
+function buildDirectChatToast(
+  queryClient: QueryClient,
+  companyId: string,
+  payload: Record<string, unknown>,
+  currentActor: { userId: string | null; agentId: string | null },
+  pathname: string,
+): ToastInput | null {
+  if (readString(payload.action) !== "direct_chat.message_created") return null;
+  const authorId = readString(payload.actorId);
+  if (readString(payload.actorType) !== "user" || !authorId || authorId === currentActor.userId) return null;
+  const href = directChatPath(authorId);
+  if (pathname.endsWith(href)) return null;
+  const directory = queryClient.getQueryData<{ users: Array<{ principalId: string; user?: { name?: string | null; email?: string | null } | null }> }>(
+    queryKeys.access.companyUserDirectory(companyId),
+  );
+  const author = directory?.users.find((entry) => entry.principalId === authorId)?.user;
+  const name = author?.name?.trim() || author?.email?.trim() || "A teammate";
+  return {
+    title: `New message from ${name}`,
+    tone: "info",
+    // The link names the company the message arrived in, so it still opens
+    // that conversation after the viewer switches company.
+    action: { label: "Open chat", href: applyCompanyPrefix(href, extractCompanyPrefixFromPath(pathname)) },
+    dedupeKey: `direct-chat:${companyId}:${authorId}`,
+  };
+}
+
 function buildAgentStatusToast(
   payload: Record<string, unknown>,
   nameOf: (id: string) => string | null,
@@ -3603,7 +3636,9 @@ function handleLiveEvent(
         expectedCompanyId,
         payload,
         currentActor,
-      ) : null) ?? buildJoinRequestToast(payload);
+      ) : null)
+      ?? buildJoinRequestToast(payload)
+      ?? buildDirectChatToast(queryClient, expectedCompanyId, payload, currentActor, pathname);
     if (
       toast &&
       !suppressOnboardingToasts &&
@@ -3661,6 +3696,7 @@ function closeSocketQuietly(
 }
 
 export const __liveUpdatesTestUtils = {
+  buildDirectChatToast,
   createLiveInvalidationBatcher,
   isAmbientCompanyQueryKey,
   isAttentionSurfaceLocation,

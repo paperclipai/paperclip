@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import express from "express";
-import { eq, inArray, sql } from "drizzle-orm";
+import { eq, inArray, or, sql } from "drizzle-orm";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
@@ -27,6 +27,7 @@ import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { chatShareRoutes } from "../routes/chat-shares.js";
 import { directChatRoutes } from "../routes/direct-chats.js";
 import { chatShareService } from "../services/chat-shares.js";
+import { loadUnreadSidebarDirectChats } from "../services/sidebar-badges.js";
 import { postShareToDirectChats } from "../services/direct-chat-writes.js";
 import { directChatService } from "../services/direct-chats.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
@@ -505,7 +506,12 @@ describeEmbeddedPostgres("chat shares", { concurrent: false }, () => {
 
     const thread = await ctx.as(ctx.sender).get(`${chats}/${ctx.recipient}`);
     expect(thread.body.messages.map((message: { body: string }) => message.body)).toEqual(["Lunch?", "Yes"]);
-    expect((await ctx.as(ctx.sender).get(chats)).body[0]).toMatchObject({ userId: ctx.recipient, unreadCount: 1 });
+    expect((await ctx.as(ctx.sender).get(chats)).body[0]).toMatchObject({
+      userId: ctx.recipient, unreadCount: 1, unreadText: { count: 1, latestBody: "Yes", latestBodyCut: false }, lastMessage: { body: "Yes", bodyCut: false },
+    });
+    expect((await ctx.as(ctx.recipient).get(chats)).body[0]).toMatchObject({ unreadCount: 0, unreadText: null });
+    expect(await loadUnreadSidebarDirectChats(db, ctx.companyId, ctx.sender)).toMatchObject([{ userId: ctx.recipient }]);
+    expect(await loadUnreadSidebarDirectChats(db, ctx.companyId, ctx.recipient)).toEqual([]);
     expect(await db.select().from(directChats)).toHaveLength(1);
 
     // Reading up to a message on screen leaves a later one unread.
@@ -532,6 +538,18 @@ describeEmbeddedPostgres("chat shares", { concurrent: false }, () => {
       .post(`/api/companies/${ctx.companyId}/chat-shares`)
       .send({ issueId: issue.id, items: [{ type: "comment", id: comment.id }], recipients: [{ type: "user", id: ctx.recipient }] });
     expect((await ctx.as(ctx.sender).get(chats)).body[0]).toMatchObject({ userId: ctx.recipient, unreadCount: 1 });
+    // The share is unread for its recipient, but it is not a text message: its own Inbox row announces it.
+    expect((await ctx.as(ctx.recipient).get(chats)).body[0]).toMatchObject({ unreadCount: 1, unreadText: null });
+
+    // A long message arrives as a short preview, never whole.
+    await ctx.as(ctx.recipient).post(`${chats}/${ctx.sender}/messages`).send({ body: "x".repeat(5000) });
+    const [withLong] = (await ctx.as(ctx.sender).get(chats)).body;
+    expect(withLong.unreadText).toMatchObject({ count: 2 });
+    expect(withLong.unreadText.latestBody).toHaveLength(280);
+    expect(withLong.lastMessage.body).toHaveLength(280);
+    // The cut is reported, so the preview is masked in session replay.
+    expect(withLong.unreadText.latestBodyCut).toBe(true);
+    expect(withLong.lastMessage.bodyCut).toBe(true);
 
     expect((await ctx.as(third).get(chats)).body).toEqual([]);
     expect((await ctx.as(third).get(`${chats}/${ctx.sender}`)).body.messages).toEqual([]);
@@ -553,7 +571,7 @@ describeEmbeddedPostgres("chat shares", { concurrent: false }, () => {
     expect(await feed(null, "direct_chat")).toBe(0);
 
     const logged = await db.select().from(activityLog).where(eq(activityLog.action, "direct_chat.message_created"));
-    expect(logged).toHaveLength(2);
+    expect(logged).toHaveLength(3);
     expect(JSON.stringify(logged.map((row) => row.details))).not.toContain("Lunch");
   });
 
@@ -622,6 +640,37 @@ describeEmbeddedPostgres("chat shares", { concurrent: false }, () => {
     expect(messages).toHaveLength(2);
     expect(messages[1]!.createdAt.getTime() - startedAt).toBeGreaterThanOrEqual(60);
     expect(chat!.lastMessageAt.getTime() - startedAt).toBeGreaterThanOrEqual(60);
+  });
+
+  it("counts the conversations that hold something unread, a message or a share", async () => {
+    const ctx = await seed();
+    const chats = `/api/companies/${ctx.companyId}/direct-chats`;
+    const third = await ctx.human();
+    const fourth = await ctx.human();
+    const count = async (viewer: string) => (await ctx.as(viewer).get(`${chats}/unread-count`)).body;
+    expect(await count(ctx.recipient)).toEqual({ count: 0 });
+
+    // A message from one person, a share from another, and a conversation the viewer wrote in last.
+    await ctx.as(ctx.sender).post(`${chats}/${ctx.recipient}/messages`).send({ body: "Hello" });
+    const { issue, comment } = await ctx.task("open");
+    await ctx
+      .as(third)
+      .post(`/api/companies/${ctx.companyId}/chat-shares`)
+      .send({ issueId: issue.id, items: [{ type: "comment", id: comment.id }], recipients: [{ type: "user", id: ctx.recipient }] });
+    await ctx.as(ctx.recipient).post(`${chats}/${fourth}/messages`).send({ body: "Mine" });
+    expect(await count(ctx.recipient)).toEqual({ count: 2 });
+    // The senders have nothing unread, and a read takes a conversation off the count.
+    expect(await count(ctx.sender)).toEqual({ count: 0 });
+    await ctx.as(ctx.recipient).post(`${chats}/${ctx.sender}/read`).send({});
+    expect(await count(ctx.recipient)).toEqual({ count: 1 });
+
+    // A read that landed between a send's two writes: the conversation's time
+    // is not after the read time, but its message is. It still counts.
+    const [chat] = await db.select().from(directChats).where(or(eq(directChats.userLowId, ctx.sender), eq(directChats.userHighId, ctx.sender)));
+    const [message] = await db.select().from(directChatMessages).where(eq(directChatMessages.chatId, chat!.id));
+    const before = new Date(message!.createdAt.getTime() - 1000);
+    await db.update(directChats).set({ lastMessageAt: before, userLowLastReadAt: before, userHighLastReadAt: before }).where(eq(directChats.id, chat!.id));
+    expect(await count(ctx.recipient)).toEqual({ count: 2 });
   });
 
   it("pages through the caller's conversations, so an older one stays reachable", async () => {

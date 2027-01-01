@@ -107,14 +107,14 @@ A share to a person is also posted into the conversation between the sender and 
 GET /api/companies/{companyId}/direct-chats
 ```
 
-One page of the caller's conversations, most recently active first. Each entry has `userId` (the other person), `lastMessage` and `unreadCount`. Message text in this list is cut to a short preview.
+One page of the caller's conversations, most recently active first. Each entry has `userId` (the other person), `lastMessage`, `unreadCount` and `unreadText`. `unreadText` gives the number of unread text messages and the newest one, and is `null` when none is unread; a share in a conversation is not counted there. Message text in this list is cut to a short preview. `lastMessage.bodyCut` and `unreadText.latestBodyCut` are `true` when the text is only the start of a longer message.
 
 | Param | Description |
 |-------|-------------|
 | `limit` | 1 to 200. Default 200. |
 | `before` | A `lastMessageAt` value, for conversations that are older. |
 
-A page with `limit` entries or more can have older conversations after it. To read them, set `before` to the `lastMessageAt` of entry number `limit` of that page. A page can hold more than `limit` entries: the extra entries were last active in the same millisecond as entry number `limit`.
+A page with `limit` entries or more can have older conversations after it. To read them, set `before` to the `lastMessageAt` of entry number `limit` of that page. A page can hold more than `limit` entries: the extra entries were last active in the same millisecond as entry number `limit`. On the first page, conversations below the cut that hold unread text follow those entries.
 
 ### Read a Conversation
 
@@ -142,6 +142,14 @@ POST /api/companies/{companyId}/direct-chats/{userId}/messages
 ```
 
 `body` is 1 to 10000 characters. Returns `201` with the message. A repeat of a request with the same `clientRequestId` returns `200` with the message it already made and changes nothing. Returns `404` when the other person is not an active member of the company, or is the caller.
+
+### Count Unread Conversations
+
+```
+GET /api/companies/{companyId}/direct-chats/unread-count
+```
+
+Returns `{ "count": 2 }`: the number of the caller's conversations that hold an unread message or share. The count covers every conversation, not only one page of the list.
 
 ### Mark a Conversation Read
 

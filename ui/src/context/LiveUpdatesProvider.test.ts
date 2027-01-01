@@ -212,6 +212,26 @@ describe("LiveUpdatesProvider issue invalidation", () => {
       client.clear();
     });
 
+    it("announces a message from a person, but not to its author or to an open conversation", () => {
+      const client = new QueryClient();
+      client.setQueryData(queryKeys.access.companyUserDirectory("company-1"), {
+        users: [{ principalId: "user-2", user: { name: "Dana Sender", email: null } }],
+      });
+      const payload = { action: "direct_chat.message_created", entityType: "direct_chat", entityId: "chat-1", actorType: "user", actorId: "user-2" };
+      const build = (viewer: string, pathname: string) =>
+        __liveUpdatesTestUtils.buildDirectChatToast(client, "company-1", payload, { userId: viewer, agentId: null }, pathname);
+      expect(build("user-1", "/PAP/inbox")).toMatchObject({
+        title: "New message from Dana Sender", action: { label: "Open chat", href: "/PAP/chats/people/user-2" },
+        dedupeKey: "direct-chat:company-1:user-2",
+      });
+      expect(build("user-2", "/PAP/inbox")).toBeNull();
+      expect(build("user-1", "/PAP/chats/people/user-2")).toBeNull();
+      expect(__liveUpdatesTestUtils.buildDirectChatToast(
+        client, "company-1", { ...payload, action: "direct_chat.read" }, { userId: "user-1", agentId: null }, "/PAP/inbox",
+      )).toBeNull();
+      client.clear();
+    });
+
     it("refreshes conversations, share lists and open share pages on a conversation event", () => {
       const client = new QueryClient();
       const own = [

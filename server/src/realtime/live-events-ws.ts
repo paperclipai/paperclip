@@ -465,8 +465,12 @@ export function setupLiveEventsWebSocketServer(
         const recipientUserIds = Array.isArray(details.recipientUserIds) ? details.recipientUserIds : [];
         const isSender = event.payload.actorType === "user" && event.payload.actorId === viewerId;
         if (!viewerId || (!isSender && !recipientUserIds.includes(viewerId))) return null;
+        // A conversation has two people, so naming who wrote tells the other
+        // nothing new; it lets their client say who the message is from.
+        const author = String(event.payload.action).startsWith("direct_chat.")
+          ? { actorType: event.payload.actorType, actorId: event.payload.actorId } : {};
         privateChatEvent = { ...event, payload: {
-          action: event.payload.action, entityType: event.payload.entityType, entityId: event.payload.entityId,
+          action: event.payload.action, entityType: event.payload.entityType, entityId: event.payload.entityId, ...author,
         } };
         // The local operator has no membership to lose. Every other
         // connection passes the active-member check below first, so a person

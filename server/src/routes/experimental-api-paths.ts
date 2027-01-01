@@ -11,6 +11,7 @@ export const experimentalApiPaths: readonly [string, string, z.ZodTypeAny | unde
   ["delete", "/api/companies/{companyId}/chat-shares/{shareId}/read", undefined],
   ["post", "/api/companies/{companyId}/chat-shares/{shareId}/read", undefined],
   ["get", "/api/companies/{companyId}/direct-chats", undefined],
+  ["get", "/api/companies/{companyId}/direct-chats/unread-count", undefined],
   ["get", "/api/companies/{companyId}/direct-chats/{userId}", undefined],
   ["post", "/api/companies/{companyId}/direct-chats/{userId}/messages", sharedSchemas.sendDirectChatMessageSchema],
   ["post", "/api/companies/{companyId}/direct-chats/{userId}/read", undefined],

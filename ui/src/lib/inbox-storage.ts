@@ -31,10 +31,38 @@ export function saveDismissedInboxAlerts(ids: Set<string>) {
   }
 }
 
-export function buildInboxDismissedAtByKey(dismissals: InboxDismissal[]): Map<string, number> {
-  return new Map(
-    dismissals.map((dismissal) => [dismissal.itemKey, normalizeTimestamp(dismissal.dismissedAt)]),
-  );
+/** Row kinds of Chat sharing: a received share and a conversation with unread text. */
+const CHAT_SHARING_KEY = /^(share|dm):/;
+
+export function buildInboxDismissedAtByKey(dismissals: InboxDismissal[], now: number = Date.now()): Map<string, number> {
+  const entries: Array<[string, number]> = [];
+  for (const dismissal of dismissals) {
+    // For a share or a conversation the server counts a snooze as hidden only
+    // until it ends, whatever arrives meanwhile. The rows follow the same
+    // rule, so the badge never counts a row the Inbox does not show.
+    if (dismissal.kind === "snooze" && CHAT_SHARING_KEY.test(dismissal.itemKey)) {
+      const until = dismissal.snoozedUntil ? normalizeTimestamp(dismissal.snoozedUntil) : 0;
+      if (until > now) entries.push([dismissal.itemKey, Number.POSITIVE_INFINITY]);
+      continue;
+    }
+    entries.push([dismissal.itemKey, normalizeTimestamp(dismissal.dismissedAt)]);
+  }
+  return new Map(entries);
+}
+
+/**
+ * When the next snooze of a share or a conversation ends, or null when none
+ * is running. The map above hides such a row only until then, so whoever
+ * holds the map builds it again at this time.
+ */
+export function nextChatSharingSnoozeEnd(dismissals: InboxDismissal[], now: number = Date.now()): number | null {
+  let next: number | null = null;
+  for (const dismissal of dismissals) {
+    if (dismissal.kind !== "snooze" || !dismissal.snoozedUntil || !CHAT_SHARING_KEY.test(dismissal.itemKey)) continue;
+    const until = normalizeTimestamp(dismissal.snoozedUntil);
+    if (until > now && (next === null || until < next)) next = until;
+  }
+  return next;
 }
 
 export function loadReadInboxItems(): Set<string> {

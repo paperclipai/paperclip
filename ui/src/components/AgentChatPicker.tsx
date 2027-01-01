@@ -1,5 +1,5 @@
 import { uiStyle } from "@/lib/ui-refresh";
-import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
+import { ANALYTICS_MASK_CLASS, ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { Agent } from "@paperclipai/shared";
@@ -20,6 +20,8 @@ export interface AgentChatPickerPerson {
   preview: string;
   /** True when `preview` is text of a message, which is work content. */
   hasMessages?: boolean;
+  /** True when the preview is only the start of the message: it is masked in session replay. */
+  previewCut?: boolean;
   unread: number;
 }
 
@@ -140,7 +142,7 @@ function AgentChatPickerResults({ agents, onSelect, onComplete, loading, error, 
                     </Avatar>
                     <span className="flex min-w-0 flex-1 flex-col gap-0.5">
                       <span className="truncate font-medium">{person.name}</span>
-                      <span className={cn("truncate text-xs text-muted-foreground", person.hasMessages ? ANALYTICS_WORK_CONTENT_CLASS : null)}>{person.preview}</span>
+                      <span className={cn("truncate text-xs text-muted-foreground", person.hasMessages ? (person.previewCut ? ANALYTICS_MASK_CLASS : ANALYTICS_WORK_CONTENT_CLASS) : null)}>{person.preview}</span>
                     </span>
                     {person.unread > 0 && <Badge variant="ghost" aria-label={`${person.unread} unread ${person.unread === 1 ? "message" : "messages"} from ${person.name}`} className="count-unread shrink-0">{person.unread}</Badge>}
                   </Link>

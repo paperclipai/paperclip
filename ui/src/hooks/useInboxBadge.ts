@@ -12,12 +12,16 @@ import { useChatInitialLoadSettled } from "./useChatInitialLoadSettled";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "./useSharedPolling";
 import {
   buildInboxDismissedAtByKey,
+  nextChatSharingSnoozeEnd,
   loadDismissedInboxAlerts,
   saveDismissedInboxAlerts,
   loadReadInboxItems,
   saveReadInboxItems,
   READ_ITEMS_KEY,
 } from "../lib/inbox-storage";
+
+/** The longest delay a browser timer holds; a later deadline is reached in steps. */
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
 
 export function useDismissedInboxAlerts() {
   const [dismissed, setDismissed] = useState<Set<string>>(loadDismissedInboxAlerts);
@@ -125,9 +129,23 @@ export function useInboxDismissals(
     onSettled: invalidateDismissalConsumers,
   });
 
+  // A snoozed share or conversation is hidden only until its snooze ends.
+  // The server keeps returning the same records, so nothing else would build
+  // the map again at that time: a timer does, at the next deadline.
+  const [snoozeEndsSeen, setSnoozeEndsSeen] = useState(0);
+  useEffect(() => {
+    const next = nextChatSharingSnoozeEnd(dismissals);
+    if (next === null) return;
+    const timer = setTimeout(
+      () => setSnoozeEndsSeen((count) => count + 1),
+      Math.min(Math.max(next - Date.now(), 0) + 1, MAX_TIMER_DELAY_MS),
+    );
+    return () => clearTimeout(timer);
+  }, [dismissals, snoozeEndsSeen]);
   const dismissedAtByKey = useMemo(
     () => buildInboxDismissedAtByKey(dismissals),
-    [dismissals],
+    // snoozeEndsSeen is not read: it changes when a snooze ends, to build the map again.
+    [dismissals, snoozeEndsSeen],
   );
 
   // Stable identities (react-query keeps `mutate` referentially stable) so

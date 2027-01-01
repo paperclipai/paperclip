@@ -5,6 +5,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Issue, ReceivedChatShareSummary } from "@paperclipai/shared";
+import * as inboxLib from "@/lib/inbox";
 import { queryKeys } from "@/lib/queryKeys";
 import { Inbox } from "./Inbox";
 
@@ -25,6 +26,8 @@ const api = vi.hoisted(() => ({
   liveRuns: vi.fn(),
   receivedShares: vi.fn(),
   markShareRead: vi.fn(),
+  directChats: vi.fn(),
+  markDirectChatRead: vi.fn(),
 }));
 const route = vi.hoisted(() => ({
   params: new URLSearchParams("view=mine"),
@@ -42,6 +45,7 @@ vi.mock("@/api/issues", () => ({
 }));
 vi.mock("@/api/approvals", () => ({ approvalsApi: { list: api.approvals } }));
 vi.mock("@/api/chatShares", () => ({ chatSharesApi: { listReceivedPage: api.receivedShares, markRead: api.markShareRead } }));
+vi.mock("@/api/directChats", () => ({ directChatsApi: { list: api.directChats, markRead: api.markDirectChatRead } }));
 vi.mock("@/api/agents", () => ({ agentsApi: { list: api.agents } }));
 vi.mock("@/api/projects", () => ({ projectsApi: { list: api.projects } }));
 vi.mock("@/api/access", () => ({
@@ -118,6 +122,9 @@ function receivedShare(overrides: Partial<ReceivedChatShareSummary> = {}): Recei
   };
 }
 
+/** Key lookups allowed for each Inbox row in the large-list test. */
+const WORK_PER_ROW = 20;
+
 describe("Inbox received chat shares", () => {
   let client: QueryClient;
   let root: Root;
@@ -151,6 +158,8 @@ describe("Inbox received chat shares", () => {
     });
     api.receivedShares.mockResolvedValue({ shares: [receivedShare()], nextBefore: null });
     api.markShareRead.mockResolvedValue({ readAt: "2026-12-02T00:00:00.000Z" });
+    api.directChats.mockResolvedValue([]);
+    api.markDirectChatRead.mockResolvedValue({ changed: true });
     client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     client.setQueryData(queryKeys.auth.session, { user: { id: "user-1" }, session: { userId: "user-1" } });
     container = document.createElement("div");
@@ -236,6 +245,95 @@ describe("Inbox received chat shares", () => {
     expect([...container.querySelectorAll("button")].some((button) => button.textContent === "Show more shared messages")).toBe(false);
   });
 
+  it("shows a conversation with unread text as a row that opens it, and reads it from the dot", async () => {
+    api.experimentalSettings.mockResolvedValue({ enableChatSharing: true });
+    const chat = (unreadText: { count: number; latestBody: string; latestAt: string } | null, userId = "user-2") => ({
+      id: `chat-${userId}`, companyId: "company-1", userId, lastMessageAt: "2026-12-03T10:00:00.000Z",
+      lastMessage: null, unreadCount: unreadText?.count ?? 0, unreadText,
+    });
+    api.directChats.mockResolvedValue([
+      chat({ count: 2, latestBody: "Lunch at noon?", latestAt: "2026-12-03T10:00:00.000Z" }),
+      chat(null, "user-3"),
+    ]);
+    await renderInbox();
+
+    await vi.waitFor(() => expect(container.querySelector('[data-direct-chat-row="user-2"]')).not.toBeNull());
+    const row = container.querySelector<HTMLElement>('[data-direct-chat-row="user-2"]')!;
+    expect(row.textContent).toContain("Dana Sender sent 2 messages");
+    expect(row.textContent).toContain("Lunch at noon?");
+    expect(row.querySelector("a")?.getAttribute("href")).toBe("/chats/people/user-2");
+    expect(container.querySelector('[data-direct-chat-row="user-3"]')).toBeNull();
+
+    api.directChats.mockResolvedValue([chat(null)]);
+    await act(async () => row.querySelector<HTMLButtonElement>('button[aria-label="Mark as read"]')!.click());
+    expect(api.markDirectChatRead).toHaveBeenCalledWith("company-1", "user-2", "2026-12-03T10:00:00.000Z");
+    await vi.waitFor(() => expect(container.querySelector('[data-direct-chat-row="user-2"]')).toBeNull());
+  });
+
+  it("does not say the Inbox is empty while conversations are still loading", async () => {
+    api.experimentalSettings.mockResolvedValue({ enableChatSharing: true });
+    api.inboxMine.mockResolvedValue({ userId: "user-1", issues: [], contextIssues: [], failureRuns: [], failureIssueIds: [] });
+    api.receivedShares.mockResolvedValue({ shares: [], nextBefore: null });
+    let answer: (chats: unknown[]) => void = () => {};
+    api.directChats.mockImplementation(() => new Promise((resolve) => { answer = resolve; }));
+    await act(async () => {
+      root.render(<QueryClientProvider client={client}><Inbox tab="mine" surfaceLabel="Inbox" /></QueryClientProvider>);
+    });
+    await vi.waitFor(() => expect(api.directChats).toHaveBeenCalled());
+    await vi.waitFor(() => expect(container.textContent).toContain("Loading messages"));
+    expect(container.textContent).not.toMatch(/inbox zero/i);
+
+    await act(async () => {
+      answer([{
+        id: "chat-user-2", companyId: "company-1", userId: "user-2", lastMessageAt: "2026-12-03T10:00:00.000Z", lastMessage: null,
+        unreadCount: 1, unreadText: { count: 1, latestBody: "Lunch at noon?", latestAt: "2026-12-03T10:00:00.000Z" },
+      }]);
+    });
+    await vi.waitFor(() => expect(container.querySelector('[data-direct-chat-row="user-2"]')).not.toBeNull());
+  });
+
+  it("shows loaded tasks at once while conversations are still loading", async () => {
+    api.experimentalSettings.mockResolvedValue({ enableChatSharing: true });
+    api.directChats.mockImplementation(() => new Promise(() => {}));
+    await renderInbox();
+    expect(api.directChats).toHaveBeenCalled();
+    expect(container.querySelectorAll("[data-task]")).toHaveLength(1);
+    expect(container.textContent).not.toContain("Loading messages");
+  });
+
+  it("keeps the work for a full list of unread conversations linear", async () => {
+    api.experimentalSettings.mockResolvedValue({ enableChatSharing: true });
+    const count = 200;
+    api.directory.mockResolvedValue({
+      users: Array.from({ length: count }, (_unused, index) => ({
+        principalId: `person-${index}`, status: "active",
+        user: { id: `person-${index}`, name: `Person ${index}`, email: null, image: null },
+      })),
+    });
+    api.directChats.mockResolvedValue(Array.from({ length: count }, (_unused, index) => ({
+      id: `chat-${index}`, companyId: "company-1", userId: `person-${index}`,
+      lastMessageAt: new Date(1_800_000_000_000 - index * 60_000).toISOString(), lastMessage: null, unreadCount: 1,
+      unreadText: { count: 1, latestBody: `Message ${index}`, latestAt: new Date(1_800_000_000_000 - index * 60_000).toISOString() },
+    })));
+    // Every row asks for its key a fixed number of times. The counter throws
+    // if that grows with the square of the list, or on re-renders that change no data.
+    const WORK_LIMIT = count * WORK_PER_ROW;
+    let keyLookups = 0;
+    const realKey = inboxLib.getInboxWorkItemKey;
+    const keySpy = vi.spyOn(inboxLib, "getInboxWorkItemKey").mockImplementation((item) => {
+      if (++keyLookups > WORK_LIMIT) throw new Error(`Exceeded linear work limit (${WORK_LIMIT})`);
+      return realKey(item);
+    });
+    try {
+      await renderInbox();
+      await vi.waitFor(() => expect(container.querySelectorAll("[data-direct-chat-row]")).toHaveLength(count));
+      expect(container.querySelector('[data-direct-chat-row="person-0"]')?.textContent).toContain("Person 0 sent a message");
+      expect(keyLookups).toBeGreaterThan(0);
+    } finally {
+      keySpy.mockRestore();
+    }
+  });
+
   it("requests and shows nothing while Chat sharing is off", async () => {
     api.experimentalSettings.mockResolvedValue({});
     await renderInbox();
@@ -243,6 +341,7 @@ describe("Inbox received chat shares", () => {
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
     expect(api.experimentalSettings).toHaveBeenCalled();
     expect(api.receivedShares).not.toHaveBeenCalled();
+    expect(api.directChats).not.toHaveBeenCalled();
     expect(container.querySelector("[data-chat-share-row]")).toBeNull();
   });
 });
