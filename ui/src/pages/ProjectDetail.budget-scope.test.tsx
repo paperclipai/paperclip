@@ -117,6 +117,7 @@ vi.mock("@/lib/router", () => ({
   useParams: () => route.params,
   useNavigate: () => route.navigate,
   useLocation: () => ({ pathname: route.pathname, search: route.search, hash: "" }),
+  useSearchParams: () => [new URLSearchParams(route.search), vi.fn()] as const,
   Navigate: ({ to }: { to: string }) => <div data-navigate={to} />,
   Link: ({ children, to }: { children: ReactNode; to: string }) => <a href={to}>{children}</a>,
 }));
