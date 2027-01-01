@@ -10,7 +10,7 @@ import { AgentSetupPrompt } from "../AgentSetupPrompt";
 import { DotManualPairingGuide } from "../DotManualPairingGuide";
 import { Button } from "../ui/button";
 import { DialogDescription, DialogTitle } from "../ui/dialog";
-import { dotSubscriptionRenewal } from "@/lib/dot-setup-prompt";
+import { dotSubscriptionRenewal, type DotVerificationTarget } from "@/lib/dot-setup-prompt";
 import { cn } from "@/lib/utils";
 
 export type ExternalAgentPreset = "dot" | "grok_bot" | "muse" | "claude_duet" | "hermes" | "other";
@@ -171,7 +171,7 @@ export function MuseConnectionChecks({ state }: { state: MuseConnectionState }) 
 /** Shared presentation for the invitation flow. The caller owns invitations and watching. */
 export function ExternalAgentInviteContent({
   preset, prompt, companyName, museAgentName, museAgentId, connection, onSelect, onBack, onClose, onCopied, validateDotPrompt, onRetry, onNewPrompt,
-  dotDisabledReason, dotResourceUrl, dotApprovalPending, dotAccountPending, grokDisabledReason, busy = false, error, approvalHref, museEnabled = false, duetEnabled = false, museConnection, museDraft, onMuseDraftChange, onMuseContinue,
+  dotDisabledReason, dotResourceUrl, dotVerification, dotApprovalPending, dotAccountPending, grokDisabledReason, busy = false, error, approvalHref, museEnabled = false, duetEnabled = false, museConnection, museDraft, onMuseDraftChange, onMuseContinue,
 }: {
   museEnabled?: boolean;
   duetEnabled?: boolean;
@@ -183,6 +183,7 @@ export function ExternalAgentInviteContent({
   onMuseContinue?: () => void;
   dotDisabledReason?: string;
   dotResourceUrl?: string | null;
+  dotVerification?: DotVerificationTarget;
   grokDisabledReason?: string;
   busy?: boolean;
   error?: string;
@@ -286,7 +287,8 @@ export function ExternalAgentInviteContent({
           <p className="text-xs text-muted-foreground">Receiver contact is persisted in batches and may lag. Setup never creates a task. Provider usage and cost are unavailable.</p>
         </>
         : busy && !prompt && connection.phase === "waiting" && !(dot && dotResourceUrl) ? <p role="status" className="text-sm text-muted-foreground">Preparing your invitation…</p> : dot ? <>
-        {!expired && !dotUnavailable && connection.phase !== "ready" && dotResourceUrl && <DotManualPairingGuide resourceUrl={dotResourceUrl} connected={connecting} />}
+        {!expired && !dotUnavailable && connection.phase !== "ready" && dotResourceUrl &&
+          <DotManualPairingGuide resourceUrl={dotResourceUrl} connected={connecting} verification={dotVerification} />}
         <div className="border-t pt-6"><DotConnectionChecks state={connection} />
           {connection.phase === "waiting" && <p className="mt-4 text-xs text-muted-foreground">Dot uses your OpenAI account. Provider usage and cost aren’t reported to Paperclip.</p>}</div>
         {connection.problem === "event_timeout" && <Button variant="outline" disabled={busy} onClick={onRetry}>Retry test event</Button>}

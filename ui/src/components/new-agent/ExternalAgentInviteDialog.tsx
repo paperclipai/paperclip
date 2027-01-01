@@ -15,7 +15,7 @@ import { useCompany } from "@/context/CompanyContext";
 import { queryKeys } from "@/lib/queryKeys";
 import { buildAgentOnboardingPrompt } from "@/lib/agent-onboarding-prompt";
 import { dotConnectionQuery } from "@/lib/dot-connection-query";
-import { buildDotSetupPrompt } from "@/lib/dot-setup-prompt";
+import { buildDotSetupPrompt, dotVerificationTarget } from "@/lib/dot-setup-prompt";
 import { GrokBotSetup } from "./GrokBotSetup";
 import { DuetSetup } from "./DuetSetup";
 import { MuseFreshSetup } from "./MuseFreshSetup";
@@ -297,6 +297,8 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
         approvalHref={pendingApproval && invitation?.approvalId ? `/approvals/${invitation.approvalId}` : undefined}
         dotApprovalPending={preset === "dot" && pendingApproval && !invitation?.approvalId}
         dotAccountPending={preset === "dot" && !dotIdentityReady}
+        dotVerification={dotIdentityReady && state.isSuccess && state.isFetchedAfterMount
+          ? dotVerificationTarget(state.data, companyId, invitation?.agent.id, dotUserId ?? undefined) : undefined}
         onSelect={kind => { if (kind === "dot" && dotDisabledReason) return; setPreset(kind); if (kind !== "muse" && kind !== "grok_bot" && kind !== "claude_duet" && (kind === "dot" ? !invitation : !genericPrompt)) generate.mutate(kind); }}
         onBack={backFromInvite} onClose={preset ? () => {
           if (preset === "dot" && connection.phase === "ready" && !connection.problem) storeDotInvitationAgent(dotStorageKey, null);

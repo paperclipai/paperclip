@@ -6,7 +6,7 @@ import { useAccountIdentity } from "../api/companies-query";
 import { dotInvitationsApi, type DotConnection, type DotPairing } from "../api/dotInvitations";
 import { Button } from "./ui/button";
 import { dotConnectionQuery } from "../lib/dot-connection-query";
-import { buildDotSetupPrompt, dotChatPrompt, dotSubscriptionRenewal } from "../lib/dot-setup-prompt";
+import { buildDotSetupPrompt, dotChatPrompt, dotSubscriptionRenewal, dotVerificationTarget } from "../lib/dot-setup-prompt";
 import { AgentSetupPrompt } from "./AgentSetupPrompt";
 import { DotManualPairingGuide } from "./DotManualPairingGuide";
 import { QueryErrorState, useQueryView } from "./QueryView";
@@ -92,7 +92,11 @@ export function DotRunnerConnection({ companyId, agentId }: {
       <p className="text-xs text-muted-foreground">Setup prompt expires {new Date(pairing.expiresAt).toLocaleTimeString()}.</p>
     </div>}
     {pending && !setupPrompt && <p className="text-sm text-muted-foreground">Get a fresh code to continue setup. If you already added a plugin for this agent in ChatGPT, keep using it.</p>}
-    {resourceUrl && b && b.status !== "ready" && (pending || b.connected) && <DotManualPairingGuide resourceUrl={resourceUrl} connected={b.connected} />}
+    {resourceUrl && b && b.status !== "ready" && (pending || b.connected) && <DotManualPairingGuide
+      resourceUrl={resourceUrl} connected={b.connected}
+      verification={userId && !updatesPaused && !revoke.isPending && !pair.isPending
+        ? dotVerificationTarget(state.data, companyId, agentId, userId) : undefined}
+    />}
     {chat && userId && companyId && <details key={chat.bindingId} className="text-sm">
       <summary className="cursor-pointer font-medium">Task lookups in chat</summary>
       <p className="my-3 text-muted-foreground">

@@ -91,11 +91,11 @@ describe("DotRunnerConnection", () => {
     const disconnect = () => Array.from(el.querySelectorAll("button")).find(button => button.textContent === "Revoke connection");
     await act(async () => { disconnect()!.click(); });
     expect(apiMock.delete).toHaveBeenCalledExactlyOnceWith(`${path}?expectedBindingId=${originalId}`);
+    await vi.waitFor(() => expect(el.querySelector('[role="alert"]')?.textContent).toContain(message));
     expect(apiMock.get).toHaveBeenCalledTimes(2);
-    expect(el.textContent).toContain("The connection changed.");
     await act(async () => { disconnect()!.click(); });
     expect(apiMock.delete).toHaveBeenNthCalledWith(2, `${path}?expectedBindingId=${replacementId}`);
-    expect(disconnect()).toBeUndefined();
+    await vi.waitFor(() => expect(disconnect()).toBeUndefined());
   });
 
   it("rechecks an idle subscription at each server deadline and notices renewal without pairing", async () => {
@@ -280,13 +280,41 @@ describe("DotRunnerConnection", () => {
     await vi.waitFor(() => expect(el.querySelector('button[aria-label="Set up with Dot"]')).not.toBeNull());
     expect(el.querySelector("details")?.open).toBe(true);
 
-    apiMock.get.mockResolvedValue({ ...state, binding: { ...state.binding, id: nextId, status: "connected", connected: true } });
+    const connected = { ...state.binding, id: nextId, generation: 1, status: "connected", connected: true };
+    apiMock.get.mockResolvedValue({ ...state, binding: connected });
     const refresh = Array.from(el.querySelectorAll("button")).find(button => button.textContent === "Refresh connection")!;
     await act(async () => refresh.click());
     await vi.waitFor(() => expect(el.textContent).toContain("Connection: connected"));
     expect(el.querySelector("details")?.open).toBe(true);
     expect(el.querySelector("details")?.textContent).toContain("attach the plugin if needed");
     expect(el.querySelector("details")?.textContent).not.toContain("Enter the one-use code");
+    const finish = el.querySelector<HTMLButtonElement>('button[aria-label="Copy verification prompt"]');
+    expect(finish).not.toBeNull();
+    await act(async () => finish!.click());
+    await vi.waitFor(() => expect(copy).toHaveBeenCalledOnce());
+    const prompt = copy.mock.calls[0]![0] as string;
+    expect(prompt).toContain(`bindingId=${nextId}`);
+    expect(prompt).toContain("paperclip_dot_confirm_event");
+    expect(prompt).not.toMatch(/fake-renewed-code|paperclip_dot_pair|paperclip_dot_set_avatar|I authorize|https?:/i);
+    expect(apiMock.post).toHaveBeenCalledOnce();
+    apiMock.get.mockResolvedValue({ ...state, binding: { ...connected, status: "ready", subscriptionVerified: true } });
+    await act(async () => refresh.click());
+    await vi.waitFor(() => expect(el.textContent).toContain("Connection: ready"));
+    expect(el.querySelector('button[aria-label="Copy verification prompt"]')).toBeNull();
+  });
+
+  it("does not copy verification for a binding replaced while the guide is open", async () => {
+    const connected = { enabled: true, resourceUrl: "https://paperclip.example/mcp/runner", canConfigureConnection: true,
+      binding: { id: "original", generation: 1, connected: true, status: "connected", subscriptionVerified: false } };
+    apiMock.get.mockResolvedValueOnce(connected)
+      .mockResolvedValue({ ...connected, binding: { ...connected.binding, generation: 2 } });
+    const el = await renderConnection();
+    el.querySelector("details")!.open = true;
+    const finish = el.querySelector<HTMLButtonElement>('button[aria-label="Copy verification prompt"]');
+    expect(finish).not.toBeNull();
+    await act(async () => finish!.click());
+    await vi.waitFor(() => expect(el.querySelector('details p[role="status"]')?.textContent).toContain("Refresh"));
+    expect(copy).not.toHaveBeenCalled();
   });
 
   it("keeps Dot setup short and explicitly scopes avatar import, replies, and task reads", () => {
