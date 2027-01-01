@@ -18,7 +18,13 @@ import { normalizePaperclipRunnerAdapterConfig } from "@paperclipai/adapter-util
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { agentRecordQueries, type UpdateAgentOptions, type AgentConfigurationPatch, type AgentConfigurationRecord, isPlainRecord, buildConfigSnapshot,
   hasConfigPatchFields, changedPendingApprovalConfigFields, diffConfigSnapshot, jsonEqual } from "../lib/agent-records.js";
-import { CEO_HIRING_DENIAL_KEY, ceoHiringDenial, normalizeAgentPermissions } from "../lib/agent-permissions.js";
+import {
+  CEO_HIRING_DENIAL_KEY,
+  ROOT_AGENT_DEFAULT_GRANT_DENIALS_KEY,
+  ceoHiringDenial,
+  normalizeAgentPermissions,
+  rootAgentDefaultGrantDenials,
+} from "../lib/agent-permissions.js";
 import type { ActivityPublication } from "../types/activity-publication.js";
 import { logActivity } from "./activity-log.js";
 import { secretService, assertClaudeOAuthBindingInvariant } from "./secrets.js";
@@ -100,11 +106,21 @@ export async function prepareAgentConfiguration(db: Db, existing: AgentConfigura
     // Only the permissions control records a CEO hiring restriction. Keep an
     // existing one unless this write turns hiring on, and never take one from input.
     const incoming = data.permissions && typeof data.permissions === "object" && !Array.isArray(data.permissions)
-      ? Object.fromEntries(Object.entries(data.permissions).filter(([key]) => key !== CEO_HIRING_DENIAL_KEY)) : data.permissions;
+      ? Object.fromEntries(Object.entries(data.permissions).filter(([key]) =>
+          key !== CEO_HIRING_DENIAL_KEY && key !== ROOT_AGENT_DEFAULT_GRANT_DENIALS_KEY)) : data.permissions;
     const denial = ceoHiringDenial(existing.permissions);
+    const grantDenials = rootAgentDefaultGrantDenials(existing.permissions);
+    const incomingRecord = incoming && typeof incoming === "object" && !Array.isArray(incoming)
+      ? incoming as Record<string, unknown> : null;
     normalizedPatch.permissions = normalizeAgentPermissions(
-      denial && (incoming as Record<string, unknown> | null)?.canCreateAgents !== true
-        ? { ...(incoming as Record<string, unknown>), [CEO_HIRING_DENIAL_KEY]: denial } : incoming,
+      incomingRecord
+        ? {
+            ...incomingRecord,
+            ...(denial && incomingRecord.canCreateAgents !== true ? { [CEO_HIRING_DENIAL_KEY]: denial } : {}),
+            ...(Object.keys(grantDenials).length > 0
+              ? { [ROOT_AGENT_DEFAULT_GRANT_DENIALS_KEY]: grantDenials } : {}),
+          }
+        : incoming,
     );
   }
   if (

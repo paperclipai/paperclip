@@ -8,6 +8,11 @@ import { accessService } from "../services/access.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../services/activity-log.js";
 import { canActorReadPrivateAgent } from "../services/agent-privacy.js";
 import { invalidatePermissionGrantReadCache } from "../services/membership-read-cache.js";
+import {
+  ROOT_AGENT_DEFAULT_GRANT_KEYS,
+  withRootAgentDefaultGrantDenial,
+  type RootAgentDefaultGrantKey,
+} from "../lib/agent-permissions.js";
 import { assertAuthenticated, assertBoard, assertCompanyAccess, hasCompanyAccess } from "./authz.js";
 
 export function agentPermissionGrantRoutes(db: Db) {
@@ -29,6 +34,7 @@ export function agentPermissionGrantRoutes(db: Db) {
           visibility: agents.visibility,
           privacyOwnerUserId: agents.privacyOwnerUserId,
           ownerTeamId: agents.ownerTeamId,
+          permissions: agents.permissions,
         })
         .from(agents)
         .where(eq(agents.id, id))
@@ -72,6 +78,20 @@ export function agentPermissionGrantRoutes(db: Db) {
           eq(principalPermissionGrants.principalId, agent.id),
           eq(principalPermissionGrants.permissionKey, permissionKey),
         ));
+      }
+      if ((ROOT_AGENT_DEFAULT_GRANT_KEYS as readonly string[]).includes(permissionKey)) {
+        await tx.update(agents).set({
+          permissions: withRootAgentDefaultGrantDenial(
+            agent.permissions,
+            permissionKey as RootAgentDefaultGrantKey,
+            enabled ? null : {
+              actorType: "user",
+              actorId: req.actor.userId ?? null,
+              at: new Date().toISOString(),
+            },
+          ),
+          updatedAt: new Date(),
+        }).where(eq(agents.id, agent.id));
       }
       await logActivity(txDb, {
         companyId: agent.companyId, actorType: "user", actorId: req.actor.userId ?? "board",

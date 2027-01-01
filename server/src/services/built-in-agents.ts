@@ -29,6 +29,7 @@ import {
 import { companySkillService } from "./company-skills.js";
 import { routineService } from "./routines.js";
 import { accessService } from "./access.js";
+import { ROOT_AGENT_DEFAULT_GRANT_KEYS, rootAgentDefaultGrantDenials } from "../lib/agent-permissions.js";
 import { listAdapterModels } from "../adapters/registry.js";
 import {
   resourceStatus,
@@ -368,7 +369,6 @@ const DEFINITIONS_BY_KEY = new Map(DEFINITIONS.map((definition) => [definition.k
 // seeded. Add a definition key here to restore automatic provisioning.
 const AUTO_PROVISION_ON_COMPANY_CREATE_KEYS = new Set<string>([]);
 
-const ROOT_AGENT_DEFAULT_CHANGE_GRANTS: PermissionKey[] = ["agents:configure", "skills:create"];
 const BUILT_IN_AGENT_DEFAULT_GRANTS: Record<string, PermissionKey[]> = {
   "reflection-coach": ["agents:suggest-changes", "skills:suggest-changes"],
 };
@@ -740,7 +740,13 @@ export function builtInAgentService(db: Db) {
       agent.status !== "pending_approval"
     );
     if (rootCeoRows.length !== 1) return 0;
-    return ensureAgentDefaultGrants(companyId, rootCeoRows[0]!.id, ROOT_AGENT_DEFAULT_CHANGE_GRANTS);
+    const rootCeo = rootCeoRows[0]!;
+    const denials = rootAgentDefaultGrantDenials(rootCeo.permissions);
+    return ensureAgentDefaultGrants(
+      companyId,
+      rootCeo.id,
+      ROOT_AGENT_DEFAULT_GRANT_KEYS.filter((permissionKey) => !denials[permissionKey]),
+    );
   }
 
   async function ensureCompanyDefaultAgentGrants(companyId: string) {

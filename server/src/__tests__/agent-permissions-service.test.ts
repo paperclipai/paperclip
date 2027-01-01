@@ -42,6 +42,19 @@ describe("agent permissions service", () => {
     expect(normalizeAgentPermissions({}, { role: "engineer" }).canCreateAgents).toBe(false);
   });
 
+  it("keeps recorded root CEO default grant denials and drops malformed ones", () => {
+    const denial = { actorType: "user", actorId: "board-user", at: "2026-11-08T00:00:00.000Z" };
+    expect(normalizeAgentPermissions({
+      rootAgentDefaultGrantsDeniedBy: {
+        "agents:configure": denial,
+        "skills:create": { actorType: "forged" },
+        "tasks:assign": denial,
+      },
+    }, { role: "ceo" }).rootAgentDefaultGrantsDeniedBy).toEqual({ "agents:configure": denial });
+    expect(normalizeAgentPermissions({ rootAgentDefaultGrantsDeniedBy: "forged" }, { role: "ceo" }))
+      .not.toHaveProperty("rootAgentDefaultGrantsDeniedBy");
+  });
+
   it("withholds agent-creation authority from new low-trust agents", () => {
     expect(defaultAgentPermissions({ lowTrust: true, context: "create" }).canCreateAgents).toBe(false);
     expect(
