@@ -178,7 +178,8 @@ describe("Inbox received chat shares", () => {
 
     await vi.waitFor(() => expect(container.querySelector('[data-chat-share-row="share-1"]')).not.toBeNull());
     const row = container.querySelector<HTMLElement>('[data-chat-share-row="share-1"]')!;
-    expect(api.receivedShares).toHaveBeenCalledWith("company-1", null);
+    // The query's signal goes with the request, so a switch of company cancels it.
+    expect(api.receivedShares).toHaveBeenCalledWith("company-1", null, { signal: expect.any(AbortSignal) });
     expect(row.textContent).toContain("Dana Sender shared 2 messages and 1 artifact");
     expect(row.textContent).toContain("PAP-42");
     expect(row.textContent).toContain("Quarterly budget");
@@ -231,7 +232,7 @@ describe("Inbox received chat shares", () => {
     expect(more).toBeDefined();
     await act(async () => { more!.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
     await vi.waitFor(() => expect(container.querySelector('[data-chat-share-row="share-old"]')).not.toBeNull());
-    expect(api.receivedShares).toHaveBeenLastCalledWith("company-1", "2026-11-01T00:00:00.000Z");
+    expect(api.receivedShares).toHaveBeenLastCalledWith("company-1", "2026-11-01T00:00:00.000Z", { signal: expect.any(AbortSignal) });
     expect([...container.querySelectorAll("button")].some((button) => button.textContent === "Show more shared messages")).toBe(false);
   });
 

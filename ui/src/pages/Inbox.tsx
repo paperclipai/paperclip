@@ -1056,7 +1056,7 @@ function StreamlinedInbox({
     fetchNextPage: loadMoreChatShares,
   } = useInfiniteQuery({
     queryKey: queryKeys.chatShares.received(selectedCompanyId ?? "__disabled__"),
-    queryFn: ({ pageParam }) => chatSharesApi.listReceivedPage(selectedCompanyId!, pageParam),
+    queryFn: ({ pageParam, signal }) => chatSharesApi.listReceivedPage(selectedCompanyId!, pageParam, { signal }),
     initialPageParam: null as string | null,
     getNextPageParam: (last) => last.nextBefore,
     enabled: chatSharingEnabled && !!selectedCompanyId,
