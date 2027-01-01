@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { agentWakeupRequests, heartbeatRuns, issueRelations, issues } from "@paperclipai/db";
+import { agentWakeupRequests, agents, heartbeatRuns, issueRelations, issues } from "@paperclipai/db";
 
 export const BLOCKER_ATTENTION_MAX_DEPTH = 8;
 export const BLOCKER_ATTENTION_MAX_NODES = 2000;
@@ -493,6 +493,7 @@ export async function probeBlockedRootsFastPath(
   dbOrTx: { execute: <T>(query: ReturnType<typeof sql>) => Promise<T[]> },
   companyId: string,
   roots: ReadonlyArray<{ id: string; executionRunId?: string | null }>,
+  invokableAgentStatuses: ReadonlySet<string>,
 ): Promise<Map<string, BlockedRootProbeRow>> {
   if (roots.length === 0) return new Map();
   const rootIds = roots.map((root) => root.id);
@@ -557,6 +558,13 @@ export async function probeBlockedRootsFastPath(
               and ${blockerAttentionActiveWakeStatusCondition()}
               and (${agentWakeupRequests.runId} is null or ${activeBlockerRunStatusCondition()})
               and (${agentWakeupRequests.payload} ->> 'issueId') = p.id::text
+              and exists (
+                select 1
+                from ${agents}
+                where ${agents.id} = ${agentWakeupRequests.agentId}
+                  and ${agents.companyId} = ${companyId}
+                  and ${agents.status} = any(${sql.param([...invokableAgentStatuses])}::text[])
+              )
           )
         )
       end as has_active_work
