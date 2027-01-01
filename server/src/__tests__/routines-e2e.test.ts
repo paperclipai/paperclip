@@ -398,8 +398,6 @@ describeEmbeddedPostgres("routine routes end-to-end", () => {
     async (signingMode) => {
       vi.stubEnv("PAPERCLIP_API_URL", "http://localhost:3100");
       vi.stubEnv("PAPERCLIP_IN_WORKTREE", "false");
-      // Deterministic end-to-end lifecycle: dispatch completes before the 202
-      // is answered (the queue path itself is covered by service tests).
       vi.stubEnv("PAPERCLIP_FIRE_DISPATCH_INLINE", "1");
       const { companyId, agentId, projectId, userId } = await seedFixture();
       const board = await createApp({ type: "board", source: "local_implicit", userId, isInstanceAdmin: true });
@@ -492,8 +490,6 @@ describeEmbeddedPostgres("routine routes end-to-end", () => {
   it("uses the normal public webhook for verified caller provenance and routine-wide receipts", async () => {
     vi.stubEnv("PAPERCLIP_API_URL", "http://localhost:3100");
     vi.stubEnv("PAPERCLIP_IN_WORKTREE", "false");
-    // Deterministic end-to-end lifecycle: dispatch completes before the 202
-    // is answered (the queue path itself is covered by service tests).
     vi.stubEnv("PAPERCLIP_FIRE_DISPATCH_INLINE", "1");
     vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", randomUUID().repeat(2));
     const { companyId, agentId, projectId, userId } = await seedFixture();
@@ -560,8 +556,6 @@ describeEmbeddedPostgres("routine routes end-to-end", () => {
   it("keeps setup deliveries out of runs, persists test receipts, and restores removed triggers", async () => {
     vi.stubEnv("PAPERCLIP_API_URL", "http://localhost:3100");
     vi.stubEnv("PAPERCLIP_IN_WORKTREE", "false");
-    // Deterministic end-to-end lifecycle: dispatch completes before the 202
-    // is answered (the queue path itself is covered by service tests).
     vi.stubEnv("PAPERCLIP_FIRE_DISPATCH_INLINE", "1");
     const { companyId, agentId, projectId, userId } = await seedFixture();
     const board = await createApp({ type: "board", source: "local_implicit", userId, isInstanceAdmin: true });
@@ -621,8 +615,6 @@ describeEmbeddedPostgres("routine routes end-to-end", () => {
   it("puts a live webhook back into test mode without starting runs and restores its last real delivery", async () => {
     vi.stubEnv("PAPERCLIP_API_URL", "http://localhost:3100");
     vi.stubEnv("PAPERCLIP_IN_WORKTREE", "false");
-    // Deterministic end-to-end lifecycle: dispatch completes before the 202
-    // is answered (the queue path itself is covered by service tests).
     vi.stubEnv("PAPERCLIP_FIRE_DISPATCH_INLINE", "1");
     const { companyId, agentId, projectId, userId } = await seedFixture();
     const board = await createApp({ type: "board", source: "local_implicit", userId, isInstanceAdmin: true });
@@ -690,8 +682,6 @@ describeEmbeddedPostgres("routine routes end-to-end", () => {
   it("starts each test of a never-used webhook without the last test's result", async () => {
     vi.stubEnv("PAPERCLIP_API_URL", "http://localhost:3100");
     vi.stubEnv("PAPERCLIP_IN_WORKTREE", "false");
-    // Deterministic end-to-end lifecycle: dispatch completes before the 202
-    // is answered (the queue path itself is covered by service tests).
     vi.stubEnv("PAPERCLIP_FIRE_DISPATCH_INLINE", "1");
     const { companyId, agentId, projectId, userId } = await seedFixture();
     const board = await createApp({ type: "board", source: "local_implicit", userId, isInstanceAdmin: true });

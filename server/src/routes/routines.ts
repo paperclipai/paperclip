@@ -1512,9 +1512,6 @@ export function routineRoutes(
       rawBody: (req as { rawBody?: Buffer }).rawBody ?? null,
       payload: typeof req.body === "object" && req.body !== null ? req.body as Record<string, unknown> : null,
     });
-    // Respond as soon as the delivery is classified (receipt committed, HMAC
-    // verified, dedupe applied) — dispatch continues asynchronously so sender
-    // timeouts and client disconnects can no longer roll back the receipt.
     if ("error" in classified) throw classified.error;
     if ("ignored" in classified) {
       res.status(202).json({ status: "ignored", routineStarted: false, linkedIssueId: null });
@@ -1527,8 +1524,6 @@ export function routineRoutes(
     const inlineDispatch = svc.enqueueAcceptedFireDispatch(classified, {
       idempotencyScope: idempotencyScope as "trigger" | "routine" | undefined,
     });
-    // Queue overflow degraded to synchronous dispatch — await it so the
-    // response still reflects a completed dispatch (lossless fallback).
     if (inlineDispatch) await inlineDispatch;
     res.status(202).json({ status: "accepted", queued: inlineDispatch === null, triggerId: classified.trigger.id, test: false });
   });
