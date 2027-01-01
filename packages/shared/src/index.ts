@@ -444,6 +444,21 @@ export {
   type HumanizableConnection,
 } from "./humanize-connection.js";
 export {
+  classifyToolActionRiskTier,
+  defaultImpactSummary,
+  extractToolActionApprovalMetadata,
+  hasRichToolActionInspectorContent,
+  humanizeToolActionName,
+  isToolGatewayApprovalPayload,
+  looksLikeRawToolSlug,
+  parseToolSlug,
+  type ToolActionApprovalContentPreview,
+  type ToolActionApprovalDiffField,
+  type ToolActionApprovalMetadata,
+  type ToolActionApprovalParameter,
+  type ToolActionApprovalRiskTier,
+} from "./tool-action-approval.js";
+export {
   MCP_CONFIG_HELP_INSTRUCTIONS,
   MCP_CONFIG_HELP_PROMPT,
 } from "./mcp-config-help-prompt.js";
