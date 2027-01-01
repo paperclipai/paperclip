@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { paperclipRunnerSupportsPlatform } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
 
@@ -17,49 +17,73 @@ const GLIBC_VERSION_PATTERN = /^glibc\s+(\d+\.\d+(?:\.\d+)?)$/;
 
 let cachedLinuxTarget: LocalRunnerTarget | null = null;
 let failedLinuxProbe: { target: LocalRunnerTarget; probedAt: number } | null = null;
+let probeInFlight = false;
 
-function probeLinuxTarget(): { target: LocalRunnerTarget; resolved: boolean } {
-  const target: LocalRunnerTarget = {
+function unknownLinuxTarget(): LocalRunnerTarget {
+  return {
     driver: "local",
     platform: process.platform,
     architecture: process.arch,
     libc: "unknown",
   };
+}
+
+function logProbeError(error: unknown, target: LocalRunnerTarget): void {
+  const code = error && typeof error === "object" && "code" in error && typeof error.code === "string"
+    ? error.code
+    : undefined;
+  const status = error && typeof error === "object" && "status" in error && typeof error.status === "number"
+    ? error.status
+    : undefined;
+  const signal = error && typeof error === "object" && "signal" in error && typeof error.signal === "string"
+    ? error.signal
+    : undefined;
+  logger.warn(
+    { code, status, signal, platform: target.platform, architecture: target.architecture },
+    "Linux glibc probe failed; Paperclip Runner stays unavailable until a later probe succeeds",
+  );
+}
+
+function startLinuxProbe(): void {
+  if (probeInFlight || cachedLinuxTarget || process.platform !== "linux") {
+    return;
+  }
+  const target = unknownLinuxTarget();
+  probeInFlight = true;
   try {
-    const stdout = execFileSync("getconf", ["GNU_LIBC_VERSION"], {
+    execFile("getconf", ["GNU_LIBC_VERSION"], {
       encoding: "utf8",
       timeout: PROBE_TIMEOUT_MS,
       killSignal: "SIGKILL",
       maxBuffer: PROBE_MAX_BUFFER_BYTES,
-      stdio: ["ignore", "pipe", "ignore"],
+    }, (error, stdout) => {
+      probeInFlight = false;
+      if (error) {
+        logProbeError(error, target);
+        failedLinuxProbe = { target, probedAt: Date.now() };
+        return;
+      }
+      const trimmed = typeof stdout === "string" ? stdout.trim() : "";
+      const version = GLIBC_VERSION_PATTERN.exec(trimmed)?.[1];
+      if (version) {
+        cachedLinuxTarget = { ...target, libc: "glibc", glibcVersion: version };
+        failedLinuxProbe = null;
+      } else {
+        logger.warn(
+          { platform: target.platform, architecture: target.architecture, emptyOutput: trimmed.length === 0 },
+          "Linux glibc probe returned unrecognized output; Paperclip Runner stays unavailable until a later probe succeeds",
+        );
+        failedLinuxProbe = { target, probedAt: Date.now() };
+      }
     });
-    const version = GLIBC_VERSION_PATTERN.exec(stdout.trim())?.[1];
-    if (version) {
-      target.libc = "glibc";
-      target.glibcVersion = version;
-      return { target, resolved: true };
-    }
-    logger.warn(
-      { platform: target.platform, architecture: target.architecture, emptyOutput: stdout.trim().length === 0 },
-      "Linux glibc probe returned unrecognized output; Paperclip Runner stays unavailable until a later probe succeeds",
-    );
   } catch (error) {
-    const code = error && typeof error === "object" && "code" in error && typeof error.code === "string"
-      ? error.code
-      : undefined;
-    const status = error && typeof error === "object" && "status" in error && typeof error.status === "number"
-      ? error.status
-      : undefined;
-    const signal = error && typeof error === "object" && "signal" in error && typeof error.signal === "string"
-      ? error.signal
-      : undefined;
-    logger.warn(
-      { code, status, signal, platform: target.platform, architecture: target.architecture },
-      "Linux glibc probe failed; Paperclip Runner stays unavailable until a later probe succeeds",
-    );
+    probeInFlight = false;
+    logProbeError(error, target);
+    failedLinuxProbe = { target, probedAt: Date.now() };
   }
-  return { target, resolved: false };
 }
+
+startLinuxProbe();
 
 export function localAgentRunnerTarget(): LocalRunnerTarget {
   if (process.platform !== "linux") {
@@ -68,6 +92,9 @@ export function localAgentRunnerTarget(): LocalRunnerTarget {
   if (cachedLinuxTarget) {
     return { ...cachedLinuxTarget };
   }
+  if (probeInFlight) {
+    return failedLinuxProbe ? { ...failedLinuxProbe.target } : unknownLinuxTarget();
+  }
   const now = Date.now();
   if (failedLinuxProbe) {
     const elapsed = now - failedLinuxProbe.probedAt;
@@ -75,14 +102,11 @@ export function localAgentRunnerTarget(): LocalRunnerTarget {
       return { ...failedLinuxProbe.target };
     }
   }
-  const result = probeLinuxTarget();
-  if (result.resolved) {
-    cachedLinuxTarget = result.target;
-    failedLinuxProbe = null;
-  } else {
-    failedLinuxProbe = { target: result.target, probedAt: now };
+  startLinuxProbe();
+  if (cachedLinuxTarget) {
+    return { ...cachedLinuxTarget };
   }
-  return { ...result.target };
+  return failedLinuxProbe ? { ...failedLinuxProbe.target } : unknownLinuxTarget();
 }
 
 export function localPaperclipRunnerSupported(): boolean {

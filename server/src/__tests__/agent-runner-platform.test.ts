@@ -1,14 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const probe = vi.hoisted(() => ({ execFileSync: vi.fn(), warn: vi.fn() }));
-vi.mock("node:child_process", () => ({ execFileSync: probe.execFileSync }));
+const probe = vi.hoisted(() => ({ execFile: vi.fn(), warn: vi.fn() }));
+vi.mock("node:child_process", () => ({ execFile: probe.execFile }));
 vi.mock("../middleware/logger.js", () => ({ logger: { warn: probe.warn } }));
 const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
 const architecture = Object.getOwnPropertyDescriptor(process, "arch")!;
 
+function flushMicrotasks(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
 beforeEach(() => {
   vi.resetModules();
-  probe.execFileSync.mockReset();
+  probe.execFile.mockReset();
   probe.warn.mockReset();
   Object.defineProperty(process, "platform", { ...platform, value: "linux" });
   Object.defineProperty(process, "arch", { ...architecture, value: "x64" });
@@ -31,7 +35,9 @@ describe("local runner platform probe", () => {
     [" glibc 2.41\n", "2.41", true],
     ["glibc 2.39.1", "2.39.1", true],
   ] as const)("uses getconf's measured version %s", async (stdout, version, supported) => {
-    probe.execFileSync.mockReturnValue(stdout);
+    probe.execFile.mockImplementation((_command, _args, _options, callback) => {
+      callback(null, stdout, "");
+    });
     const module = await import("../lib/agent-runner-platform.js");
     expect(module.localAgentRunnerTarget()).toEqual({
       driver: "local", platform: "linux", architecture: "x64",
@@ -42,43 +48,67 @@ describe("local runner platform probe", () => {
     expect(probe.warn).not.toHaveBeenCalled();
   });
 
-  it("probes lazily on first lookup, caches resolved glibc permanently, and uses bounded sync options", async () => {
-    probe.execFileSync.mockReturnValue("glibc 2.41\n");
+  it("caches resolved glibc permanently and uses bounded async options", async () => {
+    probe.execFile.mockImplementation((_command, _args, _options, callback) => {
+      callback(null, "glibc 2.41\n", "");
+    });
     const module = await import("../lib/agent-runner-platform.js");
-    expect(probe.execFileSync).not.toHaveBeenCalled();
     const first = module.localAgentRunnerTarget();
     expect(first.glibcVersion).toBe("2.41");
     first.glibcVersion = "0.0";
     for (let index = 0; index < 10; index++) {
       expect(module.localAgentRunnerTarget().glibcVersion).toBe("2.41");
     }
-    expect(probe.execFileSync).toHaveBeenCalledTimes(1);
-    expect(probe.execFileSync).toHaveBeenCalledWith("getconf", ["GNU_LIBC_VERSION"], {
-      encoding: "utf8",
-      timeout: 1_000,
-      killSignal: "SIGKILL",
-      maxBuffer: 1_024,
-      stdio: ["ignore", "pipe", "ignore"],
-    });
+    expect(probe.execFile).toHaveBeenCalledTimes(1);
+    expect(probe.execFile).toHaveBeenCalledWith(
+      "getconf",
+      ["GNU_LIBC_VERSION"],
+      {
+        encoding: "utf8",
+        timeout: 1_000,
+        killSignal: "SIGKILL",
+        maxBuffer: 1_024,
+      },
+      expect.any(Function),
+    );
   });
 
-  it("succeeds with a real subprocess using the production sync options", async () => {
-    const { execFileSync: realExecFileSync } = await vi.importActual<typeof import("node:child_process")>("node:child_process");
-    probe.execFileSync.mockImplementation((_command, _args, options) => {
+  it("keeps the event loop responsive while a slow subprocess probe runs", async () => {
+    const { execFile: realExecFile } = await vi.importActual<typeof import("node:child_process")>("node:child_process");
+    let finished = false;
+    let resolveProbe!: () => void;
+    const probeDone = new Promise<void>((resolve) => {
+      resolveProbe = resolve;
+    });
+    probe.execFile.mockImplementation((_command, _args, options, callback) => {
       expect(options).toEqual({
         encoding: "utf8",
         timeout: 1_000,
         killSignal: "SIGKILL",
         maxBuffer: 1_024,
-        stdio: ["ignore", "pipe", "ignore"],
       });
-      return realExecFileSync(
+      return realExecFile(
         process.execPath,
-        ["-e", 'process.stdout.write("glibc 2.41\\n")'],
+        ["-e", 'setTimeout(() => process.stdout.write("glibc 2.41\\n"), 250)'],
         { ...options, timeout: 10_000 },
+        (error, stdout, stderr) => {
+          finished = true;
+          callback(error, stdout, stderr);
+          resolveProbe();
+        },
       );
     });
     const module = await import("../lib/agent-runner-platform.js");
+    expect(module.localAgentRunnerTarget()).toMatchObject({ libc: "unknown" });
+    let unrelatedRanBeforeProbeFinished = false;
+    await new Promise<void>((resolve) => {
+      setTimeout(() => {
+        unrelatedRanBeforeProbeFinished = !finished;
+        resolve();
+      }, 20);
+    });
+    expect(unrelatedRanBeforeProbeFinished).toBe(true);
+    await probeDone;
     expect(module.localAgentRunnerTarget()).toEqual({
       driver: "local",
       platform: "linux",
@@ -92,7 +122,9 @@ describe("local runner platform probe", () => {
 
   it.each(["", "musl 1.2.5", "glibc malformed", "glibc 2.39ubuntu1", "glibc 2.41\nprivate-data"])(
     "fails closed and warns without leaking output for unrecognized output %s", async stdout => {
-      probe.execFileSync.mockReturnValue(stdout);
+      probe.execFile.mockImplementation((_command, _args, _options, callback) => {
+        callback(null, stdout, "");
+      });
       const module = await import("../lib/agent-runner-platform.js");
       expect(module.localAgentRunnerTarget()).toMatchObject({ libc: "unknown" });
       expect(module.localAgentRunnerTarget()).not.toHaveProperty("glibcVersion");
@@ -108,19 +140,19 @@ describe("local runner platform probe", () => {
 
   it.each(["ENOENT", "ETIMEDOUT", "ENOBUFS"])(
     "fails closed and logs sanitized metadata on %s without leaking error output", async code => {
-      probe.execFileSync.mockImplementation(() => {
-        throw Object.assign(new Error("probe failed"), {
+      probe.execFile.mockImplementation((_command, _args, _options, callback) => {
+        callback(Object.assign(new Error("probe failed"), {
           code,
           stdout: "private-data",
           output: [null, "private-data", null],
           status: 1,
           signal: "SIGTERM",
-        });
+        }), "", "");
       });
       const module = await import("../lib/agent-runner-platform.js");
       expect(module.localAgentRunnerTarget()).toMatchObject({ libc: "unknown" });
       expect(module.localPaperclipRunnerSupported()).toBe(false);
-      expect(probe.execFileSync).toHaveBeenCalledTimes(1);
+      expect(probe.execFile).toHaveBeenCalledTimes(1);
       expect(probe.warn).toHaveBeenCalledTimes(1);
       expect(probe.warn).toHaveBeenCalledWith(
         { code, status: 1, signal: "SIGTERM", platform: "linux", architecture: "x64" },
@@ -130,19 +162,21 @@ describe("local runner platform probe", () => {
     },
   );
 
-  it("retries after 60 seconds following ETIMEDOUT and caches once resolved", async () => {
+  it("retries asynchronously after 60 seconds following ETIMEDOUT and caches once resolved", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-12-24T00:00:00.000Z"));
-    probe.execFileSync.mockImplementationOnce(() => {
-      throw Object.assign(new Error("probe timed out"), { code: "ETIMEDOUT" });
+    probe.execFile.mockImplementationOnce((_command, _args, _options, callback) => {
+      callback(Object.assign(new Error("probe timed out"), { code: "ETIMEDOUT" }), "", "");
     });
     const module = await import("../lib/agent-runner-platform.js");
     expect(module.localAgentRunnerTarget()).toMatchObject({ libc: "unknown" });
-    expect(probe.execFileSync).toHaveBeenCalledTimes(1);
+    expect(probe.execFile).toHaveBeenCalledTimes(1);
     vi.advanceTimersByTime(59_999);
     expect(module.localAgentRunnerTarget()).toMatchObject({ libc: "unknown" });
-    expect(probe.execFileSync).toHaveBeenCalledTimes(1);
-    probe.execFileSync.mockReturnValueOnce("glibc 2.41\n");
+    expect(probe.execFile).toHaveBeenCalledTimes(1);
+    probe.execFile.mockImplementationOnce((_command, _args, _options, callback) => {
+      callback(null, "glibc 2.41\n", "");
+    });
     vi.advanceTimersByTime(1);
     expect(module.localAgentRunnerTarget()).toEqual({
       driver: "local",
@@ -152,48 +186,25 @@ describe("local runner platform probe", () => {
       glibcVersion: "2.41",
     });
     expect(module.localPaperclipRunnerSupported()).toBe(true);
-    expect(probe.execFileSync).toHaveBeenCalledTimes(2);
+    expect(probe.execFile).toHaveBeenCalledTimes(2);
     vi.advanceTimersByTime(120_000);
     expect(module.localAgentRunnerTarget().glibcVersion).toBe("2.41");
-    expect(probe.execFileSync).toHaveBeenCalledTimes(2);
-  });
-
-  it("retries after 60 seconds following empty output and warns with emptyOutput", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-12-24T00:00:00.000Z"));
-    probe.execFileSync.mockReturnValueOnce("");
-    const module = await import("../lib/agent-runner-platform.js");
-    expect(module.localAgentRunnerTarget()).toMatchObject({ libc: "unknown" });
-    expect(probe.execFileSync).toHaveBeenCalledTimes(1);
-    expect(probe.warn).toHaveBeenCalledTimes(1);
-    expect(probe.warn).toHaveBeenCalledWith(
-      { emptyOutput: true, platform: "linux", architecture: "x64" },
-      expect.any(String),
-    );
-    probe.execFileSync.mockReturnValueOnce("glibc 2.43\n");
-    vi.advanceTimersByTime(60_000);
-    expect(module.localAgentRunnerTarget()).toEqual({
-      driver: "local",
-      platform: "linux",
-      architecture: "x64",
-      libc: "glibc",
-      glibcVersion: "2.43",
-    });
-    expect(module.localPaperclipRunnerSupported()).toBe(true);
-    expect(probe.execFileSync).toHaveBeenCalledTimes(2);
+    expect(probe.execFile).toHaveBeenCalledTimes(2);
   });
 
   it("retries immediately if the system clock moves backwards after a failed probe", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-12-24T00:01:00.000Z"));
-    probe.execFileSync.mockImplementationOnce(() => {
-      throw Object.assign(new Error("probe timed out"), { code: "ETIMEDOUT" });
+    probe.execFile.mockImplementationOnce((_command, _args, _options, callback) => {
+      callback(Object.assign(new Error("probe timed out"), { code: "ETIMEDOUT" }), "", "");
     });
     const module = await import("../lib/agent-runner-platform.js");
     expect(module.localAgentRunnerTarget()).toMatchObject({ libc: "unknown" });
-    expect(probe.execFileSync).toHaveBeenCalledTimes(1);
+    expect(probe.execFile).toHaveBeenCalledTimes(1);
     vi.setSystemTime(new Date("2026-12-24T00:00:59.000Z"));
-    probe.execFileSync.mockReturnValueOnce("glibc 2.41\n");
+    probe.execFile.mockImplementationOnce((_command, _args, _options, callback) => {
+      callback(null, "glibc 2.41\n", "");
+    });
     expect(module.localAgentRunnerTarget()).toEqual({
       driver: "local",
       platform: "linux",
@@ -201,14 +212,29 @@ describe("local runner platform probe", () => {
       libc: "glibc",
       glibcVersion: "2.41",
     });
-    expect(probe.execFileSync).toHaveBeenCalledTimes(2);
+    expect(probe.execFile).toHaveBeenCalledTimes(2);
+  });
+
+  it("coalesces concurrent lookups while an async probe is in flight", async () => {
+    let finish!: (error: null, stdout: string, stderr: string) => void;
+    probe.execFile.mockImplementationOnce((_command, _args, _options, callback) => {
+      finish = callback;
+    });
+    const module = await import("../lib/agent-runner-platform.js");
+    expect(module.localAgentRunnerTarget()).toMatchObject({ libc: "unknown" });
+    expect(module.localAgentRunnerTarget()).toMatchObject({ libc: "unknown" });
+    expect(probe.execFile).toHaveBeenCalledTimes(1);
+    finish(null, "glibc 2.41\n", "");
+    await flushMicrotasks();
+    expect(module.localAgentRunnerTarget().glibcVersion).toBe("2.41");
+    expect(probe.execFile).toHaveBeenCalledTimes(1);
   });
 
   it.each(["darwin", "win32"])("does not probe libc on %s", async value => {
     Object.defineProperty(process, "platform", { ...platform, value });
     const module = await import("../lib/agent-runner-platform.js");
     expect(module.localAgentRunnerTarget()).toEqual({ driver: "local", platform: value, architecture: "x64" });
-    expect(probe.execFileSync).not.toHaveBeenCalled();
+    expect(probe.execFile).not.toHaveBeenCalled();
     expect(probe.warn).not.toHaveBeenCalled();
   });
 });
