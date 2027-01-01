@@ -132,6 +132,8 @@ export interface ChatEndpoint {
   lastError?: string | null;
   lastActivityAt?: string | null;
   activatedAt?: string | null;
+  createdAt?: string | null;
+  updatedAt?: string | null;
   resources?: ChatEndpointResource[];
   identityLinks?: ChatIdentityLink[];
   conversations?: ChatConversation[];

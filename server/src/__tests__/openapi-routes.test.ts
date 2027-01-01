@@ -4,7 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import request from "supertest";
 import { describe, expect, it } from "vitest";
-import { LINK_PREVIEW_BATCH_LIMIT, MUSE_ASSET_VERSION, MUSE_PUBLIC_ROUTES } from "@paperclipai/shared";
+import { LINK_PREVIEW_BATCH_LIMIT, MUSE_ASSET_VERSION, MUSE_TASK_ACCESS_ASSET_VERSION, MUSE_PUBLIC_ROUTES } from "@paperclipai/shared";
 import { COMPANY_IMPORT_TRANSFERS_ROUTE_PATH } from "@paperclipai/shared/company-import-transfer";
 import { errorHandler } from "../middleware/index.js";
 import { buildOpenApiSpec, openApiRoutes, applyPluginSettingsVisibility, buildOpenApiDocument } from "../routes/openapi.js";
@@ -478,6 +478,8 @@ describe("openapi routes", () => {
       ["/api/agent-setup-progress/{id}/items/{key}", "post"],
       ["/api/agent-setup-progress/{id}/finish", "post"],
       ["/api/agent-setup-progress/{id}/oauth-client", "post"],
+      ["/api/agent-setup-progress/{id}/github-app", "post"],
+      ["/api/agent-setup-progress/{id}/discord-bot", "post"],
     ] as const) {
       const operation = spec.paths[path][method];
       expect(operation.security, `${method} ${path}`).toEqual([{ AgentSetupTokenAuth: [] }]);
@@ -1578,7 +1580,17 @@ describe("openapi routes", () => {
       expect(operation.responses["403"]).toBeDefined();
     }
     expect(spec.paths[base].post.responses["201"]).toBeDefined();
-    expect(spec.paths[base].post.responses["201"].content["application/json"].schema.properties.assetVersion.enum).toEqual([MUSE_ASSET_VERSION]);
+    const pickup = spec.paths[`${base}/pickup`];
+    for (const operation of [pickup.get, pickup.post]) {
+      expect(operation["x-paperclip-authorization"]).toEqual({ actor: "board", sessionBound: true });
+      expect(operation.security).toEqual([{ BoardSessionAuth: [] }]);
+      expect(operation.responses["409"]).toBeDefined();
+    }
+    expect(pickup.post.requestBody.content["application/json"].schema.required).toContain("confirm");
+    expect(spec.paths[base].post.responses["201"].content["application/json"].schema.properties.assetVersion.enum)
+      .toEqual([MUSE_ASSET_VERSION, MUSE_TASK_ACCESS_ASSET_VERSION]);
+    expect(spec.paths[base].post.requestBody.content["application/json"].schema.oneOf)
+      .toContainEqual(expect.objectContaining({ required: expect.arrayContaining(["freshSetup", "confirm"]) }));
     expect(spec.paths[`${base}/revoke`].post.responses["204"]).toBeDefined();
     expect(spec.paths[`${base}/qualification`].delete.responses["204"]).toBeDefined();
     expect(spec.paths[`${base}/qualification`].get.parameters).toEqual(expect.arrayContaining([
@@ -1608,8 +1620,16 @@ describe("openapi routes", () => {
     }
     expect(invitations.post.requestBody.content["application/json"].schema.additionalProperties).toBe(false);
     const base = "/api/companies/{companyId}/agents/{agentId}/dot-binding";
+    const state = spec.paths[base].get.responses["200"].content["application/json"].schema;
+    expect(state.properties.binding.properties.setupVerification).toMatchObject({ type: "string", enum: ["available", "operator_required", "reconnect"] });
+    expect(state.properties.binding.required).not.toContain("setupVerification");
     expect(spec.paths[base].post.requestBody.content["application/json"].schema.properties.replaceBindingId).toMatchObject({ type: "string", format: "uuid" });
     expect(spec.paths[base + "/event-test"].post.requestBody.content["application/json"].schema.properties.bindingId).toMatchObject({ type: "string", format: "uuid" });
+    const disconnect = spec.paths[base].delete;
+    expect(disconnect.parameters).toContainEqual(expect.objectContaining({
+      name: "expectedBindingId", in: "query", required: false, schema: expect.objectContaining({ type: "string", format: "uuid" }),
+    }));
+    expect(disconnect.responses["409"]).toBeDefined();
   });
 
   it("documents project environment compatibility and creation selection", () => {

@@ -308,6 +308,7 @@ function buildTemplateSummary(
     name: entry.name,
     tagline: entry.tagline,
     category: entry.category,
+    featured: Boolean(entry.featured),
     icon: entry.icon,
     tags: entry.tags,
     recommendedRole: entry.recommendedRole,

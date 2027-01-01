@@ -26,8 +26,8 @@ vi.mock("./DocumentMarkdownBody", () => ({
 vi.mock("./MarkdownBody", () => ({
   MarkdownBody: ({ children }: { children: ReactNode }) => children,
 }));
-vi.mock("./MarkdownEditor", () => ({
-  MarkdownEditor: ({ value, onChange }: { value: string; onChange: (value: string) => void }) => (
+vi.mock("./IssueDocumentEditor", () => ({
+  IssueDocumentEditor: ({ value, onChange }: { value: string; onChange: (value: string) => void }) => (
     <textarea aria-label="Document body" value={value} onChange={event => onChange(event.target.value)} />
   ),
 }));

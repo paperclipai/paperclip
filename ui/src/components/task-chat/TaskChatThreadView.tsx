@@ -36,11 +36,13 @@ import type {
 } from "./task-chat-model";
 import { TaskChatTurn } from "./TaskChatTurn";
 import { TaskChatBubble } from "./TaskChatBubble";
+import { MessageReactions } from "./MessageThreadControls";
 import { TaskChatMarker } from "./TaskChatMarker";
 import { TaskChatStatusPill } from "./TaskChatStatusPill";
 import { TaskChatToolCard } from "./TaskChatToolCard";
 import { TaskChatUsageReadout } from "./TaskChatUsageReadout";
 import { TaskChatSubagentTree } from "./TaskChatSubagentCard";
+import { TaskChatWorkflowCard } from "./TaskChatWorkflowCard";
 import { TaskChatRunnerActivityGroup } from "./TaskChatRunnerActivityGroup";
 import { TaskChatActivityPhase } from "./TaskChatActivityPhase";
 import { TaskChatThinking } from "./TaskChatThinking";
@@ -379,6 +381,15 @@ function renderItem(
             attachedTurnItem.standaloneHeader ? undefined : item.timestamp
           }
           leading={attachedTurnItem.standaloneHeader ? undefined : actions}
+          reactions={
+            attachedTurnItem.standaloneHeader ? undefined : (
+              <MessageReactions
+                messageId={item.id}
+                reactions={item.reactions}
+                className="min-w-0 px-0"
+              />
+            )
+          }
           renderChild={(child) =>
             renderItem(
               child,
@@ -491,6 +502,8 @@ function renderItem(
       return renderBrief ? renderBrief() : null;
     case "subagent_group":
       return <TaskChatSubagentTree subagents={item.subagents} />;
+    case "workflow":
+      return <TaskChatWorkflowCard workflow={item} />;
     case "turn": {
       const pluginEmbeds = pluginEmbedRunId
         ? <Suspense fallback={null}><LazyPluginChatTurnEmbeds runId={pluginEmbedRunId} /></Suspense>
@@ -742,7 +755,7 @@ export function TaskChatThreadView({
   useOffscreenRows(bodyRef, history);
   if (laneSlot && laneItems) {
     return <ProjectChatLaneRows slot={laneSlot} items={laneItems} itemTimes={itemTimes} header={header} tail={tail}
-      tailClassName={replayMask ? ANALYTICS_MASK_CLASS : undefined} />;
+      tailClassName={cn("empty:hidden", replayMask && ANALYTICS_MASK_CLASS)} />;
   }
   const body = (
     <div
@@ -762,7 +775,7 @@ export function TaskChatThreadView({
         </div>
       ) : null}
       {history}
-      {tail ? <div data-conversation-typography="" className={cn(tailSpacing, !streamlined && followsFastReply(visibleItems.at(-1)) && "-mt-5", replayMask && ANALYTICS_MASK_CLASS)}>{tail}</div> : null}
+      {tail ? <div data-conversation-typography="" className={cn("empty:hidden", tailSpacing, !streamlined && followsFastReply(visibleItems.at(-1)) && "-mt-5", replayMask && ANALYTICS_MASK_CLASS)}>{tail}</div> : null}
     </div>
   );
 

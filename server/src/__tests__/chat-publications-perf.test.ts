@@ -11,6 +11,8 @@ import {
   chatPublications,
   companies,
   createDb,
+  heartbeatRuns,
+  issueComments,
   issues,
   toolApplications,
   toolConnections,
@@ -25,6 +27,8 @@ import { createChatPublicationQueue } from "../services/chat-channels/publicatio
 import { openGlobalDeliveryIds } from "../services/chat-channels/inbound/delivery-ledger.js";
 import { chatConversationColumnsWithoutGuidance } from "../services/chat-channels/conversation-columns.js";
 import { projectSafeChatPublication } from "../services/chat-publication-projection.js";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
+import { resolveChatRunPresentationAuthorizationReason } from "../services/chat-run-publications.js";
 
 type ExplainNode = Record<string, unknown>;
 
@@ -330,6 +334,57 @@ describeEmbeddedPostgres(
       if (temporary) {
         await db.$client.end();
         await temporary.cleanup();
+      }
+    });
+
+    it("rules out external presentation in one query without caching the decision", async () => {
+      const issueId = randomUUID();
+      const runId = randomUUID();
+      const commentId = randomUUID();
+      const conversationId = randomUUID();
+      await db.insert(issues).values({ id: issueId, companyId, title: "Board chat", assigneeAgentId: agentId });
+      await db.insert(issueComments).values({ id: commentId, companyId, issueId, body: "Hello" });
+      await db.insert(heartbeatRuns).values({
+        id: runId,
+        companyId,
+        agentId,
+        status: "succeeded",
+        responsibleUserId: "board-user",
+        contextSnapshot: { issueId, source: "chat:slack", endpointId, wakeCommentId: commentId },
+      });
+
+      const client = createDb(temporary!.connectionString);
+      const meter = meterDatabaseStatements(client, temporary!.connectionString);
+      const resolve = () => resolveChatRunPresentationAuthorizationReason(client, { companyId, issueId, runId });
+      try {
+        await expect(resolve()).resolves.toBe("internal_agent_write");
+        expect(meter.read().statements).toBe(1);
+
+        await db.insert(chatConversations).values({
+          id: conversationId,
+          companyId,
+          endpointId,
+          issueId,
+          externalConversationId: randomUUID(),
+          externalLabel: "Linked conversation",
+        });
+        await expect(resolve()).resolves.toBe("internal_agent_write");
+        await db.insert(chatMessageLinks).values({
+          companyId,
+          endpointId,
+          conversationId,
+          commentId,
+          direction: "inbound",
+          providerMessageId: randomUUID(),
+        });
+        await expect(resolve()).resolves.toBe("allow_chat_run_presentation");
+        await db.delete(chatConversations).where(eq(chatConversations.id, conversationId));
+        const before = meter.read().statements;
+        await expect(resolve()).resolves.toBe("internal_agent_write");
+        expect(meter.read().statements - before).toBe(1);
+      } finally {
+        meter.uninstall();
+        await client.$client.end();
       }
     });
 

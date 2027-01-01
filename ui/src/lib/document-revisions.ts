@@ -70,3 +70,40 @@ export function deriveDocumentRevisionState(
     revisions: dedupedRevisions,
   };
 }
+
+const EDITING_SESSION_GAP_MS = 10 * 60_000;
+
+export function isSameEditingSession(earlier: Date | string, later: Date | string): boolean {
+  return toTimestamp(later) - toTimestamp(earlier) <= EDITING_SESSION_GAP_MS;
+}
+
+export interface DocumentRevisionGroup {
+  latest: DocumentRevision;
+  revisions: DocumentRevision[];
+}
+
+export function groupDocumentRevisions(
+  revisions: readonly DocumentRevision[],
+  askedAt: readonly (Date | string)[] = [],
+): DocumentRevisionGroup[] {
+  const isPlainEdit = (revision: DocumentRevision) => Boolean(revision.createdByUserId) && !revision.createdByAgentId && !revision.changeSummary;
+  const questions = askedAt.map(toTimestamp);
+  const groups: DocumentRevisionGroup[] = [];
+  for (const revision of revisions) {
+    const group = groups.at(-1);
+    const next = group?.revisions.at(-1);
+    const wasAskedAbout = next !== undefined && questions.some((time) =>
+      time >= toTimestamp(revision.createdAt) && time < toTimestamp(next.createdAt));
+    if (group && next && isPlainEdit(next) && isPlainEdit(revision) && !wasAskedAbout && isSameEditingSession(revision.createdAt, next.createdAt)) {
+      group.revisions.push(revision);
+    } else {
+      groups.push({ latest: revision, revisions: [revision] });
+    }
+  }
+  return groups;
+}
+
+export function joinNames(names: readonly string[]): string {
+  if (names.length <= 2) return names.join(" and ");
+  return `${names.slice(0, 2).join(", ")} and ${names.length - 2} more`;
+}

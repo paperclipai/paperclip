@@ -48,7 +48,7 @@ describe("execution truth projection", () => {
     const initialContact = new Date(now.getTime() - 90_000);
     const silence = new Date(now.getTime() + 1);
     const view = (at: Date, receiverContactAt: Date | null, held = false) =>
-      projectExecution(run(), coordinator(), [], undefined, at, { provider: "muse", offeredAt, receiverContactAt, held });
+      projectExecution(run(), coordinator(), [], undefined, at, { provider: "muse", offeredAt, receiverContactAt, state: held ? "held" : "waiting" });
     const waiting = {
       phase: "waiting_for_provider", label: "Waiting for Muse", cause: null, canStop: true,
       lastConfirmedActivityAt: offeredAt.toISOString(),
@@ -67,7 +67,7 @@ describe("execution truth projection", () => {
 
   it("distinguishes a reported Muse review hold from an ordinary wait and preserves Stop", () => {
     const decision = (held: boolean, r = run()) =>
-      projectExecution(r, undefined, [], undefined, now, { provider: "muse", offeredAt: now, held });
+      projectExecution(r, undefined, [], undefined, now, { provider: "muse", offeredAt: now, state: held ? "held" : "waiting" });
     expect(decision(false)).toMatchObject({ phase: "waiting_for_provider", label: "Waiting for Muse", cause: null });
     expect(decision(true)).toMatchObject({
       phase: "waiting_for_provider", cause: "muse_offer_held", label: "Muse paused for review",

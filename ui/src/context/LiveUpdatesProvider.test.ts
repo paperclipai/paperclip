@@ -7,6 +7,8 @@ const { getCommentMock } = vi.hoisted(() => ({
 vi.mock("../api/issues", () => ({
   issuesApi: {
     getComment: getCommentMock,
+    recentComments: vi.fn(),
+    listComments: vi.fn(),
   },
 }));
 
@@ -14,6 +16,9 @@ import { describe, expect, it, vi } from "vitest";
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { ONBOARDING_FIRST_TASK_ORIGIN_KIND } from "@paperclipai/shared";
 import { __liveUpdatesTestUtils } from "./LiveUpdatesProvider";
+import { issuesApi } from "../api/issues";
+import { getIssueRecentCommentsQueryOptions, mergeWindowComments } from "../lib/issue-comment-window-query";
+import { chatCommentPositions } from "../lib/chat-session-order";
 import { createConnectivityStore } from "../lib/connectivity";
 import { issueCommentInputFactsQueryKey, recentIssueActivityQueryKey } from "../lib/issue-chat-history-queries";
 import { createLiveInvalidationBatcher } from "../lib/live-invalidation-batcher";
@@ -389,6 +394,66 @@ describe("LiveUpdatesProvider issue invalidation", () => {
     client.setQueryData(queryKeys.agentChats.detail("company-1", "user-1", "agent-1"), chat);
     client.setQueryData(queryKeys.issues.detail("chat-1"), chat);
   }
+  it.each([16, 18, 19, 20])("refreshes a retained reset after its prior reply lands behind %i queued messages", async count => {
+    const connectivity = createConnectivityStore({ browserOnline: true });
+    const client = createAppQueryClient({ connectivity }, { defaultOptions: { queries: { staleTime: 30_000 } } });
+    openChat(client);
+    const batcher = createLiveInvalidationBatcher(client, "company-1");
+    const message = (id: string, time: number) => ({
+      id, issueId: "chat-1", companyId: "company-1", body: id, authorType: "user" as const, authorUserId: "user-1",
+      authorAgentId: null, createdAt: new Date(time), updatedAt: new Date(time), presentation: null, metadata: null,
+    });
+    const reset = { ...message("reset", 3), body: "/new" };
+    const applied = { ...reset, conversationSessionGeneration: 1, conversationSessionStartedAt: new Date(51) };
+    const questions = Array.from({ length: count }, (_, i) => message("q" + i, i + 6));
+    const reply = { ...message("prior reply", 50), authorType: "agent" as const, authorAgentId: "agent-1", authorUserId: null };
+    const pending = count === 20 ? { ...reset, conversationSessionGeneration: 1 } : reset;
+    const two = count === 16;
+    const next = { ...message("next", 5), body: "/new" };
+    const middle = [message("b", 4), next];
+    const previous = [message("question", 1), message("correction", 2), pending, ...(two ? middle : []), ...questions];
+    const latest = two ? { ...next, conversationSessionGeneration: 2, conversationSessionStartedAt: new Date(61) } : applied;
+    const replies = two ? [reply, { ...reply, id: "second reply", createdAt: new Date(60) }] : [reply];
+    const options = getIssueRecentCommentsQueryOptions(client, "chat-1");
+    client.setQueryData(options.queryKey, { comments: previous, oldestCommentId: "question", latestCommentId: questions.at(-1)!.id, hasMore: true });
+    const snapshot = { comments: [...replies.slice().reverse(), ...questions.slice().reverse(), latest, middle[0]!].slice(0, 20),
+      latestCommentId: replies.at(-1)!.id, hasMore: true, conversationBoundaryCommentId: latest.id };
+    vi.mocked(issuesApi.recentComments).mockResolvedValue(snapshot);
+    vi.mocked(issuesApi.listComments).mockImplementation(async (_, opts) => opts?.order === "desc" ? [middle[0]!, applied] : replies);
+    getCommentMock.mockReset().mockResolvedValue(applied);
+    const observer = new QueryObserver(client, options);
+    const stop = observer.subscribe(() => {});
+    const deliver = async () => {
+      __liveUpdatesTestUtils.invalidateActivityQueries(batcher.clientForEvent(false), "company-1",
+        { entityType: "issue", entityId: "chat-1", action: "issue.conversation_session_started", actorType: "system" },
+        { userId: "user-1", agentId: null }, { pathname: "/PAP/chats/agent-1", isForegrounded: true });
+      await batcher.flush();
+    };
+    try {
+      await deliver();
+      const data = observer.getCurrentResult().data!;
+      expect(data).toMatchObject({ oldestCommentId: "question", latestCommentId: replies.at(-1)!.id });
+      expect(data.comments.find(row => row.id === reset.id)).toMatchObject(applied);
+      const merged = mergeWindowComments(data.comments, [reset]);
+      const positions = chatCommentPositions(merged, "conversation");
+      expect(merged).toHaveLength(previous.length + replies.length);
+      expect(positions.get(reset.id)!.ms).toBeGreaterThan(positions.get(reply.id)!.ms);
+      expect(positions.get("q0")!.order).toBeGreaterThan(positions.get(latest.id)!.order);
+      await deliver();
+      expect(getCommentMock).toHaveBeenCalledTimes(count <= 18 ? 0 : 1);
+      expect(vi.mocked(issuesApi.listComments).mock.calls.filter(([, opts]) => opts?.order === "desc")).toHaveLength(two ? 1 : 0);
+      if (count > 18) expect(getCommentMock).toHaveBeenCalledWith("chat-1", "reset", expect.objectContaining({ fresh: true }));
+    } finally {
+      batcher.dispose();
+      stop();
+      client.clear();
+      connectivity.dispose();
+      getCommentMock.mockReset();
+      vi.mocked(issuesApi.recentComments).mockReset();
+      vi.mocked(issuesApi.listComments).mockReset();
+    }
+  });
+
   it.each([true, false])("keeps a message sent from another tab after the queue clears (focused: %s)", async isForegrounded => {
     const connectivity = createConnectivityStore({ browserOnline: true });
     const client = createAppQueryClient({ connectivity }, { defaultOptions: { queries: { staleTime: 30_000 } } });
@@ -1583,6 +1648,7 @@ describe("LiveUpdatesProvider issue invalidation", () => {
     ]);
     const queryClient = {
       getQueryCache: () => ({ findAll: () => [] }),
+      getQueryState: () => undefined,
       invalidateQueries: (input: unknown) => {
         invalidations.push(input);
       },

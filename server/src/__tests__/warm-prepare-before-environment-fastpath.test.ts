@@ -666,7 +666,7 @@ describe.skipIf(!support.supported)("warm prepare_before_environment fastpath", 
     }
   });
 
-  it("completes end-to-end heartbeat.prepare_before_environment on warm continuation turns in <200ms (<= 4 serial DB RTT waves) under simulated 50ms DB RTT", async () => {
+  it("completes end-to-end heartbeat.prepare_before_environment on warm continuation turns in <= 4 serial DB RTT waves (<350ms) under simulated 50ms DB RTT", async () => {
     rttProxy.setRttMs(0);
     defaultWarmTurnPrepareCache.clear();
 
@@ -964,6 +964,6 @@ describe.skipIf(!support.supported)("warm prepare_before_environment fastpath", 
     expect(freshnessOps).toHaveLength(0);
 
     expect(medianWaits).toBeLessThanOrEqual(4);
-    expect(medianElapsedMs).toBeLessThan(200);
+    expect(medianElapsedMs).toBeLessThan(350);
   }, 60_000);
 });

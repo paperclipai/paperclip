@@ -1,4 +1,5 @@
 import { preserveAcceptedRunUsageProjectionSql } from "../usage-receipts.js";
+import { answerDocumentQuestions } from "../document-questions.js";
 import { isContextCompactionRun } from "../context-compaction.js";
 import { isProviderInputLimitError, PROVIDER_INPUT_LIMIT_ERROR_CODE } from "../provider-input-limit.js";
 import { providerFailureFromError } from "../../vendor/paperclip-runner/index.js";
@@ -399,6 +400,20 @@ function findConfigurationIncompleteFailure(error: unknown): ConfigurationIncomp
   return mapErrorInCauseChain(error, (value) =>
     value instanceof ConfigurationIncompleteFailure ? value : null,
   );
+}
+
+function findEnvironmentInactiveOrNotFoundFailure(error: unknown): ConfigurationIncompleteFailure | null {
+  return mapErrorInCauseChain(error, (value) => {
+    if (value instanceof EnvironmentRunError && (value.code === "environment_inactive" || value.code === "environment_not_found")) {
+      return new ConfigurationIncompleteFailure(value.message, {
+        configurationIncomplete: {
+          reason: value.code,
+          environmentId: value.environmentId ?? null,
+        },
+      });
+    }
+    return null;
+  });
 }
 
 function findWorkspaceValidationFailure(error: unknown) {
@@ -1312,6 +1327,13 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           };
         }
 
+        if (existingRunComment && isConversation(issueContext) && livenessRun.status === "succeeded") {
+          await db.transaction((tx) => answerDocumentQuestions(tx, {
+            id: existingRunComment.id, body: existingRunComment.body, companyId: livenessRun.companyId,
+            agentId: agent.id, runId: livenessRun.id,
+          }));
+        }
+
         await recordRunPresentationDecision(db, { companyId: livenessRun.companyId,
           runId: livenessRun.id, issueId: issueId ?? undefined, decision: presentationDecision });
         await appendRunEvent(livenessRun, {
@@ -1819,7 +1841,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       redactFailureText(err instanceof Error ? err.message : "Unknown adapter failure"), thrownFailureCause);
     const workspaceValidationFailure = findWorkspaceValidationFailure(err);
     const configurationIncompleteFailure =
-      findConfigurationIncompleteFailure(err) ?? dotConfigIncompleteFailure(err, run);
+      findConfigurationIncompleteFailure(err) ??
+      findEnvironmentInactiveOrNotFoundFailure(err) ??
+      dotConfigIncompleteFailure(err, run);
     const recordedRun = await getRun(run.id).catch(() => null);
     const recordedResponsibleUserDenialCode =
       normalizeResponsibleUserDenialCode(recordedRun?.errorCode);
@@ -2431,6 +2455,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     );
     const configurationIncompleteSetupFailure =
       findConfigurationIncompleteFailure(outerErr) ??
+      findEnvironmentInactiveOrNotFoundFailure(outerErr) ??
       dotConfigIncompleteFailure(outerErr, run);
     const unresolvedBaseRefSetupFailure = isUnresolvedWorkspaceBaseRefError(
       outerErr,

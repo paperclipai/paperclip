@@ -529,13 +529,12 @@ export function createInboundAttachments(db: Db, options: InboundAttachmentsOpti
           continue;
         }
         if (identifyTelegram) {
-          contentType =
-            identifyTelegramMedia(attachment, body) ??
-            "application/octet-stream";
-          if (!isAllowedContentType(contentType)) {
+          const identified = identifyTelegramMedia(attachment, body);
+          if (!identified || !isAllowedContentType(identified)) {
             omit("unsupported_type");
             continue;
           }
+          contentType = identified;
         }
         const photonSourceHash = createHash("sha256")
           .update(body)

@@ -1,0 +1,8 @@
+-- paperclip:migration-compat online_compatible: the previous release ignores the three added columns, which are nullable and start empty, so the foreign keys have no rows to check; the table holds only document comments and is small
+ALTER TABLE "document_annotation_comments" ADD COLUMN "asked_agent_id" uuid;--> statement-breakpoint
+ALTER TABLE "document_annotation_comments" ADD COLUMN "chat_comment_id" uuid;--> statement-breakpoint
+ALTER TABLE "document_annotation_comments" ADD COLUMN "answer_comment_id" uuid;--> statement-breakpoint
+ALTER TABLE "document_annotation_comments" ADD CONSTRAINT "document_annotation_comments_asked_agent_id_agents_id_fk" FOREIGN KEY ("asked_agent_id") REFERENCES "public"."agents"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "document_annotation_comments" ADD CONSTRAINT "document_annotation_comments_chat_comment_id_issue_comments_id_fk" FOREIGN KEY ("chat_comment_id") REFERENCES "public"."issue_comments"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "document_annotation_comments" ADD CONSTRAINT "document_annotation_comments_answer_comment_id_document_annotation_comments_id_fk" FOREIGN KEY ("answer_comment_id") REFERENCES "public"."document_annotation_comments"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
+CREATE INDEX "document_annotation_comments_chat_comment_idx" ON "document_annotation_comments" USING btree ("chat_comment_id");

@@ -107,6 +107,48 @@ describe("durable Dot Runner integration (part 2)", () => {
     }
   }, 30_000);
 
+  it.each(["accept", "report", "finish"] as const)("resumes a compact Grok reply from the pending %s receipt", async phase => {
+    let heldId = "";
+    const held = holdGrokOperation(() => heldId);
+    const { heartbeat, issueId, assignment, assignmentId, call, status, work, close } =
+      await startGrokChatAssignment("What is 14 times 3?", { includeAssignment: true, accept: false, install: held.install });
+    try {
+      const input = { ...work.replyCall, arguments: { ...work.replyCall.arguments, summary: "42" } };
+      heldId = phase === "finish" ? input.requestId : grokOperationRequestId(`${assignmentId}:${input.requestId}`, phase);
+      const [pending] = await Promise.all([
+        call("paperclip_grok_tool", input),
+        held.waitForForward().then(() => held.setDisconnected(true)),
+      ]);
+      held.setDisconnected(false);
+      expect(pending).toMatchObject({ phase, status: "pending", assignmentId, requestId: heldId });
+      if (phase !== "finish") {
+        expect(heldId).not.toBe(input.requestId);
+        const missing = await call.send("paperclip_grok_operation_status", { assignmentId, requestId: input.requestId });
+        expect(missing.body.result).toMatchObject({ isError: true });
+      }
+      expect(["reserved", "admitted"]).toContain((await status(pending.requestId)).status);
+      held.release();
+      const outcome = phase === "accept" ? { status: "accepted" } : phase === "report"
+        ? { status: "completed", isError: false, result: { accepted: true } } : { status: "completed" };
+      await vi.waitFor(async () => expect(await status(pending.requestId)).toMatchObject(outcome), { timeout: 5_000 });
+      if (phase !== "finish") {
+        expect(await call("paperclip_grok_tool", input)).toMatchObject({ phase: "finish", status: "completed" });
+      }
+      await heartbeat.waitForRunExecutionDrain(assignment.runId, { timeoutMs: 8_000 });
+      expect(await heartbeat.getRun(assignment.runId)).toMatchObject({ status: "succeeded" });
+      expect(await db.select({ id: dotRunnerOperations.requestId }).from(dotRunnerOperations)
+        .where(eq(dotRunnerOperations.assignmentId, assignmentId))).toHaveLength(3);
+      expect(await db.select({ body: issueComments.body }).from(issueComments)
+        .where(and(eq(issueComments.issueId, issueId), eq(issueComments.createdByRunId, assignment.runId))))
+        .toEqual([{ body: "42" }]);
+      expect(work.completionInstructions).toMatch(/pending[^.]*returned requestId/i);
+      expect(work.completionInstructions).toMatch(/lost[^.]*replyCall\.requestId/i);
+    } finally {
+      held.release();
+      await close();
+    }
+  }, 30_000);
+
   it("recovers an exact compact Grok reply after a lost finish response", async () => {
     const { heartbeat, issueId, assignment, assignmentId, call, status, work, close } =
       await startGrokChatAssignment("What is 58 minus 16?", { includeAssignment: "default", accept: false });

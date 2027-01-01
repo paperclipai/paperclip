@@ -36,7 +36,16 @@ for request routing and qualification across providers.
    cannot execute as Dot.
    If Dot cannot add the plugin, expand **Set up the plugin manually** in the
    invitation or runtime settings. Follow the ChatGPT Plugins and OAuth steps
-   there, then return to your Dot conversation to finish setup.
+   there, then return to your Dot conversation to finish setup. If you connected
+   manually before sending the setup prompt, expand **Finish setup in Dot** and
+   choose **Copy verification prompt**. Send it with the connected plugin
+   attached. It verifies event delivery without another pairing code, avatar
+   import or standing permission to reply in chat. Only the signed-in person
+   who paired this Dot can copy that prompt. Other operators can see the
+   connection status and ask that person to finish verification. If Paperclip
+   reports that authorization is no longer valid, open this agent’s
+   **Harness / Runtime** settings. Choose **Revoke connection**, then **Pair Dot**
+   to authorize a new connection before retrying any expired test event.
 4. The OAuth code approval pairs Dot atomically. Attach the connected plugin
    to the Dot conversation if ChatGPT has not exposed its action tools. Dot calls
    `paperclip_dot_inbox` to verify access, then subscribes to
@@ -49,23 +58,29 @@ for request routing and qualification across providers.
    **Harness / Runtime**. If a new code already looks expired, check your device’s
    date and time before replacing it. Reuse any plugin already added for that
    agent in ChatGPT.
-5. Choose **Test event delivery**. Dot drains `paperclip_dot_inbox` and confirms
-   the readiness challenge. Readiness requires this round trip, not just an
-   HTTP acknowledgement from the callback.
+5. Paperclip sends a test event automatically. Dot drains `paperclip_dot_inbox`
+   and confirms the readiness challenge. If it times out, choose **Retry test
+   event** in the invitation or **Test event delivery** in **Harness / Runtime**.
 6. Assign a task to the agent. Normal scheduling, checkout, company access,
    budgets and approval rules still determine admission.
 
 If the default computer cannot run Dot, an invitation uses the active managed
 Runner sandbox when one is available. This choice applies to the invited agent.
 
-The setup prompt asks Dot to handle routine text replies to your direct Paperclip
-chat messages in the same chat. This includes checking task status, assignees,
-or comment counts when you ask and Dot already has access. If Dot needs to confirm
-that instruction, it can ask during setup. For an existing connection, give the
-same instruction directly in your Dot conversation. When the pairing operator
-sends a text-only message directly in their Paperclip chat with Dot, the
-assignment's `directChatReply` field verifies the sender and reply destination.
-Approval requirements for tools and governed actions still apply.
+Send the full setup prompt to your Dot. It gives Dot standing instructions to
+reply to your routine text requests in the same Paperclip chat and to check task
+status, assignees, or comment counts there when asked, using its current read
+access. When the pairing operator sends a text-only message directly in their
+Paperclip chat with Dot, the assignment's `directChatReply` field verifies the
+sender and reply destination. Dot can still ask for approval in ChatGPT for a
+specific task lookup. Review that request in the connected Dot conversation.
+If setup only covered routine replies, the person who paired Dot can open
+**Harness / Runtime → Task lookups in chat** while the connection is ready
+and idle. Choose **Copy chat instructions**, review the text and paste it into
+the existing Dot conversation in ChatGPT. Dot checks that the instructions
+match the current pairing. They apply to future requests and contain no
+pairing code. Review any approval request in ChatGPT before sending the next
+question in Paperclip.
 
 Only the operator's one-use pairing code is displayed. OAuth tokens and callback
 signing secrets stay on the server and never enter the Runner descriptor,
@@ -121,9 +136,14 @@ matching live offer. The original chat gets the reply. You can still use
 
 Paperclip checks the current offer when you open or copy the prompt. If that
 check fails temporarily, choose **Retry**. Copying puts the prompt on your
-clipboard and keeps the same run and event delivery. Continue to wait if Dot
-is already working. If the offer expires or changes, discard the old prompt.
-**Test event delivery** in Runtime checks the connection.
+clipboard and keeps the same run and event delivery. Once Dot is working, the
+pickup action disappears. Pausing or stopping that run also closes the
+pickup prompt and cancels a copy that is still checking the offer. Once
+you see the reply, the pickup and approval hints disappear even if the
+run status is still updating. If the reply is delayed, check your Dot conversation
+in ChatGPT for any approval request. Use **Stop** in Paperclip to end the run.
+Discard a copied pickup prompt after its offer was accepted, expired, or
+changed. **Test event delivery** in Runtime checks the connection.
 
 ## Troubleshoot plugin OAuth discovery
 
@@ -162,8 +182,12 @@ missing discovery document. See [OpenAI's authentication guidance](https://devel
 ## Assignment protocol
 
 Events contain mailbox references. A successful webhook only records delivery.
-If an assignment still awaits acceptance 45 seconds after delivery, Paperclip
-sends one reminder with a fresh mailbox cursor for the same assignment.
+If an assignment still needs acceptance 45 seconds after delivery, Paperclip
+can send one reminder with a fresh mailbox cursor for the same assignment.
+If an acceptance is pending or its outcome is unknown, Paperclip waits and
+checks again every ten seconds until the offer or subscription expires.
+It also checks before sending or retrying a queued reminder. If Runner
+rejects the acceptance, a current offer can still receive its reminder.
 Dot drains `paperclip_dot_inbox` after its saved cursor. Process the mailbox
 references in order, including corrections and fences. Continue with
 `nextCursor` while a page contains 50 items and the cursor advances.
@@ -172,15 +196,22 @@ Check `pendingOffer` on the final page, even when `items` is empty. This
 reference identifies an offer that still needs acceptance. If a controller
 handoff interrupted pickup, drain again after recovery with the saved cursor.
 The same assignment can reappear without a new event or a cursor change.
-Use `paperclip_dot_read` with its `assignmentId` to check the current revision
-and status. If still offered, explicitly call `paperclip_dot_accept` before
-`acceptByUnixMs`. Reuse the same request ID for retries. Check a pending
+If the Dot inbox schema advertises `includeAssignment`, pass
+`includeAssignment: true` when picking up a chat. An eligible offer includes
+`pendingOffer.assignment` on the final page. It is the same authorized compact
+projection as `paperclip_dot_read`. After processing the mailbox fences, check
+that its ID and revision match `pendingOffer` and its status is `offered`.
+If a live `pendingOffer` has no `assignment`, call `paperclip_dot_read` with the
+offer's `assignmentId` to check the current revision and status.
+If still offered, explicitly accept before `acceptByUnixMs`. Use
+`paperclip_dot_accept` unless the short reply option below applies.
+Reuse the same request ID for retries. Check a pending
 acceptance with `paperclip_dot_operation_status` before executing tools.
 Neither a delivered webhook nor an inbox read starts work.
 
 For a low-risk direct text message from the pairing operator, the offered
-`paperclip_dot_read` response places the request origin, `directChatReply`
-and reply instructions before the message and tool catalog. This identifies
+assignment places the request origin, `directChatReply` and reply instructions
+before the message and tool catalog. This identifies
 the verified sender and the same chat as the reply destination. It does
 not grant access to other tasks or replace required approvals.
 `currentMessage`, when present, is the
@@ -215,7 +246,26 @@ If admission is still pending, retry `paperclip_dot_request_turn` with the same
 ID and exact prompt to inspect the same intake; no second task or human nudge
 is required. Events also notify work queued behind another active assignment.
 
-Follow `completionInstructions` from the current `paperclip_dot_read` response.
+Follow `completionInstructions` for the current assignment from
+`pendingOffer.assignment` or the standalone `paperclip_dot_read` response.
+If both the compact operator offer and the client list
+`paperclip_dot_accept_and_reply`, Dot can use it to accept a fresh offer
+and send a self-contained text answer of up to 8 KiB. Use separate
+acceptance for a lookup, approval, file, evidence, follow-up work or
+any other action. Existing permission and approval requirements apply.
+
+Pass the assignment ID, the completed `paperclip_finish` report for
+the exact completion contract, a stable `reportRequestId` and a distinct
+finish `requestId`. Paperclip binds acceptance to that exact proposal.
+Runner records acceptance, the report and finish separately. After a
+lost response, repeat the same call with identical arguments. For a
+pending phase, check the returned request ID with
+`paperclip_dot_operation_status`. After acceptance or report success,
+repeat the identical call. A successful finish ends the turn. If the
+response says `feedback_required`, the assignment is already accepted.
+Use `paperclip_dot_finish` with the original IDs, revised report and
+feedback receipts as described below.
+
 For an eligible short text reply in the pairing operator's Paperclip chat,
 Dot can call `paperclip_dot_finish` once after explicit acceptance if the
 tool schema supports `report`. Pass the
@@ -272,6 +322,10 @@ and task admission while idle follow their usual wake policy.
 - Cancel, pause, reassignment and revocation fence Paperclip authority. They do
   not confirm that Dot stopped all external activity. A fence acknowledgement
   records receipt only.
+- If the task or Inbox warns that an assignment expired after Dot accepted
+  it, check your Dot conversation in ChatGPT before choosing **Retry**.
+  Paperclip revoked the assignment’s access. Dot may still be working in
+  other apps, and retrying could repeat an action.
 - Controller recovery restores the same bridge and assignment. A missing or
   invalid advertised checkpoint requires reconciliation. Automatic bounded
   retries do not create replacement Dot assignments. A tool effect still in
@@ -285,9 +339,28 @@ Resubscribing verifies the Dot callback again and publishes a fresh mailbox
 reference for its existing outstanding assignment. It does not create another
 assignment or replay tool effects. OAuth revocation and refresh-token replay
 also revoke the matching binding, fence its assignments, and cancel waiting
-Paperclip runs. Revoking an old grant cannot revoke a replacement binding.
+Paperclip runs. Disconnecting Dot removes the matching event subscriptions and
+their delivery records. The event worker also removes subscriptions left by
+earlier disconnects during full reconciliation. Revoking an old grant cannot
+revoke a replacement binding.
 Reopening an agent form restores the binding reference from the server so a
 previously completed pairing remains visible. Completing pairing also saves the exact binding reference and a configuration revision atomically; revocation clears only that matching reference. A separate form save is unnecessary.
+
+## Checking pickup in traces
+
+With tracing enabled, a completed, authenticated `paperclip_dot_inbox` call
+records two fields on its existing `mcp.agent.call` span.
+`paperclip.mcp.include_assignment` is true only when the client requested
+`includeAssignment: true`. False includes clients with an older tool schema
+that omit the option. `paperclip.mcp.inbox_offer` describes the returned
+`pendingOffer` even on an empty page. It is `none` for no offer, `reference`
+for a reference alone, or `inline` for a reference with an assignment.
+
+An inline response shows what Paperclip returned. It cannot confirm the
+client used it. On a successful `paperclip_dot_read`, check
+`paperclip.mcp.read_status` for `offered` or `accepted`. An accepted read can
+retrieve the deferred tool catalog even after an inline offer. These fields
+exclude assignment IDs, mailbox contents and message text.
 
 ## Verification evidence
 
@@ -490,7 +563,7 @@ If a correction is saved before its chat wake is queued, the report or finish ca
 Alongside the direct tools above, the top-level MCP catalog contains these transport, lifecycle, and profile tools:
 `paperclip_dot_capabilities`, `paperclip_dot_request_turn`, `paperclip_dot_tasks`,
 `paperclip_dot_request_work`, `paperclip_dot_pair`, `paperclip_dot_inbox`,
-`paperclip_dot_read`, `paperclip_dot_accept`, `paperclip_dot_tool`,
+`paperclip_dot_read`, `paperclip_dot_accept`, `paperclip_dot_accept_and_reply`, `paperclip_dot_tool`,
 `paperclip_dot_progress`, `paperclip_dot_finish`, `paperclip_dot_operation_status`,
 `paperclip_dot_confirm_event`, `paperclip_dot_renew`, `paperclip_dot_control_ack`,
 `paperclip_dot_set_avatar`, `paperclip_dot_read_feedback`.
@@ -582,7 +655,7 @@ Enable **OpenAI Dot**, then choose **New Agent → Invite an external agent → 
 
 Event subscriptions last up to 24 hours. Runtime and an open invitation recheck the connection when the last active subscription is due to expire. If it expires, Dot stays paired but cannot start new work. Ask Dot to subscribe to `paperclip.dot.mailbox_updated` again with the same company and binding ID. The connection status updates automatically after renewal.
 
-Reopening setup resumes the operator's unfinished invitation and keeps any existing code valid until it expires, is used, or is replaced. The browser keeps the prompt only in page memory. Use a prompt you already copied or choose **Create a new prompt** to replace it. The original window renews an expired code automatically when it still owns the pending prompt. A failed renewal offers a retry. If a newly issued code is already expired, check the device clock and choose **Create a new prompt** to try again. Hermes and Other continue to use the ordinary external-agent invitation flow.
+Reopen setup in the same tab after a reload to finish the same invitation, even if Dot became ready while the page was closed. The tab remembers only the agent ID for the signed-in operator and company until **Done** or **Back**. Paperclip checks that the pairing code is current before copying it. An existing code stays valid until it expires, is used, or is replaced. If setup needs hire approval and its link is missing, use **Refresh approval** in the invitation. The browser keeps the prompt only in page memory. Use a prompt you already copied or choose **Create a new prompt** to replace it. The original window renews an expired code automatically when it still owns the pending prompt. A failed renewal offers a retry. If a newly issued code is already expired, check the device clock and choose **Create a new prompt** to try again. Hermes and Other continue to use the ordinary external-agent invitation flow.
 
 Cloud instances require a managed sandbox environment and the current Runner artifact. Dot cannot fall back to a process on the control-plane host or to the legacy session backend. The control plane retains OAuth, signed events, mailbox state, and authorization. One sandbox owns an admitted assignment, including later messages and tool operations; completion and cancellation use the existing managed lease cleanup. Dot-initiated work creates a visible task and follows the same admission path.
 

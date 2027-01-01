@@ -626,6 +626,20 @@ describePostgres("heartbeat retry module database wiring", () => {
     },
   );
 
+  it("does not create an automatic retry or exhausted-retry attention card for expired Duet work", async () => {
+    const { agent, run } = await fixture();
+    const [duet] = await db.update(agents).set({ adapterType: "paperclip_runner", adapterConfig: { provider: "claude_duet" } })
+      .where(eq(agents.id, agent.id)).returning();
+    const [failed] = await db.update(heartbeatRuns).set({ runtimeMode: "native", driverKind: "claude_duet_mcp",
+      errorCode: "native_provider_terminal_failed", resultJson: { originalFailureCode: "dot_assignment_expired",
+        executionRecovery: { providerWorkStarted: true } } }).where(eq(heartbeatRuns.id, run.id)).returning();
+    const { retries, deps } = boundRetries();
+    const retry = await retries.scheduleBoundedRetryForRun(failed!, duet!, { now, maxAttempts: 0 });
+    expect(retry.outcome).toBe("not_scheduled");
+    expect(deps.appendRunEvent).not.toHaveBeenCalled();
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, run.id))).toEqual([]);
+  });
+
   it.each([
     { label: "providerWorkStarted is true", errorCode: "runner_revision_mismatch", resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: true } } },
     { label: "executionRecovery is absent", errorCode: "runner_revision_mismatch", resultJson: {} },

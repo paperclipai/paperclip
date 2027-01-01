@@ -634,22 +634,22 @@ export async function loadSharedAttentionLivenessFacts(
         )::int as sample_count
       ),
       _shared_candidate_wake_probe as materialized (
-        select candidate."issueId"
+        select candidate."issueUuid", candidate."issueId"
         from (
-          select ${issues.id}::text as "issueId"
+          select ${issues.id} as "issueUuid", ${issues.id}::text as "issueId"
           from ${issues}
           where (select sample_count from _shared_active_issue_wake_bounds) > ${sql.raw(String(SHARED_SPARSE_ACTIVE_ISSUE_WAKE_THRESHOLD))}
             and ${issues.companyId} = ${companyId}
             and ${issues.status} IN ('in_review', 'blocked')
           union all
-          select ${issues.id}::text as "issueId"
+          select ${issues.id} as "issueUuid", ${issues.id}::text as "issueId"
           from ${issues}
           where (select sample_count from _shared_active_issue_wake_bounds) > ${sql.raw(String(SHARED_SPARSE_ACTIVE_ISSUE_WAKE_THRESHOLD))}
             and ${issues.companyId} = ${companyId}
             and ${issues.status} IN ('backlog', 'todo', 'in_progress')
             and ${issues.parentId} is not null
           union all
-          select ir_distinct.issue_id::text as "issueId"
+          select ir_distinct.issue_id as "issueUuid", ir_distinct.issue_id::text as "issueId"
           from (
             select distinct ir.issue_id
             from issue_relations ir
@@ -669,57 +669,56 @@ export async function loadSharedAttentionLivenessFacts(
         ) candidate
         limit ${sql.raw(String(SHARED_CANDIDATE_WAKE_PROBE_LIMIT + 1))}
       ),
-      _shared_candidate_wake_issue_ids as materialized (
-        select distinct candidate."issueId"
+      _shared_candidate_wake_issue_ord as materialized (
+        select
+          (row_number() over (order by dedup."issueId" asc) - 1)::int as "idxOffset",
+          dedup."issueUuid",
+          dedup."issueId",
+          dedup."directEligible"
         from (
-          select p."issueId"
-          from _shared_candidate_wake_probe p
-          where (select sample_count from _shared_active_issue_wake_bounds) > ${sql.raw(String(SHARED_SPARSE_ACTIVE_ISSUE_WAKE_THRESHOLD))}
-            and (select count(*) from _shared_candidate_wake_probe) <= ${sql.raw(String(SHARED_CANDIDATE_WAKE_PROBE_LIMIT))}
-          union all
-          select ${issues.id}::text as "issueId"
-          from ${issues}
-          where (select sample_count from _shared_active_issue_wake_bounds) > ${sql.raw(String(SHARED_SPARSE_ACTIVE_ISSUE_WAKE_THRESHOLD))}
-            and (select count(*) from _shared_candidate_wake_probe) > ${sql.raw(String(SHARED_CANDIDATE_WAKE_PROBE_LIMIT))}
-            and ${issues.companyId} = ${companyId}
-            and ${issues.status} IN ('in_review', 'blocked')
-          union all
-          select ${issues.id}::text as "issueId"
-          from ${issues}
-          where (select sample_count from _shared_active_issue_wake_bounds) > ${sql.raw(String(SHARED_SPARSE_ACTIVE_ISSUE_WAKE_THRESHOLD))}
-            and (select count(*) from _shared_candidate_wake_probe) > ${sql.raw(String(SHARED_CANDIDATE_WAKE_PROBE_LIMIT))}
-            and ${issues.companyId} = ${companyId}
-            and ${issues.status} IN ('backlog', 'todo', 'in_progress')
-            and ${issues.parentId} is not null
-          union all
-          select ir_distinct.issue_id::text as "issueId"
+          select
+            candidate."issueUuid",
+            candidate."issueId",
+            bool_or(candidate."directEligible") as "directEligible"
           from (
-            select distinct ir.issue_id
+            select p."issueUuid", p."issueId", true as "directEligible"
+            from _shared_candidate_wake_probe p
+            where (select sample_count from _shared_active_issue_wake_bounds) > ${sql.raw(String(SHARED_SPARSE_ACTIVE_ISSUE_WAKE_THRESHOLD))}
+              and (select count(*) from _shared_candidate_wake_probe) <= ${sql.raw(String(SHARED_CANDIDATE_WAKE_PROBE_LIMIT))}
+            union all
+            select ${issues.id} as "issueUuid", ${issues.id}::text as "issueId", true as "directEligible"
+            from ${issues}
+            where (select sample_count from _shared_active_issue_wake_bounds) > ${sql.raw(String(SHARED_SPARSE_ACTIVE_ISSUE_WAKE_THRESHOLD))}
+              and (select count(*) from _shared_candidate_wake_probe) > ${sql.raw(String(SHARED_CANDIDATE_WAKE_PROBE_LIMIT))}
+              and ${issues.companyId} = ${companyId}
+              and ${issues.status} IN ('in_review', 'blocked')
+            union all
+            select ${issues.id} as "issueUuid", ${issues.id}::text as "issueId", true as "directEligible"
+            from ${issues}
+            where (select sample_count from _shared_active_issue_wake_bounds) > ${sql.raw(String(SHARED_SPARSE_ACTIVE_ISSUE_WAKE_THRESHOLD))}
+              and (select count(*) from _shared_candidate_wake_probe) > ${sql.raw(String(SHARED_CANDIDATE_WAKE_PROBE_LIMIT))}
+              and ${issues.companyId} = ${companyId}
+              and ${issues.status} IN ('backlog', 'todo', 'in_progress')
+              and ${issues.parentId} is not null
+            union all
+            select ir.issue_id as "issueUuid", ir.issue_id::text as "issueId", false as "directEligible"
             from issue_relations ir
             where (select sample_count from _shared_active_issue_wake_bounds) > ${sql.raw(String(SHARED_SPARSE_ACTIVE_ISSUE_WAKE_THRESHOLD))}
               and (select count(*) from _shared_candidate_wake_probe) > ${sql.raw(String(SHARED_CANDIDATE_WAKE_PROBE_LIMIT))}
               and ir.company_id = ${companyId}
               and ir.type = 'blocks'
-          ) ir_distinct
-          cross join lateral (
-            select 1
-            from ${issues} bi
-            where bi.company_id = ${companyId}
-              and bi.id = ir_distinct.issue_id
-              and (bi.status <> 'done' or bi.execution_workspace_id is not null)
-            limit 1
-            offset 0
-          ) _bi
-        ) candidate
+          ) candidate
+          group by candidate."issueUuid", candidate."issueId"
+        ) dedup
+        order by dedup."issueId" asc
       ),
       _shared_candidate_wake_issue_arr as materialized (
-        select array(
-          select c."issueId"
-          from _shared_candidate_wake_issue_ids c
-          where (select sample_count from _shared_active_issue_wake_bounds) > ${sql.raw(String(SHARED_SPARSE_ACTIVE_ISSUE_WAKE_THRESHOLD))}
-            and (select count(*) from _shared_candidate_wake_issue_ids) > ${sql.raw(String(SHARED_CANDIDATE_WAKE_PROBE_LIMIT))}
-          order by c."issueId" asc
-        ) as "ids"
+        select
+          coalesce(array_agg(o."issueId" order by o."idxOffset" asc), '{}'::text[]) as "ids",
+          count(*)::int as "len"
+        from _shared_candidate_wake_issue_ord o
+        where (select sample_count from _shared_active_issue_wake_bounds) > ${sql.raw(String(SHARED_SPARSE_ACTIVE_ISSUE_WAKE_THRESHOLD))}
+          and (select count(*) from _shared_candidate_wake_issue_ord) > ${sql.raw(String(SHARED_CANDIDATE_WAKE_PROBE_LIMIT))}
       ),
       _shared_matched_candidate_wakes as materialized (
         select
@@ -748,36 +747,111 @@ export async function loadSharedAttentionLivenessFacts(
             and (${agentWakeupRequests.payload} ->> 'issueId') = any(a."ids")
           offset 0
         ) matched
-        where coalesce(array_length(a."ids", 1), 0) > 0
+        where a."len" > 0
+      ),
+      _shared_candidate_wake_issue_buckets as materialized (
+        select
+          (o."idxOffset" >> 6)::int as "bucketIdx",
+          array_agg(o."issueUuid" order by o."idxOffset" asc) as "uuidIds",
+          array_agg(o."directEligible" order by o."idxOffset" asc) as "directFlags"
+        from _shared_candidate_wake_issue_ord o
+        where exists (select 1 from _shared_matched_candidate_wakes)
+        group by (o."idxOffset" >> 6)
       ),
       _shared_wake_bit_planes as materialized (
         select
           (1 << b.bit) as "bitVal",
           array(
-            select a."ids"[idx]
-            from generate_series(1, coalesce(array_length(a."ids", 1), 0)) as idx
-            where ((idx - 1) & (1 << b.bit)) <> 0
+            select o."issueId"
+            from _shared_candidate_wake_issue_ord o
+            where (o."idxOffset" & (1 << b.bit)) <> 0
+            order by o."idxOffset" asc
           ) as "sliceIds"
         from _shared_candidate_wake_issue_arr a
         cross join generate_series(0, 30) as b(bit)
         where exists (select 1 from _shared_matched_candidate_wakes)
-          and (1 << b.bit) < coalesce(array_length(a."ids", 1), 0)
+          and (1 << b.bit) < a."len"
       ),
-      _shared_wake_bit_hits as materialized (
+      _shared_wake_bit_offsets as materialized (
         select
-          hit."id",
-          sum(bp."bitVal")::int as "idxOffset"
-        from _shared_wake_bit_planes bp
-        cross join lateral (
-          select ${agentWakeupRequests.id} as "id"
-          from ${agentWakeupRequests}
-          where ${agentWakeupRequests.companyId} = ${companyId}
-            and ${activeWakeupRequestStatusCondition()}
-            and (${agentWakeupRequests.payload} ->> 'issueId') = any(bp."sliceIds")
-          offset 0
-        ) hit
-        where coalesce(array_length(bp."sliceIds", 1), 0) > 0
-        group by hit."id"
+          u."id",
+          sum(u."bitVal")::int as "idxOffset"
+        from (
+          select mw."id", 0::int as "bitVal"
+          from _shared_matched_candidate_wakes mw
+          union all
+          select hit."id", bp."bitVal"
+          from _shared_wake_bit_planes bp
+          cross join lateral (
+            select ${agentWakeupRequests.id} as "id"
+            from ${agentWakeupRequests}
+            where ${agentWakeupRequests.companyId} = ${companyId}
+              and ${activeWakeupRequestStatusCondition()}
+              and (${agentWakeupRequests.payload} ->> 'issueId') = any(bp."sliceIds")
+            offset 0
+          ) hit
+          where coalesce(array_length(bp."sliceIds", 1), 0) > 0
+        ) u
+        group by u."id"
+      ),
+      _shared_matched_wakes_indexed as materialized (
+        select
+          (max(u."idText"))::uuid as "id",
+          (max(u."companyIdText"))::uuid as "companyId",
+          (max(u."agentIdText"))::uuid as "agentId",
+          max(u."status") as "status",
+          max(u."reason") as "reason",
+          max(u."idempotencyKey") as "idempotencyKey",
+          (max(u."runIdText"))::uuid as "runId",
+          max(u."createdAt") as "createdAt",
+          sum(u."idxOffset")::int as "idxOffset"
+        from (
+          select
+            mw."id" as "groupKey",
+            mw."id"::text as "idText",
+            mw."companyId"::text as "companyIdText",
+            mw."agentId"::text as "agentIdText",
+            mw."status",
+            mw."reason",
+            mw."idempotencyKey",
+            mw."runId"::text as "runIdText",
+            mw."createdAt",
+            0::int as "idxOffset",
+            true as "isMatched"
+          from _shared_matched_candidate_wakes mw
+          union all
+          select
+            bo."id" as "groupKey",
+            null::text as "idText",
+            null::text as "companyIdText",
+            null::text as "agentIdText",
+            null::text as "status",
+            null::text as "reason",
+            null::text as "idempotencyKey",
+            null::text as "runIdText",
+            null::timestamptz as "createdAt",
+            bo."idxOffset",
+            false as "isMatched"
+          from _shared_wake_bit_offsets bo
+        ) u
+        group by u."groupKey"
+        having bool_or(u."isMatched")
+      ),
+      _shared_matched_wakes_resolved as materialized (
+        select
+          mwi."id",
+          mwi."companyId",
+          b."uuidIds"[1 + (mwi."idxOffset" & 63)] as "issueUuid",
+          b."directFlags"[1 + (mwi."idxOffset" & 63)] as "directEligible",
+          mwi."agentId",
+          mwi."status",
+          mwi."reason",
+          mwi."idempotencyKey",
+          mwi."runId",
+          mwi."createdAt"
+        from _shared_matched_wakes_indexed mwi
+        inner join _shared_candidate_wake_issue_buckets b
+          on b."bucketIdx" = (mwi."idxOffset" >> 6)
       ),
       _shared_active_recovery_wakes as materialized (
         select
@@ -884,7 +958,7 @@ export async function loadSharedAttentionLivenessFacts(
             matched."idempotencyKey",
             matched."runId",
             matched."createdAt"
-          from _shared_candidate_wake_issue_ids target
+          from _shared_candidate_wake_issue_ord target
           cross join lateral (
             select
               ${agentWakeupRequests.id} as "id",
@@ -904,28 +978,45 @@ export async function loadSharedAttentionLivenessFacts(
           left join _shared_active_recovery_wakes rec
             on rec."id" = matched."id"
           where (select sample_count from _shared_active_issue_wake_bounds) > ${sql.raw(String(SHARED_SPARSE_ACTIVE_ISSUE_WAKE_THRESHOLD))}
-            and (select count(*) from _shared_candidate_wake_issue_ids) <= ${sql.raw(String(SHARED_CANDIDATE_WAKE_PROBE_LIMIT))}
+            and (select count(*) from _shared_candidate_wake_issue_ord) <= ${sql.raw(String(SHARED_CANDIDATE_WAKE_PROBE_LIMIT))}
+            and (
+              target."directEligible"
+              or exists (
+                select 1
+                from ${issues} bi
+                where bi.company_id = ${companyId}
+                  and bi.id = target."issueUuid"
+                  and (bi.status <> 'done' or bi.execution_workspace_id is not null)
+              )
+            )
           union all
           select
-            mw."id",
-            mw."companyId",
-            a."ids"[1 + coalesce(bh."idxOffset", 0)] as "issueId",
-            a."ids"[1 + coalesce(bh."idxOffset", 0)] as "payloadIssueId",
+            r."id",
+            r."companyId",
+            r."issueUuid"::text as "issueId",
+            r."issueUuid"::text as "payloadIssueId",
             rec."recoveryActionId" as "recoveryActionId",
-            mw."agentId",
-            mw."status",
-            mw."reason",
-            mw."idempotencyKey",
-            mw."runId",
-            mw."createdAt"
-          from _shared_matched_candidate_wakes mw
-          cross join _shared_candidate_wake_issue_arr a
-          left join _shared_wake_bit_hits bh
-            on bh."id" = mw."id"
+            r."agentId",
+            r."status",
+            r."reason",
+            r."idempotencyKey",
+            r."runId",
+            r."createdAt"
+          from _shared_matched_wakes_resolved r
           left join _shared_active_recovery_wakes rec
-            on rec."id" = mw."id"
+            on rec."id" = r."id"
           where (select sample_count from _shared_active_issue_wake_bounds) > ${sql.raw(String(SHARED_SPARSE_ACTIVE_ISSUE_WAKE_THRESHOLD))}
-            and (select count(*) from _shared_candidate_wake_issue_ids) > ${sql.raw(String(SHARED_CANDIDATE_WAKE_PROBE_LIMIT))}
+            and (select "len" from _shared_candidate_wake_issue_arr) > ${sql.raw(String(SHARED_CANDIDATE_WAKE_PROBE_LIMIT))}
+            and (
+              r."directEligible"
+              or exists (
+                select 1
+                from ${issues} bi
+                where bi.company_id = ${companyId}
+                  and bi.id = r."issueUuid"
+                  and (bi.status <> 'done' or bi.execution_workspace_id is not null)
+              )
+            )
           union all
           select
             rec."id",

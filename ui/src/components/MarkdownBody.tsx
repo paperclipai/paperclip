@@ -40,6 +40,7 @@ import {
   WORKSPACE_FILE_HREF_PREFIX,
   type WorkspaceFileRefResolver,
 } from "../lib/remark-workspace-file-refs";
+import { remarkDocumentFormat } from "../lib/remark-document-format";
 import { remarkSoftBreaks } from "../lib/remark-soft-breaks";
 import { remarkGroupConsecutiveImages } from "../lib/remark-group-consecutive-images";
 import { StatusIcon } from "./StatusIcon";
@@ -1270,6 +1271,7 @@ function MarkdownBodyImpl({
   const remarkPlugins = useMemo<NonNullable<Options["remarkPlugins"]>>(() => {
     const plugins: NonNullable<Options["remarkPlugins"]> = [
       remarkGfm,
+      remarkDocumentFormat,
       remarkDropHtmlComments,
       remarkSchemaCodeBlocks,
     ];

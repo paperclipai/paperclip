@@ -301,13 +301,87 @@ export function getRecordAttachmentItems(
   return [];
 }
 
+export interface ParsedAttachmentMetadata {
+  role: string | null;
+  label: string | null;
+  notes: string | null;
+  customEntries: Array<[string, string | number | boolean]>;
+  hasAny: boolean;
+}
+
+export function parseAttachmentMetadata(
+  metadata?: RecordHydratedAttachment["metadata"] | null,
+): ParsedAttachmentMetadata {
+  if (!metadata || typeof metadata !== "object") {
+    return { role: null, label: null, notes: null, customEntries: [], hasAny: false };
+  }
+  let role: string | null = null;
+  let label: string | null = null;
+  let notes: string | null = null;
+  const customEntries: Array<[string, string | number | boolean]> = [];
+
+  for (const [rawKey, rawVal] of Object.entries(metadata)) {
+    const key = rawKey.trim();
+    if (!key || rawVal === null || rawVal === undefined) continue;
+    if (typeof rawVal === "string") {
+      const trimmed = rawVal.trim();
+      if (!trimmed) continue;
+      if (key === "role") {
+        role = trimmed;
+      } else if (key === "label") {
+        label = trimmed;
+      } else if (key === "notes") {
+        notes = trimmed;
+      } else {
+        customEntries.push([key, trimmed]);
+      }
+    } else if (typeof rawVal === "number" || typeof rawVal === "boolean") {
+      customEntries.push([key, rawVal]);
+    }
+  }
+
+  return {
+    role,
+    label,
+    notes,
+    customEntries,
+    hasAny: Boolean(role || label || notes || customEntries.length > 0),
+  };
+}
+
+export function formatAttachmentMetadataTooltip(
+  attachment: Pick<RecordHydratedAttachment, "filename" | "metadata">,
+): string {
+  const parsed = parseAttachmentMetadata(attachment.metadata);
+  const parts: string[] = [attachment.filename];
+  if (parsed.role) parts.push(`Role: ${parsed.role}`);
+  if (parsed.label && parsed.label !== attachment.filename) {
+    parts.push(`Label: ${parsed.label}`);
+  }
+  if (parsed.notes) parts.push(parsed.notes);
+  for (const [k, v] of parsed.customEntries) {
+    parts.push(`${k}: ${String(v)}`);
+  }
+  return parts.join(" · ");
+}
+
 export function getFirstRecordPreviewAttachment(
   record: CompanyRecord,
   columns: readonly RecordColumn[],
 ): RecordHydratedAttachment | null {
-  const fileCols = columns.filter((col) => col.archivedAt == null && col.kind === "files");
+  const fileCols = columns
+    .filter((col) => col.archivedAt == null && col.kind === "files")
+    .sort((a, b) => (a.position ?? 0) - (b.position ?? 0));
+  const visualPriorityCols = [
+    ...fileCols.filter(
+      (col) => col.config?.accept === "images" || col.config?.accept === "videos",
+    ),
+    ...fileCols.filter(
+      (col) => col.config?.accept !== "images" && col.config?.accept !== "videos",
+    ),
+  ];
   let fallback: RecordHydratedAttachment | null = null;
-  for (const col of fileCols) {
+  for (const col of visualPriorityCols) {
     const items = getRecordAttachmentItems(record, col);
     for (const item of items) {
       if (item.mediaKind === "image" || item.mediaKind === "video") {
@@ -416,7 +490,7 @@ export function buildRecordBreadcrumbs(options: {
 }): Breadcrumb[] {
   const crumbs: Breadcrumb[] = [];
   const hasDeeper = Boolean(options.folderPrefix || options.database || options.recordTitle);
-  crumbs.push(hasDeeper ? { label: "Databases", href: "/records" } : { label: "Databases" });
+  crumbs.push(hasDeeper ? { label: "Databases", href: "/databases" } : { label: "Databases" });
 
   if (options.database) {
     const segments = options.database.path.split("/").filter(Boolean);
@@ -425,13 +499,13 @@ export function buildRecordBreadcrumbs(options: {
       const prefix = folderSegments.slice(0, i + 1).join("/");
       crumbs.push({
         label: folderSegments[i]!,
-        href: `/records/${prefix}`,
+        href: `/databases/${prefix}`,
       });
     }
     if (options.recordTitle) {
       crumbs.push({
         label: options.database.name,
-        href: `/records/${options.database.path}`,
+        href: `/databases/${options.database.path}`,
       });
       crumbs.push({ label: options.recordTitle });
     } else {
@@ -448,7 +522,7 @@ export function buildRecordBreadcrumbs(options: {
       crumbs.push(
         isLast
           ? { label: segments[i]! }
-          : { label: segments[i]!, href: `/records/${prefix}` },
+          : { label: segments[i]!, href: `/databases/${prefix}` },
       );
     }
   }
@@ -933,5 +1007,5 @@ export function buildRecordDatabaseHref(
     params.set(RECORD_URL_FILTER_OVERRIDE_PARAM, "1");
   }
   const qs = params.toString();
-  return `/records/${normalizedPath}${qs ? `?${qs}` : ""}`;
+  return `/databases/${normalizedPath}${qs ? `?${qs}` : ""}`;
 }

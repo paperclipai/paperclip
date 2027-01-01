@@ -24,6 +24,7 @@ import {
   companyMemberships,
   companies,
   createDb,
+  heartbeatRunEvents,
   heartbeatRuns,
   issueAttachments,
   issueCommentReactions, issueComments,
@@ -503,6 +504,79 @@ import {
       const foreign = await runFor(other.id, randomUUID());
       expect(await buildNativeSessionHandoff({ ...input, before: { runId: foreign.id } })).toBeNull();
       expect(await buildNativeSessionHandoff({ ...input, before: { runId: randomUUID() } })).toBeNull();
+    });
+    it("combines prior reply sources only for a complete matching prompt wake", async () => {
+      const chat = await create();
+      const prior = await runFor(chat.id, randomUUID(), { conversationSessionGeneration: 0 });
+      const body = "The prior reply is here.";
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: sql`now()`,
+        runnerProfileJson: { sessionCheckpoint: { semanticResult: { summary: body } } },
+      }).where(eq(heartbeatRuns.id, prior.id));
+      await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: prior.id, seq: 1, eventType: "item.completed",
+        payload: { prpEvent: { payload: { kind: "agentMessage", channel: "final", text: body } } },
+      });
+      await db.insert(issueComments).values({ companyId, issueId: chat.id, authorType: "agent", authorAgentId: agentId,
+        createdByRunId: prior.id, body });
+      const currentWake = { id: randomUUID(), body: "What was your previous answer?" };
+      await db.insert(issueComments).values({ companyId, issueId: chat.id, authorType: "user", ...currentWake });
+      const run = await runFor(chat.id, currentWake.id);
+      const input = { db, companyId, issueId: chat.id, agentId, before: { runId: run.id }, throughCommentId: currentWake.id };
+      const packet = await buildNativeSessionHandoff({ ...input, currentWake });
+      expect(packet?.split(body)).toHaveLength(2);
+      expect(packet).not.toContain(prior.id);
+      expect(packet).toContain("run_summary");
+      expect(packet).toContain("agent_reply");
+      for (const wake of [undefined, { ...currentWake, body: "Edited" }]) {
+        const original = await buildNativeSessionHandoff({ ...input, currentWake: wake });
+        expect(original?.split(body)).toHaveLength(4);
+        expect(original).toContain(currentWake.body);
+      }
+    });
+    it("reads the effective start of queued sessions together without changing comment cursors", async () => {
+      const userId = randomUUID();
+      const chat = await create(userId);
+      const svc = issueService(db);
+      const first = await svc.addComment(chat.id, "/new", { userId });
+      const queued = await svc.addComment(chat.id, "Next question", { userId });
+      const complete = async (id: string, overrides = {}) => {
+        const run = await runFor(chat.id, id, overrides);
+        const { context, reset } = await prepareConversationTurn(db, run);
+        expect(reset).toBe(true);
+        const now = new Date();
+        await db.update(heartbeatRuns).set({
+          startedAt: now, finishedAt: now, status: "succeeded", contextSnapshot: { ...context, conversationReset: true },
+        }).where(eq(heartbeatRuns.id, run.id));
+        return now;
+      };
+      const firstStart = await complete(first.id);
+      const second = await svc.addComment(chat.id, "/new", { userId });
+      const secondStart = await complete(second.id, { wakeCommentId: null });
+      await db.insert(heartbeatRuns).values([
+        { issueId: randomUUID(), conversationSessionGeneration: 1 },
+        { issueId: chat.id, conversationSessionGeneration: 2 },
+      ].map(scope => ({
+        companyId, agentId, status: "succeeded", finishedAt: new Date(0),
+        contextSnapshot: { ...scope, wakeCommentId: first.id, conversationReset: true },
+      })));
+      const reader = createDb(database.connectionString);
+      const meter = meterDatabaseStatements(reader, database.connectionString);
+      try {
+        meter.startLog();
+        const comments = await issueService(reader).listComments(chat.id, { order: "asc", companyId });
+        const statements = meter.stopLog();
+        expect(comments.map(row => row.id)).toEqual([first.id, queued.id, second.id]);
+        expect(comments[0]).toMatchObject({ createdAt: first.createdAt, conversationSessionStartedAt: firstStart });
+        expect(comments[2]).toMatchObject({ createdAt: second.createdAt, conversationSessionStartedAt: secondStart });
+        expect(comments[1]).not.toHaveProperty("conversationSessionStartedAt");
+        expect(statements.filter(entry => entry.sql.includes("wakeCommentId"))).toHaveLength(1);
+        meter.startLog();
+        const page = await issueService(reader).listComments(chat.id, { order: "asc", companyId, afterCommentId: first.id, limit: 1 });
+        expect(page.map(row => row.id)).toEqual([queued.id]);
+        expect(meter.stopLog().some(entry => entry.sql.includes("wakeCommentId"))).toBe(false);
+      } finally {
+        meter.uninstall();
+        await reader.$client.end({ timeout: 0 });
+      }
     });
     it("excludes late work from the prior chat generation without hiding the transcript or current inputs", async () => {
       const userId = randomUUID();

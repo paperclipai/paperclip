@@ -61,6 +61,34 @@ describe.skipIf(!support.supported)("pending agent interaction delivery", () => 
     expect(await readRun(f.run.id)).toEqual(before);
   });
 
+  it("leaves a denied assignment and its wake intact while checking a selection", async () => {
+    const f = await seed();
+    const receipt = await wake(f);
+    const run = await readRun(f.run.id);
+    const readWake = async () => (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, receipt.id)))[0];
+    expect((await recheckQueuedRunInteractions(db, run, "preserve_assignment")).denied).toBe(false);
+    await restriction(f.sender, { canAssignTasksToAgents: false });
+    expect((await recheckQueuedRunInteractions(db, run, "preserve_assignment")).denied).toBe(true);
+    expect(await readWake()).toEqual(receipt);
+    expect(await readRun(run.id)).toEqual(run);
+    expect((await recheckQueuedRunInteractions(db, run)).denied).toBe(true);
+    expect((await readWake()).status).toBe("skipped");
+  });
+
+  it("refuses an assignment whose wake acquired comments without rewriting the batch", async () => {
+    const f = await seed();
+    const receipt = await wake(f, { actorType: "user", actorId: "human" });
+    const run = await readRun(f.run.id);
+    const ids = [await comment(f, "agent"), await comment(f, "user")];
+    const [changed] = await db.update(agentWakeupRequests).set({
+      payload: { ...receipt.payload, wakeCommentIds: ids },
+    }).where(eq(agentWakeupRequests.id, receipt.id)).returning();
+    await restriction(f.recipient, { canReceiveCommentsFromAgents: false });
+    expect((await recheckQueuedRunInteractions(db, run, "preserve_assignment")).denied).toBe(true);
+    expect(await readRun(run.id)).toEqual(run);
+    expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, receipt.id)))[0]).toEqual(changed);
+  });
+
   it("rechecks a prepared assignment without waiting on a locked agent row", async () => {
     const f = await seed(); await wake(f);
     let release!: () => void;

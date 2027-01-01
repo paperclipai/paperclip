@@ -7,9 +7,12 @@ export interface DotBinding {
   status: string;
   connected: boolean;
   subscriptionVerified: boolean;
+  setupVerification?: "available" | "operator_required" | "reconnect";
   subscriptionExpired?: boolean;
   subscriptionExpiresInMs?: number | null;
   assignment?: { status: string; attentionRequired: boolean } | null;
+  /** Returned only to the pairing operator on a ready, idle Dot connection. */
+  chatOperatorId?: string;
   pickupOffer?: { assignmentId: string; runId: string; operatorId: string; expiresInMs: number };
   hasPendingChallenge: boolean;
   pairingExpiresAt: string | null;
