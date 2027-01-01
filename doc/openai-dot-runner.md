@@ -36,7 +36,16 @@ for request routing and qualification across providers.
    cannot execute as Dot.
    If Dot cannot add the plugin, expand **Set up the plugin manually** in the
    invitation or runtime settings. Follow the ChatGPT Plugins and OAuth steps
-   there, then return to your Dot conversation to finish setup.
+   there, then return to your Dot conversation to finish setup. If you connected
+   manually before sending the setup prompt, expand **Finish setup in Dot** and
+   choose **Copy verification prompt**. Send it with the connected plugin
+   attached. It verifies event delivery without another pairing code, avatar
+   import or standing permission to reply in chat. Only the signed-in person
+   who paired this Dot can copy that prompt. Other operators can see the
+   connection status and ask that person to finish verification. If Paperclip
+   reports that authorization is no longer valid, open this agent’s
+   **Harness / Runtime** settings. Choose **Revoke connection**, then **Pair Dot**
+   to authorize a new connection before retrying any expired test event.
 4. The OAuth code approval pairs Dot atomically. Attach the connected plugin
    to the Dot conversation if ChatGPT has not exposed its action tools. Dot calls
    `paperclip_dot_inbox` to verify access, then subscribes to
@@ -49,9 +58,9 @@ for request routing and qualification across providers.
    **Harness / Runtime**. If a new code already looks expired, check your device’s
    date and time before replacing it. Reuse any plugin already added for that
    agent in ChatGPT.
-5. Choose **Test event delivery**. Dot drains `paperclip_dot_inbox` and confirms
-   the readiness challenge. Readiness requires this round trip, not just an
-   HTTP acknowledgement from the callback.
+5. Paperclip sends a test event automatically. Dot drains `paperclip_dot_inbox`
+   and confirms the readiness challenge. If it times out, choose **Retry test
+   event** in the invitation or **Test event delivery** in **Harness / Runtime**.
 6. Assign a task to the agent. Normal scheduling, checkout, company access,
    budgets and approval rules still determine admission.
 
@@ -173,8 +182,12 @@ missing discovery document. See [OpenAI's authentication guidance](https://devel
 ## Assignment protocol
 
 Events contain mailbox references. A successful webhook only records delivery.
-If an assignment still awaits acceptance 45 seconds after delivery, Paperclip
-sends one reminder with a fresh mailbox cursor for the same assignment.
+If an assignment still needs acceptance 45 seconds after delivery, Paperclip
+can send one reminder with a fresh mailbox cursor for the same assignment.
+If an acceptance is pending or its outcome is unknown, Paperclip waits and
+checks again every ten seconds until the offer or subscription expires.
+It also checks before sending or retrying a queued reminder. If Runner
+rejects the acceptance, a current offer can still receive its reminder.
 Dot drains `paperclip_dot_inbox` after its saved cursor. Process the mailbox
 references in order, including corrections and fences. Continue with
 `nextCursor` while a page contains 50 items and the cursor advances.
@@ -309,6 +322,10 @@ and task admission while idle follow their usual wake policy.
 - Cancel, pause, reassignment and revocation fence Paperclip authority. They do
   not confirm that Dot stopped all external activity. A fence acknowledgement
   records receipt only.
+- If the task or Inbox warns that an assignment expired after Dot accepted
+  it, check your Dot conversation in ChatGPT before choosing **Retry**.
+  Paperclip revoked the assignment’s access. Dot may still be working in
+  other apps, and retrying could repeat an action.
 - Controller recovery restores the same bridge and assignment. A missing or
   invalid advertised checkpoint requires reconciliation. Automatic bounded
   retries do not create replacement Dot assignments. A tool effect still in

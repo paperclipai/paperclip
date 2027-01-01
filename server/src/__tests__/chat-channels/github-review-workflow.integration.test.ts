@@ -1,8 +1,13 @@
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
 import { beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
+  activityLog,
   agents,
+  chatDeliveries,
+  issueThreadInteractions,
+  toolActionRequests,
+  toolPolicies,
   agentWakeupRequests,
   chatActions,
   chatConversations,
@@ -21,6 +26,8 @@ vi.mock("@chat-adapter/telegram", async (importOriginal) => {
   const candidate = process.env.PAPERCLIP_TELEGRAM_STOP_ADAPTER_MODULE;
   return candidate ? import(/* @vite-ignore */ candidate) : importOriginal();
 });
+import { githubAutomaticReviewEvent } from "../../services/chat-github-events.js";
+import { githubBotToolsForSession } from "../../services/chat-github-tools.js";
 import { registerGitHubReviewProjectionWork } from "../../services/chat-channels/github/review-projection-work.js";
 import { idleWorkSnapshot } from "../../services/task-admission.js";
 import { createSystemRecovery } from "../../services/system-recovery-state.js";
@@ -47,10 +54,106 @@ describeEmbeddedPostgres("chat channels: github review workflow", () => {
     deliverMessage,
   } = h;
   const {
+    toolReplyFixture,
     subscribedGitHubFixture,
     reviewCheckWorkerFixture,
     reviewProjectionFixture,
   } = rev;
+
+  it.each(["open", "closed", "audit failure"])("expires obsolete review approvals with %s", async scenario => {
+    const auditFailure = scenario === "audit failure";
+    const state = auditFailure ? "open" : scenario;
+    const f = await toolReplyFixture("github:paperclipai/paperclip:418");
+    const [delivery] = await db.select().from(chatDeliveries).where(eq(chatDeliveries.endpointId, f.endpoint.id));
+    const context = githubAutomaticReviewEvent({ action: "opened", repository: { id: 97531, full_name: "paperclipai/paperclip" },
+      sender: { id: 42, login: "octocat" }, pull_request: { number: 418, title: "Review", body: "", draft: false,
+        base: { sha: "a".repeat(40), ref: "master" }, head: { sha: "e".repeat(40) }, user: { id: 42, login: "octocat" }, labels: [] } },
+    randomUUID())!;
+    await db.update(chatDeliveries).set({ normalizedEvent: { ...delivery.normalizedEvent, githubAutomatic: { context } } })
+      .where(eq(chatDeliveries.id, delivery.id));
+    f.setSupplementalProviderFetch(async input => String(input).endsWith("/pulls/418")
+      ? Response.json({ number: 418, title: "Fix", body: null, state, draft: false, head: { sha: "f".repeat(40) },
+        base: { sha: "a".repeat(40), ref: "master" }, user: { id: 42, login: "octocat", type: "User" }, labels: [] })
+      : undefined);
+    vi.stubGlobal("fetch", f.providerFetch);
+    onTestFinished(() => { vi.unstubAllGlobals(); });
+    const { createToolGatewayService } = await import("../../services/tool-gateway.js");
+    const settled = vi.fn(async (_id: string) => {});
+    const gateway = createToolGatewayService(db, {
+      toolActionSigningSecret: "test-review-signing-key", onToolActionSettled: settled,
+    });
+    const session = await gateway.createSession({ companyId: f.companyId, agentId: f.assignedAgentId, runId: f.run.id });
+    const tools = await githubBotToolsForSession(db, f.session);
+    const begin = tools.find(t => t.upstreamToolName === "begin_review")!;
+    const read = tools.find(t => t.upstreamToolName === "read_pull_request")!;
+    await db.insert(toolPolicies).values({ companyId: f.companyId, name: "Ask before review",
+      policyType: "require_approval", selectors: { catalogEntryId: begin.catalogEntryId! } });
+    for (const head of ["e", "f"]) {
+      await expect(gateway.executeTool({ sessionToken: session.token, tool: begin.name,
+        parameters: { reviewedCommit: head.repeat(40) }, idempotencyKey: randomUUID() }))
+        .rejects.toMatchObject({ reasonCode: "approval_required" });
+    }
+    const reply = tools.find(t => t.upstreamToolName === "comment")!;
+    await db.insert(toolPolicies).values({ companyId: f.companyId, name: "Ask before commenting",
+      policyType: "require_approval", selectors: { catalogEntryId: reply.catalogEntryId! } });
+    await expect(gateway.executeTool({ sessionToken: session.token, tool: reply.name,
+      parameters: { body: "A separate discussion", idempotencyKey: randomUUID() }, idempotencyKey: randomUUID() }))
+      .rejects.toMatchObject({ reasonCode: "approval_required" });
+    const approvals = () => db.select({ request: toolActionRequests.status, card: issueThreadInteractions.status })
+      .from(toolActionRequests).innerJoin(issueThreadInteractions, eq(issueThreadInteractions.id, toolActionRequests.interactionId))
+      .where(eq(toolActionRequests.companyId, f.companyId)).orderBy(asc(toolActionRequests.createdAt));
+    const pending = { request: "pending", card: "pending" };
+    const expired = { request: "expired", card: "expired" };
+    expect(await approvals()).toEqual([pending, pending, pending]);
+    const { logger } = await import("../../middleware/logger.js");
+    const warn = vi.spyOn(logger, "warn");
+    onTestFinished(() => { warn.mockRestore(); });
+    if (auditFailure) {
+      const activity = await import("../../services/activity-log.js");
+      const original = activity.logActivity;
+      const audit = vi.spyOn(activity, "logActivity").mockImplementation((...args) => {
+        if (args[1].action === "issue.thread_interaction_updated" && args[1].details?.executionStatus === "expired") {
+          return Promise.reject(new Error("private audit details"));
+        }
+        return original(...args);
+      });
+      onTestFinished(() => { audit.mockRestore(); });
+    }
+    if (state === "closed") {
+      // A sequence survives transaction rollback. Only the first card update fails.
+      await db.execute(sql`create sequence test_expiry_attempt`);
+      await db.execute(sql`alter table issue_thread_interactions add constraint test_expiry_failure
+        check (status <> 'expired' or nextval('test_expiry_attempt') > 1) not valid`);
+    }
+    try {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await expect(gateway.executeTool({ sessionToken: session.token, tool: read.name,
+          parameters: { section: "metadata" }, idempotencyKey: randomUUID() }))
+          .rejects.toMatchObject({ reasonCode: "github_review_superseded" });
+        expect(await approvals()).toEqual([expired, state === "closed" ? expired : pending, pending]);
+      }
+      const expected = await db.select({ interactionId: toolActionRequests.interactionId, actionRequestId: toolActionRequests.id })
+        .from(toolActionRequests).where(and(eq(toolActionRequests.companyId, f.companyId), eq(toolActionRequests.status, "expired")))
+        .orderBy(asc(toolActionRequests.interactionId));
+      const events = await db.select({ interactions: sql`${activityLog.details}->'interactions'` }).from(activityLog)
+        .where(and(eq(activityLog.companyId, f.companyId), eq(activityLog.action, "issue.thread_interaction_updated"),
+          sql`${activityLog.details}->>'executionStatus' = 'expired'`));
+      expect(settled.mock.calls).toEqual(expected.map(row => [row.actionRequestId]));
+      if (auditFailure) {
+        expect(events).toEqual([]);
+        expect(warn).toHaveBeenCalledWith({ companyId: f.companyId, issueId: f.conversation.issueId },
+          "Could not log expired review approvals");
+        expect(JSON.stringify(warn.mock.calls)).not.toContain("private audit details");
+      } else {
+        expect(events).toEqual([{ interactions: expected }]);
+      }
+    } finally {
+      if (state === "closed") {
+        await db.execute(sql`alter table issue_thread_interactions drop constraint test_expiry_failure`);
+        await db.execute(sql`drop sequence test_expiry_attempt`);
+      }
+    }
+  });
 
   describe("GitHub agent review workflow", () => {
     it("keeps GitHub review check history quiet and wakes from the real enqueue producer", async () => {

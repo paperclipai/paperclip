@@ -17,7 +17,7 @@ interface DocumentRevisionEvent {
   title: string | null;
   revisionId: string | null;
   revisionNumber: number;
-  editorId: string | null;
+  editorIds: string[];
   runId: string | null;
   createdAt: Date | string;
   timestampMs: number;
@@ -33,6 +33,11 @@ export interface DocumentThreadEntry {
 function readString(details: Record<string, unknown> | null | undefined, key: string): string | null {
   const value = details?.[key];
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+}
+
+function readStrings(details: Record<string, unknown> | null | undefined, key: string): string[] | null {
+  const value = details?.[key];
+  return Array.isArray(value) && value.length > 0 && value.every((entry) => typeof entry === "string") ? value : null;
 }
 
 function readPositiveInt(details: Record<string, unknown> | null | undefined, key: string): number | null {
@@ -83,11 +88,11 @@ function groupIntoSessions(events: DocumentRevisionEvent[], askedAt: readonly nu
     const isSameRun = Boolean(session?.latest.runId) && session!.latest.runId === event.runId;
     if (session && isSameRun) {
       session.latest = event;
-    } else if (session?.latest.editorId && event.editorId && !wasAskedBetween(askedAt, session.latest, event.timestampMs) && isSameEditingSession(session.latest.createdAt, event.createdAt)) {
+    } else if (session && session.latest.editorIds.length > 0 && event.editorIds.length > 0 && !wasAskedBetween(askedAt, session.latest, event.timestampMs) && isSameEditingSession(session.latest.createdAt, event.createdAt)) {
       session.latest = event;
-      if (!session.editorIds.includes(event.editorId)) session.editorIds.push(event.editorId);
+      session.editorIds = [...new Set([...session.editorIds, ...event.editorIds])];
     } else {
-      sessions.push({ first: event, latest: event, editorIds: event.editorId ? [event.editorId] : [] });
+      sessions.push({ first: event, latest: event, editorIds: event.editorIds });
     }
   }
   return sessions;
@@ -133,9 +138,9 @@ export function buildDocumentThreadEntries(
       title: readString(details, "title"),
       revisionId: readString(details, "revisionId"),
       revisionNumber,
-      editorId: event.actorType === "user" && !event.runId && event.action !== "issue.document_restored" && !details?.acceptedSuggestionCount
-        ? event.actorId
-        : null,
+      editorIds: event.actorType === "user" && !event.runId && event.action !== "issue.document_restored" && !details?.acceptedSuggestionCount
+        ? readStrings(details, "contributorUserIds") ?? [event.actorId]
+        : [],
       runId: event.runId ?? null,
       createdAt: event.createdAt,
       timestampMs: toMs(event.createdAt),
@@ -178,7 +183,7 @@ export function buildDocumentThreadEntries(
     const newest = sessions.at(-1)!;
     const isNewestUnreported = document.latestRevisionNumber > newest.latest.revisionNumber;
     if (
-      isNewestUnreported && newest.latest.editorId && document.updatedByUserId && !document.updatedByAgentId
+      isNewestUnreported && newest.latest.editorIds.length > 0 && document.updatedByUserId && !document.updatedByAgentId
       && isSameEditingSession(newest.latest.createdAt, document.updatedAt)
       && !wasAskedBetween(askedAt, newest.latest, toMs(document.updatedAt))
     ) {

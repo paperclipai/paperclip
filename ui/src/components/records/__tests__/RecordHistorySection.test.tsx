@@ -33,6 +33,10 @@ vi.mock("@/api/records", () => ({
   },
 }));
 
+vi.mock("@/components/document-editor/LazyDocumentEditor", () => ({
+  LazyDocumentEditor: ({ chrome }: { chrome: { status: import("react").ReactNode } }) => chrome.status,
+}));
+
 vi.mock("@/components/MarkdownBody", () => ({
   MarkdownBody: ({ children }: { children: string }) => <div>{children}</div>,
 }));
@@ -297,10 +301,10 @@ describe("RecordHistorySection & RecordDocumentSection history", () => {
       container,
       <RecordDocumentSection
         companyId="company-1"
+        recordTitle="Record"
         recordId="rec-1"
         body={SAMPLE_DOC.body}
         document={SAMPLE_DOC}
-        onSaveBody={vi.fn()}
         onRestoreRevision={vi.fn()}
       />,
     );
@@ -388,11 +392,11 @@ describe("RecordHistorySection & RecordDocumentSection history", () => {
       container,
       <RecordDocumentSection
         companyId="company-1"
+        recordTitle="Record"
         recordId="rec-1"
         body=""
         document={clearedDoc}
         userLabels={trackedUserLabels}
-        onSaveBody={vi.fn()}
         onRestoreRevision={vi.fn()}
       />,
     );

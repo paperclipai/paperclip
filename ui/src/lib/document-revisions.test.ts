@@ -1,6 +1,6 @@
 import type { DocumentRevision, IssueDocument } from "@paperclipai/shared";
 import { describe, expect, it } from "vitest";
-import { deriveDocumentRevisionState, groupDocumentRevisions, joinNames } from "./document-revisions";
+import { deriveDocumentRevisionState, editorIdsOf, groupDocumentRevisions, joinNames } from "./document-revisions";
 
 function createDocument(overrides: Partial<IssueDocument> = {}): IssueDocument {
   return {
@@ -114,6 +114,11 @@ describe("groupDocumentRevisions", () => {
     expect(numbers([edit(4, 4), agentChange, edit(2, 2), edit(1, 1)])).toEqual([[4], [3], [2, 1]]);
     expect(numbers([edit(3, 3), edit(2, 2, { changeSummary: "Accepted a suggestion" }), edit(1, 1)])).toEqual([[3], [2], [1]]);
     expect(numbers([edit(3, 5), edit(2, 2), edit(1, 1)], [at(3)])).toEqual([[3], [2, 1]]);
+  });
+
+  it("names everyone who typed, not only the person whose window saved", () => {
+    expect(editorIdsOf([edit(3, 3), edit(2, 2, { contributorUserIds: ["dana", "lee"] }), edit(1, 1, { createdByUserId: "lee" })]))
+      .toEqual(["lee", "dana", "sam"]);
   });
 
   it("names two people and counts the rest", () => {

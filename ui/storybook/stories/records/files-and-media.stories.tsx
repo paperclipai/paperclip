@@ -251,7 +251,7 @@ export const MarkdownDocumentInlineMediaAndUpload: Story = {
       name: "How to run an autonomous software company",
     });
 
-    // Read mode renders inline Markdown image, playable <video>, and downloadable PDF card
+    // The notes show inline Markdown image, playable <video>, and downloadable PDF card
     await expect(
       canvas.getByRole("button", { name: "Open image: Control plane overview" }),
     ).toBeInTheDocument();
@@ -262,9 +262,6 @@ export const MarkdownDocumentInlineMediaAndUpload: Story = {
       canvas.getByRole("button", { name: "Preview editorial-review-checklist.pdf" }),
     ).toBeInTheDocument();
 
-    // Switch into Edit mode, upload a new attachment via the Attach file input, and save
-    await userEvent.click(canvas.getByRole("button", { name: "Edit notes" }));
-
     const attachInput = (await canvas.findByLabelText(
       "Attach file to notes",
     )) as HTMLInputElement;
@@ -272,12 +269,6 @@ export const MarkdownDocumentInlineMediaAndUpload: Story = {
       type: "application/pdf",
     });
     await userEvent.upload(attachInput, attachedDoc);
-
-    const saveBtn = canvas.getByRole("button", { name: "Save" });
-    await waitFor(() => {
-      expect(saveBtn).toBeEnabled();
-    });
-    await userEvent.click(saveBtn);
 
     await waitFor(() => {
       expect(

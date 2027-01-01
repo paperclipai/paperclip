@@ -46,6 +46,7 @@ const panelModules: Record<string, unknown> = {
       createElement("span", {}, `Revision ${displayedRevisionNumber}`),
     DocumentHistoricalPreviewBanner: () => null,
   },
+  "@/components/DocumentSaveState": { DocumentSaveStatus: () => null, DocumentSaveNotices: () => null },
   "@/components/IssueDocumentAnnotations": {},
   "@/components/IssueDocumentEditor": {
     IssueDocumentEditor: ({ value, chrome }: { value: string; chrome: { status: unknown } }) =>
