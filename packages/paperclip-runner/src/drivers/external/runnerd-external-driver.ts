@@ -231,8 +231,13 @@ class RunnerdExternalSession implements HarnessSession {
       onCommittedEvent: async event => {
         if (event.eventType === "external_provider.dispatch_requested") {
           if (this.#dispatchRefusal && event.payload.kind !== "authority_revoked") throw this.#dispatchRefusal;
+          const cancel = this.#cancelCommand;
           try {
-            await o.port.dispatch(event);
+            const decision = await o.port.dispatch({
+              sourceEventId: event.sourceEventId, payload: event.payload,
+              cancellationJournaled: core.getCommand(cancel.id)?.type === cancel.type,
+            });
+            if (decision === "cancel") core.queueCommand(cancel.type, cancel.payload, cancel.id, true);
           } catch (error) {
             if (this.codec.provider === "openai_dot" && error instanceof Error &&
                 "code" in error && error.code === "configuration_incomplete") {
@@ -425,7 +430,11 @@ class RunnerdExternalSession implements HarnessSession {
   async read() { return await this.#command("session.snapshot", {}, `${this.codec.commandPrefix}_snapshot_${randomUUID()}`); }
   async reconcile() { return { ...await this.read(), externalStopConfirmed: false, usage: null, cost: null }; }
   async usage() { return null; }
-  async interrupt() { await this.#command("run.cancel", {}, `${this.codec.commandPrefix}_cancel`); }
+  get #cancelCommand() { return { type: "run.cancel", payload: {}, id: `${this.codec.commandPrefix}_cancel` }; }
+  async interrupt() {
+    const cancel = this.#cancelCommand;
+    await this.#command(cancel.type, cancel.payload, cancel.id);
+  }
   checkProtocolIntegrityIfIdle(): boolean {
     return this.#core?.checkProtocolIntegrityIfIdle() === true && !this.#closed && this.#failure === null;
   }

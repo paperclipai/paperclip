@@ -119,6 +119,7 @@ it.each([
     port: {
       dispatch: async event => {
         if (kind === "refused offer" && event.payload.kind !== "authority_revoked") throw refusal;
+        return "acknowledge";
       },
       settle: async () => {}, attach: async () => detachPort,
     },
@@ -182,7 +183,7 @@ it("settles a refused Dot offer replay on the adopted Runner only after verified
     },
     port: {
       dispatch: async event => {
-        if (event.payload.kind === "authority_revoked") return;
+        if (event.payload.kind === "authority_revoked") return "acknowledge";
         if (adopting) {
           sawReplay.resolve();
           throw refusal;
@@ -303,7 +304,7 @@ it.each<{
     dynamicTools: [counterTool],
     dynamicToolHandler: async () => ({ count: ++calls }),
     ...(pendingFinish ? { completionFeedback: firstCompletion } : {}),
-    port: { dispatch: async event => { dispatches.push(event); }, settle: async event => { settlements.set(String(event.payload.requestId), event.payload.outcome); },
+    port: { dispatch: async event => { dispatches.push(event); return "acknowledge" as const; }, settle: async event => { settlements.set(String(event.payload.requestId), event.payload.outcome); },
       attach: async callback => { send = callback; return async () => { send = undefined; }; } },
   };
   const runnerState = launch === "local" || pendingFinish ? join(root, "state/runner") : join(root, "external-runtime/runner");

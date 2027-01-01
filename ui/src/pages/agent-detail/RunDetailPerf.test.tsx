@@ -323,10 +323,11 @@ describe("RunDetail and LogViewer dedup & terminal run caching", () => {
   });
 
   it.each([
-    { driverKind: "grok_bot_mcp", status: "running", showGuidance: true },
-    { driverKind: "grok_bot_mcp", status: "succeeded", showGuidance: false },
-    { driverKind: null, status: "running", showGuidance: false },
-  ] as const)("shows desktop approval guidance for $driverKind in $status status when applicable", async ({ driverKind, status, showGuidance }) => {
+    { driverKind: "grok_bot_mcp", status: "running", showGuidance: true, label: "Stop Paperclip work" },
+    { driverKind: "grok_bot_mcp", status: "succeeded", showGuidance: false, label: null },
+    { driverKind: "claude_duet_mcp", status: "running", showGuidance: false, label: "Stop" },
+    { driverKind: null, status: "running", showGuidance: false, label: "Cancel" },
+  ] as const)("shows approval guidance and controls for $driverKind in $status status", async ({ driverKind, status, showGuidance, label }) => {
     const run = makeRun({ driverKind, status, ...(status === "running" ? { finishedAt: null } : {}) });
     mockHeartbeatsApi.get.mockResolvedValue(run);
 
@@ -335,6 +336,7 @@ describe("RunDetail and LogViewer dedup & terminal run caching", () => {
 
     const guidance = "If work stalls, check the Grok Bot desktop app for pending approvals, especially during file uploads.";
     expect(container.textContent?.includes(guidance)).toBe(showGuidance);
+    if (label) expect(action(label)).toBeDefined();
     if (driverKind === "grok_bot_mcp") {
       expect(container.textContent).toContain("Usage not reported");
       expect(container.textContent).toContain("remote execution may continue");
@@ -393,6 +395,7 @@ describe("RunDetail and LogViewer dedup & terminal run caching", () => {
       await flushReact();
       expect(container.querySelector('[aria-label="Copy pickup prompt"]')).toBeNull();
       expect(action("Cancel")).toBeUndefined();
+      expect(action("Stop")).toBeUndefined();
       expect(container.textContent).toContain("cancelled");
       await act(async () => finish(settled));
       await flushReact();
@@ -455,15 +458,130 @@ describe("RunDetail and LogViewer dedup & terminal run caching", () => {
     });
   });
 
-  it.each(["success", "error"])("requires fresh Duet pickup after a failed stop and a refresh with %s", async outcome => {
-    const run = makeRun({
+  function queuedDuetRun() {
+    return makeRun({
       driverKind: "claude_duet_mcp", status: "queued", startedAt: null, finishedAt: null,
       execution: {
         phase: "queued", label: "Waiting for Claude Duet pickup", cause: "manual_pickup", manualPickup: "claude_duet",
         lastConfirmedActivityAt: null, retryAt: null, attempt: 1, maxAttempts: 3, recoveryOwner: null,
-        nextAction: null, permittedActions: [], predecessorRunId: null, successorRunId: null,
+        nextAction: "Ask Claude Duet to collect this turn.", permittedActions: [], predecessorRunId: null, successorRunId: null,
       },
     });
+  }
+
+  describe("Duet pickup refresh", () => {
+    const pickup = () => container.querySelector<HTMLButtonElement>('button[aria-label="Copy pickup prompt"]');
+    const preview = () => document.querySelector('[aria-label="Setup prompt"]');
+    const run = queuedDuetRun();
+    const key = queryKeys.runDetail(run.id);
+    const detail = <RunDetail run={run} agentRouteId="run-agent" adapterType="paperclip_runner" adapterConfig={{}} />;
+
+    beforeEach(() => {
+      queryClient = createAppQueryClient({ connectivity: store }, { defaultOptions: { queries: { staleTime: 30_000 } } });
+      mockHeartbeatsApi.get.mockResolvedValue(run);
+    });
+
+    it.each(["refresh", "remount", "stop"])("requires a successful read after a %s with a failed refresh", async mode => {
+      await renderTree(detail);
+      await flushReact();
+      await act(async () => pickup()!.click());
+      expect(preview()?.textContent).toContain(run.id);
+      let rejectRead!: (reason: Error) => void;
+      mockHeartbeatsApi.get.mockImplementationOnce(() => new Promise((_, reject) => { rejectRead = reject; }));
+      if (mode === "remount") {
+        await renderTree(null);
+        await renderTree(detail);
+        expect(pickup()).toBeNull();
+      } else if (mode === "stop") {
+        mockHeartbeatsApi.cancel.mockResolvedValueOnce(makeRun({ status: "cancelled" }));
+        await act(async () => action("Stop")!.click());
+        await flushReact();
+      } else {
+        await act(async () => { void queryClient.invalidateQueries({ queryKey: key }); });
+        await flushReact();
+        expect(preview()?.textContent).toContain(run.id);
+      }
+      expect(mockHeartbeatsApi.get).toHaveBeenCalledTimes(2);
+      await act(async () => rejectRead(new ApiError("Unavailable", 404, {})));
+      await flushReact();
+      expect(preview()).toBeNull();
+      expect(pickup()).toBeNull();
+      expect(container.textContent).not.toContain(run.execution!.nextAction);
+      expect(action("Reload details")).toBeDefined();
+      if (mode === "stop") {
+        expect(action("Stop")).toBeUndefined();
+        expect(container.textContent).toContain("cancelled");
+      }
+      await act(async () => { queryClient.setQueryData(key, { ...run, status: "queued" }); });
+      await flushReact();
+      expect(pickup()).toBeNull();
+      if (mode !== "refresh") mockHeartbeatsApi.get.mockResolvedValue(makeRun({ status: "cancelled" }));
+      await act(async () => action("Reload details")!.click());
+      await flushReact();
+      expect(mockHeartbeatsApi.get).toHaveBeenCalledTimes(3);
+      expect(action("Reload details")).toBeUndefined();
+      expect(container.textContent).toContain(mode === "refresh" ? "queued" : "cancelled");
+      expect(Boolean(pickup())).toBe(mode === "refresh");
+    });
+
+    it("never unlocks a cached prompt between a cancelled response and its observer update", async () => {
+      vi.useFakeTimers();
+      try {
+        queryClient.setQueryData(key, run);
+        let finish!: (value: HeartbeatRun) => void;
+        mockHeartbeatsApi.get.mockImplementationOnce(() => new Promise<HeartbeatRun>(resolve => { finish = resolve; }));
+        await renderTree(detail);
+        expect(pickup()).toBeNull();
+        await act(async () => finish(makeRun({ status: "cancelled" })));
+        expect(pickup()).toBeNull();
+        await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+        expect(container.textContent).toContain("cancelled");
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("labels the expired offer action Stop as instructed, without exposing a pickup prompt", async () => {
+      const expired = makeRun({
+        driverKind: "claude_duet_mcp", status: "running", finishedAt: null,
+        execution: { ...run.execution!, phase: "waiting_for_provider", manualPickup: undefined,
+          cause: "duet_offer_expired", nextAction: "The pickup window closed. Wait for this run to end or use Stop." },
+      });
+      mockHeartbeatsApi.get.mockResolvedValue(expired);
+      await renderTree(detail);
+      await flushReact();
+      expect(container.textContent).toContain("use Stop");
+      expect(action("Stop")).toBeDefined();
+      expect(pickup()).toBeNull();
+    });
+
+    it("hides pickup during automatic retry and restores it once a queued run is confirmed", async () => {
+      vi.useFakeTimers();
+      try {
+        await renderTree(detail);
+        await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+        await act(async () => pickup()!.click());
+        expect(preview()?.textContent).toContain(run.id);
+        let finish!: (value: HeartbeatRun) => void;
+        mockHeartbeatsApi.get.mockImplementationOnce(() => new Promise<HeartbeatRun>(resolve => { finish = resolve; }));
+        await act(async () => { await vi.advanceTimersByTimeAsync(5_100); });
+        await act(async () => finish({ ...run, execution: { ...run.execution!, lastConfirmedActivityAt: new Date().toISOString() } }));
+        expect(preview()?.textContent).toContain(run.id);
+        mockHeartbeatsApi.get.mockRejectedValueOnce(new ApiError("Try again", 503, {}));
+        await act(async () => { await vi.advanceTimersByTimeAsync(5_100); });
+        expect(mockHeartbeatsApi.get).toHaveBeenCalledTimes(3);
+        expect(pickup()).toBeNull();
+        await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+        expect(mockHeartbeatsApi.get).toHaveBeenCalledTimes(4);
+        expect(pickup()).not.toBeNull();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
+  it.each(["success", "error"])("requires fresh Duet pickup after a failed stop and a refresh with %s", async outcome => {
+    const run = queuedDuetRun();
     let rejectCancel!: (error: Error) => void;
     mockHeartbeatsApi.cancel.mockImplementationOnce(() => new Promise((_, reject) => { rejectCancel = reject; }));
     mockHeartbeatsApi.get.mockResolvedValue(run);
@@ -471,8 +589,9 @@ describe("RunDetail and LogViewer dedup & terminal run caching", () => {
     await flushReact();
     const pickup = () => container.querySelector('button[aria-label="Copy pickup prompt"]');
     expect(pickup()).not.toBeNull();
-    await act(async () => action("Cancel")!.click());
+    await act(async () => action("Stop")!.click());
     await flushReact();
+    expect(action("Stopping…")?.disabled).toBe(true);
     expect(mockHeartbeatsApi.cancel).toHaveBeenCalledWith(run.id);
     expect(pickup()).toBeNull();
     let refresh!: () => void;

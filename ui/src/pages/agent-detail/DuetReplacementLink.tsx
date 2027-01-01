@@ -2,6 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { isUuidLike, type HeartbeatRun } from "@paperclipai/shared";
 import { classifyError } from "@/api/errors";
 import { heartbeatsApi } from "@/api/heartbeats";
+import { matchesVisibleRun } from "@/lib/duet-run";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link } from "@/lib/router";
 
@@ -12,8 +13,7 @@ export function DuetReplacementLink({ run, runs, agentRouteId, successorId }: {
   successorId: string;
 }) {
   const listed = runs.find(candidate => candidate.id === successorId);
-  const matches = (candidate: HeartbeatRun) => candidate.id === successorId && !candidate.redacted
-    && candidate.companyId === run.companyId && candidate.agentId === run.agentId;
+  const matches = (candidate: HeartbeatRun) => matchesVisibleRun(candidate, run, successorId);
   const check = useQuery({
     queryKey: queryKeys.runReplacementCheck(successorId, run.companyId, run.agentId),
     queryFn: async ({ signal }) => isUuidLike(successorId) && matches(await heartbeatsApi.get(successorId, { signal })),
