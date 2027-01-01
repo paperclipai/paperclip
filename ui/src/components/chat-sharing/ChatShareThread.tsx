@@ -14,7 +14,10 @@ import { ChatShareSelectionProvider, useChatShareSelection } from "./selection";
 import { describeSelection, selectionAsMarkdown } from "./share-items";
 
 /**
- * Mounts selection state for a thread only while the Chat sharing setting is on.
+ * Holds selection state for a thread, and turns it on only while the Chat
+ * sharing setting is on. The provider is always in the tree: the setting
+ * arrives after the thread is shown, and a wrapper that appeared then would
+ * remount the thread and drop an upload in progress.
  *
  * `unsupported` turns sharing off for a thread that cannot show the selection
  * controls. A project chat lane is one: its messages and its composer are
@@ -26,8 +29,11 @@ export function ChatShareScope({ items, unsupported = false, children }: { items
   // recovery message into the failure beside it, so that hidden row must not
   // be picked by Select all or a range.
   const shown = useMemo(() => (enabled ? compactAdjacentErrors(items).items : items), [enabled, items]);
-  if (!enabled) return <>{children}</>;
-  return <ChatShareSelectionProvider items={shown}>{children}</ChatShareSelectionProvider>;
+  return (
+    <ChatShareSelectionProvider items={shown} enabled={enabled}>
+      {children}
+    </ChatShareSelectionProvider>
+  );
 }
 
 function useAttachmentsByComment(attachments: readonly IssueAttachment[]) {
