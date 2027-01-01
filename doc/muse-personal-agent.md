@@ -114,6 +114,10 @@ If you see **Confirm earlier Muse worker stopped**, choose **View Muse connectio
 
 If you see **Review unresolved Muse effects**, open **Original run** in Runtime settings and compare it with the saved changes. The assignment ID and run link remain available after worker confirmation while effects are unresolved. A cancelled Paperclip run cannot confirm that the private worker stopped. Once the stop hold clears, Paperclip rechecks the original queued message under the usual admission rules. Do not send it again.
 
+**Review interrupted reads** is available to a signed-in company owner who can configure and wake the agent. Paperclip requires both the worker’s stop report and a separate operator attestation for the same fenced assignment. The original run must have failed, timed out or been cancelled. All remaining operations must be pending document or current wake comment reads, up to 32 in one review. A pending write, an uncertain dispatch or a command Paperclip cannot verify keeps the review blocked.
+
+Check the original run and the read counts. Use Stop in chat to cancel unwanted queued work before choosing **Close read review**. Eligible work can start once the hold clears. Paperclip records the decision for each read and leaves the result unknown. It never resends the read. A genuine late Runner result remains on record without waking the stopped worker. If the review changes, refresh Runtime and check the updated state before continuing.
+
 Paperclip cannot restart a suspended detector. A public check alone cannot accept work. If Muse goes offline after a run starts, its existing offer can still expire. Check the original run and any pending effects before retrying. Paperclip does not replay an expired offer on the next check.
 
 Approve Paperclip's hostname through Muse's permission UI. Read the permission scope shown by Muse. Its standing approval may cover a parent domain and all its subdomains. Paperclip cannot grant this permission on Muse's behalf.

@@ -3113,7 +3113,7 @@ describe("TaskChatThread runtime transcript selection", () => {
     const stop = () => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]');
     await act(async () => { stop()!.click(); });
     show(true);
-    expect(container.textContent).toContain("Stopping in Paperclip");
+    expect(container.textContent?.match(/Stopping in Paperclip/g)).toHaveLength(1);
     expect(container.textContent).not.toMatch(/Working|inspect the original|pickup --brief/);
     expect(container.querySelector('a[href="https://muse.ai"]')).toBeNull();
     expect(stop()).toBeNull();

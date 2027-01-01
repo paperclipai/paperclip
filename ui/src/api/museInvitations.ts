@@ -2,7 +2,7 @@ import { api, detachInflightGet } from "./client";
 import type {
   MuseInvitation, MuseInvitationInput, MuseConnection, MusePairing, MusePairingInput, MuseFreshSetupReview,
   MusePickupEligibility, MusePickupInput, MusePickupReceipt,
-  MuseVerifyInput, MuseVerifyResult, MuseRevokeInput, MuseDetectorCleanupAttestationInput, MuseAttestStopInput,
+  MuseVerifyInput, MuseVerifyResult, MuseRevokeInput, MuseDetectorCleanupAttestationInput, MuseAttestStopInput, MuseReconcileReadsInput,
 } from "@paperclipai/shared";
 
 const path = (companyId: string, agentId: string) => `/companies/${companyId}/agents/${agentId}/muse-binding`;
@@ -29,4 +29,5 @@ export const museInvitationsApi = {
   revoke: (companyId: string, agentId: string, input: MuseRevokeInput) => api.post<void>(path(companyId, agentId) + "/revoke", input),
   attestDetectorCleanup: (companyId: string, agentId: string, input: MuseDetectorCleanupAttestationInput) => api.post<void>(path(companyId, agentId) + "/attest-detector-cleanup", input),
   attestStop: (companyId: string, agentId: string, input: MuseAttestStopInput) => api.post<void>(path(companyId, agentId) + "/attest-stop", input),
+  reconcileReads: (companyId: string, agentId: string, input: MuseReconcileReadsInput) => api.post<void>(path(companyId, agentId) + "/reconcile-reads", input),
 };
