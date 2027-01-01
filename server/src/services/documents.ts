@@ -12,6 +12,9 @@ import { isUniqueViolation } from "../db-errors.js";
 import { insertRowsInChunks } from "./batch-insert.js";
 import type { ImportIssueDocumentRow } from "./import-write-types.js";
 import { emitPlanCreatedAfterCommit } from "./product-telemetry.js";
+import type { DocumentLiveStamp, DocumentLiveTypedStamp } from "@paperclipai/shared/document-live";
+import { documentLiveRooms } from "./document-live-rooms.js";
+import { mergeIntoOpenDocument } from "./document-merge.js";
 import { reconstructDocumentRevisionBodiesInTx } from "./document-revision-delta.js";
 
 // Stay below download_artifact's 10 MiB limit, including JSON escaping and metadata.
@@ -42,6 +45,8 @@ async function resolveVerifiedRunId(
 async function lockDocumentRevisionHead(tx: Pick<Db, "select">, documentId: string) {
   return tx
     .select({
+      title: documents.title,
+      latestBody: documents.latestBody,
       latestRevisionId: documents.latestRevisionId,
       latestRevisionNumber: documents.latestRevisionNumber,
       lockedAt: documents.lockedAt,
@@ -327,6 +332,7 @@ export function documentService(db: Db) {
         storageMode: documentRevisions.storageMode, baseRevisionNumber: documentRevisions.baseRevisionNumber,
         changeSummary: documentRevisions.changeSummary,
         createdByAgentId: documentRevisions.createdByAgentId, createdByUserId: documentRevisions.createdByUserId,
+        contributorUserIds: documentRevisions.contributorUserIds,
         createdByRunId: documentRevisions.createdByRunId, createdAt: documentRevisions.createdAt,
         latestRevisionId: documents.latestRevisionId, latestRevisionNumber: documents.latestRevisionNumber,
         sourceTrust: documents.sourceTrust,
@@ -358,6 +364,7 @@ export function documentService(db: Db) {
           changeSummary: documentRevisions.changeSummary,
           createdByAgentId: documentRevisions.createdByAgentId,
           createdByUserId: documentRevisions.createdByUserId,
+          contributorUserIds: documentRevisions.contributorUserIds,
           createdByRunId: documentRevisions.createdByRunId,
           createdAt: documentRevisions.createdAt,
           sourceTrust: documents.sourceTrust,
@@ -391,9 +398,13 @@ export function documentService(db: Db) {
       baseRevisionId?: string | null;
       createdByAgentId?: string | null;
       createdByUserId?: string | null;
+      contributorUserIds?: string[];
       createdByRunId?: string | null;
       sourceTrust?: typeof documents.$inferInsert.sourceTrust;
       lockedDocumentStrategy?: "conflict" | "create_new_document";
+      mergesIntoOpenDocument?: boolean;
+      live?: DocumentLiveStamp;
+      includesLive?: DocumentLiveTypedStamp;
       beforeLockedWrite?: (tx: Db) => Promise<void>;
       beforeRevisionWrite?: (tx: Db, documentId: string) => Promise<void>;
     }, options: { initialTaskCreation?: boolean } = {}) => {
@@ -578,12 +589,23 @@ export function documentService(db: Db) {
                 currentRevisionId: existing.latestRevisionId,
               });
             }
-            if (input.baseRevisionId !== existing.latestRevisionId) {
+            const isStale = input.baseRevisionId !== existing.latestRevisionId;
+            const followsLiveSave = isStale
+              && documentLiveRooms.includesRevision(issue.companyId, existing.id, input.includesLive, existing.latestRevisionId);
+            const merged = isStale && input.mergesIntoOpenDocument
+              ? await mergeIntoOpenDocument(
+                tx as unknown as Db,
+                { companyId: issue.companyId, id: existing.id, title: existing.title, body: existing.latestBody },
+                { baseRevisionId: input.baseRevisionId, title: input.title ?? null, body: input.body },
+              )
+              : null;
+            if (isStale && !merged && !followsLiveSave) {
               throw conflict("Document was updated by someone else", {
                 currentRevisionId: existing.latestRevisionId,
               });
             }
 
+            const { title, body } = merged ?? { title: followsLiveSave ? existing.title : input.title ?? null, body: input.body };
             await input.beforeRevisionWrite?.(tx as unknown as Db, existing.id);
             await notifyIssueGraphRecovery(tx, { companyId: issue.companyId, issueId: issue.id });
             const nextRevisionNumber = existing.latestRevisionNumber + 1;
@@ -593,23 +615,31 @@ export function documentService(db: Db) {
                 companyId: issue.companyId,
                 documentId: existing.id,
                 revisionNumber: nextRevisionNumber,
-                title: input.title ?? null,
+                title,
                 format: input.format,
-                body: input.body,
+                body,
                 changeSummary: input.changeSummary ?? null,
                 createdByAgentId: input.createdByAgentId ?? null,
                 createdByUserId: input.createdByUserId ?? null,
+                contributorUserIds: input.contributorUserIds?.length ? input.contributorUserIds : null,
                 createdByRunId,
                 createdAt: now,
               })
               .returning();
+            if (input.live) documentLiveRooms.noteSave({ companyId: issue.companyId, documentId: existing.id, stamp: input.live }, revision.id);
+            else if (input.includesLive && input.createdByUserId) {
+              documentLiveRooms.noteTypedSave(
+                { stamp: input.includesLive, userId: input.createdByUserId },
+                revision.id,
+              );
+            }
 
             await tx
               .update(documents)
               .set({
-                title: input.title ?? null,
+                title,
                 format: input.format,
-                latestBody: input.body,
+                latestBody: body,
                 latestRevisionId: revision.id,
                 latestRevisionNumber: nextRevisionNumber,
                 updatedByAgentId: input.createdByAgentId ?? null,
@@ -627,11 +657,12 @@ export function documentService(db: Db) {
             const { latestBody: _previousBody, ...existingMetadata } = existing;
             return {
               created: false as const,
+              hasMergedEdits: merged !== null,
               document: {
                 ...existingMetadata,
-                title: input.title ?? null,
+                title,
                 format: input.format,
-                body: input.body,
+                body,
                 latestRevisionId: revision.id,
                 latestRevisionNumber: nextRevisionNumber,
                 updatedByAgentId: input.createdByAgentId ?? null,

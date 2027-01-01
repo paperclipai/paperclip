@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildDocumentMessage } from "./useIssueDocumentReview";
+import { buildDocumentMessage } from "./useDocumentReview";
 
 describe("buildDocumentMessage", () => {
   it("quotes the text and leaves out the agent the comment starts with", () => {

@@ -318,7 +318,6 @@ describe("RecordRelationTableSection in RecordDetailContent", () => {
         onUnlinkRelation={vi.fn()}
         onLinkTask={vi.fn()}
         onUnlinkTask={vi.fn()}
-        onSaveDocumentBody={vi.fn()}
         onToggleArchive={vi.fn()}
       />,
     );
@@ -397,7 +396,6 @@ describe("RecordRelationTableSection in RecordDetailContent", () => {
         onUnlinkRelation={vi.fn()}
         onLinkTask={vi.fn()}
         onUnlinkTask={vi.fn()}
-        onSaveDocumentBody={vi.fn()}
         onToggleArchive={vi.fn()}
       />,
     );
@@ -438,7 +436,6 @@ describe("RecordRelationTableSection in RecordDetailContent", () => {
         onUnlinkRelation={vi.fn()}
         onLinkTask={vi.fn()}
         onUnlinkTask={vi.fn()}
-        onSaveDocumentBody={vi.fn()}
         onToggleArchive={vi.fn()}
       />,
     );
@@ -565,7 +562,6 @@ describe("RecordRelationTableSection in RecordDetailContent", () => {
         onUnlinkRelation={vi.fn()}
         onLinkTask={vi.fn()}
         onUnlinkTask={vi.fn()}
-        onSaveDocumentBody={vi.fn()}
         onToggleArchive={vi.fn()}
       />,
     );
@@ -598,7 +594,6 @@ describe("RecordRelationTableSection in RecordDetailContent", () => {
         onUnlinkRelation={vi.fn()}
         onLinkTask={vi.fn()}
         onUnlinkTask={vi.fn()}
-        onSaveDocumentBody={vi.fn()}
         onToggleArchive={vi.fn()}
       />,
     );
@@ -631,7 +626,6 @@ describe("RecordRelationTableSection in RecordDetailContent", () => {
         onUnlinkRelation={vi.fn()}
         onLinkTask={vi.fn()}
         onUnlinkTask={vi.fn()}
-        onSaveDocumentBody={vi.fn()}
         onToggleArchive={vi.fn()}
       />,
     );
@@ -690,7 +684,6 @@ describe("RecordRelationTableSection in RecordDetailContent", () => {
         onUnlinkRelation={vi.fn()}
         onLinkTask={vi.fn()}
         onUnlinkTask={vi.fn()}
-        onSaveDocumentBody={vi.fn()}
         onToggleArchive={vi.fn()}
       />,
     );
@@ -715,7 +708,6 @@ describe("RecordRelationTableSection in RecordDetailContent", () => {
         onUnlinkRelation={vi.fn()}
         onLinkTask={vi.fn()}
         onUnlinkTask={vi.fn()}
-        onSaveDocumentBody={vi.fn()}
         onToggleArchive={vi.fn()}
       />,
     );

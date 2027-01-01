@@ -362,10 +362,11 @@ export const recordsApi = {
       body,
     ),
 
-  putDocumentBody: (companyId: string, recordId: string, body: PutRecordDocumentBodyDto) =>
+  putDocumentBody: (companyId: string, recordId: string, body: PutRecordDocumentBodyDto, options?: RequestOptions) =>
     api.put<PutRecordDocumentBodyResponse>(
       `/companies/${encodeURIComponent(companyId)}/records/${encodeURIComponent(recordId)}/document`,
       body,
+      options,
     ),
 
   listDocumentRevisions: (
@@ -619,30 +620,9 @@ export function useRecordDetailMutations({
     onError: handleMutationError,
   });
 
-  const putDocumentMutation = useMutation({
-    mutationFn: ({
-      body,
-      changeSummary,
-    }: {
-      body: string;
-      changeSummary: string | null;
-    }) =>
-      recordsApi.putDocumentBody(companyId, record!.id, {
-        body,
-        changeSummary,
-        expectedGeneration: record?.generation,
-      }),
-    onSuccess: async (result) => {
-      await syncUpdatedRecord(result.record);
-    },
-    onError: handleMutationError,
-  });
-
   const restoreDocumentRevisionMutation = useMutation({
-    mutationFn: (revisionId: string) =>
-      recordsApi.restoreDocumentRevision(companyId, record!.id, revisionId, {
-        expectedGeneration: record?.generation,
-      }),
+    mutationFn: ({ revisionId, baseRevisionId }: { revisionId: string; baseRevisionId: string | null }) =>
+      recordsApi.restoreDocumentRevision(companyId, record!.id, revisionId, { baseRevisionId }),
     onSuccess: async (result) => {
       await syncUpdatedRecord(result.record);
     },
@@ -751,7 +731,6 @@ export function useRecordDetailMutations({
     unlinkRelationMutation.isPending ||
     linkTaskMutation.isPending ||
     unlinkTaskMutation.isPending ||
-    putDocumentMutation.isPending ||
     restoreDocumentRevisionMutation.isPending ||
     uploadPropertyFilesMutation.isPending ||
     removeAttachmentMutation.isPending ||
@@ -793,10 +772,8 @@ export function useRecordDetailMutations({
     linkTask: (issueId: string, relationship: RecordIssueLinkRelationship) =>
       linkTaskMutation.mutate({ issueId, relationship }),
     unlinkTask: (issueId: string) => unlinkTaskMutation.mutate(issueId),
-    saveDocumentBody: (body: string, changeSummary: string | null) =>
-      putDocumentMutation.mutateAsync({ body, changeSummary }).then(() => undefined),
-    restoreDocumentRevision: (revisionId: string) =>
-      restoreDocumentRevisionMutation.mutateAsync(revisionId).then(() => undefined),
+    restoreDocumentRevision: (revisionId: string, baseRevisionId: string | null) =>
+      restoreDocumentRevisionMutation.mutateAsync({ revisionId, baseRevisionId }).then(() => undefined),
     toggleArchive: (archived: boolean) =>
       updateRecordMutation.mutate({ archived }),
   };

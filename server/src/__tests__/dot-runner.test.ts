@@ -2,6 +2,7 @@ import { context, ROOT_CONTEXT, trace, TraceFlags } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
 import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
+import { environmentTaskErrorCodeData, JsonRpcCallError, PluginEnvironmentTaskError } from "@paperclipai/plugin-sdk";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { executionProjectionsForRuns } from "../services/execution-projection.js";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
@@ -34,7 +35,7 @@ import { ISSUE_REFERENCE_IDENTIFIER_RE } from "@paperclipai/shared";
 import { createPublicMcpOAuth, DEVICE_GRANT } from "../services/public-mcp/oauth.js";
 import { createPublicMcpEvents } from "../services/public-mcp/events.js";
 import { idleMcpHistoryChecks } from "../services/public-mcp/idle-history-proof.js";
-import { readIdleMcpEventSchedule } from "../services/public-mcp/idle-event-schedule.js";
+import { readIdleMcpEventSchedule, waitingForDotPickup } from "../services/public-mcp/idle-event-schedule.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { createDotRunnerMcpTools, dotRunnerBroker } from "../services/dot-runner-broker.js";
 import { grokIntakeOfferSignals } from "../modules/external-agents/grok-intake-offer-wait.js";
@@ -1878,6 +1879,113 @@ describe("durable Dot Runner integration", () => {
     }
   });
 
+  it.each(["reserved", "admitted", "unknown", "rejected", "late rejection", "before send", "before retry", "revoked grant"] as const)(
+    "checks Dot acceptance before creating and delivering a pickup reminder (%s)", async state => {
+      let now = Date.now();
+      const f = await fixture({ now: () => now });
+      const { run, assignment } = await offeredWork(f);
+      await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, run.id));
+      const acceptance = async (status: "reserved" | "admitted" | "unknown") => {
+        await db.insert(dotRunnerOperations).values({
+          companyId: f.company.id, assignmentId: assignment.id, requestId: randomUUID(),
+          digest: "accept", command: { action: "accept" }, status,
+        });
+      };
+      const notifications = () => f.received.filter(event => event.data?.kind === "assignment");
+      const queued = state === "before send" || state === "before retry" || state === "revoked grant";
+      if (state === "rejected") await acceptance("reserved");
+      await f.tickDotEvents();
+      expect(notifications()).toHaveLength(1);
+      const first = await f.broker.mailbox(f.principal);
+      if (state === "rejected") {
+        await db.update(dotRunnerOperations).set({ status: "rejected" }).where(eq(dotRunnerOperations.assignmentId, assignment.id));
+      } else if (!queued) {
+        await acceptance(state === "late rejection" ? "reserved" : state);
+      }
+      now += 45_000;
+      if (state === "unknown") {
+        await db.update(dotRunnerAssignments).set({ acceptBy: new Date(now + 3_000) }).where(eq(dotRunnerAssignments.id, assignment.id));
+      }
+      await f.events.tick(null);
+      const reminders = (await f.broker.mailbox(f.principal, first.nextCursor)).items;
+      if (queued || state === "rejected") {
+        expect(reminders).toMatchObject([{ kind: "assignment", assignmentId: assignment.id }]);
+      } else {
+        expect(reminders).toEqual([]);
+      }
+      if (state === "before retry") {
+        const post = vi.fn(async () => new Response(null, { status: 503 }));
+        const worker = createPublicMcpEvents(db, f.oauth, async () => { throw new Error("Unexpected personal dispatch"); }, {
+          enableDotRunner: true, fetch: post, now: () => now,
+        });
+        try {
+          await worker.tick({ after: null, ids: [`binding:${f.snapshot.bindingId}`] });
+          expect(post).toHaveBeenCalledOnce();
+        } finally {
+          await worker.stop();
+        }
+        now += 5_000;
+      }
+      if (queued) await acceptance("admitted");
+      if (state === "revoked grant") {
+        await db.update(mcpOauthGrants).set({ revokedAt: new Date() }).where(eq(mcpOauthGrants.id, f.principal.grant.id));
+      }
+      const authorization = vi.spyOn(f.oauth, "authorizeGrant");
+      await f.tickDotEvents();
+      expect(notifications()).toHaveLength(state === "rejected" ? 2 : 1);
+      expect(authorization).toHaveBeenCalledTimes(state === "rejected" ? 1 : 0);
+      if (state === "rejected") return;
+      const item = queued ? reminders[0]! : first.items.find(item => item.assignmentId === assignment.id)!;
+      const readDelivery = async () => (await db.select().from(mcpEventDeliveries)
+        .where(eq(mcpEventDeliveries.mailboxItemId, item.id)))[0]!;
+      const delivery = await readDelivery();
+      if (state === "revoked grant") {
+        expect(delivery).toMatchObject({ attempts: 1, finishedAt: expect.any(Date), outcome: "filtered" });
+        return;
+      }
+      expect(delivery).toMatchObject({ attempts: queued && state !== "before retry" ? 0 : 1, finishedAt: null });
+      expect(delivery.nextAttemptAt.getTime()).toBeGreaterThan(now);
+      if (state === "unknown") expect(delivery.nextAttemptAt.getTime()).toBe(now + 3_000);
+      now = delivery.nextAttemptAt.getTime();
+      if (state === "late rejection" || queued) {
+        await db.update(dotRunnerOperations).set({ status: "rejected" }).where(eq(dotRunnerOperations.assignmentId, assignment.id));
+      } else if (state !== "unknown") {
+        await db.update(dotRunnerAssignments).set({ status: "accepted" }).where(eq(dotRunnerAssignments.id, assignment.id));
+      }
+      await f.events.tick(null);
+      await f.tickDotEvents();
+      expect(notifications()).toHaveLength(state === "late rejection" || queued ? 2 : 1);
+      expect(authorization).toHaveBeenCalledTimes(state === "late rejection" || queued ? 1 : 0);
+      expect(await readDelivery()).toMatchObject({ finishedAt: expect.any(Date), outcome: "delivered" });
+    },
+  );
+
+  it("drops a queued pickup reminder if the subscription expires during authorization", async () => {
+    let now = Date.now();
+    const f = await fixture({ now: () => now });
+    const { run } = await offeredWork(f);
+    await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, run.id));
+    await f.tickDotEvents();
+    now += 45_000;
+    await f.events.tick(null);
+    const expiry = now + 1_000;
+    await db.update(mcpEventSubscriptions).set({ expiresAt: new Date(expiry) })
+      .where(eq(mcpEventSubscriptions.bindingId, f.snapshot.bindingId));
+    const authorize = f.oauth.authorizeGrant.bind(f.oauth);
+    const delayed = vi.spyOn(f.oauth, "authorizeGrant").mockImplementationOnce(async (...args) => {
+      const principal = await authorize(...args);
+      now = expiry;
+      return principal;
+    });
+    try {
+      await f.tickDotEvents();
+      expect(now).toBe(expiry);
+      expect(f.received.filter(event => event.data?.kind === "assignment")).toHaveLength(1);
+    } finally {
+      delayed.mockRestore();
+    }
+  });
+
   it("delivers deduplicated follow-up references only for the accepted current assignment", async () => {
     const f = await fixture(), { run, assignment } = await offeredWork(f);
     const [task] = await db.insert(issues).values({ companyId: f.company.id, title: "Follow-up fixture", assigneeAgentId: f.agent.id }).returning();
@@ -3509,6 +3617,45 @@ describe("durable Dot Runner integration", () => {
     } finally { await close(); }
   }, 60_000);
 
+  it.each(["scheduled_retry", "queued"] as const)("does not replace a revoked Duet chat retry while %s", async status => {
+    const f = await fixture({ provider: "claude_duet" });
+    const companyId = f.company.id, agentId = f.agent.id;
+    const heartbeat = heartbeatService(db, {
+      beforeNativeRuntimeSelection: async () => {
+        throw new JsonRpcCallError({ code: -32002, message: "Waiting for the matching Runner",
+          data: environmentTaskErrorCodeData(new PluginEnvironmentTaskError("runner_revision_mismatch")) });
+      },
+    });
+    const broker = dotRunnerBroker(db, { heartbeat });
+    try {
+      const chat = await issueService(db).create(companyId, {
+        title: "Chat with Duet", assigneeAgentId: agentId, conversationAgentId: agentId,
+        conversationUserId: f.userId, createdByUserId: f.userId, conversationState: "waiting", status: "in_review",
+      });
+      const runs = () => db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, due: heartbeatRuns.scheduledRetryAt,
+        startedAt: heartbeatRuns.startedAt, errorCode: heartbeatRuns.errorCode }).from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.issueId, chat.id))).orderBy(heartbeatRuns.createdAt);
+      await boardChat(f, chat.id).send("What is eight plus two?");
+      const { pendingPickup } = await broker.mailbox(f.principal);
+      await broker.collectDuetWork(f.principal, pendingPickup!.runId);
+      await heartbeat.drainActiveRunExecutions();
+      const [first, retry] = await runs();
+      expect(first).toMatchObject({ status: "failed", errorCode: "runner_revision_mismatch" });
+      expect(retry).toMatchObject({ status: "scheduled_retry", due: expect.any(Date) });
+      if (status === "queued") {
+        await heartbeat.retryScheduledRetryNow({ issueId: chat.id, actor: { actorType: "user", actorId: f.userId } });
+        expect((await broker.mailbox(f.principal)).pendingPickup).toEqual({ runId: retry!.id });
+      }
+      await broker.revoke(companyId, agentId, f.userId, undefined, f.snapshot.bindingId, "claude_duet");
+      await heartbeat.reconcileStrandedAssignedIssues({ companyId, issueId: chat.id });
+      await heartbeat.resumeQueuedRunsForAgent(companyId, agentId);
+      expect(await runs()).toMatchObject([first, { id: retry!.id, status: "cancelled", startedAt: null }]);
+    } finally {
+      await heartbeat.drainActiveRunExecutions();
+      await f.events.stop();
+    }
+  }, 30_000);
+
   it("keeps a queued Duet message dormant across dispatch and cancels it on revoke", async () => {
     const f = await fixture({ provider: "claude_duet" });
     const heartbeat = heartbeatService(db);
@@ -3753,14 +3900,17 @@ describe("durable Dot Runner integration", () => {
     } finally { await close(); }
   }, 70_000);
 
-  it.each(["first reply", "lost response", "pending acceptance", "correction", "late correction", "Stop"] as const)(
+  it.each(["first reply", "slow connected acceptance", "slow connected report", "lost response", "pending acceptance", "correction", "late correction", "Stop"] as const)(
     "accepts and replies to a compact Dot chat through MCP and Runner (%s)", async scenario => {
       const requestId = randomUUID(), reportRequestId = randomUUID();
       let acceptId = "";
-      const held = holdDotRunnerOperation(() => scenario === "pending acceptance" ? acceptId : reportRequestId);
+      const slowConnected = scenario === "slow connected acceptance" || scenario === "slow connected report";
+      const pendingFallback = scenario === "pending acceptance" || scenario === "late correction";
+      const held = holdDotRunnerOperation(() =>
+        scenario === "pending acceptance" || scenario === "slow connected acceptance" ? acceptId : reportRequestId);
       const { f, heartbeat, assignment, assignmentId, issueId, work, call, status, close } =
         await startExternalChatAssignment("openai_dot", "Reply with ten plus one.", "paperclip", undefined, true, false, 25_000,
-          scenario === "pending acceptance" || scenario === "late correction" ? held.install : undefined);
+          slowConnected || pendingFallback ? held.install : undefined);
       const name = "paperclip_dot_accept_and_reply";
       const input = (summary: string) => ({
         assignmentId, requestId, reportRequestId,
@@ -3798,14 +3948,31 @@ describe("durable Dot Runner integration", () => {
         const service = issueService(f.db);
         const correct = () => service.addComment(issueId, "Use ten plus two.", { userId: f.userId }, { clientRequestId: randomUUID() });
         const deliver = async () => deliverConversationComments(f.db, (await service.getById(issueId))!, heartbeat.wakeup);
+        if (slowConnected) {
+          const reply = call(name, args);
+          await held.waitForForward();
+          await delay(1_650); // test-budget:allow-sleep: Hold a connected Runner past the original production receipt deadline.
+          held.release();
+          expect(await reply).toMatchObject({ phase: "finish", status: "completed" });
+          await heartbeat.waitForRunExecutionDrain(assignment.runId, { timeoutMs: 8_000 });
+          expect(await receipts()).toEqual(expect.arrayContaining([acceptId, reportRequestId, requestId]
+            .map(id => ({ requestId: id, status: "completed" }))));
+          expect(await receipts()).toHaveLength(3);
+          expect(await replies()).toEqual([{ body: "Eleven.", runId: assignment.runId }]);
+          return;
+        }
         if (scenario === "correction") {
           await correct();
           await deliver();
         } else if (scenario === "lost response") {
           await expect(call.send(name, args).set("x-test-drop-response", "1")).rejects.toThrow();
-        } else if (scenario !== "first reply") {
+        } else if (pendingFallback) {
           const accepting = scenario === "pending acceptance";
-          const [pending] = await Promise.all([call(name, args), held.waitForForward()]);
+          if (!accepting) held.setDisconnected(true);
+          const [pending] = await Promise.all([
+            call(name, args),
+            held.waitForForward().then(() => { if (accepting) held.setDisconnected(true); }),
+          ]);
           expect(pending).toMatchObject({ status: "pending", phase: accepting ? "accept" : "report",
             requestId: accepting ? acceptId : reportRequestId, finishRequestId: requestId,
             message: expect.stringContaining("paperclip_dot_accept_and_reply with the original arguments") });
@@ -3814,8 +3981,19 @@ describe("durable Dot Runner integration", () => {
           await denied({ ...args, requestId: randomUUID() });
           expect(await receipts()).toHaveLength(accepting ? 1 : 2);
           expect(await replies()).toEqual([]);
+          if (accepting) {
+            const first = f.received.find(event => event.data?.kind === "assignment")!;
+            const timers = await f.db.update(mcpEventDeliveries).set({ nextAttemptAt: new Date(0) }).where(and(
+              eq(mcpEventDeliveries.mailboxItemId, first.data.mailboxItemId), eq(mcpEventDeliveries.outcome, waitingForDotPickup),
+            )).returning({ id: mcpEventDeliveries.id });
+            expect(timers).toHaveLength(1);
+            await f.events.tick(null);
+            await f.tickDotEvents();
+            expect(f.received.filter(event => event.data?.kind === "assignment")).toHaveLength(1);
+          }
           held.release();
           await receipt(pending.requestId, accepting ? "accepted" : "completed");
+          held.setDisconnected(false);
           if (!accepting) await correct();
         }
         let response = await call(name, args);

@@ -3,7 +3,7 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../services/delivery-wor
 import { withExternalAdmissionGuard, withExternalExecutionAdmission } from "./admission.js";
 import { connectionActivity } from "./connection-activity.js";
 import { assignmentStopRequested, fenceTerminalDotAssignments } from "./dot-assignment-fencing.js";
-import { createNativeExternalBroker, GROK_CONNECTED_RECEIPT_WAIT_MS, type NativeOperationOptions } from "./native-broker.js";
+import { createNativeExternalBroker, CONNECTED_RECEIPT_WAIT_MS, type NativeOperationOptions } from "./native-broker.js";
 import { GROK_RUNNER_RECONNECTING, type ApiDispatch } from "../../services/public-mcp/contracts.js";
 import { directTaskTools } from "./direct-task-tools.js";
 import { pendingDuetPickup, pickUpDuetRun } from "./duet-pickup.js";
@@ -396,16 +396,19 @@ function assertAssignmentReadDeadline(assignment: typeof assignments.$inferSelec
   }
 }
 
-function pendingDotOfferCondition(db: Pick<Db, "select">, b: typeof bindings.$inferSelect, now: Date) {
-  const pendingAccept = db.select({ id: operations.id }).from(operations).where(and(
-    eq(operations.companyId, b.companyId), eq(operations.assignmentId, assignments.id),
+export function noPendingDotAcceptance(db: Pick<Db, "select">, companyId: string, assignmentId: typeof assignments.id) {
+  return notExists(db.select({ id: operations.id }).from(operations).where(and(
+    eq(operations.companyId, companyId), eq(operations.assignmentId, assignmentId),
     inArray(operations.status, ["reserved", "admitted", "unknown"]), sql`${operations.command}->>'action' = 'accept'`,
-  ));
+  )));
+}
+
+function pendingDotOfferCondition(db: Pick<Db, "select">, b: typeof bindings.$inferSelect, now: Date) {
   return and(
     eq(assignments.companyId, b.companyId), eq(assignments.agentId, b.agentId),
     eq(assignments.bindingId, b.id), eq(assignments.bindingGeneration, b.generation),
     sql`${assignments.status} = 'offered'`, gt(assignments.acceptBy, now), gt(assignments.expiresAt, now),
-    notExists(pendingAccept),
+    noPendingDotAcceptance(db, b.companyId, assignments.id),
   );
 }
 
@@ -796,7 +799,7 @@ function createBroker(db: Db) {
           limitations: [b.providerKind === "grok_bot" ? "Model and persistent context managed by Grok Bot" : "Model managed by Dot", "External interruption unconfirmed", "Provider spend unmetered"] };
       }));
     },
-    async bindingForAgent(companyId: string, agentId: string, pickupViewer?: { operatorId: string; bindingId: string; idle?: boolean }) {
+    async bindingForAgent(companyId: string, agentId: string, viewer?: { operatorId: string; bindingId: string; agentReady: boolean; idle: boolean }) {
       const [row] = await dotActiveBindingStatement(db).execute({ companyId, agentId });
       if (!row) return null;
       const { binding: b } = row;
@@ -811,9 +814,11 @@ function createBroker(db: Db) {
         }
       }
       const now = new Date();
-      const operator = b.providerKind === "openai_dot" && pickupViewer?.operatorId === b.operatorId
-        && pickupViewer.bindingId === b.id && b.status === "ready" && b.readyAt && connected;
-      const [activeSubscriptions, [active], routineState, [chatGrant]] = await Promise.all([
+      const operator = b.providerKind === "openai_dot" && connected && viewer?.operatorId === b.operatorId && viewer.bindingId === b.id;
+      const readyOperator = operator && viewer.agentReady && b.status === "ready" && !!b.readyAt;
+      const verifying = b.providerKind === "openai_dot" && b.status === "connected" && !b.readyAt && viewer?.bindingId === b.id;
+      const checkGrant = operator && (verifying || (readyOperator && viewer.idle));
+      const [activeSubscriptions, [active], routineState, [operatorGrant]] = await Promise.all([
         b.providerKind === "openai_dot" && b.grantId
           ? dotActiveSubscriptionStatement(db).execute({ grantId: b.grantId, bindingId: b.id, now })
           : Promise.resolve([]),
@@ -821,9 +826,7 @@ function createBroker(db: Db) {
         b.providerKind === "grok_bot"
           ? grokRoutineService(db).state(companyId, agentId, b.id)
           : Promise.resolve(null),
-        // Only the signed-in pairing operator can retrieve chat instructions.
-        // Worker and invitation reads have no viewer and skip this lookup.
-        operator && pickupViewer.idle && b.grantId
+        checkGrant && b.grantId
           ? db.select({ id: mcpOauthGrants.id }).from(mcpOauthGrants).where(and(
             eq(mcpOauthGrants.id, b.grantId), eq(mcpOauthGrants.companyId, companyId), eq(mcpOauthGrants.agentId, agentId),
             eq(mcpOauthGrants.userId, b.operatorId), eq(mcpOauthGrants.purpose, "agent"), isNull(mcpOauthGrants.revokedAt),
@@ -831,11 +834,14 @@ function createBroker(db: Db) {
           )).limit(1)
           : Promise.resolve([]),
       ]);
+      const setupVerification = !verifying || active ? undefined
+        : viewer.operatorId !== b.operatorId ? "operator_required"
+        : operatorGrant ? "available" : "reconnect";
       const routine = routineState && !connected ? { ...routineState, verified: false } : routineState;
       const nowMs = Date.now();
       const expiresAt = activeSubscriptions[0]?.expiresAt.getTime();
       const subscriptionVerified = expiresAt !== undefined && expiresAt > nowMs;
-      const [offered] = operator && b.grantId && subscriptionVerified
+      const [offered] = readyOperator && b.grantId && subscriptionVerified
         && active?.status === "offered"
         ? await db.select({ assignmentId: assignments.id, runId: assignments.runId,
           acceptBy: assignments.acceptBy, expiresAt: assignments.expiresAt })
@@ -855,7 +861,8 @@ function createBroker(db: Db) {
         ? Math.min(offered.acceptBy.getTime(), offered.expiresAt.getTime(), expiresAt) - Date.now() : 0;
       return { id: b.id, companyId: b.companyId, agentId: b.agentId, generation: b.generation, status: b.status, providerKind: b.providerKind, dotUrl: b.dotUrl,
         readyAt: b.readyAt, pairingExpiresAt: b.pairingExpiresAt, challengeExpiresAt: b.challengeExpiresAt, connected, subscriptionVerified,
-        ...(chatGrant && subscriptionVerified && !active ? { chatOperatorId: b.operatorId } : {}),
+        ...(setupVerification && { setupVerification }),
+        ...(readyOperator && operatorGrant && subscriptionVerified && !active ? { chatOperatorId: b.operatorId } : {}),
         ...(offered && pickupExpiresInMs > 0 ? { pickupOffer: {
           assignmentId: offered.assignmentId, runId: offered.runId, operatorId: b.operatorId, expiresInMs: pickupExpiresInMs,
         } } : {}),
@@ -1188,7 +1195,7 @@ function createBroker(db: Db) {
     async grokReportAndFinish(principal: McpPrincipal, assignmentId: string, requestId: string,
       { reportRequestId, report, feedbackReceipt, feedbackCursor }: z.infer<typeof grokReportAndFinishArguments>) {
       if (reportRequestId === requestId) throw fail("Use a distinct finish requestId.");
-      const deadline = performance.now() + GROK_CONNECTED_RECEIPT_WAIT_MS;
+      const deadline = performance.now() + CONNECTED_RECEIPT_WAIT_MS;
       const current = await authorizeAcceptedGrokAssignment(principal, assignmentId);
       if (!await canCombineGrokChatReply(current)) throw fail("Use the usual completion tools for this assignment.");
       await publishGrokFeedback(principal, current.binding, assignmentId);
@@ -1304,6 +1311,7 @@ function createBroker(db: Db) {
     operation: nativeBroker.operation,
     async dotAcceptAndReply(principal: McpPrincipal, input: z.infer<typeof dotShortReply.schema>) {
       const { assignmentId, report } = input;
+      const deadline = performance.now() + CONNECTED_RECEIPT_WAIT_MS;
       const requestId = input.requestId.toLowerCase(), reportRequestId = input.reportRequestId.toLowerCase();
       const acceptRequestId = dotReplyAcceptanceId(input);
       const pending = {
@@ -1318,7 +1326,8 @@ function createBroker(db: Db) {
       }
       if (assignment.status !== "settled") {
         const acceptance = await nativeBroker.operation(principal, assignmentId, acceptRequestId, "accept", {}, undefined, {
-          deadline: Infinity,
+          deadline,
+          waitForConnectedDotReply: true,
           beforeReserve: async tx => {
             const query = tx as unknown as Db;
             const live = await authorizeAssignment(principal, assignmentId, false, query);
@@ -1340,7 +1349,7 @@ function createBroker(db: Db) {
       }
       const outcome = await this.dotFinishInline(principal, assignmentId, {
         kind: "combined", acceptRequestId, reportRequestId, finishRequestId: requestId,
-      }, report, []);
+      }, report, [], deadline);
       if (outcome.status === "pending" && outcome.phase === "report") return { ...outcome, ...pending };
       if (outcome.status === "feedback_required") {
         return { ...outcome, message: `Already accepted. ${outcome.message} Use paperclip_dot_finish with the same IDs, corrected report and feedbackReceipts. Do not accept again.` };
@@ -1353,6 +1362,7 @@ function createBroker(db: Db) {
       ids: DotReplyIds,
       report: z.infer<typeof directChatReplyReportSchema>,
       feedbackReceipts: string[],
+      replyDeadline?: number,
     ): Promise<Record<string, unknown>> {
       const { finishRequestId: requestId, reportRequestId } = ids;
       const { binding, assignment } = await authorizeAssignment(principal, assignmentId, true);
@@ -1362,7 +1372,7 @@ function createBroker(db: Db) {
         throw fail("Use the completion contract from the current assignment.");
       }
       if (assignment.status === "settled") return readSettledDotReply(principal, assignmentId, ids, report);
-      const receipt = await this.dotFeedbackAwareOperation(principal, assignmentId, reportRequestId, "tool", report, feedbackReceipts, true);
+      const receipt = await this.dotFeedbackAwareOperation(principal, assignmentId, reportRequestId, "tool", report, feedbackReceipts, true, replyDeadline);
       const accepted = acceptedCompletionReportReceipt.safeParse(receipt);
       if (!accepted.success) {
         return {
@@ -1373,7 +1383,7 @@ function createBroker(db: Db) {
         };
       }
       const finish = await this.dotFeedbackAwareOperation(
-        principal, assignmentId, requestId, "finish", { result: accepted.data.result.completionReport }, [], true,
+        principal, assignmentId, requestId, "finish", { result: accepted.data.result.completionReport }, [], true, replyDeadline,
       );
       return { ...finish, phase: "finish" };
     },
@@ -1392,7 +1402,8 @@ function createBroker(db: Db) {
       return page;
     },
     async dotFeedbackAwareOperation(principal: McpPrincipal, assignmentId: string, requestId: string,
-      action: "tool" | "finish" | "accept", input: Record<string, unknown>, feedbackReceipts: string[], inlineDirectReply = false) {
+      action: "tool" | "finish" | "accept", input: Record<string, unknown>, feedbackReceipts: string[],
+      inlineDirectReply = false, replyDeadline?: number) {
       const report = action === "tool" && input.name === "paperclip_finish";
       if (!report && action === "tool") {
         if (feedbackReceipts.length) throw fail("Feedback receipts belong on a reply report.");
@@ -1429,7 +1440,8 @@ function createBroker(db: Db) {
         message: `Paperclip is queuing the correction. Retry this ${report ? "report" : "finish"} with the same request ID after the indicated delay.` });
       try {
         return await nativeBroker.operation(principal, assignmentId, requestId, action, input, undefined, {
-          deadline: Infinity,
+          deadline: replyDeadline ?? Infinity,
+          waitForConnectedDotReply: replyDeadline !== undefined,
           beforeReserve: async tx => {
             const query = tx as unknown as Db;
             const live = await authorizeAssignment(principal, assignmentId, false, query);
@@ -1891,13 +1903,18 @@ function createBroker(db: Db) {
             .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
               inArray(heartbeatRuns.status, ["scheduled_retry", "queued", "running"])));
           return [...new Set([...active, ...waiting].map(row => row.runId))]
-            .map(runId => ({ runId, reason: "Claude Duet connection revoked" }));
+            .map(runId => ({ runId, provider: b.providerKind }));
         }
-        return active.map(({ runId }) => ({ runId, reason: "Dot connection revoked" }));
+        return active.map(({ runId }) => ({ runId, provider: b.providerKind }));
       }));
-      await Promise.all(runs.map(async ({ runId, reason }) => {
+      await Promise.all(runs.map(async ({ runId, provider }) => {
         await nativeBroker.revokeRun(runId);
-        await (await admissionHeartbeat(db)).cancelRun(runId, reason);
+        const heartbeat = await admissionHeartbeat(db);
+        if (provider === "claude_duet") {
+          await heartbeat.cancelRun(runId, "Claude Duet connection revoked", { suppressImmediateRecovery: true });
+        } else {
+          await heartbeat.cancelRun(runId, "Dot connection revoked");
+        }
       }));
     },
     async authorizingUserIdForBinding(snapshot: DotBindingSnapshot): Promise<string> {

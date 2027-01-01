@@ -5,6 +5,7 @@ import { DOCUMENT_ANNOTATION_COMMENT_REACTIONS } from "@paperclipai/shared";
 import { authApi } from "@/api/auth";
 import { documentAnnotationsApi, type DocumentAnnotationTarget } from "@/api/document-annotations";
 import { queryKeys } from "@/lib/queryKeys";
+import { documentAnnotationsQueryKey } from "@/lib/document-annotations-query";
 import type { PendingAnchor } from "@/components/DocumentAnnotationLayer";
 
 interface MutationOptions {
@@ -30,15 +31,11 @@ export function useDocumentAnnotationMutations(options: MutationOptions) {
     name: session?.user?.name?.trim() || session?.user?.email?.trim() || "You",
     image: session?.user?.image ?? null,
   }), [session]);
-  const queryKey = useMemo(() => options.target.kind === "routine"
-    ? queryKeys.routines.documentAnnotations(options.target.routineId, options.target.documentKey, "all")
-    : queryKeys.issues.documentAnnotations(options.target.issueId, options.target.documentKey, "all"), [options.target]);
+  const queryKey = useMemo(() => documentAnnotationsQueryKey(options.target), [options.target]);
   const invalidateAll = useCallback(() => queryClient.invalidateQueries({
     predicate: (query) => Array.isArray(query.queryKey)
-      && query.queryKey[1] === "document-annotations"
-      && query.queryKey[2] === (options.target.kind === "issue" ? options.target.issueId : options.target.routineId)
-      && query.queryKey[3] === options.target.documentKey,
-  }), [options.target, queryClient]);
+      && queryKey.slice(1, 4).every((part, index) => query.queryKey[index + 1] === part),
+  }), [queryClient, queryKey]);
 
   const createThread = useMutation({
     mutationFn: async (body: string) => {
@@ -328,12 +325,19 @@ function replaceReaction(
 
 function messageFor(error: unknown, fallback: string) { return error instanceof Error && error.message ? error.message : fallback; }
 function optimisticId(prefix: string) { return `${prefix}-${typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`}`; }
+function ownerOf(target: DocumentAnnotationTarget) {
+  return {
+    issueId: target.kind === "issue" ? target.issueId : null,
+    routineId: target.kind === "routine" ? target.routineId : null,
+    recordId: target.kind === "record" ? target.recordId : null,
+  };
+}
 function buildOptimisticComment(body: string, threadId: string, target: DocumentAnnotationTarget, userId: string | null): DocumentAnnotationComment {
   const now = new Date();
-  return { id: optimisticId("optimistic-comment"), companyId: "", threadId, issueId: target.kind === "issue" ? target.issueId : null, routineId: target.kind === "routine" ? target.routineId : null, documentId: "", body, authorType: "user", authorAgentId: null, authorUserId: userId, createdByRunId: null, issueCommentId: null, createdAt: now, updatedAt: now };
+  return { id: optimisticId("optimistic-comment"), companyId: "", threadId, ...ownerOf(target), documentId: "", body, authorType: "user", authorAgentId: null, authorUserId: userId, createdByRunId: null, issueCommentId: null, createdAt: now, updatedAt: now };
 }
 function buildOptimisticThread(body: string, options: MutationOptions, user: { id: string | null }): DocumentAnnotationThreadWithComments {
   const id = optimisticId("optimistic-thread");
   const now = new Date();
-  return { id, issueId: options.target.kind === "issue" ? options.target.issueId : null, routineId: options.target.kind === "routine" ? options.target.routineId : null, documentKey: options.target.documentKey, status: "open", anchorState: "active", selectedText: options.pendingAnchor!.selectedText, normalizedStart: options.pendingAnchor!.selector.position.normalizedStart, markdownStart: options.pendingAnchor!.selector.position.markdownStart, originalRevisionId: options.baseRevisionId!, originalRevisionNumber: options.baseRevisionNumber, currentRevisionId: options.baseRevisionId!, currentRevisionNumber: options.baseRevisionNumber, createdByUserId: user.id, createdAt: now, updatedAt: now, comments: [buildOptimisticComment(body, id, options.target, user.id)] } as unknown as DocumentAnnotationThreadWithComments;
+  return { id, ...ownerOf(options.target), documentKey: options.target.documentKey, status: "open", anchorState: "active", selectedText: options.pendingAnchor!.selectedText, normalizedStart: options.pendingAnchor!.selector.position.normalizedStart, markdownStart: options.pendingAnchor!.selector.position.markdownStart, originalRevisionId: options.baseRevisionId!, originalRevisionNumber: options.baseRevisionNumber, currentRevisionId: options.baseRevisionId!, currentRevisionNumber: options.baseRevisionNumber, createdByUserId: user.id, createdAt: now, updatedAt: now, comments: [buildOptimisticComment(body, id, options.target, user.id)] } as unknown as DocumentAnnotationThreadWithComments;
 }

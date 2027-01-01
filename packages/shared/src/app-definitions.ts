@@ -283,6 +283,7 @@ export const CONNECTABLE_APP_SLUGS = new Set([
   "activecampaign",
   "supermetrics",
   "higgsfield",
+  "x",
 ]);
 
 export const CONNECTABLE_APP_DEFINITIONS = APP_DEFINITIONS.filter((app) =>
@@ -602,6 +603,7 @@ export function recommendedDefaultsForApp(app: AppDefinition, methodKey?: string
     app.slug === "kitful" ||
     app.slug === "lovable" ||
     app.slug === "higgsfield" ||
+    app.slug === "x" ||
     app.slug === "greptile" ||
     app.slug === "remembrance"
   ) {

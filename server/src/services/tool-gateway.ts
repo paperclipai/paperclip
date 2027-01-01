@@ -5436,7 +5436,19 @@ export function createToolGatewayService(
     }
     if (tool.providerType === "paperclip_github_chat") {
       try {
-        const data = await githubChatReviewService(db, fetch, options.stopSupersededGitHubReviewRun)
+        const data = await githubChatReviewService(db, fetch, options.stopSupersededGitHubReviewRun, scope =>
+          reviewExpiry.expirePending({
+            ...scope,
+            providerType: "paperclip_github_chat",
+            matches: ({ signedArguments, invocationId, toolName }) => {
+              const payload = readSignedToolArgumentsPayload({
+                signedArguments, invocationId, toolName, signingSecret: options.toolActionSigningSecret,
+              });
+              return scope.matchesArguments(payload?.arguments);
+            },
+            errorCode: "github_review_superseded",
+            errorMessage: "The pull request closed or its review target changed.",
+          }))
           .execute(session, tool.upstreamToolName ?? "", parameters, invocationId);
         return { content: JSON.stringify(data), data };
       } catch (error) {
@@ -13809,6 +13821,23 @@ export function createToolGatewayService(
   const reviewExpiry = toolReviewExpiryService(db, async expired => {
     void emitConnectionInvoked(db, expired.invocationId);
     await reflectToolActionInteractionLifecycle(expired);
+  }, async (rows, { companyId, issueId }) => {
+    // Expiry already committed. A retry cannot rediscover these settled rows.
+    try {
+      await logActivity(db, {
+        companyId, actorType: "system", actorId: "tool-gateway",
+        action: "issue.thread_interaction_updated", entityType: "issue", entityId: issueId,
+        details: { executionStatus: "expired", interactions: rows.map(({ interactionId, actionRequestId }) =>
+          ({ interactionId, actionRequestId })) },
+      });
+    } catch {
+      logger.warn({ companyId, issueId }, "Could not log expired review approvals");
+    }
+    await Promise.all(rows.map(({ actionRequestId, invocationId }) => {
+      void emitConnectionInvoked(db, invocationId);
+      return options.onToolActionSettled?.(actionRequestId).catch(() =>
+        logger.warn({ actionRequestId }, "Tool review continuation will be retried"));
+    }));
   });
 
   return {

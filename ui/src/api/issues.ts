@@ -860,10 +860,11 @@ export const issuesApi = {
     api.get<IssueDocument>(
       `/issues/${id}/documents/${encodeURIComponent(key)}`,
     ),
-  upsertDocument: (id: string, key: string, data: UpsertIssueDocument) =>
+  upsertDocument: (id: string, key: string, data: UpsertIssueDocument, options?: RequestOptions) =>
     api.put<IssueDocument>(
       `/issues/${id}/documents/${encodeURIComponent(key)}`,
       data,
+      options,
     ),
   lockDocument: (id: string, key: string) =>
     api.post<IssueDocument>(

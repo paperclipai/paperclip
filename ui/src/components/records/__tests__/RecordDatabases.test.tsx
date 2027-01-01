@@ -45,6 +45,7 @@ if (typeof globalThis.ResizeObserver === "undefined") {
 }
 
 const mockRecordsApi = vi.hoisted(() => ({
+  putDocumentBody: vi.fn(),
   listDatabases: vi.fn(),
   getDatabase: vi.fn(),
   getRecord: vi.fn(),
@@ -93,7 +94,6 @@ vi.mock("@/api/records", () => ({
     unlinkRelation: vi.fn(),
     linkTask: vi.fn(),
     unlinkTask: vi.fn(),
-    saveDocumentBody: vi.fn(),
     toggleArchive: vi.fn(),
   }),
 }));
@@ -180,6 +180,7 @@ vi.mock("@/components/MarkdownEditor", () => ({
 vi.mock("@/lib/router", async () => {
   const actual = await vi.importActual<typeof import("react-router-dom")>("react-router-dom");
   return {
+    useActiveCompanyPrefix: () => "PAP",
     ...actual,
     Link: ({
       to,
@@ -1243,7 +1244,6 @@ describe("Record Databases Web UI", () => {
     const onUnlinkRelation = vi.fn();
     const onLinkTask = vi.fn();
     const onUnlinkTask = vi.fn();
-    const onSaveDocumentBody = vi.fn();
     const onToggleArchive = vi.fn();
 
     mockRecordsApi.listRecords.mockResolvedValue({
@@ -1310,7 +1310,6 @@ describe("Record Databases Web UI", () => {
         onUnlinkRelation={onUnlinkRelation}
         onLinkTask={onLinkTask}
         onUnlinkTask={onUnlinkTask}
-        onSaveDocumentBody={onSaveDocumentBody}
         onToggleArchive={onToggleArchive}
       />,
     );
@@ -1366,36 +1365,15 @@ describe("Record Databases Web UI", () => {
     });
     expect(onUnlinkTask).toHaveBeenCalledWith("issue-uuid-142");
 
-    // Edit and save Markdown document body
-    const editDocBtn = container.querySelector(
-      'button[aria-label="Edit notes"]',
-    ) as HTMLButtonElement;
-    expect(editDocBtn).not.toBeNull();
+    const notes = container.querySelector('textarea[aria-label="Record notes"]') as HTMLTextAreaElement;
+    expect(notes.value).toBe(detailRecord.document!.body);
     await act(async () => {
-      editDocBtn.click();
+      setNativeInputValue(notes, "## Updated Analysis\n\nNew competitive notes.");
     });
-
-    const docTextarea = container.querySelector(
-      'textarea[aria-label="Record notes"]',
-    ) as HTMLTextAreaElement;
-    expect(docTextarea).not.toBeNull();
-    expect(container.querySelector('input[aria-label="Document revision summary"]')).toBeNull();
-
-    await act(async () => {
-      setNativeInputValue(docTextarea, "## Updated Analysis\n\nNew competitive notes.");
-    });
-
-    const saveDocBtn = Array.from(container.querySelectorAll("button")).find(
-      (btn) => btn.textContent?.trim() === "Save",
-    )!;
-    await act(async () => {
-      saveDocBtn.click();
-    });
-
-    expect(onSaveDocumentBody).toHaveBeenCalledWith(
-      "## Updated Analysis\n\nNew competitive notes.",
-      null,
-    );
+    await vi.waitFor(() => expect(mockRecordsApi.putDocumentBody).toHaveBeenCalledWith("company-1", detailRecord.id, {
+      body: "## Updated Analysis\n\nNew competitive notes.",
+      baseRevisionId: detailRecord.document!.latestRevisionId,
+    }), 5_000);
   });
 
   it("keeps option indexing O(options) and memoized row renders proportional on a 100-row collection", async () => {
@@ -1901,6 +1879,112 @@ describe("DatabaseShareDialog & database permission UI states", () => {
     );
   });
 
+  it("omits misleading Workspace owner row when createdByUserId is null and shows read-only notice when canManage is false", async () => {
+    const permissionsPayload: RecordDatabasePermissionsResponse = {
+      databaseId: "db-candidates",
+      accessMode: "restricted",
+      permissions: [
+        {
+          id: "perm-agent",
+          companyId: "company-1",
+          databaseId: "db-candidates",
+          principalType: "agent",
+          principalId: "agent-codex",
+          canRead: true,
+          canCreate: true,
+          canUpdate: true,
+          canDelete: true,
+          canManageSchema: false,
+          createdAt: "2026-12-10T00:00:00.000Z",
+          updatedAt: "2026-12-10T00:00:00.000Z",
+        },
+        {
+          id: "perm-role",
+          companyId: "company-1",
+          databaseId: "db-candidates",
+          principalType: "role",
+          principalId: "user",
+          canRead: true,
+          canCreate: true,
+          canUpdate: true,
+          canDelete: true,
+          canManageSchema: false,
+          createdAt: "2026-12-10T00:00:00.000Z",
+          updatedAt: "2026-12-10T00:00:00.000Z",
+        },
+      ],
+      effectivePermissions: {
+        read: true,
+        create: true,
+        update: true,
+        delete: true,
+        manage_schema: false,
+      },
+    };
+    mockRecordsApi.getPermissions.mockResolvedValue(permissionsPayload);
+
+    await renderShareUi(
+      <DatabaseShareDialog
+        companyId="company-1"
+        database={{
+          ...sampleDatabase,
+          createdByUserId: null,
+          createdByAgentId: "agent-codex",
+          effectivePermissions: permissionsPayload.effectivePermissions,
+        }}
+        open
+        onOpenChange={() => {}}
+      />,
+    );
+
+    expect(document.body.textContent).not.toContain("Workspace owner");
+    expect(document.body.querySelector('[data-testid="db-share-no-human-owner"]')?.textContent).toBe(
+      "Created by CodexCoder · No human owner",
+    );
+    expect(document.body.querySelector('[data-testid="db-share-readonly-notice"]')?.textContent).toBe(
+      "You have edit access. Ask an owner or manager of this database to change permissions.",
+    );
+    expect(document.body.querySelector('select[aria-label="Invite access level"]')).toBeNull();
+  });
+
+  it("shows view-only read-only notice and generic no-human-owner label when createdByAgentId is null", async () => {
+    const permissionsPayload: RecordDatabasePermissionsResponse = {
+      databaseId: "db-candidates",
+      accessMode: "restricted",
+      permissions: [],
+      effectivePermissions: {
+        read: true,
+        create: false,
+        update: false,
+        delete: false,
+        manage_schema: false,
+      },
+    };
+    mockRecordsApi.getPermissions.mockResolvedValue(permissionsPayload);
+
+    await renderShareUi(
+      <DatabaseShareDialog
+        companyId="company-1"
+        database={{
+          ...sampleDatabase,
+          createdByUserId: null,
+          createdByAgentId: null,
+          effectivePermissions: permissionsPayload.effectivePermissions,
+        }}
+        open
+        onOpenChange={() => {}}
+      />,
+    );
+
+    expect(document.body.textContent).not.toContain("Workspace owner");
+    expect(document.body.querySelector('[data-testid="db-share-no-human-owner"]')?.textContent).toBe(
+      "No human owner",
+    );
+    expect(document.body.querySelector('[data-testid="db-share-readonly-notice"]')?.textContent).toBe(
+      "You have view-only access. Ask an owner or manager of this database to change permissions.",
+    );
+  });
+
   it("enforces view-only cells and renders redacted cross-database private relation chips", async () => {
     const columns: RecordColumn[] = [
       {
@@ -2016,7 +2100,6 @@ describe("DatabaseShareDialog & database permission UI states", () => {
           onUnlinkRelation={() => {}}
           onLinkTask={() => {}}
           onUnlinkTask={() => {}}
-          onSaveDocumentBody={() => {}}
           onToggleArchive={() => {}}
         />
       </div>,
@@ -2433,77 +2516,48 @@ describe("Record UI safeguards (share loading guard, document draft preservation
     }
   });
 
-  it("keeps RecordDocumentSection draft open on save failure and preserves active draft across savedBody refreshes", async () => {
-    const onSaveBody = vi
-      .fn()
-      .mockRejectedValueOnce(new Error("409 generation conflict"))
-      .mockResolvedValueOnce(undefined);
-
-    const renderDoc = async (body: string) => {
-      await act(async () => {
-        root.render(
-          <RecordDocumentSection
-            recordId="rec-doc-1"
-            body={body}
-            document={null}
-            onSaveBody={onSaveBody}
-          />,
-        );
-      });
-    };
-
-    await renderDoc("Initial server notes");
-
-    const editBtn = container.querySelector(
-      'button[aria-label="Edit notes"]',
-    ) as HTMLButtonElement;
-    expect(editBtn).not.toBeNull();
-    await act(async () => {
-      editBtn.click();
+  it("starts notes, keeps the draft when a save fails and merges another person's change", async () => {
+    const toDocument = (body: string, revision: number) => ({
+      documentId: "doc-1", format: "markdown", body, latestRevisionId: `rev-${revision}`, latestRevisionNumber: revision,
+      updatedAt: "2026-12-10T00:00:00.000Z", updatedByUserId: "user-1", updatedByAgentId: null,
     });
-
-    const editor = container.querySelector(
-      '[data-testid="shared-markdown-editor"]',
-    ) as HTMLTextAreaElement;
-    expect(editor).not.toBeNull();
-    await act(async () => {
-      const setter = Object.getOwnPropertyDescriptor(
-        HTMLTextAreaElement.prototype,
-        "value",
-      )?.set;
-      setter?.call(editor, "My unsaved important draft");
-      editor.dispatchEvent(new Event("input", { bubbles: true }));
-      editor.dispatchEvent(new Event("change", { bubbles: true }));
+    mockRecordsApi.putDocumentBody
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockImplementation(async (_companyId: string, _recordId: string, { body }: { body: string }) => ({
+        record: { id: "rec-doc-1", generation: 2, document: toDocument(body, 2) },
+        document: toDocument(body, 2),
+      }));
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const renderDoc = (document: ReturnType<typeof toDocument> | null) => act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <RecordDocumentSection companyId="company-1" recordId="rec-doc-1" recordTitle="Venues" body={document?.body ?? null} document={document} />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
     });
+    const editor = () => container.querySelector('textarea[aria-label="Record notes"]') as HTMLTextAreaElement;
 
-    // Concurrent background refresh arrives while user is editing -> active draft must survive
-    await renderDoc("Concurrent agent update");
-    const editorAfterRefresh = container.querySelector(
-      '[data-testid="shared-markdown-editor"]',
-    ) as HTMLTextAreaElement;
-    expect(editorAfterRefresh).not.toBeNull();
-    expect(editorAfterRefresh.value).toBe("My unsaved important draft");
-
-    // First Save rejects -> editor stays open with draft intact
-    const saveBtn = Array.from(container.querySelectorAll("button")).find(
-      (b) => b.textContent?.trim() === "Save",
-    ) as HTMLButtonElement;
+    await renderDoc(null);
+    expect(editor()).toBeNull();
     await act(async () => {
-      saveBtn.click();
+      Array.from(container.querySelectorAll("button")).find((button) => button.textContent === "Add notes…")!.click();
     });
-    expect(onSaveBody).toHaveBeenCalledTimes(1);
-    const editorAfterFail = container.querySelector(
-      '[data-testid="shared-markdown-editor"]',
-    ) as HTMLTextAreaElement;
-    expect(editorAfterFail).not.toBeNull();
-    expect(editorAfterFail.value).toBe("My unsaved important draft");
+    await act(async () => setNativeInputValue(editor(), "My important draft"));
+    await vi.waitFor(() => expect(container.querySelector('[data-testid="document-edit-error-banner"]')).not.toBeNull(), 5_000);
+    expect(editor().value).toBe("My important draft");
 
-    // Second Save succeeds -> editor closes
     await act(async () => {
-      saveBtn.click();
+      Array.from(container.querySelectorAll("button")).find((button) => button.textContent === "Retry")!.click();
     });
-    expect(onSaveBody).toHaveBeenCalledTimes(2);
-    expect(container.querySelector('[data-testid="shared-markdown-editor"]')).toBeNull();
+    expect(mockRecordsApi.putDocumentBody).toHaveBeenLastCalledWith("company-1", "rec-doc-1", { body: "My important draft", baseRevisionId: null });
+    expect(container.querySelector('[data-testid="document-edit-error-banner"]')).toBeNull();
+
+    await renderDoc(toDocument("My important draft", 2));
+    await act(async () => setNativeInputValue(editor(), "My important draft\n\nMore from me"));
+    await renderDoc(toDocument("Their title\n\nMy important draft", 3));
+    expect(editor().value).toBe("Their title\n\nMy important draft\n\nMore from me");
   });
 
   it("formats stored ISO date timestamps for input[type=date] and input[type=datetime-local]", async () => {

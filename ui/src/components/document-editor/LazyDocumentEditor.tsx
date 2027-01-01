@@ -1,4 +1,4 @@
-import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from "react";
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState, type ReactNode } from "react";
 import { MarkdownBody } from "@/components/MarkdownBody";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
@@ -27,10 +27,11 @@ export function loadDocumentEditor(): Promise<DocumentEditorComponent> {
 
 export interface LazyDocumentEditorProps extends DocumentEditorProps {
   autoFocus?: boolean;
+  fallback?: ReactNode;
 }
 
 export const LazyDocumentEditor = forwardRef<DocumentEditorRef, LazyDocumentEditorProps>(
-  function LazyDocumentEditor({ autoFocus = false, ...props }, ref) {
+  function LazyDocumentEditor({ autoFocus = false, fallback, ...props }, ref) {
     const [Editor, setEditor] = useState<DocumentEditorComponent | null>(() => loadedEditor);
     const [hasFailed, setHasFailed] = useState(false);
     const editorRef = useRef<DocumentEditorRef>(null);
@@ -87,7 +88,7 @@ export const LazyDocumentEditor = forwardRef<DocumentEditorRef, LazyDocumentEdit
             <Button type="button" variant="outline" size="sm" onClick={load}>Try again</Button>
           </div>
         ) : null}
-        <MarkdownBody replayContent="work">{props.value}</MarkdownBody>
+        {fallback ?? <MarkdownBody replayContent="work">{props.value}</MarkdownBody>}
       </div>
     );
   },

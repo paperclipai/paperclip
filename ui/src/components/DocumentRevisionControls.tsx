@@ -19,7 +19,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import type { CompanyUserProfile } from "@/lib/company-members";
-import { deriveDocumentRevisionState, groupDocumentRevisions, joinNames } from "@/lib/document-revisions";
+import { deriveDocumentRevisionState, editorIdsOf, groupDocumentRevisions, joinNames } from "@/lib/document-revisions";
 import { uiStyle } from "@/lib/ui-refresh";
 import { cn, relativeTime } from "@/lib/utils";
 
@@ -30,6 +30,10 @@ export type DocumentRevisionActorMaps = {
   agentMap?: ReadonlyMap<string, Pick<Agent, "id" | "name"> & Partial<Pick<Agent, "icon" | "appearance">>>;
   userProfileMap?: ReadonlyMap<string, CompanyUserProfile>;
 };
+
+function userName(userId: string, { userProfileMap }: DocumentRevisionActorMaps): string {
+  return userProfileMap?.get(userId)?.label ?? (userId === "local-board" ? "Local user" : userId.slice(0, 8));
+}
 
 export function resolveDocumentRevisionActor(
   revision: DocumentRevision,
@@ -44,17 +48,9 @@ export function resolveDocumentRevisionActor(
       agent: agent ?? { id: revision.createdByAgentId },
     };
   }
-  if (revision.createdByUserId) {
-    const profile = maps.userProfileMap?.get(revision.createdByUserId);
-    return {
-      kind: "user",
-      name:
-        profile?.label ??
-        (revision.createdByUserId === "local-board"
-          ? "Local user"
-          : revision.createdByUserId.slice(0, 8)),
-      imageUrl: profile?.image ?? null,
-    };
+  const [editorId] = editorIdsOf([revision]);
+  if (editorId) {
+    return { kind: "user", name: userName(editorId, maps), imageUrl: maps.userProfileMap?.get(editorId)?.image ?? null };
   }
   return { kind: "system", name: "System" };
 }
@@ -171,7 +167,9 @@ export function DocumentRevisionPicker({
               {visibleGroups.map(({ latest: revision, revisions: session }) => {
                 const isCurrentRevision = revision.id === currentRevisionId;
                 const actor = resolveDocumentRevisionActor(revision, { agentMap, userProfileMap });
-                const names = [...new Set(session.map((entry) => resolveDocumentRevisionActor(entry, { agentMap, userProfileMap }).name))];
+                const names = actor.kind === "user"
+                  ? editorIdsOf(session).map((userId) => userName(userId, { userProfileMap }))
+                  : [actor.name];
                 return (
                   <DropdownMenuRadioItem
                     key={revision.id}
