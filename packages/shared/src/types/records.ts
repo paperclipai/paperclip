@@ -1,5 +1,7 @@
 import type { IssuePriority, IssueStatus } from "../constants.js";
 import type { SourceTrustMetadata } from "../trust-policy.js";
+import type { DocumentLiveStamp, DocumentLiveTypedStamp } from "../document-live.js";
+import type { AcceptedDocumentSuggestion } from "./document-annotation.js";
 
 export const RECORD_DATABASE_MAX_PATH_SEGMENTS = 4;
 export const RECORD_DATABASE_RESERVED_ROOT_SEGMENTS = ["item"] as const;
@@ -702,11 +704,16 @@ export interface PutRecordDocumentBodyDto {
   body: string;
   changeSummary?: string | null;
   expectedGeneration?: number;
+  baseRevisionId?: string | null;
+  live?: DocumentLiveStamp;
+  includesLive?: DocumentLiveTypedStamp;
+  acceptedSuggestions?: AcceptedDocumentSuggestion[];
 }
 
 export interface PutRecordDocumentBodyResponse {
   record: CompanyRecordDetail;
   document: RecordDocumentSummary;
+  notice?: string;
 }
 
 export interface UploadRecordAttachmentResponse {
@@ -834,6 +841,7 @@ export type RecordChangeEntryDiff =
       toRevisionNumber: number;
       restoredFromRevisionNumber?: number | null;
       changeSummary?: string | null;
+      contributorUserIds?: string[];
     };
 
 export interface RecordDocumentRevisionSummary {
@@ -847,6 +855,7 @@ export interface RecordDocumentRevisionSummary {
   changeSummary: string | null;
   createdByAgentId: string | null;
   createdByUserId: string | null;
+  contributorUserIds?: string[] | null;
   createdByRunId: string | null;
   createdAt: string;
   isLatest: boolean;
@@ -861,6 +870,7 @@ export interface ListRecordDocumentRevisionsResponse {
 }
 
 export interface RestoreRecordDocumentRevisionDto {
+  baseRevisionId?: string | null;
   expectedGeneration?: number;
 }
 

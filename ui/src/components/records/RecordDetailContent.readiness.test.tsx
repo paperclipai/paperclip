@@ -168,7 +168,6 @@ describe("RecordDetailContent page content readiness", () => {
                 onLinkRelation={noop}
                 onLinkTask={noop}
                 onUnlinkTask={noop}
-                onSaveDocumentBody={noop}
                 onToggleArchive={noop}
               />
             </MemoryRouter>
@@ -214,7 +213,6 @@ describe("RecordDetailContent page content readiness", () => {
               onLinkRelation={noop}
               onLinkTask={noop}
               onUnlinkTask={noop}
-              onSaveDocumentBody={noop}
               onToggleArchive={noop}
             />
           </MemoryRouter>
@@ -247,7 +245,6 @@ describe("RecordDetailContent page content readiness", () => {
               onLinkRelation={noop}
               onLinkTask={noop}
               onUnlinkTask={noop}
-              onSaveDocumentBody={noop}
               onToggleArchive={noop}
             />
           </MemoryRouter>

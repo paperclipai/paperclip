@@ -1,3 +1,5 @@
+import { documentLiveStampSchema, documentLiveTypedStampSchema } from "../document-live.js";
+import { acceptedDocumentSuggestionsSchema } from "./document-annotation.js";
 import { CHAT_PROVIDERS } from "../types/chat-channels.js";
 import { taskWorkspaceSelectionSchema } from "./task-workspace.js";
 import { z } from "zod";
@@ -2834,12 +2836,9 @@ export const upsertIssueDocumentSchema = z.object({
   body: multilineTextSchema.pipe(z.string().max(524288)),
   changeSummary: z.string().trim().max(500).nullable().optional(),
   baseRevisionId: z.string().guid().nullable().optional(),
-  acceptedSuggestions: z.array(z.object({
-    id: z.string().guid(),
-    original: z.string().max(200_000),
-    replacement: z.string().max(200_000),
-    start: z.number().int().nonnegative(),
-  }).strict()).max(200).optional(),
+  live: documentLiveStampSchema.optional(),
+  includesLive: documentLiveTypedStampSchema.optional(),
+  acceptedSuggestions: acceptedDocumentSuggestionsSchema.optional(),
 });
 
 export const restoreIssueDocumentRevisionSchema = z.object({}).default({});
