@@ -337,8 +337,9 @@ export interface PluginLoaderOptions {
   activationTimeoutOnDemandIntervalMs?: number;
 
   /**
-   * Maximum number of plugins activated concurrently during `loadAll()`.
-   * Bounding boot fork concurrency avoids CPU contention across many Node/tsx
+   * Maximum number of plugins activated concurrently across the loader
+   * (`loadAll()`, timeout retries, and on-demand recoveries).
+   * Bounding worker fork concurrency avoids CPU contention across many Node/tsx
    * worker cold starts. Defaults to {@link DEFAULT_LOAD_ALL_CONCURRENCY}.
    */
   loadAllConcurrency?: number;
@@ -1235,6 +1236,10 @@ export function pluginLoader(
   const activationRetryScheduler = createWorkScheduler();
   const activeActivationRecoveries = new Set<Promise<unknown>>();
   const activeActivations = new Set<Promise<unknown>>();
+  const inFlightActivationsByPlugin = new Map<
+    string,
+    { promise: Promise<PluginLoadResult>; markErrorOnFailure: boolean }
+  >();
   const onDemandActivations = new Map<string, { at: number; inFlight: boolean }>();
   const activationConcurrency =
     typeof options.loadAllConcurrency === "number"
@@ -2413,9 +2418,36 @@ export function pluginLoader(
     plugin: PluginRecord,
     options: PluginActivateOptions = { markErrorOnFailure: true },
   ): Promise<PluginLoadResult> {
+    while (true) {
+      const existing = inFlightActivationsByPlugin.get(plugin.id);
+      if (!existing) break;
+      const existingResult = await existing.promise;
+      if (
+        existingResult.success
+        || shuttingDown
+        || !options.markErrorOnFailure
+        || existing.markErrorOnFailure
+      ) {
+        return existingResult;
+      }
+      // A concurrent non-marking activation (e.g. lazy probe) failed while a
+      // marking activation (e.g. boot/timeout retry) was waiting on it. Loop
+      // and run this activation so retry scheduling / error marking is not lost.
+    }
+
     const execution = activatePluginWithSlot(plugin, options);
+    const entry = {
+      promise: execution,
+      markErrorOnFailure: Boolean(options.markErrorOnFailure),
+    };
+    inFlightActivationsByPlugin.set(plugin.id, entry);
     activeActivations.add(execution);
-    void execution.finally(() => activeActivations.delete(execution));
+    void execution.finally(() => {
+      if (inFlightActivationsByPlugin.get(plugin.id) === entry) {
+        inFlightActivationsByPlugin.delete(plugin.id);
+      }
+      activeActivations.delete(execution);
+    });
     return execution;
   }
 
@@ -2516,6 +2548,26 @@ export function pluginLoader(
       // acquired so plugins disabled or uninstalled while queued never spawn a worker.
       const preStartAbort = await abortIfUnavailable("before");
       if (preStartAbort) return preStartAbort;
+
+      // If another activation already started this worker while we waited for a
+      // slot, do not call startWorker() again (which would fail and trigger markError).
+      if (workerManager.isRunning?.(pluginId)) {
+        log.debug(
+          { pluginId, pluginKey },
+          "plugin-loader: skipping activation because worker is already running",
+        );
+        return {
+          plugin: activePlugin,
+          success: true,
+          registered: {
+            worker: true,
+            eventSubscriptions: eventBus.subscriptionCount?.(pluginKey) ?? 0,
+            jobs: (manifest.jobs ?? []).length,
+            webhooks: (manifest.webhooks ?? []).length,
+            tools: (manifest.tools ?? []).length,
+          },
+        };
+      }
 
       log.info(
         { pluginId, pluginKey, version: activePlugin.version },
@@ -2804,6 +2856,8 @@ export function pluginLoader(
         activePlugin = ((await registry.updateStatusIf(pluginId,
           { status: "ready", lastErrorPrefix: PLUGIN_ACTIVATION_TIMEOUT_ERROR_PREFIX }, { status: "ready", lastError: null })) as PluginRecord | null)
           ?? activePlugin;
+        const postStatusCleanupAbort = await abortIfUnavailable("during");
+        if (postStatusCleanupAbort) return postStatusCleanupAbort;
       }
 
       return { plugin: activePlugin, success: true, registered };

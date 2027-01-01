@@ -933,4 +933,269 @@ describe("pluginLoader.loadAll error retry", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it("does not stop a lazily recovered provider when a queued timeout retry fires behind it", async () => {
+    const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), "plugin-lazy-retry-race-")));
+    try {
+      const makePlugin = (index: number) => {
+        const packageRoot = path.join(root, `plugin-${index}`);
+        mkdirSync(path.join(packageRoot, "dist"), { recursive: true });
+        const pluginKey = `example.race-plugin-${index}`;
+        const manifest = {
+          id: pluginKey,
+          apiVersion: 1,
+          version: "1.0.0",
+          displayName: `Race Plugin ${index}`,
+          description: "Fixture",
+          author: "Test",
+          categories: ["automation"],
+          capabilities: ["issues.read"],
+          entrypoints: { worker: "dist/worker.js" },
+        };
+        writeFileSync(
+          path.join(packageRoot, "package.json"),
+          JSON.stringify({
+            name: `@example/race-plugin-${index}`,
+            version: "1.0.0",
+            type: "module",
+            paperclipPlugin: { manifest: "dist/manifest.js", worker: "dist/worker.js" },
+          }),
+        );
+        writeFileSync(path.join(packageRoot, "dist/manifest.js"), `export default ${JSON.stringify(manifest)};\n`);
+        writeFileSync(path.join(packageRoot, "dist/worker.js"), "export default {};\n");
+        return createPluginRecord({
+          id: `plugin-${index}`,
+          pluginKey,
+          packageName: `@example/race-plugin-${index}`,
+          packagePath: packageRoot,
+          status: "ready",
+          lastError: null,
+          installOrder: index,
+          manifestJson: manifest,
+        });
+      };
+
+      const providerPlugin = makePlugin(0);
+      const blockerPlugin = makePlugin(1);
+      const byId = new Map([
+        [providerPlugin.id, providerPlugin],
+        [blockerPlugin.id, blockerPlugin],
+      ]);
+
+      mockRegistry.listByStatus.mockImplementation(async (status: string) =>
+        status === "ready" ? [providerPlugin, blockerPlugin] : [],
+      );
+      mockRegistry.getById.mockImplementation(async (id: string) => byId.get(id) ?? null);
+      mockRegistry.listConfigs.mockResolvedValue([]);
+      mockRegistry.updateStatusIf.mockImplementation(async (id: string, _where: unknown, patch: { lastError?: string | null }) => {
+        const current = byId.get(id);
+        if (!current) return null;
+        const next = { ...current, lastError: patch.lastError ?? null };
+        byId.set(id, next);
+        return next;
+      });
+
+      const running = new Set<string>();
+      const startAttempts = new Map<string, number>();
+      let releaseBlocker!: () => void;
+      const blockerGate = new Promise<void>((resolve) => {
+        releaseBlocker = resolve;
+      });
+      let resolveBlockerStarted!: () => void;
+      const blockerStarted = new Promise<void>((resolve) => {
+        resolveBlockerStarted = resolve;
+      });
+
+      const runtime = createRuntimeServices();
+      runtime.workerManager = {
+        startWorker: vi.fn(async (pluginId: string) => {
+          const attempt = (startAttempts.get(pluginId) ?? 0) + 1;
+          startAttempts.set(pluginId, attempt);
+          if (running.has(pluginId)) {
+            throw new Error(`Worker already running for plugin ${pluginId}`);
+          }
+          if (pluginId === providerPlugin.id && attempt === 1) {
+            throw Object.assign(new Error("RPC initialize timed out"), {
+              code: PLUGIN_RPC_ERROR_CODES.TIMEOUT,
+            });
+          }
+          if (pluginId === blockerPlugin.id) {
+            resolveBlockerStarted();
+            await blockerGate;
+          }
+          running.add(pluginId);
+          return {} as never;
+        }),
+        getWorker: vi.fn(() => undefined),
+        stopWorker: vi.fn(async (pluginId: string) => {
+          running.delete(pluginId);
+        }),
+        stopAll: vi.fn(async () => {
+          running.clear();
+        }),
+        isRunning: vi.fn((pluginId: string) => running.has(pluginId)),
+      } as unknown as PluginRuntimeServices["workerManager"];
+      runtime.jobStore = {
+        syncJobDeclarations: vi.fn(async () => undefined),
+      } as unknown as PluginRuntimeServices["jobStore"];
+      runtime.jobScheduler = {
+        registerPlugin: vi.fn(async () => undefined),
+        unregisterPlugin: vi.fn(async () => undefined),
+        stop: vi.fn(async () => undefined),
+      } as unknown as PluginRuntimeServices["jobScheduler"];
+      runtime.eventBus = {
+        forPlugin: vi.fn(() => ({})),
+        subscriptionCount: vi.fn(() => 0),
+        clearPlugin: vi.fn(),
+      } as unknown as PluginRuntimeServices["eventBus"];
+      runtime.toolDispatcher = {
+        registerPluginTools: vi.fn(),
+        unregisterPluginTools: vi.fn(),
+      } as unknown as PluginRuntimeServices["toolDispatcher"];
+
+      const loader = pluginLoader(
+        {} as Db,
+        {
+          localPluginDir: root,
+          enableLocalFilesystem: false,
+          enableNpmDiscovery: false,
+          loadAllConcurrency: 1,
+          activationTimeoutRetryDelaysMs: [15],
+        },
+        runtime,
+      );
+
+      // Boot: plugin-0 times out and schedules a retry; plugin-1 then holds the single slot.
+      const loadAllPromise = loader.loadAll();
+      await blockerStarted;
+
+      // Capabilities page queues a lazy activation while the slot is occupied.
+      const lazyRecoveryPromise = loader.loadSingle(providerPlugin.id, { markErrorOnFailure: false });
+      // Allow the 15ms timeout retry timer to fire while the slot is still held by plugin-1.
+      await new Promise((resolve) => setTimeout(resolve, 35));
+
+      // Release the slot so queued activations drain.
+      releaseBlocker();
+      const [loadAllResult, lazyResult] = await Promise.all([loadAllPromise, lazyRecoveryPromise]);
+      // Give any trailing recovery microtasks a tick to settle before shutdown.
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      expect(loadAllResult.total).toBe(2);
+      expect(lazyResult.success).toBe(true);
+      expect(running.has(providerPlugin.id)).toBe(true);
+      expect(startAttempts.get(providerPlugin.id)).toBe(2);
+      expect(runtime.lifecycleManager.markError).not.toHaveBeenCalled();
+
+      await loader.shutdownAll();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("tears down worker and registrations if disabled during final timeout lastError cleanup", async () => {
+    const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), "plugin-disable-final-cleanup-")));
+    try {
+      const packageRoot = path.join(root, "plugin-0");
+      mkdirSync(path.join(packageRoot, "dist"), { recursive: true });
+      const pluginKey = "example.disable-final-cleanup";
+      const manifest = {
+        id: pluginKey,
+        apiVersion: 1,
+        version: "1.0.0",
+        displayName: "Disable Final Cleanup",
+        description: "Fixture",
+        author: "Test",
+        categories: ["automation"],
+        capabilities: ["issues.read", "jobs.schedule", "agent.tools.register"],
+        entrypoints: { worker: "dist/worker.js" },
+        jobs: [{ jobKey: "sync", displayName: "Sync", schedule: "0 * * * *" }],
+        tools: [{ name: "tool-0", displayName: "Tool 0", description: "Test", parametersSchema: {} }],
+      };
+      writeFileSync(
+        path.join(packageRoot, "package.json"),
+        JSON.stringify({
+          name: "@example/disable-final-cleanup",
+          version: "1.0.0",
+          type: "module",
+          paperclipPlugin: { manifest: "dist/manifest.js", worker: "dist/worker.js" },
+        }),
+      );
+      writeFileSync(path.join(packageRoot, "dist/manifest.js"), `export default ${JSON.stringify(manifest)};\n`);
+      writeFileSync(path.join(packageRoot, "dist/worker.js"), "export default {};\n");
+
+      const plugin = createPluginRecord({
+        id: "plugin-final-cleanup",
+        pluginKey,
+        packageName: "@example/disable-final-cleanup",
+        packagePath: packageRoot,
+        status: "ready",
+        lastError: "Activation timed out; retrying in 5s (retry 1 of 4): RPC initialize timed out",
+        installOrder: 0,
+        manifestJson: manifest,
+      });
+
+      let currentRecord = plugin;
+      mockRegistry.getById.mockImplementation(async () => currentRecord);
+      mockRegistry.listConfigs.mockResolvedValue([]);
+      mockRegistry.updateStatusIf.mockImplementation(async () => {
+        // Operator disables the plugin while the final lastError cleanup await is in flight.
+        currentRecord = { ...plugin, status: "disabled", lastError: null };
+        return null;
+      });
+
+      let running = false;
+      const runtime = createRuntimeServices();
+      runtime.workerManager = {
+        startWorker: vi.fn(async () => {
+          running = true;
+          return {} as never;
+        }),
+        stopWorker: vi.fn(async () => {
+          running = false;
+        }),
+        isRunning: vi.fn(() => running),
+      } as unknown as PluginRuntimeServices["workerManager"];
+      runtime.jobStore = {
+        syncJobDeclarations: vi.fn(async () => undefined),
+      } as unknown as PluginRuntimeServices["jobStore"];
+      runtime.jobScheduler = {
+        registerPlugin: vi.fn(async () => undefined),
+        unregisterPlugin: vi.fn(async () => undefined),
+      } as unknown as PluginRuntimeServices["jobScheduler"];
+      runtime.eventBus = {
+        forPlugin: vi.fn(() => ({})),
+        subscriptionCount: vi.fn(() => 0),
+        clearPlugin: vi.fn(),
+      } as unknown as PluginRuntimeServices["eventBus"];
+      runtime.toolDispatcher = {
+        registerPluginTools: vi.fn(),
+        unregisterPluginTools: vi.fn(),
+      } as unknown as PluginRuntimeServices["toolDispatcher"];
+
+      const loader = pluginLoader(
+        {} as Db,
+        {
+          localPluginDir: root,
+          enableLocalFilesystem: false,
+          enableNpmDiscovery: false,
+        },
+        runtime,
+      );
+
+      const result = await loader.loadSingle(plugin.id);
+
+      expect(result.success).toBe(false);
+      expect(result.error).toContain("disabled");
+      expect(result.registered.worker).toBe(false);
+      expect(result.registered.jobs).toBe(0);
+      expect(result.registered.tools).toBe(0);
+      expect(running).toBe(false);
+      expect(runtime.workerManager.stopWorker).toHaveBeenCalledExactlyOnceWith(plugin.id);
+      expect(runtime.jobScheduler.unregisterPlugin).toHaveBeenCalledExactlyOnceWith(plugin.id);
+      expect(runtime.toolDispatcher.unregisterPluginTools).toHaveBeenCalledExactlyOnceWith(pluginKey);
+      expect(runtime.lifecycleManager.markError).not.toHaveBeenCalled();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
