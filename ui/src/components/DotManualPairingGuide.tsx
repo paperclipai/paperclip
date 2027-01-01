@@ -1,37 +1,6 @@
-import { useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
-import { dotInvitationsApi } from "../api/dotInvitations";
-import { dotConnectionKey } from "../lib/dot-connection-query";
-import { dotTestExpired, dotVerificationPrompt, dotVerificationTarget, type DotVerification, type DotVerificationTarget } from "../lib/dot-setup-prompt";
-import { AgentSetupPrompt } from "./AgentSetupPrompt";
+import type { DotVerification } from "../lib/dot-setup-prompt";
 import { CopyText } from "./CopyText";
-
-function VerificationPrompt({ target }: { target: DotVerificationTarget }) {
-  const client = useQueryClient();
-  const [blocked, setBlocked] = useState(false);
-  const { companyId, agentId, userId, bindingId, generation } = target;
-  return <div className="mt-3 space-y-2">
-    <AgentSetupPrompt
-      label="Copy verification prompt"
-      title="Verify task updates"
-      description="Send this to your Dot with the connected plugin attached."
-      agent={{ name: "Dot", src: "/brands/adapters/openai-dot.svg" }}
-      prompt={dotVerificationPrompt(target)}
-      validatePrompt={async () => {
-        const state = await dotInvitationsApi.connection(companyId, agentId, undefined, true).catch(() => undefined);
-        const current = dotVerificationTarget(state, companyId, agentId, userId);
-        if (current === "reconnect" || dotTestExpired(state?.binding)) {
-          await client.invalidateQueries({ queryKey: dotConnectionKey(companyId, agentId, userId) });
-          return false;
-        }
-        const matches = current !== "operator_required" && current?.bindingId === bindingId && current.generation === generation;
-        setBlocked(!matches);
-        return matches;
-      }}
-    />
-    {blocked && <p role="status">Couldn’t verify this connection. Refresh the connection before copying.</p>}
-  </div>;
-}
+import { DotVerificationPrompt } from "./DotVerificationPrompt";
 
 export function DotManualPairingGuide({ resourceUrl, connected, verification }: {
   resourceUrl: string; connected: boolean; verification?: DotVerification;
@@ -58,10 +27,11 @@ export function DotManualPairingGuide({ resourceUrl, connected, verification }: 
         </li>
       </ol>}
       <p className="mt-3 text-muted-foreground">
-        Open your Dot conversation and attach the plugin if needed. If you sent the setup prompt, ask Dot to finish it.
+        {connected ? "Open your Dot conversation and attach the plugin if needed. If you sent the setup prompt, ask Dot to finish it."
+          : "After you allow access, return here for the verification prompt."}
         {verification && " Otherwise, send this prompt to verify task updates."}
       </p>
-      {connected && verification && <VerificationPrompt key={`${verification.bindingId}:${verification.generation}`} target={verification} />}
+      {connected && verification && <DotVerificationPrompt key={`${verification.bindingId}:${verification.generation}`} target={verification} className="mt-3" />}
     </details>
   );
 }

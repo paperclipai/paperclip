@@ -890,6 +890,38 @@ type BatchedSpekoContext = {
 };
 
 function prepareBatchedBoundRunAuth(tx: Db) {
+  const endpointResource = sql`lateral (
+    select
+      ${chatEndpointResources.id} as "id",
+      ${chatEndpointResources.availability} as "availability",
+      ${chatEndpointResources.type} as "type",
+      ${chatEndpointResources.enabled} as "enabled"
+    from ${chatEndpointResources}
+    where not ${chatConversations.isDirectMessage}
+      and ${chatConversations.resourceId} is not null
+      and ${chatEndpointResources.companyId} = ${sql.placeholder("companyId")}
+      and ${chatEndpointResources.id} = ${chatConversations.resourceId}
+      and coalesce(${chatEndpointResources.endpointId}, '00000000-0000-0000-0000-000000000000'::uuid) = ${chatEndpoints.id}
+    limit 1
+    offset 0
+  ) as "endpoint_resource"`;
+
+  const requiredMemberUserId = principalMembershipUserIdSql();
+  const principalMembership = sql`lateral (
+    select
+      ${companyMemberships.principalId} as "principal_id",
+      ${companyMemberships.status} as "status",
+      ${companyMemberships.membershipRole} as "membership_role"
+    from ${companyMemberships}
+    where ${chatEndpoints.provider} <> 'speko'
+      and coalesce(${requiredMemberUserId}, '') <> ''
+      and ${companyMemberships.companyId} = ${sql.placeholder("companyId")}
+      and ${companyMemberships.principalType} = 'user'
+      and ${companyMemberships.principalId} = ${requiredMemberUserId}
+    limit 1
+    offset 0
+  ) as "principal_membership"`;
+
   return tx
     .select({
       commentId: chatMessageLinks.commentId,
@@ -902,9 +934,9 @@ function prepareBatchedBoundRunAuth(tx: Db) {
       hasPrincipal: sql<boolean>`${chatDeliveries.principalId} is not null`,
       destinationAllowed: sql<boolean>`case
         when ${chatConversations.isDirectMessage} then ${chatEndpoints.allowDirectMessages}
-        when ${chatEndpointResources.id} is null or ${chatEndpointResources.availability} <> 'available' then false
-        when ${chatEndpoints.provider} = 'microsoft-teams' and ${chatEndpointResources.type} = 'group_chat' then ${chatEndpoints.allowGroupChats}
-        else ${chatEndpointResources.enabled}
+        when "endpoint_resource"."id" is null or "endpoint_resource"."availability" <> 'available' then false
+        when ${chatEndpoints.provider} = 'microsoft-teams' and "endpoint_resource"."type" = 'group_chat' then ${chatEndpoints.allowGroupChats}
+        else "endpoint_resource"."enabled"
       end`,
       principalAllowed: sql<boolean>`case
         when ${chatExternalPrincipals.id} is null
@@ -915,17 +947,17 @@ function prepareBatchedBoundRunAuth(tx: Db) {
         when ${chatEndpoints.provider} = 'speko' then true
         when ${chatIdentityLinks.status} = 'linked' then coalesce(
           coalesce(${chatIdentityLinks.paperclipUserId}, '') <> ''
-          and ${companyMemberships.principalId} = ${chatIdentityLinks.paperclipUserId}
-          and ${companyMemberships.status} = 'active'
-          and ${companyMemberships.membershipRole} is distinct from 'viewer',
+          and "principal_membership"."principal_id" = ${chatIdentityLinks.paperclipUserId}
+          and "principal_membership"."status" = 'active'
+          and "principal_membership"."membership_role" is distinct from 'viewer',
           false
         )
         when not ${chatEndpoints.allowUnlinkedPeople} then false
         when coalesce(${chatEndpoints.sponsorUserId}, '') = '' then true
         else coalesce(
-          ${companyMemberships.principalId} = ${chatEndpoints.sponsorUserId}
-          and ${companyMemberships.status} = 'active'
-          and ${companyMemberships.membershipRole} is distinct from 'viewer',
+          "principal_membership"."principal_id" = ${chatEndpoints.sponsorUserId}
+          and "principal_membership"."status" = 'active'
+          and "principal_membership"."membership_role" is distinct from 'viewer',
           false
         )
       end`,
@@ -983,20 +1015,12 @@ function prepareBatchedBoundRunAuth(tx: Db) {
       chatEndpoints,
       and(
         eq(chatEndpoints.id, chatConversations.endpointId),
-        eq(chatEndpoints.companyId, chatConversations.companyId),
+        eq(chatEndpoints.companyId, sql.placeholder("companyId")),
         eq(chatEndpoints.provider, requestedBoundProvider),
         eq(chatEndpoints.assignedAgentId, requestedBoundAgentId),
       ),
     )
-    .leftJoin(
-      chatEndpointResources,
-      and(
-        sql`not ${chatConversations.isDirectMessage}`,
-        eq(chatEndpointResources.id, chatConversations.resourceId),
-        eq(chatEndpointResources.companyId, sql.placeholder("companyId")),
-        eq(chatEndpointResources.endpointId, chatEndpoints.id),
-      ),
-    )
+    .leftJoin(endpointResource, sql`true`)
     .leftJoin(
       chatExternalPrincipals,
       and(
@@ -1013,15 +1037,7 @@ function prepareBatchedBoundRunAuth(tx: Db) {
         eq(chatIdentityLinks.principalId, chatDeliveries.principalId),
       ),
     )
-    .leftJoin(
-      companyMemberships,
-      and(
-        sql`${chatEndpoints.provider} <> 'speko'`,
-        eq(companyMemberships.companyId, sql.placeholder("companyId")),
-        sql`${companyMemberships.principalType} = 'user'`,
-        sql`${companyMemberships.principalId} = ${principalMembershipUserIdSql()}`,
-      ),
-    )
+    .leftJoin(principalMembership, sql`true`)
     .where(
       and(
         eq(chatMessageLinks.companyId, sql.placeholder("companyId")),

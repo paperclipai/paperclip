@@ -25,6 +25,7 @@ export function createDeliveryWorkCoordinator(input: {
     ? Math.max(1, Math.floor(input.maxConcurrentRuns))
     : Number.POSITIVE_INFINITY;
   let activeRuns = 0;
+  let nextWaitId = 0;
   const queuedStarts: Array<() => void> = [];
   let stopped = false;
 
@@ -43,7 +44,7 @@ export function createDeliveryWorkCoordinator(input: {
       // Bound bursts by the first notification's deadline; later notifications
       // do not postpone the obligation indefinitely.
       coalesceMs?: number;
-      run: (signal: AbortSignal) => Promise<unknown>;
+      run: (signal: AbortSignal, waitUntil?: (at: number, change: Promise<void>) => Promise<void>) => Promise<unknown>;
       hasPending: (runAllowed?: boolean) => Promise<boolean>;
       // Scoped hints belong to the outer transaction, including uncertainty recovery.
       onSettled?: (hints?: ReadonlySet<string>) => void;
@@ -137,6 +138,21 @@ export function createDeliveryWorkCoordinator(input: {
         reschedulePending = false;
         const finish = beginIdleTrackedWork(worker);
         const attempt = new AbortController();
+        async function waitUntil(at: number, change: Promise<void>) {
+          const { signal } = attempt;
+          if (signal.aborted || workerStopped) return;
+          const key = `${queue}:wait:${++nextWaitId}`;
+          let wake!: () => void;
+          const deadline = new Promise<void>(resolve => { wake = resolve; });
+          scheduler.schedule(key, at, wake);
+          signal.addEventListener("abort", wake, { once: true });
+          try {
+            await Promise.race([deadline, change]);
+          } finally {
+            scheduler.cancel(key);
+            signal.removeEventListener("abort", wake);
+          }
+        }
         let runFailed = false;
         controller = attempt;
         if (usesSharedSlot) activeRuns += 1;
@@ -144,7 +160,7 @@ export function createDeliveryWorkCoordinator(input: {
           .then(() => {
             if (workerStopped) return;
             if (!(input.canRun() || (task.runDuringDrain && input.canReconcile?.()))) { dispatchBlocked(); return; }
-            return task.run(attempt.signal).catch(error => { runFailed = true; throw error; });
+            return task.run(attempt.signal, waitUntil).catch(error => { runFailed = true; throw error; });
           }).then(() => workerStopped ? false : task.hasPending(input.canRun() || Boolean(task.runDuringDrain && input.canReconcile?.()))).then(pending => {
           pendingWork = pending || databaseWorkPending(input.owner, queue);
           if (pendingWork) schedule(task.retryMs);
