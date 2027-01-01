@@ -1738,8 +1738,10 @@ function createSandboxEnvironmentDriver(
       const pinned = await resolvePluginSandboxProviderDriverById({ db, pluginId: input.pluginId, driverKey: input.provider });
       if (!pinned) return { state: "missing" as const, resolved: null };
       if (pinned.plugin.status !== "ready") {
-        return pluginWorkerManager?.requestActivationTimeoutRecovery?.(pinned.plugin)
-          ? { state: "worker_unavailable" as const, resolved: pinned } : { state: "not_ready" as const, resolved: pinned };
+        const recovery = pluginWorkerManager?.requestActivationTimeoutRecovery?.(pinned.plugin);
+        return recovery === "in_flight"
+          ? { state: "worker_unavailable" as const, resolved: pinned }
+          : { state: "not_ready" as const, resolved: pinned, recovery };
       }
       if (!pluginWorkerManager?.isRunning(pinned.plugin.id)) return { state: "worker_unavailable" as const, resolved: pinned };
       return { state: "running" as const, resolved: pinned };
@@ -1765,8 +1767,10 @@ function createSandboxEnvironmentDriver(
     }
 
     if (installed.plugin.status !== "ready") {
-      return pluginWorkerManager?.requestActivationTimeoutRecovery?.(installed.plugin)
-        ? { state: "worker_unavailable" as const, resolved: installed } : { state: "not_ready" as const, resolved: installed };
+      const recovery = pluginWorkerManager?.requestActivationTimeoutRecovery?.(installed.plugin);
+      return recovery === "in_flight"
+        ? { state: "worker_unavailable" as const, resolved: installed }
+        : { state: "not_ready" as const, resolved: installed, recovery };
     }
 
     if (!pluginWorkerManager) {
@@ -2224,7 +2228,7 @@ function createSandboxEnvironmentDriver(
             `Sandbox provider "${parsed.config.provider}" is not registered as a built-in provider and no matching plugin is available.`,
           );
         }
-        if (pluginProvider.state === "not_ready") {
+        if (pluginProvider.state === "not_ready" && pluginProvider.recovery !== "cooldown") {
           throw new Error(
             `Sandbox provider "${parsed.config.provider}" is installed via plugin "${pluginProvider.resolved.plugin.pluginKey}", but that plugin is currently ${pluginProvider.resolved.plugin.status}.`,
           );
@@ -2236,7 +2240,7 @@ function createSandboxEnvironmentDriver(
             `Sandbox provider "${parsed.config.provider}" is installed, but sandbox plugin workers are unavailable in this server process.`,
           );
         }
-        if (pluginProvider.state === "worker_unavailable") {
+        if (pluginProvider.state !== "running") {
           // No request reached the worker, so setup may retry this refusal
           // within its bootstrap budget once the worker runs again.
           throw new PluginWorkerUnavailableError({ pluginId: pluginProvider.resolved.plugin.id, workerStatus: null,
@@ -3218,7 +3222,7 @@ function createSandboxEnvironmentDriver(
           if (rawPluginId && pluginId !== rawPluginId) {
             supersededSandboxPluginIds.set(rawPluginId, pluginId);
           }
-          if (plugin.plugin.status === "ready" || pluginWorkerManager.requestActivationTimeoutRecovery?.(plugin.plugin)) {
+          if (plugin.plugin.status === "ready" || pluginWorkerManager.requestActivationTimeoutRecovery?.(plugin.plugin) === "in_flight") {
             const deadline = Date.now() + Math.max(0, pluginWorkerResumeWaitMs);
             while (!pluginWorkerManager.isRunning(pluginId) && Date.now() < deadline) await delay(Math.max(1, pluginWorkerReadyPollMs));
             if (!pluginWorkerManager.isRunning(pluginId)) throw new PluginWorkerUnavailableError({ pluginId, workerStatus: pluginWorkerManager.getWorker(pluginId)?.status ?? null,

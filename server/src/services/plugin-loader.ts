@@ -47,7 +47,7 @@ import { pluginManifestValidator } from "./plugin-manifest-validator.js";
 import { pluginCapabilityValidator } from "./plugin-capability-validator.js";
 import { pluginRegistryService } from "./plugin-registry.js";
 import { announcePluginManifestChange } from "./plugin-manifest-revision.js";
-import type { PluginWorkerManager, WorkerStartOptions, WorkerToHostHandlers } from "./plugin-worker-manager.js";
+import type { PluginActivationTimeoutRecovery, PluginWorkerManager, WorkerStartOptions, WorkerToHostHandlers } from "./plugin-worker-manager.js";
 import type { PluginEventBus } from "./plugin-event-bus.js";
 import type { PluginJobScheduler } from "./plugin-job-scheduler.js";
 import type { PluginJobStore } from "./plugin-job-store.js";
@@ -690,10 +690,9 @@ export interface PluginLoader {
 
   /**
    * Re-activate a plugin that is in `error` only because its worker's
-   * `initialize` timed out, at most once per interval. Returns whether an
-   * activation is now in flight; the caller treats the plugin as starting.
+   * `initialize` timed out, at most once per interval.
    */
-  requestActivationTimeoutRecovery(plugin: { id: string; status: string; lastError: string | null }): boolean;
+  requestActivationTimeoutRecovery: PluginActivationTimeoutRecovery;
 
   /** Cancel pending activation-timeout retries and await the ones already running. */
   stopActivationTimeoutRecovery(): Promise<void>;
@@ -2241,10 +2240,10 @@ export function pluginLoader(
     // -----------------------------------------------------------------------
 
     requestActivationTimeoutRecovery(plugin) {
-      if (!runtimeServices || shuttingDown || !isPluginActivationTimeoutError(plugin)) return false;
+      if (!runtimeServices || shuttingDown || !isPluginActivationTimeoutError(plugin)) return "unavailable";
       const previous = onDemandActivations.get(plugin.id);
-      if (previous?.inFlight) return true;
-      if (previous && Date.now() - previous.at < activationTimeoutOnDemandIntervalMs) return false;
+      if (previous?.inFlight) return "in_flight";
+      if (previous && Date.now() - previous.at < activationTimeoutOnDemandIntervalMs) return "cooldown";
       const attempt = { at: Date.now(), inFlight: true };
       onDemandActivations.set(plugin.id, attempt);
       trackActivationRecovery(async () => {
@@ -2258,7 +2257,7 @@ export function pluginLoader(
           await activateForRecovery(flipped, activationTimeoutRetryDelaysMs.length);
         } finally { attempt.inFlight = false; }
       }, "plugin-loader: on-demand re-activation failed", plugin.id);
-      return true;
+      return "in_flight";
     },
 
     stopActivationTimeoutRecovery,
