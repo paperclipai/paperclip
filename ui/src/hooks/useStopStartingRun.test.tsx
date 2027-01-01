@@ -4,12 +4,14 @@ import { createRoot } from "react-dom/client";
 import { QueryClient } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Agent, Issue } from "@paperclipai/shared";
+import type { RunForIssue } from "@/api/activity";
 import { grokBotApi } from "@/api/grokBot";
 import { heartbeatsApi, type LiveRunForIssue } from "@/api/heartbeats";
 import { queryKeys } from "@/lib/queryKeys";
 import {
   readIssueRunStateFromCache,
   resolveInterruptibleIssueRun,
+  scheduledRetryStopTarget,
   STARTING_RUN_NOT_FOUND_MESSAGE,
   useStopStartingRun,
 } from "./useStopStartingRun";
@@ -34,6 +36,23 @@ function makeLiveRun(overrides: Partial<LiveRunForIssue> = {}): LiveRunForIssue 
 describe("useStopStartingRun", () => {
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it("requires the current retry owner and respects cancellation or promotion in either history", () => {
+    const retry = { runId: "retry", agentId: "agent", status: "scheduled_retry", startedAt: null,
+      execution: { phase: "retry_scheduled", canStop: true } } as RunForIssue;
+    const target = (id: string | null, other?: RunForIssue[]) =>
+      scheduledRetryStopTarget(id, retry.agentId, null, [retry], other);
+    expect(target(retry.runId)).toEqual({ id: retry.runId, agentId: retry.agentId });
+    expect(target(null)).toBeNull();
+    expect(target("old")).toBeNull();
+    expect(scheduledRetryStopTarget(retry.runId, "other", null, [retry], undefined)).toBeNull();
+    expect(scheduledRetryStopTarget(retry.runId, retry.agentId, null, [{ ...retry, execution: null }], undefined)).toBeNull();
+    for (const status of ["queued", "running", "cancelled", "failed"]) {
+      const changed = { ...retry, status };
+      expect(target(retry.runId, [changed])).toBeNull();
+      expect(scheduledRetryStopTarget(retry.runId, retry.agentId, null, [changed], [retry])).toBeNull();
+    }
   });
 
   it("keeps a running turn ahead of queued work during a partial live refresh", () => {

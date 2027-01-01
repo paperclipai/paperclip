@@ -733,9 +733,8 @@ export function projectExecution(
   const detail = coordinator?.failureDetail ?? {};
   const successorRunId = text(detail.successorRunId) ?? retrySuccessorRunId ?? null;
   const projection: ExecutionProjection = {
-    // A live run is always stoppable by the board (POST /heartbeat-runs/:id/cancel);
-    // a failed native run is stoppable only while its retry is still pending.
-    canStop: run.status === "running" || run.status === "queued" || (
+    canStop: run.status === "running" || run.status === "queued" ||
+      (run.status === "scheduled_retry" && !run.startedAt) || (
       run.runtimeMode === "native" && run.status === "failed" && run.driverKind !== "grok_bot_mcp" && !!run.nativeIssueId
       && coordinator?.runId === run.id && coordinator.issueId === run.nativeIssueId && coordinator.resultId === null
       && coordinator.phase === "retryable_failure"),
@@ -749,7 +748,7 @@ export function projectExecution(
         run.startedAt
       )?.toISOString() ?? null,
     retryAt:
-      (coordinator?.nextAttemptAt ?? run.scheduledRetryAt)?.toISOString() ??
+      (coordinator?.nextAttemptAt ?? (run.status === "scheduled_retry" ? run.scheduledRetryAt : null))?.toISOString() ??
       null,
     attempt: coordinator?.attempt ?? executionFailureRetryCount(run) + 1,
     maxAttempts: 3,

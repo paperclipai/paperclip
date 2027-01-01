@@ -1835,13 +1835,14 @@ function createBroker(db: Db) {
         const [binding] = await tx.select().from(bindings).where(and(eq(bindings.companyId, companyId), eq(bindings.agentId, agentId), eq(bindings.providerKind, "grok_bot"), isNull(bindings.revokedAt))).for("update");
         if (!binding) throw fail("Grok connection is unavailable.");
         const rows = await tx.select().from(assignments).where(and(eq(assignments.bindingId, binding.id), inArray(assignments.status, ["offered", "accepted"])));
-        const [requestedRun] = expectedRunId ? await tx.select({ id: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns)
+        const [requestedRun] = expectedRunId ? await tx.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, startedAt: heartbeatRuns.startedAt }).from(heartbeatRuns)
           .where(and(eq(heartbeatRuns.id, expectedRunId), eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId))) : [];
         // A failed Runner can still leave its external assignment active.
         // Fence that exact assignment too; an old terminal run with no current
         // assignment must never stop a successor's work.
         const targeted = expectedRunId ? rows.filter(row => row.runId === expectedRunId) : rows;
-        if (expectedRunId && (!requestedRun || !["queued", "running"].includes(requestedRun.status) && !targeted.length)) {
+        const scheduled = requestedRun?.status === "scheduled_retry" && !requestedRun.startedAt;
+        if (expectedRunId && (!requestedRun || (!scheduled && !["queued", "running"].includes(requestedRun.status) && !targeted.length))) {
           throw fail("The work session changed. Reload before stopping it.");
         }
         const [previousAssignment] = expectedRunId ? await tx.select({ status: assignments.status }).from(assignments)

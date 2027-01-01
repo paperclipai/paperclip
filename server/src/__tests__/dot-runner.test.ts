@@ -2186,6 +2186,27 @@ describe("durable Dot Runner integration", () => {
     await f.events.stop();
   });
 
+  it("stops only the selected scheduled Grok retry before dispatch", async () => {
+    const f = await fixture({ provider: "grok_bot" }), active = await offeredWork(f);
+    const [issue] = await db.insert(issues).values({ companyId: f.company.id, title: "Waiting for setup",
+      status: "in_progress", assigneeAgentId: f.agent.id }).returning();
+    const [retry] = await db.insert(heartbeatRuns).values({ companyId: f.company.id, agentId: f.agent.id, issueId: issue!.id,
+      status: "scheduled_retry", invocationSource: "automation", triggerDetail: "system",
+      scheduledRetryAt: new Date(Date.now() + 30_000), scheduledRetryReason: "transient_failure" }).returning();
+    await db.update(issues).set({ executionRunId: retry!.id }).where(eq(issues.id, issue!.id));
+    const heartbeat = heartbeatService(db);
+    const broker = dotRunnerBroker(db, { heartbeat });
+    await broker.stopGrokWork(f.company.id, f.agent.id, f.userId, retry!.id);
+    expect(await heartbeat.getRun(retry!.id)).toMatchObject({ status: "cancelled", startedAt: null, resultJson: {
+      cancelledByActorType: "user", cancelledByUserId: f.userId,
+      executionCancellation: { state: "acknowledged", proof: "cancelled_before_start" },
+    } });
+    await expect(broker.stopGrokWork(f.company.id, f.agent.id, f.userId, retry!.id)).rejects.toThrow("changed");
+    expect((await db.select().from(dotRunnerAssignments).where(eq(dotRunnerAssignments.id, active.assignment.id)))[0]!.status).toBe("offered");
+    expect(await grokRoutineService(db).recoveryNeeded(f.company.id, f.agent.id)).toBe(false);
+    await f.events.stop();
+  });
+
   it.each(["queued", "running"] as const)("stops a %s Grok run before an external assignment exists", async status => {
     const f = await fixture({ provider: "grok_bot" });
     const [run] = await db.insert(heartbeatRuns).values({ companyId: f.company.id, agentId: f.agent.id, status, invocationSource: "assignment", triggerDetail: "system" }).returning();

@@ -133,6 +133,11 @@ describe("execution truth projection", () => {
     expect(project(silent)).toMatchObject({ phase: "working", canStop: true });
     expect(project(run({ runtimeMode: "legacy" }), undefined).canStop).toBe(true);
     expect(projectExecution(run({ status: "queued", startedAt: null }), undefined, [], undefined, now).canStop).toBe(true);
+    const retry = run({ status: "scheduled_retry", runtimeMode: "legacy", startedAt: null,
+      retryOfRunId: "previous", scheduledRetryReason: "transient_failure", scheduledRetryAt: new Date(now.getTime() + 30_000) });
+    expect(projectExecution(retry, undefined, [], undefined, now)).toMatchObject({ phase: "retry_scheduled", canStop: true });
+    expect(projectExecution(retry, undefined, [], undefined, new Date(now.getTime() + 31_000)))
+      .toMatchObject({ phase: "reconnecting", canStop: true });
     for (const status of ["succeeded", "cancelled", "timed_out", "failed"] as const) {
       expect(project(run({ status }), undefined).canStop).toBe(false);
     }

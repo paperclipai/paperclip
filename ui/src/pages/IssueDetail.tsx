@@ -32,6 +32,7 @@ import { useTaskRetry } from "../hooks/useTaskRetry";
 import {
   readIssueRunStateFromCache,
   resolveInterruptibleIssueRun,
+  scheduledRetryStopTarget,
   useStopStartingRun,
 } from "../hooks/useStopStartingRun";
 import { grokBotApi } from "@/api/grokBot";
@@ -343,7 +344,7 @@ import {
   TaskTreeControlDialog,
   TaskTreeControlMenuItems,
 } from "../components/TaskTreeControls";
-import { waitForStoppedRuns } from "../lib/wait-for-stopped-runs";
+import { StopVerificationError, waitForStoppedRuns } from "../lib/wait-for-stopped-runs";
 import { useIssueExternalObjects } from "../hooks/useIssueExternalObjects";
 import { IssueGalleryContext } from "../context/IssueGalleryContext";
 import { useIssuePlanDocument } from "../hooks/useIssuePlanDocument";
@@ -1804,6 +1805,10 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     () => resolveInterruptibleIssueRun(resolvedActiveRun?.id === welcomeRunId ? null : resolvedActiveRun, threadLiveRuns),
     [resolvedActiveRun, threadLiveRuns, welcomeRunId],
   );
+  const scheduledStop = !interruptibleIssueRun && onStopResponse && executionRunId !== welcomeRunId
+    ? scheduledRetryStopTarget(executionRunId, issueAssigneeAgentId, scheduledRetry, knownRecentRuns, alternateHistory)
+    : null;
+  const retryAgent = scheduledStop ? agentMap.get(scheduledStop.agentId) : null;
   const currentRunAgent = interruptibleIssueRun ? agentMap.get(interruptibleIssueRun.agentId) : null;
   const grokWork = currentRunAgent?.adapterType === "paperclip_runner" && currentRunAgent.adapterConfig.provider === "grok_bot";
   const stopGrokWork = useMutation({
@@ -3022,7 +3027,12 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             onUndoDeclineRoutineTemplateOffer={onUndoDeclineRoutineTemplateOffer}
             issueWorkMode={issueWorkMode}
             onWorkModeChange={onWorkModeChange}
-            stopPending={grokWork ? stopGrokWork.isPending : Boolean(stoppingResponseRunId)}
+            stopPending={stopGrokWork.isPending || Boolean(stoppingResponseRunId)}
+            onStopScheduledRetry={scheduledStop && retryAgent && onStopResponse
+              ? retryAgent.adapterType === "paperclip_runner" && retryAgent.adapterConfig.provider === "grok_bot"
+                ? () => stopGrokWork.mutateAsync(scheduledStop).then(() => undefined)
+                : () => onStopResponse(scheduledStop.id)
+              : undefined}
             onCancelRun={
               grokWork && interruptibleIssueRun
                 ? () => stopGrokWork.mutateAsync(interruptibleIssueRun).then(() => undefined)
@@ -5037,7 +5047,17 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
   });
   const stopResponse = useMutation({
     mutationFn: async (runId: string) => {
-      const stoppedRun = await heartbeatsApi.cancel(runId);
+      const stoppedRun = await heartbeatsApi.cancel(runId).catch((error: unknown) => {
+        if (error instanceof ApiError && error.status === 409) {
+          const body = error.body as { code?: string; details?: { runId?: string; retryRunId?: unknown } } | null;
+          const retryId = body?.details?.retryRunId;
+          if (body?.code === "chat_retry_stop_target_changed" && body.details?.runId === runId &&
+            typeof retryId === "string" && retryId !== runId) {
+            throw new StopVerificationError(error.message, [retryId]);
+          }
+        }
+        throw error;
+      });
       await waitForStoppedRuns([runId], { initialRuns: [stoppedRun] });
     },
     onSettled: async (_result, error, runId) => {

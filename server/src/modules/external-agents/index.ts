@@ -3,7 +3,7 @@ import type { Db } from "@paperclipai/db";
 import { dotPrincipalControlBodyParser, dotPrincipalControlRoutes, isDotPrincipalControlPost } from "./cloud-principal-http.js";
 
 export {
-  EXTERNAL_CHAT_RETRY_CHANGED, externalChatPreparationProof, externalChatRetryIsCurrent, externalChatPreparationStop, externalChatRetryMayContinue,
+  EXTERNAL_CHAT_RETRY_CHANGED, externalChatPreparationProof, externalChatRetryIsCurrent, externalChatPreparationStop, externalChatRetryOwnerId,
   isExternalChatPreparationFailure, requiresExternalRetryFence,
 } from "./chat-preparation-retry.js";
 export { museExternalAgents, withMuseQuestionGuidance } from "./muse.js";

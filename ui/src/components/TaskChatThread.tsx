@@ -524,6 +524,7 @@ function resolvedWithoutUserFacingResponse(value: unknown): boolean {
 }
 
 export type TaskChatThreadProps = ComponentProps<typeof IssueChatThread> & {
+  onStopScheduledRetry?: () => Promise<void>;
   issueReviewPolicy?: Issue["reviewPolicy"];
   issueUpdatedAt?: Date | string;
   conversationMode?: boolean;
@@ -853,6 +854,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     currentUserId,
     onAdd,
     onCancelRun,
+    onStopScheduledRetry,
     stopPending,
     stopScope,
     issueWorkMode = "standard",
@@ -2395,7 +2397,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
       if (sourceHasLegacyStop) {
         settledRunIds.add(source.id);
         const code = meta?.errorCode ?? "native_runner_process_exited";
-        const retryDetail = meta?.scheduledRetryAt
+        const retryDetail = props.scheduledRetry?.status === "scheduled_retry" && props.scheduledRetry.retryOfRunId === source.id
           ? "Retry scheduled automatically."
           : canRetryFailedRun
             ? "You can retry this message now."
@@ -2944,6 +2946,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     props.interruption,
     statusRelevance,
     canRetryFailedRun,
+    props.scheduledRetry,
     interactions,
     runs,
     liveRun,
@@ -3776,13 +3779,14 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
   const awaitsFirstSign = conversationMode === true && (Boolean(liveRun) || optimisticRunnerStartup)
     && !showsOwnChatProgress(tailAgent) && (tailMessagedTasks.length === 0 || tailTimelineAnchors.length > 0);
   const handleCancelRun = useMemo(() => {
-    if (!onCancelRun || liveRun?.execution?.canStop === false || (!liveRun && !optimisticRunnerStartup)) return undefined;
+    if (!liveRun && !optimisticRunnerStartup) return isTerminalIssueStatus(issueStatus) ? undefined : onStopScheduledRetry;
+    if (!onCancelRun || liveRun?.execution?.canStop === false) return undefined;
     return async () => {
       const targetedAttemptId = submissionAttemptId;
       await onCancelRun();
       cancelSubmission(targetedAttemptId);
     };
-  }, [cancelSubmission, liveRun, onCancelRun, optimisticRunnerStartup, submissionAttemptId]);
+  }, [cancelSubmission, issueStatus, liveRun, onCancelRun, onStopScheduledRetry, optimisticRunnerStartup, submissionAttemptId]);
 
   // Feedback votes keyed by the comment they target (targetType
   // "issue_comment"), mirroring IssueChatThread — the redesign attaches the
