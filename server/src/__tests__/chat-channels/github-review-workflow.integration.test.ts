@@ -60,7 +60,9 @@ describeEmbeddedPostgres("chat channels: github review workflow", () => {
     reviewProjectionFixture,
   } = rev;
 
-  it.each(["open", "closed"])("expires obsolete review approvals on a %s pull request", async state => {
+  it.each(["open", "closed", "audit failure"])("expires obsolete review approvals with %s", async scenario => {
+    const auditFailure = scenario === "audit failure";
+    const state = auditFailure ? "open" : scenario;
     const f = await toolReplyFixture("github:paperclipai/paperclip:418");
     const [delivery] = await db.select().from(chatDeliveries).where(eq(chatDeliveries.endpointId, f.endpoint.id));
     const context = githubAutomaticReviewEvent({ action: "opened", repository: { id: 97531, full_name: "paperclipai/paperclip" },
@@ -76,7 +78,10 @@ describeEmbeddedPostgres("chat channels: github review workflow", () => {
     vi.stubGlobal("fetch", f.providerFetch);
     onTestFinished(() => { vi.unstubAllGlobals(); });
     const { createToolGatewayService } = await import("../../services/tool-gateway.js");
-    const gateway = createToolGatewayService(db, { toolActionSigningSecret: "test-review-signing-key" });
+    const settled = vi.fn(async (_id: string) => {});
+    const gateway = createToolGatewayService(db, {
+      toolActionSigningSecret: "test-review-signing-key", onToolActionSettled: settled,
+    });
     const session = await gateway.createSession({ companyId: f.companyId, agentId: f.assignedAgentId, runId: f.run.id });
     const tools = await githubBotToolsForSession(db, f.session);
     const begin = tools.find(t => t.upstreamToolName === "begin_review")!;
@@ -100,6 +105,20 @@ describeEmbeddedPostgres("chat channels: github review workflow", () => {
     const pending = { request: "pending", card: "pending" };
     const expired = { request: "expired", card: "expired" };
     expect(await approvals()).toEqual([pending, pending, pending]);
+    const { logger } = await import("../../middleware/logger.js");
+    const warn = vi.spyOn(logger, "warn");
+    onTestFinished(() => { warn.mockRestore(); });
+    if (auditFailure) {
+      const activity = await import("../../services/activity-log.js");
+      const original = activity.logActivity;
+      const audit = vi.spyOn(activity, "logActivity").mockImplementation((...args) => {
+        if (args[1].action === "issue.thread_interaction_updated" && args[1].details?.executionStatus === "expired") {
+          return Promise.reject(new Error("private audit details"));
+        }
+        return original(...args);
+      });
+      onTestFinished(() => { audit.mockRestore(); });
+    }
     if (state === "closed") {
       // A sequence survives transaction rollback. Only the first card update fails.
       await db.execute(sql`create sequence test_expiry_attempt`);
@@ -119,7 +138,15 @@ describeEmbeddedPostgres("chat channels: github review workflow", () => {
       const events = await db.select({ interactions: sql`${activityLog.details}->'interactions'` }).from(activityLog)
         .where(and(eq(activityLog.companyId, f.companyId), eq(activityLog.action, "issue.thread_interaction_updated"),
           sql`${activityLog.details}->>'executionStatus' = 'expired'`));
-      expect(events).toEqual([{ interactions: expected }]);
+      expect(settled.mock.calls).toEqual(expected.map(row => [row.actionRequestId]));
+      if (auditFailure) {
+        expect(events).toEqual([]);
+        expect(warn).toHaveBeenCalledWith({ companyId: f.companyId, issueId: f.conversation.issueId },
+          "Could not log expired review approvals");
+        expect(JSON.stringify(warn.mock.calls)).not.toContain("private audit details");
+      } else {
+        expect(events).toEqual([{ interactions: expected }]);
+      }
     } finally {
       if (state === "closed") {
         await db.execute(sql`alter table issue_thread_interactions drop constraint test_expiry_failure`);
