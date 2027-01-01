@@ -368,6 +368,8 @@ function createConnectionIntentService(db: Db) {
     }
   }
 
+  const firstRow = <T>(rows: T[]): T | null => rows[0] ?? null;
+
   // The reads behind a run context. A pass over many runs supplies rows it
   // loaded together, so every run goes through the same checks.
   const runContextReads = {
@@ -388,7 +390,7 @@ function createConnectionIntentService(db: Db) {
       })
       .from(heartbeatRuns)
       .where(eq(heartbeatRuns.id, runId))
-      .then((rows) => rows[0] ?? null),
+      .then(firstRow),
     issue: (companyId: string, issueId: string) => db.select({
       id: issues.id,
       companyId: issues.companyId,
@@ -396,12 +398,12 @@ function createConnectionIntentService(db: Db) {
       status: issues.status,
       assigneeAgentId: issues.assigneeAgentId,
       executionPolicy: issues.executionPolicy,
-    }).from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, companyId))).then((rows) => rows[0] ?? null),
+    }).from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, companyId))).then(firstRow),
     agent: (companyId: string, agentId: string) => db
       .select({ id: agents.id, companyId: agents.companyId, name: agents.name, permissions: agents.permissions })
       .from(agents)
       .where(and(eq(agents.id, agentId), eq(agents.companyId, companyId)))
-      .then((rows) => rows[0] ?? null),
+      .then(firstRow),
     membership: (companyId: string, userId: string) => db.select({
       status: companyMemberships.status,
       membershipRole: companyMemberships.membershipRole,
@@ -409,12 +411,12 @@ function createConnectionIntentService(db: Db) {
       eq(companyMemberships.companyId, companyId),
       eq(companyMemberships.principalType, "user"),
       eq(companyMemberships.principalId, userId),
-    )).then((rows) => rows[0] ?? null),
+    )).then(firstRow),
     project: (companyId: string, projectId: string) => db
       .select({ id: projects.id, companyId: projects.companyId, executionWorkspacePolicy: projects.executionWorkspacePolicy })
       .from(projects)
       .where(and(eq(projects.id, projectId), eq(projects.companyId, companyId)))
-      .then((rows) => rows[0] ?? null),
+      .then(firstRow),
   };
 
   async function loadRunContext(
