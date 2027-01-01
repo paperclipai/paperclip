@@ -123,41 +123,68 @@ afterEach(() => {
 });
 
 describe("SuggestedSecretsApprovalCard", () => {
-  it("renders single pending secret with header provenance, hidden value indicator, and fallback link", () => {
+  it("renders single pending secret with only essentials (name, description, Reject/Approve) and no noisy chrome", () => {
     const onApprove = vi.fn();
     const onReject = vi.fn();
 
     const { host } = renderWithProviders(
       <SuggestedSecretsApprovalCard
-        proposals={[baseSecretProposal]}
+        proposals={[
+          {
+            ...baseSecretProposal,
+            proposedKey: "xai_api_key",
+          },
+        ]}
         companyPrefix="PAP"
         onApprove={onApprove}
         onReject={onReject}
       />,
     );
 
-    expect(host.textContent).toContain("Suggested company secret");
     expect(host.textContent).toContain("XAI_API_KEY");
     expect(host.textContent).toContain("xAI API key for Grok search.");
-    expect(host.textContent).toContain("Antigravity");
-    expect(host.textContent).toContain("Dotta");
-    expect(host.textContent).toContain("Value hidden");
-    expect(host.textContent).toContain("sha256:abcdef0123");
-    expect(host.textContent).toContain("44 bytes");
-    expect(host.textContent).toContain("Needed to run xAI Grok queries");
 
-    const taskLink = findLink(host, /PAP-16279.*Chat with Antigravity/i);
-    expect(taskLink?.getAttribute("href")).toBe("/PAP/issues/PAP-16279");
+    // Stripped chrome must not appear on the inline card
+    expect(host.textContent).not.toContain("xai_api_key");
+    expect(host.textContent).not.toContain("Company secret");
+    expect(host.textContent).not.toContain("Pending approval");
+    expect(host.textContent).not.toContain("Value hidden");
+    expect(host.textContent).not.toContain("sha256:");
+    expect(host.textContent).not.toContain("44 bytes");
+    expect(host.textContent).not.toContain("Scope: Company-wide");
+    expect(host.textContent).not.toContain("Reason given by the agent");
+    expect(host.textContent).not.toContain("Recommended by");
+    expect(host.textContent).not.toContain("Approving saves the secret immediately");
+    expect(host.textContent).not.toContain("raw secret values are never exposed");
 
-    const fallbackLink = findLink(host, /Company Secrets/i);
-    expect(fallbackLink?.getAttribute("href")).toBe("/PAP/company/settings/secrets?tab=proposals");
-
-    const approveBtn = findButton(host, /Approve secret/i);
+    const approveBtn = findButton(host, /^\s*Approve\s*$/i);
     expect(approveBtn).toBeDefined();
     act(() => {
       approveBtn!.click();
     });
-    expect(onApprove).toHaveBeenCalledWith(baseSecretProposal, {});
+    expect(onApprove).toHaveBeenCalledWith(
+      { ...baseSecretProposal, proposedKey: "xai_api_key" },
+      {},
+    );
+  });
+
+  it("falls back to justification when proposedDescription is absent", () => {
+    const { host } = renderWithProviders(
+      <SuggestedSecretsApprovalCard
+        proposals={[
+          {
+            ...baseSecretProposal,
+            proposedDescription: null,
+          },
+        ]}
+        companyPrefix="PAP"
+        onApprove={vi.fn()}
+        onReject={vi.fn()}
+      />,
+    );
+
+    expect(host.textContent).toContain("Needed to run xAI Grok queries");
+    expect(host.textContent).not.toContain("Reason given by the agent");
   });
 
   it("requires a non-empty reason when rejecting a secret proposal", () => {
@@ -214,7 +241,7 @@ describe("SuggestedSecretsApprovalCard", () => {
       />,
     );
 
-    expect(host.textContent).toContain("2 suggested secrets awaiting approval");
+    expect(host.textContent).toContain("2 suggested secrets");
     const approveAllBtn = findButton(host, /Approve all \(2\)/i);
     expect(approveAllBtn).toBeDefined();
     act(() => {
@@ -284,7 +311,9 @@ describe("SuggestedSecretsApprovalCard", () => {
     );
 
     expect(host.textContent).toContain("Saved to Company Secrets");
-    expect(host.textContent).toContain("Rejected — secret was not saved");
+    const secretsLink = findLink(host, /Company Secrets/i);
+    expect(secretsLink?.getAttribute("href")).toBe("/PAP/company/settings/secrets?tab=proposals");
+    expect(host.textContent).toContain("Rejected");
     expect(host.textContent).toContain("Not needed for this task");
     expect(host.textContent).toContain("Duplicate secret key");
   });
@@ -321,7 +350,7 @@ describe("SuggestedSecretsApprovalCard", () => {
     expect(onPendingIds).toHaveBeenCalledWith(["prop-xai-1"]);
 
     act(() => {
-      findButton(host, /Approve secret/i)!.click();
+      findButton(host, /^\s*Approve\s*$/i)!.click();
     });
 
     await waitForCondition(() => {
