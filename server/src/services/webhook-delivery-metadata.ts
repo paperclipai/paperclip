@@ -1,12 +1,3 @@
-// Delivery metadata extracted from public webhook fire payloads for
-// `routine.webhook_received` / `routine.webhook_rejected` activity details.
-//
-// Security posture (fixed whitelist, never dynamic): an exact key→body-path
-// table is evaluated top-down, first match wins. Only scalar string/number/
-// boolean values are kept, truncated; unknown keys, nested objects and arrays
-// are dropped. Headers and authentication material never enter details —
-// callers pass the parsed JSON payload only.
-
 const FIRE_WEBHOOK_METADATA_FIELDS: Array<[key: string, paths: string[]]> = [
   ["relay", ["relay"]],
   ["repo", ["repo", "repository.full_name"]],

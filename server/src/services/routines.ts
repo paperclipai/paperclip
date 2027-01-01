@@ -787,8 +787,6 @@ export type PublicWebhookFireInput = {
   idempotencyKey?: string | null;
   rawBody?: Buffer | null;
   payload?: Record<string, unknown> | null;
-  // Request provenance for delivery details (F3): source IP and user agent of
-  // the fire caller. Never includes headers or key material.
   sourceIp?: string | null;
   userAgent?: string | null;
 };
@@ -2765,9 +2763,6 @@ export function routineService(
           companyId: routine.companyId, actorType: "system", actorId: "routine-webhook",
           action: trigger.setupPending ? `routine.webhook_test_${status}` : `routine.webhook_${status}`,
           entityType: "routine", entityId: routine.id,
-          // Delivery metadata (fixed whitelist, Security condition C4):
-          // provenance + whitelisted payload scalars only; no headers or
-          // authentication material ever enter details.
           details: {
             triggerId: trigger.id,
             test: trigger.setupPending,
