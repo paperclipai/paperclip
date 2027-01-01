@@ -86,11 +86,10 @@ already have. A merge keeps all words. If a window reloads while letters are on
 the way, a word can in rare cases show twice.
 
 Each typed letter is one step. Before a window sends more than 100 waiting
-steps, it joins letters that follow each other into one step. It does not join
-deletions, because text that another person wrote between them must stay. Without
-this, a long
+steps, it joins letters that follow each other into one step. Otherwise a long
 outage would give every window thousands of steps at once, and the page would
-not react for some seconds.
+not react for some seconds. Deletions are never joined, because text that
+another person wrote between them must stay.
 
 ## Limits
 

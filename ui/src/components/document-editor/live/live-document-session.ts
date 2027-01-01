@@ -20,7 +20,7 @@ import { buildSameOriginWebSocketUrl } from "@/lib/websocket-url";
 import { DocumentSource } from "../markdown/document-source";
 import { readPendingInput, restoreSelection } from "../replace-document";
 import { diffDocuments } from "../review/diff-documents";
-import { keepLonger, mergeRemoteMarkdown } from "../review/suggestion-patches";
+import { mergeRemoteMarkdown } from "../review/suggestion-patches";
 import { withInverses, applySteps, collabState, compactPending, confirmedTransform, describeSchema, mergeDocuments, readSteps, receiveSteps, setCollab, type PendingStep } from "./collab";
 import { peerLabel, remoteCursors, setRemoteCursors, type RemoteCursor } from "./remote-cursors";
 
@@ -293,7 +293,7 @@ export class LiveDocumentSession {
     const text = host.getText();
     const shared = this.docWithTypedText(revision);
     const merged = shared
-      ? mergeRemoteMarkdown(host.textOf(shared), text, revision.body, keepLonger)
+      ? mergeRemoteMarkdown(host.textOf(shared), text, revision.body, null)
         ?? host.textOf(mergeDocuments(shared, host.editor.state.doc, new DocumentSource(host.editor.schema, revision.body).doc))
       : mergeRemoteMarkdown(included.body, text, revision.body);
     if (merged === null) return false;
@@ -630,7 +630,7 @@ export class LiveDocumentSession {
       const shared = typedOn ?? this.sharedDoc(message);
       const base = shared ? host.textOf(shared) : owner.getBase()?.body ?? mine;
       const merged = shared
-        ? mergeRemoteMarkdown(base, mine, theirs, keepLonger) ?? host.textOf(mergeDocuments(shared, myDoc, doc))
+        ? mergeRemoteMarkdown(base, mine, theirs, null) ?? host.textOf(mergeDocuments(shared, myDoc, doc))
         : mergeRemoteMarkdown(base, mine, theirs);
       if (merged === null) {
         this.closeSocket();

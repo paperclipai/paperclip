@@ -2,6 +2,8 @@
 import { TextSelection } from "@tiptap/pm/state";
 import { undo } from "@tiptap/pm/history";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { mergeRemoteMarkdown } from "../review/suggestion-patches";
+import { mergeDocuments } from "./collab";
 import { TestClient, TestServer } from "./live-test-harness";
 import { remoteCursors } from "./remote-cursors";
 
@@ -319,6 +321,14 @@ describe("live documents", () => {
       expect(editor.state.doc.textBetween(0, editor.state.doc.content.size, "|")).toBe("OneKEPT|Two");
       expect(editor.state.doc.attrs.page).toMatchObject({ font: "serif" });
     }
+  });
+
+  it("keep two words typed at the same place when one starts with the other", () => {
+    const { schema } = open(new TestServer("I like "), "Ann").editor;
+    const doc = (text: string) => schema.node("doc", null, [schema.node("paragraph", null, [schema.text(text)])]);
+    expect(mergeRemoteMarkdown("I like ", "I like cat", "I like catfish", null)).toBeNull();
+    const { textContent } = mergeDocuments(doc("I like "), doc("I like cat"), doc("I like catfish"));
+    expect(textContent.replace("catfish", "")).toContain("cat");
   });
 
   it("keep a word once when its confirmation was lost before a restart", async () => {
