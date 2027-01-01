@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { comparison, snapshot } from "../local-verify/inputs.mjs";
+import { comparison, FUSE_SUPER_MAGIC, isFuseFilesystem, snapshot } from "../local-verify/inputs.mjs";
 import { planVerification } from "../local-verify/plan.mjs";
 import { fixture, repository } from "./local-verify-fixture.mjs";
 
@@ -140,4 +140,78 @@ test("documentation-only changes and empty diffs do not start a full suite", asy
   const plan = await planVerification({ root: f.root, env: f.env,
     diff: { ...comparison(f.root, f.base), changed: [] } });
   assert.deepEqual(plan.jobs, []);
+});
+
+test("snapshot skips installedInputs walk and disables pass reuse on FUSE filesystems while tracking source and lockfiles", t => {
+  const f = fixture(t);
+  const installed = "node_modules/.pnpm/pkg@1.0.0/node_modules/pkg";
+  f.write(`${installed}/package.json`, '{"name":"pkg","version":"1.0.0"}');
+  f.write(`${installed}/index.mjs`, "export const ok = true;\n");
+  symlinkSync(path.join(f.root, installed), path.join(f.root, "node_modules/pkg"), "dir");
+
+  assert.equal(isFuseFilesystem(f.root, { platform: "linux", statfs: () => ({ type: FUSE_SUPER_MAGIC }) }), true);
+  assert.equal(isFuseFilesystem(f.root, { platform: "linux", statfs: () => ({ type: 0xef53 }) }), false);
+  assert.equal(isFuseFilesystem(f.root, { platform: "darwin", statfs: () => ({ type: FUSE_SUPER_MAGIC }) }), false);
+
+  const fuseSnap = snapshot(f.root, f.env, { isFuseFilesystem: () => true });
+  assert.equal(fuseSnap.cacheable, false);
+  assert.equal(existsSync(path.join(f.root, ".turbo/local-verify/installed-digests.json")), false);
+
+  f.write("ui/src/leaf.ts", "export const value = 99;\n");
+  const afterSource = snapshot(f.root, f.env, { isFuseFilesystem: () => true });
+  assert.notEqual(afterSource.hash, fuseSnap.hash);
+
+  const modulesYaml = readFileSync(path.join(f.root, "node_modules/.modules.yaml"), "utf8");
+  f.write("node_modules/.modules.yaml", `${modulesYaml}\n# updated\n`);
+  const afterModules = snapshot(f.root, f.env, { isFuseFilesystem: () => true });
+  assert.notEqual(afterModules.hash, afterSource.hash);
+  assert.equal(existsSync(path.join(f.root, ".turbo/local-verify/installed-digests.json")), false);
+});
+
+test("snapshot skipInstalledInputs option disables caching while keeping non-FUSE installedInputs intact", t => {
+  const f = fixture(t);
+  const installed = "node_modules/.pnpm/pkg@1.0.0/node_modules/pkg";
+  f.write(`${installed}/package.json`, '{"name":"pkg","version":"1.0.0"}');
+  f.write(`${installed}/index.mjs`, "export const ok = true;\n");
+  symlinkSync(path.join(f.root, installed), path.join(f.root, "node_modules/pkg"), "dir");
+
+  const skipped = snapshot(f.root, f.env, { skipInstalledInputs: true });
+  assert.equal(skipped.cacheable, false);
+  assert.equal(existsSync(path.join(f.root, ".turbo/local-verify/installed-digests.json")), false);
+
+  const scanned = snapshot(f.root, f.env, { skipInstalledInputs: false });
+  assert.equal(scanned.cacheable, true);
+  assert.equal(existsSync(path.join(f.root, ".turbo/local-verify/installed-digests.json")), true);
+});
+
+test("snapshot detects tracked, staged, unstaged, deleted, untracked, and mode changes", t => {
+  const f = fixture(t);
+  f.write("ui/src/leaf.ts", "export const value = 1;\n");
+  const clean = snapshot(f.root, f.env).hash;
+
+  f.write("ui/src/leaf.ts", "export const value = 2;\n");
+  const unstaged = snapshot(f.root, f.env).hash;
+  assert.notEqual(unstaged, clean);
+
+  f.git("add", "ui/src/leaf.ts");
+  const staged = snapshot(f.root, f.env).hash;
+  assert.notEqual(staged, clean);
+
+  f.write("ui/src/leaf.ts", "export const value = 1;\n");
+  f.git("add", "ui/src/leaf.ts");
+  assert.equal(snapshot(f.root, f.env).hash, clean);
+
+  if (process.platform !== "win32") {
+    chmodSync(path.join(f.root, "ui/src/leaf.ts"), 0o755);
+    assert.notEqual(snapshot(f.root, f.env).hash, clean);
+    chmodSync(path.join(f.root, "ui/src/leaf.ts"), 0o644);
+    assert.equal(snapshot(f.root, f.env).hash, clean);
+  }
+
+  f.write("ui/src/new-untracked.ts", "export const added = 1;\n");
+  assert.notEqual(snapshot(f.root, f.env).hash, clean);
+  rmSync(path.join(f.root, "ui/src/new-untracked.ts"));
+
+  rmSync(path.join(f.root, "ui/src/other.ts"));
+  assert.notEqual(snapshot(f.root, f.env).hash, clean);
 });
