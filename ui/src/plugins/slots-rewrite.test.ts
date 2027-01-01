@@ -44,6 +44,16 @@ it("leaves import-like text inside regular expressions alone", () => {
   expect(rewritten.startsWith('const a=/from"react"/g;const b=x.split(/[/"]import"react"/);import"blob:')).toBe(true);
 });
 
+it.each(["if(a)", "while(f(a))", "for(;a;)", "for await(const a of b)", "with(a)"])("leaves a regular expression after %s alone", (head) => {
+  const source = `${head}/from"react"/.test(b);import"react";`;
+  expect(rewrite(source).startsWith(`${head}/from"react"/.test(b);import"blob:`)).toBe(true);
+});
+
+it("reads a slash after a call or a method named like a keyword as division", () => {
+  const source = 'const a=f(b)/2,c=x.if(b)/2,d=(a+b)/2;import{x}from"react";';
+  expect(rewrite(source)).toMatch(/from"blob:/);
+});
+
 it("reads a slash after a value as division, not a regular expression", () => {
   const source = 'const a=b/c,d=e[0]/f(1)/g;i++/2;import{x}from"react";';
   expect(rewrite(source)).toMatch(/from"blob:/);
