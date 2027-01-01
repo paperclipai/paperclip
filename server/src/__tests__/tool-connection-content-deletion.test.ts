@@ -34,6 +34,7 @@ import {
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createConnectionContentDeletion, initialContentDeletionProgress, requestConnectionContentDeletion } from "../services/tool-access/connections/content-deletion.js";
+import { extractStructuredToolActionDetails } from "../services/tool-action-preview.js";
 import { forgetHandoffAfterDeletedRuns } from "../services/tool-access/connections/run-copies.js";
 import {
   createGoogleTechnicalInformationRetention,
@@ -141,7 +142,13 @@ describeEmbeddedPostgres("deleting content stored from a connection's tool calls
       interactionId: interaction!.id,
       status: "executed",
       canonicalArgumentsHash: "args-hash",
-      canonicalArgumentsSummary: summary,
+      canonicalArgumentsSummary: {
+        ...summary,
+        structuredDetails: extractStructuredToolActionDetails({
+          parameters: { subject: SECRET, body: SECRET },
+          argumentsSummary: summary,
+        }),
+      },
       signedArguments: "signed",
       previewMarkdown: SECRET,
     }).returning();
@@ -219,6 +226,8 @@ describeEmbeddedPostgres("deleting content stored from a connection's tool calls
     expect(actionRequest!.previewMarkdown).toBeNull();
     expect(actionRequest!.signedArguments).toBeNull();
     expect(actionRequest!.canonicalArgumentsSummary.summary).toBe("");
+    expect(actionRequest!.canonicalArgumentsSummary.structuredDetails).toBeUndefined();
+    expect(JSON.stringify(actionRequest!.canonicalArgumentsSummary)).not.toContain(SECRET);
     expect(actionRequest!.canonicalArgumentsHash).toBe("args-hash");
     const [interaction] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, actionRequest!.interactionId!));
     expect(JSON.stringify(interaction!.payload)).not.toContain(SECRET);

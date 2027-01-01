@@ -1,7 +1,12 @@
 import type { ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { FileText, UserRound } from "lucide-react";
-import { AGENT_ROLE_LABELS, type AgentRole, type AttentionItem } from "@paperclipai/shared";
+import {
+  AGENT_ROLE_LABELS,
+  extractToolActionApprovalMetadata,
+  type AgentRole,
+  type AttentionItem,
+} from "@paperclipai/shared";
 import { agentsApi } from "../api/agents";
 import { approvalsApi } from "../api/approvals";
 import { getAdapterLabel } from "../adapters/adapter-display-registry";
@@ -53,6 +58,25 @@ export function ApprovalCardPanel({ item, companyId, artifactRow, onViewDetails 
     return <NeedsYouPanel>
       <NeedsYouPanelRow icon={<UserRound />} title={budget ? `${name} · ${wholeDollars(budget)} / month` : name} meta={meta || undefined} href={item.subject.href ?? undefined} onOpen={onViewDetails} label="View configuration" />
       <NeedsYouPanelNote>{budget ? "Approval creates the agent with this monthly spending limit." : "Approval creates the agent."}</NeedsYouPanelNote>
+    </NeedsYouPanel>;
+  }
+  const toolMeta = extractToolActionApprovalMetadata(payload);
+  if (toolMeta) {
+    const title = toolMeta.targetLabel
+      ? `${toolMeta.actionDisplayName} — ${toolMeta.targetLabel}`
+      : toolMeta.actionDisplayName;
+    const riskLabel =
+      toolMeta.riskTier === "destructive"
+        ? "Destructive · Permanent"
+        : toolMeta.riskTier === "external_public"
+          ? "External · Public"
+          : "Reversible";
+    const meta = [toolMeta.appDisplayName, riskLabel, toolMeta.targetSecondary]
+      .filter(Boolean)
+      .join(" · ");
+    return <NeedsYouPanel>
+      <NeedsYouPanelRow icon={<FileText />} title={title} meta={meta} href={item.subject.href ?? undefined} onOpen={onViewDetails} label="Review details" />
+      {toolMeta.rationale ? <NeedsYouPanelNote>{toolMeta.rationale}</NeedsYouPanelNote> : null}
     </NeedsYouPanel>;
   }
   // The ask above already says the request's title and summary, so the panel

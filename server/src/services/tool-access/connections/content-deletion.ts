@@ -209,7 +209,7 @@ function contentEventSql(): SQL {
 
 function clearedSummary(column: SQL, deletedAt: string): SQL {
   return sql`case when ${column} is null then null
-    else ${column} || jsonb_build_object('summary', '', 'contentDeletedAt', ${deletedAt}::text) end`;
+    else (${column} - 'structuredDetails') || jsonb_build_object('summary', '', 'contentDeletedAt', ${deletedAt}::text) end`;
 }
 
 
