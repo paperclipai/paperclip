@@ -1187,7 +1187,7 @@ describeEmbeddedPostgres("same-run retry of continuation whose inherited runner 
       cpState.runAttachTemplate = {
         provider: {
           instructions: "Agent instructions",
-          runtimeContext: f.currentExec.runtimeContext,
+          runtimeContext: "runtimeContext" in f.currentExec ? f.currentExec.runtimeContext : undefined,
         },
       };
       await writeFile(cpPath, JSON.stringify(cpState, null, 2), { mode: 0o600 });
