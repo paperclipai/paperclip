@@ -4,6 +4,7 @@ import { AgentAvatar } from "@/components/AgentAvatar";
 import { MarkdownBody } from "@/components/MarkdownBody";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import type { TaskChatItem } from "../task-chat/task-chat-model";
+import { resolveExcerptImageSrc } from "./share-image-src";
 import { describeSelection, fileTypeLabel } from "./share-items";
 
 export interface ExcerptFile {
@@ -34,7 +35,7 @@ function Row({ item, files }: { item: TaskChatItem; files: readonly ExcerptFile[
             <span className="text-label font-label">{name}</span>
             {item.timestamp ? <span className="text-(length:--text-micro) text-muted-foreground">{item.timestamp}</span> : null}
           </p>
-          <MarkdownBody className="text-sm leading-5">{item.text}</MarkdownBody>
+          <MarkdownBody className="text-sm leading-5" resolveImageSrc={resolveExcerptImageSrc}>{item.text}</MarkdownBody>
           {files.map((file) => (
             <span key={file.name} className="mt-1 inline-flex w-fit max-w-full items-center gap-1.5 rounded-md bg-background px-2 py-1 text-xs text-muted-foreground">
               <Paperclip className="size-3 shrink-0" />
