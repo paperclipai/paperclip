@@ -478,4 +478,65 @@ describe("pendingToolActionRequestsQueryOptions and review queue polling dedupe"
       vi.unstubAllGlobals();
     }
   });
+
+  it("restores a failed review card and pending count even when a background refresh already put the card back into the raw cache while in flight", async () => {
+    const initialResponse = makePendingResponse();
+    api.listActionRequests.mockResolvedValue(initialResponse);
+
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        <QueryClientProvider client={queryClient}>
+          <ReviewConsumers showCount={true} showQueue={true} showCard={true} />
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelector("[data-count]")?.getAttribute("data-count")).toBe("1");
+      expect(container.querySelector("[data-queue-count]")?.getAttribute("data-queue-count")).toBe("1");
+      expect(container.textContent).toContain("Send email");
+    });
+
+    // Begin optimistic decision: card disappears from view and count drops to 0.
+    let claimed: ReturnType<typeof beginOptimisticToolActionDecisions> = null;
+    await act(async () => {
+      claimed = beginOptimisticToolActionDecisions(
+        queryClient,
+        COMPANY_ID,
+        initialResponse.actionRequests[0]!,
+      );
+    });
+    expect(claimed).toHaveLength(1);
+    expect(container.querySelector("[data-count]")?.getAttribute("data-count")).toBe("0");
+    expect(container.querySelector("[data-queue-count]")?.getAttribute("data-queue-count")).toBe("0");
+    expect(container.textContent).not.toContain("Send email");
+
+    // Background refresh completes while the decision is still in flight, putting
+    // req-1 back into the raw cache while `select` keeps it hidden.
+    await act(async () => {
+      await queryClient.refetchQueries({
+        queryKey: queryKeys.tools.actionRequests(COMPANY_ID, "pending"),
+      });
+    });
+    await flushMicrotasks();
+    expect(
+      queryClient.getQueryData<ToolActionRequestsResponse>(
+        queryKeys.tools.actionRequests(COMPANY_ID, "pending"),
+      )?.actionRequests,
+    ).toHaveLength(1);
+    expect(container.querySelector("[data-count]")?.getAttribute("data-count")).toBe("0");
+    expect(container.querySelector("[data-queue-count]")?.getAttribute("data-queue-count")).toBe("0");
+
+    // Decision fails: rollback clears the in-flight ID. Even though req-1 is
+    // already in the raw cache (so setQueryData returns the same reference),
+    // the selector must rerun so the card and pending count reappear immediately.
+    await act(async () => {
+      finishOptimisticToolActionDecisions(queryClient, COMPANY_ID, claimed!, "error");
+    });
+    await flushMicrotasks();
+
+    expect(container.querySelector("[data-count]")?.getAttribute("data-count")).toBe("1");
+    expect(container.querySelector("[data-queue-count]")?.getAttribute("data-queue-count")).toBe("1");
+    expect(container.textContent).toContain("Send email");
+  });
 });

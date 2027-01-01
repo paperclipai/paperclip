@@ -13,7 +13,7 @@ import {
   toolPolicies,
 } from "@paperclipai/db";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../services/delivery-work-notifications.js";
-import { signToolArguments, summarizeToolValue } from "../services/tool-content-guards.js";
+import { canonicalToolArguments, signToolArguments, summarizeToolValue } from "../services/tool-content-guards.js";
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import {
   createRemoteMcpToolFixture,
@@ -412,7 +412,7 @@ describeToolGatewayEmbeddedPostgres("tool gateway service: deferred approvals, c
         signedArguments: signToolArguments({
           invocationId: testInvocation!.id,
           toolName: catalogEntry.toolName,
-          arguments: testArgs,
+          canonicalArguments: canonicalToolArguments(testArgs),
           signingSecret: testToolActionSigningSecret,
           executionOnApprove: false,
         }),

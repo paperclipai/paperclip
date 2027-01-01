@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo } from "react";
+import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
 import { focusManager, queryOptions, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import {
   humanizeConnectionDisplayName,
@@ -23,7 +23,67 @@ const inFlightOptimisticActionRequests = new WeakMap<QueryClient, Map<string, Se
 // tombstone's sequence number cannot resurrect the settled card; once a fetch
 // started *after* settlement completes, the tombstone is pruned.
 const settledOptimisticActionRequests = new WeakMap<QueryClient, Map<string, Map<string, number>>>();
+type OptimisticVersionChannel = {
+  version: number;
+  listeners: Set<() => void>;
+};
+const optimisticActionRequestVersions = new WeakMap<QueryClient, Map<string, OptimisticVersionChannel>>();
 let pendingActionRequestSeq = 0;
+
+function getOptimisticVersionChannel(
+  queryClient: QueryClient,
+  companyId: string,
+  create = false,
+): OptimisticVersionChannel | undefined {
+  let byCompany = optimisticActionRequestVersions.get(queryClient);
+  if (!byCompany) {
+    if (!create) return undefined;
+    byCompany = new Map();
+    optimisticActionRequestVersions.set(queryClient, byCompany);
+  }
+  let channel = byCompany.get(companyId);
+  if (!channel && create) {
+    channel = { version: 0, listeners: new Set() };
+    byCompany.set(companyId, channel);
+  }
+  return channel;
+}
+
+function bumpOptimisticActionRequestVersion(queryClient: QueryClient, companyId: string): void {
+  const channel = getOptimisticVersionChannel(queryClient, companyId, false);
+  if (!channel) return;
+  channel.version += 1;
+  for (const listener of channel.listeners) {
+    listener();
+  }
+}
+
+function subscribeOptimisticActionRequestVersion(
+  queryClient: QueryClient,
+  companyId: string,
+  listener: () => void,
+): () => void {
+  const channel = getOptimisticVersionChannel(queryClient, companyId, true)!;
+  channel.listeners.add(listener);
+  return () => {
+    channel.listeners.delete(listener);
+    if (channel.listeners.size === 0) {
+      const byCompany = optimisticActionRequestVersions.get(queryClient);
+      byCompany?.delete(companyId);
+      if (byCompany?.size === 0) {
+        optimisticActionRequestVersions.delete(queryClient);
+      }
+    }
+  };
+}
+
+function getOptimisticActionRequestVersionSnapshot(
+  queryClient: QueryClient,
+  companyId: string | null | undefined,
+): number {
+  if (!companyId) return 0;
+  return getOptimisticVersionChannel(queryClient, companyId, false)?.version ?? 0;
+}
 
 function nextPendingActionRequestSeq(): number {
   pendingActionRequestSeq += 1;
@@ -76,9 +136,11 @@ function pruneSettledActionRequestTombstones(
   const byCompany = settledOptimisticActionRequests.get(queryClient);
   const tombstones = byCompany?.get(companyId);
   if (!tombstones) return;
+  let pruned = false;
   for (const [id, settledSeq] of tombstones) {
     if (settledSeq < fetchStartedSeq) {
       tombstones.delete(id);
+      pruned = true;
     }
   }
   if (tombstones.size === 0) {
@@ -86,6 +148,9 @@ function pruneSettledActionRequestTombstones(
     if (byCompany?.size === 0) {
       settledOptimisticActionRequests.delete(queryClient);
     }
+  }
+  if (pruned) {
+    bumpOptimisticActionRequestVersion(queryClient, companyId);
   }
 }
 
@@ -146,6 +211,7 @@ export function beginOptimisticToolActionDecisions(
     claimedIds.add(candidateId);
   }
   for (const id of claimedIds) ids.add(id);
+  bumpOptimisticActionRequestVersion(queryClient, companyId);
   const queryKey = queryKeys.tools.actionRequests(companyId, "pending");
   void queryClient.cancelQueries({ queryKey });
   queryClient.setQueryData<ToolActionRequestsResponse>(queryKey, (current) => {
@@ -250,6 +316,7 @@ export function finishOptimisticToolActionDecisions(
       };
     });
   }
+  bumpOptimisticActionRequestVersion(queryClient, companyId);
   return { remainingInFlight: ids?.size ?? 0 };
 }
 
@@ -288,10 +355,20 @@ function registerPendingActionRequestsPoller(queryClient: QueryClient, companyId
   };
 }
 
-export function pendingToolActionRequestsQueryOptions(companyId: string | null | undefined) {
+export function pendingToolActionRequestsQueryOptions(
+  companyId: string | null | undefined,
+  queryClient?: QueryClient,
+) {
   return queryOptions({
     queryKey: queryKeys.tools.actionRequests(companyId ?? "__none__", "pending"),
-    queryFn: ({ signal }) => toolsApi.listActionRequests(companyId!, "pending", { signal }),
+    queryFn: async ({ signal }) => {
+      const fetchStartedSeq = nextPendingActionRequestSeq();
+      const response = await toolsApi.listActionRequests(companyId!, "pending", { signal });
+      if (queryClient && companyId) {
+        pruneSettledActionRequestTombstones(queryClient, companyId, fetchStartedSeq);
+      }
+      return response;
+    },
     enabled: Boolean(companyId),
     staleTime: PENDING_TOOL_ACTION_REQUESTS_POLL_MS,
     refetchInterval: false,
@@ -306,8 +383,21 @@ export function usePendingToolActionRequestsQuery(companyId: string | null | und
     if (!companyId) return;
     return registerPendingActionRequestsPoller(queryClient, companyId);
   }, [queryClient, companyId]);
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => {
+      if (!companyId) return () => {};
+      return subscribeOptimisticActionRequestVersion(queryClient, companyId, onStoreChange);
+    },
+    [queryClient, companyId],
+  );
+  const getSnapshot = useCallback(
+    () => getOptimisticActionRequestVersionSnapshot(queryClient, companyId),
+    [queryClient, companyId],
+  );
+  const optimisticVersion = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
   const select = useCallback(
     (data: ToolActionRequestsResponse) => {
+      void optimisticVersion;
       if (!companyId) return data;
       const inFlight = getInFlightActionRequestSet(queryClient, companyId);
       const tombstones = getSettledActionRequestMap(queryClient, companyId);
@@ -323,16 +413,10 @@ export function usePendingToolActionRequestsQuery(companyId: string | null | und
         ? data
         : { ...data, actionRequests: filtered };
     },
-    [queryClient, companyId],
+    [queryClient, companyId, optimisticVersion],
   );
   return useQuery({
-    ...pendingToolActionRequestsQueryOptions(companyId),
-    queryFn: async ({ signal }) => {
-      const fetchStartedSeq = nextPendingActionRequestSeq();
-      const response = await toolsApi.listActionRequests(companyId!, "pending", { signal });
-      pruneSettledActionRequestTombstones(queryClient, companyId!, fetchStartedSeq);
-      return response;
-    },
+    ...pendingToolActionRequestsQueryOptions(companyId, queryClient),
     select,
   });
 }
