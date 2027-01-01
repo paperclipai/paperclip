@@ -1752,11 +1752,15 @@ export class PaperclipRunnerToolAuthority {
         const channelPaths = new Map<string, string>();
         const deniedChannelIds = new Set<string>();
         let afterId = cursor;
+        const idleExternalChatIssueIds = await service.resolveNativeSearchIdleExternalChatIssueIds(
+          this.binding.companyId,
+          { includeChannelScope: resolvedSearch.includeChannelScope, statuses },
+        );
         // Count only readable rows. Advance the internal cursor across rejected
         // candidates, but return the last visible row as the public cursor.
         while (page.length <= limit) {
           const rows: NativeSearchTask[] = await service.listNativeSearchBatch(this.binding.companyId, {
-            ...resolvedSearch, statuses, afterId, query, limit: batchLimit,
+            ...resolvedSearch, statuses, afterId, query, limit: batchLimit, idleExternalChatIssueIds,
           });
           const matching = rows.filter(task => {
             const text = `${task.identifier} ${task.title} ${task.description ?? ""}`.toLowerCase();
