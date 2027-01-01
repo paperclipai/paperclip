@@ -6,7 +6,7 @@ import {
 } from "@paperclipai/db";
 import type {
   RecordDatabaseAccessMode,
-  RecordDatabasePermissionInput,
+  RecordDatabasePermissionGrantDto,
 } from "@paperclipai/shared";
 import { badRequest } from "../../errors.js";
 import { isLowTrustRecordActor } from "./trust-policy.js";
@@ -25,9 +25,9 @@ export function isOwnerlessRestrictedDatabase(
 }
 
 export function fullManageGrant(
-  principalType: RecordDatabasePermissionInput["principalType"],
+  principalType: RecordDatabasePermissionGrantDto["principalType"],
   principalId: string,
-): RecordDatabasePermissionInput {
+): RecordDatabasePermissionGrantDto {
   return {
     principalType,
     principalId,
@@ -37,6 +37,53 @@ export function fullManageGrant(
     canDelete: true,
     canManageSchema: true,
   };
+}
+
+export async function upsertFullManageGrantInTx(
+  tx: DbOrTx,
+  params: {
+    companyId: string;
+    databaseId: string;
+    principalType: RecordDatabasePermissionGrantDto["principalType"];
+    principalId: string;
+    canManageSchema?: boolean;
+    now: Date;
+  },
+): Promise<void> {
+  const { companyId, databaseId, principalType, principalId, now } = params;
+  const grant = fullManageGrant(principalType, principalId);
+  const canManageSchema = params.canManageSchema ?? true;
+
+  await tx
+    .insert(recordDatabasePermissions)
+    .values({
+      companyId,
+      databaseId,
+      principalType: grant.principalType,
+      principalId: grant.principalId,
+      canRead: grant.canRead ?? true,
+      canCreate: grant.canCreate ?? true,
+      canUpdate: grant.canUpdate ?? true,
+      canDelete: grant.canDelete ?? true,
+      canManageSchema,
+      createdAt: now,
+      updatedAt: now,
+    })
+    .onConflictDoUpdate({
+      target: [
+        recordDatabasePermissions.databaseId,
+        recordDatabasePermissions.principalType,
+        recordDatabasePermissions.principalId,
+      ],
+      set: {
+        canRead: true,
+        canCreate: true,
+        canUpdate: true,
+        canDelete: true,
+        canManageSchema,
+        updatedAt: now,
+      },
+    });
 }
 
 /**
@@ -49,7 +96,7 @@ export function reconcileRestrictedManagerInvariant(params: {
   database: Pick<RecordDatabaseRow, "accessMode" | "createdByUserId" | "ownerTeamId">;
   nextAccessMode: RecordDatabaseAccessMode;
   actor?: RecordServiceActor;
-  grantsToInsert: RecordDatabasePermissionInput[];
+  grantsToInsert: RecordDatabasePermissionGrantDto[];
   seenPrincipals: Set<string>;
   wasOrphanedRestricted: boolean;
 }): void {
@@ -171,36 +218,14 @@ export async function applyAgentCreatorRestrictedGrantsInTx(
     ? Boolean(actor.canManageRecordDatabases && !actor.unverifiedRun)
     : true;
 
-  await tx
-    .insert(recordDatabasePermissions)
-    .values({
-      companyId,
-      databaseId: database.id,
-      principalType: "agent",
-      principalId: actor.agentId,
-      canRead: true,
-      canCreate: true,
-      canUpdate: true,
-      canDelete: true,
-      canManageSchema: canManageSchemaForAgent,
-      createdAt: now,
-      updatedAt: now,
-    })
-    .onConflictDoUpdate({
-      target: [
-        recordDatabasePermissions.databaseId,
-        recordDatabasePermissions.principalType,
-        recordDatabasePermissions.principalId,
-      ],
-      set: {
-        canRead: true,
-        canCreate: true,
-        canUpdate: true,
-        canDelete: true,
-        canManageSchema: canManageSchemaForAgent,
-        updatedAt: now,
-      },
-    });
+  await upsertFullManageGrantInTx(tx, {
+    companyId,
+    databaseId: database.id,
+    principalType: "agent",
+    principalId: actor.agentId,
+    canManageSchema: canManageSchemaForAgent,
+    now,
+  });
 
   const explicitResponsibleUserIds = database.ownerTeamId
     ? agentResponsibleUserIds
@@ -230,8 +255,10 @@ export async function applyAgentCreatorRestrictedGrantsInTx(
 
 /**
  * Enforces the ownerless-restricted manager invariant inside `updateDatabase`
- * (covering PATCH accessMode -> restricted, clearing ownerTeamId, or tightening
- * into a restricted namespace).
+ * when a PATCH transitions accessMode, clears ownerTeamId, or replaces
+ * permissions via namespace tightening. Metadata-only updates (such as renaming
+ * or archiving) on an already-orphaned database are allowed so recovering owners
+ * are not blocked before saving permissions.
  */
 export async function enforceUpdatedDatabaseManagerInvariantInTx(
   tx: DbOrTx,
@@ -240,12 +267,27 @@ export async function enforceUpdatedDatabaseManagerInvariantInTx(
     existing: RecordDatabaseRow;
     updatedDb: RecordDatabaseRow;
     actor?: RecordServiceActor;
+    permissionsReplacedByNamespaceTightening?: boolean;
     now: Date;
   },
 ): Promise<void> {
-  const { companyId, existing, updatedDb, actor, now } = params;
+  const {
+    companyId,
+    existing,
+    updatedDb,
+    actor,
+    permissionsReplacedByNamespaceTightening = false,
+    now,
+  } = params;
 
   if (!isOwnerlessRestrictedDatabase(updatedDb)) {
+    return;
+  }
+
+  const accessModeChanged = existing.accessMode !== updatedDb.accessMode;
+  const ownerTeamCleared =
+    (existing.ownerTeamId ?? null) !== null && (updatedDb.ownerTeamId ?? null) === null;
+  if (!accessModeChanged && !ownerTeamCleared && !permissionsReplacedByNamespaceTightening) {
     return;
   }
 
@@ -265,70 +307,24 @@ export async function enforceUpdatedDatabaseManagerInvariantInTx(
 
   if (existing.accessMode !== "restricted") {
     if (actor?.actorType === "user" && actor.userId) {
-      await tx
-        .insert(recordDatabasePermissions)
-        .values({
-          companyId,
-          databaseId: updatedDb.id,
-          principalType: "user",
-          principalId: actor.userId,
-          canRead: true,
-          canCreate: true,
-          canUpdate: true,
-          canDelete: true,
-          canManageSchema: true,
-          createdAt: now,
-          updatedAt: now,
-        })
-        .onConflictDoUpdate({
-          target: [
-            recordDatabasePermissions.databaseId,
-            recordDatabasePermissions.principalType,
-            recordDatabasePermissions.principalId,
-          ],
-          set: {
-            canRead: true,
-            canCreate: true,
-            canUpdate: true,
-            canDelete: true,
-            canManageSchema: true,
-            updatedAt: now,
-          },
-        });
+      await upsertFullManageGrantInTx(tx, {
+        companyId,
+        databaseId: updatedDb.id,
+        principalType: "user",
+        principalId: actor.userId,
+        now,
+      });
       return;
     }
 
     if (actor?.actorType === "agent" && actor.agentId) {
-      await tx
-        .insert(recordDatabasePermissions)
-        .values({
-          companyId,
-          databaseId: updatedDb.id,
-          principalType: "agent",
-          principalId: actor.agentId,
-          canRead: true,
-          canCreate: true,
-          canUpdate: true,
-          canDelete: true,
-          canManageSchema: true,
-          createdAt: now,
-          updatedAt: now,
-        })
-        .onConflictDoUpdate({
-          target: [
-            recordDatabasePermissions.databaseId,
-            recordDatabasePermissions.principalType,
-            recordDatabasePermissions.principalId,
-          ],
-          set: {
-            canRead: true,
-            canCreate: true,
-            canUpdate: true,
-            canDelete: true,
-            canManageSchema: true,
-            updatedAt: now,
-          },
-        });
+      await upsertFullManageGrantInTx(tx, {
+        companyId,
+        databaseId: updatedDb.id,
+        principalType: "agent",
+        principalId: actor.agentId,
+        now,
+      });
       return;
     }
 

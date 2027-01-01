@@ -34,7 +34,15 @@ import {
   isOwnerlessRestrictedDatabase,
   reconcileRestrictedManagerInvariant,
 } from "../services/records/agent-database-ownership.js";
-import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import {
+  getEmbeddedPostgresTestSupport,
+  startEmbeddedPostgresTestDatabase,
+} from "./helpers/embedded-postgres.js";
+
+const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
+const describeEmbeddedPostgres = embeddedPostgresSupport.supported
+  ? describe
+  : describe.skip;
 
 function sha256(value: string) {
   return createHash("sha256").update(value).digest("hex");
@@ -43,7 +51,9 @@ function sha256(value: string) {
 describe("orphaned restricted database recovery & manager invariant helpers", () => {
   const companyOwner: RecordServiceActor = {
     actorType: "user",
+    actorId: "owner-1",
     userId: "owner-1",
+    agentId: null,
     membershipRole: "owner",
     isInstanceAdmin: false,
     isLocalImplicit: false,
@@ -52,7 +62,9 @@ describe("orphaned restricted database recovery & manager invariant helpers", ()
 
   const companyMember: RecordServiceActor = {
     actorType: "user",
+    actorId: "member-1",
     userId: "member-1",
+    agentId: null,
     membershipRole: "member",
     isInstanceAdmin: false,
     isLocalImplicit: false,
@@ -158,14 +170,16 @@ describe("orphaned restricted database recovery & manager invariant helpers", ()
   it("reconcileRestrictedManagerInvariant auto-retains on open->restricted and orphan recovery, and rejects stripping the last manager", () => {
     const localImplicitActor: RecordServiceActor = {
       actorType: "user",
+      actorId: "local-board",
       userId: "local-board",
+      agentId: null,
       membershipRole: "owner",
       isInstanceAdmin: true,
       isLocalImplicit: true,
       actorTeamIds: [],
     };
 
-    const grants = [];
+    const grants: Parameters<typeof reconcileRestrictedManagerInvariant>[0]["grantsToInsert"] = [];
     const seen = new Set<string>();
     reconcileRestrictedManagerInvariant({
       database: { accessMode: "company_open", createdByUserId: null, ownerTeamId: null },
@@ -200,7 +214,7 @@ describe("orphaned restricted database recovery & manager invariant helpers", ()
   });
 });
 
-describe("private DB ownership, recovery, PATCH/PUT invariants, and migration 0610 integration", () => {
+describeEmbeddedPostgres("private DB ownership, recovery, PATCH/PUT invariants, and migration 0610 integration", () => {
   let db!: ReturnType<typeof createDb>;
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
 
@@ -652,6 +666,28 @@ describe("private DB ownership, recovery, PATCH/PUT invariants, and migration 06
       .set("x-test-user-id", memberOutsideId)
       .expect(200);
     expect(memberPermRes.body.effectivePermissions.manage_schema).toBe(false);
+
+    // Metadata-only PATCHes (rename, archive, unarchive) by a recovering company owner
+    // must succeed even while the database is still orphaned with zero persisted managers.
+    const renameOrphanRes = await request(app)
+      .patch(`/api/companies/${companyId}/record-databases/${orphanedVisibleDb!.id}`)
+      .set("x-test-user-id", ownerInTeamId)
+      .send({ name: "Plain Requests Renamed" })
+      .expect(200);
+    expect(renameOrphanRes.body.name).toBe("Plain Requests Renamed");
+
+    const archiveOrphanRes = await request(app)
+      .patch(`/api/companies/${companyId}/record-databases/${orphanedVisibleDb!.id}`)
+      .set("x-test-user-id", ownerInTeamId)
+      .send({ archived: true })
+      .expect(200);
+    expect(archiveOrphanRes.body.archivedAt).toBeTruthy();
+
+    await request(app)
+      .patch(`/api/companies/${companyId}/record-databases/${orphanedVisibleDb!.id}`)
+      .set("x-test-user-id", ownerInTeamId)
+      .send({ archived: false })
+      .expect(200);
 
     const recoverRes = await request(app)
       .put(`/api/companies/${companyId}/record-databases/${orphanedVisibleDb!.id}/permissions`)

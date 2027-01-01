@@ -40,6 +40,7 @@ import {
   applyAgentCreatorRestrictedGrantsInTx,
   enforceUpdatedDatabaseManagerInvariantInTx,
   resolveDatabaseCreatedByUserIdInTx,
+  upsertFullManageGrantInTx,
 } from "./agent-database-ownership.js";
 import { resolveActorResponsibleUserIds } from "../authorization-read-scope.js";
 import {
@@ -701,36 +702,13 @@ export async function updateDatabase(
       actor?.actorType === "agent" &&
       actor.agentId
     ) {
-      await tx
-        .insert(recordDatabasePermissions)
-        .values({
-          companyId,
-          databaseId: existing.id,
-          principalType: "agent",
-          principalId: actor.agentId,
-          canRead: true,
-          canCreate: true,
-          canUpdate: true,
-          canDelete: true,
-          canManageSchema: true,
-          createdAt: now,
-          updatedAt: now,
-        })
-        .onConflictDoUpdate({
-          target: [
-            recordDatabasePermissions.databaseId,
-            recordDatabasePermissions.principalType,
-            recordDatabasePermissions.principalId,
-          ],
-          set: {
-            canRead: true,
-            canCreate: true,
-            canUpdate: true,
-            canDelete: true,
-            canManageSchema: true,
-            updatedAt: now,
-          },
-        });
+      await upsertFullManageGrantInTx(tx, {
+        companyId,
+        databaseId: existing.id,
+        principalType: "agent",
+        principalId: actor.agentId,
+        now,
+      });
     }
 
     await enforceUpdatedDatabaseManagerInvariantInTx(tx, {
@@ -738,6 +716,7 @@ export async function updateDatabase(
       existing,
       updatedDb: updatedDb!,
       actor,
+      permissionsReplacedByNamespaceTightening: Boolean(tightenToNamespacePolicy),
       now,
     });
 
