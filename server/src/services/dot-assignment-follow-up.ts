@@ -200,10 +200,10 @@ export async function publishDeferredChatFeedback(db: Db, binding: ExternalChatB
         assignmentId: assignment.id, kind: "follow_up" as const, sourceEventId: `dot-follow-up:${assignment.id}:${commentId}`,
         references: { assignmentId: assignment.id, commentId },
       }))).onConflictDoNothing();
-      await tx.update(agentWakeupRequests).set({
+      await tx.update(agentWakeupRequests).set(attentionNeutralWakeupUpdate({
         payload: sql`${agentWakeupRequests.payload} || ${JSON.stringify({ dotAssignmentFollowUp: assignment.id })}::jsonb`,
         updatedAt: new Date(),
-      }).where(and(pending, inArray(agentWakeupRequests.id, linked.map(item => item.wakeId))));
+      })).where(and(pending, inArray(agentWakeupRequests.id, linked.map(item => item.wakeId))));
     });
   });
 }

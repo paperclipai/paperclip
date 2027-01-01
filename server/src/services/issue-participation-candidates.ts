@@ -1,4 +1,4 @@
-import { and, sql, type SQL } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
 import {
   activityLog,
   issueComments,
@@ -9,11 +9,7 @@ import {
 } from "@paperclipai/db";
 import {
   automaticReadRecoveryCleanupCondition,
-  directHumanCommentIndexPrefixCondition,
-  directHumanCommentPostIndexCondition,
-  humanCreatedIssueCondition,
   pendingUserRequestInteractionCondition,
-  userParticipationActivityCondition,
 } from "./issue-participation.js";
 import { parseSqlTimestamp, toArray } from "./issue-comment-stats.js";
 import {
@@ -21,6 +17,7 @@ import {
   nonNegativeIntSqlLiteral,
   positiveIntSqlLiteral,
 } from "./issue-participation-cutoff.js";
+import { buildParticipationBaseCtesSql } from "./issue-unread-participation-ctes.js";
 
 /**
  * Local inbox audit actions that do not count as canonical task activity when
@@ -455,6 +452,7 @@ export async function selectParticipationCandidates(
   params: {
     companyId: string;
     touchedByUserId: string;
+    unreadOnly?: boolean;
     inboxArchivedByUserId?: string;
     baseConditions: SQL[];
     priorityOrder: SQL;
@@ -467,6 +465,7 @@ export async function selectParticipationCandidates(
   const {
     companyId,
     touchedByUserId,
+    unreadOnly = false,
     inboxArchivedByUserId,
     baseConditions,
     priorityOrder,
@@ -509,83 +508,16 @@ export async function selectParticipationCandidates(
   const offsetClause = offset > 0 ? sql`OFFSET ${nonNegativeIntSqlLiteral(offset)}` : sql``;
   const limitOffsetClause = sql`${limitClause} ${offsetClause}`;
 
-  const baseCtes = sql`
-    direct_issue_participants AS MATERIALIZED (
-      SELECT DISTINCT id, id::text AS id_text FROM (
-        SELECT ${issues.id} AS id
-        FROM ${issues}
-        WHERE ${issues.companyId} = ${companyId}
-          AND ${issues.createdByUserId} = ${touchedByUserId}
-          AND ${humanCreatedIssueCondition()}
-        UNION ALL
-        SELECT ${issues.id} AS id
-        FROM ${issues}
-        WHERE ${issues.companyId} = ${companyId}
-          AND ${issues.assigneeUserId} = ${touchedByUserId}
-      ) direct_rows
-    ),
-    activity_log_participant_ids AS MATERIALIZED (
-      SELECT CASE
-        WHEN ${lowercaseUuidTextCondition(sql`al.entity_id`, usePgInputIsValid)}
-        THEN al.entity_id::uuid
-      END AS id
-      FROM (
-        SELECT DISTINCT ${activityLog.entityId} AS entity_id
-        FROM ${activityLog}
-        WHERE ${userParticipationActivityCondition(companyId, touchedByUserId)}
-      ) al
-      WHERE NOT EXISTS (
-        SELECT 1
-        FROM direct_issue_participants dip
-        WHERE dip.id_text = al.entity_id
-      )
-    ),
-    fast_participant_ids AS MATERIALIZED (
-      SELECT DISTINCT id FROM (
-        SELECT id FROM direct_issue_participants
-        UNION ALL
-        SELECT id FROM activity_log_participant_ids WHERE id IS NOT NULL
-        UNION ALL
-        SELECT i.id AS id
-        FROM ${issueThreadInteractions}
-        INNER JOIN ${issues} i
-          ON i.id = ${issueThreadInteractions.issueId}
-          AND i.company_id = ${companyId}
-        WHERE ${pendingUserRequestInteractionCondition(companyId, touchedByUserId)}
-          AND i.status NOT IN ('done', 'cancelled')
-      ) raw_fast_participants
-    ),
-    participant_ids AS MATERIALIZED (
-      SELECT id FROM fast_participant_ids
-      UNION
-      SELECT ${issueComments.issueId} AS id
-      FROM ${issueComments}
-      WHERE ${issueComments.companyId} = ${companyId}
-        AND ${issueComments.authorUserId} = ${touchedByUserId}
-        AND ${directHumanCommentIndexPrefixCondition()}
-        AND NOT EXISTS (
-          SELECT 1
-          FROM fast_participant_ids fp
-          WHERE fp.id = ${issueComments.issueId}
-        )
-        AND ${directHumanCommentPostIndexCondition()}
-    )${archiveCte},
-    eligible AS MATERIALIZED (
-      SELECT
-        ${issues.id} AS id,
-        ${issues.parentId} AS parent_id,
-        ${issues.createdAt} AS created_at,
-        ${issues.updatedAt} AS updated_at,
-        ${issues.completedAt} AS completed_at,
-        ${issues.status} AS status,
-        ${priorityOrder} AS priority_rank,
-        ${inboxArchivedByUserId ? sql`_mine_arch.archived_at` : sql`NULL::timestamptz`} AS archived_at
-      FROM ${issues}
-      ${inboxArchivedByUserId ? sql`LEFT JOIN user_archives _mine_arch ON _mine_arch.issue_id = ${issues.id}` : sql``}
-      WHERE ${issues.id} = ANY(ARRAY(SELECT id FROM participant_ids))
-        AND ${and(...baseConditions)}
-    )
-  `;
+  const baseCtes = buildParticipationBaseCtesSql({
+    companyId,
+    touchedByUserId,
+    unreadOnly,
+    inboxArchivedByUserId,
+    usePgInputIsValid,
+    archiveCte,
+    baseConditions,
+    priorityOrder,
+  });
 
   const archivePageSelect = inboxArchivedByUserId
     ? sql`,

@@ -26,6 +26,7 @@ import { canonicalExecutionUuid } from "./execution-identity.js";
 import { randomUUID } from "node:crypto";
 import { and, desc, eq, getTableColumns, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { externalChatPreparationStop } from "../modules/external-agents/index.js";
 import { executionStartedEventPredicate, isPreDispatchResourceWait } from "./pre-dispatch-execution-evidence.js";
 import { readRunCancellation } from "./run-cancellation.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
@@ -224,6 +225,10 @@ export async function terminalizeLegacyExecution(input: {
         return unchanged;
       if (!task || !decisionOwner(task, unchanged, 0).owns) return unchanged;
       if (await findRecordedLegacyDecision(tx as unknown as Db, run, task.id, unchanged.resultJson)) return unchanged;
+    }
+    if (status === "failed" && patch?.errorCode === PLUGIN_WORKER_UNAVAILABLE_CODE && run.contextSnapshot?.conversationMode === true) {
+      const stop = await externalChatPreparationStop(tx, run, current.resultJson);
+      if (stop) patch = { ...patch, resultJson: { ...patch.resultJson, ...stop } };
     }
     if (patch?.resultJson !== undefined) patch = { ...patch,
       resultJson: preserveWorkspaceRestoreRecoveryMetadata(current.resultJson,

@@ -20,6 +20,7 @@ export {
 } from "./oauthFailureMessages";
 import { bindAccount } from "@/lib/account-scope";
 import { StepHeader } from "./ConnectionSetupHeader";
+import { CustomerOAuthAgentSetup } from "./CustomerOAuthAgentSetup";
 import { GoogleOAuthAgentSetup } from "./GoogleOAuthAgentSetup";
 import { GoogleWorkspaceServicesDialog } from "./GoogleWorkspaceServices";
 import type { GenericMcpProbeResult, GoogleWorkspaceServiceSelection } from "@paperclipai/shared";
@@ -4139,6 +4140,10 @@ function KeyStep({
   useEffect(() => {
     setOauthClientEditedByUser(false);
     setOauthClientFromAgent(false);
+  }, [method?.key]);
+  useEffect(() => {
+    setOauthClientEditedByUser(false);
+    setOauthClientFromAgent(false);
   }, [entry.slug]);
 
   const handleAgentOAuthClientReceived = useCallback(
@@ -4278,58 +4283,53 @@ function KeyStep({
         ))}
 
 
-        {!usingVercel && method?.auth === "oauth" && customerOAuthClientRequired ? (
-          <div id={customOAuthFieldsId} role="region" aria-label="Your OAuth app">
-            {googleAgentSetupClient ? (
-              <GoogleOAuthAgentSetup
-                entry={entry}
-                method={method}
-                callbackUrl={oauthCallbackUrl}
-                companyId={companyId}
-                onAgentOAuthClientReceived={handleAgentOAuthClientReceived}
-                alphaNotice={closedBetaGoogleWorkspace ? GOOGLE_WORKSPACE_CLOSED_BETA_ALPHA_NOTICE : null}
-                workspaceServices={inlineWorkspaceServices}
-                onWorkspaceServicesChange={inlineWorkspaceServices ? onWorkspaceServicesChange : undefined}
-                hasCredentials={
-                  !oauthClientFromAgent
-                  && (oauthClientId.trim().length > 0 || oauthClientSecret.trim().length > 0)
-                }
-                error={error}
-                manualFields={
-                  <OAuthClientFields
-                    entry={entry}
-                    method={method}
-                    callbackUrl={oauthCallbackUrl}
-                    clientId={oauthClientId}
-                    onClientIdChange={(next) => {
-                      setOauthClientEditedByUser(true);
-                      setOauthClientFromAgent(false);
-                      onOAuthClientIdChange(next);
-                    }}
-                    clientSecret={oauthClientSecret}
-                    onClientSecretChange={(next) => {
-                      setOauthClientEditedByUser(true);
-                      setOauthClientFromAgent(false);
-                      onOAuthClientSecretChange(next);
-                    }}
-                    required
-                  />
-                }
-              />
-            ) : (
+        {!usingVercel && method?.auth === "oauth" && customerOAuthClientRequired ? (() => {
+          const sharedAgentSetupProps = {
+            entry,
+            method,
+            callbackUrl: oauthCallbackUrl,
+            companyId,
+            onAgentOAuthClientReceived: handleAgentOAuthClientReceived,
+            hasCredentials:
+              !oauthClientFromAgent
+              && (oauthClientId.trim().length > 0 || oauthClientSecret.trim().length > 0),
+            error,
+            manualFields: (
               <OAuthClientFields
                 entry={entry}
                 method={method}
                 callbackUrl={oauthCallbackUrl}
                 clientId={oauthClientId}
-                onClientIdChange={onOAuthClientIdChange}
+                onClientIdChange={(next) => {
+                  setOauthClientEditedByUser(true);
+                  setOauthClientFromAgent(false);
+                  onOAuthClientIdChange(next);
+                }}
                 clientSecret={oauthClientSecret}
-                onClientSecretChange={onOAuthClientSecretChange}
+                onClientSecretChange={(next) => {
+                  setOauthClientEditedByUser(true);
+                  setOauthClientFromAgent(false);
+                  onOAuthClientSecretChange(next);
+                }}
                 required
               />
-            )}
-          </div>
-        ) : null}
+            ),
+          };
+          return (
+            <div id={customOAuthFieldsId} role="region" aria-label="Your OAuth app">
+              {googleAgentSetupClient ? (
+                <GoogleOAuthAgentSetup
+                  {...sharedAgentSetupProps}
+                  alphaNotice={closedBetaGoogleWorkspace ? GOOGLE_WORKSPACE_CLOSED_BETA_ALPHA_NOTICE : null}
+                  workspaceServices={inlineWorkspaceServices}
+                  onWorkspaceServicesChange={inlineWorkspaceServices ? onWorkspaceServicesChange : undefined}
+                />
+              ) : (
+                <CustomerOAuthAgentSetup {...sharedAgentSetupProps} />
+              )}
+            </div>
+          );
+        })() : null}
 
         {usingVercel || !method || fields.length === 0 ? null : (
           fields.map((field) => (

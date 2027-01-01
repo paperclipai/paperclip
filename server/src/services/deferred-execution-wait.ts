@@ -2,6 +2,7 @@ import { HttpError } from "../errors.js";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { agentWakeupRequests, issues, type Db } from "@paperclipai/db";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
+import { attentionNeutralWakeupUpdate } from "./attention-live-invalidation.js";
 import { persistActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 
 export function executionRecoveryWait() {
@@ -41,12 +42,12 @@ export async function writeDeferredExecutionWait(db: Db, scope: { companyId: str
       ? (previous as Record<string, unknown>).reason : undefined;
     const reasonChanged = !previous || previousReason !== condition.reason;
     if (reasonChanged) await notifyDeferredExecutionWork(tx, scope);
-    const [saved] = await tx.update(agentWakeupRequests).set({
+    const [saved] = await tx.update(agentWakeupRequests).set(attentionNeutralWakeupUpdate({
       payload: sql`jsonb_set(coalesce(${agentWakeupRequests.payload}, '{}'::jsonb), '{executionWait}',
         ${options.replace ? sql`'{}'::jsonb` : sql`coalesce(${agentWakeupRequests.payload}->'executionWait', '{}'::jsonb)`}
           || ${JSON.stringify(condition)}::jsonb)`,
       updatedAt: new Date(),
-    }).where(receipt).returning({ id: agentWakeupRequests.id });
+    })).where(receipt).returning({ id: agentWakeupRequests.id });
     const issueId = current.payload?.issueId;
     if (saved && reasonChanged && typeof issueId === "string" && issueId && typeof condition.reason === "string") {
       const { publication } = await persistActivity(tx as unknown as Db, { companyId: scope.companyId, actorType: "system",
