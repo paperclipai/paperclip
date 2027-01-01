@@ -1877,6 +1877,12 @@ class TaskAccessClient(unittest.TestCase):
         return json.loads(stdout.getvalue())
 
     def assert_pickup_recovery(self, pages):
+        with patch.object(client_module, "http", return_value=pages["identity"]) as transport:
+            status = self.client.status()
+        transport.assert_called_once_with(ORIGIN + "/api/muse/v1/queries", {
+            "version": 1, "query": "identify", "clientVersion": client_module.VERSION,
+        }, CREDENTIAL_NAME)
+        self.assertEqual(status["bindingId"], pages["first"]["bindingId"])
         self.client.close()
         path = self.client.directory / "mailbox.json"
         assignment = pages["first"]["offer"]["assignmentId"]
@@ -1925,7 +1931,8 @@ class TaskAccessClient(unittest.TestCase):
             with closing(client_module.Client(BINDING)) as client:
                 with self.assertRaisesRegex(RuntimeError, "No matching offer"):
                     client.saved_offer(assignment)
-        for name in ("held", "stopped"):
+        controls = ("held", "stopped") if client_module.VERSION == "11" else ("stopped",)
+        for name in controls:
             page = read(mailbox, pages[name])
             self.assertNotIn("recoverRevision", page.get("instructions", ""))
             self.assertNotIn("offer", page)

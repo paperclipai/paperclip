@@ -69,7 +69,7 @@ import { ConnectedAggregatorApps } from "./app-detail/ConnectedAggregatorApps";
 import { isAppAggregator } from "@paperclipai/shared/aggregator-apps";
 import { useConnectionPermissionSave } from "./app-detail/useConnectionPermissionSave";
 import { accessFrom, accessIncludingInstalls, askFirstCatalogIds, connectionRequiresInstall, enabledCatalogIds, formattedExtraApprovalsByCatalogId } from "./app-detail/saved-permissions";
-import { actionPermissionMutation } from "./app-detail/action-permissions";
+import { actionPermissionMutation, quarantinedReviewMutation } from "./app-detail/action-permissions";
 import { RailwayAccessPanel } from "./app-detail/RailwayAccessPanel";
 import { ReviewPanel } from "./app-detail/ReviewPanel";
 import { AccessRetryBanner } from "./app-detail/AccessRetryBanner";
@@ -862,10 +862,16 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
   }, [apply, enabledIds, askFirstIds]);
 
   const reviewQuarantined = (allowedIds: string[]) => {
-    const quarantinedIds = new Set(quarantined.map((entry) => entry.id));
-    const nextEnabled = new Set([...enabledIds].filter((id) => !quarantinedIds.has(id)));
-    for (const id of allowedIds) nextEnabled.add(id);
-    apply({ enabled: nextEnabled, reviewed: quarantinedIds });
+    apply(quarantinedReviewMutation({
+      quarantined,
+      allowedIds,
+      enabledIds,
+      askFirstIds,
+      appSlug: brandKey,
+      methodKey: typeof connection?.config?.connectionMethodKey === "string"
+        ? connection.config.connectionMethodKey
+        : null,
+    }));
   };
 
   // Keep old bookmarks and OAuth return URLs working after Setup and Test were

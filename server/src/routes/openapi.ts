@@ -15429,8 +15429,10 @@ registerCurrentRoute({
 registerCurrentRoute({
   method: "delete", path: "/api/companies/{companyId}/agents/{agentId}/dot-binding", tags: ["agents"],
   summary: "Revoke a Dot connection and fence its active Paperclip assignments",
+  description: "Supply expectedBindingId to revoke only the displayed binding. A missing or different binding returns 409. Omit the parameter to revoke the current binding.",
+  query: z.object({ expectedBindingId: z.string().uuid().optional() }),
   responses: { 204: { description: "Dot connection revoked; external stop is unconfirmed" },
-    400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+    400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
 });
 
 registerCurrentRoute({

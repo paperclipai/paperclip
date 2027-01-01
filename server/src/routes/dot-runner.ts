@@ -85,7 +85,8 @@ export function dotRunnerRoutes(db: Db, resourceUrl?: LiveOrigin<string | undefi
   });
   router.delete(path, async (req, res) => {
     const input = await scope(req, true);
-    await broker.revoke(input.companyId, input.agentId, input.operatorId, undefined, undefined, "openai_dot");
+    const expectedBindingId = z.uuid().optional().parse(req.query.expectedBindingId);
+    await broker.revoke(input.companyId, input.agentId, input.operatorId, undefined, expectedBindingId, "openai_dot");
     res.status(204).end();
   });
   router.use((error: unknown, _req: Request, _res: unknown, next: (error: unknown) => void) => {

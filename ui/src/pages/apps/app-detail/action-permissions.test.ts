@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { actionPermissionMutation } from "./action-permissions";
+import { actionPermissionMutation, quarantinedReviewMutation } from "./action-permissions";
 import { finishAppPermissions } from "./useConnectionPermissionSave";
 
 describe("actionPermissionMutation", () => {
@@ -25,6 +25,59 @@ describe("actionPermissionMutation", () => {
     expect(actionPermissionMutation(["a"], "off", enabled, askFirst)).toEqual({
       enabled: new Set(["b", "c"]),
       askFirst: new Set(["b"]),
+    });
+  });
+});
+
+describe("quarantinedReviewMutation", () => {
+  const quarantined = [
+    { id: "gen-video", riskLevel: "write" as const },
+    { id: "del-asset", riskLevel: "destructive" as const },
+    { id: "list-info", riskLevel: "read" as const },
+  ];
+
+  it("applies recommended Ask-first defaults when enabling quarantined write/destructive actions for Higgsfield", () => {
+    expect(quarantinedReviewMutation({
+      quarantined,
+      allowedIds: ["gen-video", "del-asset", "list-info"],
+      enabledIds: new Set(["existing"]),
+      askFirstIds: new Set(),
+      appSlug: "higgsfield",
+      methodKey: "mcp-oauth",
+    })).toEqual({
+      enabled: new Set(["existing", "gen-video", "del-asset", "list-info"]),
+      askFirst: new Set(["gen-video", "del-asset"]),
+      reviewed: new Set(["gen-video", "del-asset", "list-info"]),
+    });
+  });
+
+  it("leaves Ask-first empty when the connector has no recommended Ask-first risk levels", () => {
+    expect(quarantinedReviewMutation({
+      quarantined,
+      allowedIds: ["gen-video", "list-info"],
+      enabledIds: new Set(),
+      askFirstIds: new Set(),
+      appSlug: "notion",
+      methodKey: "mcp-oauth",
+    })).toEqual({
+      enabled: new Set(["gen-video", "list-info"]),
+      askFirst: new Set(),
+      reviewed: new Set(["gen-video", "del-asset", "list-info"]),
+    });
+  });
+
+  it("preserves existing Ask-first choices when re-approving a changed tool and drops Ask-first when rejected", () => {
+    expect(quarantinedReviewMutation({
+      quarantined,
+      allowedIds: ["gen-video"],
+      enabledIds: new Set(["existing", "gen-video", "del-asset"]),
+      askFirstIds: new Set(["existing", "gen-video", "del-asset"]),
+      appSlug: "notion",
+      methodKey: "mcp-oauth",
+    })).toEqual({
+      enabled: new Set(["existing", "gen-video"]),
+      askFirst: new Set(["existing", "gen-video"]),
+      reviewed: new Set(["gen-video", "del-asset", "list-info"]),
     });
   });
 });

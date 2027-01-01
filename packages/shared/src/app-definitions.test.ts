@@ -931,6 +931,7 @@ describe("AppDefinition catalog", () => {
           app.slug === "okara" ||
           app.slug === "kitful" ||
           app.slug === "lovable" ||
+          app.slug === "higgsfield" ||
           app.slug === "greptile" ||
           (app.slug === "gmail" && method.capabilityProfile?.key === "archive")
         ) {
@@ -1035,7 +1036,7 @@ describe("AppDefinition catalog", () => {
       "similarweb",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(335);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(336);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -6802,4 +6803,31 @@ it("assigns at least one discovery category to every store-visible app definitio
     .filter((app) => !Array.isArray(app.categories) || app.categories.length === 0)
     .map((app) => app.slug);
   expect(uncategorized).toEqual([]);
+});
+
+it("includes Higgsfield as a hosted MCP OAuth DCR connector", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "higgsfield");
+  expect(app).toBeDefined();
+  expect(app!.categories).toEqual(["content", "ai"]);
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/higgsfield.png");
+  expect(getAppDefinitionForUrl("https://mcp.higgsfield.ai/mcp")?.slug).toBe("higgsfield");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "mcp-oauth",
+    transport: "mcp_remote",
+    auth: "oauth",
+    ownershipModes: ["dcr"],
+    grantKinds: ["user"],
+    riskTier: "S4",
+    defaults: {
+      serverUrl: "https://mcp.higgsfield.ai/mcp",
+      discoveryUrl: "https://mcp.higgsfield.ai/.well-known/oauth-protected-resource/mcp",
+      scopesHint: ["openid", "email", "offline_access"],
+    },
+  });
+  expect(app!.reviewedTools).toMatchObject({
+    quarantineNewEntries: true,
+    unlisted: "write",
+  });
+  expect(app!.agentInstructions?.id).toBe("higgsfield-default-v1");
 });
