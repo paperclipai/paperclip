@@ -113,6 +113,7 @@ export async function selectIssueListCandidatePage(
     participantAgentId?: string;
     createdFromIssueId?: string;
     touchedByUserId?: string;
+    unreadOnly?: boolean;
     inboxArchivedByUserId?: string;
     hasSearch: boolean;
     taskSearch: TaskSearch;
@@ -132,6 +133,7 @@ export async function selectIssueListCandidatePage(
     participantAgentId,
     createdFromIssueId,
     touchedByUserId,
+    unreadOnly = false,
     inboxArchivedByUserId,
     hasSearch,
     taskSearch,
@@ -146,6 +148,7 @@ export async function selectIssueListCandidatePage(
     return measure(() => selectParticipationCandidates(db, {
       companyId,
       touchedByUserId,
+      unreadOnly,
       inboxArchivedByUserId,
       baseConditions,
       priorityOrder,

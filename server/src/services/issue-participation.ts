@@ -256,3 +256,95 @@ export function touchedByUserCondition(
     )
   `;
 }
+
+export function withdrawnForUserReceiptFilter(companyId: string, userId: string) {
+  return sql<boolean>`(
+    ${activityLog.companyId} = ${companyId}
+    AND (${activityLog.details} ->> 'handledForUserId') = ${userId}
+    AND ${activityLog.details} -> 'receipt' ->> 'outcome' = 'withdrawn'
+  )`;
+}
+
+export function withdrawnForUserCondition(companyId: string, userId: string, readAt: SQL) {
+  return sql<boolean>`EXISTS (
+    SELECT 1
+    FROM ${activityLog}
+    WHERE ${withdrawnForUserReceiptFilter(companyId, userId)}
+      AND ${activityLog.details} -> 'receipt' ->> 'issueId' = ${issues.id}::text
+      AND ${activityLog.createdAt} > ${readAt}
+  )`;
+}
+
+export function buildUserTouchWatermarkExprs(params: {
+  userId: string;
+  lastCommentAt: SQL;
+  lastReadAt: SQL;
+}) {
+  const { userId, lastCommentAt, lastReadAt } = params;
+  const myLastRequestReadAt = sql<Date>`GREATEST(
+    COALESCE(${lastCommentAt}, to_timestamp(0)),
+    COALESCE(${lastReadAt}, to_timestamp(0))
+  )`;
+  const myLastTouchAt = sql<Date>`GREATEST(
+    COALESCE(${lastCommentAt}, to_timestamp(0)),
+    COALESCE(${lastReadAt}, to_timestamp(0)),
+    COALESCE(
+      CASE
+        WHEN ${issues.createdByUserId} = ${userId} AND ${humanCreatedIssueCondition()}
+        THEN ${issues.createdAt}
+        ELSE NULL
+      END,
+      to_timestamp(0)
+    ),
+    COALESCE(
+      CASE
+        WHEN ${issues.assigneeUserId} = ${userId}
+        THEN ${issues.createdAt}
+        ELSE NULL
+      END,
+      to_timestamp(0)
+    )
+  )`;
+  return { myLastTouchAt, myLastRequestReadAt };
+}
+
+export function buildUnreadActivityFromWatermarksCondition(params: {
+  companyId: string;
+  userId: string;
+  myLastTouchAt: SQL;
+  myLastRequestReadAt: SQL;
+  lastExternalCommentAt?: SQL;
+  latestPendingRequestAt?: SQL;
+  latestWithdrawnAt?: SQL;
+}) {
+  const {
+    companyId,
+    userId,
+    myLastTouchAt,
+    myLastRequestReadAt,
+    lastExternalCommentAt,
+    latestPendingRequestAt,
+    latestWithdrawnAt,
+  } = params;
+  const externalCommentBranch = lastExternalCommentAt
+    ? sql`${lastExternalCommentAt} > ${myLastTouchAt}`
+    : sql`EXISTS (
+        SELECT 1
+        FROM ${issueComments}
+        WHERE ${issueComments.issueId} = ${issues.id}
+          AND ${issueComments.companyId} = ${companyId}
+          AND ${issueComments.deletedAt} IS NULL
+          AND (
+            ${issueComments.authorUserId} IS NULL
+            OR ${issueComments.authorUserId} <> ${userId}
+          )
+          AND ${issueComments.createdAt} > ${myLastTouchAt}
+      )`;
+  const pendingRequestBranch = latestPendingRequestAt
+    ? sql`(${issues.status} NOT IN ('done', 'cancelled') AND ${latestPendingRequestAt} > ${myLastRequestReadAt})`
+    : pendingUserRequestCondition(companyId, userId, myLastRequestReadAt);
+  const withdrawnBranch = latestWithdrawnAt
+    ? sql`(${latestWithdrawnAt} > ${myLastRequestReadAt})`
+    : withdrawnForUserCondition(companyId, userId, myLastRequestReadAt);
+  return sql<boolean>`(${pendingRequestBranch} OR ${withdrawnBranch} OR ${externalCommentBranch})`;
+}

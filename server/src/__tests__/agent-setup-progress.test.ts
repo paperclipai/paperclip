@@ -304,7 +304,7 @@ describe("agent setup progress", () => {
       .get(`/api/agent-setup-progress/${handoff.progress.id}/oauth-client`)
       .expect(404);
 
-    // Non-Google purposes reject OAuth client submission.
+    // Non-OAuth purposes reject OAuth client submission.
     const aws = (await request(server)
       .post(`/api/companies/${org.id}/agent-setup-progress`)
       .send({ purpose: "aws_connection", subjectId: org.connectionId })
@@ -314,6 +314,43 @@ describe("agent setup progress", () => {
       .set("Authorization", `Bearer ${aws.token}`)
       .send({ clientId: "123.apps.googleusercontent.com" })
       .expect(422);
+  });
+
+  it("encrypts and hands back generic customer OAuth client credentials (e.g. X) only to the setup creator", async () => {
+    const org = await company();
+    const server = app([org.id]);
+    const created = await request(server)
+      .post(`/api/companies/${org.id}/agent-setup-progress`)
+      .send({ purpose: "oauth_connection", subjectId: "x" })
+      .expect(201);
+    const handoff = created.body as AgentSetupProgressHandoff;
+    expect(handoff.urls.oauthClient).toContain(`/api/agent-setup-progress/${handoff.progress.id}/oauth-client`);
+    expect(handoff.progress.hasOAuthClient).toBe(false);
+
+    const submitted = await request(server)
+      .post(`/api/agent-setup-progress/${handoff.progress.id}/oauth-client`)
+      .set("Authorization", `Bearer ${handoff.token}`)
+      .send({ clientId: "x-client-id-123", clientSecret: "x-client-secret-456" })
+      .expect(200);
+    expect(submitted.body.hasOAuthClient).toBe(true);
+    expect(JSON.stringify(submitted.body)).not.toContain("x-client-secret-456");
+
+    const fetched = await request(server)
+      .get(`/api/agent-setup-progress/${handoff.progress.id}/oauth-client`)
+      .expect(200);
+    expect(fetched.headers["cache-control"]).toBe("no-store");
+    expect(fetched.body).toEqual({
+      clientId: "x-client-id-123",
+      clientSecret: "x-client-secret-456",
+    });
+
+    const otherUserId = `other-${randomUUID()}`;
+    await db.insert(companyMemberships).values({
+      companyId: org.id, principalType: "user", principalId: otherUserId, status: "active", membershipRole: "member",
+    });
+    await request(app([org.id], otherUserId))
+      .get(`/api/agent-setup-progress/${handoff.progress.id}/oauth-client`)
+      .expect(404);
   });
 
   it("encrypts and hands back Discord bot credentials only to the setup creator", async () => {
