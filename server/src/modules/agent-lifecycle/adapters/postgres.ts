@@ -159,7 +159,7 @@ async function changeLockedAgent(tx: Db, effects: LifecycleEffects, agent: Lifec
     if (company.status === "paused") holds.push("company_paused");
   }
   if (command === "pause") holds = [...new Set([...holds, reason])];
-  if (command === "resume") holds = holds.filter(hold => reason === "user" ? ["budget", "company_archived", "company_paused"].includes(hold) : hold !== reason);
+  if (command === "resume") holds = holds.filter(hold => reason === "user" ? ["budget", "budget_unpriced", "company_archived", "company_paused"].includes(hold) : hold !== reason);
   const blockingHolds = holds.filter(hold => hold !== "setup" || !["preparing", "verifying"].includes(agent.lifecycleState));
   let next = command === "reconcile"
     ? blockingHolds.length && !["pausing", "paused"].includes(agent.lifecycleState) ? "pausing" as const
@@ -217,7 +217,7 @@ async function changeLockedAgent(tx: Db, effects: LifecycleEffects, agent: Lifec
 
 /** Apply a computed hold without resolving policies or opening another transaction. */
 export async function applyAgentPolicyHoldsInTransaction(tx: Db, effects: LifecycleEffects,
-  companyId: string, agentId: string, patch: { budget?: boolean; companyStatus?: string; restartPause?: boolean }, lockedAgent?: LifecycleRow) {
+  companyId: string, agentId: string, patch: { budget?: boolean; budgetUnpriced?: boolean; companyStatus?: string; restartPause?: boolean }, lockedAgent?: LifecycleRow) {
   if (!("nestedIndex" in tx)) throw new AgentLifecycleConflict("Policy holds require the caller's accounting transaction");
   const agent = lockedAgent ?? (await tx.select().from(agents).where(and(
     eq(agents.id, agentId), eq(agents.companyId, companyId),
@@ -227,6 +227,10 @@ export async function applyAgentPolicyHoldsInTransaction(tx: Db, effects: Lifecy
   if (patch.budget !== undefined) {
     holds = holds.filter(hold => hold !== "budget");
     if (patch.budget) holds.push("budget");
+  }
+  if (patch.budgetUnpriced !== undefined) {
+    holds = holds.filter(hold => hold !== "budget_unpriced");
+    if (patch.budgetUnpriced) holds.push("budget_unpriced");
   }
   if (patch.companyStatus !== undefined) {
     holds = holds.filter(hold => hold !== "company_paused" && hold !== "company_archived");

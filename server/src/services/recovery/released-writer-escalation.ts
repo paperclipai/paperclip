@@ -5,7 +5,6 @@ import { logger } from "../../middleware/logger.js";
 import { persistActivity, publishActivity } from "../activity-log.js";
 import { issueService } from "../issues.js";
 import { readRemoteWorkspaceWriterHold, releaseSupersededRemoteWorkspaceWriter, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE } from "../remote-workspace-writer-hold.js";
-import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
 import { deliverPendingRecoveryWakes, invalidatePendingRecoveryWakeCache, type PendingRecoveryWake, type RehomeWakeup } from "./legacy-workspace-rehome.js";
 
 export const RELEASED_WORKSPACE_WRITER_SCHEMA = "paperclip.released-workspace-writer.v1";
@@ -152,7 +151,6 @@ async function continueOne(tx: Db, input: { actionId: string; companyId: string;
   }).where(and(eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, action.id)));
   await tx.update(issues).set({ status: "todo", unblockDescriptor: null, blockedTransitionAt: null,
     blockedOwnerNotifiedAt: null, updatedAt: now }).where(and(eq(issues.companyId, input.companyId), eq(issues.id, issue.id)));
-  await notifyStatusCardIssueChange(tx, input.companyId);
   const activity = await persistActivity(tx, { companyId: input.companyId, actorType: "system", actorId: WAKE.actorId,
     action: "issue.workspace_writer_released_continued", entityType: "issue", entityId: issue.id, runId: run.id,
     details: { recoveryActionId: action.id, status: "todo", note: RELEASED_WORKSPACE_WRITER_NOTE, _previous: { status: "blocked" } } });

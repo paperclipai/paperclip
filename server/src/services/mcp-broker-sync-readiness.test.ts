@@ -40,15 +40,6 @@ vi.mock("./cloud-runtime-identity.js", () => ({
   onCloudRuntimeIdentityChange: () => () => {},
 }));
 
-vi.mock("./cloud-stack-jws.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("./cloud-stack-jws.js")>();
-  return {
-    ...actual,
-    cloudStackAuthConfigFromEnv: () => undefined,
-    createCloudStackJwsClient: vi.fn(),
-  };
-});
-
 vi.mock("./instance-settings.js", () => ({
   instanceSettingsService: () => ({
     getExperimentalReadOnly: async () => ({ enableOpenAiDot: false }),

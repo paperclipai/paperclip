@@ -565,6 +565,21 @@ that classification finishes.
   its detach acknowledgement. It reports a startup deadline failure instead
   of claiming that an unfinished bootstrap detached safely. A queued turn
   waits for the previous executor to finish releasing its task resources.
+- A warm session gives each following run its own turn and item IDs. Reattachment
+  reads them from the saved authority of that run, for local and remote runners.
+- A warm local runner reconnects through the HTTP listener when it moves to its
+  next run. A remote runner that dials the server (`dial_wss`) does the same.
+  Shutdown closes run admission, waits up to 8 seconds for such moves in
+  progress, and then closes the listener. The gate for new ones closes in the
+  same step that finds none in progress, so none can start without the listener.
+  A run that has not started its move by then starts it on the next server or
+  continues in a fresh run. Shutdown does not hold the listener for a runner that
+  the server dials.
+- After a hard kill in the middle of such a move, the next server cannot adopt
+  the runner. The run has no turn yet. Paperclip stops that exact runner process,
+  so the fresh run that continues the task does not wait for it to exit. It proves
+  the process identity again before each signal, and also stops children that
+  remain in the runner's process group.
 - A verified dead runner starts a replacement from the same durable root and
   resumes the same provider checkpoint. Only the operating-system PID changes.
 - A prepared remote workspace interrupted before the executor's first claim
@@ -610,14 +625,19 @@ A resumed sandbox lease can contain a workspace whose provider never started. A 
 
 ### Runner lifecycle default
 
-New native Codex, Claude and OpenCode agents store no `lifecycleMode`. For Codex
-and OpenCode on a local target, the controller resolves that to `warm` with the default 5-minute idle
+New native Codex, Claude and OpenCode agents store no `lifecycleMode`. For them
+on a local target, the controller resolves that to `warm` with the default 5-minute idle
 window (`resolveHeartbeatNativeLifecyclePolicy`), so a follow-up turn on the same
 task reuses the live runner and provider session instead of launching and
-loading them again. Claude (ACPX) relaunches its provider process on every
-follow-up turn by design, so warm does not shorten its follow-up and it resolves
-to `per_turn`, as do remote targets, other harnesses and managed providers
-without warm support. An explicit `per_turn` or `warm` choice
+loading them again. Claude (ACPX) still replaces its provider process between runs,
+so that no late tool call of one run can reach the next. A warm runner does this
+while it is idle: 400 ms after the finished turn is acknowledged it retires the old process,
+starts a fresh one and loads the session (`prepare_idle_provider`), and the next
+run adopts that ready process. A runner on a task host does the same while it waits.
+At most eight idle local sessions stay warm (`LOCAL_WARM_IDLE_SESSION_LIMIT`). The
+least recently used ones save their state and stop, and start cold on their next message.
+Remote targets without a reusable lease, other harnesses and managed providers without warm
+support resolve to `per_turn`. An explicit `per_turn` or `warm` choice
 ("Turn by turn" or "Warm session" in the agent's Runner lifecycle field) always
 wins, and a session keeps the policy it was admitted with. The measurements are
 in [`plans/2026-11-07-warm-follow-up-ttft.md`](plans/2026-11-07-warm-follow-up-ttft.md).
@@ -628,6 +648,16 @@ controller dies without suspending it, runnerd proves after the grace that no
 controller re-authenticated, stops its provider, keeps its durable state for a
 cold resume, and exits. A graceful controller shutdown suspends idle warm
 sessions first. A per-turn local runner keeps its connection-lease bound.
+
+On a task host (a Paperclip sandbox or Paperclip Computer), a warm runner also stays
+up after its turn. The next message attaches to it, and no runner starts. The runner
+parks (saves its state and stops) after 15 minutes, or at the end of a shorter idle
+window. It parks earlier when the controller restarts or the tenant prepares for sleep.
+Until then it counts as idle work, so its machine stays awake. Set
+`PAPERCLIP_WARM_RUNNER_PARK_DELAY_MS` on the controller to change the 15 minutes, up to
+the idle window. A lower value uses less memory and machine time, and `0` parks right
+after each turn. After it parks, the controller keeps the session for the rest of the
+window.
 
 Only successful turns retain a live warm provider session. A structured failed
 or cancelled result must retire that session and collect its managed files before

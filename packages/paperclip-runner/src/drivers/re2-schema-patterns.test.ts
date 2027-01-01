@@ -159,6 +159,31 @@ it("compacts tools/list schemas below agy's MCP budget while preserving property
   const setTaskMonitor = listed.find(tool => tool.name === "set_task_monitor");
   expect(JSON.stringify(setTaskMonitor?.inputSchema)).toContain('"null"');
 
+  // Oversized string enums (like create_project.icon's 363-icon catalog) are omitted from tools/list
+  // to stay within MCP schema budgets, while tools/call still enforces the full original enum.
+  const createProject = listed.find(tool => tool.name === "create_project");
+  const createProjectIcon = (createProject?.inputSchema as { properties?: Record<string, Record<string, unknown>> })
+    ?.properties?.icon;
+  expect(createProjectIcon).toEqual({ type: ["string", "null"] });
+  const acceptedIcon = await rpc(bridge, {
+    id: 8,
+    method: "tools/call",
+    params: {
+      name: "create_project",
+      arguments: { idempotencyKey: "icon-valid-1", name: "Marketing", icon: "megaphone" },
+    },
+  });
+  expect(acceptedIcon.result.isError).not.toBe(true);
+  const rejectedIcon = await rpc(bridge, {
+    id: 9,
+    method: "tools/call",
+    params: {
+      name: "create_project",
+      arguments: { idempotencyKey: "icon-invalid-1", name: "Marketing", icon: "not-a-real-icon" },
+    },
+  });
+  expect(rejectedIcon.result.isError).toBe(true);
+
   // paperclip_finish, paperclip_block, and request_human_input must be present, compacted, and canonical-only.
   const finish = listed.find(tool => tool.name === "paperclip_finish") as { description?: string; inputSchema: Record<string, unknown> } | undefined;
   const block = listed.find(tool => tool.name === "paperclip_block") as { description?: string; inputSchema: Record<string, unknown> } | undefined;
@@ -166,7 +191,7 @@ it("compacts tools/list schemas below agy's MCP budget while preserving property
   expect(finish).toBeDefined();
   expect(block).toBeDefined();
   expect(humanInput).toBeDefined();
-  expect(finish!.description).toBe("Report completed work, work requiring review, or an explicit wait.");
+  expect(finish!.description).toBe("Report completed work, an explicit approval or named reviewer handoff, or an explicit wait.");
   expect(block!.description?.endsWith(".")).toBe(true);
   expect(Buffer.byteLength(JSON.stringify(finish), "utf8")).toBeLessThan(2_500);
   expect(Buffer.byteLength(JSON.stringify(block), "utf8")).toBeLessThan(2_500);
@@ -181,7 +206,7 @@ it("compacts tools/list schemas below agy's MCP budget while preserving property
   expect(JSON.stringify(humanInput!.inputSchema)).not.toContain('"allOf"');
   expect(JSON.stringify(finish!.inputSchema)).not.toContain('"if"');
 
-  // Full live capability catalog (all 77 tools including request_human_input's full questionSet) must also stay under budget.
+  // Full live capability catalog (all 80 tools including request_human_input's full questionSet) must also stay under budget.
   const { CAPABILITY_SEMANTIC_TOOL_CATALOG } = await import("../semantic-tools/catalog.js");
   const liveBridge = await startRunnerToolBridge({
     preserveToolNames: true,
@@ -197,7 +222,7 @@ it("compacts tools/list schemas below agy's MCP budget while preserving property
   bridges.push(liveBridge);
   const liveListed = (await rpc(liveBridge, { id: 1, method: "tools/list" })).result.tools!;
   const liveTotalBytes = liveListed.reduce((sum, tool) => sum + Buffer.byteLength(JSON.stringify(tool), "utf8"), 0);
-  expect(liveTotalBytes).toBeLessThan(36_500);
+  expect(liveTotalBytes).toBeLessThan(40_500);
   const liveHumanInput = liveListed.find(tool => tool.name === "request_human_input")!;
   expect(Buffer.byteLength(JSON.stringify(liveHumanInput), "utf8")).toBeLessThan(2_500);
   expect(((liveHumanInput.inputSchema.properties as Record<string, { properties?: Record<string, unknown> }>).payload?.properties)).not.toHaveProperty("questions");

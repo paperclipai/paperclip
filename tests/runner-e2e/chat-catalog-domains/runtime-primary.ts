@@ -1,3 +1,4 @@
+import { conversationComposer } from "../chat-task-navigation.js";
 import { expect } from "@playwright/test";
 import { checks, type Entity } from "./internal-support.js";
 import { createAuthenticatedPerson, enrollPrerequisitePerson } from "./identity-auth.js";
@@ -146,7 +147,7 @@ export const runtimePrimaryCases = [runtimeDefinition("agents.choose-primary", a
     state.replacementConfirmed = true;
     // Revisit the valid recent source before opening the normal Chat landing.
     await ctx.input.page.goto(source, { waitUntil: "domcontentloaded" });
-    await expect(ctx.input.page.getByTestId("task-chat-composer-input")).toBeVisible();
+    await expect(conversationComposer(ctx.input.page)).toBeVisible();
     const chats = `/api/companies/${ctx.input.fixtures.company.id}/chats`;
     state.chatCountBeforeNavigation = (await ctx.input.api.get<Entity[]>(chats)).length;
     state.sourceBeforeNavigation = ctx.issue()?.id;

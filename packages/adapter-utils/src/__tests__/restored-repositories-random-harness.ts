@@ -561,7 +561,17 @@ async function restoreRepeatedly(seed: number, mode: typeof MODES[number], histo
   return { allGitChanges, conflicts, unknownIncludes, keptFolders };
 }
 
-export function registerRestoredRepositoriesRandomSuite(selectedMode: RestoredRepositoryRandomMode) {
+export type RestoredRepositoryRandomLimits = "ordinary limits" | "small limits";
+
+export function registerRestoredRepositoriesRandomSuite(
+  selectedMode: RestoredRepositoryRandomMode,
+  selectedLimits?: RestoredRepositoryRandomLimits,
+) {
+  const cases = [
+    { mode: selectedMode, limits: "ordinary limits" as const, count: SEQUENCES },
+    { mode: selectedMode, limits: "small limits" as const, count: SMALL_SEQUENCES },
+  ].filter((entry) => selectedLimits === undefined || entry.limits === selectedLimits);
+
   describe("random sequences of restores", () => {
     beforeAll(async () => {
       root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "restored-sequences-")));
@@ -572,10 +582,7 @@ export function registerRestoredRepositoriesRandomSuite(selectedMode: RestoredRe
     });
     afterAll(async () => { await fs.rm(root, { recursive: true, force: true }); });
 
-    it.each([
-      { mode: selectedMode, limits: "ordinary limits", count: SEQUENCES },
-      { mode: selectedMode, limits: "small limits", count: SMALL_SEQUENCES },
-    ])(
+    it.each(cases)(
     "never put an unknown setting or hook into effect according to Git, never add a link out of the workspace in a Git folder or objects from outside, and keep user files and local hooks ($mode, $limits, $count sequences)", async ({ mode, limits, count }) => {
     const failures: string[] = [];
     let allGitChanges = 0, conflicts = 0, unknownIncludes = 0, keptFolders = 0;

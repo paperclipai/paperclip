@@ -1,16 +1,18 @@
-import { and, eq, inArray, ne } from "drizzle-orm";
+import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import { agents, heartbeatRuns, issues, issueWorkProducts, nativeRunFinalizations, nativeRunResults, projects, type Db } from "@paperclipai/db";
 import { isConversation } from "../agent-conversations.js";
 import { createPullRequestMergeStateResolver, extractGitHubPullRequestReferences } from "../github-pull-request-merge.js";
 import { GIT_CREDENTIAL_TOKEN_ENV_KEY, resolveGitHubApiCredential, type GitHubApiCredential } from "../git-credentials.js";
 import { resolveGitHubCompletionCredentials } from "../github-operation-credentials.js";
-import { isLowTrustQuarantined } from "../source-trust.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { parseWorkProductReference } from "../work-product-references.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-review-participant.js";
 import { LOW_TRUST_PR_BRANCH_PREFIX } from "./propose-pull-request-safety.js";
 
 export class NativePullRequestCompletionError extends Error {}
+
+const MAX_VERIFIABLE_PULL_REQUESTS = 100;
+const VERIFY_PULL_REQUEST_CONCURRENCY = 10;
 
 type Binding = { companyId: string; issueId: string; runId: string; lockSources?: boolean };
 
@@ -51,12 +53,10 @@ function isLowTrustProposedDraftPullRequestProduct(
     url: string | null;
     status: string;
     metadata: unknown;
-    sourceTrust: unknown;
   },
   verifiedReceipts: ReturnType<typeof extractVerifiedLowTrustProposalReceipts>,
 ): boolean {
   if (product.status !== "draft") return false;
-  if (!isLowTrustQuarantined(product.sourceTrust as Parameters<typeof isLowTrustQuarantined>[0])) return false;
   const normalizedId = product.id.trim().toLowerCase();
   const expectedPrKey = verifiedReceipts.prKeysByWorkProductId.get(normalizedId);
   if (!expectedPrKey) return false;
@@ -78,10 +78,11 @@ function isLowTrustProposedDraftPullRequestProduct(
 }
 
 export async function nativePullRequestCompletionReferences(db: Db, binding: Binding, result: unknown) {
+  const conversation = sql`${issues.conversationAgentId} is not null and nullif(${issues.conversationUserId}, '') is not null`;
   const sourceQuery = db.select({
     issue: issues,
-    context: heartbeatRuns.contextSnapshot,
-    resultJson: heartbeatRuns.resultJson,
+    context: sql`case when ${conversation} then null else ${heartbeatRuns.contextSnapshot} end`.mapWith(heartbeatRuns.contextSnapshot),
+    resultJson: sql`case when ${conversation} then null else ${heartbeatRuns.resultJson} end`.mapWith(heartbeatRuns.resultJson),
     agentId: heartbeatRuns.agentId,
   }).from(issues)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.companyId, binding.companyId),
@@ -99,13 +100,12 @@ export async function nativePullRequestCompletionReferences(db: Db, binding: Bin
     url: issueWorkProducts.url,
     status: issueWorkProducts.status,
     metadata: issueWorkProducts.metadata,
-    sourceTrust: issueWorkProducts.sourceTrust,
     createdByRunId: issueWorkProducts.createdByRunId,
   }).from(issueWorkProducts)
     .where(and(eq(issueWorkProducts.companyId, binding.companyId), eq(issueWorkProducts.issueId, binding.issueId),
-      eq(issueWorkProducts.type, "pull_request"), ne(issueWorkProducts.status, "archived"))).limit(21);
+      eq(issueWorkProducts.type, "pull_request"), ne(issueWorkProducts.status, "archived"))).limit(MAX_VERIFIABLE_PULL_REQUESTS + 1);
   const products = await (binding.lockSources ? query.for("share", { noWait: true }) : query);
-  if (products.length > 20) throw new NativePullRequestCompletionError("Too many pull request deliverables to verify. Keep the task active and verify a bounded delivery scope.");
+  if (products.length > MAX_VERIFIABLE_PULL_REQUESTS) throw new NativePullRequestCompletionError("Too many pull request deliverables to verify. Keep the task active and verify a bounded delivery scope.");
 
   const verifiedReceipts = extractVerifiedLowTrustProposalReceipts(source.resultJson);
   const originatingRunIds = Array.from(
@@ -116,7 +116,7 @@ export async function nativePullRequestCompletionReferences(db: Db, binding: Bin
             p.status === "draft" &&
             typeof p.createdByRunId === "string" &&
             p.createdByRunId !== binding.runId &&
-            isLowTrustQuarantined(p.sourceTrust as Parameters<typeof isLowTrustQuarantined>[0]),
+            record(p.metadata).proposedByLowTrust === true,
         )
         .map(p => p.createdByRunId!),
     ),
@@ -218,7 +218,7 @@ export async function nativePullRequestCompletionReferences(db: Db, binding: Bin
       return isLowTrustProposal ? [] : values;
     }),
   ]).filter(reference => !lowTrustProposedPrKeys.has(nativePullRequestCompletionKey(reference)));
-  if (references.length > 20) throw new NativePullRequestCompletionError("Too many pull request deliverables to verify. Keep the task active and verify a bounded delivery scope.");
+  if (references.length > MAX_VERIFIABLE_PULL_REQUESTS) throw new NativePullRequestCompletionError("Too many pull request deliverables to verify. Keep the task active and verify a bounded delivery scope.");
   return references;
 }
 
@@ -255,10 +255,15 @@ export async function verifyNativePullRequestCompletion(db: Db, binding: Binding
   const resolve = createPullRequestMergeStateResolver(db, {
     credentialProvider: () => credential ??= resolveCompletionCredential(db, binding),
   });
-  const signal = AbortSignal.timeout(10_000);
-  const states = await Promise.all(references.map(async reference => {
-    try { return await resolve(binding.companyId, reference, signal); } catch { return "unknown"; }
-  }));
+  const states: string[] = [];
+  for (let offset = 0; offset < references.length; offset += VERIFY_PULL_REQUEST_CONCURRENCY) {
+    const batch = references.slice(offset, offset + VERIFY_PULL_REQUEST_CONCURRENCY);
+    const signal = AbortSignal.timeout(10_000);
+    const batchStates = await Promise.all(batch.map(async reference => {
+      try { return await resolve(binding.companyId, reference, signal); } catch { return "unknown"; }
+    }));
+    states.push(...batchStates);
+  }
   const pending = references.filter((_, index) => states[index] !== "merged");
   if (pending.length) throw new NativePullRequestCompletionError(
     `Task pull request deliverables have not been verified as merged: ${pending.map(nativePullRequestCompletionKey).join(", ")}. ` +

@@ -21,7 +21,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { useCompany } from "@/context/CompanyContext";
 import { useDialogActions } from "@/context/DialogContext";
-import { useCloudInstance } from "@/hooks/useCloudInstance";
+import { useDeploymentHealth } from "@/hooks/useDeploymentHealth";
 import { useHiddenSettings } from "@/hooks/useHiddenSettings";
 import { useCompanyOrder } from "@/hooks/useCompanyOrder";
 import { useSignOut } from "@/hooks/useSignOut";
@@ -150,7 +150,8 @@ function BuiltinCompanyMenu({ open: controlledOpen, onOpenChange }: SidebarCompa
   const switcherNoun = "organization";
   const currentName = selectedCompany?.name ?? null;
   // Managed hosts forbid local company creation. Their extension owns that action.
-  const companyCreationManaged = Boolean(useCloudInstance());
+  const health = useDeploymentHealth();
+  const companyCreationManaged = (health?.features?.companyCreation?.mode ?? "local") !== "local";
 
   const signOutMutation = useSignOut({ onSignedOut: closeNavigationChrome });
 

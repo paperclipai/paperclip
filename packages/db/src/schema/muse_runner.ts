@@ -59,7 +59,11 @@ export const museMailboxItems = pgTable("muse_mailbox_items", {
   kind: text("kind").$type<"assignment" | "operation_result" | "authority_revoked" | "readiness_challenge" | "follow_up" | "input_available">().notNull(),
   signalAttempt: integer("signal_attempt").notNull().default(0), signalNotifiedAt: time("signal_notified_at"),
   sourceEventId: text("source_event_id").notNull(), references: jsonb("references").$type<Record<string, unknown>>().notNull(), createdAt: time("created_at").notNull().defaultNow(),
-}, t => [uniqueIndex("muse_mailbox_event_uq").on(t.bindingId, t.bindingGeneration, t.sourceEventId), index("muse_mailbox_cursor_idx").on(t.bindingId, t.bindingGeneration, t.id)]);
+}, t => [
+  uniqueIndex("muse_mailbox_event_uq").on(t.bindingId, t.bindingGeneration, t.sourceEventId),
+  index("muse_mailbox_cursor_idx").on(t.bindingId, t.bindingGeneration, t.id),
+  index("muse_mailbox_offer_idx").on(t.assignmentId, t.id).where(sql`${t.kind} = 'assignment'`).concurrently(),
+]);
 
 /** Native input is not consumed by transport delivery; only an exact same-turn consume receipt can do that. */
 export const museInputDeliveries = pgTable("muse_input_deliveries", {

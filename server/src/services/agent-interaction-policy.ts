@@ -1,6 +1,7 @@
 import { agents, issues, type Db } from "@paperclipai/db";
 import { extractAgentMentionIds, isUuidLike, type AgentInteractionPermissionKey } from "@paperclipai/shared";
 import { and, eq, inArray, or, sql } from "drizzle-orm";
+import { inUuidArray } from "../database-id-filter.js";
 import { forbidden, notFound } from "../errors.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { preparedStatement, supportsPreparedStatements } from "./prepared-statements.js";
@@ -184,4 +185,103 @@ export async function agentInteractionDenial(
 export async function assertAgentInteraction(db: Db | DbTransaction, input: AgentInteractionInput): Promise<void> {
   const denial = await agentInteractionDenial(db, input);
   if (denial) throw forbidden(`Agent interaction is disabled by ${denial.permission}. A human permission manager can change this setting.`, denial);
+}
+
+export async function assertAgentBatchEditInteraction(
+  db: Db | DbTransaction,
+  input: {
+    companyId: string;
+    actorAgentId?: string | null;
+    actorCompanyId?: string;
+    issues: ReadonlyArray<{
+      id: string;
+      assigneeAgentId: string | null;
+      conversationAgentId: string | null;
+    }>;
+    lock?: boolean | "update";
+  },
+): Promise<void> {
+  if (input.issues.length === 0) return;
+  const origin = currentPluginInteractionOrigin();
+  const actorCompanyId = input.actorCompanyId ?? input.companyId;
+  if (origin && origin.companyId !== actorCompanyId) throw notFound("Company resource not found");
+  const actorAgentId = origin?.agentId ?? input.actorAgentId;
+  if (!actorAgentId) return;
+
+  const ownerOf = (task: { assigneeAgentId: string | null; conversationAgentId: string | null }) =>
+    task.conversationAgentId ?? task.assigneeAgentId ?? null;
+  const ownerAgentIds = [...new Set(
+    input.issues
+      .map(ownerOf)
+      .filter((id): id is string => Boolean(id)),
+  )];
+  const agentIds = [...new Set([actorAgentId, ...ownerAgentIds])].sort();
+
+  const agentQuery = db
+    .select({ id: agents.id, companyId: agents.companyId, permissions: agents.permissions })
+    .from(agents)
+    .where(
+      or(
+        and(eq(agents.companyId, input.companyId), inUuidArray(agents.id, agentIds)),
+        and(eq(agents.companyId, actorCompanyId), eq(agents.id, actorAgentId)),
+      ),
+    )
+    .orderBy(agents.id);
+  const rows = await (input.lock
+    ? agentQuery.for(input.lock === "update" ? "no key update" : "share")
+    : agentQuery);
+  if (!rows.some((row) => row.id === actorAgentId && row.companyId === actorCompanyId)) {
+    throw notFound("Agent not found");
+  }
+  const byId = new Map(rows.map((row) => [row.id, row.permissions]));
+
+  const isDisabled = (policyAgentId: string, permission: AgentInteractionPermissionKey): boolean => {
+    const permissions = byId.get(policyAgentId);
+    const interactions =
+      permissions && typeof permissions === "object"
+        ? (permissions as Record<string, unknown>).interactions
+        : null;
+    return Boolean(
+      interactions &&
+        typeof interactions === "object" &&
+        (interactions as Record<string, unknown>)[permission] === false,
+    );
+  };
+
+  for (const task of input.issues) {
+    const targetAgentId = ownerOf(task);
+    if (targetAgentId === actorAgentId) continue;
+    if (isDisabled(actorAgentId, "canEditOtherTasks")) {
+      const denial: AgentInteractionDenial = {
+        code: "agent_interaction_denied",
+        operation: "edit",
+        permission: "canEditOtherTasks",
+        direction: "outgoing",
+        policyAgentId: actorAgentId,
+        actorAgentId,
+        targetAgentId,
+        issueId: task.id,
+      };
+      throw forbidden(
+        `Agent interaction is disabled by ${denial.permission}. A human permission manager can change this setting.`,
+        denial,
+      );
+    }
+    if (targetAgentId && isDisabled(targetAgentId, "canReceiveTaskEditsFromAgents")) {
+      const denial: AgentInteractionDenial = {
+        code: "agent_interaction_denied",
+        operation: "edit",
+        permission: "canReceiveTaskEditsFromAgents",
+        direction: "incoming",
+        policyAgentId: targetAgentId,
+        actorAgentId,
+        targetAgentId,
+        issueId: task.id,
+      };
+      throw forbidden(
+        `Agent interaction is disabled by ${denial.permission}. A human permission manager can change this setting.`,
+        denial,
+      );
+    }
+  }
 }

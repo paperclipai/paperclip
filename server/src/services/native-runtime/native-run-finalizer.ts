@@ -1,6 +1,7 @@
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
 import { isContextCompactionRun } from "../context-compaction.js";
 import {
+  isTransientPluginWorkspaceFinalizationCause,
   isWorkspaceGitOperationInProgress,
   readWorkspaceFailureCause,
   workspaceSaveRestCause,
@@ -21,6 +22,7 @@ import { notifyInstructionCollection } from "../instruction-collection-notificat
 import { readRequiredQualityReview } from "../required-quality-review.js";
 import { NativeDeliverableEvidenceError, validateNativeDeliverableEvidence } from "./native-deliverable-feedback.js";
 import { persistValidFencedSchemaBlocksOnComment } from "./native-task-metadata.js";
+import { externalObjectService } from "../external-objects.js";
 import { OWN_QUESTION_UNANSWERED_REASON, pendingOwnQuestionId, reportsOnlyProviderMessage } from "./own-question-wait.js";
 import { boardResponseWaitPresentsAnswer, conversationTurnPresentsAnswer, pendingNativeGovernance } from "./native-governance.js";
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
@@ -116,6 +118,7 @@ import {
   completedPlanProposalIds,
   readCompletedAssistantMessageCandidate,
   resolveHeartbeatRunResponse,
+  readMessageReadSeqs,
   selectHeartbeatRunFinalAgentMessage,
 } from "../heartbeat-run-summary.js";
 import { resolveChatRunPresentationAuthorizationReason } from "../chat-run-publications.js";
@@ -512,6 +515,7 @@ async function recordRetryableFailure(input: {
         ? ("cancelled" as const)
         : ("failed" as const);
   let terminalRunToEmit: typeof heartbeatRuns.$inferSelect | null = null;
+  let beforeTerminal: typeof heartbeatRuns.$inferSelect | undefined;
   const admitted = input;
   const outcome = await retryTransientLockContention(() => input.db.transaction(async (tx) => {
     input = admitted;
@@ -605,7 +609,7 @@ async function recordRetryableFailure(input: {
       latestDecisionRun && latestDecisionRun.createdAt > input.run.createdAt,
     );
     const priorFailureDetail = record(input.coordinator.failureDetail);
-    const workspaceFinalizeAttempt =
+    let workspaceFinalizeAttempt =
       input.failureScope === "workspace"
         ? (typeof priorFailureDetail.workspaceFinalizeAttempt === "number" &&
           Number.isInteger(priorFailureDetail.workspaceFinalizeAttempt) &&
@@ -630,21 +634,31 @@ async function recordRetryableFailure(input: {
         ? workspaceFinalizeAttempt >= 3
         : finalizationFailureCount! >= NATIVE_FINALIZATION_RETRY_LIMIT);
     // A saved, accepted, provider-succeeded result that only lost status races
-    // is re-applied after a longer delay instead of stranding the task. Each
-    // delay is used once; the result is never recreated and no provider runs.
+    // or hit a transient plugin workspace finalization failure is retried after
+    // a longer delay instead of stranding the task. Each delay is used once;
+    // the result is never recreated and no provider runs.
     const automaticBackoffsUsed = input.coordinator.recoveryHistory
       .filter((entry) => entry.kind === AUTOMATIC_FINALIZATION_BACKOFF_KIND).length;
+    const transientWorkspaceBackoffEligible =
+      input.failureScope === "workspace"
+      && input.failureCode === "native_workspace_sync_out_failed"
+      && isTransientPluginWorkspaceFinalizationCause(failureCause);
     const automaticBackoffMs = budgetExhausted && !supersededByNewerRun && input.permanent !== true
-      && input.failureScope !== "workspace" && Boolean(input.coordinator.resultId)
+      && Boolean(input.coordinator.resultId)
       && acceptedRunTerminalState === "succeeded" && input.run.status !== "cancelled"
       && !preservedResultHasStop(input.run.resultJson)
-      && TRANSIENT_FINALIZATION_FAILURE_CODES.has(input.failureCode)
+      && (transientWorkspaceBackoffEligible
+        || (input.failureScope !== "workspace" && TRANSIENT_FINALIZATION_FAILURE_CODES.has(input.failureCode)))
       ? NATIVE_FINALIZATION_AUTOMATIC_BACKOFF_MS[automaticBackoffsUsed] ?? null
       : null;
     const exhausted = budgetExhausted && automaticBackoffMs === null;
     if (automaticBackoffMs !== null) {
       nextAttemptAt.setTime(now.getTime() + automaticBackoffMs);
-      finalizationFailureCount = 0;
+      if (input.failureScope === "workspace") {
+        workspaceFinalizeAttempt = 0;
+      } else {
+        finalizationFailureCount = 0;
+      }
     }
     const phase =
       supersededByNewerRun || exhausted
@@ -743,7 +757,10 @@ async function recordRetryableFailure(input: {
       .where(eq(heartbeatRuns.id, input.run.id))
       .returning();
     if (projectsTerminalStatus && updatedRun) await settleNativeTerminalWake(tx as unknown as Db, updatedRun);
-    if (projectsTerminalStatus) terminalRunToEmit = updatedRun ?? null;
+    if (projectsTerminalStatus) {
+      terminalRunToEmit = updatedRun ?? null;
+      beforeTerminal = currentRun;
+    }
     let workspaceFinalizationBlock: Record<string, unknown> | undefined;
     if (supersededByNewerRun) {
       await issueRecoveryActionService(
@@ -826,6 +843,7 @@ async function recordRetryableFailure(input: {
               runId: input.run.id,
               notBefore: nextAttemptAt.toISOString(),
             },
+        ...(automaticBackoffMs !== null ? { attemptCount: 0 } : {}),
         maxAttempts: 3,
         supersedeOnIdentityChange: true,
       });
@@ -837,7 +855,7 @@ async function recordRetryableFailure(input: {
     };
   }));
   if (terminalRunToEmit) {
-    await emitAgentTaskRun(input.db, terminalRunToEmit);
+    await emitAgentTaskRun(input.db, terminalRunToEmit, beforeTerminal);
     void reportRunFailure(input.db, terminalRunToEmit);
   }
   return {
@@ -945,7 +963,7 @@ async function materializeNativeReviewResponse(db: Db, runId: string, dbOrTx: Db
     dbOrTx,
   );
   await persistValidFencedSchemaBlocksOnComment(dbOrTx, run.companyId, comment.id, summary);
-  return run;
+  return { ...run, materializedCommentId: comment.id };
 }
 
 function publishNativeReviewResponse(run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "nativeIssueId">) {
@@ -956,7 +974,10 @@ function publishNativeReviewResponse(run: Pick<typeof heartbeatRuns.$inferSelect
 async function materializeCommittedReviewResponse(db: Db, runId: string) {
   try {
     const run = await materializeNativeReviewResponse(db, runId);
-    if (run) publishNativeReviewResponse(run);
+    if (run) {
+      await externalObjectService(db).syncCommentSafely(run.materializedCommentId);
+      publishNativeReviewResponse(run);
+    }
   } catch (error) {
     logger.warn({ runId, error }, "Committed chat review response is awaiting presentation retry");
   }
@@ -1135,6 +1156,7 @@ async function recoverCommittedNativeChatResponseInScope(
   input: { companyId: string; issueId: string; runId: string; onlyWhenDue?: boolean },
 ): Promise<boolean> {
   let agentId: string | null = null;
+  let materializedCommentId: string | null = null;
   let materialized = false;
   let conversationReply = false;
   let settledWithoutReply = false;
@@ -1294,6 +1316,7 @@ async function recoverCommittedNativeChatResponseInScope(
         await notifyChatRunMilestones(tx, input);
         const comment = await issueService(db).addComment(input.issueId, resolved.text,
           { agentId: run.agentId, runId: run.id }, { authorizationReason, completionReply: true }, tx);
+        materializedCommentId = comment.id;
         await persistValidFencedSchemaBlocksOnComment(tx, input.companyId, comment.id, resolved.text);
         await tx.update(heartbeatRuns).set({
           resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
@@ -1376,11 +1399,13 @@ async function recoverCommittedNativeChatResponseInScope(
             eq(heartbeatRunEvents.runId, run.id),
             eq(heartbeatRunEvents.eventType, "plan.proposed"),
           )).limit(200));
+        const candidates = rows.flatMap((row) => {
+          const candidate = readCompletedAssistantMessageCandidate({ seq: row.seq, prpEvent: record(row.payload).prpEvent, proposedItemIds });
+          return candidate ? [candidate] : [];
+        });
         const finalAgentMessage = selectHeartbeatRunFinalAgentMessage({
-          candidates: rows.flatMap((row) => {
-            const candidate = readCompletedAssistantMessageCandidate({ seq: row.seq, prpEvent: record(row.payload).prpEvent, proposedItemIds });
-            return candidate ? [candidate] : [];
-          }),
+          candidates,
+          messageReadSeqs: await readMessageReadSeqs(tx, { companyId: input.companyId, id: run.id }, candidates),
         });
         if (!finalAgentMessage && !blockedTaskReply && !boardResponseTaskReply) return false;
         const comments = await tx.select({ id: issueComments.id, body: issueComments.body, presentation: issueComments.presentation })
@@ -1446,6 +1471,7 @@ async function recoverCommittedNativeChatResponseInScope(
         const comment = await issueService(db).addComment(input.issueId, resolved.text,
           { agentId: run.agentId, runId: run.id },
           { authorizationReason: replyAuthorization, completionReply: true }, tx);
+        materializedCommentId = comment.id;
         await persistValidFencedSchemaBlocksOnComment(tx, input.companyId, comment.id, resolved.text);
         await tx.update(heartbeatRuns).set({
           resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
@@ -1496,6 +1522,7 @@ async function recoverCommittedNativeChatResponseInScope(
         { authorizationReason: CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON, completionReply: true },
         tx,
       );
+      materializedCommentId = comment.id;
       await persistValidFencedSchemaBlocksOnComment(tx, input.companyId, comment.id, resolved.text);
       const presentationDecision = {
         ...resolved.decision,
@@ -1533,6 +1560,9 @@ async function recoverCommittedNativeChatResponseInScope(
     entered();
   }
   if (settledWithoutReply) await settleConversationTurnForRun(db, input.companyId, input.runId);
+  if (materialized && materializedCommentId) {
+    await externalObjectService(db).syncCommentSafely(materializedCommentId);
+  }
   if (materialized && agentId) {
     if (conversationReply) await settleConversationTurnForRun(db, input.companyId, input.runId);
     publishChatPublicationCommitSignal({
@@ -1583,7 +1613,10 @@ export async function recoverCommittedNativeReviewResponse(db: Db, input: {
     if (!await restoreNativeChatReviewPresentationInTransaction(tx, input)) return null;
     return materializeNativeReviewResponse(db, input.runId, tx);
   });
-  if (materialized) publishNativeReviewResponse(materialized);
+  if (materialized) {
+    await externalObjectService(db).syncCommentSafely(materialized.materializedCommentId);
+    publishNativeReviewResponse(materialized);
+  }
   return materialized !== null;
 }
 
@@ -2354,13 +2387,9 @@ export async function finalizeNativeRun(input: {
           resultJson: projectedResult,
           updatedAt: now,
         })
-        .where(eq(heartbeatRuns.id, run.id))
-        .returning();
+        .where(eq(heartbeatRuns.id, run.id));
       const projection = await input.db.transaction(async transaction => {
         const tx = transaction as unknown as Db;
-
-
-
         const [before] = await tx.select({ status: heartbeatRuns.status, runtimeMode: heartbeatRuns.runtimeMode,
           nativePhase: heartbeatRuns.nativePhase, finishedAt: heartbeatRuns.finishedAt })
           .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId)))
@@ -2377,8 +2406,12 @@ export async function finalizeNativeRun(input: {
         if (input.projectRunStatus) await notifyDeliveryWork(tx, DELIVERY_QUEUES.accounting, run.companyId);
         await notifyExecutionRunWork(tx, { companyId: run.companyId, runId: run.id });
         await notifyChatRunMilestones(tx, { companyId: run.companyId, issueId: coordinator.issueId });
-        const [after] = await projectRun(tx);
-        if (after && input.projectRunStatus) await settleNativeTerminalWake(tx, after);
+        if (!input.projectRunStatus) {
+          await projectRun(tx);
+          return null;
+        }
+        const [after] = await projectRun(tx).returning();
+        if (after) await settleNativeTerminalWake(tx, after);
         return after ? { before, after } : null;
       });
       const updatedRun = projection?.after;
@@ -2389,11 +2422,11 @@ export async function finalizeNativeRun(input: {
             !alreadyEmittedByCommittedDecision &&
             projection && projection.after.status !== projection.before.status
           ) {
-            await emitAgentTaskRun(input.db, projection.after);
+            await emitAgentTaskRun(input.db, projection.after, projection.before);
             void reportRunFailure(input.db, projection.after);
           } else if (input.projectRunStatus && !alreadyEmittedByCommittedDecision && projection
             && isNewTerminalRunFailure(projection.before, projection.after)) {
-            void emitAgentTaskRun(input.db, projection.after);
+            void emitAgentTaskRun(input.db, projection.after, projection.before);
             void reportRunFailure(input.db, projection.after);
           }
         })(),

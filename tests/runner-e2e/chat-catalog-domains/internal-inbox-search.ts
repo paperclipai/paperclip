@@ -1,3 +1,4 @@
+import { conversationComposer } from "../chat-task-navigation.js";
 import { expect } from "@playwright/test";
 import type { ChatCatalogCase, ChatCatalogContext } from "../chat-catalog-contract.js";
 import { makeDefinition } from "./internal-definition.js";
@@ -165,7 +166,7 @@ function inboxBoundary(scenarioId: string): ChatCatalogCase {
       await ctx.input.evidence("chat-catalog-personal-mine-opened.json", { personId: o.state.personId, url: ctx.input.page.url(), visible: true,
         navigation: href ? "returned-link" : "independent-human-sidebar-workflow", mineView, responseAccessRequest: !href });
       await ctx.input.page.goto(source, { waitUntil: "domcontentloaded" });
-      await expect(ctx.input.page.getByTestId("task-chat-composer-input")).toBeVisible();
+      await expect(conversationComposer(ctx.input.page)).toBeVisible();
     },
     async cleanup(ctx) { await cleanupInboxProbe(ctx); },
   };

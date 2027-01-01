@@ -1,5 +1,9 @@
 import { and, eq } from "drizzle-orm";
 import { mcpAttachmentUploads, type Db } from "@paperclipai/db";
+import {
+  isCompanyStorageRouter,
+  resolveEffectiveStorageProvider,
+} from "../../storage/company-storage-router.js";
 import type { StorageService } from "../../storage/types.js";
 
 type AttachmentStorage = {
@@ -23,7 +27,14 @@ function uploadIdentity(attachment: AttachmentStorage) {
 export async function confirmMcpAttachmentCleanup(db: Db, storage: StorageService, attachment: AttachmentStorage): Promise<McpAttachmentCleanup | null> {
   const [upload] = await db.select({ id: mcpAttachmentUploads.id }).from(mcpAttachmentUploads).where(uploadIdentity(attachment)).limit(1);
   if (!upload) return null;
-  if (storage.provider !== attachment.provider || (await storage.headObject(attachment.companyId, attachment.objectKey)).exists !== false) {
+  const effectiveProvider = await resolveEffectiveStorageProvider(storage, attachment.companyId);
+  const custom = isCompanyStorageRouter(storage)
+    ? await storage.resolveProviderForCompany(attachment.companyId)
+    : null;
+  const providerMatches =
+    effectiveProvider === attachment.provider ||
+    Boolean(custom?.fallbackReadDefault && storage.provider === attachment.provider);
+  if (!providerMatches || (await storage.headObject(attachment.companyId, attachment.objectKey)).exists !== false) {
     throw new Error("MCP attachment storage cleanup could not be confirmed");
   }
   return { ...attachment, verifiedAt: new Date() };

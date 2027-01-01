@@ -1,5 +1,6 @@
 import { uiStyle } from "@/lib/ui-refresh";
 import { AgentAvatar } from "@/components/AgentAvatar";
+import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { useCallback, useMemo, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Copy, Fingerprint, KeyRound, Link2, ShieldAlert, Variable, ServerCog } from "lucide-react";
@@ -7,6 +8,7 @@ import type {
   ApproveSecretProposalInput,
   CompanySecretProviderConfig,
   SecretProposalAgentRef,
+  SecretProposalUserRef,
   SecretProposalView,
 } from "@paperclipai/shared";
 import { Badge } from "@/components/ui/badge";
@@ -153,6 +155,34 @@ export function AgentRefChip({
   );
 }
 
+function userInitials(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return "?";
+  if (parts.length === 1) return parts[0]!.slice(0, 2).toUpperCase();
+  return `${parts[0]![0] ?? ""}${parts[parts.length - 1]![0] ?? ""}`.toUpperCase();
+}
+
+/** Compact responsible-user chip: avatar (or initials fallback) + name. */
+export function UserRefChip({
+  user,
+  className,
+}: {
+  user: SecretProposalUserRef;
+  className?: string;
+}) {
+  return (
+    <span className={cn("inline-flex min-w-0 items-center gap-1.5", className)}>
+      <Avatar size="xs" className="size-4 shrink-0">
+        {user.image ? <AvatarImage src={user.image} alt={user.name} /> : null}
+        <AvatarFallback className="text-(length:--text-nano) font-medium">
+          {userInitials(user.name)}
+        </AvatarFallback>
+      </Avatar>
+      <span className="min-w-0 truncate">{user.name}</span>
+    </span>
+  );
+}
+
 /** Env-var vs API-access delivery badge for a binding `configPath`. */
 export function DeliveryBadge({ configPath }: { configPath: string | null }) {
   const mode = deliveryModeForConfigPath(configPath);
@@ -193,6 +223,16 @@ export function ProposedBadge({ className }: { className?: string }) {
 /** The env KEY / access ALIAS a binding proposal delivers under, e.g. `GITHUB_TOKEN`. */
 export function bindingEnvKey(proposal: SecretProposalView): string {
   return aliasFromConfigPath(proposal.configPath);
+}
+
+/** Normalized env var name requested for self-access on a `secret` proposal, e.g. `XAI_API_KEY`. */
+export function selfAccessEnvVar(proposal: SecretProposalView): string | null {
+  if (proposal.kind !== "secret") return null;
+  if (proposal.selfEnvVarName) return proposal.selfEnvVarName;
+  if (proposal.appliedBindingConfigPath?.startsWith("env.")) {
+    return proposal.appliedBindingConfigPath.slice(4) || null;
+  }
+  return null;
 }
 
 /** Human label for the secret a binding proposal references (live or cascade). */
@@ -274,11 +314,19 @@ export function useProposalDecision(
     mutationFn: ({ proposal, input }: { proposal: SecretProposalView; input: ApproveSecretProposalInput }) =>
       secretsApi.approveProposal(companyId!, proposal.id, input),
     onSuccess: (result) => {
+      const grantedEnvVar = selfAccessEnvVar(result);
       pushToast({
-        title: result.kind === "secret" ? "Secret approved" : "Access approved",
+        title:
+          result.kind === "secret"
+            ? grantedEnvVar
+              ? "Secret approved & access granted"
+              : "Secret approved"
+            : "Access approved",
         body:
           result.kind === "secret"
-            ? (result.proposedName ?? "Secret created")
+            ? grantedEnvVar
+              ? `${result.proposedName ?? "Secret created"} · ${result.proposedBy.name} (${grantedEnvVar})`
+              : (result.proposedName ?? "Secret created")
             : `${result.target?.name ?? "Agent"} · ${bindingEnvKey(result) || "access"}`,
         tone: "success",
       });
@@ -555,6 +603,20 @@ function ApproveDialog({
                   </div>
                 ) : null}
 
+                {draft.proposal.selfEnvVarName ? (
+                  <p className="rounded-md border border-border bg-muted/40 px-2.5 py-2 text-xs text-muted-foreground">
+                    Approving will also grant{" "}
+                    <span className="font-medium text-foreground">
+                      {draft.proposal.proposedBy.name}
+                    </span>{" "}
+                    access to this secret as environment variable{" "}
+                    <code className="font-mono text-foreground">
+                      {draft.proposal.selfEnvVarName}
+                    </code>
+                    .
+                  </p>
+                ) : null}
+
                 <div className="rounded-md border border-border bg-background px-2.5 py-1.5 text-xs text-muted-foreground">
                   <FingerprintChip
                     fingerprint={draft.proposal.valueFingerprintSha256}
@@ -580,7 +642,9 @@ function ApproveDialog({
                 {pending
                   ? "Approving…"
                   : isSecret
-                    ? "Approve and save secret"
+                    ? draft.proposal.selfEnvVarName
+                      ? "Approve, save & grant"
+                      : "Approve and save secret"
                     : draft.cascade
                       ? "Approve access and save secret"
                       : "Approve access"}

@@ -1,5 +1,7 @@
+import type { CommentReaction, TaskGroup } from "../chat-coordination.js";
 import type { ChatProvider } from "./chat-channels.js";
 import type { SuggestRoutinePayload, SuggestRoutineResult } from "../routine-suggestions.js";
+import type { RecommendRoutineTemplatePayload, RecommendRoutineTemplateResult } from "./routine-templates.js";
 import type { ProposeResponsibilityBarPayload, ProposeResponsibilityBarResult } from "../responsibility-bars.js";
 import type { ProposeAutomationPayload, ProposeAutomationResult } from "../responsibility-automation.js";
 import type { ProposeDashboardChangesPayload, ProposeDashboardChangesResult } from "../responsibility-dashboard.js";
@@ -8,6 +10,7 @@ import type { ExecutionProjection, ExecutionBlocker, TaskInterruptionPresentatio
 import type {
   IssueCommentAuthorType,
   IssueCommentMetadataRowType,
+  MinichatContextKind,
   IssueCommentPresentationKind,
   IssueCommentPresentationTone,
   IssueCommentPresentationDensity,
@@ -58,13 +61,43 @@ import type {
 export type { IssueWorkMode };
 
 export type IssueVisibility = "open" | "private";
+export interface IssuePrivacyLowTrustAssignee {
+  id: string;
+  name: string;
+}
+export interface IssuePrivacyDescendantLowTrustAssignee {
+  issueId: string;
+  identifier: string | null;
+  agentId: string;
+  agentName: string;
+}
+export interface IssuePrivacyReferencedPrivateIssue {
+  id: string;
+  identifier: string | null;
+  title: string;
+}
+export interface IssuePrivacyLinkedRestrictedDatabase {
+  id: string;
+  path: string;
+  name: string;
+  hasLowTrustWriters: boolean;
+}
 /** Management hints for this task; never includes protected project/parent identity. */
 export interface IssuePrivacyConstraints {
   publicBlockedBy: "parent" | "project" | null;
   leavesPersonalProject: boolean;
+  assignedLowTrustAgent?: IssuePrivacyLowTrustAssignee | null;
+  descendantLowTrustAssignees?: IssuePrivacyDescendantLowTrustAssignee[];
+  /** Unique low-trust agent names across the entire private subtree that sharing would auto-unassign (omits unreadable task identities). */
+  shareDescendantLowTrustAgentNames?: string[];
+  privateSubtaskCount?: number;
+  referencedPrivateIssues?: IssuePrivacyReferencedPrivateIssue[];
+  linkedRestrictedDatabases?: IssuePrivacyLinkedRestrictedDatabase[];
 }
-export type IssueAccessGrantSubjectType = "user" | "agent";
-export type IssueAccessGrantSource = "explicit" | "assignment" | "project" | "owner";
+export const ISSUE_ACCESS_SUBJECT_TYPES = ["user", "agent", "team"] as const;
+export type IssueAccessGrantSubjectType = (typeof ISSUE_ACCESS_SUBJECT_TYPES)[number];
+export const ISSUE_ACCESS_GRANT_SOURCES = ["explicit", "assignment", "project", "owner", "team"] as const;
+export type IssueAccessGrantSource = (typeof ISSUE_ACCESS_GRANT_SOURCES)[number];
 export type IssueAccessGrantAgentVisibility = "discoverable" | "private";
 
 export interface IssueAccessGrant {
@@ -225,6 +258,7 @@ export interface DocumentRevision {
   changeSummary: string | null;
   createdByAgentId: string | null;
   createdByUserId: string | null;
+  contributorUserIds?: string[] | null;
   /** Writer provenance; reading a revision does not grant access to the run. */
   createdByRunId?: string | null;
   createdAt: Date;
@@ -931,6 +965,8 @@ export type IssueSummary = Pick<
 };
 
 export interface Issue {
+  /** Number of posted, non-deleted comments when includeCommentCount=true is requested. */
+  commentCount?: number;
   /** Read-only status for task presentation; never use it for execution admission. */
   displayStatus?: IssueDisplayStatus;
   /** Collection projections omit task bodies and cannot seed the detail cache. */
@@ -939,9 +975,13 @@ export interface Issue {
   /** True only while the title is the provisional slice of the initial prompt. */
   titleNeedsGeneration?: boolean;
   conversationAgentId?: string | null;
+  conversationAgentStatus?: import("../constants.js").AgentStatus | null;
   conversationUserId?: string | null;
+  conversationProjectId?: string | null;
   /** Server-owned Slack lifecycle projection; not writable through task updates. */
   externalConversationState?: "active" | "waiting" | null;
+  /** External chat provider when this task originated from a chat channel (e.g. slack, telegram, github). */
+  externalChannelProvider?: import("./chat-channels.js").ChatProvider | null;
   conversationState?: "active" | "waiting" | null;
   conversationSessionGeneration?: number;
   conversationBoundaryCommentId?: string | null;
@@ -1033,6 +1073,8 @@ export interface Issue {
   blockerAttention?: IssueBlockerAttention;
   reviewAttention?: IssueReviewAttention;
   blockedInboxAttention?: IssueBlockedInboxAttention | null;
+  taskGroup?: TaskGroup;
+  taskGroupReason?: string;
   unblockDescriptor?: IssueUnblockDescriptor | null;
   blockedTransitionAt?: Date | null;
   blockedOwnerNotifiedAt?: Date | null;
@@ -1079,6 +1121,7 @@ export type CompactIssue = Pick<
   Issue,
   | "listProjection"
   | "externalConversationState"
+  | "externalChannelProvider"
   | "id"
   | "companyId"
   | "projectId"
@@ -1124,6 +1167,8 @@ export type CompactIssue = Pick<
   blockerAttention?: IssueBlockerAttention;
   reviewAttention?: IssueReviewAttention;
   blockedInboxAttention?: IssueBlockedInboxAttention | null;
+  taskGroup?: TaskGroup;
+  taskGroupReason?: string;
   scheduledRetry?: IssueScheduledRetry | null;
   liveDescendantCount?: number;
   /** Descendants whose run started; excludes runs still waiting for an agent slot. */
@@ -1157,9 +1202,28 @@ export type IssueCommentDerivedAuthorSource =
   | "run_id"
   | "run_log_comment_post";
 
+export interface IssueCommentReferencedAttachment {
+  id: string;
+  contentType: string;
+  byteSize: number;
+  originalFilename: string | null;
+  contentPath: string;
+  openPath: string;
+  downloadPath: string;
+}
+
 export interface IssueComment {
   clientRequestId?: string | null;
+  replyToCommentId?: string | null;
+  reactions?: CommentReaction[];
+  /**
+   * Server-resolved metadata for `/api/attachments/<id>/content` and
+   * `/api/assets/<id>/content` links inside `body` that the requesting actor
+   * is authorized to read (including cross-task and record attachments).
+   */
+  referencedAttachments?: IssueCommentReferencedAttachment[];
   conversationSessionGeneration?: number | null;
+  conversationSessionStartedAt?: Date | null;
   id: string;
   companyId: string;
   issueId: string;
@@ -1185,6 +1249,8 @@ export interface IssueComment {
   deletedByAgentId?: string | null;
   deletedByUserId?: string | null;
   deletedByRunId?: string | null;
+  undoneAt?: Date | null;
+  undoneRunId?: string | null;
   actorProfile?: string | null;
   kvLabels?: Record<string, string>;
   schemaBlocks?: SchemaBlock[];
@@ -1305,9 +1371,28 @@ export interface IssueCommentMetadataSection {
   rows: IssueCommentMetadataRow[];
 }
 
+export interface MinichatContextParam {
+  label: string;
+  value: string;
+  mono?: boolean;
+}
+
+export interface MinichatPageContextPayload {
+  kind: MinichatContextKind;
+  kindLabel: string;
+  entityTitle: string;
+  entityId?: string;
+  pageUrl: string;
+  documentCommentId?: string;
+  params: MinichatContextParam[];
+}
+
 export interface IssueCommentMetadata {
   version: 1;
+  duetReset?: { bindingId: string; generation: number; operatorId: string };
   onboardingWelcomeAgentId?: string;
+  /** Informational UI navigation context attached from Minichat; untrusted, never grants authority. */
+  pageContext?: MinichatPageContextPayload;
   chatMessage?: {
     sourceTaskId: string;
     sourceTaskIdentifier: string;
@@ -1402,7 +1487,10 @@ export interface ConversationTaskHandoff {
   identifier: string | null;
   title: string;
   status: IssueStatus;
+  assigneeAgentId?: string | null;
   createdAt: string;
+  /** Last update timestamp of the linked task. */
+  updatedAt?: string;
   /** Durable creation provenance; null for older or human-created handoffs. */
   sourceRunId: string | null;
   /** When present, the accepted suggestion already renders this task card. */
@@ -1410,10 +1498,70 @@ export interface ConversationTaskHandoff {
   /** The conversation reply that reported this task's latest completion, once the server
    * settled that completion delivery; null while it is still owed. */
   completionReportCommentId?: string | null;
+  reportCommentIds?: string[];
+  checkInCommentIds?: string[];
+  reportingRunId?: string | null;
+  /** "asked": this chat did not start the task or send it work, but the task asked the person something here. */
+  origin?: "created" | "followed" | "asked";
+  sentMessages?: { commentId: string; runId: string }[];
+  sourceCommentId?: string | null;
+  group?: TaskGroup;
+  groupReason?: string;
 }
 
 export interface ConversationTaskHandoffPage {
   items: ConversationTaskHandoff[];
+  nextCursor: string | null;
+}
+
+export interface ProjectChatTask {
+  id: string;
+  issueId: string;
+  identifier: string | null;
+  title: string;
+  status: IssueStatus;
+  assigneeAgentId?: string | null;
+  /** Set when a chat of this project works on a task that belongs to another project. */
+  otherProjectName?: string | null;
+  group?: TaskGroup;
+  groupReason?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ProjectChatTaskPage {
+  items: ProjectChatTask[];
+  nextCursor: string | null;
+}
+
+export interface ProjectChatLane {
+  issueId: string;
+  agentId: string;
+  agentName: string;
+  userId: string;
+  userName: string | null;
+  mine: boolean;
+  working: boolean;
+  needsRetry: boolean;
+  pendingQuestions: number;
+}
+
+export interface ProjectChatTimelineEntry {
+  id: string;
+  kind: "message" | "question";
+  laneId: string | null;
+  author: { type: "user" | "agent"; id: string; name: string | null };
+  recipient: { type: "user" | "agent" | "people"; id: string | null; name: string | null };
+  body: string;
+  replyTo: { id: string; authorName: string | null; excerpt: string } | null;
+  attachments: Array<{ id: string; filename: string | null; contentType: string; contentPath: string }>;
+  questionStatus?: string;
+  createdAt: string;
+}
+
+export interface ProjectChatTimelinePage {
+  lanes: ProjectChatLane[];
+  entries: ProjectChatTimelineEntry[];
   nextCursor: string | null;
 }
 
@@ -1586,10 +1734,17 @@ export interface RequestConfirmationToolActionPayload {
 export interface RequestConfirmationSecretProposalPayload {
   version: 1;
   proposalId: string;
+  /** "secret" for a newly suggested company secret, "binding" (default for legacy rows) for binding an existing secret. */
+  proposalKind?: "secret" | "binding";
   sourceSecretLabel: string;
-  configPath: string;
-  targetAgentId: string;
-  targetAgentName: string;
+  proposedKey?: string | null;
+  proposedDescription?: string | null;
+  selfEnvVarName?: string | null;
+  configPath?: string | null;
+  targetAgentId?: string | null;
+  targetAgentName?: string | null;
+  proposedByAgentId?: string | null;
+  proposedByAgentName?: string | null;
   justification: string;
   expiresAt: string;
 }
@@ -1927,6 +2082,13 @@ export interface SuggestRoutineInteraction extends IssueThreadInteractionBase {
   result?: SuggestRoutineResult | null;
 }
 
+/** Offer recommending a ready-made routine template from the catalog; see `types/routine-templates.ts`. */
+export interface RecommendRoutineTemplateInteraction extends IssueThreadInteractionBase {
+  kind: "recommend_routine_template";
+  payload: RecommendRoutineTemplatePayload;
+  result?: RecommendRoutineTemplateResult | null;
+}
+
 /** A bar an agent proposes in a responsibility's bar conversation; see `responsibility-bars.ts`. */
 export interface ProposeResponsibilityBarInteraction extends IssueThreadInteractionBase {
   kind: "propose_responsibility_bar";
@@ -1957,6 +2119,7 @@ export type IssueThreadInteraction =
   | RequestDecisionViewInteraction
   | ConnectionIntentInteraction
   | SuggestRoutineInteraction
+  | RecommendRoutineTemplateInteraction
   | ProposeResponsibilityBarInteraction
   | ProposeAutomationInteraction
   | ProposeDashboardChangesInteraction;
@@ -1970,6 +2133,7 @@ export type IssueThreadInteractionPayload =
   | RequestDecisionViewPayload
   | ConnectionIntentPayload
   | SuggestRoutinePayload
+  | RecommendRoutineTemplatePayload
   | ProposeResponsibilityBarPayload
   | ProposeAutomationPayload
   | ProposeDashboardChangesPayload;
@@ -1983,6 +2147,7 @@ export type IssueThreadInteractionResult =
   | RequestDecisionViewResult
   | ConnectionIntentResult
   | SuggestRoutineResult
+  | RecommendRoutineTemplateResult
   | ProposeResponsibilityBarResult
   | ProposeAutomationResult
   | ProposeDashboardChangesResult;
@@ -2010,9 +2175,19 @@ export interface IssueAttachment {
   downloadPath?: string;
 }
 
+export interface UndoIssueMessageResult {
+  commentId: string;
+  undoneAt: Date;
+  body: string | null;
+  attachments: IssueAttachment[];
+  nativeCommand?: "swarm";
+  undoneReplyIds: string[];
+}
+
 /** Bounded cold-open window; the complete chronological feed stays paginated. */
 export interface IssueRecentComments {
   latestCommentId: string | null;
+  conversationBoundaryCommentId?: string | null;
   oldestCommentId?: string | null;
   comments: IssueComment[];
   hasMore: boolean;

@@ -307,10 +307,7 @@ export class CapabilitySemanticToolRuntime {
     const rawDescriptor = capabilitySemanticTool(invocation.operationId)!;
     const descriptor =
       rawDescriptor.operationId === "request_human_input"
-        ? withInteractiveDecisionViewRequestHumanInput(
-            rawDescriptor,
-            this.#policy?.enableInteractiveDecisionViews === true,
-          )
+        ? withInteractiveDecisionViewRequestHumanInput(rawDescriptor, true)
         : rawDescriptor;
     const validationIssues = validateJsonSchema(descriptor.inputSchema, invocation.input);
     if (validationIssues.length > 0) {

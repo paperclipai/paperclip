@@ -183,10 +183,15 @@ describe("useAgentChatNavigation & useCachedUnreadChatCount hydration dedupe", (
         resolveSession = resolve;
       }),
     );
+    mockAgentsApi.list.mockResolvedValue([
+      { id: "agent-1", status: "idle" },
+      { id: "agent-2", status: "idle" },
+      { id: "agent-3", status: "idle" },
+    ]);
     apiGetSpy.mockResolvedValue([
-      { id: "c1", isUnreadForMe: true },
-      { id: "c2", isUnreadForMe: false },
-      { id: "c3", isUnreadForMe: true },
+      { id: "c1", conversationAgentId: "agent-1", isUnreadForMe: true },
+      { id: "c2", conversationAgentId: "agent-2", isUnreadForMe: false },
+      { id: "c3", conversationAgentId: "agent-3", isUnreadForMe: true },
     ]);
 
     let latestCount = -1;

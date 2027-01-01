@@ -39,6 +39,7 @@ import { ToolActionAuditHashCopy } from "@/components/ToolActionAuditHashCopy";
 import { formatBoundedJsonText } from "@/lib/transcriptPresentation";
 import { ConnectionIntentInteractionBody } from "@/features/connections/ConnectionIntentInteractionBody";
 import { RoutineSuggestionCard } from "@/components/RoutineSuggestionCard";
+import { ConnectedRoutineTemplateOfferCard } from "@/components/routines/ConnectedRoutineTemplateOfferCard";
 import { BarProposalCard } from "@/components/responsibilities/BarProposalCard";
 import { AutomationProposalCard } from "@/components/responsibilities/AutomationProposalCard";
 import { DashboardChangesCard } from "@/components/responsibilities/DashboardChangesCard";
@@ -46,6 +47,8 @@ import { MarkdownBody } from "@/components/MarkdownBody";
 import type { MentionOption } from "@/components/MarkdownEditor";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
+import { InteractionSuccessIcon } from "@/components/InteractionSuccessBurst";
+import { armInteractionCelebration, clearInteractionCelebration, useCelebrationTrigger, useInteractionCelebration } from "@/lib/interaction-celebration";
 import { Textarea } from "@/components/ui/textarea";
 import { Input } from "@/components/ui/input";
 import { describeInteractionAudience } from "@/lib/interaction-audience";
@@ -76,6 +79,7 @@ import { QuestionAnswerValue } from "./QuestionAnswerValue";
 import { hasTextConstraints } from "@/lib/question-card";
 import { interactionQuestionDraftKey, retireQuestionDraft } from "@/lib/question-draft";
 import { InteractionQuestionForm } from "./InteractionQuestionForm";
+import { questionCardTitle } from "@/lib/question-card";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { CoordinatorTaskCommitment } from "@/components/coordinator/CoordinatorTaskCommitment";
 import { CoordinatorInteractionReceipt } from "@/components/coordinator/CoordinatorInteractionReceipt";
@@ -93,6 +97,10 @@ import {
   SuggestedTaskDetailDialog,
   findSuggestedTaskTreeNode,
 } from "@/components/SuggestedTaskDetailDialog";
+import {
+  SuggestedTaskAssigneeInline,
+  resolveSuggestedTaskAssignee,
+} from "@/components/SuggestedTaskAssignee";
 
 const TAKEOVER_TEXTAREA_CLASS =
   "min-h-16 resize-y border-0 bg-muted/35 text-sm shadow-none focus-visible:ring-0 focus-visible:ring-offset-0";
@@ -149,6 +157,11 @@ const KIND_COPY = {
   },
   suggest_routine: {
     fallbackTitle: "Routine offer",
+    label: "Routine",
+    icon: Repeat,
+  },
+  recommend_routine_template: {
+    fallbackTitle: "Routine recommendation",
     label: "Routine",
     icon: Repeat,
   },
@@ -224,7 +237,9 @@ function InteractionShell({
         className={cn("h-4 w-4 shrink-0 text-muted-foreground", interaction.kind === "ask_user_questions" && "tc-question-icon")}
       />
       <strong className={cn("min-w-0 text-sm font-medium text-foreground", mobile ? "line-clamp-2 break-words" : "truncate")}>
-        {interaction.title ?? kind.fallbackTitle}
+        {interaction.kind === "ask_user_questions"
+          ? questionCardTitle(interaction)
+          : (interaction.title ?? kind.fallbackTitle)}
       </strong>
       {interaction.kind === "request_confirmation" &&
       interaction.payload.target?.type === "issue_document" &&
@@ -625,6 +640,12 @@ function ReceiptDisclosure({
         Repeat {interaction.payload.title}: {interaction.payload.cadenceLabel}.
       </p>
     );
+  } else if (interaction.kind === "recommend_routine_template") {
+    request = (
+      <p className="text-sm text-foreground">
+        {interaction.payload.recommendedTitle}: {interaction.payload.cadenceLabel}.
+      </p>
+    );
   } else if (interaction.kind === "propose_responsibility_bar") {
     request = (
       <p className="text-sm text-foreground">
@@ -683,15 +704,22 @@ function ReceiptDisclosure({
           <dl className="grid gap-1 rounded-sm bg-muted/45 px-3 py-2.5 text-sm">
             <div>
               <dt className="text-xs text-muted-foreground">Secret</dt>
-              <dd>{interaction.payload.secretProposal.sourceSecretLabel}</dd>
+              <dd className="font-mono text-xs">{interaction.payload.secretProposal.sourceSecretLabel}</dd>
             </div>
-            <div>
-              <dt className="text-xs text-muted-foreground">Binding</dt>
-              <dd className="font-mono text-xs">
-                {interaction.payload.secretProposal.configPath} →{" "}
-                {interaction.payload.secretProposal.targetAgentName}
-              </dd>
-            </div>
+            {interaction.payload.secretProposal.proposalKind === "secret" ? (
+              <div>
+                <dt className="text-xs text-muted-foreground">Scope</dt>
+                <dd>Company secret (value hidden)</dd>
+              </div>
+            ) : (
+              <div>
+                <dt className="text-xs text-muted-foreground">Binding</dt>
+                <dd className="font-mono text-xs">
+                  {interaction.payload.secretProposal.configPath} →{" "}
+                  {interaction.payload.secretProposal.targetAgentName}
+                </dd>
+              </div>
+            )}
             <div>
               <dt className="text-xs text-muted-foreground">Why</dt>
               <dd>{interaction.payload.secretProposal.justification}</dd>
@@ -727,8 +755,9 @@ function ReceiptDisclosure({
     </div>
   );
 
+  const succeeded = interaction.status === "accepted" || interaction.status === "answered";
+  const celebrating = useInteractionCelebration(interaction.id, succeeded);
   if (compact) {
-    const Icon = KIND_COPY[interaction.kind].icon;
     const summary =
       interaction.kind === "ask_user_questions" &&
       interaction.status === "answered"
@@ -738,6 +767,7 @@ function ReceiptDisclosure({
     return (
       <details
         className="group"
+        data-celebrating={celebrating ? "true" : undefined}
         data-testid={
           interaction.kind === "ask_user_questions" &&
           interaction.status === "answered"
@@ -745,15 +775,15 @@ function ReceiptDisclosure({
             : "task-chat-interaction-receipt"
         }
       >
-        <summary className="flex min-h-8 cursor-pointer list-none items-center gap-2 rounded-sm px-1 py-1.5 text-sm leading-5 text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+        <summary className={cn("relative flex min-h-8 cursor-pointer list-none items-center gap-2 rounded-sm px-1 py-1.5 text-sm leading-5 text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring", celebrating && "interaction-celebrate-card")}>
           <span
             className="flex w-6 shrink-0 items-center justify-center"
             data-testid="task-chat-interaction-receipt-icon-slot"
           >
-            <Icon
-              aria-hidden
-              className="h-3.5 w-3.5 shrink-0 text-muted-foreground"
-              data-testid="task-chat-interaction-receipt-icon"
+            <InteractionSuccessIcon
+              celebrating={celebrating}
+              icon={succeeded ? Check : KIND_COPY[interaction.kind].icon}
+              className="size-3.5 shrink-0 text-muted-foreground"
             />
           </span>
           <span>{summary}</span>
@@ -810,6 +840,7 @@ function ConfirmationCard({
   const setReason = (value: string) => updateDraft({ reason: value });
   const [actionError, setActionError] = useState<string | null>(null);
   const [revisionUploading, setRevisionUploading] = useState(false);
+  const { celebrating, triggerCelebration } = useCelebrationTrigger();
   const isPlanConfirmation =
     interaction.payload.target?.type === "issue_document" &&
     interaction.payload.target.key === "plan";
@@ -840,12 +871,18 @@ function ConfirmationCard({
       return;
     if (!claimReviseDraftWork(sharedKey, action)) return;
     setActionError(null);
+    if (action === "accept") armInteractionCelebration(interaction.id);
     try {
-      if (action === "accept") await onAcceptInteraction?.(interaction);
-      else await onRejectInteraction?.(interaction, reason.trim() || undefined);
+      if (action === "accept") {
+        await onAcceptInteraction?.(interaction);
+        triggerCelebration(interaction.id);
+      } else {
+        await onRejectInteraction?.(interaction, reason.trim() || undefined);
+      }
       if (draftKey) clearDraft(draftKey);
       clearReviseDraft(sharedKey);
     } catch (error) {
+      clearInteractionCelebration(interaction.id);
       setActionError(errorMessage(error));
     } finally {
       releaseReviseDraftWork(sharedKey);
@@ -853,7 +890,10 @@ function ConfirmationCard({
   }
 
   return (
-    <div>
+    <div
+      className="relative"
+      data-celebrating={celebrating ? "true" : undefined}
+    >
       {isPlanConfirmation && showPlanPreview ? (
         <PlanReviewPreview
           interaction={interaction}
@@ -917,15 +957,22 @@ function ConfirmationCard({
         <dl className="mt-3 grid gap-2 rounded-sm bg-muted/45 px-3 py-2.5 text-sm">
           <div>
             <dt className="text-xs text-muted-foreground">Secret</dt>
-            <dd>{interaction.payload.secretProposal.sourceSecretLabel}</dd>
+            <dd className="font-mono text-xs">{interaction.payload.secretProposal.sourceSecretLabel}</dd>
           </div>
-          <div>
-            <dt className="text-xs text-muted-foreground">Binding</dt>
-            <dd className="font-mono text-xs">
-              {interaction.payload.secretProposal.configPath} →{" "}
-              {interaction.payload.secretProposal.targetAgentName}
-            </dd>
-          </div>
+          {interaction.payload.secretProposal.proposalKind === "secret" ? (
+            <div>
+              <dt className="text-xs text-muted-foreground">Scope</dt>
+              <dd>Company secret (value hidden)</dd>
+            </div>
+          ) : (
+            <div>
+              <dt className="text-xs text-muted-foreground">Binding</dt>
+              <dd className="font-mono text-xs">
+                {interaction.payload.secretProposal.configPath} →{" "}
+                {interaction.payload.secretProposal.targetAgentName}
+              </dd>
+            </div>
+          )}
           <div>
             <dt className="text-xs text-muted-foreground">Why</dt>
             <dd>{interaction.payload.secretProposal.justification}</dd>
@@ -1037,11 +1084,19 @@ function ConfirmationCard({
             <Button
               type="button"
               size="sm"
+              data-celebrating={celebrating ? "true" : undefined}
+              className={cn(celebrating && "interaction-celebrate-button")}
               disabled={working !== null || preparingApproval || !onAcceptInteraction}
               onClick={() => void resolve("accept")}
             >
               {working === "accept" ? (
                 <Loader2 aria-hidden className="h-4 w-4 animate-spin" />
+              ) : celebrating ? (
+                <InteractionSuccessIcon
+                  celebrating
+                  variant="inline"
+                  celebratingClassName="h-4 w-4 shrink-0 text-current"
+                />
               ) : null}
               {interaction.payload.acceptLabel ?? "Approve"}
             </Button>
@@ -1087,6 +1142,7 @@ function CheckboxConfirmationCard({
   const [filter, setFilter] = useState("");
   const [working, setWorking] = useState<"accept" | "reject" | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const { celebrating, triggerCelebration } = useCelebrationTrigger();
   const collectsRejectReason = Boolean(
     interaction.payload.rejectRequiresReason ||
     interaction.payload.allowDeclineReason ||
@@ -1127,12 +1183,17 @@ function CheckboxConfirmationCard({
       return;
     setWorking(action);
     setActionError(null);
+    if (action === "accept") armInteractionCelebration(interaction.id);
     try {
-      if (action === "accept")
+      if (action === "accept") {
         await onAcceptInteraction?.(interaction, undefined, [...selected]);
-      else await onRejectInteraction?.(interaction, reason.trim() || undefined);
+        triggerCelebration(interaction.id);
+      } else {
+        await onRejectInteraction?.(interaction, reason.trim() || undefined);
+      }
       if (draftKey) clearDraft(draftKey);
     } catch (error) {
+      clearInteractionCelebration(interaction.id);
       setActionError(errorMessage(error));
     } finally {
       setWorking(null);
@@ -1147,7 +1208,10 @@ function CheckboxConfirmationCard({
         : `${selected.size} selected`;
 
   return (
-    <div>
+    <div
+      className="relative"
+      data-celebrating={celebrating ? "true" : undefined}
+    >
       <div className="space-y-2">
         <div id={`${interaction.id}-prompt`}>
           <MarkdownBody className="text-sm leading-5 text-foreground" externalReferences={externalReferences} mediaMode="reference">
@@ -1179,12 +1243,14 @@ function CheckboxConfirmationCard({
         {visibleOptions.map((option) => (
           <label
             key={option.id}
-            className="flex cursor-pointer items-start gap-2 rounded-sm px-2 py-1.5 hover:bg-muted/50"
+            data-selected={selected.has(option.id) ? "true" : "false"}
+            className="tc-question-option flex cursor-pointer items-start gap-2 rounded-sm px-2 py-1.5 hover:bg-muted/50"
           >
             <Checkbox
               checked={selected.has(option.id)}
               onCheckedChange={() => toggle(option.id)}
-              className="mt-0.5"
+              data-selected={selected.has(option.id) ? "true" : "false"}
+              className="tc-option-indicator mt-0.5"
             />
             <span className="min-w-0">
               <span className="block text-sm leading-5 text-foreground">
@@ -1277,11 +1343,19 @@ function CheckboxConfirmationCard({
             <Button
               type="button"
               size="sm"
+              data-celebrating={celebrating ? "true" : undefined}
+              className={cn(celebrating && "interaction-celebrate-button")}
               disabled={working !== null || preparingApproval || !validCount || !onAcceptInteraction}
               onClick={() => void resolve("accept")}
             >
               {working === "accept" ? (
                 <Loader2 aria-hidden className="h-4 w-4 animate-spin" />
+              ) : celebrating ? (
+                <InteractionSuccessIcon
+                  celebrating
+                  variant="inline"
+                  celebratingClassName="h-4 w-4 shrink-0 text-current"
+                />
               ) : null}
               {interaction.payload.acceptLabel ?? "Confirm selection"}
             </Button>
@@ -1297,11 +1371,19 @@ function SuggestedTaskRow({
   selected,
   onToggle,
   onInspect,
+  agentMap,
+  currentUserId,
+  userLabelMap,
+  userProfileMap,
 }: {
   node: SuggestedTaskTreeNode;
   selected: Set<string>;
   onToggle: (node: SuggestedTaskTreeNode) => void;
   onInspect: (node: SuggestedTaskTreeNode) => void;
+  agentMap?: SharedInteractionProps["agentMap"];
+  currentUserId?: SharedInteractionProps["currentUserId"];
+  userLabelMap?: SharedInteractionProps["userLabelMap"];
+  userProfileMap?: SharedInteractionProps["userProfileMap"];
 }) {
   if (node.task.hiddenInPreview) return null;
   const hiddenCount = collectSuggestedTaskClientKeys(node).filter(
@@ -1311,6 +1393,14 @@ function SuggestedTaskRow({
         (child) => child.task.clientKey === key && child.task.hiddenInPreview,
       ),
   ).length;
+  const assignee = resolveSuggestedTaskAssignee({
+    agentId: node.task.assigneeAgentId,
+    userId: node.task.assigneeUserId,
+    agentMap,
+    currentUserId,
+    userLabelMap,
+    userProfileMap,
+  });
   return (
     <li>
       <div className="flex items-start gap-2 rounded-sm px-2 py-1.5 hover:bg-muted/50">
@@ -1328,9 +1418,18 @@ function SuggestedTaskRow({
           <span className="block text-sm leading-5 text-foreground">
             {node.task.title}
           </span>
-          {hiddenCount > 0 ? (
-            <span className="block text-xs text-muted-foreground">
-              + {hiddenCount} hidden follow-up
+          {assignee || hiddenCount > 0 ? (
+            <span className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+              {assignee ? (
+                <SuggestedTaskAssigneeInline
+                  assignee={assignee}
+                  size={16}
+                  testId="suggested-task-row-assignee"
+                />
+              ) : null}
+              {hiddenCount > 0 ? (
+                <span>+ {hiddenCount} hidden follow-up</span>
+              ) : null}
             </span>
           ) : null}
         </button>
@@ -1344,6 +1443,10 @@ function SuggestedTaskRow({
               selected={selected}
               onToggle={onToggle}
               onInspect={onInspect}
+              agentMap={agentMap}
+              currentUserId={currentUserId}
+              userLabelMap={userLabelMap}
+              userProfileMap={userProfileMap}
             />
           ))}
         </ul>
@@ -1357,6 +1460,7 @@ function SuggestedTasksCard({
   agentMap,
   currentUserId,
   userLabelMap,
+  userProfileMap,
   externalReferences,
   onAcceptInteraction,
   onRejectInteraction,
@@ -1368,6 +1472,7 @@ function SuggestedTasksCard({
   agentMap?: SharedInteractionProps["agentMap"];
   currentUserId?: SharedInteractionProps["currentUserId"];
   userLabelMap?: SharedInteractionProps["userLabelMap"];
+  userProfileMap?: SharedInteractionProps["userProfileMap"];
   externalReferences?: SharedInteractionProps["externalReferences"];
   onAcceptInteraction?: SharedInteractionProps["onAcceptInteraction"];
   onRejectInteraction?: SharedInteractionProps["onRejectInteraction"];
@@ -1423,15 +1528,24 @@ function SuggestedTasksCard({
       const children = node.children
         .map(retain)
         .filter((child): child is SuggestedTaskTreeNode => child !== null);
+      const assignee = resolveSuggestedTaskAssignee({
+        agentId: node.task.assigneeAgentId,
+        userId: node.task.assigneeUserId,
+        agentMap,
+        currentUserId,
+        userLabelMap,
+        userProfileMap,
+      });
       const matches =
         node.task.title.toLowerCase().includes(query) ||
-        node.task.description?.toLowerCase().includes(query);
+        node.task.description?.toLowerCase().includes(query) ||
+        assignee?.name.toLowerCase().includes(query);
       return matches || children.length > 0 ? { ...node, children } : null;
     }
     return roots
       .map(retain)
       .filter((node): node is SuggestedTaskTreeNode => node !== null);
-  }, [filter, roots]);
+  }, [agentMap, currentUserId, filter, roots, userLabelMap, userProfileMap]);
 
   function toggle(node: SuggestedTaskTreeNode) {
     setSelected((current) => {
@@ -1495,6 +1609,10 @@ function SuggestedTasksCard({
             selected={selected}
             onToggle={toggle}
             onInspect={(target) => setInspectedClientKey(target.task.clientKey)}
+            agentMap={agentMap}
+            currentUserId={currentUserId}
+            userLabelMap={userLabelMap}
+            userProfileMap={userProfileMap}
           />
         ))}
       </ul>
@@ -1513,6 +1631,7 @@ function SuggestedTasksCard({
         agentMap={agentMap}
         currentUserId={currentUserId}
         userLabelMap={userLabelMap}
+        userProfileMap={userProfileMap}
         externalReferences={externalReferences}
       />
       {rejecting ? (
@@ -1930,12 +2049,16 @@ export function TaskChatCompactInteractionCard({
   agentMap,
   currentUserId,
   userLabelMap,
+  userProfileMap,
   onAcceptInteraction,
   onRejectInteraction,
   onSubmitInteractionAnswers,
   onCancelInteraction,
   onSubmitInteractionVerdicts,
   onSubmitInteractionDecision,
+  onAcceptRoutineTemplateOffer,
+  onDeclineRoutineTemplateOffer,
+  onUndoDeclineRoutineTemplateOffer,
   onUploadImage,
   externalReferences,
   presentation = "timeline",
@@ -1986,7 +2109,7 @@ export function TaskChatCompactInteractionCard({
         <h3 className="text-sm font-medium text-foreground">Suggested Task</h3>
         {audienceLabel ? <p className="text-xs text-muted-foreground">{audienceLabel}</p> : null}
         <SuggestedTasksCard interaction={interaction} agentMap={agentMap} currentUserId={currentUserId}
-          userLabelMap={userLabelMap} externalReferences={externalReferences}
+          userLabelMap={userLabelMap} userProfileMap={userProfileMap} externalReferences={externalReferences}
           onAcceptInteraction={onAcceptInteraction} onRejectInteraction={onRejectInteraction}
           errorMessage={errorMessage} draftKey={draftKey} coordinator />
       </div> : <div className="p-4"><ReceiptDisclosure interaction={interaction} externalReferences={externalReferences} compact /></div>}
@@ -1995,6 +2118,7 @@ export function TaskChatCompactInteractionCard({
 
   if (coordinatorEnabled && presentation === "timeline" && ["accepted", "answered", "rejected"].includes(interaction.status)
     && interaction.kind !== "connection_intent"
+    && interaction.kind !== "recommend_routine_template"
     && interaction.kind !== "request_item_verdicts"
     && interaction.kind !== "request_decision_view"
     && !(interaction.kind === "request_confirmation" && (interaction.payload.toolAction || interaction.payload.secretProposal || interaction.payload.connectionAuthorization || interaction.payload.projectGitAuthorization))) {
@@ -2005,6 +2129,7 @@ export function TaskChatCompactInteractionCard({
     return (
       <DecisionViewCard
         interaction={interaction}
+        presentation={presentation}
         onSubmitDecision={onSubmitInteractionDecision}
         onCancelDecision={onCancelInteraction}
       />
@@ -2013,6 +2138,17 @@ export function TaskChatCompactInteractionCard({
 
   if (interaction.kind === "suggest_routine") {
     return <RoutineSuggestionCard interaction={interaction} />;
+  }
+
+  if (interaction.kind === "recommend_routine_template") {
+    return (
+      <ConnectedRoutineTemplateOfferCard
+        interaction={interaction}
+        onAcceptRoutineTemplateOffer={onAcceptRoutineTemplateOffer}
+        onDeclineRoutineTemplateOffer={onDeclineRoutineTemplateOffer}
+        onUndoDeclineRoutineTemplateOffer={onUndoDeclineRoutineTemplateOffer}
+      />
+    );
   }
 
   if (interaction.kind === "propose_responsibility_bar") {
@@ -2112,6 +2248,7 @@ export function TaskChatCompactInteractionCard({
           agentMap={agentMap}
           currentUserId={currentUserId}
           userLabelMap={userLabelMap}
+          userProfileMap={userProfileMap}
           externalReferences={externalReferences}
           onAcceptInteraction={onAcceptInteraction}
           onRejectInteraction={onRejectInteraction}

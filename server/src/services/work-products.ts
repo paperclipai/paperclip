@@ -108,6 +108,7 @@ export async function refreshPullRequestWorkProductMetadata(
   return await Promise.all(products.map(async (product) => {
     if (product.type !== "pull_request") return product;
     const metadata = product.metadata ?? {};
+    if (metadata.state === "merged") return product;
     const repo = typeof metadata.repo === "string" ? metadata.repo
       : typeof metadata.repository === "string" ? metadata.repository : null;
     const number = nonNegativeInteger(metadata.number);

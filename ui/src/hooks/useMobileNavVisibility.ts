@@ -5,8 +5,9 @@ import { MobileNavScrollTracker } from "../lib/mobile-nav-scroll";
  * Opt-in marker for a nested scroll container that should drive the
  * auto-hiding mobile chrome (bottom nav and pinned composer). The value is the
  * container's resting edge: `"bottom"` for a chat thread that rests at its
- * latest message, so moving away from the bottom hides the chrome and moving
- * back toward it reveals the chrome again.
+ * latest message, so moving away from the bottom hides the chrome and keeping
+ * it hidden until the reader returns to the bottom prevents the overlaid bars
+ * from rising back up over earlier messages.
  */
 export const MOBILE_CHROME_SCROLL_ATTRIBUTE = "data-mobile-chrome-scroll";
 
@@ -109,7 +110,9 @@ export function useMobileNavVisibility(enabled: boolean, pathname: string): bool
         let tracker = threadTrackers.get(target);
         if (!tracker) {
           // The first event only establishes a baseline; it is never a swipe.
-          tracker = new MobileNavScrollTracker(options, top, max);
+          // Bottom-anchored chat threads never reveal on mid-thread reverse
+          // scrolls so the overlaid composer and nav never rise over text.
+          tracker = new MobileNavScrollTracker({ ...options, revealOnReverse: false }, top, max);
           threadTrackers.set(target, tracker);
           return;
         }

@@ -16,10 +16,10 @@
 Do not use “OAuth is broken” for every setup failure. Trace these independent paths:
 
 ```text
-A. Provider backend -> public origin -> discovery, MCP, token exchange
+A. Provider backend -> public origin -> discovery and token exchange
 B. Provider browser -> authorization page -> preview/consent -> provider callback
-C. Agent runtime -> loaded plugin actions -> authenticated read/tool calls
-D. Paperclip event worker -> verified callback -> bot wake -> mailbox/challenge
+C. Agent runtime -> active tool catalog -> authenticated direct or assignment call
+D. Provider integration -> wake delivery -> authenticated provider pickup
 E. Paperclip scheduler -> managed lease -> Runner -> tools -> finalizer -> cleanup
 ```
 
@@ -28,6 +28,13 @@ correlated access log, and which party observed it. The developer's browser, the
 provider's browser, and the provider's backend can have different reachability.
 An absent request in complete ingress logs means that attempt did not reach the
 app; it does not identify the upstream blocking rule.
+
+Find the last persisted stage for the exact request. For Grok, compare outbound
+HTTP, authenticated wake acknowledgment, acceptance and saved results separately.
+For Muse, distinguish receiver contact, native acceptance and finalization. For
+Dot, inspect authenticated mailbox activity and acceptance after event delivery.
+Direct lookups and writes can finish without offering managed work. Follow their
+own call, effect and receipt. Use the actual provider integration for diagnosis.
 
 ## Stable public ingress is part of the test fixture
 
@@ -103,6 +110,11 @@ origins and verify callback/CSRF/issuer behavior. Prefer a single working origin
 | Grant exists but provider is not connected | Complete same browser flow through callback/token exchange | A server grant row alone is not completed OAuth. Avoid mixing separate callback sessions. |
 | Tools listed in settings, absent to bot | Actual tool invocation in active conversation | Supported refresh/attach/restart, bounded once per diagnosis; preserve endpoint and mark intervention. |
 | Subscription verified but no bot action | Delivery record, mailbox, challenge/acceptance receipt | Separate callback receipt from model execution. Report latency; inspect actionable work before resending. |
+| Wake HTTP succeeded but work is still offered | Authenticated call and acceptance for that exact offer | Check provider runtime and any consent prompt. Preserve uncertain delivery for reconciliation. |
+| New direct write is denied during live work | Binding, current assignment and admission fence | Use the accepted assignment's catalog for its own work. Defer unrelated direct changes to an eligible state. |
+| Direct write response disappeared | Original request ID and task receipt | Check the same request and arguments, then reconcile against Paperclip if still unknown. Retain the original effect. |
+| Task paused for a decision | Saved Paperclip request or independent provider approval state | Show the actual request to the authorized person. Verify the gated effect starts only after approval. |
+| Provider reports completion but result is missing | Saved reply, document/file receipt and task disposition | Inspect the existing run's completion and pending operations before scheduling new work. |
 | Ready connection, task admission says unpaired | Saved agent binding/config revision | Fix atomic pairing persistence; do not require another manual form save. |
 | Agent created paused before pairing | Lifecycle preparing/verifying vs manual pause | Use lifecycle-specific setup eligibility; preserve actual pause/approval gates. |
 | Anonymous consent spins/reloads | Background session probes returning expected 401 | Public consent must tolerate them without global reload; protected board routes retain session recovery. |

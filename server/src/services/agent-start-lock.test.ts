@@ -5,6 +5,7 @@ import { createDb } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import {
   AGENT_DISPATCH_PASS_DEADLINE_MS,
+  agentDispatchLockKey,
   dispatchForAgent,
   getRegisteredAgentDispatchAffinity,
   getRegisteredAgentDispatchDb,
@@ -61,6 +62,37 @@ describe("agent dispatch passes", () => {
     expect(await firstPass).toBe(1);
     expect(new Set(await Promise.all(burst))).toEqual(new Set([2]));
     expect(stats).toMatchObject({ passes: 2, peak: 1, requests: [false, true] });
+    expect(isAgentDispatchActive(agentId)).toBe(false);
+  });
+
+  it("gives a waiting request its own pass without merging a competing selection", async () => {
+    const agentId = randomUUID();
+    const { stats, spec } = meter();
+    const first = gate();
+    const selected = gate();
+    const active = dispatchForAgent(agentId, spec(false, () => first.opened));
+    const a = dispatchForAgent(agentId, { ...spec(false, () => selected.opened), waitForIdleMs: 2_000 });
+    const b = dispatchForAgent(agentId, { ...spec(true, async () => undefined), waitForIdleMs: 2_000 });
+    first.open();
+    await active;
+    selected.open();
+    expect(await Promise.all([a, b])).toEqual([2, -1]);
+    expect(stats).toMatchObject({ peak: 1, requests: [false, false] });
+    expect(isAgentDispatchActive(agentId)).toBe(false);
+  });
+
+  it("never starts a timed-out request after the active pass releases", async () => {
+    vi.useFakeTimers();
+    const agentId = randomUUID();
+    const { stats, spec } = meter();
+    const first = gate();
+    const active = dispatchForAgent(agentId, spec(false, () => first.opened));
+    const waiting = dispatchForAgent(agentId, { ...spec(true, async () => undefined), waitForIdleMs: 50 });
+    await vi.advanceTimersByTimeAsync(50);
+    first.open();
+    expect(await waiting).toBe(-1);
+    await active;
+    expect(stats.requests).toEqual([false]);
     expect(isAgentDispatchActive(agentId)).toBe(false);
   });
 
@@ -360,6 +392,43 @@ dbSuite("cross-process DB per-agent dispatch lock", () => {
       return Number((rows as unknown as Array<{ ok: number }>)[0]?.ok);
     });
     expect(result).toEqual({ acquired: true, value: 1 });
+  });
+
+  it("holds the DB dispatch lock outside any transaction (state = idle, no backend_xid/xmin) on direct connections", async () => {
+    const agentId = randomUUID();
+    const lockKey = agentDispatchLockKey(agentId);
+    const entered = gate();
+    const release = gate();
+
+    const pass = tryAcquireAgentDispatchDbLock(workerADb, agentId, async () => {
+      entered.open();
+      await release.opened;
+      return "done";
+    });
+    await entered.opened;
+
+    try {
+      const holders = (await workerBDb.execute(sql`
+        select a.state, a.backend_xid::text as backend_xid, a.backend_xmin::text as backend_xmin
+        from pg_locks l
+        join pg_stat_activity a on a.pid = l.pid
+        where l.locktype = 'advisory'
+          and l.granted
+          and l.database = (select oid from pg_database where datname = current_database())
+          and ((l.classid::bigint << 32) | l.objid::bigint) = hashtextextended(${lockKey}, 0)
+      `)) as unknown as Array<{ state: string | null; backend_xid: string | null; backend_xmin: string | null }>;
+      expect(holders).toHaveLength(1);
+      expect(holders[0]!.state).toBe("idle");
+      expect(holders[0]!.backend_xid).toBeNull();
+      expect(holders[0]!.backend_xmin).toBeNull();
+
+      const contended = await tryAcquireAgentDispatchDbLock(workerBDb, agentId, async () => "unexpected");
+      expect(contended).toEqual({ acquired: false, reason: "contended" });
+    } finally {
+      release.open();
+    }
+
+    expect(await pass).toEqual({ acquired: true, value: "done" });
   });
 
   it("releases the DB advisory lock cleanly on callback error and on AbortSignal abort", async () => {

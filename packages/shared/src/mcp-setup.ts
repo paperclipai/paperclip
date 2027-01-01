@@ -12,36 +12,22 @@ export function mcpSetupUrl(serverUrl: string, companyId?: string) {
 export function mcpInvitation(serverUrl: string, company?: { id: string; name: string }) {
   return `Connect to my ${company ? `${company.name} ` : ""}Paperclip organization using the instructions at ${mcpSetupUrl(serverUrl, company?.id)}. Start authorization, give me the approval link, and verify the connection after I approve.`;
 }
-export const mcpRetiredWarmPoolUrlPatterns = [
-  "https://pool-*.paperclip.app/...",
-  "https://pool-*.staging.paperclip.app/...",
-] as const;
-
-export function mcpRetiredWarmPoolReplacementGuidance(formatCode: (value: string) => string = (value) => `\`${value}\``) {
-  const patterns = mcpRetiredWarmPoolUrlPatterns.map(formatCode).join(" or ");
-  return `If an existing ${formatCode("paperclip")} entry points to a retired Paperclip Cloud warm-pool URL (${patterns}), remove and replace it with this MCP server URL so authentication uses the canonical domain.`;
-}
-
-function mcpRetiredWarmPoolStepNote(action: string) {
-  return `If \`paperclip\` points to a retired Paperclip Cloud \`pool-*\` URL, ${action}.`;
-}
-
 export function mcpSetupSteps(serverUrl: string, assistant: AssistantClient) {
   const quoted = `'${serverUrl.replaceAll("'", "'\"'\"'")}'`;
   const scopes = PUBLIC_MCP_SCOPES.join(" ");
   switch (assistant) {
     case "codex": return [
-      { text: `Check for an existing Paperclip server first. Reuse it only if its URL matches this instance. ${mcpRetiredWarmPoolStepNote("remove it first with `codex mcp remove paperclip`")} Add the remote server with the Codex CLI.`, code: `codex mcp add paperclip --url ${quoted}` },
+      { text: "Check for an existing Paperclip server first. Reuse it only if its URL matches this instance. Add the remote server with the Codex CLI.", code: `codex mcp add paperclip --url ${quoted}` },
       { text: "Start browser authorization and give the user the approval link.", code: "codex mcp login paperclip --scopes paperclip:read,paperclip:write,paperclip:configure,offline_access" },
       { text: "If the current conversation does not reload its MCP tools, start a new conversation or restart the client. Verify the connection with paperclip_connection before claiming success." },
     ];
     case "claude": return [
-      { text: `Check existing servers and reuse a matching instance. ${mcpRetiredWarmPoolStepNote("remove it first with `claude mcp remove paperclip`")} Add the remote server using Claude Code.`, code: `claude mcp add --transport http paperclip ${quoted}` },
+      { text: "Check existing servers and reuse a matching instance. Add the remote server using Claude Code.", code: `claude mcp add --transport http paperclip ${quoted}` },
       { text: "In Claude Code, run /mcp, select paperclip, and choose Authenticate. Versions that offer `claude mcp login --help` can also start authorization with `claude mcp login paperclip`. Give the user the approval link." },
       { text: "Reconnect through /mcp, or start a new session if needed. Verify the account and organization with paperclip_connection." },
     ];
     case "opencode": return [
-      { text: `Check \`opencode --version\` and existing configuration. For OpenCode 1.x, merge this entry into opencode.json without replacing other settings. ${mcpRetiredWarmPoolStepNote("replace that URL with this one")} OpenCode 2.x uses mcp.servers; use that version's documented format instead.`, code: JSON.stringify({ mcp: { paperclip: { type: "remote", url: serverUrl, enabled: true, oauth: { scope: scopes } } } }, null, 2) },
+      { text: "Check `opencode --version` and existing configuration. For OpenCode 1.x, merge this entry into opencode.json without replacing other settings. OpenCode 2.x uses mcp.servers; use that version's documented format instead.", code: JSON.stringify({ mcp: { paperclip: { type: "remote", url: serverUrl, enabled: true, oauth: { scope: scopes } } } }, null, 2) },
       { text: "Run from the same project directory. OpenCode opens Paperclip's sign-in and consent page; give the user the approval link.", code: "opencode mcp auth paperclip" },
       { text: "If OpenCode was already running, restart it to load the connection. For the browser app, use this command. Verify the tools with paperclip_connection.", code: "opencode web" },
     ];
@@ -67,7 +53,7 @@ export function mcpSetupMarkdown(serverUrl: string, companyId?: string) {
   return ["# Connect your assistant to Paperclip", "",
     "These are setup instructions, not an access credential. Ask the human to approve the identified client in Paperclip. Never approve on their behalf or reuse browser cookies as MCP credentials.", "",
     `MCP server: ${serverUrl}`, ...(companyId ? [`Requested organization ID: ${companyId} (a hint, not authority).`] : []), "",
-    `Keep existing client settings. ${mcpRetiredWarmPoolReplacementGuidance()} If the name paperclip points to a different active instance, use a distinct server name and the same name in the login command. Stop and explain if the host cannot configure MCP. A restart or new conversation may be required; do not claim tools are available until a real call succeeds.`, "",
+    "Keep existing client settings. If the name paperclip already points elsewhere, use a distinct server name and the same name in the login command. Stop and explain if the host cannot configure MCP. A restart or new conversation may be required; do not claim tools are available until a real call succeeds.", "",
     mcpAuthorizationHandoffInstructions, "",
     ...Object.entries(assistantClientNames).flatMap(([client, name]) => [`## ${name}`, "", ...mcpSetupSteps(serverUrl, client as AssistantClient).flatMap((step) => [step.text, ...(step.code ? ["", "```", step.code, "```"] : []), ""])]),
     "## After approval", "",

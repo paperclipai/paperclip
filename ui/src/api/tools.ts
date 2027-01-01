@@ -60,6 +60,7 @@ import type {
   ToolActionRequest,
   ToolActionRequestStatus,
   ToolActionRequestsResponse,
+  ApproveToolActionRequestResponse,
   ToolMcpGatewayWithTokens,
   ToolMcpGatewayTokenCreated,
   ToolMcpGatewayToken,
@@ -129,16 +130,6 @@ export type ToolGalleryResponse = {
   };
 };
 export type ToolMcpGatewaysResponse = { gateways: ToolMcpGatewayWithTokens[] };
-export type CloudConnectorEnrollmentStatus = {
-  configured: boolean;
-  status: "not_configured" | "unenrolled" | "pending" | "active" | "suspended" | "unverified" | "misconfigured" | "unreachable";
-  brokerBaseUrl: string;
-  instanceId: string | null;
-  environment: "development" | "test" | "staging" | "production";
-  origins: string[];
-  verificationUrl?: string;
-  expiresAt?: string;
-};
 export type CreateGatewayTokenInput = Omit<CreateToolMcpGatewayToken, "expiresAt"> & {
   expiresAt?: string | Date | null;
 };
@@ -316,10 +307,6 @@ export type ToolPolicyTestResponse = {
 };
 
 export const toolsApi = {
-  getCloudConnectorEnrollment: () =>
-    api.get<CloudConnectorEnrollmentStatus>("/tools/oauth/cloud-connector/enrollment"),
-  startCloudConnectorEnrollment: (companyId: string, label?: string, returnTo?: string) =>
-    api.post<CloudConnectorEnrollmentStatus>("/tools/oauth/cloud-connector/enrollment", { companyId, label, returnTo }),
   // --- Applications ---
   listGallery: (companyId: string) =>
     api.get<ToolGalleryResponse>(`/companies/${companyId}/tools/gallery`).then((gallery) => {
@@ -428,7 +415,7 @@ export const toolsApi = {
     ),
   putConnectionInstalls: (
     connectionId: string,
-    installs: Array<{ targetType: "company" | "agent"; targetId: string }>,
+    installs: Array<{ targetType: "company" | "agent" | "team"; targetId: string }>,
   ) =>
     api.put<ToolConnectionInstallSnapshot>(
       `/tool-connections/${connectionId}/installs`,
@@ -665,14 +652,41 @@ export const toolsApi = {
     api.post<ToolPolicyTestResponse>(`/companies/${companyId}/tools/policy/test`, input),
 
   // --- Review queue (Ask first) ---
-  listActionRequests: (companyId: string, status: ToolActionRequestStatus = "pending") =>
-    api.get<ToolActionRequestsResponse>(
-      `/companies/${companyId}/tools/action-requests?status=${encodeURIComponent(status)}`,
-    ),
-  approveActionRequest: (companyId: string, actionRequestId: string, rememberAction = false) =>
-    api.post<ToolActionRequest>(`/tool-gateway/action-requests/${actionRequestId}/approve`, { companyId, rememberAction }),
-  declineActionRequest: (companyId: string, actionRequestId: string, reason?: string) =>
-    api.post<ToolActionRequest>(`/tool-gateway/action-requests/${actionRequestId}/decline`, { companyId, reason }),
+  listActionRequests: (
+    companyId: string,
+    status: ToolActionRequestStatus = "pending",
+    options?: RequestOptions,
+  ) =>
+    options
+      ? api.get<ToolActionRequestsResponse>(
+          `/companies/${companyId}/tools/action-requests?status=${encodeURIComponent(status)}`,
+          options,
+        )
+      : api.get<ToolActionRequestsResponse>(
+          `/companies/${companyId}/tools/action-requests?status=${encodeURIComponent(status)}`,
+        ),
+  approveActionRequest: (
+    companyId: string,
+    actionRequestId: string,
+    rememberAction = false,
+    options?: { deferExecution?: boolean },
+  ) =>
+    api.post<ApproveToolActionRequestResponse>(`/tool-gateway/action-requests/${actionRequestId}/approve`, {
+      companyId,
+      rememberAction,
+      ...(options?.deferExecution ? { deferExecution: true } : {}),
+    }),
+  declineActionRequest: (
+    companyId: string,
+    actionRequestId: string,
+    reason?: string,
+    options?: { deferExecution?: boolean },
+  ) =>
+    api.post<ToolActionRequest>(`/tool-gateway/action-requests/${actionRequestId}/decline`, {
+      companyId,
+      reason,
+      ...(options?.deferExecution ? { deferExecution: true } : {}),
+    }),
   createTrustRuleFromActionRequest: (
     companyId: string,
     actionRequestId: string,

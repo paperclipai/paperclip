@@ -26,7 +26,7 @@ it("binds every TestOps Reliability case to its existing explicit-only cell", ()
     expect(productReportingModels).toContain(execution.profile.model);
     expect(execution.environment.id).toBe(row.environment);
     expect(row.environment).toBe(cell.environment);
-    // Six cells use DeepSeek 1017 on OpenCode; queue-steer needs a steering-capable driver (Codex app server).
+    // Six cells use DeepSeek 1017 on OpenCode; queue-steer keeps the native Codex app server.
     // It runs the cheaper gpt-6.1-sol, half the gpt-5.6-sol price on the reviewed rate card.
     if (row.name === "queue-steer") expect([execution.profile.provider, execution.profile.id, execution.profile.model])
       .toEqual(["codex", "runner-codex", "gpt-6.1-sol"]);
@@ -51,12 +51,9 @@ it("runs every native Codex everyday cell, standard and reliability, on the gpt-
 });
 
 it("keeps a case that steers an active turn on a steering-capable driver", async () => {
-  // queue-steer requires a 2xx same-turn steer. The OpenCode server driver
-  // declares steering false, so the route answers steering_unsupported there.
+  // queue-steer requires a 2xx same-turn steer.
   const { readFile } = await import("node:fs/promises");
-  const openCode = await readFile(new URL("../../packages/paperclip-runner/src/drivers/opencode/opencode-server-driver.ts", import.meta.url), "utf8");
   const codex = await readFile(new URL("../../packages/paperclip-runner/src/drivers/codex/codex-app-server-driver-impl.ts", import.meta.url), "utf8");
-  expect(openCode).toMatch(/\n {2}steering: false,\n/);
   expect(codex).toMatch(/\n {6}steering: true,\n/);
   const steering = runnerMatrix.find(execution => execution.id === reliabilityDefinitions.find(row => row.name === "queue-steer")!.executionId)!;
   expect(steering.profile.provider).toBe("codex");

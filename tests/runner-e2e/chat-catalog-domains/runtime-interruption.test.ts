@@ -44,3 +44,18 @@ it("rejects a delivery written by another agent", () => { const o = delivery(); 
 it("rejects a superseded successor revision", () => { const o = delivery(); o.documents[2]!.latestRevisionId = "later"; expect(deliveryRevisionBound(o, "website", "new", "morgan")).toBe(false); });
 it("rejects only some other successor document", () => { const o = delivery(); o.documents.pop(); expect(deliveryRevisionBound(o, "website", "new", "morgan")).toBe(false); });
 it("rejects a delivery document on a different task", () => { const o = delivery(); o.documents[2]!.issueId = "other"; expect(deliveryRevisionBound(o, "website", "new", "morgan")).toBe(false); });
+
+// Shaped like run 52603416345: the successor finished and the product woke the chat once to report it.
+function reported(patch: Record<string, unknown> = {}, count = 1) {
+  const o = valid(); Object.assign(o.state, { sourceId: "chat" });
+  o.runs = [{ id: "old", agentId: "morgan", status: "cancelled", contextSnapshot: { issueId: "website" } }, { id: "source", agentId: "ceo", status: "succeeded", contextSnapshot: { issueId: "chat" } },
+    { id: "new", agentId: "morgan", status: "succeeded", contextSnapshot: { issueId: "website" } }, ...Array.from({ length: count }, (_, at) => ({ id: `report-${at}`, agentId: "ceo", status: "succeeded",
+      contextSnapshot: { issueId: "chat", wakeReason: "chat_task_completed", chatCompletionDeliveryIds: [`delivery-${at}`], chatCompletionUpdates: [{ id: "website" }], ...patch } }))] as typeof o.runs;
+  return o;
+}
+it("sets aside the product's own report of the finished task", () => expect(gradeInterruption(reported()).passed).toBe(true));
+it("rejects any other extra turn or a second report of one completion", () => {
+  expect(gradeInterruption(reported({ wakeReason: "issue_commented" })).passed).toBe(false);
+  expect(gradeInterruption(reported({ chatCompletionUpdates: [{ id: "other" }] })).passed).toBe(false);
+  expect(gradeInterruption(reported({}, 2)).passed).toBe(false);
+});

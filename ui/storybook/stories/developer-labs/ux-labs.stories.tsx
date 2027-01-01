@@ -1,8 +1,10 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
-import { IssueChatUxLab } from "@/pages/IssueChatUxLab";
+import { BootstrapSetupUxLab } from "../../support/BootstrapSetupUxLab";
+import { CrossIssueCollaborationUxLab } from "../../support/CrossIssueCollaborationUxLab";
+import { IssueChatUxLab } from "../../support/IssueChatUxLab";
 import { InviteUxLab } from "../../support/InviteUxLab";
-import { RunTranscriptUxLab } from "@/pages/RunTranscriptUxLab";
-import { SystemNoticeUxLab } from "@/pages/SystemNoticeUxLab";
+import { RunTranscriptUxLab } from "../../support/RunTranscriptUxLab";
+import { SystemNoticeUxLab } from "../../support/SystemNoticeUxLab";
 
 function StoryFrame({ children }: { children: React.ReactNode }) {
   return (
@@ -99,6 +101,40 @@ export const InviteAndAccessFlow: Story = {
       description: {
         story:
           "Exercises invitation and access UX states with fixture-backed role choices, landing frames, history, and failure treatments.",
+      },
+    },
+  },
+};
+
+export const BootstrapSetupStates: Story = {
+  name: "Bootstrap Setup States",
+  render: () => (
+    <StoryFrame>
+      <BootstrapSetupUxLab />
+    </StoryFrame>
+  ),
+  parameters: {
+    docs: {
+      description: {
+        story:
+          "Exercises first-admin bootstrap setup states across signed-out private, signed-in private, claiming, error, success, and public invite-only modes.",
+      },
+    },
+  },
+};
+
+export const CrossIssueCollaboration: Story = {
+  name: "Cross Issue Collaboration",
+  render: () => (
+    <StoryFrame>
+      <CrossIssueCollaborationUxLab />
+    </StoryFrame>
+  ),
+  parameters: {
+    docs: {
+      description: {
+        story:
+          "Exercises cross-issue collaboration surfaces: attribution chips, field-edit audit receipts, and actionable write-denial copy.",
       },
     },
   },

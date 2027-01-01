@@ -53,6 +53,19 @@ it("uses the inherited instance environment", async () => {
   client.setQueryData(queryKeys.instance.settings, { defaultEnvironmentId: "computer" });
   await render(); expect(result.slots).toEqual([view, ordinary]);
 });
+it.each(["azure_foundry", "cursor_cloud"])("never inherits the instance Computer environment for %s provider-API agents", async provider => {
+  client.setQueryData([...queryKeys.agents.detail("agent"), "company"], {
+    id: "agent",
+    companyId: "company",
+    adapterType: "paperclip_runner",
+    adapterConfig: { provider },
+    defaultEnvironmentId: null,
+  });
+  client.setQueryData(queryKeys.instance.settings, { defaultEnvironmentId: "computer" });
+  await render();
+  expect(result.slots).toEqual([ordinary]);
+  expect(instanceSettingsApi.get).not.toHaveBeenCalled();
+});
 it.each(["agent", "environments", "instance"])("hides restricted views when %s cannot load", async kind => {
   if (kind === "agent") client.removeQueries({ queryKey: queryKeys.agents.detail("agent") });
   if (kind === "environments") client.removeQueries({ queryKey: queryKeys.environments.list("company") });

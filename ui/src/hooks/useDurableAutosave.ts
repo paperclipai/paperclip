@@ -149,11 +149,13 @@ export function useDurableAutosave<T>(options: DurableAutosaveOptions<T>): Durab
   const [, refresh] = useState(0);
   type View = { target: string; status: DurableAutosaveStatus; error: ErrorDescription | null };
   const [view, setViewState] = useState<View>({ target: targetKey, status: "idle", error: null });
+  const latestView = useRef(view);
   const setView = useCallback((next: View | ((current: View) => View)) => {
-    setViewState(current => {
-      const value = typeof next === "function" ? next(current) : next;
-      return current.target === value.target && current.status === value.status && current.error === value.error ? current : value;
-    });
+    const current = latestView.current;
+    const value = typeof next === "function" ? next(current) : next;
+    if (current.target === value.target && current.status === value.status && current.error === value.error) return;
+    latestView.current = value;
+    setViewState(value);
   }, []);
   const store = useConnectivityStore();
   // Waiting work must remain visible to reload safety before React renders

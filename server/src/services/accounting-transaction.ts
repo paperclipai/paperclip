@@ -2,6 +2,7 @@ import { eq, is } from "drizzle-orm";
 import { PgTransaction } from "drizzle-orm/pg-core";
 import { accountingDb, companies, type Db } from "@paperclipai/db";
 import { publishActivity, type ActivityPublication } from "./activity-log.js";
+import { ensureCostSpendReadCacheHooks } from "./cost-spend-read-cache.js";
 import { HttpError, notFound } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { withBudgetSpan } from "./budget-tracing.js";
@@ -32,7 +33,10 @@ function hasMockedTransaction(db: Db): boolean {
 }
 
 function resolveAccountingDb(db: Db): Db {
-  return is(db, PgTransaction) || hasMockedTransaction(db) ? db : accountingDb(db);
+  if (is(db, PgTransaction) || hasMockedTransaction(db)) return db;
+  const targetDb = accountingDb(db);
+  ensureCostSpendReadCacheHooks(targetDb);
+  return targetDb;
 }
 
 export function pendingCompanyAccountingQueueCount(db: Db): number {
@@ -44,7 +48,7 @@ export function pendingCompanyAccountingQueueCount(db: Db): number {
  * NO KEY UPDATE permits FK KEY SHARE locks held by recovery callers. */
 export async function withAccountingTransaction<T>(db: Db, companyId: string, work: (tx: Db, publications: ActivityPublication[]) => Promise<T>): Promise<T> {
   const bypassPrivatePool = is(db, PgTransaction) || hasMockedTransaction(db);
-  const targetDb = bypassPrivatePool ? db : accountingDb(db);
+  const targetDb = bypassPrivatePool ? db : resolveAccountingDb(db);
   const run = async () => {
     const publications: ActivityPublication[] = [];
     const result = await withBudgetSpan("budget.accounting.transaction", () => targetDb.transaction(async (transaction) => {

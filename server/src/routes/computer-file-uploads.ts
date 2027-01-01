@@ -49,7 +49,8 @@ export function computerTransferDownloadRoutes(
     }
 
     try {
-      const object = await storageService.getObject(grant.companyId, grant.objectKey);
+      const transferStorage = uploadService.resolveTransferStorage?.(transferId) ?? storageService;
+      const object = await transferStorage.getObject(grant.companyId, grant.objectKey);
       res.set("Content-Type", object.contentType ?? "application/octet-stream");
       if (object.contentLength !== undefined) {
         res.set("Content-Length", String(object.contentLength));

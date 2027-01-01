@@ -15,23 +15,48 @@ import {
   assertFoundryMcpToolAllowedForGrant,
   authenticateFoundryRunMcpToken,
   buildFoundryAgentAuthActor,
-  clearAllFoundryRunMcpTokensForTest,
+  clearAllFoundryRunMcpTokensForTest as clearAuthTokensForTest,
   effectiveFoundryGrantKeyScope,
   filterFoundryMcpToolsForGrant,
   mintFoundryRunMcpToken,
-  revokeFoundryRunMcpTokensForRun,
+  revokeFoundryRunMcpTokensForRun as revokeAuthTokensForRun,
   type FoundryRunMcpGrant,
   type MintedFoundryRunMcpToken,
 } from "./foundry-mcp-auth.js";
+import {
+  applyDeferredFoundryMcpCompletion,
+  buildClearedFoundryMcpStatusSql,
+  buildDeferredFoundryMcpStatusSql,
+  clearAllPostedFoundryRunCommentsForTest,
+  clearPostedFoundryRunCommentsForRun,
+  hasPostedMatchingFoundryRunComment,
+  recordPostedFoundryRunComment,
+} from "./foundry-mcp-completion.js";
+
+export function revokeFoundryRunMcpTokensForRun(runId: string): number {
+  clearPostedFoundryRunCommentsForRun(runId);
+  return revokeAuthTokensForRun(runId);
+}
+
+export function clearAllFoundryRunMcpTokensForTest(): void {
+  clearAllPostedFoundryRunCommentsForTest();
+  clearAuthTokensForTest();
+}
+
+function isConversationBoundIssue(issue: {
+  conversationAgentId?: string | null;
+  conversationUserId?: string | null;
+}): boolean {
+  return Boolean(issue.conversationAgentId || issue.conversationUserId);
+}
 
 export {
+  applyDeferredFoundryMcpCompletion,
   assertFoundryMcpToolAllowedForGrant,
   authenticateFoundryRunMcpToken,
   buildFoundryAgentAuthActor,
-  clearAllFoundryRunMcpTokensForTest,
   filterFoundryMcpToolsForGrant,
   mintFoundryRunMcpToken,
-  revokeFoundryRunMcpTokensForRun,
   type FoundryRunMcpGrant,
   type MintedFoundryRunMcpToken,
 };
@@ -438,6 +463,7 @@ export async function callFoundryMcpTool(
         agentId: grant.agentId,
         runId: grant.runId,
       });
+      recordPostedFoundryRunComment(grant.runId, issue.id, body);
       await logActivity(db, {
         companyId: grant.companyId,
         actorType: "agent",
@@ -532,6 +558,9 @@ export async function callFoundryMcpTool(
         args.issueId,
         "issue:mutate",
       );
+      const trimmedComment =
+        typeof args.comment === "string" ? args.comment.trim() : "";
+      let deferredOwnNativeStatus = false;
       const executeLockedStatusUpdate = async (tx?: unknown) => {
         const txDb = (tx ?? db) as Db;
         const lockedIssue =
@@ -560,6 +589,84 @@ export async function callFoundryMcpTool(
             reviewPolicy: lockedIssue.reviewPolicy,
           });
         }
+        const ownsExecutionLock =
+          lockedIssue.executionRunId === grant.runId ||
+          lockedIssue.checkoutRunId === grant.runId;
+        if (ownsExecutionLock && !isConversationBoundIssue(lockedIssue)) {
+          const [ownRun] = await txDb
+            .select({
+              id: heartbeatRuns.id,
+              status: heartbeatRuns.status,
+              runtimeMode: heartbeatRuns.runtimeMode,
+              nativePhase: heartbeatRuns.nativePhase,
+            })
+            .from(heartbeatRuns)
+            .where(
+              and(
+                eq(heartbeatRuns.id, grant.runId),
+                eq(heartbeatRuns.companyId, grant.companyId),
+              ),
+            )
+            .limit(1);
+          const isRunningNativeRun =
+            ownRun?.status === "running" &&
+            (ownRun.runtimeMode === "native" || ownRun.runtimeMode == null);
+          if (isRunningNativeRun) {
+            const isPostAcceptancePhase =
+              ownRun?.nativePhase === "workspace_finalizing" ||
+              ownRun?.nativePhase === "finalizing" ||
+              ownRun?.nativePhase === "completed";
+            if (isPostAcceptancePhase) {
+              throw conflict(
+                "Cannot change own task status after the run result has already been accepted for finalization.",
+              );
+            }
+            if (status === "in_progress") {
+              await txDb
+                .update(heartbeatRuns)
+                .set({ resultJson: buildClearedFoundryMcpStatusSql() })
+                .where(
+                  and(
+                    eq(heartbeatRuns.id, grant.runId),
+                    eq(heartbeatRuns.companyId, grant.companyId),
+                  ),
+                );
+              if (lockedIssue.status === "in_progress") {
+                return {
+                  id: lockedIssue.id,
+                  identifier: lockedIssue.identifier,
+                  status: "in_progress" as const,
+                };
+              }
+            } else {
+              // Do NOT mutate issues.status mid-turn: doing so clears executionRunId/checkoutRunId
+              // while native.session.execute is still active, causing native_session_lease_lost
+              // and responsePublication publication_refused. Record the requested terminal status
+              // atomically on heartbeatRuns.resultJson so control-plane acceptance applies it at
+              // turn completion.
+              deferredOwnNativeStatus = true;
+              await txDb
+                .update(heartbeatRuns)
+                .set({
+                  resultJson: buildDeferredFoundryMcpStatusSql(
+                    status,
+                    trimmedComment,
+                  ),
+                })
+                .where(
+                  and(
+                    eq(heartbeatRuns.id, grant.runId),
+                    eq(heartbeatRuns.companyId, grant.companyId),
+                  ),
+                );
+              return {
+                id: lockedIssue.id,
+                identifier: lockedIssue.identifier,
+                status,
+              };
+            }
+          }
+        }
         const patch = {
           status,
           ...(checkedLock ? { expectedExecutionLock: checkedLock } : {}),
@@ -579,11 +686,40 @@ export async function callFoundryMcpTool(
         typeof (db as { transaction?: unknown }).transaction === "function"
           ? await db.transaction((tx) => executeLockedStatusUpdate(tx))
           : await executeLockedStatusUpdate(undefined);
-      if (typeof args.comment === "string" && args.comment.trim()) {
-        await issuesSvc.addComment(issue.id, args.comment.trim(), {
-          agentId: grant.agentId,
-          runId: grant.runId,
-        });
+      if (trimmedComment) {
+        let alreadyPostedMatchingComment = hasPostedMatchingFoundryRunComment(
+          grant.runId,
+          issue.id,
+          trimmedComment,
+        );
+        if (
+          !alreadyPostedMatchingComment &&
+          typeof issuesSvc.listComments === "function"
+        ) {
+          const recentComments = await issuesSvc.listComments(issue.id, {
+            companyId: grant.companyId,
+            order: "desc",
+            limit: 20,
+          });
+          alreadyPostedMatchingComment = recentComments.some(
+            (c) =>
+              (c as { createdByRunId?: string | null }).createdByRunId ===
+                grant.runId &&
+              typeof c.body === "string" &&
+              c.body.trim() === trimmedComment,
+          );
+        }
+        if (!alreadyPostedMatchingComment) {
+          await issuesSvc.addComment(issue.id, trimmedComment, {
+            agentId: grant.agentId,
+            runId: grant.runId,
+          });
+          recordPostedFoundryRunComment(
+            grant.runId,
+            issue.id,
+            trimmedComment,
+          );
+        }
       }
       await logActivity(db, {
         companyId: grant.companyId,
@@ -594,12 +730,21 @@ export async function callFoundryMcpTool(
         action: "issue.updated",
         entityType: "issue",
         entityId: issue.id,
-        details: { status, source: "azure_foundry_mcp" },
+        details: {
+          status,
+          source: "azure_foundry_mcp",
+          ...(deferredOwnNativeStatus
+            ? { deferredUntilTurnCompletion: true }
+            : {}),
+        },
       });
       return {
         id: updated?.id ?? issue.id,
         identifier: updated?.identifier ?? issue.identifier,
         status: updated?.status ?? status,
+        ...(deferredOwnNativeStatus
+          ? { deferredUntilTurnCompletion: true }
+          : {}),
       };
     }
 

@@ -31,14 +31,15 @@ function formatElapsed(ms: number | null): string | null {
   return seconds === 0 ? `${minutes}m` : `${minutes}m ${seconds}s`;
 }
 
-const STATUS_LABEL: Record<TaskChatSubagentStatus, string> = {
+const STATUS_LABEL: Record<TaskChatSubagentStatus | "queued", string> = {
+  queued: "Waiting to start",
   running: "Running",
   completed: "Done",
   failed: "Failed",
   cancelled: "Stopped",
 };
 
-export function TaskChatSubagentStatusDot({ status }: { status: TaskChatSubagentStatus }) {
+export function TaskChatSubagentStatusDot({ status }: { status: TaskChatSubagentStatus | "queued" }) {
   return (
     <span className="relative flex size-5 shrink-0 items-center justify-center" data-subagent-status={status}>
       {status === "running" ? (
@@ -47,6 +48,7 @@ export function TaskChatSubagentStatusDot({ status }: { status: TaskChatSubagent
       <span
         className={cn(
           "relative size-2 rounded-full",
+          status === "queued" && "border border-muted-foreground",
           status === "running" && "bg-(--status-agent-running)",
           status === "completed" && "bg-(--status-task-icon-done)",
           status === "failed" && "bg-(--status-task-icon-blocked)",

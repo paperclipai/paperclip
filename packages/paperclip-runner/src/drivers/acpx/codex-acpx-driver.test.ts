@@ -291,6 +291,64 @@ describe("Codex ACPX harness driver", () => {
     await session.close({ reason: "controls verified" });
   });
 
+  it("records each user message that Claude reads as a userMessage item", async () => {
+    const read = { type: "status", tag: "session_info_update", text: "", userInputRead: true };
+    const direct = { type: "status", tag: "session_info_update", text: "", _meta: { claudeCode: { userInputRead: true } } };
+    const fixture = driverFixture({ agent: "claude", model: "explicit-test-model" }, { runtimeEvents: [read, { type: "status", tag: "session_info_update", text: "title" }, direct] as never });
+    const session = await fixture.driver.openSession({ runId: "run-reads", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
+    await session.startTurn({ message: { role: "user", text: "Work" } });
+    fixture.finishTurn({ status: "completed" });
+    const events = await collectUntil(session.events(), "turn.completed");
+    const reads = events.filter(event => event.eventType === "item.started" && event.payload.kind === "userMessage");
+    expect(reads).toHaveLength(2);
+    expect(new Set(reads.map(event => event.itemId)).size).toBe(2);
+    for (const event of reads) expect(validatePrpEvent(event).ok).toBe(true);
+    await session.close({ reason: "input reads verified" });
+  });
+
+  it("starts a new assistant message for the answer to each live message", async () => {
+    const read = { type: "status", tag: "session_info_update", text: "", userInputRead: true };
+    const say = (text: string) => ({ type: "text_delta", stream: "output", text });
+    const fixture = driverFixture({ agent: "antigravity", model: "explicit-test-model" }, { runtimeEvents: [
+      read, { type: "tool_call", tag: "tool_call", toolCallId: "build", title: "npm run build", kind: "execute", status: "in_progress", text: "npm run build" },
+      say("Waiting."), read, say("Got it."), read, say("Understood."), read,
+    ] as never });
+    const session = await fixture.driver.openSession({ runId: "run-answers", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
+    await session.startTurn({ message: { role: "user", text: "Work" } });
+    fixture.finishTurn({ status: "completed" });
+    const events = await collectUntil(session.events(), "turn.completed");
+    const completed = events.filter(event => event.eventType === "item.completed" && event.payload.kind === "agentMessage");
+    expect(completed.map(event => [event.payload.channel, event.payload.text])).toEqual([
+      ["progress", "Waiting."], ["progress", "Got it."], ["final", "Understood."],
+    ]);
+    expect(new Set(completed.map(event => event.itemId)).size).toBe(3);
+    await session.close({ reason: "answers verified" });
+  });
+
+  it("keeps the complete answer to each message of a turn in the final text", async () => {
+    const read = { type: "status", tag: "session_info_update", text: "", userInputRead: true };
+    const say = (text: string) => ({ type: "text_delta", stream: "output", text });
+    const tool = (toolCallId: string, title: string, status: string) => ({ type: "tool_call", tag: "tool_call", toolCallId, title, kind: "other", status, text: title });
+    const taglines = "1. Walks made easy\n2. Happy tails\n3. Paws on time\n4. Every dog, every day\n5. Out and about with friends who love to walk and play";
+    const final = async (runtimeEvents: unknown[]) => {
+      const fixture = driverFixture({ agent: "grok", model: "explicit-test-model" }, { runtimeEvents: runtimeEvents as never });
+      const session = await fixture.driver.openSession({ runId: "run-complete", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
+      await session.startTurn({ message: { role: "user", text: "Work" } });
+      fixture.finishTurn({ status: "completed" });
+      const events = await collectUntil(session.events(), "turn.completed");
+      await session.close({ reason: "answers verified" });
+      return events.filter(event => event.eventType === "item.completed" && event.payload.channel === "final").map(event => event.payload.text);
+    };
+    expect(await final([read, tool("seen", "react_to_message", "completed"), say("36."), read, say("Canberra.")])).toEqual(["36.\n\nCanberra."]);
+    expect(await final([read, say("36."), tool("seen", "react_to_message", "completed"), read, say("Canberra.")])).toEqual(["36.\n\nCanberra."]);
+    expect(await final([read, say("36."), tool("seen", "use_tool", "in_progress"), tool("seen", "paperclip__react_to_message", "completed"), read, say("Canberra.")])).toEqual(["36.\n\nCanberra."]);
+    expect(await final([read, say("Looking."), tool("list", "list_documents", "completed"), read, say("Canberra.")])).toEqual(["Canberra."]);
+    expect(await final([read, tool("list", "list_documents", "completed"), say(taglines), read, say("The email is ready.")])).toEqual([`${taglines}\n\nThe email is ready.`]);
+    expect(await final([read, say("That is 36."), read, say("That is 36. The capital is Canberra.")])).toEqual(["That is 36. The capital is Canberra."]);
+    expect(await final([read, tool("list", "list_documents", "completed"), say("It costs 1250 euros."), read, say("It costs 2500 euros.")])).toEqual(["It costs 1250 euros.\n\nIt costs 2500 euros."]);
+    expect(await final([read, say("Let me look."), tool("list", "list_documents", "completed"), read, say("Found it.")])).toEqual(["Found it."]);
+  });
+
   it("rejects unnegotiated controls and retains ambiguous delivery attempts", async () => {
     const fixture = driverFixture({ agent: "pi", model: "openrouter/deepseek/deepseek-v4-flash-0731", providerPolicy: { readOnly: true } }, { runtimeEvents: [] });
     const session = await fixture.driver.openSession({ runId: "run-controls", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
@@ -528,6 +586,36 @@ describe("Codex ACPX harness driver", () => {
     for (const event of events) validatePrpEvent(event);
     expect(fixture.host.interruptActiveTurn).not.toHaveBeenCalled();
     await session.close({ reason: "compaction with progress completed" });
+  });
+
+  it("does not abort an in-flight Claude compaction on 30-second Compacting... keepalive banners", async () => {
+    const fixture = driverFixture({ agent: "claude", model: "claude-fable-5-2" }, {
+      runtimeEvents: [
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "Compacting..." },
+        { type: "text_delta", stream: "thought", tag: "agent_thought_chunk", text: "Interleaved thought chunk." },
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "Compacting..." },
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "\n\nCompacting completed." },
+        { type: "text_delta", stream: "output", messageId: "m1", text: "All ten frames render." },
+      ],
+    });
+    const session = await fixture.driver.openSession({ runId: "run-claude-compact-keepalive", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
+    await session.startTurn({ message: { role: "user", text: "Render Phase 1 frames" } });
+    fixture.finishTurn({ status: "completed" });
+    const events = await collectUntil(session.events(), "turn.completed");
+    for (const event of events) validatePrpEvent(event);
+    expect(fixture.host.interruptActiveTurn).not.toHaveBeenCalled();
+    const notices = events
+      .filter(e => e.eventType === "provider.notice.recorded" && e.payload.category === "context_compaction")
+      .map(e => e.payload);
+    expect(notices.length).toBeGreaterThanOrEqual(2);
+    expect(new Set(notices.map(n => n.noticeId)).size).toBe(1);
+    expect(notices.at(-1)).toMatchObject({
+      category: "context_compaction",
+      details: [{ name: "Phase", value: "completed" }],
+    });
+    const final = events.find(e => e.eventType === "item.completed" && e.payload.channel === "final");
+    expect(final?.payload.text).toBe("All ten frames render.");
+    await session.close({ reason: "in-flight compaction keepalive completed" });
   });
 
   it("emits completed progress agentMessage at mid-turn text-to-tool boundaries", async () => {

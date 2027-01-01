@@ -202,6 +202,26 @@ describe("provider routing", () => {
     );
     expect(codex.codexConfig).toContain('wire_api = "responses"');
     expect(codex.codexConfig).not.toContain("fixture-secret");
+    expect(codex.env).toMatchObject({
+      PAPERCLIP_AI_PROVIDER_KEY: "fixture-secret",
+      PAPERCLIP_AI_PROVIDER_URL: "https://openrouter.ai/api/v1",
+      PAPERCLIP_AI_PROVIDER_OPENROUTER: "1",
+    });
+    const localNoAuth = managedProviderRouting(
+      aiProviderRoutingSchema.parse({
+        kind: "local",
+        protocol: "responses",
+        auth: "none",
+        baseUrl: "http://127.0.0.1:11434/v1",
+      }),
+      "codex_local",
+      "",
+      "qwen3-coder",
+    );
+    expect(localNoAuth.env).toMatchObject({
+      PAPERCLIP_AI_PROVIDER_URL: "http://127.0.0.1:11434/v1",
+      PAPERCLIP_AI_PROVIDER_AUTH: "none",
+    });
     const claude = managedProviderRouting(
       routing,
       "claude_local",
@@ -304,10 +324,46 @@ describe("provider routing", () => {
     expect(claude.env.CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT).toBe("1");
     expect(claude.env.ANTHROPIC_MODEL).toBe("deepseek/deepseek-v4.1-flash-1017");
 
-    const opencode = managedProviderRouting(usRouting, "opencode_local", "fixture-boundless-key", "deepseek/deepseek-v4.1-flash-1017");
+    const opencode = managedProviderRouting(usRouting, "opencode_local", "fixture-boundless-key", "deepseek/deepseek-v4.1-flash-1017", { contextWindow: 1048576 });
     expect(opencode.config.model).toBe("paperclip/deepseek/deepseek-v4.1-flash-1017");
     expect(opencode.env.PAPERCLIP_AI_PROVIDER_URL).toBe("https://api.inference.boundless.network/v1");
     expect(opencode.env.PAPERCLIP_AI_PROVIDER_KEY).toBe("fixture-boundless-key");
+    expect(opencode.env.PAPERCLIP_AI_PROVIDER_CONTEXT_WINDOW).toBe("1048576");
+    expect(opencode.env.PAPERCLIP_AI_PROVIDER_OUTPUT_LIMIT).toBeUndefined();
+    expect(JSON.parse(opencode.env.OPENCODE_CONFIG_CONTENT!)).toMatchObject({
+      provider: {
+        paperclip: {
+          models: {
+            "deepseek/deepseek-v4.1-flash-1017": {
+              name: "deepseek/deepseek-v4.1-flash-1017",
+              limit: { context: 1048576, output: 0 },
+            },
+          },
+        },
+      },
+    });
+
+    const openrouterOpenCode = managedProviderRouting(
+      { kind: "openrouter", protocol: "chat", auth: "bearer", models: [] },
+      "opencode_local",
+      "fixture-or-key",
+      "openrouter/openai/gpt-6.2-cyber",
+      { contextWindow: 1050000, outputLimit: 128000 },
+    );
+    expect(openrouterOpenCode.env.PAPERCLIP_AI_PROVIDER_CONTEXT_WINDOW).toBe("1050000");
+    expect(openrouterOpenCode.env.PAPERCLIP_AI_PROVIDER_OUTPUT_LIMIT).toBe("128000");
+    expect(JSON.parse(openrouterOpenCode.env.OPENCODE_CONFIG_CONTENT!)).toMatchObject({
+      provider: {
+        openrouter: {
+          models: {
+            "openai/gpt-6.2-cyber": {
+              name: "openai/gpt-6.2-cyber",
+              limit: { context: 1050000, output: 128000 },
+            },
+          },
+        },
+      },
+    });
 
     const hermes = managedProviderRouting(euRouting, "hermes_local", "fixture-boundless-key", "deepseek/deepseek-v4.1-flash-1017");
     expect(hermes.env.OPENAI_BASE_URL).toBe("https://api.eu.inference.boundless.network/v1");

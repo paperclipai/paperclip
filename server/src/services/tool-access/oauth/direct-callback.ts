@@ -24,7 +24,7 @@ import { secretService } from "../../secrets.js";
 import { type OAuthStateStore } from "./state.js";
 import { decodeOAuthStateCodeVerifier } from "./relay-state.js";
 import { LEGACY_OAUTH_BROKER_ID } from "../../oauth-broker-plugin.js";
-import type { PaperclipCloudConnector } from "../../paperclip-cloud-connector.js";
+import type { PaperclipCloudConnector } from "../../oauth-broker-types.js";
 import type { OAuthCredentialStore } from "./credential-store.js";
 import type { OAuthCatalogCompletion } from "./catalog-completion.js";
 import type { RefreshConnectionCatalog, CheckConnectionHealth } from "../catalog/contracts.js";

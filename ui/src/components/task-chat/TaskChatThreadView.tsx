@@ -1,7 +1,8 @@
-import { lazy, Suspense, useLayoutEffect, useMemo, useState, type ReactNode } from "react";
+import { lazy, Suspense, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { groupImageResources } from "./image-resources";
 import { McpAppTurnViews } from "@/components/mcp-app/McpAppTurnViews";
 import { TaskBrowserActivity } from "../task-side-panel/TaskBrowserActivity";
+import { IssueTimerInlineReceipt } from "../IssueTimersSurface";
 const LazyTaskChatProjectCreatedCard = lazy(() =>
   import("./TaskChatProjectCreatedCard").then((m) => ({
     default: m.TaskChatProjectCreatedCard,
@@ -21,6 +22,8 @@ import { motionTokenMs } from "./motion-tokens";
 import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
 import { afterVisibleConversationPaint, useVisibleWelcomeEntry, type WelcomeAnimation } from "@/lib/onboarding-chat";
 import type { IssueAttachment } from "@paperclipai/shared";
+import { ProjectChatLaneRows } from "@/components/project-chat/ProjectChatLaneRows";
+import { useProjectChatLaneSlot } from "@/components/project-chat/project-chat-feed";
 import { cn } from "@/lib/utils";
 import { ANALYTICS_MASK_CLASS, ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
@@ -33,19 +36,22 @@ import type {
 } from "./task-chat-model";
 import { TaskChatTurn } from "./TaskChatTurn";
 import { TaskChatBubble } from "./TaskChatBubble";
+import { MessageReactions } from "./MessageThreadControls";
 import { TaskChatMarker } from "./TaskChatMarker";
 import { TaskChatStatusPill } from "./TaskChatStatusPill";
 import { TaskChatToolCard } from "./TaskChatToolCard";
 import { TaskChatUsageReadout } from "./TaskChatUsageReadout";
 import { TaskChatSubagentTree } from "./TaskChatSubagentCard";
+import { TaskChatWorkflowCard } from "./TaskChatWorkflowCard";
 import { TaskChatRunnerActivityGroup } from "./TaskChatRunnerActivityGroup";
 import { TaskChatActivityPhase } from "./TaskChatActivityPhase";
 import { TaskChatThinking } from "./TaskChatThinking";
+import { useOffscreenRows } from "./useOffscreenRows";
 import { TaskMessageScroller, type ScrollingHistory } from "./TaskMessageScroller";
 import { TaskChatProtocolActivityRow } from "./TaskChatProtocolActivityRow";
 import { TaskChatPlanPreviewCard } from "./TaskChatPlanPreviewCard";
 import { compactAdjacentErrors, isRetryableFailureMarker } from "./adjacent-errors";
-import { CoordinatorChatTaskHandoff } from "@/components/coordinator/CoordinatorChatTaskHandoffs";
+import { StartedTaskRows } from "./TaskLinkRows";
 import { CoordinatorChatDecisionReceipt } from "@/components/coordinator/CoordinatorChatDecisionReceipts";
 import { CoordinatorChatPendingQuestion } from "@/components/coordinator/CoordinatorChatPendingQuestions";
 
@@ -128,6 +134,7 @@ const LazyTaskChatProtocolCard = lazy(() =>
 const EMPTY_ATTACHMENTS: IssueAttachment[] = [];
 
 interface TaskChatThreadViewProps {
+  itemTimes?: ReadonlyMap<string, number>;
   scrollingHistory?: ScrollingHistory;
   transcriptKind?: "task" | "agent";
   entryFocusBlocked?: boolean;
@@ -187,6 +194,10 @@ interface TaskChatThreadViewProps {
   attachments?: IssueAttachment[];
   onOpenSkill?: (skillId: string, name: string) => void;
   onOpenBrowser?: (browserId: string) => void;
+  issueTimersBusy?: boolean;
+  issueTimerErrors?: Record<string, string>;
+  onCancelTimer?: (timerId: string) => void | Promise<unknown>;
+  onRescheduleTimer?: (timerId: string, fireAt: string) => void | Promise<unknown>;
   companyId?: string | null;
   /** Live or settling run currently rendered in `tail`, which owns its plugin embeds. */
   activeTailRunId?: string | null;
@@ -300,12 +311,28 @@ function renderItem(
   onOpenBrowser?: (browserId: string) => void,
   companyId?: string | null,
   pluginEmbedRunId?: string,
+  timerActions?: {
+    busy?: boolean;
+    errors?: Record<string, string>;
+    onCancel?: (timerId: string) => void | Promise<unknown>;
+    onReschedule?: (timerId: string, fireAt: string) => void | Promise<unknown>;
+  },
 ) {
   switch (item.kind) {
     case "pending_question": return <CoordinatorChatPendingQuestion item={item.question} />;
-    case "task_handoff": return <CoordinatorChatTaskHandoff handoff={item.handoff} animateEntry={item.animateEntry} />;
+    case "task_handoff": return <StartedTaskRows attached={false} tasks={[{ ...item.handoff, animateEntry: item.animateEntry }]} />;
     case "decision_receipt": return <CoordinatorChatDecisionReceipt receipt={item.receipt} />;
     case "browser": return <TaskBrowserActivity browser={item.browser} label={item.label} onOpen={onOpenBrowser} />;
+    case "timer":
+      return (
+        <IssueTimerInlineReceipt
+          timer={item.timer}
+          busy={timerActions?.busy}
+          error={timerActions?.errors?.[item.timer.id] ?? null}
+          onCancel={timerActions?.onCancel}
+          onReschedule={timerActions?.onReschedule}
+        />
+      );
     case "project_created": return <Suspense fallback={null}><LazyTaskChatProjectCreatedCard item={item} /></Suspense>;
     case "skill_created": return <Suspense fallback={null}><LazyTaskChatSkillCreatedCard item={item} onOpen={onOpenSkill} /></Suspense>;
     case "task_created": return <Suspense fallback={null}><LazyTaskChatTaskCreatedCard item={item} /></Suspense>;
@@ -346,11 +373,23 @@ function renderItem(
       const turn = attachedTurnItem ? (
         <TaskChatTurn
           item={attachedTurnItem}
+          attachments={attachments}
           hideHeader={Boolean(item.fastReplyText)}
+          reportedTasks={item.reportedTasks}
+          replyTo={item.replyTo}
           timestampPrefix={
             attachedTurnItem.standaloneHeader ? undefined : item.timestamp
           }
           leading={attachedTurnItem.standaloneHeader ? undefined : actions}
+          reactions={
+            attachedTurnItem.standaloneHeader ? undefined : (
+              <MessageReactions
+                messageId={item.id}
+                reactions={item.reactions}
+                className="min-w-0 px-0"
+              />
+            )
+          }
           renderChild={(child) =>
             renderItem(
               child,
@@ -463,6 +502,8 @@ function renderItem(
       return renderBrief ? renderBrief() : null;
     case "subagent_group":
       return <TaskChatSubagentTree subagents={item.subagents} />;
+    case "workflow":
+      return <TaskChatWorkflowCard workflow={item} />;
     case "turn": {
       const pluginEmbeds = pluginEmbedRunId
         ? <Suspense fallback={null}><LazyPluginChatTurnEmbeds runId={pluginEmbedRunId} /></Suspense>
@@ -471,6 +512,7 @@ function renderItem(
         <>
           <TaskChatTurn
             item={item}
+            attachments={attachments}
             renderChild={(child) =>
               renderItem(
                 child,
@@ -515,7 +557,7 @@ function renderItem(
   }
 }
 
-function spacingKind(item: TaskChatItem) {
+export function spacingKind(item: TaskChatItem) {
   if (item.kind === "marker" || (item.kind === "message" && item.author === "system")) return "system";
   if (item.kind === "turn" && item.standaloneHeader) return "message";
   return item.kind;
@@ -525,7 +567,16 @@ function followsFastReply(previous?: TaskChatItem) {
   return previous?.kind === "message" && previous.hasContinuation;
 }
 
-function taskChatItemSpacingClass(
+/** A created task and a closed request are quiet lines; a run of them reads as one list. */
+function isChatLine(kind: ReturnType<typeof spacingKind> | undefined) {
+  return kind === "task_handoff" || kind === "decision_receipt";
+}
+
+function continuesChatLines(item: TaskChatItem, previous?: TaskChatItem) {
+  return !!previous && isChatLine(spacingKind(item)) && isChatLine(spacingKind(previous));
+}
+
+export function taskChatItemSpacingClass(
   current: ReturnType<typeof spacingKind>,
   previous?: TaskChatItem,
 ): string | undefined {
@@ -534,6 +585,7 @@ function taskChatItemSpacingClass(
   if (current === "system" && preceding === "system") return "mt-2";
   if (current === "system" || preceding === "system") return "mt-3";
   if (current === "turn" || preceding === "turn") return "mt-3";
+  if (isChatLine(current)) return isChatLine(preceding) ? undefined : "mt-3";
   if (current === "interaction" || preceding === "interaction") return "mt-4";
   return "mt-6";
 }
@@ -545,6 +597,7 @@ function taskChatItemSpacingClass(
  * TaskChatItem[] onto the primitives inside the auto-follow scroller.
  */
 export function TaskChatThreadView({
+  itemTimes,
   scrollingHistory,
   transcriptKind,
   entryFocusBlocked,
@@ -570,10 +623,16 @@ export function TaskChatThreadView({
   attachments = EMPTY_ATTACHMENTS,
   onOpenSkill,
   onOpenBrowser,
+  issueTimersBusy,
+  issueTimerErrors,
+  onCancelTimer,
+  onRescheduleTimer,
   companyId,
   activeTailRunId,
 }: TaskChatThreadViewProps) {
   const streamlined = useStreamlinedTaskChatPresentation();
+  const laneSlot = useProjectChatLaneSlot();
+  const inProjectFeed = laneSlot !== null;
   const { items: compactedItems, retryMarkers } = useMemo(() => compactAdjacentErrors(items), [items]);
   const visibleItems = useMemo(() => groupImageResources(compactedItems), [compactedItems]);
   const pluginEmbedRunByItemId = useMemo(
@@ -592,7 +651,7 @@ export function TaskChatThreadView({
           )?.id
       : undefined;
   // Streaming tail and header updates must not rebuild settled markdown/tool trees.
-  const { history, tailSpacing } = useMemo(() => {
+  const { history, tailSpacing, laneItems } = useMemo(() => {
     const renderVisibleItem = (item: TaskChatItem) => {
       const marker = item.id === retryableMarkerId ? retryMarkers.get(item.id) : undefined;
       const runId = marker?.retryable !== false ? marker?.runId : undefined;
@@ -610,15 +669,28 @@ export function TaskChatThreadView({
         runRetry ? retryFailedRunId === runId : tryAgainNoLiveExecutionPathPending,
         retryableMarkerId, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser, companyId,
         pluginEmbedRunByItemId.get(item.id),
+        {
+          busy: issueTimersBusy,
+          errors: issueTimerErrors,
+          onCancel: onCancelTimer,
+          onReschedule: onRescheduleTimer,
+        },
       );
     };
     const replayClass = (item: TaskChatItem) => replayMask
       ? (item.kind === "brief" ? ANALYTICS_WORK_CONTENT_CLASS : ANALYTICS_MASK_CLASS)
       : undefined;
-    const renderedItems = streamlined
+    const renderedItems = streamlined || inProjectFeed
       ? visibleItems.map((item) => ({ item, content: renderVisibleItem(item) }))
           .filter((entry) => entry.content !== null)
       : [];
+    if (inProjectFeed) {
+      return {
+        history: null,
+        tailSpacing: undefined,
+        laneItems: renderedItems.map(({ item, content }) => ({ item, content, className: replayClass(item) })),
+      };
+    }
     const history = (
       <>
         {streamlined
@@ -657,7 +729,7 @@ export function TaskChatThreadView({
                 }
                 id={item.kind === "message" ? `comment-${item.id}` : undefined}
                 className={cn(
-                  followsFastReply(visibleItems[index - 1]) && "-mt-5",
+                  (followsFastReply(visibleItems[index - 1]) || continuesChatLines(item, visibleItems[index - 1])) && "-mt-5",
                   index > 0 &&
                     item.kind === "interaction" &&
                     item.interaction.status !== "pending" &&
@@ -670,16 +742,24 @@ export function TaskChatThreadView({
             ))}
       </>
     );
-    return { history, tailSpacing: taskChatItemSpacingClass("message", renderedItems.at(-1)?.item) };
+    return { history, tailSpacing: taskChatItemSpacingClass("message", renderedItems.at(-1)?.item), laneItems: null };
   }, [
-    visibleItems, retryMarkers, streamlined, onApprovalDecision, onRuntimeRequestDecision,
+    visibleItems, retryMarkers, streamlined, inProjectFeed, onApprovalDecision, onRuntimeRequestDecision,
     renderInteraction, renderBrief, renderMessageActions, renderQueuedAction, onboardingWelcomeAnimation, historyVisible,
     onTryAgainNoLiveExecutionPath, tryAgainNoLiveExecutionPathPending,
     retryableMarkerId, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser,
+    issueTimersBusy, issueTimerErrors, onCancelTimer, onRescheduleTimer,
     companyId, replayMask, pluginEmbedRunByItemId,
   ]);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  useOffscreenRows(bodyRef, history);
+  if (laneSlot && laneItems) {
+    return <ProjectChatLaneRows slot={laneSlot} items={laneItems} itemTimes={itemTimes} header={header} tail={tail}
+      tailClassName={cn("empty:hidden", replayMask && ANALYTICS_MASK_CLASS)} />;
+  }
   const body = (
     <div
+      ref={bodyRef}
       className={cn(
         "paperclip-mobile-thread mx-auto flex w-full max-w-(--tc-shell-max-w) flex-col px-1 py-3 md:px-4 md:py-4",
         streamlined ? "md:px-0" : "gap-5",
@@ -695,7 +775,7 @@ export function TaskChatThreadView({
         </div>
       ) : null}
       {history}
-      {tail ? <div data-conversation-typography="" className={cn(tailSpacing, !streamlined && followsFastReply(visibleItems.at(-1)) && "-mt-5", replayMask && ANALYTICS_MASK_CLASS)}>{tail}</div> : null}
+      {tail ? <div data-conversation-typography="" className={cn("empty:hidden", tailSpacing, !streamlined && followsFastReply(visibleItems.at(-1)) && "-mt-5", replayMask && ANALYTICS_MASK_CLASS)}>{tail}</div> : null}
     </div>
   );
 

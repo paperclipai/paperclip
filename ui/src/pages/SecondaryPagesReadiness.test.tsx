@@ -10,7 +10,6 @@ import {
   resetPageContentGatesForTest,
 } from "@/lib/browser-tracing/page-content-gates";
 import { JoinRequestQueue } from "./JoinRequestQueue";
-import { StatusCards } from "./StatusCards/index";
 import { PluginManager } from "./PluginManager";
 import { PluginSettings } from "./PluginSettings";
 import { SkillSources } from "./SkillSources";
@@ -38,8 +37,6 @@ const state = vi.hoisted(() => ({
   pluginSlotsError: null as string | null,
   pluginSlotsErrorObj: null as Error | null,
   listJoinRequests: vi.fn(),
-  listStatusCards: vi.fn(),
-  getStatusCard: vi.fn(),
   listPlugins: vi.fn(),
   listBundledPlugins: vi.fn(),
   getPlugin: vi.fn(),
@@ -144,24 +141,6 @@ vi.mock("@/api/access", () => ({
   },
 }));
 
-vi.mock("@/api/statusCards", () => ({
-  statusCardsApi: {
-    list: (...args: unknown[]) => state.listStatusCards(...args),
-    get: (...args: unknown[]) => state.getStatusCard(...args),
-    refresh: vi.fn(),
-    recompile: vi.fn(),
-    patch: vi.fn(),
-  },
-}));
-
-vi.mock("./StatusCards/StatusCardDetailDrawer", () => ({
-  StatusCardDetailDrawer: () => null,
-}));
-
-vi.mock("./StatusCards/CreateStatusCardDialog", () => ({
-  CreateStatusCardDialog: () => null,
-}));
-
 vi.mock("@/api/plugins", () => ({
   pluginsApi: {
     list: () => state.listPlugins(),
@@ -256,6 +235,7 @@ vi.mock("@/components/records/RecordDetailContent", () => ({
 
 vi.mock("@/components/records/RecordPrimitives", () => ({
   RecordActiveFiltersRow: () => null,
+  RecordDialogFooter: () => null,
   RecordViewToolbarActions: () => null,
 }));
 
@@ -400,8 +380,6 @@ describe("Secondary pages content readiness", () => {
     state.pluginSlotsError = null;
     state.pluginSlotsErrorObj = null;
     state.listJoinRequests.mockReset().mockResolvedValue([]);
-    state.listStatusCards.mockReset().mockResolvedValue([]);
-    state.getStatusCard.mockReset().mockResolvedValue(null);
     state.listPlugins.mockReset().mockResolvedValue([]);
     state.listBundledPlugins.mockReset().mockResolvedValue([]);
     state.getPlugin.mockReset().mockResolvedValue(makePlugin());
@@ -476,37 +454,6 @@ describe("Secondary pages content readiness", () => {
     await flushFrames();
     expect(readPageContentGates().pendingContentCount).toBe(0);
     expect(container.querySelector('[data-query-view="error"]')).not.toBeNull();
-  });
-
-  it("StatusCards waits for companiesLoading, active list, and deep-linked detail fallback", async () => {
-    state.selectedCompanyId = null;
-    state.companiesLoading = true;
-    await renderElement(<StatusCards />);
-    expect(readPageContentGates().pendingContentCount).toBe(1);
-
-    state.companiesLoading = false;
-    await renderElement(<StatusCards />);
-    expect(readPageContentGates().pendingContentCount).toBe(0);
-    expect(container.textContent).not.toContain("Loading cards");
-
-    const activeReq = deferred<unknown[]>();
-    const detailReq = deferred<unknown>();
-    state.selectedCompanyId = "company-1";
-    state.params = { cardId: "card-9" };
-    state.listStatusCards.mockImplementation((_cid: string, archived: boolean) =>
-      archived ? new Promise(() => {}) : activeReq.promise,
-    );
-    state.getStatusCard.mockReturnValue(detailReq.promise);
-    await renderElement(<StatusCards />);
-    expect(readPageContentGates().pendingContentCount).toBe(1);
-
-    activeReq.resolve([]);
-    await flushFrames();
-    expect(readPageContentGates().pendingContentCount).toBe(1);
-
-    detailReq.resolve({ id: "card-9", title: "Card 9" });
-    await flushFrames();
-    expect(readPageContentGates().pendingContentCount).toBe(0);
   });
 
   it("PluginManager waits for both installed and bundled plugins, and settles immediately on primary error", async () => {

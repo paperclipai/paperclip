@@ -1,17 +1,15 @@
 import { useEffect, useState } from "react";
 import type { Meta, StoryObj } from "@storybook/react-vite";
-import { expect, screen, userEvent, waitFor } from "storybook/test";
-import { Bot, Clock, Plus } from "lucide-react";
+import { expect, screen, waitFor } from "storybook/test";
+import { Bot, Clock } from "lucide-react";
 import type { TaskChatItem } from "@/components/task-chat/task-chat-model";
 import { OnboardingWizard } from "@/components/OnboardingWizard";
-import { CloudTrialBlockedBanner } from "@/components/CloudTrialBlockedBanner";
-import { CloudTrialExhaustedModal } from "@/components/CloudTrialExhaustedModal";
+import { TrialBlockedBannerSlot } from "@/components/TrialBlockedBannerSlot";
 import { TaskChatComposer } from "@/components/task-chat/TaskChatComposer";
 import { TaskChatComposerDock } from "@/components/task-chat/TaskChatComposerDock";
 import { TaskChatThreadView } from "@/components/task-chat/TaskChatThreadView";
 import { TaskChatPresentationProvider } from "@/components/task-chat/presentation-mode";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
 import { useCompanyListQuery } from "@/api/companies-query";
 import { useDialog } from "@/context/DialogContext";
 import type { CloudTrialInferenceStatusCompat } from "@/lib/cloud-trial-gate";
@@ -68,38 +66,6 @@ const agentHeldSubtaskStatus: CloudTrialInferenceStatusCompat = {
   ],
 };
 
-const manualTaskHeldStatus: CloudTrialInferenceStatusCompat = {
-  ...activeFreeInferenceStatus,
-  gateReason: "work_requires_model",
-  llmBlocked: true,
-  heldIssueIds: ["issue-held-2"],
-  heldIssues: [
-    {
-      id: "issue-held-2",
-      identifier: "PAP-13",
-      title: "Audit competitor pricing page",
-      assigneeAgentId: AGENT_ID,
-      heldAt: "2026-12-01T12:05:00Z",
-    },
-  ],
-};
-
-const quotaExhaustedStatus: CloudTrialInferenceStatusCompat = {
-  ...activeFreeInferenceStatus,
-  status: "exhausted",
-  reason: "openrouter_http_402",
-  gateReason: "exhausted",
-  llmBlocked: true,
-  spentUsdCents: 100,
-  remainingUsdCents: 0,
-  blockedRun: {
-    runId: "22222222-2222-4222-8222-222222222222",
-    agentId: AGENT_ID,
-    issueId: "33333333-3333-4333-8333-333333333333",
-    failedAt: "2026-12-01T12:15:00Z",
-  },
-};
-
 function installFreeInferenceFixtures(status: CloudTrialInferenceStatusCompat) {
   return prepareFixtureApi([
     {
@@ -120,37 +86,10 @@ function installFreeInferenceFixtures(status: CloudTrialInferenceStatusCompat) {
       read: () => new Response(null, { status: 204 }),
     },
     {
-      path: `/api/companies/${COMPANY_ID}/cloud-inference/migrate`,
-      method: "POST",
-      read: () => ({
-        migratedCount: 1,
-        agents: [
-          {
-            agentId: AGENT_ID,
-            name: "Nova",
-            adapterType: "paperclip_runner",
-            runnerProvider: "claude",
-            model: "claude-sonnet-4-6",
-          },
-        ],
-        resumedRunIds: ["99999999-9999-4999-8999-999999999999"],
-        resumedIssueId: status.heldIssueIds?.[0] ?? "issue-held-1",
-        resumedIssueIds: status.heldIssueIds ?? ["issue-held-1"],
-      }),
-    },
-    {
       path: `/api/companies/${COMPANY_ID}/ai-connections`,
       read: () => ({
         canManageConnections: true,
         accounts: [],
-      }),
-    },
-    {
-      path: `/api/companies/${COMPANY_ID}/ai-connections`,
-      method: "POST",
-      read: () => ({
-        connectionId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
-        grantId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
       }),
     },
     {
@@ -294,20 +233,12 @@ const firstChatItems: TaskChatItem[] = [
 
 function FirstChatShell({
   status,
-  initialModalOpen = false,
-  initialModalPhase = "connect",
   showHeldSubtaskCard = false,
-  showManualTaskTrigger = false,
 }: {
   status: CloudTrialInferenceStatusCompat;
-  initialModalOpen?: boolean;
-  initialModalPhase?: "connect" | "migrating" | "done" | "error";
   showHeldSubtaskCard?: boolean;
-  showManualTaskTrigger?: boolean;
 }) {
-  const [modalOpen, setModalOpen] = useState(initialModalOpen);
-  const [activeStatus, setActiveStatus] = useState<CloudTrialInferenceStatusCompat>(status);
-  const isBlocked = Boolean(activeStatus.llmBlocked);
+  const isBlocked = Boolean(status.llmBlocked);
 
   return (
     <TaskChatPresentationProvider mode="streamlined">
@@ -322,20 +253,6 @@ function FirstChatShell({
               <p className="text-xs text-muted-foreground">Chief of Staff · Starter inference</p>
             </div>
           </div>
-          {showManualTaskTrigger && (
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              onClick={() => {
-                setActiveStatus(manualTaskHeldStatus);
-                setModalOpen(true);
-              }}
-            >
-              <Plus className="mr-1.5 size-3.5" />
-              New task
-            </Button>
-          )}
         </div>
 
         <div className="flex-1 px-5 py-4 space-y-4">
@@ -344,17 +261,17 @@ function FirstChatShell({
             items={showHeldSubtaskCard ? firstChatItems : firstChatItems.slice(0, 1)}
           />
 
-          {showHeldSubtaskCard && activeStatus.heldIssues && activeStatus.heldIssues.length > 0 && (
+          {showHeldSubtaskCard && status.heldIssues && status.heldIssues.length > 0 && (
             <div className="rounded-xl border border-border bg-card px-4 py-3 flex items-center justify-between gap-3">
               <div className="flex items-center gap-2.5 min-w-0">
                 <Clock className="size-4 shrink-0 text-muted-foreground" />
                 <div className="min-w-0">
                   <div className="flex items-center gap-2">
                     <span className="font-mono text-xs text-muted-foreground">
-                      {activeStatus.heldIssues[0]?.identifier}
+                      {status.heldIssues[0]?.identifier}
                     </span>
                     <span className="truncate text-sm font-medium text-foreground">
-                      {activeStatus.heldIssues[0]?.title}
+                      {status.heldIssues[0]?.title}
                     </span>
                   </div>
                   <p className="text-xs text-muted-foreground">
@@ -372,11 +289,13 @@ function FirstChatShell({
         <div className="border-t border-border px-5 py-4">
           <TaskChatComposerDock mobile={false} streamlined>
             {isBlocked && (
-              <CloudTrialBlockedBanner
-                gateReason={activeStatus.gateReason ?? "exhausted"}
-                heldIssues={activeStatus.heldIssues}
-                canMigrate={activeStatus.canMigrate}
-                onConnect={() => setModalOpen(true)}
+              <TrialBlockedBannerSlot
+                companyId={COMPANY_ID}
+                companyPrefix="PAP"
+                gateReason={status.gateReason ?? "exhausted"}
+                heldIssues={status.heldIssues}
+                canMigrate={status.canMigrate}
+                onConnect={() => {}}
                 className="mb-2"
               />
             )}
@@ -390,46 +309,6 @@ function FirstChatShell({
           </TaskChatComposerDock>
         </div>
       </div>
-
-      <CloudTrialExhaustedModal
-        open={modalOpen}
-        companyId={COMPANY_ID}
-        status={activeStatus}
-        required={false}
-        initialPhase={initialModalPhase}
-        initialResult={
-          initialModalPhase === "done"
-            ? {
-                migratedCount: 1,
-                agents: [
-                  {
-                    agentId: AGENT_ID,
-                    name: "Nova",
-                    adapterType: "paperclip_runner",
-                    runnerProvider: "claude",
-                    model: "claude-sonnet-4-6",
-                  },
-                ],
-                resumedRunIds: ["99999999-9999-4999-8999-999999999999"],
-                resumedIssueId: "issue-held-1",
-                resumedIssueIds: ["issue-held-1"],
-              }
-            : null
-        }
-        onOpenChange={setModalOpen}
-        onMigrated={() => {
-          setActiveStatus({
-            ...activeStatus,
-            status: "migrated",
-            gateReason: null,
-            llmBlocked: false,
-            heldIssueIds: [],
-            heldIssues: [],
-            trialAgentIds: [],
-            trialAgents: [],
-          });
-        }}
-      />
     </TaskChatPresentationProvider>
   );
 }
@@ -446,7 +325,7 @@ const meta = {
       implementation: "production",
       boundary: "fixtures",
       notes:
-        "Full end-to-end free_inference_1 onboarding flow: skipping Step 4 straight into first chat, dual-trigger connect-model modal (agent held subtask, manual task creation, $1 quota exhaustion), dismissible modal with LLM-blocked composer CTA, and post-connect auto-resume confirmation.",
+        "Core free_inference_1 onboarding flow: skipping Step 4 straight into first chat, active starter-trial chat, and held-subtask composer gating with the generic trialBlockedBanner plugin slot.",
     },
   },
 } satisfies Meta;
@@ -486,125 +365,20 @@ export const Step2ActiveFirstChatOnFreeInference: Story = {
   },
 };
 
-/** 3. Agent creates a held subtask → connect-model modal pops with `work_requires_model` copy. */
-export const Step3AgentCreatesHeldSubtaskModal: Story = {
+/** 3. Held subtask locks the composer and mounts the generic `trialBlockedBanner` plugin slot. */
+export const Step3HeldSubtaskComposerBlocked: Story = {
   beforeEach: () => installFreeInferenceFixtures(agentHeldSubtaskStatus).cleanup,
   render: () => (
     <FirstChatShell
       status={agentHeldSubtaskStatus}
-      initialModalOpen
       showHeldSubtaskCard
     />
   ),
   play: async () => {
     await waitFor(() => {
-      expect(
-        screen.getByRole("heading", { name: "Connect a model to run tasks" }),
-      ).toBeInTheDocument();
+      expect(screen.getByText("PAP-12")).toBeInTheDocument();
     });
-    expect(screen.getAllByText("PAP-12").length).toBeGreaterThan(0);
-    expect(screen.getAllByText("Draft Q3 launch memo").length).toBeGreaterThan(0);
-  },
-};
-
-/** 4. User creates a manual task/subtask → held task + connect-model modal pops. */
-export const Step4ManualTaskCreationTriggersModal: Story = {
-  beforeEach: () => installFreeInferenceFixtures(manualTaskHeldStatus).cleanup,
-  render: () => (
-    <FirstChatShell
-      status={manualTaskHeldStatus}
-      initialModalOpen
-      showHeldSubtaskCard
-      showManualTaskTrigger
-    />
-  ),
-  play: async () => {
-    await waitFor(() => {
-      expect(
-        screen.getByRole("heading", { name: "Connect a model to run tasks" }),
-      ).toBeInTheDocument();
-    });
-    expect(screen.getAllByText("PAP-13").length).toBeGreaterThan(0);
-    expect(screen.getAllByText("Audit competitor pricing page").length).toBeGreaterThan(0);
-  },
-};
-
-/** 5. User dismisses modal → chat composer & LLM actions blocked with "Connect a model" CTA. */
-export const Step5DismissedModalComposerBlocked: Story = {
-  beforeEach: () => installFreeInferenceFixtures(agentHeldSubtaskStatus).cleanup,
-  render: () => (
-    <FirstChatShell
-      status={agentHeldSubtaskStatus}
-      initialModalOpen={false}
-      showHeldSubtaskCard
-    />
-  ),
-  play: async () => {
-    await waitFor(() => {
-      expect(screen.getByTestId("cloud-trial-blocked-banner")).toBeInTheDocument();
-    });
-    expect(
-      screen.getByText("Connect a model to run tasks and keep chatting"),
-    ).toBeInTheDocument();
-    const cta = screen.getByRole("button", { name: /Connect a model/i });
-    expect(cta).toBeEnabled();
-    await userEvent.click(cta);
-    await waitFor(() => {
-      expect(
-        screen.getByRole("heading", { name: "Connect a model to run tasks" }),
-      ).toBeInTheDocument();
-    });
-    const closeBtn = screen.getByRole("button", { name: /Close/i });
-    await userEvent.click(closeBtn);
-    await waitFor(() => {
-      expect(
-        screen.queryByRole("heading", { name: "Connect a model to run tasks" }),
-      ).not.toBeInTheDocument();
-    });
-  },
-};
-
-/** 6. $1 quota exhausted → connect-model modal with `exhausted` copy. */
-export const Step6QuotaExhaustedModal: Story = {
-  beforeEach: () => installFreeInferenceFixtures(quotaExhaustedStatus).cleanup,
-  render: () => (
-    <FirstChatShell
-      status={quotaExhaustedStatus}
-      initialModalOpen
-    />
-  ),
-  play: async () => {
-    await waitFor(() => {
-      expect(
-        screen.getByRole("heading", { name: "Connect a model to keep going" }),
-      ).toBeInTheDocument();
-    });
-    expect(screen.queryByText(/\$1/)).not.toBeInTheDocument();
-  },
-};
-
-/** 7. Model connected & migrated → confirmation screen & held subtask auto-resumed. */
-export const Step7ModelConnectedAndResumed: Story = {
-  beforeEach: () => installFreeInferenceFixtures(agentHeldSubtaskStatus).cleanup,
-  render: () => (
-    <FirstChatShell
-      status={agentHeldSubtaskStatus}
-      initialModalOpen
-      initialModalPhase="done"
-      showHeldSubtaskCard
-    />
-  ),
-  play: async () => {
-    await waitFor(() => {
-      expect(
-        screen.getByRole("heading", { name: "Model provider connected" }),
-      ).toBeInTheDocument();
-    });
-    expect(
-      screen.getByText(/Your held task has been automatically started/i),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByRole("button", { name: /Continue to workspace/i }),
-    ).toBeEnabled();
+    expect(screen.getByText("Draft Q3 launch memo")).toBeInTheDocument();
+    expect(screen.getByText("Waiting for model")).toBeInTheDocument();
   },
 };

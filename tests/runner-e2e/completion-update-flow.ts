@@ -7,9 +7,15 @@ import { sendChatMessage, readChatOutputDocument, collectChatRunEvidence, type C
 import { arm as armDocumentGate, clear as clearDocumentGate, release as releaseDocumentGate, waitUntilHeld } from "./context-comment-gate.js";
 import { publishChatBrief, workspaceChatBrief } from "./chat-stories.js";
 import { gotoAfterServerRestart } from "./chat-restart.js";
+import { waitForTaskChatRendered } from "./continuation-screenshot.js";
 import { completionDelivery, completionOutputUsesReleasedBrief, completionRestartGateSkipped, completionRestartGateTimeoutDetail, type CompletionObservation } from "./completion-updates.js";
 
 type Row = Record<string, any>;
+/** Open a finished task's page. A long thread opens at its end, where the title shows in the page bar instead of the thread. */
+export async function openCompletedTask(page: Page, href: string, title: string, timeout?: number) {
+  await page.goto(href, { waitUntil: "domcontentloaded" });
+  await waitForTaskChatRendered(page, title, timeout);
+}
 /** Keep the full stability window while selected catalog callers retain their original outer clock. */
 export function completionObservationBounds(startedAtMs: number, originalDeadlineAt?: number) {
   if (originalDeadlineAt !== undefined && (!Number.isFinite(originalDeadlineAt) || originalDeadlineAt <= startedAtMs))
@@ -78,9 +84,7 @@ export async function observeCompletionUpdate(input: {
       try {
         // A client-side route can return HTTP 200 even when the task is missing.
         // Open the actual rendered target and prove that its task loaded.
-        await input.page.goto(url.href, { waitUntil: "domcontentloaded" });
-        await expect(input.page.getByTestId("task-chat-history-loading")).toHaveCount(0);
-        await expect(input.page.getByTestId("issue-detail-header").getByRole("heading", { name: String(observation!.worker.title), exact: true })).toBeVisible();
+        await openCompletedTask(input.page, url.href, String(observation!.worker.title));
         const accessibleWorker = await input.api.get<Row>(`/api/issues/${encodeURIComponent(observation!.worker.identifier ?? input.workerId)}`);
         expect(accessibleWorker.id).toBe(input.workerId);
         const accessibleOutput = await readChatOutputDocument(input.api, accessibleWorker.id, input.marker);

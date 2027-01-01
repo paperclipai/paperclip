@@ -81,8 +81,23 @@ import { traceparentFromContextToken } from "../instrumentation.js";
 // Constants
 // ---------------------------------------------------------------------------
 
-/** Maximum grace period before retiring a worker whose read-only fast-response lookup hung past its timeout. */
+/** Maximum grace period before retiring a worker whose bounded lookup/trial RPC hung past its timeout. */
 const FAST_RESPONSE_ABANDON_RETIRE_GRACE_MS = 2_000;
+
+const BOUNDED_LOOKUP_RECOVERY_METHODS = new Set<HostToWorkerMethodName>([
+  "resolveFastResponseRuntime",
+  "getTrialInferenceStatus",
+  "resolveTrialInferenceCredentials",
+  "markTrialInferenceExhausted",
+  "notifyTrialAgentsMigrated",
+  "authorizeInspectionRead",
+  "authorizeInspectionLiveness",
+  "formatInspectionResponse",
+]);
+
+function isBoundedLookupRecoveryMethod(method: HostToWorkerMethodName): boolean {
+  return BOUNDED_LOOKUP_RECOVERY_METHODS.has(method);
+}
 
 /** Default timeout for RPC calls in milliseconds. */
 const DEFAULT_RPC_TIMEOUT_MS = 30_000;
@@ -104,8 +119,25 @@ const MAX_RPC_TIMEOUT_MS = 15 * 60 * 1_000;
  */
 const MAX_NODE_TIMER_TIMEOUT_MS = 2_147_483_647;
 
-/** Timeout for the initialize RPC call. */
-const INITIALIZE_TIMEOUT_MS = 15_000;
+/**
+ * Default timeout for the `initialize` RPC call in milliseconds.
+ *
+ * `initialize` absorbs the entire cold-start path (`fork()`, Node boot, `tsx`
+ * loader setup, ESM module graph import for heavy provider SDKs, and
+ * `setup(ctx)`). The previous 15s cutoff killed healthy sandbox-provider
+ * workers during boot CPU contention right before they finished loading.
+ */
+export const DEFAULT_INITIALIZE_TIMEOUT_MS = 45_000;
+
+/** Timeout for replaying persisted `configChanged` calls after worker restart. */
+const CONFIG_REPLAY_TIMEOUT_MS = 15_000;
+
+export function resolveInitializeTimeoutMs(requestedMs?: number): number {
+  return Math.min(
+    resolveRpcCallTimeoutMs(requestedMs, DEFAULT_INITIALIZE_TIMEOUT_MS),
+    MAX_RPC_TIMEOUT_MS,
+  );
+}
 
 /** Timeout for the shutdown RPC call before escalating to SIGTERM. */
 const SHUTDOWN_DRAIN_MS = 10_000;
@@ -335,6 +367,9 @@ export const SENSITIVE_PLUGIN_RPC_METHODS: ReadonlySet<string> = new Set([
   "syncMcpClientMirror",
   "syncMcpRevocationIndex",
   "verifyMcpSubscriptionAuthority",
+  "resolveTrialInferenceCredentials",
+  "authorizeInspectionRead",
+  "authorizeInspectionLiveness",
 ]);
 
 const MCP_BROKER_SENSITIVE_RPC_METHODS: ReadonlySet<string> = new Set([
@@ -343,7 +378,16 @@ const MCP_BROKER_SENSITIVE_RPC_METHODS: ReadonlySet<string> = new Set([
   "verifyMcpSubscriptionAuthority",
 ]);
 
-const SENSITIVE_RAW_LINE_PATTERN = /"(?:accessToken|refreshToken|token|code|state|returnState|redemptionId|session|claimId|deviceKey|proof)"\s*:/i;
+const TRIAL_INFERENCE_SENSITIVE_RPC_METHODS: ReadonlySet<string> = new Set([
+  "resolveTrialInferenceCredentials",
+]);
+
+const INSPECTION_AUTHORITY_SENSITIVE_RPC_METHODS: ReadonlySet<string> = new Set([
+  "authorizeInspectionRead",
+  "authorizeInspectionLiveness",
+]);
+
+const SENSITIVE_RAW_LINE_PATTERN = /"(?:accessToken|refreshToken|apiKey|token|permit|code|state|returnState|redemptionId|session|claimId|deviceKey|proof)"\s*:/i;
 
 export function isSensitivePluginRpcMethod(method: string): boolean {
   return SENSITIVE_PLUGIN_RPC_METHODS.has(method);
@@ -354,6 +398,18 @@ export function sanitizeSensitiveRpcError(
   error: { code: number; message: string; data?: unknown },
 ): { code: number; message: string; data?: unknown } {
   if (!isSensitivePluginRpcMethod(method)) return error;
+  if (TRIAL_INFERENCE_SENSITIVE_RPC_METHODS.has(method)) {
+    return {
+      code: error.code,
+      message: `Trial inference RPC "${method}" failed`,
+    };
+  }
+  if (INSPECTION_AUTHORITY_SENSITIVE_RPC_METHODS.has(method)) {
+    return {
+      code: error.code,
+      message: `Inspection authority RPC "${method}" failed`,
+    };
+  }
   if (MCP_BROKER_SENSITIVE_RPC_METHODS.has(method)) {
     const brokerData = mcpBrokerErrorData(error.data);
     return {
@@ -512,6 +568,11 @@ export interface WorkerStartOptions {
   execArgv?: string[];
   /** Environment variables passed to the child process. */
   env?: Record<string, string>;
+  /**
+   * Optional timeout in milliseconds for the initial `initialize` RPC call.
+   * Defaults to {@link DEFAULT_INITIALIZE_TIMEOUT_MS} (45s).
+   */
+  initializeTimeoutMs?: number;
   /**
    * The process-scoped aggregate route-slot controller for the duplex channel
    * ceiling. The manager injects one shared instance into every worker handle.
@@ -898,6 +959,12 @@ export interface WorkerDiagnostics {
 // PluginWorkerManager — manages all plugin workers
 // ---------------------------------------------------------------------------
 
+export type PluginActivationTimeoutRecovery = (plugin: {
+  id: string;
+  status: string;
+  lastError: string | null;
+}) => "in_flight" | "cooldown" | "unavailable";
+
 /**
  * The top-level manager that holds all plugin worker handles.
  *
@@ -906,9 +973,8 @@ export interface WorkerDiagnostics {
  */
 export interface PluginWorkerManager {
   /** Installs the loader's on-demand re-activation for plugins errored by activation timeouts. */
-  setActivationTimeoutRecovery?(handler: ((plugin: { id: string; status: string; lastError: string | null }) => boolean) | null): void;
-  /** Whether a re-activation of a plugin errored by activation timeouts is now in flight. */
-  requestActivationTimeoutRecovery?(plugin: { id: string; status: string; lastError: string | null }): boolean;
+  setActivationTimeoutRecovery?(handler: PluginActivationTimeoutRecovery | null): void;
+  requestActivationTimeoutRecovery?: PluginActivationTimeoutRecovery;
   drainStartup?(contextId: string): Promise<void>;
   recoverStartupAcquisition?(contextId: string, creationOperationId: string): void;
   retireStartup?(contextId: string): Promise<void>;
@@ -1437,6 +1503,19 @@ export function createPluginWorkerHandle(
 
     if (method === "onEvent" && isRecord(params.event)) {
       const companyId = readNonEmptyString(params.event.companyId);
+      return companyId ? { companyId } : null;
+    }
+
+    if (
+      (method === "authorizeInspectionRead" || method === "formatInspectionResponse")
+      && isRecord(params.query)
+    ) {
+      const companyId = readNonEmptyString(params.query.companyId);
+      return companyId ? { companyId } : null;
+    }
+
+    if (method === "authorizeInspectionLiveness" && isRecord(params.target)) {
+      const companyId = readNonEmptyString(params.target.companyId);
       return companyId ? { companyId } : null;
     }
 
@@ -3598,7 +3677,7 @@ export function createPluginWorkerHandle(
       const result = await callInternal(
         "initialize",
         initParams,
-        INITIALIZE_TIMEOUT_MS,
+        resolveInitializeTimeoutMs(options.initializeTimeoutMs),
       ) as { ok?: boolean; supportedMethods?: string[] } | undefined;
       if (!result || !result.ok) {
         throw new Error("Worker initialize returned ok=false");
@@ -3671,7 +3750,7 @@ export function createPluginWorkerHandle(
             throw new Error(`Worker initialize failed for "${pluginId}": ${msg}`);
           }
           try {
-            await callInternal("configChanged", savedConfig, INITIALIZE_TIMEOUT_MS);
+            await callInternal("configChanged", savedConfig, CONFIG_REPLAY_TIMEOUT_MS);
           } catch (configErr) {
             if (intentionalStop) {
               await killProcess();
@@ -3969,12 +4048,15 @@ export function createPluginWorkerHandle(
         );
         return;
       }
-      if (method === "resolveFastResponseRuntime" && timedOutFastResponseLookups.size > 0) {
+      if (isBoundedLookupRecoveryMethod(method) && timedOutFastResponseLookups.size > 0) {
         onWorkerSettled?.();
         reject(
           new JsonRpcCallError({
             code: PLUGIN_RPC_ERROR_CODES.TIMEOUT,
-            message: `Worker for "${pluginId}" has an unsettled timed-out fast-response lookup`,
+            message:
+              method === "resolveFastResponseRuntime"
+                ? `Worker for "${pluginId}" has an unsettled timed-out fast-response lookup`
+                : `Worker for "${pluginId}" has an unsettled timed-out "${method}" call`,
           }),
         );
         return;
@@ -4010,7 +4092,7 @@ export function createPluginWorkerHandle(
           calls.add(finish);
         }
         if (method === "environmentInspectLease") unsettledInspections.add(finish);
-        if (method === "resolveFastResponseRuntime") unsettledFastResponseLookups.add(finish);
+        if (isBoundedLookupRecoveryMethod(method)) unsettledFastResponseLookups.add(finish);
       }
       if (observeResult && startupContextId) {
         let processing: Promise<void> | undefined, finish!: () => void;
@@ -4072,7 +4154,7 @@ export function createPluginWorkerHandle(
             message: `RPC call "${method}" timed out after ${timeout}ms`,
           }),
         );
-        if (method === "resolveFastResponseRuntime" && unsettledCalls.has(id)) {
+        if (isBoundedLookupRecoveryMethod(method) && unsettledCalls.has(id)) {
           timedOutFastResponseLookups.add(id);
           const abandonGraceMs = Math.min(timeout, FAST_RESPONSE_ABANDON_RETIRE_GRACE_MS);
           abandonRetireTimer = setTimeout(() => {
@@ -4081,8 +4163,8 @@ export function createPluginWorkerHandle(
             readyToRetireFastResponseLookups.add(id);
             if (!maybeRetireAbandonedFastResponseWorker()) {
               log.warn(
-                { pluginId, requestId: id, timeoutMs: timeout, graceMs: abandonGraceMs },
-                "fast-response runtime lookup remained unsettled past grace period; deferring worker retirement until in-flight work settles",
+                { pluginId, method, requestId: id, timeoutMs: timeout, graceMs: abandonGraceMs },
+                "bounded plugin lookup remained unsettled past grace period; deferring worker retirement until in-flight work settles",
               );
             }
           }, abandonGraceMs);
@@ -4491,13 +4573,13 @@ export function createPluginWorkerManager(
   const idleWorkerManifests = new WeakMap<PluginWorkerHandle, string>();
   const idleManagerGeneration = randomUUID();
   let nextIdleWorkerIdentity = 0;
-  let activationTimeoutRecovery: ((plugin: { id: string; status: string; lastError: string | null }) => boolean) | null = null;
+  let activationTimeoutRecovery: PluginActivationTimeoutRecovery | null = null;
   return {
     setActivationTimeoutRecovery(handler) {
       activationTimeoutRecovery = handler;
     },
     requestActivationTimeoutRecovery(plugin) {
-      return activationTimeoutRecovery?.(plugin) ?? false;
+      return activationTimeoutRecovery?.(plugin) ?? "unavailable";
     },
     onConfigApplied(listener) {
       configApplied.add(listener);

@@ -1,6 +1,5 @@
 import type { DeadlineReconciliationSnapshot } from "./deadline-reconciliation.js";
 import { idleDeadlineRowLimit, type IdleDeadlineSnapshot } from "./idle-deadline-types.js";
-import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { preparedStatement, supportsPreparedStatements } from "./prepared-statements.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
 import { createHash } from "node:crypto";
@@ -1439,7 +1438,6 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
         : fallback;
       if (!shouldReopen && watchdogIssue.originFingerprint !== input.classification.stopFingerprint) {
         await db.transaction(async tx => {
-          await notifyStatusCardIssueChange(tx, input.watchdog.companyId);
           await tx
           .update(issues)
           .set({ originFingerprint: input.classification.stopFingerprint, updatedAt: new Date() })

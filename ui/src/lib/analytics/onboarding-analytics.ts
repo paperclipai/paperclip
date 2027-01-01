@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef } from "react";
 import {
   ONBOARDING_TELEMETRY_EVENTS,
-  onboardingTelemetryEventToPostHogProperties,
+  aiProviderForAdapterType,
+  onboardingTelemetryEventToAnalyticsProperties,
   type AgentChatSurface,
   type OnboardingAnalyticsOutcome,
   type OnboardingAnalyticsStep,
@@ -14,6 +15,7 @@ import {
   type OnboardingTelemetryEventInput,
   type OnboardingWorkspaceSkipReason,
 } from "@paperclipai/shared";
+import { captureConnectionError } from "./connection-error-analytics";
 import { captureProductAnalyticsEvent } from "./product-analytics";
 
 export const ONBOARDING_ANALYTICS_EVENTS = ONBOARDING_TELEMETRY_EVENTS;
@@ -52,7 +54,7 @@ const WIZARD_STEP_ORDER: Record<number, number> = {
 export type OnboardingTelemetrySender = (payload: OnboardingTelemetryEventInput) => void;
 
 function fallbackToBrowserAnalytics(payload: OnboardingTelemetryEventInput): void {
-  const props = onboardingTelemetryEventToPostHogProperties(payload);
+  const props = onboardingTelemetryEventToAnalyticsProperties(payload);
   const stringProps: Record<string, string> = {};
   for (const [key, value] of Object.entries(props)) {
     stringProps[key] = String(value);
@@ -63,7 +65,7 @@ function fallbackToBrowserAnalytics(payload: OnboardingTelemetryEventInput): voi
 function defaultSendOnboardingTelemetry(payload: OnboardingTelemetryEventInput): void {
   if (typeof window !== "undefined" && typeof CustomEvent === "function") {
     try {
-      const properties = onboardingTelemetryEventToPostHogProperties(payload);
+      const properties = onboardingTelemetryEventToAnalyticsProperties(payload);
       const event = new CustomEvent("paperclip:onboarding-telemetry", {
         detail: {
           event: payload.event,
@@ -222,6 +224,22 @@ export function captureOnboardingStepFailed(input: {
     ...(adapterType ? { adapterType } : {}),
     ...(input.method ? { method: input.method } : {}),
   });
+  if (input.reason === "environment_test_failed") {
+    captureConnectionError({
+      companyId,
+      connectorKind: "ai_model",
+      connectorKey: provider ?? aiProviderForAdapterType(adapterType),
+      adapterType,
+      authMethod: input.method === "api_key"
+        ? "api_key"
+        : adapterType === "claude_local"
+          ? "setup_token"
+          : "device_login",
+      stage: "verify",
+      flow: "onboarding",
+      errorCode: input.reason,
+    });
+  }
 }
 
 export function captureOnboardingStepNavigated(input: {

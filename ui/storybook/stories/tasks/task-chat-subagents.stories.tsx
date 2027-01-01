@@ -10,7 +10,8 @@ import {
   type TaskChatSubagent,
   type TaskChatSubagentStatus,
 } from "@/components/task-chat/TaskChatSubagentCard";
-import type { TaskChatActivityPhaseItem, TaskChatToolStatus } from "@/components/task-chat/task-chat-model";
+import { TaskChatWorkflowCard } from "@/components/task-chat/TaskChatWorkflowCard";
+import type { TaskChatActivityPhaseItem, TaskChatToolStatus, TaskChatWorkflowAgent, TaskChatWorkflowItem } from "@/components/task-chat/task-chat-model";
 
 type Activity = TaskChatActivityPhaseItem["items"][number];
 
@@ -274,3 +275,46 @@ export const ParallelOneFailed: Story = { name: "04 · One subagent failed", ren
 export const LiveRun: Story = { name: "05 · Live simulation · animated", render: () => <LiveSimulation /> };
 export const Mobile: Story = { name: "06 · Mobile", render: () => <ParallelLive narrow /> };
 export const Light: Story = { name: "07 · Light", render: () => <ParallelLive />, globals: { theme: "light" } };
+
+function workflowAgent(label: string, phase: number, status: TaskChatWorkflowAgent["status"], extra: Partial<TaskChatWorkflowAgent> = {}): TaskChatWorkflowAgent {
+  const started = status !== "queued";
+  return { id: label, label, phase, status, model: "claude-sonnet-5-6", startedAtMs: started ? NOW - 42_000 : null,
+    durationMs: started && status !== "running" ? 38_000 : null, toolCalls: started ? 6 : null, ...(started ? { totalTokens: 18_400 } : {}), ...extra };
+}
+
+const runningWorkflow: TaskChatWorkflowItem = {
+  id: "workflow", kind: "workflow", name: "review-changes", description: "Review changed files across dimensions, verify each finding",
+  status: "running", startedAtMs: NOW - 96_000, finishedAtMs: null, totalTokens: 74_900,
+  phases: [{ index: 1, title: "Build", total: 2, done: 2 }, { index: 2, title: "Critique", total: 4, done: 1 }, { index: 3, title: "Fix", total: 0, done: 0 }],
+  counts: { total: 6, running: 2, completed: 2, failed: 1 },
+  agents: [
+    workflowAgent("build:webhook-retry", 1, "completed"),
+    workflowAgent("build:webhook-tests", 1, "completed", { durationMs: 71_000, totalTokens: 31_200 }),
+    workflowAgent("critique:correctness", 2, "running", { activity: "Read: server/src/services/webhook-delivery.ts" }),
+    workflowAgent("critique:performance", 2, "running", { activity: "Bash: pnpm verify --explain" }),
+    workflowAgent("critique:security", 2, "failed", { activity: "Agent stopped: usage limit reached" }),
+    workflowAgent("critique:docs", 2, "queued"),
+  ],
+};
+const settledWorkflow: TaskChatWorkflowItem = {
+  ...runningWorkflow, id: "workflow-done", status: "completed", finishedAtMs: NOW, counts: { total: 6, running: 0, completed: 5, failed: 1 },
+  phases: runningWorkflow.phases.map((phase) => ({ ...phase, done: phase.total })),
+  agents: runningWorkflow.agents.map((agent) => agent.status === "failed" ? agent : workflowAgent(agent.label, agent.phase!, "completed")),
+};
+const stoppedWorkflow: TaskChatWorkflowItem = {
+  ...runningWorkflow, id: "workflow-stopped", status: "cancelled", finishedAtMs: NOW,
+  agents: runningWorkflow.agents.map((agent) => agent.status === "running" || agent.status === "queued" ? { ...agent, status: "cancelled" } : agent),
+};
+
+function WorkflowCards({ narrow = false }: { narrow?: boolean }) {
+  return (
+    <div className={narrow ? "flex max-w-sm flex-col gap-4 p-4" : "mx-auto flex max-w-3xl flex-col gap-4 p-6"}>
+      <TaskChatWorkflowCard workflow={runningWorkflow} />
+      <TaskChatWorkflowCard workflow={settledWorkflow} />
+      <TaskChatWorkflowCard workflow={stoppedWorkflow} defaultExpanded />
+    </div>
+  );
+}
+
+export const BackgroundWorkflow: Story = { name: "08 · Background workflow · running, finished, stopped", render: () => <WorkflowCards /> };
+export const BackgroundWorkflowMobile: Story = { name: "09 · Background workflow · mobile, light", render: () => <WorkflowCards narrow />, globals: { theme: "light" } };

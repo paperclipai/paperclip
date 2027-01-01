@@ -1,4 +1,5 @@
 import { notifyChatActionWork } from "./chat-work-notifications.js";
+import { sameTeamsThreadIdentity } from "./chat-channels/inbound/surfaces.js";
 import { and, eq, inArray, or, sql } from "drizzle-orm";
 import {
   chatActions,
@@ -100,7 +101,9 @@ export async function stageReceiptReactionRemovals(
         eq(chatDeliveries.companyId, chatMessageLinks.companyId),
         eq(chatDeliveries.endpointId, chatMessageLinks.endpointId),
         eq(chatDeliveries.conversationId, chatMessageLinks.conversationId),
-        ["slack", "telegram", "github"].includes(input.endpoint.provider)
+        ["slack", "telegram", "github", "microsoft-teams"].includes(
+          input.endpoint.provider,
+        )
           ? eq(chatDeliveries.state, "processed")
           : undefined,
       ),
@@ -137,7 +140,11 @@ export async function stageReceiptReactionRemovals(
           input.runtimeContext.credentialFingerprint)
     )
       return [];
-    if (["slack", "telegram", "github"].includes(input.endpoint.provider)) {
+    if (
+      ["slack", "telegram", "github", "microsoft-teams"].includes(
+        input.endpoint.provider,
+      )
+    ) {
       // Eyes acknowledge this admitted message, not each model/retry run.
       // A fast reply can win before addReceiptReaction inserts its row.
       // Persist the one-shot marker from the original admitted source now;
@@ -168,15 +175,22 @@ export async function stageReceiptReactionRemovals(
         runtimeGeneration: input.runtimeContext.generation,
         credentialFingerprint: input.runtimeContext.credentialFingerprint,
       });
+      const threadMatches =
+        !payload ||
+        !source ||
+        payload.threadId === source.threadId ||
+        (input.endpoint.provider === "microsoft-teams" &&
+          sameTeamsThreadIdentity(payload.threadId, source.threadId));
       if (
         acknowledgement?.receiptReactionSupported !== true ||
         !source ||
-        (payload &&
-          (payload.threadId !== source.threadId ||
-            payload.messageId !== source.messageId))
+        (payload && (!threadMatches || payload.messageId !== source.messageId))
       )
         return [];
-      payload = source;
+      payload =
+        input.endpoint.provider === "microsoft-teams"
+          ? (payload ?? source)
+          : source;
     }
     if (!payload || payload.operation !== "add") return [];
     return [

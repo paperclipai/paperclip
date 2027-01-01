@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   mergePendingIssueQueuedComments,
   normalizeIssueQueuedCommentQueue,
+  pendingSendEntryIds,
   startingQueuedCommentIds,
 } from "./issue-queued-comment-queue";
 
@@ -38,6 +39,32 @@ describe("normalizeIssueQueuedCommentQueue", () => {
     expect(ids([])).toEqual([]);
     expect(ids([run], { ...queue, targetRunId: "previous", state: "deferred" })).toEqual([]);
     expect(ids([run], { ...queue, entries: [{ ...queue.entries[0]!, source: { kind: "interaction", interactionId: "decision", interactionKind: "request_confirmation", requiresFreshSession: false } }] })).toEqual([]);
+  });
+  it("shows a message sent while nothing ran as sent before its run is listed", () => {
+    const queue = normalizeIssueQueuedCommentQueue({ queueId: "wake", state: "queued",
+      entries: [comment("mine", "Start this turn"), comment("other", "From another tab")].map(comment => ({ comment })) }, "issue-1");
+    const ids = (runs: unknown[], value = queue, sent: string[] = ["mine"]) =>
+      [...startingQueuedCommentIds(value, runs as import("../api/activity").RunForIssue[], new Set(sent))];
+    expect(ids([])).toEqual(["mine"]);
+    expect(ids([{ runId: "done", contextIssueId: "issue-1", status: "succeeded" }])).toEqual(["mine"]);
+    expect(ids([], queue, [])).toEqual([]);
+    expect(ids([{ runId: "busy", contextIssueId: "issue-1", status: "running" }])).toEqual([]);
+    expect(ids([{ runId: "own", contextIssueId: "issue-1", status: "running", wakeupRequestId: "wake" }])).toEqual(["mine"]);
+    expect(ids([{ runId: "retry", contextIssueId: "issue-1", status: "queued", wakeupRequestId: "wake", retryOfRunId: "prior" }])).toEqual([]);
+    expect(ids([], { ...queue, targetRunId: "previous", state: "deferred" })).toEqual([]);
+    expect(ids([], { ...queue, executionWait: { reason: "remote_cleanup", message: "Waiting for the previous environment to stop." } })).toEqual([]);
+  });
+  it("matches a queued entry to the message this page is still sending", () => {
+    const queue = normalizeIssueQueuedCommentQueue({ queueId: "wake", state: "queued",
+      entries: [comment("first", "Same"), comment("second", "Same"), comment("other", "Else")].map(comment => ({ comment })) }, "issue-1");
+    const sending = { ...comment("optimistic-1", "Same"), clientStatus: "pending" };
+    const ids = (...comments: Parameters<typeof pendingSendEntryIds>[1][number][]) => [...pendingSendEntryIds(queue, comments)];
+    expect(ids(sending)).toEqual(["second"]);
+    expect(ids(sending, sending)).toEqual(["second", "first"]);
+    expect(ids(sending, sending, sending)).toEqual(["second", "first"]);
+    expect(ids({ ...sending, clientStatus: "queued" })).toEqual([]);
+    expect(ids({ ...sending, authorUserId: "someone-else" })).toEqual([]);
+    expect(ids({ ...sending, createdAt: new Date("2026-09-04T12:05:00.000Z") })).toEqual([]);
   });
   it("shows an Interrupt hand-off's messages as sent, including on a fresh page load", () => {
     const first = comment("first", "Wait, are the daily tests passing?");

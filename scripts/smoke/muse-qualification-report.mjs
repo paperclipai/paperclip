@@ -2,6 +2,8 @@
 export const MUSE_QUALIFICATION_GRADER = "paperclip.muse-qualification.v5";
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
+const IDLE_START_SLOT = 6;
+const POST_IDLE_SLOT = 9;
 const timestamp = value => typeof value === "string" ? Date.parse(value) : NaN;
 const nonnegative = value => Number.isSafeInteger(value) && value >= 0;
 const sha256 = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
@@ -39,16 +41,18 @@ export function qualificationReport(evidence, now = Date.now()) {
   const assignments = Array.isArray(evidence.assignments) ? evidence.assignments : [];
   const timings = (from, to) => distribution(samples.map(sample => duration(sample[from], sample[to])));
   const uniqueSlots = new Set(samples.map(sample => sample.slot)).size === samples.length;
-  const slotsMatchDispatchTimes = samples.every(sample => Number.isInteger(sample.slot) && sample.slot >= 0 && sample.slot < 24
-    && !(sample.slot >= 6 && sample.slot < 9)
+  const sampleDispatchedInSlot = sample => Number.isInteger(sample.slot) && sample.slot >= 0 && sample.slot < 24
+    && !(sample.slot >= IDLE_START_SLOT && sample.slot < POST_IDLE_SLOT)
     && timestamp(sample.queuedAt) >= start + sample.slot * HOUR
-    && timestamp(sample.queuedAt) < start + (sample.slot + 1) * HOUR);
+    && timestamp(sample.queuedAt) < start + (sample.slot + 1) * HOUR;
+  const slotsMatchDispatchTimes = samples.every(sampleDispatchedInSlot);
   const ordered = sample => {
     const times = [sample.queuedAt, sample.offeredAt, sample.claimedAt, sample.nativeAcceptedAt, sample.acceptedResultAt, sample.finalizedAt].map(timestamp);
     return times.every((value, index) => Number.isFinite(value) && value >= start && value <= expiry && (index === 0 || value >= times[index - 1]));
   };
   const successful = samples.filter(sample => ordered(sample) && sample.unattended === true && sample.attempts === 1
     && sample.nativeSucceeded === true && sample.documentMarkerVerified === true && sha256(sample.documentSha256));
+  const postIdleSampleVerified = successful.some(sample => sample.slot === POST_IDLE_SLOT && sampleDispatchedInSlot(sample));
   const cadence = evidence.cadence ?? {};
   const intervalsValid = nonnegative(cadence.observedIntervals) && cadence.observedIntervals > 0
     && nonnegative(cadence.withinSevenSeconds) && cadence.withinSevenSeconds <= cadence.observedIntervals;
@@ -58,12 +62,16 @@ export function qualificationReport(evidence, now = Date.now()) {
     && timestamp(cadence.from) <= start + 60_000 && timestamp(cadence.to) >= expiry - 60_000
     && intervalsValid && cadence.observedIntervals >= Math.floor(DAY / 7000);
   const windows = Array.isArray(evidence.idleWindows) ? evidence.idleWindows : [];
-  const idleVerified = windows.some(window => duration(window.from, window.to) >= 2 * HOUR
-    && timestamp(window.from) >= start && timestamp(window.to) <= expiry
-    && window.coverageComplete === true && window.healthy === true
-    && window.activeAssignments === 0 && window.unconsumedInputs === 0
-    && !samples.some(sample => timestamp(sample.queuedAt) < timestamp(window.to)
-      && (!Number.isFinite(timestamp(sample.finalizedAt)) || timestamp(sample.finalizedAt) > timestamp(window.from))));
+  const idleVerified = windows.some(window => {
+    const from = timestamp(window.from), to = timestamp(window.to);
+    const reservedFrom = Math.max(from, start + IDLE_START_SLOT * HOUR);
+    const reservedTo = Math.min(to, start + POST_IDLE_SLOT * HOUR);
+    return from >= start && to <= expiry && reservedTo - reservedFrom >= 2 * HOUR
+      && window.coverageComplete === true && window.healthy === true
+      && window.activeAssignments === 0 && window.unconsumedInputs === 0
+      && !samples.some(sample => timestamp(sample.queuedAt) < reservedTo
+        && (!Number.isFinite(timestamp(sample.finalizedAt)) || timestamp(sample.finalizedAt) > reservedFrom));
+  });
   const cleanup = evidence.cleanup ?? {};
   const authorityRevoked = cleanup.authorityRevoked === true;
   const detectorRemovalRequested = cleanup.detectorRemovalRequested === true;
@@ -90,6 +98,7 @@ export function qualificationReport(evidence, now = Date.now()) {
   if (!cadenceComplete) reasons.push("incomplete_receiver_cadence_evidence");
   if (fraction === null || fraction < 0.9) reasons.push("five_second_cadence_not_qualified");
   if (!idleVerified) reasons.push("sustained_idle_not_verified");
+  if (!postIdleSampleVerified) reasons.push("post_idle_sample_not_verified");
   if (!noUncertainty) reasons.push("unresolved_remote_work");
   if (!assignmentsMatch(samples, assignments)) reasons.push("server_assignment_set_mismatch");
   if (assignments.some(a => typeof a.interventionObserved !== "boolean")) reasons.push("intervention_evidence_incomplete");

@@ -1,56 +1,26 @@
 /**
  * Shared attachment content-type configuration.
  *
- * By default a curated set of image/document/text/media types are allowed. Set the
- * `PAPERCLIP_ALLOWED_ATTACHMENT_TYPES` environment variable to a
- * comma-separated list of MIME types or wildcard patterns to replace the
- * allowed set for routes that use this allowlist. The value replaces the
- * defaults rather than adding to them, so include every type you still need.
+ * By default all file types are allowed (`*`) so users and agents can upload
+ * arbitrary attachments (including `text/vtt` and unknown/binary types), while
+ * serving routes enforce strict inline-safe allowlists (`INLINE_ATTACHMENT_TYPES`)
+ * with `X-Content-Type-Options: nosniff`, `Content-Disposition: attachment`,
+ * and `Content-Security-Policy: sandbox; default-src 'none'` for everything else.
+ *
+ * Set the `PAPERCLIP_ALLOWED_ATTACHMENT_TYPES` environment variable to a
+ * comma-separated list of MIME types or wildcard patterns to restrict uploads
+ * to an explicit allowlist.
  *
  * Examples:
  *   PAPERCLIP_ALLOWED_ATTACHMENT_TYPES=image/*,application/pdf
  *   PAPERCLIP_ALLOWED_ATTACHMENT_TYPES=image/*,application/pdf,text/*
  *
  * Supported pattern syntax:
+ *   - Allow all:     "*"
  *   - Exact types:   "application/pdf"
  *   - Wildcards:     "image/*"  or  "application/vnd.openxmlformats-officedocument.*"
  */
-export const DEFAULT_ALLOWED_TYPES: readonly string[] = [
-  "image/png",
-  "image/jpeg",
-  "image/jpg",
-  "image/webp",
-  "image/gif",
-  "image/heic",
-  "image/heif",
-  "image/heic-sequence",
-  "image/heif-sequence",
-  "audio/mpeg",
-  "audio/mp4",
-  "audio/ogg",
-  "audio/wav",
-  "audio/webm",
-  "application/pdf",
-  "application/zip",
-  "text/markdown",
-  "text/plain",
-  "application/json",
-  "text/csv",
-  "text/html",
-  "application/msword",
-  "application/vnd.ms-excel",
-  "application/vnd.ms-powerpoint",
-  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-  "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-  "application/vnd.oasis.opendocument.text",
-  "application/vnd.oasis.opendocument.spreadsheet",
-  "application/vnd.oasis.opendocument.presentation",
-  "video/mp4",
-  "video/webm",
-  "video/quicktime",
-  "video/x-m4v",
-];
+export const DEFAULT_ALLOWED_TYPES: readonly string[] = ["*"];
 
 export const DEFAULT_ATTACHMENT_CONTENT_TYPE = "application/octet-stream";
 export const SVG_CONTENT_TYPE = "image/svg+xml";
@@ -60,7 +30,19 @@ export const GENERIC_ATTACHMENT_CONTENT_TYPES: readonly string[] = [
   "application/x-binary",
 ];
 export const INLINE_ATTACHMENT_TYPES: readonly string[] = [
-  "image/*",
+  "image/png",
+  "image/jpeg",
+  "image/jpg",
+  "image/webp",
+  "image/gif",
+  "image/avif",
+  "image/bmp",
+  "image/x-icon",
+  "image/vnd.microsoft.icon",
+  "image/heic",
+  "image/heif",
+  "image/heic-sequence",
+  "image/heif-sequence",
   "application/pdf",
   "text/plain",
   "text/markdown",
@@ -70,11 +52,12 @@ export const INLINE_ATTACHMENT_TYPES: readonly string[] = [
   "video/webm",
   "video/quicktime",
   "video/x-m4v",
+  "video/3gpp",
 ];
 
 /**
  * Parse a comma-separated list of MIME type patterns into a normalised array.
- * Returns the default image-only list when the input is empty or undefined.
+ * Returns the default allow-all list when the input is empty or undefined.
  */
 export function parseAllowedTypes(raw: string | undefined): string[] {
   if (!raw) return [...DEFAULT_ALLOWED_TYPES];
@@ -85,6 +68,8 @@ export function parseAllowedTypes(raw: string | undefined): string[] {
   return parsed.length > 0 ? parsed : [...DEFAULT_ALLOWED_TYPES];
 }
 
+const VALID_MIME_TYPE_RE = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/;
+
 /**
  * Check whether `contentType` matches any entry in `allowedPatterns`.
  *
@@ -94,7 +79,7 @@ export function parseAllowedTypes(raw: string | undefined): string[] {
 export function matchesContentType(contentType: string, allowedPatterns: string[]): boolean {
   const ct = contentType.toLowerCase();
   return allowedPatterns.some((pattern) => {
-    if (pattern === "*") return true;
+    if (pattern === "*") return VALID_MIME_TYPE_RE.test(ct);
     if (pattern.endsWith("/*") || pattern.endsWith(".*")) {
       return ct.startsWith(pattern.slice(0, -1));
     }
@@ -152,6 +137,7 @@ export function inferAttachmentContentTypeFromFilename(
   if (lower.endsWith(".zip")) return "application/zip";
   if (lower.endsWith(".md") || lower.endsWith(".markdown")) return "text/markdown";
   if (lower.endsWith(".txt") || lower.endsWith(".log")) return "text/plain";
+  if (lower.endsWith(".vtt")) return "text/vtt";
   if (lower.endsWith(".json")) return "application/json";
   if (lower.endsWith(".csv")) return "text/csv";
   if (lower.endsWith(".html") || lower.endsWith(".htm")) return "text/html";
@@ -163,6 +149,7 @@ export function inferAttachmentContentTypeFromFilename(
   if (lower.endsWith(".m4v")) return "video/x-m4v";
   if (lower.endsWith(".webm")) return "video/webm";
   if (lower.endsWith(".mov") || lower.endsWith(".qt")) return "video/quicktime";
+  if (lower.endsWith(".3gp")) return "video/3gpp";
   return null;
 }
 
@@ -192,22 +179,44 @@ export function isInlineAttachmentContentType(contentType: string): boolean {
 
 // ---------- Module-level singletons read once at startup ----------
 
-const allowedPatterns: string[] = parseAllowedTypes(
-  process.env.PAPERCLIP_ALLOWED_ATTACHMENT_TYPES,
-);
+let cachedAllowedTypesRaw: string | undefined =
+  process.env.PAPERCLIP_ALLOWED_ATTACHMENT_TYPES;
+let cachedAllowedPatterns: string[] = parseAllowedTypes(cachedAllowedTypesRaw);
 
 /** Convenience wrapper using the process-level allowed list. */
 export function isAllowedContentType(contentType: string): boolean {
-  return matchesContentType(contentType, allowedPatterns);
+  const raw = process.env.PAPERCLIP_ALLOWED_ATTACHMENT_TYPES;
+  if (raw !== cachedAllowedTypesRaw) {
+    cachedAllowedTypesRaw = raw;
+    cachedAllowedPatterns = parseAllowedTypes(raw);
+  }
+  return matchesContentType(contentType, cachedAllowedPatterns);
+}
+
+export function isVideoAttachmentContentType(contentType: string): boolean {
+  return normalizeContentType(contentType).startsWith("video/");
 }
 
 /**
  * The one attachment size ceiling for this deployment. Every upload path —
  * assets, task attachments, cases, and company import — bounds itself by this
  * value, so an operator raises or lowers the limit in exactly one place.
+ *
+ * Attachment uploads stream to disk and object storage rather than buffering
+ * in memory, so the default ceiling is 1 GB.
  */
 export const MAX_ATTACHMENT_BYTES =
-  Number(process.env.PAPERCLIP_ATTACHMENT_MAX_BYTES) || 10 * 1024 * 1024;
+  Number(process.env.PAPERCLIP_ATTACHMENT_MAX_BYTES) || 1024 * 1024 * 1024;
+
+/**
+ * Video attachments on tasks (mobile screen recordings, walkthroughs, demos)
+ * stream to disk and object storage rather than buffering in memory, so their
+ * default ceiling is 100 MB (honoring `PAPERCLIP_VIDEO_ATTACHMENT_MAX_BYTES`,
+ * or `PAPERCLIP_ATTACHMENT_MAX_BYTES` if it was raised above 100 MB).
+ */
+export const MAX_VIDEO_ATTACHMENT_BYTES =
+  Number(process.env.PAPERCLIP_VIDEO_ATTACHMENT_MAX_BYTES) ||
+  Math.max(MAX_ATTACHMENT_BYTES, 100 * 1024 * 1024);
 
 /**
  * Record attachments (images, demo videos, PDFs, archives on Record `files`
@@ -217,13 +226,34 @@ export const MAX_ATTACHMENT_BYTES =
 export const MAX_RECORD_ATTACHMENT_BYTES =
   Number(process.env.PAPERCLIP_RECORD_ATTACHMENT_MAX_BYTES) || 1024 * 1024 * 1024;
 
+/**
+ * Upper bound for attachment ingestion, forwarding, and legacy paths that still
+ * buffer whole files in Node.js memory (e.g., email send/import, external chat
+ * connectors, SSH deliverable reads, and company import). Capped at 10 MB so
+ * raising the streaming upload ceiling to 1 GB cannot exhaust server RAM, while
+ * still honoring a lower operator-configured `PAPERCLIP_ATTACHMENT_MAX_BYTES`.
+ */
+export const MAX_BUFFERED_ATTACHMENT_BYTES = Math.min(MAX_ATTACHMENT_BYTES, 10 * 1024 * 1024);
+
+/**
+ * Upper bound for in-memory SVG sanitization (DOMPurify + JSDOM) so raising
+ * the deployment attachment limit to 1 GB cannot cause an OOM on huge SVGs.
+ */
+export const MAX_SVG_SANITIZATION_BYTES = Math.min(MAX_ATTACHMENT_BYTES, 10 * 1024 * 1024);
+
+/**
+ * Upper bound for in-memory raster thumbnail generation. Larger images remain
+ * uploadable and downloadable, and bypass thumbnail resizing to stream directly.
+ */
+export const MAX_THUMBNAIL_SOURCE_BYTES = Math.min(MAX_ATTACHMENT_BYTES, 16 * 1024 * 1024);
+
 const ATTACHMENT_SIZE_UNITS: readonly string[] = ["KB", "MB", "GB"];
 
 /**
  * Render a byte count the way a person reading an error message expects it:
  * 1024-based steps under the conventional consumer labels, at most one decimal
- * place, and no trailing ".0". The default cap renders as "10 MB" rather than
- * "10485760 bytes". Sub-kilobyte values stay in bytes so a tiny configured cap
+ * place, and no trailing ".0". The default cap renders as "1 GB" rather than
+ * "1073741824 bytes". Sub-kilobyte values stay in bytes so a tiny configured cap
  * does not collapse to "0 KB".
  */
 export function formatAttachmentSize(bytes: number): string {

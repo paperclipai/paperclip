@@ -39,6 +39,7 @@ vi.mock("@/context/BreadcrumbContext", () => ({
 
 vi.mock("@/context/ToastContext", () => ({
   useToastActions: () => ({ pushToast: vi.fn() }),
+  useOptionalToastActions: () => ({ pushToast: vi.fn() }),
 }));
 
 vi.mock("@/lib/router", async () => await import("react-router-dom"));
@@ -93,7 +94,7 @@ describe("RecordDatabases page content readiness", () => {
     act(() => {
       root.render(
         <QueryClientProvider client={queryClient}>
-          <MemoryRouter initialEntries={["/records"]}>
+          <MemoryRouter initialEntries={["/databases"]}>
             <RecordDatabases />
           </MemoryRouter>
         </QueryClientProvider>,

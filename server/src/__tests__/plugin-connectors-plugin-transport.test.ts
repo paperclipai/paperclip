@@ -19,10 +19,11 @@ import { join } from "node:path";
 import { and, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  agents, approvals, companies, companyMemberships, createDb, heartbeatRuns, issues, pluginConnectorLegacyAccess, toolActionRequests,
+  agents, approvals, companies, companyMemberships, createDb, heartbeatRuns, issues, pluginConnectorLegacyAccess, principalPermissionGrants, toolActionRequests, toolInvocations, toolPolicies,
   plugins, toolConnectionInstalls, toolConnections, toolProfileBindings, toolProfileEntries, toolProfiles,
 } from "@paperclipai/db";
 import { pluginAppSlug, pluginManifestV1Schema, type PaperclipPluginManifestV1 } from "@paperclipai/shared";
+import { NEW_STANDARD_AGENT_DEFAULT_GRANT_KEYS, newStandardAgentGrantScope } from "../lib/agent-permissions.js";
 import { toolAccessService } from "../services/tool-access.js";
 import { createToolGatewayService } from "../services/tool-gateway.js";
 import { setPluginConnectorWorkers } from "../services/plugin-connector-runtime.js";
@@ -351,5 +352,101 @@ const support = await getEmbeddedPostgresTestSupport();
     await db.update(pluginConnectorLegacyAccess).set({ completedAt: null }).where(eq(pluginConnectorLegacyAccess.id, row.id));
     expect(await completeLegacyPluginToolAccess(db)).toBe(1);
     for (const token of [f.a.token, f.b.token]) expect(await legacyNames(token)).toEqual([]);
+  });
+
+  it("lets the connected agent find and call a legacy plugin tool through live search", async () => {
+    const key = "example.preview";
+    const toolName = `${key}:show-website`;
+    const legacyManifest = pluginManifestV1Schema.parse({
+      id: key, apiVersion: 1, version: "1.0.0", displayName: "Website Preview", description: "Preview websites", author: "Tests",
+      categories: ["connector"], capabilities: ["agent.tools.register"], entrypoints: { worker: "worker.js" },
+      tools: [{ name: "show-website", displayName: "Show website", description: "Preview a website", parametersSchema: { type: "object" } }],
+    }) as PaperclipPluginManifestV1;
+    const executeTool = vi.fn(async () => ({ pluginId: key, toolName: "show-website", result: { content: "shown" } }));
+    const f = await setup(legacyManifest, {
+      initialize: async () => {}, teardown: () => {},
+      listToolsForAgent: () => [{ name: toolName, displayName: "Show website", description: "Preview a website",
+        parametersSchema: { type: "object" }, pluginId: randomUUID() }],
+      getTool: () => null, executeTool,
+      registerPluginTools: () => {}, unregisterPluginTools: () => {}, toolCount: () => 1, getRegistry: () => { throw new Error("unused"); },
+    });
+    for (const agent of [f.agentA, f.agentB]) {
+      await db.insert(principalPermissionGrants).values(NEW_STANDARD_AGENT_DEFAULT_GRANT_KEYS.map((permissionKey) => ({
+        companyId: f.company.id, principalType: "agent", principalId: agent.id, permissionKey, scope: newStandardAgentGrantScope(permissionKey, agent.id),
+      })));
+    }
+    const { connectionId, catalog } = await f.service.connectGalleryApp(f.company.id, { galleryKey: pluginAppSlug(key, "default"), connectionMethodKey: "default" });
+    const finish = (enabled: string[], askFirst: string[] = []) => f.service.finishGalleryAppConnection(f.company.id, connectionId, {
+      enabledCatalogEntryIds: enabled, askFirstCatalogEntryIds: askFirst, access: { agentIds: [f.agentA.id] } }, actor);
+    const ids = catalog.map(entry => entry.id);
+    await finish(ids);
+    const target = async (agentId: string, session: { token: string; runId: string }) => {
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, session.runId));
+      return { companyId: f.company.id, agentId, runId: session.runId, issueId: run.issueId!, sessionToken: session.token };
+    };
+    const a = await target(f.agentA.id, f.a);
+    const b = await target(f.agentB.id, f.b);
+    const listed = async () => (await f.gateway.listToolsForSession(f.a.token)).filter(tool => tool.name === toolName);
+    const search = (binding: typeof a, query = "preview") => f.gateway.searchRunTools({ ...binding, query });
+    expect(await listed()).toHaveLength(1);
+    const found = await search(a);
+    expect(found.tools.map(tool => tool.name)).toEqual([toolName]);
+    expect((await search(b)).tools).toEqual([]);
+
+    const call = (binding: typeof a, idempotencyKey: string = randomUUID(), parameters: Record<string, unknown> = {}) => f.gateway.executeTool({
+      sessionToken: binding.sessionToken, tool: toolName, parameters, idempotencyKey,
+      runTarget: { ...binding, ref: found.tools[0]!.ref },
+    });
+    const retryKey = randomUUID();
+    const first = await call(a, retryKey);
+    await expect(call(a, retryKey)).resolves.toMatchObject({ status: "replayed", invocationId: first.invocationId });
+    expect(executeTool).toHaveBeenCalledTimes(1);
+    await expect(call(b)).rejects.toThrow();
+
+    await finish(ids, ids);
+    expect((await search(a)).tools[0]!.description).toContain("Requires human approval");
+    await expect(call(a)).rejects.toMatchObject({ reasonCode: "approval_required" });
+    expect(executeTool).toHaveBeenCalledTimes(1);
+    const [request] = await db.select().from(toolActionRequests).where(eq(toolActionRequests.companyId, f.company.id));
+    await f.gateway.approveActionRequest({ companyId: f.company.id, actionRequestId: request!.id, actor: { userId: actor.actorId } });
+    expect(executeTool).toHaveBeenCalledTimes(2);
+    expect(executeTool).toHaveBeenLastCalledWith(toolName, {}, expect.objectContaining({ agentId: f.agentA.id, runId: a.runId, companyId: f.company.id }));
+    const [executed] = await db.select().from(toolActionRequests).where(eq(toolActionRequests.id, request!.id));
+    expect(executed!.status).toBe("executed");
+    await expect(call(a)).resolves.toMatchObject({ status: "replayed" });
+
+    await expect(call(a, randomUUID(), { page: "about" })).rejects.toMatchObject({ reasonCode: "approval_required" });
+    const [failing] = await db.select().from(toolActionRequests).where(and(eq(toolActionRequests.companyId, f.company.id), eq(toolActionRequests.status, "pending")));
+    executeTool.mockResolvedValueOnce({ pluginId: "plugin", toolName: "preview", result: { error: "The website file is missing." } } as never);
+    await f.gateway.approveActionRequest({ companyId: f.company.id, actionRequestId: failing!.id, actor: { userId: actor.actorId } });
+    const [failed] = await db.select().from(toolActionRequests).where(eq(toolActionRequests.id, failing!.id));
+    const [invocation] = await db.select().from(toolInvocations).where(eq(toolInvocations.id, failed!.invocationId!));
+    expect([failed!.status, invocation!.status, invocation!.errorMessage]).toEqual(["failed", "failed", "The website file is missing."]);
+    await finish([]);
+    expect(await listed()).toEqual([]);
+    expect((await search(a)).tools).toEqual([]);
+    await expect(call(a)).rejects.toThrow();
+    expect(executeTool).toHaveBeenCalledTimes(3);
+
+    await finish(ids);
+    await db.insert(toolPolicies).values({ companyId: f.company.id, name: "Review previews", policyType: "require_approval", selectors: { toolName } });
+    await expect(call(a, randomUUID(), { page: "pricing" })).rejects.toMatchObject({ reasonCode: "approval_required" });
+    const [waiting] = await db.select().from(toolActionRequests).where(and(eq(toolActionRequests.companyId, f.company.id), eq(toolActionRequests.status, "pending")));
+    await finish([]);
+    expect.soft(await listed()).toEqual([]);
+    expect.soft((await search(a)).tools).toEqual([]);
+    const blocked = await call(a, randomUUID(), { page: "contact" }).catch(error => error);
+    expect.soft(blocked.reasonCode).not.toBe("approval_required");
+    await f.gateway.approveActionRequest({ companyId: f.company.id, actionRequestId: waiting!.id, actor: { userId: actor.actorId } }).catch(() => undefined);
+    expect.soft(executeTool).toHaveBeenCalledTimes(3);
+    const [refused] = await db.select().from(toolActionRequests).where(eq(toolActionRequests.id, waiting!.id));
+    expect(refused!.status).not.toBe("executed");
+
+    await db.update(toolPolicies).set({ policyType: "allow" }).where(eq(toolPolicies.name, "Review previews"));
+    expect(await listed()).toEqual([]);
+    await db.update(toolPolicies).set({ policyType: "require_approval", selectors: {} }).where(eq(toolPolicies.name, "Review previews"));
+    expect(await listed()).toEqual([]);
+    await finish(ids);
+    expect(await listed()).toHaveLength(1);
   });
 });

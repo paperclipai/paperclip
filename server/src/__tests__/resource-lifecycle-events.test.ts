@@ -607,10 +607,10 @@ describePostgres("Resource lifecycle events", () => {
     const [gapCursor] = await db.select().from(pluginLifecycleResourceCursors)
       .where(and(eq(pluginLifecycleResourceCursors.pluginId, plugin.id), eq(pluginLifecycleResourceCursors.resourceId, gapId)));
     expect(gapCursor.acknowledgedThroughId).toBe(gap[2].id);
-    // An earlier release that reads only acknowledgment rows sees the same progress after a rollback.
+    // Settled acknowledgment rows at or below the cursor are pruned so the table stays bounded.
     const rows = await db.select({ eventId: pluginLifecycleAcknowledgments.eventId }).from(pluginLifecycleAcknowledgments)
       .where(and(eq(pluginLifecycleAcknowledgments.pluginId, plugin.id), inArray(pluginLifecycleAcknowledgments.eventId, gap.map(e => e.id))));
-    expect(rows.map(r => r.eventId).sort((a, b) => a - b)).toEqual(gap.map(e => e.id));
+    expect(rows).toEqual([]);
 
     // A new transition after the cursor is delivered, and a later one waits behind it.
     const [late, later] = await insert([{ companyId, resourceType: "agent_runtime", resourceId: runtimeId, action: "update" }, { companyId, resourceType: "agent_runtime", resourceId: runtimeId, action: "delete" }]);

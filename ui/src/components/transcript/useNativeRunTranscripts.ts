@@ -8,6 +8,7 @@ import type { HeartbeatRunEvent } from "@paperclipai/shared";
 import type { TranscriptEntry } from "@/adapters";
 import { heartbeatsApi } from "@/api/heartbeats";
 import { nativeRunEventsToTranscript } from "./native-run-events";
+import { steeringReceiptsFromEvents, type SteeringReceipt } from "@/lib/steering-receipts";
 import { readTranscriptRequest } from "./read-transcript-request";
 
 const EVENT_PAGE_SIZE = 1_000;
@@ -70,6 +71,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
   const [retryGeneration, setRetryGeneration] = useState(0);
   const retry = useCallback(() => setRetryGeneration((value) => value + 1), []);
   const projectionCacheRef = useRef(new Map<string, { events: HeartbeatRunEvent[]; transcript: TranscriptEntry[] }>());
+  const receiptCacheRef = useRef(new Map<string, { events: HeartbeatRunEvent[]; receipts: Map<string, SteeringReceipt> }>());
   const cursorByRunRef = useRef(new Map<string, number>());
   const conversationOnlyByRunRef = useRef(new Map<string, boolean>());
 
@@ -407,6 +409,24 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
     return transcripts;
   }, [eventsByRun, nativeRuns, savedHistory]);
 
+  const steeringReceiptsByRun = useMemo(() => {
+    const receipts = new Map<string, Map<string, SteeringReceipt>>();
+    for (const run of nativeRuns) {
+      const events = isLive(run.status) ? eventsByRun.get(run.id) : undefined;
+      if (!events) continue;
+      let cached = receiptCacheRef.current.get(run.id);
+      if (cached?.events !== events) {
+        cached = { events, receipts: steeringReceiptsFromEvents(events) };
+        receiptCacheRef.current.set(run.id, cached);
+      }
+      receipts.set(run.id, cached.receipts);
+    }
+    for (const id of receiptCacheRef.current.keys()) {
+      if (!receipts.has(id)) receiptCacheRef.current.delete(id);
+    }
+    return receipts;
+  }, [eventsByRun, nativeRuns]);
+
   const terminalHydratedRunIds = useMemo(() => new Set(nativeRuns
     .filter((run) => !isLive(run.status) && hydratedStatusByRun.get(run.id) === run.status)
     .map((run) => run.id)), [nativeRuns, hydratedStatusByRun]);
@@ -414,7 +434,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
   const availableRunIds = useMemo(() => new Set([...savedHistory.keys(), ...hydratedRunIds]), [savedHistory, hydratedRunIds]);
   const availableTerminalRunIds = useMemo(() => new Set([...savedHistory.keys(), ...terminalHydratedRunIds]), [savedHistory, terminalHydratedRunIds]);
   return {
-    transcriptByRun, errorsByRun, hydratedRunIds: availableRunIds, terminalHydratedRunIds: availableTerminalRunIds, retry,
+    transcriptByRun, steeringReceiptsByRun, errorsByRun, hydratedRunIds: availableRunIds, terminalHydratedRunIds: availableTerminalRunIds, retry,
     isInitialHydrating: nativeRuns.some((run) => !availableRunIds.has(run.id)),
   };
 }

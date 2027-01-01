@@ -46,6 +46,10 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
   const instanceSettings = instanceSettingsService(db);
   const environmentsSvc = environmentService(db);
   const environmentRuntime = environmentRuntimeService(db, { pluginWorkerManager });
+  const findManagedFallbackEnvironment = (companyId: string) =>
+    typeof environmentsSvc.findManagedExecutionEnvironment === "function"
+      ? environmentsSvc.findManagedExecutionEnvironment(companyId)
+      : environmentsSvc.findManagedSandboxEnvironment(companyId);
   // A null agent override inherits the instance default, just like dispatch.
   // Resolve this before secrets or probes so a default remote environment can
   // never accidentally validate the account on the control-plane host.
@@ -59,7 +63,7 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
     const settings = await instanceSettings.get();
     if (settings.defaultEnvironmentId) return settings.defaultEnvironmentId;
     if (await managedSandboxFloorActiveForAdapter(instanceSettings, { needsNoManagedSandbox: adapterNeedsNoManagedSandbox(adapterType), startsNoHostProcess: adapterStartsNoHostProcess(adapterType) })) {
-      const managed = await environmentsSvc.findManagedSandboxEnvironment(companyId);
+      const managed = await findManagedFallbackEnvironment(companyId);
       if (!managed) {
         throw unprocessable("The managed sandbox is unavailable. Restore Paperclip Sandbox and retry.", {
           code: "managed_sandbox_unavailable",
@@ -145,7 +149,7 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
       const managedSandboxOnly =
         await managedSandboxFloorActiveForAdapter(instanceSettings, { needsNoManagedSandbox: adapterNeedsNoManagedSandbox(input.adapterType), startsNoHostProcess: adapterStartsNoHostProcess(input.adapterType) });
       if (managedSandboxOnly) {
-        const managedSandboxEnvironment = await environmentsSvc.findManagedSandboxEnvironment(
+        const managedSandboxEnvironment = await findManagedFallbackEnvironment(
           input.companyId,
         );
         if (!managedSandboxEnvironment) {

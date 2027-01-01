@@ -2,6 +2,7 @@ import { hashKey, type QueryClient } from "@tanstack/react-query";
 import { queryKeys } from "./queryKeys";
 import { DEVICE_STORAGE_KEYS } from "./device-storage";
 import { QUERY_CACHE_CLEARED, QUERY_CACHE_PREFIX, REVISION_PREFIX, revokeSavedReads } from "./persisted-query-cache";
+import { clearProjectChatPreferenceMemory } from "./project-chat-preferences";
 import { STAGED_FILES_PENDING_DELETE_KEY, deleteStagedIssueFileStore } from "./staged-issue-files";
 
 /**
@@ -86,6 +87,7 @@ function write(name: StorageName, key: string, value: string | null) {
  */
 async function clearSharedAccountData(keepUserId: string | null, previousOwner: string | null): Promise<void> {
   clearAccountKeys("localStorage");
+  clearProjectChatPreferenceMemory();
   revokeSavedReads(keepUserId, previousOwner && previousOwner !== SIGNED_OUT_OWNER ? [previousOwner] : []);
   await deleteStagedIssueFileStore();
 }
@@ -112,7 +114,10 @@ export async function reconcileBrowserDataOwner(userId: string | null): Promise<
   const shared = read("localStorage", BROWSER_DATA_OWNER_KEY);
   const tab = read("sessionStorage", BROWSER_DATA_OWNER_KEY);
 
-  if (tab !== next) clearAccountKeys("sessionStorage");
+  if (tab !== next) {
+    clearAccountKeys("sessionStorage");
+    clearProjectChatPreferenceMemory();
+  }
   write("sessionStorage", BROWSER_DATA_OWNER_KEY, next);
 
   if (shared === next) return;
@@ -148,6 +153,7 @@ export function startBrowserDataOwnerGuard(
     if (event.key !== BROWSER_DATA_OWNER_KEY || event.newValue === null) return;
     if (read("sessionStorage", BROWSER_DATA_OWNER_KEY) === event.newValue) return;
     clearAccountKeys("sessionStorage");
+    clearProjectChatPreferenceMemory();
     write("sessionStorage", BROWSER_DATA_OWNER_KEY, event.newValue);
   };
   eventTarget?.addEventListener("storage", onStorage);

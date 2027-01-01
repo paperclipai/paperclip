@@ -47,7 +47,7 @@ function commonSuffixLength(a: string, b: string, prefixLen: number): number {
   return i;
 }
 
-function buildLineDiffOps(oldLines: string[], newLines: string[]): LineDiffOp[] | null {
+export function buildLineDiffOps(oldLines: string[], newLines: string[]): LineDiffOp[] | null {
   const m = oldLines.length;
   const n = newLines.length;
   if (m === 0 || n === 0 || m * n > MAX_LINE_DIFF_CELLS) {

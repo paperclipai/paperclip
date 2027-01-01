@@ -582,9 +582,10 @@ Build from the public history feeds and check its summary logic:
 
 ```sh
 python3 -m unittest discover -s scripts/evals-hub -p 'test_*.py'
-python3 scripts/evals-hub/build.py --output .paperclip/evals-hub
+python3 scripts/evals-hub/build.py --origin https://<your-history-cdn-host> --output .paperclip/evals-hub
 ```
 
+Set `--origin` (or `PAPERCLIP_EVALS_HISTORY_ORIGIN`) to the HTTPS origin hosting the history feeds.
 The hub checks need Python 3 and do not call model providers.
 
 For offline checks, pass `--history-dir <directory>` containing

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { expect, it, vi } from "vitest";
 import { RunnerdMuseDriver, type RunnerdMuseDriverOptions } from "./runnerd-muse-driver.js";
+import { MUSE_EXTERNAL_CODEC, RunnerdExternalDriver } from "../external/runnerd-external-driver.js";
 import { describeRunnerdNativeSessionBackend } from "../../backends/codex-native-backend.js";
 import { createNativeSessionBackend } from "../../backends/native-backend-factory.js";
 import * as controlPlane from "../../control-plane/durable-prp-control-plane.js";
@@ -69,7 +70,7 @@ it("describes Muse without allocating a broker or process", async () => {
     expect(spawnSpy).not.toHaveBeenCalled();
   } finally { spawnSpy.mockRestore(); }
 });
-it("uses the native request, exact question command ID and durable answer receipt across controller recovery", async () => {
+it.each(["combined", "legacy"])("uses the native request, exact question command ID and durable answer receipt across controller recovery (%s startup)", async startupMode => {
   const root = await mkdtemp(join(tmpdir(), "muse-driver-input-"));
   await writeFile(join(root, "AGENTS.md"), "Use only first-party tools.");
   const input = execution(root);
@@ -94,10 +95,19 @@ it("uses the native request, exact question command ID and durable answer receip
     action, input: args, digest: externalOperationDigest(action, args),
   });
   const commandSpy = vi.spyOn(controlPlane.DurablePrpControlPlane.prototype, "queueCommand");
-  let driver = new RunnerdMuseDriver(options);
+  let driver = startupMode === "legacy"
+    ? new RunnerdExternalDriver(options, { ...MUSE_EXTERNAL_CODEC, combinedStartup: false })
+    : new RunnerdMuseDriver(options);
   let session = await driver.openSession({ runId: input.binding.runId, normalizedSessionId: input.session.normalizedSessionId!, workingDirectory: root });
   try {
-    const prepared = commandSpy.mock.calls.find(call => call[0] === "run.prepare");
+    const startup = () => commandSpy.mock.calls.filter(([type]) => ["run.prepare", "session.open", "run.attach"].includes(type));
+    const initial = startup();
+    expect(initial.map(([type, , id]) => [type, id])).toEqual(startupMode === "legacy"
+      ? [["run.prepare", "muse_prepare"], ["session.open", "muse_open"]]
+      : [["run.attach", "muse_attach"]]);
+    const prepared = initial[0];
+    expect(prepared?.[1]).not.toHaveProperty("paperclipNextAuthority");
+    expect(prepared?.[1]).toMatchObject({ provider: { kind: "muse", bindingId: input.provider.binding.bindingId } });
     expect(JSON.stringify(prepared?.[1])).not.toContain("connections_search");
     expect(JSON.stringify(prepared?.[1])).not.toContain("search_api");
     await session.startTurn({ message: { role: "user", text: "Read the selected environment." } });
@@ -117,6 +127,7 @@ it("uses the native request, exact question command ID and durable answer receip
     const waitingRecovery = await driver.recoverSession(waitingSnapshot, { signal: new AbortController().signal });
     expect(waitingRecovery.recovered).toBe(true);
     session = waitingRecovery.session!;
+    expect(startup()).toEqual([...initial, ...initial]);
     expect(session.pendingRuntimeRequests!()).toMatchObject([{ requestId }]);
     expect(session.handoffRuntimeRequest!(handoff).result).toBe("handed_off");
     await expect(session.resolveRuntimeRequest!({ commandId: "invalid_question_answer", requestId, turnId: options.identity.turnId,
@@ -138,6 +149,7 @@ it("uses the native request, exact question command ID and durable answer receip
     const recovered = await driver.recoverSession(snapshot, { signal: new AbortController().signal });
     expect(recovered.recovered).toBe(true);
     session = recovered.session!;
+    expect(startup()).toEqual([...initial, ...initial, ...initial]);
     expect(await session.read!()).toMatchObject({ unconsumedInputs: 1 });
     const consume = operation("consume_input", { requestId, inputDigest });
     await send!(consume);
@@ -247,6 +259,125 @@ it("bounds default Muse question answer command IDs at the native queue boundary
   } finally {
     commandSpy.mockRestore();
     await session.close({ reason: "Test cleanup", force: true }).catch(() => {});
+    if (spawned) { try { process.kill(spawned.pid, "SIGTERM"); } catch {} }
+    await rm(root, { recursive: true, force: true });
+  }
+}, 45000);
+
+it("submits the same native completion after controller replacement with a settled Muse finish", async () => {
+  const root = await mkdtemp(join(tmpdir(), "muse-driver-finish-recovery-"));
+  await writeFile(join(root, "AGENTS.md"), "Use only first-party tools.");
+  const input = execution(root);
+  const identity = { runnerInstanceId: randomUUID(), environmentLeaseId: randomUUID(), runId: input.binding.runId,
+    normalizedSessionId: input.session.normalizedSessionId!, turnId: "turn-" + input.binding.runId, itemId: "item-" + input.binding.runId };
+  const result = { schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", summary: "Recovered the stored answer.",
+    completionClaim: { contractRevision: "1", objectiveSatisfied: true, criteria: [{ criterionId: "objective", status: "satisfied", evidenceRefs: [] }], remainingWork: [] },
+    evidence: [], verification: [], attentionRequests: [], artifacts: [] };
+  let send: ((operation: ExternalProviderOperation) => Promise<void>) | undefined;
+  let spawned: { pid: number; processGroupId: number | null; startedAt: string } | undefined;
+  let controllerPort = 0;
+  let session: NativeSession | undefined;
+  let dispatchCount = 0;
+  let checkpoint: Parameters<NonNullable<ControlPlanePort["checkpointSession"]>>[0] | undefined;
+  const settlements = new Map<string, unknown>();
+  const events = new Map<string, PrpEvent>();
+  const publish = vi.fn<ControlPlanePort["completeRun"]>();
+  const originalCompletion = Promise.withResolvers<Parameters<ControlPlanePort["completeRun"]>[0]>();
+  const originalAbort = new AbortController();
+  const runnerOptions: RunnerdMuseDriverOptions = {
+    execution: input, stateDirectory: join(root, "state"), identity,
+    runnerBinary: resolve("runner/target/debug/paperclip-runnerd"),
+    onSpawn: async process => { spawned = process; },
+    controlPlaneRegistration: async authority => {
+      await authority.start(controllerPort);
+      controllerPort = Number(new URL(authority.connectUrl).port);
+      return { connectUrl: authority.connectUrl, release: () => authority.stop() };
+    },
+    port: { dispatch: async () => { dispatchCount += 1; }, inputAvailable: async () => {},
+      settle: async event => { settlements.set(String(event.payload.requestId), event.payload.outcome); },
+      attach: async callback => { send = callback; return async () => { send = undefined; }; } },
+  };
+  const port: ControlPlanePort = {
+    async openRun() {},
+    async checkpointSession(snapshot) { checkpoint = structuredClone(snapshot); },
+    async appendEvent(event) {
+      if (!("sourceEventId" in event)) throw new Error("Expected a PRP event");
+      const prior = events.get(event.sourceEventId);
+      if (prior) expect(event).toEqual(prior);
+      else events.set(event.sourceEventId, structuredClone(event));
+      return { cursor: events.size, highestContiguousSourceSeq: event.sourceSeq, disposition: prior ? "duplicate" : "committed" };
+    },
+    async replayEvents(query) {
+      const replay = [...events.values()].filter(event => event.sourceInstanceId === query.sourceInstanceId && event.sourceSeq > query.afterSourceSeq);
+      return { events: replay, highestContiguousSourceSeq: replay.at(-1)?.sourceSeq ?? query.afterSourceSeq };
+    },
+    completeRun: publish,
+  };
+  const operation = (action: ExternalProviderOperation["action"], args: Record<string, unknown>): ExternalProviderOperation => ({
+    requestId: randomUUID(), bindingId: input.provider.binding.bindingId, bindingGeneration: 1, runId: input.binding.runId,
+    normalizedSessionId: identity.normalizedSessionId, turnId: identity.turnId, assignmentRevision: 1,
+    action, input: args, digest: externalOperationDigest(action, args),
+  });
+  const execute = (options: Partial<Parameters<typeof executeNativeSession>[0]>) => executeNativeSession({
+    input, backend: new HarnessDriverBackend(new RunnerdMuseDriver(runnerOptions)), controlPlane: port,
+    runnerInstanceId: identity.runnerInstanceId, controlPlaneInstanceId: `${identity.runnerInstanceId}:control`, timeoutMs: 15000,
+    requireSessionCloseBeforeReturn: true, onSession: value => { if (value) session = value; }, ...options,
+  });
+  const running = execute({
+    signal: originalAbort.signal,
+    controlPlane: {
+      ...port,
+      async completeRun(completion) {
+        originalCompletion.resolve(completion);
+        originalAbort.signal.throwIfAborted();
+        await new Promise<never>((_, reject) => {
+          originalAbort.signal.addEventListener("abort", () => reject(originalAbort.signal.reason), { once: true });
+        });
+      },
+    },
+  });
+  void running.catch(() => undefined);
+  try {
+    await Promise.race([vi.waitFor(() => expect(dispatchCount).toBe(1), { timeout: 10000 }), running]);
+    await send!(operation("accept", {}));
+    const proposal = operation("tool", { name: "paperclip_finish", arguments: result });
+    await send!(proposal);
+    await vi.waitFor(() => expect(settlements.get(proposal.requestId)).toMatchObject({ status: "completed", isError: false }), { timeout: 10000 });
+    const finish = operation("finish", { result });
+    await send!(finish);
+    await vi.waitFor(() => expect(settlements.get(finish.requestId)).toEqual({ status: "completed" }), { timeout: 10000 });
+    const beforeRestart = await Promise.race([originalCompletion.promise, running]);
+    expect(beforeRestart).toMatchObject({ turnId: identity.turnId });
+    expect(checkpoint).toMatchObject({ activeTurnId: null, terminal: { runTerminalState: "succeeded" },
+      terminalTurns: [{ turnId: identity.turnId, fingerprint: expect.any(String) }] });
+    expect(publish).not.toHaveBeenCalled();
+
+    await session!.detachControllerForRestart!();
+    originalAbort.abort(new Error("Original controller replaced"));
+    await expect(running).rejects.toThrow("Original controller replaced");
+
+    const adopted = new RunnerdMuseDriver({
+      ...runnerOptions,
+      adoptExistingRunner: {
+        ...spawned!,
+        isAlive: () => {
+          process.kill(spawned!.pid, 0);
+          return true;
+        },
+      },
+    });
+    await expect(execute({ backend: new HarnessDriverBackend(adopted), persistedSession: checkpoint })).resolves.toMatchObject({
+      turnId: identity.turnId, result: { reportedWorkDisposition: "done", summary: result.summary },
+    });
+    expect(publish).toHaveBeenCalledOnce();
+    expect(publish.mock.calls[0]?.[0]).toEqual(beforeRestart);
+    expect(dispatchCount).toBe(1);
+    expect([...events.values()].filter(event => event.eventType === "item.completed" && event.payload.channel === "final")
+      .map(event => event.payload.text)).toEqual([result.summary]);
+  } finally {
+    originalAbort.abort(new Error("Test cleanup"));
+    await running.catch(() => undefined);
+    await session?.detachControllerForRestart?.().catch(() => {});
     if (spawned) { try { process.kill(spawned.pid, "SIGTERM"); } catch {} }
     await rm(root, { recursive: true, force: true });
   }

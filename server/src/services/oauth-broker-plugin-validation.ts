@@ -30,7 +30,7 @@ import {
   type PaperclipCloudConnectorProfileId,
   type PaperclipCloudConnectorProvider,
   type SealedConnectorCredentials,
-} from "./paperclip-cloud-connector.js";
+} from "./oauth-broker-types.js";
 import type {
   PaperclipCloudMcpOAuthRelayConfig,
   PaperclipCloudMcpOAuthRelaySession,

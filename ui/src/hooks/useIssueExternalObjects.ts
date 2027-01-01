@@ -11,7 +11,6 @@ import { queryKeys } from "../lib/queryKeys";
 import { normalizeExternalObjectHref } from "../lib/external-object-href";
 import type { MarkdownExternalReferenceMap } from "../components/MarkdownBody";
 import type { ExternalObjectPillData } from "../components/ExternalObjectPill";
-import { instanceSettingsApi } from "../api/instanceSettings";
 
 export const EXTERNAL_OBJECT_SUMMARY_BATCH_SIZE = 500;
 const EXTERNAL_OBJECT_SUMMARY_STALE_MS = 60_000;
@@ -252,20 +251,6 @@ export interface IssueExternalObjectsResult {
   refetch: () => void;
 }
 
-function useExternalObjectsFeature() {
-  const query = useQuery({
-    queryKey: queryKeys.instance.experimentalSettings,
-    queryFn: () => instanceSettingsApi.getExperimental(),
-  });
-  const view = useQueryView(query);
-  return {
-    isEnabled: query.data?.enableExternalObjects === true,
-    isLoaded: query.data !== undefined,
-    error: query.error,
-    view,
-  };
-}
-
 /**
  * Loads `external_objects` for an issue and produces both the per-group rows
  * (used by the property panel and related-work section) and the markdown URL
@@ -273,8 +258,7 @@ function useExternalObjectsFeature() {
  * surface reads from the same query result.
  */
 export function useIssueExternalObjects(issueId: string | null | undefined): IssueExternalObjectsResult {
-  const externalObjectsFeature = useExternalObjectsFeature();
-  const enabled = externalObjectsFeature.isEnabled && Boolean(issueId);
+  const enabled = Boolean(issueId);
   const query = useQuery({
     queryKey: queryKeys.externalObjects.byIssue(issueId ?? "__none__"),
     queryFn: ({ signal }) => externalObjectsApi.listForIssue(issueId!, { signal }),
@@ -361,7 +345,7 @@ export function useIssueExternalObjects(issueId: string | null | undefined): Iss
   // reported as an error, and an outage before the first load counts as loading.
   const viewKind = view.kind;
   return {
-    isEnabled: externalObjectsFeature.isEnabled,
+    isEnabled: true,
     groups,
     markdownReferences,
     isLoading: enabled && (query.isLoading || viewKind === "reconnecting"),
@@ -374,8 +358,7 @@ export function useIssueExternalObjectSummary(issueId: string | null | undefined
   summary: ExternalObjectSummary | null;
   isLoading: boolean;
 } {
-  const externalObjectsFeature = useExternalObjectsFeature();
-  const enabled = externalObjectsFeature.isEnabled && Boolean(issueId);
+  const enabled = Boolean(issueId);
   const query = useQuery({
     queryKey: queryKeys.externalObjects.issueSummary(issueId ?? "__none__"),
     queryFn: ({ signal }) => externalObjectsApi.getIssueSummary(issueId!, { signal }),
@@ -399,12 +382,11 @@ export function useIssueExternalObjectSummaries(
   refetch: () => void;
 } {
   const queryClient = useQueryClient();
-  const externalObjectsFeature = useExternalObjectsFeature();
   const normalizedIssueIds = useMemo(
     () => [...new Set(issueIds.filter((issueId) => issueId.length > 0))].sort(),
     [issueIds],
   );
-  const enabled = externalObjectsFeature.isEnabled && Boolean(companyId) && normalizedIssueIds.length > 0;
+  const enabled = Boolean(companyId) && normalizedIssueIds.length > 0;
   const query = useQuery({
     queryKey: queryKeys.externalObjects.issueSummaries(companyId ?? "__none__", normalizedIssueIds),
     queryFn: () => fetchIssueExternalObjectSummariesWithCache(queryClient, companyId!, normalizedIssueIds),
@@ -418,21 +400,16 @@ export function useIssueExternalObjectSummaries(
     [query.data?.summaries],
   );
   const refetch = useCallback(() => {
-    if (externalObjectsFeature.view.kind === "error") {
-      externalObjectsFeature.view.retry();
-      return;
-    }
     if (companyId) {
       invalidateIssueExternalObjectSummaryCache(queryClient, companyId, normalizedIssueIds);
     }
     view.retry();
-  }, [companyId, externalObjectsFeature.view, normalizedIssueIds, queryClient, view]);
+  }, [companyId, normalizedIssueIds, queryClient, view]);
   return {
     summaries,
-    isLoading: (!externalObjectsFeature.isLoaded && externalObjectsFeature.view.kind !== "error")
-      || (enabled && (query.isLoading || view.kind === "reconnecting")),
-    isReady: externalObjectsFeature.isLoaded && (!enabled || query.data !== undefined),
-    error: externalObjectsFeature.view.kind === "error" ? externalObjectsFeature.error : view.kind === "error" ? query.error : null,
+    isLoading: enabled && (query.isLoading || view.kind === "reconnecting"),
+    isReady: !enabled || query.data !== undefined,
+    error: view.kind === "error" ? query.error : null,
     refetch,
   };
 }
@@ -441,8 +418,7 @@ export function useProjectExternalObjectSummary(projectId: string | null | undef
   summary: ExternalObjectSummary | null;
   isLoading: boolean;
 } {
-  const externalObjectsFeature = useExternalObjectsFeature();
-  const enabled = externalObjectsFeature.isEnabled && Boolean(projectId);
+  const enabled = Boolean(projectId);
   const query = useQuery({
     queryKey: queryKeys.externalObjects.projectSummary(projectId ?? "__none__"),
     queryFn: ({ signal }) => externalObjectsApi.getProjectSummary(projectId!, { signal }),

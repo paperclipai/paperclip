@@ -68,7 +68,7 @@ export function DecisionsToolbar({
   const sortOptions = getAttentionSortOptions(prioritizationActive);
   return (
     <div data-canonical-toolbar="decisions" role="toolbar" aria-label="Decisions controls" className="flex flex-wrap items-center gap-2">
-      <ToolbarSearch query={query} onQueryChange={onQueryChange} label="Search decisions" placeholder="Search decisions…" />
+      <ToolbarSearch expandable query={query} onQueryChange={onQueryChange} label="Search decisions" placeholder="Search decisions…" />
       {/* Filter */}
       <Popover>
         <PopoverTrigger asChild>

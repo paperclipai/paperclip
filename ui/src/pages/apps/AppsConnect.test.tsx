@@ -100,10 +100,6 @@ vi.mock("@/api/tools", () => ({
     listConnections: vi.fn().mockResolvedValue({ connections: [] }),
     connectApp: vi.fn(),
     startOAuth: vi.fn(),
-    getCloudConnectorEnrollment: vi.fn().mockResolvedValue({
-      configured: true,
-      status: "active",
-    }),
   },
 }));
 
@@ -479,9 +475,6 @@ describe("AppsConnect Antigravity routing and branding", () => {
   });
 
   it("defaults to managed Dreamdata sign-in when dreamdata.mcp is advertised and omits the agent instructions editor", async () => {
-    vi.mocked(instanceSettingsApi.getExperimental).mockResolvedValue({
-      enableDreamdataConnector: true,
-    } as never);
     const baseDreamdata = getConnectableAppDefinition("dreamdata")!;
     const dreamdataWithManaged = {
       ...baseDreamdata,
@@ -509,9 +502,6 @@ describe("AppsConnect Antigravity routing and branding", () => {
   });
 
   it("falls back directly to combined local OAuth when managed dreamdata.mcp is unavailable", async () => {
-    vi.mocked(instanceSettingsApi.getExperimental).mockResolvedValue({
-      enableDreamdataConnector: true,
-    } as never);
     const baseDreamdata = getConnectableAppDefinition("dreamdata")!;
     const dreamdataWithoutManaged = {
       ...baseDreamdata,
@@ -540,9 +530,6 @@ describe("AppsConnect Antigravity routing and branding", () => {
   });
 
   it("reaches Dreamdata local OAuth directly via ?method=mcp-oauth when managed dreamdata.mcp is withheld", async () => {
-    vi.mocked(instanceSettingsApi.getExperimental).mockResolvedValue({
-      enableDreamdataConnector: true,
-    } as never);
     const baseDreamdata = getConnectableAppDefinition("dreamdata")!;
     const dreamdataWithoutManaged = {
       ...baseDreamdata,

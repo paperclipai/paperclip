@@ -155,6 +155,9 @@ impl Harness {
         if profile["requiresProviderPolicy"].as_bool() == Some(true) {
             descriptor["providerPolicy"] = json!({"readOnly": false});
         }
+        if agent == "pi" {
+            descriptor["piThinkingLevel"] = json!("high");
+        }
         adjust(&mut config);
         let mut executor = NativeProviderCommandExecutor::with_runner_config(&fixture.0, &config);
         executor
@@ -347,6 +350,51 @@ fn park_reaps_the_old_generation_before_spawning_and_proves_the_new_one_dormant(
 }
 
 #[test]
+fn a_failed_attach_leaves_the_runner_on_its_run_so_it_can_suspend_and_attach_again() {
+    for fault in ["reject-open", "reject-goal"] {
+        let mut harness = Harness::new();
+        harness.complete_turn("first");
+        harness.quiesce();
+        harness.fixture.fault(fault);
+        let payload = harness.attach_payload("run-2", |_| {});
+        harness.sequence += 1;
+        harness
+            .executor
+            .execute(&command(harness.sequence, "run.attach", payload))
+            .unwrap_err();
+        for started in harness.fixture.process_starts() {
+            assert!(!alive(&started["processStart"]), "{fault}: {started}");
+        }
+        let state = harness.fixture.state();
+        assert_eq!(state["descriptor"]["runId"], "run-1", "{fault}");
+        assert_eq!(state["lifecycle"], "suspended", "{fault}");
+        for kind in ["runner.drain", "runner.suspend"] {
+            let stopped = harness.execute(kind, json!({}));
+            assert_eq!(stopped.result["status"], "completed", "{fault}: {kind}");
+        }
+        harness.executor.shutdown().unwrap();
+
+        harness.fixture.fault("");
+        harness.config.run_id = "run-2".to_owned();
+        harness.executor =
+            NativeProviderCommandExecutor::with_runner_config(&harness.fixture.0, &harness.config);
+        let mut payload = harness.attach_payload("run-2", |_| {});
+        payload
+            .as_object_mut()
+            .unwrap()
+            .remove("paperclipNextAuthority");
+        let attached = harness.execute("run.attach", payload);
+        assert_eq!(attached.result["status"], "resumed", "{fault}");
+        assert_eq!(
+            attached.result["providerSessionId"], harness.opened["providerSessionId"],
+            "{fault}"
+        );
+        assert_eq!(harness.fixture.state()["descriptor"]["runId"], "run-2");
+        harness.executor.shutdown().unwrap();
+    }
+}
+
+#[test]
 fn compatible_attach_keeps_the_prepared_provider_and_rebinds_its_run() {
     let mut cold = Harness::new();
     cold.complete_turn("first");
@@ -397,6 +445,255 @@ fn compatible_attach_keeps_the_prepared_provider_and_rebinds_its_run() {
     assert_eq!(snapshot.result["warmAttachReady"], true);
     assert!(harness.executor.host_park_ready().unwrap());
     harness.executor.shutdown().unwrap();
+}
+
+#[test]
+fn an_idle_warm_runner_prepares_a_fresh_provider_and_the_next_run_adopts_it() {
+    // Non-quiet turns pre-prepare a fresh dormant provider during idle time so the
+    // next run adopts it without cold-spawning on run.attach.
+    let mut non_quiet = Harness::new();
+    non_quiet.fixture.background("");
+    let dirty_pid = non_quiet.opened["processId"].clone();
+    non_quiet.complete_turn("first");
+    non_quiet.executor.prepare_next_turn().unwrap();
+    assert!(non_quiet
+        .executor
+        .prepare_idle_provider(park_deadline())
+        .unwrap());
+    let prepared_pid = non_quiet.fixture.process_starts().last().unwrap()["processStart"].clone();
+    assert_ne!(prepared_pid, dirty_pid);
+    assert!(!alive(&dirty_pid));
+    assert!(non_quiet
+        .executor
+        .prepare_idle_provider(park_deadline())
+        .unwrap());
+    assert_eq!(non_quiet.fixture.process_starts().len(), 2);
+
+    non_quiet.quiesce();
+    let (attached, _) = non_quiet.attach("run-2", |_| {});
+    assert_eq!(attached.result["processId"], prepared_pid);
+    non_quiet.execute("session.open", json!({}));
+    non_quiet.complete_turn("second");
+    assert_eq!(non_quiet.fixture.process_starts().len(), 2);
+    assert!(alive(&prepared_pid));
+    non_quiet.executor.shutdown().unwrap();
+
+    // Quiet turns keep the live in-process provider across idle preparation and
+    // cross-run run.attach with 0 process respawns.
+    let mut quiet = Harness::new();
+    quiet.fixture.background("quiet");
+    let first_pid = quiet.opened["processId"].clone();
+    quiet.complete_turn("first");
+    quiet.executor.prepare_next_turn().unwrap();
+    assert!(alive(&first_pid), "a quiet turn keeps its provider");
+    assert!(quiet
+        .executor
+        .prepare_idle_provider(park_deadline())
+        .unwrap());
+    assert_eq!(quiet.fixture.process_starts().len(), 1);
+    assert!(alive(&first_pid));
+    quiet.quiesce();
+    let (attached, _) = quiet.attach("run-2", |_| {});
+    assert_eq!(attached.result["processId"], first_pid);
+    quiet.execute("session.open", json!({}));
+    quiet.complete_turn("second");
+    assert_eq!(quiet.fixture.process_starts().len(), 1);
+    assert!(alive(&first_pid));
+    quiet.executor.shutdown().unwrap();
+}
+
+#[test]
+fn all_qualified_acpx_harnesses_keep_quiet_provider_in_process_and_preprepare_non_quiet_idle_generations(
+) {
+    let operations = vec![AuthorizedTool {
+        operation_id: "issues.read".to_owned(),
+        version: 1,
+        description: "Read an issue.".to_owned(),
+        input_schema: json!({"type":"object"}),
+        response_schema: json!({"type":"object"}),
+    }];
+    let rotated_tools = json!({
+        "schema": "paperclip.runner.authorized-tools.v1",
+        "schemaVersion": 1,
+        "catalogDigest": authorized_tool_catalog_digest(&operations).unwrap(),
+        "operations": operations,
+    });
+
+    for agent in [
+        "antigravity",
+        "grok",
+        "copilot",
+        "kimi",
+        "pi",
+        "claude",
+        "codex",
+    ] {
+        let mut harness = Harness::configured_for_agent(agent, |_| {});
+        harness.fixture.background("quiet");
+        let first_pid = harness.opened["processId"].clone();
+
+        // 1. Immediate follow-up run after a quiet turn: 0 spawns, <50ms attach.
+        harness.complete_turn("turn-1");
+        harness.executor.prepare_next_turn().unwrap();
+        let before_immediate = harness.fixture.journal().len();
+        let (attached_2, immediate_elapsed) = harness.attach("run-2", |_| {});
+        assert_eq!(attached_2.result["status"], "resumed", "{agent} immediate");
+        assert_eq!(
+            attached_2.result["processId"], first_pid,
+            "{agent} immediate kept pid"
+        );
+        assert_eq!(
+            harness.fixture.process_starts().len(),
+            1,
+            "{agent} immediate 0 spawns"
+        );
+        let immediate_cmds = commands_after(&harness.fixture.journal(), before_immediate);
+        assert!(
+            !immediate_cmds.iter().any(|cmd| {
+                matches!(
+                    cmd.as_str(),
+                    "session.suspend" | "initialize" | "session.open"
+                )
+            }),
+            "{agent} immediate commands: {immediate_cmds:?}"
+        );
+        harness.complete_turn("turn-2");
+        assert_eq!(harness.fixture.process_starts().len(), 1, "{agent} turn-2");
+
+        // 2. Follow-up run after idle preparation on a quiet turn: still 0 spawns, <50ms attach.
+        harness.executor.prepare_next_turn().unwrap();
+        assert!(
+            harness
+                .executor
+                .prepare_idle_provider(park_deadline())
+                .unwrap(),
+            "{agent} idle quiet prep"
+        );
+        assert_eq!(
+            harness.fixture.process_starts().len(),
+            1,
+            "{agent} idle quiet 0 spawns"
+        );
+        let (attached_3, idle_quiet_elapsed) = harness.attach("run-3", |_| {});
+        assert_eq!(
+            attached_3.result["processId"], first_pid,
+            "{agent} idle quiet kept pid"
+        );
+        harness.complete_turn("turn-3");
+        assert_eq!(harness.fixture.process_starts().len(), 1, "{agent} turn-3");
+
+        // 3. Non-quiet state pre-prepares a fresh generation during idle time so the
+        // next message still attaches in <50ms with 0 cold spawns on run.attach.
+        harness.executor.prepare_next_turn().unwrap();
+        harness.fixture.background("");
+        assert!(
+            harness
+                .executor
+                .prepare_idle_provider(park_deadline())
+                .unwrap(),
+            "{agent} dirty-idle prep"
+        );
+        assert_eq!(
+            harness.fixture.process_starts().len(),
+            2,
+            "{agent} dirty-idle pre-spawned during idle"
+        );
+        let idle_prepared_pid =
+            harness.fixture.process_starts().last().unwrap()["processStart"].clone();
+        assert_ne!(idle_prepared_pid, first_pid, "{agent} dirty-idle fresh pid");
+        assert!(!alive(&first_pid), "{agent} dirty-idle reaped old pid");
+        let (attached_4, dirty_idle_elapsed) = harness.attach("run-4", |_| {});
+        assert_eq!(
+            attached_4.result["processId"], idle_prepared_pid,
+            "{agent} adopted dirty-idle pre-prepared pid"
+        );
+        assert_eq!(
+            harness.fixture.process_starts().len(),
+            2,
+            "{agent} 0 cold spawns during run-4 attach"
+        );
+
+        // 4. A non-quiet turn terminal also pre-prepares the next generation while idle.
+        harness.complete_turn("turn-4");
+        harness.executor.prepare_next_turn().unwrap();
+        assert!(
+            harness
+                .executor
+                .prepare_idle_provider(park_deadline())
+                .unwrap(),
+            "{agent} non-quiet-turn idle prep"
+        );
+        assert_eq!(
+            harness.fixture.process_starts().len(),
+            3,
+            "{agent} non-quiet-turn pre-spawned during idle"
+        );
+        let prepared_pid = harness.fixture.process_starts().last().unwrap()["processStart"].clone();
+        assert_ne!(
+            prepared_pid, idle_prepared_pid,
+            "{agent} non-quiet-turn fresh pid"
+        );
+        assert!(
+            !alive(&idle_prepared_pid),
+            "{agent} non-quiet-turn reaped old pid"
+        );
+        let (attached_5, non_quiet_elapsed) = harness.attach("run-5", |_| {});
+        assert_eq!(
+            attached_5.result["processId"], prepared_pid,
+            "{agent} adopted non-quiet-turn pre-prepared pid"
+        );
+        assert_eq!(
+            harness.fixture.process_starts().len(),
+            3,
+            "{agent} 0 cold spawns during run-5 attach"
+        );
+
+        // 5. Config / tool rotation on a kept quiet session forces a clean restart.
+        harness.fixture.background("quiet");
+        harness.complete_turn("turn-5");
+        harness.executor.prepare_next_turn().unwrap();
+        let (attached_6, cold_rotation_elapsed) = harness.attach("run-6", |payload| {
+            payload["authorizedTools"] = rotated_tools.clone();
+        });
+        eprintln!(
+            "warm-matrix agent={agent} immediate_quiet={immediate_elapsed:?} idle_quiet={idle_quiet_elapsed:?} dirty_idle={dirty_idle_elapsed:?} idle_preprepared={non_quiet_elapsed:?} cold_respawn={cold_rotation_elapsed:?}"
+        );
+        assert_ne!(
+            attached_6.result["processId"], prepared_pid,
+            "{agent} config rotation restarted process"
+        );
+        assert!(
+            !alive(&prepared_pid),
+            "{agent} config rotation reaped old pid"
+        );
+        assert_eq!(
+            harness.fixture.process_starts().len(),
+            4,
+            "{agent} config rotation spawned fresh generation"
+        );
+        harness.complete_turn("turn-6");
+        harness.executor.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn an_unused_provider_or_a_per_turn_runner_is_not_prepared() {
+    let mut scoped = Harness::configured(|config| config.turn_scoped = true);
+    scoped.complete_turn("first");
+    assert!(scoped
+        .executor
+        .prepare_idle_provider(park_deadline())
+        .unwrap());
+    assert_eq!(scoped.fixture.process_starts().len(), 1);
+    scoped.executor.shutdown().unwrap();
+
+    let mut unused = Harness::new();
+    assert!(unused
+        .executor
+        .prepare_idle_provider(park_deadline())
+        .unwrap());
+    assert_eq!(unused.fixture.process_starts().len(), 1);
+    unused.executor.shutdown().unwrap();
 }
 
 fn assert_park_preparation_rebinds_and_cold_falls_back(agent: &str) {
@@ -520,6 +817,30 @@ fn a_generation_that_ran_a_turn_is_never_rebound() {
     assert_ne!(attached.result["processId"], prepared_pid);
     assert!(!alive(&prepared_pid));
     assert_eq!(harness.fixture.process_starts().len(), 3);
+    harness.executor.shutdown().unwrap();
+}
+
+#[test]
+fn a_rejected_close_of_the_old_provider_still_attaches_the_next_run() {
+    let mut harness = Harness::new();
+    let old_pid = harness.opened["processId"].clone();
+    harness.complete_turn("first");
+    harness.quiesce();
+    harness.fixture.fault("reject-close");
+    let (attached, _) = harness.attach("run-2", |_| {});
+    harness.fixture.fault("");
+    assert_eq!(attached.result["status"], "resumed");
+    assert_eq!(
+        attached.result["providerSessionId"],
+        harness.opened["providerSessionId"]
+    );
+    assert_ne!(attached.result["processId"], old_pid);
+    assert!(!alive(&old_pid));
+    let state = harness.fixture.state();
+    assert_eq!(state["descriptor"]["runId"], "run-2");
+    assert_eq!(state["lifecycle"], "session_open");
+    assert_eq!(state["providerExitUnconfirmed"], false);
+    harness.complete_turn("second");
     harness.executor.shutdown().unwrap();
 }
 

@@ -2,15 +2,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mcpOauthClientMirrorState as state, mcpOauthClients as clients, mcpOauthClientChanges as changes, mcpOauthDeviceRequests as devices, type Db } from "@paperclipai/db";
 import { installDatabaseWorkSignals } from "@paperclipai/db/work-signals";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
-import { PaperclipCloudConnectorError } from "../paperclip-cloud-connector.js";
+import { PaperclipCloudConnectorError } from "../oauth-broker-types.js";
 import { mcpClientMirrorGeneration, type McpClientMirrorReceipt, type McpClientMirrorRequest } from "./client-mirror-contract.js";
 import { prepareMcpClientMutation } from "./client-mirror-mutations.js";
 import { startMcpClientMirrorSync } from "./client-mirror-sync.js";
 import { readIdleMcpClientMirror } from "./idle-client-mirror.js";
 
-const dot = vi.hoisted(() => ({ enabled: false, connectorInstanceId: undefined as string | undefined }));
+const dot = vi.hoisted(() => ({ enabled: false, grokEnabled: false, duetEnabled: false, connectorInstanceId: undefined as string | undefined }));
 vi.mock("../instance-settings.js", () => ({
-  instanceSettingsService: () => ({ getExperimentalReadOnly: async () => ({ enableOpenAiDot: dot.enabled }) }),
+  instanceSettingsService: () => ({ getExperimentalReadOnly: async () => ({
+    enableOpenAiDot: dot.enabled, enableGrokBot: dot.grokEnabled, enableClaudeDuet: dot.duetEnabled,
+  }) }),
 }));
 
 const managed = vi.hoisted(() => {
@@ -31,25 +33,12 @@ vi.mock("../cloud-runtime-identity.js", () => ({
     return () => { managed.listeners.delete(listener); };
   },
 }));
-vi.mock("../cloud-stack-jws.js", async importOriginal => {
-  const actual = await importOriginal<typeof import("../cloud-stack-jws.js")>();
-  return { ...actual, cloudStackAuthConfigFromEnv: () => dot.connectorInstanceId ? {
-    instanceId: dot.connectorInstanceId,
-    baseUrl: "https://connector.example.test",
-    environment: "test",
-    signPrivateKey: "unused",
-    sealPrivateKey: "unused",
-  } : undefined, createCloudStackJwsClient: vi.fn() };
-});
-vi.mock("../paperclip-cloud-connector.js", async importOriginal => {
-  const actual = await importOriginal<typeof import("../paperclip-cloud-connector.js")>();
-  return { ...actual, paperclipCloudConnectorConfigFromEnv: () => dot.connectorInstanceId ? {
-    instanceId: dot.connectorInstanceId,
-    baseUrl: "https://connector.example.test",
-    environment: "test",
-    signPrivateKey: "unused",
-    sealPrivateKey: "unused",
-  } : undefined, createPaperclipCloudConnector: vi.fn() };
+vi.mock("../mcp-broker-plugin.js", async importOriginal => {
+  const actual = await importOriginal<typeof import("../mcp-broker-plugin.js")>();
+  return {
+    ...actual,
+    resolveMcpBrokerInstanceId: async () => dot.connectorInstanceId ?? null,
+  };
 });
 
 type MirrorRow = {
@@ -219,6 +208,8 @@ describe("MCP client mirror sync backoff and recovery", () => {
   afterEach(() => {
     managed.value = null;
     dot.enabled = false;
+    dot.grokEnabled = false;
+    dot.duetEnabled = false;
     dot.connectorInstanceId = undefined;
     vi.useRealTimers();
     vi.unstubAllEnvs();
@@ -260,10 +251,32 @@ describe("MCP client mirror sync backoff and recovery", () => {
     expect((await readIdleMcpClientMirror(createMirrorHarness({ ...current, receipt: personalOnly }).db, context)).blocked).toBe(true);
   });
 
-  it("publishes and retires the Dot profile through the existing quiet client mirror worker", async () => {
+  it("keeps the direct Claude metadata flow without a hosted device cutover when only Duet is enabled", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(0);
-    dot.enabled = true;
+    dot.duetEnabled = true;
+    dot.connectorInstanceId = instanceId;
+    const harness = createMirrorHarness();
+    const coordinator = createDeliveryWorkCoordinator({ owner: harness.db, canRun: () => true, onError: error => { throw error; } });
+    try {
+      const { worker } = startMcpClientMirrorSync(harness.db, coordinator, origin, {
+        instanceId, publish: async request => completeMirrorPublish(request),
+      });
+      await worker.ready;
+      const row = harness.getRow();
+      expect(row?.receipt?.frontDoor).toBe("tenant-personal-v1");
+      expect(row?.receipt?.dotProfile).toBeUndefined();
+      expect(row?.dotDeviceCutover ?? null).toBeNull();
+    } finally {
+      await coordinator.stop();
+    }
+  });
+
+  it.each(["Dot", "Grok"] as const)("keeps the hosted Runner profile until the last provider turns off, starting with %s", async first => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    dot.enabled = first === "Dot";
+    dot.grokEnabled = first === "Grok";
     dot.connectorInstanceId = instanceId;
     const harness = createMirrorHarness();
     const sent: McpClientMirrorRequest[] = [];
@@ -286,7 +299,19 @@ describe("MCP client mirror sync backoff and recovery", () => {
       expect(connected?.dotDeviceCutover).toEqual({ version: 1, profile: "hosted-dot-v1", stackId, instanceId, origin });
       expect(coordinator.nextWakeAt()).toBeNull();
 
+      dot.enabled = true;
+      dot.grokEnabled = true;
+      worker.wake();
+      await vi.advanceTimersByTimeAsync(5_001);
+      dot.enabled = first === "Grok";
+      dot.grokEnabled = first === "Dot";
+      worker.wake();
+      await vi.advanceTimersByTimeAsync(5_001);
+      expect(harness.getRow()?.receipt?.dotProfile).toBe("hosted-dot-v1");
+      expect(sent.every(request => request.dotProfile === "hosted-dot-v1")).toBe(true);
+
       dot.enabled = false;
+      dot.grokEnabled = false;
       worker.wake();
       await vi.advanceTimersByTimeAsync(5_001);
       const retired = harness.getRow();

@@ -2,9 +2,18 @@ import {
   slackMessageMeetsMentionRequirement,
   slackMessageMentionedBot,
 } from "../slack/messages.js";
+import {
+  teamsMessageMeetsMentionRequirement,
+  teamsMessageMentionedBot,
+} from "../microsoft-teams/messages.js";
+import {
+  discordMessageMeetsMentionRequirement,
+  discordMessageMentionedBot,
+} from "../discord/messages.js";
 import { createTeamsDestinationAdmission } from "../microsoft-teams/destination-admission.js";
 import { isLeasedChatEndpoint } from "../runtime/receiver-policy.js";
 import { createTelegramDestinationAdmission } from "../telegram/destination-admission.js";
+import { telegramMessageMentionedBot } from "../telegram/messages.js";
 import { createPhotonDestinationAdmission } from "../imessage-photon/destination-admission.js";
 
 import { deliveryContentWasRedacted } from "./delivery-ledger.js";
@@ -180,15 +189,40 @@ export function createInboundAdmission(db: Db, options: InboundAdmissionOptions)
         endpoint.provider === "slack"
           ? slackMessageMentionedBot(currentEndpoint, trigger, message)
           : null;
+      const teamsMentionedBot =
+        endpoint.provider === "microsoft-teams"
+          ? teamsMessageMentionedBot(currentEndpoint, trigger, message)
+          : null;
+      const telegramMentionedBot =
+        endpoint.provider === "telegram"
+          ? telegramMessageMentionedBot(currentEndpoint, trigger, message)
+          : null;
+      const discordMentionedBot =
+        endpoint.provider === "discord"
+          ? discordMessageMentionedBot(currentEndpoint, trigger, message)
+          : null;
+      const providerMentionedBot =
+        slackMentionedBot ??
+        teamsMentionedBot ??
+        telegramMentionedBot ??
+        discordMentionedBot;
       const mentionRequired =
-        endpoint.provider === "slack" &&
-        !slackMessageMeetsMentionRequirement(currentEndpoint, thread, trigger, message);
+        (endpoint.provider === "slack" &&
+          !slackMessageMeetsMentionRequirement(currentEndpoint, thread, trigger, message)) ||
+        (endpoint.provider === "microsoft-teams" &&
+          destinationAccepting &&
+          !teamsMessageMeetsMentionRequirement(currentEndpoint, thread, trigger, message)) ||
+        (endpoint.provider === "discord" &&
+          destinationAccepting &&
+          !discordMessageMeetsMentionRequirement(currentEndpoint, thread, trigger, message));
       const admittedTrigger =
-        slackMentionedBot === false && normalized.trigger === "mention"
+        providerMentionedBot === false && normalized.trigger === "mention"
           ? "unaddressed_message"
           : normalized.trigger;
       const admittedEventKind =
-        endpoint.provider === "slack"
+        endpoint.provider === "slack" ||
+        endpoint.provider === "microsoft-teams" ||
+        endpoint.provider === "discord"
           ? admittedTrigger === "direct_message"
             ? "direct_message"
             : admittedTrigger === "mention"
@@ -196,14 +230,17 @@ export function createInboundAdmission(db: Db, options: InboundAdmissionOptions)
               : "message"
           : eventKind;
       const admittedNormalized =
-        endpoint.provider === "slack" && slackMentionedBot !== null
+        (endpoint.provider === "slack" ||
+          endpoint.provider === "microsoft-teams" ||
+          endpoint.provider === "discord") &&
+        providerMentionedBot !== null
           ? {
               ...normalized,
               kind: admittedEventKind,
               trigger: admittedTrigger,
               message: {
                 ...normalized.message,
-                mentionedBot: slackMentionedBot,
+                mentionedBot: providerMentionedBot,
               },
             }
           : normalized;

@@ -2,7 +2,7 @@ import { parseNativeCursorCloudConfig, type NativeCursorCloudConfig } from "./cu
 import { resolveGrokDisableWebSearch } from "../drivers/acpx/grok-web-search.js";
 import { resolveGrokEffort } from "../drivers/acpx/grok-effort.js";
 import { resolveClaudeEffort } from "../drivers/acpx/claude-effort.js";
-import type { DotBindingSnapshot, MuseBindingSnapshot, ExternalBotProviderKind } from "./external-provider.js";
+import { isExternalBotProvider, type DotBindingSnapshot, type MuseBindingSnapshot, type ExternalBotProviderKind } from "./external-provider.js";
 import { QUALIFIED_ACPX_VERSION, QUALIFIED_ACPX_PROFILE_DATA } from "../drivers/acpx/generated-profiles.js";
 import { isDecodableAcpxVersion, isSupportedAcpxProfileVersion, type AcpxProfileVersion } from "../drivers/acpx/profile-compatibility.js";
 import { isProviderMode } from "./provider-mode.js";
@@ -100,6 +100,19 @@ export interface NativeAwsAgentCoreProfileSnapshot {
   eventExpiryDays: 90;
 }
 
+export interface NativeAwsAgentCoreRuntimeProfileSnapshot {
+  profileId: string;
+  connectionId: string;
+  region: string;
+  runtimeArn: string;
+  agentName: string;
+  qualifier?: string;
+  protocol: "invocations" | "a2a";
+  consoleUrl?: string;
+  enablePaperclipMcp: boolean;
+  companyContextInstructions?: string;
+}
+
 export interface NativeAzureFoundryProfileSnapshot {
   profileId: string;
   connectionId: string;
@@ -110,6 +123,13 @@ export interface NativeAzureFoundryProfileSnapshot {
   foundryPortalUrl?: string;
   enablePaperclipMcp: boolean;
   companyContextInstructions?: string;
+}
+
+export interface NativeAzureFoundryTurnInput {
+  /** Clean user-turn input when starting a fresh Foundry session (or after a pre-Turn-1 restart with zero completed remote turns). */
+  fresh: string;
+  /** Clean user-turn input when resuming an existing Foundry session that already holds earlier turn history. */
+  resumed: string;
 }
 
 export type NativeAcpxAgent = keyof typeof QUALIFIED_ACPX_PROFILE_DATA;
@@ -158,6 +178,12 @@ export type NativeProviderConfig =
         maxOutputTokens: number;
         timeoutSeconds: number;
       };
+    }
+  | {
+      kind: "aws_agentcore";
+      model: string | null;
+      awsAgentCoreRuntimeProfile: NativeAwsAgentCoreRuntimeProfileSnapshot;
+      maxEstimatedSessionCostUsd: number;
     }
   | {
       kind: "azure_foundry";
@@ -224,7 +250,7 @@ export interface NativeExecutionInputV1 {
   };
   session: {
     normalizedSessionId: string | null;
-    driverKind: "cursor_cloud_api" | "codex_app_server" | "opencode_server" | "claude_managed_agents_api" | "aws_agentcore_harness_api" | "azure_foundry_agent_api" | "acpx_runtime";
+    driverKind: "cursor_cloud_api" | "codex_app_server" | "opencode_server" | "claude_managed_agents_api" | "aws_agentcore_harness_api" | "aws_agentcore_runtime_api" | "azure_foundry_agent_api" | "acpx_runtime";
     protocolVersion: 1;
     lifecyclePolicy: NativeSessionLifecyclePolicy;
   };
@@ -282,13 +308,16 @@ export interface NativeExecutionInputV5 extends Omit<NativeExecutionInputV4, "sc
   schema: typeof NATIVE_EXECUTION_INPUT_SCHEMA;
   provider: NativeProviderConfigV5;
   completionSources?: NativeCompletionSources;
+  /** Structured clean turn input for Microsoft Foundry remote agents, built from typed server wake/task state. */
+  foundryTurnInput?: NativeAzureFoundryTurnInput;
+  directReply?: true;
 }
 
 export interface NativeExecutionInputV6 extends Omit<NativeExecutionInputV5, "schema" | "provider" | "workspace" | "session"> {
   schema: typeof NATIVE_EXECUTION_INPUT_SCHEMA_V6;
   provider: { kind: ExternalBotProviderKind; model: null; binding: DotBindingSnapshot };
   workspace: { access: "none"; cwd: null; repoUrl: null; repoRef: null; branchName: null };
-  session: Omit<NativeExecutionInputV5["session"], "driverKind"> & { driverKind: "openai_dot_mcp" | "grok_bot_mcp" };
+  session: Omit<NativeExecutionInputV5["session"], "driverKind"> & { driverKind: `${ExternalBotProviderKind}_mcp` };
 }
 
 export interface NativeExecutionInputV7 extends Omit<NativeExecutionInputV5, "schema"> {
@@ -348,6 +377,11 @@ export interface NativeModelEnvelopeV3 extends Omit<NativeModelEnvelopeV2, "sche
    * holds rendered wake and task context). The swarm route sends only this.
    */
   swarmRequest?: string;
+  /**
+   * Clean turn input for Microsoft Foundry remote agents, built directly from
+   * structured server wake/task state rather than reverse-parsed from `task.prompt`.
+   */
+  foundryTurnInput?: NativeAzureFoundryTurnInput;
   schema: typeof NATIVE_MODEL_ENVELOPE_SCHEMA;
   task: Pick<NativeExecutionInputV2["task"], "identifier" | "title" | "prompt" | "workMode">;
   completionContract: Omit<StrictCompletionContractInput, "criteria"> & {
@@ -419,10 +453,9 @@ function parseExternalNativeExecutionInput(input: Record<string, unknown>): Nati
   const workspace = record(input.workspace, "input.workspace");
   exactKeys(workspace, ["access", "cwd", "repoUrl", "repoRef", "branchName"], "input.workspace");
   const session = record(input.session, "input.session");
-  const driverKind = provider.kind === "grok_bot" ? "grok_bot_mcp" : "openai_dot_mcp";
-  if (!["openai_dot", "grok_bot"].includes(String(provider.kind)) || provider.model !== null || workspace.access !== "none"
+  if (!isExternalBotProvider(provider.kind) || provider.model !== null || workspace.access !== "none"
       || [workspace.cwd, workspace.repoUrl, workspace.repoRef, workspace.branchName].some(v => v !== null)
-      || session.driverKind !== driverKind || record(session.lifecyclePolicy, "input.session.lifecyclePolicy").mode !== "per_turn"
+      || session.driverKind !== `${provider.kind}_mcp` || record(session.lifecyclePolicy, "input.session.lifecyclePolicy").mode !== "per_turn"
       || binding.companyId !== b.companyId || binding.agentId !== b.agentId
       || !Number.isSafeInteger(b.bindingGeneration) || Number(b.bindingGeneration) < 1
       || !Number.isSafeInteger(b.acceptByUnixMs) || !Number.isSafeInteger(b.expiresAtUnixMs)
@@ -438,12 +471,12 @@ function parseExternalNativeExecutionInput(input: Record<string, unknown>): Nati
     session: { ...session, driverKind: "codex_app_server" },
     workspace: { cwd: "/", repoUrl: null, repoRef: null, branchName: null } }) as NativeExecutionInputV5;
   return { ...common, schema: NATIVE_EXECUTION_INPUT_SCHEMA_V6,
-    provider: { kind: provider.kind as ExternalBotProviderKind, model: null, binding: {
+    provider: { kind: provider.kind, model: null, binding: {
       bindingId: text(b.bindingId, "input.provider.binding.bindingId"), bindingGeneration: Number(b.bindingGeneration),
       companyId: text(b.companyId, "input.provider.binding.companyId"), agentId: text(b.agentId, "input.provider.binding.agentId"),
       acceptByUnixMs: Number(b.acceptByUnixMs), expiresAtUnixMs: Number(b.expiresAtUnixMs),
     } }, workspace: { access: "none", cwd: null, repoUrl: null, repoRef: null, branchName: null },
-    session: { ...common.session, driverKind } };
+    session: { ...common.session, driverKind: `${provider.kind}_mcp` } };
 }
 
 function parseMuseNativeExecutionInput(input: Record<string, unknown>): NativeExecutionInputV8 {
@@ -485,7 +518,7 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
     ...(isV2 ? ["executionMode", "planningContext"] : []),
     ...(isV3 ? ["runtimeContext"] : []),
     ...(isV4 ? ["continuationPrompt", "resumedTaskPrompt", "initialCommunicationGuidance"] : []),
-    ...(isV5 ? ["completionSources"] : []),
+    ...(isV5 ? ["completionSources", "foundryTurnInput", "directReply"] : []),
     ...(isV7 ? ["homeMode"] : []),
   ], "input");
   if (!isV2 && input.schema !== NATIVE_EXECUTION_INPUT_SCHEMA_V1) {
@@ -571,6 +604,7 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
       && session.driverKind !== "opencode_server"
       && session.driverKind !== "claude_managed_agents_api"
       && session.driverKind !== "aws_agentcore_harness_api"
+      && session.driverKind !== "aws_agentcore_runtime_api"
       && session.driverKind !== "azure_foundry_agent_api"
       && session.driverKind !== "acpx_runtime"
     )
@@ -624,7 +658,9 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
       : provider.kind === "claude_managed"
       ? ["kind", "model", "managedProfile", "maxSessionListCostUsd"]
       : provider.kind === "aws_agentcore"
-        ? ["kind", "model", "agentCoreProfile", "maxEstimatedSessionCostUsd", "invocationLimits"]
+        ? session.driverKind === "aws_agentcore_runtime_api"
+          ? ["kind", "model", "awsAgentCoreRuntimeProfile", "maxEstimatedSessionCostUsd"]
+          : ["kind", "model", "agentCoreProfile", "maxEstimatedSessionCostUsd", "invocationLimits"]
       : provider.kind === "azure_foundry"
         ? ["kind", "model", "azureFoundryProfile", "maxEstimatedSessionCostUsd"]
       : provider.kind === "acpx"
@@ -641,7 +677,7 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
     || (provider.kind === "codex" && session.driverKind !== "codex_app_server")
     || (provider.kind === "opencode" && session.driverKind !== "opencode_server")
     || (provider.kind === "claude_managed" && session.driverKind !== "claude_managed_agents_api")
-    || (provider.kind === "aws_agentcore" && session.driverKind !== "aws_agentcore_harness_api")
+    || (provider.kind === "aws_agentcore" && session.driverKind !== "aws_agentcore_harness_api" && session.driverKind !== "aws_agentcore_runtime_api")
     || (provider.kind === "azure_foundry" && session.driverKind !== "azure_foundry_agent_api")
     || (provider.kind === "acpx" && session.driverKind !== "acpx_runtime")
   ) {
@@ -695,6 +731,56 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
         betaVersion: "managed-agents-2026-04-01",
       },
       maxSessionListCostUsd: provider.maxSessionListCostUsd,
+    };
+  } else if (provider.kind === "aws_agentcore" && session.driverKind === "aws_agentcore_runtime_api") {
+    const profile = record(provider.awsAgentCoreRuntimeProfile, "input.provider.awsAgentCoreRuntimeProfile");
+    exactKeys(
+      profile,
+      [
+        "profileId",
+        "connectionId",
+        "region",
+        "runtimeArn",
+        "agentName",
+        "qualifier",
+        "protocol",
+        "consoleUrl",
+        "enablePaperclipMcp",
+        "companyContextInstructions",
+      ],
+      "input.provider.awsAgentCoreRuntimeProfile",
+    );
+    if (profile.protocol !== "invocations" && profile.protocol !== "a2a") {
+      throw new NativeExecutionInputError("input.provider.awsAgentCoreRuntimeProfile.protocol must be invocations or a2a");
+    }
+    if (typeof profile.enablePaperclipMcp !== "boolean") {
+      throw new NativeExecutionInputError("input.provider.awsAgentCoreRuntimeProfile.enablePaperclipMcp must be a boolean");
+    }
+    if (
+      typeof provider.maxEstimatedSessionCostUsd !== "number"
+      || !Number.isFinite(provider.maxEstimatedSessionCostUsd)
+      || provider.maxEstimatedSessionCostUsd <= 0
+    ) {
+      throw new NativeExecutionInputError("input.provider.maxEstimatedSessionCostUsd must be a positive finite number");
+    }
+    parsedProvider = {
+      kind: "aws_agentcore",
+      model: providerModel,
+      awsAgentCoreRuntimeProfile: {
+        profileId: text(profile.profileId, "input.provider.awsAgentCoreRuntimeProfile.profileId"),
+        connectionId: text(profile.connectionId, "input.provider.awsAgentCoreRuntimeProfile.connectionId"),
+        region: text(profile.region, "input.provider.awsAgentCoreRuntimeProfile.region"),
+        runtimeArn: text(profile.runtimeArn, "input.provider.awsAgentCoreRuntimeProfile.runtimeArn"),
+        agentName: text(profile.agentName, "input.provider.awsAgentCoreRuntimeProfile.agentName"),
+        ...(profile.qualifier !== undefined ? { qualifier: text(profile.qualifier, "input.provider.awsAgentCoreRuntimeProfile.qualifier") } : {}),
+        protocol: profile.protocol,
+        ...(profile.consoleUrl !== undefined ? { consoleUrl: text(profile.consoleUrl, "input.provider.awsAgentCoreRuntimeProfile.consoleUrl") } : {}),
+        enablePaperclipMcp: profile.enablePaperclipMcp,
+        ...(typeof profile.companyContextInstructions === "string" && profile.companyContextInstructions.length > 0
+          ? { companyContextInstructions: profile.companyContextInstructions }
+          : {}),
+      },
+      maxEstimatedSessionCostUsd: provider.maxEstimatedSessionCostUsd,
     };
   } else if (provider.kind === "aws_agentcore") {
     if (providerModel === null) {
@@ -1039,17 +1125,41 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
     ...withPermissions, schema: NATIVE_EXECUTION_INPUT_SCHEMA_V10, homeMode: input.homeMode as NativeHomeMode,
     provider: parsedProvider as NativeProviderConfigV10,
     ...(input.completionSources !== undefined ? { completionSources: parseCompletionSources(input.completionSources) } : {}),
+    ...(input.foundryTurnInput !== undefined ? { foundryTurnInput: parseFoundryTurnInput(input.foundryTurnInput, parsedProvider.kind, driverKind) } : {}),
+    ...parseDirectReply(input.directReply),
   };
   if (isV9) return {
     ...withPermissions, schema: NATIVE_EXECUTION_INPUT_SCHEMA_V9, homeMode: input.homeMode as NativeHomeMode,
     provider: parsedProvider as NativeProviderConfigV9,
     ...(input.completionSources !== undefined ? { completionSources: parseCompletionSources(input.completionSources) } : {}),
+    ...(input.foundryTurnInput !== undefined ? { foundryTurnInput: parseFoundryTurnInput(input.foundryTurnInput, parsedProvider.kind, driverKind) } : {}),
+    ...parseDirectReply(input.directReply),
   };
   return {
     ...withPermissions,
     ...(isV7 ? { schema: NATIVE_EXECUTION_INPUT_SCHEMA_V7, homeMode: input.homeMode as NativeHomeMode } : { schema: NATIVE_EXECUTION_INPUT_SCHEMA }),
     provider: parsedProvider as NativeProviderConfigV5,
     ...(input.completionSources !== undefined ? { completionSources: parseCompletionSources(input.completionSources) } : {}),
+    ...(input.foundryTurnInput !== undefined ? { foundryTurnInput: parseFoundryTurnInput(input.foundryTurnInput, parsedProvider.kind, driverKind) } : {}),
+    ...parseDirectReply(input.directReply),
+  };
+}
+
+function parseDirectReply(value: unknown): { directReply?: true } {
+  if (value === undefined) return {};
+  if (value !== true) throw new NativeExecutionInputError("input.directReply must be true when present");
+  return { directReply: true };
+}
+
+function parseFoundryTurnInput(value: unknown, providerKind: string, driverKind?: string): NativeAzureFoundryTurnInput {
+  if (providerKind !== "azure_foundry" && !(providerKind === "aws_agentcore" && driverKind === "aws_agentcore_runtime_api")) {
+    throw new NativeExecutionInputError("input.foundryTurnInput is valid only for azure_foundry or aws_agentcore_runtime_api");
+  }
+  const raw = record(value, "input.foundryTurnInput");
+  exactKeys(raw, ["fresh", "resumed"], "input.foundryTurnInput");
+  return {
+    fresh: text(raw.fresh, "input.foundryTurnInput.fresh"),
+    resumed: text(raw.resumed, "input.foundryTurnInput.resumed"),
   };
 }
 
@@ -1080,6 +1190,141 @@ function parseCompletionSources(value: unknown): NativeCompletionSources {
   };
 }
 
+export const NATIVE_CONTINUATION_COMMAND_SAFE_ENVELOPE_BYTES = 460_000;
+
+function prpEncodedBytes(value: unknown): number {
+  return Buffer.byteLength(JSON.stringify(JSON.stringify(value)), "utf8");
+}
+
+function trimFoundryTurnSideKeepingTail(value: string, maxBytes: number): string {
+  if (prpEncodedBytes(value) <= maxBytes) return value;
+  const notice = "[turn input truncated; fetch task details with Paperclip tools if needed]\n";
+  if (prpEncodedBytes(notice) >= maxBytes) return value.slice(-Math.min(value.length, 256));
+  let low = 0;
+  let high = value.length;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    const candidate = `${notice}${value.slice(mid).trimStart()}`;
+    if (prpEncodedBytes(candidate) <= maxBytes) {
+      high = mid;
+    } else {
+      low = mid + 1;
+    }
+  }
+  const suffix = value.slice(low).trimStart();
+  return suffix.length > 0 ? `${notice}${suffix}` : value.slice(-Math.min(value.length, 256));
+}
+
+function trimFoundryPromptPrefix(value: string, maxBytes: number): string {
+  if (prpEncodedBytes(value) <= maxBytes) return value;
+  const notice = "\n[task prompt truncated to fit PRP command limit]";
+  if (prpEncodedBytes(notice) >= maxBytes) return value.slice(0, 256);
+  let low = 0;
+  let high = value.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    const candidate = `${value.slice(0, mid).trimEnd()}${notice}`;
+    if (prpEncodedBytes(candidate) <= maxBytes) {
+      low = mid;
+    } else {
+      high = mid - 1;
+    }
+  }
+  const prefix = value.slice(0, low).trimEnd();
+  return prefix.length > 0 ? `${prefix}${notice}` : value.slice(0, 256);
+}
+
+/**
+ * Measures and bounds the complete PRP-encoded model envelope for Microsoft
+ * Foundry turns (including `foundryTurnInput`, any legacy `task.description`
+ * copy on V1/V2 envelopes, `completionContract`, `planningContext`, and post-
+ * envelope runtime additions) so `turn.start` never fails with
+ * `command_payload_too_large`.
+ */
+export function boundFoundryModelEnvelopeForPrpCommand<
+  T extends NativeModelEnvelopeV1 | NativeModelEnvelopeV2 | NativeModelEnvelopeV3 | NativeContinuationEnvelope,
+>(
+  envelope: T,
+  originalCriteria: ReadonlyArray<{ id: string; requirement: string }>,
+  maxEncodedBytes = NATIVE_CONTINUATION_COMMAND_SAFE_ENVELOPE_BYTES,
+): T {
+  if (prpEncodedBytes(envelope) <= maxEncodedBytes) {
+    return envelope;
+  }
+  if (envelope.schema === "paperclip.native-continuation.v1") {
+    const withoutEvents = prpEncodedBytes({ ...envelope, events: "" });
+    envelope.events = trimFoundryTurnSideKeepingTail(
+      envelope.events,
+      Math.max(8_192, maxEncodedBytes - withoutEvents),
+    );
+    return envelope;
+  }
+
+  // V1/V2 envelopes copy `task.description` alongside `task.prompt`. Shorten
+  // that duplicate description copy first when the envelope exceeds budget.
+  if ("description" in envelope.task && typeof envelope.task.description === "string") {
+    envelope.task.description = trimFoundryPromptPrefix(envelope.task.description, 16_384);
+    if (prpEncodedBytes(envelope) <= maxEncodedBytes) {
+      return envelope;
+    }
+  }
+
+  if ("foundryTurnInput" in envelope && envelope.foundryTurnInput) {
+    const withoutTurnInput = prpEncodedBytes({
+      ...envelope,
+      foundryTurnInput: { fresh: "", resumed: "" },
+    });
+    const perSideBudget = Math.max(
+      16_000,
+      Math.floor((maxEncodedBytes - withoutTurnInput) / 2),
+    );
+    envelope.foundryTurnInput = {
+      fresh: trimFoundryTurnSideKeepingTail(envelope.foundryTurnInput.fresh, perSideBudget),
+      resumed: trimFoundryTurnSideKeepingTail(envelope.foundryTurnInput.resumed, perSideBudget),
+    };
+    if (prpEncodedBytes(envelope) <= maxEncodedBytes) {
+      return envelope;
+    }
+  }
+
+  // If `task.prompt` itself still pushes the complete envelope over the PRP
+  // command limit, detach any `location: "task.prompt"` criterion source
+  // pointers using bounded inline requirement text (never re-expanding a multi-
+  // hundred-KB description) and bound `task.prompt` to the remaining budget.
+  const criteriaById = new Map(originalCriteria.map((c) => [c.id, c.requirement]));
+  envelope.completionContract = {
+    ...envelope.completionContract,
+    objective: trimFoundryPromptPrefix(envelope.completionContract.objective, 16_384),
+    criteria: envelope.completionContract.criteria.map((criterion) => {
+      const requirement =
+        "source" in criterion
+          ? (criteriaById.get(criterion.id) ?? envelope.completionContract.objective)
+          : criterion.requirement;
+      return {
+        id: criterion.id,
+        requirement: trimFoundryPromptPrefix(requirement, 16_384),
+      };
+    }),
+  };
+
+  if ("planningContext" in envelope && envelope.planningContext && prpEncodedBytes(envelope) > maxEncodedBytes) {
+    envelope.planningContext = {
+      ...envelope.planningContext,
+      markdown: trimFoundryPromptPrefix(envelope.planningContext.markdown, 32_768),
+    };
+  }
+
+  if (prpEncodedBytes(envelope) > maxEncodedBytes) {
+    const withoutPromptBytes = prpEncodedBytes({
+      ...envelope,
+      task: { ...envelope.task, prompt: "" },
+    });
+    const promptBudget = Math.max(8_192, maxEncodedBytes - withoutPromptBytes);
+    envelope.task.prompt = trimFoundryPromptPrefix(envelope.task.prompt, promptBudget);
+  }
+  return envelope;
+}
+
 export interface NativeContinuationEnvelope {
   schema: "paperclip.native-continuation.v1";
   events: string;
@@ -1107,15 +1352,18 @@ export function buildNativeModelEnvelope(input: NativeExecutionInput, options?: 
     ? input.resumedTaskPrompt ?? input.task.prompt
     : input.task.prompt;
   if (input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V1) {
-    return {
+    const v1Envelope: NativeModelEnvelopeV1 = {
       schema: NATIVE_MODEL_ENVELOPE_SCHEMA_V1,
       task: structuredClone(input.task),
-      workspace: input.provider.kind === "cursor_cloud" || input.provider.kind === "claude_managed" || input.provider.kind === "aws_agentcore"
+      workspace: input.provider.kind === "cursor_cloud" || input.provider.kind === "claude_managed" || input.provider.kind === "aws_agentcore" || input.provider.kind === "azure_foundry"
         ? null
         : { cwd: input.workspace.cwd },
       completionContract: structuredClone(input.completionContract.contract),
       interactionResponses: structuredClone(input.interactionResponses),
     };
+    return input.provider.kind === "azure_foundry" || (input.provider.kind === "aws_agentcore" && "awsAgentCoreRuntimeProfile" in input.provider)
+      ? boundFoundryModelEnvelopeForPrpCommand(v1Envelope, input.completionContract.contract.criteria)
+      : v1Envelope;
   }
   if (input.schema === NATIVE_EXECUTION_INPUT_SCHEMA || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V6 || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V7 || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V8 || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V9 || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V10) {
     const sourceBinding = input.completionSources;
@@ -1123,7 +1371,14 @@ export function buildNativeModelEnvelope(input: NativeExecutionInput, options?: 
       && sourceBinding.promptSha256 === createHash("sha256").update(input.task.prompt).digest("hex")
       ? new Map(sourceBinding.criteria.map((criterion) => [criterion.id, criterion.source]))
       : new Map<string, NativeCompletionSource>();
-    return {
+    const isRemoteAppAgent =
+      input.provider.kind === "azure_foundry" ||
+      (input.provider.kind === "aws_agentcore" && "awsAgentCoreRuntimeProfile" in input.provider);
+    const hasStructuredFoundryTurnInput =
+      isRemoteAppAgent &&
+      "foundryTurnInput" in input &&
+      input.foundryTurnInput !== undefined;
+    const envelope: NativeModelEnvelopeV3 = {
       schema: NATIVE_MODEL_ENVELOPE_SCHEMA,
       requestedSkills: explicitTaskSkillNames(input.task.description, input.runtimeContext.skills.map((skill) => skill.runtimeName)),
       task: {
@@ -1136,9 +1391,11 @@ export function buildNativeModelEnvelope(input: NativeExecutionInput, options?: 
       },
       ...(input.provider.kind === "acpx" && "swarmRequest" in input.provider && input.provider.swarmRequest !== undefined
         ? { swarmRequest: input.provider.swarmRequest } : {}),
+      ...(hasStructuredFoundryTurnInput
+        ? { foundryTurnInput: structuredClone(input.foundryTurnInput) } : {}),
       executionMode: input.executionMode,
       planningContext: structuredClone(input.planningContext),
-      workspace: input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V6 || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V8 || input.provider.kind === "cursor_cloud" || input.provider.kind === "claude_managed" || input.provider.kind === "aws_agentcore" ? null : { cwd: input.workspace.cwd },
+      workspace: input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V6 || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V8 || input.provider.kind === "cursor_cloud" || input.provider.kind === "claude_managed" || input.provider.kind === "aws_agentcore" || input.provider.kind === "azure_foundry" ? null : { cwd: input.workspace.cwd },
       completionContract: {
         ...structuredClone(input.completionContract.contract),
         criteria: input.completionContract.contract.criteria.map((criterion) => {
@@ -1150,8 +1407,11 @@ export function buildNativeModelEnvelope(input: NativeExecutionInput, options?: 
       },
       interactionResponses: structuredClone(input.interactionResponses),
     };
+    return isRemoteAppAgent
+      ? boundFoundryModelEnvelopeForPrpCommand(envelope, input.completionContract.contract.criteria)
+      : envelope;
   }
-  return {
+  const v2Envelope: NativeModelEnvelopeV2 = {
     schema: NATIVE_MODEL_ENVELOPE_SCHEMA_V2,
     task: {
       ...structuredClone(input.task),
@@ -1161,10 +1421,13 @@ export function buildNativeModelEnvelope(input: NativeExecutionInput, options?: 
     },
     executionMode: input.executionMode,
     planningContext: structuredClone(input.planningContext),
-    workspace: input.provider.kind === "cursor_cloud" || input.provider.kind === "claude_managed" || input.provider.kind === "aws_agentcore"
+    workspace: input.provider.kind === "cursor_cloud" || input.provider.kind === "claude_managed" || input.provider.kind === "aws_agentcore" || input.provider.kind === "azure_foundry"
       ? null
       : { cwd: input.workspace.cwd },
     completionContract: structuredClone(input.completionContract.contract),
     interactionResponses: structuredClone(input.interactionResponses),
   };
+  return input.provider.kind === "azure_foundry" || (input.provider.kind === "aws_agentcore" && "awsAgentCoreRuntimeProfile" in input.provider)
+    ? boundFoundryModelEnvelopeForPrpCommand(v2Envelope, input.completionContract.contract.criteria)
+    : v2Envelope;
 }

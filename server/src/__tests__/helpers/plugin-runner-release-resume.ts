@@ -8,7 +8,7 @@ import { join, resolve } from "node:path";
 import { getCACertificates, setDefaultCACertificates } from "node:tls";
 import { and, eq } from "drizzle-orm";
 import WebSocket, { WebSocketServer, type RawData } from "ws";
-import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { completionContracts, environmentLeases, environments, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
 import { environmentTaskOperationSchema, type PluginEnvironmentTaskOperation } from "@paperclipai/plugin-sdk";
 import { readRunnerdArtifactBinding, defaultCapabilityRunnerdBinary,
@@ -42,6 +42,8 @@ const parkId = (source: DurableRecoveryIdentity) => `park_${sha(JSON.stringify(O
 
 const allReleaseResumeCases = [
   ...(["codex", "claude"] as const).flatMap(harness => (["cached", "adopted", "adopted restart"] as const).map(mode => [harness, mode] as const)),
+  ["codex", "cached live attach"] as const,
+  ["claude", "cached live attach"] as const,
   ["codex", "adopted cancellation"] as const,
   ["codex", "adopted legacy cancellation"] as const,
   ["codex", "cached cancellation"] as const,
@@ -63,7 +65,11 @@ export function registerPluginRunnerReleaseResumeSuite(group: "cached" | "adopte
   const cases = allReleaseResumeCases.filter(([, mode]) => (group === "adopted") === mode.startsWith("adopted"));
   describeEmbeddedPostgres(`plugin Runner release/resume through the Core execution entry (${group})`, () => {
     let currentCase: { teardown?: () => Promise<void> } | undefined;
+    const parkDelay = process.env.PAPERCLIP_WARM_RUNNER_PARK_DELAY_MS;
+    beforeEach(() => { process.env.PAPERCLIP_WARM_RUNNER_PARK_DELAY_MS = "0"; });
     afterEach(async () => {
+      if (parkDelay === undefined) delete process.env.PAPERCLIP_WARM_RUNNER_PARK_DELAY_MS;
+      else process.env.PAPERCLIP_WARM_RUNNER_PARK_DELAY_MS = parkDelay;
       const finished = currentCase;
       currentCase = undefined;
       await finished?.teardown?.();
@@ -89,6 +95,8 @@ export function registerPluginRunnerReleaseResumeSuite(group: "cached" | "adopte
     const thisCase: { teardown?: () => Promise<void> } = {};
     currentCase = thisCase;
     const adopted = mode.startsWith("adopted"), cancellation = mode.includes("cancellation"), heldClaimMode = mode === "cached held claim";
+    const liveAttach = mode === "cached live attach";
+    if (liveAttach) delete process.env.PAPERCLIP_WARM_RUNNER_PARK_DELAY_MS;
     const restart = mode.includes("restart"), relaunch = mode.includes("relaunch");
     const qualifiedCancellation = mode === "adopted cancellation" || mode === "cached cancellation";
     const managedGitHub = mode.endsWith("managed GitHub"), brokerUrl = "https://core.example.test/api", brokerToken = (runId: string) => `fixture-broker-${runId}`;
@@ -194,7 +202,7 @@ export function registerPluginRunnerReleaseResumeSuite(group: "cached" | "adopte
         restoreAdoption?.(); preparation.mockRestore();
       }
     };
-    const providerStarts = async () => (await readFile(calls, "utf8")).trim().split(/\r?\n/)
+    const providerStarts = async () => (await readFile(calls, "utf8")).split(/\r?\n/).slice(0, -1)
       .filter(line => harness === "codex" ? line === "process-start" : JSON.parse(line).processStart).length;
     const state = async () => JSON.parse(await readFile(join(runnerRoot, "runner-state.json"), "utf8"));
     const sameSource = (a: DurableRecoveryIdentity, b: DurableRecoveryIdentity) => Object.entries(a).every(([key, value]) => b[key as keyof DurableRecoveryIdentity] === value);
@@ -323,14 +331,14 @@ export function registerPluginRunnerReleaseResumeSuite(group: "cached" | "adopte
     restoreAdoption = () => adoption.mockRestore();
     try {
       const a = await execute(execution, leaseA); expect(a).toMatchObject({ exitCode: 0, timedOut: false });
-      await waitForCondition("automatic release A", () => releases.length === 1);
+      if (!liveAttach) await waitForCondition("automatic release A", () => releases.length === 1);
       expect((await db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, runId)))[0]).toMatchObject({ schemaStatus: "accepted", resultJson: { result: { reportedWorkDisposition: "done" } } });
       expect(await proof()).toBeUndefined();
       const providerSessionId = (await supervisor()).snapshot.providerSessionId;
       expect(providerSessionId).toEqual(expect.any(String));
       const pid = handle!.child.pid;
       const { heartbeatService } = await import("../../services/heartbeat.js");
-      expect(await heartbeatService(db).prepareIdleWarmNativeSessionsForSleep({ canRetire: () => true }))
+      if (!liveAttach) expect(await heartbeatService(db).prepareIdleWarmNativeSessionsForSleep({ canRetire: () => true }))
         .toEqual({ closed: 0, busy: 0, failed: 0, failures: [] });
       expect(stops).toBe(0); expect(handle!.isExitConfirmed?.()).toBe(false);
       if (adopted) {
@@ -341,7 +349,7 @@ export function registerPluginRunnerReleaseResumeSuite(group: "cached" | "adopte
         expect(stops).toBe(0); expect(handle!.isExitConfirmed?.()).toBe(false);
         expect(await proof()).toBeUndefined();
       }
-      expect(readNativeSessionIdleWork()).toBe("none");
+      expect(readNativeSessionIdleWork()).toBe(liveAttach ? "present" : "none");
       await reconcileNativeFinalizations(db, [runId]);
       expect((await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)))[0]).toMatchObject({ phase: "committed", leaseOwner: null });
       const admitNext = async () => {
@@ -381,8 +389,31 @@ export function registerPluginRunnerReleaseResumeSuite(group: "cached" | "adopte
         await reconcileNativeFinalizations(db, [runB]);
         return runB;
       };
+      if (liveAttach && harness === "claude") {
+        let starts = 1, changedAt = Date.now();
+        await waitForCondition("the waiting Runner prepares its next provider", async () => {
+          const current = await providerStarts();
+          if (current !== starts) { starts = current; changedAt = Date.now(); }
+          return starts > 1 && Date.now() - changedAt > 1_500;
+        });
+      }
+      const startsBeforeFollowup = liveAttach ? await providerStarts() : 0;
       const runB = await admitNext();
       if (cancellation) return;
+      if (liveAttach) {
+        expect({ releases, claims, submissions, stops }).toEqual({ releases: [], claims: [], submissions: 1, stops: 0 });
+        expect(handle!.child.pid).toBe(pid);
+        const journal = (await readFile(calls, "utf8")).trim().split(/\r?\n/);
+        const secondTurn = journal.findLastIndex(line => harness === "codex" ? line === "turn/start" : JSON.parse(line).command === "turn.start");
+        expect(journal.slice(0, secondTurn).filter(line => harness === "codex" ? line === "process-start" : JSON.parse(line).processStart)).toHaveLength(startsBeforeFollowup);
+        expect((await supervisor()).snapshot.providerSessionId).toBe(providerSessionId);
+        expect(await heartbeatService(db).prepareIdleWarmNativeSessionsForSleep({ canRetire: () => true }))
+          .toEqual({ closed: 1, busy: 0, failed: 0, failures: [] });
+        expect(releases.map(release => release.runId)).toEqual([runB]);
+        expect(handle!.isExitConfirmed?.()).toBe(false);
+        expect(readNativeSessionIdleWork()).toBe("none");
+        return;
+      }
       await waitForCondition("automatic release B", () => releases.length === 2);
       expect(await proof()).toBeUndefined();
       expect((await supervisor()).snapshot.providerSessionId).toBe(providerSessionId);

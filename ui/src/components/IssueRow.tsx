@@ -22,6 +22,7 @@ import {
   type RecoveryLivenessContext,
 } from "../lib/recovery-lineage";
 import { StatusIcon, getStatusIconLabel } from "./StatusIcon";
+import { ChatChannelOriginIcon } from "./chat/ChatChannelOriginIcon";
 import { hasAssignedBacklogBlocker } from "../lib/issue-blockers";
 import { ExternalObjectStatusSummary } from "./ExternalObjectStatusSummary";
 import { Badge } from "@/components/ui/badge";
@@ -264,6 +265,10 @@ export function IssueRow({
       onArchive={archiveAction.onClick}
     />
   ) : null;
+  const externalChannelProvider = issue.externalChannelProvider ?? issue.externalChannelBinding?.provider ?? null;
+  const channelOriginIcon = externalChannelProvider ? (
+    <ChatChannelOriginIcon provider={externalChannelProvider} />
+  ) : null;
 
   if (presentation === "task") {
     const refreshed = appearance === "refreshed";
@@ -385,7 +390,7 @@ export function IssueRow({
             {refreshed ? (
               <span data-slot="task-row-leading-control">{leadingControl}</span>
             ) : leadingControl}
-            {refreshed && columnValues && !visibleColumns.includes("task") ? null : status}
+            <span data-slot="task-row-status-slot" className="contents">{status}</span>
             {parkedBlockerIndicator}
           </span>
 
@@ -406,6 +411,7 @@ export function IssueRow({
               >
                 {issue.title}{titleSuffix}
               </span>}
+              {channelOriginIcon}
               {stableLayout && recoveryIndicator ? (
                 <span data-slot="task-row-recovery">
                   <span className="hidden sm:inline">{recoveryIndicator}</span>
@@ -419,7 +425,7 @@ export function IssueRow({
                 </span>
               ) : recoveryIndicator}
               {mobileTitleMeta ? (
-                <span className="ml-auto shrink-0 whitespace-nowrap text-right text-xs text-muted-foreground sm:hidden">
+                <span data-slot="task-row-mobile-meta" className="ml-auto shrink-0 whitespace-nowrap text-right text-xs text-muted-foreground sm:hidden">
                   {mobileTitleMeta}
                 </span>
               ) : null}
@@ -469,6 +475,7 @@ export function IssueRow({
           {personalArchiveControl ? (
             <span
               role={refreshed && columnValues ? "cell" : undefined}
+              data-slot="task-row-archive"
               className={refreshed && columnValues ? "absolute end-2 top-1/2 -translate-y-1/2" : "shrink-0 self-center"}
             >
               {personalArchiveControl}
@@ -529,6 +536,7 @@ export function IssueRow({
           >
             {issue.title}{titleSuffix}
           </span>
+          {channelOriginIcon}
           {recoveryIndicator}
         </span>
         {checklistDependencyChips ? (

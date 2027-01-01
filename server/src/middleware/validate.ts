@@ -1,9 +1,22 @@
 import type { Request, Response, NextFunction } from "express";
-import { ZodError, type ZodIssue, type ZodSchema } from "zod";
-import { unprocessable } from "../errors.js";
+import { z, ZodError, type ZodIssue, type ZodSchema } from "zod";
+import { unauthorized, unprocessable } from "../errors.js";
 
-export function validate(schema: ZodSchema) {
+export interface ValidateOptions {
+  /**
+   * Explicitly allow unauthenticated (`req.actor.type === "none"`) callers on
+   * public endpoints such as invite acceptance or CLI challenge creation.
+   */
+  allowUnauthenticated?: boolean;
+}
+
+export const noFieldsBodySchema = z.object({}).strict().default({});
+
+export function validate(schema: ZodSchema, options?: ValidateOptions) {
   return (req: Request, _res: Response, next: NextFunction) => {
+    if (!options?.allowUnauthenticated && req.actor?.type === "none") {
+      throw unauthorized("Authentication required");
+    }
     req.body = schema.parse(req.body);
     next();
   };
@@ -32,6 +45,9 @@ export function isExistingBranchSemanticsZodIssue(issue: Pick<ZodIssue, "path">)
 
 export function validateIssueMutationBody(schema: ZodSchema) {
   return (req: Request, _res: Response, next: NextFunction) => {
+    if (req.actor?.type === "none") {
+      throw unauthorized("Authentication required");
+    }
     try {
       req.body = schema.parse(req.body);
     } catch (err) {

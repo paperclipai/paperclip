@@ -29,7 +29,7 @@ describeMaintenanceDatabase("assembled maintenance server production wiring (qui
     await fixture.insert(heartbeatRuns).values({ companyId, agentId, issueId, status: "succeeded", finishedAt: new Date(), contextSnapshot: { issueId } });
     const server = await startMaintenanceServer(databaseUrl, { clock: true });
     try {
-      await server.api("PATCH", "/instance/settings/experimental", { enableExternalObjects: true, enableStatusCards: true });
+      await server.api("PATCH", "/instance/settings/experimental", { enableExternalObjects: true });
       await settleClock(server); await server.freeze();
       const before = await server.snapshot(), queryCount = server.proxy.queries.length, frames = server.proxy.frames, transport = server.proxy.transport;
       expect(before.startup.phase).toBe("ready"); expect(before.idle.active).toBe(0);

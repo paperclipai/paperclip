@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   classifyClaudeStatusBanner,
   createClaudeCompactionLoopGuard,
+  createClaudeCompactionTracker,
   isClaudeContextWindowExhaustedText,
 } from "./claude-status-banners.js";
 
@@ -57,6 +58,34 @@ describe("createClaudeCompactionLoopGuard", () => {
     guard.observeProgress();
     expect(guard.observeBanner(running)).toBeNull();
     expect(guard.observeBanner(completed)).toBeNull();
+  });
+
+  it("ignores repeated in-flight Compacting... keepalive banners during a single long compaction", () => {
+    const tracker = createClaudeCompactionTracker();
+    expect(tracker.observeBanner(running)).toEqual({ noticeSequence: 1, trip: null });
+    expect(tracker.observeBanner(running)).toEqual({ noticeSequence: 1, trip: null });
+    expect(tracker.observeBanner(running)).toEqual({ noticeSequence: 1, trip: null });
+    expect(tracker.observeBanner(completed)).toEqual({ noticeSequence: 1, trip: null });
+    expect(tracker.tripped).toBeNull();
+
+    // Without progress after completion, a second distinct compaction advances noticeSequence and trips.
+    expect(tracker.observeBanner(running)).toMatchObject({
+      noticeSequence: 2,
+      trip: {
+        reason: "compaction_loop",
+        code: "context_window_exhausted",
+      },
+    });
+  });
+
+  it("resets per-turn compaction loop state on beginTurn while keeping noticeSequence monotonic", () => {
+    const tracker = createClaudeCompactionTracker();
+    expect(tracker.observeBanner(running)).toEqual({ noticeSequence: 1, trip: null });
+    expect(tracker.observeBanner(completed)).toEqual({ noticeSequence: 1, trip: null });
+    tracker.beginTurn();
+    expect(tracker.observeBanner(running)).toEqual({ noticeSequence: 2, trip: null });
+    expect(tracker.observeBanner(running)).toEqual({ noticeSequence: 2, trip: null });
+    expect(tracker.tripped).toBeNull();
   });
 
   it("trips on consecutive unproductive compactions without tool or assistant progress", () => {

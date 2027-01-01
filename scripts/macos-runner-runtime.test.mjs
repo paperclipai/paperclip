@@ -5,7 +5,7 @@ import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { createOpenCodeRuntimePack, extractRunnerArtifactsImage, installMacRuntime, packageCrossArchLinuxRuntime, packageRemoteRuntime, verifyMacRuntime, verifyRemoteRuntime } from "./macos-runner-runtime.mjs";
+import { createOpenCodeRuntimePack, extractCrossArchLinuxRuntime, extractRunnerArtifactsImage, installMacRuntime, packageCrossArchLinuxRuntime, packageRemoteRuntime, verifyMacRuntime, verifyRemoteRuntime } from "./macos-runner-runtime.mjs";
 
 const sourceRevision = "a".repeat(40), target = "darwin-arm64";
 const sha = value => `sha256:${createHash("sha256").update(value).digest("hex")}`;
@@ -246,4 +246,70 @@ test("packageCrossArchLinuxRuntime maps amd64 -> linux-arm64 and arm64 -> linux-
     assert.equal(existsSync(join(f.input, `${expectedTarget}.json`)), true);
     assert.equal(existsSync(join(f.input, `${expectedTarget}.tar.gz`)), true);
   }
+});
+
+test("extractCrossArchLinuxRuntime streams a buildx tar archive into stageDir and propagates docker failures", t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "cross-linux-tar-extract-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const binDir = join(root, "bin");
+  const payloadDir = join(root, "payload");
+  const stageDir = join(root, "stage");
+  const emptyDir = join(root, "empty");
+  const argsFile = join(root, "docker-args.txt");
+  const dockerfilePath = join(root, "Dockerfile");
+  mkdirSync(binDir);
+  mkdirSync(join(payloadDir, "provider-pack"), { recursive: true });
+  mkdirSync(stageDir);
+  mkdirSync(emptyDir);
+  writeFileSync(dockerfilePath, "FROM scratch\n");
+  writeFileSync(join(payloadDir, "paperclip-runnerd"), "runner-bytes", { mode: 0o755 });
+  writeFileSync(join(payloadDir, "provider-pack/provider-pack.json"), '{"ok":true}');
+
+  const fakeDocker = join(binDir, "docker");
+  writeFileSync(fakeDocker, [
+    "#!/usr/bin/env bash",
+    "set -euo pipefail",
+    `printf '%s\\n' "$@" > ${JSON.stringify(argsFile)}`,
+    'echo "buildx progress on stderr" >&2',
+    `tar -cf - -C ${JSON.stringify(payloadDir)} paperclip-runnerd provider-pack`,
+    'exit "${FAKE_DOCKER_EXIT:-0}"',
+  ].join("\n"), { mode: 0o755 });
+
+  const prevPath = process.env.PATH ?? "";
+  const prevExit = process.env.FAKE_DOCKER_EXIT;
+  process.env.PATH = `${binDir}:${prevPath}`;
+  t.after(() => {
+    process.env.PATH = prevPath;
+    if (prevExit === undefined) delete process.env.FAKE_DOCKER_EXIT;
+    else process.env.FAKE_DOCKER_EXIT = prevExit;
+  });
+
+  const runnerImage = `ghcr.io/paperclipai/paperclip-runner@sha256:${"c".repeat(64)}`;
+  extractCrossArchLinuxRuntime({
+    platform: "linux/amd64",
+    runnerImage,
+    stageDir,
+    emptyDir,
+    dockerfilePath,
+  });
+
+  assert.deepEqual(readFileSync(argsFile, "utf8").trim().split("\n"), [
+    "buildx", "build",
+    "--platform", "linux/amd64",
+    "--build-context", `runner=docker-image://${runnerImage}`,
+    "--file", dockerfilePath,
+    "--output", "type=tar,dest=-",
+    emptyDir,
+  ]);
+  assert.equal(readFileSync(join(stageDir, "paperclip-runnerd"), "utf8"), "runner-bytes");
+  assert.equal(readFileSync(join(stageDir, "provider-pack/provider-pack.json"), "utf8"), '{"ok":true}');
+
+  process.env.FAKE_DOCKER_EXIT = "1";
+  assert.throws(() => extractCrossArchLinuxRuntime({
+    platform: "linux/amd64",
+    runnerImage,
+    stageDir,
+    emptyDir,
+    dockerfilePath,
+  }));
 });

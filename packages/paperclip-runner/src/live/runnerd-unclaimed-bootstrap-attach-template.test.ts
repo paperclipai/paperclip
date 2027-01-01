@@ -223,7 +223,11 @@ it("replaces an unclaimed bootstrap runAttachTemplate and prepared launch on ret
       const activeControlState = JSON.parse(await readFile(join(stateDir, "control-plane", "control-plane-state.json"), "utf8"));
       expect(activeControlState.runAttachTemplate.provider.cwd).toBe(cwd2);
       expect(activeControlState.commands[0].payload.provider.cwd).toBe(cwd2);
-      expect(activeControlState.preparedLaunchConfigurations).toEqual([{ identity, configurationId: "plugin-2" }]);
+      expect(activeControlState.preparedLaunchConfigurations).toEqual([{
+        identity,
+        configurationId: "plugin-2",
+        launchPolicy: { approvalPolicy: "never", readOnly: false, preparedConversation: false, includeCollaborationModeInstructions: true },
+      }]);
     } finally {
       await bundle2.transport.close().catch(() => undefined);
     }

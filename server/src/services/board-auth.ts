@@ -228,6 +228,17 @@ function resolveCompanyMembershipPermissionKeys(
     }
     if (permissionKey.startsWith("tools:") && roleDefaults?.has(permissionKey)) {
       keys.push(permissionKey);
+      continue;
+    }
+    if (
+      permissionKey === "teams:create" &&
+      membershipRole !== "viewer" &&
+      (!companyGrants || companyGrants.size === 0) &&
+      grantsForHumanRole(normalizeHumanRole(membershipRole, "operator")).some(
+        (defaultGrant) => defaultGrant.permissionKey === "teams:create",
+      )
+    ) {
+      keys.push(permissionKey);
     }
   }
   return keys;

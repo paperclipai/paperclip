@@ -7,7 +7,8 @@ import { createDeliveryWorkCoordinator } from "../../services/delivery-work-coor
 import { registerChatDeliveryWork } from "../../services/chat-delivery-work.js";
 import { logger } from "../../middleware/logger.js";
 import { HttpError } from "../../errors.js";
-import { PaperclipCloudConnectorError } from "../../services/paperclip-cloud-connector.js";
+import { PaperclipCloudConnectorError } from "../../services/oauth-broker-types.js";
+import * as webhookBrokerPlugin from "../../services/webhook-broker-plugin.js";
 import { createSlackCloudEnrollment } from "../../services/chat-channels/slack/cloud-enrollment.js";
 import { createSlackFormPublicationStage } from "../../services/chat-channels/slack/form-publication.js";
 import {
@@ -422,10 +423,22 @@ describeEmbeddedPostgres("chat channels: slack form enrollment wait backoff", ()
     const signing = generateKeyPairSync("ed25519").privateKey.export({ format: "jwk" }).d!;
     const sealing = generateKeyPairSync("x25519").privateKey.export({ format: "jwk" }).d!;
     vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_BASE_URL", "https://cloud.example.test");
-    vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_INSTANCE_ID", seeded.instanceId);
-    vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_ENVIRONMENT", "test");
-    vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY", signing);
-    vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_SEAL_PRIVATE_KEY", sealing);
+    vi.spyOn(webhookBrokerPlugin, "hasRegisteredWebhookBrokerManager").mockReturnValue(true);
+    vi.spyOn(webhookBrokerPlugin, "resolveAuthorizedWebhookBrokerPlugin").mockResolvedValue(
+      { pluginId: "test-slack-form-broker", pluginKey: "test.slack-form-broker", managed: true } as never,
+    );
+    vi.spyOn(webhookBrokerPlugin, "probeWebhookBrokerPluginIdentityStatus").mockResolvedValue({
+      identity: { instanceId: seeded.instanceId, environment: "test" },
+      transientFailure: false,
+    });
+    vi.spyOn(webhookBrokerPlugin, "resolveCompanyWebhookBrokerConnector").mockResolvedValue({
+      instanceIdentity: () => ({ instanceId: seeded.instanceId, environment: "test" }),
+      ensureIdentity: async () => ({ instanceId: seeded.instanceId, environment: "test" }),
+      ensureIdentityStatus: async () => ({
+        identity: { instanceId: seeded.instanceId, environment: "test" },
+        transientFailure: false,
+      }),
+    } as never);
     try {
       const fiveMinutesLater = Date.now() + 300_000;
       await db.update(chatEndpoints).set({
@@ -477,6 +490,7 @@ describeEmbeddedPostgres("chat channels: slack form enrollment wait backoff", ()
         expect(row?.attempts).toBeGreaterThanOrEqual(1);
       });
     } finally {
+      vi.restoreAllMocks();
       vi.unstubAllEnvs();
       await coordinator.stop();
       await retirePublicationFixture(seeded.service, seeded.endpoint.id);

@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import express from "express";
 import request from "supertest";
 import { randomUUID } from "node:crypto";
+import { PgDialect } from "drizzle-orm/pg-core";
+import type { SQL } from "drizzle-orm";
 import {
   agents,
   environmentLeases,
@@ -12,6 +14,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import {
+  azureFoundryRunnerAgentConfigSchema,
   isValidMicrosoftFoundryPortalUrl,
   sanitizeMicrosoftFoundryPortalUrl,
 } from "@paperclipai/shared";
@@ -24,6 +27,7 @@ import * as agentFileDurabilityModule from "../services/agent-file-durability.js
 import * as agentIdentityModule from "../services/agent-identity.js";
 import * as agentCredentialsModule from "../services/agent-credentials.js";
 import {
+  applyDeferredFoundryMcpCompletion,
   authenticateFoundryRunMcpToken,
   clearAllFoundryRunMcpTokensForTest,
   executeFoundryMcpJsonRpc,
@@ -36,6 +40,8 @@ import {
 } from "../services/native-runtime/provider-profile.js";
 import { resolveNativeRuntimeMode } from "../services/native-runtime/runtime-mode.js";
 import { resolveNativeBilling } from "../services/native-runtime/native-session-executor.js";
+import { resolveNativeBlockerOwner } from "../services/native-runtime/blocker-owner.js";
+import { nativeBlockerUserId } from "../services/native-runtime/native-blocker-owner.js";
 import { buildNativeExecutionInput } from "../services/native-runtime/native-execution-input.js";
 import {
   NATIVE_RUNTIME_ASSET_SCHEMA,
@@ -43,15 +49,20 @@ import {
   PAPERCLIP_EXECUTION_PROMPT_REVISION,
   canonicalNativeRuntimeContextDigest,
   nativeRuntimePromptDigest,
+  validatePrpStructuredRunResult,
+  type PrpStructuredRunResult,
+  type PrpTerminalState,
 } from "../vendor/paperclip-runner/index.js";
 import {
   authorizeCompanyMicrosoftFoundryConnection,
   FOUNDRY_CONNECTION_BOUND_BY_USER_ID_KEY,
   hydrateAzureFoundryEnvironmentConfigForPersistence,
   hydrateAzureFoundryLinkedConnectionConfig,
+  isLoopbackFoundryEndpointAllowedForTest,
   resolveCompanyMicrosoftFoundryConnection,
   stampPersistedFoundryBindingAuthority,
 } from "../services/microsoft-foundry/index.js";
+import * as configFileModule from "../config-file.js";
 import * as aiConnectionsModule from "../services/ai-connections.js";
 import * as authorizationModule from "../services/authorization.js";
 import * as issuesModule from "../services/issues.js";
@@ -95,6 +106,11 @@ function createMockMcpDb(options: {
           limit: async () =>
             options.foreignLockRun ? [options.foreignLockRun] : runs,
         }),
+      }),
+    }),
+    update: () => ({
+      set: () => ({
+        where: async () => runs.map((r) => ({ id: r.id })),
       }),
     }),
   } as unknown as Db;
@@ -481,25 +497,42 @@ describe("Microsoft Foundry Layer 2 — MCP endpoint, revocation, authorization,
       jsonrpc: "2.0",
       id: 14,
       method: "tools/call",
-      params: { name: "paperclip_update_task_status", arguments: { status: "in_review" } },
+      params: {
+        name: "paperclip_update_task_status",
+        arguments: { status: "in_review", comment: "Ready for review after checks" },
+      },
     });
     expect(
-      (okStatus.body as { result: { structuredContent: { status: string } } }).result
-        .structuredContent.status,
-    ).toBe("in_review");
-    expect(updateIssue).toHaveBeenCalledWith(
-      issueA,
-      expect.objectContaining({
-        status: "in_review",
-        expectedExecutionLock: {
-          executionRunId: runId,
-          checkoutRunId: runId,
-        },
-        actorAgentId: agentA,
-        actorRunId: runId,
-        companyGuard: companyA,
-      }),
-    );
+      (
+        okStatus.body as {
+          result: {
+            structuredContent: {
+              status: string;
+              deferredUntilTurnCompletion?: boolean;
+            };
+          };
+        }
+      ).result.structuredContent,
+    ).toMatchObject({
+      status: "in_review",
+      deferredUntilTurnCompletion: true,
+    });
+    // Live native run MUST NOT call issuesSvc.update on its own bound task mid-turn
+    // (which would clear executionRunId/checkoutRunId and trigger native_session_lease_lost).
+    expect(updateIssue).not.toHaveBeenCalled();
+    // Because the status note differs from okComment's body, both distinct comments are preserved;
+    // repeating an identical status note is deduplicated.
+    expect(addComment).toHaveBeenCalledTimes(2);
+    await executeFoundryMcpJsonRpc(mcpDb, grant, {
+      jsonrpc: "2.0",
+      id: 140,
+      method: "tools/call",
+      params: {
+        name: "paperclip_update_task_status",
+        arguments: { status: "in_review", comment: "Ready for review after checks" },
+      },
+    });
+    expect(addComment).toHaveBeenCalledTimes(2);
 
     // 5. Record tool resolves trust-aware RecordServiceActor (enforcing low-trust record boundaries)
     await executeFoundryMcpJsonRpc(mcpDb, grant, {
@@ -2124,5 +2157,486 @@ describe("Microsoft Foundry Layer 2 — MCP endpoint, revocation, authorization,
     );
     expect(fetchSpy).toHaveBeenCalledTimes(1);
     defaultEntraTokenCache.clear();
+  });
+
+  it("defers own-task terminal status updates during an active native run while allowing immediate child subtask updates", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const ownIssueId = randomUUID();
+    const childIssueId = randomUUID();
+    const runId = randomUUID();
+
+    let storedRunResultJson: Record<string, unknown> = {};
+    let currentNativePhase: string | null = "observed";
+    const mcpDb = {
+      select: () => ({
+        from: () => ({
+          innerJoin: () => ({
+            where: () => ({
+              limit: async () => [
+                {
+                  id: runId,
+                  companyId,
+                  agentId,
+                  status: "running",
+                  runtimeMode: "native",
+                  nativePhase: currentNativePhase,
+                  responsibleUserId: "user-1",
+                  agentStatus: "active",
+                  resultJson: storedRunResultJson,
+                },
+              ],
+            }),
+          }),
+          where: () => ({
+            limit: async () => [
+              {
+                id: runId,
+                companyId,
+                agentId,
+                status: "running",
+                runtimeMode: "native",
+                nativePhase: currentNativePhase,
+                resultJson: storedRunResultJson,
+              },
+            ],
+          }),
+        }),
+      }),
+      update: () => ({
+        set: (patch: { resultJson?: unknown }) => ({
+          where: async () => {
+            if (patch.resultJson && typeof patch.resultJson === "object") {
+              const query = new PgDialect().sqlToQuery(patch.resultJson as SQL);
+              if (query.sql.includes("- 'foundryMcpRequestedStatus'")) {
+                delete storedRunResultJson.foundryMcpRequestedStatus;
+                delete storedRunResultJson.foundryMcpRequestedStatusAt;
+                delete storedRunResultJson.foundryMcpRequestedSummary;
+              } else if (query.sql.includes("||") && typeof query.params[0] === "string") {
+                delete storedRunResultJson.foundryMcpRequestedSummary;
+                Object.assign(storedRunResultJson, JSON.parse(query.params[0]));
+              }
+            }
+            return [{ id: runId }];
+          },
+        }),
+      }),
+    } as unknown as Db;
+
+    vi.spyOn(authorizationModule, "authorizationService").mockReturnValue({
+      decide: vi.fn().mockResolvedValue({ allowed: true, reason: "allow" }),
+    } as never);
+    vi.spyOn(activityModule, "logActivity").mockResolvedValue(undefined as never);
+
+    const postedComments: Array<{ issueId: string; body: string; runId?: string }> = [];
+    const addComment = vi.fn(async (targetIssueId: string, body: string, meta?: { runId?: string }) => {
+      const created = { id: `c-${postedComments.length + 1}`, issueId: targetIssueId, body, createdByRunId: meta?.runId ?? null };
+      postedComments.push({ issueId: targetIssueId, body, runId: meta?.runId });
+      return created;
+    });
+    const updateIssue = vi.fn(async (targetIssueId: string, patch: { status: string }) => ({
+      id: targetIssueId,
+      identifier: targetIssueId === childIssueId ? "ISS-CHILD" : "ISS-OWN",
+      status: patch.status,
+    }));
+    const getById = vi.fn(async (ref: string) => {
+      if (ref === ownIssueId) {
+        return {
+          id: ownIssueId,
+          companyId,
+          identifier: "ISS-OWN",
+          title: "Own active native task",
+          description: "Test",
+          status: "in_progress",
+          priority: "high",
+          parentId: null,
+          projectId: null,
+          assigneeAgentId: agentId,
+          executionRunId: runId,
+          checkoutRunId: runId,
+        };
+      }
+      return {
+        id: childIssueId,
+        companyId,
+        identifier: "ISS-CHILD",
+        title: "Child subtask",
+        description: "Subtask",
+        status: "todo",
+        priority: "medium",
+        parentId: ownIssueId,
+        projectId: null,
+        assigneeAgentId: null,
+        executionRunId: null,
+        checkoutRunId: null,
+      };
+    });
+    const listComments = vi.fn(async (targetIssueId: string) =>
+      postedComments
+        .filter((c) => c.issueId === targetIssueId)
+        .map((c, idx) => ({ id: `c-${idx + 1}`, body: c.body, createdByRunId: c.runId ?? null })),
+    );
+    vi.spyOn(issuesModule, "issueService").mockReturnValue({
+      getById,
+      listComments,
+      addComment,
+      update: updateIssue,
+    } as never);
+
+    const minted = mintFoundryRunMcpToken({ runId, companyId, agentId, issueId: ownIssueId });
+    const grant = (await authenticateFoundryRunMcpToken(mcpDb, runId, `Bearer ${minted.token}`))!;
+
+    // 1. Calling paperclip_update_task_status on own task WITHOUT an earlier comment posts the comment once,
+    //    records foundryMcpRequestedStatus on heartbeatRuns.resultJson, and does NOT call issuesSvc.update!
+    const ownDone = await executeFoundryMcpJsonRpc(mcpDb, grant, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: {
+        name: "paperclip_update_task_status",
+        arguments: { status: "blocked", comment: "Waiting on upstream firewall rule" },
+      },
+    });
+    expect(
+      (ownDone.body as { result: { structuredContent: Record<string, unknown> } }).result
+        .structuredContent,
+    ).toMatchObject({
+      id: ownIssueId,
+      identifier: "ISS-OWN",
+      status: "blocked",
+      deferredUntilTurnCompletion: true,
+    });
+    expect(updateIssue).not.toHaveBeenCalled();
+    expect(addComment).toHaveBeenCalledTimes(1);
+    expect(storedRunResultJson).toMatchObject({
+      foundryMcpRequestedStatus: "blocked",
+      foundryMcpRequestedSummary: "Waiting on upstream firewall rule",
+    });
+
+    // 2. Calling paperclip_update_task_status on a child subtask DOES update immediately!
+    const childDone = await executeFoundryMcpJsonRpc(mcpDb, grant, {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: {
+        name: "paperclip_update_task_status",
+        arguments: { issueId: childIssueId, status: "done" },
+      },
+    });
+    expect(
+      (childDone.body as { result: { structuredContent: Record<string, unknown> } }).result
+        .structuredContent,
+    ).toMatchObject({
+      id: childIssueId,
+      identifier: "ISS-CHILD",
+      status: "done",
+    });
+    expect(updateIssue).toHaveBeenCalledTimes(1);
+    expect(updateIssue).toHaveBeenCalledWith(
+      childIssueId,
+      expect.objectContaining({ status: "done" }),
+    );
+
+    // 3. Pre-acceptance Foundry MCP completion helper updates BOTH result and terminal, passes PRP schema validation,
+    //    and clears deferred terminal state when the agent withdraws it with status: "in_progress"!
+    const strippedFallbackDone: PrpStructuredRunResult = {
+      schema: "paperclip.run_result.v1",
+      reportedWorkDisposition: "done",
+      summary: "Foundry turn completed.",
+      completionClaim: {
+        contractRevision: "1",
+        objectiveSatisfied: true,
+        criteria: [],
+        remainingWork: [],
+      },
+      evidence: [],
+      verification: [],
+      attentionRequests: [],
+      artifacts: [],
+    };
+    const succeededTerminal: PrpTerminalState = {
+      schema: "paperclip.prp.terminal.v1",
+      turnTerminalState: "completed",
+      runTerminalState: "succeeded",
+      reportedWorkDisposition: "done",
+    };
+
+    const reviewAdjusted = applyDeferredFoundryMcpCompletion(
+      { foundryMcpRequestedStatus: "in_review", foundryMcpRequestedSummary: "Please review PR" },
+      { result: strippedFallbackDone, terminal: succeededTerminal },
+    );
+    expect(reviewAdjusted.changed).toBe(true);
+    expect(validatePrpStructuredRunResult(reviewAdjusted.result).ok).toBe(true);
+    expect(reviewAdjusted.terminal.reportedWorkDisposition).toBe("needs_review");
+    expect(reviewAdjusted.result).toMatchObject({
+      reportedWorkDisposition: "needs_review",
+      attentionRequests: [
+        {
+          kind: "review",
+          summary: "Please review PR",
+          ownerClass: "human",
+        },
+      ],
+    });
+
+    const blockedAdjusted = applyDeferredFoundryMcpCompletion(
+      storedRunResultJson,
+      { result: strippedFallbackDone, terminal: succeededTerminal },
+    );
+    expect(blockedAdjusted.changed).toBe(true);
+    expect(validatePrpStructuredRunResult(blockedAdjusted.result).ok).toBe(true);
+    expect(blockedAdjusted.terminal.reportedWorkDisposition).toBe("blocked");
+    expect(blockedAdjusted.result).toMatchObject({
+      reportedWorkDisposition: "blocked",
+      blocker: {
+        reasonCode: "foundry_mcp_status_blocked",
+        owner: { kind: "external", name: "board", owner: "board" },
+        unblockAction: "Waiting on upstream firewall rule",
+        scope: "task_wide",
+      },
+      completionClaim: expect.objectContaining({ objectiveSatisfied: false }),
+      attentionRequests: [],
+    });
+    // Must resolve to board ownership WITHOUT querying authUsers or aliasing a real company member named "board"!
+    await expect(
+      resolveNativeBlockerOwner({} as Db, {
+        companyId,
+        owner: blockedAdjusted.result.blocker!.owner,
+      }),
+    ).resolves.toEqual({ kind: "board" });
+    const blockerUserLookupDb = {
+      select: vi.fn(() => ({
+        from: () => ({
+          where: () => ({
+            limit: async () => [{ unblockDescriptor: null }],
+          }),
+        }),
+      })),
+    } as unknown as Db;
+    await expect(
+      nativeBlockerUserId({
+        db: blockerUserLookupDb,
+        companyId,
+        issueId: ownIssueId,
+        owner: blockedAdjusted.result.blocker!.owner as Record<string, unknown>,
+      }),
+    ).resolves.toBeNull();
+    expect(blockerUserLookupDb.select).toHaveBeenCalledTimes(1);
+
+    // 4. Calling paperclip_update_task_status({ status: "in_progress" }) on own task withdraws the earlier deferred blocker!
+    const withdrawn = await executeFoundryMcpJsonRpc(mcpDb, grant, {
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: {
+        name: "paperclip_update_task_status",
+        arguments: { status: "in_progress" },
+      },
+    });
+    expect(
+      (withdrawn.body as { result: { structuredContent: Record<string, unknown> } }).result
+        .structuredContent,
+    ).toMatchObject({
+      id: ownIssueId,
+      identifier: "ISS-OWN",
+      status: "in_progress",
+    });
+    expect(storedRunResultJson).not.toHaveProperty("foundryMcpRequestedStatus");
+    expect(storedRunResultJson).not.toHaveProperty("foundryMcpRequestedSummary");
+    expect(
+      applyDeferredFoundryMcpCompletion(storedRunResultJson, {
+        result: strippedFallbackDone,
+        terminal: succeededTerminal,
+      }),
+    ).toEqual({
+      changed: false,
+      result: strippedFallbackDone,
+      terminal: succeededTerminal,
+    });
+
+    // 5. Posting a distinct closing status note after an earlier progress comment preserves BOTH comments,
+    //    while repeating an identical status note deduplicates the duplicate!
+    await executeFoundryMcpJsonRpc(mcpDb, grant, {
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: {
+        name: "paperclip_comment_on_task",
+        arguments: { body: "Progress update: step 1 verified" },
+      },
+    });
+    expect(addComment).toHaveBeenCalledTimes(2);
+    await executeFoundryMcpJsonRpc(mcpDb, grant, {
+      jsonrpc: "2.0",
+      id: 5,
+      method: "tools/call",
+      params: {
+        name: "paperclip_update_task_status",
+        arguments: { status: "done", comment: "Closing summary: migration finished cleanly" },
+      },
+    });
+    expect(addComment).toHaveBeenCalledTimes(3);
+    expect(postedComments.map((c) => c.body)).toEqual([
+      "Waiting on upstream firewall rule",
+      "Progress update: step 1 verified",
+      "Closing summary: migration finished cleanly",
+    ]);
+    await executeFoundryMcpJsonRpc(mcpDb, grant, {
+      jsonrpc: "2.0",
+      id: 6,
+      method: "tools/call",
+      params: {
+        name: "paperclip_update_task_status",
+        arguments: { status: "done", comment: "Closing summary: migration finished cleanly" },
+      },
+    });
+    expect(addComment).toHaveBeenCalledTimes(3);
+
+    // 6. Once control-plane result acceptance advances nativePhase to workspace_finalizing, a late own-task
+    //    status callback fails closed with a conflict error instead of silently writing ignored deferred metadata!
+    currentNativePhase = "workspace_finalizing";
+    const postAcceptCall = await executeFoundryMcpJsonRpc(mcpDb, grant, {
+      jsonrpc: "2.0",
+      id: 7,
+      method: "tools/call",
+      params: {
+        name: "paperclip_update_task_status",
+        arguments: { status: "blocked", comment: "Late status mutation after acceptance" },
+      },
+    });
+    expect(
+      (postAcceptCall.body as { result: { isError?: boolean; content?: Array<{ text: string }> } })
+        .result.isError,
+    ).toBe(true);
+    expect(
+      (postAcceptCall.body as { result: { content: Array<{ text: string }> } }).result.content[0]!
+        .text,
+    ).toContain("already been accepted");
+  });
+
+  it("enforces centralized loopback test-gate policy and default local_trusted Foundry MCP secret resolution", () => {
+    expect(
+      isLoopbackFoundryEndpointAllowedForTest({
+        NODE_ENV: "production",
+        PAPERCLIP_ALLOW_LOOPBACK_FOUNDRY_ENDPOINT: "1",
+      }),
+    ).toBe(false);
+    expect(
+      isLoopbackFoundryEndpointAllowedForTest({
+        NODE_ENV: "development",
+        PAPERCLIP_ALLOW_LOOPBACK_FOUNDRY_ENDPOINT: "TRUE",
+      }),
+    ).toBe(true);
+    expect(
+      isLoopbackFoundryEndpointAllowedForTest({
+        NODE_ENV: "development",
+        PAPERCLIP_ALLOW_LOOPBACK_FOUNDRY_ENDPOINT: "0",
+      }),
+    ).toBe(false);
+
+    const savedNodeEnv = process.env.NODE_ENV;
+    const savedVitest = process.env.VITEST;
+    const savedJwt = process.env.PAPERCLIP_AGENT_JWT_SECRET;
+    const savedAuth = process.env.BETTER_AUTH_SECRET;
+    const savedMode = process.env.PAPERCLIP_DEPLOYMENT_MODE;
+    try {
+      process.env.NODE_ENV = "development";
+      delete process.env.VITEST;
+      delete process.env.PAPERCLIP_AGENT_JWT_SECRET;
+      delete process.env.BETTER_AUTH_SECRET;
+      delete process.env.PAPERCLIP_DEPLOYMENT_MODE;
+      vi.spyOn(configFileModule, "resolveDeploymentMode").mockReturnValue("local_trusted");
+
+      const minted = mintFoundryRunMcpToken({
+        runId: randomUUID(),
+        companyId: randomUUID(),
+        agentId: randomUUID(),
+        issueId: randomUUID(),
+      });
+      expect(minted.token).toContain(".");
+    } finally {
+      if (savedNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = savedNodeEnv;
+      if (savedVitest === undefined) delete process.env.VITEST;
+      else process.env.VITEST = savedVitest;
+      if (savedJwt === undefined) delete process.env.PAPERCLIP_AGENT_JWT_SECRET;
+      else process.env.PAPERCLIP_AGENT_JWT_SECRET = savedJwt;
+      if (savedAuth === undefined) delete process.env.BETTER_AUTH_SECRET;
+      else process.env.BETTER_AUTH_SECRET = savedAuth;
+      if (savedMode === undefined) delete process.env.PAPERCLIP_DEPLOYMENT_MODE;
+      else process.env.PAPERCLIP_DEPLOYMENT_MODE = savedMode;
+    }
+  });
+
+  it("always enforces enablePaperclipMcp=true for responses protocol (even on legacy false/undefined rows) and false for a2a", () => {
+    const connectionId = randomUUID();
+    const companyId = randomUUID();
+    const endpoint = "https://demo.services.ai.azure.com/api/projects/p1";
+
+    const parsedDefault = azureFoundryRunnerAgentConfigSchema.parse({
+      provider: "azure_foundry",
+      connectionId,
+      foundryAgentName: "triage-bot",
+    });
+    expect(parsedDefault.foundryProtocol).toBe("responses");
+    expect(parsedDefault.enablePaperclipMcp).toBe(true);
+
+    for (const storedMcp of [undefined, false, true] as const) {
+      const config = {
+        provider: "azure_foundry",
+        connectionId,
+        foundryAgentName: "triage-bot",
+        foundryProtocol: "responses",
+        ...(storedMcp !== undefined ? { enablePaperclipMcp: storedMcp } : {}),
+      };
+      const normalized = normalizePaperclipRunnerAdapterConfig("paperclip_runner", config);
+      expect(normalized.enablePaperclipMcp).toBe(true);
+
+      const profile = resolvePaperclipRunnerProviderProfile(config, { companyId });
+      expect(profile.provider).toBe("azure_foundry");
+      if (profile.provider === "azure_foundry") {
+        expect(profile.enablePaperclipMcp).toBe(true);
+      }
+
+      const nativeInput = resolvePaperclipRunnerNativeProviderInput({
+        companyId,
+        backend: "azure_foundry_agent_api",
+        adapterConfig: config,
+        azureFoundryConnection: { id: connectionId, projectEndpoint: endpoint },
+      });
+      expect(nativeInput.provider).toBe("azure_foundry");
+      if (nativeInput.provider === "azure_foundry") {
+        expect(nativeInput.azureFoundryProfile.enablePaperclipMcp).toBe(true);
+      }
+    }
+
+    for (const storedMcp of [undefined, false, true] as const) {
+      const a2aConfig = {
+        provider: "azure_foundry",
+        connectionId,
+        foundryAgentName: "a2a-bot",
+        foundryProtocol: "a2a",
+        ...(storedMcp !== undefined ? { enablePaperclipMcp: storedMcp } : {}),
+      };
+      const normalized = normalizePaperclipRunnerAdapterConfig("paperclip_runner", a2aConfig);
+      expect(normalized.enablePaperclipMcp).toBe(false);
+
+      const profile = resolvePaperclipRunnerProviderProfile(a2aConfig, { companyId });
+      expect(profile.provider).toBe("azure_foundry");
+      if (profile.provider === "azure_foundry") {
+        expect(profile.enablePaperclipMcp).toBe(false);
+      }
+
+      const nativeInput = resolvePaperclipRunnerNativeProviderInput({
+        companyId,
+        backend: "azure_foundry_agent_api",
+        adapterConfig: a2aConfig,
+        azureFoundryConnection: { id: connectionId, projectEndpoint: endpoint },
+      });
+      expect(nativeInput.provider).toBe("azure_foundry");
+      if (nativeInput.provider === "azure_foundry") {
+        expect(nativeInput.azureFoundryProfile.enablePaperclipMcp).toBe(false);
+      }
+    }
   });
 });

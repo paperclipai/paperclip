@@ -832,6 +832,41 @@ export async function enrichCommentsWithDerivedAgentAttribution<
   });
 }
 
+async function readConversationSessionStarts(db: Db, rows: Array<typeof issueComments.$inferSelect>) {
+  const boundaries = rows.filter(row => !row.deletedAt && row.origin !== "fast_response" && (row.conversationSessionGeneration ?? 0) > 0);
+  const starts = new Map<string, Date>();
+  if (boundaries.length === 0) return starts;
+  const byId = new Map(boundaries.map(row => [row.id, row]));
+  const companies = [...new Set(boundaries.map(row => row.companyId))];
+  const issues = [...new Set(boundaries.map(row => row.issueId))];
+  const earliest = boundaries.reduce((start, row) => row.createdAt < start ? row.createdAt : start, boundaries[0]!.createdAt);
+  const context = heartbeatRuns.contextSnapshot;
+  const issueId = sql<string>`${context}->>'issueId'`;
+  const wakeId = sql<string>`coalesce(${context}->>'wakeCommentId', ${context}->>'commentId', ${context}->'wakeCommentIds'->>-1)`;
+  const resets = await db.select({
+    companyId: heartbeatRuns.companyId,
+    issueId,
+    generation: sql<number>`${context}->'conversationSessionGeneration'`,
+    commentId: wakeId,
+    finishedAt: heartbeatRuns.finishedAt,
+  }).from(heartbeatRuns).where(and(
+    sql`${heartbeatRuns.companyId} = any(${sql.param(companies)}::uuid[])`,
+    sql`${issueId} = any(${sql.param(issues)}::text[])`,
+    sql`${heartbeatRuns.createdAt} >= ${earliest.toISOString()}::timestamptz`,
+    sql`${wakeId} = any(${sql.param([...byId.keys()])}::text[])`,
+    eq(heartbeatRuns.status, "succeeded"),
+    sql`${context}->'conversationReset' = 'true'::jsonb`,
+  ));
+  for (const reset of resets) {
+    const boundary = byId.get(reset.commentId);
+    if (!boundary || !reset.finishedAt || boundary.companyId !== reset.companyId ||
+        boundary.issueId !== reset.issueId || boundary.conversationSessionGeneration !== reset.generation) continue;
+    const prior = starts.get(boundary.id);
+    if (!prior || reset.finishedAt < prior) starts.set(boundary.id, reset.finishedAt);
+  }
+  return starts;
+}
+
 export async function enrichIssueCommentsWithDb(
   db: Db,
   rows: Array<typeof issueComments.$inferSelect>,
@@ -865,6 +900,7 @@ export async function enrichIssueCommentsWithDb(
     projectedComments,
     attributedComments,
     fastResponseComments,
+    sessionStarts,
   ] = await Promise.all([
     settings.getGeneral(),
     hasHistoricalWithheld ? projectHistoricalRunComments(db, rows) : rows,
@@ -886,13 +922,16 @@ export async function enrichIssueCommentsWithDb(
           )
         : enrichCommentsWithFastResponseSource(db, rows)
       : rows,
+    readConversationSessionStarts(db, rows),
   ]);
   return rows.map((row, index) => {
     const projected = projectedComments[index] ?? row;
     const attributed = attributedComments[index] ?? row;
     const fastResponse = fastResponseComments[index];
+    const sessionStart = sessionStarts.get(row.id);
     const merged = {
       ...row,
+      ...(sessionStart ? { conversationSessionStartedAt: sessionStart } : {}),
       body: projected.body,
       derivedAuthorAgentId: attributed.derivedAuthorAgentId,
       derivedCreatedByRunId: attributed.derivedCreatedByRunId,

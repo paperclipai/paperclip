@@ -22,7 +22,6 @@ import { RUNNER_PROBE_INTERRUPTED_CODE } from "./native-runtime/setup-probe-fail
 import { logger } from "../middleware/logger.js";
 import { agentInstanceSecretService } from "./agent-instance-secrets.js";
 import { AGENT_LIFECYCLE_STOP_REASON, COMPANY_ARCHIVED_STOP_REASON } from "./governance-pause-stop.js";
-import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 
 const INTERRUPTED_TESTS_BEFORE_NOTICE = 3;
 const VERIFICATION_PAUSE_NOTICE_BATCH_SIZE = 200;
@@ -167,7 +166,6 @@ async function notifyQueuedIssuesOfPausedVerification(db: Db, agent: LifecycleAg
       detailsDefaultOpen: false,
     };
 
-    await notifyStatusCardIssueChange(tx, agent.companyId);
     await notifyIssueRecovery(tx, { companyId: agent.companyId });
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.dotEvents, `company:${agent.companyId}`);
 

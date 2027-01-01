@@ -51,137 +51,6 @@ async fn await_with_cancel_and_timeout<F: Future>(
     }
 }
 
-fn strip_fresh_session_handoff_prefix(prompt: &str) -> &str {
-    if !prompt.starts_with("## Fresh session handoff\n") {
-        return prompt;
-    }
-    let Some(boundary) = prompt.find("\n\n") else {
-        return prompt;
-    };
-    let header_section = &prompt[..boundary];
-    let Some(last_nl) = header_section.rfind('\n') else {
-        return prompt;
-    };
-    if let Ok(packet) = serde_json::from_str::<Value>(&header_section[last_nl + 1..]) {
-        if packet.get("schema").and_then(Value::as_str)
-            == Some("paperclip.native-session-handoff.v1")
-            && packet.get("entries").and_then(Value::as_array).is_some()
-        {
-            return prompt[boundary + 2..].trim();
-        }
-    }
-    prompt
-}
-
-fn extract_structural_wake_comment(prompt: &str) -> Option<String> {
-    let marker = "\nLatest wake comment:\n```";
-    let (after_marker_start, _) = if let Some(pos) = prompt.rfind(marker) {
-        (pos + "\nLatest wake comment:\n".len(), true)
-    } else if prompt.starts_with("Latest wake comment:\n```") {
-        ("Latest wake comment:\n".len(), true)
-    } else {
-        return None;
-    };
-
-    let fenced = &prompt[after_marker_start..];
-    let after_open = fenced.strip_prefix("```")?;
-    let body_start = after_open.find('\n').map(|idx| idx + 1)?;
-    let rest = &after_open[body_start..];
-    let close_idx = rest.find("\n```")?;
-    let after_close = rest[close_idx + 4..].trim();
-    if !after_close.is_empty()
-        && !after_close.starts_with("Use this task context")
-        && !after_close.starts_with("Before ending this turn")
-    {
-        return None;
-    }
-    let clean = rest[..close_idx].trim();
-    if clean.is_empty() {
-        None
-    } else {
-        Some(clean.to_owned())
-    }
-}
-
-pub(super) fn extract_clean_foundry_turn_input(raw_message: &str) -> String {
-    let trimmed = raw_message.trim();
-    if trimmed.starts_with('{') {
-        if let Ok(envelope) = serde_json::from_str::<Value>(trimmed) {
-            if let Some(schema) = envelope.get("schema").and_then(Value::as_str) {
-                if schema == "paperclip.native-continuation.v1" {
-                    let mut segments: Vec<String> = Vec::new();
-                    if let Some(steered) = envelope.get("steeredMessages").and_then(Value::as_array)
-                    {
-                        for item in steered {
-                            if let Some(text) =
-                                item.as_str().map(str::trim).filter(|s| !s.is_empty())
-                            {
-                                segments.push(text.to_owned());
-                            }
-                        }
-                    }
-                    if let Some(events) = envelope
-                        .get("events")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        if let Some(wake) = extract_structural_wake_comment(events) {
-                            segments.push(wake);
-                        } else {
-                            segments.push(events.to_owned());
-                        }
-                    }
-                    if !segments.is_empty() {
-                        return segments.join("\n\n");
-                    }
-                }
-                if schema.starts_with("paperclip.native-model-envelope.") {
-                    if let Some(task) = envelope.get("task").and_then(Value::as_object) {
-                        let raw_prompt = task
-                            .get("prompt")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .trim();
-                        if let Some(clean_comment) = extract_structural_wake_comment(raw_prompt) {
-                            return clean_comment;
-                        }
-                        let prompt = strip_fresh_session_handoff_prefix(raw_prompt);
-                        let title = task
-                            .get("title")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .trim();
-                        let description = task
-                            .get("description")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .trim();
-                        if !description.is_empty() {
-                            if !title.is_empty() && !description.starts_with(title) {
-                                return format!("{title}\n\n{description}");
-                            }
-                            return description.to_owned();
-                        }
-                        if !prompt.is_empty() {
-                            let is_chat_title =
-                                title.to_ascii_lowercase().starts_with("chat with ");
-                            if !title.is_empty() && !is_chat_title && !prompt.contains(title) {
-                                return format!("{title}\n\n{prompt}");
-                            }
-                            return prompt.to_owned();
-                        }
-                        if !title.is_empty() {
-                            return title.to_owned();
-                        }
-                    }
-                }
-            }
-        }
-    }
-    raw_message.to_owned()
-}
-
 pub(super) fn compose_foundry_instructions(
     config: &AzureFoundryProviderConfig,
     mcp: Option<&TransientMcpBinding>,
@@ -207,13 +76,25 @@ pub(super) fn compose_foundry_instructions(
     }
 }
 
+#[cfg(test)]
 pub(super) fn build_responses_request_body(
     config: &AzureFoundryProviderConfig,
     session_ref: &FoundrySessionRef,
     message: &str,
     mcp: Option<&TransientMcpBinding>,
 ) -> Value {
-    let clean_input = extract_clean_foundry_turn_input(message);
+    build_responses_request_body_for_turn(config, session_ref, false, message, mcp)
+}
+
+pub(super) fn build_responses_request_body_for_turn(
+    config: &AzureFoundryProviderConfig,
+    session_ref: &FoundrySessionRef,
+    has_remote_turn_history: bool,
+    message: &str,
+    mcp: Option<&TransientMcpBinding>,
+) -> Value {
+    let clean_input =
+        extract_clean_foundry_turn_input_with_context(message, has_remote_turn_history);
     let mut body = json!({
         "stream": true,
         "input": clean_input,
@@ -270,14 +151,16 @@ pub(super) fn build_responses_request_body(
     body
 }
 
-pub(super) fn build_a2a_request_body(
+pub(super) fn build_a2a_request_body_for_turn(
     config: &AzureFoundryProviderConfig,
     session_ref: &FoundrySessionRef,
+    has_remote_turn_history: bool,
     message: &str,
     turn_id: &str,
     _mcp: Option<&TransientMcpBinding>,
 ) -> Value {
-    let clean_message = extract_clean_foundry_turn_input(message);
+    let clean_message =
+        extract_clean_foundry_turn_input_with_context(message, has_remote_turn_history);
     let text = match compose_foundry_instructions(config, None) {
         Some(instructions) if matches!(session_ref, FoundrySessionRef::Pending(_)) => {
             format!("{instructions}\n\n{clean_message}")
@@ -1034,6 +917,7 @@ pub(super) async fn run_responses_turn(
     auth_state: &Arc<Mutex<FoundryDynamicAuth>>,
     config: &AzureFoundryProviderConfig,
     session_ref: &FoundrySessionRef,
+    has_remote_turn_history: bool,
     message: &str,
     turn_id: &str,
     item_id: &str,
@@ -1047,7 +931,13 @@ pub(super) async fn run_responses_turn(
     let url = format!(
         "{base}/agents/{agent}/endpoint/protocols/openai/responses?api-version={RESPONSES_API_VERSION}"
     );
-    let body = build_responses_request_body(config, session_ref, message, mcp);
+    let body = build_responses_request_body_for_turn(
+        config,
+        session_ref,
+        has_remote_turn_history,
+        message,
+        mcp,
+    );
     let Some((auth_name, auth_val)) =
         resolve_turn_auth_header(auth_state, read_idle_timeout, cancel_rx).await
     else {
@@ -1572,6 +1462,7 @@ pub(super) async fn run_a2a_turn(
     auth_state: &Arc<Mutex<FoundryDynamicAuth>>,
     config: &AzureFoundryProviderConfig,
     session_ref: &FoundrySessionRef,
+    has_remote_turn_history: bool,
     message: &str,
     turn_id: &str,
     item_id: &str,
@@ -1583,7 +1474,14 @@ pub(super) async fn run_a2a_turn(
     let base = config.project_endpoint.trim_end_matches('/');
     let agent = percent_encode_path_segment(&config.agent_name);
     let url = format!("{base}/agents/{agent}/endpoint/protocols/a2a");
-    let body = build_a2a_request_body(config, session_ref, message, turn_id, mcp);
+    let body = build_a2a_request_body_for_turn(
+        config,
+        session_ref,
+        has_remote_turn_history,
+        message,
+        turn_id,
+        mcp,
+    );
     let Some((auth_name, auth_val)) =
         resolve_turn_auth_header(auth_state, read_idle_timeout, cancel_rx).await
     else {

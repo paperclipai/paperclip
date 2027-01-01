@@ -154,4 +154,110 @@ describe("createAcpxStalledToolWatchdog", () => {
       });
     watchdog.dispose();
   });
+
+  it("ignores synthetic paperclipGrokSubagent lifecycle notifications so completed spawn_subagent calls stay closed", () => {
+    const trips: AcpxStalledToolTrip[] = [];
+    const watchdog = createAcpxStalledToolWatchdog({
+      timeoutMs: 10_000,
+      onStall: (trip) => trips.push(trip),
+    });
+
+    watchdog.observe({ type: "tool_call", toolCallId: "spawn_1", kind: "other" });
+    expect(vi.getTimerCount()).toBe(1);
+    watchdog.observe({ type: "tool_call", toolCallId: "spawn_1", kind: "other", status: "completed" });
+    expect(vi.getTimerCount()).toBe(0);
+
+    // Subagent lifecycle notifications arrive after spawn_subagent completes and carry no top-level status.
+    for (const eventName of ["spawned", "progress", "finished"] as const) {
+      watchdog.observe({
+        type: "tool_call",
+        toolCallId: "spawn_1",
+        kind: "other",
+        _meta: {
+          paperclipGrokSubagent: {
+            parentToolCallId: "spawn_1",
+            childSessionId: "child_1",
+            event: eventName,
+            ...(eventName === "finished" ? { status: "completed" } : {}),
+          },
+        },
+      });
+    }
+
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(10_000);
+    expect(trips).toEqual([]);
+    watchdog.dispose();
+  });
+
+  it("clears orphaned pending child session tools when synthetic paperclipGrokSubagent finished arrives", () => {
+    const trips: AcpxStalledToolTrip[] = [];
+    const watchdog = createAcpxStalledToolWatchdog({
+      timeoutMs: 10_000,
+      onStall: (trip) => trips.push(trip),
+    });
+
+    watchdog.observe({
+      type: "tool_call",
+      toolCallId: "child_tool_1",
+      kind: "other",
+      status: "in_progress",
+      _meta: {
+        paperclipGrokSubagent: {
+          parentToolCallId: "spawn_1",
+          childSessionId: "child_1",
+        },
+      },
+    });
+    expect(vi.getTimerCount()).toBe(1);
+
+    watchdog.observe({
+      type: "tool_call",
+      toolCallId: "spawn_1",
+      kind: "other",
+      _meta: {
+        paperclipGrokSubagent: {
+          parentToolCallId: "spawn_1",
+          childSessionId: "child_1",
+          event: "finished",
+          status: "completed",
+        },
+      },
+    });
+
+    // A trailing status-less update for the evicted child tool must not reopen it.
+    watchdog.observe({
+      type: "tool_call",
+      toolCallId: "child_tool_1",
+      kind: "other",
+      _meta: {
+        paperclipGrokSubagent: {
+          parentToolCallId: "spawn_1",
+          childSessionId: "child_1",
+        },
+      },
+    });
+
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(10_000);
+    expect(trips).toEqual([]);
+    watchdog.dispose();
+  });
+
+  it("ignores trailing status-less updates for an already completed tool call", () => {
+    const trips: AcpxStalledToolTrip[] = [];
+    const watchdog = createAcpxStalledToolWatchdog({
+      timeoutMs: 10_000,
+      onStall: (trip) => trips.push(trip),
+    });
+
+    watchdog.observe({ type: "tool_call", toolCallId: "other_1", kind: "other", status: "in_progress" });
+    watchdog.observe({ type: "tool_call", toolCallId: "other_1", kind: "other", status: "completed" });
+    watchdog.observe({ type: "tool_call", toolCallId: "other_1", kind: "other" });
+
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(10_000);
+    expect(trips).toEqual([]);
+    watchdog.dispose();
+  });
 });

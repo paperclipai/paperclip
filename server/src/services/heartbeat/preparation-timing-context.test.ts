@@ -1,14 +1,15 @@
+import { configureRunSampling, runParent } from "../../task-run-trace.js";
 import { createHash } from "node:crypto";
 import { setImmediate } from "node:timers/promises";
 import { context, trace, TraceFlags } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
-import { AlwaysOffSampler, ParentBasedSampler, TracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from "@opentelemetry/sdk-trace";
+import { TraceIdRatioBasedSampler, AlwaysOffSampler, ParentBasedSampler, TracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from "@opentelemetry/sdk-trace";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createHeartbeatPreparationTiming } from "./preparation-timing.js";
 import { createRunPreparationTiming } from "../execution-preparation-timing.js";
 
 beforeEach(() => vi.stubEnv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector.test"));
-afterEach(() => vi.unstubAllEnvs());
+afterEach(() => { vi.unstubAllEnvs(); configureRunSampling(TraceIdRatioBasedSampler); });
 
 it.each(["heartbeat.prepare", "native.controller"] as const)("keeps %s disabled without an endpoint when another library registers tracing", async scope => {
   vi.stubEnv("OTEL_EXPORTER_OTLP_ENDPOINT", undefined);
@@ -58,7 +59,7 @@ it.each([["heartbeat.prepare", TraceFlags.NONE], ["heartbeat.prepare", TraceFlag
     expect(spans).toHaveLength(2);
     const phase = spans.find(span => span.name === `${scope}.${phaseName}`)!;
     const child = spans.find(span => span.name === "background.child")!;
-    expect(phase.parentSpanContext).toBeUndefined();
+    expect(phase.parentSpanContext).toEqual(trace.getSpanContext(runParent("background-run")));
     expect(phase.links).toHaveLength(1);
     expect(phase.links[0].context).toEqual(trigger);
     expect(phase.spanContext().traceId).not.toBe(trigger.traceId);
@@ -75,6 +76,8 @@ it.each([["heartbeat.prepare", TraceFlags.NONE], ["heartbeat.prepare", TraceFlag
 it("honors an operator sampler that disables root traces even when the trigger is sampled", async () => {
   const manager = new AsyncLocalStorageContextManager().enable();
   const exporter = new InMemorySpanExporter();
+  vi.stubEnv("OTEL_TRACES_SAMPLER", "parentbased_always_off");
+  configureRunSampling(TraceIdRatioBasedSampler);
   const provider = new TracerProvider({
     sampler: new ParentBasedSampler({ root: new AlwaysOffSampler() }),
     spanProcessors: [new SimpleSpanProcessor({ exporter })],
@@ -156,7 +159,7 @@ it("parents child spans to their own preparation phase across overlapping awaite
       const child = spans.find(span => span.name === `child.${run}`)!;
       expect(child.parentSpanContext?.spanId).toBe(phases[index].spanContext().spanId);
       expect(child.spanContext().traceId).toBe(phases[index].spanContext().traceId);
-      expect(phases[index].parentSpanContext).toBeUndefined();
+      expect(phases[index].parentSpanContext).toEqual(trace.getSpanContext(runParent(run)));
     }
     expect(trace.getActiveSpan()).toBeUndefined();
   } finally {

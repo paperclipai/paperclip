@@ -112,12 +112,6 @@ export function decideCapabilitySemanticAuthorization(
   if (descriptor.operationId === "request_human_input" && input !== undefined) {
     const interactionKind = readStringProperty(input, "interactionKind");
     if (
-      interactionKind === "decision_view" &&
-      context.scenario.enableInteractiveDecisionViews !== true
-    ) {
-      return deny("interaction_kind_denied", "Interactive decision views are disabled.");
-    }
-    if (
       interactionKind !== undefined &&
       context.scenario.allowedInteractionKinds !== undefined &&
       !context.scenario.allowedInteractionKinds.includes(

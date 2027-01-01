@@ -50,6 +50,7 @@ import {
 import { projectSafeChatPublication } from "../../chat-publication-projection.js";
 
 import { issueThreadInteractionService } from "../../issue-thread-interactions.js";
+import { HttpError } from "../../../errors.js";
 
 import type { EndpointRecord, EndpointRow } from "../runtime-types.js";
 import type { ActionEvent } from "chat";
@@ -80,8 +81,20 @@ export function createChatConfirmationActions(db: Db, options: ChatConfirmationO
     const { record, event, runtimeContext, conversation, principal, issued, interaction, deny, safelyKnown } = input;
 
     if (
-      (event.provider !== "telegram" && event.provider !== "slack") ||
-      !(nativeChatConfirmation(interaction) || (event.provider === "slack" || event.provider === "telegram") && (nativeChatCheckbox(interaction) || nativeChatSuggestions(interaction) || interaction.kind === "connection_intent"))
+      (event.provider !== "telegram" &&
+        event.provider !== "slack" &&
+        event.provider !== "discord" &&
+        event.provider !== "microsoft-teams") ||
+      !(
+        nativeChatConfirmation(interaction) ||
+        (event.provider === "slack" ||
+          event.provider === "discord" ||
+          event.provider === "telegram" ||
+          event.provider === "microsoft-teams") &&
+          (nativeChatCheckbox(interaction) ||
+            nativeChatSuggestions(interaction) ||
+            interaction.kind === "connection_intent")
+      )
     ) {
       return deny(safelyKnown);
     }
@@ -277,6 +290,15 @@ export function createChatConfirmationActions(db: Db, options: ChatConfirmationO
         }
         return deny(safelyKnown);
       }
+      if (error instanceof HttpError && error.status === 403) {
+        return deny(safelyKnown);
+      }
+      if (error instanceof HttpError && error.status === 422) {
+        await sendSelectionValidationNotice(
+          error.message || "That selection could not be saved.",
+        );
+        return;
+      }
       throw error;
     }
 
@@ -377,7 +399,10 @@ export function createChatConfirmationActions(db: Db, options: ChatConfirmationO
       !conversation ||
       !publication ||
       !endpoint ||
-      (endpoint.provider !== "telegram" && endpoint.provider !== "slack") ||
+      (endpoint.provider !== "telegram" &&
+        endpoint.provider !== "slack" &&
+        endpoint.provider !== "discord" &&
+        endpoint.provider !== "microsoft-teams") ||
       publication.conversationId !== conversation.id ||
       publication.payload.interactionId !== token.interactionId
     ) {
@@ -402,7 +427,16 @@ export function createChatConfirmationActions(db: Db, options: ChatConfirmationO
     if (
       !interaction ||
       (interaction.kind !== "request_confirmation" && interaction.kind !== "request_checkbox_confirmation" && interaction.kind !== "suggest_tasks" && interaction.kind !== "connection_intent") ||
-      !(nativeChatConfirmation(interaction) || (endpoint.provider === "slack" || endpoint.provider === "telegram") && (nativeChatCheckbox(interaction) || nativeChatSuggestions(interaction) || interaction.kind === "connection_intent"))
+      !(
+        nativeChatConfirmation(interaction) ||
+        (endpoint.provider === "slack" ||
+          endpoint.provider === "discord" ||
+          endpoint.provider === "telegram" ||
+          endpoint.provider === "microsoft-teams") &&
+          (nativeChatCheckbox(interaction) ||
+            nativeChatSuggestions(interaction) ||
+            interaction.kind === "connection_intent")
+      )
     ) {
       await db
         .update(chatActions)
@@ -557,7 +591,11 @@ export function createChatConfirmationActions(db: Db, options: ChatConfirmationO
             eq(chatActions.companyId, issue.companyId),
             eq(chatActions.endpointId, action.endpointId),
             eq(chatActions.conversationId, conversation.id),
-            inArray(chatActions.kind, ["confirmation_response", "telegram_card_control"]),
+            inArray(chatActions.kind, [
+              "confirmation_response",
+              "discord_card_control",
+              "telegram_card_control",
+            ]),
             inArray(chatActions.status, ["issued", "processing"]),
             ne(chatActions.id, action.id),
             eq(

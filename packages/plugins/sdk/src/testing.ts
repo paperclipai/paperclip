@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { createIssueThreadInteractionSchema, pluginOperationIssueOriginKind } from "@paperclipai/shared";
+import { pluginOperationIssueOriginKind } from "@paperclipai/shared/constants";
+import { createIssueThreadInteractionSchema } from "@paperclipai/shared/validators/issue";
 import type {
   RunStartupStage,
   PaperclipPluginManifestV1,
@@ -979,6 +980,16 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
         return `resolved:${secretRef}`;
       },
     },
+    storageBackends: {
+      async get() {
+        requireCapability(manifest, capabilitySet, "storage.backends.provide");
+        return { enabled: false, effectiveProvider: "local_disk", backend: null };
+      },
+      async prepareSnapshotTarget(input) {
+        requireCapability(manifest, capabilitySet, "storage.backends.provide");
+        throw new Error(`Company BYO storage is not configured in test harness (${input.snapshotKey})`);
+      },
+    },
     activity: {
       async log(entry) {
         requireCapability(manifest, capabilitySet, "activity.log.write");
@@ -1939,8 +1950,12 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
           .flat()
           .find((entry) => entry.id === attachmentId);
         if (!attachment || attachment.companyId !== companyId) return null;
-        const maxBytes = typeof options?.maxBytes === "number" && options.maxBytes > 0 ? options.maxBytes : null;
-        if (maxBytes !== null && attachment.byteSize > maxBytes) {
+        const hostMaxBytes = 10 * 1024 * 1024;
+        const requestedMaxBytes =
+          typeof options?.maxBytes === "number" && options.maxBytes > 0 ? options.maxBytes : null;
+        const maxBytes =
+          requestedMaxBytes !== null ? Math.min(requestedMaxBytes, hostMaxBytes) : hostMaxBytes;
+        if (attachment.byteSize > maxBytes) {
           throw new Error(`attachment ${attachment.id} is ${attachment.byteSize} bytes, over the ${maxBytes}-byte cap`);
         }
         const contentBase64 = attachmentContentById.get(attachment.id) ?? "";

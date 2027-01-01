@@ -54,6 +54,7 @@ export const mcpOauthRequests = pgTable("mcp_oauth_requests", {
   challenge: text("challenge").notNull(),
   // A scope restriction, never authority. Retain it if the company is deleted.
   requestedCompanyId: uuid("requested_company_id"),
+  sourceHash: text("source_hash"),
   grantId: uuid("grant_id").references(() => mcpOauthGrants.id, { onDelete: "cascade" }),
   codeHash: text("code_hash"),
   decidedAt: timestamp("decided_at", { withTimezone: true }),

@@ -12,6 +12,7 @@ import { ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY } from "@paperclipai/shared";
 import { settledRunSql } from "./content-deletion.js";
 import { RUN_CONTENT_DELETED_MARKER } from "./run-session-reset.js";
 import { withoutFreeText } from "./content-cleaning.js";
+import { evictCachedDocumentPreviews } from "../../company-artifacts.js";
 
 export async function forgetRunInTrainingExamples(tx: Db, companyId: string, run: { id: string; changed: boolean }) {
   const runs = sql`${decisionTrainingExamples.snapshot}->'runs'`;
@@ -61,14 +62,19 @@ export async function forgetRunCopies(tx: Db, companyId: string, run: { id: stri
     .returning({ id: documentRevisions.id, documentId: documentRevisions.documentId });
   if (summaries.length > 0) {
     run.changed = true;
+    const summaryDocumentIds = summaries.map((summary) => summary.documentId);
     await tx
       .update(documents)
-      .set({ latestBody: "" })
+      .set({
+        latestBody: "",
+        updatedAt: sql`greatest(${documents.updatedAt} + interval '1 millisecond', now())`,
+      })
       .where(and(
         eq(documents.companyId, companyId),
-        inArray(documents.id, summaries.map((summary) => summary.documentId)),
+        inArray(documents.id, summaryDocumentIds),
         inArray(documents.latestRevisionId, summaries.map((summary) => summary.id)),
       ));
+    evictCachedDocumentPreviews(companyId, summaryDocumentIds);
   }
   if (!row.issueId) return;
   const handoffs = await tx

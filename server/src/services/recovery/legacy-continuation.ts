@@ -37,13 +37,30 @@ function record(value: unknown): Record<string, unknown> {
 function count(value: unknown) {
   return typeof value === "number" && Number.isFinite(value) ? Math.max(0, Math.floor(value)) : 0;
 }
+/** Context key: the repair episode an automatic continuation took over from the run it replaces. */
+export const INTERRUPTED_DISPOSITION_EPISODE_KEY = "interruptedDispositionEpisode";
+/**
+ * Context for a run that automatically replaces an unfinished one. When the
+ * unfinished run was part of a repair episode, its replacement keeps that
+ * episode's spent attempts. Without this, a repair that fails starts a new
+ * episode with a full budget, so a task that alternates between failing and
+ * succeeding is repaired without end. The separate key carries only the budget:
+ * the replacement is not itself a repair dispatch.
+ */
+export function continuedDispositionEpisode(contextSnapshot: unknown): Record<string, unknown> {
+  const context = record(contextSnapshot);
+  for (const episode of [record(context.legacyDispositionEpisode), record(context[INTERRUPTED_DISPOSITION_EPISODE_KEY])])
+    if (typeof episode.id === "string" && episode.id) return { [INTERRUPTED_DISPOSITION_EPISODE_KEY]: episode };
+  return {};
+}
 export function legacyDispositionEpisode(run: {
   id: string;
   contextSnapshot?: unknown;
   continuationAttempt?: number | null;
 }): LegacyDispositionEpisode {
   const context = record(run.contextSnapshot);
-  const episode = record(context.legacyDispositionEpisode);
+  const own = record(context.legacyDispositionEpisode);
+  const episode = typeof own.id === "string" && own.id ? own : record(context[INTERRUPTED_DISPOSITION_EPISODE_KEY]);
   if (typeof episode.id === "string" && episode.id) {
     // The persisted record is authoritative for its own budget. Records
     // written under the legacy scheme carry its cap and keep it, so a

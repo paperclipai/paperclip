@@ -19,6 +19,8 @@ type ProviderRequest = Omit<PluginWorkspaceParams, "deadline">;
 type SelectedEnvironment = Pick<Environment, "id" | "driver" | "config">;
 const legacyWorkspaceOperationMs = 300_000;
 const legacyRpcGraceMs = 10_000;
+const verifyExistingWorkspaceOperationMs = 60_000;
+const verifyExistingRpcGraceMs = 5_000;
 const prepareSubmitAttempts = 3;
 const workspacePreparePollIntervalMs = 1_000;
 const workspacePrepareMinPollGapMs = 100;
@@ -175,10 +177,12 @@ export async function invokeWorkspaceProvider(workers: WorkspaceWorkers, params:
     const result = await prepareWorkspaceWithPolling(workers, params);
     if (result) return result;
   }
-  const timeout = verifyExisting ? 10_000 : params.operation.kind === "finalize" ? 30_000 : legacyWorkspaceOperationMs;
+  const timeout = verifyExisting
+    ? verifyExistingWorkspaceOperationMs
+    : params.operation.kind === "finalize" ? 30_000 : legacyWorkspaceOperationMs;
   const request = { ...params, deadline: new Date(Date.now() + timeout).toISOString() };
   return parseWorkspaceProviderResult(request, await workers.call(
-    params.pluginId, "workspaceOperation", request, timeout + (verifyExisting ? 2_000 : legacyRpcGraceMs),
+    params.pluginId, "workspaceOperation", request, timeout + (verifyExisting ? verifyExistingRpcGraceMs : legacyRpcGraceMs),
   ));
 }
 

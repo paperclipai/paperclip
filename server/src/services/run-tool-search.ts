@@ -1,5 +1,5 @@
 import { and, asc, eq, isNull, sql, type SQL } from "drizzle-orm";
-import { type Db, toolApplications, toolCatalogEntries, toolConnectionInstalls, toolConnections } from "@paperclipai/db";
+import { type Db, teamMembers, teams, toolApplications, toolCatalogEntries, toolConnectionInstalls, toolConnections } from "@paperclipai/db";
 import { githubBotToolsForSession } from "./chat-github-tools.js";
 import { hashToolValue } from "./tool-content-guards.js";
 import { discoveryCodec, maxCursorLength, readRunToolReference, runToolReference } from "./run-tool-reference.js";
@@ -46,7 +46,16 @@ export function runInstallFilter(binding: RunToolBinding) {
     where ${toolConnectionInstalls.companyId} = ${binding.companyId}
       and ${toolConnections.status} = 'active' and ${toolConnections.enabled}
       and ((${toolConnectionInstalls.targetType} = 'agent' and ${toolConnectionInstalls.targetId} = ${binding.agentId})
-        or (${toolConnectionInstalls.targetType} = 'company' and ${toolConnectionInstalls.targetId} = ${binding.companyId}))
+        or (${toolConnectionInstalls.targetType} = 'company' and ${toolConnectionInstalls.targetId} = ${binding.companyId})
+        or (${toolConnectionInstalls.targetType} = 'team' and exists (
+          select 1 from ${teamMembers} tm
+          inner join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
+          where tm.company_id = ${toolConnectionInstalls.companyId}
+            and tm.subject_type = 'agent'
+            and tm.subject_id = ${binding.agentId}
+            and tm.team_id = (case when (${toolConnectionInstalls.targetId}) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then (${toolConnectionInstalls.targetId})::uuid else null end)
+            and t.archived_at is null
+        )))
   ))`;
 }
 

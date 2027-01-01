@@ -397,6 +397,7 @@ describe("Codex selected native account verification", () => {
   });
   it("allows SSH native setup without PAPERCLIP_RUNNER_PUBLIC_URL by preparing listen_ws_loopback", async () => {
     vi.stubEnv("PAPERCLIP_RUNNER_PUBLIC_URL", "");
+    vi.stubEnv("PAPERCLIP_PUBLIC_URL", "https://paperclip.example.test");
     nativeProbe.mockImplementation(async input => {
       expect(input.transportOptions.controlPlaneRegistration).toBeTypeOf("function");
       await input.onCleanupConfirmed();
@@ -404,6 +405,52 @@ describe("Codex selected native account verification", () => {
     });
     expect((await testNativeRunnerAuthentication({ ...sshContext, config: { env: { OPENAI_API_KEY: "company-account" } } }, "codex", "gpt-6.1-sol")).status).toBe("pass");
     expect(nativeProbe).toHaveBeenCalledOnce();
+    expect(registerPrp).not.toHaveBeenCalled();
+  });
+  it("fails SSH transport eligibility without a tunnel spec even when PAPERCLIP_PUBLIC_URL is HTTPS", async () => {
+    vi.stubEnv("PAPERCLIP_RUNNER_PUBLIC_URL", "");
+    vi.stubEnv("PAPERCLIP_PUBLIC_URL", "https://paperclip.example.test");
+    const untunnelableSshContext = {
+      ...sshContext,
+      executionTarget: {
+        ...sshContext.executionTarget,
+        spec: { ...sshContext.executionTarget.spec, host: "" },
+      },
+    };
+    const result = await testNativeRunnerAuthentication(untunnelableSshContext, "codex", null);
+    expect(result.status).toBe("fail");
+    expect(sshExecute).not.toHaveBeenCalled();
+    expect(nativeArtifacts).not.toHaveBeenCalled();
+    expect(nativeProbe).not.toHaveBeenCalled();
+  });
+  it("derives dial_wss from HTTPS PAPERCLIP_PUBLIC_URL for remote non-ingress sandbox targets when PAPERCLIP_RUNNER_PUBLIC_URL is unset", async () => {
+    vi.stubEnv("PAPERCLIP_RUNNER_PUBLIC_URL", "");
+    vi.stubEnv("PAPERCLIP_PUBLIC_URL", "https://paperclip.example.test");
+    let released = false;
+    registerPrp.mockResolvedValue({ release: async () => { released = true; } });
+    nativeProbe.mockImplementation(async input => {
+      const registration = await input.transportOptions.controlPlaneRegistration({ marker: "native-authority" });
+      expect(registration.connection).toMatchObject({
+        mode: "connect",
+        connectUrl: expect.stringMatching(/^wss:\/\/paperclip\.example\.test\/api\/runner\/v1\/connect\//),
+      });
+      await registration.release();
+      await input.onCleanupConfirmed();
+      return receipt("codex", "gpt-6.1-sol");
+    });
+    const target = {
+      ...context.executionTarget,
+      providerKey: "azure-foundry",
+      runner: { execute: sshExecute },
+    };
+    const result = await testNativeRunnerAuthentication(
+      { ...context, executionTarget: target, config: { env: { OPENAI_API_KEY: "company-account" } } },
+      "codex",
+      "gpt-6.1-sol",
+    );
+    expect(result.status).toBe("pass");
+    expect(nativeArtifacts.mock.results[0]!.value.prepare).toHaveBeenCalledWith("dial_wss");
+    expect(released).toBe(true);
   });
   it("reports an unavailable SSH target daemon before probing credentials or switching runtimes", async () => {
     selectedRemoteRunner.mockRejectedValue(new Error("runner_remote_artifact_unavailable: install the matching linux-arm64 Paperclip release"));

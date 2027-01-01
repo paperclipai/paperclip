@@ -1,6 +1,6 @@
 export type CompanyArtifactSource = "document" | "attachment" | "work_product";
 
-export type CompanyArtifactMediaKind = "image" | "video" | "text" | "document" | "file" | "empty";
+export type CompanyArtifactMediaKind = "image" | "video" | "text" | "document" | "file" | "empty" | "pull_request" | "preview";
 
 export type CompanyArtifactGroupBy = "none" | "task" | "parent_task";
 
@@ -29,6 +29,9 @@ export interface CompanyArtifact {
   contentType: string | null;
   contentPath: string | null;
   openPath: string | null;
+  url?: string | null;
+  status?: string | null;
+  uploadedByUserId?: string | null;
   downloadPath: string | null;
   issue: CompanyArtifactIssueSummary;
   project: CompanyArtifactProjectSummary | null;
@@ -53,5 +56,20 @@ export interface CompanyArtifactsResponse {
   artifacts: CompanyArtifact[];
   groups?: CompanyArtifactGroup[];
   selectedGroup?: CompanyArtifactGroup | null;
+  nextCursor: string | null;
+}
+
+export interface CompanyArtifactPickerItem {
+  id: string;
+  source: CompanyArtifactSource;
+  mediaKind: CompanyArtifactMediaKind;
+  title: string;
+  issue: CompanyArtifactIssueSummary;
+  updatedAt: string;
+  href: string;
+}
+
+export interface CompanyArtifactsPickerResponse {
+  items: CompanyArtifactPickerItem[];
   nextCursor: string | null;
 }

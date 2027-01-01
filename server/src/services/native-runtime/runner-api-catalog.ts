@@ -79,6 +79,11 @@ function dedicatedTools(method: string, path: string): string[] {
   if (/\/projects$/.test(path)) return method === "GET" ? ["list_projects"] : method === "POST" ? ["create_project"] : [];
   if (/\/project-repositories$/.test(path) && method === "GET") return ["list_project_repositories"];
   if (/\/companies\/\{[^}]+\}\/routines$/.test(path) && method === "GET") return ["list_routines"];
+  if (/\/companies\/\{[^}]+\}\/routine-templates$/.test(path)) {
+    return method === "GET" ? ["search_routine_templates"] : method === "POST" ? ["create_routine_template"] : [];
+  }
+  if (/\/companies\/\{[^}]+\}\/routine-templates\/\{[^}]+\}$/.test(path) && method === "GET") return ["get_routine_template"];
+  if (/\/issues\/\{[^}]+\}\/routine-template-offers$/.test(path) && method === "POST") return ["recommend_routine_template"];
   if (/\/routines\/\{[^}]+\}$/.test(path) && method === "PATCH") return ["update_routine"];
   if (/\/routines\/\{[^}]+\}\/triggers$/.test(path) && method === "POST") return ["update_routine"];
   if (/\/routines\/\{[^}]+\}\/event-triggers(\/\{[^}]+\})?$/.test(path)) return method === "GET" ? ["list_routines"] : ["update_routine"];

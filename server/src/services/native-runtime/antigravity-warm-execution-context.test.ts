@@ -272,6 +272,7 @@ describe("Antigravity warm sandbox NativeExecutionContext handoff consumer", () 
     await mkdir(join(root, "instructions"), { recursive: true });
     await writeFile(join(root, "instructions", "AGENTS.md"), "# instructions\n", "utf8");
     vi.stubEnv("PAPERCLIP_RUNNER_STATE_DIR", join(root, "state"));
+    vi.stubEnv("PAPERCLIP_WARM_RUNNER_PARK_DELAY_MS", "0");
     vi.spyOn(antigravityRelease, "antigravityReleasePending").mockReturnValue(false);
     vi.spyOn(antigravityConnectionPolicy, "antigravityConnectionRefusal").mockReturnValue(null);
     vi.spyOn(controllerRecovery, "resolveNativeControllerRecovery").mockResolvedValue({ kind: "no_prior_execution" });

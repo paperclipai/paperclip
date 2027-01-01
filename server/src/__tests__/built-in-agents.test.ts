@@ -7,6 +7,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { agentHarnessType } from "@paperclipai/shared";
 import { and, eq, sql } from "drizzle-orm";
 import {
   activityLog,
@@ -22,6 +23,7 @@ import {
   companyMemberships,
   companySkillVersions,
   companySkills,
+  costEvents,
   createDb,
   issueThreadInteractions,
   issues,
@@ -38,6 +40,7 @@ import { agentInstructionRevisionService } from "../services/agent-instruction-r
 import { agentInstructionsService } from "../services/agent-instructions.ts";
 import { agentService } from "../services/agents.ts";
 import { approvalService } from "../services/approvals.ts";
+import { budgetService } from "../services/budgets.ts";
 import {
   builtInAgentService as createBuiltInAgentService,
   deriveBuiltInAgentStatus,
@@ -217,13 +220,7 @@ describeEmbeddedPostgres("built-in agents", () => {
 
   it("validates the static registry and rejects invalid definitions", () => {
     const definitions = listBuiltInAgentDefinitions();
-    expect(definitions.map((definition) => definition.key).sort()).toEqual(["briefs", "learning", "reflection-coach", "summarizer"]);
-    const summarizer = definitions.find((definition) => definition.key === "summarizer");
-    expect(summarizer).toMatchObject({
-      defaultAdapterType: "claude_local",
-      defaultAdapterConfig: { model: "claude-haiku-4-5" },
-      defaultRuntimeConfig: { heartbeat: { maxConcurrentRuns: 1 } },
-    });
+    expect(definitions.map((definition) => definition.key).sort()).toEqual(["briefs", "learning", "reflection-coach"]);
     expect(() => validateBuiltInAgentDefinitions([
       {
         key: "briefs",
@@ -365,6 +362,25 @@ describeEmbeddedPostgres("built-in agents", () => {
 
     expect(enabled.state.agent?.createdByUserId).toBe("board-user");
     expect(automatic.state.agent?.createdByUserId).toBeNull();
+  });
+
+  it("holds a built-in agent that an agent provisions while unpriced usage is blocked", async () => {
+    const companyId = await seedCompany({ requireApproval: false });
+    const [creator] = await db.insert(agents).values({ companyId, name: "Creator", role: "engineer", status: "active", adapterType: "codex_local" }).returning();
+    await db.insert(budgetPolicies).values({ companyId, scopeType: "company", scopeId: companyId, windowKind: "calendar_month_utc", amount: 5000 });
+    await db.insert(costEvents).values({ companyId, agentId: creator!.id, provider: "google", biller: "google", billingType: "metered_api",
+      model: "gemini-unpriced", inputTokens: 100, outputTokens: 20, costCents: 0, costStatus: "unpriced", occurredAt: new Date() });
+    const builtIns = builtInAgentService(db);
+    const byAgent = await builtIns.provision(companyId, "briefs", {}, { requestedByAgentId: creator!.id });
+    const byPerson = await builtIns.provision(companyId, "reflection-coach", {}, { requestedByUserId: "board-user" });
+    const agentId = byAgent.state.agentId!;
+    const [held] = await db.select().from(agents).where(eq(agents.id, agentId));
+    const [free] = await db.select().from(agents).where(eq(agents.id, byPerson.state.agentId!));
+    const block = await budgetService(db).getInvocationBlock(companyId, agentId);
+    await db.delete(costEvents);
+    expect(held!.lifecycleHolds).toContain("budget_unpriced");
+    expect(free!.lifecycleHolds).not.toContain("budget_unpriced");
+    expect(block).toMatchObject({ cause: "budget_exhausted", scopeType: "company" });
   });
 
   it("routes policy-gated built-in provisioning through a pending hire approval", async () => {
@@ -536,14 +552,14 @@ describeEmbeddedPostgres("built-in agents", () => {
   it("rejects unknown built-in adapter models before saving setup", async () => {
     const companyId = await seedCompany();
 
-    await expect(builtInAgentService(db).ensure(companyId, "summarizer", {
+    await expect(builtInAgentService(db).ensure(companyId, "reflection-coach", {
       adapterType: "claude_local",
       adapterConfig: { model: "claude-haiku-4-6" },
     })).rejects.toMatchObject({
       status: 422,
       details: {
         code: "built_in_agent_model_unknown",
-        key: "summarizer",
+        key: "reflection-coach",
         adapterType: "claude_local",
         model: "claude-haiku-4-6",
       },
@@ -676,6 +692,32 @@ describeEmbeddedPostgres("built-in agents", () => {
         adapterConfig: { provider: "codex", model: "gpt-5.4" },
       },
     });
+  });
+
+  // OpenCode has no default model, so a built-in that copies the company's harness has none until a person picks one.
+  it("creates a built-in that still needs setup when the company only uses OpenCode", async () => {
+    const companyId = await seedCompany({ requireApproval: false });
+    await db.insert(agents).values({
+      companyId, name: "CEO", role: "ceo", status: "idle",
+      adapterType: "paperclip_runner", adapterConfig: { provider: "opencode", model: "openrouter/deepseek/deepseek-v4.1-flash" },
+      runtimeConfig: {}, permissions: {},
+    });
+    const builtIns = builtInAgentService(db);
+
+    const created = await builtIns.ensure(companyId, "reflection-coach");
+    expect(created.agent?.metadata).toMatchObject({ paperclipBuiltInSetupRequired: true });
+    expect(agentHarnessType(created.agent!.adapterType, created.agent!.adapterConfig)).toBe("opencode_local");
+    expect(created.agent?.adapterConfig.model || null).toBeNull();
+    expect(["needs_setup", "paused"]).toContain(created.status);
+
+    const again = await builtIns.ensure(companyId, "reflection-coach");
+    expect(again.agentId).toBe(created.agentId);
+
+    // An ordinary hire is meant to run, so it still cannot leave the model out.
+    await expect(createAgentLifecycle(db).requestHire(companyId, {
+      name: "Morgan", role: "general", status: "idle", adapterType: "opencode_local", adapterConfig: {},
+      runtimeConfig: {}, permissions: {}, metadata: { paperclipBuiltInSetupRequired: true },
+    })).rejects.toMatchObject({ status: 422 });
   });
 
   it("reconciles an enabled Reflection Coach bundle with skill sync and a disabled routine", async () => {
@@ -1390,121 +1432,6 @@ describeEmbeddedPostgres("built-in agents", () => {
     expect(grantKeys).not.toContain("skills:create");
   });
 
-  it("materializes the Summarizer bundle paused on Claude Haiku with a disabled routine", async () => {
-    const companyId = await seedCompany();
-    const root = await createAgentLifecycle(db).requestHire(companyId, {
-      name: "CEO",
-      role: "ceo",
-      status: "idle",
-      adapterType: "codex_local",
-      adapterConfig: { model: "gpt-5.4" },
-      runtimeConfig: {},
-      permissions: {},
-    });
-
-    const state = await builtInAgentService(db).ensure(companyId, "summarizer");
-
-    expect(state.agent).toMatchObject({
-      companyId,
-      name: "Summarizer",
-      title: "Summarizer",
-      icon: "sparkles",
-      role: "general",
-      reportsTo: root.id,
-      adapterType: "paperclip_runner",
-      adapterConfig: { provider: "acpx", acpxAgent: "claude", model: "claude-haiku-4-5" },
-      runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } },
-      budgetMonthlyCents: 0,
-    });
-    expect(state.status).toBe("paused");
-    expect(state.pauseReason).toBe("Built-in Summarizer is disabled until explicitly configured.");
-    expect(readBuiltInAgentMarker(state.agent?.metadata)).toEqual({
-      key: "summarizer",
-      featureKeys: ["summarizer"],
-    });
-
-    expect(state.resources.map((resource) => [resource.resourceKind, resource.stockStatus])).toEqual([
-      ["instructions", "stock_current"],
-      ["skill", "stock_current"],
-      ["routine", "stock_current"],
-    ]);
-
-    const [skill] = await db
-      .select()
-      .from(companySkills)
-      .where(eq(companySkills.key, "paperclipai/bundled/paperclip-operations/summarize-status"));
-    expect(skill).toMatchObject({
-      key: "paperclipai/bundled/paperclip-operations/summarize-status",
-      slug: "summarize-status",
-    });
-    expect(readPaperclipSkillSyncPreference(state.agent!.adapterConfig).desiredSkills).toContain(skill!.key);
-
-    const [routine] = await db
-      .select()
-      .from(routines)
-      .where(and(eq(routines.companyId, companyId), eq(routines.assigneeAgentId, state.agentId!)));
-    expect(routine).toMatchObject({
-      title: "Refresh stale summary slots",
-      status: "paused",
-      assigneeAgentId: state.agentId,
-      originKind: "built_in_agent_bundle",
-      originId: "summarizer:refresh-stale-summaries",
-    });
-    const [trigger] = await db.select().from(routineTriggers).where(eq(routineTriggers.routineId, routine!.id));
-    expect(trigger).toMatchObject({
-      kind: "schedule",
-      enabled: false,
-      cronExpression: "0 8 * * *",
-      timezone: "UTC",
-    });
-  });
-
-  it("keeps the Summarizer not-configured until an adapter model is set", async () => {
-    const companyId = await seedCompany();
-
-    await expect(builtInAgentService(db).requireBuiltInAgent(companyId, "summarizer")).rejects.toMatchObject({
-      status: 412,
-      details: {
-        code: "built_in_agent_not_configured",
-        key: "summarizer",
-      },
-    });
-
-    // Provisioning without a model leaves it paused (default), still not runnable as "ready".
-    const paused = await builtInAgentService(db).ensure(companyId, "summarizer");
-    expect(paused.status).toBe("paused");
-    await expect(builtInAgentService(db).requireBuiltInAgent(companyId, "summarizer")).resolves.toMatchObject({
-      warning: { code: "built_in_agent_paused", key: "summarizer" },
-    });
-  });
-
-  it("restores Summarizer instruction drift on reset", async () => {
-    const companyId = await seedCompany();
-    const builtIns = builtInAgentService(db);
-    const created = await builtIns.ensure(companyId, "summarizer");
-    const instructions = agentInstructionsService();
-
-    await writeInstructionEntry(created.agent!, "AGENTS.md", "# Custom Summarizer\n\nOperator edit.\n");
-
-    const reconciled = await builtIns.ensure(companyId, "summarizer");
-    expect(reconciled.resources.find((resource) => resource.resourceKind === "instructions")).toMatchObject({
-      stockStatus: "operator_modified",
-      resetAvailable: true,
-      changedFiles: ["AGENTS.md"],
-    });
-
-    const reset = await builtIns.reset(companyId, "summarizer", {}, instructionOperator);
-    expect(reset.resources.find((resource) => resource.resourceKind === "instructions")).toMatchObject({
-      stockStatus: "stock_current",
-      resetAvailable: false,
-    });
-    const resetFile = await instructions.readFile(reset.agent!, "AGENTS.md");
-    expect(resetFile.content).toContain("Summarizer");
-    expect(resetFile.content).toContain("<<<SUMMARY-DRAFT>>>");
-    expect(resetFile.content).toContain("<<<END-SUMMARY-DRAFT>>>");
-    expect(resetFile.content).not.toContain("Operator edit.");
-  });
-
   it("keeps a built-in routine task while the agent prepares", async () => {
     const companyId = await seedCompany({ requireApproval: false });
     const builtIns = createBuiltInAgentService(db);
@@ -1855,5 +1782,40 @@ describeEmbeddedPostgres("built-in agents", () => {
     expect((await instructionsSvc.readFile(reset.agent!, "AGENTS.md")).content).toContain("You are Reflection Coach");
     const [resetRoutine] = await db.select().from(routines).where(eq(routines.companyId, companyId));
     expect(resetRoutine?.title).toBe("Review recent agent trajectories for coaching proposals");
+  });
+
+  it("pauses legacy active summarizer routines and disables their triggers on startup reconciliation", async () => {
+    const companyId = await seedCompany();
+    const [routine] = await db
+      .insert(routines)
+      .values({
+        companyId,
+        title: "Refresh stale summary slots",
+        status: "active",
+        originKind: "built_in_agent_bundle",
+        originId: "summarizer:refresh-stale-summaries",
+      })
+      .returning();
+    const [trigger] = await db
+      .insert(routineTriggers)
+      .values({
+        companyId,
+        routineId: routine!.id,
+        kind: "schedule",
+        label: "Daily stale-summary refresh",
+        enabled: true,
+        cronExpression: "0 8 * * *",
+        timezone: "UTC",
+        nextRunAt: new Date(Date.now() + 60_000),
+      })
+      .returning();
+
+    await reconcileBuiltInAgentsOnStartup(db);
+
+    const [updatedRoutine] = await db.select().from(routines).where(eq(routines.id, routine!.id));
+    expect(updatedRoutine?.status).toBe("paused");
+    const [updatedTrigger] = await db.select().from(routineTriggers).where(eq(routineTriggers.id, trigger!.id));
+    expect(updatedTrigger?.enabled).toBe(false);
+    expect(updatedTrigger?.nextRunAt).toBeNull();
   });
 });

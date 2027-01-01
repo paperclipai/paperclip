@@ -2,7 +2,7 @@ import { and, eq, sql } from "drizzle-orm";
 import type { Attachment } from "chat";
 import { chatActions, type Db } from "@paperclipai/db";
 import { HttpError, forbidden, tooManyRequests, unprocessable } from "../../errors.js";
-import { MAX_ATTACHMENT_BYTES } from "../../attachment-types.js";
+import { MAX_BUFFERED_ATTACHMENT_BYTES } from "../../attachment-types.js";
 import type { SlackTaskAuthority } from "./slack-authority.js";
 import {
   object,
@@ -257,7 +257,7 @@ async function downloadVerifiedSlackFile(
       const part = await reader.read();
       if (part.done) break;
       size += part.value.byteLength;
-      if (size > MAX_ATTACHMENT_BYTES) {
+      if (size > MAX_BUFFERED_ATTACHMENT_BYTES) {
         throw unprocessable("Slack file exceeds attachment size limit");
       }
       chunks.push(part.value);

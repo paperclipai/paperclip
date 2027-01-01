@@ -1,10 +1,4 @@
 import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
-import {
-  REFRESH_SESSION_REPLAY_EVENT,
-  notifyPluginSessionReplayRefresh,
-} from "./plugin-replay-bridge";
-
-export { REFRESH_SESSION_REPLAY_EVENT };
 
 export const PRODUCT_ANALYTICS_CLIENT_EVENT = "paperclip:product-analytics-client";
 
@@ -19,14 +13,12 @@ export interface ExternalProductAnalyticsClient {
   onFeatureFlags?(
     callback: (flags: string[], variants: Record<string, FeatureFlagValue>) => void,
   ): (() => void) | void;
-  managesReplayWorkContent?: boolean;
 }
 
 export type ExternalProductAnalyticsRegistration = {
   client: ExternalProductAnalyticsClient;
   userId?: string | null;
   consentRequired?: boolean;
-  managesReplayWorkContent?: boolean;
 };
 
 type CaptureScope = { userId: string; onceKey: string };
@@ -45,7 +37,6 @@ type ExternalState = {
   client: ExternalProductAnalyticsClient;
   userId: string | null;
   consentRequired: boolean;
-  managesReplayWorkContent: boolean;
   flagsLoaded: boolean;
   flagsIdentityVersion: number;
   unsubscribeFeatureFlags: (() => void) | null;
@@ -142,9 +133,6 @@ export function registerExternalProductAnalyticsClient(
     client: registration.client,
     userId: registration.userId ?? null,
     consentRequired: registration.consentRequired === true,
-    managesReplayWorkContent:
-      registration.managesReplayWorkContent === true
-      || registration.client.managesReplayWorkContent === true,
     flagsLoaded: false,
     flagsIdentityVersion: -1,
     unsubscribeFeatureFlags: null,
@@ -182,10 +170,6 @@ function handleExternalProductAnalyticsClientEvent(rawEvent: Event): void {
 
 if (typeof window !== "undefined") {
   window.addEventListener(PRODUCT_ANALYTICS_CLIENT_EVENT, handleExternalProductAnalyticsClientEvent);
-}
-
-export function refreshSessionReplay(): void {
-  notifyPluginSessionReplayRefresh();
 }
 
 export function resetProductAnalyticsIdentity(): void {
@@ -241,10 +225,6 @@ export function areFeatureFlagsLoaded(): boolean {
 
 export function hasProductAnalyticsClient(): boolean {
   return Boolean(externalState?.client);
-}
-
-export function externalProductAnalyticsManagesReplayWorkContent(): boolean {
-  return externalState?.managesReplayWorkContent === true;
 }
 
 export function subscribeExternalProductAnalyticsClient(listener: () => void): () => void {

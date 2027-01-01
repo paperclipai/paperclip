@@ -405,7 +405,6 @@ describe("AgentChat hard-load reveal gates", () => {
     client.setQueryData(queryKeys.auth.session, {
       session: { id: "sess-1", userId: USER_ID },
       user: { id: USER_ID, email: "user@example.test", name: "User", image: null },
-      sentryDsn: null,
     });
     client.setQueryData(queryKeys.workspacePreferences.mine(USER_ID), {
       userId: USER_ID,

@@ -1,10 +1,13 @@
 import type { Db } from "@paperclipai/db";
-import type { PaperclipCloudConnector } from "../../paperclip-cloud-connector.js";
+import type { WebhookBrokerConnector } from "../../webhook-broker-plugin.js";
 import { stageSlackFormNormalAck, acceptSlackFormAckReceipt } from "./form-ack-work.js";
 import { slackFormConnectorIdentity } from "./cloud-consumer.js";
 import { SlackCloudReceiptError } from "./cloud-event.js";
 
-export async function acknowledgeSlackFormDeliveries(db: Db, input: { connector: Pick<PaperclipCloudConnector, "acknowledgeEvents" | "acknowledgeEventsWithReceipts" | "instanceIdentity">;
+export async function acknowledgeSlackFormDeliveries(db: Db, input: { connector: Pick<WebhookBrokerConnector, "acknowledgeEvents"> & {
+  acknowledgeEventsWithReceipts?: WebhookBrokerConnector["acknowledgeEventsWithReceipts"];
+  instanceIdentity?: () => ReturnType<WebhookBrokerConnector["instanceIdentity"]>;
+};
   values: { subject: string; companyId: string; leaseId: string; deliveryIds: string[] }; companies: ReadonlyMap<string, string> }): Promise<void> {
       const formIds = input.values.deliveryIds.filter(id => /^slack_form_[a-f0-9]{64}$/.test(id));
       const values = input.values;

@@ -760,6 +760,89 @@ describe("Microsoft Foundry AI inference runtime integration", () => {
         .send({ model: "gpt-5.4", input: "replay after probe ended" });
       expect(afterRes.status).toBe(401);
       expect(upstreamFetchMock).toHaveBeenCalledTimes(1);
+
+      // Plugin Runner (`driver: "plugin"`, `provider: "codex"`) end-to-end credential & routing handoff:
+      // `withManagedAiProbe` must write `provider/auth.json` so `preparePluginRunnerCredentials`
+      // transfers `{ type: "auth-file", provider: "codex" }` without writeback, and
+      // `pluginTaskConfiguredEnvironment` must project `PAPERCLIP_AI_PROVIDER_URL` without secrets.
+      const { preparePluginRunnerCredentials } = await import("../native-runtime/plugin-runner-credentials.js");
+      const { pluginTaskConfiguredEnvironment } = await import("../native-runtime/native-session-executor.js");
+      const { configuredEnvironmentProjection } = await import("../../vendor/paperclip-runner/index.js");
+      const pathMod = await import("node:path");
+      await withManagedAiProbe(
+        makeSharedDb(),
+        {
+          companyId: COMPANY_ID,
+          agentId: AGENT_ID,
+          responsibleUserId: "user-1",
+          adapterType: "paperclip_runner",
+          binding: {
+            provider: "openai",
+            method: "api_key",
+            mode: "shared",
+            connectionId: CONN_ID,
+            grantId: GRANT_ID,
+          },
+          executionTarget: {
+            kind: "remote",
+            transport: "sandbox",
+            providerKey: "plugin",
+            leaseId: targetSandboxLeaseId,
+            remoteCwd: ".",
+            runnerTaskProbe: { runId: "probe-run-foundry-codex", sessionId: "probe-session-foundry-codex" },
+            runnerTask: async () => ({
+              kind: "description",
+              launchPreparationVersion: 1,
+              projectAuthCheckVersion: 1,
+              configuredEnvironmentVersion: 1,
+              taskId: "task-foundry-codex",
+              runner: { version: "fixture", digest: `sha256:${"a".repeat(64)}` },
+            }),
+          },
+          foundryTokenCache: new EntraTokenCache({ fetch: fetchMock }),
+          foundryProxyUpstreamFetch: upstreamFetchMock,
+          config: {
+            provider: "codex",
+            model: "gpt-5.4",
+          },
+        },
+        async (managed) => {
+          const env = managed.config.env as Record<string, string>;
+          const preparedCreds = await preparePluginRunnerCredentials({
+            provider: "codex",
+            identity: managed.identity,
+            accountIdentity: managed.sessionIdentity,
+            home: managed.home ? pathMod.join(managed.home, "provider") : undefined,
+            environment: env,
+          });
+          expect(preparedCreds.writeback).toBeUndefined();
+          expect(preparedCreds.credential).toEqual({
+            type: "auth-file",
+            provider: "codex",
+            content: JSON.stringify({
+              OPENAI_API_KEY: env.PAPERCLIP_AI_PROVIDER_KEY,
+              paperclip_routing: {
+                base_url: env.PAPERCLIP_AI_PROVIDER_URL,
+                auth: "bearer",
+                openrouter: false,
+              },
+            }),
+          });
+
+          // Simulate heartbeat-shaped `runnerEnvironment`, where `configuredTaskEnvironment` was
+          // projected before `prepareManagedAiRuntime` populated `PAPERCLIP_AI_PROVIDER_URL`.
+          const heartbeatRunnerEnv = {
+            ...configuredEnvironmentProjection({ USER_FLAG: "enabled" }, []),
+            ...env,
+          };
+          const pluginEnv = pluginTaskConfiguredEnvironment(heartbeatRunnerEnv, "codex");
+          expect(pluginEnv).toEqual({
+            USER_FLAG: "enabled",
+            PAPERCLIP_AI_PROVIDER_URL: env.PAPERCLIP_AI_PROVIDER_URL,
+          });
+          expect(pluginEnv).not.toHaveProperty("PAPERCLIP_AI_PROVIDER_KEY");
+        },
+      );
     } finally {
       if (prevPublicUrl === undefined) delete process.env.PAPERCLIP_PUBLIC_URL;
       else process.env.PAPERCLIP_PUBLIC_URL = prevPublicUrl;

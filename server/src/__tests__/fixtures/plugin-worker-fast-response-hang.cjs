@@ -29,6 +29,10 @@ rl.on("line", (line) => {
         ok: true,
         supportedMethods: [
           "resolveFastResponseRuntime",
+          "getTrialInferenceStatus",
+          "resolveTrialInferenceCredentials",
+          "markTrialInferenceExhausted",
+          "notifyTrialAgentsMigrated",
           "prepareAiProviderRuntime",
           "environmentAcquireLease",
           "configChanged",
@@ -102,6 +106,32 @@ rl.on("line", (line) => {
         model: "fast",
       },
     });
+    return;
+  }
+
+  if (
+    method === "getTrialInferenceStatus" ||
+    method === "resolveTrialInferenceCredentials" ||
+    method === "markTrialInferenceExhausted" ||
+    method === "notifyTrialAgentsMigrated"
+  ) {
+    activeLookups += 1;
+    if (workerConfig.mode === "hang") {
+      // Intentionally never reply to simulate a wedged trial inference plugin handler.
+      return;
+    }
+    const result =
+      method === "getTrialInferenceStatus"
+        ? { enabled: true, exhausted: false, model: "openrouter/openai/gpt-6-luna" }
+        : method === "resolveTrialInferenceCredentials"
+          ? {
+              baseUrl: "https://trial.example.test/v1",
+              apiKey: "trial-ok-key",
+              model: "openrouter/openai/gpt-6-luna",
+            }
+          : { acknowledged: true };
+    activeLookups = Math.max(0, activeLookups - 1);
+    send({ jsonrpc: "2.0", id: message.id, result });
     return;
   }
 

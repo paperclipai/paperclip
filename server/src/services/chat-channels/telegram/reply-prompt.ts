@@ -1,4 +1,4 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import type { ActionEvent } from "chat";
 import type { Db } from "@paperclipai/db";
 import {
@@ -104,7 +104,11 @@ export async function handleTelegramCustomAnswerPrompt(
     safelyKnown,
   } = input;
 
-  if (interaction.kind !== "ask_user_questions") {
+  if (
+    interaction.kind !== "ask_user_questions" ||
+    (interaction.addresseeUserId &&
+      interaction.addresseeUserId !== principal.userId)
+  ) {
     await deny(safelyKnown);
     return { committed: true };
   }
@@ -158,10 +162,9 @@ export async function handleTelegramCustomAnswerPrompt(
           and(
             eq(chatActions.companyId, record.endpoint.companyId),
             eq(chatActions.endpointId, record.endpoint.id),
-            eq(chatActions.conversationId, conversation.id),
+            eq(chatActions.providerActionId, `telegram_reply:${publication.id}`),
             eq(chatActions.kind, "telegram_reply_question"),
             eq(chatActions.status, "issued"),
-            sql`${chatActions.payload}->>'interactionId' = ${interaction.id}`,
           ),
         )
         .for("update")

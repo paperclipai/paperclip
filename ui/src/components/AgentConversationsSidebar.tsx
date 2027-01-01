@@ -22,7 +22,17 @@ const CONVERSATION_HOVER_PREFETCH_DWELL_MS = 120;
 const AGENT_NAME_COLLATOR = new Intl.Collator(undefined, { sensitivity: "base" });
 
 /** Account- and company-scoped data for the secondary chat navigation. */
-export function AgentConversationsSidebar({ compact = false, mobileSwitcher = false }: { compact?: boolean; mobileSwitcher?: boolean } = {}) {
+export function AgentConversationsSidebar({
+  compact = false,
+  mobileSwitcher = false,
+  topNavSwitcher = false,
+  topNavActions = false,
+}: {
+  compact?: boolean;
+  mobileSwitcher?: boolean;
+  topNavSwitcher?: boolean;
+  topNavActions?: boolean;
+} = {}) {
   const queryClient = useQueryClient();
   const { companyId, userId, agents, chats, session } = useAgentChatNavigation();
   const chatChromeReady = useChatInitialLoadSettled();
@@ -52,7 +62,8 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
     if (!agents.isSuccess) return [];
     const rosterIds = new Set(roster.map(agent => agent.id));
     return [...new Set((chats.data ?? [])
-      .flatMap(chat => chat.conversationAgentId && !rosterIds.has(chat.conversationAgentId) ? [chat.conversationAgentId] : []))];
+      .flatMap(chat => chat.conversationAgentId && chat.conversationAgentStatus !== "terminated"
+        && !rosterIds.has(chat.conversationAgentId) ? [chat.conversationAgentId] : []))];
   }, [agents.isSuccess, chats.data, roster]);
   const historyAgents = useQueries({ queries: missingIds.map(id => ({
     queryKey: queryKeys.agents.detail(id),
@@ -155,7 +166,7 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
   usePreloadTaskChats(
     companyId,
     preloadTargets,
-    Boolean(isChatsRoute && companyId && agents.isSuccess && chats.isSuccess && preloadTargets.length > 0),
+    Boolean(!topNavActions && isChatsRoute && companyId && agents.isSuccess && chats.isSuccess && preloadTargets.length > 0),
     { cooldownScope: "agent-conversations" },
   );
 
@@ -266,6 +277,8 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
       <AgentConversationSidebar key={`${companyId}:${userId}`} agents={orderedAgents} availableAgents={activeRoster}
         compact={compact}
         mobileSwitcher={mobileSwitcher}
+        topNavSwitcher={topNavSwitcher}
+        topNavActions={topNavActions}
         existingChatAgentIds={existingChatAgentIds}
         activeId={activeId}
         activeAgent={active}
@@ -287,7 +300,7 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
         historyLoading={historyLoading}
         historyError={historyError}
         onRetryHistory={handleRetryHistory}
-        onAddChat={compact || mobileSwitcher ? undefined : handleAddChat}
+        onAddChat={compact || mobileSwitcher || topNavSwitcher || topNavActions ? undefined : handleAddChat}
         onSelect={handleSelect} />
     ),
     [
@@ -297,6 +310,8 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
       activeRoster,
       compact,
       mobileSwitcher,
+      topNavSwitcher,
+      topNavActions,
       existingChatAgentIds,
       activeId,
       active,
@@ -320,7 +335,7 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
     ],
   );
 
-  if (compact || mobileSwitcher) return sidebar;
+  if (compact || mobileSwitcher || topNavSwitcher || topNavActions) return sidebar;
   return (
     <div
       className="contents"

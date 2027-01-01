@@ -83,7 +83,11 @@ describe("company routes", () => {
   // misread the first segment as a company prefix and `useNavigate` skipped the
   // rewrite, dropping the `/PAP/` prefix and crashing into "Company not found".
   it("re-prefixes team catalog routes so navigate preserves the company prefix", () => {
-    expect(isBoardPathWithoutPrefix("/teams")).toBe(false);
+    expect(isBoardPathWithoutPrefix("/teams")).toBe(true);
+    expect(isBoardPathWithoutPrefix("/teams/team-sales")).toBe(true);
+    expect(extractCompanyPrefixFromPath("/teams/team-sales")).toBeNull();
+    expect(applyCompanyPrefix("/teams/team-sales", "PAP")).toBe("/PAP/teams/team-sales");
+    expect(toCompanyRelativePath("/PAP/teams/team-sales")).toBe("/teams/team-sales");
     expect(isBoardPathWithoutPrefix("/teams-catalog")).toBe(true);
     expect(isBoardPathWithoutPrefix("/teams-catalog/core-exec-team")).toBe(true);
     expect(extractCompanyPrefixFromPath("/teams-catalog/core-exec-team")).toBeNull();
@@ -120,7 +124,16 @@ describe("company routes", () => {
     expect(toCompanyRelativePath("/PAP/audit")).toBe("/audit");
   });
 
-  it("treats /records and nested slash-path database routes as board routes that need a company prefix", () => {
+  it("treats /databases and legacy /records nested slash-path database routes as board routes that need a company prefix", () => {
+    expect(isBoardPathWithoutPrefix("/databases")).toBe(true);
+    expect(isBoardPathWithoutPrefix("/databases/aeo/competitors")).toBe(true);
+    expect(isBoardPathWithoutPrefix("/databases/item/rec-1")).toBe(true);
+    expect(extractCompanyPrefixFromPath("/databases/aeo/competitors")).toBeNull();
+    expect(applyCompanyPrefix("/databases", "PAP")).toBe("/PAP/databases");
+    expect(applyCompanyPrefix("/databases/aeo/competitors", "PAP")).toBe("/PAP/databases/aeo/competitors");
+    expect(applyCompanyPrefix("/databases/item/rec-1", "PAP")).toBe("/PAP/databases/item/rec-1");
+    expect(toCompanyRelativePath("/PAP/databases/aeo/competitors")).toBe("/databases/aeo/competitors");
+
     expect(isBoardPathWithoutPrefix("/records")).toBe(true);
     expect(isBoardPathWithoutPrefix("/records/aeo/competitors")).toBe(true);
     expect(isBoardPathWithoutPrefix("/records/item/rec-1")).toBe(true);

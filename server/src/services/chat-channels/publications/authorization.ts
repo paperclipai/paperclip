@@ -8,8 +8,14 @@ import { notifyChatPublicationWork } from "../../chat-work-notifications.js";
 import { type CredentialMutationLeaseGuard } from "../../chat-credential-mutation-lease.js";
 
 import { authorizeSlackBoardPublication } from "../../slack-board-authority.js";
+import { authorizeTeamsBoardPublication } from "../microsoft-teams/board-authority.js";
+import { authorizeTelegramBoardPublication } from "../telegram/board-authority.js";
+import { authorizeDiscordBoardPublication } from "../discord/board-authority.js";
 
 import { slackPublicationAllowed } from "../../connectors/slack-access.js";
+import { teamsPublicationAllowed } from "../../connectors/microsoft-teams-access.js";
+import { discordPublicationAllowed } from "../../connectors/discord-access.js";
+import { telegramPublicationAllowed } from "../../connectors/telegram-access.js";
 
 import {
   and,
@@ -203,6 +209,9 @@ export function createChatPublicationAuthorization(db: Db, options: PublicationA
         endpoint !== null &&
         conversation !== null &&
         (endpoint.provider !== "slack" || await slackPublicationAllowed(tx, endpoint.companyId, endpoint.id, input.publication.issueId, conversation.externalConversationId, null)) &&
+        (endpoint.provider !== "microsoft-teams" || await teamsPublicationAllowed(tx, endpoint.companyId, endpoint.id, input.publication.issueId, conversation.externalThreadId || conversation.externalConversationId, null)) &&
+        (endpoint.provider !== "discord" || await discordPublicationAllowed(tx, endpoint.companyId, endpoint.id, input.publication.issueId, conversation.externalThreadId || conversation.externalConversationId, conversation.isDirectMessage)) &&
+        (endpoint.provider !== "telegram" || await telegramPublicationAllowed(tx, endpoint.companyId, endpoint.id, input.publication.issueId, conversation.externalConversationId, null)) &&
         (conversation.isDirectMessage
           ? endpoint.allowDirectMessages
           : nonDirectDestinationAllowed(endpoint, resource));
@@ -223,6 +232,45 @@ export function createChatPublicationAuthorization(db: Db, options: PublicationA
       if (endpoint.provider === "slack") {
         const credentials = await resolveCredentials(endpoint, tx);
         if (!await authorizeSlackBoardPublication(tx, endpoint, conversation, input.publication, credentials.botToken ?? "", fetchImpl)) return null;
+      }
+      if (endpoint.provider === "microsoft-teams") {
+        if (
+          !(await authorizeTeamsBoardPublication(
+            tx,
+            endpoint,
+            conversation,
+            input.publication,
+            { endpointAlreadyLocked: true, skipDestinationReachCheck: true },
+          ))
+        ) {
+          return null;
+        }
+      }
+      if (endpoint.provider === "telegram") {
+        if (
+          !(await authorizeTelegramBoardPublication(
+            tx,
+            endpoint,
+            conversation,
+            input.publication,
+            { endpointAlreadyLocked: true, skipDestinationReachCheck: true },
+          ))
+        ) {
+          return null;
+        }
+      }
+      if (endpoint.provider === "discord") {
+        if (
+          !(await authorizeDiscordBoardPublication(
+            tx,
+            endpoint,
+            conversation,
+            input.publication,
+            { endpointAlreadyLocked: true, skipDestinationReachCheck: true },
+          ))
+        ) {
+          return null;
+        }
       }
       if (
         input.publication.idempotencyKey.startsWith("wake:") &&

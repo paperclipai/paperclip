@@ -1,5 +1,5 @@
 import { freshWorkspaceSchema } from "./workspace-provider.js";
-import { workspaceProviderBindingSchema } from "@paperclipai/shared";
+import { workspaceProviderBindingSchema } from "@paperclipai/shared/workspace-provider";
 import { pluginWorkspaceParamsSchema, pluginWorkspacePrepareParamsSchema, parseWorkspacePrepareResult, parseWorkspaceProviderResult } from "./workspace-provider.js";
 import { environmentTaskOperationSchema, parseEnvironmentTaskResult, type PluginEnvironmentTaskParams } from "./environment-tasks.js";
 import type { AgentLifecycleRequest, AgentLifecycleResult } from "@paperclipai/shared";
@@ -34,6 +34,17 @@ import {
   type McpBrokerSyncRevocationIndexParams,
   type McpBrokerVerifySubscriptionAuthorityParams,
 } from "./mcp-broker.js";
+import type {
+  TrialInferenceGetStatusParams,
+  TrialInferenceResolveCredentialsParams,
+  TrialInferenceMarkExhaustedParams,
+  TrialInferenceOnAgentsMigratedParams,
+} from "./trial-inference.js";
+import type {
+  InspectionAuthorizeReadParams,
+  InspectionAuthorizeLivenessParams,
+  InspectionFormatResponseParams,
+} from "./inspection-authority.js";
 import { createInvocationTracer } from "./invocation-tracer.js";
 import { createPluginIdleDrain } from "./idle-drain.js";
 /**
@@ -762,6 +773,20 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
             secretRef,
             companyId: options.companyId,
             configPath: options.configPath,
+          });
+        },
+      },
+
+      storageBackends: {
+        async get(companyId?: string) {
+          return callHost("storageBackends.get", companyId ? { companyId } : {});
+        },
+        async prepareSnapshotTarget(input) {
+          return callHost("storageBackends.prepareSnapshotTarget", {
+            companyId: input.companyId,
+            snapshotKey: input.snapshotKey,
+            contentType: input.contentType,
+            expiresInSeconds: input.expiresInSeconds,
           });
         },
       },
@@ -1784,6 +1809,11 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
         || method === "syncMcpClientMirror"
         || method === "syncMcpRevocationIndex"
         || method === "verifyMcpSubscriptionAuthority";
+      const isTrialInferenceSensitiveMethod = method === "resolveTrialInferenceCredentials";
+      const isInspectionAuthoritySensitiveMethod =
+        method === "authorizeInspectionRead"
+        || method === "authorizeInspectionLiveness"
+        || method === "formatInspectionResponse";
       const brokerError = isOAuthBrokerMethod ? oauthBrokerErrorData(err) : undefined;
       const mcpBrokerError = isMcpBrokerMethod ? mcpBrokerErrorData(err) : undefined;
       const errorCode =
@@ -1796,16 +1826,25 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
           ? (brokerError ? `OAuth broker error (${brokerError.brokerErrorCode})` : "OAuth broker operation failed")
           : isMcpBrokerMethod && errorCode !== PLUGIN_RPC_ERROR_CODES.METHOD_NOT_IMPLEMENTED
             ? (mcpBrokerError ? `MCP broker error (${mcpBrokerError.brokerErrorCode})` : "MCP broker operation failed")
-            : err instanceof Error
-              ? err.message
-              : String(err);
+            : isTrialInferenceSensitiveMethod && errorCode !== PLUGIN_RPC_ERROR_CODES.METHOD_NOT_IMPLEMENTED
+              ? "Trial inference credential resolution failed"
+              : isInspectionAuthoritySensitiveMethod && errorCode !== PLUGIN_RPC_ERROR_CODES.METHOD_NOT_IMPLEMENTED
+                ? (method === "formatInspectionResponse"
+                  ? "Inspection response formatting failed"
+                  : "Inspection authorization failed")
+                : err instanceof Error
+                  ? err.message
+                  : String(err);
 
       sendMessage(createErrorResponse(id, errorCode, errorMessage,
         // An interactive setup creates a sandbox the same way an acquisition does,
         // so a failed create keeps the same ownership envelope and create status.
         isOAuthBrokerMethod ? brokerError
           : isMcpBrokerMethod ? mcpBrokerError
-          : method === "environmentAcquireLease" || method === "environmentStartInteractiveSetup" ? environmentAcquireErrorData(err)
+          : isTrialInferenceSensitiveMethod ? undefined
+          : isInspectionAuthoritySensitiveMethod ? undefined
+          : method === "environmentAcquireLease" || method === "environmentStartInteractiveSetup"
+            ? workspaceOperationErrorData(err) ?? environmentAcquireErrorData(err)
           : method === "environmentDestroyLease" ? environmentCreationCleanupErrorData(err)
           : method === "environmentSyncOut" ? environmentSyncErrorData(err)
           : method === "environmentRunnerIngressEndpoint" ? environmentRunnerIngressErrorData(err)
@@ -2064,6 +2103,38 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
         if (!plugin.definition.onVerifyMcpSubscriptionAuthority) throw methodNotImplemented("verifyMcpSubscriptionAuthority");
         return plugin.definition.onVerifyMcpSubscriptionAuthority(params as McpBrokerVerifySubscriptionAuthorityParams);
 
+      case "getTrialInferenceStatus":
+        if (!plugin.definition.onGetTrialInferenceStatus) throw methodNotImplemented("getTrialInferenceStatus");
+        return plugin.definition.onGetTrialInferenceStatus(params as TrialInferenceGetStatusParams);
+
+      case "resolveTrialInferenceCredentials":
+        if (!plugin.definition.onResolveTrialInferenceCredentials) throw methodNotImplemented("resolveTrialInferenceCredentials");
+        return plugin.definition.onResolveTrialInferenceCredentials(params as TrialInferenceResolveCredentialsParams);
+
+      case "markTrialInferenceExhausted":
+        if (!plugin.definition.onMarkTrialInferenceExhausted) throw methodNotImplemented("markTrialInferenceExhausted");
+        return plugin.definition.onMarkTrialInferenceExhausted(params as TrialInferenceMarkExhaustedParams);
+
+      case "notifyTrialAgentsMigrated":
+        if (!plugin.definition.onNotifyTrialAgentsMigrated) throw methodNotImplemented("notifyTrialAgentsMigrated");
+        return plugin.definition.onNotifyTrialAgentsMigrated(params as TrialInferenceOnAgentsMigratedParams);
+
+      case "authorizeInspectionRead":
+        if (!plugin.definition.onAuthorizeInspectionRead) throw methodNotImplemented("authorizeInspectionRead");
+        return plugin.definition.onAuthorizeInspectionRead(params as InspectionAuthorizeReadParams);
+
+      case "authorizeInspectionLiveness":
+        if (!plugin.definition.onAuthorizeInspectionLiveness) throw methodNotImplemented("authorizeInspectionLiveness");
+        return plugin.definition.onAuthorizeInspectionLiveness(params as InspectionAuthorizeLivenessParams);
+
+      case "formatInspectionResponse":
+        if (!plugin.definition.onFormatInspectionResponse) throw methodNotImplemented("formatInspectionResponse");
+        return plugin.definition.onFormatInspectionResponse(params as InspectionFormatResponseParams);
+
+      case "teams.policy.evaluate":
+        if (!plugin.definition.onEvaluateTeamPolicy) throw methodNotImplemented("teams.policy.evaluate");
+        return plugin.definition.onEvaluateTeamPolicy(params as Record<string, unknown>);
+
       default:
         throw Object.assign(
           new Error(`Unknown method: ${method}`),
@@ -2176,6 +2247,14 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
     if (plugin.definition.onSyncMcpClientMirror) supportedMethods.push("syncMcpClientMirror");
     if (plugin.definition.onSyncMcpRevocationIndex) supportedMethods.push("syncMcpRevocationIndex");
     if (plugin.definition.onVerifyMcpSubscriptionAuthority) supportedMethods.push("verifyMcpSubscriptionAuthority");
+    if (plugin.definition.onGetTrialInferenceStatus) supportedMethods.push("getTrialInferenceStatus");
+    if (plugin.definition.onResolveTrialInferenceCredentials) supportedMethods.push("resolveTrialInferenceCredentials");
+    if (plugin.definition.onMarkTrialInferenceExhausted) supportedMethods.push("markTrialInferenceExhausted");
+    if (plugin.definition.onNotifyTrialAgentsMigrated) supportedMethods.push("notifyTrialAgentsMigrated");
+    if (plugin.definition.onAuthorizeInspectionRead) supportedMethods.push("authorizeInspectionRead");
+    if (plugin.definition.onAuthorizeInspectionLiveness) supportedMethods.push("authorizeInspectionLiveness");
+    if (plugin.definition.onFormatInspectionResponse) supportedMethods.push("formatInspectionResponse");
+    if (plugin.definition.onEvaluateTeamPolicy) supportedMethods.push("teams.policy.evaluate");
 
     return { ok: true, supportedMethods };
   }

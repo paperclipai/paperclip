@@ -15,10 +15,6 @@ import {
 } from "@paperclipai/shared";
 import { getCompanySchema } from "../headless-schemas.js";
 import {
-  evaluateSchemaBlockCandidateTrust,
-  resolveActorSourceTrustForIssue,
-} from "../source-trust.js";
-import {
   isPlainRecord,
   MAX_SCHEMA_FENCE_BODY_CHARS,
   scanFencedSchemaBlocks,
@@ -118,9 +114,6 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
       schemaBlocks: issues.schemaBlocks,
       description: issues.description,
       conversationAgentId: issues.conversationAgentId,
-      projectId: issues.projectId,
-      executionPolicy: issues.executionPolicy,
-      sourceTrust: issues.sourceTrust,
     })
     .from(issues)
     .where(and(eq(issues.id, binding.issueId), eq(issues.companyId, binding.companyId)))
@@ -163,26 +156,9 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
     isPlainRecord(continuationTrigger) && typeof continuationTrigger.sourceRunId === "string"
       ? continuationTrigger.sourceRunId
       : null;
-  const readerSourceTrust = runRow?.agentId
-    ? await resolveActorSourceTrustForIssue({
-        db,
-        issue: {
-          id: binding.issueId,
-          companyId: binding.companyId,
-          projectId: issueRow.projectId,
-          executionPolicy: issueRow.executionPolicy,
-        },
-        actor: {
-          actorType: "agent",
-          actorId: runRow.agentId,
-          agentId: runRow.agentId,
-          runId: binding.runId,
-        },
-      })
-    : null;
-  const invalidHolder: { errors: string[] | null; untrustedOrPriorSkipped: boolean } = {
+  const invalidHolder: { errors: string[] | null; priorSkipped: boolean } = {
     errors: null,
-    untrustedOrPriorSkipped: false,
+    priorSkipped: false,
   };
   const recordOutcome = (outcome: CandidatePayloadOutcome | null): SchemaBlock | null => {
     if (!outcome) return null;
@@ -200,20 +176,14 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
     evaluateFencedMarkdownForRef(resultSummary, parsedRef, schemaJson),
   );
   if (matchedSummary) {
-    const summaryTrust = evaluateSchemaBlockCandidateTrust({
-      sourceTrust: readerSourceTrust,
-      authoredInCurrentRequest: true,
-      actorSourceTrust: readerSourceTrust,
-    });
-    return summaryTrust.materializable ? matchedSummary : null;
+    return matchedSummary;
   }
 
-  // 2. Non-deleted comments produced by this run (or bound continuation run / promoted trust).
+  // 2. Non-deleted comments produced by this run (or bound continuation run).
   const commentQuery = db
     .select({
       body: issueComments.body,
       schemaBlocks: issueComments.schemaBlocks,
-      sourceTrust: issueComments.sourceTrust,
       authorAgentId: issueComments.authorAgentId,
       createdByRunId: issueComments.createdByRunId,
     })
@@ -236,21 +206,14 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
       comment.createdByRunId === continuationSourceRunId &&
       Boolean(runRow?.agentId) &&
       comment.authorAgentId === runRow?.agentId;
-    const ownedOrPromoted =
-      comment.createdByRunId === binding.runId ||
-      producedByBoundContinuation ||
-      comment.sourceTrust?.disposition === "promoted";
-    const commentTrust = evaluateSchemaBlockCandidateTrust({
-      sourceTrust: comment.sourceTrust,
-      authoredInCurrentRequest: false,
-      actorSourceTrust: readerSourceTrust,
-    });
-    if (!commentTrust.readable || !ownedOrPromoted) {
+    const ownedByRun =
+      comment.createdByRunId === binding.runId || producedByBoundContinuation;
+    if (!ownedByRun) {
       if (
         evaluateStructuredBlocksForRef(comment.schemaBlocks, parsedRef, schemaJson)?.kind === "valid" ||
         evaluateFencedMarkdownForRef(comment.body, parsedRef, schemaJson)?.kind === "valid"
       ) {
-        invalidHolder.untrustedOrPriorSkipped = true;
+        invalidHolder.priorSkipped = true;
       }
       continue;
     }
@@ -258,17 +221,17 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
       evaluateStructuredBlocksForRef(comment.schemaBlocks, parsedRef, schemaJson),
     );
     if (matchedCommentBlocks) {
-      return commentTrust.materializable ? matchedCommentBlocks : null;
+      return matchedCommentBlocks;
     }
     const matchedCommentFence = recordOutcome(
       evaluateFencedMarkdownForRef(comment.body, parsedRef, schemaJson),
     );
     if (matchedCommentFence) {
-      return commentTrust.materializable ? matchedCommentFence : null;
+      return matchedCommentFence;
     }
   }
 
-  // 3. Task-level schemaBlocks or description ONLY when explicitly written by this run (or promoted),
+  // 3. Task-level schemaBlocks or description ONLY when explicitly written by this run,
   //    never from requester-seeded prompt examples or pre-existing task fields.
   const [runFieldEdits] = await db
     .select({
@@ -287,38 +250,21 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
     );
   const runUpdatedSchemaBlocks = Boolean(runFieldEdits?.updatedSchemaBlocks);
   const runUpdatedDescription = Boolean(runFieldEdits?.updatedDescription);
-  const issuePromoted = issueRow.sourceTrust?.disposition === "promoted";
-  const issueTrust = evaluateSchemaBlockCandidateTrust({
-    sourceTrust: issueRow.sourceTrust,
-    authoredInCurrentRequest: false,
-    actorSourceTrust: readerSourceTrust,
-  });
-  if (!issueTrust.readable) {
-    if (
-      evaluateStructuredBlocksForRef(issueRow.schemaBlocks, parsedRef, schemaJson)?.kind === "valid" ||
-      evaluateFencedMarkdownForRef(issueRow.description, parsedRef, schemaJson)?.kind === "valid"
-    ) {
-      invalidHolder.untrustedOrPriorSkipped = true;
-    }
-  } else {
-    const matchedIssueBlocks =
-      runUpdatedSchemaBlocks || issuePromoted
-        ? recordOutcome(
-            evaluateStructuredBlocksForRef(issueRow.schemaBlocks, parsedRef, schemaJson),
-          )
-        : null;
-    if (matchedIssueBlocks) {
-      return issueTrust.materializable ? matchedIssueBlocks : null;
-    }
-    const matchedIssueDescription =
-      runUpdatedDescription || issuePromoted
-        ? recordOutcome(
-            evaluateFencedMarkdownForRef(issueRow.description, parsedRef, schemaJson),
-          )
-        : null;
-    if (matchedIssueDescription) {
-      return issueTrust.materializable ? matchedIssueDescription : null;
-    }
+  const matchedIssueBlocks = runUpdatedSchemaBlocks
+    ? recordOutcome(
+        evaluateStructuredBlocksForRef(issueRow.schemaBlocks, parsedRef, schemaJson),
+      )
+    : null;
+  if (matchedIssueBlocks) {
+    return matchedIssueBlocks;
+  }
+  const matchedIssueDescription = runUpdatedDescription
+    ? recordOutcome(
+        evaluateFencedMarkdownForRef(issueRow.description, parsedRef, schemaJson),
+      )
+    : null;
+  if (matchedIssueDescription) {
+    return matchedIssueDescription;
   }
 
   // 4. Completed final assistant messages on this run (when evaluated before finalizer persists reply comment).
@@ -338,11 +284,6 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
   const messageEvents = await (binding.lockSources
     ? eventQuery.for("share", { of: [heartbeatRunEvents], noWait: true })
     : eventQuery);
-  const eventTrust = evaluateSchemaBlockCandidateTrust({
-    sourceTrust: readerSourceTrust,
-    authoredInCurrentRequest: true,
-    actorSourceTrust: readerSourceTrust,
-  });
   for (const row of messageEvents) {
     const payload = isPlainRecord(row.payload) ? row.payload : null;
     const prpEvent = payload && isPlainRecord(payload.prpEvent) ? payload.prpEvent : null;
@@ -352,7 +293,7 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
       evaluateFencedMarkdownForRef(text, parsedRef, schemaJson),
     );
     if (matchedEventBlock) {
-      return eventTrust.materializable ? matchedEventBlock : null;
+      return matchedEventBlock;
     }
   }
 
@@ -362,9 +303,9 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
     );
   }
 
-  if (invalidHolder.untrustedOrPriorSkipped) {
+  if (invalidHolder.priorSkipped) {
     throw createError(
-      `Task requires a valid structured result matching schema '${parsedRef.ref}' produced by this run (untrusted, quarantined, or prior-run blocks cannot satisfy completion unless promoted). Post a valid \`\`\`json schema=${parsedRef.ref} block via report_progress or include it in your completion reply before finishing.`,
+      `Task requires a valid structured result matching schema '${parsedRef.ref}' produced by this run (prior-run blocks cannot satisfy completion). Post a valid \`\`\`json schema=${parsedRef.ref} block via report_progress or include it in your completion reply before finishing.`,
     );
   }
 

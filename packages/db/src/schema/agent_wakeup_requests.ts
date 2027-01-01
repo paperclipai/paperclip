@@ -110,6 +110,13 @@ export const agentWakeupRequests = pgTable(
       .on(table.companyId, table.idempotencyKey)
       .concurrently()
       .where(sql`${table.idempotencyKey} LIKE 'issue_blocker_stalled:%' AND ${table.status} IN ('queued', 'deferred_issue_execution', 'claimed', 'coalesced', 'completed')`),
+    // One delivered or pending wake per scheduled timer firing (`issue-timer:<id>:<fireAt>`).
+    // Skipped wakes are excluded so an unadmitted wakeup can be retried, while concurrent
+    // sweeps or stale-claim takeovers cannot deliver a one-shot timer twice.
+    issueTimerDueIdempotencyUq: uniqueIndex("agent_wakeup_requests_issue_timer_due_uq")
+      .on(table.companyId, table.idempotencyKey)
+      .concurrently()
+      .where(sql`${table.idempotencyKey} LIKE 'issue-timer:%' AND ${table.reason} = 'issue_timer_due' AND ${table.status} <> 'skipped'`),
     companyPayloadIssueIdx: index("agent_wakeup_requests_company_payload_issue_idx").on(
       table.companyId,
       sql`(${table.payload} ->> 'issueId')`,
@@ -143,6 +150,10 @@ export const agentWakeupRequests = pgTable(
     companyIdempotencyKeyIdx: index("agent_wakeup_requests_company_idempotency_key_idx")
       .on(table.companyId, table.idempotencyKey)
       .where(sql`${table.idempotencyKey} IS NOT NULL`)
+      .concurrently(),
+    externalWorkKeyIdx: index("agent_wakeup_requests_external_work_key_idx")
+      .on(table.companyId, sql`lower(${table.idempotencyKey})`, table.agentId)
+      .where(sql`${table.idempotencyKey} LIKE 'muse-work:%' OR ${table.idempotencyKey} LIKE 'dot-work:%'`)
       .concurrently(),
     // Idle-sleep-safety unknown-status and coalesced wake checks (disjoint from
     // activeStatusIdx so company/active queries never compete with these).

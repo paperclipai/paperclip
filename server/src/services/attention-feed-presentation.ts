@@ -33,6 +33,7 @@ import { groupedSourcePredicate } from "./attention-summary-enrichment.js";
 import { pullRequestSeedProductCondition } from "./decision-queue-seed-rules.js";
 import { DECISION_QUEUE_SEEDS, decisionQueueService } from "./decision-queues.js";
 import { automaticReadRecoveryCleanupCondition } from "./issue-participation.js";
+import { toArray } from "./issue-comment-stats.js";
 import { ISSUE_LOCAL_INBOX_ACTIVITY_ACTIONS } from "./issue-participation-candidates.js";
 import { attentionIssueCondition, nonChatAndChannelIssueCondition, visibleIssueCondition } from "./issue-visibility.js";
 import { nonIdleSlackIssueCondition } from "./slack-conversation-state.js";
@@ -51,6 +52,7 @@ export type IssueSummaryRow = {
   assigneeAgentId: string | null;
   assigneeUserId: string | null;
   conversationAgentId?: string | null;
+  conversationProjectId?: string | null;
   executionWorkspaceId?: string | null;
   createdAt: Date;
   updatedAt: Date;
@@ -90,39 +92,45 @@ const WORK_PRODUCT_ISSUE_CHUNK_SIZE = 1_000;
  * candidate ids avoids repeating its subplans across review, approval, and
  * issue-hydration queries.
  */
-export async function loadIdleExternalChatIssueIds(db: Db, companyId: string): Promise<string[]> {
-  const waitingCandidates = db.$with("waiting_external_chat_issues").as(
-    db
-      .selectDistinct({ issueId: chatConversations.issueId })
-      .from(chatConversations)
-      .innerJoin(chatEndpoints, and(
-        eq(chatEndpoints.id, chatConversations.endpointId),
-        eq(chatEndpoints.companyId, chatConversations.companyId),
-      ))
-      .where(and(
-        eq(chatConversations.companyId, companyId),
-        sql`${chatConversations.state} = 'waiting'`,
-        isNotNull(chatConversations.issueId),
-        sql`${chatEndpoints.provider} in ('slack', 'speko')`,
-        sql`${chatEndpoints.status} in ('active', 'verifying')`,
-      )),
+export async function loadIdleExternalChatIssueIds(
+  db: Db,
+  companyId: string,
+  options?: { issueCondition?: SQL },
+): Promise<string[]> {
+  const extraIssueFilter = options?.issueCondition ? sql`AND (${options.issueCondition})` : sql``;
+  const idleRows = toArray<{ id: string }>(
+    await db.execute(sql`
+      WITH _waiting_external_chat_issues AS MATERIALIZED (
+        SELECT DISTINCT c.issue_id
+        FROM ${chatConversations} c
+        INNER JOIN ${chatEndpoints} e
+          ON e.id = c.endpoint_id
+         AND e.company_id = c.company_id
+        WHERE c.company_id = ${companyId}
+          AND c.state = 'waiting'
+          AND c.issue_id IS NOT NULL
+          AND e.assigned_agent_id IS NOT NULL
+          AND e.provider IN ('slack', 'speko', 'microsoft-teams', 'discord')
+          AND e.status IN ('active', 'verifying')
+      )
+      SELECT matched.id
+      FROM _waiting_external_chat_issues w
+      CROSS JOIN LATERAL (
+        SELECT "issues"."id" AS id
+        FROM ${issues}
+        WHERE "issues"."id" = w.issue_id
+          AND "issues"."company_id" = ${companyId}
+          AND "issues"."status" = 'in_review'
+          AND "issues"."assignee_agent_id" IS NOT NULL
+          AND "issues"."execution_run_id" IS NULL
+          AND "issues"."monitor_next_check_at" IS NULL
+          ${extraIssueFilter}
+          AND NOT (${nonIdleSlackIssueCondition()})
+        LIMIT 1
+        OFFSET 0
+      ) matched
+    `),
   );
-  const idleRows = await db
-    .with(waitingCandidates)
-    .select({ id: issues.id })
-    .from(waitingCandidates)
-    .innerJoin(issues, and(
-      eq(issues.id, waitingCandidates.issueId),
-      eq(issues.companyId, companyId),
-    ))
-    .where(and(
-      // Pre-filter columns that `externalConversationStateSql()` requires for
-      // `'waiting'` so PostgreSQL skips the correlated subplan on other rows.
-      sql`${issues.status} = 'in_review'`,
-      isNull(issues.executionRunId),
-      isNull(issues.monitorNextCheckAt),
-      sql`not (${nonIdleSlackIssueCondition()})`,
-    ));
   return idleRows.map((row) => row.id);
 }
 
@@ -154,10 +162,14 @@ export function scopedAttentionIssueCondition(
     : execution;
 }
 
-export function scopedApprovalExecutionIssueCondition(
+/**
+ * An approval's first linked task must be visible work or a 1:1 chat. A chat
+ * approval goes to the chat's person (PAP-15194).
+ */
+export function scopedApprovalAttentionIssueCondition(
   idleExternalChatIssueIds: readonly string[],
 ): SQL {
-  const execution = scopedExecutionIssueCondition(idleExternalChatIssueIds);
+  const execution = scopedAttentionIssueCondition(true, idleExternalChatIssueIds);
   return sql`not exists (
     select 1 from issue_approvals linked where linked.company_id = ${approvals.companyId}
       and linked.approval_id = ${approvals.id} and linked.issue_id = ${firstApprovalIssueId()}
@@ -609,6 +621,7 @@ export async function issueSummaryMap(
         assigneeAgentId: issues.assigneeAgentId,
         assigneeUserId: issues.assigneeUserId,
         conversationAgentId: issues.conversationAgentId,
+        conversationProjectId: issues.conversationProjectId,
         executionWorkspaceId: issues.executionWorkspaceId,
         createdAt: issues.createdAt,
         updatedAt: issues.updatedAt,
@@ -634,6 +647,7 @@ export async function issueSummaryMap(
       assigneeAgentId: issues.assigneeAgentId,
       assigneeUserId: issues.assigneeUserId,
       conversationAgentId: issues.conversationAgentId,
+      conversationProjectId: issues.conversationProjectId,
       executionWorkspaceId: issues.executionWorkspaceId,
       createdAt: issues.createdAt,
       updatedAt: issues.updatedAt,
@@ -662,6 +676,7 @@ export async function issueSummaryMap(
     assigneeAgentId: row.assigneeAgentId,
     assigneeUserId: row.assigneeUserId,
     conversationAgentId: row.conversationAgentId,
+    conversationProjectId: row.conversationProjectId,
     executionWorkspaceId: row.executionWorkspaceId,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,

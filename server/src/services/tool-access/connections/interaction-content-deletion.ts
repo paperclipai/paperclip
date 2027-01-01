@@ -355,8 +355,11 @@ export function scrubInteractionPayload(
               secretProposal: {
                 ...payload.secretProposal,
                 sourceSecretLabel: DELETED_TEXT,
-                configPath: "redacted",
-                targetAgentName: DELETED_TEXT,
+                ...(payload.secretProposal.proposedKey != null ? { proposedKey: "redacted" } : {}),
+                ...(payload.secretProposal.proposedDescription != null ? { proposedDescription: DELETED_TEXT } : {}),
+                ...(payload.secretProposal.configPath != null ? { configPath: "redacted" } : {}),
+                ...(payload.secretProposal.targetAgentName != null ? { targetAgentName: DELETED_TEXT } : {}),
+                ...(payload.secretProposal.proposedByAgentName != null ? { proposedByAgentName: DELETED_TEXT } : {}),
                 justification: DELETED_TEXT,
               },
             }
@@ -370,6 +373,26 @@ export function scrubInteractionPayload(
         title: DELETED_TEXT,
         instructions: DELETED_TEXT,
         message: null,
+        [RUN_CONTENT_DELETED_MARKER]: deletedAt,
+      };
+    case "recommend_routine_template":
+      return {
+        ...payload,
+        reason: DELETED_TEXT,
+        recommendedTitle: DELETED_TEXT,
+        instructions: DELETED_TEXT,
+        instructionTemplate: null,
+        sampleOutput: null,
+        assigneeAgentName: payload.assigneeAgentName ? DELETED_TEXT : null,
+        projectName: payload.projectName ? DELETED_TEXT : null,
+        setupFields: Array.isArray(payload.setupFields)
+          ? payload.setupFields.map((field) => {
+              if (!isPlainRecord(field)) return field;
+              const { autoFillValue: _omit, ...rest } = field;
+              return rest;
+            })
+          : payload.setupFields,
+        setupValues: {},
         [RUN_CONTENT_DELETED_MARKER]: deletedAt,
       };
     case "propose_automation": {
@@ -610,6 +633,7 @@ export function scrubInteractionResult(
         [RUN_CONTENT_DELETED_MARKER]: deletedAt,
       };
     case "suggest_routine":
+    case "recommend_routine_template":
     case "propose_automation":
       return {
         ...result,

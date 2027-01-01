@@ -964,7 +964,7 @@ POST /api/issues/{issueId}/interactions
 
 Use `ask_user_questions` for a short question card. Use `payload.questionSet` with `answerMode: "single_select"` or `"multi_select"`, an explicit `required` flag, and options with `id` and `label`. Use `customAnswer: { "enabled": true }` to offer a written alternative. Choice questions must offer at least two distinct, meaningful choices; use the canonical text presentation above for open-ended questions. Do not send `question`/`type: "text"` or an empty options array in a `payload.questions` entry. Omit `resolverPolicy` on `ask_user_questions` (agents cannot set `resolverPolicy: "human_only"` on questions).
 
-All text fields (`description`, `prompt`, `helpText`, and each option's `label` and `description`) render rich Markdown, including clickable links, Paperclip Record hover previews (`[Title](/<PREFIX>/records/item/<recordId>)`), issue references, and inline image thumbnails (`![alt](url)`). Always link every Record, document, issue, PR, or URL the human needs to inspect before deciding — never refer to an artifact by name alone — and embed image previews when asking the human to compare or approve visual assets.
+All text fields (`description`, `prompt`, `helpText`, and each option's `label` and `description`) render rich Markdown, including clickable links, Paperclip Record hover previews (`[Title](/<PREFIX>/databases/item/<recordId>)`), issue references, and inline image thumbnails (`![alt](url)`). Always link every Record, document, issue, PR, or URL the human needs to inspect before deciding — never refer to an artifact by name alone — and embed image previews when asking the human to compare or approve visual assets.
 
 ```json
 POST /api/issues/{issueId}/interactions
@@ -1414,7 +1414,7 @@ Terminal states: `done`, `cancelled`
 
 | Method | Path                               | Description                                                                              |
 | ------ | ---------------------------------- | ---------------------------------------------------------------------------------------- |
-| GET    | `/api/companies/:companyId/issues` | List issues, sorted by priority. Filters: `?status=`, `?assigneeAgentId=`, `?assigneeUserId=`, `?projectId=`, `?labelId=`, `?q=` (full-text search across title, identifier, description, comments) |
+| GET    | `/api/companies/:companyId/issues` | List issues, sorted by priority. Filters: `?status=`, `?assigneeAgentId=`, `?assigneeUserId=`, `?projectId=`, `?labelId=`, `?channel=`, `?kvLabel=`, `?q=` (full-text search across title, identifier, description, comments). Each of `ids` and `parentIds` takes 1–100 comma-separated UUIDs with view=index or view=rows without attention. Resolve display keys first with `GET /api/issues/{id}` (key in pathParams.id, view=core). Check the company and use `data.id` for each key. |
 | GET    | `/api/companies/:companyId/issues/count` | Count blocked issues that need attention. `?attention=blocked` is required; other requests return 400. Accepts issue-list filters such as `?status=`, `?assigneeAgentId=`, `?projectId=`, `?labelId=` and `?q=`, and rejects `?limit=` and `?offset=`. For any other count, page through `GET /api/companies/:companyId/issues` with `?limit=` (default 500, maximum 1000) and increasing `?offset=` until a page is empty, and count every returned issue |
 | GET    | `/api/issues/:issueId`             | Issue details + ancestors                                                                |
 | GET    | `/api/issues/:issueId/heartbeat-context` | Compact context for heartbeat: issue state, ancestor summaries, comment cursor, and `currentExecutionWorkspace` when one is linked |
@@ -1492,12 +1492,32 @@ Terminal states: `done`, `cancelled`
 | POST   | `/api/routine-triggers/public/:publicId/fire` | Fire webhook trigger from external system |
 | GET    | `/api/routines/:routineId/runs` | Run history (default 50) |
 | POST   | `/api/issues/:issueId/routine-suggestions` | Offer once to repeat the task you just finished as a routine (assignee agent only; experimental). See **Offer a routine after recurring work** in `SKILL.md` |
+| GET    | `/api/companies/:companyId/routine-templates` | Search the vetted installable routine template catalog with company connection readiness, suggested agent, and `alreadyInstalled` status (optional `q`, `category`, `connection`, `role`; requires `enableInstallableRoutines`) |
+| GET    | `/api/companies/:companyId/routine-templates/:ref` | Read one installable routine template in full (instructions, setup fields with auto-fill values, sample output, default policies, and connection status; `:ref` is slug or URL-encoded catalog key; requires `enableInstallableRoutines`) |
+| POST   | `/api/companies/:companyId/routine-templates/:ref/install` | Install a routine template into the company as a normal editable routine with schedule trigger (requires `enableInstallableRoutines`) |
+| POST   | `/api/issues/:issueId/routine-template-offers` | Post an inline, human-only routine template recommendation card on a task or chat (requires `enableInstallableRoutines`; prefer `recommend_routine_template` in Native Runner) |
+| POST   | `/api/issues/:issueId/routine-template-offers/:interactionId/accept` | Human-only acceptance of a routine template recommendation card (atomically installs the routine and settles the interaction) |
+| POST   | `/api/issues/:issueId/routine-template-offers/:interactionId/decline` | Human-only dismissal of a routine template recommendation card (`{ reason? }`) |
+| POST   | `/api/issues/:issueId/routine-template-offers/:interactionId/undo-decline` | Human-only reopen of a dismissed routine template recommendation card |
 
 Offer a routine after finishing recurring work (the person accepts or declines in the task conversation; you are not woken):
 
 ```
 POST /api/issues/{issueId}/routine-suggestions
 { "title": "Weekly competitor pricing summary", "instructions": "Check the pricing pages of Acme, Globex and Initech and summarize what changed since the last summary.", "cadence": { "frequency": "weekly", "dayOfWeek": "monday", "time": "09:00" }, "message": "Want me to put this summary together every Monday morning?" }
+```
+
+Recommend a vetted routine template inline (when `enableInstallableRoutines` is enabled; prefers `search_routine_templates` / `get_routine_template` / `recommend_routine_template` in Native Runner):
+
+```json
+POST /api/issues/{issueId}/routine-template-offers
+{
+  "templateRef": "hourly-pr-followup",
+  "reason": "Keeps open PR reviews and CI checks moving automatically every hour.",
+  "timezone": "America/Los_Angeles",
+  "setupValues": { "merge_mode": "ask" },
+  "idempotencyKey": "recommend:hourly-pr-followup:v1"
+}
 ```
 
 ### Areas and responsibilities
@@ -1656,11 +1676,15 @@ Full request body fields for a secret proposal:
   "name": "integrations/vendor/api-token",
   "description": "Optional operator-facing description",
   "value": "<pass directly from the secure source; do not paste into a transcript>",
-  "justification": "Credential supplied for the current task"
+  "justification": "Credential supplied for the current task",
+  "grantSelfAccess": true,
+  "envVarName": "VENDOR_API_TOKEN"
 }
 ```
 
 `name` is a slash-separated path without whitespace or empty segments. The value is limited to 64 KiB. The proposal is linked automatically to the authenticated heartbeat run and its origin issue.
+
+To also request access to the new secret as an environment variable on **yourself** in the same single approval, set `grantSelfAccess: true` (and optionally `envVarName`; if omitted, it defaults to an uppercased env var name derived from the secret's leaf name/key). Providing `envVarName` alone also opts into self-access. This single-approval self-access flow is strictly self-only and rejects any attempt to specify another agent; to request access for a reporting agent, use a separate `kind: "binding"` proposal.
 
 The response omits the credential. Use the returned proposal `id` to propose a binding; a binding to the proposing agent omits `targetAgentId`:
 
@@ -1820,7 +1844,7 @@ skill-file mutations and recovery-action resolution remain restricted.
 
 Paperclip Record Databases store persistent, company-scoped domain nouns (competitors, search queries, blog posts, candidates, leads, backlinks) inside lazy slash-path folders (`aeo/competitors`, `hiring/candidates`) — never confuse them with application PostgreSQL databases (`pnpm db:*`). Every record combines live-evolving typed columns (`text`, `number`, `boolean`, `select`, `multi_select`, `status`, `date`, `url`, `email`, `user`, `agent`, `relation` with automatic paired reverse columns, `files` backed by `assets`, `json`), idempotent `upsert` (`recordKey`, `externalRef`, or `naturalKeyColumns`), `expectedGeneration` Compare-And-Swap (`409 record_generation_conflict`), linked tasks, and a lazy-allocated revisioned Markdown page body ("Row = Page").
 
-All Record Databases REST routes, Native Runner `search_api` / `call_api` operations, and `npx paperclipai records` (`pc records`) CLI commands are **always active for agents** even when the `enableRecords` experimental Web UI toggle is off (`enableRecords` only gates the browser `/<prefix>/records/*` pages). In Native Runner `call_api`, pass the database UUID `id` as `:dbRef` whenever a database lives under a nested slash-path (`aeo/competitors`); direct HTTP/CLI callers may pass either the UUID or URL-encoded slash-path (`aeo%2Fcompetitors`).
+All Record Databases REST routes, Native Runner `search_api` / `call_api` operations, and `npx paperclipai records` (`pc records`) CLI commands are always active alongside the browser `/<prefix>/databases/*` pages. In Native Runner `call_api`, pass the database UUID `id` as `:dbRef` whenever a database lives under a nested slash-path (`aeo/competitors`); direct HTTP/CLI callers may pass either the UUID or URL-encoded slash-path (`aeo%2Fcompetitors`).
 
 | Method | Path | Description |
 | ------ | ---- | ----------- |

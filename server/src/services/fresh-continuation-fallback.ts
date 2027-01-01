@@ -24,7 +24,6 @@ import { hasHumanGateEvidence } from "./recovery/human-gate-evidence.js";
 import { abandonUnverifiedRemoteWorkspaceEpoch } from "./remote-workspace-epoch-abandonment.js";
 import { isAbandonedPreparedRemoteWorkspace } from "./remote-workspace-abandoned-preparation.js";
 import { notifyRoutineExecutionStatus } from "./routine-execution-status-notifications.js";
-import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { readRunCancellation } from "./run-cancellation.js";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
@@ -32,9 +31,8 @@ import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 import { RESTART_CLASS_FAILURE_CODES, continuationCauseIsSystemOwned, isLegacyLaunchUnpreparedFailure, isPersonOwnedFailureCode }
   from "./continuation-cause.js";
 import {
-  FRESH_CONTINUATION_SCHEMA,
-  consecutiveFreshContinuationCount,
-  sharedContinuationAttempts,
+  FRESH_CONTINUATION_MAX_IDENTICAL_FAILURES, FRESH_CONTINUATION_SCHEMA, consecutiveFreshContinuationCount, freshContinuationResetAt,
+  identicalFailureLimitReached, sharedContinuationAttempts,
 } from "./recovery/continuation-ledger.js";
 import { isPreDispatchResourceWait } from "./pre-dispatch-execution-evidence.js";
 import { BACKLOG_CONTINUATION_MAX_AGE_MS, FRESH_CONTINUATION_CHECK_KEY, FRESH_CONTINUATION_LIMIT_REACHED_REASON, endedBeforeStartingWorkSql,
@@ -78,10 +76,11 @@ export { AUTOMATIC_CONTINUATION_WAKE_REASONS, PERSON_OWNED_FAILURE_CODES, isPers
  * most `FRESH_CONTINUATIONS_PER_HOUR` continuations in a rolling hour (then it
  * backs off and is checked again), and at most
  * `FRESH_CONTINUATION_MAX_CONSECUTIVE` consecutive non-progressing fresh
- * continuations across hours until a run succeeds or a person intervenes.
+ * continuations across hours until a run succeeds or a person intervenes, or
+ * fewer when consecutive runs failed the same way (`identicalFailureLimitReached`).
  */
 
-export { FRESH_CONTINUATION_SCHEMA };
+export { FRESH_CONTINUATION_MAX_IDENTICAL_FAILURES, FRESH_CONTINUATION_SCHEMA };
 export const FRESH_CONTINUATION_ACTOR = "fresh-continuation" as const;
 /** Cause of the record written when the run left no hold of its own. Not an execution blocker. */
 export const FRESH_CONTINUATION_CAUSE = "fresh_continuation" as const;
@@ -593,7 +592,13 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
 
   // (c) Bounded per task: hard consecutive non-progressing cap across hours and
   // cadences, plus the restart lane's rolling hourly cap with backoff.
-  const consecutive = await consecutiveFreshContinuationCount(tx, companyId, issue.id, FRESH_CONTINUATION_MAX_CONSECUTIVE);
+  const resetAt = await freshContinuationResetAt(tx, companyId, issue.id);
+  if (await identicalFailureLimitReached(tx, { companyId, issueId: issue.id, run, resetAt })) {
+    logger.warn({ runId: run.id, issueId: issue.id, failureCode: run.errorCode, limit: FRESH_CONTINUATION_MAX_IDENTICAL_FAILURES },
+      "Fresh continuation stopped: the task failed the same way on consecutive runs");
+    return { kind: "person_owned", reason: FRESH_CONTINUATION_LIMIT_REACHED_REASON };
+  }
+  const consecutive = await consecutiveFreshContinuationCount(tx, companyId, issue.id, FRESH_CONTINUATION_MAX_CONSECUTIVE, resetAt);
   if (consecutive >= FRESH_CONTINUATION_MAX_CONSECUTIVE) {
     logger.warn(
       { runId: run.id, issueId: issue.id, consecutive, limit: FRESH_CONTINUATION_MAX_CONSECUTIVE },
@@ -694,7 +699,6 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionReplacement);
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
-  await notifyStatusCardIssueChange(tx, companyId);
   await notifyRoutineExecutionStatus(tx, issue.id, companyId);
   if (delivery === "saved_input") await notifyDeferredWakesForIssue(tx, { companyId, issueId: issue.id });
 
@@ -805,7 +809,6 @@ async function settleLateHolds(tx: Db, input: { companyId: string; issue: typeof
   const { companyId, issue, run, prior, holds, now } = input;
   if (!holds.length) return;
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionContinuation);
-  await notifyStatusCardIssueChange(tx, companyId);
   await notifyRoutineExecutionStatus(tx, issue.id, companyId);
   const ownsBlock = issue.status === "blocked" && holds.some(hold => holdOwnsBlockedStatus(hold, issue, run));
   const delivery = String(prior.evidence.continuationDelivery);

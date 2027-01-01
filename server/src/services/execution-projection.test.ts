@@ -43,6 +43,51 @@ const project = (
 ) => projectExecution(r, c, pending, undefined, now);
 
 describe("execution truth projection", () => {
+  it("tracks Muse detector silence and recovery during the same unaccepted offer", () => {
+    const offeredAt = new Date(now.getTime() - 30_000);
+    const initialContact = new Date(now.getTime() - 90_000);
+    const silence = new Date(now.getTime() + 1);
+    const view = (at: Date, receiverContactAt: Date | null, held = false) =>
+      projectExecution(run(), coordinator(), [], undefined, at, { provider: "muse", offeredAt, receiverContactAt, state: held ? "held" : "waiting" });
+    const waiting = {
+      phase: "waiting_for_provider", label: "Waiting for Muse", cause: null, canStop: true,
+      lastConfirmedActivityAt: offeredAt.toISOString(),
+    };
+    expect(view(now, initialContact)).toMatchObject(waiting);
+    expect(view(silence, initialContact)).toMatchObject({
+      ...waiting, label: "No recent Muse detector check", cause: "muse_receiver_wait",
+      nextAction: expect.stringContaining("Runtime"),
+    });
+    expect(view(silence, initialContact, true)).toMatchObject({
+      label: "Muse paused for review", cause: "muse_offer_held", canStop: true,
+    });
+    expect(view(silence, silence)).toMatchObject(waiting);
+    expect(view(silence, null)).toMatchObject(waiting);
+  });
+
+  it("distinguishes a reported Muse review hold from an ordinary wait and preserves Stop", () => {
+    const decision = (held: boolean, r = run()) =>
+      projectExecution(r, undefined, [], undefined, now, { provider: "muse", offeredAt: now, state: held ? "held" : "waiting" });
+    expect(decision(false)).toMatchObject({ phase: "waiting_for_provider", label: "Waiting for Muse", cause: null });
+    expect(decision(true)).toMatchObject({
+      phase: "waiting_for_provider", cause: "muse_offer_held", label: "Muse paused for review",
+      canStop: true, nextAction: expect.stringContaining("Stop in Paperclip"),
+    });
+    expect(decision(true, run({ status: "cancelled", finishedAt: now })).phase).not.toBe("waiting_for_provider");
+  });
+
+  it.each([
+    ["worker", "Confirm earlier Muse worker stopped"],
+    ["effects", "Review unresolved Muse effects"],
+  ] as const)("explains a Muse Stop hold for %s without overriding another wait", (wait, label) => {
+    const queued = (errorCode: string | null) => projectExecution(
+      run({ status: "queued", startedAt: null, errorCode }), undefined, [], undefined, now, undefined,
+      false, undefined, false, undefined, undefined, false, null, null, wait,
+    );
+    expect(queued(null)).toMatchObject({ phase: "queued", cause: "muse_stop_wait", label, canStop: true });
+    expect(queued("existing_wait").cause).toBe("existing_wait");
+  });
+
   it.each(["requested", "acknowledged"])("shows a %s operator Stop without calling it a failed attempt", state => {
     const stopped = run({ status: "cancelled", runtimeMode: "legacy", finishedAt: now, errorCode: "cancelled",
       resultJson: { cancellation: { source: "operator", expected: true, initiator: { type: "user", id: "board" },
@@ -82,12 +127,28 @@ describe("execution truth projection", () => {
     if (state === "continued") expect(projected.successorRunId).toBe("new");
   });
 
+  it("preserves legacy failure deadlines but excludes historical deadlines after retry promotion or Stop", () => {
+    const scheduledRetryAt = new Date(now.getTime() + 30_000);
+    const deadline = (status: string, scheduledRetryReason: string | null) =>
+      projectExecution(run({ status, scheduledRetryAt, scheduledRetryReason }), undefined, [], undefined, now).retryAt;
+    expect(deadline("failed", null)).toBe(scheduledRetryAt.toISOString());
+    expect(deadline("scheduled_retry", "transient_failure")).toBe(scheduledRetryAt.toISOString());
+    for (const status of ["queued", "running", "cancelled", "failed", "succeeded"]) {
+      expect(deadline(status, "transient_failure")).toBeNull();
+    }
+  });
+
   it("offers Stop for every live run, including a long-silent native turn", () => {
     const silentSince = new Date(now.getTime() - 35 * 60_000);
     const silent = run({ lastUsefulActionAt: silentSince, startedAt: silentSince });
     expect(project(silent)).toMatchObject({ phase: "working", canStop: true });
     expect(project(run({ runtimeMode: "legacy" }), undefined).canStop).toBe(true);
     expect(projectExecution(run({ status: "queued", startedAt: null }), undefined, [], undefined, now).canStop).toBe(true);
+    const retry = run({ status: "scheduled_retry", runtimeMode: "legacy", startedAt: null,
+      retryOfRunId: "previous", scheduledRetryReason: "transient_failure", scheduledRetryAt: new Date(now.getTime() + 30_000) });
+    expect(projectExecution(retry, undefined, [], undefined, now)).toMatchObject({ phase: "retry_scheduled", canStop: true });
+    expect(projectExecution(retry, undefined, [], undefined, new Date(now.getTime() + 31_000)))
+      .toMatchObject({ phase: "reconnecting", canStop: true });
     for (const status of ["succeeded", "cancelled", "timed_out", "failed"] as const) {
       expect(project(run({ status }), undefined).canStop).toBe(false);
     }
@@ -173,6 +234,45 @@ describe("execution truth projection", () => {
       evidence: { ...action.evidence, workspaceRecovery: { ...action.evidence.workspaceRecovery,
         runId: "5f227d75-b314-4511-bf23-9c615277e69b" } },
     }, now).nextAction).toBe(action.nextAction);
+  });
+
+  it("projects acpx_stalled_tool through the same checking-recovery window as native_provider_terminal_failed", () => {
+    const failed = run({
+      id: "stalled-run",
+      status: "failed",
+      errorCode: "acpx_stalled_tool",
+      finishedAt: new Date(now.getTime() - 10_000),
+    });
+    expect(
+      projectExecution(
+        failed,
+        coordinator({ phase: "terminal_failure", failureCode: "acpx_stalled_tool" }),
+        [],
+        undefined,
+        now,
+      ),
+    ).toMatchObject({
+      phase: "reconnecting",
+      label: "Checking recovery",
+      recoveryOwner: "agent",
+    });
+    expect(
+      projectExecution(
+        failed,
+        coordinator({
+          phase: "terminal_failure",
+          failureCode: "acpx_stalled_tool",
+          failureDetail: { replacementDenied: "uncertain_external_action" },
+        }),
+        [],
+        undefined,
+        now,
+      ),
+    ).toMatchObject({
+      phase: "recovery_needed",
+      recoveryOwner: "board",
+      cause: "uncertain_external_action",
+    });
   });
 
   it("keeps cleanup quarantine visible without a coordinator or recovery row", () => {

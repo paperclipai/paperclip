@@ -8,7 +8,7 @@ import { DurablePrpControlPlane as DurablePrpControlPlaneClass, type DurablePrpC
 import { dispatchToolCallback, TOOL_CALLBACK_INTERRUPTED_CODE, toolCallbackOwnedByThisProcess } from "../control-plane/orphaned-tool-callback.js";
 import { expect, it, vi } from "vitest";
 import { createCapabilityRunnerdCodexTransport, type CapabilityRunnerdCodexTransportOptions } from "./runnerd-codex-transport.js";
-import { createRunnerProviderLaunch, runnerLaunchRequirementsDigest, runnerProviderLaunchRequirements, type RunnerProviderLaunchRequirements } from "./runner-provider-launch.js";
+import { createRunnerProviderLaunch, preparedLaunchPolicy, runnerLaunchRequirementsDigest, runnerProviderLaunchRequirements, type RunnerProviderLaunchRequirements } from "./runner-provider-launch.js";
 import { defaultCapabilityRunnerdBinary, fakeCodex, fakeCodexArgs } from "../../test/support/runnerd-transport.js";
 import { createNativeSessionBackend } from "../backends/native-backend-factory.js";
 import type { NativeExecutionInput } from "../contracts/native-execution.js";
@@ -278,7 +278,7 @@ it.each([["launch", "default"], ["adopt", "default"], ["adopt-denied", "default"
     await resumed.transport.attachRun!({ ...target, ...(grant ? { currentRunGrant: grant } : {}) });
     expect(prepare.mock.calls.at(-1)?.[0].instructions).toBe(grant?.instructions ?? requirements.instructions);
     if (policy === "saved") expect(prepare.mock.calls.at(-1)?.[0].settings.disableCodexWebSearch).toBe(true);
-    expect((await read(fixture.coreFile)).preparedLaunchConfigurations).toContainEqual({ identity: target, configurationId: "target-configuration" });
+    expect((await read(fixture.coreFile)).preparedLaunchConfigurations).toContainEqual({ identity: target, configurationId: "target-configuration", launchPolicy: preparedLaunchPolicy(requirements) });
     expect((await read(join(fixture.root, "launch-preparation.json"))).entries).toContainEqual(expect.objectContaining({ prepared: expect.objectContaining({ configurationId: "target-configuration" }) }));
     if (mode === "launch") {
       expect(attachedAuthority.store.state.identity).toEqual(target);

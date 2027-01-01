@@ -75,6 +75,7 @@ import { traceparentFromContextToken } from "../instrumentation.ts";
 import { ROOT_CONTEXT, trace } from "@opentelemetry/api";
 import { buildNativeHarnessBackupManifest } from "../services/native-runtime/native-session-executor.ts";
 import { createNativeHarnessBackupStamp } from "../services/native-runtime/native-harness-backup-stamp.ts";
+import { registerAttachedTaskRunnerProbe } from "../services/native-runtime/attached-task-runners.js";
 import { environmentRunOrchestrator } from "../services/environment-run-orchestrator.js";
 import { claimNativeRestartRecoveries } from "../services/native-runtime/native-restart-recovery.js";
 import { NATIVE_PREPARATION_FENCING_VERSION } from "../services/native-runtime/native-active-runs.js";
@@ -1305,23 +1306,44 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     expect(offlineManager.call).not.toHaveBeenCalled();
   });
 
-  it("treats a sandbox plugin errored by activation timeouts as restarting while it re-activates", async () => {
+  it.each([
+    { recovery: "in_flight", lastError: "Activation timed out after 4 retries: initialize" },
+    { recovery: "cooldown", lastError: "Activation timed out after 4 retries: initialize" },
+    { recovery: "unavailable", lastError: "Activation timed out after 4 retries: initialize" },
+    { recovery: "unavailable", lastError: "Activation failed: invalid manifest" },
+  ] as const)("classifies fresh sandbox lease refusal during $recovery ($lastError)", async ({ recovery, lastError }) => {
     const { companyId, environment, runId, pluginId } = await seedReusablePluginSandboxLease();
     const input = { companyId, environment, issueId: null, heartbeatRunId: runId, persistedExecutionWorkspace: null };
-    await db.update(plugins).set({ status: "error", lastError: "Activation timed out after 4 retries: Worker initialize failed" })
-      .where(eq(plugins.id, pluginId));
-    const requestActivationTimeoutRecovery = vi.fn(() => true);
+    await db.update(plugins).set({ status: "error", lastError }).where(eq(plugins.id, pluginId));
+    const requestActivationTimeoutRecovery = vi.fn(() => recovery);
     const manager = { isRunning: () => false, call: vi.fn(), requestActivationTimeoutRecovery } as unknown as PluginWorkerManager;
     const refusal = await environmentRuntimeService(db, { pluginWorkerManager: manager, pluginWorkerReadyTimeoutMs: 0 })
       .acquireRunLease(input).catch(error => error);
-    expect(refusal).toBeInstanceOf(PluginWorkerUnavailableError);
-    expect(requestActivationTimeoutRecovery).toHaveBeenCalledWith(expect.objectContaining({ id: pluginId, status: "error" }));
+    expect(requestActivationTimeoutRecovery).toHaveBeenCalledWith(expect.objectContaining({ id: pluginId, status: "error", lastError }));
+    if (recovery === "unavailable") {
+      expect(refusal).not.toBeInstanceOf(PluginWorkerUnavailableError);
+      expect(refusal.message).toContain("but that plugin is currently error");
+    } else {
+      expect(refusal).toBeInstanceOf(PluginWorkerUnavailableError);
+      expect(refusal.code).toBe("plugin_worker_unavailable");
+    }
+    expect(manager.call).not.toHaveBeenCalled();
+  });
 
-    requestActivationTimeoutRecovery.mockReturnValue(false);
-    const terminal = await environmentRuntimeService(db, { pluginWorkerManager: manager, pluginWorkerReadyTimeoutMs: 0 })
-      .acquireRunLease(input).catch(error => error);
-    expect(terminal).not.toBeInstanceOf(PluginWorkerUnavailableError);
-    expect((terminal as Error).message).toContain("but that plugin is currently error");
+  it.each([true, false])("keeps lease cleanup on hold during activation cooldown (pinned: %s)", async pinned => {
+    const { pluginId, environment, reusableLease } = await seedReusablePluginSandboxLease();
+    await db.update(plugins).set({ status: "error", lastError: "Activation timed out after 4 retries: initialize" })
+      .where(eq(plugins.id, pluginId));
+    await db.update(environmentLeases).set({
+      status: "pending_cleanup",
+      metadata: { ...reusableLease.metadata, ...(pinned ? { creationOperationId: randomUUID() } : {}) },
+    }).where(eq(environmentLeases.id, reusableLease.id));
+    const lease = (await environmentService(db).getLeaseById(reusableLease.id))!;
+    const requestActivationTimeoutRecovery = vi.fn(() => "cooldown");
+    const manager = { isRunning: () => false, call: vi.fn(), requestActivationTimeoutRecovery } as unknown as PluginWorkerManager;
+    const service = environmentRuntimeService(db, { pluginWorkerManager: manager });
+    await expect(service.retryPendingSandboxTeardown({ environment, lease })).rejects.toThrow("is not_ready");
+    expect(requestActivationTimeoutRecovery).toHaveBeenCalledWith(expect.objectContaining({ id: pluginId }));
     expect(manager.call).not.toHaveBeenCalled();
   });
 
@@ -1408,10 +1430,11 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     { name: "Antigravity where the driver declares it", adapterConfig: { ...antigravity, lifecycleMode: "warm" }, environmentMode: undefined, warmAdapters: ["antigravity_runtime"], warm: true },
     { name: "OpenCode saved as warm", adapterConfig: { provider: "opencode", model: "openrouter/x/y", lifecycleMode: "warm" }, environmentMode: undefined, warmAdapters: ["antigravity_runtime"], warm: false },
     { name: "Claude", adapterConfig: { provider: "acpx", acpxAgent: "claude", lifecycleMode: "warm" }, environmentMode: undefined, warmAdapters: undefined, warm: true },
+    { name: "Claude with its Runner still up", adapterConfig: { provider: "acpx", acpxAgent: "claude", lifecycleMode: "warm" }, environmentMode: undefined, warmAdapters: undefined, warm: true, attached: true },
     { name: "Codex", adapterConfig: { provider: "codex", lifecycleMode: "warm" }, environmentMode: undefined, warmAdapters: undefined, warm: true },
     { name: "Grok", adapterConfig: { provider: "acpx", acpxAgent: "grok", lifecycleMode: "warm" }, environmentMode: undefined, warmAdapters: undefined, warm: false },
     { name: "Copilot where the driver declares it", adapterConfig: { provider: "acpx", acpxAgent: "copilot", model: "gpt-5", lifecycleMode: "warm" }, environmentMode: undefined, warmAdapters: ["copilot_runtime"], warm: true },
-  ])("resolves the plugin task lifecycle and any kept warm task for $name", async ({ adapterConfig, environmentMode, warmAdapters, warm }) => {
+  ])("resolves the plugin task lifecycle and any kept warm task for $name", async ({ adapterConfig, environmentMode, warmAdapters, warm, attached = false }) => {
     const pluginId = randomUUID(), pluginKey = "paperclip.test-driver-warm";
     const seeded = await seedEnvironment({ driver: "plugin", config: { pluginKey, driverKey: "tasks",
       ...(environmentMode ? { runnerLifecycleMode: environmentMode } : {}) } });
@@ -1443,8 +1466,15 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     await db.update(environmentLeases).set({ status: "retained" }).where(eq(environmentLeases.id, kept.lease.id));
     await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, keptRunId));
 
-    const next = await orchestrator.acquireForRun({ ...input, heartbeatRunId: seeded.runId });
+    const unregister = registerAttachedTaskRunnerProbe(taskId => attached && taskId === "task-1");
+    const next = await orchestrator.acquireForRun({ ...input, heartbeatRunId: seeded.runId }).finally(unregister);
     expect(next.lease.metadata?.runnerTaskLifecyclePolicy).toEqual(policy);
+    expect(next.lease.metadata?.runnerTaskAttached).toBeUndefined();
+    if (warm) {
+      const resume = call.mock.calls.find(([, method]) => method === "environmentResumeLease")![2] as { leaseMetadata: Record<string, unknown> };
+      expect(resume.leaseMetadata).toMatchObject({ runnerTaskLifecyclePolicy: policy });
+      expect(resume.leaseMetadata.runnerTaskAttached).toBe(attached ? true : undefined);
+    }
     expect(call.mock.calls.map(([, method]) => method)).toEqual(warm
       ? ["environmentAcquireLease", "environmentResumeLease"]
       : ["environmentAcquireLease", "environmentReleaseLease", "environmentAcquireLease"]);
@@ -1642,6 +1672,74 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     });
     expect(third.lease.providerLeaseId).toBe("sandbox-2");
     expect(acquireCount).toBe(2);
+  });
+
+  it("settles a retryable pending_cleanup prior plugin lease inline during acquireRunLease once the plugin recovers", async () => {
+    const pluginId = randomUUID();
+    const pluginKey = "paperclip.test-inline-pending-cleanup-recovery";
+    const seeded = await seedEnvironment({ driver: "plugin", config: { pluginKey, driverKey: "tasks", runnerLifecycleMode: "warm" } });
+    await insertSandboxProviderPlugin(pluginId, { pluginKey, environmentDrivers: [{
+      driverKey: "tasks", kind: "sandbox_provider", supportsTasks: true, warmTaskVersion: 1, sessionHandoffVersion: 1,
+    }] });
+    const issueId = randomUUID(), sessionId = randomUUID(), secondRunId = randomUUID(), thirdRunId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId: seeded.companyId, title: "Inline pending cleanup", status: "in_progress" });
+    await db.insert(heartbeatRuns).values([
+      { id: secondRunId, companyId: seeded.companyId, agentId: seeded.agentId, status: "running" },
+      { id: thirdRunId, companyId: seeded.companyId, agentId: seeded.agentId, status: "running" },
+    ]);
+    let acquireCount = 0;
+    let releaseHealthy = false;
+    const call = vi.fn(async (_plugin: string, method: string, params: any) => {
+      if (method === "environmentAcquireLease") {
+        acquireCount += 1;
+        return { providerLeaseId: `sandbox-${acquireCount}`, metadata: { ownershipGeneration: `gen-${acquireCount}` } };
+      }
+      if (method === "environmentReleaseLease") {
+        if (!releaseHealthy) throw new Error("transient provider timeout");
+        return { providerLeaseId: params.providerLeaseId, state: "stopped" };
+      }
+      if (method === "environmentTask") {
+        if (params.operation.kind === "status") {
+          return { kind: "status", taskId: params.taskId, phase: "cancelled", executionStopped: true, sessionStateAvailable: false };
+        }
+        return { kind: "accepted", taskId: params.taskId };
+      }
+      throw new Error(`Unexpected plugin method: ${method}`);
+    });
+    const runtime = environmentRuntimeService(db, { pluginWorkerManager: {
+      isRunning: () => true,
+      call,
+      getWorker: () => ({ supportedMethods: ["environmentResumeLease", "environmentReleaseLease", "environmentTask"] }),
+    } as unknown as PluginWorkerManager });
+    const orchestrator = environmentRunOrchestrator(db, { environmentRuntime: runtime });
+    const acquisitionInput = { companyId: seeded.companyId, environment: seeded.environment, issueId, agentId: seeded.agentId,
+      persistedExecutionWorkspace: null, adapterType: "paperclip_runner", selectedEnvironmentId: seeded.environment.id,
+      localEnvironmentId: randomUUID(), admittedLifecycleMode: "warm" as const, executionWorkspaceSettings: null };
+
+    const first = await orchestrator.acquireForRun({ ...acquisitionInput, heartbeatRunId: seeded.runId });
+    await db.update(environmentLeases).set({ status: "retained", metadata: { ...first.lease.metadata, runnerTaskIdentity: { sessionId } } })
+      .where(eq(environmentLeases.id, first.lease.id));
+
+    // R2 fails releasing R1's lease and moves it to pending_cleanup.
+    const r2Err = await orchestrator.acquireForRun({
+      ...acquisitionInput,
+      heartbeatRunId: secondRunId,
+      runnerTaskResumeSessionId: null,
+    }).catch((err: unknown) => err);
+    expect(findPluginRunnerTaskCleanupPendingError(r2Err)).not.toBeNull();
+    expect(acquireCount).toBe(1);
+
+    // Provider recovers; R3 settles R1's retryable pending_cleanup lease inline and acquires sandbox-2 without failing.
+    releaseHealthy = true;
+    const third = await orchestrator.acquireForRun({
+      ...acquisitionInput,
+      heartbeatRunId: thirdRunId,
+      runnerTaskResumeSessionId: null,
+    });
+    expect(third.lease.providerLeaseId).toBe("sandbox-2");
+    expect(acquireCount).toBe(2);
+    const [settled] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, first.lease.id));
+    expect(settled).toMatchObject({ status: "released", cleanupStatus: "success" });
   });
 
   it("gives a permanent pending_cleanup refusal its own error code without making it retryable", async () => {
@@ -4642,17 +4740,25 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     expect(call).toHaveBeenCalledOnce();
   });
 
-  it.each(["ready", "error"] as const)("refuses an exact resume as a retryable stopped worker while the %s plugin re-activates", async status => {
+  it.each([
+    { status: "ready", recovery: "unavailable" },
+    { status: "error", recovery: "in_flight" },
+    { status: "error", recovery: "cooldown" },
+  ] as const)("checks exact resume readiness for a $status sandbox plugin ($recovery)", async ({ status, recovery }) => {
     const seeded = await seedReusablePluginSandboxLease("paperclip_runner");
     const lease = (await environmentService(db).getLeaseById(seeded.reusableLease.id))!;
     await db.update(plugins).set({ status, lastError: status === "error" ? "Activation timed out after 4 retries: initialize" : null })
       .where(eq(plugins.id, seeded.pluginId));
     const call = vi.fn();
-    const requestActivationTimeoutRecovery = vi.fn(() => true);
+    const requestActivationTimeoutRecovery = vi.fn(() => recovery);
     const workerManager = { isRunning: () => false, call, getWorker: () => undefined, requestActivationTimeoutRecovery } as unknown as PluginWorkerManager;
     const error = await environmentRuntimeService(db, { pluginWorkerManager: workerManager, pluginWorkerResumeWaitMs: 50, pluginWorkerReadyPollMs: 5 })
       .resumeRunLease({ environment: seeded.environment, lease }).catch(caught => caught);
-    expect(error).toBeInstanceOf(PluginWorkerUnavailableError);
+    if (recovery === "cooldown") {
+      expect(error.message).toContain("cannot be resumed by its verified provider");
+    } else {
+      expect(error).toBeInstanceOf(PluginWorkerUnavailableError);
+    }
     expect(call).not.toHaveBeenCalled();
     expect(requestActivationTimeoutRecovery).toHaveBeenCalledTimes(status === "error" ? 1 : 0);
   });

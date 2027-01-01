@@ -201,9 +201,7 @@ const support = await getEmbeddedPostgresTestSupport();
     expect((await get(f, crossCompany)).status).toBe(401);
     const foreignRun = createLocalAgentJwt(f.agentId, f.companyId, "codex_local", other.runId, null)!;
     const foreign = await get(f, foreignRun);
-    expect(foreign.status).toBe(200);
-    expect(foreign.body).toMatchObject({ runId: other.runId, identityContextId: null, onBehalfOfUserId: null,
-      onBehalfOfMemberships: [] });
+    expect(foreign.status).toBe(401);
     await db.update(heartbeatRuns).set({ activeIdentityContextId: other.identity.id }).where(eq(heartbeatRuns.id, f.runId));
     const mismatched = await get(f);
     expect(mismatched.body).toMatchObject({ identityContextId: null, onBehalfOfUserId: "stale-claim-user" });

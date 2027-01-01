@@ -3,7 +3,7 @@ import {
   connectionAgentInstructionsSchema,
   connectionInstructionContext,
   connectionInstructionsConfig,
-  getConnectableAppDefinition,
+  getCatalogConnectableAppDefinition,
   type ConnectionInstructionsSnapshot,
   type ToolConnection,
 } from "@paperclipai/shared";
@@ -18,7 +18,7 @@ export function connectionInstructionBlock({ connection, grantId }: InstructionS
   const parsed = connectionAgentInstructionsSchema.safeParse(connection.agentInstructions);
   if (!parsed.success || !parsed.data.enabled) return null;
   const config = connectionInstructionsConfig(connection);
-  const app = typeof config.sourceTemplateKey === "string" ? getConnectableAppDefinition(config.sourceTemplateKey) : null;
+  const app = typeof config.sourceTemplateKey === "string" ? getCatalogConnectableAppDefinition(config.sourceTemplateKey) : null;
   const context = connectionInstructionContext(app, config);
   if (!context) return null;
   const provenance = JSON.stringify({ connectionId: connection.id, connectionName: connection.name, grantId, connector: config.sourceTemplateKey, method: config.connectionMethodKey, template: parsed.data.template, context });

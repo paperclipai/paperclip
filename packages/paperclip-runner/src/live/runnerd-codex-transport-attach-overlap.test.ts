@@ -926,4 +926,64 @@ describe("runnerd warm attach registration and prepareLaunch overlap", () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it("settles overlapped prepareLaunch before attachRun rejects when overlapped controlPlaneRegistration fails", async () => {
+    const root = await mkdtemp(join(tmpdir(), "runnerd-attach-prep-drain-"));
+    const binary = defaultCapabilityRunnerdBinary();
+    const artifact = {
+      version: "0.3.0",
+      digest: `sha256:${createHash("sha256").update(await readFile(binary)).digest("hex")}`,
+    };
+    const identity = {
+      runnerInstanceId: "attach-prep-drain-runner",
+      environmentLeaseId: "attach-prep-drain-lease",
+      runId: "run-1",
+      normalizedSessionId: "attach-prep-drain-session",
+      turnId: "turn-1",
+      itemId: "item-1",
+    };
+
+    let attachPhase = false;
+    let prepareSettled = false;
+    const registered = new WeakSet<object>();
+    const registrationError = new Error("attach_registration_failed");
+    const handle = createCapabilityRunnerdCodexTransport({
+      provider: "codex",
+      runnerArtifact: artifact,
+      runnerProcessLauncher: localRunnerLauncher(binary),
+      stateDirectory: root,
+      prpIdentity: identity,
+      authorizeRunnerAdoption: async () => undefined,
+      controlPlaneRegistration: async (authority) => {
+        if (attachPhase) throw registrationError;
+        if (!registered.has(authority)) {
+          await authority.start();
+          registered.add(authority);
+        }
+        return { release: vi.fn(), checkpoint: vi.fn() };
+      },
+      prepareLaunch: async (requirements) => {
+        if (attachPhase) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 60));
+          prepareSettled = true;
+        }
+        return preparedLaunch(requirements, root, attachPhase ? "cfg-run-2" : "cfg-run-1");
+      },
+    });
+    try {
+      await handle.transport.request("thread/start", { cwd: root, model: "selected-model", dynamicTools: [] });
+      attachPhase = true;
+      await expect(
+        handle.transport.attachRun!({
+          runId: "run-2",
+          turnId: "turn-2",
+          itemId: "item-2",
+        }),
+      ).rejects.toBe(registrationError);
+      expect(prepareSettled).toBe(true);
+    } finally {
+      await handle.transport.close().catch(() => undefined);
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

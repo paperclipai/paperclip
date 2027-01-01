@@ -4,7 +4,7 @@ import {
   normalizeCredentialsPayload,
   normalizeStartAuthorizationResult,
 } from "../services/oauth-broker-plugin-validation.js";
-import { GMAIL_CONNECTOR_SCOPES } from "../services/paperclip-cloud-connector.js";
+import { GMAIL_CONNECTOR_SCOPES } from "../services/oauth-broker-types.js";
 
 const COMPANY_ID = "11111111-1111-4111-8111-111111111111";
 const BROKER_ORIGIN = "https://broker.example";

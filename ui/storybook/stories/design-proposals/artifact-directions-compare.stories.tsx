@@ -1,9 +1,9 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { useEffect, useState } from "react";
-import { installApiStub } from "@/artifact-directions/api-stub";
-import { DIRECTION_IDS, KIT_META, loadKit, type DirectionId, type DirectionKit } from "@/artifact-directions/kit";
-import { KindsSheet } from "@/artifact-directions/frames/KindsSheet";
-import { SURFACE_IDS, SurfaceView, type SurfaceId } from "@/artifact-directions/frames/SurfaceView";
+import { installApiStub } from "../../support/artifact-directions/api-stub";
+import { DIRECTION_IDS, KIT_META, loadKit, type DirectionId, type DirectionKit } from "../../support/artifact-directions/kit";
+import { KindsSheet } from "../../support/artifact-directions/frames/KindsSheet";
+import { SURFACE_IDS, SurfaceView, type SurfaceId } from "../../support/artifact-directions/frames/SurfaceView";
 
 /**
  * Every direction in the artifact-directions lab, switchable from Controls, so

@@ -40,7 +40,7 @@ const DB: ChatRecordDatabaseRef = {
   path: "marketing/deliverables",
   name: "Deliverables",
   singularName: "Deliverable",
-  href: "/records/marketing/deliverables",
+  href: "/databases/marketing/deliverables",
 };
 
 const COLUMNS: ChatRecordTableColumn[] = [
@@ -52,7 +52,7 @@ const ROWS: ChatRecordTableRow[] = Array.from({ length: 5 }, (_, idx) => ({
   id: `rec-${idx + 1}`,
   recordKey: `deliv-${idx + 1}`,
   title: `Launch Deliverable ${idx + 1}`,
-  href: `/records/item/rec-${idx + 1}`,
+  href: `/databases/item/rec-${idx + 1}`,
   mutation: idx === 0 ? "created" : "updated",
   status: { id: "ready", key: "ready", label: "Ready", tone: "success", group: "done" },
   cells: {
@@ -65,7 +65,7 @@ const RECORD: ChatRecordSummary = {
   id: "rec-1",
   recordKey: "slack-campaign",
   title: "Slack in Paperclip",
-  href: "/records/item/rec-1",
+  href: "/databases/item/rec-1",
   database: DB,
   status: { id: "ready", key: "ready", label: "Ready", tone: "success", group: "done" },
   generation: 2,
@@ -174,7 +174,7 @@ describe("ChatRecordCards", () => {
           path: "marketing/assets",
           name: "Assets",
           singularName: "Asset",
-          href: "/records/marketing/assets",
+          href: "/databases/marketing/assets",
         },
         createdCount: 1,
         updatedCount: 1,
@@ -195,7 +195,7 @@ describe("ChatRecordCards", () => {
           path: "marketing/waves",
           name: "Waves",
           singularName: "Wave",
-          href: "/records/marketing/waves",
+          href: "/databases/marketing/waves",
         },
         createdCount: 1,
         updatedCount: 0,
@@ -323,7 +323,7 @@ describe("ChatRecordCards", () => {
               path: "marketing/assets",
               name: "Assets",
               singularName: "Asset",
-              href: "/records/marketing/assets",
+              href: "/databases/marketing/assets",
             },
             createdCount: 5,
             updatedCount: 0,
@@ -553,8 +553,8 @@ describe("ChatRecordCards", () => {
         database={DB}
         columns={COLUMNS}
         rows={[
-          { ...ROWS[0]!, id: id1, href: `/records/item/${id1}` },
-          { ...ROWS[1]!, id: id2, href: `/records/item/${id2}` },
+          { ...ROWS[0]!, id: id1, href: `/databases/item/${id1}` },
+          { ...ROWS[1]!, id: id2, href: `/databases/item/${id2}` },
         ]}
         totalCreated={2}
       />,
@@ -563,7 +563,7 @@ describe("ChatRecordCards", () => {
     const openTableLink = links.find((a) => a.textContent?.includes("Open table"));
     const breadcrumbLink = links.find((a) => a.textContent?.includes(DB.path));
     expect(openTableLink?.getAttribute("href")).toBe(
-      `/records/${DB.path}?ids=${encodeURIComponent(`${id1},${id2}`)}&filterOverride=1`,
+      `/databases/${DB.path}?ids=${encodeURIComponent(`${id1},${id2}`)}&filterOverride=1`,
     );
     expect(breadcrumbLink?.getAttribute("href")).toBe(DB.href);
   });
@@ -576,8 +576,8 @@ describe("ChatRecordCards", () => {
         database={DB}
         columns={COLUMNS}
         rows={[
-          { ...ROWS[0]!, id: activeId, mutation: "updated", href: `/records/item/${activeId}` },
-          { ...ROWS[1]!, id: archivedId, mutation: "archived", href: `/records/item/${archivedId}` },
+          { ...ROWS[0]!, id: activeId, mutation: "updated", href: `/databases/item/${activeId}` },
+          { ...ROWS[1]!, id: archivedId, mutation: "archived", href: `/databases/item/${archivedId}` },
         ]}
         totalCreated={2}
       />,
@@ -586,7 +586,7 @@ describe("ChatRecordCards", () => {
       a.textContent?.includes("Open table"),
     );
     expect(mixedOpenTable?.getAttribute("href")).toBe(
-      `/records/${DB.path}?ids=${encodeURIComponent(activeId)}&filterOverride=1`,
+      `/databases/${DB.path}?ids=${encodeURIComponent(activeId)}&filterOverride=1`,
     );
 
     const archiveOnlyEl = mount(
@@ -594,7 +594,7 @@ describe("ChatRecordCards", () => {
         database={DB}
         columns={COLUMNS}
         rows={[
-          { ...ROWS[0]!, id: archivedId, mutation: "archived", href: `/records/item/${archivedId}` },
+          { ...ROWS[0]!, id: archivedId, mutation: "archived", href: `/databases/item/${archivedId}` },
         ]}
         totalCreated={1}
       />,
@@ -613,14 +613,14 @@ describe("ChatRecordCards", () => {
         <CreatedRecordsTableCard
           database={DB}
           columns={COLUMNS}
-          rows={[{ ...ROWS[0]!, id: id1, title: "Plain Ticket 170", href: `/records/item/${id1}` }]}
+          rows={[{ ...ROWS[0]!, id: id1, title: "Plain Ticket 170", href: `/databases/item/${id1}` }]}
           totalCreated={1}
         />
-        <SingleRecordCard record={{ ...RECORD, id: id1, title: "Spotlight Record", href: `/records/item/${id1}` }} />
+        <SingleRecordCard record={{ ...RECORD, id: id1, title: "Spotlight Record", href: `/databases/item/${id1}` }} />
       </TaskRecordPanelContext.Provider>,
     );
 
-    const recordLinks = Array.from(el.querySelectorAll(`a[href="/records/item/${id1}"]`));
+    const recordLinks = Array.from(el.querySelectorAll(`a[href="/databases/item/${id1}"]`));
     expect(recordLinks.length).toBeGreaterThanOrEqual(2);
 
     // Unmodified primary click opens in side panel
@@ -672,9 +672,9 @@ describe("ChatRecordCards", () => {
               name: "Campaigns",
               singularName: "Campaign",
               path: "marketing/campaigns",
-              href: "/records/marketing/campaigns",
+              href: "/databases/marketing/campaigns",
             },
-            tableHref: "/records/marketing/campaigns?ids=11111111-1111-4111-8111-111111111111&filterOverride=1",
+            tableHref: "/databases/marketing/campaigns?ids=11111111-1111-4111-8111-111111111111&filterOverride=1",
             createdCount: 2,
             updatedCount: 0,
             archivedCount: 1,
@@ -698,5 +698,233 @@ describe("ChatRecordCards", () => {
     });
     expect(activePanel()?.textContent).toContain("View 2 active");
     expect(activePanel()?.textContent).not.toContain("View all 3");
+  });
+
+  it("renders sized image and preload=none video thumbnails in CompactRecordTable rows and opens preview dialog on click", () => {
+    const mediaRows: ChatRecordTableRow[] = [
+      {
+        ...ROWS[0]!,
+        id: "asset-img",
+        title: "Boundless AI Connector — Docs",
+        media: {
+          kind: "image",
+          url: "/api/assets/asset-1/content",
+          label: "docs-graphic.png",
+        },
+      },
+      {
+        ...ROWS[1]!,
+        id: "asset-vid-poster",
+        title: "Boundless AI Connector — Demo Video",
+        media: {
+          kind: "video",
+          url: "/api/assets/asset-2/content",
+          posterUrl: "/api/assets/asset-2-thumb/content",
+          label: "demo.mp4",
+        },
+      },
+      {
+        ...ROWS[2]!,
+        id: "asset-vid-only",
+        title: "Raw Clip Without Poster",
+        media: {
+          kind: "video",
+          url: "/api/assets/asset-3/content",
+          label: "clip.mp4",
+        },
+      },
+      {
+        ...ROWS[3]!,
+        id: "asset-no-media",
+        title: "Plain Text Record",
+      },
+    ];
+
+    const el = mount(
+      <CreatedRecordsTableCard
+        database={DB}
+        columns={COLUMNS}
+        rows={mediaRows}
+        totalCreated={4}
+      />,
+    );
+
+    // Desktop table renders 3 thumbnails (rows 0..2), none for row 3
+    const desktopTable = el.querySelector("table")!;
+    const desktopThumbs = desktopTable.querySelectorAll<HTMLButtonElement>(
+      '[data-testid="chat-record-row-media-thumb"]',
+    );
+    expect(desktopThumbs).toHaveLength(3);
+
+    // Image thumbnail uses ?size=96 and lazy loading
+    const imgEl = desktopThumbs[0]!.querySelector("img");
+    expect(imgEl?.getAttribute("src")).toBe("/api/assets/asset-1/content?size=96");
+    expect(imgEl?.getAttribute("loading")).toBe("lazy");
+    expect(imgEl?.getAttribute("decoding")).toBe("async");
+
+    // Video with poster renders poster image with ?size=96
+    const posterImg = desktopThumbs[1]!.querySelector("img");
+    expect(posterImg?.getAttribute("src")).toBe("/api/assets/asset-2-thumb/content?size=96");
+
+    // Video without poster renders <video preload="none">
+    const videoEl = desktopThumbs[2]!.querySelector("video");
+    expect(videoEl?.getAttribute("src")).toBe("/api/assets/asset-3/content");
+    expect(videoEl?.getAttribute("preload")).toBe("none");
+
+    // Mobile list also renders 3 thumbnails
+    const mobileList = el.querySelector('[data-testid="chat-record-mobile-list"]')!;
+    expect(
+      mobileList.querySelectorAll('[data-testid="chat-record-row-media-thumb"]'),
+    ).toHaveLength(3);
+
+    // Clicking a thumbnail opens the RecordMediaPreviewDialog
+    act(() => {
+      desktopThumbs[0]!.click();
+    });
+    const dialog = document.body.querySelector('[role="dialog"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog?.textContent).toContain("docs-graphic.png");
+  });
+
+  it("renders spotlight image and video previews in SingleRecordCard and UpdatedRecordDiffCard", () => {
+    const imgCard = mount(
+      <SingleRecordCard
+        record={{
+          ...RECORD,
+          media: {
+            kind: "image",
+            url: "/api/assets/asset-hero/content",
+            label: "hero-banner.png",
+            attachments: [
+              {
+                id: "att-1",
+                assetId: "asset-hero",
+                columnId: "col-media",
+                filename: "hero-banner.png",
+                contentType: "image/png",
+                byteSize: 64_000,
+                mediaKind: "image",
+                contentPath: "/api/assets/asset-hero/content",
+                createdAt: "2026-12-16T00:00:00.000Z",
+              },
+              {
+                id: "att-2",
+                assetId: "asset-alt",
+                columnId: "col-media",
+                filename: "alt-banner.png",
+                contentType: "image/png",
+                byteSize: 52_000,
+                mediaKind: "image",
+                contentPath: "/api/assets/asset-alt/content",
+                createdAt: "2026-12-16T00:00:00.000Z",
+              },
+            ],
+          },
+        }}
+      />,
+    );
+
+    const spotlight = imgCard.querySelector('[data-testid="chat-record-media-spotlight"]');
+    expect(spotlight).not.toBeNull();
+    const img = spotlight?.querySelector("img");
+    expect(img?.getAttribute("src")).toBe("/api/assets/asset-hero/content?size=512");
+    expect(img?.getAttribute("loading")).toBe("lazy");
+    expect(spotlight?.textContent).toContain("+1");
+
+    // Broken image falls back gracefully without crashing
+    act(() => {
+      img!.dispatchEvent(new Event("error"));
+    });
+    expect(spotlight?.querySelector("img")).toBeNull();
+    expect(spotlight?.textContent).toContain("hero-banner.png");
+
+    // Clean up before mounting UpdatedRecordDiffCard with video
+    act(() => {
+      root!.unmount();
+    });
+    root = null;
+    container!.remove();
+    container = null;
+
+    const vidCard = mount(
+      <UpdatedRecordDiffCard
+        record={{
+          ...RECORD,
+          media: {
+            kind: "video",
+            url: "/api/assets/asset-demo/content",
+            posterUrl: "/api/assets/asset-poster/content",
+            label: "demo-walkthrough.mp4",
+          },
+        }}
+        diffs={[
+          {
+            key: "status",
+            label: "Status",
+            kind: "status",
+            after: { text: "Approved" },
+          },
+        ]}
+      />,
+    );
+
+    const video = vidCard.querySelector("video");
+    expect(video).not.toBeNull();
+    expect(video?.getAttribute("src")).toBe("/api/assets/asset-demo/content");
+    expect(video?.getAttribute("poster")).toBe("/api/assets/asset-poster/content?size=512");
+    expect(video?.getAttribute("preload")).toBe("none");
+    expect(video?.hasAttribute("controls")).toBe(true);
+
+    // Expanding a video pauses the inline player before opening the dialog
+    const pauseSpy = vi.spyOn(video!, "pause").mockImplementation(() => {});
+    const expandBtn = vidCard.querySelector<HTMLButtonElement>(
+      'button[aria-label="Expand preview for Slack in Paperclip"]',
+    );
+    expect(expandBtn).not.toBeNull();
+    act(() => {
+      expandBtn!.click();
+    });
+    expect(pauseSpy).toHaveBeenCalledTimes(1);
+    expect(document.body.querySelector('[role="dialog"]')).not.toBeNull();
+  });
+
+  it("defers unresized external HTTPS images until the user opens the preview dialog", () => {
+    const extRows: ChatRecordTableRow[] = [
+      {
+        ...ROWS[0]!,
+        id: "ext-img-row",
+        title: "External Graphic",
+        media: {
+          kind: "image",
+          url: "https://cdn.example.com/huge-banner.png",
+          label: "huge-banner.png",
+        },
+      },
+    ];
+
+    const el = mount(
+      <CreatedRecordsTableCard
+        database={DB}
+        columns={COLUMNS}
+        rows={extRows}
+        totalCreated={1}
+      />,
+    );
+
+    const desktopThumb = el
+      .querySelector("table")!
+      .querySelector<HTMLButtonElement>('[data-testid="chat-record-row-media-thumb"]')!;
+    // Does not eagerly download unresized external image into the 48px thumbnail
+    expect(desktopThumb.querySelector("img")).toBeNull();
+
+    // Clicking opens the full preview dialog with the external image
+    act(() => {
+      desktopThumb.click();
+    });
+    const dialog = document.body.querySelector('[role="dialog"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog?.querySelector("img")?.getAttribute("src")).toBe(
+      "https://cdn.example.com/huge-banner.png",
+    );
   });
 });

@@ -1,53 +1,5 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import type { ManagedExperimentalFeatureKey } from "@paperclipai/shared";
-
-const CLOUD_STAGING_EXPERIMENTAL_KEYS: ReadonlySet<string> = new Set([
-  "autoRestartDevServerWhenIdle",
-  "enableAgentChat",
-  "enableBetaSkills",
-  "enableBuiltInAgents",
-  "enableArtifactsV1",
-  "enableChatConnectors",
-  "enableClassicTaskInterface",
-  "enableCodeMode",
-  "enableCombinedInboxTasks",
-  "enableConferenceRoomChat",
-  "enableDecisions",
-  "enableEnvironments",
-  "enableExperimentalFileViewer",
-  "enableExternalObjects",
-  "enableFastResponses",
-  "enableFirstTaskPlanProposal",
-  "enableCloudTrialInference",
-  "enableGoogleWorkspaceConnector",
-  "enableDreamdataConnector",
-  "enableGoogleWorkspaceSelfManagedConnector",
-  "enableAwsConnector",
-  "enableGoalsSidebarLink",
-  "enableGrokBot",
-  "enableInteractiveDecisionViews",
-  "enableIsolatedWorkspaces",
-  "enableIsolatedWorkspacesByDefault",
-  "enableIssuePlanDecompositions",
-  "enableMemoryConnectors",
-  "enableMuse",
-  "enableNativeRunner",
-  "enableOpenAiDot",
-  "enablePaperclipDeveloperMode",
-  "enableRecords",
-  "enableResponsibilities",
-  "enableServerInfoDebugView",
-  "enableSimplifiedEnglishInteractions",
-  "enableSmokeLab",
-  "enableStatusCards",
-  "enableStreamlinedUi",
-  "enableSummaries",
-  "enableWorktreeRunExecution",
-] satisfies ManagedExperimentalFeatureKey[]);
-
-export function isCloudStagingExperimentalSetting(key: string): boolean {
-  return CLOUD_STAGING_EXPERIMENTAL_KEYS.has(key);
-}
+import { resolveSafeHttpUrl, type HostHealthContracts } from "./host-health-config.js";
 
 export type CloudInstanceEnv = Record<string, string | undefined>;
 
@@ -158,11 +110,6 @@ export function cloudTenantServerCallHeaders(
   };
 }
 
-export function isCloudStagingInstance(env: CloudInstanceEnv = process.env): boolean {
-  const host = normalizeOptionalEnvValue(env.PAPERCLIP_PRIMARY_HOST);
-  return isCloudManagedInstance(env) && host !== null && /^[a-z0-9-]+\.staging\.paperclip\.app$/i.test(host);
-}
-
 /**
  * Public stack metadata injected by the Paperclip Cloud provisioner.
  *
@@ -196,4 +143,48 @@ export function cloudTenantPrimaryCompanyId(stackId: string): string {
   bytes[8] = (bytes[8]! & 0x3f) | 0x80;
   const hex = bytes.subarray(0, 16).toString("hex");
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
+/**
+ * @deprecated Compatibility fallback for Paperclip Cloud deployments that have
+ * not yet supplied explicit `PAPERCLIP_HOST_HEALTH_CONFIG`. Explicit generic
+ * host config in `PAPERCLIP_HOST_HEALTH_CONFIG` always takes precedence over
+ * these derived values.
+ */
+export function deriveLegacyCloudHostHealthContracts(context: CloudStackContext): HostHealthContracts {
+  const externalSignInUrl = context.stackSlug
+    ? resolveSafeHttpUrl(
+        context.cloudOrigin,
+        `/v1/stacks/${encodeURIComponent(context.stackSlug)}/entry-redirect`,
+      )
+    : null;
+  const createStackUrl = resolveSafeHttpUrl(context.cloudOrigin, "/stacks/new");
+  const organizationPortfolioUrl = resolveSafeHttpUrl(context.cloudOrigin, "/orgs?manage=1");
+
+  return {
+    auth: {
+      externalSignInUrl,
+      externalSignOutUrl: "/cloud/logout",
+      providerLabel: "Paperclip Cloud",
+    },
+    features: {
+      companyCreation: createStackUrl
+        ? { mode: "external", externalUrl: createStackUrl }
+        : {
+            mode: "unavailable",
+            externalUrl: null,
+            unavailableMessage:
+              "Organizations are created in Paperclip Cloud. This instance can't reach it right now — try again from your Cloud portfolio.",
+          },
+      organizationPortfolioUrl,
+      companyRenameRenumbersPrefix: true,
+      managedByLabel: "Paperclip Cloud",
+      managedRuntime: true,
+      managedOAuthBroker: true,
+      trialInferenceAvailable: true,
+    },
+    connectorPolicy: {
+      yieldCustomerOAuthToAggregators: true,
+    },
+  };
 }

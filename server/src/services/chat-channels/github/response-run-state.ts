@@ -52,11 +52,28 @@ export const responseRunColumns = {
     and ${heartbeatRuns.resultJson}->'presentationDecision'->'reasonCodes' @> '["yielded_control_plane_wait"]'::jsonb,
     false
   )`,
+  governedResponseWait: sql<boolean>`coalesce(
+    ${heartbeatRuns.status} = 'succeeded'
+    and ${heartbeatRuns.runtimeMode} = 'native'
+    and ${heartbeatRuns.nativePhase} = 'committed'
+    and ${heartbeatRuns.resultJson}->>'finalizationPhase' = 'committed'
+    and ${heartbeatRuns.resultJson}->>'finalizationReasonCode' = 'governed_response_waiting'
+    and ${heartbeatRuns.resultJson}->'nativeResult'->>'schema' = 'paperclip.run_result.v1'
+    and ${heartbeatRuns.resultJson}->'nativeResult'->>'reportedWorkDisposition' = 'yielded'
+    and ${heartbeatRuns.resultJson}->'nativeResult'->'continuation'->>'kind' = 'response_wake'
+    and ${heartbeatRuns.resultJson}->'presentationDecision'->>'schema' = 'paperclip.run_presentation_decision.v1'
+    and ${heartbeatRuns.resultJson}->'presentationDecision'->>'chosenSource' = 'none'
+    and ${heartbeatRuns.resultJson}->'presentationDecision'->>'commentAction' = 'none'
+    and ${heartbeatRuns.resultJson}->'presentationDecision'->'reasonCodes' @> '["yielded_control_plane_wait"]'::jsonb,
+    false
+  )`,
   contextSnapshot: sql<Record<string, unknown>>`jsonb_build_object(
     'issueId', ${heartbeatRuns.contextSnapshot}->'issueId',
     'taskId', ${heartbeatRuns.contextSnapshot}->'taskId',
     'wakeCommentId', ${heartbeatRuns.contextSnapshot}->'wakeCommentId',
-    'wakeCommentIds', ${heartbeatRuns.contextSnapshot}->'wakeCommentIds'
+    'wakeCommentIds', ${heartbeatRuns.contextSnapshot}->'wakeCommentIds',
+    'executionContinuation', jsonb_build_object('objectiveSource',
+      ${heartbeatRuns.contextSnapshot}#>'{executionContinuation,objectiveSource}')
   )`,
 };
 
@@ -95,9 +112,33 @@ const latestRunId = (of: Of) => sql`(select latest.id from (
 const requestLink = (of: Of, match: (commentId: SQL) => SQL) => sql<boolean>`exists (select 1 from ${chatMessageLinks} l
   where l.company_id = ${of.companyId}::uuid and l.endpoint_id = ${of.endpointId}::uuid
     and l.delivery_id = ${of.deliveryId}::uuid and l.direction = 'inbound' and (${match(sql`l.comment_id`)}))`;
-/** Whether a run with this context snapshot woke for the comment. */
+/** Whether a run with this context snapshot woke for the comment: by a wake
+ * comment, or as its continuation objective. A follow-up that arrives after
+ * another request's run was queued reaches that run only as its objective. */
 const wokeFor = (snapshot: SQL, commentId: SQL) => sql`${commentId}::text = ${snapshot}->>'wakeCommentId'
-  or coalesce(${snapshot}->'wakeCommentIds', '[]'::jsonb) ? ${commentId}::text`;
+  or coalesce(${snapshot}->'wakeCommentIds', '[]'::jsonb) ? ${commentId}::text
+  or (${snapshot}#>>'{executionContinuation,objectiveSource,kind}' = 'comment'
+    and ${snapshot}#>>'{executionContinuation,objectiveSource,id}' = ${commentId}::text)`;
+
+/** The comment a run took as its continuation objective, from a full or
+ * projected context snapshot. */
+export function runObjectiveCommentId(snapshot: Record<string, unknown> | null | undefined): string | null {
+  const continuation = snapshot?.executionContinuation;
+  const source = continuation && typeof continuation === "object"
+    ? (continuation as { objectiveSource?: unknown }).objectiveSource : undefined;
+  if (!source || typeof source !== "object") return null;
+  const { kind, id } = source as { kind?: unknown; id?: unknown };
+  return kind === "comment" && typeof id === "string" && id ? id : null;
+}
+
+/** Whether the run reached the comment only as its continuation objective,
+ * not by a wake comment. Such a request can be on another thread of the task
+ * than the run's reply. */
+export function runReachedOnlyAsObjective(snapshot: Record<string, unknown> | null | undefined, commentId: string | null) {
+  if (!commentId || runObjectiveCommentId(snapshot) !== commentId) return false;
+  const wakeIds = [snapshot?.wakeCommentId, ...(Array.isArray(snapshot?.wakeCommentIds) ? snapshot.wakeCommentIds : [])];
+  return !wakeIds.includes(commentId);
+}
 /** Whether the run woke for one of the request's inbound comments. */
 const wokeForRequest = (of: Of) => requestLink(of, commentId => wokeFor(sql`${heartbeatRuns.contextSnapshot}`, commentId));
 

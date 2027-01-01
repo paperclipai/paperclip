@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { connectionGrants, createDb, toolConnections, toolMcpGatewayTokens } from "@paperclipai/db";
+import { agents, connectionGrants, createDb, toolConnectionInstalls, toolConnections, toolMcpGatewayTokens, toolProfileBindings } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
 import {
   createToolGatewayService,
@@ -214,8 +214,8 @@ describeEmbeddedPostgres("assigned tool gateway hot path", () => {
     const call = () => gateway.executeTool({ ...auth, sessionToken: auth.bearerToken, tool: target.name, parameters: { query: "x" } });
     await call();
     const count = (pattern: RegExp) => recorder.statements.filter((statement) => pattern.test(statement)).length;
-    const policyAgentRead = /^select "id" from "agents" where \("agents"\."id" = \$1 and "agents"\."company_id" = \$2\)/;
-    const policyIssueRead = /^select "company_id", "project_id" from "issues"/;
+    const policyAgentRead = /^select "id", "permissions" from "agents" where \("agents"\."id" = \$1 and "agents"\."company_id" = \$2\)/;
+    const policyIssueRead = /^select "company_id", "project_id", "execution_policy" from "issues"/;
     const activityCompanyRead = /^select "default_responsible_user_id" from "companies"/;
     const identityRead = /^select "active_identity_context_id" from "heartbeat_runs"/;
 
@@ -258,12 +258,65 @@ describeEmbeddedPostgres("assigned tool gateway hot path", () => {
     let decided: DecidedToolAccessContext | undefined;
     const decision = await policy.decide(input, { captureContext: (context) => { decided = context; } });
     expect(decided?.input).toBe(input);
-    const agentReads = () => recorder.statements.filter((statement) => /^select "id" from "agents" where/.test(statement)).length;
+    const agentReads = () => recorder.statements.filter((statement) => /^select "id", "permissions" from "agents" where/.test(statement)).length;
     const before = agentReads();
     await policy.writeAudit(input, decision, undefined, decided);
     expect(agentReads()).toBe(before);
     // A copy of the input is a different request: its context is read again.
     await policy.writeAudit({ ...input }, decision, undefined, decided);
     expect(agentReads()).toBe(before + 1);
+  });
+
+  it("enforces low_trust_review restrictions during cached gateway tool discovery", async () => {
+    const { fixture } = await readFixture(4, 1);
+    const auth = { gatewayPublicId: fixture.namedGateway.gatewayPublicId, bearerToken: fixture.token.token };
+
+    // Convert the connection install and profile binding to company-wide defaults
+    // and mark the agent as low_trust_review.
+    await db.delete(toolConnectionInstalls).where(eq(toolConnectionInstalls.connectionId, fixture.connection.id));
+    await db.insert(toolConnectionInstalls).values({
+      companyId: fixture.company.id,
+      connectionId: fixture.connection.id,
+      targetType: "company",
+      targetId: fixture.company.id,
+    });
+    await db.delete(toolProfileBindings).where(eq(toolProfileBindings.companyId, fixture.company.id));
+    await db.insert(toolProfileBindings).values({
+      companyId: fixture.company.id,
+      profileId: fixture.namedGateway.profileId!,
+      targetType: "company",
+      targetId: fixture.company.id,
+    });
+    await db.update(agents)
+      .set({
+        permissions: {
+          trustPreset: "low_trust_review",
+          authorizationPolicy: {
+            trustPreset: "low_trust_review",
+            trustBoundary: { mode: "low_trust_review", companyId: fixture.company.id, projectIds: [fixture.project.id] },
+          },
+        },
+      })
+      .where(eq(agents.id, fixture.agent.id));
+
+    const gateway = createToolGatewayService(db);
+    const hidden = await gateway.listToolsForNamedGateway(auth);
+    expect(hidden.filter((tool) => tool.connectionId === fixture.connection.id)).toEqual([]);
+
+    // Explicitly assigning the connection to the low-trust agent makes it visible again.
+    await db.insert(toolConnectionInstalls).values({
+      companyId: fixture.company.id,
+      connectionId: fixture.connection.id,
+      targetType: "agent",
+      targetId: fixture.agent.id,
+    });
+    await db.insert(toolProfileBindings).values({
+      companyId: fixture.company.id,
+      profileId: fixture.namedGateway.profileId!,
+      targetType: "agent",
+      targetId: fixture.agent.id,
+    });
+    const visible = await gateway.listToolsForNamedGateway(auth);
+    expect(visible.filter((tool) => tool.connectionId === fixture.connection.id).length).toBeGreaterThan(0);
   });
 });

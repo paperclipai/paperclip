@@ -1,6 +1,109 @@
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { plugins, type Db } from "@paperclipai/db";
 import { HttpError } from "../errors.js";
-import { normalizeEnvironmentConfig, parseEnvironmentDriverConfig } from "../services/environment-config.ts";
+
+const mockSecretCreate = vi.hoisted(() => vi.fn());
+const mockResolveEphemeralSecret = vi.hoisted(() => vi.fn());
+const mockResolveSystemSecret = vi.hoisted(() => vi.fn());
+
+vi.mock("../services/secrets.js", () => ({
+  secretService: () => ({
+    create: mockSecretCreate,
+    resolveSecretValueForEphemeralAccess: mockResolveEphemeralSecret,
+    resolveSystemSecretValue: mockResolveSystemSecret,
+  }),
+}));
+
+import {
+  normalizeEnvironmentConfig,
+  normalizeEnvironmentConfigForPersistence,
+  normalizeEnvironmentConfigForProbe,
+  parseEnvironmentDriverConfig,
+} from "../services/environment-config.ts";
+import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
+import type { PluginWorkerManager } from "../services/plugin-worker-manager.ts";
+import { FOUNDRY_CONNECTION_BOUND_BY_USER_ID_KEY } from "../services/microsoft-foundry/environment-hydration.ts";
+
+const azureFoundryManifestFixture: PaperclipPluginManifestV1 = {
+  id: "paperclip-cloud.plugin-byoc",
+  apiVersion: 1,
+  version: "0.1.0",
+  displayName: "Enterprise BYOC Providers",
+  description: "External BYOC sandbox provider fixture",
+  author: "Paperclip",
+  categories: ["automation"],
+  capabilities: ["environment.drivers.register"],
+  entrypoints: { worker: "./dist/worker.js" },
+  environmentDrivers: [
+    {
+      driverKey: "azure-foundry",
+      kind: "sandbox_provider",
+      displayName: "Azure Foundry (Hosted Agents & BYO AKS)",
+      supportsReusableLeases: true,
+      configSchema: {
+        type: "object",
+        properties: {
+          mode: { type: "string", enum: ["computer", "sandbox"], default: "computer" },
+          connectionId: { type: "string" },
+          projectEndpoint: { type: "string" },
+          hostedAgentName: { type: "string", default: "paperclip-foundry-runner" },
+          authMode: {
+            type: "string",
+            enum: ["entra_service_principal", "api_key", "launcher_token"],
+            default: "entra_service_principal",
+          },
+          tenantId: { type: "string" },
+          clientId: { type: "string" },
+          clientSecret: { type: "string", format: "secret-ref" },
+          apiKey: { type: "string", format: "secret-ref" },
+        },
+      },
+    },
+  ],
+};
+
+function validateAzureFoundryConfigFixture(params: {
+  driverKey: string;
+  config: Record<string, unknown>;
+}) {
+  const cfg = { ...params.config };
+  const resolvedConnection =
+    typeof cfg.resolvedConnection === "object" && cfg.resolvedConnection !== null
+      ? (cfg.resolvedConnection as Record<string, unknown>)
+      : null;
+  const credentialBoundByHost = resolvedConnection?.credentialBound === true;
+  delete cfg.resolvedConnection;
+  const authMode = typeof cfg.authMode === "string" ? cfg.authMode : "entra_service_principal";
+  if (authMode === "entra_service_principal") {
+    const secret = typeof cfg.clientSecret === "string" ? cfg.clientSecret.trim() : "";
+    if (!secret && !credentialBoundByHost) {
+      return {
+        ok: false,
+        errors: ["clientSecret is required for entra_service_principal authentication."],
+      };
+    }
+  } else if (authMode === "api_key") {
+    const key = typeof cfg.apiKey === "string" ? cfg.apiKey.trim() : "";
+    if (!key && !credentialBoundByHost) {
+      return {
+        ok: false,
+        errors: ["apiKey is required for api_key authentication."],
+      };
+    }
+  }
+  return {
+    ok: true,
+    normalizedConfig: {
+      ...cfg,
+      mode: typeof cfg.mode === "string" ? cfg.mode : "computer",
+      hostedAgentName:
+        typeof cfg.hostedAgentName === "string" && cfg.hostedAgentName.trim()
+          ? cfg.hostedAgentName.trim()
+          : "paperclip-foundry-runner",
+      authMode,
+    },
+  };
+}
 
 describe("environment config helpers", () => {
   it("uses a connected tailnet within the SSH driver and requires a complete machine selection", () => {
@@ -318,5 +421,282 @@ describe("environment config helpers", () => {
         template: "base",
       },
     });
+  });
+});
+
+describe("azure-foundry environment persistence & probe normalization (real plugin validator)", () => {
+  const companyId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const pluginId = "99999999-9999-4999-8999-999999999999";
+  const connId = "11111111-1111-4111-8111-111111111111";
+  const grantId = "22222222-2222-4222-8222-222222222222";
+  const connSecretId = "33333333-3333-4333-8333-333333333333";
+  const pickerSecretId = "44444444-4444-4444-8444-444444444444";
+  const tenantId = "55555555-5555-4555-8555-555555555555";
+  const clientId = "66666666-6666-4666-8666-666666666666";
+  const projectEndpoint = "https://contoso.services.ai.azure.com/api/projects/prod-proj";
+
+  function makeFoundryEnvironmentDb(authMode: "entra_service_principal" | "api_key" = "entra_service_principal"): Db {
+    const pluginRow = {
+      id: pluginId,
+      pluginKey: azureFoundryManifestFixture.id,
+      packageName: "paperclip-cloud.plugin-byoc",
+      version: azureFoundryManifestFixture.version,
+      status: "ready",
+      installOrder: 1,
+      manifestJson: azureFoundryManifestFixture,
+    };
+    const foundryRouting =
+      authMode === "entra_service_principal"
+        ? {
+            projectEndpoint,
+            authMode: "entra_service_principal",
+            tenantId,
+            clientId,
+          }
+        : {
+            projectEndpoint,
+            authMode: "api_key",
+          };
+    const joinedConnectionRow = {
+      connection: {
+        id: connId,
+        companyId,
+        name: "Contoso Foundry",
+        connectionPurpose: "ai",
+        enabled: true,
+        status: "active",
+        healthStatus: "ok",
+        config: {
+          ai: {
+            provider: "openai",
+            method: "api_key",
+            routing: {
+              kind: "microsoft-foundry",
+              protocol: "responses",
+              auth: "bearer",
+              foundry: foundryRouting,
+              models: [{ id: "gpt-5.4" }],
+            },
+          },
+        },
+      },
+      grant: {
+        id: grantId,
+        companyId,
+        connectionId: connId,
+        kind: "organization",
+        subjectUserId: null,
+        status: "active",
+        credentialSecretRefs: [
+          {
+            secretId: connSecretId,
+            configPath: "ai.credential",
+            versionSelector: "latest",
+          },
+        ],
+      },
+    };
+
+    return {
+      select: () => ({
+        from: (table: unknown) => {
+          if (table === plugins) {
+            return {
+              where: () => ({
+                orderBy: async () => [pluginRow],
+              }),
+              orderBy: async () => [pluginRow],
+            };
+          }
+          return {
+            innerJoin: () => ({
+              where: async () => [joinedConnectionRow],
+            }),
+            where: () =>
+              Object.assign(Promise.resolve([]), {
+                limit: async () => [
+                  {
+                    id: connSecretId,
+                    latestVersion: 1,
+                  },
+                ],
+              }),
+          };
+        },
+      }),
+    } as unknown as Db;
+  }
+
+  function makeRealAzureFoundryWorkerManager(): PluginWorkerManager {
+    return {
+      isRunning: (id: string) => id === pluginId,
+      call: vi.fn(async (_id: string, method: string, params: unknown) => {
+        if (method === "environmentValidateConfig") {
+          return validateAzureFoundryConfigFixture(
+            params as { driverKey: string; config: Record<string, unknown> },
+          );
+        }
+        throw new Error(`Unexpected worker call: ${method}`);
+      }),
+    } as unknown as PluginWorkerManager;
+  }
+
+  beforeEach(() => {
+    mockSecretCreate.mockReset();
+    mockResolveEphemeralSecret.mockReset();
+    mockResolveSystemSecret.mockReset();
+  });
+
+  it("saves an azure-foundry environment linked to connectionId without clientSecret/apiKey and persists no duplicate secrets", async () => {
+    const workerManager = makeRealAzureFoundryWorkerManager();
+
+    const persistedEntra = await normalizeEnvironmentConfigForPersistence({
+      db: makeFoundryEnvironmentDb("entra_service_principal"),
+      operation: "create",
+      companyId,
+      environmentName: "Foundry Entra Sandbox",
+      driver: "sandbox",
+      secretProvider: "local_encrypted",
+      actor: { userId: "user-1" },
+      pluginWorkerManager: workerManager,
+      config: {
+        provider: "azure-foundry",
+        mode: "sandbox",
+        connectionId: connId,
+        hostedAgentName: "paperclip-foundry-runner",
+        streamRunLogs: true,
+      },
+    });
+
+    expect(persistedEntra).toMatchObject({
+      provider: "azure-foundry",
+      mode: "sandbox",
+      connectionId: connId,
+      projectEndpoint,
+      authMode: "entra_service_principal",
+      tenantId,
+      clientId,
+      hostedAgentName: "paperclip-foundry-runner",
+      streamRunLogs: true,
+      [FOUNDRY_CONNECTION_BOUND_BY_USER_ID_KEY]: "user-1",
+    });
+    expect(persistedEntra).not.toHaveProperty("clientSecret");
+    expect(persistedEntra).not.toHaveProperty("apiKey");
+    expect(persistedEntra).not.toHaveProperty("resolvedConnection");
+    expect(mockSecretCreate).not.toHaveBeenCalled();
+
+    const persistedApiKey = await normalizeEnvironmentConfigForPersistence({
+      db: makeFoundryEnvironmentDb("api_key"),
+      operation: "create",
+      companyId,
+      environmentName: "Foundry API Key Computer",
+      driver: "sandbox",
+      secretProvider: "local_encrypted",
+      actor: { userId: "user-1" },
+      pluginWorkerManager: workerManager,
+      config: {
+        provider: "azure-foundry",
+        mode: "computer",
+        connectionId: connId,
+      },
+    });
+    expect(persistedApiKey).toMatchObject({
+      provider: "azure-foundry",
+      mode: "computer",
+      connectionId: connId,
+      projectEndpoint,
+      authMode: "api_key",
+      [FOUNDRY_CONNECTION_BOUND_BY_USER_ID_KEY]: "user-1",
+    });
+    expect(persistedApiKey).not.toHaveProperty("apiKey");
+    expect(persistedApiKey).not.toHaveProperty("clientSecret");
+    expect(persistedApiKey).not.toHaveProperty("resolvedConnection");
+    expect(mockSecretCreate).not.toHaveBeenCalled();
+  });
+
+  it("strips client-smuggled resolvedConnection hints when connectionId is absent so missing clientSecret still fails 422", async () => {
+    const workerManager = makeRealAzureFoundryWorkerManager();
+
+    await expect(
+      normalizeEnvironmentConfigForPersistence({
+        db: makeFoundryEnvironmentDb("entra_service_principal"),
+        operation: "create",
+        companyId,
+        environmentName: "Smuggled Foundry",
+        driver: "sandbox",
+        secretProvider: "local_encrypted",
+        actor: { userId: "user-1" },
+        pluginWorkerManager: workerManager,
+        config: {
+          provider: "azure-foundry",
+          mode: "sandbox",
+          projectEndpoint,
+          authMode: "entra_service_principal",
+          tenantId,
+          clientId,
+          resolvedConnection: { credentialBound: true },
+        },
+      }),
+    ).rejects.toThrow("clientSecret is required for entra_service_principal authentication.");
+  });
+
+  it("probes and persists an unlinked azure-foundry environment submitted with a UI secret_ref binding object", async () => {
+    const workerManager = makeRealAzureFoundryWorkerManager();
+    mockResolveEphemeralSecret.mockResolvedValue("resolved-picker-entra-secret");
+
+    const draftInputConfig = {
+      provider: "azure-foundry",
+      mode: "sandbox",
+      projectEndpoint,
+      hostedAgentName: "paperclip-foundry-runner",
+      authMode: "entra_service_principal",
+      tenantId,
+      clientId,
+      clientSecret: {
+        type: "secret_ref" as const,
+        secretId: pickerSecretId,
+        version: "latest" as const,
+      },
+    };
+
+    const probeConfig = await normalizeEnvironmentConfigForProbe({
+      db: makeFoundryEnvironmentDb("entra_service_principal"),
+      companyId,
+      driver: "sandbox",
+      config: draftInputConfig,
+      accessContext: { actorType: "user", actorId: "user-1", actorSource: "session" },
+      pluginWorkerManager: workerManager,
+    });
+    expect(probeConfig).toMatchObject({
+      provider: "azure-foundry",
+      projectEndpoint,
+      authMode: "entra_service_principal",
+      tenantId,
+      clientId,
+      clientSecret: "resolved-picker-entra-secret",
+    });
+    expect(mockResolveEphemeralSecret).toHaveBeenCalledWith(
+      companyId,
+      pickerSecretId,
+      "latest",
+      expect.objectContaining({
+        consumerId: "environment-probe-config",
+        configPath: "clientSecret",
+      }),
+    );
+
+    const persisted = await normalizeEnvironmentConfigForPersistence({
+      db: makeFoundryEnvironmentDb("entra_service_principal"),
+      operation: "create",
+      companyId,
+      environmentName: "Manual SecretRef Foundry",
+      driver: "sandbox",
+      secretProvider: "local_encrypted",
+      actor: { userId: "user-1" },
+      pluginWorkerManager: workerManager,
+      config: draftInputConfig,
+    });
+    expect(persisted.clientSecret).toBe(pickerSecretId);
+    expect(mockSecretCreate).not.toHaveBeenCalled();
   });
 });

@@ -77,7 +77,7 @@ export type IssueReopenedEffect = {
   kind: "issue_reopened";
   companyId: string;
   agentId: string;
-  runId: string;
+  runId: string | null;
   issueId: string;
   identifier: string;
   reopenedFrom: string;

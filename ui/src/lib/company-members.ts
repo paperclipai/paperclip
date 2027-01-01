@@ -125,7 +125,7 @@ export function buildIssueMentionOptions(
 
 export function buildMarkdownMentionOptions(args: {
   agents?: Array<Pick<Agent, "id" | "name" | "status" | "icon"> & Partial<Pick<Agent, "orgChainHealth" | "appearance">>> | null | undefined;
-  projects?: Array<Pick<Project, "id" | "name" | "color">> | null | undefined;
+  projects?: Array<Pick<Project, "id" | "name" | "color"> & Partial<Pick<Project, "icon">>> | null | undefined;
   members?: CompanyUserRecord[] | null | undefined;
   issues?: MentionIssue[] | null | undefined;
 }): MentionOption[] {
@@ -150,6 +150,7 @@ export function buildMarkdownMentionOptions(args: {
         kind: "project" as const,
         projectId: project.id,
         projectColor: project.color,
+        ...(project.icon !== undefined ? { projectIcon: project.icon } : {}),
       })),
     // Issues keep their incoming order (callers pass most-recently-updated first)
     // so the picker surfaces the freshest tasks before any query is typed.

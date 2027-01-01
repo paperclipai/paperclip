@@ -273,6 +273,75 @@ describe("useTakeoverScrollScrub", () => {
     expect(liveDock()).toBe("520px");
   });
 
+  it("avoids thread-wide CSS variable writes, ResizeObserver layout reads, and subpixel jumps during slow scrolling", async () => {
+    flags.uiRefresh = true;
+    let resize!: (entries?: ResizeObserverEntry[]) => void;
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(callback: (entries: ResizeObserverEntry[]) => void) { resize = (entries = []) => callback(entries); }
+      observe() {}
+      disconnect() {}
+    });
+    const styleEl = document.createElement("style");
+    styleEl.textContent = '[data-testid="task-chat-composer-takeover"] { padding: 18px; }';
+    document.head.appendChild(styleEl);
+    try {
+      const { scroller, takeover, dock, thread, body } = mountWithGeometry();
+      const header = takeover.querySelector<HTMLElement>('[data-testid="task-chat-composer-takeover-header"]')!;
+
+      mockGeometry(header, { height: 24 });
+      mockGeometry(takeover, { height: 272.5 });
+      mockGeometry(dock!, { height: 404.5 });
+      mockGeometry(body, { clientHeight: 198.5, scrollHeight: 198.5, height: 198.5 });
+
+      const setPropSpy = vi.spyOn(thread!.style, "setProperty");
+      const cardRectSpy = vi.spyOn(takeover, "getBoundingClientRect");
+      const dockRectSpy = vi.spyOn(dock!, "getBoundingClientRect");
+
+      resize();
+      expect(setPropSpy).toHaveBeenCalledWith("--task-composer-dock-height", "405px");
+      expect(cardRectSpy).toHaveBeenCalled();
+      expect(dockRectSpy).toHaveBeenCalled();
+
+      setPropSpy.mockClear();
+      cardRectSpy.mockClear();
+      dockRectSpy.mockClear();
+
+      for (const dist of [4, 8, 16, 40, 120]) {
+        act(() => {
+          scroller!.scrollTop = 1200 - dist;
+          scroller!.dispatchEvent(new Event("scroll"));
+        });
+        resize([
+          { target: dock!, contentRect: { height: 404.5 - dist } } as unknown as ResizeObserverEntry,
+          { target: takeover, contentRect: { height: 272.5 - dist } } as unknown as ResizeObserverEntry,
+        ]);
+        expect(Number.parseFloat(takeover.style.maxHeight)).toBeCloseTo(272.5 - dist, 2);
+        expect(takeover.style.paddingLeft).toBe("18px");
+      }
+
+      expect(setPropSpy).not.toHaveBeenCalledWith("--task-composer-dock-height", expect.anything());
+      expect(cardRectSpy).not.toHaveBeenCalled();
+      expect(dockRectSpy).not.toHaveBeenCalled();
+
+      const scrollBtn = document.createElement("button");
+      act(() => {
+        scroller!.after(scrollBtn);
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(Number.parseFloat(scrollBtn.style.getPropertyValue("--task-composer-dock-height"))).toBeCloseTo(285, 0);
+
+      resize([
+        { target: dock!, contentRect: { height: 404.5 - 120 + 80 } } as unknown as ResizeObserverEntry,
+        { target: takeover, contentRect: { height: 272.5 - 120 } } as unknown as ResizeObserverEntry,
+      ]);
+      expect(thread!.style.getPropertyValue("--task-takeover-resting-dock-height")).toBe("485px");
+    } finally {
+      styleEl.remove();
+    }
+  });
+
   it("lets tall scrollable desktop takeover cards scroll internally before forwarding wheel to the thread", () => {
     const { scroller, takeover } = mountWithGeometry();
     takeover.style.overflowY = "auto";
@@ -515,6 +584,129 @@ describe("useTakeoverScrollScrub", () => {
   it("is a safe no-op when rendered outside a task-chat-thread scroller", () => {
     const { takeover, body } = mountWithGeometry({ withThread: false });
     expect(takeover.dataset.scrubbedCompact).toBe("false");
+    expect(body.style.maxHeight).toBe("");
+  });
+
+  it("keeps takeover scrollable at the bottom of the thread under subpixel scroll rounding", () => {
+    flags.uiRefresh = true;
+    let resize!: () => void;
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(callback: () => void) { resize = callback; }
+      observe() {}
+      disconnect() {}
+    });
+    const { scroller, takeover, body, dock } = mountWithGeometry();
+    scroller!.scrollTop = 1199;
+    act(() => {
+      scroller!.dispatchEvent(new Event("scroll"));
+    });
+    expect(takeover.style.overflow).toBe("");
+    expect(takeover.style.maxHeight).toBe("");
+    expect(body.style.overflow).toBe("");
+    expect(body.style.maxHeight).toBe("");
+
+    mockGeometry(takeover, { height: 480 });
+    mockGeometry(dock!, { height: 580 });
+    act(() => {
+      resize();
+    });
+    expect(scroller!.scrollTop).toBe(1800);
+  });
+
+  it("lets a scrollable takeover card scroll when wheeling at a scrollable descendant's boundary", () => {
+    const { scroller, takeover, body } = mountWithGeometry();
+    takeover.style.overflowY = "auto";
+    mockGeometry(takeover, { clientHeight: 300, scrollHeight: 520, height: 300 });
+    takeover.scrollTop = 0;
+
+    const textarea = document.createElement("textarea");
+    textarea.style.overflowY = "auto";
+    mockGeometry(textarea, { clientHeight: 120, scrollHeight: 180, height: 120 });
+    textarea.scrollTop = 60;
+    body.appendChild(textarea);
+
+    const wheelDown = new WheelEvent("wheel", { deltaY: 60, deltaMode: 0, bubbles: true, cancelable: true });
+    act(() => {
+      textarea.dispatchEvent(wheelDown);
+    });
+    expect(wheelDown.defaultPrevented).toBe(false);
+    expect(scroller!.scrollTop).toBe(1200);
+
+    takeover.scrollTop = 100;
+    textarea.scrollTop = 0;
+    const wheelUpMid = new WheelEvent("wheel", { deltaY: -60, deltaMode: 0, bubbles: true, cancelable: true });
+    act(() => {
+      textarea.dispatchEvent(wheelUpMid);
+    });
+    expect(wheelUpMid.defaultPrevented).toBe(false);
+    expect(scroller!.scrollTop).toBe(1200);
+
+    takeover.scrollTop = 0;
+    const wheelUpTop = new WheelEvent("wheel", { deltaY: -60, deltaMode: 0, bubbles: true, cancelable: true });
+    act(() => {
+      textarea.dispatchEvent(wheelUpTop);
+    });
+    expect(wheelUpTop.defaultPrevented).toBe(true);
+    expect(scroller!.scrollTop).toBe(1200);
+  });
+
+  it("clears scrub overflow locks immediately on keyboard focus inside a partially scrubbed card", () => {
+    const { scroller, takeover, body } = mountWithGeometry();
+    const textarea = document.createElement("textarea");
+    body.appendChild(textarea);
+
+    act(() => {
+      scroller!.scrollTop = 1170;
+      scroller!.dispatchEvent(new Event("scroll"));
+    });
+    expect(takeover.style.overflow).toBe("hidden");
+    expect(body.inert).toBe(false);
+
+    act(() => {
+      textarea.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+    });
+    expect(takeover.style.overflow).toBe("");
+    expect(takeover.style.maxHeight).toBe("");
+    expect(body.style.overflow).toBe("");
+    expect(body.style.maxHeight).toBe("");
+  });
+
+  it("defers focus expansion during a pointer click on a partially scrubbed card until click finishes", () => {
+    const { scroller, takeover, body } = mountWithGeometry();
+    const optionButton = document.createElement("button");
+    optionButton.type = "button";
+    let overflowDuringClick = "";
+    optionButton.addEventListener("click", () => {
+      overflowDuringClick = takeover.style.overflow;
+    });
+    body.appendChild(optionButton);
+
+    act(() => {
+      scroller!.scrollTop = 1170;
+      scroller!.dispatchEvent(new Event("scroll"));
+    });
+    expect(takeover.style.overflow).toBe("hidden");
+
+    act(() => {
+      optionButton.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+      optionButton.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+      optionButton.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+    });
+    expect(takeover.style.overflow).toBe("hidden");
+
+    act(() => {
+      optionButton.dispatchEvent(new Event("pointerup", { bubbles: true }));
+      optionButton.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+    });
+    expect(takeover.style.overflow).toBe("hidden");
+
+    act(() => {
+      optionButton.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    expect(overflowDuringClick).toBe("hidden");
+    expect(takeover.style.overflow).toBe("");
+    expect(takeover.style.maxHeight).toBe("");
+    expect(body.style.overflow).toBe("");
     expect(body.style.maxHeight).toBe("");
   });
 });

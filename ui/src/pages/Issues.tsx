@@ -4,16 +4,11 @@ import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { useShowAgentCreatedTasks } from "../hooks/useShowAgentCreatedTasks";
 import { useCoordinatorWorkspaceEnabled } from "../hooks/useCoordinatorWorkspaceEnabled";
 import { CoordinatorTaskViews } from "./CoordinatorTaskViews";
-import { useDesignSandbox } from "../context/DesignSandboxContext";
-import { lazy, startTransition, Suspense, useEffect, useMemo, useCallback, useRef, useState } from "react";
+import { startTransition, useEffect, useMemo, useCallback, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { useLocation, useNavigate, useSearchParams } from "@/lib/router";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { prefetchInboxMineIssues } from "../hooks/useInboxMineIssues";
-
-const DesignSandboxTasks = lazy(() =>
-  import("./DesignSandboxTasks").then((module) => ({ default: module.DesignSandboxTasks })),
-);
 import { issuesApi } from "../api/issues";
 import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { heartbeatsApi } from "../api/heartbeats";
@@ -108,15 +103,12 @@ export function buildIssuesSearchUrl(currentHref: string, search: string): strin
  * get the same Views control in their toolbar, so the switch reads as one page.
  */
 export function Issues() {
-  const designSandbox = useDesignSandbox();
   const { enabled: streamlinedUiEnabled } = useStreamlinedUiEnabled();
   const { enabled: combinedInboxTasksEnabled } = useCombinedInboxTasksEnabled();
   const { enabled: coordinatorEnabled } = useCoordinatorWorkspaceEnabled();
   // The merged surface is Combined Inbox + Task List only. With the flag off, and always in
   // the legacy shell, Tasks is the plain task list and Inbox keeps its pages.
-  return designSandbox ? (
-    <Suspense fallback={null}><DesignSandboxTasks /></Suspense>
-  ) : coordinatorEnabled ? (
+  return coordinatorEnabled ? (
     <CoordinatorTaskViews />
   ) : streamlinedUiEnabled && combinedInboxTasksEnabled ? (
     <StreamlinedTasks />

@@ -627,6 +627,24 @@ const server = createServer(async (request, response) => {
           emit({ type: "session.idle", properties: { sessionID: session.id } });
           return;
         }
+        if (String(parsedPrompt.message ?? parsedPrompt.task?.prompt ?? "").includes("compaction-mid-turn")) {
+          const compactUserID = "msg_compact_user_1";
+          const compactMsgID = "msg_compact_summary_1";
+          const compactPartID = "prt_compact_summary_1";
+          emit({ type: "message.updated", properties: { sessionID: session.id, info: { id: compactUserID, sessionID: session.id, role: "user" } } });
+          emit({ type: "message.part.updated", properties: { sessionID: session.id, part: { id: "prt_compact_marker_1", messageID: compactUserID, sessionID: session.id, type: "compaction", auto: true } } });
+          emit({ type: "message.updated", properties: { sessionID: session.id, info: { id: compactMsgID, sessionID: session.id, role: "assistant", parentID: compactUserID, mode: "compaction", agent: "compaction", summary: true, time: { created: Date.now() } } } });
+          emit({ type: "message.part.updated", properties: { sessionID: session.id, part: { id: compactPartID, messageID: compactMsgID, sessionID: session.id, type: "text", text: "## Goal\nInternal summary" } } });
+          emit({ type: "message.updated", properties: { sessionID: session.id, info: { id: compactMsgID, sessionID: session.id, role: "assistant", parentID: compactUserID, mode: "compaction", agent: "compaction", summary: true, finish: "stop", tokens: { input: 1000, output: 200, reasoning: 0, cache: { read: 0, write: 0 } }, time: { created: Date.now() - 100, completed: Date.now() } } } });
+          emit({ type: "session.compacted", properties: { sessionID: session.id } });
+          const finalMsgID = "msg_after_compaction_1";
+          const finalPartID = "prt_after_compaction_1";
+          emit({ type: "message.updated", properties: { sessionID: session.id, info: { id: finalMsgID, sessionID: session.id, role: "assistant", time: { created: Date.now() } } } });
+          emit({ type: "message.part.updated", properties: { sessionID: session.id, part: { id: finalPartID, messageID: finalMsgID, sessionID: session.id, type: "text", text: "Finished after compaction." } } });
+          emit({ type: "message.updated", properties: { sessionID: session.id, info: { id: finalMsgID, sessionID: session.id, role: "assistant", finish: "stop", tokens: { input: 500, output: 20, reasoning: 0, cache: { read: 0, write: 0 } }, time: { created: Date.now() - 50, completed: Date.now() } } } });
+          emit({ type: "session.idle", properties: { sessionID: session.id } });
+          return;
+        }
         if (String(parsedPrompt.message ?? "").includes("oversized-schema-rejection")) {
           const receipt = await mcpRequest("tools/call", {
             name: "paperclip_large_call", arguments: Array(12_000).fill(0),
@@ -1056,6 +1074,8 @@ const server = createServer(async (request, response) => {
             },
           });
         } else if (finalAfterToolCommentary) {
+          // The MCP receipt can arrive before the queued provider events.
+          await callTerminalTool(promptPayload);
           emit({
             type: "message.part.updated",
             id: "event-tool-commentary",
@@ -1070,21 +1090,22 @@ const server = createServer(async (request, response) => {
               },
             },
           });
-          await callTerminalTool(promptPayload);
-          emit({
-            type: "message.part.updated",
-            id: "event-tool-part",
-            properties: {
-              sessionID: session.id,
-              part: {
-                id: "part-tool",
-                messageID: "message-assistant",
-                type: "tool",
-                tool: "paperclip_paperclip_finish",
-                state: { status: "completed", output: "accepted" },
+          for (const status of ["pending", "running", "completed"]) {
+            emit({
+              type: "message.part.updated",
+              id: `event-tool-part-${status}`,
+              properties: {
+                sessionID: session.id,
+                part: {
+                  id: "part-tool",
+                  messageID: "message-assistant",
+                  type: "tool",
+                  tool: "paperclip_paperclip_finish",
+                  state: { status, output: status === "completed" ? "accepted" : undefined },
+                },
               },
-            },
-          });
+            });
+          }
           emit({
             type: "message.updated",
             id: "event-post-tool-final-message",
@@ -1106,7 +1127,9 @@ const server = createServer(async (request, response) => {
                 id: "part-post-tool-final",
                 messageID: "message-post-tool-final",
                 type: "text",
-                text: "This is the complete substantive answer emitted after the accepted completion tool call.",
+                text: String(parsedPrompt.message).startsWith("review-reply:")
+                  ? parsedPrompt.message.slice("review-reply:final-after-tool-commentary ".length)
+                  : "This is the complete substantive answer emitted after the accepted completion tool call.",
                 time: { start: 3, end: 4 },
               },
             },
@@ -1306,10 +1329,10 @@ const server = createServer(async (request, response) => {
             properties: {
               sessionID: session.id,
               part: {
-                id: "part-1",
+                id: `part-${promptTurnSeq}`,
                 messageID: "message-assistant",
                 type: "text",
-                text: "done [guide](guide.md)",
+                text: String(parsedPrompt.message).startsWith("review-reply:") ? parsedPrompt.message.slice(13) : "done [guide](guide.md)",
                 time: { start: 1, end: 2 },
               },
             },
@@ -1320,7 +1343,7 @@ const server = createServer(async (request, response) => {
             properties: {
               sessionID: session.id,
               part: {
-                id: "part-1",
+                id: `part-${promptTurnSeq}`,
                 messageID: "message-assistant",
                 type: "text",
                 text: "done",

@@ -27,10 +27,14 @@ export async function nativeCancellationHasUnsettledOwner(db: Db, runId: string)
 
 type Acknowledgement = { dispatched: true; decisionId: string | null; auditId: string };
 
+/** How long a Stop waits for the live owner's acknowledgement. */
+export const nativeCancellationAcknowledgementWait = { timeoutMs: 20_000 };
+
 /** The accepting HTTP server waits for the real owner's audited ACK. Subscribe
  * before reading so a commit between admission and subscription cannot be lost.
  * The existing intent remains recoverable after timeout or process replacement. */
-export function waitForNativeCancellation(db: Db, input: { companyId: string; runId: string; intentId: string }, timeoutMs = 20_000) {
+export function waitForNativeCancellation(db: Db, input: { companyId: string; runId: string; intentId: string },
+  timeoutMs = nativeCancellationAcknowledgementWait.timeoutMs) {
   return new Promise<Acknowledgement>((resolve, reject) => {
     let settled = false, reading = false, dirty = false;
     const finish = (error?: unknown, result?: Acknowledgement) => {

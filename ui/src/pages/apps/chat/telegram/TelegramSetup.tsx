@@ -75,6 +75,8 @@ export function TelegramSetup() {
   const [identityReady, setIdentityReady] = useState(false);
   const [starterCopied, setStarterCopied] = useState(false);
   const [starterCopyError, setStarterCopyError] = useState(false);
+  const [tokenHelpOpen, setTokenHelpOpen] = useState(false);
+  const tokenHelpOpenOnPointerDownRef = useRef<boolean | null>(null);
 
   useEffect(() => {
     setBreadcrumbs([
@@ -112,7 +114,7 @@ export function TelegramSetup() {
   }, [resumeEndpointId, preselectedAgent]);
 
   useEffect(() => {
-    if (!resumeQuery.data) return;
+    if (!resumeQuery.data || resumeQuery.data.provider !== "telegram") return;
     setEndpoint(resumeQuery.data);
     setAgentId(resumeQuery.data.assignedAgentId);
     setAvatarDone(
@@ -168,7 +170,7 @@ export function TelegramSetup() {
         1,
         "rest",
       )
-    : endpoint?.assignedAgentId
+    : !agentsQuery.isPending && endpoint?.assignedAgentId
       ? agentAvatarUrl(
           resolveAgentAppearance(null, endpoint.assignedAgentId),
           512,
@@ -181,6 +183,18 @@ export function TelegramSetup() {
     setEndpoint(next);
     queryClient.setQueryData(["chat-endpoint-setup-resume", next.id], next);
     queryClient.setQueryData(queryKeys.chatEndpoints.detail(next.id), next);
+    void queryClient.invalidateQueries({
+      queryKey: queryKeys.chatEndpoints.list(next.companyId),
+    });
+    void queryClient.invalidateQueries({
+      queryKey: queryKeys.apps.gallery(next.companyId),
+    });
+    void queryClient.invalidateQueries({
+      queryKey: queryKeys.apps.attention(next.companyId),
+    });
+    void queryClient.invalidateQueries({
+      queryKey: ["tools", next.companyId],
+    });
   };
 
   const createEndpoint = useMutation({
@@ -191,11 +205,14 @@ export function TelegramSetup() {
       }),
     onSuccess: (next, { exit }) => {
       syncEndpointSnapshot(next);
-      setViewedStep(exit ? 0 : 1);
+      if (exit) {
+        navigate("/apps");
+        return;
+      }
+      setViewedStep(1);
       const resumed = new URLSearchParams(params);
       resumed.set("resume", next.id);
       setParams(resumed, { replace: true });
-      if (exit) navigate("/apps");
     },
     onError: (error) =>
       pushToast({
@@ -250,17 +267,21 @@ export function TelegramSetup() {
     reconnectRequested,
   );
 
+  const allowIdentitySkip = Boolean(endpoint?.activatedAt);
+
   const navState = telegramSetupState({
     endpoint,
     repairing,
     avatarDone,
     identityReady,
+    allowIdentitySkip,
   });
 
   const step =
     viewedStep !== null && viewedStep <= navState.availableStep
       ? viewedStep
       : navState.defaultStep;
+  const stepKind = navState.stepKinds[step] ?? "agent";
 
   const setupAlreadyComplete =
     endpoint?.setup?.step === "complete" && endpoint.status === "active";
@@ -269,9 +290,14 @@ export function TelegramSetup() {
     queryKey: ["chat-endpoint-setup-test-status", endpoint?.id],
     queryFn: () => chatEndpointsApi.setupTestStatus(endpoint!.id),
     enabled: Boolean(
-      endpoint?.id && step === 4 && identityReady && !setupAlreadyComplete,
+      endpoint?.id &&
+        stepKind === "try" &&
+        identityReady &&
+        !setupAlreadyComplete,
     ),
-    refetchInterval: 2_000,
+    refetchInterval: (query) =>
+      query.state.data?.messageReceivedAt ? false : 2_000,
+    refetchIntervalInBackground: false,
   });
 
   const tokenValidation = validateTelegramBotToken(botToken);
@@ -301,7 +327,8 @@ export function TelegramSetup() {
       markTelegramAvatarDone(endpoint.companyId, endpoint.id);
     }
     setAvatarDone(true);
-    setViewedStep(3);
+    const identityIndex = navState.stepKinds.indexOf("identity");
+    setViewedStep(identityIndex >= 0 ? identityIndex : 3);
   };
 
   const handleFinish = () => {
@@ -334,11 +361,31 @@ export function TelegramSetup() {
     );
   }
 
+  if (
+    resumeEndpointId &&
+    resumeQuery.data &&
+    resumeQuery.data.provider !== "telegram"
+  ) {
+    return (
+      <div className="max-w-2xl space-y-4">
+        <div
+          role="alert"
+          className="rounded-lg border border-destructive/30 bg-destructive/10 p-4 text-sm text-destructive"
+        >
+          This connection is not a Telegram bot endpoint and cannot be resumed
+          in Telegram setup.
+        </div>
+        <Button variant="outline" onClick={() => navigate("/apps")}>
+          Back to Plugins
+        </Button>
+      </div>
+    );
+  }
+
   const hasPersistedCredentials = Boolean(
-    endpoint?.providerAccountId &&
-      (endpoint.status !== "attention" ||
-        endpoint.setup?.webhookVerifiedAt ||
-        endpoint.botUsername),
+    endpoint?.setup?.botTokenConfigured ??
+      (endpoint?.providerAccountId &&
+        (endpoint.status !== "attention" || endpoint.setup?.webhookVerifiedAt)),
   );
   const credentialsSaved = hasPersistedCredentials;
   const canContinueWithSavedCredentials =
@@ -355,7 +402,7 @@ export function TelegramSetup() {
         }}
       />
 
-      {step === 0 && (
+      {stepKind === "agent" && (
         <div className="space-y-5">
           <div>
             <h1 className="text-xl font-bold">
@@ -386,7 +433,11 @@ export function TelegramSetup() {
             onSaveExit={handleSaveExitFromAgent}
           >
             <Button
-              disabled={!agentId || createEndpoint.isPending}
+              disabled={
+                !agentId ||
+                (!endpoint && !selectedCompanyId) ||
+                createEndpoint.isPending
+              }
               onClick={handleContinueFromAgent}
             >
               {createEndpoint.isPending && (
@@ -398,7 +449,7 @@ export function TelegramSetup() {
         </div>
       )}
 
-      {step === 1 && endpoint && (
+      {stepKind === "connect" && endpoint && (
         <div className="space-y-5">
           <div>
             <h1 className="text-xl font-bold">
@@ -490,11 +541,20 @@ export function TelegramSetup() {
               >
                 Bot token
               </label>
-              <Tooltip>
+              <Tooltip open={tokenHelpOpen} onOpenChange={setTokenHelpOpen}>
                 <TooltipTrigger asChild>
                   <button
                     type="button"
                     aria-label="BotFather API token instructions"
+                    onPointerDown={(event) => {
+                      tokenHelpOpenOnPointerDownRef.current = tokenHelpOpen;
+                      event.preventDefault();
+                    }}
+                    onClick={() => {
+                      const wasOpen = tokenHelpOpenOnPointerDownRef.current;
+                      tokenHelpOpenOnPointerDownRef.current = null;
+                      setTokenHelpOpen((open) => !(wasOpen ?? open));
+                    }}
                     className="inline-flex text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-sm"
                   >
                     <CircleHelp className="size-4" />
@@ -547,7 +607,12 @@ export function TelegramSetup() {
               }
               onClick={() => {
                 if (canContinueWithSavedCredentials) {
-                  setViewedStep(avatarDone ? 3 : 2);
+                  const nextKind =
+                    navState.avatarAutoSynced || avatarDone
+                      ? "identity"
+                      : "avatar";
+                  const nextIdx = navState.stepKinds.indexOf(nextKind);
+                  setViewedStep(nextIdx >= 0 ? nextIdx : 2);
                   return;
                 }
                 const trimmed = botToken.trim();
@@ -570,7 +635,7 @@ export function TelegramSetup() {
         </div>
       )}
 
-      {step === 2 && endpoint && (
+      {stepKind === "avatar" && endpoint && (
         <div className="space-y-5">
           <div>
             <h1 className="text-xl font-bold">Set your bot&apos;s avatar</h1>
@@ -602,21 +667,22 @@ export function TelegramSetup() {
         </div>
       )}
 
-      {step === 3 && endpoint && (
+      {stepKind === "identity" && endpoint && (
         <TelegramIdentityStep
           endpointId={endpoint.id}
           botUsername={endpoint.botUsername}
           testStartedAt={endpoint.setup?.testStartedAt}
+          allowSkipForReconnect={allowIdentitySkip}
           onLinkedChange={setIdentityReady}
           onConnected={() => {
-            setIdentityReady(true);
-            setViewedStep(4);
+            const tryIndex = navState.stepKinds.indexOf("try");
+            setViewedStep(tryIndex >= 0 ? tryIndex : navState.availableStep);
           }}
           onSaveExit={() => navigate("/apps")}
         />
       )}
 
-      {step === 4 && endpoint && (
+      {stepKind === "try" && endpoint && (
         <div className="space-y-5">
           <div>
             <h1 className="text-xl font-bold">
@@ -674,12 +740,33 @@ export function TelegramSetup() {
               <strong>
                 {cleanBotUsername ? `@${cleanBotUsername}` : "the bot"}
               </strong>{" "}
-              to the chat, enable it in Allowed Chats &amp; Groups, and start
-              work with{" "}
-              <code className="font-mono">
-                /task@{cleanBotUsername ?? "bot_username"} &lt;request&gt;
-              </code>{" "}
-              or reply directly to a bot message.
+              to the chat, enable it in Allowed Chats &amp; Groups, and{" "}
+              {endpoint.setup?.canReadAllGroupMessages ? (
+                <>
+                  mention{" "}
+                  <code className="font-mono">
+                    @{cleanBotUsername ?? "bot_username"}
+                  </code>
+                  , use{" "}
+                  <code className="font-mono">
+                    /task@{cleanBotUsername ?? "bot_username"} &lt;request&gt;
+                  </code>
+                  , or reply directly to a bot message.
+                </>
+              ) : (
+                <>
+                  start work with{" "}
+                  <code className="font-mono">
+                    /task@{cleanBotUsername ?? "bot_username"} &lt;request&gt;
+                  </code>{" "}
+                  or reply directly to a bot message (or disable Group Privacy
+                  in @BotFather / make the bot a group admin to use{" "}
+                  <code className="font-mono">
+                    @{cleanBotUsername ?? "bot_username"}
+                  </code>{" "}
+                  mentions).
+                </>
+              )}
             </li>
           </ol>
 
@@ -695,6 +782,15 @@ export function TelegramSetup() {
                   : "Message received from your Telegram account. Your connection is working."}
               </span>
             </div>
+          ) : !identityReady ? (
+            <p
+              role="status"
+              className="rounded-lg border border-border bg-muted/40 p-3 text-sm text-muted-foreground"
+            >
+              Live message detection is skipped because your personal Telegram
+              account is not linked. You can finish setup now, or go back to
+              link your Telegram account to test a message here.
+            </p>
           ) : (
             <p
               role="status"

@@ -24,7 +24,7 @@ function recoveredWorkspaceFinalizationNotice(runId: string | typeof nativeRunFi
     sql`exists (select 1 from ${workspaceOperations} op
       where op.company_id = ${issueRecoveryActions.companyId}
         and op.issue_id = ${issueRecoveryActions.sourceIssueId}
-        and op.heartbeat_run_id::text = ${runId}::text
+        and op.heartbeat_run_id = ${runId}
         and op.phase = 'workspace_finalize'
         and op.status = 'succeeded')`,
   );

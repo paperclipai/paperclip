@@ -11,7 +11,7 @@ import { and, eq, sql, or, isNull, ne } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { companies, connectionGrants, toolConnections } from "@paperclipai/db";
 import { conflict, HttpError, notFound, unprocessable } from "../../errors.js";
-import { isPaperclipCloudConnectorStrategy, PaperclipCloudConnectorError, type PaperclipCloudConnector } from "../paperclip-cloud-connector.js";
+import { isPaperclipCloudConnectorStrategy, PaperclipCloudConnectorError, type PaperclipCloudConnector } from "../oauth-broker-types.js";
 import { LEGACY_OAUTH_BROKER_ID, parsePinnedOAuthBrokerId, pluginOAuthBrokerId } from "../oauth-broker-plugin.js";
 import { resolveCompanyWebhookBrokerConnector, type WebhookBrokerConnector } from "../webhook-broker-plugin.js";
 

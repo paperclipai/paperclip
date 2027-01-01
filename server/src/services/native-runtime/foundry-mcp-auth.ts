@@ -2,6 +2,7 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { agents, heartbeatRuns, type Db } from "@paperclipai/db";
 import type { AgentApiKeyScope } from "@paperclipai/shared";
+import { resolveDeploymentMode } from "../../config-file.js";
 import { forbidden } from "../../errors.js";
 import { resolvePaperclipInstanceId } from "../../home-paths.js";
 import type { AuthorizationActor } from "../authorization.js";
@@ -17,6 +18,7 @@ export interface FoundryRunMcpGrant {
   issueId: string;
   responsibleUserId: string | null;
   purpose?: FoundryRunTokenPurpose;
+  connectionId?: string;
   keyScope?: AgentApiKeyScope;
   workMode?: string;
 }
@@ -33,6 +35,7 @@ interface FoundryRunMcpTokenClaims {
   agentId: string;
   issueId: string;
   purpose?: FoundryRunTokenPurpose;
+  connectionId?: string;
   iat: number;
 }
 
@@ -62,7 +65,11 @@ function resolveFoundryMcpMasterSecret(): string | null {
     process.env.PAPERCLIP_AGENT_JWT_SECRET?.trim() ||
     process.env.BETTER_AUTH_SECRET?.trim();
   if (configured) return configured;
-  if (process.env.NODE_ENV === "test" || process.env.VITEST) {
+  if (
+    process.env.NODE_ENV === "test" ||
+    process.env.VITEST ||
+    resolveDeploymentMode() === "local_trusted"
+  ) {
     return EPHEMERAL_TEST_SECRET;
   }
   return null;
@@ -102,6 +109,7 @@ export function mintFoundryRunMcpToken(input: {
   agentId: string;
   issueId: string;
   purpose?: FoundryRunTokenPurpose;
+  connectionId?: string;
   nowMs?: number;
 }): MintedFoundryRunMcpToken {
   const masterSecret = resolveFoundryMcpMasterSecret();
@@ -118,6 +126,7 @@ export function mintFoundryRunMcpToken(input: {
     agentId: input.agentId,
     issueId: input.issueId,
     ...(input.purpose ? { purpose: input.purpose } : {}),
+    ...(input.connectionId ? { connectionId: input.connectionId } : {}),
     iat: input.nowMs ?? Date.now(),
   };
   const payloadB64 = Buffer.from(JSON.stringify(claims), "utf8").toString(
@@ -227,7 +236,10 @@ export async function authenticateFoundryRunMcpToken(
     !UUID_RE.test(parsed.issueId) ||
     (parsed.purpose !== undefined &&
       parsed.purpose !== "mcp" &&
-      parsed.purpose !== "token_refresh")
+      parsed.purpose !== "token_refresh") ||
+    (parsed.connectionId !== undefined &&
+      (typeof parsed.connectionId !== "string" ||
+        !UUID_RE.test(parsed.connectionId)))
   ) {
     return null;
   }
@@ -314,6 +326,7 @@ export async function authenticateFoundryRunMcpToken(
         ? null
         : (liveRun.responsibleUserId ?? null),
     purpose: tokenPurpose,
+    ...(parsed.connectionId ? { connectionId: parsed.connectionId } : {}),
     keyScope,
     workMode,
   };
