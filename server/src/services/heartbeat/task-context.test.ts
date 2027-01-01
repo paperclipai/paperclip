@@ -355,6 +355,9 @@ describe("prepareHeartbeatTaskContext overlap and redundant-read elimination", (
     const redactionSpy = vi
       .spyOn(runSecretRedactionModule, "createRunSecretRedactionRegistry")
       .mockReturnValue({ redactionValuesForIssue: vi.fn().mockResolvedValue([]) } as never);
+    const connectionCardSpy = vi
+      .spyOn(connectionGuidanceModule, "issueHasConnectionCard")
+      .mockResolvedValue(false);
     try {
       const offContext: Record<string, unknown> = { issueId: issueContext.id };
       await prepareHeartbeatTaskContext({} as Db, {
@@ -429,6 +432,7 @@ describe("prepareHeartbeatTaskContext overlap and redundant-read elimination", (
       wakePayloadSpy.mockRestore();
       continuationSpy.mockRestore();
       redactionSpy.mockRestore();
+      connectionCardSpy.mockRestore();
     }
   });
 });
