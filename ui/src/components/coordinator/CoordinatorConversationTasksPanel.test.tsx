@@ -527,7 +527,6 @@ describe("CoordinatorConversationTasksPanel", () => {
     expect(probe.dataset.open).toBe("true");
     expect(probe.dataset.projectId).toBe("project-1");
 
-    // Expanding and collapsing search keeps the plus button cleanly positioned to its left.
     await act(async () => {
       trigger!.click();
       await Promise.resolve();

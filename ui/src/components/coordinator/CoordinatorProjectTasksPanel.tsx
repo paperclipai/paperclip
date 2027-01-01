@@ -201,18 +201,20 @@ export function CoordinatorProjectTasksPanel({
   return (
     <section className="space-y-3" aria-label="Project tasks">
       <div className="flex items-center justify-end gap-2">
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon-sm"
-          className="text-muted-foreground hover:bg-muted-highlight hover:text-foreground dark:hover:bg-muted-highlight"
-          aria-label="Add new task in this project"
-          title="Add new task in this project"
-          data-testid="project-tasks-new-task"
-          onClick={() => dialogActions?.openNewIssue({ projectId })}
-        >
-          <Plus aria-hidden />
-        </Button>
+        {dialogActions ? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            className="text-muted-foreground hover:bg-muted-highlight hover:text-foreground dark:hover:bg-muted-highlight"
+            aria-label="Add new task in this project"
+            title="Add new task in this project"
+            data-testid="project-tasks-new-task"
+            onClick={() => dialogActions.openNewIssue({ projectId })}
+          >
+            <Plus aria-hidden />
+          </Button>
+        ) : null}
         <ToolbarSearch
           expandable
           query={query}
