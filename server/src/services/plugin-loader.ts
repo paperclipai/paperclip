@@ -30,6 +30,7 @@ import { finishServiceShutdown } from "../shutdown.js";
 import { existsSync } from "node:fs";
 import { readdir, readFile, rm, stat } from "node:fs/promises";
 import { execFile } from "node:child_process";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -90,8 +91,6 @@ export const DEFAULT_LOCAL_PLUGIN_DIR = path.join(
   ".paperclip",
   "plugins",
 );
-
-const DEV_TSX_LOADER_PATH = path.resolve(__dirname, "../../../cli/node_modules/tsx/dist/loader.mjs");
 
 /**
  * Model-provider API keys that sandbox-provider plugins (e.g.
@@ -2488,8 +2487,8 @@ export function pluginLoader(
 
       if (prebuiltOnly) {
         workerOptions.execArgv = ["--import", resolveBundledPluginRuntimeLoader()];
-      } else if (activePlugin.packagePath && existsSync(DEV_TSX_LOADER_PATH)) {
-        workerOptions.execArgv = ["--import", DEV_TSX_LOADER_PATH];
+      } else if (activePlugin.packagePath) {
+        workerOptions.execArgv = ["--import", pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href];
       }
 
       await workerManager.startWorker(pluginId, workerOptions);
