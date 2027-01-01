@@ -4099,9 +4099,12 @@ const createAgentSecretProposalSchema = z
     z.object({
       kind: z.literal("secret"),
       name: z.string().min(1),
+      key: z.string().min(1).optional(),
       description: z.string().optional().nullable(),
       value: z.string().min(1),
       justification: z.string().min(1),
+      grantSelfAccess: z.boolean().optional(),
+      envVarName: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/).max(200).optional(),
     }),
     z.object({
       kind: z.literal("binding"),
@@ -4114,6 +4117,13 @@ const createAgentSecretProposalSchema = z
     }),
   ])
   .superRefine((value, ctx) => {
+    if (value.kind === "secret" && value.grantSelfAccess === false && value.envVarName) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["envVarName"],
+        message: "envVarName cannot be provided when grantSelfAccess is false",
+      });
+    }
     if (
       value.kind === "binding" &&
       [value.secretId, value.sourceConfigPath, value.secretProposalId].filter(
@@ -4147,7 +4157,7 @@ registry.registerPath({
   tags: ["secrets"],
   summary: "Bind an existing company secret to an agent's environment variable, or propose a new company secret, for approval",
   description:
-    "This is how an agent gives itself or an agent in its reporting line (targetAgentId) access to a company secret: send kind \"binding\" with the secret's id from the secrets catalog and the agent configuration path (configPath, e.g. env.DEPLOY_API_KEY). Agents cannot PATCH agent configuration with secret refs; an authorized user approves the proposal, which applies the binding. Send kind \"secret\" to propose storing a new value.",
+    "This is how an agent gives itself or an agent in its reporting line (targetAgentId) access to a company secret: send kind \"binding\" with the secret's id from the secrets catalog and the agent configuration path (configPath, e.g. env.DEPLOY_API_KEY). Agents cannot PATCH agent configuration with secret refs; an authorized user approves the proposal, which applies the binding. Send kind \"secret\" to propose storing a new value; optionally pass grantSelfAccess: true (and optional envVarName) to also grant the proposing agent itself access as an environment variable in the same single approval (self-only; other agents are rejected).",
   request: { body: jsonBody(createAgentSecretProposalSchema) },
   responses: {
     201: r.ok(),

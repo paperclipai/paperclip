@@ -1941,6 +1941,7 @@ export const requestConfirmationSecretProposalPayloadSchema = z
     sourceSecretLabel: z.string().trim().min(1).max(500),
     proposedKey: z.string().trim().min(1).max(200).nullable().optional(),
     proposedDescription: z.string().trim().max(2000).nullable().optional(),
+    selfEnvVarName: z.string().trim().min(1).max(200).nullable().optional(),
     configPath: z.string().trim().min(1).max(500).nullable().optional(),
     targetAgentId: z.string().guid().nullable().optional(),
     targetAgentName: z.string().trim().min(1).max(500).nullable().optional(),
