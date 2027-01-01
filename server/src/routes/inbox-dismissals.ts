@@ -8,13 +8,17 @@ import { inboxDismissalService, logActivity } from "../services/index.js";
 
 const ITEM_KEY_RE = /^(approval|join|run|attention|share|dm):.+$/;
 
+/** Kinds of item whose key ends in an id that only the people concerned may see. */
+const PRIVATE_ITEM_KEY_KINDS = ["share", "dm"] as const;
+
 /**
- * The item key as the activity log records it. A `dm:` key ends in the id of
- * the person the user talks to in private, and the entry is readable by the
- * company, so only the kind is recorded for it.
+ * The item key as the activity log records it. A `share:` key ends in the id
+ * of a share, which belongs to its sender and recipients only, and a `dm:`
+ * key ends in the id of the person the user talks to in private. The entry is
+ * readable by the company, so only the kind is recorded for them.
  */
 function activityItemKey(itemKey: string): string {
-  return itemKey.startsWith("dm:") ? "dm" : itemKey;
+  return PRIVATE_ITEM_KEY_KINDS.find((kind) => itemKey.startsWith(`${kind}:`)) ?? itemKey;
 }
 
 const inboxDismissalSchema = z.object({
