@@ -81,7 +81,13 @@ describe("chat share composer on a plain-HTTP preview", () => {
   beforeEach(() => {
     Object.values(api).forEach((mock) => mock.mockReset());
     api.checkRecipients.mockResolvedValue({ blocked: [] });
-    api.create.mockResolvedValue({ id: "s1" });
+    // The server answers with the share, which names its recipients.
+    api.create.mockImplementation(async (_companyId: string, input: { recipients: unknown[]; note: string | null; items: Array<{ type: string; id: string }> }) => ({
+      id: "s1",
+      recipients: input.recipients,
+      note: input.note,
+      items: input.items.map((item, position) => ({ type: item.type, sourceId: item.id, position })),
+    }));
     api.ensure.mockResolvedValue({ id: "chat-1" });
     api.addComment.mockResolvedValue({ id: "c-new" });
     Object.defineProperty(globalThis.crypto, "randomUUID", { value: undefined, configurable: true });
@@ -100,6 +106,8 @@ describe("chat share composer on a plain-HTTP preview", () => {
 
     expect(api.create).toHaveBeenCalledTimes(1);
     expect(api.create.mock.calls[0]![1]).toMatchObject({ issueId: "i1", recipients: [{ type: "user", id: "maya" }] });
+    expect(api.create.mock.calls[0]![1].clientRequestId).toMatch(UUID);
+    expect(api.pushToast).toHaveBeenCalledWith(expect.objectContaining({ tone: "success" }));
   });
 
   it("posts the excerpt into the chat with an agent, with a request id", async () => {

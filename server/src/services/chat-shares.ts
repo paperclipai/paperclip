@@ -44,6 +44,8 @@ type SourceIssue = IssuePrivacyRow & { identifier: string | null; title: string 
 type ShareRow = typeof chatShares.$inferSelect;
 
 /** Not one of `ids`, bound as one array parameter however many there are. */
+type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
+
 const notInUuidArray = (column: SQLWrapper, ids: readonly string[]) => sql`${column} <> all(${sql.param([...ids])}::uuid[])`;
 
 /** The millisecond a stored time falls in, as a half-open range. */
@@ -402,8 +404,44 @@ export function chatShareService(db: Db) {
       return { blocked: await blockedRecipients(issue, uniqueRecipients(input.recipients)) };
     },
 
-    async create(companyId: string, actor: AuthorizationActor, userId: string, input: CreateChatShareInput): Promise<ChatShare> {
+    /**
+     * Makes a share, once for each `clientRequestId` of a sender: a repeat of
+     * a request that already made its share returns that share and changes
+     * nothing. `onCreated` runs in the transaction that makes the share. What
+     * it writes is saved with the share or not at all, so a repeat of a
+     * request that failed there makes the share again.
+     */
+    async create(
+      companyId: string,
+      actor: AuthorizationActor,
+      userId: string,
+      input: CreateChatShareInput,
+      onCreated?: (tx: DbTransaction, made: { id: string; issueId: string; itemCount: number; recipientUserIds: string[] }) => Promise<void>,
+    ): Promise<ChatShare & { created: boolean }> {
       await assertEnabled();
+      const clientRequestId = input.clientRequestId ?? null;
+      const madeBy = (runner: Pick<Db, "select">) =>
+        runner
+          .select()
+          .from(chatShares)
+          .where(
+            and(
+              eq(chatShares.companyId, companyId),
+              eq(chatShares.createdByUserId, userId),
+              eq(chatShares.clientRequestId, clientRequestId!),
+            ),
+          );
+      if (clientRequestId) {
+        // Answered before the recipient checks below: the share was made when
+        // they passed, and a recipient who has lost access since still has it.
+        // The sender must still be able to open the task: the answer holds
+        // the shared content.
+        const [repeat] = await madeBy(db);
+        if (repeat) {
+          await readableIssue(companyId, repeat.issueId, actor);
+          return { ...(await hydrate([repeat]))[0]!, created: false };
+        }
+      }
       const issue = await readableIssue(companyId, input.issueId, actor);
       const recipients = uniqueRecipients(input.recipients);
       const blocked = await blockedRecipients(issue, recipients);
@@ -412,15 +450,21 @@ export function chatShareService(db: Db) {
       }
       const items = await snapshotItems(issue, input.items);
       const note = input.note?.trim() || null;
-      const share = await db.transaction(async (tx) => {
+      const made = await db.transaction(async (tx) => {
         const [row] = await tx
           .insert(chatShares)
-          .values({ companyId, issueId: issue.id, note, createdByUserId: userId })
+          .values({ companyId, issueId: issue.id, note, createdByUserId: userId, clientRequestId })
+          .onConflictDoNothing({
+            target: [chatShares.companyId, chatShares.createdByUserId, chatShares.clientRequestId],
+            where: sql`${chatShares.clientRequestId} is not null`,
+          })
           .returning();
+        // Two copies of one request arrived together and the other one won.
+        if (!row) return { share: (await madeBy(tx))[0]!, created: false };
         await tx.insert(chatShareItems).values(
           items.map((item, position) => ({
             companyId,
-            shareId: row!.id,
+            shareId: row.id,
             position,
             itemType: item.type,
             sourceId: item.sourceId,
@@ -429,18 +473,28 @@ export function chatShareService(db: Db) {
         );
         await tx
           .insert(chatShareRecipients)
-          .values(recipients.map((ref) => ({ companyId, shareId: row!.id, subjectType: ref.type, subjectId: ref.id })));
+          .values(recipients.map((ref) => ({ companyId, shareId: row.id, subjectType: ref.type, subjectId: ref.id })));
         await postShareToDirectChats(tx, {
           companyId,
           senderUserId: userId,
           // An agent reads the share as a message in its own chat, which the
           // sender's client posts; its row here is the record of the send.
           recipientUserIds: recipients.filter((ref) => ref.type === "user").map((ref) => ref.id),
-          shareId: row!.id,
+          shareId: row.id,
         });
-        return row!;
+        if (onCreated) {
+          await onCreated(tx, {
+            id: row.id,
+            issueId: row.issueId,
+            itemCount: items.length,
+            recipientUserIds: recipients.filter((ref) => ref.type === "user").map((ref) => ref.id),
+          });
+        }
+        return { share: row, created: true };
       });
-      return (await hydrate([share]))[0]!;
+      // The share that won can be of another task than this request named.
+      if (!made.created && made.share.issueId !== issue.id) await readableIssue(companyId, made.share.issueId, actor);
+      return { ...(await hydrate([made.share]))[0]!, created: made.created };
     },
 
     /**

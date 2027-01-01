@@ -3,7 +3,8 @@ import type { Db } from "@paperclipai/db";
 import { checkChatShareRecipientsSchema, createChatShareSchema, listReceivedChatSharesQuerySchema } from "@paperclipai/shared";
 import { badRequest, forbidden } from "../errors.js";
 import { validate } from "../middleware/validate.js";
-import { chatShareService, logActivity } from "../services/index.js";
+import { chatShareService, logActivity, publishActivity } from "../services/index.js";
+import type { ActivityPublication } from "../services/activity-log.js";
 import { assertCompanyAccess, getActorInfo } from "./authz.js";
 
 /** Shares are sent and received by people; agents and unauthenticated callers are refused. */
@@ -36,26 +37,28 @@ export function chatShareRoutes(db: Db) {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     const userId = requireBoardUser(req);
-    const created = await svc.create(companyId, req.actor, userId, req.body);
     const actor = getActorInfo(req);
-    await logActivity(db, {
-      companyId,
-      actorType: actor.actorType,
-      actorId: actor.actorId,
-      agentId: actor.agentId,
-      runId: actor.runId,
-      agentApiKeyId: actor.agentApiKeyId,
-      action: "chat_share.created",
-      entityType: "chat_share",
-      entityId: created.id,
-      issueId: created.issueId,
-      details: {
-        issueId: created.issueId,
-        itemCount: created.items.length,
-        recipientUserIds: created.recipients.filter((recipient) => recipient.type === "user").map((recipient) => recipient.id),
-      },
+    const publications: ActivityPublication[] = [];
+    // The activity entry is saved with the share. A repeat of a request that
+    // already made its share writes no second entry.
+    const { created, ...share } = await svc.create(companyId, req.actor, userId, req.body, async (tx, made) => {
+      await logActivity(tx as unknown as Db, {
+        companyId,
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        agentId: actor.agentId,
+        runId: actor.runId,
+        agentApiKeyId: actor.agentApiKeyId,
+        action: "chat_share.created",
+        entityType: "chat_share",
+        entityId: made.id,
+        issueId: made.issueId,
+        details: { issueId: made.issueId, itemCount: made.itemCount, recipientUserIds: made.recipientUserIds },
+      }, publications);
     });
-    res.status(201).json(created);
+    // Announced only after the commit, so a reader that refetches finds the share.
+    for (const publication of publications) publishActivity(publication);
+    res.status(created ? 201 : 200).json(share);
   });
 
   router.get("/companies/:companyId/chat-shares/received", async (req, res) => {

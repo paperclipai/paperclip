@@ -200,17 +200,47 @@ export function ChatShareComposer({
         .map((line) => (line ? `> ${line}` : ">"))
         .join("\n");
       const body = [note.trim(), `Shared from ${taskLabel || "a task"}:`, quoted].filter(Boolean).join("\n\n");
-      if (toRecord.length) {
-        await chatSharesApi.create(companyId, {
+      const itemsKey = refs.map((ref) => `${ref.type}:${ref.id}`).join(",");
+      let owed = toRecord;
+      while (owed.length) {
+        // A save that got no answer keeps its request id. If it reached the
+        // server, the retry gets that share back and makes no second one.
+        const request = (done.shareRequest ??= { id: createUuid(), sent: false, excerpts: new Map() });
+        const repeated = request.sent;
+        request.sent = true;
+        request.excerpts.set(itemsKey, quoted);
+        const saved = await chatSharesApi.create(companyId, {
           issueId,
           items: refs,
-          recipients: toRecord.map((person) => ({ type: person.kind, id: person.id })),
+          recipients: owed.map((person) => ({ type: person.kind, id: person.id })),
           note: note.trim() || null,
+          clientRequestId: request.id,
         });
-        for (const person of toRecord) {
-          done.recorded.add(person.id);
-          if (person.kind === "agent") done.messages.set(person.id, body);
+        done.shareRequest = null;
+        // The share names who it was saved for. After a retry that can be
+        // fewer people than were asked for now: the rest get a share of their own.
+        const named = new Set(saved.recipients.map((recipient) => recipient.id));
+        const rest = owed.filter((person) => !named.has(person.id));
+        // A repeated request can get back a share for other people only, when
+        // the sender replaced every recipient since. The loop then saves a new
+        // share for the people asked for now. A first request cannot.
+        if (rest.length === owed.length && !repeated) throw new Error("The share was not saved for these recipients. Try again.");
+        // After a retry the share can hold an earlier note and earlier items
+        // than the form shows now. An agent reads what the share holds, as people do.
+        const savedKey = [...saved.items]
+          .sort((a, b) => a.position - b.position)
+          .map((item) => `${item.type}:${item.sourceId}`)
+          .join(",");
+        const savedQuoted = request.excerpts.get(savedKey) ?? quoted;
+        const savedBody = [saved.note?.trim(), `Shared from ${taskLabel || "a task"}:`, savedQuoted].filter(Boolean).join("\n\n");
+        // Everyone the share names is remembered, also a recipient the sender
+        // has removed from the form since. If they are added again, they are
+        // on a share already and get no second one.
+        for (const recipient of saved.recipients) {
+          done.recorded.add(recipient.id);
+          if (recipient.type === "agent") done.messages.set(recipient.id, savedBody);
         }
+        owed = rest;
       }
       for (const agent of toAgents) {
         const requestId = done.requestIds.get(agent.id) ?? createUuid();
