@@ -932,6 +932,7 @@ describe("AppDefinition catalog", () => {
           app.slug === "kitful" ||
           app.slug === "lovable" ||
           app.slug === "higgsfield" ||
+          app.slug === "openclips" ||
           app.slug === "greptile" ||
           app.slug === "x" ||
           (app.slug === "gmail" && method.capabilityProfile?.key === "archive")
@@ -1037,7 +1038,7 @@ describe("AppDefinition catalog", () => {
       "similarweb",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(337);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(338);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -6908,4 +6909,50 @@ it("includes X as a hosted MCP connector with Customer OAuth and Bearer Token me
     unlisted: "write",
   });
   expect(app!.agentInstructions?.id).toBe("x-default-v1");
+});
+
+it("includes OpenClips as a hosted MCP OAuth connector with reviewed tools and Ask-first write defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "openclips");
+  expect(app).toBeDefined();
+  expect(app!.categories).toEqual(["content", "ai"]);
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/openclips.svg");
+  expect(app!.docsUrl).toBe("https://openclips.ai/mcp");
+  expect(app!.redirectConstraints).toBe("https-or-loopback-http");
+  expect(getAppDefinitionForUrl("https://mcp.openclips.ai")?.slug).toBe("openclips");
+  expect(getAppDefinitionForUrl("https://mcp.openclips.ai/mcp")?.slug).toBe("openclips");
+  expect(getAppDefinitionForUrl("https://openclips.ai/mcp")?.slug).toBe("openclips");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "mcp-oauth",
+    transport: "mcp_remote",
+    auth: "oauth",
+    ownershipModes: ["dcr", "customer"],
+    grantKinds: ["user"],
+    riskTier: "S4",
+    capabilityProfile: { key: "write" },
+    defaults: {
+      serverUrl: "https://mcp.openclips.ai",
+      discoveryUrl: "https://mcp.openclips.ai/.well-known/oauth-protected-resource",
+      authorizationEndpoint: "https://mcp.openclips.ai/authorize",
+      tokenEndpoint: "https://mcp.openclips.ai/token",
+      scopesHint: ["mcp"],
+    },
+  });
+  expect(app!.reviewedTools).toMatchObject({
+    quarantineNewEntries: true,
+    unlisted: "write",
+  });
+  expect(app!.reviewedTools?.read).toContain("preview_cost");
+  expect(app!.reviewedTools?.read).toHaveLength(13);
+  expect(app!.reviewedTools?.write).toEqual([
+    "generate_marketplace_image",
+    "generate_marketplace_video",
+  ]);
+  expect(app!.reviewedTools?.destructive).toEqual(["call_api"]);
+  expect(recommendedDefaultsForApp(app!, "mcp-oauth")).toEqual({
+    access: "all_agents",
+    askFirstRiskLevels: ["write", "destructive"],
+  });
+  expect(app!.agentInstructions?.id).toBe("openclips-default-v1");
+  expect(app!.agentInstructions?.text).toContain("preview_cost");
 });

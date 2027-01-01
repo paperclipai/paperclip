@@ -1479,6 +1479,15 @@
       "localAsset": "/brands/apps/opencage.png"
     },
     {
+      "slug": "openclips",
+      "provider": "OpenClips",
+      "aliases": [
+        "OpenClips.ai"
+      ],
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/openclips.svg"
+    },
+    {
       "slug": "openrouter",
       "provider": "OpenRouter",
       "catalogVisible": true,

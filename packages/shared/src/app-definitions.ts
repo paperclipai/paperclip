@@ -282,6 +282,7 @@ export const CONNECTABLE_APP_SLUGS = new Set([
   "activecampaign",
   "supermetrics",
   "higgsfield",
+  "openclips",
   "x",
 ]);
 
@@ -602,6 +603,7 @@ export function recommendedDefaultsForApp(app: AppDefinition, methodKey?: string
     app.slug === "kitful" ||
     app.slug === "lovable" ||
     app.slug === "higgsfield" ||
+    app.slug === "openclips" ||
     app.slug === "x" ||
     app.slug === "greptile"
   ) {
