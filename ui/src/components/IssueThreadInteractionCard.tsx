@@ -2540,6 +2540,21 @@ function SecretProposalDetails({
             <dd className="truncate font-mono text-sm text-foreground">{payload.proposedKey}</dd>
           </div>
         ) : null}
+        {payload.selfEnvVarName ? (
+          <div className="min-w-0 space-y-1 sm:col-span-2">
+            <dt className="text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) text-muted-foreground">
+              Self-access env var
+            </dt>
+            <dd className="text-sm text-foreground">
+              Approving will also grant{" "}
+              <span className="font-medium">
+                {payload.proposedByAgentName ?? "the proposing agent"}
+              </span>{" "}
+              access as environment variable{" "}
+              <code className="font-mono">{payload.selfEnvVarName}</code>.
+            </dd>
+          </div>
+        ) : null}
         {payload.proposedDescription ? (
           <div className="min-w-0 space-y-1 sm:col-span-2">
             <dt className="text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) text-muted-foreground">
@@ -2584,7 +2599,9 @@ function SecretProposalResolution({
   state: SecretProposalCardState;
   resolvedByLabel: string | null;
 }) {
-  const isSecretKind = interaction.payload.secretProposal?.proposalKind === "secret";
+  const secretProposal = interaction.payload.secretProposal ?? null;
+  const isSecretKind = secretProposal?.proposalKind === "secret";
+  const selfEnvVarName = isSecretKind ? (secretProposal?.selfEnvVarName ?? null) : null;
   const result = interaction.result?.secretProposal ?? null;
   const who = resolvedByLabel ?? "a user";
   const when = interaction.resolvedAt
@@ -2615,11 +2632,18 @@ function SecretProposalResolution({
         <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
         <div>
           <div className="font-medium">
-            {isSecretKind ? "Secret saved" : "Binding created"} · approved by {who}
+            {isSecretKind
+              ? selfEnvVarName
+                ? "Secret saved & access granted"
+                : "Secret saved"
+              : "Binding created"}{" "}
+            · approved by {who}
           </div>
           <p className={uiStyle("mt-1 text-green-900/80 dark:text-green-100/80", "mt-1 text-success")}>
             {isSecretKind
-              ? `The suggested secret is now stored in Company Secrets${when ? ` · ${when}` : ""}.`
+              ? selfEnvVarName
+                ? `The suggested secret is now stored in Company Secrets and granted to ${secretProposal?.proposedByAgentName ?? "the proposing agent"} as ${selfEnvVarName}${when ? ` · ${when}` : ""}.`
+                : `The suggested secret is now stored in Company Secrets${when ? ` · ${when}` : ""}.`
               : `The target agent can now use the proposed config path${when ? ` · ${when}` : ""}.`}
           </p>
         </div>
@@ -2762,7 +2786,7 @@ function RequestSecretProposalCard({
             title={isSecretKind ? `Save ${payload.sourceSecretLabel}` : `Bind ${payload.sourceSecretLabel}`}
             meta={
               isSecretKind
-                ? `Company secret${payload.proposedByAgentName ? ` · suggested by ${payload.proposedByAgentName}` : ""}`
+                ? `Company secret${payload.proposedByAgentName ? ` · suggested by ${payload.proposedByAgentName}` : ""}${payload.selfEnvVarName ? ` · grants ${payload.proposedByAgentName ?? "agent"} ${payload.selfEnvVarName}` : ""}`
                 : `${payload.targetAgentName ?? "Agent"} · ${payload.configPath ?? ""}`
             }
           />

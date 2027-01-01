@@ -500,3 +500,21 @@ export const CompanySecretsPageSection: Story = {
     </div>
   ),
 };
+
+const xaiSecretWithSelfAccessProposal: SecretProposalView = {
+  ...xaiSecretProposal,
+  id: "proposal-xai-api-key-self-access",
+  selfEnvVarName: "XAI_API_KEY",
+};
+
+export const SingleSecretWithSelfAccess: Story = {
+  args: {
+    proposals: [xaiSecretWithSelfAccessProposal],
+    companyPrefix: "PAP",
+  },
+  render: () => (
+    <div className="mx-auto max-w-2xl">
+      <InteractiveCardDemo initialProposals={[xaiSecretWithSelfAccessProposal]} />
+    </div>
+  ),
+};
