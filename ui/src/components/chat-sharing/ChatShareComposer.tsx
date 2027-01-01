@@ -12,6 +12,7 @@ import { Button } from "@/components/ui/button";
 import { useToast } from "@/context/ToastContext";
 import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { isAgentTaskTarget } from "@/lib/company-members";
+import { createUuid } from "@/lib/uuid";
 import { companyUserDirectoryQueryOptions } from "@/lib/companyUserDirectoryQuery";
 import { issueDetailQueryOptions } from "@/lib/issueDetailQuery";
 import { cn } from "@/lib/utils";
@@ -201,7 +202,7 @@ export function ChatShareComposer({
         .join("\n");
       const body = [note.trim(), `Shared from ${taskLabel || "a task"}:`, quoted].filter(Boolean).join("\n\n");
       for (const agent of toAgents) {
-        const requestId = done.requestIds.get(agent.id) ?? crypto.randomUUID();
+        const requestId = done.requestIds.get(agent.id) ?? createUuid();
         done.requestIds.set(agent.id, requestId);
         const chat = await agentChatsApi.ensure(companyId, agent.id);
         await issuesApi.addComment(chat.id, body, undefined, undefined, undefined, requestId);
