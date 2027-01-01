@@ -254,6 +254,11 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
 
   it("fails ambiguous same-run resumption on an authorized done timer run without changing the task to blocked", async () => {
     const seeded = await seedTimerRun({ phase: "retryable_failure", timerStatus: "fired" });
+    await db.update(issues).set({
+      checkoutRunId: seeded.runId,
+      executionAgentNameKey: "worker",
+      executionLockedAt: new Date(),
+    }).where(eq(issues.id, seeded.issueId));
     await db.update(heartbeatRuns).set({
       processPid: null,
       processGroupId: null,
@@ -270,7 +275,13 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     expect((await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, seeded.runId)))[0])
       .toMatchObject({ phase: "terminal_failure", failureDetail: expect.objectContaining({ recoveryMode: "ambiguous_state" }) });
     expect((await db.select().from(issues).where(eq(issues.id, seeded.issueId)))[0])
-      .toMatchObject({ status: "done" });
+      .toMatchObject({
+        status: "done",
+        executionRunId: null,
+        checkoutRunId: null,
+        executionAgentNameKey: null,
+        executionLockedAt: null,
+      });
   });
 
   it("defers a retryable_failure timer run when the agent is paused instead of exhausting admission", async () => {

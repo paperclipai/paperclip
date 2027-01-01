@@ -14,14 +14,20 @@ import { NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES } from "./native-session-resum
 /**
  * Verifies whether a native run on a completed (`done`) task belongs to an
  * authorized post-completion wake (a live scheduled/fired task timer or a
- * completed onboarding handoff report). Never authorizes `cancelled` tasks.
+ * completed onboarding handoff report) owned by the current assignee.
+ * Never authorizes `cancelled` tasks.
  */
 export async function isAuthorizedDoneTaskNativeRun(db: Db, input: {
   companyId: string;
   issueId: string;
+  issueStatus: string;
+  issueAssigneeAgentId: string | null;
   agentId: string;
   contextSnapshot: unknown;
 }): Promise<boolean> {
+  if (input.issueStatus !== "done" || input.issueAssigneeAgentId !== input.agentId) {
+    return false;
+  }
   const contextSnapshot =
     input.contextSnapshot &&
     typeof input.contextSnapshot === "object" &&
@@ -94,13 +100,14 @@ export async function readNativeSessionResumptionAgent(db: Db, input: {
       (issue.checkoutRunId && issue.checkoutRunId !== run.id)) return null;
   const statusAllowed =
     (NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES as readonly string[]).includes(issue.status) ||
-    (issue.status === "done" && issue.assigneeAgentId === run.agentId &&
-      await isAuthorizedDoneTaskNativeRun(db, {
-        companyId: run.companyId,
-        issueId: issue.id,
-        agentId: run.agentId,
-        contextSnapshot: run.contextSnapshot,
-      }));
+    await isAuthorizedDoneTaskNativeRun(db, {
+      companyId: run.companyId,
+      issueId: issue.id,
+      issueStatus: issue.status,
+      issueAssigneeAgentId: issue.assigneeAgentId,
+      agentId: run.agentId,
+      contextSnapshot: run.contextSnapshot,
+    });
   if (!statusAllowed) return null;
   const [agent] = await db.select().from(agents).where(and(
     eq(agents.companyId, run.companyId), eq(agents.id, run.agentId),

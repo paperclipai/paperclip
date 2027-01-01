@@ -302,6 +302,32 @@ export async function claimNativeSessionResumptions(input: {
             { status: "blocked" },
             tx,
           );
+        } else {
+          await tx
+            .update(issues)
+            .set({
+              executionRunId: null,
+              executionAgentNameKey: null,
+              executionLockedAt: null,
+              updatedAt: now,
+            })
+            .where(
+              and(
+                eq(issues.id, row.coordinator.issueId),
+                eq(issues.companyId, row.run.companyId),
+                eq(issues.executionRunId, row.run.id),
+              ),
+            );
+          await tx
+            .update(issues)
+            .set({ checkoutRunId: null, updatedAt: now })
+            .where(
+              and(
+                eq(issues.id, row.coordinator.issueId),
+                eq(issues.companyId, row.run.companyId),
+                eq(issues.checkoutRunId, row.run.id),
+              ),
+            );
         }
         await issueRecoveryActionService(tx as unknown as Db).upsertSourceScoped({
           companyId: row.run.companyId,

@@ -1343,7 +1343,7 @@ function namespaceWaitStartedAt(history: unknown, reason: string): number | null
 async function endNamespaceUnverifiedRun(tx: Db, row: {
   run: typeof heartbeatRuns.$inferSelect; coordinator: typeof nativeRunFinalizations.$inferSelect;
   issueAssigneeAgentId: string | null; issueStatus: string;
-}, now: Date, reason: string, event: ReturnType<typeof historyEntry>, recoveryRequestId: string | null) {
+}, now: Date, reason: string, event: ReturnType<typeof historyEntry>, recoveryRequestId: string | null, taskClosed: boolean) {
   await notifyExecutionRunWork(tx, { companyId: row.run.companyId, runId: row.run.id });
   await tx.update(nativeRunFinalizations).set({ phase: "terminal_failure", leaseOwner: null, leaseExpiresAt: null,
     nextAttemptAt: null, failureCode: "native_restart_recovery_blocked",
@@ -1365,7 +1365,7 @@ async function endNamespaceUnverifiedRun(tx: Db, row: {
     eq(issues.companyId, row.run.companyId), eq(issues.executionRunId, row.run.id)));
   await tx.update(issues).set({ checkoutRunId: null, updatedAt: now }).where(and(eq(issues.id, row.coordinator.issueId),
     eq(issues.companyId, row.run.companyId), eq(issues.checkoutRunId, row.run.id)));
-  if (row.issueAssigneeAgentId === row.run.agentId && !["done", "cancelled"].includes(row.issueStatus)) {
+  if (row.issueAssigneeAgentId === row.run.agentId && !taskClosed) {
     await issueRecoveryActionService(tx).upsertSourceScoped({ companyId: row.run.companyId, sourceIssueId: row.coordinator.issueId,
       kind: "active_run_watchdog", ownerType: "system", returnOwnerAgentId: row.run.agentId,
       cause: "native_restart_recovery_blocked", fingerprint: `native-restart:${row.run.id}`,
@@ -1632,15 +1632,14 @@ export async function claimNativeRestartRecoveries(input: {
       const unansweredRunnerReplacement = row.coordinator.failureDetail?.adoptedRunnerUnanswered === true
         && row.coordinator.attempt === NATIVE_PROVIDER_RECOVERY_ATTEMPT_LIMIT;
       const exhaustedRemoteRetry = failedRemoteRetry && row.coordinator.attempt >= 3 && !unansweredRunnerReplacement;
-      const authorizedDoneTaskWake =
-        row.issueStatus === "done" &&
-        row.issueAssigneeAgentId === row.run.agentId &&
-        await isAuthorizedDoneTaskNativeRun(tx as unknown as Db, {
-          companyId: row.run.companyId,
-          issueId: row.coordinator.issueId,
-          agentId: row.run.agentId,
-          contextSnapshot: row.run.contextSnapshot,
-        });
+      const authorizedDoneTaskWake = await isAuthorizedDoneTaskNativeRun(tx as unknown as Db, {
+        companyId: row.run.companyId,
+        issueId: row.coordinator.issueId,
+        issueStatus: row.issueStatus,
+        issueAssigneeAgentId: row.issueAssigneeAgentId,
+        agentId: row.run.agentId,
+        contextSnapshot: row.run.contextSnapshot,
+      });
       const taskClosed =
         row.issueStatus === "cancelled" ||
         (row.issueStatus === "done" && !authorizedDoneTaskWake);
@@ -1921,7 +1920,7 @@ export async function claimNativeRestartRecoveries(input: {
             disposition: "blocked", reason: takeover.reason, requestId: input.recoveryRequestId ?? null,
             providerAttempt: row.coordinator.attempt, processPid: row.run.processPid, processStartedAt: row.run.processStartedAt,
             hasCheckpoint: false, hasProviderEvidence: false, stderrTail: row.run.stderrExcerpt,
-          }), input.recoveryRequestId ?? null);
+          }), input.recoveryRequestId ?? null, taskClosed);
           if (endedRun && isNewTerminalRunFailure(row.run, endedRun)) {
             terminalRunToReport = endedRun;
           }
@@ -1929,7 +1928,7 @@ export async function claimNativeRestartRecoveries(input: {
         }
       }
       if (!takeover.allowed) {
-        if (namespaceAttentionNeeded && !["done", "cancelled"].includes(row.issueStatus)) {
+        if (namespaceAttentionNeeded && !taskClosed) {
           await surfaceNativeControllerNamespaceAttention(tx as unknown as Db, {
             run: row.run, coordinator: row.coordinator, expiryEpoch: row.controllerLeaseExpiryEpoch, remoteProcess,
           });
@@ -2484,8 +2483,7 @@ export async function claimNativeRestartRecoveries(input: {
             ),
           );
         if (
-          preserveExecutionBinding || (row.issueAssigneeAgentId === row.run.agentId &&
-          !["done", "cancelled"].includes(row.issueStatus))
+          preserveExecutionBinding || (row.issueAssigneeAgentId === row.run.agentId && !taskClosed)
         )
           await issueRecoveryActionService(
             tx as unknown as Db,
