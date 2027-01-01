@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { createFireDispatchQueue } from "./fire-dispatch-queue.ts";
+import { createFireDispatchQueue } from "./fire-dispatch-queue.js";
 
 function waitForIdle(q: ReturnType<typeof createFireDispatchQueue>) {
   return vi.waitFor(() => expect(q.pendingCount()).toBe(0));

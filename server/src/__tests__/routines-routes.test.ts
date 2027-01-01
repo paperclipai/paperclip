@@ -215,9 +215,15 @@ describe("routine routes", () => {
       meetingMetadata: true, testReceived: false,
     };
     mockRoutineService.classifyTriggerFire.mockResolvedValue(classified);
+    // The queue accepted the task (enqueue returning null means queued); the
+    // detached dispatch work itself completes only when the gate is released,
+    // proving the response precedes dispatch completion.
     let releaseDispatch!: () => void;
     const dispatchGate = new Promise<void>((resolve) => { releaseDispatch = resolve; });
-    mockRoutineService.enqueueAcceptedFireDispatch.mockReturnValue(dispatchGate.then(() => undefined));
+    mockRoutineService.enqueueAcceptedFireDispatch.mockImplementation(() => {
+      void dispatchGate.then(() => undefined);
+      return null;
+    });
     const res = await request(app).post("/api/routine-triggers/public/fireflies-public/fire")
       .set("Content-Type", "application/json").set("X-Hub-Signature", "sha256=fixture").send(raw);
     // The response arrives while dispatch is still pending: classification

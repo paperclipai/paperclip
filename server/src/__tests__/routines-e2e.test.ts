@@ -398,6 +398,9 @@ describeEmbeddedPostgres("routine routes end-to-end", () => {
     async (signingMode) => {
       vi.stubEnv("PAPERCLIP_API_URL", "http://localhost:3100");
       vi.stubEnv("PAPERCLIP_IN_WORKTREE", "false");
+      // Deterministic end-to-end lifecycle: dispatch completes before the 202
+      // is answered (the queue path itself is covered by service tests).
+      vi.stubEnv("PAPERCLIP_FIRE_DISPATCH_INLINE", "1");
       const { companyId, agentId, projectId, userId } = await seedFixture();
       const board = await createApp({ type: "board", source: "local_implicit", userId, isInstanceAdmin: true });
       const created = await request(board).post(`/api/companies/${companyId}/routines`).send({
@@ -453,8 +456,10 @@ describeEmbeddedPostgres("routine routes end-to-end", () => {
       expect((await request(ingress).post(path).send([])).status).toBe(400);
       const accepted = await delivery();
       expect(accepted.status, JSON.stringify(accepted.body)).toBe(202);
-      expect(accepted.body).toMatchObject({ source: "webhook", status: "issue_created" });
-      const [issue] = await db.select().from(issues).where(eq(issues.id, accepted.body.linkedIssueId));
+      expect(accepted.body).toMatchObject({ status: "accepted", triggerId: trigger.id, queued: false });
+      const [run] = await db.select().from(routineRuns).where(eq(routineRuns.routineId, routineId));
+      expect(run).toBeTruthy();
+      const [issue] = await db.select().from(issues).where(eq(issues.id, run!.linkedIssueId!));
       expect(issue).toMatchObject({ companyId, assigneeAgentId: agentId, title: "Webhook deploy", description: "Handle deploy" });
       const history = await request(board).get(`/api/routines/${routineId}/runs`);
       expect(history.body[0].triggerPayload).toMatchObject({ event: "deploy", detail: { text: "café" } });
@@ -464,9 +469,10 @@ describeEmbeddedPostgres("routine routes end-to-end", () => {
       } else {
         const first = await delivery().set("Idempotency-Key", "delivery-2");
         const retry = await delivery().set("Idempotency-Key", "delivery-2");
+        expect(first.status).toBe(202);
         expect(retry.status).toBe(202);
-        expect(retry.body.id).toBe(first.body.id);
-        await db.update(issues).set({ status: "done", executionRunId: null }).where(eq(issues.id, first.body.linkedIssueId));
+        expect(await db.select().from(routineRuns).where(eq(routineRuns.routineId, routineId))).toHaveLength(2);
+        await db.update(issues).set({ status: "done", executionRunId: null });
       }
       if (signingMode !== "none") {
         const rotated = await request(board).post(`/api/routine-triggers/${trigger.id}/rotate-secret`).send({});
@@ -486,6 +492,9 @@ describeEmbeddedPostgres("routine routes end-to-end", () => {
   it("uses the normal public webhook for verified caller provenance and routine-wide receipts", async () => {
     vi.stubEnv("PAPERCLIP_API_URL", "http://localhost:3100");
     vi.stubEnv("PAPERCLIP_IN_WORKTREE", "false");
+    // Deterministic end-to-end lifecycle: dispatch completes before the 202
+    // is answered (the queue path itself is covered by service tests).
+    vi.stubEnv("PAPERCLIP_FIRE_DISPATCH_INLINE", "1");
     vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", randomUUID().repeat(2));
     const { companyId, agentId, projectId, userId } = await seedFixture();
     const board = await createApp({ type: "board", source: "local_implicit", userId, isInstanceAdmin: true });
@@ -510,8 +519,8 @@ describeEmbeddedPostgres("routine routes end-to-end", () => {
     const first = await delivery(a.body), retry = await delivery(b.body);
     expect(first.status, JSON.stringify(first.body)).toBe(202);
     expect(retry.status).toBe(202);
-    expect(first.body.createdByRunId).toBe(caller!.id);
-    expect(retry.body.id).toBe(first.body.id);
+    const [runRow] = await db.select().from(routineRuns);
+    expect(runRow!.createdByRunId).toBe(caller!.id);
     expect(await db.select().from(routineRuns)).toHaveLength(1);
     expect(await db.select().from(issues)).toHaveLength(2);
     expect(resolveSession).not.toHaveBeenCalled();
@@ -551,6 +560,9 @@ describeEmbeddedPostgres("routine routes end-to-end", () => {
   it("keeps setup deliveries out of runs, persists test receipts, and restores removed triggers", async () => {
     vi.stubEnv("PAPERCLIP_API_URL", "http://localhost:3100");
     vi.stubEnv("PAPERCLIP_IN_WORKTREE", "false");
+    // Deterministic end-to-end lifecycle: dispatch completes before the 202
+    // is answered (the queue path itself is covered by service tests).
+    vi.stubEnv("PAPERCLIP_FIRE_DISPATCH_INLINE", "1");
     const { companyId, agentId, projectId, userId } = await seedFixture();
     const board = await createApp({ type: "board", source: "local_implicit", userId, isInstanceAdmin: true });
     const created = await request(board).post(`/api/companies/${companyId}/routines`).send({
@@ -585,9 +597,10 @@ describeEmbeddedPostgres("routine routes end-to-end", () => {
     expect(await db.select().from(routineRuns)).toHaveLength(0);
     const live = await deliver("live-event");
     expect(live.status, JSON.stringify(live.body)).toBe(202);
-    expect(live.body.status).toBe("issue_created");
+    expect(live.body.status).toBe("accepted");
     expect(await db.select().from(issues)).toHaveLength(1);
-    expect((await deliver("live-event")).body.id).toBe(live.body.id);
+    expect((await deliver("live-event")).status).toBe(202);
+    expect(await db.select().from(routineRuns).where(eq(routineRuns.routineId, routineId))).toHaveLength(1);
     expect(await db.select().from(activityLog).where(eq(activityLog.action, "routine.run_triggered"))).toHaveLength(1);
     expect(await db.select().from(issues)).toHaveLength(1);
     expect((await request(board).patch(`/api/routine-triggers/${trigger.id}`).send({ archived: true })).status).toBe(200);
@@ -608,6 +621,9 @@ describeEmbeddedPostgres("routine routes end-to-end", () => {
   it("puts a live webhook back into test mode without starting runs and restores its last real delivery", async () => {
     vi.stubEnv("PAPERCLIP_API_URL", "http://localhost:3100");
     vi.stubEnv("PAPERCLIP_IN_WORKTREE", "false");
+    // Deterministic end-to-end lifecycle: dispatch completes before the 202
+    // is answered (the queue path itself is covered by service tests).
+    vi.stubEnv("PAPERCLIP_FIRE_DISPATCH_INLINE", "1");
     const { companyId, agentId, projectId, userId } = await seedFixture();
     const board = await createApp({ type: "board", source: "local_implicit", userId, isInstanceAdmin: true });
     const created = await request(board).post(`/api/companies/${companyId}/routines`).send({
@@ -625,7 +641,7 @@ describeEmbeddedPostgres("routine routes end-to-end", () => {
     const triggerRow = async () => (await db.select().from(routineTriggers).where(eq(routineTriggers.id, trigger.id)))[0]!;
 
     const live = await deliver("live-1");
-    expect(live.body.status, JSON.stringify(live.body)).toBe("issue_created");
+    expect(live.body.status, JSON.stringify(live.body)).toBe("accepted");
     expect(await db.select().from(issues)).toHaveLength(1);
     const realDelivery = (await triggerRow()).lastWebhookDelivery!;
     expect(realDelivery).toMatchObject({ status: "received", test: false });
@@ -665,7 +681,7 @@ describeEmbeddedPostgres("routine routes end-to-end", () => {
     expect((await deliver("test-1")).body.status).toBe("test_received");
     expect(await db.select().from(issues)).toHaveLength(1);
     const next = await deliver("live-2");
-    expect(next.body.status, JSON.stringify(next.body)).toBe("issue_created");
+    expect(next.body.status, JSON.stringify(next.body)).toBe("accepted");
     expect(await db.select().from(issues)).toHaveLength(2);
     expect((await triggerRow()).lastWebhookDelivery).toMatchObject({ status: "received", test: false });
     expect((await triggerRow()).lastWebhookDelivery?.previous).toBeUndefined();
@@ -674,6 +690,9 @@ describeEmbeddedPostgres("routine routes end-to-end", () => {
   it("starts each test of a never-used webhook without the last test's result", async () => {
     vi.stubEnv("PAPERCLIP_API_URL", "http://localhost:3100");
     vi.stubEnv("PAPERCLIP_IN_WORKTREE", "false");
+    // Deterministic end-to-end lifecycle: dispatch completes before the 202
+    // is answered (the queue path itself is covered by service tests).
+    vi.stubEnv("PAPERCLIP_FIRE_DISPATCH_INLINE", "1");
     const { companyId, agentId, projectId, userId } = await seedFixture();
     const board = await createApp({ type: "board", source: "local_implicit", userId, isInstanceAdmin: true });
     const created = await request(board).post(`/api/companies/${companyId}/routines`).send({ projectId, assigneeAgentId: agentId, title: "Quiet hook" });

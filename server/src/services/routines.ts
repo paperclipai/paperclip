@@ -116,7 +116,7 @@ import { runtimePublicOrigin } from "./cloud-runtime-identity.js";
 import { planTriggerUpdate } from "./routine-trigger-update-plan.js";
 import { sqlPositiveIntLiteral } from "../database-id-filter.js";
 import { actorHasTeamMembershipSql, getActorTeamIds, safeUuidTextSql } from "./authorization-read-scope.js";
-import { createFireDispatchQueue, fireDispatchQueueDepthFromEnv, fireDispatchRetryDelaysMs } from "./fire-dispatch-queue.js";
+import { createFireDispatchQueue, fireDispatchInlineFromEnv, fireDispatchQueueDepthFromEnv, fireDispatchRetryDelaysMs } from "./fire-dispatch-queue.js";
 
 const fireDispatchSleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -2963,6 +2963,30 @@ export function routineService(
     // responding).
     if (!accepted || "error" in accepted || "ignored" in accepted || accepted.testReceived) return null;
     const delays = fireDispatchRetryDelaysMs();
+    // Kill-switch (PAPERCLIP_FIRE_DISPATCH_INLINE): bypass the queue and run
+    // inline. Errors propagate to the caller (the route awaits before
+    // responding), restoring pre-respond-early request semantics.
+    if (fireDispatchInlineFromEnv()) {
+      return (async () => {
+        try {
+          await dispatchAcceptedFire(accepted, input);
+        } catch (error) {
+          logger.warn({ err: error, triggerId: accepted.trigger?.id ?? null }, "fire — inline dispatch failed; recording failure marker");
+          await logActivity(db, {
+            companyId: accepted.routine.companyId, actorType: "system", actorId: "routine-webhook",
+            action: "routine.webhook_dispatch_failed",
+            entityType: "routine", entityId: accepted.routine.id,
+            details: {
+              triggerId: accepted.trigger?.id ?? null,
+              attempts: 1,
+              deliveryKeyPresent: Boolean(accepted.deliveryKey),
+              error: String((error as Error)?.message ?? error).slice(0, 200),
+            },
+          });
+          throw error;
+        }
+      })();
+    }
     const task = {
       run: async () => {
         for (let attempt = 1; ; attempt += 1) {

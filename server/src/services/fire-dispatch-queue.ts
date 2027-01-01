@@ -24,6 +24,17 @@ export function fireDispatchQueueDepthFromEnv(): number {
   return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 200;
 }
 
+/**
+ * Kill-switch: when PAPERCLIP_FIRE_DISPATCH_INLINE is "1"/"true", accepted
+ * fire dispatch runs inline — the fire response is only sent after dispatch
+ * completes (pre-respond-early behavior). Operational rollback lever and
+ * used by end-to-end tests that assert post-dispatch state. Re-read per call.
+ */
+export function fireDispatchInlineFromEnv(): boolean {
+  const raw = process.env.PAPERCLIP_FIRE_DISPATCH_INLINE;
+  return raw === "1" || raw === "true";
+}
+
 /** Retry delays for accepted-fire dispatch, re-read per task (test-friendly). */
 export function fireDispatchRetryDelaysMs(): number[] {
   const raw = process.env.PAPERCLIP_FIRE_DISPATCH_RETRY_DELAYS_MS;
