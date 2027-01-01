@@ -2743,6 +2743,86 @@ describe("durable Dot Runner integration", () => {
     } finally { await f.events.stop(); }
   }, 30_000);
 
+  it.each([
+    ["openai_dot", 8, 7], ["claude_duet", 8, 8], ["grok_bot", 13, 10],
+  ] as const)("bounds the database work for idle %s startup", async (provider, statements, waits) => {
+    const f = await fixture({ provider });
+    const { companyId, agentId, bindingId } = f.snapshot;
+    const databaseUrl = externalUrl ?? temporary.connectionString;
+    const client = createDb(databaseUrl);
+    const meter = meterDatabaseStatements(client, databaseUrl);
+    const broker = dotRunnerBroker(client);
+    const snapshot = () => broker.snapshot(companyId, agentId, bindingId, provider);
+    try {
+      await snapshot();
+      const before = meter.read();
+      await expect(snapshot()).resolves.toMatchObject({ companyId, agentId, bindingId, bindingGeneration: f.snapshot.bindingGeneration });
+      const after = meter.read();
+      expect(after.waits).toBeGreaterThan(before.waits);
+      expect(after.waits - before.waits).toBeLessThanOrEqual(waits);
+      expect(after.statements - before.statements).toBeLessThanOrEqual(statements);
+    } finally {
+      meter.uninstall();
+      await client.$client.end({ timeout: 1 });
+      await f.events.stop();
+    }
+  }, 30_000);
+
+  it.each([
+    ["openai_dot", "terminal"], ["claude_duet", "live"], ["grok_bot", "recovery"],
+    ["openai_dot", "revoked"], ["claude_duet", "replaced"],
+  ] as const)("rechecks idle %s startup after a concurrent writer commits (%s)", async (provider, change) => {
+    const f = await fixture({ provider });
+    const { companyId, agentId, bindingId } = f.snapshot;
+    try {
+      const { pending } = await db.transaction(async tx => {
+        const [holder] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+        const lockBinding = () => tx.select({ id: dotAgentBindings.id }).from(dotAgentBindings)
+          .where(eq(dotAgentBindings.id, bindingId)).for("update", { noWait: true });
+        const startDuringWrite = async () => {
+          const pending = f.broker.snapshot(companyId, agentId, bindingId, provider)
+            .then(result => result.bindingId, (error: Error) => error.message);
+          await vi.waitFor(async () => {
+            const [blocked] = await db.execute(sql`select pid from pg_stat_activity where datname = current_database()
+              and wait_event_type = 'Lock' and ${holder!.pid} = any(pg_blocking_pids(pid))`);
+            expect(blocked).toBeDefined();
+          }, { timeout: 5000, interval: 20 });
+          return { pending };
+        };
+        if (change === "recovery") {
+          await lockBinding();
+          const started = await startDuringWrite();
+          await tx.update(grokBotRoutines).set({ recoveryRequiredAt: new Date(), recoveryReason: "dispatch" })
+            .where(eq(grokBotRoutines.bindingId, bindingId));
+          return started;
+        }
+        return withExternalAdmissionGuard(tx, companyId, agentId, async () => {
+          const started = await startDuringWrite();
+          await lockBinding();
+          if (change === "revoked" || change === "replaced") {
+            await tx.update(dotAgentBindings).set(change === "revoked" ? { revokedAt: new Date() }
+              : { generation: f.snapshot.bindingGeneration + 1 }).where(eq(dotAgentBindings.id, bindingId));
+            return started;
+          }
+          const { run } = await offeredWork({ ...f, db: tx as unknown as typeof db });
+          if (change === "terminal") await tx.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, run.id));
+          return started;
+        });
+      });
+      if (change === "terminal") {
+        expect(await pending).toEqual(bindingId);
+        const inbox = await f.broker.mailbox(f.principal);
+        expect(inbox.items.filter(item => item.kind === "authority_revoked")).toHaveLength(1);
+      } else if (change === "revoked" || change === "replaced") {
+        expect(await pending).toContain("Binding authority changed");
+      } else {
+        expect(await pending).toContain(change === "recovery" ? "Recover remote activity" : "active assignment");
+      }
+    } finally {
+      await f.events.stop();
+    }
+  }, 30_000);
+
   it.each(["succeeded", "failed", "cancelled", "timed_out"] as const)("fences a stranded %s assignment before new admission without claiming external stop", async status => {
     const f = await fixture();
     const { run, assignment } = await offeredWork(f);

@@ -5,9 +5,14 @@ import { conflict, forbidden } from "../../errors.js";
 import { agentMutationInFlightSql } from "../../services/public-mcp/agent-mutation-fence.js";
 import { fenceTerminalDotAssignments } from "./dot-assignment-fencing.js";
 export type ExternalAdmissionTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
+
+export function externalAdmissionLockSql(companyId: string, agentId: string) {
+  return sql`pg_advisory_xact_lock(hashtextextended(${`paperclip:external-admission:${companyId}:${agentId}`},0))`;
+}
+
 /** Acquire only after the queue's issue/wake/run locks. Generation/stop operations acquire this guard before binding locks. */
 export async function withExternalAdmissionGuard<T>(tx: ExternalAdmissionTransaction, companyId: string, agentId: string, action: () => Promise<T>): Promise<T> {
-  await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`paperclip:external-admission:${companyId}:${agentId}`},0))`);
+  await tx.execute(sql`select ${externalAdmissionLockSql(companyId, agentId)}`);
   return action();
 }
 
