@@ -700,7 +700,7 @@ describe("SidebarPinnedAgentGrid", () => {
 
   it("caps initial picker mounts and stays within a linear work budget for a hundreds-of-agents roster", () => {
     const totalAgents = 300;
-    const pinnedCount = 11;
+    const pinnedCount = 8;
     const largeRoster: Agent[] = Array.from({ length: totalAgents }, (_, index) =>
       makeAgent(`agent-${String(index).padStart(3, "0")}`, `Agent ${String(index).padStart(3, "0")}`, {
         status: index === 0 ? "running" : index === 1 ? "error" : "idle",
@@ -807,6 +807,8 @@ describe("SidebarPinnedAgentGrid", () => {
     });
 
     expect(container.querySelectorAll('[data-slot="pinned-agent-tile"]')).toHaveLength(PINNED_AGENT_GRID_PAGE_SIZE);
+    const gridSection = container.querySelector<HTMLElement>('[data-slot="pinned-agent-grid"]')!;
+    expect(gridSection.querySelector(".overflow-y-auto")).toBeNull();
     const showMore = container.querySelector<HTMLButtonElement>('[data-slot="pinned-agent-grid-show-more"]');
     expect(showMore).not.toBeNull();
     expect(showMore?.textContent).toContain(`${totalAgents - PINNED_AGENT_GRID_PAGE_SIZE} remaining`);
@@ -816,6 +818,7 @@ describe("SidebarPinnedAgentGrid", () => {
     });
 
     expect(container.querySelectorAll('[data-slot="pinned-agent-tile"]')).toHaveLength(PINNED_AGENT_GRID_PAGE_SIZE * 2);
+    expect(gridSection.querySelector(".overflow-y-auto")).not.toBeNull();
     expect(
       container.querySelector<HTMLButtonElement>('[data-slot="pinned-agent-grid-show-more"]')?.textContent,
     ).toContain(`${totalAgents - PINNED_AGENT_GRID_PAGE_SIZE * 2} remaining`);
@@ -1152,6 +1155,8 @@ describe("SidebarPinnedAgentGrid", () => {
     expect(shouldShowPinnedAgentGridAddTile(5, true, 2)).toBe(true);
     expect(shouldShowPinnedAgentGridAddTile(6, true, 2)).toBe(false);
     expect(shouldShowPinnedAgentGridAddTile(9, true, 2)).toBe(false);
+    expect(shouldShowPinnedAgentGridAddTile(10, false, 2)).toBe(false);
+    expect(shouldShowPinnedAgentGridAddTile(8, true, 2)).toBe(true);
     expect(shouldShowPinnedAgentGridAddTile(2, false, 2)).toBe(false);
     expect(shouldShowPinnedAgentGridAddTile(2, true, 0)).toBe(false);
 
@@ -1472,6 +1477,120 @@ describe("SidebarPinnedAgentGrid", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("renders without any internal vertical scroll container or max-height clipping across 7, 8, and 9 pinned agents", () => {
+    const roster = Array.from({ length: 10 }, (_, index) =>
+      makeAgent(`agent-${index}`, `Agent ${index}`),
+    );
+    const available = [makeAgent("agent-extra", "Extra")];
+
+    root = createRoot(container);
+    for (const count of [7, 8, 9]) {
+      const subset = roster.slice(0, count);
+      const pins = subset.map((agent) => agentChatPinKey(COMPANY_ID, agent.id));
+      const items = buildPinnedAgentGridItems(pins, subset, []);
+
+      act(() => {
+        root!.render(
+          <MemoryRouter initialEntries={["/PAP/issues"]}>
+            <TooltipProvider>
+              <SidebarPinnedAgentGrid
+                items={items}
+                availableAgents={available}
+                canPin={true}
+                onPin={vi.fn()}
+                onUnpin={vi.fn()}
+                onReorder={vi.fn()}
+              />
+            </TooltipProvider>
+          </MemoryRouter>,
+        );
+      });
+
+      const section = container.querySelector<HTMLElement>('[data-slot="pinned-agent-grid"]')!;
+      expect(section).not.toBeNull();
+      expect(section.querySelector(".max-h-60")).toBeNull();
+      expect(section.querySelector(".overflow-y-auto")).toBeNull();
+      expect(section.querySelector(".scrollbar-while-scrolling")).toBeNull();
+      expect(section.querySelectorAll('[data-slot="pinned-agent-tile"]')).toHaveLength(count);
+    }
+  });
+
+  it("enforces the 9-agent pin cap in buildPinnedAgentGridItems, hides + Add at 9 pinned agents even with unread tiles, and disables pinning a 10th agent", () => {
+    const roster = Array.from({ length: 12 }, (_, index) =>
+      makeAgent(`agent-${index}`, `Agent ${index}`),
+    );
+    const elevenPins = roster.slice(0, 11).map((agent) => agentChatPinKey(COMPANY_ID, agent.id));
+
+    // buildPinnedAgentGridItems caps explicitly pinned agents at 9.
+    const cappedItems = buildPinnedAgentGridItems(elevenPins, roster, []);
+    expect(cappedItems.filter((item) => item.isPinned)).toHaveLength(9);
+    expect(cappedItems.map((item) => item.agent.id)).toEqual(
+      roster.slice(0, 9).map((agent) => agent.id),
+    );
+
+    // 9 pinned agents + 1 unread unpinned agent = 10 visible items (10 % 3 !== 0),
+    // yet + Add must stay hidden and pinning the unread 10th agent must be blocked.
+    const ninePins = roster.slice(0, 9).map((agent) => agentChatPinKey(COMPANY_ID, agent.id));
+    const unreadChats = [
+      { conversationAgentId: "agent-9", isUnreadForMe: true, unreadMessageCount: 1, updatedAt: new Date(9_000) },
+    ] as unknown as Pick<Issue, "conversationAgentId" | "isUnreadForMe" | "unreadMessageCount" | "updatedAt">[];
+    const itemsAtLimitWithUnread = buildPinnedAgentGridItems(ninePins, roster, unreadChats);
+    expect(itemsAtLimitWithUnread).toHaveLength(10);
+
+    const onPin = vi.fn();
+    const onUnpin = vi.fn();
+    root = createRoot(container);
+    act(() => {
+      root!.render(
+        <MemoryRouter initialEntries={["/PAP/issues"]}>
+          <TooltipProvider>
+            <SidebarPinnedAgentGrid
+              items={itemsAtLimitWithUnread}
+              availableAgents={[roster[10]!, roster[11]!]}
+              canPin={true}
+              onPin={onPin}
+              onUnpin={onUnpin}
+              onReorder={vi.fn()}
+            />
+          </TooltipProvider>
+        </MemoryRouter>,
+      );
+    });
+
+    // Initially capped at 9 visible tiles so unread overflow does not crowd desktop navigation.
+    expect(container.querySelectorAll('[data-slot="pinned-agent-tile"]')).toHaveLength(9);
+    const showMoreBtn = container.querySelector<HTMLButtonElement>('[data-slot="pinned-agent-grid-show-more"]');
+    expect(showMoreBtn?.textContent).toContain("1 remaining");
+    act(() => {
+      showMoreBtn!.click();
+    });
+    expect(container.querySelectorAll('[data-slot="pinned-agent-tile"]')).toHaveLength(10);
+
+    // + Add is hidden at 9 pinned agents even though visible items = 10.
+    expect(container.querySelector('[data-slot="pin-agent-tile"]:not([data-exiting="true"])')).toBeNull();
+    // Hover quick-pin button on the unread unpinned 10th agent is hidden at limit.
+    expect(container.querySelector('button[aria-label="Pin Agent 9"]')).toBeNull();
+    // Kebab menu Pin option on the unread unpinned 10th agent is disabled.
+    openTileMenu(container, "Agent 9");
+    const disabledPinItem = Array.from(document.body.querySelectorAll<HTMLElement>('[role="menuitem"]'))
+      .find((el) => el.textContent?.includes("Pin"));
+    expect(disabledPinItem).not.toBeNull();
+    expect(disabledPinItem?.getAttribute("aria-disabled")).toBe("true");
+    act(() => {
+      disabledPinItem?.click();
+    });
+    expect(onPin).not.toHaveBeenCalled();
+
+    // Unpinning one of the 9 pinned agents still works.
+    openTileMenu(container, "Agent 0");
+    const unpinItem = findMenuItemByText("Unpin");
+    expect(unpinItem).not.toBeNull();
+    act(() => {
+      unpinItem!.click();
+    });
+    expect(onUnpin).toHaveBeenCalledWith(agentChatPinKey(COMPANY_ID, "agent-0"));
   });
 });
 

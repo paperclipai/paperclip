@@ -125,7 +125,7 @@ export function removeDotFixtureSubscriptions(principal: McpPrincipal, bindingId
   ));
 }
 
-export async function fixture(options: { cloudOrigin?: string; provider?: "openai_dot" | "grok_bot" | "claude_duet"; now?: () => number } = {}, database = db) {
+export async function fixture(options: { cloudOrigin?: string; provider?: "openai_dot" | "grok_bot" | "claude_duet"; now?: () => number; company?: typeof companies.$inferSelect } = {}, database = db) {
   const db = database;
   const provider = options.provider ?? "openai_dot";
   let fixtureFinished = false;
@@ -140,7 +140,7 @@ export async function fixture(options: { cloudOrigin?: string; provider?: "opena
   if (provider === "claude_duet") await instanceSettingsService(db).updateExperimental({ enableClaudeDuet: true, enableNativeRunner: true });
   const userId = randomUUID();
   await db.insert(authUsers).values({ id: userId, name: "Dot operator", email: userId + "@example.test", createdAt: new Date(), updatedAt: new Date() });
-  const [company] = await db.insert(companies).values({ name: "Dot test", issuePrefix: uniqueIssuePrefix("DT") }).returning();
+  const [company] = options.company ? [options.company] : await db.insert(companies).values({ name: "Dot test", issuePrefix: uniqueIssuePrefix("DT") }).returning();
   await db.insert(companyMemberships).values({ companyId: company!.id, principalType: "user", principalId: userId, membershipRole: "owner", status: "active" });
   await accessService(db).setPrincipalPermission(company!.id, "user", userId, "agents:create", true, userId);
   if (provider === "claude_duet") await accessService(db).setPrincipalPermission(company!.id, "user", userId, "agents:configure", true, userId);

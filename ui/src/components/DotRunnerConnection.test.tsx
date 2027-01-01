@@ -5,6 +5,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { focusManager, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DotRunnerConnection } from "./DotRunnerConnection";
+import { ApiError } from "../api/api-error";
 import { createConnectivityStore } from "../lib/connectivity";
 import { isVisibilityReconciledQuery } from "../lib/live-reconcile";
 import { createAppQueryClient } from "../lib/query-client";
@@ -74,6 +75,28 @@ describe("DotRunnerConnection", () => {
     }
     return container;
   }
+
+  it("refreshes a changed Dot connection and only disconnects the displayed binding when asked", async () => {
+    const originalId = "33333333-3333-4333-8333-333333333333";
+    const replacementId = "44444444-4444-4444-8444-444444444444";
+    const path = "/companies/11111111-1111-4111-8111-111111111111/agents/22222222-2222-4222-8222-222222222222/dot-binding";
+    const binding = { status: "ready", connected: true, subscriptionVerified: true };
+    apiMock.get.mockResolvedValueOnce({ binding: { ...binding, id: originalId } })
+      .mockResolvedValueOnce({ binding: { ...binding, id: replacementId } })
+      .mockResolvedValue({ binding: null });
+    const message = "The connection changed. Check its current status before disconnecting.";
+    apiMock.delete.mockRejectedValueOnce(new ApiError(message, 409, { error: message }))
+      .mockResolvedValueOnce(undefined);
+    const el = await renderConnection();
+    const disconnect = () => Array.from(el.querySelectorAll("button")).find(button => button.textContent === "Revoke connection");
+    await act(async () => { disconnect()!.click(); });
+    expect(apiMock.delete).toHaveBeenCalledExactlyOnceWith(`${path}?expectedBindingId=${originalId}`);
+    expect(apiMock.get).toHaveBeenCalledTimes(2);
+    expect(el.textContent).toContain("The connection changed.");
+    await act(async () => { disconnect()!.click(); });
+    expect(apiMock.delete).toHaveBeenNthCalledWith(2, `${path}?expectedBindingId=${replacementId}`);
+    expect(disconnect()).toBeUndefined();
+  });
 
   it("rechecks an idle subscription at each server deadline and notices renewal without pairing", async () => {
     vi.useFakeTimers();
