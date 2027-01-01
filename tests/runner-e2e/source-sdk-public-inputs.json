@@ -1,6 +1,6 @@
 {
   "inputs": {
-    "package.json": "5d961b7e82c407ed47e0c2b6c4b9b58b3ff57b62",
+    "package.json": "2e00f6952ccb7128c4a29aacd1c11e995ec1812e",
     "packages/plugins/sdk/package.json": "b7a4936e2803fd0d3b32dd7f17fc1ea86609ead0",
     "packages/plugins/sdk/tsconfig.json": "d62ebdff94bc4b75dabf1fcad187e1e7a90fc794",
     "packages/shared/package.json": "483bb36eb2d8e63449cebceb01da7e8887bd3758",
