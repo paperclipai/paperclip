@@ -126,20 +126,6 @@ describe("heartbeat retry module callbacks", () => {
     expect(database.access).not.toHaveBeenCalled();
   });
 
-  it("does not create an automatic retry or exhausted-retry attention card for expired Duet work", async () => {
-    const database = guardedDatabase();
-    const deps = callbacks();
-    const run: Run = { ...unitRun(), runtimeMode: "native", status: "failed", driverKind: "claude_duet_mcp",
-      errorCode: "native_provider_terminal_failed", resultJson: { originalFailureCode: "dot_assignment_expired",
-        executionRecovery: { providerWorkStarted: true } } };
-    const retry = await extracted.createHeartbeatRetries(database.db, deps).scheduleBoundedRetryForRun(
-      run, { adapterType: "paperclip_runner", adapterConfig: { provider: "claude_duet" } } as Agent, { maxAttempts: 0 },
-    );
-    expect(retry.outcome).toBe("not_scheduled");
-    expect(deps.appendRunEvent).not.toHaveBeenCalled();
-    expect(database.access).not.toHaveBeenCalled();
-  });
-
   it("records exhaustion before escalating a plan-resume failure", async () => {
     const database = guardedDatabase();
     const deps = callbacks();
@@ -639,6 +625,20 @@ describePostgres("heartbeat retry module database wiring", () => {
       });
     },
   );
+
+  it("does not create an automatic retry or exhausted-retry attention card for expired Duet work", async () => {
+    const { agent, run } = await fixture();
+    const [duet] = await db.update(agents).set({ adapterType: "paperclip_runner", adapterConfig: { provider: "claude_duet" } })
+      .where(eq(agents.id, agent.id)).returning();
+    const [failed] = await db.update(heartbeatRuns).set({ runtimeMode: "native", driverKind: "claude_duet_mcp",
+      errorCode: "native_provider_terminal_failed", resultJson: { originalFailureCode: "dot_assignment_expired",
+        executionRecovery: { providerWorkStarted: true } } }).where(eq(heartbeatRuns.id, run.id)).returning();
+    const { retries, deps } = boundRetries();
+    const retry = await retries.scheduleBoundedRetryForRun(failed!, duet!, { now, maxAttempts: 0 });
+    expect(retry.outcome).toBe("not_scheduled");
+    expect(deps.appendRunEvent).not.toHaveBeenCalled();
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, run.id))).toEqual([]);
+  });
 
   it.each([
     { label: "providerWorkStarted is true", errorCode: "runner_revision_mismatch", resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: true } } },
