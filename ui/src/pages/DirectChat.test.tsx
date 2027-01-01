@@ -355,6 +355,29 @@ describe("DirectChat", () => {
     expect(field.value).toBe("");
   });
 
+  it("sends a message on a plain-HTTP preview, where the browser has no crypto.randomUUID", async () => {
+    Object.defineProperty(globalThis.crypto, "randomUUID", { value: undefined, configurable: true });
+    try {
+      api.getThread.mockResolvedValue(thread([]));
+      api.send.mockResolvedValueOnce({ id: "m9" });
+      await render();
+
+      const field = container.querySelector("textarea")!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(field, "Lunch?");
+        field.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await act(async () => container.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+      expect(api.send).toHaveBeenCalledTimes(1);
+      expect(api.send.mock.calls[0]![2].clientRequestId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+    } finally {
+      Reflect.deleteProperty(globalThis.crypto, "randomUUID");
+    }
+  });
+
   it("sends an edited retry as a new message and keeps text typed while a send is on its way", async () => {
     api.getThread.mockResolvedValue(thread([]));
     let finish: (value: { id: string }) => void = () => {};
