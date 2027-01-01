@@ -101,6 +101,8 @@ import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_AGENT_BLOCKER_HANDOFF_CO
 import { NATIVE_PROVIDER_OVERLOADED_CODE } from "./native-provider-failure.js";
 import { NATIVE_TOOL_RECEIPT_LIMIT_CODE } from "./native-tool-receipt-limit.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
+import { recordNativeLocalProcessStopInTransaction } from "../native-local-process-stop.js";
+import { sameProcessSpace } from "../controller-process-identity.js";
 
 export class NativeStatusRaceError extends Error {
   readonly code = "native_status_race" as const;
@@ -985,12 +987,22 @@ async function materializeDecisionEffect(input: {
   }
   if (effect.kind === "release_run_resources") {
     failAt("recovery_materialization", input.failpoint);
+    const [current] = await input.tx
+      .select()
+      .from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)))
+      .for("update")
+      .limit(1);
+    if (!current) throw new Error("native_run_resources_not_released");
+    const hasProcessIdentity = Boolean(current.processPid || current.processGroupId || current.processStartedAt);
+    const stopProven = !hasProcessIdentity || current.runtimeMode !== "native" ||
+      current.processHostHash === "remote" ||
+      (sameProcessSpace(current.processHostHash) &&
+        await recordNativeLocalProcessStopInTransaction(input.tx, current));
     const [released] = await input.tx
       .update(heartbeatRuns)
       .set({
-        processPid: null,
-        processGroupId: null,
-        processStartedAt: null,
+        ...(stopProven ? { processPid: null, processGroupId: null, processStartedAt: null } : {}),
         nativePhase: "committed",
         nativePhaseUpdatedAt: new Date(),
         updatedAt: new Date(),
@@ -1007,7 +1019,7 @@ async function materializeDecisionEffect(input: {
       effectKind: effect.kind,
       targetType: "heartbeat_run",
       targetId: released.id,
-      payload: { processReleased: true },
+      payload: { processReleased: stopProven },
     };
   }
   if (effect.kind === "record_expiry") {
