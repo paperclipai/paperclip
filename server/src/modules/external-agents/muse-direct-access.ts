@@ -38,7 +38,7 @@ export function readPendingMuseWake(
   const parsed = pendingWake.safeParse(value);
   if (parsed.success) {
     const { wake } = parsed.data;
-    if (wake.requestId === requestId && command === `task.${wake.mutation}` &&
+    if (wake.requestId.toLowerCase() === requestId && command === `task.${wake.mutation}` &&
         wake.issue.id === outcome.issueId && wake.commentId === outcome.commentId &&
         (wake.mutation === "comment" ? !!wake.commentId : wake.issue.assigneeAgentId === outcome.assigneeAgentId)) return wake;
   }

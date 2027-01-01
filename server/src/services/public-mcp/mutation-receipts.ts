@@ -16,7 +16,8 @@ export async function executeMcpMutation(
   const agentId = principal.actor.type === "agent" ? principal.actor.agentId : undefined;
   const operation = agentId ? `${name}:${agentId}` : name;
   const requestId = String(args.requestId);
-  const argumentsHash = hashMcpSecret(stable(args));
+  const canonicalId = agentId ? requestId.toLowerCase() : requestId;
+  const argumentsHash = hashMcpSecret(stable(canonicalId === requestId ? args : { ...args, requestId: canonicalId }));
   const reserve = (query: Pick<Db, "insert">) => query.insert(receipts).values({
     grantId, userId, companyId, operation, requestId, argumentsHash,
   }).onConflictDoNothing().returning();
@@ -32,7 +33,8 @@ export async function executeMcpMutation(
       eq(receipts.companyId, companyId), eq(receipts.userId, userId),
       eq(receipts.operation, operation), eq(receipts.requestId, requestId),
     ));
-    if (!existing || existing.argumentsHash !== argumentsHash) {
+    const matchesLegacySpelling = () => canonicalId !== requestId && existing?.argumentsHash === hashMcpSecret(stable(args));
+    if (!existing || (existing.argumentsHash !== argumentsHash && !matchesLegacySpelling())) {
       throw new McpCapabilityError("requestId was already used with different arguments.");
     }
     if (agentId && existing.grantId !== grantId) {

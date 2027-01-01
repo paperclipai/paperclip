@@ -160,6 +160,10 @@ export const issues = pgTable(
     privacyRootIdx: index("issues_company_privacy_root_idx").on(table.companyId, table.privacyRootIssueId),
     projectIdx: index("issues_company_project_idx").on(table.companyId, table.projectId),
     originIdx: index("issues_company_origin_idx").on(table.companyId, table.originKind, table.originId),
+    externalIntakeKeyIdx: index("issues_external_intake_key_idx")
+      .on(table.companyId, sql`lower(${table.originId})`)
+      .where(sql`${table.originId} LIKE 'dot-intake:%'`)
+      .concurrently(),
     originIssueIdx: index("issues_company_origin_issue_idx").on(table.companyId, table.originIssueId),
     // Tasks whose creation provenance is only a run. The created-from list
     // probes this set by the source task's runs. The predicate must stay

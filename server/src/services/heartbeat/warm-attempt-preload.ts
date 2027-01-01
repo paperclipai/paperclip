@@ -56,7 +56,7 @@ import {
   type ConversationIdentityRow,
   type InitialRunAttemptPrefetchedWave1,
 } from "./claimed-run-prefetch.js";
-import { heartbeatExternalProvider } from "./external-provider.js";
+import { heartbeatExternalProvider, isControllerOnlyPlacement } from "./external-provider.js";
 import type { createHeartbeatPreparationTiming } from "./preparation-timing.js";
 import type {
   createHeartbeatRunPreparation,
@@ -330,18 +330,14 @@ export async function executeWarmAttemptWave2<
     false,
   );
 
-  const earlyProviderApiPlacement = resolveProviderApiPlacement({ run, agent });
-  const earlyExternalProvider =
-    heartbeatExternalProvider({ run, agent }) ?? earlyProviderApiPlacement?.provider;
-  const earlyIsDotRun =
-    agent.adapterType === "paperclip_runner" &&
-    ["dot", "muse", "grok_bot"].includes(String(parseObject(agent.adapterConfig).provider ?? ""));
+  const providerApiPlacement = resolveProviderApiPlacement({ run, agent });
+  const controllerOnly = isControllerOnlyPlacement(heartbeatExternalProvider({ run, agent }), providerApiPlacement);
   const earlyWorkspaceId = w1Issue?.executionWorkspaceId ?? null;
   const earlyProjectId = w1Issue
     ? w1Issue.projectId
     : readNonEmptyString(initialRunContext.projectId);
   const earlyEffectiveWorkspaceProjectId =
-    !earlyExternalProvider ? wave1.sidecar.effectiveWorkspaceProjectId : null;
+    !controllerOnly ? wave1.sidecar.effectiveWorkspaceProjectId : null;
 
   if (wave1.sidecar.runtimeContentDeleted && wave1.runtimeState.sessionId) {
     wave1.runtimeState.sessionId = null;
@@ -421,7 +417,7 @@ export async function executeWarmAttemptWave2<
   let readDecisions: WarmAttemptWave2Result<THolderResult>["readDecisions"];
   let executionWorkspaceHolder: WarmAttemptWave2Result<THolderResult>["executionWorkspaceHolder"];
 
-  if (w1IssueId && w1Issue && !earlyIsDotRun && !earlyProviderApiPlacement) {
+  if (w1IssueId && w1Issue && !controllerOnly) {
     const earlyOnBehalfOfUserId =
       earlyResponsibleUserId === "local-board" ? null : earlyResponsibleUserId;
     const verifiedRespMembership =
@@ -590,8 +586,7 @@ export async function executeWarmAttemptWave2<
 
   const prewarmedLockPromise =
     wave1.sidecar.hasCleanActiveIssueWorkspace &&
-    !earlyIsDotRun &&
-    !earlyProviderApiPlacement &&
+    !controllerOnly &&
     Boolean(w1IssueId)
       ? acquirePrewarmedIndependentWorkspaceSourceLock(db, {
           companyId: agent.companyId,
@@ -709,7 +704,7 @@ export async function executeWarmAttemptWave2<
         )
       : Promise.resolve(null),
     prewarmedLockPromise,
-    !earlyExternalProvider && earlyWorkspaceId
+    !controllerOnly && earlyWorkspaceId
       ? timePreparation("workspace_context", () =>
           retryIdempotentDatabaseOperation(() =>
             executionWorkspacesSvc.getStoredById(agent.companyId, earlyWorkspaceId),
@@ -720,7 +715,7 @@ export async function executeWarmAttemptWave2<
     earlyEffectiveWorkspaceProjectId && earlyEffectiveWorkspaceProjectId !== earlyProjectId
       ? queryWave2ProjectContext(earlyEffectiveWorkspaceProjectId)
       : Promise.resolve(null),
-    !earlyExternalProvider &&
+    !controllerOnly &&
     (earlyProjectId || earlyEffectiveWorkspaceProjectId || earlyWorkspaceId || w1Issue?.projectWorkspaceId)
       ? retryIdempotentDatabaseOperation(() =>
           loadCachedProjectWorkspaceProviders(db, agent.companyId),
@@ -763,14 +758,14 @@ export async function executeWarmAttemptWave2<
   }
 
   const activeReusableBoundWorkspace =
-    !earlyExternalProvider &&
+    !controllerOnly &&
     Boolean(earlyWorkspaceId) &&
     (boundWorkspaceRes.value === null ||
       (boundWorkspaceRes.value.status === "active" &&
         !boundWorkspaceRes.value.metadata?.taskDirectoryRetention &&
         !boundWorkspaceRes.value.metadata?.reopenPending));
   const keepPrewarmedWorkspaceLock =
-    !earlyExternalProvider &&
+    !controllerOnly &&
     (earlyWorkspaceId ? activeReusableBoundWorkspace : wave1.sidecar.hasCleanActiveIssueWorkspace);
   if (!keepPrewarmedWorkspaceLock && prewarmedWorkspaceSourceLock) {
     await prewarmedWorkspaceSourceLock.release().catch(() => {});

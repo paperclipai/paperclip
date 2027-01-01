@@ -42,6 +42,7 @@ import { isAcknowledgedLegacyUserStop, isQueuedDependencyWait } from "./run-canc
 import {
   heldRetryOffersRetry,
   isSuppressedDispositionRepairRun,
+  pendingRunRetryAt,
 } from "./task-retry-eligibility.js";
 import { AI_CONNECTION_BUSY_RETRY_REASON, AI_CONNECTION_POOL_WAIT_RETRY_REASON, PROVIDER_LIMIT_WAIT_RETRY_REASON, RUNNER_REVISION_WAIT_RETRY_REASON,
   RUNTIME_CAPACITY_WAIT_RETRY_REASON, RUNTIME_UPDATE_WAIT_RETRY_REASON, WORKSPACE_BUSY_RETRY_REASON } from "../modules/run-dispatch/index.js";
@@ -433,7 +434,11 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   if (!action && !retryWait?.preparationStatus
     && (isQueuedDependencyWait(run) || isSuppressedDispositionRepairRun(run))) return base;
   if (!action && !retryWait && isVerifiedPreDispatchTaskWaitRun(run)) return base;
-  if (!wait && !action && isAcknowledgedLegacyUserStop(run)) return base;
+  if (!wait && !retryWait && !action && isAcknowledgedLegacyUserStop(run)) {
+    return run.startedAt === null && run.scheduledRetryReason
+      ? { ...base, retryStoppedBeforeStart: true }
+      : base;
+  }
   // Intentional Stop is not an unsuccessful attempt. This is presentation only;
   // physical containment and pending cleanup keep their execution-side gates.
   if (!wait && run.runtimeMode === "native" && run.companyId === issue.companyId && run.nativeIssueId === issue.id
@@ -529,7 +534,7 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   // would race it, so show the resume until it is due and briefly while its
   // dispatch runs. A resume that never ran falls through to one Retry.
   const nativeResumeAt = run.nativeResumeAt?.getTime();
-  const retryAt = system?.nextAttemptAt ?? nativeResumeAt ?? run.scheduledRetryAt?.getTime();
+  const retryAt = system?.nextAttemptAt ?? nativeResumeAt ?? pendingRunRetryAt(run)?.getTime();
   if (run.runtimeMode === "native" && run.errorCode === "native_governed_wait_settlement_pending") {
     const settling = recoveryRunning || Boolean(retryAt && now - retryAt < NATIVE_RESUME_DISPATCH_GRACE_MS);
     return { ...base, state: settling ? "working" : "failed", canRetry: false,

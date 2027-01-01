@@ -664,6 +664,30 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
     for (const n of [6, 8]) expect(result.get(input[n]!.id)?.responsibility).toBe("user");
   });
 
+  it("reports a failed promoted retry but leaves a confirmed operator Stop resolved despite the old deadline", async () => {
+    const companyId = randomUUID(), agentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Stopped retry", issuePrefix: `R${companyId.slice(0, 7)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Worker", adapterType: "process" });
+    const input = await db.insert(issues).values(["Stopped", "Failed"].map(title => ({
+      companyId, title, status: "in_progress", assigneeAgentId: agentId,
+    }))).returning();
+    const now = new Date();
+    const attempts = await db.insert(heartbeatRuns).values(input.map((issue, n) => ({
+      companyId, agentId, issueId: issue.id, runtimeMode: "legacy", status: n ? "failed" : "cancelled",
+      scheduledRetryReason: "transient_failure", scheduledRetryAt: new Date(now.getTime() + 30_000),
+      startedAt: n ? now : null, finishedAt: now, errorCode: n ? "setup_failed" : "cancelled",
+      resultJson: n ? null : {
+        cancellation: { source: "operator", expected: true, initiator: { type: "user" }, reason: "Stop", recordedAt: now.toISOString() },
+        executionCancellation: { state: "acknowledged", proof: "cancelled_before_start" },
+      },
+    }))).returning();
+    captureTaskInterruptionFailure.mockClear();
+    const result = await taskInterruptionPresentations(db, companyId, input);
+    expect(result.get(input[0]!.id)).toMatchObject({ state: "resolved", retryStoppedBeforeStart: true, nextRetryAt: null });
+    expect(result.get(input[1]!.id)).toMatchObject({ state: "failed", nextRetryAt: null });
+    expect(captureTaskInterruptionFailure).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ runId: attempts[1]!.id }));
+  });
+
   it("reports a retained failure once at its state change, not on every later process's read", async () => {
     const companyId = randomUUID(), agentId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Retained failures", issuePrefix: `R${companyId.slice(0, 7)}` });

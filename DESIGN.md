@@ -314,6 +314,11 @@ run's creation when the worker claims it. Start a new clock at the latest
 steering message's conversation anchor or at the next run's creation.
 Keep provider pickup, connection guidance and reported run durations on
 their own clocks.
+For Grok Bot, show setup help immediately on a named setup hold. After
+30 seconds on the current turn, link to run details during preparation or
+reconnection and to Runtime during pickup or work. Keep that deadline
+through claim, offer delivery and reload. The pickup timer still measures
+time since the offer.
 A queued turn's hold is named once, in the turn header; the turn body adds no
 second line for it. This also applies to `Taking longer than usual…` while
 the submitted message is still waiting for a run.
