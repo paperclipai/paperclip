@@ -76,7 +76,8 @@ export function renderStandingWakeGuidance(): string {
   return parts.join("\n");
 }
 
-const FENCE_OPEN = /^(`{3,}|~{3,})/;
+const FENCE_OPEN = /^ {0,3}(`{3,}(?=[^`]*$)|~{3,})/;
+const FENCE_CLOSE = /^ {0,3}(`{3,}|~{3,})[ \t\r]*$/;
 
 export function withoutStandingWakeGuidance(prompt: string): string {
   const lines = prompt.split("\n");
@@ -85,7 +86,7 @@ export function withoutStandingWakeGuidance(prompt: string): string {
   for (const line of lines) {
     if (fence) {
       inFence.push(true);
-      if (line.trim() === fence) fence = null;
+      if (FENCE_CLOSE.exec(line)?.[1]?.startsWith(fence)) fence = null;
       continue;
     }
     const open = FENCE_OPEN.exec(line);

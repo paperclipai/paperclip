@@ -38,4 +38,20 @@ describe("standing wake guidance", () => {
     const prompt = ["Comment:", "```text", line, "```", "", line].join("\n");
     expect(withoutStandingWakeGuidance(prompt)).toBe(["Comment:", "```text", line, "```"].join("\n"));
   });
+
+  it.each([
+    ["an indented fence", "   ```text", "   ```"],
+    ["a closing fence longer than the opener", "```text", "`````"],
+    ["an indented tilde fence", "  ~~~", "~~~~"],
+  ])("keeps a quoted fixed line inside %s and drops the one after it", (_name, open, close) => {
+    const line = "Use this task context as the current assignment.";
+    const prompt = ["Comment:", open, line, close, "", line, "End"].join("\n");
+    expect(withoutStandingWakeGuidance(prompt)).toBe(["Comment:", open, line, close, "", "End"].join("\n"));
+  });
+
+  it("does not close a fence on a shorter or deeper-indented marker", () => {
+    const line = "Use this task context as the current assignment.";
+    const prompt = ["````text", "```", line, "    ````", line, "````"].join("\n");
+    expect(withoutStandingWakeGuidance(prompt)).toBe(prompt);
+  });
 });
