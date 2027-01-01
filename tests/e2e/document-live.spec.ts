@@ -113,6 +113,22 @@ test("the documents list in a task edits the same live text as the document page
   }
 });
 
+test("closing the only window right after typing saves the words", async ({ browser, request }) => {
+  const company = await createCompany(request);
+  const issue = await json(await request.post(`/api/companies/${company.id}/issues`, { data: { title: "Write the brief", status: "backlog" } }));
+  const documentUrl = `/api/issues/${issue.id}/documents/brief`;
+  await json(await request.put(documentUrl, { data: { title: "Brief", format: "markdown", body: "First line." } }));
+  const ann = await openWindow(browser, `/${company.issuePrefix}/issues/${issue.identifier}#document-brief&viewer=full`, "Edit Brief");
+  try {
+    await typeAfter(ann, "First line.", " Typed at the very end.");
+    await ann.page.close();
+    await expect.poll(async () => (await json(await request.get(documentUrl))).body).toBe("First line. Typed at the very end.");
+  } finally {
+    await ann.context.close();
+    await company.archive();
+  }
+});
+
 test("record notes are live, with comments and suggestions", async ({ browser, request }) => {
   const company = await createCompany(request);
   const recordsUrl = `/api/companies/${company.id}/records`;

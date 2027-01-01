@@ -32,7 +32,7 @@ import { MarkdownBody, type MarkdownExternalReferenceMap } from "./MarkdownBody"
 import { DocumentMarkdownBody } from "./DocumentMarkdownBody";
 import type { MentionOption } from "./LazyMarkdownEditor";
 import { IssueDocumentInlineEditor, type IssueDocumentInlineEditorRef } from "./IssueDocumentInlineEditor";
-import { documentTabDraftKey } from "./task-side-panel/useDocumentTabEditor";
+import { documentTabDraftKey, moveOlderTabDraft } from "./task-side-panel/useDocumentTabEditor";
 import { LazyDocumentEditor } from "./document-editor/LazyDocumentEditor";
 import { OutputFeedbackButtons } from "./OutputFeedbackButtons";
 import { Button } from "@/components/ui/button";
@@ -457,7 +457,8 @@ function AccountIssueDocumentsSection({
     }
     const finish = (saved: IssueDocument) => {
       const retained = loadStoredNewDocumentDraft(newDraftScope);
-      const hasLaterText = retained !== null && retained.key.trim().toLowerCase() === key && retained.body !== draft.body;
+      const isSameDocument = (other: NewDocumentDraft | null) => other?.key.trim().toLowerCase() === key;
+      const hasLaterText = retained !== null && isSameDocument(retained) && retained.body !== draft.body;
       if (hasLaterText) {
         saveStoredTabDraft(documentTabDraftKey(draftOwner, issue.id, key), {
           body: retained.body,
@@ -465,11 +466,12 @@ function AccountIssueDocumentsSection({
           baseBody: saved.body,
         });
       }
-      clearStoredNewDocumentDraft(newDraftScope);
       syncDocumentCaches(saved);
       invalidateIssueDocuments();
       setError(null);
-      setDraft(null);
+      if (retained && !isSameDocument(retained)) return;
+      clearStoredNewDocumentDraft(newDraftScope);
+      setDraft((current) => (isSameDocument(current) ? null : current));
       setEditingKey(hasLaterText || !options?.closesAfterSave ? key : null);
     };
     try {
@@ -636,6 +638,7 @@ function AccountIssueDocumentsSection({
     if (!areDocumentsLoaded || !newDraftScope) return;
     const stored = loadStoredNewDocumentDraft(newDraftScope);
     if (stored) setDraft((current) => current ?? stored);
+    for (const { key } of sortedDocumentsRef.current) moveOlderTabDraft(draftOwner, issue.id, key);
     const findUnsaved = () => sortedDocumentsRef.current.find((doc) => {
       const edit = loadStoredTabDraft(documentTabDraftKey(draftOwner, issue.id, doc.key));
       return edit !== null && edit.body !== doc.body;

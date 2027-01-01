@@ -108,4 +108,27 @@ describe("an editable document", () => {
     await act(async () => void await vi.advanceTimersByTimeAsync(2_000));
     expect(session.mergeRevision).toHaveBeenCalledWith({ id: "revision-2", number: 2, body: "Agent text" });
   });
+
+  it("says that it waits while the connection is gone", async () => {
+    await show(createStore("draft:ann"));
+    const { owner } = goLive();
+    act(() => editor.updateDraftBody("New text"));
+    expect(editor.isWaitingForConnection).toBe(false);
+    act(() => owner.onState({ status: "reconnecting", isSaver: false } as Parameters<LiveDocumentOwner["onState"]>[0]));
+    expect(editor.isWaitingForConnection).toBe(true);
+  });
+
+  it("saves unsaved text when the page closes, also during another save", async () => {
+    const store = createStore("draft:ann");
+    await show(store);
+    window.dispatchEvent(new Event("pagehide"));
+    expect(store.save).not.toHaveBeenCalled();
+    vi.mocked(store.save).mockReturnValue(new Promise(() => undefined));
+    act(() => editor.updateDraftBody("New text"));
+    await act(async () => void vi.advanceTimersByTime(5_000));
+    expect(store.save).toHaveBeenCalledTimes(1);
+    act(() => editor.updateDraftBody("New text and more"));
+    window.dispatchEvent(new Event("pagehide"));
+    expect(store.save).toHaveBeenLastCalledWith(expect.objectContaining({ body: "New text and more", isLeavingPage: true }));
+  });
 });

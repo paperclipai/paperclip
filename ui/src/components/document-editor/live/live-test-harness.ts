@@ -69,7 +69,7 @@ export class TestSocket {
   private toServer: Promise<void> = Promise.resolve();
   private toClient: Promise<void> = Promise.resolve();
 
-  constructor(private readonly server: TestServer, private readonly user: string, private readonly canWrite = true) {
+  constructor(private readonly server: TestServer, private readonly user: string, private canWrite = true) {
     this.room = server.room;
     server.sockets.add(this);
     this.toClient = this.later(this.toClient, () => {
@@ -121,6 +121,11 @@ export class TestSocket {
     else if (message.type === "snapshot") room.takeSnapshot(this.member, message.version, message.doc);
     else if (message.type === "seed") room.seed(this.member, message, this.server.revisions.get(message.revisionId)!);
     else if (message.type === "include") room.include(this.member, message.version, this.server.revisions.get(message.revisionId)!);
+  }
+
+  setCanWrite(canWrite: boolean) {
+    this.canWrite = canWrite;
+    if (this.member) this.room.setCanWrite(this.member, canWrite);
   }
 
   drop() {

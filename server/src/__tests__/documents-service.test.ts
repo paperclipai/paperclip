@@ -317,6 +317,11 @@ describeEmbeddedPostgres("documentService system issue documents", () => {
       hasMergedEdits: true,
       document: { body: "# Plan\n\nFirst line typed\n\nLast\n\nAdded by the agent", latestRevisionNumber: typed.latestRevisionNumber + 1 },
     });
+    const rename = (title: string, body: string, by: object) => svc.upsertIssueDocument({
+      issueId, key: "plan", title, format: "markdown", body, baseRevisionId: typed.latestRevisionId, ...by,
+    });
+    await expect(rename("Agent plan", `${typed.body}\n\nAdded by the agent`, agent)).resolves.toMatchObject({ document: { title: "Agent plan" } });
+    await expect(rename("Another plan", typed.body, agent)).rejects.toMatchObject(refusal);
     room.closeAll("done");
     release();
   });
@@ -329,6 +334,9 @@ describeEmbeddedPostgres("documentService system issue documents", () => {
     ["a\nb\nc", "a\nx\nc", "a\nx\nc", "a\nx\nc"],
     ["a\nb\nc", "a\nx\nc", "a\ny\nc", null],
     ["a\nb\nc\nd", "a\nd", "a\nb\nnew\nc\nd", null],
+    ["- todo\n- done", "- todo\n- todo", "- done\n- deleted", null],
+    ["- todo\n- done", "- now\n- done", "- new\n- todo", null],
+    ["a\nb", "a\nB", "A\nb", "A\nB"],
   ])("merges two changes of %j line by line", (base, own, latest, merged) => {
     expect(mergeDocumentBodies(base, own, latest)).toBe(merged);
   });

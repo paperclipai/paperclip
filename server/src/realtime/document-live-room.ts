@@ -55,7 +55,6 @@ export class DocumentLiveRoom {
   private logBytes = 0;
   private schema: string | null = null;
   private included: DocumentLiveRevision | null = null;
-  private includedVersion = 0;
   private savedVersion = 0;
   private knownRevisionNumber = 0;
   private changedAt = 0;
@@ -152,7 +151,6 @@ export class DocumentLiveRoom {
     for (const other of this.members.values()) this.creditUnsaved(other);
     this.schema = member.schema;
     this.included = revision;
-    this.includedVersion = this.version;
     this.savedVersion = savedVersion ?? this.version;
     this.knownRevisionNumber = Math.max(this.knownRevisionNumber, revision.number);
     this.changedAt = this.now();
@@ -210,7 +208,7 @@ export class DocumentLiveRoom {
   }
 
   private addToLog(step: DocumentLiveStep, clientId: string): void {
-    const bytes = Buffer.byteLength(JSON.stringify(step));
+    const bytes = new TextEncoder().encode(JSON.stringify(step)).length;
     this.log.push({ step, clientId, bytes });
     this.logBytes += bytes;
   }
@@ -236,7 +234,6 @@ export class DocumentLiveRoom {
     if (!this.isSeeded || version > this.version || (member && (!member.canWrite || !this.isAdmitted(member)))) return;
     if (revision.number <= this.included!.number) return;
     this.included = revision;
-    this.includedVersion = Math.max(this.includedVersion, version);
     this.knownRevisionNumber = Math.max(this.knownRevisionNumber, revision.number);
     if (!member) this.savedVersion = Math.max(this.savedVersion, version);
     for (const contributions of member ? [] : [this.contributions, this.unsavedBefore]) {
@@ -279,7 +276,12 @@ export class DocumentLiveRoom {
   setCanWrite(member: DocumentLiveMember, canWrite: boolean): void {
     if (member.canWrite === canWrite) return;
     member.canWrite = canWrite;
+    if (this.members.get(member.peer.id) !== member) return;
+    this.send(member, { type: "access", canWrite });
     if (!canWrite && this.saverId === member.peer.id) this.assignSaver(this.nextSaver());
+    if (!canWrite) return;
+    if (!this.isSeeded) this.askForSeed();
+    else if (!this.saverId && this.isAdmitted(member)) this.assignSaver(member.peer.id);
   }
 
   closeAll(reason: string): void {
@@ -404,7 +406,6 @@ export class DocumentLiveRoom {
     this.logBytes = 0;
     this.schema = null;
     this.included = null;
-    this.includedVersion = 0;
     this.savedVersion = 0;
     this.contributions.clear();
     this.unsavedBefore.clear();

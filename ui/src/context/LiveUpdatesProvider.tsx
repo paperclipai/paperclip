@@ -3154,7 +3154,7 @@ function invalidateActivityQueries(
         queryClient.invalidateQueries({ queryKey: queryKeys.issues.activity(ref) });
       }
     }
-    if (entityId && action?.startsWith("record.document_annotation_")) {
+    if (entityId && (action?.startsWith("record.document_annotation_") || action === "record.document_suggestion_updated")) {
       queryClient.invalidateQueries({ queryKey: queryKeys.records.documentAnnotations(entityId, "notes") });
       return;
     }

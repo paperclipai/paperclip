@@ -14,7 +14,7 @@ const MAX_SAVE_ATTEMPTS = 3;
 const MAX_LIVE_SAVE_ATTEMPTS = 6;
 const RETRY_DELAYS_MS = [2_000, 5_000, 10_000, 30_000];
 const LOCKED_MESSAGE = "Document is locked. Unlock it before editing.";
-const WAITING_MESSAGE = "Will save when reconnected";
+export const WAITING_MESSAGE = "Will save when reconnected";
 
 export interface EditableDocument {
   id: string;
@@ -33,6 +33,7 @@ export interface DocumentSaveInput<T extends EditableDocument> {
   baseRevisionId: string | null;
   acceptedSuggestions?: AcceptedDocumentSuggestion[];
   live?: DocumentLiveStamp;
+  isLeavingPage?: boolean;
 }
 
 export interface DocumentStore<T extends EditableDocument> {
@@ -518,34 +519,48 @@ export function useEditableDocument<T extends EditableDocument>({
 
   const renameDocument = useCallback((title: string) => saveDraft({ title }), [saveDraft]);
 
+  const saveOnLeave = useCallback((isLeavingPage: boolean) => {
+    const local = draftRef.current;
+    const document = currentDocRef.current;
+    if (!local || !document || local.body === local.baseBody) return;
+    const session = liveSession();
+    const confirmed = session && !session.hasPendingSteps ? session.confirmed() : null;
+    if (session && confirmed && !session.getSnapshot().isSaver && session.hasOtherWriters) {
+      clearStoredTabDraftIfMatches(draftKey, { ownerId: instanceId });
+      return;
+    }
+    if (isLeavingPage || isStoredDraftOwnedBy(loadStoredTabDraft(draftKey), instanceId)) storeDraft(local);
+    if (conflictDocRef.current || saveErrorRef.current || document.lockedAt) return;
+    if (savingRef.current && !isLeavingPage) return;
+    const saving = store
+      .save({
+        document,
+        title: document.title ?? null,
+        body: confirmed?.body ?? local.body,
+        baseRevisionId: local.baseRevisionId,
+        ...(confirmed ? { live: confirmed.stamp } : {}),
+        ...(isLeavingPage ? { isLeavingPage } : {}),
+      })
+      .then((saved) => {
+        if (!isLeavingPage) finishSave(saved, local.body);
+      })
+      .catch(() => undefined);
+    if (!isLeavingPage) session?.closeAfter(saving);
+  }, [draftKey, finishSave, instanceId, store, storeDraft]);
+
   useEffect(() => {
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
-      const local = draftRef.current;
-      const document = currentDocRef.current;
-      if (!local || !document || local.body === local.baseBody) return;
-      const session = liveSession();
-      const confirmed = session && !session.hasPendingSteps ? session.confirmed() : null;
-      if (session && confirmed && !session.getSnapshot().isSaver && session.hasOtherWriters) {
-        clearStoredTabDraftIfMatches(draftKey, { ownerId: instanceId });
-        return;
-      }
-      if (isStoredDraftOwnedBy(loadStoredTabDraft(draftKey), instanceId)) storeDraft(local);
-      if (conflictDocRef.current || saveErrorRef.current || savingRef.current || document.lockedAt) return;
-      const saving = store
-        .save({
-          document,
-          title: document.title ?? null,
-          body: confirmed?.body ?? local.body,
-          baseRevisionId: local.baseRevisionId,
-          ...(confirmed ? { live: confirmed.stamp } : {}),
-        })
-        .then((saved) => finishSave(saved, local.body))
-        .catch(() => undefined);
-      session?.closeAfter(saving);
+      saveOnLeave(false);
     };
-  }, [draftKey, finishSave, instanceId, store, storeDraft]);
+  }, [saveOnLeave]);
+
+  useEffect(() => {
+    const leave = () => saveOnLeave(true);
+    window.addEventListener("pagehide", leave);
+    return () => window.removeEventListener("pagehide", leave);
+  }, [saveOnLeave]);
 
   const isDirty = draft !== null && draft.body !== draft.baseBody;
   const isLocked = Boolean(currentDoc?.lockedAt);
@@ -656,7 +671,7 @@ export function useEditableDocument<T extends EditableDocument>({
     isDirty,
     saveStatus,
     saveError,
-    isWaitingForConnection: saveError === WAITING_MESSAGE,
+    isWaitingForConnection: saveError === WAITING_MESSAGE || (isDirty && !saveError && live.status === "reconnecting"),
     conflictDoc,
     isSaving,
     getDocument: useCallback(() => currentDocRef.current!, []),

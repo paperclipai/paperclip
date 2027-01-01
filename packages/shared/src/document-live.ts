@@ -75,6 +75,7 @@ export type DocumentLiveStamp = z.infer<typeof documentLiveStampSchema>;
 
 export type DocumentLiveServerMessage =
   | { type: "welcome"; self: DocumentLivePeer; peers: DocumentLivePeer[]; canWrite: boolean }
+  | { type: "access"; canWrite: boolean }
   | { type: "seed" }
   | {
     type: "state";

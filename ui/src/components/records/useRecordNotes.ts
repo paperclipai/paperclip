@@ -46,13 +46,13 @@ export function useRecordNotes({
         cacheRecord(record);
         return toNotes(companyId, record.document);
       },
-      save: async ({ body: text, baseRevisionId, acceptedSuggestions, live }) => {
+      save: async ({ body: text, baseRevisionId, acceptedSuggestions, live, isLeavingPage }) => {
         const saved = await recordsApi.putDocumentBody(companyId, recordId, {
           body: text,
           baseRevisionId,
           ...(acceptedSuggestions?.length ? { acceptedSuggestions } : {}),
           ...(live ? { live } : {}),
-        });
+        }, ...(isLeavingPage ? [{ isLeavingPage }] : []));
         cacheRecord(saved.record);
         return toNotes(companyId, saved.document);
       },

@@ -362,10 +362,11 @@ export const recordsApi = {
       body,
     ),
 
-  putDocumentBody: (companyId: string, recordId: string, body: PutRecordDocumentBodyDto) =>
+  putDocumentBody: (companyId: string, recordId: string, body: PutRecordDocumentBodyDto, options?: RequestOptions) =>
     api.put<PutRecordDocumentBodyResponse>(
       `/companies/${encodeURIComponent(companyId)}/records/${encodeURIComponent(recordId)}/document`,
       body,
+      options,
     ),
 
   listDocumentRevisions: (

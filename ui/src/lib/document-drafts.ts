@@ -54,3 +54,10 @@ export function clearStoredTabDraftIfMatches(
   if (options.expectedBody !== undefined && stored.body !== options.expectedBody) return;
   clearStoredTabDraft(draftKey);
 }
+
+export function moveOlderDraft(draftKey: string | null, olderKey: string): void {
+  const older = loadStoredTabDraft(olderKey);
+  if (draftKey === null || !older) return;
+  if (!loadStoredTabDraft(draftKey)) saveStoredTabDraft(draftKey, older);
+  if (loadStoredTabDraft(draftKey)) clearStoredTabDraft(olderKey);
+}

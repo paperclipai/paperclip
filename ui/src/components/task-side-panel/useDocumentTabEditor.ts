@@ -1,14 +1,19 @@
-import { useMemo } from "react";
+import { useLayoutEffect, useMemo } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import type { DocumentAnnotationThreadWithComments, IssueDocument } from "@paperclipai/shared";
 import { issuesApi } from "@/api/issues";
 import type { DocumentEditorMode } from "@/components/document-editor/review/types";
 import { useDraftOwner } from "@/hooks/useDraftOwner";
 import { useEditableDocument, type DocumentStore } from "@/hooks/useEditableDocument";
+import { moveOlderDraft } from "@/lib/document-drafts";
 import { queryKeys } from "@/lib/queryKeys";
 
 export function documentTabDraftKey(ownerId: string | undefined, issueId: string, documentKey: string) {
   return ownerId === undefined ? null : `paperclip:doc-tab-draft:v2:${ownerId}:${issueId}:${documentKey}`;
+}
+
+export function moveOlderTabDraft(ownerId: string | undefined, issueId: string, documentKey: string) {
+  moveOlderDraft(documentTabDraftKey(ownerId, issueId, documentKey), `paperclip:document-draft:v2:${ownerId}:${issueId}:${documentKey}`);
 }
 
 export interface UseDocumentTabEditorOptions {
@@ -42,7 +47,7 @@ export function useDocumentTabEditor({
     return {
       draftKey: documentTabDraftKey(draftOwner, issueId, documentKey),
       load: () => issuesApi.getDocument(issueId, documentKey),
-      save: ({ document, title, body, baseRevisionId, acceptedSuggestions, live }) =>
+      save: ({ document, title, body, baseRevisionId, acceptedSuggestions, live, isLeavingPage }) =>
         issuesApi.upsertDocument(issueId, documentKey, {
           title: title?.trim() || null,
           format: document.format || "markdown",
@@ -50,7 +55,7 @@ export function useDocumentTabEditor({
           baseRevisionId,
           ...(acceptedSuggestions?.length ? { acceptedSuggestions } : {}),
           ...(live ? { live } : {}),
-        }),
+        }, ...(isLeavingPage ? [{ isLeavingPage }] : [])),
       cache: (document) => {
         queryClient.setQueryData<IssueDocument | null>(documentQueryKey, document);
         queryClient.setQueryData<IssueDocument[]>(queryKeys.issues.documents(issueId), (current) =>
@@ -72,5 +77,6 @@ export function useDocumentTabEditor({
       onSuggestionsRefused: () => void queryClient.invalidateQueries({ queryKey: annotationsKey }),
     };
   }, [companyId, documentIssueId, documentKey, draftOwner, issueId, queryClient]);
+  useLayoutEffect(() => moveOlderTabDraft(draftOwner, issueId, documentKey), [documentKey, draftOwner, issueId]);
   return useEditableDocument({ store, currentDoc, isHistoricalPreview, defaultMode });
 }

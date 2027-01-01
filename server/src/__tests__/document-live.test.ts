@@ -155,6 +155,25 @@ describe("a live document room", () => {
     expect(cam.of("seed")).toHaveLength(1);
   });
 
+  it("lets a reader write as soon as they get the right", () => {
+    const { room, ann, ben } = openRoom();
+    const reader = member("Reader", { canWrite: false });
+    room.join(reader);
+    room.setCanWrite(reader, true);
+    expect(reader.of("access")).toEqual([{ type: "access", canWrite: true }]);
+    type(room, reader, 0);
+    expect(reader.of("ack")).toHaveLength(1);
+
+    const late = member("Late", { canWrite: false });
+    room.join(late);
+    for (const other of [ann, ben, reader]) room.leave(other);
+    const again = member("Late", { canWrite: false });
+    room.join(again);
+    expect(again.of("seed")).toHaveLength(0);
+    room.setCanWrite(again, true);
+    expect(again.of("seed")).toHaveLength(1);
+  });
+
   it("goes on from the most advanced window after a restart", () => {
     const epoch = randomUUID();
     const room = new DocumentLiveRoom(() => now);
@@ -256,7 +275,7 @@ describe("the live document socket", () => {
 
     const checks: ((next: unknown) => void)[] = [];
     access.readAccess.mockImplementation(() => new Promise((resolve) => checks.push(resolve)));
-    publishLiveEvent({ companyId, type: "activity.logged", payload: { entityId: randomUUID(), action: "record_database.permissions_updated" } });
+    publishLiveEvent({ companyId, type: "activity.logged", payload: { entityId: randomUUID(), action: "record_database.updated" } });
     ben.send({ type: "steps", version: 0, steps: [step], selection: null, isMerge: false });
     await vi.waitFor(() => expect(checks).toHaveLength(1));
     checks[0]!({ owner: { kind: "record", id: ownerId }, canWrite: false });

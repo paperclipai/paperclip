@@ -34,14 +34,18 @@ the people who typed in `document_revisions.contributor_user_ids`. The feed,
 the revision list and the record history show the revisions of one editing
 session as one entry.
 
+A page that closes sends its unsaved text at once. Browsers limit such a request
+to 64 KB, so a longer text can stay in that browser's stored draft until someone
+opens the document there again.
+
 When an agent or another client saves the document, the window that saves merges
 that revision into the live text.
 
 An agent needs some seconds between reading and writing, and people save new
 revisions in that time. While people have the document open, the server merges
 the agent's change line by line into the latest revision. The answer then has a
-notice, and its document holds the merged text. If both changed the same lines,
-the agent gets the usual 409.
+notice, and its document holds the merged text. If both changed the same lines
+or both renamed the document, the agent gets the usual 409.
 
 If the server refuses an accepted suggestion, the window takes its text out of
 the live text again.

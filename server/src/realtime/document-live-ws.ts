@@ -17,7 +17,7 @@ import type { DocumentLiveMember, DocumentLiveRoom } from "./document-live-room.
 import { authorizeUpgrade } from "./live-events-ws.js";
 
 const ACCESS_TTL_MS = 10_000;
-const ACCESS_ACTION = /access|archived|member|participant|permission|privacy|role|visibility/;
+const ACCESS_ACTION = /^record_database\.|access|archived|member|participant|permission|privacy|role|visibility/;
 const PING_INTERVAL_MS = 30_000;
 const MAX_BUFFERED_BYTES = 16 * 1024 * 1024;
 const MAX_QUEUED_MESSAGES = 500;

@@ -168,6 +168,7 @@ async function openSection(documents: IssueDocument[]) {
 
 const BODY = 'textarea[aria-label="Document body"]';
 const NEW_BODY = 'textarea[aria-label="New document body"]';
+const OLDER_KEY = "paperclip:document-draft:v2:user-1:issue-1:report";
 
 it("edits a document in place, keeps both people's changes and closes with everything saved", async () => {
   const doc = createIssueDocument({ key: "report", title: "Report", body: "First line\n\nLast line" });
@@ -215,6 +216,42 @@ it("does not replace an existing document when a new one gets the same key", asy
     await section.click("Create document");
     await section.until(() => expect(section.field(NEW_BODY)).toBeNull());
     expect(api.upsertDocument).toHaveBeenLastCalledWith("issue-1", "my-report", expect.objectContaining({ body: "My report", baseRevisionId: null }));
+  } finally {
+    await section.close();
+  }
+});
+
+it("keeps the next new document when an older one is created", async () => {
+  const section = await openSection([]);
+  try {
+    let create = () => {};
+    api.upsertDocument.mockImplementationOnce((_issueId: string, key: string, { body }: { body: string }) =>
+      new Promise((resolve) => { create = () => resolve(createIssueDocument({ key, body })); }));
+    await section.click("New document");
+    await section.type('input[placeholder="Document key"]', "first");
+    await section.type(NEW_BODY, "First text");
+    await section.click("Create document");
+    await section.type('input[placeholder="Document key"]', "second");
+    await section.type(NEW_BODY, "Second text");
+    await act(async () => create());
+    await section.until(() => expect(api.listDocuments.mock.calls.length).toBeGreaterThan(1));
+    expect(section.field(NEW_BODY)!.value).toBe("Second text");
+    expect(Object.values(window.localStorage).join()).toContain("Second text");
+  } finally {
+    await section.close();
+  }
+});
+
+it("opens unsaved text that an older version of the page stored", async () => {
+  const doc = createIssueDocument({ key: "report", title: "Report", body: "Saved text" });
+  api.upsertDocument.mockImplementation(async (_issueId: string, _key: string, { body }: { body: string }) => ({ ...doc, body, latestRevisionId: "revision-5", latestRevisionNumber: 5 }));
+  window.localStorage.setItem(OLDER_KEY, JSON.stringify({
+    key: "report", title: "Report", body: "Unsaved text", baseRevisionId: doc.latestRevisionId, isNew: false,
+  }));
+  const section = await openSection([doc]);
+  try {
+    await section.until(() => expect(section.field(BODY)?.value).toBe("Unsaved text"));
+    expect(window.localStorage.getItem(OLDER_KEY)).toBeNull();
   } finally {
     await section.close();
   }

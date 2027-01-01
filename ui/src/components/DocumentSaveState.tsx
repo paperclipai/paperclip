@@ -1,5 +1,5 @@
 import { Button } from "@/components/ui/button";
-import type { EditableDocument, useEditableDocument } from "@/hooks/useEditableDocument";
+import { WAITING_MESSAGE, type EditableDocument, type useEditableDocument } from "@/hooks/useEditableDocument";
 import { uiStyle } from "@/lib/ui-refresh";
 import { cn } from "@/lib/utils";
 
@@ -10,7 +10,7 @@ type SavingEditor = Pick<
 
 function saveLabel({ conflictDoc, saveError, isWaitingForConnection, isDirty, saveStatus }: SavingEditor): string | null {
   if (conflictDoc) return "Conflict";
-  if (isWaitingForConnection) return saveError;
+  if (isWaitingForConnection) return WAITING_MESSAGE;
   if (saveError) return "Not saved";
   if (isDirty || saveStatus === "saving") return "Saving…";
   return saveStatus === "saved" ? "Saved" : null;
@@ -18,7 +18,7 @@ function saveLabel({ conflictDoc, saveError, isWaitingForConnection, isDirty, sa
 
 export function DocumentSaveStatus({ editor }: { editor: SavingEditor }) {
   const label = saveLabel(editor);
-  const needsAttention = Boolean(editor.conflictDoc || editor.saveError);
+  const needsAttention = Boolean(editor.conflictDoc || editor.saveError || editor.isWaitingForConnection);
   return label ? (
     <span
       data-testid="document-save-status"

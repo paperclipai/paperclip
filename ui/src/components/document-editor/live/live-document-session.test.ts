@@ -263,4 +263,17 @@ describe("live documents", () => {
     await run();
     expect(ann.text).toBe("One!");
   });
+
+  it("share the text of a reader who gets the right to write", async () => {
+    const server = new TestServer("One\n\nTwo");
+    const ann = open(server, "Ann");
+    await run();
+    const ben = open(server, "Ben", { canWrite: false });
+    await run();
+    ben.socket!.setCanWrite(true);
+    await run();
+    ben.typeAt(" ben", "One");
+    await run();
+    expect(ann.text).toBe("One ben\n\nTwo");
+  });
 });

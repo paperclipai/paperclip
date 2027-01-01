@@ -49,17 +49,23 @@ function findChanges(base: string[], next: string[]): LineChange[] | null {
 const isSame = (left: LineChange, right: LineChange) =>
   left.start === right.start && left.end === right.end && left.lines.join("\n") === right.lines.join("\n");
 
+const removesLines = (change: LineChange) => change.end - change.start > change.lines.length;
+
+function collides(left: LineChange, right: LineChange): boolean {
+  if (left.start > right.end || right.start > left.end) return false;
+  if (removesLines(left) || removesLines(right)) return true;
+  return (left.start < right.end && right.start < left.end)
+    || (left.start === left.end && right.start < left.start && left.start < right.end)
+    || (right.start === right.end && left.start < right.start && right.start < left.end);
+}
+
 export function mergeDocumentBodies(base: string, own: string, latest: string): string | null {
   const lines = base.split("\n");
   const ownChanges = findChanges(lines, own.split("\n"));
   const latestChanges = findChanges(lines, latest.split("\n"));
   if (!ownChanges || !latestChanges) return null;
   const added = ownChanges.filter((change) => !latestChanges.some((other) => isSame(change, other)));
-  const overlaps = added.some((change) => latestChanges.some((other) =>
-    change.start < other.end && other.start < change.end
-    || (change.start === change.end && other.start < change.start && change.start < other.end)
-    || (other.start === other.end && change.start < other.start && other.start < change.end)));
-  if (overlaps) return null;
+  if (added.some((change) => latestChanges.some((other) => collides(change, other)))) return null;
   const merged: string[] = [];
   let at = 0;
   const ordered = [...latestChanges.map((change) => ({ ...change, order: 0 })), ...added.map((change) => ({ ...change, order: 1 }))]
@@ -84,7 +90,9 @@ export async function mergeIntoOpenDocument(
     eq(documentRevisions.companyId, document.companyId),
   ));
   if (!base) return null;
+  const isRenamed = own.title !== base.title;
+  if (isRenamed && document.title !== base.title && document.title !== own.title) return null;
   const baseBody = (await reconstructDocumentRevisionBodiesInTx(tx, document.id, [base])).get(base.id) ?? base.body;
   const body = mergeDocumentBodies(baseBody, own.body, document.body);
-  return body === null ? null : { title: own.title === base.title ? document.title : own.title, body };
+  return body === null ? null : { title: isRenamed ? own.title : document.title, body };
 }

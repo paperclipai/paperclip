@@ -452,6 +452,10 @@ export class LiveDocumentSession {
         this.canWrite = message.canWrite;
         this.update({ self: message.self, peers: message.peers });
         return;
+      case "access":
+        this.canWrite = message.canWrite;
+        this.sendSteps();
+        return;
       case "seed":
         this.seed();
         return;
