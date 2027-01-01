@@ -119,6 +119,139 @@ export function AgentSelect({
   );
 }
 
+export function AgentChecklist({
+  agents,
+  selectedAgentIds,
+  onToggleAgent,
+  filter,
+  onFilterChange,
+  filterInputId,
+  loading = false,
+  disabled = false,
+  getDescription,
+  isAgentDisabled,
+  renderNameSuffix,
+  getCheckboxAriaLabel,
+  pinSelectedToTop = true,
+  headerContent,
+  emptyMessage = "No agents yet.",
+  listClassName = "max-h-60",
+  listAriaLabel,
+  filterContainerClassName = "border-b border-border p-3",
+}: {
+  agents: AgentMultiSelectOption[];
+  selectedAgentIds: ReadonlySet<string>;
+  onToggleAgent: (agentId: string, checked: boolean) => void;
+  filter: string;
+  onFilterChange: (next: string) => void;
+  filterInputId?: string;
+  loading?: boolean;
+  disabled?: boolean;
+  getDescription?: (agent: AgentMultiSelectOption) => string | null | undefined;
+  isAgentDisabled?: (agent: AgentMultiSelectOption) => boolean;
+  renderNameSuffix?: (agent: AgentMultiSelectOption) => ReactNode;
+  getCheckboxAriaLabel?: (agent: AgentMultiSelectOption) => string;
+  pinSelectedToTop?: boolean;
+  headerContent?: ReactNode;
+  emptyMessage?: string;
+  listClassName?: string;
+  listAriaLabel?: string;
+  filterContainerClassName?: string;
+}) {
+  const indexedAgents = useMemo(
+    () =>
+      agents
+        .map((agent) => {
+          const name = agent.name;
+          const description = getDescription?.(agent) ?? agent.title ?? null;
+          return {
+            agent,
+            name,
+            description,
+            searchText: `${name} ${description ?? ""}`.toLowerCase(),
+          };
+        })
+        .sort((a, b) => a.name.localeCompare(b.name)),
+    [agents, getDescription],
+  );
+  const normalizedFilter = filter.trim().toLowerCase();
+  const filteredAgents = useMemo(() => {
+    const matches = normalizedFilter
+      ? indexedAgents.filter((entry) => entry.searchText.includes(normalizedFilter))
+      : indexedAgents;
+    if (!pinSelectedToTop) return matches;
+    const selected: typeof matches = [];
+    const unselected: typeof matches = [];
+    for (const entry of matches) {
+      if (selectedAgentIds.has(entry.agent.id)) selected.push(entry);
+      else unselected.push(entry);
+    }
+    return [...selected, ...unselected];
+  }, [indexedAgents, normalizedFilter, pinSelectedToTop, selectedAgentIds]);
+
+  return (
+    <>
+      <div className={filterContainerClassName}>
+        <Input
+          id={filterInputId}
+          value={filter}
+          onChange={(event) => onFilterChange(event.target.value)}
+          placeholder="Filter agents"
+          className="h-8"
+          disabled={disabled}
+          autoFocus
+        />
+        {headerContent}
+      </div>
+      {loading ? (
+        <div className="space-y-2 p-3">
+          <Skeleton className="h-6 w-full" />
+          <Skeleton className="h-6 w-full" />
+        </div>
+      ) : agents.length === 0 ? (
+        <div className="px-3 py-4 text-sm text-muted-foreground">{emptyMessage}</div>
+      ) : (
+        <div
+          className={cn("overflow-y-auto py-1", listClassName)}
+          role={listAriaLabel ? "group" : undefined}
+          aria-label={listAriaLabel}
+        >
+          {filteredAgents.map(({ agent, name, description }) => {
+            const optionDisabled = disabled || (isAgentDisabled?.(agent) ?? false);
+            return (
+              <label
+                key={agent.id}
+                className={cn(
+                  "flex items-start gap-2 px-3 py-2 hover:bg-accent/30",
+                  optionDisabled ? "opacity-60" : "cursor-pointer",
+                )}
+              >
+                <Checkbox
+                  checked={selectedAgentIds.has(agent.id)}
+                  disabled={optionDisabled}
+                  aria-label={getCheckboxAriaLabel ? getCheckboxAriaLabel(agent) : `Allow ${name}`}
+                  onCheckedChange={(checked) => onToggleAgent(agent.id, checked === true)}
+                />
+                <AgentAvatar agent={agent} size={16} className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" />
+                <span className="flex min-w-0 flex-col">
+                  <span className="flex items-center gap-1.5 text-sm font-medium text-foreground">
+                    <span className="truncate">{name}</span>
+                    {renderNameSuffix?.(agent)}
+                  </span>
+                  {description ? <span className="truncate text-xs text-muted-foreground">{description}</span> : null}
+                </span>
+              </label>
+            );
+          })}
+          {filteredAgents.length === 0 ? (
+            <div className="px-3 py-4 text-sm text-muted-foreground">No matches.</div>
+          ) : null}
+        </div>
+      )}
+    </>
+  );
+}
+
 export function AgentMultiSelect({
   agents,
   selectedAgentIds,
@@ -174,24 +307,11 @@ export function AgentMultiSelect({
     if (open && staged) setDraftAgentIds(new Set(selectedAgentIds));
   }, [open, selectedAgentIds, staged]);
 
-  const normalizedFilter = filter.trim().toLowerCase();
-  const filteredAgents = useMemo(
-    () =>
-      agents
-        .filter((agent) => {
-          const description = getDescription?.(agent) ?? agent.title ?? "";
-          return `${agent.name} ${description}`.toLowerCase().includes(normalizedFilter);
-        })
-        .sort((a, b) => {
-          const aSelected = workingAgentIds.has(a.id);
-          const bSelected = workingAgentIds.has(b.id);
-          if (aSelected !== bSelected) return aSelected ? -1 : 1;
-          return a.name.localeCompare(b.name);
-        }),
-    [agents, getDescription, normalizedFilter, workingAgentIds],
-  );
   const selectedCount = selectedAgentIds.size;
-  const selectedAgents = agents.filter((agent) => selectedAgentIds.has(agent.id));
+  const selectedAgents = useMemo(
+    () => agents.filter((agent) => selectedAgentIds.has(agent.id)),
+    [agents, selectedAgentIds],
+  );
 
   function setSelection(next: Set<string>) {
     if (staged) setDraftAgentIds(next);
@@ -228,63 +348,24 @@ export function AgentMultiSelect({
           </Button>
         </PopoverTrigger>
         <PopoverContent className="w-80 p-0" align={contentAlign}>
-        <div className="border-b border-border p-3">
-          <Input
-            value={filter}
-            onChange={(event) => setFilter(event.target.value)}
-            placeholder="Filter agents"
-            className="h-8"
-            autoFocus
+          <AgentChecklist
+            agents={agents}
+            selectedAgentIds={workingAgentIds}
+            onToggleAgent={(agentId, checked) => {
+              const next = new Set(workingAgentIds);
+              if (checked) next.add(agentId);
+              else next.delete(agentId);
+              setSelection(next);
+            }}
+            filter={filter}
+            onFilterChange={setFilter}
+            loading={loading}
+            getDescription={getDescription}
+            isAgentDisabled={isAgentDisabled}
+            renderNameSuffix={renderNameSuffix}
+            headerContent={headerContent}
+            emptyMessage={emptyMessage}
           />
-          {headerContent}
-        </div>
-        {loading ? (
-          <div className="space-y-2 p-3">
-            <Skeleton className="h-6 w-full" />
-            <Skeleton className="h-6 w-full" />
-          </div>
-        ) : agents.length === 0 ? (
-          <div className="px-3 py-4 text-sm text-muted-foreground">{emptyMessage}</div>
-        ) : (
-          <div className="max-h-60 overflow-y-auto py-1">
-            {filteredAgents.map((agent) => {
-              const description = getDescription?.(agent) ?? agent.title;
-              const optionDisabled = isAgentDisabled?.(agent) ?? false;
-              return (
-                <label
-                  key={agent.id}
-                  className={cn(
-                    "flex items-start gap-2 px-3 py-2 hover:bg-accent/30",
-                    optionDisabled ? "opacity-60" : "cursor-pointer",
-                  )}
-                >
-                  <Checkbox
-                    checked={workingAgentIds.has(agent.id)}
-                    disabled={optionDisabled}
-                    aria-label={`Allow ${agent.name}`}
-                    onCheckedChange={(checked) => {
-                      const next = new Set(workingAgentIds);
-                      if (checked) next.add(agent.id);
-                      else next.delete(agent.id);
-                      setSelection(next);
-                    }}
-                  />
-                  <AgentAvatar agent={agent} size={16} className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground"/>
-                  <span className="flex min-w-0 flex-col">
-                    <span className="flex items-center gap-1.5 text-sm font-medium text-foreground">
-                      <span className="truncate">{agent.name}</span>
-                      {renderNameSuffix?.(agent)}
-                    </span>
-                    {description ? <span className="truncate text-xs text-muted-foreground">{description}</span> : null}
-                  </span>
-                </label>
-              );
-            })}
-            {filteredAgents.length === 0 ? (
-              <div className="px-3 py-4 text-sm text-muted-foreground">No matches.</div>
-            ) : null}
-          </div>
-        )}
           <div className="flex items-center justify-between border-t border-border px-3 py-2">
             <span className="text-xs text-muted-foreground">
               {workingAgentIds.size === 0 ? "No agents selected" : `${workingAgentIds.size} selected`}
