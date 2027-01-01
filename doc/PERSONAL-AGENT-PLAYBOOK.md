@@ -134,7 +134,9 @@ even if the previous run finishes stopping later.
 The prompt asks Duet to check
 `paperclip_duet_capabilities`, then `paperclip_duet_inbox`. Use
 `paperclip_duet_pick_up` with the exact queued run ID. An existing offer
-can be read and accepted directly. Retry with the same IDs. A pickup receipt
+can be read and accepted directly. Retry with the same IDs. Paperclip returns
+the stored run UUID in lowercase. Changing the case of the UUID on a retry
+reuses the same pickup receipt. A pickup receipt
 belongs to one binding generation and only authorizes dispatch. Runner still
 enforces checkout, approval, budget, tool and completion rules. A queued
 message, an offered assignment and a saved reply are distinct states.
