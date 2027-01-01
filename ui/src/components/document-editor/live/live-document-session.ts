@@ -18,7 +18,7 @@ import { withLocalOperatorSocketToken } from "@/lib/local-operator";
 import { tryCreateWebSocket } from "@/lib/websocket";
 import { buildSameOriginWebSocketUrl } from "@/lib/websocket-url";
 import { DocumentSource } from "../markdown/document-source";
-import { readPendingInput, restoreSelection } from "../replace-document";
+import { readPendingInput, restoreSelection, restoreTypedSpace } from "../replace-document";
 import { diffDocuments } from "../review/diff-documents";
 import { keepLonger, mergeRemoteMarkdown } from "../review/suggestion-patches";
 import { withInverses, applySteps, collabState, compactPending, confirmedTransform, describeSchema, mergeDocuments, readSteps, receiveSteps, setCollab, type PendingStep } from "./collab";
@@ -668,6 +668,7 @@ export class LiveDocumentSession {
       if (keepsMine) host.replaceDoc(kept);
       else if (merged !== theirs) host.replaceText(merged);
       restoreSelection(editor, before);
+      restoreTypedSpace(editor, before);
     } else if (stamp?.epoch === PROVISIONAL_EPOCH) {
       setCollab(editor, { stamp: { epoch: message.epoch, version: message.version }, pending });
     } else if (stamp) {
@@ -734,6 +735,7 @@ export class LiveDocumentSession {
         this.remember(withInverses(before, steps), message.version, steps.map(() => message.from), steps.map(() => message.isMerge));
         if (merged !== host.getText()) host.replaceText(merged);
         restoreSelection(editor, shown);
+        restoreTypedSpace(editor, shown);
         this.placeCursor(message.from, message.selection, message.version);
         if (this.hasPendingSteps) this.scheduleSend();
         else this.settled();

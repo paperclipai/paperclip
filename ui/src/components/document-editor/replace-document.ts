@@ -50,6 +50,20 @@ function placeSelection(tr: Transaction, selection: Selection, changes: readonly
   tr.setSelection(TextSelection.between(resolve(selection.anchor), resolve(selection.head)));
 }
 
+function textBeforeCursor({ selection }: EditorState): string {
+  const before = selection instanceof TextSelection && selection.empty ? selection.$head.nodeBefore : null;
+  return before?.isText ? before.text! : "";
+}
+
+export function restoreTypedSpace(editor: Editor, before: EditorState) {
+  const typed = textBeforeCursor(before);
+  const space = /\s+$/.exec(typed)?.[0];
+  if (!space) return;
+  const text = textBeforeCursor(editor.state);
+  if (!text || /\s$/.test(text) || !typed.trimEnd().endsWith(text.at(-1)!)) return;
+  editor.view.dispatch(editor.state.tr.insertText(space).setMeta("addToHistory", false));
+}
+
 export function restoreSelection(editor: Editor, { doc, selection }: EditorState) {
   const { tr } = editor.state;
   placeSelection(tr, selection, diffDocuments(doc, tr.doc));
@@ -79,5 +93,7 @@ export function replaceDocument(
 
 export function changeMarkdown(editor: Editor, before: string, after: string) {
   const [parsed, next] = [before, after].map((markdown) => new DocumentSource(editor.schema, markdown).doc) as [ProseMirrorNode, ProseMirrorNode];
-  replaceDocument(editor, withUnchangedBlocks(editor.state.doc, parsed, next));
+  const { state } = editor;
+  replaceDocument(editor, withUnchangedBlocks(state.doc, parsed, next));
+  restoreTypedSpace(editor, state);
 }

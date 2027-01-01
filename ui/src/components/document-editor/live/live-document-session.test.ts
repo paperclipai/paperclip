@@ -344,6 +344,35 @@ describe("live documents", () => {
     expect([...ann.text.matchAll(/cat/g)]).toHaveLength(isReceived ? 1 : 2);
   });
 
+  it.each(["a full merge", "a saved revision"])("keep the space that someone just typed when %s arrives", async (kind) => {
+    const server = new TestServer("One\n\nTwo");
+    const ann = open(server, "Ann");
+    const ben = open(server, "Ben");
+    await run();
+    if (kind === "a full merge") {
+      ann.isOffline = true;
+      ann.socket!.drop();
+    }
+    const { view } = ann.editor;
+    view.dispatch(ann.editor.state.tr.setSelection(TextSelection.create(ann.editor.state.doc, 4)));
+    for (const letter of " cat ") ann.typeAt(letter, null);
+    if (kind === "a full merge") {
+      ben.typeAt(" ben", "Two");
+      await run(200);
+      const { room } = server;
+      Object.assign(room, { doc: ben.editor.state.doc.toJSON(), docVersion: room["version"], log: [], logStart: room["version"] });
+      ann.isOffline = false;
+    } else {
+      await run();
+      server.saveOutside("The One\n\nTwo");
+    }
+    await run(40_000);
+    for (const letter of "dog") ann.typeAt(letter, null);
+    await run();
+    expect(ann.text).toContain("One cat dog");
+    expect(ben.text).toBe(ann.text);
+  });
+
   it("keep two words typed at the same place when one starts with the other", () => {
     const { schema } = open(new TestServer("I like "), "Ann").editor;
     const doc = (text: string) => schema.node("doc", null, [schema.node("paragraph", null, [schema.text(text)])]);
