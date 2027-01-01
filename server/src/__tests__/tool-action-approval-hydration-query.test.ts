@@ -112,8 +112,7 @@ const support = await getEmbeddedPostgresTestSupport();
               subject: `Customer thread #${i + 1}`,
               customerEmail: `user${i + 1}@acme.io`,
             }),
-            truncated: false,
-            redactedKeys: [],
+            redactedFields: [],
           },
           previewMarkdown: `Mark thread as done for Customer thread #${i + 1}`,
         });

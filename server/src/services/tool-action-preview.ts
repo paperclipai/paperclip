@@ -685,6 +685,7 @@ export function buildToolActionApprovalPayload(input: {
   argumentsHash: string;
   argumentsSummary: { summary: string };
   parameters?: unknown;
+  structuredDetails?: StructuredToolActionDetails | null;
   previewMarkdown: string;
   issueId?: string | null;
   issueIdentifier?: string | null;
@@ -697,10 +698,12 @@ export function buildToolActionApprovalPayload(input: {
   const appKey = input.tool.applicationKey?.trim().toLowerCase() || parsedSlug.appKey;
   const actionDisplayName = humanizeToolActionName(input.tool.name, input.tool.displayName);
 
-  const structured = extractStructuredToolActionDetails({
-    parameters: input.parameters,
-    argumentsSummary: input.argumentsSummary,
-  });
+  const structured =
+    input.structuredDetails ??
+    extractStructuredToolActionDetails({
+      parameters: input.parameters,
+      argumentsSummary: input.argumentsSummary,
+    });
 
   const riskTier: ToolActionApprovalRiskTier = classifyToolActionRiskTier({
     risk: input.tool.risk,

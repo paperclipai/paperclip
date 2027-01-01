@@ -1158,29 +1158,41 @@ function toolActionBatchGroupKey(approval: Approval, meta: ToolActionApprovalMet
   return `${meta.batchKey}:${requesterKey}`;
 }
 
+export interface PinnedToolActionBatch {
+  companyId: string;
+  groupKey: string;
+  batch: ToolActionApprovalBatchEntry;
+}
+
 /**
  * Group ≥2 actionable `tool_gateway` approvals sharing `(task, app, action, requester)`
  * into a single collapsible Batch Decision Card, positioned at the most recent item
  * in the group.
  *
- * When `pinnedBatches` contains an active/errored batch snapshot, that batch stays
- * mounted even if live refetches reduce its pending item count below 2, ensuring
- * mid-batch progress and per-item errors never disappear.
+ * When `pinnedBatches` contains an active/errored batch snapshot belonging to the
+ * current `(companyId, groupKey)`, that batch stays mounted in its owning group even
+ * if live refetches reduce its pending item count below 2, ensuring mid-batch progress
+ * and per-item errors never disappear — while never leaking across groups or companies.
  */
 export function groupInboxItemsWithToolActionBatches(
   items: InboxWorkItem[],
   startNavIndex = 0,
-  pinnedBatches?: Readonly<Record<string, ToolActionApprovalBatchEntry>>,
+  pinnedBatches?: Readonly<Record<string, PinnedToolActionBatch>>,
+  scope?: { groupKey?: string; companyId?: string | null },
 ): InboxDisplayWorkEntry[] {
   const countsByBatchKey = new Map<string, number>();
   const metaByApprovalId = new Map<string, ToolActionApprovalMetadata>();
   const groupKeyByApprovalId = new Map<string, string>();
-  const pinnedApprovalIds = new Set<string>();
+  const scopedPinnedBatches: ToolActionApprovalBatchEntry[] = [];
+  const pinnedApprovalToBatch = new Map<string, ToolActionApprovalBatchEntry>();
 
   if (pinnedBatches) {
     for (const pinned of Object.values(pinnedBatches)) {
-      for (const approval of pinned.approvals) {
-        pinnedApprovalIds.add(approval.id);
+      if (scope?.groupKey !== undefined && pinned.groupKey !== scope.groupKey) continue;
+      if (scope?.companyId !== undefined && pinned.companyId !== scope.companyId) continue;
+      scopedPinnedBatches.push(pinned.batch);
+      for (const approval of pinned.batch.approvals) {
+        pinnedApprovalToBatch.set(approval.id, pinned.batch);
       }
     }
   }
@@ -1204,21 +1216,16 @@ export function groupInboxItemsWithToolActionBatches(
     const item = items[i]!;
     const navIndex = startNavIndex + i;
     if (item.kind === "approval") {
-      // Check if this approval belongs to a pinned active/errored batch first
-      if (pinnedBatches && pinnedApprovalIds.has(item.approval.id)) {
-        const pinnedMatch = Object.values(pinnedBatches).find((p) =>
-          p.approvals.some((a) => a.id === item.approval.id),
-        );
-        if (pinnedMatch) {
-          if (!emittedPinnedKeys.has(pinnedMatch.batchKey)) {
-            emittedPinnedKeys.add(pinnedMatch.batchKey);
-            entries.push({
-              ...pinnedMatch,
-              firstNavIndex: navIndex,
-            });
-          }
-          continue;
+      const pinnedMatch = pinnedApprovalToBatch.get(item.approval.id);
+      if (pinnedMatch) {
+        if (!emittedPinnedKeys.has(pinnedMatch.batchKey)) {
+          emittedPinnedKeys.add(pinnedMatch.batchKey);
+          entries.push({
+            ...pinnedMatch,
+            firstNavIndex: navIndex,
+          });
         }
+        continue;
       }
 
       const meta = metaByApprovalId.get(item.approval.id);
@@ -1251,13 +1258,12 @@ export function groupInboxItemsWithToolActionBatches(
     });
   }
 
-  // Keep any pinned batch whose items have all resolved/left `items` mounted until dismissed
-  if (pinnedBatches) {
-    for (const pinned of Object.values(pinnedBatches)) {
-      if (!emittedPinnedKeys.has(pinned.batchKey)) {
-        emittedPinnedKeys.add(pinned.batchKey);
-        entries.unshift(pinned);
-      }
+  // Keep any scoped pinned batch whose items have all resolved/left `items` mounted
+  // in its owning group only until dismissed.
+  for (const pinned of scopedPinnedBatches) {
+    if (!emittedPinnedKeys.has(pinned.batchKey)) {
+      emittedPinnedKeys.add(pinned.batchKey);
+      entries.unshift(pinned);
     }
   }
 
@@ -1268,7 +1274,8 @@ export function buildInboxKeyboardNavEntries(
   groupedSections: ReadonlyArray<InboxKeyboardGroupSection>,
   collapsedGroupKeys: ReadonlySet<string>,
   collapsedInboxParents: ReadonlySet<string>,
-  pinnedToolActionBatches?: Readonly<Record<string, ToolActionApprovalBatchEntry>>,
+  pinnedToolActionBatches?: Readonly<Record<string, PinnedToolActionBatch>>,
+  companyId?: string | null,
 ): InboxKeyboardNavEntry[] {
   const entries: InboxKeyboardNavEntry[] = [];
 
@@ -1305,6 +1312,7 @@ export function buildInboxKeyboardNavEntries(
       group.displayItems,
       0,
       pinnedToolActionBatches,
+      { groupKey: group.key, companyId },
     );
     for (const displayEntry of displayEntries) {
       if (displayEntry.kind === "tool_action_batch") {

@@ -21,6 +21,7 @@ import {
   ACTIONABLE_APPROVAL_STATUSES,
   groupInboxItemsWithToolActionBatches,
   type InboxDisplayWorkEntry,
+  type PinnedToolActionBatch,
   type ToolActionApprovalBatchEntry,
 } from "@/lib/inbox";
 import { AppLogo } from "@/pages/apps/AppLogo";
@@ -30,6 +31,7 @@ import { Button, buttonVariants } from "@/components/ui/button";
 export {
   groupInboxItemsWithToolActionBatches,
   type InboxDisplayWorkEntry,
+  type PinnedToolActionBatch,
   type ToolActionApprovalBatchEntry,
 };
 

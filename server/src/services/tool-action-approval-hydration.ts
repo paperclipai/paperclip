@@ -11,6 +11,7 @@ import {
 import {
   extractToolActionApprovalMetadata,
   isToolGatewayApprovalPayload,
+  type ToolRedactedValueSummary,
 } from "@paperclipai/shared";
 import { inUuidArray } from "../database-id-filter.js";
 import { issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
@@ -117,7 +118,7 @@ export async function hydrateToolActionApprovals<T extends HydratableApproval>(
     invocationId: string;
     issueId: string | null;
     canonicalArgumentsHash: string;
-    canonicalArgumentsSummary: ({ summary: string; contentDeletedAt?: string } & Record<string, unknown>) | null;
+    canonicalArgumentsSummary: ToolRedactedValueSummary | null;
     previewMarkdown: string | null;
     toolName: string | null;
     riskLevel: string | null;
@@ -299,6 +300,7 @@ export async function hydrateToolActionApprovals<T extends HydratableApproval>(
         actionRequestId: actionRow.actionRequestId,
         argumentsHash: actionRow.canonicalArgumentsHash,
         argumentsSummary,
+        structuredDetails: actionRow.canonicalArgumentsSummary?.structuredDetails ?? null,
         previewMarkdown,
         issueId: resolvedIssueId,
         issueIdentifier: resolvedIssueIdentifier,

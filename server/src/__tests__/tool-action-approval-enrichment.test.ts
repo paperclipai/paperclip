@@ -117,6 +117,35 @@ describe("buildToolActionApprovalPayload", () => {
     expect(persisted.targetLabel).toBeUndefined();
     expect(persisted.argumentsSummaryJson).toBeUndefined();
   });
+
+  it("preserves full outbound content previews >500 chars via precomputed structuredDetails", () => {
+    const longPost = `Release announcement: ${"Paperclip ships redesigned approvals. ".repeat(30)}`;
+    expect(longPost.length).toBeGreaterThan(600);
+    const structuredDetails = extractStructuredToolActionDetails({
+      parameters: {
+        channel: "@paperclipai",
+        text: longPost,
+      },
+      argumentsSummary: { summary: "{\"text\":\"truncated...\"}" },
+    });
+
+    const payload = buildToolActionApprovalPayload({
+      tool: {
+        name: "mcp.app-gallery-buffer-1234:publish_post",
+        displayName: "Publish post",
+        risk: "destructive",
+        applicationDisplayName: "Buffer",
+      },
+      invocationId: "inv-long",
+      actionRequestId: "act-long",
+      argumentsHash: "hash-long",
+      argumentsSummary: { summary: "{\"text\":\"truncated at 500 chars...\"}" },
+      structuredDetails,
+      previewMarkdown: longPost,
+    });
+
+    expect((payload.contentPreview as { value: string }).value).toBe(longPost.trim());
+  });
 });
 
 describe("hydrateToolActionApprovals", () => {

@@ -365,6 +365,7 @@ import { agentGrantPreference, agentGrantScope } from "./tool-access/connections
 import {
   buildHumanizedActionPreview,
   buildPersistedToolActionApprovalPayload,
+  extractStructuredToolActionDetails,
 } from "./tool-action-preview.js";
 
 export { buildHumanizedActionPreview };
@@ -4072,12 +4073,21 @@ export function createToolGatewayService(
     // an expired row. When the guard matches no row, the row is already resolved.
     // Do not emit an approval card for a dead row; throw a retriable conflict so
     // the retry finds the live request or creates a fresh, signable one.
+    const structuredDetails = extractStructuredToolActionDetails({
+      parameters: input.parameters,
+      argumentsSummary: input.argumentsSummary,
+    });
+    const canonicalArgumentsSummary = {
+      ...input.argumentsSummary,
+      structuredDetails,
+    };
+
     const signedRows = await writeToolReviewChange(db, actionRequest.companyId, tx => tx
       .update(toolActionRequests)
       .set({
         interactionId: interaction.id,
         canonicalArgumentsHash,
-        canonicalArgumentsSummary: input.argumentsSummary,
+        canonicalArgumentsSummary,
         signedArguments,
         previewMarkdown,
         approvalId: formalApprovalId,

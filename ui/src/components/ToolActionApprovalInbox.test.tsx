@@ -320,13 +320,39 @@ describe("ToolActionApprovalInbox (Direction C)", () => {
     if (batch.kind !== "tool_action_batch") throw new Error("Expected batch");
 
     // Simulate live refetch leaving only 1 pending item while batch is pinned
+    const pinnedMap = {
+      [`company-1:group-a:${batch.batchKey}`]: {
+        companyId: "company-1",
+        groupKey: "group-a",
+        batch,
+      },
+    };
     const afterFirstResolved = groupInboxItemsWithToolActionBatches(
       [{ kind: "approval", timestamp: 100, approval: a2 }],
       0,
-      { [batch.batchKey]: batch },
+      pinnedMap,
+      { groupKey: "group-a", companyId: "company-1" },
     );
     expect(afterFirstResolved).toHaveLength(1);
     expect(afterFirstResolved[0]?.kind).toBe("tool_action_batch");
+
+    // Unrelated group must NOT receive the pinned batch
+    const unrelatedGroup = groupInboxItemsWithToolActionBatches(
+      [],
+      0,
+      pinnedMap,
+      { groupKey: "group-b", companyId: "company-1" },
+    );
+    expect(unrelatedGroup).toHaveLength(0);
+
+    // Different company must NOT receive the pinned batch after company switch
+    const otherCompany = groupInboxItemsWithToolActionBatches(
+      [],
+      0,
+      pinnedMap,
+      { groupKey: "group-a", companyId: "company-2" },
+    );
+    expect(otherCompany).toHaveLength(0);
 
     let finishOutcome: { hadErrors: boolean } | null = null;
     const { container } = renderWithRouter(

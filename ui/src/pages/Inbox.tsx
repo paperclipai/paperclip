@@ -23,7 +23,7 @@ import {
   ToolActionApprovalBatchCard,
   ToolActionApprovalInboxRow,
   type InboxDisplayWorkEntry,
-  type ToolActionApprovalBatchEntry,
+  type PinnedToolActionBatch,
 } from "../components/ToolActionApprovalInbox";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "@/hooks/useSharedPolling";
 import { approvalsApi } from "../api/approvals";
@@ -1947,11 +1947,15 @@ function StreamlinedInbox({
     });
   }, [selectedCompanyId]);
 
-  // Keep active or errored tool-action batches pinned across live refetches until
-  // the batch finishes cleanly or the operator dismisses the error summary.
+  // Keep active or errored tool-action batches pinned within their owning
+  // (companyId, groupKey) across live refetches until the batch finishes cleanly
+  // or the operator dismisses the error summary. Clear on company switch.
   const [pinnedToolActionBatches, setPinnedToolActionBatches] = useState<
-    Record<string, ToolActionApprovalBatchEntry>
+    Record<string, PinnedToolActionBatch>
   >({});
+  useEffect(() => {
+    setPinnedToolActionBatches({});
+  }, [selectedCompanyId]);
 
   // Memoize grouped display entries per section so keyboard nav and rendering share
   // the exact same grouped list and batch cards receive stable prop references.
@@ -1960,11 +1964,14 @@ function StreamlinedInbox({
     for (const group of groupedSections) {
       map.set(
         group.key,
-        groupInboxItemsWithToolActionBatches(group.displayItems, 0, pinnedToolActionBatches),
+        groupInboxItemsWithToolActionBatches(group.displayItems, 0, pinnedToolActionBatches, {
+          groupKey: group.key,
+          companyId: selectedCompanyId,
+        }),
       );
     }
     return map;
-  }, [groupedSections, pinnedToolActionBatches]);
+  }, [groupedSections, pinnedToolActionBatches, selectedCompanyId]);
 
   // Build flat navigation list from visible rows so keyboard traversal respects collapsed groups and batches.
   const flatNavItems = useMemo((): NavEntry[] => {
@@ -1973,8 +1980,9 @@ function StreamlinedInbox({
       collapsedGroupKeys,
       collapsedInboxParents,
       pinnedToolActionBatches,
+      selectedCompanyId,
     );
-  }, [collapsedGroupKeys, collapsedInboxParents, groupedSections, pinnedToolActionBatches]);
+  }, [collapsedGroupKeys, collapsedInboxParents, groupedSections, pinnedToolActionBatches, selectedCompanyId]);
   // Read the current nav list from event handlers without recreating them (and
   // without capturing a stale array), so hover can resolve the row's key.
   const flatNavItemsRef = useRef(flatNavItems);
@@ -3520,9 +3528,10 @@ function StreamlinedInbox({
                         );
                       }
                       const firstApproval = entry.approvals[0];
+                      const pinKey = `${firstApproval?.companyId ?? selectedCompanyId ?? ""}:${group.key}:${entry.batchKey}`;
                       elements.push(
                         <div
-                          key={`sel-approval-batch:${entry.batchKey}`}
+                          key={`sel-approval-batch:${group.key}:${entry.batchKey}`}
                           data-inbox-item
                           className="relative"
                           onClick={() => setSelectedIndex(navIdx)}
@@ -3531,7 +3540,7 @@ function StreamlinedInbox({
                           <ToolActionApprovalBatchCard
                             batch={entry}
                             selected={isSelected}
-                            isPinned={Boolean(pinnedToolActionBatches[entry.batchKey])}
+                            isPinned={Boolean(pinnedToolActionBatches[pinKey])}
                             requesterName={agentName(firstApproval?.requestedByAgentId ?? null)}
                             onApproveApproval={async (id) => {
                               await approvalsApi.approve(id);
@@ -3540,29 +3549,36 @@ function StreamlinedInbox({
                               await approvalsApi.reject(id);
                             }}
                             onBatchStart={(snapshot) => {
+                              const companyId = firstApproval?.companyId ?? selectedCompanyId;
+                              if (!companyId) return;
+                              const key = `${companyId}:${group.key}:${snapshot.batchKey}`;
                               setPinnedToolActionBatches((prev) => ({
                                 ...prev,
-                                [snapshot.batchKey]: snapshot,
+                                [key]: { companyId, groupKey: group.key, batch: snapshot },
                               }));
                             }}
                             onBatchFinish={(batchKey, { hadErrors }) => {
+                              const companyId = firstApproval?.companyId ?? selectedCompanyId;
+                              const key = `${companyId ?? ""}:${group.key}:${batchKey}`;
                               if (!hadErrors) {
                                 setPinnedToolActionBatches((prev) => {
-                                  if (!(batchKey in prev)) return prev;
+                                  if (!(key in prev)) return prev;
                                   const next = { ...prev };
-                                  delete next[batchKey];
+                                  delete next[key];
                                   return next;
                                 });
                               }
-                              if (selectedCompanyId) {
-                                queryClient.invalidateQueries({ queryKey: queryKeys.approvals.list(selectedCompanyId) });
+                              if (companyId) {
+                                queryClient.invalidateQueries({ queryKey: queryKeys.approvals.list(companyId) });
                               }
                             }}
                             onDismissPinned={(batchKey) => {
+                              const companyId = firstApproval?.companyId ?? selectedCompanyId;
+                              const key = `${companyId ?? ""}:${group.key}:${batchKey}`;
                               setPinnedToolActionBatches((prev) => {
-                                if (!(batchKey in prev)) return prev;
+                                if (!(key in prev)) return prev;
                                 const next = { ...prev };
-                                delete next[batchKey];
+                                delete next[key];
                                 return next;
                               });
                             }}
