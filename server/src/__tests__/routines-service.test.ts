@@ -606,12 +606,9 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
       authorizationHeader: `Bearer ${configured.secretMaterial!.webhookSecret}`, payload: { event: "build.failed" },
     });
     if ("error" in classified || "ignored" in classified || classified.testReceived) throw new Error("expected an accepted delivery");
-    // Classification committed the receipt in its own transaction, before any dispatch.
     const [triggerRow] = await db.select().from(routineTriggers).where(eq(routineTriggers.id, configured.trigger.id!));
     expect(triggerRow!.lastWebhookDelivery).toMatchObject({ status: "received", test: false });
 
-    // Sabotage the assignee so every post-ACK dispatch attempt fails in
-    // assertAssignableAgent before any work is created.
     await db.update(agents).set({ status: "terminated" }).where(eq(agents.id, f.agentId));
 
     expect(f.svc.enqueueAcceptedFireDispatch(classified, { idempotencyScope: "trigger" })).toBeNull();
@@ -621,7 +618,6 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
       expect(marker).toBeTruthy();
     }, { timeout: 15_000, interval: 100 });
 
-    // The receipt survived the dispatch failures and was recorded exactly once.
     const received = await db.select().from(activityLog)
       .where(and(eq(activityLog.companyId, f.companyId), eq(activityLog.action, "routine.webhook_received")));
     expect(received).toHaveLength(1);
@@ -629,11 +625,37 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
       .where(and(eq(activityLog.companyId, f.companyId), eq(activityLog.action, "routine.webhook_dispatch_failed")));
     expect(marker!.entityType).toBe("routine");
     expect(marker!.entityId).toBe(f.routine.id);
-    expect(marker!.details).toMatchObject({ triggerId: configured.trigger.id, attempts: 4, deliveryKeyPresent: false });
+    expect(marker!.details).toMatchObject({ triggerId: configured.trigger.id, attempts: 1, deliveryKeyPresent: false });
     expect(String((marker!.details as { error?: string }).error ?? "")).not.toMatch(/webhookSecret|Bearer/);
 
-    // No work was created by the failed dispatch.
     expect(await db.select().from(routineRuns).where(eq(routineRuns.routineId, f.routine.id))).toEqual([]);
+  });
+
+  it("retries a transiently failing accepted dispatch until the run is created", async () => {
+    vi.stubEnv("PAPERCLIP_FIRE_DISPATCH_RETRY_DELAYS_MS", "40,40,40,40,40");
+    const f = await seedFixture();
+    const configured = await f.svc.createTrigger(f.routine.id, { kind: "webhook", enabled: true, signingMode: "app_webhook", replayWindowSec: 300 }, { requester: null });
+    const classified = await f.svc.classifyTriggerFire(configured.trigger.publicId!, {
+      authorizationHeader: `Bearer ${configured.secretMaterial!.webhookSecret}`, payload: { event: "build.failed" },
+    });
+    if ("error" in classified || "ignored" in classified || classified.testReceived) throw new Error("expected an accepted delivery");
+    const selectSpy = vi.spyOn(db, "select").mockImplementationOnce((() => {
+      throw new Error("transient dispatch failure: connection reset");
+    }) as unknown as typeof db.select);
+    expect(f.svc.enqueueAcceptedFireDispatch(classified, { idempotencyScope: "trigger" })).toBeNull();
+
+    await vi.waitFor(async () => {
+      const runs = await db.select().from(routineRuns).where(eq(routineRuns.routineId, f.routine.id));
+      expect(runs).toHaveLength(1);
+    }, { timeout: 15_000, interval: 100 });
+    selectSpy.mockRestore();
+
+    const markers = await db.select().from(activityLog)
+      .where(and(eq(activityLog.companyId, f.companyId), eq(activityLog.action, "routine.webhook_dispatch_failed")));
+    expect(markers).toEqual([]);
+    const received = await db.select().from(activityLog)
+      .where(and(eq(activityLog.companyId, f.companyId), eq(activityLog.action, "routine.webhook_received")));
+    expect(received).toHaveLength(1);
   });
 
   it("keeps dispatch-failure markers from satisfying routine activity gates", async () => {
