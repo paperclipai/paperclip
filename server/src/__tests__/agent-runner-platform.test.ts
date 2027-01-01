@@ -215,6 +215,41 @@ describe("local runner platform probe", () => {
     expect(probe.execFile).toHaveBeenCalledTimes(2);
   });
 
+  it("awaits a delayed retry callback before returning the runner target", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-24T00:00:00.000Z"));
+    probe.execFile.mockImplementationOnce((_command, _args, _options, callback) => {
+      callback(Object.assign(new Error("probe timed out"), { code: "ETIMEDOUT" }), "", "");
+    });
+    const module = await import("../lib/agent-runner-platform.js");
+    expect(await module.ensureLocalAgentRunnerTarget()).toMatchObject({ libc: "unknown" });
+    expect(probe.execFile).toHaveBeenCalledTimes(1);
+    let resolveDelayed!: (error: null, stdout: string, stderr: string) => void;
+    probe.execFile.mockImplementationOnce((_command, _args, _options, callback) => {
+      resolveDelayed = callback;
+    });
+    vi.advanceTimersByTime(60_000);
+    const pendingTarget = module.ensureLocalAgentRunnerTarget();
+    let settled = false;
+    void pendingTarget.then(() => {
+      settled = true;
+    });
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    expect(module.localAgentRunnerTarget()).toMatchObject({ libc: "unknown" });
+    expect(probe.execFile).toHaveBeenCalledTimes(2);
+    resolveDelayed(null, "glibc 2.41\n", "");
+    expect(await pendingTarget).toEqual({
+      driver: "local",
+      platform: "linux",
+      architecture: "x64",
+      libc: "glibc",
+      glibcVersion: "2.41",
+    });
+    expect(await module.ensureLocalAgentRunnerTarget()).toMatchObject({ glibcVersion: "2.41" });
+    expect(probe.execFile).toHaveBeenCalledTimes(2);
+  });
+
   it("coalesces concurrent lookups while an async probe is in flight", async () => {
     let finish!: (error: null, stdout: string, stderr: string) => void;
     probe.execFile.mockImplementationOnce((_command, _args, _options, callback) => {

@@ -32,8 +32,11 @@ If `getconf` is missing, fails, times out, or returns an unrecognized version,
 the server logs a warning (without logging raw stdout), keeps the local libc
 unknown so automatic GNU/Linux runner selection stays disabled, and retries
 asynchronously after 60 seconds on a subsequent lookup (or immediately if the
-system clock moves backwards). Qualified Linux targets still require GNU libc
-2.39 or newer. Existing saved execution choices remain unchanged.
+system clock moves backwards). Async runner selection
+(`resolveAgentRunnerTargetForCompany`) awaits the in-flight probe via
+`ensureLocalAgentRunnerTarget()` so new hires do not save a stale fallback
+while a retry succeeds. Qualified Linux targets still require GNU libc 2.39 or
+newer. Existing saved execution choices remain unchanged.
 
 ## OpenCode native runtime
 

@@ -18,6 +18,7 @@ const GLIBC_VERSION_PATTERN = /^glibc\s+(\d+\.\d+(?:\.\d+)?)$/;
 let cachedLinuxTarget: LocalRunnerTarget | null = null;
 let failedLinuxProbe: { target: LocalRunnerTarget; probedAt: number } | null = null;
 let probeInFlight = false;
+let probeWaiters: Array<() => void> = [];
 
 function unknownLinuxTarget(): LocalRunnerTarget {
   return {
@@ -44,6 +45,15 @@ function logProbeError(error: unknown, target: LocalRunnerTarget): void {
   );
 }
 
+function finishProbe(): void {
+  probeInFlight = false;
+  const waiters = probeWaiters;
+  probeWaiters = [];
+  for (const resolve of waiters) {
+    resolve();
+  }
+}
+
 function startLinuxProbe(): void {
   if (probeInFlight || cachedLinuxTarget || process.platform !== "linux") {
     return;
@@ -57,10 +67,10 @@ function startLinuxProbe(): void {
       killSignal: "SIGKILL",
       maxBuffer: PROBE_MAX_BUFFER_BYTES,
     }, (error, stdout) => {
-      probeInFlight = false;
       if (error) {
         logProbeError(error, target);
         failedLinuxProbe = { target, probedAt: Date.now() };
+        finishProbe();
         return;
       }
       const trimmed = typeof stdout === "string" ? stdout.trim() : "";
@@ -75,12 +85,21 @@ function startLinuxProbe(): void {
         );
         failedLinuxProbe = { target, probedAt: Date.now() };
       }
+      finishProbe();
     });
   } catch (error) {
-    probeInFlight = false;
     logProbeError(error, target);
     failedLinuxProbe = { target, probedAt: Date.now() };
+    finishProbe();
   }
+}
+
+function shouldRetryFailedProbe(): boolean {
+  if (!failedLinuxProbe) {
+    return true;
+  }
+  const elapsed = Date.now() - failedLinuxProbe.probedAt;
+  return elapsed < 0 || elapsed >= PROBE_RETRY_INTERVAL_MS;
 }
 
 startLinuxProbe();
@@ -95,14 +114,34 @@ export function localAgentRunnerTarget(): LocalRunnerTarget {
   if (probeInFlight) {
     return failedLinuxProbe ? { ...failedLinuxProbe.target } : unknownLinuxTarget();
   }
-  const now = Date.now();
-  if (failedLinuxProbe) {
-    const elapsed = now - failedLinuxProbe.probedAt;
-    if (elapsed >= 0 && elapsed < PROBE_RETRY_INTERVAL_MS) {
-      return { ...failedLinuxProbe.target };
-    }
+  if (!shouldRetryFailedProbe()) {
+    return { ...failedLinuxProbe!.target };
   }
   startLinuxProbe();
+  if (cachedLinuxTarget) {
+    return { ...cachedLinuxTarget };
+  }
+  return failedLinuxProbe ? { ...failedLinuxProbe.target } : unknownLinuxTarget();
+}
+
+export async function ensureLocalAgentRunnerTarget(): Promise<LocalRunnerTarget> {
+  if (process.platform !== "linux") {
+    return { driver: "local", platform: process.platform, architecture: process.arch };
+  }
+  if (cachedLinuxTarget) {
+    return { ...cachedLinuxTarget };
+  }
+  if (!probeInFlight && !shouldRetryFailedProbe()) {
+    return { ...failedLinuxProbe!.target };
+  }
+  if (!probeInFlight) {
+    startLinuxProbe();
+  }
+  if (probeInFlight) {
+    await new Promise<void>((resolve) => {
+      probeWaiters.push(resolve);
+    });
+  }
   if (cachedLinuxTarget) {
     return { ...cachedLinuxTarget };
   }

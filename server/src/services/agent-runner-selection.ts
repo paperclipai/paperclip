@@ -14,7 +14,7 @@ import { claudeRunnerUnsupportedSettings, PaperclipRunnerProviderProfileError, r
 import { forbidden, unprocessable } from "../errors.js";
 import { runSshCommand } from "@paperclipai/adapter-utils/ssh";
 import { parseEnvironmentDriverConfig, resolveEnvironmentDriverConfigForRuntime, resolveSandboxProviderSecretRefPaths } from "./environment-config.js";
-import { localAgentRunnerTarget } from "../lib/agent-runner-platform.js";
+import { ensureLocalAgentRunnerTarget, localAgentRunnerTarget } from "../lib/agent-runner-platform.js";
 import { normalizeClaudeRunnerOptions, type AgentConfigurationWarning } from "@paperclipai/shared";
 import { usesManagedCloudSandboxImage } from "./sandbox-snapshot-qualification.js";
 import { environmentCustomImageTemplateMatchesBaseConfig } from "./environment-custom-image-runtime.js";
@@ -526,7 +526,7 @@ export async function resolveAgentRunnerTargetForCompany(db: Db, companyId: stri
   await waitForExternalAdapters();
   const { environment, driver, executionMode } = await resolveAgentRunnerEnvironmentForCompany(db, companyId, defaultEnvironmentId);
   const withPolicy = (value: RunnerTarget): RunnerTarget => ({ ...value, ...(executionMode ? { executionMode } : {}) });
-  let target: RunnerTarget = driver === "local" ? localAgentRunnerTarget()
+  let target: RunnerTarget = driver === "local" ? await ensureLocalAgentRunnerTarget()
     : { driver };
   if (driver === "plugin" && environment) {
     const taskDriver = await pluginEnvironmentRunnerTaskDriver(db, environment, pluginWorkers);
