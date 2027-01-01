@@ -2880,6 +2880,10 @@ class DurableCoreStore {
     this.#activateExternalPersistenceState();
   }
 
+  suppressExternalMarkerWrite(): void {
+    this.#externalMarkerWritten = true;
+  }
+
   async ensureExternalMarkerWrittenAsync(): Promise<void> {
     this.assertWritable();
     if (this.#externalMarkerWritten) return;
@@ -3395,6 +3399,16 @@ export class DurablePrpControlPlane {
   #checkpointPersistenceFailed = false;
   #persistenceTail = Promise.resolve();
   #waitingCheckpoint: { snapshot: IncrementalCheckpointSnapshot; published: StoredCoreState; revision: number } | null = null;
+  #checkpointHolds = new Map<
+    string,
+    {
+      promise: Promise<void>;
+      resolve: (outcome: "released" | "aborted") => void;
+      releaseOnAuthentication: boolean;
+      settled: boolean;
+    }
+  >();
+  #abortedCheckpointRuns = new Set<string>();
   #sendQueues = new Map<AuthorityConnection, Promise<void>>();
   #recoveredCursor: { runId: string; sourceSeq: number } | null = null;
   #readableStateListeners = new Set<() => void>();
@@ -3914,7 +3928,133 @@ export class DurablePrpControlPlane {
     this.#publishedStore = { path: this.#store.path, get state() { return core.#visibleState(); } };
   }
 
+  suppressExternalMarkerWrite(): void {
+    this.#store.suppressExternalMarkerWrite();
+  }
+
+  isUnauthenticatedPreActivationState(): boolean {
+    return (
+      this.activeRunnerConnectionCount() === 0 &&
+      this.#store.state.connectionCount === 0 &&
+      this.#store.state.ackedSourceSeq === 0 &&
+      this.#store.state.committedEvents.length === 0 &&
+      Object.keys(this.#store.state.leases).length === 0 &&
+      Object.values(this.#store.state.tickets).every((ticket) => ticket.usedAt === null)
+    );
+  }
+
+  capturePreClaimState(): StoredCoreState {
+    return structuredClone(this.#store.state);
+  }
+
+  restoreUnclaimedPreClaimState(snapshot: StoredCoreState, issuedTicket?: string): boolean {
+    if (
+      this.activeRunnerConnectionCount() !== 0 ||
+      this.#store.state.connectionCount !== snapshot.connectionCount ||
+      this.#store.state.ackedSourceSeq !== snapshot.ackedSourceSeq ||
+      this.#store.state.committedEvents.length !== snapshot.committedEvents.length ||
+      Object.keys(this.#store.state.leases).length !== Object.keys(snapshot.leases).length ||
+      canonicalJson(this.#store.state.identity) !== canonicalJson(snapshot.identity)
+    ) {
+      return false;
+    }
+    if (issuedTicket !== undefined) {
+      const issuedId = credentialMaterial(issuedTicket).credentialId;
+      const ticketRecord = this.#store.state.tickets[issuedId];
+      if (ticketRecord && ticketRecord.usedAt !== null) return false;
+    }
+    for (const [credentialId, ticketRecord] of Object.entries(this.#store.state.tickets)) {
+      if (!(credentialId in snapshot.tickets) && ticketRecord.usedAt !== null) {
+        return false;
+      }
+    }
+    this.#store.commit(structuredClone(snapshot));
+    return true;
+  }
+
+  clearUnactivatedStagedRunAttachment(targetIdentity: DurableRecoveryIdentity): boolean {
+    const existing = this.#store.state.stagedRunAttachment;
+    if (
+      !existing ||
+      canonicalJson(existing.targetIdentity) !== canonicalJson(targetIdentity) ||
+      canonicalJson(this.#store.state.identity) === canonicalJson(targetIdentity)
+    ) {
+      return false;
+    }
+    const candidate = structuredClone(this.#store.state);
+    delete candidate.stagedRunAttachment;
+    candidate.schema = candidate.warmTransition ? transitionCoreStateSchema : coreStateSchema;
+    this.#store.commit(candidate);
+    return true;
+  }
+
+  restorePreparedLaunchConfigurations(
+    configurations: StoredCoreState["preparedLaunchConfigurations"],
+  ): void {
+    const candidate = structuredClone(this.#store.state);
+    if (configurations === undefined) {
+      delete candidate.preparedLaunchConfigurations;
+    } else {
+      candidate.preparedLaunchConfigurations = structuredClone(configurations);
+    }
+    this.#store.commit(candidate);
+  }
+
+  holdCheckpointPersistenceForRun(
+    runId: string,
+    options?: { releaseOnAuthentication?: boolean },
+  ): { release(): void; abort(): void } {
+    if (this.#abortedCheckpointRuns.has(runId)) {
+      return { release() {}, abort() {} };
+    }
+    let resolveHold!: (outcome: "released" | "aborted") => void;
+    const gate = new Promise<"released" | "aborted">((resolvePromise) => {
+      resolveHold = resolvePromise;
+    });
+    let flushAfterRelease: Promise<void> | null = null;
+    const entry = {
+      promise: gate.then((outcome) => {
+        if (outcome === "aborted" || this.#abortedCheckpointRuns.has(runId)) {
+          return;
+        }
+        flushAfterRelease ??= this.flushCheckpoint();
+        return flushAfterRelease;
+      }),
+      resolve: resolveHold,
+      releaseOnAuthentication: options?.releaseOnAuthentication === true,
+      settled: false,
+    };
+    this.#checkpointHolds.set(runId, entry);
+    return {
+      release: () => {
+        if (entry.settled) return;
+        entry.settled = true;
+        if (this.#checkpointHolds.get(runId) === entry) {
+          this.#checkpointHolds.delete(runId);
+        }
+        entry.resolve("released");
+      },
+      abort: () => {
+        if (entry.settled) return;
+        entry.settled = true;
+        if (this.#checkpointHolds.get(runId) === entry) {
+          this.#checkpointHolds.delete(runId);
+        }
+        this.#abortedCheckpointRuns.add(runId);
+        entry.resolve("aborted");
+      },
+    };
+  }
+
   flushCheckpoint(): Promise<void> {
+    const currentRunId = checkpointRunId(this.#store.state);
+    if (this.#abortedCheckpointRuns.has(currentRunId)) {
+      return this.#persistenceTail;
+    }
+    const activeHold = this.#checkpointHolds.get(currentRunId);
+    if (activeHold && !activeHold.settled) {
+      return this.#persistenceTail.catch(() => undefined).then(() => activeHold.promise);
+    }
     if (!this.#persistCheckpoint || this.#persistedRevision === this.#store.revision
       || this.#queuedRevision === this.#store.revision) {
       return this.#persistenceTail;
@@ -3935,15 +4075,18 @@ export class DurablePrpControlPlane {
     const persist = this.#persistCheckpoint;
     const pending = this.#persistenceTail.catch(() => undefined).then(async () => {
       if (this.#waitingCheckpoint === job) this.#waitingCheckpoint = null;
-      const { snapshot, published, revision } = job;
-      const checkpoint = buildCheckpointWithDelta(snapshot,
+      const { snapshot: activeSnapshot, published: activePublished, revision: activeRevision } = job;
+      if (this.#abortedCheckpointRuns.has(activeSnapshot.runId)) {
+        return;
+      }
+      const checkpoint = buildCheckpointWithDelta(activeSnapshot,
         this.#checkpointPersistenceFailed ? undefined : this.#lastCheckpointSnapshot);
       try {
         await persist(checkpoint);
         await this.#store.ensureExternalMarkerWrittenAsync();
-        this.#lastCheckpointSnapshot = snapshot;
-        this.#publishedState = published;
-        this.#persistedRevision = revision;
+        this.#lastCheckpointSnapshot = activeSnapshot;
+        this.#publishedState = activePublished;
+        this.#persistedRevision = activeRevision;
         this.#checkpointPersistenceFailed = false;
         this.#readableStateChanged();
       } catch (error) {
@@ -3985,16 +4128,23 @@ export class DurablePrpControlPlane {
     );
   }
 
+  #hasActiveCheckpointHold(runId: string): boolean {
+    const hold = this.#checkpointHolds.get(runId);
+    return Boolean(hold && !hold.settled);
+  }
+
   #sendJson(connection: AuthorityConnection, value: unknown): void {
     if (!this.#persistCheckpoint) {
       connection.sendJson(value);
       return;
     }
+    const priorTail = this.#persistenceTail;
+    const isHeldRun = this.#hasActiveCheckpointHold(checkpointRunId(this.#store.state));
     const checkpoint = this.flushCheckpoint();
     const frame = structuredClone(value);
     if (this.#isPipelinedInPlaceAttachCommandFrame(connection, value)) {
       const priorGate = connection.pendingInPlaceAttachCheckpoint ?? Promise.resolve();
-      const attachGate = priorGate.then(() => checkpoint);
+      const attachGate = priorGate.then(() => (isHeldRun ? priorTail : checkpoint));
       connection.pendingInPlaceAttachCheckpoint = attachGate;
       void attachGate.catch((error: unknown) => {
         if (this.#protocolIntegrityError === null) {
@@ -6266,6 +6416,12 @@ export class DurablePrpControlPlane {
     }
 
     this.#store.state.connectionCount += 1;
+    const authHold = this.#checkpointHolds.get(this.#store.state.identity.runId);
+    if (authHold?.releaseOnAuthentication && !authHold.settled) {
+      authHold.settled = true;
+      this.#checkpointHolds.delete(this.#store.state.identity.runId);
+      authHold.resolve("released");
+    }
     try { this.#onAuthenticatedConnection?.(); } catch { /* Diagnostics never change admission. */ }
     this.#connectionLeaseFailure = null;
     this.#store.state.lastLeaseId = lease.leaseId;

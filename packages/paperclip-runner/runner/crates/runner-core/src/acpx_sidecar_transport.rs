@@ -422,10 +422,10 @@ impl AcpxSidecarTransport {
                     ))
                 }
             };
-            if conflicting
-                .iter()
-                .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
-            {
+            if conflicting.iter().any(|name| {
+                std::env::var_os(name)
+                    .is_some_and(|value| !value.to_string_lossy().trim().is_empty())
+            }) {
                 return Err(LocalRunnerError::invalid(
                     "Managed credential file source is ambiguous",
                 ));

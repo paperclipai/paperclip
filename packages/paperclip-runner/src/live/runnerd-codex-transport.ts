@@ -5717,6 +5717,19 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     episode.claimantRunId = claimantRunId;
     episode.deadline ??= Date.now() + RUNNER_BOOTSTRAP_TICKET_TTL_MS;
     if (episode.claimed) return;
+    const preClaimState = episode.ticket === undefined ? core.capturePreClaimState() : null;
+    const rollbackUnavailableClaim = async () => {
+      const issuedTicket = episode.ticket;
+      if (preClaimState !== null && core.restoreUnclaimedPreClaimState(preClaimState, issuedTicket)) {
+        if (episode.adopted) {
+          core.suppressExternalMarkerWrite();
+        }
+        episode.ticket = undefined;
+        episode.ticketFlushed = false;
+        episode.claimantRunId = undefined;
+        await Promise.race([core.flushCheckpoint(), deadline, closed]).catch(() => undefined);
+      }
+    };
     const expired = new Error("native_runner_resume_reconciliation_expired");
     let lastError: unknown;
     let attempts = 0;
@@ -5761,7 +5774,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           continue;
         }
         assertPending();
-        if (outcome === "unavailable") throw new Error("native_runner_reuse_unavailable");
+        if (outcome === "unavailable") {
+          await rollbackUnavailableClaim();
+          throw new Error("native_runner_reuse_unavailable");
+        }
         if (relaunched) {
           try {
             core.acceptRelaunchedRunner(episode.ticket!, relaunched, episode.parked);
@@ -5769,6 +5785,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
             await Promise.race([core.flushCheckpoint(), deadline, closed]);
           } catch (error) {
             if (error instanceof Error && error.message === "native_runner_relaunched_build_unaccepted") {
+              await rollbackUnavailableClaim();
               throw new Error("native_runner_reuse_unavailable");
             }
             if (error !== expired && !this.#closed) lastError = error;
@@ -6167,6 +6184,23 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     let cachedStoreSavePromise: Promise<void> | undefined;
     let usedCachedStoreBinding = false;
 
+    const priorCachedLivePreparedLaunch = this.#cachedLivePreparedLaunch
+      ? structuredClone(this.#cachedLivePreparedLaunch)
+      : null;
+    const priorLastPreparedRequirements = this.#lastPreparedRequirements
+      ? structuredClone(this.#lastPreparedRequirements)
+      : null;
+    const priorRunAttachTemplate = this.#runAttachTemplate
+      ? structuredClone(this.#runAttachTemplate)
+      : null;
+    const priorPreparedWorkingDirectory = this.#preparedWorkingDirectory;
+    const priorPreparedConfigurations = structuredClone(
+      core.store.state.preparedLaunchConfigurations,
+    );
+    const targetCheckpointHold = overlapHostPrepareWithAttach
+      ? core.holdCheckpointPersistenceForRun(desired.runId)
+      : null;
+
     if (overlapHostPrepareWithAttach && attachLaunchRequirements && cachedPreparedLaunch) {
       preparedLaunchResult = { status: "fulfilled", value: cachedPreparedLaunch };
       usedCachedStoreBinding = true;
@@ -6355,6 +6389,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         }
       }
 
+      targetCheckpointHold?.release();
       activationStarted = true;
       core.rotateRunIdentity(desired, runAttachTemplate);
       const needsPhysicalProof = Boolean(
@@ -6519,6 +6554,15 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       }
     } catch (error) {
       const failure = error instanceof Error ? error : new Error(String(error));
+      if (!activationStarted) {
+        targetCheckpointHold?.abort();
+        this.#cachedLivePreparedLaunch = priorCachedLivePreparedLaunch;
+        this.#lastPreparedRequirements = priorLastPreparedRequirements;
+        this.#runAttachTemplate = priorRunAttachTemplate;
+        this.#preparedWorkingDirectory = priorPreparedWorkingDirectory;
+      } else {
+        targetCheckpointHold?.release();
+      }
       if (overlappedRegistrationPromise || overlappedPreparePromise) {
         const [settledRegistration] = await Promise.allSettled([
           overlappedRegistrationPromise,
@@ -6533,6 +6577,14 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         ) {
           registration = settledRegistration.value;
         }
+      }
+      const rotatedBeforeActivation =
+        !activationStarted &&
+        (recoveryIdentityMatches(core.store.state.identity, desired) ||
+          core.store.state.warmTransition !== undefined);
+      if (!activationStarted && !rotatedBeforeActivation) {
+        core.clearUnactivatedStagedRunAttachment(desired);
+        core.restorePreparedLaunchConfigurations(priorPreparedConfigurations);
       }
       // The future route is ours from registration onward, including failures
       // in template construction, capability admission, and result waiting.
@@ -6549,7 +6601,14 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       await Promise.resolve()
         .then(() => registration?.release())
         .catch(() => undefined);
-      if (activationStarted) {
+      if (rotatedBeforeActivation) {
+        // An in-place `run.attach` rotated `core` before overlapped host
+        // preparation rejected. Keep `previousRelease` attached so `close()`
+        // suspends the live socket cleanly, suppress any target checkpoint
+        // callback, and mark the half-rotated transport failed closed.
+        this.#controlPlaneCheckpoint = null;
+        this.#failTransport(failure);
+      } else if (activationStarted) {
         // Once the completed handoff is exposed, an activation failure makes
         // both routes unavailable; neither remains an ordinary-work owner.
         this.#controlPlaneRelease = null;
@@ -8254,7 +8313,95 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   }
 
   async #resume(): Promise<void> {
-    const work = () => this.#withAdmissionClock(() => this.#withStartupSteps("resume", () => this.#resumeWork()));
+    const controlPlaneDirectory = resolve(this.#root, "control-plane");
+    const controlPlaneStatePath = resolve(controlPlaneDirectory, "control-plane-state.json");
+    const launchPrepPath = resolve(this.#root, "launch-preparation.json");
+    const archivesRoot = resolve(this.#root, "authority-epochs");
+    const preResumeControlPlaneBytes = existsSync(controlPlaneStatePath)
+      ? readFileSync(controlPlaneStatePath)
+      : null;
+    const preResumeLaunchPrepBytes = existsSync(launchPrepPath)
+      ? readFileSync(launchPrepPath)
+      : null;
+    const archivesRootExisted = existsSync(archivesRoot);
+    let preResumeSourceIdentity: DurableRecoveryIdentity | null = null;
+    if (preResumeControlPlaneBytes !== null) {
+      try {
+        preResumeSourceIdentity = controlPlaneIdentity(
+          JSON.parse(preResumeControlPlaneBytes.toString("utf8")) as Record<string, unknown>,
+        );
+      } catch {
+        preResumeSourceIdentity = null;
+      }
+    }
+    const priorEpochExisted =
+      preResumeSourceIdentity !== null &&
+      existsSync(authorityArchiveDirectory(this.#root, preResumeSourceIdentity));
+
+    const restoreAtomicBytes = (targetPath: string, bytes: Buffer | null) => {
+      if (bytes === null) {
+        rmSync(targetPath, { force: true });
+        return;
+      }
+      const parent = dirname(targetPath);
+      mkdirSync(parent, { recursive: true, mode: 0o700 });
+      const tmp = `${targetPath}.${randomUUID()}.tmp`;
+      writeFileSync(tmp, bytes, { flag: "wx", mode: 0o600 });
+      renameSync(tmp, targetPath);
+    };
+
+    const work = async () => {
+      try {
+        return await this.#withAdmissionClock(() =>
+          this.#withStartupSteps("resume", () => this.#resumeWork()),
+        );
+      } catch (error) {
+        if (error instanceof Error && error.message === "native_runner_reuse_unavailable") {
+          const core = this.#core;
+          const adoptedClaimRefused =
+            this.options.adoptExistingRunner !== undefined &&
+            Boolean(this.options.releaseResume?.releasedSource) &&
+            (core === null || core.activeRunnerConnectionCount() === 0);
+          const unauthenticatedRotationRefused =
+            !adoptedClaimRefused &&
+            preResumeSourceIdentity !== null &&
+            (core === null || core.isUnauthenticatedPreActivationState());
+          if (adoptedClaimRefused && preResumeControlPlaneBytes !== null) {
+            core?.suppressExternalMarkerWrite();
+            restoreAtomicBytes(controlPlaneStatePath, preResumeControlPlaneBytes);
+          } else if (unauthenticatedRotationRefused && preResumeSourceIdentity !== null) {
+            if (core !== null) {
+              core.suppressExternalMarkerWrite();
+              await core.stop().catch(() => undefined);
+              this.#core = null;
+            }
+            try {
+              revertUnattachedRelaunchRotation(this.#root, preResumeSourceIdentity);
+            } catch {
+              // Restored directly below if the active directory was partially initialized.
+            }
+            if (preResumeControlPlaneBytes !== null) {
+              restoreAtomicBytes(controlPlaneStatePath, preResumeControlPlaneBytes);
+            }
+            restoreAtomicBytes(launchPrepPath, preResumeLaunchPrepBytes);
+            if (!priorEpochExisted) {
+              const epochDir = authorityArchiveDirectory(this.#root, preResumeSourceIdentity);
+              if (existsSync(epochDir) && !existsSync(resolve(epochDir, "runner-state.json"))) {
+                rmSync(epochDir, { recursive: true, force: true });
+              }
+            }
+            if (!archivesRootExisted && existsSync(archivesRoot)) {
+              try {
+                if (readdirSync(archivesRoot).length === 0) rmdirSync(archivesRoot);
+              } catch {
+                // Best-effort cleanup of empty created archive container.
+              }
+            }
+          }
+        }
+        throw error;
+      }
+    };
     return this.options.measureOperation ? this.options.measureOperation("runner.transport.resume", work) : work();
   }
 
@@ -8771,6 +8918,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       connectionLeaseTtlMs: 60 * 60 * 1_000,
     });
     this.#core = core;
+    const relaunchCheckpointHold =
+      this.options.relaunchReleasedRunner !== undefined
+        ? core.holdCheckpointPersistenceForRun(identity.runId, { releaseOnAuthentication: true })
+        : null;
+    try {
     this.#followCommittedEvents(core);
     if (this.options.adoptExistingRunner) {
       const withdrawn = core.withdrawUndeliveredTerminalCommands();
@@ -9331,12 +9483,26 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       if (!adoptedRunner) {
         await measureResumeStep("runner.resume.registration_ready", () => this.#awaitRegistrationReady(registration?.ready));
       }
+      relaunchCheckpointHold?.release();
       if (pendingResumeCheckpointFlush !== null) {
         const flushResult = await pendingResumeCheckpointFlush;
         if (flushResult.status === "rejected") throw flushResult.reason;
       }
       this.#assertStartupOpen();
+    } catch (resumeLaunchError) {
+      if (
+        relaunchCheckpointHold !== null &&
+        resumeLaunchError instanceof Error &&
+        resumeLaunchError.message === "native_runner_reuse_unavailable" &&
+        core.isUnauthenticatedPreActivationState()
+      ) {
+        relaunchCheckpointHold.abort();
+      } else {
+        relaunchCheckpointHold?.release();
+      }
+      throw resumeLaunchError;
     } finally {
+      relaunchCheckpointHold?.release();
       if (pendingResumeCheckpointFlush !== null) {
         await pendingResumeCheckpointFlush;
       }
@@ -9502,6 +9668,20 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         : "runnerd restored its durable PRP session and provider thread",
     );
     this.#recoverPendingSemanticInputsWhenReady();
+    } catch (resumeError) {
+      if (
+        relaunchCheckpointHold !== null &&
+        resumeError instanceof Error &&
+        resumeError.message === "native_runner_reuse_unavailable" &&
+        core.isUnauthenticatedPreActivationState()
+      ) {
+        relaunchCheckpointHold.abort();
+      } else if (relaunchCheckpointHold !== null) {
+        relaunchCheckpointHold.release();
+        await core.flushCheckpoint().catch(() => undefined);
+      }
+      throw resumeError;
+    }
 
     }
 
