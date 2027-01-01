@@ -159,13 +159,6 @@ function buildHandoffMapFromRows(
   return states;
 }
 
-/**
- * Loads active (`queued`, `deferred_issue_execution`, `claimed`) wake requests
- * matching `sortedCandidateIssueIds` (plus null-`issueId` and recovery wakes)
- * using 32-UUID bucket range pruning and 5-bit occupied-bucket B-tree `= ANY`
- * index reconstruction so `agent_wakeup_requests.payload` is never projected or
- * detoasted for standard issue wakes and bind parameter count stays O(1) (`2` params total).
- */
 export async function loadBlockedInboxActiveWakes(
   dbOrTx: any,
   companyId: string,

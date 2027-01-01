@@ -673,8 +673,6 @@ describeAttentionEmbeddedPostgres("attention exhausted runs: zero-TOAST bound lo
     `);
     const allCandidateIds = Array.from(allCandidateRows).map((row) => row.id);
     expect(allCandidateIds).toHaveLength(2_100);
-      // Spread 180 active wakes across the sorted candidate array, explicitly including
-      // 32-UUID bucket boundaries (`0`, `31`, `32`, and `2099`) and a duplicate wake slot.
       const baseWakeIssueIds = Array.from(
         { length: 180 },
         (_, idx) => allCandidateIds[Math.round((idx * (allCandidateIds.length - 1)) / 179)]!,
@@ -798,9 +796,30 @@ describeAttentionEmbeddedPostgres("attention exhausted runs: zero-TOAST bound lo
       expect(autoBuffers).toBeLessThan(900);
       expect(genericBuffers).toBeLessThan(900);
 
-      // Verify `loadBlockedInboxActiveWakes` 32-UUID bucket range pruning + 5-bit bit-planes
-      // also reads 0 TOAST blocks and < 750 buffers under both `auto` and `force_generic_plan`,
-      // even when candidate IDs are passed in reverse order with duplicates.
+      const collectPlanNodes = (node: Record<string, unknown>): Array<Record<string, unknown>> => {
+        const children = Array.isArray(node.Plans) ? (node.Plans as Array<Record<string, unknown>>) : [];
+        return [node, ...children.flatMap(collectPlanNodes)];
+      };
+      const assertBucketRangeAndBitPlaneIndexPlan = (plan: Record<string, unknown>) => {
+        const nodes = collectPlanNodes(plan);
+        expect(
+          nodes.filter(
+            (n) =>
+              n["Node Type"] === "Seq Scan" &&
+              n["Relation Name"] === "agent_wakeup_requests" &&
+              String(n["Filter"] ?? "").includes("payload"),
+          ),
+        ).toEqual([]);
+        const activeIssueIdxNodes = nodes.filter(
+          (n) => n["Index Name"] === "agent_wakeup_requests_company_active_issue_idx",
+        );
+        expect(activeIssueIdxNodes.length).toBeGreaterThanOrEqual(3);
+        expect(
+          activeIssueIdxNodes.some((n) => String(n["Index Cond"] ?? "").includes("minId")),
+        ).toBe(true);
+      };
+      assertBucketRangeAndBitPlaneIndexPlan(genericPlan);
+
       const blockedToastBefore = await readWakeToastBlocks();
       const reversedWithDupCandidates = [...allCandidateIds].reverse().concat([allCandidateIds[31]!, allCandidateIds[32]!]);
       const { result: blockedWakes, queries: blockedWakeQueries } = await captureClientQueries(singleConnDb, () =>
@@ -815,7 +834,7 @@ describeAttentionEmbeddedPostgres("attention exhausted runs: zero-TOAST bound lo
       const blockedGenericPlan = await explainGenericPlanTree(singleConnDb, blockedWakeQueries[0]!);
       const blockedGenericBuffers =
         Number(blockedGenericPlan["Shared Hit Blocks"] ?? 0) + Number(blockedGenericPlan["Shared Read Blocks"] ?? 0);
-      expect(JSON.stringify(blockedGenericPlan)).toContain("agent_wakeup_requests_company_active_issue_idx");
+      assertBucketRangeAndBitPlaneIndexPlan(blockedGenericPlan);
       expect(blockedGenericBuffers).toBeLessThan(750);
 
       // Verify recoveryActionId parity when an active wake also carries recoveryActionId.

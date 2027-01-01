@@ -119,7 +119,10 @@ describeAttentionEmbeddedPostgres("attentionService summary SWR lifecycle", () =
     const svc = attentionService(db, { now: () => currentNow });
 
     const coldTiming = createAttentionReadTiming();
-    await svc.summary(companyId, { userId, timing: coldTiming });
+    const { queries: coldSummaryQueries } = await captureClientQueries(db, () =>
+      svc.summary(companyId, { userId, timing: coldTiming }),
+    );
+    expect(coldSummaryQueries.length).toBeGreaterThan(0);
     expect(coldTiming.header()).toContain("attention_sources;");
 
     await db.insert(heartbeatRunEvents).values([
@@ -206,7 +209,10 @@ describeAttentionEmbeddedPostgres("attentionService summary SWR lifecycle", () =
     const svc = attentionService(db, { now: () => currentNow });
 
     const coldTiming = createAttentionReadTiming();
-    await svc.summary(companyId, { userId, timing: coldTiming });
+    const { queries: coldSummaryQueries } = await captureClientQueries(db, () =>
+      svc.summary(companyId, { userId, timing: coldTiming }),
+    );
+    expect(coldSummaryQueries.length).toBeGreaterThan(0);
     expect(coldTiming.header()).toContain("attention_sources;");
 
     const [asset] = await db
@@ -300,7 +306,10 @@ describeAttentionEmbeddedPostgres("attentionService summary SWR lifecycle", () =
     const svc = attentionService(db, { now: () => currentNow });
 
     const coldTiming = createAttentionReadTiming();
-    await svc.summary(companyId, { userId, timing: coldTiming });
+    const { queries: coldSummaryQueries } = await captureClientQueries(db, () =>
+      svc.summary(companyId, { userId, timing: coldTiming }),
+    );
+    expect(coldSummaryQueries.length).toBeGreaterThan(0);
     expect(coldTiming.header()).toContain("attention_sources;");
 
     await logActivity(db, {
@@ -392,6 +401,24 @@ describeAttentionEmbeddedPostgres("attentionService summary SWR lifecycle", () =
         )
         .where(eq(agentWakeupRequests.id, wake!.id)),
     );
+    for (const neutralMetadata of [
+      { dotAssignmentFollowUp: { assignmentId: randomUUID(), commentIds: ["comment-2"] } },
+      { museAssignmentFollowUp: { assignmentId: randomUUID(), commentIds: ["comment-2"] } },
+      { githubSteering: { deliveryId: randomUUID(), commentIds: ["comment-2"] } },
+      { queuedCommentInterrupt: { continuation: { runId: run!.id, commentIds: ["comment-2"] } } },
+    ]) {
+      await db.transaction((tx) =>
+        tx
+          .update(agentWakeupRequests)
+          .set(
+            attentionNeutralWakeupUpdate({
+              payload: { ...initialWakePayload, ...neutralMetadata },
+              updatedAt: new Date(currentNow),
+            }),
+          )
+          .where(eq(agentWakeupRequests.id, wake!.id)),
+      );
+    }
 
     currentNow += 300;
     const warmTiming = createAttentionReadTiming();
@@ -453,6 +480,11 @@ describeAttentionEmbeddedPostgres("attentionService summary SWR lifecycle", () =
   it("rejects invalid list pagination, sort, and activity boundaries upfront before running any SQL", async () => {
     const { companyId } = await h.seedCompany("VAL");
     const svc = attentionService(db);
+
+    const { queries: validListQueries } = await captureClientQueries(db, () =>
+      svc.list(companyId, { limit: 5 }),
+    );
+    expect(validListQueries.length).toBeGreaterThan(0);
 
     const invalidCases: Array<{
       options: Parameters<typeof svc.list>[1];
