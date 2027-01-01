@@ -126,3 +126,14 @@ test("a written question leaves the message box until it is used", async ({ page
   await card.getByRole("button", { name: "Send answers", exact: true }).tap();
   await expect.poll(async () => (await saved()).status).toBe("answered");
 });
+
+test("a card shows its whole text field when the keyboard leaves no room for its actions", async ({ page, request }) => {
+  await openCard(page, request, {
+    kind: "request_item_verdicts", title: "Review two posts",
+    payload: { version: 1, prompt: "Review each post.", verdicts: ["approve", "reject"], requireReasonOn: ["reject"], items: [{ id: "one", label: "Launch recap" }, { id: "two", label: "Changelog" }] },
+  });
+  const card = page.getByTestId("task-chat-composer-takeover");
+  await card.getByRole("button", { name: "reject", exact: true }).tap();
+  await setVisibleHeight(page, 240);
+  await expect(card.getByRole("textbox")).toBeInViewport({ ratio: 1 });
+});

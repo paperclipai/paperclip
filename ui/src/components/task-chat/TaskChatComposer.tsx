@@ -1783,10 +1783,13 @@ export function TaskChatComposer({
     detectField();
     const fields = new MutationObserver(detectField);
     fields.observe(body, { childList: true, subtree: true });
-    // The field and its actions end the card. Keep them in view when a phone's keyboard shrinks it.
+    // The field and its actions end the card. Keep them in view when a phone's
+    // keyboard shrinks it, and the field first if both do not fit.
     const size = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => {
-      if (mobile && document.activeElement?.matches("textarea, [contenteditable='true']") && body.contains(document.activeElement)) {
+      const field = document.activeElement;
+      if (mobile && field?.matches("textarea, [contenteditable='true']") && body.contains(field)) {
         body.scrollTop = body.scrollHeight;
+        field.scrollIntoView({ block: "nearest" });
       }
     });
     size?.observe(body);
