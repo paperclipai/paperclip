@@ -1696,6 +1696,7 @@ async function startServerWithDatabaseTeardown(
     if (result.destroyed > 0 || result.capped > 0) {
       logger.info(result, "environment lease cleanup retried sandbox teardowns");
     }
+    return result;
   };
   const startEnvironmentCleanup = async () => {
     const worker = registerEnvironmentCleanupWork(db, deliveryWork, {

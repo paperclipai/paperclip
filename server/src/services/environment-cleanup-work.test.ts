@@ -1,9 +1,5 @@
-import { randomUUID } from "node:crypto";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, companies, createDb, environmentLeases, heartbeatRuns } from "@paperclipai/db";
-import { startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
-import { nextEnvironmentCleanupAt } from "./environment-cleanup-state.js";
-import { runEnvironmentLeaseCleanupSweep } from "./environment-cleanup-work.js";
+import { describe, expect, it, vi } from "vitest";
+import { registerEnvironmentCleanupWork, runEnvironmentLeaseCleanupSweep } from "./environment-cleanup-work.js";
 
 describe("environment lease cleanup sweep composition", () => {
   it("recovers orphaned active leases before pending cleanup, after plugins are ready", async () => {
@@ -16,7 +12,7 @@ describe("environment lease cleanup sweep composition", () => {
       sweepPendingCleanupLeases: async () => { order.push("pending"); return { swept: 1, destroyed: 1, capped: 0 }; },
     });
     expect(order).toEqual(["plugins", "orphaned", "pending"]);
-    expect(result).toEqual({ recovered: 1, swept: 1, destroyed: 1, capped: 0 });
+    expect(result).toEqual({ recovered: 1, swept: 1, destroyed: 1, capped: 0, deferredDeadlineAt: null });
   });
 
   it("still runs pending cleanup when the orphan sweep fails", async () => {
@@ -30,7 +26,7 @@ describe("environment lease cleanup sweep composition", () => {
       onOrphanError,
     });
     expect(onOrphanError).toHaveBeenCalledOnce();
-    expect(result).toEqual({ recovered: 0, swept: 2, destroyed: 0, capped: 0 });
+    expect(result).toEqual({ recovered: 0, swept: 2, destroyed: 0, capped: 0, deferredDeadlineAt: null });
   });
 
   it("keeps the worktree suppression for orphaned leases", async () => {
@@ -43,32 +39,38 @@ describe("environment lease cleanup sweep composition", () => {
       sweepPendingCleanupLeases: async () => ({ swept: 0, destroyed: 0, capped: 0 }),
     });
     expect(sweepOrphanedActiveLeases).not.toHaveBeenCalled();
-    expect(result.recovered).toBe(0);
+    expect(result).toMatchObject({ recovered: 0, deferredDeadlineAt: null });
   });
-});
 
-describe("nextEnvironmentCleanupAt with an orphaned active lease", () => {
-  let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
-  let db: ReturnType<typeof createDb>;
-  beforeAll(async () => {
-    temporary = await startEmbeddedPostgresTestDatabase("paperclip-env-cleanup-orphan-");
-    db = createDb(temporary.connectionString);
-  }, 90_000);
-  afterAll(async () => temporary?.cleanup());
+  it("reports the earliest deferred deadline for leases it cannot act on yet", async () => {
+    const result = await runEnvironmentLeaseCleanupSweep({
+      backoffMs: 0,
+      suppressionReason: async () => null,
+      pluginsReady: async () => undefined,
+      sweepOrphanedActiveLeases: async opts => {
+        opts.onDeferredDeadline?.(2_000);
+        opts.onDeferredDeadline?.(1_000);
+        return { recovered: 0 };
+      },
+      sweepPendingCleanupLeases: async () => ({ swept: 0, destroyed: 0, capped: 0 }),
+    });
+    expect(result.deferredDeadlineAt).toBe(1_000);
+  });
 
-  it("wakes the cleanup worker for an active lease of an ended run", async () => {
-    const companyId = randomUUID();
-    const agentId = randomUUID();
-    await db.insert(companies).values({ id: companyId, name: "Cleanup orphan", issuePrefix: `CO${companyId.slice(0, 6)}` });
-    await db.insert(agents).values({ id: agentId, companyId, name: "Agent", adapterType: "codex_local" });
-    expect(await nextEnvironmentCleanupAt(db)).toBeNull();
-
-    const [liveRun] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "running" }).returning();
-    await db.insert(environmentLeases).values({ companyId, heartbeatRunId: liveRun!.id, status: "active" });
-    expect(await nextEnvironmentCleanupAt(db)).toBeNull();
-
-    const [endedRun] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "failed" }).returning();
-    await db.insert(environmentLeases).values({ companyId, heartbeatRunId: endedRun!.id, status: "active" });
-    expect(await nextEnvironmentCleanupAt(db)).toBe(0);
+  it("registers the cleanup queue to run during a task drain", () => {
+    const registrations: Array<{ queue: string; task: { runDuringDrain?: boolean } }> = [];
+    const coordinator = {
+      register: (queue: string, task: { runDuringDrain?: boolean }) => {
+        registrations.push({ queue, task });
+        return { ready: Promise.resolve(), wake: () => undefined };
+      },
+    };
+    const worker = registerEnvironmentCleanupWork({} as never, coordinator as never, {
+      sweepPending: async () => undefined,
+      canRun: () => true,
+    });
+    expect(registrations).toHaveLength(1);
+    expect(registrations[0]!.task.runDuringDrain).toBe(true);
+    worker.stop();
   });
 });

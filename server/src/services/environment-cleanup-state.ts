@@ -1,6 +1,5 @@
 import { and, eq, or, sql } from "drizzle-orm";
-import { environmentLeases, heartbeatRuns, sandboxCreationOperations, type Db } from "@paperclipai/db";
-import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "./heartbeat/terminal-status.js";
+import { environmentLeases, sandboxCreationOperations, type Db } from "@paperclipai/db";
 import { hasDeferredEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { preparedStatement, supportsPreparedStatements } from "./prepared-statements.js";
 import { nextAbandonedWorkspaceFileHoldExpiryAt } from "./remote-workspace-abandoned-files-hold.js";
@@ -136,7 +135,7 @@ export async function nextEnvironmentCleanupAt(db: Db, backoffMs = ENVIRONMENT_C
   const now = Date.now();
   const maxDeadlineMs = now + 30 * 60_000 + 1_000;
   const usePrepared = supportsPreparedStatements(db);
-  const [[row], [creation], [orphaned], expiry, warmStop] = await Promise.all([
+  const [[row], [creation], expiry, warmStop] = await Promise.all([
     usePrepared
       ? nextPendingCleanupLeaseStatement(db).execute({ backoffMs, maxDeadlineMs })
       : db.select({ next: sql<string | null>`min(case when ${recoveredCleanupFirstAttemptSql()}
@@ -147,23 +146,10 @@ export async function nextEnvironmentCleanupAt(db: Db, backoffMs = ENVIRONMENT_C
       ? nextRecoverableSandboxCreationStatement(db).execute()
       : db.select({ next: sql<string | null>`min(extract(epoch from ${sandboxCreationOperations.nextAttemptAt}) * 1000)` })
           .from(sandboxCreationOperations).where(recoverableSandboxCreationCondition()),
-    // An active lease of an ended or missing run is due now. Without this,
-    // such a lease never wakes the cleanup worker while scheduling is off.
-    db.select({ next: sql<string | null>`case when count(*) > 0 then '0' end` })
-      .from(environmentLeases)
-      .leftJoin(heartbeatRuns, eq(environmentLeases.heartbeatRunId, heartbeatRuns.id))
-      .where(and(
-        sql`${environmentLeases.status} = 'active'`,
-        sql`${environmentLeases.heartbeatRunId} is not null`,
-        or(
-          sql`${heartbeatRuns.id} is null`,
-          sql`${heartbeatRuns.status} in (${sql.join(HEARTBEAT_RUN_TERMINAL_STATUSES.map(status => sql`${status}`), sql`, `)})`,
-        ),
-      )),
     nextAbandonedWorkspaceFileHoldExpiryAt(db),
     nextWarmSandboxStopAt(db),
   ]);
-  const deadlines = [row?.next, creation?.next, orphaned?.next, expiry, warmStop].filter((value): value is string | number => value != null).map(Number);
+  const deadlines = [row?.next, creation?.next, expiry, warmStop].filter((value): value is string | number => value != null).map(Number);
   const saved = deadlines.length ? Math.min(...deadlines) : null;
   const buffered = hasDeferredEnvironmentCleanup(db) ? Date.now() + backoffMs : null;
   return saved === null ? buffered : buffered === null ? saved : Math.min(saved, buffered);
