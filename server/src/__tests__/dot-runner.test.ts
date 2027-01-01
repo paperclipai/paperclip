@@ -2965,6 +2965,46 @@ describe("durable Dot Runner integration", () => {
     return { f, run, assignment, issueId };
   }
 
+  it.each(["replacement", "recovery"] as const)("shares an in-flight Runner send during controller %s", async mode => {
+    const { f, run, assignment, issueId } = await grokAdmissionFixture();
+    const requestId = randomUUID();
+    const accept = () => f.broker.operation(f.principal, assignment.id, requestId, "accept", {});
+    const port = f.broker.port({
+      binding: { companyId: f.company.id, agentId: f.agent.id, runId: run.id, issueId },
+      provider: { kind: "grok_bot", binding: f.snapshot },
+    });
+    const first = Promise.withResolvers<void>();
+    const second = Promise.withResolvers<void>();
+    const send = vi.fn(() => second.promise).mockImplementationOnce(() => first.promise);
+    if (mode === "replacement") await expect(accept()).resolves.toMatchObject({ status: "pending" });
+    let detach = await port.attach(send, undefined, true);
+    try {
+      if (mode === "replacement") {
+        await vi.waitFor(() => expect(send).toHaveBeenCalledOnce());
+        const retries = await Promise.all([accept(), accept(), accept()]);
+        expect(retries.map(result => result.status)).toEqual(["pending", "pending", "pending"]);
+        expect(send).toHaveBeenCalledOnce();
+        await detach();
+        detach = await port.attach(send, undefined, true);
+      } else {
+        await expect(accept()).resolves.toMatchObject({ status: "pending" });
+      }
+      await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(2), { timeout: 7_000 });
+      first.reject(new Error("lost acknowledgement"));
+      await expect(accept()).resolves.toMatchObject({ status: "pending" });
+      expect(send).toHaveBeenCalledTimes(2);
+      await port.settle({ sourceEventId: randomUUID(), payload: { requestId, binding: { ...f.snapshot, runId: run.id,
+        normalizedSessionId: assignment.normalizedSessionId, turnId: assignment.turnId, assignmentRevision: assignment.revision },
+        outcome: { status: "accepted" } } } as Parameters<typeof port.settle>[0]);
+      await expect(accept()).resolves.toMatchObject({ status: "accepted" });
+      expect(send).toHaveBeenCalledTimes(2);
+    } finally {
+      first.resolve();
+      second.resolve();
+      await detach();
+    }
+  }, 30_000);
+
   async function admitWhileLocked(
     { f, assignment, issueId }: Awaited<ReturnType<typeof grokAdmissionFixture>>,
     change: (tx: Parameters<Parameters<typeof db.transaction>[0]>[0]) => Promise<void>,
