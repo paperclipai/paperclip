@@ -142,6 +142,9 @@ describe("SuggestedSecretsApprovalCard", () => {
     );
 
     expect(host.textContent).toContain("XAI_API_KEY");
+    expect(host.textContent).toContain("Suggested by");
+    expect(host.textContent).toContain("Antigravity");
+    expect(host.textContent).toContain("Reason given by the agent");
     expect(host.textContent).toContain("xAI API key for Grok search.");
 
     // Stripped chrome must not appear on the inline card
@@ -152,7 +155,6 @@ describe("SuggestedSecretsApprovalCard", () => {
     expect(host.textContent).not.toContain("sha256:");
     expect(host.textContent).not.toContain("44 bytes");
     expect(host.textContent).not.toContain("Scope: Company-wide");
-    expect(host.textContent).not.toContain("Reason given by the agent");
     expect(host.textContent).not.toContain("Recommended by");
     expect(host.textContent).not.toContain("Approving saves the secret immediately");
     expect(host.textContent).not.toContain("raw secret values are never exposed");
@@ -184,7 +186,8 @@ describe("SuggestedSecretsApprovalCard", () => {
     );
 
     expect(host.textContent).toContain("Needed to run xAI Grok queries");
-    expect(host.textContent).not.toContain("Reason given by the agent");
+    expect(host.textContent).toContain("Reason given by the agent");
+    expect(host.textContent).toContain("Antigravity");
   });
 
   it("requires a non-empty reason when rejecting a secret proposal", () => {
@@ -312,10 +315,46 @@ describe("SuggestedSecretsApprovalCard", () => {
 
     expect(host.textContent).toContain("Saved to Company Secrets");
     const secretsLink = findLink(host, /Company Secrets/i);
-    expect(secretsLink?.getAttribute("href")).toBe("/PAP/company/settings/secrets?tab=proposals");
+    expect(secretsLink?.getAttribute("href")).toBe("/PAP/company/settings/secrets?secret=secret-1");
     expect(host.textContent).toContain("Rejected");
     expect(host.textContent).toContain("Not needed for this task");
     expect(host.textContent).toContain("Duplicate secret key");
+  });
+
+  it("links approved-secret receipts to the Secrets tab (with deep-link when createdSecretId is present) and never ?tab=proposals", () => {
+    const { host } = renderWithProviders(
+      <SuggestedSecretsApprovalCard
+        proposals={[
+          {
+            ...baseSecretProposal,
+            id: "prop-with-id",
+            status: "approved",
+            resolvedAt: "2026-12-31T16:35:00.000Z",
+            createdSecretId: "secret-abc/1",
+          },
+          {
+            ...secondSecretProposal,
+            id: "prop-without-id",
+            status: "approved",
+            resolvedAt: "2026-12-31T16:36:00.000Z",
+            createdSecretId: null,
+          },
+        ]}
+        companyPrefix="PAP"
+      />,
+    );
+
+    const links = Array.from(host.querySelectorAll("a")).filter((a) =>
+      /Company Secrets/i.test(a.textContent ?? ""),
+    );
+    expect(links).toHaveLength(2);
+    expect(links[0]?.getAttribute("href")).toBe(
+      "/PAP/company/settings/secrets?secret=secret-abc%2F1",
+    );
+    expect(links[1]?.getAttribute("href")).toBe("/PAP/company/settings/secrets");
+    for (const link of links) {
+      expect(link.getAttribute("href")).not.toContain("tab=proposals");
+    }
   });
 
   it("loads task-associated proposals via TaskSuggestedSecretsCard and approves inline", async () => {
@@ -356,6 +395,9 @@ describe("SuggestedSecretsApprovalCard", () => {
     await waitForCondition(() => {
       expect(approveSpy).toHaveBeenCalledWith("company-1", "prop-xai-1", {});
       expect(host.textContent).toContain("Saved to Company Secrets");
+      expect(findLink(host, /Company Secrets/i)?.getAttribute("href")).toBe(
+        "/PAP/company/settings/secrets?secret=secret-created-99",
+      );
     });
   });
 

@@ -25,6 +25,7 @@ import { cn } from "@/lib/utils";
 import { useOptionalToastActions } from "@/context/ToastContext";
 import {
   AgentRefChip,
+  ProposalJustification,
   UserRefChip,
   bindingEnvKey,
   bindingSecretLabel,
@@ -62,6 +63,18 @@ function issueHrefForProposal(
   return companyPrefix
     ? `/${companyPrefix}/issues/${issue.key}`
     : `/issues/${issue.key}`;
+}
+
+function savedSecretHref(
+  proposal: SecretProposalView,
+  companyPrefix?: string | null,
+): string {
+  const base = companyPrefix
+    ? `/${companyPrefix}/company/settings/secrets`
+    : "/company/settings/secrets";
+  return proposal.createdSecretId
+    ? `${base}?secret=${encodeURIComponent(proposal.createdSecretId)}`
+    : base;
 }
 
 function ProposalProvenanceRow({
@@ -118,7 +131,6 @@ function hasId(
 function SuggestedSecretItem({
   proposal,
   companyPrefix,
-  secretsHref,
   showCompanySecretsLink,
   showProvenance,
   isApproving,
@@ -129,7 +141,6 @@ function SuggestedSecretItem({
 }: {
   proposal: SecretProposalView;
   companyPrefix?: string | null;
-  secretsHref: string;
   showCompanySecretsLink: boolean;
   showProvenance: boolean;
   isApproving: boolean;
@@ -248,7 +259,7 @@ function SuggestedSecretItem({
                     <span>
                       Saved to{" "}
                       <Link
-                        to={secretsHref}
+                        to={savedSecretHref(proposal, companyPrefix)}
                         className="underline-offset-4 hover:underline"
                       >
                         Company Secrets
@@ -276,10 +287,25 @@ function SuggestedSecretItem({
         ) : null}
       </div>
 
+      {!showProvenance ? (
+        <div
+          data-testid={`suggested-secret-attribution-${proposal.id}`}
+          className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-muted-foreground"
+        >
+          <span>Suggested by</span>
+          <AgentRefChip
+            agent={proposal.proposedBy}
+            className="font-medium text-foreground/80"
+          />
+        </div>
+      ) : null}
+
       {summaryText ? (
-        <p className="mt-1 text-sm leading-relaxed text-muted-foreground">
-          {summaryText}
-        </p>
+        <ProposalJustification
+          justification={summaryText}
+          variant="quote"
+          className="mt-1.5"
+        />
       ) : null}
 
       {!isPending && proposal.resolutionReason ? (
@@ -435,10 +461,6 @@ export function SuggestedSecretsApprovalCard({
 
   if (proposals.length === 0) return null;
 
-  const secretsHref = companyPrefix
-    ? `/${companyPrefix}/company/settings/secrets?tab=proposals`
-    : "/company/settings/secrets?tab=proposals";
-
   return (
     <section
       aria-label="Suggested secrets approval"
@@ -493,7 +515,6 @@ export function SuggestedSecretsApprovalCard({
             key={proposal.id}
             proposal={proposal}
             companyPrefix={companyPrefix}
-            secretsHref={secretsHref}
             showCompanySecretsLink={showCompanySecretsLink}
             showProvenance={showProvenance}
             isApproving={approvingAll || hasId(approvingIds, proposal.id)}
