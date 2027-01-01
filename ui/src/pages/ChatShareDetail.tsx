@@ -81,13 +81,17 @@ export function ChatShareDetail() {
     },
   });
   const sendRead = markRead.mutate;
-  const markedReadRef = useRef<string | null>(null);
+  // Opening happens once per share on this page, whether or not the share was
+  // unread then. A share marked unread elsewhere while this page stays open
+  // arrives here unread again, and that choice is kept.
+  const openedShareRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!share || !selectedCompanyId || share.readAt !== null) return;
+    if (!share || !selectedCompanyId) return;
     // The sender can open a share without being one of its recipients; there is nothing of theirs to mark.
     if (!currentUserId || !share.recipients.some((recipient) => recipient.type === "user" && recipient.id === currentUserId)) return;
-    if (markedReadRef.current === share.id) return;
-    markedReadRef.current = share.id;
+    if (openedShareRef.current === share.id) return;
+    openedShareRef.current = share.id;
+    if (share.readAt !== null) return;
     sendRead({ companyId: selectedCompanyId, shareId: share.id });
   }, [share, selectedCompanyId, currentUserId, sendRead]);
 
