@@ -933,6 +933,7 @@ describe("AppDefinition catalog", () => {
           app.slug === "lovable" ||
           app.slug === "higgsfield" ||
           app.slug === "greptile" ||
+          app.slug === "lemongraph" ||
           (app.slug === "gmail" && method.capabilityProfile?.key === "archive")
         ) {
           expect(recommendedDefaultsForApp(app, method.key)).toEqual({
@@ -1036,7 +1037,7 @@ describe("AppDefinition catalog", () => {
       "similarweb",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(336);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(337);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -6830,4 +6831,39 @@ it("includes Higgsfield as a hosted MCP OAuth DCR connector", () => {
     unlisted: "write",
   });
   expect(app!.agentInstructions?.id).toBe("higgsfield-default-v1");
+});
+
+it("includes Lemongraph as a hosted MCP OAuth connector with reviewed tools and Ask-first write defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "lemongraph");
+  expect(app).toBeDefined();
+  expect(app!.categories).toEqual(["productivity"]);
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/lemongraph.svg");
+  expect(getAppDefinitionForUrl("https://api.lemongraph.dev/mcp")?.slug).toBe("lemongraph");
+  expect(getAppDefinitionForUrl("https://app.lemongraph.dev/today")?.slug).toBe("lemongraph");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "mcp-oauth",
+    transport: "mcp_remote",
+    auth: "oauth",
+    ownershipModes: ["dcr"],
+    grantKinds: ["user"],
+    riskTier: "S4",
+    defaults: {
+      serverUrl: "https://api.lemongraph.dev/mcp",
+      discoveryUrl: "https://api.lemongraph.dev/.well-known/oauth-protected-resource/mcp",
+      scopesHint: ["openid", "profile", "offline_access"],
+    },
+  });
+  expect(app!.reviewedTools).toMatchObject({
+    quarantineNewEntries: true,
+    unlisted: "write",
+    read: ["task", "today"],
+    write: ["assign", "connect", "create", "done", "inbox", "message"],
+    destructive: ["approve", "channel", "update"],
+  });
+  expect(app!.agentInstructions?.id).toBe("lemongraph-default-v1");
+  expect(recommendedDefaultsForApp(app!, "mcp-oauth")).toEqual({
+    access: "all_agents",
+    askFirstRiskLevels: ["write", "destructive"],
+  });
 });
