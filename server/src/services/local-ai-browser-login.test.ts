@@ -61,15 +61,20 @@ function resolveFixtureCodexCommand(home: string): string {
 }
 
 describe("Windows browser subscription login", () => {
-  it.each(["anthropic", "openai"] as const)("rejects %s sign-in immediately with supported-host guidance", (provider) => {
+  it.each(["anthropic", "openai"] as const)("rejects %s sign-in immediately with supported-host guidance", async (provider) => {
     targetPlatform("win32", "x64");
-    const login = startLocalBrowserLogin(provider, os.tmpdir());
+    root = await mkdtemp(path.join(os.tmpdir(), "paperclip-browser-login-"));
+    const home = path.join(root, "unused-credential-home");
+    process.env.PATH = path.join(root, "private-no-python-or-provider-cli");
+    const login = startLocalBrowserLogin(provider, home);
     expect(login.outcome).toBe("failure");
     expect(login.error).toBe("Subscription browser sign-in is not supported on native Windows because it requires a Unix terminal. Run Paperclip in WSL, Docker, or on a Linux or macOS host, then start sign-in again.");
     expect(login.authorizationUrl).toBeUndefined();
     expect(login.code).toBeUndefined();
     expect(login.submitCode).toBeUndefined();
     expect(resolveCodexCommand).not.toHaveBeenCalled();
+    expect(JSON.stringify(login)).not.toContain(root);
+    await expect(stat(home)).rejects.toMatchObject({ code: "ENOENT" });
     expect(() => login.abort()).not.toThrow();
   });
 });
