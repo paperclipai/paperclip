@@ -1,6 +1,7 @@
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
 import { isContextCompactionRun } from "../context-compaction.js";
 import {
+  isTransientPluginWorkspaceFinalizationCause,
   isWorkspaceGitOperationInProgress,
   readWorkspaceFailureCause,
   workspaceSaveRestCause,
@@ -608,7 +609,7 @@ async function recordRetryableFailure(input: {
       latestDecisionRun && latestDecisionRun.createdAt > input.run.createdAt,
     );
     const priorFailureDetail = record(input.coordinator.failureDetail);
-    const workspaceFinalizeAttempt =
+    let workspaceFinalizeAttempt =
       input.failureScope === "workspace"
         ? (typeof priorFailureDetail.workspaceFinalizeAttempt === "number" &&
           Number.isInteger(priorFailureDetail.workspaceFinalizeAttempt) &&
@@ -633,21 +634,31 @@ async function recordRetryableFailure(input: {
         ? workspaceFinalizeAttempt >= 3
         : finalizationFailureCount! >= NATIVE_FINALIZATION_RETRY_LIMIT);
     // A saved, accepted, provider-succeeded result that only lost status races
-    // is re-applied after a longer delay instead of stranding the task. Each
-    // delay is used once; the result is never recreated and no provider runs.
+    // or hit a transient plugin workspace finalization failure is retried after
+    // a longer delay instead of stranding the task. Each delay is used once;
+    // the result is never recreated and no provider runs.
     const automaticBackoffsUsed = input.coordinator.recoveryHistory
       .filter((entry) => entry.kind === AUTOMATIC_FINALIZATION_BACKOFF_KIND).length;
+    const transientWorkspaceBackoffEligible =
+      input.failureScope === "workspace"
+      && input.failureCode === "native_workspace_sync_out_failed"
+      && isTransientPluginWorkspaceFinalizationCause(failureCause);
     const automaticBackoffMs = budgetExhausted && !supersededByNewerRun && input.permanent !== true
-      && input.failureScope !== "workspace" && Boolean(input.coordinator.resultId)
+      && Boolean(input.coordinator.resultId)
       && acceptedRunTerminalState === "succeeded" && input.run.status !== "cancelled"
       && !preservedResultHasStop(input.run.resultJson)
-      && TRANSIENT_FINALIZATION_FAILURE_CODES.has(input.failureCode)
+      && (transientWorkspaceBackoffEligible
+        || (input.failureScope !== "workspace" && TRANSIENT_FINALIZATION_FAILURE_CODES.has(input.failureCode)))
       ? NATIVE_FINALIZATION_AUTOMATIC_BACKOFF_MS[automaticBackoffsUsed] ?? null
       : null;
     const exhausted = budgetExhausted && automaticBackoffMs === null;
     if (automaticBackoffMs !== null) {
       nextAttemptAt.setTime(now.getTime() + automaticBackoffMs);
-      finalizationFailureCount = 0;
+      if (input.failureScope === "workspace") {
+        workspaceFinalizeAttempt = 0;
+      } else {
+        finalizationFailureCount = 0;
+      }
     }
     const phase =
       supersededByNewerRun || exhausted
@@ -832,6 +843,7 @@ async function recordRetryableFailure(input: {
               runId: input.run.id,
               notBefore: nextAttemptAt.toISOString(),
             },
+        ...(automaticBackoffMs !== null ? { attemptCount: 0 } : {}),
         maxAttempts: 3,
         supersedeOnIdentityChange: true,
       });

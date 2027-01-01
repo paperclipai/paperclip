@@ -247,6 +247,19 @@ export const SecretDetails: Story = {
   },
 };
 
+export const SecretDetailsAddAgents: Story = {
+  parameters: { initialEntries: ["/PAP/company/settings/secrets?secret=secret-staging-db"] },
+  render: () => <SecretsPage />,
+  play: async ({ canvasElement }) => {
+    const body = within(canvasElement.ownerDocument.body);
+    const panel = within(await body.findByTestId("secret-details"));
+    await userEvent.click(await panel.findByRole("button", { name: /Add agent/ }));
+    await userEvent.click(await body.findByRole("checkbox", { name: "Select CodexCoder" }));
+    await userEvent.click(await body.findByRole("checkbox", { name: "Select CTO" }));
+    await expect(await body.findByRole("button", { name: "Give access (2)" })).toBeEnabled();
+  },
+};
+
 export const EachUserSecretDetails: Story = {
   parameters: { initialEntries: ["/PAP/company/settings/secrets?definition=def-storybook-github"] },
   render: () => <SecretsPage />,

@@ -156,7 +156,9 @@ export async function assertFolderRenameNamespacePermissionsInTx(
   }
 
   for (const ns of policiesToAuthorize.values()) {
-    const effective = evaluateEffectivePermissions(actor, ns, permsByNsId.get(ns.id) ?? []);
+    const effective = evaluateEffectivePermissions(actor, ns, permsByNsId.get(ns.id) ?? [], {
+      allowOrphanRecovery: false,
+    });
     if (!effective.manage_schema) {
       throw forbidden(
         `Permission denied: missing "manage_schema" permission on namespace "${ns.path}"`,

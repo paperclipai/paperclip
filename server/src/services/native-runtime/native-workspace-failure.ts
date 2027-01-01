@@ -4,7 +4,10 @@ import {
   remoteWorkspaceFailureCause,
   sandboxProviderFailureLabel,
 } from "../remote-workspace-transport.js";
-import { findWorkspaceProviderFailure } from "../workspace-provider-failure.js";
+import {
+  findWorkspaceProviderFailure,
+  isRetryableWorkspaceProviderFailureKindAndReason,
+} from "../workspace-provider-failure.js";
 import { HttpError } from "../../errors.js";
 import { isPluginWorkspaceFinalizationError } from "./native-plugin-workspace-finalization.js";
 
@@ -103,6 +106,14 @@ export function boundedRemoteWorkspaceCause(
   }
   const { label, code, status } = sandboxProviderFailureLabel(error);
   return `${fallbackPrefix}: transport=${label}${code ? ` code=${code}` : ""}${status !== null ? ` status=${status}` : ""}`;
+}
+
+const TRANSIENT_PLUGIN_INSPECTION_CAUSE_RE = /^plugin_workspace_inspection_failed: kind=([a-z_]+)(?: reason=([a-z_]+))?$/;
+
+export function isTransientPluginWorkspaceFinalizationCause(value: unknown): boolean {
+  const match = TRANSIENT_PLUGIN_INSPECTION_CAUSE_RE.exec(readFailureText(value));
+  if (!match) return false;
+  return isRetryableWorkspaceProviderFailureKindAndReason(match[1]!, match[2] ?? null);
 }
 
 export function pluginWorkspaceFailureCause(
