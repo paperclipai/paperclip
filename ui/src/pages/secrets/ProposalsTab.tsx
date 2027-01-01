@@ -21,6 +21,7 @@ import { EmptyState } from "../../components/EmptyState";
 import {
   FingerprintChip,
   ProposalJustification,
+  UserRefChip,
   bindingEnvKey,
   bindingSecretLabel,
   useProposalDecision,
@@ -144,31 +145,35 @@ function PendingProposal({
     <li className="flex flex-col gap-3 px-3 py-4" data-testid={`proposal-${proposal.id}`}>
       <div className="flex items-start gap-3">
         <AgentAvatar agent={proposal.proposedBy} size={32} />
-        <div className="flex min-w-0 flex-col gap-0.5">
+        <div className="flex min-w-0 flex-1 flex-col gap-1">
           <p className="text-sm">
             <RequestSentence proposal={proposal} />
           </p>
-          <p className="text-xs text-muted-foreground">
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-muted-foreground">
+            {proposal.responsibleUser ? (
+              <span className="inline-flex items-center gap-1">
+                <span>Responsible:</span>
+                <UserRefChip user={proposal.responsibleUser} className="font-medium text-foreground" />
+              </span>
+            ) : null}
             {proposal.originIssue ? (
-              <>
-                While working on{" "}
+              <span>
+                Task{" "}
                 <Link
                   to={`/issues/${proposal.originIssue.key}`}
-                  className="hover:text-foreground hover:underline"
+                  className="font-medium text-foreground/90 hover:text-foreground hover:underline"
                 >
-                  “{proposal.originIssue.title}”
+                  <span className="font-mono text-(length:--text-micro)">{proposal.originIssue.key}</span>
+                  {" · "}
+                  {proposal.originIssue.title}
                 </Link>
-                {" · "}
-              </>
+              </span>
             ) : null}
-            {relativeTime(proposal.createdAt)}
+            <span>{relativeTime(proposal.createdAt)}</span>
             {expiry ? (
-              <>
-                {" · "}
-                <span className={cn(expiry.urgent && "font-medium text-foreground")}>{expiry.text}</span>
-              </>
+              <span className={cn(expiry.urgent && "font-medium text-foreground")}>{expiry.text}</span>
             ) : null}
-          </p>
+          </div>
         </div>
       </div>
 

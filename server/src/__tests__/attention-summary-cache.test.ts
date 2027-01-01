@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { AttentionSummary } from "@paperclipai/shared";
+import type { AttentionSummary, AttentionTaskIndex } from "@paperclipai/shared";
 import {
   idleWorkSnapshot,
   startTaskDrain,
@@ -12,6 +12,8 @@ import {
   DEFAULT_ATTENTION_SUMMARY_SWR_WINDOW_MS,
   invalidateAttentionSummaryCache,
   readAttentionSummaryWithSwr,
+  readAttentionTaskIndexWithSwr,
+  readSharedAttentionSummaryWithSwr,
 } from "../services/attention-summary-cache.js";
 
 function makeSummary(totalCount: number, nextSnoozeAt: string | null = null): AttentionSummary {
@@ -531,5 +533,104 @@ describe("attention summary SWR cache", () => {
     } finally {
       process.off("unhandledRejection", onUnhandled);
     }
+  });
+
+  it("upgrades summary-only cache entries on taskIndex demand and stores the upgraded taskIds", async () => {
+    const fakeDb = {};
+    const companyId = "company-swr-task-index-upgrade";
+    let nowMs = 8_000_000;
+
+    // 1. Populate cache via standalone summary-only reader (taskIds === null).
+    const summaryOnlyLoader = vi.fn(async () => makeSummary(2));
+    const plainSummary = await readAttentionSummaryWithSwr({
+      db: fakeDb,
+      companyId,
+      options: { userId: "user-1" },
+      now: () => nowMs,
+      loadColdSummary: summaryOnlyLoader,
+    });
+    expect(plainSummary.totalCount).toBe(2);
+    expect("taskIds" in plainSummary).toBe(false);
+
+    // 2. readAttentionTaskIndexWithSwr bypasses the summary-only entry, runs taskIndexLoader once,
+    // and writes the upgraded entry so a subsequent warm taskIndex read hits the cache with 0 extra loads.
+    const taskIndexLoader = vi.fn(async () => ({
+      ...makeSummary(2),
+      taskIds: ["task-1", "task-2"],
+    }));
+    const upgradedIndex = await readAttentionTaskIndexWithSwr({
+      db: fakeDb,
+      companyId,
+      options: { userId: "user-1" },
+      now: () => nowMs + 50,
+      loadColdTaskIndex: taskIndexLoader,
+    });
+    expect(taskIndexLoader).toHaveBeenCalledTimes(1);
+    expect(upgradedIndex.taskIds).toEqual(["task-1", "task-2"]);
+
+    const warmUpgradedIndex = await readAttentionTaskIndexWithSwr({
+      db: fakeDb,
+      companyId,
+      options: { userId: "user-1" },
+      now: () => nowMs + 100,
+      loadColdTaskIndex: taskIndexLoader,
+    });
+    expect(taskIndexLoader).toHaveBeenCalledTimes(1);
+    expect(warmUpgradedIndex.taskIds).toEqual(["task-1", "task-2"]);
+  });
+
+  it("coalesces concurrent taskIndex-first and shared summary reads in both directions without leaking taskIds", async () => {
+    const fakeDb = {};
+    const companyId = "company-swr-task-index-coalesce";
+    const nowMs = 9_000_000;
+
+    // Direction A: taskIndex starts first on an empty cache, shared summary joins in flight.
+    const gateA = deferred<AttentionTaskIndex>();
+    const loaderA = vi.fn(async () => gateA.promise);
+    const pIndexFirst = readAttentionTaskIndexWithSwr({
+      db: fakeDb,
+      companyId,
+      options: { userId: "user-1" },
+      now: () => nowMs,
+      loadColdTaskIndex: loaderA,
+    });
+    const pSummaryJoins = readSharedAttentionSummaryWithSwr({
+      db: fakeDb,
+      companyId,
+      options: { userId: "user-1" },
+      now: () => nowMs + 10,
+      loadColdTaskIndex: loaderA,
+    });
+    expect(loaderA).toHaveBeenCalledTimes(1);
+    gateA.resolve({ ...makeSummary(3), taskIds: ["task-a", "task-b", "task-c"] });
+    const [resIndexA, resSummaryA] = await Promise.all([pIndexFirst, pSummaryJoins]);
+    expect("taskIds" in resSummaryA).toBe(false);
+    expect(resSummaryA.totalCount).toBe(3);
+    expect(resIndexA.taskIds).toEqual(["task-a", "task-b", "task-c"]);
+
+    // Direction B: shared summary starts first after invalidation, taskIndex joins in flight.
+    invalidateAttentionSummaryCache(fakeDb, companyId);
+    const gateB = deferred<AttentionTaskIndex>();
+    const loaderB = vi.fn(async () => gateB.promise);
+    const pSummaryFirst = readSharedAttentionSummaryWithSwr({
+      db: fakeDb,
+      companyId,
+      options: { userId: "user-1" },
+      now: () => nowMs + 100,
+      loadColdTaskIndex: loaderB,
+    });
+    const pIndexJoins = readAttentionTaskIndexWithSwr({
+      db: fakeDb,
+      companyId,
+      options: { userId: "user-1" },
+      now: () => nowMs + 110,
+      loadColdTaskIndex: loaderB,
+    });
+    expect(loaderB).toHaveBeenCalledTimes(1);
+    gateB.resolve({ ...makeSummary(2), taskIds: ["task-x", "task-y"] });
+    const [resSummaryB, resIndexB] = await Promise.all([pSummaryFirst, pIndexJoins]);
+    expect("taskIds" in resSummaryB).toBe(false);
+    expect(resSummaryB.totalCount).toBe(2);
+    expect(resIndexB.taskIds).toEqual(["task-x", "task-y"]);
   });
 });

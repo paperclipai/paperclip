@@ -8348,6 +8348,7 @@ async function rollBackUnconnectedContinuationRotation(input: {
         "codex-home",
         "opencode",
         "acpx",
+        "failover-backups",
         "launch-preparation.json",
         ...(retiredPriorPluginReceipt ? ["plugin-runner-state.json"] : []),
       ]);
@@ -10982,7 +10983,15 @@ export async function resolveResumedIncompleteHarnessRecovery(input: {
   claimUntouchedRemoteSession: () => Promise<boolean>;
   /** Present only after a continuity break retired this session's prior runner. */
   retiredLineage?: RetiredRunnerLineage;
+  /** True when this backend already archived prior continuity state for a replacement session. */
+  continuityArchivedInBackend?: boolean;
 }): Promise<"proven_restart" | "restore_retired_source" | "untouched_session" | "fail_closed"> {
+  if (input.continuityArchivedInBackend) {
+    if (input.incompleteReason !== "unavailable" || !(await input.claimUntouchedRemoteSession())) {
+      return "fail_closed";
+    }
+    return "untouched_session";
+  }
   let resumedBackupAvailable = input.backupAvailable
     && (input.retiredLineage === undefined || harnessBackupHoldsSession(input.root, input.retiredLineage));
   if (!resumedBackupAvailable) {
@@ -24110,6 +24119,7 @@ async function createRunnerdBackendWithinSessionClaim(
   input: Parameters<typeof createRunnerdBackend>[0],
   sessionScopeId: string,
   retainedTransition?: VerifiedWarmTransitionBinding,
+  options?: { continuityStateArchived?: boolean },
 ): Promise<ManagedRunnerdBackend> {
   const timeController = input.timeController ?? createRunPreparationTiming(input.execution.binding.runId, "native.controller");
   let recoveryPending = retainedTransition !== undefined;
@@ -25573,6 +25583,7 @@ async function createRunnerdBackendWithinSessionClaim(
       : sourceRuntimeContext;
   let remotePrepared = false;
   let remoteHarnessStatePrepared = false;
+  let continuityStateArchivedInBackend = options?.continuityStateArchived === true;
   // Set when this invocation's authority rotation moved the live Runner state
   // into its epoch archive. Later host preparation validates that snapshot
   // instead of requiring, or re-staging, the retired live state.
@@ -26584,7 +26595,7 @@ async function createRunnerdBackendWithinSessionClaim(
                       input.remoteWarmRecovery!.revalidate(),
                     );
                     await input.onLog?.("stdout", "[paperclip-runner] Starting a new warm runner from the saved state of the exited runner.\n");
-                  } else if (sandboxLeaseAcquisition?.outcome === "resumed" && (interruptedStart = await loadBackupAndClearInterruptedStart())) {
+                  } else if (sandboxLeaseAcquisition?.outcome === "resumed" && !continuityStateArchivedInBackend && (interruptedStart = await loadBackupAndClearInterruptedStart())) {
                     await input.onLog?.("stdout", "[paperclip-runner] The interrupted start never started its runner; restoring the saved session.\n");
                     await restoreBackupIntoResumedSandbox(interruptedStart);
                   } else if (sandboxLeaseAcquisition?.outcome === "resumed") {
@@ -26623,6 +26634,7 @@ async function createRunnerdBackendWithinSessionClaim(
                         claimUntouchedRemoteSession,
                         retiredLineage: retiredRunnerLineage({ root, execution: input.execution,
                           currentRunnerInstanceIds: [input.runnerInstanceId, effectiveRunnerInstanceId] }),
+                        continuityArchivedInBackend: continuityStateArchivedInBackend,
                       });
                       if (decision === "restore_retired_source") {
                         await restoreBackupIntoResumedSandbox(null);
@@ -27283,6 +27295,8 @@ async function createRunnerdBackendWithinSessionClaim(
     }
     noteNativeRunnerEvidence(archivedAt);
     moveNativeContinuityState(root, archiveRoot);
+    continuityStateArchivedInBackend = true;
+    remoteHarnessStatePrepared = false;
     remotePrepared = false;
     retainProviderPack = false;
     legacyProviderContinuity = false;
@@ -28033,7 +28047,7 @@ async function createRunnerdBackendWithinSessionClaim(
           prepareRunnerEnvironment: undefined,
           remoteWarmRecovery: undefined,
           restartRecovery: { ...claim, kind: "bootstrap_incomplete" },
-        }, sessionScopeId);
+        }, sessionScopeId, undefined, { continuityStateArchived: true });
         replacementBackend = fresh;
         return fresh.openSession(sessionInput);
       }

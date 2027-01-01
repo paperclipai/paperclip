@@ -26,6 +26,7 @@ const proposal: SecretProposalView = {
   target: null,
   configPath: null,
   proposedBy: { id: "agent-coder", name: "Codex Coder", icon: "code" },
+  responsibleUser: { id: "user-dotta", name: "Dotta", image: null },
   originIssue: { id: "task-gap", key: "PAP-42", title: "Deploy preview" },
   originRunId: "run-gap",
   expiresAt: "2099-10-13T12:00:00Z",
