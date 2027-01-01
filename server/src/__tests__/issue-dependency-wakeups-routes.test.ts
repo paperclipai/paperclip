@@ -1,6 +1,6 @@
 import express from "express";
 import request from "supertest";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   buildIssueBlockersResolvedWakeStateKey,
 } from "../services/issue-dependency-wakeups.ts";
@@ -197,6 +197,10 @@ async function createApp(actorOverride?: Record<string, unknown>) {
 }
 
 describe("issue dependency wakeups in issue routes", () => {
+  // Keep the large cold route transform outside individual behavior deadlines.
+  // Measured locally at 52s; each request assertion retains its 30s deadline.
+  beforeAll(async () => { await createApp(); }, 120000);
+
   beforeEach(() => {
     vi.resetModules();
     vi.doUnmock("../routes/issues.js");

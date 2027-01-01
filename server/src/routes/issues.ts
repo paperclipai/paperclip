@@ -1,3 +1,5 @@
+import { assertNativeBlockedWait } from "../services/issues.js";
+import { requiresNativeBlockedWait } from "../services/routable-blocked.js";
 import { changeCommentReactionSchema, updateChatSettingsSchema } from "@paperclipai/shared";
 import { changeCommentReaction, withCommentReactions } from "../services/comment-reactions.js";
 import { filterActorReadableAssetIds } from "../services/asset-content-access.js";
@@ -17672,9 +17674,10 @@ export function issueRoutes(
             );
         }
       }
+      await assertNativeBlockedWait(db, existing.companyId, existing.id, nextStatus, req.body.blockedByIssueIds);
       const enteringBlocked =
         existing.status !== "blocked" && updateFields.status === "blocked";
-      if (enteringBlocked) {
+      if (enteringBlocked && !requiresNativeBlockedWait(existing.companyId)) {
         const requestedBlockerIds = Array.isArray(req.body.blockedByIssueIds)
           ? [...new Set(req.body.blockedByIssueIds as string[])]
           : null;
@@ -19442,6 +19445,10 @@ export function issueRoutes(
         requestedByActorId: actor.actorId,
       });
 
+      // Save ready status before responding; wake admission below is best effort.
+      const resolvedBlockerDependents = existing.status !== "done" && issue.status === "done"
+        ? await svc.listWakeableBlockedDependents(issue.id) : [];
+
       // Merge all wakeups from this update into one enqueue per agent to avoid duplicate runs.
       void (async () => {
         type WakeupRequest = NonNullable<
@@ -19692,7 +19699,7 @@ export function issueRoutes(
         const becameDone =
           existing.status !== "done" && issue.status === "done";
         if (becameDone) {
-          const dependents = await svc.listWakeableBlockedDependents(issue.id);
+          const dependents = resolvedBlockerDependents;
           for (const dependent of dependents) {
             await addDependencyResolvedWakeup({
               agentId: dependent.assigneeAgentId,
@@ -24745,6 +24752,9 @@ export function issueRoutes(
 
       const swarmWakeContext = swarmRequested ? { antigravitySwarmCommentId: comment.id } : {};
 
+      const resolvedBlockerDependents = issueBeforeCommentDecision.status !== "done" && currentIssue.status === "done"
+        ? await svc.listWakeableBlockedDependents(currentIssue.id) : [];
+
       // Merge all wakeups from this comment into one enqueue per agent to avoid duplicate runs.
       void (async () => {
         type WakeupRequest = NonNullable<
@@ -24978,9 +24988,7 @@ export function issueRoutes(
           issueBeforeCommentDecision.status !== "done" &&
           currentIssue.status === "done";
         if (becameDone) {
-          const dependents = await svc.listWakeableBlockedDependents(
-            currentIssue.id,
-          );
+          const dependents = resolvedBlockerDependents;
           for (const dependent of dependents) {
             await addDependencyResolvedWakeup({
               agentId: dependent.assigneeAgentId,

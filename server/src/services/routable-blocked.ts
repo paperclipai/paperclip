@@ -2,6 +2,12 @@ import type { IssueUnblockDescriptor } from "@paperclipai/shared";
 
 export const ROUTABLE_BLOCKED_ROLLOUT_AT = new Date("2026-07-23T18:13:03.000Z");
 
+/** Opt-in deployment policy; core contains no tenant identifiers. */
+export function requiresNativeBlockedWait(companyId: string): boolean {
+  return (process.env.PAPERCLIP_BLOCKED_REQUIRES_NATIVE_WAIT_COMPANY_IDS ?? "")
+    .split(",").some((id) => id.trim() === companyId);
+}
+
 type RoutableBlockedIssue = {
   id: string;
   status: string;
