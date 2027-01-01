@@ -4,7 +4,12 @@ import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { RequestConfirmationInteraction, ToolActionRequestListItem } from "@paperclipai/shared";
+import type {
+  RequestConfirmationInteraction,
+  ToolActionRequestListItem,
+  ToolActionRequestsResponse,
+} from "@paperclipai/shared";
+import { queryKeys } from "@/lib/queryKeys";
 import { ReviewQueueCard } from "./ReviewQueueCard";
 import { useReviewCount } from "./useReviewCount";
 
@@ -751,5 +756,175 @@ describe("ReviewQueueCard optimistic decisions and rollback", () => {
         tone: "error",
       }),
     );
+  });
+
+  it("keeps a settled card hidden when a concurrent pending refetch returns it while another decision is still in flight", async () => {
+    const item1 = makeItem({
+      request: { ...makeItem().request, id: "req-1", issueId: "issue-1", interactionId: null, createdAt: new Date("2026-12-31T18:05:00.000Z") },
+      toolTitle: "First action",
+      task: { id: "issue-1", identifier: "PAP-101", title: "Task 1", status: "in_progress", projectId: "proj-1" },
+    });
+    const item2 = makeItem({
+      request: { ...makeItem().request, id: "req-2", issueId: "issue-2", interactionId: null, createdAt: new Date("2026-12-31T18:04:00.000Z") },
+      toolTitle: "Second action",
+      task: { id: "issue-2", identifier: "PAP-102", title: "Task 2", status: "in_progress", projectId: "proj-1" },
+    });
+    const item3 = makeItem({
+      request: { ...makeItem().request, id: "req-3", issueId: "issue-3", interactionId: null, createdAt: new Date("2026-12-31T18:03:00.000Z") },
+      toolTitle: "Third action",
+      task: { id: "issue-3", identifier: "PAP-103", title: "Task 3", status: "in_progress", projectId: "proj-1" },
+    });
+
+    const d1 = deferred<unknown>();
+    const d2 = deferred<unknown>();
+    api.listActionRequests.mockResolvedValue({ actionRequests: [item1, item2, item3] });
+    api.listInteractions.mockResolvedValue([]);
+    api.approveActionRequest.mockReturnValueOnce(d1.promise).mockReturnValueOnce(d2.promise);
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <ReviewPageHarness />
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="pending-count"]')?.textContent).toBe("3");
+    });
+
+    // Click Allow once on item1 and item2 rapidly
+    await act(async () => {
+      findButton(container.querySelectorAll("article")[0]!, "Allow once").click();
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="pending-count"]')?.textContent).toBe("2");
+    });
+    await act(async () => {
+      findButton(container.querySelectorAll("article")[0]!, "Allow once").click();
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="pending-count"]')?.textContent).toBe("1");
+    });
+
+    // Simulate a LiveUpdatesProvider invalidation refetch returning stale data
+    // (still containing item1 & item2) while both decisions are in flight.
+    api.listActionRequests.mockResolvedValueOnce({ actionRequests: [item1, item2, item3] });
+    await act(async () => {
+      await queryClient.refetchQueries({
+        queryKey: queryKeys.tools.actionRequests(COMPANY_ID, "pending"),
+      });
+    });
+    await flush();
+    expect(container.querySelector('[data-testid="pending-count"]')?.textContent).toBe("1");
+
+    // Now item1 succeeds while item2 is still in flight — item1 must NOT reappear!
+    await act(async () => {
+      d1.resolve({ ...item1.request, status: "approved" });
+    });
+    await flush();
+    expect(container.querySelector('[data-testid="pending-count"]')?.textContent).toBe("1");
+    expect(container.querySelector('[data-review-originating-task="issue-1"]')).toBeNull();
+    expect(container.querySelector('[data-review-originating-task="issue-2"]')).toBeNull();
+    expect(container.querySelector('[data-review-originating-task="issue-3"]')).not.toBeNull();
+
+    // Settle item2 with fresh server list
+    api.listActionRequests.mockResolvedValue({ actionRequests: [item3] });
+    await act(async () => {
+      d2.resolve({ ...item2.request, status: "approved" });
+    });
+    await flush();
+    expect(container.querySelector('[data-testid="pending-count"]')?.textContent).toBe("1");
+  });
+
+  it("immediately restores cascade siblings that the server skipped on Always allow", async () => {
+    const base = makeItem();
+    const primary = makeItem({
+      request: { ...base.request, id: "req-1", issueId: "issue-1", interactionId: null, createdAt: new Date("2026-12-31T18:05:00.000Z") },
+      requestedByAgentId: "agent-feynman",
+      requestedByAgent: { ...base.requestedByAgent!, id: "agent-feynman", name: "Feynman", urlKey: "feynman" },
+      task: { id: "issue-1", identifier: "PAP-101", title: "Task 1", status: "in_progress", projectId: "proj-1" },
+    });
+    const approvedSibling = makeItem({
+      request: { ...base.request, id: "req-2", issueId: "issue-2", interactionId: null, createdAt: new Date("2026-12-31T18:04:00.000Z") },
+      requestedByAgentId: "agent-feynman",
+      requestedByAgent: { ...base.requestedByAgent!, id: "agent-feynman", name: "Feynman", urlKey: "feynman" },
+      task: { id: "issue-2", identifier: "PAP-102", title: "Approved sibling", status: "in_progress", projectId: "proj-1" },
+    });
+    const skippedSibling = makeItem({
+      request: { ...base.request, id: "req-3", issueId: "issue-3", interactionId: null, createdAt: new Date("2026-12-31T18:03:00.000Z") },
+      requestedByAgentId: "agent-feynman",
+      requestedByAgent: { ...base.requestedByAgent!, id: "agent-feynman", name: "Feynman", urlKey: "feynman" },
+      task: { id: "issue-3", identifier: "PAP-103", title: "Skipped sibling", status: "in_progress", projectId: "proj-1" },
+    });
+
+    const pendingAlways = deferred<unknown>();
+    const pendingRefetch = deferred<ToolActionRequestsResponse>();
+    api.listActionRequests
+      .mockResolvedValueOnce({ actionRequests: [primary, approvedSibling, skippedSibling] })
+      .mockReturnValue(pendingRefetch.promise);
+    api.listInteractions.mockResolvedValue([]);
+    api.approveActionRequest.mockReturnValue(pendingAlways.promise);
+
+    function QueueHarness() {
+      const count = useReviewCount();
+      return (
+        <div>
+          <span data-testid="pending-count">{count}</span>
+          <ReviewQueueCard layout="queue" />
+        </div>
+      );
+    }
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <QueueHarness />
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="pending-count"]')?.textContent).toBe("3");
+    });
+
+    // Click Always allow on primary — optimistically hides all 3
+    const alwaysButtons = Array.from(container.querySelectorAll("button")).filter(
+      (btn) => btn.textContent?.trim() === "Always allow",
+    );
+    await act(async () => {
+      alwaysButtons[0]!.click();
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="pending-count"]')?.textContent).toBe("0");
+    });
+
+    // Server only auto-approved req-2 (skipped req-3 due to policy/schema/expiry).
+    // Even before the follow-up refetch resolves, req-3 must be restored immediately!
+    await act(async () => {
+      pendingAlways.resolve({
+        ...primary.request,
+        status: "approved",
+        autoApprovedActionRequestIds: ["req-2"],
+      });
+    });
+    await flush();
+
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="pending-count"]')?.textContent).toBe("1");
+    });
+    expect(container.querySelector('[data-review-originating-task="issue-1"]')).toBeNull();
+    expect(container.querySelector('[data-review-originating-task="issue-2"]')).toBeNull();
+    expect(container.querySelector('[data-review-originating-task="issue-3"]')).not.toBeNull();
+    expect(api.pushToast).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: "Always allowed",
+        body: expect.stringContaining("Auto-approved 1 other matching request."),
+        tone: "success",
+      }),
+    );
+
+    pendingRefetch.resolve({ actionRequests: [skippedSibling] });
+    await flush();
   });
 });

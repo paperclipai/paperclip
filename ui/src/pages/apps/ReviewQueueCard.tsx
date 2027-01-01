@@ -116,19 +116,32 @@ export function ReviewQueueCard({
 
       void request
         .then((result) => {
+          const serverAutoApprovedIds =
+            decision === "always" &&
+            result &&
+            "autoApprovedActionRequestIds" in result &&
+            Array.isArray(result.autoApprovedActionRequestIds)
+              ? result.autoApprovedActionRequestIds
+              : null;
+          const approvedIdSet =
+            serverAutoApprovedIds !== null
+              ? new Set<string>([requestId, ...serverAutoApprovedIds])
+              : null;
+          const skippedItems =
+            approvedIdSet !== null
+              ? claimedItems.filter((entry) => !approvedIdSet.has(entry.request.id))
+              : [];
           const { remainingInFlight } = finishOptimisticToolActionDecisions(
             queryClient,
             companyId,
             claimedItems,
             "success",
+            skippedItems.length > 0 ? { restoreItems: skippedItems } : undefined,
           );
           if (decision === "allow") {
             pushToast({ title: "Allowed once", body: `${actionLabel(item)} can run this time.`, tone: "success" });
           } else if (decision === "always") {
-            const autoApprovedCount =
-              result && "autoApprovedActionRequestIds" in result && Array.isArray(result.autoApprovedActionRequestIds)
-                ? result.autoApprovedActionRequestIds.length
-                : Math.max(0, claimedItems.length - 1);
+            const autoApprovedCount = serverAutoApprovedIds ? serverAutoApprovedIds.length : 0;
             pushToast({
               title: "Always allowed",
               body:
@@ -144,10 +157,21 @@ export function ReviewQueueCard({
           if (decision === "always") {
             void queryClient.invalidateQueries({ queryKey: queryKeys.tools.trustRules(companyId) });
           }
-          for (const issueId of affectedIssueIds) {
+          const approvedIssueIds =
+            approvedIdSet !== null
+              ? [
+                  ...new Set(
+                    claimedItems
+                      .filter((entry) => approvedIdSet.has(entry.request.id))
+                      .map((entry) => entry.request.issueId)
+                      .filter((id): id is string => Boolean(id)),
+                  ),
+                ]
+              : affectedIssueIds;
+          for (const issueId of approvedIssueIds) {
             void queryClient.invalidateQueries({ queryKey: queryKeys.issues.interactions(issueId) });
           }
-          if (remainingInFlight === 0) {
+          if (remainingInFlight === 0 || skippedItems.length > 0) {
             void queryClient.invalidateQueries({
               queryKey: queryKeys.tools.actionRequests(companyId, "pending"),
             });

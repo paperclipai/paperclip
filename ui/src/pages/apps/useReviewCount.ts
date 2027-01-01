@@ -1,4 +1,4 @@
-import { useEffect, useMemo } from "react";
+import { useCallback, useEffect, useMemo } from "react";
 import { focusManager, queryOptions, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import {
   humanizeConnectionDisplayName,
@@ -18,6 +18,17 @@ type PendingActionRequestsPoller = {
 
 const pendingActionRequestsPollers = new WeakMap<QueryClient, Map<string, PendingActionRequestsPoller>>();
 const inFlightOptimisticActionRequests = new WeakMap<QueryClient, Map<string, Set<string>>>();
+// Tombstones for successfully settled request IDs, mapped to the sequence
+// number when they settled. Any pending-list fetch that started *before* a
+// tombstone's sequence number cannot resurrect the settled card; once a fetch
+// started *after* settlement completes, the tombstone is pruned.
+const settledOptimisticActionRequests = new WeakMap<QueryClient, Map<string, Map<string, number>>>();
+let pendingActionRequestSeq = 0;
+
+function nextPendingActionRequestSeq(): number {
+  pendingActionRequestSeq += 1;
+  return pendingActionRequestSeq;
+}
 
 function getInFlightActionRequestSet(
   queryClient: QueryClient,
@@ -36,6 +47,46 @@ function getInFlightActionRequestSet(
     byCompany.set(companyId, ids);
   }
   return ids;
+}
+
+function getSettledActionRequestMap(
+  queryClient: QueryClient,
+  companyId: string,
+  create = false,
+): Map<string, number> | undefined {
+  let byCompany = settledOptimisticActionRequests.get(queryClient);
+  if (!byCompany) {
+    if (!create) return undefined;
+    byCompany = new Map();
+    settledOptimisticActionRequests.set(queryClient, byCompany);
+  }
+  let map = byCompany.get(companyId);
+  if (!map && create) {
+    map = new Map();
+    byCompany.set(companyId, map);
+  }
+  return map;
+}
+
+function pruneSettledActionRequestTombstones(
+  queryClient: QueryClient,
+  companyId: string,
+  fetchStartedSeq: number,
+): void {
+  const byCompany = settledOptimisticActionRequests.get(queryClient);
+  const tombstones = byCompany?.get(companyId);
+  if (!tombstones) return;
+  for (const [id, settledSeq] of tombstones) {
+    if (settledSeq < fetchStartedSeq) {
+      tombstones.delete(id);
+    }
+  }
+  if (tombstones.size === 0) {
+    byCompany?.delete(companyId);
+    if (byCompany?.size === 0) {
+      settledOptimisticActionRequests.delete(queryClient);
+    }
+  }
 }
 
 function itemCreatedAtMs(item: ToolActionRequestListItem): number {
@@ -113,7 +164,10 @@ export function beginOptimisticToolActionDecisions(
 
 /**
  * Settle an optimistic tool action decision (including any cascade-matched
- * items). On failure, restores only the failed items (without clobbering other
+ * items). On success, removes settled items from the pending cache and records
+ * a tombstone until a post-settlement refetch completes; any `restoreItems`
+ * (e.g. cascade siblings skipped by the server) are restored immediately.
+ * On failure, restores only the failed items (without clobbering other
  * concurrent optimistic decisions).
  */
 export function finishOptimisticToolActionDecisions(
@@ -121,6 +175,7 @@ export function finishOptimisticToolActionDecisions(
   companyId: string,
   items: readonly ToolActionRequestListItem[],
   outcome: "success" | "error",
+  options?: { restoreItems?: readonly ToolActionRequestListItem[] },
 ): { remainingInFlight: number } {
   const byCompany = inFlightOptimisticActionRequests.get(queryClient);
   const ids = byCompany?.get(companyId);
@@ -135,8 +190,52 @@ export function finishOptimisticToolActionDecisions(
       }
     }
   }
-  if (outcome === "error" && items.length > 0) {
-    const queryKey = queryKeys.tools.actionRequests(companyId, "pending");
+  const queryKey = queryKeys.tools.actionRequests(companyId, "pending");
+  if (outcome === "success") {
+    const restoreItems = options?.restoreItems ?? [];
+    const restoreIds = new Set(restoreItems.map((item) => item.request.id));
+    const settledIds = new Set<string>();
+    const settledSeq = nextPendingActionRequestSeq();
+    const tombstones = getSettledActionRequestMap(queryClient, companyId, true)!;
+    for (const item of items) {
+      if (restoreIds.has(item.request.id)) {
+        tombstones.delete(item.request.id);
+      } else {
+        settledIds.add(item.request.id);
+        tombstones.set(item.request.id, settledSeq);
+      }
+    }
+    if (tombstones.size === 0) {
+      settledOptimisticActionRequests.get(queryClient)?.delete(companyId);
+    }
+    if (settledIds.size > 0 || restoreItems.length > 0) {
+      queryClient.setQueryData<ToolActionRequestsResponse>(queryKey, (current) => {
+        if (!current && restoreItems.length === 0) return current;
+        const existing = current?.actionRequests ?? [];
+        const withoutSettled =
+          settledIds.size > 0
+            ? existing.filter((entry) => !settledIds.has(entry.request.id))
+            : existing;
+        if (restoreItems.length === 0) {
+          if (withoutSettled.length === existing.length) return current;
+          return {
+            ...(current ?? {}),
+            actionRequests: withoutSettled,
+          };
+        }
+        const existingIds = new Set(withoutSettled.map((entry) => entry.request.id));
+        const toRestore = restoreItems.filter((item) => !existingIds.has(item.request.id));
+        if (toRestore.length === 0 && withoutSettled.length === existing.length) {
+          return current ?? { actionRequests: withoutSettled };
+        }
+        const next = [...withoutSettled, ...toRestore].sort((a, b) => itemCreatedAtMs(b) - itemCreatedAtMs(a));
+        return {
+          ...(current ?? {}),
+          actionRequests: next,
+        };
+      });
+    }
+  } else if (items.length > 0) {
     queryClient.setQueryData<ToolActionRequestsResponse>(queryKey, (current) => {
       const existing = current?.actionRequests ?? [];
       const existingIds = new Set(existing.map((entry) => entry.request.id));
@@ -192,7 +291,7 @@ function registerPendingActionRequestsPoller(queryClient: QueryClient, companyId
 export function pendingToolActionRequestsQueryOptions(companyId: string | null | undefined) {
   return queryOptions({
     queryKey: queryKeys.tools.actionRequests(companyId ?? "__none__", "pending"),
-    queryFn: () => toolsApi.listActionRequests(companyId!, "pending"),
+    queryFn: ({ signal }) => toolsApi.listActionRequests(companyId!, "pending", { signal }),
     enabled: Boolean(companyId),
     staleTime: PENDING_TOOL_ACTION_REQUESTS_POLL_MS,
     refetchInterval: false,
@@ -207,17 +306,34 @@ export function usePendingToolActionRequestsQuery(companyId: string | null | und
     if (!companyId) return;
     return registerPendingActionRequestsPoller(queryClient, companyId);
   }, [queryClient, companyId]);
-  return useQuery({
-    ...pendingToolActionRequestsQueryOptions(companyId),
-    select: (data) => {
+  const select = useCallback(
+    (data: ToolActionRequestsResponse) => {
       if (!companyId) return data;
       const inFlight = getInFlightActionRequestSet(queryClient, companyId);
-      if (!inFlight || inFlight.size === 0) return data;
-      const filtered = data.actionRequests.filter((entry) => !inFlight.has(entry.request.id));
+      const tombstones = getSettledActionRequestMap(queryClient, companyId);
+      const hasInFlight = Boolean(inFlight && inFlight.size > 0);
+      const hasTombstones = Boolean(tombstones && tombstones.size > 0);
+      if (!hasInFlight && !hasTombstones) return data;
+      const filtered = data.actionRequests.filter(
+        (entry) =>
+          !(hasInFlight && inFlight!.has(entry.request.id)) &&
+          !(hasTombstones && tombstones!.has(entry.request.id)),
+      );
       return filtered.length === data.actionRequests.length
         ? data
         : { ...data, actionRequests: filtered };
     },
+    [queryClient, companyId],
+  );
+  return useQuery({
+    ...pendingToolActionRequestsQueryOptions(companyId),
+    queryFn: async ({ signal }) => {
+      const fetchStartedSeq = nextPendingActionRequestSeq();
+      const response = await toolsApi.listActionRequests(companyId!, "pending", { signal });
+      pruneSettledActionRequestTombstones(queryClient, companyId!, fetchStartedSeq);
+      return response;
+    },
+    select,
   });
 }
 

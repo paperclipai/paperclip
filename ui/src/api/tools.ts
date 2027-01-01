@@ -652,10 +652,19 @@ export const toolsApi = {
     api.post<ToolPolicyTestResponse>(`/companies/${companyId}/tools/policy/test`, input),
 
   // --- Review queue (Ask first) ---
-  listActionRequests: (companyId: string, status: ToolActionRequestStatus = "pending") =>
-    api.get<ToolActionRequestsResponse>(
-      `/companies/${companyId}/tools/action-requests?status=${encodeURIComponent(status)}`,
-    ),
+  listActionRequests: (
+    companyId: string,
+    status: ToolActionRequestStatus = "pending",
+    options?: RequestOptions,
+  ) =>
+    options
+      ? api.get<ToolActionRequestsResponse>(
+          `/companies/${companyId}/tools/action-requests?status=${encodeURIComponent(status)}`,
+          options,
+        )
+      : api.get<ToolActionRequestsResponse>(
+          `/companies/${companyId}/tools/action-requests?status=${encodeURIComponent(status)}`,
+        ),
   approveActionRequest: (
     companyId: string,
     actionRequestId: string,
