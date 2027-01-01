@@ -339,7 +339,11 @@ export function readCompletedAssistantMessageCandidate(input: {
   proposedItemIds?: ReadonlySet<string>;
 }): CompletedFinalAgentMessageCandidate | null {
   const prpEvent = record(input.prpEvent);
-  const payload = record(prpEvent.payload);
+  const envelope = record(prpEvent.payload);
+  const item = record(envelope.item);
+  const payload = envelope.kind === undefined && item.type === "agentMessage" && item.phase === "final_answer"
+    ? { kind: item.type, channel: "final" as const, text: item.text, itemId: item.id }
+    : envelope;
   // `assistant_message` is the shipped PRP v1 spelling used by older replay
   // fixtures and persisted native runs. New providers emit `agentMessage`,
   // but both represent the same canonical assistant item at this boundary.

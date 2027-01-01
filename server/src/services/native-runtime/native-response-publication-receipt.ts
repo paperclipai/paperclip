@@ -129,7 +129,7 @@ export async function recordNativeResponsePublicationAttempt(db: Db, input: {
  * published reply's `commentId`. It settles an open retry receipt atomically
  * with publication, and is empty when no retry is open. */
 export function settledResponsePublicationSql() {
-  return sql`(case when ${heartbeatRuns.resultJson} #>> '{responsePublication,state}' = 'retrying'
+  return sql`(case when ${heartbeatRuns.resultJson} #>> '{responsePublication,state}' in ('retrying', 'failed')
     then jsonb_build_object('responsePublication', ((${heartbeatRuns.resultJson} -> 'responsePublication') - 'nextAttemptAt')
       || jsonb_build_object('state', 'resolved', 'resolvedAt', ${new Date().toISOString()}::text))
     else '{}'::jsonb end)`;

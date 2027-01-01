@@ -1376,10 +1376,19 @@ async function recoverCommittedNativeChatResponseInScope(
               sql`${heartbeatRunEvents.payload}->'prpEvent'->>'runId' = ${run.id}`,
               sql`${heartbeatRunEvents.payload}->'prpEvent'->>'normalizedSessionId' = ${run.nativeSessionId}`) : undefined,
             sql`${heartbeatRunEvents.payload}->'prpEvent'->>'turnId' = ${accepted.turnId}`,
-            sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,kind}' = 'agentMessage'`,
-            currentConversation || boardResponseTaskReply
-              ? inArray(sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,channel}'`, ["final", "unknown"])
-              : sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,channel}' = 'final'`,
+            or(
+              and(
+                inArray(sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,kind}'`, ["agentMessage", "assistant_message"]),
+                currentConversation || boardResponseTaskReply
+                  ? inArray(sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,channel}'`, ["final", "unknown"])
+                  : sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,channel}' = 'final'`,
+              ),
+              and(
+                sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,kind}' is null`,
+                sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,item,type}' = 'agentMessage'`,
+                sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,item,phase}' = 'final_answer'`,
+              ),
+            ),
           )).orderBy(desc(heartbeatRunEvents.seq)).limit(200);
         const proposedItemIds = completedPlanProposalIds(await tx.select({ payload: heartbeatRunEvents.payload })
           .from(heartbeatRunEvents).where(and(

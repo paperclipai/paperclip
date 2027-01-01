@@ -20499,6 +20499,39 @@ describe("native session bounded recovery", () => {
     }
   });
 
+  it("logs the original redacted post-result exception before rethrowing its control wrapper", async () => {
+    const secret = "synthetic-post-result-secret";
+    const failure = new Error(`original settlement failed: ${secret}`);
+    failure.stack = `Error: ${failure.message}\n    at SYNTHETIC_ORIGINAL_FRAME`;
+    const logs: string[] = [], events: unknown[] = [];
+    const base = leaseDb();
+    const db = { ...base, transaction: async (operation: (tx: Db) => Promise<unknown>) => base.transaction(async tx => {
+      const wrapped = Object.create(tx) as Db;
+      wrapped.update = ((table: unknown) => ({ set: (values: Record<string, unknown>) => {
+        const update = tx.update(table as never).set(values);
+        return values.failureDetail ? { where: () => ({ returning: async () => [] }) } : update;
+      } })) as Db["update"];
+      wrapped.select = ((...args: Parameters<Db["select"]>) => {
+        const select = tx.select(...args);
+        return { from: (table: unknown) => {
+          const query = select.from(table as never);
+          return Object.assign(query, { innerJoin: () => query,
+            catch: (handler: (error: unknown) => unknown) => Promise.resolve(query).catch(handler) });
+        } };
+      }) as Db["select"];
+      return operation(wrapped);
+    }) } as Db;
+    state.execute.mockReset().mockRejectedValueOnce(failure);
+    await expect(executePaperclipNativeSession({ db, execution, runnerInstanceId: "runner", outputSecrets: [secret],
+      onLog: async (_stream, text) => { logs.push(text); }, onEvent: async event => { events.push(event); },
+    })).rejects.toThrow("native_session_lease_lost");
+    expect(logs.join("")).toContain("original settlement failed:");
+    expect(logs.join("")).toContain("SYNTHETIC_ORIGINAL_FRAME");
+    expect(logs.join("")).not.toContain(secret);
+    expect(events).toContainEqual(expect.objectContaining({ eventType: "native.post_result_failure",
+      payload: { stage: "post_result_execution", category: "execution_failure", resultAlreadyAccepted: true } }));
+  });
+
   it("redacts secret-bound environment values from native failure writes and logs and gives them to the control plane port", async () => {
     const secret = "sk_test_synthetic_native_failure_value";
     const failure = new Error(`native provider failed: ${secret}`);
