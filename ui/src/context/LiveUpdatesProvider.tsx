@@ -3167,6 +3167,21 @@ function invalidateActivityQueries(
         queryClient.invalidateQueries({ queryKey: queryKeys.issues.activity(ref) });
       }
     }
+    if (entityId && (action?.startsWith("record.document_annotation_") || action === "record.document_suggestion_updated")) {
+      queryClient.invalidateQueries({ queryKey: queryKeys.records.documentAnnotations(entityId, "notes") });
+      return;
+    }
+    if (entityId && action === "record.document_updated") {
+      queryClient.invalidateQueries({ queryKey: queryKeys.records.all(companyId), refetchType: "none" });
+      for (const queryKey of [
+        queryKeys.records.detail(companyId, entityId),
+        ["records", companyId, "history", entityId],
+        ["records", companyId, "document-revisions", entityId],
+      ]) {
+        queryClient.invalidateQueries({ queryKey });
+      }
+      return;
+    }
     queryClient.invalidateQueries({ queryKey: queryKeys.records.all(companyId) });
     return;
   }

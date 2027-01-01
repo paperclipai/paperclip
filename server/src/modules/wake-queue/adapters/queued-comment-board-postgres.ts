@@ -486,7 +486,7 @@ export function createQueuedCommentSteeringAdapter(db: Db): QueuedCommentSteerin
             });
           },
           async deliver(message, identity) {
-            const [withContext] = await withDocumentQuestions(tx as unknown as Db, companyId,
+            const [withContext] = await withDocumentQuestions(tx as unknown as Db, companyId, targetRunId,
               await withReplyContext(tx, { companyId }, [{ id: commentId, body: message }]), true);
             delivered ??= await deliverSteeredMessage(db, {
               executor: tx, companyId, runId: targetRunId, messageId: commentId, message: withContext!.body, identity,

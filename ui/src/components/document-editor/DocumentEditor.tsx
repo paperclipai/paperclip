@@ -24,6 +24,9 @@ import type { DocumentKeymapHandlers } from "./extensions/document-keymap";
 import type { TriggerMenuHandlers } from "./extensions/trigger-menu";
 import { readHeadings } from "./headings";
 import { readOpenConversation, storeOpenConversation } from "./review/open-conversation";
+import { LivePeople } from "./live/LivePeople";
+import type { LiveDocumentBinding } from "./live/live-document-session";
+import { useLiveDocument, useLiveSession } from "./live/use-live-document";
 import { reviewState } from "./review/review-plugin";
 import type { TextRange } from "./review/text-map";
 import { threadKind, isOwnThread, type DocumentEditorMode, type DocumentReviewController } from "./review/types";
@@ -75,7 +78,7 @@ export interface DocumentEditorProps {
   submitKey?: ComposerSubmitKey;
   imageUploadHandler?: (file: File) => Promise<string>;
   onDropFile?: (file: File) => Promise<void>;
-  resolveMediaSource?: (source: string) => string;
+  resolveMediaSource?: (source: string) => string | null;
   openImage?: OpenDocumentImage;
   mentions?: MentionOption[];
   companyId?: string | null;
@@ -89,6 +92,7 @@ export interface DocumentEditorProps {
   focusTarget?: DocumentFocusTarget | null;
   documentRef?: string;
   chrome?: DocumentEditorChrome;
+  live?: LiveDocumentBinding;
 }
 
 const WIDE_WIDTH = 1040;
@@ -140,6 +144,7 @@ export const DocumentEditor = forwardRef<DocumentEditorRef, DocumentEditorProps>
     focusTarget,
     documentRef,
     chrome,
+    live: liveBinding,
   },
   ref,
 ) {
@@ -196,16 +201,21 @@ export const DocumentEditor = forwardRef<DocumentEditorRef, DocumentEditorProps>
   );
   const ownIds = useMemo(() => new Set(own.map(({ id }) => id)), [own]);
   const sync = useSuggestionSync(own, review);
-  const { editor, getSource, getBase, getMarkdown } = useDocumentContent({
+  const contentMode = isSuggesting ? "suggesting" : mode === "viewing" ? "viewing" : "editing";
+  const liveSession = useLiveSession(liveBinding);
+  const isLive = useCallback(() => liveSession?.isLive ?? false, [liveSession]);
+  const { editor, host, getSource, getBase, getMarkdown } = useDocumentContent({
     value,
     onChange,
-    mode: isSuggesting ? "suggesting" : mode === "viewing" ? "viewing" : "editing",
+    mode: contentMode,
     isEditable,
     ariaLabel,
     own,
     sync,
     extensions,
+    isLive,
   });
+  const live = useLiveDocument({ session: liveSession, binding: liveBinding, editor, host, mode: contentMode });
   const pageSettings = usePageSettings(editor) ?? (DEFAULT_PAGE_SETTINGS as PageSettings);
 
   const flush = useCallback(
@@ -226,9 +236,9 @@ export const DocumentEditor = forwardRef<DocumentEditorRef, DocumentEditorProps>
   const actions = useThreadActions({
     editor,
     review,
-    getValue: () => latest.current.value,
+    getValue: () => (isLive() ? getSource().markdown : latest.current.value),
     getMarkdown,
-    getBase,
+    getBase: () => getBase() ?? (isLive() ? getSource() : null),
     flush,
     onFocusThread: focusThread,
   });
@@ -478,7 +488,11 @@ export const DocumentEditor = forwardRef<DocumentEditorRef, DocumentEditorProps>
             <DocumentTopBar
               editor={editor}
               mode={mode}
-              chrome={{ ...chrome, onModeChange: (next) => void changeMode(next) }}
+              chrome={{
+                ...chrome,
+                people: <LivePeople editor={editor} live={live} />,
+                onModeChange: (next) => void changeMode(next),
+              }}
               commentCount={review ? openThreads.length : null}
               isPanelOpen={isPanelOpen}
               onPanelOpenChange={togglePanel}

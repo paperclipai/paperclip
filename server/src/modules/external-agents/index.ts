@@ -23,7 +23,7 @@ export {
   type ExternalAdmissionTransaction,
 } from "./admission.js";
 
-export { dotRunnerBroker, createDotRunnerMcpTools, isDotBindingUnavailableReason, type DotBindingUnavailableReason } from "./dot.js";
+export { dotRunnerBroker, createDotRunnerMcpTools, isDotBindingUnavailableReason, noPendingDotAcceptance, type DotBindingUnavailableReason } from "./dot.js";
 export { connectionActivity } from "./connection-activity.js";
 export { collectedDuetRuns, duetPickupStatesForRuns, duetPickupWindow, uncollectedDuetRunSql, type DuetPickupState } from "./duet-pickup.js";
 export { canResumeDuetReset, duetResetCommandSql, duetResetMetadata, lockDuetReset, queuedDuetResets } from "./duet-reset.js";

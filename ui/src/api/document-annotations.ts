@@ -19,7 +19,8 @@ export interface DocumentAnnotationListOptions extends RequestOptions {
 
 export type DocumentAnnotationTarget =
   | { kind: "issue"; issueId: string; documentKey: string }
-  | { kind: "routine"; routineId: string; documentKey: "description" };
+  | { kind: "routine"; routineId: string; documentKey: "description" }
+  | { kind: "record"; companyId: string; recordId: string; documentKey: "notes" };
 
 function issueTarget(issueId: string, documentKey: string): DocumentAnnotationTarget {
   return { kind: "issue", issueId, documentKey };
@@ -28,6 +29,9 @@ function issueTarget(issueId: string, documentKey: string): DocumentAnnotationTa
 function targetBasePath(target: DocumentAnnotationTarget) {
   if (target.kind === "routine") {
     return `/routines/${target.routineId}/description/annotations`;
+  }
+  if (target.kind === "record") {
+    return `/companies/${target.companyId}/records/${target.recordId}/document/annotations`;
   }
   return `/issues/${target.issueId}/documents/${encodeURIComponent(target.documentKey)}/annotations`;
 }

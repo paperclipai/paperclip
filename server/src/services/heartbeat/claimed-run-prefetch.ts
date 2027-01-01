@@ -842,6 +842,7 @@ export function createWarmAttemptWave1Loaders<
           prefetched.run.companyId,
           hintedIssueId,
           hintedWakeCommentIds,
+          prefetched.run.id,
         ),
       loadReadByEarlierTurn: () =>
         hintedIssueId &&

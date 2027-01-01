@@ -15,7 +15,7 @@ import { useCompany } from "@/context/CompanyContext";
 import { queryKeys } from "@/lib/queryKeys";
 import { buildAgentOnboardingPrompt } from "@/lib/agent-onboarding-prompt";
 import { dotConnectionQuery } from "@/lib/dot-connection-query";
-import { buildDotSetupPrompt } from "@/lib/dot-setup-prompt";
+import { buildDotSetupPrompt, dotTestExpired, dotVerificationTarget } from "@/lib/dot-setup-prompt";
 import { GrokBotSetup } from "./GrokBotSetup";
 import { DuetSetup } from "./DuetSetup";
 import { MuseFreshSetup } from "./MuseFreshSetup";
@@ -110,7 +110,7 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
   const museDisabledReason = museHidden
     ? "Muse is managed by your hosting operator. Contact support to request access."
     : "Enable Muse in experimental settings to connect your personal Muse.";
-  const options = dotConnectionQuery(companyId, preset === "dot" ? invitation?.agent.id : undefined, "invitation");
+  const options = dotConnectionQuery(companyId, preset === "dot" ? invitation?.agent.id : undefined, "invitation", dotUserId);
   const key = options.queryKey;
   const state = useQuery(options);
   const generate = useMutation({
@@ -215,7 +215,9 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
     }, Math.max(0, Date.parse(pairing.expiresAt) - Date.now()));
     return () => window.clearTimeout(timer);
   }, [pairing]);
-  const connectionUnavailable = state.data?.enabled === false
+  const verification = dotIdentityReady && state.isSuccess && state.isFetchedAfterMount && !pair.isPending
+    ? dotVerificationTarget(state.data, companyId, invitation?.agent.id, dotUserId ?? undefined) : undefined;
+  const connectionUnavailable = state.data?.enabled === false || verification === "reconnect"
     || (binding?.connected === false && (binding.status === "ready" || binding.status === "connected"));
   const checksReady = binding?.connected && binding.status === "ready" && binding.subscriptionVerified;
   const agentReady = state.data?.agentLifecycleState === "ready" && state.data.canConfigureConnection;
@@ -234,7 +236,7 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
       : binding?.subscriptionExpired ? "subscription_expired"
       : checksReady && !agentReady && !finishingSetup ? "agent_unavailable"
       : promptUnavailable ? invalidPromptExpiry ? "prompt_expiry_invalid" : pendingBinding ? "prompt_unavailable" : "prompt_missing"
-      : binding?.challengeExpiresAt && !binding.hasPendingChallenge && binding.status !== "ready" ? "event_timeout" : undefined,
+      : dotTestExpired(binding) ? "event_timeout" : undefined,
   };
   const pendingApproval = (state.data?.agentStatus ?? invitation?.agent.status) === "pending_approval";
   const unavailable = state.data && !state.data.canConfigureConnection && !pendingApproval;
@@ -297,6 +299,8 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
         approvalHref={pendingApproval && invitation?.approvalId ? `/approvals/${invitation.approvalId}` : undefined}
         dotApprovalPending={preset === "dot" && pendingApproval && !invitation?.approvalId}
         dotAccountPending={preset === "dot" && !dotIdentityReady}
+        dotVerification={verification === "reconnect" ? undefined : verification}
+        dotReconnectAgentId={verification === "reconnect" ? invitation?.agent.id : undefined}
         onSelect={kind => { if (kind === "dot" && dotDisabledReason) return; setPreset(kind); if (kind !== "muse" && kind !== "grok_bot" && kind !== "claude_duet" && (kind === "dot" ? !invitation : !genericPrompt)) generate.mutate(kind); }}
         onBack={backFromInvite} onClose={preset ? () => {
           if (preset === "dot" && connection.phase === "ready" && !connection.problem) storeDotInvitationAgent(dotStorageKey, null);

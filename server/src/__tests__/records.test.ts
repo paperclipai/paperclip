@@ -3513,11 +3513,17 @@ describeEmbeddedPostgres("Record file, image, and video attachments & private as
       .send({})
       .expect(409);
 
+    await request(app)
+      .post(`/api/companies/${companyId}/records/${recordId}/document/revisions/${rev5Meta.id}/restore`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ baseRevisionId: rev5Meta.id })
+      .expect(409);
+
     // Restoring rev 5 appends rev 13 with rev 5's body and logs a document_updated history entry
     const restoreRes = await request(app)
       .post(`/api/companies/${companyId}/records/${recordId}/document/revisions/${rev5Meta.id}/restore`)
       .set("x-test-user-id", ownerUserId)
-      .send({})
+      .send({ baseRevisionId: latestMeta.id })
       .expect(200);
     expect(restoreRes.body.restoredFromRevisionNumber).toBe(5);
     expect(restoreRes.body.document.latestRevisionNumber).toBe(13);
