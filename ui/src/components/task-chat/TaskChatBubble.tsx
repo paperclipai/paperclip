@@ -1,5 +1,6 @@
 import { ProjectChatLaneAgentContext } from "@/components/project-chat/project-chat-room";
 import { uiStyle } from "@/lib/ui-refresh";
+import { ChatShareMessageButton } from "../chat-sharing/ChatShareMessageButton";
 import { QuestionResponseSummary } from "./QuestionAnswerValue";
 import { questionSetForInteraction, questionResponseForInteraction } from "@/lib/question-card";
 import { CoordinatorRelativeTime } from "@/components/coordinator/CoordinatorRelativeTime";
@@ -739,10 +740,11 @@ function TaskChatBubbleContent({
             <div
               data-testid="task-chat-bubble-footer"
               className={cn(
-                "ml-auto flex min-h-7 shrink-0 items-center justify-end",
+                "ml-auto flex min-h-7 shrink-0 items-center justify-end gap-1",
                 MESSAGE_FOOTER_HOVER_CLASS,
               )}
             >
+              {item.author === "human" ? <ChatShareMessageButton itemId={item.id} /> : null}
               <span
                 tabIndex={0}
                 className="rounded-sm text-(length:--text-micro) text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"

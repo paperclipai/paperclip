@@ -1,6 +1,8 @@
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCompany } from "@/context/CompanyContext";
+import { applyCompanyPrefix } from "@/lib/company-routes";
 import { CHAT_SHARE_MAX_ITEMS, CHAT_SHARE_MAX_NOTE_LENGTH, CHAT_SHARE_MAX_RECIPIENTS, type ChatShareBlockReason } from "@paperclipai/shared";
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowUp, ChevronDown, MessageSquareQuote, TriangleAlert, X } from "lucide-react";
 import { agentChatsApi } from "@/api/agentChats";
 import { chatSharesApi } from "@/api/chatShares";
@@ -15,6 +17,7 @@ import { isAgentTaskTarget } from "@/lib/company-members";
 import { createUuid } from "@/lib/uuid";
 import { companyUserDirectoryQueryOptions } from "@/lib/companyUserDirectoryQuery";
 import { issueDetailQueryOptions } from "@/lib/issueDetailQuery";
+import { queryKeys } from "@/lib/queryKeys";
 import { cn } from "@/lib/utils";
 import { taskChatComposerSurfaceClasses } from "../task-chat/composer-surface";
 import { ChatShareExcerpt, type ExcerptFile } from "./ChatShareExcerpt";
@@ -118,6 +121,7 @@ export function ChatShareComposer({
 }) {
   const selection = useChatShareSelection()!;
   const { pushToast } = useToast();
+  const queryClient = useQueryClient();
   const { draft, setDraft } = selection;
   const { recipients, note } = draft;
   const setRecipients = (update: (current: readonly Person[]) => readonly Person[]) =>
@@ -169,6 +173,9 @@ export function ChatShareComposer({
   const tooManyItems = refs.length > CHAT_SHARE_MAX_ITEMS;
   const recipientsFull = recipients.length >= CHAT_SHARE_MAX_RECIPIENTS;
 
+  const { companies } = useCompany();
+  const sentSharesHref = applyCompanyPrefix("/shares", companies.find((company) => company.id === companyId)?.issuePrefix);
+
   const send = useMutation({
     // The variable names the selection this send began in.
     mutationFn: async (_attempt: number) => {
@@ -210,7 +217,14 @@ export function ChatShareComposer({
       }
     },
     onSuccess: (_result, attempt) => {
-      pushToast({ title: `Sent to ${listNames(reachable.map((person) => person.name))}`, tone: "success" });
+      pushToast({
+        title: `Sent to ${listNames(reachable.map((person) => person.name))}`,
+        tone: "success",
+        // The link names the company the share was sent in, so it still
+        // opens that company's sent shares after the viewer switches company.
+        ...(reachable.some((person) => person.kind === "user") ? { action: { label: "View sent", href: sentSharesHref } } : {}),
+      });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.chatShares.sent(companyId) });
       // A send can finish after Cancel, when the reader may already be writing
       // another share. Only the selection this send began in is closed.
       if (selection.attempt() === attempt) selection.cancel();

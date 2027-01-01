@@ -5,6 +5,7 @@ import type {
   CreateChatShareInput,
   ReceivedChatShare,
   ReceivedChatSharesPage,
+  SentChatSharesPage,
 } from "@paperclipai/shared";
 import { api, type RequestOptions } from "./client";
 
@@ -19,6 +20,14 @@ export const chatSharesApi = {
       `/companies/${companyId}/chat-shares/received${before ? `?before=${encodeURIComponent(before)}` : ""}`,
       options,
     ),
+  /** One page of the shares the caller sent, newest first. */
+  listSentPage: (companyId: string, before?: string | null, options?: RequestOptions) =>
+    api.get<SentChatSharesPage>(
+      `/companies/${companyId}/chat-shares/sent${before ? `?before=${encodeURIComponent(before)}` : ""}`,
+      options,
+    ),
+  markUnread: (companyId: string, shareId: string) =>
+    api.delete<{ readAt: null }>(`/companies/${companyId}/chat-shares/${shareId}/read`),
   get: (companyId: string, shareId: string, options?: RequestOptions) =>
     api.get<ReceivedChatShare>(`/companies/${companyId}/chat-shares/${shareId}`, options),
   markRead: (companyId: string, shareId: string) =>

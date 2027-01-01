@@ -129,6 +129,7 @@
               "api/issues",
               "api/approvals",
               "api/attention",
+              "api/chat-sharing",
               "api/goals-and-projects",
               "api/costs",
               "api/secrets",

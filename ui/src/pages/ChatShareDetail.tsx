@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ChatShareItem, ReceivedChatShare } from "@paperclipai/shared";
 import { MessageSquareShare, Paperclip } from "lucide-react";
 import { chatSharesApi } from "@/api/chatShares";
-import { experimentalSettingsQueryOptions } from "@/api/companies-query";
+import { experimentalSettingsQueryOptions, useAccountSessionQuery } from "@/api/companies-query";
 import { AgentIdentity } from "@/components/AgentIdentity";
 import { resolveSharedMessageImageSrc } from "@/components/chat-sharing/share-image-src";
 import { Identity } from "@/components/Identity";
@@ -104,6 +104,10 @@ export function ChatShareDetail() {
     refetchOnWindowFocus: false,
   });
   const { data: share } = shareQuery;
+  const sessionQuery = useAccountSessionQuery();
+  const session = sessionQuery.data;
+  const currentUserId = session?.user.id ?? session?.session.userId ?? null;
+  const sentByMe = !!share && !!currentUserId && share.createdByUserId === currentUserId;
   const shareView = useQueryView(shareQuery);
 
   const directoryQuery = useQuery(companyUserDirectoryQueryOptions(selectedCompanyId, { enabled: !!share }));
@@ -120,8 +124,12 @@ export function ChatShareDetail() {
   usePageContentReady(!shareId || (settingsSettled && !waitingForShare));
 
   useEffect(() => {
-    setBreadcrumbs([{ label: "Inbox", href: "/inbox" }, { label: "Shared messages" }]);
-  }, [setBreadcrumbs]);
+    setBreadcrumbs(
+      sentByMe
+        ? [{ label: "Inbox", href: "/inbox" }, { label: "Sent shares", href: "/shares" }, { label: "Shared messages" }]
+        : [{ label: "Inbox", href: "/inbox" }, { label: "Shared messages" }],
+    );
+  }, [setBreadcrumbs, sentByMe]);
 
   // Opening a share reads it. The server holds the read state, so the Inbox
   // row and the sidebar count follow from a refetch. A failure is shown on
@@ -136,13 +144,27 @@ export function ChatShareDetail() {
     },
   });
   const sendRead = markRead.mutate;
-  const markedReadRef = useRef<string | null>(null);
+  // Opening happens once per share on this page, whether or not the share was
+  // unread then. A share marked unread elsewhere while this page stays open
+  // arrives here unread again, and that choice is kept.
+  //
+  // The opening is taken from what the server says now, not from a saved copy
+  // that a refresh is about to replace: a share marked unread while this page
+  // was closed still has its old read time saved here.
+  const shareIsCurrent = sharingEnabled
+    && !shareQuery.isFetching
+    && (shareQuery.isFetchedAfterMount || !shareQuery.isStale)
+    && !shareQuery.isError;
+  const openedShareRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!share || !selectedCompanyId || share.readAt !== null) return;
-    if (markedReadRef.current === share.id) return;
-    markedReadRef.current = share.id;
+    if (!share || !selectedCompanyId || !shareIsCurrent) return;
+    // The sender can open a share without being one of its recipients; there is nothing of theirs to mark.
+    if (!currentUserId || !share.recipients.some((recipient) => recipient.type === "user" && recipient.id === currentUserId)) return;
+    if (openedShareRef.current === share.id) return;
+    openedShareRef.current = share.id;
+    if (share.readAt !== null) return;
     sendRead({ companyId: selectedCompanyId, shareId: share.id });
-  }, [share, selectedCompanyId, sendRead]);
+  }, [share, selectedCompanyId, shareIsCurrent, currentUserId, sendRead]);
 
   const notFound = <p className="text-sm text-muted-foreground">Shared messages not found.</p>;
   if (!shareId) return notFound;
@@ -180,6 +202,16 @@ export function ChatShareDetail() {
   return (
     <div className="space-y-6 max-w-3xl">
       {/* The messages stay; a failed lookup of names is said, with a retry. */}
+      {/* Without the viewer, the share cannot be marked read and the sender's view of who read it is not shown. */}
+      {sessionQuery.error && session === undefined ? (
+        <QueryErrorState
+          size="inline"
+          error={sessionQuery.error}
+          action="check who is signed in"
+          onRetry={() => void sessionQuery.refetch()}
+          retrying={sessionQuery.isFetching}
+        />
+      ) : null}
       {directoryQuery.error && !directory ? (
         <QueryErrorState
           size="inline"
@@ -219,6 +251,18 @@ export function ChatShareDetail() {
         </div>
         {note ? (
           <p className={cn("text-sm whitespace-pre-wrap break-words", ANALYTICS_WORK_CONTENT_CLASS)}>{note}</p>
+        ) : null}
+        {sentByMe ? (
+          <ul data-testid="chat-share-recipients" className="flex list-none flex-col gap-1 p-0 pt-2 border-t border-border/60">
+            {share.recipients.map((recipient) => (
+              <li key={`${recipient.type}:${recipient.id}`} className="flex items-center justify-between gap-2 text-xs">
+                <Identity name={users.get(recipient.id)?.label ?? "Someone"} avatarUrl={users.get(recipient.id)?.image} size="sm" />
+                <span className="text-muted-foreground">
+                  {recipient.readAt ? `Read ${new Date(recipient.readAt).toLocaleString()}` : "Not opened yet"}
+                </span>
+              </li>
+            ))}
+          </ul>
         ) : null}
         <div className="pt-2 border-t border-border/60">
           <p className="text-xs text-muted-foreground mb-1.5">From task</p>

@@ -94,6 +94,26 @@ export interface ReceivedChatSharesPage {
   nextBefore: string | null;
 }
 
+/** One row of the sender's list: what was sent, to whom, and who has opened it. Never the shared content. */
+export interface SentChatShareSummary {
+  id: string;
+  companyId: string;
+  issueId: string;
+  issueIdentifier: string | null;
+  issueTitle: string;
+  note: string | null;
+  createdAt: string;
+  messageCount: number;
+  artifactCount: number;
+  recipients: ChatShareRecipient[];
+}
+
+/** One page of sent shares, newest first; `nextBefore` works as in {@link ReceivedChatSharesPage}. */
+export interface SentChatSharesPage {
+  shares: SentChatShareSummary[];
+  nextBefore: string | null;
+}
+
 export const CHAT_SHARE_RECEIVED_PAGE_SIZE = 100;
 
 /**

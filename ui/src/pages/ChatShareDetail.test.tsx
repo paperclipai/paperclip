@@ -17,12 +17,14 @@ const api = vi.hoisted(() => ({
   experimentalSettings: vi.fn(),
   directory: vi.fn(),
   agents: vi.fn(),
+  session: vi.fn(),
 }));
 
 vi.mock("@/api/chatShares", () => ({ chatSharesApi: { get: api.getShare, markRead: api.markRead } }));
 vi.mock("@/api/instanceSettings", () => ({ instanceSettingsApi: { getExperimental: api.experimentalSettings } }));
 vi.mock("@/api/access", () => ({ accessApi: { listUserDirectory: api.directory } }));
 vi.mock("@/api/agents", () => ({ agentsApi: { list: api.agents } }));
+vi.mock("@/api/auth", () => ({ authApi: { getSession: (...args: unknown[]) => api.session(...args) } }));
 vi.mock("@/context/CompanyContext", () => ({ useCompany: () => ({ selectedCompanyId: "company-1" }) }));
 vi.mock("@/context/BreadcrumbContext", () => ({ useBreadcrumbs: () => ({ setBreadcrumbs: vi.fn() }) }));
 vi.mock("@/hooks/usePageContentReady", () => ({ usePageContentReady: () => {} }));
@@ -78,6 +80,7 @@ describe("ChatShareDetail", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     api.experimentalSettings.mockResolvedValue({ enableChatSharing: true });
+    api.session.mockResolvedValue({ user: { id: "user-1" }, session: { userId: "user-1" } });
     api.directory.mockResolvedValue({
       users: [{ principalId: "user-2", status: "active", user: { id: "user-2", name: "Dana Sender", email: null, image: null } }],
     });
@@ -140,11 +143,68 @@ describe("ChatShareDetail", () => {
     expect(api.markRead).toHaveBeenCalledTimes(1);
   });
 
+  it("shows the sender who has opened the share and marks nothing read for them", async () => {
+    api.session.mockResolvedValue({ user: { id: "user-2" }, session: { userId: "user-2" } });
+    api.getShare.mockResolvedValue(share({ recipients: [{ type: "user", id: "user-1", readAt: null }] }));
+    await render();
+    await vi.waitFor(() => expect(container.querySelector("[data-testid=chat-share-recipients]")).not.toBeNull());
+    expect(container.querySelector("[data-testid=chat-share-recipients]")?.textContent).toContain("Not opened yet");
+    expect(api.markRead).not.toHaveBeenCalled();
+  });
+
   it("does not mark an already read share", async () => {
     api.getShare.mockResolvedValue(share({ readAt: "2026-12-01T13:00:00.000Z" }));
     await render();
     await vi.waitFor(() => expect(container.textContent).toContain("Quarterly budget"));
     expect(api.markRead).not.toHaveBeenCalled();
+  });
+
+  it("keeps a share unread when it is marked unread elsewhere while this page is open", async () => {
+    api.getShare.mockResolvedValue(share({ readAt: "2026-12-01T13:00:00.000Z" }));
+    await render();
+    await vi.waitFor(() => expect(container.textContent).toContain("Quarterly budget"));
+
+    api.getShare.mockResolvedValue(share({ readAt: null }));
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: queryKeys.chatShares.detail("company-1", "share-1") });
+    });
+    expect(api.getShare).toHaveBeenCalledTimes(2);
+    expect(client.getQueryData<ReceivedChatShare>(queryKeys.chatShares.detail("company-1", "share-1"))?.readAt).toBeNull();
+    // A mutation calls its function a tick after it starts.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(api.markRead).not.toHaveBeenCalled();
+  });
+
+  it("marks a reopened share read when the saved copy still says read but the server says unread", async () => {
+    const detailKey = queryKeys.chatShares.detail("company-1", "share-1");
+    client.setQueryData(detailKey, share({ readAt: "2026-12-01T13:00:00.000Z" }));
+    await client.invalidateQueries({ queryKey: detailKey });
+    api.getShare.mockResolvedValue(share({ readAt: null }));
+
+    await render();
+    await vi.waitFor(() => expect(api.markRead).toHaveBeenCalledWith("company-1", "share-1"));
+    expect(api.markRead).toHaveBeenCalledTimes(1);
+  });
+
+  it("waits for a refresh that succeeds before it takes the share as opened", async () => {
+    const detailKey = queryKeys.chatShares.detail("company-1", "share-1");
+    client.setQueryData(detailKey, share({ readAt: "2026-12-01T13:00:00.000Z" }));
+    await client.invalidateQueries({ queryKey: detailKey });
+    api.getShare.mockRejectedValueOnce(new Error("offline")).mockResolvedValue(share({ readAt: null }));
+
+    await render();
+    await vi.waitFor(() => expect(api.getShare).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(api.markRead).not.toHaveBeenCalled();
+
+    await act(async () => {
+      await client.refetchQueries({ queryKey: detailKey });
+    });
+    await vi.waitFor(() => expect(api.markRead).toHaveBeenCalledTimes(1));
   });
 
   it("shows a failed read on the page with a retry", async () => {
@@ -169,6 +229,19 @@ describe("ChatShareDetail", () => {
     }
     await vi.waitFor(() => expect(container.textContent).not.toContain("people down"));
     await vi.waitFor(() => expect(container.textContent).not.toContain("agents down"));
+  });
+
+  it("shows a failed read of who is signed in with a retry, and reads the share once it answers", async () => {
+    api.session.mockReset();
+    api.session.mockRejectedValueOnce(new Error("session down")).mockResolvedValue({ user: { id: "user-1" }, session: { userId: "user-1" } });
+    await render();
+    await vi.waitFor(() => expect(container.textContent).toContain("session down"));
+    expect(container.querySelector("[data-chat-share-item]")).not.toBeNull();
+    expect(api.markRead).not.toHaveBeenCalled();
+    const retry = [...container.querySelectorAll("button")].find((button) => /retry|try again/i.test(button.textContent ?? ""))!;
+    await act(async () => retry.click());
+    await vi.waitFor(() => expect(container.textContent).not.toContain("session down"));
+    await vi.waitFor(() => expect(api.markRead).toHaveBeenCalledTimes(1));
   });
 
   it("says not found when the server has no such share", async () => {

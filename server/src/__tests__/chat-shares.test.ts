@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import express from "express";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
@@ -164,7 +164,7 @@ describeEmbeddedPostgres("chat shares", { concurrent: false }, () => {
     await ctx.as(ctx.recipient).post(`${base}/${created.body.id}/read`);
     const reads = await db.select().from(activityLog).where(eq(activityLog.action, "chat_share.read"));
     expect(reads).toHaveLength(1);
-    expect(reads[0]?.details).toEqual({ recipientUserIds: [ctx.recipient] });
+    expect(reads[0]?.details).toEqual({ recipientUserIds: [ctx.recipient, ctx.sender] });
 
     // The company's activity feed returns share entries to its sender and recipients only.
     const feed = (viewer: string | null, entityType?: string) =>
@@ -185,6 +185,89 @@ describeEmbeddedPostgres("chat shares", { concurrent: false }, () => {
 
     const [logged] = await db.select().from(activityLog).where(eq(activityLog.action, "chat_share.created"));
     expect(logged?.entityId).toBe(created.body.id);
+  });
+
+  it("lists what the sender shared with each recipient's read state, and lets a recipient mark it unread", async () => {
+    const ctx = await seed();
+    const { issue, comment } = await ctx.task("open");
+    const base = `/api/companies/${ctx.companyId}/chat-shares`;
+    const created = await ctx
+      .as(ctx.sender)
+      .post(base)
+      .send({ issueId: issue.id, items: [{ type: "comment", id: comment.id }], recipients: [{ type: "user", id: ctx.recipient }], note: "FYI" });
+
+    const sent = await ctx.as(ctx.sender).get(`${base}/sent`);
+    expect(sent.status).toBe(200);
+    expect(sent.body.nextBefore).toBeNull();
+    expect(sent.body.shares).toEqual([
+      expect.objectContaining({ id: created.body.id, note: "FYI", messageCount: 1, artifactCount: 0, recipients: [{ type: "user", id: ctx.recipient, readAt: null }] }),
+    ]);
+    expect(sent.body.shares[0]).not.toHaveProperty("items");
+    expect((await ctx.as(ctx.recipient).get(`${base}/sent`)).body.shares).toEqual([]);
+
+    const read = await ctx.as(ctx.recipient).post(`${base}/${created.body.id}/read`);
+    expect((await ctx.as(ctx.sender).get(`${base}/sent`)).body.shares[0].recipients[0].readAt).toBe(read.body.readAt);
+
+    expect((await ctx.as(ctx.recipient).delete(`${base}/${created.body.id}/read`)).status).toBe(200);
+    expect((await ctx.as(ctx.recipient).get(`${base}/received`)).body.shares[0].readAt).toBeNull();
+    await ctx.as(ctx.recipient).delete(`${base}/${created.body.id}/read`);
+    const unreadEntries = await db.select().from(activityLog).where(eq(activityLog.action, "chat_share.unread"));
+    expect(unreadEntries).toHaveLength(1);
+    // The sender is in the live audience, so their open read states refresh.
+    expect(unreadEntries[0]!.details).toEqual({ recipientUserIds: [ctx.recipient, ctx.sender] });
+    const [readEntry] = await db.select().from(activityLog).where(eq(activityLog.action, "chat_share.read"));
+    expect(readEntry!.details).toEqual({ recipientUserIds: [ctx.recipient, ctx.sender] });
+    expect((await ctx.as(ctx.sender).delete(`${base}/${created.body.id}/read`)).status).toBe(404);
+  });
+
+  it("reports one change when a share is marked unread twice at once", async () => {
+    const ctx = await seed();
+    const { issue, comment } = await ctx.task("open");
+    const base = `/api/companies/${ctx.companyId}/chat-shares`;
+    const created = await ctx
+      .as(ctx.sender)
+      .post(base)
+      .send({ issueId: issue.id, items: [{ type: "comment", id: comment.id }], recipients: [{ type: "user", id: ctx.recipient }] });
+    await ctx.as(ctx.recipient).post(`${base}/${created.body.id}/read`);
+    const svc = chatShareService(db);
+    const results = await Promise.all([
+      svc.markUnread(ctx.companyId, created.body.id, ctx.recipient),
+      svc.markUnread(ctx.companyId, created.body.id, ctx.recipient),
+    ]);
+    expect(results.filter((result) => result.changed)).toHaveLength(1);
+  });
+
+  it("pages through sent and received shares one at a time without a repeat", async () => {
+    const ctx = await seed();
+    const { issue, comment } = await ctx.task("open");
+    const base = `/api/companies/${ctx.companyId}/chat-shares`;
+    const ids: string[] = [];
+    for (let index = 0; index < 4; index += 1) {
+      const created = await ctx
+        .as(ctx.sender)
+        .post(base)
+        .send({ issueId: issue.id, items: [{ type: "comment", id: comment.id }], recipients: [{ type: "user", id: ctx.recipient }] });
+      ids.unshift(created.body.id);
+    }
+    // Two shares in one millisecond, apart only below it: neither is skipped.
+    await db.update(chatShares).set({ createdAt: sql`'2026-01-01 00:00:00.000100+00'` }).where(eq(chatShares.id, ids[2]!));
+    await db.update(chatShares).set({ createdAt: sql`'2026-01-01 00:00:00.000900+00'` }).where(eq(chatShares.id, ids[1]!));
+    await db.update(chatShares).set({ createdAt: sql`'2025-12-31 00:00:00+00'` }).where(eq(chatShares.id, ids[3]!));
+    for (const [path, actor] of [["sent", ctx.sender], ["received", ctx.recipient]] as const) {
+      const seen: string[] = [];
+      let before: string | null = null;
+      let pages = 0;
+      do {
+        const page = await ctx.as(actor).get(`${base}/${path}`).query({ limit: 1, ...(before ? { before } : {}) });
+        expect(page.status).toBe(200);
+        seen.push(...page.body.shares.map((share: { id: string }) => share.id));
+        before = page.body.nextBefore;
+        pages += 1;
+      } while (before && pages < 10);
+      expect([...seen].sort()).toEqual([...ids].sort());
+      expect(pages).toBeLessThan(10);
+    }
+    expect((await ctx.as(ctx.sender).get(`${base}/sent`).query({ limit: 1 })).body.shares.map((share: { id: string }) => share.id)).toEqual([ids[0]]);
   });
 
   it("masks a secret registered for the task in what is shared, also one registered after the share", async () => {

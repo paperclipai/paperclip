@@ -12,6 +12,11 @@ function requireBoardUser(req: Request): string {
   return req.actor.userId;
 }
 
+/** The people whose connections receive a read or unread event: the reader and the share's sender. */
+function liveAudience(readerUserId: string, senderUserId: string | null): string[] {
+  return senderUserId && senderUserId !== readerUserId ? [readerUserId, senderUserId] : [readerUserId];
+}
+
 export function chatShareRoutes(db: Db) {
   const router = Router();
   const svc = chatShareService(db);
@@ -62,6 +67,15 @@ export function chatShareRoutes(db: Db) {
     res.json(await svc.listReceived(companyId, req.actor, userId, query.data));
   });
 
+  router.get("/companies/:companyId/chat-shares/sent", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    const userId = requireBoardUser(req);
+    const query = listReceivedChatSharesQuerySchema.safeParse(req.query);
+    if (!query.success) throw badRequest("Invalid query parameters", query.error.issues);
+    res.json(await svc.listSent(companyId, req.actor, userId, query.data));
+  });
+
   router.get("/companies/:companyId/chat-shares/:shareId", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
@@ -74,10 +88,11 @@ export function chatShareRoutes(db: Db) {
     assertCompanyAccess(req, companyId);
     const userId = requireBoardUser(req);
     const shareId = req.params.shareId as string;
-    const { readAt, changed } = await svc.markRead(companyId, shareId, userId);
+    const { readAt, changed, senderUserId } = await svc.markRead(companyId, shareId, userId);
     if (changed) {
       const actor = getActorInfo(req);
-      // Names only the reader, so the live event reaches their other tabs and nobody else.
+      // Names the reader and the sender, so the live event reaches the reader's
+      // other tabs and the sender's read states, and nobody else.
       await logActivity(db, {
         companyId,
         actorType: actor.actorType,
@@ -88,10 +103,34 @@ export function chatShareRoutes(db: Db) {
         action: "chat_share.read",
         entityType: "chat_share",
         entityId: shareId,
-        details: { recipientUserIds: [userId] },
+        details: { recipientUserIds: liveAudience(userId, senderUserId) },
       });
     }
     res.json({ readAt });
+  });
+
+  router.delete("/companies/:companyId/chat-shares/:shareId/read", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    const userId = requireBoardUser(req);
+    const shareId = req.params.shareId as string;
+    const { changed, senderUserId } = await svc.markUnread(companyId, shareId, userId);
+    if (changed) {
+      const actor = getActorInfo(req);
+      await logActivity(db, {
+        companyId,
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        agentId: actor.agentId,
+        runId: actor.runId,
+        agentApiKeyId: actor.agentApiKeyId,
+        action: "chat_share.unread",
+        entityType: "chat_share",
+        entityId: shareId,
+        details: { recipientUserIds: liveAudience(userId, senderUserId) },
+      });
+    }
+    res.json({ readAt: null });
   });
 
   return router;
