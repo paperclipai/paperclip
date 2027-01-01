@@ -1,9 +1,34 @@
-import { and, desc, eq, gt, isNotNull, sql } from "drizzle-orm";
-import { environmentLeases, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { and, desc, eq, exists, gt, isNotNull, ne, or, sql } from "drizzle-orm";
+import { environmentLeases, heartbeatRuns, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { hasRequiredWorkspaceRecovery, nativeRunHasNoWorkspaceAccess } from "../workspace-restore-recovery-state.js";
+import { nativeEffectiveRunTerminalStateSql } from "./native-accepted-outcome.js";
 import { preserveNativeFailedWorkspace } from "./native-failed-workspace-recovery.js";
 import { readNativeWorkspaceSyncReference } from "./native-workspace-sync.js";
+
+/** Read retry progress in one snapshot. The task decision commits before
+ * projectCommittedRun writes the final status and wakes execution control. */
+export async function nativeTaskRetryProgress(db: Pick<Db, "select">, run: typeof heartbeatRuns.$inferSelect, issueId: string) {
+  if (!run.finishedAt || run.runtimeMode !== "native" || run.nativeIssueId !== issueId) return null;
+  const projected = sql<boolean>`coalesce(${and(eq(heartbeatRuns.status, "succeeded"),
+    eq(heartbeatRuns.nativePhase, "committed"), isNotNull(heartbeatRuns.finishedAt))}, false)`;
+  const committedSuccess = exists(db.select({ id: nativeRunResults.id }).from(nativeRunFinalizations)
+    .innerJoin(nativeRunResults, and(eq(nativeRunResults.companyId, run.companyId), eq(nativeRunResults.issueId, issueId),
+      eq(nativeRunResults.runId, nativeRunFinalizations.runId), eq(nativeRunResults.id, nativeRunFinalizations.resultId)))
+    .where(and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.issueId, issueId),
+      eq(nativeRunFinalizations.runId, heartbeatRuns.id), eq(nativeRunFinalizations.phase, "committed"),
+      eq(nativeRunResults.schemaStatus, "accepted"), eq(nativeEffectiveRunTerminalStateSql(nativeRunResults.resultJson), "succeeded"))));
+  const [successor] = await db.select({ id: heartbeatRuns.id, projected }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.nativeIssueId, issueId),
+    eq(heartbeatRuns.agentId, run.agentId), eq(heartbeatRuns.runtimeMode, "native"),
+    gt(heartbeatRuns.startedAt, run.finishedAt),
+    or(projected, eq(heartbeatRuns.status, "running"),
+      and(ne(heartbeatRuns.status, "cancelled"), committedSuccess)),
+    sql`${heartbeatRuns.contextSnapshot}->>'previousRunId' = ${run.id}`,
+    sql`nullif(${heartbeatRuns.contextSnapshot}->>'taskRetryRequestId', '') is not null`,
+  )).orderBy(desc(projected), desc(heartbeatRuns.startedAt)).limit(1);
+  return successor ?? null;
+}
 
 export async function retireSupersededNativeRetry(db: Db, input: {
   run: typeof heartbeatRuns.$inferSelect;
@@ -21,15 +46,8 @@ export async function retireSupersededNativeRetry(db: Db, input: {
   const reference = readNativeWorkspaceSyncReference(run.runnerProfileJson?.nativeWorkspaceSync);
   if (reference?.state !== "prepared") return null;
 
-  const [successor] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.nativeIssueId, coordinator.issueId),
-    eq(heartbeatRuns.agentId, run.agentId), eq(heartbeatRuns.runtimeMode, "native"),
-    eq(heartbeatRuns.status, "succeeded"), eq(heartbeatRuns.nativePhase, "committed"),
-    gt(heartbeatRuns.startedAt, run.finishedAt), isNotNull(heartbeatRuns.finishedAt),
-    sql`${heartbeatRuns.contextSnapshot}->>'previousRunId' = ${run.id}`,
-    sql`nullif(${heartbeatRuns.contextSnapshot}->>'taskRetryRequestId', '') is not null`,
-  )).orderBy(desc(heartbeatRuns.startedAt)).limit(1);
-  if (!successor) return null;
+  const successor = await nativeTaskRetryProgress(db, run, coordinator.issueId);
+  if (!successor?.projected) return null;
   const [source] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
     eq(environmentLeases.id, reference.leaseId), eq(environmentLeases.companyId, run.companyId),
     eq(environmentLeases.heartbeatRunId, run.id), eq(environmentLeases.issueId, coordinator.issueId),

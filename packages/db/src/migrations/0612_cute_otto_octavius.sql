@@ -1,0 +1,1 @@
+ALTER TABLE "company_secret_proposals" ADD COLUMN "self_env_var_name" text;
