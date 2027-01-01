@@ -119,6 +119,7 @@ type ProjectionRun = Pick<typeof heartbeatRuns.$inferSelect,
   nativeResumeAt?: Date | null;
   /** When the native coordinator saved this run's terminal failure, if it did. */
   nativeFailedAt?: Date | null;
+  expiredAcceptedAssignment?: TaskInterruptionPresentation["expiredAcceptedAssignment"] | null;
   /** When native recovery of this run's provider failure last moved, while that recovery is still undecided. */
   providerRecoveryAt?: Date | null;
   /** A succeeded native run whose accepted result ran out of finalization retries; Retry applies it again. */
@@ -665,7 +666,8 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
       || (issue.status === "blocked" && Boolean(issue.unblockDescriptor)),
     actionEvidence: action?.evidence,
   })) return base;
-  return { ...base, state: "failed", canRetry: true, ...(projectAccess ? { projectAccess } : {}) };
+  return { ...base, state: "failed", canRetry: true, ...(projectAccess ? { projectAccess } : {}),
+    ...(run.expiredAcceptedAssignment ? { expiredAcceptedAssignment: run.expiredAcceptedAssignment } : {}) };
 }
 
 /** Tasks whose cleanup-gated run still has a live owner settling the gate: a
