@@ -8815,6 +8815,14 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
     </Suspense>
   );
 
+  const currentLiveRunIds = selectCurrentLiveRunIds({
+    liveRunIds: liveRunSummary.runIds,
+    activeRunIds: activeRunSummary.runIds,
+    hasActiveRun: resolvedHasActiveRun,
+    executionRunId: issue.executionRunId,
+  });
+  const supersededRetryStop = issue.interruption?.state === "resolved" && issue.interruption.retryStoppedBeforeStart
+    && currentLiveRunIds.some(id => id !== issue.interruption?.observedRunId);
   const taskChatThreadHeader = (
     <>
       {isMobile ? externallyConnectedBanner : null}
@@ -8876,12 +8884,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
             !isWorkspaceExportRecoverySuperseded(issue.activeRecoveryAction, {
               issueStatus: issue.status,
               hasLiveRuns,
-              liveRunIds: selectCurrentLiveRunIds({
-                liveRunIds: liveRunSummary.runIds,
-                activeRunIds: activeRunSummary.runIds,
-                hasActiveRun: resolvedHasActiveRun,
-                executionRunId: issue.executionRunId,
-              }),
+              liveRunIds: currentLiveRunIds,
               executionRunId: issue.executionRunId,
               retryOptimistic: taskRetry.optimistic,
             }) && (
@@ -8895,7 +8898,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
             </Suspense>
           )}
           <Suspense fallback={null}>
-            <LazyExecutionBlockerNotice className={shellSectionClass} presentation={issue.interruption} blockers={issue.blockedBy}
+            <LazyExecutionBlockerNotice className={shellSectionClass} presentation={supersededRetryStop ? null : issue.interruption} blockers={issue.blockedBy}
               issueId={issue.id} companyId={issue.companyId} agentName={agentMap.get(issue.assigneeAgentId ?? "")?.name}
               agentConfigHref={issue.assigneeAgentId && agentMap.get(issue.assigneeAgentId) ? agentDetailHref(agentRouteRef(agentMap.get(issue.assigneeAgentId)!), "runtime") : undefined}
               preconfiguredHome={agentMap.get(issue.assigneeAgentId ?? "")?.adapterConfig?.homeMode === "preconfigured"} projectName={issue.project?.name}

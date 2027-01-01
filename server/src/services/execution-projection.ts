@@ -33,6 +33,7 @@ import {
   museQueueWaitsByAgent, unacceptedExpirySql, type MuseQueueWait,
 } from "../modules/external-agents/index.js";
 import { isAcknowledgedLegacyUserStop } from "./run-cancellation.js";
+import { pendingRunRetryAt } from "./task-retry-eligibility.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "./runner-revision-mismatch.js";
 import { ACPX_STALLED_TOOL_ERROR_CODE } from "./native-runtime/native-provider-failure.js";
 import {
@@ -747,9 +748,7 @@ export function projectExecution(
         run.lastOutputAt ??
         run.startedAt
       )?.toISOString() ?? null,
-    retryAt:
-      (coordinator?.nextAttemptAt ?? (run.status === "scheduled_retry" ? run.scheduledRetryAt : null))?.toISOString() ??
-      null,
+    retryAt: (coordinator?.nextAttemptAt ?? pendingRunRetryAt(run))?.toISOString() ?? null,
     attempt: coordinator?.attempt ?? executionFailureRetryCount(run) + 1,
     maxAttempts: 3,
     recoveryOwner: null,

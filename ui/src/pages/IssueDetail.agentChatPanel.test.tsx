@@ -654,6 +654,25 @@ describe("AgentChat desktop side panel toggle", () => {
     return { agent, first: queued(1), second: queued(2) };
   }
 
+  it("retires a stopped retry notice when fresh pickup arrives before issue detail", async () => {
+    const { agent, first } = duetQueue();
+    const stopped = "cancelled-retry";
+    testState.issue = { ...CHAT_ISSUE, executionRunId: null, scheduledRetry: null, interruption: {
+      intentId: null, observedRunId: stopped, observedRunStatus: "cancelled", sourceRunIds: [stopped], responsibility: "system",
+      state: "resolved", retryStoppedBeforeStart: true, nextRetryAt: null, canRetry: false, userAction: null,
+    } };
+    testState.runs = [{ ...first, runId: stopped, status: "cancelled", execution: null, finishedAt: first.createdAt }];
+    await renderChat(testState.issue, { agent });
+    await vi.waitFor(() => expect(container.textContent).toContain("Retry stopped before it started."));
+    testState.liveRuns = [first];
+    await act(async () => {
+      client.setQueryData(queryKeys.issues.liveRuns(CHAT_ISSUE.id), [first]);
+    });
+    await flush();
+    await vi.waitFor(() => expect(container.textContent).toContain("Collect Duet turn 1."));
+    expect(container.textContent).not.toContain("Retry stopped before it started.");
+  });
+
   it.each([true, false])("stops the displayed Duet turn when a newer queued run appears first (execution lock %s)", async (hasLock) => {
     const { agent, first, second } = duetQueue();
     testState.issue = { ...CHAT_ISSUE, executionRunId: hasLock ? first.id : null };

@@ -127,6 +127,17 @@ describe("execution truth projection", () => {
     if (state === "continued") expect(projected.successorRunId).toBe("new");
   });
 
+  it("preserves legacy failure deadlines but excludes historical deadlines after retry promotion or Stop", () => {
+    const scheduledRetryAt = new Date(now.getTime() + 30_000);
+    const deadline = (status: string, scheduledRetryReason: string | null) =>
+      projectExecution(run({ status, scheduledRetryAt, scheduledRetryReason }), undefined, [], undefined, now).retryAt;
+    expect(deadline("failed", null)).toBe(scheduledRetryAt.toISOString());
+    expect(deadline("scheduled_retry", "transient_failure")).toBe(scheduledRetryAt.toISOString());
+    for (const status of ["queued", "running", "cancelled", "failed", "succeeded"]) {
+      expect(deadline(status, "transient_failure")).toBeNull();
+    }
+  });
+
   it("offers Stop for every live run, including a long-silent native turn", () => {
     const silentSince = new Date(now.getTime() - 35 * 60_000);
     const silent = run({ lastUsefulActionAt: silentSince, startedAt: silentSince });

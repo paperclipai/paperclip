@@ -42,6 +42,7 @@ import { isAcknowledgedLegacyUserStop, isQueuedDependencyWait } from "./run-canc
 import {
   heldRetryOffersRetry,
   isSuppressedDispositionRepairRun,
+  pendingRunRetryAt,
 } from "./task-retry-eligibility.js";
 import { AI_CONNECTION_BUSY_RETRY_REASON, AI_CONNECTION_POOL_WAIT_RETRY_REASON, PROVIDER_LIMIT_WAIT_RETRY_REASON, RUNNER_REVISION_WAIT_RETRY_REASON,
   RUNTIME_CAPACITY_WAIT_RETRY_REASON, RUNTIME_UPDATE_WAIT_RETRY_REASON, WORKSPACE_BUSY_RETRY_REASON } from "../modules/run-dispatch/index.js";
@@ -533,8 +534,7 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   // would race it, so show the resume until it is due and briefly while its
   // dispatch runs. A resume that never ran falls through to one Retry.
   const nativeResumeAt = run.nativeResumeAt?.getTime();
-  const scheduledAt = run.status === "scheduled_retry" ? run.scheduledRetryAt?.getTime() : undefined;
-  const retryAt = system?.nextAttemptAt ?? nativeResumeAt ?? scheduledAt;
+  const retryAt = system?.nextAttemptAt ?? nativeResumeAt ?? pendingRunRetryAt(run)?.getTime();
   if (run.runtimeMode === "native" && run.errorCode === "native_governed_wait_settlement_pending") {
     const settling = recoveryRunning || Boolean(retryAt && now - retryAt < NATIVE_RESUME_DISPATCH_GRACE_MS);
     return { ...base, state: settling ? "working" : "failed", canRetry: false,
@@ -545,7 +545,7 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   if (retryAt && retryAt > now) return { ...base, state: "retry_scheduled",
     nextRetryAt: new Date(retryAt).toISOString(), canRetry: !preparationPending && !nativeResumeAt && run.status !== "scheduled_retry",
     ...(system?.nextAttemptAt && recoveryStep ? { recoveryStep } : {}) };
-  const dispatchDueAt = nativeResumeAt ?? scheduledAt;
+  const dispatchDueAt = nativeResumeAt ?? (run.status === "scheduled_retry" ? run.scheduledRetryAt?.getTime() : undefined);
   if (dispatchDueAt && !system && now - dispatchDueAt < NATIVE_RESUME_DISPATCH_GRACE_MS)
     return { ...base, state: "working" };
   if (recoveryRunning) return { ...base, state: "working", ...(recoveryStep ? { recoveryStep } : {}) };
