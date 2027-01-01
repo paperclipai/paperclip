@@ -293,4 +293,44 @@ describe("ReviewQueueCard provenance and polish", () => {
     expect(articles[1].querySelector("[data-review-responsible-user]")).toBeNull();
     expect(articles[1].querySelector("[data-review-originating-task]")).toBeNull();
   });
+
+  it("falls back to fetching company agents when requestedByAgentId is present without requestedByAgent", async () => {
+    const legacyItem = makeItem({
+      request: {
+        ...makeItem().request,
+        id: "req-legacy",
+        interactionId: null,
+      },
+      requestedByAgentId: "agent-fallback",
+      requestedByAgent: null,
+    });
+    api.listActionRequests.mockResolvedValue({ actionRequests: [legacyItem] });
+    api.listInteractions.mockResolvedValue([]);
+    api.listAgents.mockResolvedValue([
+      {
+        id: "agent-fallback",
+        name: "Fallback Bot",
+        urlKey: "fallback-bot",
+        status: "active",
+        appearance: null,
+      },
+    ]);
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <ReviewQueueCard layout="decisions" />
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      expect(api.listAgents).toHaveBeenCalledTimes(1);
+      expect(container.querySelector('[data-review-requester-agent="agent-fallback"]')).not.toBeNull();
+    });
+
+    const agentLink = container.querySelector<HTMLAnchorElement>('[data-review-requester-agent="agent-fallback"]');
+    expect(agentLink?.getAttribute("href")).toBe("/agents/fallback-bot");
+    expect(agentLink?.textContent).toContain("Fallback Bot");
+  });
 });

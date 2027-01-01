@@ -21,7 +21,7 @@ import { Button } from "@/components/ui/button";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { MarkdownBody } from "@/components/MarkdownBody";
 import { describeError } from "@/api/errors";
-import { agentsApi } from "@/api/agents";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { Link } from "@/lib/router";
 import { agentUrl, cn, issueUrl } from "@/lib/utils";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
@@ -76,8 +76,7 @@ export function ReviewQueueCard({
     (item) => Boolean(item.requestedByAgentId) && !item.requestedByAgent,
   );
   const agentsQuery = useQuery({
-    queryKey: queryKeys.agents.list(selectedCompanyId ?? "__none__"),
-    queryFn: () => agentsApi.list(selectedCompanyId!),
+    ...companyAgentsQuery(selectedCompanyId ?? "__none__"),
     enabled: !!selectedCompanyId && needsAgentFallback,
   });
   const agents = useMemo(() => indexAgentsById(agentsQuery.data ?? []), [agentsQuery.data]);
