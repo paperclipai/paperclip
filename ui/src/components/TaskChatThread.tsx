@@ -3,6 +3,7 @@ import { useProjectChatLaneSlot } from "@/components/project-chat/project-chat-f
 import { useProjectChatRecipient } from "@/components/project-chat/project-chat-room";
 import { isReplyResult } from "@/lib/reply-result";
 import { DuetRunPickup } from "./DuetRunPickup";
+import { grokChatWait } from "./task-chat/grok-chat-wait";
 import { DotChatApprovalHint, DotRunPickup } from "./DotRunPickup";
 import { MuseRunPickup } from "./MuseRunPickup";
 import { compactWorkLabel } from "./task-chat/TaskChatRunnerTimeline";
@@ -3232,16 +3233,17 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
   const museOfferHeld = delayedExternalPickup && externalProvider === "muse" && liveRun?.execution?.cause === "muse_offer_held";
   const museOfferPresented = liveRun?.execution?.cause === "muse_offer_presented";
   const workingGrok = externalProvider === "grok_bot" && tailStatus === "running" && liveRun?.execution?.phase === "working";
+  const grokWait = externalProvider === "grok_bot" && tailAgent && liveRun?.agentId === tailAgent.id
+    ? grokChatWait(liveRun, agentRouteRef(tailAgent), tailSegmentStartMs ?? null) : null;
   const usesConnectionRouter = !!externalProvider && aiConnectionRouterBindingSchema.safeParse(tailAgent?.runtimeConfig?.aiConnection).success;
   const workingDot = externalProvider === "openai_dot" && conversationMode && tailStatus === "running"
     && liveRun?.adapterType === "paperclip_runner" && liveRun.execution?.phase === "working"
     && connectionStatus === "online" && !usesConnectionRouter;
   const queuedMuseConnection = tailStatus === "queued" && externalProvider === "muse"
     && (liveRun?.execution?.cause === "muse_receiver_wait" || liveRun?.execution?.cause === "muse_stop_wait");
-  const queuedExternalChat = conversationMode && tailStatus === "queued" && !queuedMuseConnection
-    && (externalProvider === "grok_bot" || externalProvider === "muse");
+  const queuedMuseChat = conversationMode && tailStatus === "queued" && !queuedMuseConnection && externalProvider === "muse";
   const providerLabel = externalProvider && PICKUP_PROVIDER_NAMES[externalProvider];
-  const externalWaitAction = tailAgent && (delayedExternalPickup || queuedMuseConnection || queuedExternalChat || workingGrok)
+  const externalWaitAction = tailAgent && (delayedExternalPickup || queuedMuseConnection || queuedMuseChat || grokWait)
     && !usesConnectionRouter
     ? <>
         {workingGrok && (conversationMode || queuedMessageQueue) && (
@@ -3252,7 +3254,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
               : null}
           </span>
         )}
-        {externalProvider === "muse" && queuedExternalChat && (
+        {queuedMuseChat && (
           <span className="text-xs text-muted-foreground">Paperclip queued your message. No need to resend it.</span>
         )}
         {queuedMuseConnection && liveRun?.execution?.cause === "muse_receiver_wait" && (
@@ -3291,8 +3293,9 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
           && tailAgent.companyId === companyId && liveRun.adapterType === "paperclip_runner" && (
           <DotRunPickup companyId={companyId} issueId={issueId} agentId={tailAgent.id} runId={liveRun.id} userId={currentUserId} />
         )}
-        <Link to={agentDetailHref(agentRouteRef(tailAgent), "runtime")} className="text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground">
-          {queuedExternalChat && externalProvider === "grok_bot" ? "Check Grok Bot connection" : `View ${providerLabel} connection`}
+        <Link to={grokWait?.href ?? agentDetailHref(agentRouteRef(tailAgent), "runtime")}
+          className="text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground">
+          {grokWait?.label ?? `View ${providerLabel} connection`}
         </Link>
       </>
     : null;
@@ -3721,6 +3724,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
   const dismissChatWait = (externalProvider === "openai_dot" || externalProvider === "grok_bot")
     && (tailHasFinal || stoppingTail);
   const waitAction = dismissChatWait ? null : workingDot ? <DotChatApprovalHint /> : externalWaitAction;
+  const waitActionAtMs = grokWait?.atMs;
   const tailOpeningHeaderValue = useMemo(() => {
     if (!tailOpeningId || tailHasFinal || (!tailRunId && !optimisticRunnerStartup)) return null;
     return {
@@ -3740,6 +3744,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
             execution={liveRun?.id === tailRunId ? liveRun.execution : null}
             preparationLabel={optimisticRunnerStartup && submissionTakingLonger ? "Taking longer than usual…" : undefined}
             waitAction={waitAction}
+            waitActionAtMs={waitActionAtMs}
             startedAtMs={tailStartedAtMs}
             turnStartedAtMs={turnStartedAtMs}
             finishedAtMs={tailFinishedAtMs}
@@ -3768,6 +3773,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     liveRun,
     submissionTakingLonger,
     waitAction,
+    waitActionAtMs,
     tailStartedAtMs,
     turnStartedAtMs,
     tailFinishedAtMs,
@@ -4623,6 +4629,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
                                     execution={liveRun?.id === tailRunId ? liveRun.execution : null}
                                     preparationLabel={optimisticRunnerStartup && submissionTakingLonger ? "Taking longer than usual…" : undefined}
                                     waitAction={waitAction}
+                                    waitActionAtMs={waitActionAtMs}
                                     startedAtMs={tailStartedAtMs}
                                     turnStartedAtMs={turnStartedAtMs}
                                     finishedAtMs={tailFinishedAtMs}

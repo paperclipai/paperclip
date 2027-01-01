@@ -93,19 +93,26 @@ while Grok is working on it. If the daily run limit holds the correction,
 Paperclip keeps the question with it and waits to publish the corrected answer
 until the hold clears. You don’t need to repeat the question.
 
-In personal chat, **Check Grok Bot connection** opens Runtime when a turn stays
-queued without a specific reason. A queue behind other work shows a place in line.
-In task or personal chat, **Waiting for Grok Bot** without a place in line means
-Paperclip offered the assignment and Grok has yet to accept it. A prolonged
-pickup wait adds **View Grok Bot connection**, which also opens Runtime.
+In task and personal chats, **Check Grok Bot setup** opens Runtime as soon
+as Paperclip reports that setup is pending or needs attention. If a turn
+stays queued for 30 seconds without a specific reason, use **Check Grok Bot
+connection**. A queue behind other work shows a place in line. If Paperclip
+is still preparing the run or confirming execution after 30 seconds,
+**View run details** opens that attempt.
+
+**Waiting for Grok Bot** without a place in line means Paperclip offered
+the assignment and Grok has yet to accept it. The timer shows the age of
+the offer. After 30 seconds on the current turn, **View Grok Bot connection**
+opens Runtime. An offer that arrives late does not restart the wait for help.
 Runtime shows the last connection check, mailbox update or revocation notice
 separately from the current assignment. Acknowledging a mailbox update confirms
 that the bot checked in. It can still be waiting to accept the assignment.
 Check the chat for the saved answer.
 
 Refreshing the chat restores the wait from the saved offer. Acceptance clears
-the pickup status. If the run is still **Working** a minute after it started,
-Paperclip shows the connection link. Personal chats and turns with a queued
+the pickup status. If the turn is still **Working** after 30 seconds,
+Paperclip shows the connection link. A correction that starts a new turn
+or a new attempt starts its own clock. Personal chats and turns with a queued
 message also remind you that you don’t need to resend it. Both survive a reload.
 The reminder and the link disappear when you stop that run or see its
 answer in a task or personal chat. The chat footer suggests checking

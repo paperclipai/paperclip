@@ -1309,11 +1309,28 @@ function createBroker(db: Db) {
       }
     },
     operation: nativeBroker.operation,
-    async dotAcceptAndReply(principal: McpPrincipal, input: z.infer<typeof dotShortReply.schema>) {
-      const { assignmentId, report } = input;
+    async dotReply(
+      principal: McpPrincipal, assignmentId: string, ids: DotReplyIds,
+      report: z.infer<typeof directChatReplyReportSchema>, feedbackReceipts: string[],
+    ): Promise<Record<string, unknown>> {
+      try {
+        if (ids.kind === "combined") return await this.dotAcceptAndReply(principal, assignmentId, ids, report);
+        return await this.dotFinishInline(principal, assignmentId, ids, report, feedbackReceipts);
+      } catch (error) {
+        if (!(error instanceof HttpError && error.status === 409 ||
+          error instanceof McpOAuthError && error.status === 409 && error.code === "access_denied")) throw error;
+        const { assignment, binding } = await authorizeAssignment(principal, assignmentId, true);
+        if (binding.providerKind !== "openai_dot" || assignment.status !== "settled" ||
+          !matchesDirectChatReplyContract(report, assignment.projection.completionContract)) throw error;
+        return readSettledDotReply(principal, assignmentId, ids, report);
+      }
+    },
+    async dotAcceptAndReply(
+      principal: McpPrincipal, assignmentId: string, ids: DotReplyIds & { kind: "combined" },
+      report: z.infer<typeof directChatReplyReportSchema>,
+    ) {
       const deadline = performance.now() + CONNECTED_RECEIPT_WAIT_MS;
-      const requestId = input.requestId.toLowerCase(), reportRequestId = input.reportRequestId.toLowerCase();
-      const acceptRequestId = dotReplyAcceptanceId(input);
+      const { acceptRequestId, reportRequestId, finishRequestId: requestId } = ids;
       const pending = {
         finishRequestId: requestId,
         message: "Check paperclip_dot_operation_status with this assignmentId and the returned requestId. " +
@@ -1347,9 +1364,7 @@ function createBroker(db: Db) {
           return { ...acceptance, phase: "accept", requestId: acceptRequestId, ...(acceptance.status === "pending" ? pending : {}) };
         }
       }
-      const outcome = await this.dotFinishInline(principal, assignmentId, {
-        kind: "combined", acceptRequestId, reportRequestId, finishRequestId: requestId,
-      }, report, [], deadline);
+      const outcome = await this.dotFinishInline(principal, assignmentId, ids, report, [], deadline);
       if (outcome.status === "pending" && outcome.phase === "report") return { ...outcome, ...pending };
       if (outcome.status === "feedback_required") {
         return { ...outcome, message: `Already accepted. ${outcome.message} Use paperclip_dot_finish with the same IDs, corrected report and feedbackReceipts. Do not accept again.` };
@@ -2103,13 +2118,18 @@ export function createDotRunnerMcpTools(
         return { outcome: "completed", result: await broker.grokFinishRecorded(principal, assignmentId, requestId, { reportRequestId, result }) };
       }
       if (name === dotShortReply.name) {
-        return { outcome: "completed", result: await broker.dotAcceptAndReply(principal, dotShortReply.schema.parse(raw)) };
+        const input = dotShortReply.schema.parse(raw);
+        const result = await broker.dotReply(principal, input.assignmentId, {
+          kind: "combined", acceptRequestId: dotReplyAcceptanceId(input),
+          reportRequestId: input.reportRequestId.toLowerCase(), finishRequestId: input.requestId.toLowerCase(),
+        }, input.report, []);
+        return { outcome: "completed", result };
       }
       if (name === "paperclip_dot_finish") {
         const { assignmentId, requestId, reportRequestId, report, feedbackReceipts, result } = dotFinish.parse(raw);
         const receipt = report && reportRequestId
-          ? await broker.dotFinishInline(principal, assignmentId, {
-            kind: "separate", reportRequestId, finishRequestId: requestId,
+          ? await broker.dotReply(principal, assignmentId, {
+            kind: "separate", reportRequestId: reportRequestId.toLowerCase(), finishRequestId: requestId.toLowerCase(),
           }, report, feedbackReceipts ?? [])
           : await broker.dotFeedbackAwareOperation(principal, assignmentId, requestId, "finish", { result }, []);
         return { outcome: "completed", result: receipt };
