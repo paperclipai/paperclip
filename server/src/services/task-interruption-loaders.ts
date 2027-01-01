@@ -14,6 +14,7 @@ import {
 } from "@paperclipai/db";
 import { EXECUTION_RECONCILIATION_CAUSES } from "@paperclipai/shared";
 import { LEGACY_CLAUDE_CLI_VERSION_ERROR_MARKER } from "@paperclipai/adapter-claude-local";
+import { expiredAcceptedAssignmentSql } from "../modules/external-agents/index.js";
 import { isAiAuthenticationFailure, isAiAuthenticationFailureSql } from "./ai-auth-failure.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { authorizationService } from "./authorization.js";
@@ -295,6 +296,7 @@ export async function loadLatestInterruptionRuns(
         and coalesce(${nrf.failureDetail}->>'successorRunId', '') = ''
         then ${nrf.updatedAt} end`.mapWith((value) => (value == null ? null : new Date(value))),
       nativeFinalizationRetry: exhaustedNativeFinalizationJoinedSql(nrf),
+      expiredAcceptedAssignment: expiredAcceptedAssignmentSql(nrf),
       nativeFinalizationRetryPending: savedResultRetryPendingJoinedSql(nrf),
       // The run whose resultJson supplied providerFailure. A scheduled retry
       // shows its predecessor's reason, so redaction must use that run's registry.

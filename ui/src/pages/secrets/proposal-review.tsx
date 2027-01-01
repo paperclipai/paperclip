@@ -1,5 +1,6 @@
 import { uiStyle } from "@/lib/ui-refresh";
 import { AgentAvatar } from "@/components/AgentAvatar";
+import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { useCallback, useMemo, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Copy, Fingerprint, KeyRound, Link2, ShieldAlert, Variable, ServerCog } from "lucide-react";
@@ -7,6 +8,7 @@ import type {
   ApproveSecretProposalInput,
   CompanySecretProviderConfig,
   SecretProposalAgentRef,
+  SecretProposalUserRef,
   SecretProposalView,
 } from "@paperclipai/shared";
 import { Badge } from "@/components/ui/badge";
@@ -149,6 +151,34 @@ export function AgentRefChip({
     <span className={cn("inline-flex min-w-0 items-center gap-1", className)}>
       <AgentAvatar agent={agent} size={16} className="h-3.5 w-3.5 shrink-0 text-muted-foreground"/>
       <span className="min-w-0 truncate">{agent.name}</span>
+    </span>
+  );
+}
+
+function userInitials(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return "?";
+  if (parts.length === 1) return parts[0]!.slice(0, 2).toUpperCase();
+  return `${parts[0]![0] ?? ""}${parts[parts.length - 1]![0] ?? ""}`.toUpperCase();
+}
+
+/** Compact responsible-user chip: avatar (or initials fallback) + name. */
+export function UserRefChip({
+  user,
+  className,
+}: {
+  user: SecretProposalUserRef;
+  className?: string;
+}) {
+  return (
+    <span className={cn("inline-flex min-w-0 items-center gap-1.5", className)}>
+      <Avatar size="xs" className="size-4 shrink-0">
+        {user.image ? <AvatarImage src={user.image} alt={user.name} /> : null}
+        <AvatarFallback className="text-(length:--text-nano) font-medium">
+          {userInitials(user.name)}
+        </AvatarFallback>
+      </Avatar>
+      <span className="min-w-0 truncate">{user.name}</span>
     </span>
   );
 }
