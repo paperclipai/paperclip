@@ -543,7 +543,7 @@ describeEmbeddedPostgres("secret proposal routes", () => {
       const interactions = issueThreadInteractionService(db);
       if (mode === "rejected") {
         await interactions.rejectInteraction({ id: fixture.issueId, companyId: fixture.companyId, status: "in_progress" },
-          remaining.interactionId!, { reason: "No longer required" }, { userId: "board-user" });
+          remaining.interactionId!, { reason: "No longer required" }, { userId: "board-user", source: "local_implicit" });
       } else {
         await db.update(issueThreadInteractions).set({ status: "accepted", result: { version: 1, outcome: "accepted" },
           resolvedByUserId: "board-user", resolvedAt: new Date() }).where(eq(issueThreadInteractions.id, remaining.interactionId!));
@@ -1513,7 +1513,7 @@ describeEmbeddedPostgres("secret proposal routes", () => {
       { id: fixture.issueId, companyId: fixture.companyId, status: "in_progress" },
       card!.id,
       { reason: "Use the canonical binding name" },
-      { userId: "board-user" },
+      { userId: "board-user", source: "local_implicit" },
     );
 
     expect(await db.select().from(companySecretProposals)
@@ -1747,7 +1747,7 @@ describeEmbeddedPostgres("secret proposal routes", () => {
         { id: fixture.issueId, companyId: fixture.companyId, status: "in_progress" },
         proposed.body.interactionId,
         { reason: "Reject the racing request" },
-        { userId: "board-user" },
+        { userId: "board-user", source: "local_implicit" },
       ),
     ]);
     expect(approval.status).toBe("fulfilled");
