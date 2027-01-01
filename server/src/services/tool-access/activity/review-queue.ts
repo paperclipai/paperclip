@@ -271,6 +271,7 @@ export function createToolActionReviewQueue(db: Db) {
                   identifier: issues.identifier,
                   title: issues.title,
                   status: issues.status,
+                  projectId: issues.projectId,
                   responsibleUserId: issues.responsibleUserId,
                   conversationUserId: issues.conversationUserId,
                   createdByUserId: issues.createdByUserId,
@@ -428,6 +429,7 @@ export function createToolActionReviewQueue(db: Db) {
                 identifier: issue.identifier ?? null,
                 title: issue.title,
                 status: issue.status ?? null,
+                projectId: issue.projectId ?? null,
               }
             : null,
           runId: invocation?.runId ?? null,

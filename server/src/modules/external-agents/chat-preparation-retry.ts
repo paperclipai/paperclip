@@ -64,8 +64,8 @@ function preparationOwnedOrSettled(run: Run) {
     && run.legacyProcessSettlement === null && run.resultJson?.autoRetryDecisionPending === true;
 }
 
-export async function externalChatRetryMayContinue(tx: ExternalAdmissionTransaction, run: Run) {
-  if (!isExternalChatPreparationFailure(run) || !run.issueId) return false;
+export async function externalChatRetryOwnerId(tx: ExternalAdmissionTransaction, run: Run) {
+  if (!isExternalChatPreparationFailure(run) || !run.issueId) return null;
   const { companyId, agentId, issueId } = run;
   const [owner] = await tx.select({ id: heartbeatRuns.id }).from(issues)
     .innerJoin(agents, and(eq(agents.companyId, companyId), eq(agents.id, agentId),
@@ -83,7 +83,7 @@ export async function externalChatRetryMayContinue(tx: ExternalAdmissionTransact
             and parent.retry_of_run_id = ${run.id} and parent.scheduled_retry_reason = 'transient_failure'
         )`))),
     ));
-  return !!owner;
+  return owner?.id ?? null;
 }
 
 export const EXTERNAL_CHAT_RETRY_CHANGED = "The original chat message or connection changed before the retry. Send a new message to continue.";

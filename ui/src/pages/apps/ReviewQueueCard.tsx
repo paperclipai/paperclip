@@ -1,10 +1,11 @@
-import { useMemo, useState, type ReactNode } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowUpRight, Check, Loader2, MoreHorizontal, ShieldQuestion, X } from "lucide-react";
+import { useCallback, useMemo, type ReactNode } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { ArrowUpRight, Check, MoreHorizontal, ShieldQuestion, X } from "lucide-react";
 import type {
   Agent,
   ToolActionRequestAgentSummary,
   ToolActionRequestListItem,
+  ToolActionRequestsResponse,
   ToolActionRequestTaskSummary,
   ToolActionRequestUserSummary,
 } from "@paperclipai/shared";
@@ -32,7 +33,14 @@ import { DecisionCardFooter } from "@/components/DecisionCardFooter";
 import { NeedsYouPanel, NeedsYouPanelNote, NeedsYouPanelRow } from "@/components/coordinator/NeedsYouCardKit";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { AppLogo } from "./AppLogo";
-import { usePendingToolActionRequestsQuery } from "./useReviewCount";
+import {
+  beginOptimisticToolActionDecisions,
+  findMatchingCascadeReviewItems,
+  finishOptimisticToolActionDecisions,
+  usePendingToolActionRequestsQuery,
+} from "./useReviewCount";
+
+type ReviewDecisionKind = "allow" | "always" | "decline";
 
 /**
  * "Ask first" review queue (M1b float / M9 card, PAP-10859).
@@ -62,6 +70,8 @@ export function ReviewQueueCard({
   layout?: "queue" | "decisions";
 }) {
   const { selectedCompanyId } = useCompany();
+  const queryClient = useQueryClient();
+  const { pushToast } = useToast();
 
   const query = usePendingToolActionRequestsQuery(selectedCompanyId);
   const view = useQueryView(query);
@@ -70,6 +80,123 @@ export function ReviewQueueCard({
     const all = query.data?.actionRequests ?? [];
     return connectionId ? all.filter((item) => item.connectionId === connectionId) : all;
   }, [query.data, connectionId]);
+
+  const decideItem = useCallback(
+    (item: ToolActionRequestListItem, decision: ReviewDecisionKind, reason?: string) => {
+      if (!selectedCompanyId) return;
+      const companyId = selectedCompanyId;
+      const requestId = item.request.id;
+      const cachedPending =
+        queryClient.getQueryData<ToolActionRequestsResponse>(
+          queryKeys.tools.actionRequests(companyId, "pending"),
+        )?.actionRequests ?? [];
+      const cascadeCandidates =
+        decision === "always" ? findMatchingCascadeReviewItems(item, cachedPending) : [];
+
+      const claimedItems = beginOptimisticToolActionDecisions(
+        queryClient,
+        companyId,
+        item,
+        cascadeCandidates,
+      );
+      if (!claimedItems) return;
+
+      const affectedIssueIds = [
+        ...new Set(
+          claimedItems
+            .map((entry) => entry.request.issueId)
+            .filter((id): id is string => Boolean(id)),
+        ),
+      ];
+
+      const request =
+        decision === "decline"
+          ? toolsApi.declineActionRequest(companyId, requestId, reason, { deferExecution: true })
+          : toolsApi.approveActionRequest(companyId, requestId, decision === "always", { deferExecution: true });
+
+      void request
+        .then((result) => {
+          const serverAutoApprovedIds =
+            decision === "always" &&
+            result &&
+            "autoApprovedActionRequestIds" in result &&
+            Array.isArray(result.autoApprovedActionRequestIds)
+              ? result.autoApprovedActionRequestIds
+              : null;
+          const approvedIdSet =
+            serverAutoApprovedIds !== null
+              ? new Set<string>([requestId, ...serverAutoApprovedIds])
+              : null;
+          const skippedItems =
+            approvedIdSet !== null
+              ? claimedItems.filter((entry) => !approvedIdSet.has(entry.request.id))
+              : [];
+          const { remainingInFlight } = finishOptimisticToolActionDecisions(
+            queryClient,
+            companyId,
+            claimedItems,
+            "success",
+            skippedItems.length > 0 ? { restoreItems: skippedItems } : undefined,
+          );
+          if (decision === "allow") {
+            pushToast({ title: "Allowed once", body: `${actionLabel(item)} can run this time.`, tone: "success" });
+          } else if (decision === "always") {
+            const autoApprovedCount = serverAutoApprovedIds ? serverAutoApprovedIds.length : 0;
+            pushToast({
+              title: "Always allowed",
+              body:
+                autoApprovedCount > 0
+                  ? `${actionLabel(item)} won’t ask again. Auto-approved ${autoApprovedCount} other matching ${autoApprovedCount === 1 ? "request" : "requests"}.`
+                  : `${actionLabel(item)} won’t ask again.`,
+              tone: "success",
+            });
+          } else {
+            pushToast({ title: "Declined", body: `${actionLabel(item)} won’t run.`, tone: "info" });
+          }
+          void queryClient.invalidateQueries({ queryKey: queryKeys.apps.attention(companyId) });
+          if (decision === "always") {
+            void queryClient.invalidateQueries({ queryKey: queryKeys.tools.trustRules(companyId) });
+          }
+          const approvedIssueIds =
+            approvedIdSet !== null
+              ? [
+                  ...new Set(
+                    claimedItems
+                      .filter((entry) => approvedIdSet.has(entry.request.id))
+                      .map((entry) => entry.request.issueId)
+                      .filter((id): id is string => Boolean(id)),
+                  ),
+                ]
+              : affectedIssueIds;
+          for (const issueId of approvedIssueIds) {
+            void queryClient.invalidateQueries({ queryKey: queryKeys.issues.interactions(issueId) });
+          }
+          if (remainingInFlight === 0 || skippedItems.length > 0) {
+            void queryClient.invalidateQueries({
+              queryKey: queryKeys.tools.actionRequests(companyId, "pending"),
+            });
+          }
+        })
+        .catch((error) => {
+          const { remainingInFlight } = finishOptimisticToolActionDecisions(
+            queryClient,
+            companyId,
+            claimedItems,
+            "error",
+          );
+          failToast(pushToast, error);
+          for (const issueId of affectedIssueIds) {
+            void queryClient.invalidateQueries({ queryKey: queryKeys.issues.interactions(issueId) });
+          }
+          if (remainingInFlight === 0) {
+            void queryClient.invalidateQueries({
+              queryKey: queryKeys.tools.actionRequests(companyId, "pending"),
+            });
+          }
+        });
+    },
+    [selectedCompanyId, queryClient, pushToast],
+  );
 
   const decisions = layout === "decisions";
   const needsAgentFallback = items.some(
@@ -99,7 +226,13 @@ export function ReviewQueueCard({
       <ul aria-label="Requests to review" className="flex flex-col gap-3">
         {items.map((item) => (
           <li key={item.request.id}>
-            <ReviewRow companyId={selectedCompanyId} item={item} plain={false} decision agent={item.requestedByAgentId ? agents.get(item.requestedByAgentId) ?? null : null} />
+            <ReviewRow
+              item={item}
+              plain={false}
+              decision
+              agent={item.requestedByAgentId ? agents.get(item.requestedByAgentId) ?? null : null}
+              onDecide={decideItem}
+            />
           </li>
         ))}
       </ul>
@@ -119,10 +252,10 @@ export function ReviewQueueCard({
         {items.map((item) => (
           <ReviewRow
             key={item.request.id}
-            companyId={selectedCompanyId}
             item={item}
             plain={plain}
             agent={item.requestedByAgentId ? agents.get(item.requestedByAgentId) ?? null : null}
+            onDecide={decideItem}
           />
         ))}
       </div>
@@ -131,84 +264,24 @@ export function ReviewQueueCard({
 }
 
 function ReviewRow({
-  companyId,
   item,
   plain,
   decision = false,
   agent = null,
+  onDecide,
 }: {
-  companyId: string;
   item: ToolActionRequestListItem;
   plain: boolean;
   decision?: boolean;
   agent?: Agent | null;
+  onDecide: (item: ToolActionRequestListItem, decision: ReviewDecisionKind, reason?: string) => void;
 }) {
-  const queryClient = useQueryClient();
-  const { pushToast } = useToast();
-  const [resolving, setResolving] = useState<null | "allow" | "always" | "decline">(null);
-
   const interactionQuery = useQuery({
     queryKey: queryKeys.issues.interactions(item.request.issueId ?? "__none__"),
     queryFn: () => issuesApi.listInteractions(item.request.issueId!),
     enabled: Boolean(item.request.issueId && item.request.interactionId),
   });
   const linkedInteraction = interactionQuery.data?.find(row => row.id === item.request.interactionId);
-
-  const invalidate = () => {
-    queryClient.invalidateQueries({ queryKey: queryKeys.tools.actionRequests(companyId, "pending") });
-    queryClient.invalidateQueries({ queryKey: queryKeys.apps.attention(companyId) });
-    queryClient.invalidateQueries({ queryKey: queryKeys.tools.trustRules(companyId) });
-    if (item.request.issueId) queryClient.invalidateQueries({ queryKey: queryKeys.issues.interactions(item.request.issueId) });
-  };
-
-  const allowOnce = useMutation({
-    mutationFn: () => toolsApi.approveActionRequest(companyId, item.request.id),
-    onMutate: () => setResolving("allow"),
-    onSuccess: () => {
-      pushToast({ title: "Allowed once", body: `${actionLabel(item)} can run this time.`, tone: "success" });
-      invalidate();
-    },
-    onError: (error) => {
-      invalidate();
-      failToast(pushToast, error);
-    },
-    onSettled: () => setResolving(null),
-  });
-
-  const alwaysAllow = useMutation({
-    mutationFn: async () => {
-      return toolsApi.approveActionRequest(companyId, item.request.id, true);
-    },
-    onMutate: () => setResolving("always"),
-    onSuccess: () => {
-      pushToast({
-        title: "Always allowed",
-        body: `${actionLabel(item)} won’t ask again.`,
-        tone: "success",
-      });
-      invalidate();
-      queryClient.invalidateQueries({ queryKey: queryKeys.tools.trustRules(companyId) });
-    },
-    onError: (error) => {
-      invalidate();
-      failToast(pushToast, error);
-    },
-    onSettled: () => setResolving(null),
-  });
-
-  const decline = useMutation({
-    mutationFn: () => toolsApi.declineActionRequest(companyId, item.request.id),
-    onMutate: () => setResolving("decline"),
-    onSuccess: () => {
-      pushToast({ title: "Declined", body: `${actionLabel(item)} won’t run.`, tone: "info" });
-      invalidate();
-    },
-    onError: (error) => {
-      invalidate();
-      failToast(pushToast, error);
-    },
-    onSettled: () => setResolving(null),
-  });
 
   const resolvedAgent: ToolActionRequestAgentSummary | null = item.requestedByAgent
     ?? (agent
@@ -252,13 +325,11 @@ function ReviewRow({
         presentationVariant={decision ? "coordinator-decision" : "default"}
         primaryActionOnRight={decision}
         footerSlot={hasTaskLink ? taskLink : undefined}
-        onAcceptInteraction={async (_interaction, _keys, _options, rememberAction) => {
-          try { await toolsApi.approveActionRequest(companyId, item.request.id, rememberAction); }
-          finally { invalidate(); }
+        onAcceptInteraction={(_interaction, _keys, _options, rememberAction) => {
+          onDecide(item, rememberAction ? "always" : "allow");
         }}
-        onRejectInteraction={async (_interaction, reason) => {
-          try { await toolsApi.declineActionRequest(companyId, item.request.id, reason); }
-          finally { invalidate(); }
+        onRejectInteraction={(_interaction, reason) => {
+          onDecide(item, "decline", reason);
         }}
       />
     );
@@ -288,7 +359,6 @@ function ReviewRow({
     );
   }
 
-  const busy = resolving !== null;
   const preview = item.request.previewMarkdown?.trim();
   const canAlwaysAllow = Boolean(item.requestedByAgentId && item.connectionId && !item.request.approvalId);
 
@@ -299,12 +369,12 @@ function ReviewRow({
     const overflowMenu = canAlwaysAllow ? (
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
-          <Button type="button" variant="ghost" size="icon-sm" className="-mr-1.5 size-7 text-muted-foreground" aria-label={`More for ${action}`} disabled={busy}>
+          <Button type="button" variant="ghost" size="icon-sm" className="-mr-1.5 size-7 text-muted-foreground" aria-label={`More for ${action}`}>
             <MoreHorizontal aria-hidden />
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className={`w-72 ${ANALYTICS_MASK_CLASS}`}>
-          <DropdownMenuItem className="flex flex-col items-start gap-0.5 py-2" onSelect={() => alwaysAllow.mutate()}>
+          <DropdownMenuItem className="flex flex-col items-start gap-0.5 py-2" onSelect={() => onDecide(item, "always")}>
             <span className="text-sm text-foreground">Always allow</span>
             <span className="text-xs text-muted-foreground">This agent can run this action on this connection without asking again.</span>
           </DropdownMenuItem>
@@ -338,12 +408,10 @@ function ReviewRow({
           {resolvedAgent ? <NeedsYouPanelNote>Requested by {resolvedAgent.name}.</NeedsYouPanelNote> : null}
         </NeedsYouPanel>
         <DecisionCardFooter leading={hasTaskLink ? taskLink : undefined}>
-          <Button type="button" variant="ghost" onClick={() => decline.mutate()} disabled={busy}>
-            {resolving === "decline" ? <Loader2 className="animate-spin" aria-hidden /> : null}
+          <Button type="button" variant="ghost" onClick={() => onDecide(item, "decline")}>
             Decline
           </Button>
-          <Button type="button" onClick={() => allowOnce.mutate()} disabled={busy}>
-            {resolving === "allow" || resolving === "always" ? <Loader2 className="animate-spin" aria-hidden /> : null}
+          <Button type="button" onClick={() => onDecide(item, "allow")}>
             Allow once
           </Button>
         </DecisionCardFooter>
@@ -380,18 +448,17 @@ function ReviewRow({
 
       {item.requestedByAgentId && item.connectionId && !item.request.approvalId ? <p className="text-xs text-muted-foreground">Always allow lets this agent use this action with different arguments on this connection, within the current project when present.</p> : null}
       <DecisionCardFooter leading={hasTaskLink ? taskLink : undefined} className="pt-0.5">
-        <Button size="sm" variant="ghost" onClick={() => decline.mutate()} disabled={busy}>
-          {resolving === "decline" ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <X className="mr-1.5 h-3.5 w-3.5" />}
+        <Button size="sm" variant="ghost" onClick={() => onDecide(item, "decline")}>
+          <X className="mr-1.5 h-3.5 w-3.5" />
           Decline
         </Button>
         {item.requestedByAgentId && item.connectionId && !item.request.approvalId ? (
-          <Button size="sm" variant="outline" onClick={() => alwaysAllow.mutate()} disabled={busy}>
-            {resolving === "always" ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : null}
+          <Button size="sm" variant="outline" onClick={() => onDecide(item, "always")}>
             Always allow
           </Button>
         ) : null}
-        <Button size="sm" onClick={() => allowOnce.mutate()} disabled={busy}>
-          {resolving === "allow" ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Check className="mr-1.5 h-3.5 w-3.5" />}
+        <Button size="sm" onClick={() => onDecide(item, "allow")}>
+          <Check className="mr-1.5 h-3.5 w-3.5" />
           Allow once
         </Button>
       </DecisionCardFooter>
