@@ -11,16 +11,21 @@ function rowLabel(item: TaskChatItem): string {
 }
 
 /**
- * A thread row while messages are being picked: a check column, and the row
- * itself becomes the checkbox. At rest, and for rows that cannot be shared, it
- * renders its children untouched.
+ * A thread row. While messages are being picked it gains a check column, and
+ * the row itself becomes the checkbox.
+ *
+ * The row keeps one structure at rest and while picking, so entering and
+ * leaving selection never remounts the message: what a card holds in its own
+ * state, such as the tasks picked on a suggestion, stays as it is. Without a
+ * selection (Chat sharing off) it renders its children untouched.
  */
 export function ChatShareRow({ item, children }: { item: TaskChatItem; children: ReactNode }) {
   const selection = useChatShareSelection();
-  if (!selection || selection.stage === "rest") return <>{children}</>;
+  if (!selection) return <>{children}</>;
+  const active = selection.stage !== "rest";
   const shareable = selection.isShareable(item.id);
-  const checked = selection.isSelected(item.id);
-  const interactive = shareable && selection.stage === "selecting";
+  const checked = active && selection.isSelected(item.id);
+  const interactive = active && shareable && selection.stage === "selecting";
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.key !== " " && event.key !== "Enter") return;
     event.preventDefault();
@@ -32,28 +37,30 @@ export function ChatShareRow({ item, children }: { item: TaskChatItem; children:
       aria-checked={interactive ? checked : undefined}
       aria-label={interactive ? rowLabel(item) : undefined}
       tabIndex={interactive ? 0 : undefined}
-      data-chat-share-row={checked ? "on" : "off"}
+      data-chat-share-row={active ? (checked ? "on" : "off") : undefined}
       onClick={interactive ? (event) => selection.toggle(item.id, event.shiftKey) : undefined}
       onKeyDown={interactive ? onKeyDown : undefined}
       className={cn(
-        "-mx-3 grid grid-cols-(--chat-share-row-cols) items-start rounded-xl px-3 py-2 outline-none transition-colors motion-reduce:transition-none focus-visible:ring-2 focus-visible:ring-ring",
+        active && "-mx-3 grid grid-cols-(--chat-share-row-cols) items-start rounded-xl px-3 py-2 outline-none transition-colors motion-reduce:transition-none focus-visible:ring-2 focus-visible:ring-ring",
         interactive && "cursor-pointer select-none",
         interactive && !checked && "hover:bg-(--selected)/45",
         checked && "bg-(--selected)",
       )}
     >
-      <span aria-hidden className="pt-1">
-        <span
-          className={cn(
-            "flex size-5.5 items-center justify-center rounded-full border transition-colors motion-reduce:transition-none",
-            checked ? "border-foreground bg-foreground text-background" : "border-(--chat-share-check-edge) bg-background text-transparent",
-            (!shareable || (selection.stage === "share" && !checked)) && "invisible",
-          )}
-        >
-          <Check className="size-3.5" strokeWidth={3} />
+      {active ? (
+        <span aria-hidden className="pt-1">
+          <span
+            className={cn(
+              "flex size-5.5 items-center justify-center rounded-full border transition-colors motion-reduce:transition-none",
+              checked ? "border-foreground bg-foreground text-background" : "border-(--chat-share-check-edge) bg-background text-transparent",
+              (!shareable || (selection.stage === "share" && !checked)) && "invisible",
+            )}
+          >
+            <Check className="size-3.5" strokeWidth={3} />
+          </span>
         </span>
-      </span>
-      <div inert className="min-w-0">
+      ) : null}
+      <div inert={active} className="min-w-0">
         {children}
       </div>
     </div>
