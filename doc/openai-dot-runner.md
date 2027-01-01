@@ -345,6 +345,16 @@ Paperclip runs. Disconnecting Dot removes the matching event subscriptions and
 their delivery records. The event worker also removes subscriptions left by
 earlier disconnects during full reconciliation. Revoking an old grant cannot
 revoke a replacement binding.
+
+ChatGPT manages its own scheduled tasks. After **Revoke connection**, use
+**ChatGPT cleanup** in the agent’s **Runtime** settings. In the ChatGPT account
+used for the disconnected pairing, go to **Settings → Notifications → Manage
+tasks**. If present, pause the mailbox listener and renewal tasks for that
+pairing. Check the task name and details before pausing, especially after
+re-pairing. These tasks can stay active even after the private plugin is
+disconnected. Setup and verification prompts ask Dot to reuse the exact
+pairing’s listener and renewal tasks and avoid scheduled inbox polling.
+
 Reopening an agent form restores the binding reference from the server so a
 previously completed pairing remains visible. Completing pairing also saves the exact binding reference and a configuration revision atomically; revocation clears only that matching reference. A separate form save is unnecessary.
 
