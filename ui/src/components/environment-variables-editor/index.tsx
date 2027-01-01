@@ -23,8 +23,8 @@ import {
   computeRowHealth,
   computeUserSecretRowHealth,
   emptyRow,
-  envKeyFromSecretName,
   rowsFromValue,
+  suggestEnvKeyForSecret,
   validateName,
   valueFromRows,
   type EnvRow,
@@ -416,6 +416,11 @@ export const EnvironmentVariablesEditor = forwardRef<EnvironmentVariablesEditorH
     return true;
   }
 
+  const occupiedNames = useMemo(
+    () => new Set(rows.map((row) => row.name.trim()).filter(Boolean)),
+    [rows],
+  );
+
   function bindRecentSecret(secret: CompanySecret) {
     const next = rows.map((row) => ({ ...row }));
     const trailing = next[next.length - 1];
@@ -429,7 +434,12 @@ export const EnvironmentVariablesEditor = forwardRef<EnvironmentVariablesEditorH
     target.source = "secret";
     target.secretId = secret.id;
     target.version = "latest";
-    if (!target.name.trim()) target.name = envKeyFromSecretName(secret.name);
+    const suggested = suggestEnvKeyForSecret(target.name, secret.name, occupiedNames);
+    if (suggested) {
+      target.name = suggested;
+    } else if (!target.name.trim()) {
+      setPendingFocus({ rowId: target.id, field: "name" });
+    }
     updateDraft(next);
   }
 
@@ -507,6 +517,7 @@ export const EnvironmentVariablesEditor = forwardRef<EnvironmentVariablesEditorH
                 userSecretDefinitions={userSecretDefinitions}
                 recentlyUsedSecrets={recentlyUsedSecrets}
                 disabled={disabled}
+                occupiedNames={occupiedNames}
                 nameIssue={issue}
                 showNameIssue={showIssue}
                 dirtyFields={rowDirtyFields(row, committedRowsById.get(row.id))}

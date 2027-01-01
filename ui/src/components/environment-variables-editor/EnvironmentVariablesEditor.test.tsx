@@ -1478,4 +1478,80 @@ describe("EnvironmentVariablesEditor", () => {
       YOUTUBE_PROXY_URL: { type: "secret_ref", secretId: "s-new-2", version: "latest" },
     });
   });
+
+  it("skips auto-fill when the suggested KEY already exists on another row, preserving the existing binding", async () => {
+    const onChange = vi.fn();
+    const existingSecret = makeSecret("s-existing", { name: "GITHUB_TOKEN", key: "github_token" });
+    const collidingSecret = makeSecret("s-colliding", { name: "github-token", key: "github-token" });
+    render(
+      <EnvironmentVariablesEditor
+        value={{ GITHUB_TOKEN: { type: "secret_ref", secretId: "s-existing", version: "latest" } }}
+        secrets={[existingSecret, collidingSecret]}
+        onChange={onChange}
+        onCreateSecret={async () => collidingSecret}
+      />,
+    );
+
+    const addButton = [...container.querySelectorAll("button")].find((b) => b.textContent?.includes("Add variable"))!;
+    addButton.click();
+    await flush();
+
+    const secondSourceButton = container.querySelectorAll<HTMLButtonElement>('button[aria-label="Value source"]')[1]!;
+    pointerClick(secondSourceButton);
+    await flush();
+    const secretSourceItem = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((el) =>
+      el.textContent?.includes("Organization secret"),
+    )!;
+    pointerClick(secretSourceItem);
+    await flush();
+
+    const secondCombobox = container.querySelectorAll<HTMLElement>('[role="combobox"]')[1]!;
+    secondCombobox.focus();
+    await flush();
+    const collidingOption = [...document.querySelectorAll<HTMLElement>("[cmdk-item]")].find(
+      (el) => el.textContent?.trim() === "github-token",
+    )!;
+    collidingOption.click();
+    await flush();
+
+    // Row 2 KEY stays blank instead of creating a duplicate GITHUB_TOKEN that would overwrite row 1.
+    expect(nameInputs()[0]!.value).toBe("GITHUB_TOKEN");
+    expect(nameInputs()[1]!.value).toBe("");
+    // Existing binding is untouched; no unsaved overwrite was introduced.
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it("skips auto-fill when the selected secret normalizes to an invalid env var name (leading digit)", async () => {
+    const onChange = vi.fn();
+    const numericSecret = makeSecret("s-num", { name: "123-token", key: "123-token" });
+    render(
+      <EnvironmentVariablesEditor
+        value={{}}
+        secrets={[numericSecret]}
+        onChange={onChange}
+        onCreateSecret={async () => numericSecret}
+        startWithEmptyRow
+      />,
+    );
+
+    const sourceButton = container.querySelector<HTMLButtonElement>('button[aria-label="Value source"]')!;
+    pointerClick(sourceButton);
+    await flush();
+    const secretSourceItem = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((el) =>
+      el.textContent?.includes("Organization secret"),
+    )!;
+    pointerClick(secretSourceItem);
+    await flush();
+
+    const combobox = container.querySelector<HTMLElement>('[role="combobox"]')!;
+    combobox.focus();
+    await flush();
+    const numericOption = [...document.querySelectorAll<HTMLElement>("[cmdk-item]")].find((el) =>
+      el.textContent?.includes("123-token"),
+    )!;
+    numericOption.click();
+    await flush();
+
+    expect(nameInputs()[0]!.value).toBe("");
+  });
 });
