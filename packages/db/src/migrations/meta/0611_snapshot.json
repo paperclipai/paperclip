@@ -1,6 +1,6 @@
 {
-  "id": "f5795c5b-b568-41ab-b26a-0ed48f884996",
-  "prevId": "e2b2c426-5462-4227-9ff5-a3df72b78239",
+  "id": "3ed2662b-67ce-42bc-97fe-bd3ed430e92c",
+  "prevId": "6186899d-bbaa-4951-ab07-85cf8e60559d",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -16839,6 +16839,393 @@
       },
       "isRLSEnabled": false
     },
+    "public.chat_share_items": {
+      "name": "chat_share_items",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "share_id": {
+          "name": "share_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "position": {
+          "name": "position",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "item_type": {
+          "name": "item_type",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "source_id": {
+          "name": "source_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "snapshot": {
+          "name": "snapshot",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {
+        "chat_share_items_share_position_uq": {
+          "name": "chat_share_items_share_position_uq",
+          "columns": [
+            {
+              "expression": "share_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "position",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "chat_share_items_company_id_companies_id_fk": {
+          "name": "chat_share_items_company_id_companies_id_fk",
+          "tableFrom": "chat_share_items",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "chat_share_items_share_id_chat_shares_id_fk": {
+          "name": "chat_share_items_share_id_chat_shares_id_fk",
+          "tableFrom": "chat_share_items",
+          "tableTo": "chat_shares",
+          "columnsFrom": [
+            "share_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "chat_share_items_item_type_check": {
+          "name": "chat_share_items_item_type_check",
+          "value": "\"chat_share_items\".\"item_type\" in ('comment', 'document', 'work_product', 'attachment')"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.chat_share_recipients": {
+      "name": "chat_share_recipients",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "share_id": {
+          "name": "share_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "subject_type": {
+          "name": "subject_type",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "subject_id": {
+          "name": "subject_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "read_at": {
+          "name": "read_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "chat_share_recipients_share_subject_uq": {
+          "name": "chat_share_recipients_share_subject_uq",
+          "columns": [
+            {
+              "expression": "share_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "subject_type",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "subject_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "chat_share_recipients_subject_inbox_idx": {
+          "name": "chat_share_recipients_subject_inbox_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "subject_type",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "subject_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "chat_share_recipients_company_id_companies_id_fk": {
+          "name": "chat_share_recipients_company_id_companies_id_fk",
+          "tableFrom": "chat_share_recipients",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "chat_share_recipients_share_id_chat_shares_id_fk": {
+          "name": "chat_share_recipients_share_id_chat_shares_id_fk",
+          "tableFrom": "chat_share_recipients",
+          "tableTo": "chat_shares",
+          "columnsFrom": [
+            "share_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "chat_share_recipients_subject_type_check": {
+          "name": "chat_share_recipients_subject_type_check",
+          "value": "\"chat_share_recipients\".\"subject_type\" in ('user', 'agent')"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.chat_shares": {
+      "name": "chat_shares",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "issue_id": {
+          "name": "issue_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "note": {
+          "name": "note",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "created_by_user_id": {
+          "name": "created_by_user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "chat_shares_company_issue_idx": {
+          "name": "chat_shares_company_issue_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "issue_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "chat_shares_company_creator_idx": {
+          "name": "chat_shares_company_creator_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "created_by_user_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "chat_shares_company_id_companies_id_fk": {
+          "name": "chat_shares_company_id_companies_id_fk",
+          "tableFrom": "chat_shares",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "chat_shares_issue_id_issues_id_fk": {
+          "name": "chat_shares_issue_id_issues_id_fk",
+          "tableFrom": "chat_shares",
+          "tableTo": "issues",
+          "columnsFrom": [
+            "issue_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
     "public.chat_slack_manager_grants": {
       "name": "chat_slack_manager_grants",
       "schema": "",
@@ -32647,6 +33034,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "record_id": {
+          "name": "record_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
         "document_id": {
           "name": "document_id",
           "type": "uuid",
@@ -32685,6 +33078,24 @@
         },
         "issue_comment_id": {
           "name": "issue_comment_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "asked_agent_id": {
+          "name": "asked_agent_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "chat_comment_id": {
+          "name": "chat_comment_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "answer_comment_id": {
+          "name": "answer_comment_id",
           "type": "uuid",
           "primaryKey": false,
           "notNull": false
@@ -32861,6 +33272,21 @@
           "method": "btree",
           "with": {}
         },
+        "document_annotation_comments_chat_comment_idx": {
+          "name": "document_annotation_comments_chat_comment_idx",
+          "columns": [
+            {
+              "expression": "chat_comment_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
         "document_annotation_comments_body_search_idx": {
           "name": "document_annotation_comments_body_search_idx",
           "columns": [
@@ -32875,6 +33301,21 @@
           "isUnique": false,
           "concurrently": false,
           "method": "gin",
+          "with": {}
+        },
+        "document_annotation_comments_record_idx": {
+          "name": "document_annotation_comments_record_idx",
+          "columns": [
+            {
+              "expression": "record_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
           "with": {}
         }
       },
@@ -32944,6 +33385,19 @@
           "onDelete": "cascade",
           "onUpdate": "no action"
         },
+        "document_annotation_comments_record_id_records_id_fk": {
+          "name": "document_annotation_comments_record_id_records_id_fk",
+          "tableFrom": "document_annotation_comments",
+          "tableTo": "records",
+          "columnsFrom": [
+            "record_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
         "document_annotation_comments_document_id_documents_id_fk": {
           "name": "document_annotation_comments_document_id_documents_id_fk",
           "tableFrom": "document_annotation_comments",
@@ -32995,6 +33449,45 @@
           ],
           "onDelete": "set null",
           "onUpdate": "no action"
+        },
+        "document_annotation_comments_asked_agent_id_agents_id_fk": {
+          "name": "document_annotation_comments_asked_agent_id_agents_id_fk",
+          "tableFrom": "document_annotation_comments",
+          "tableTo": "agents",
+          "columnsFrom": [
+            "asked_agent_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        },
+        "document_annotation_comments_chat_comment_id_issue_comments_id_fk": {
+          "name": "document_annotation_comments_chat_comment_id_issue_comments_id_fk",
+          "tableFrom": "document_annotation_comments",
+          "tableTo": "issue_comments",
+          "columnsFrom": [
+            "chat_comment_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        },
+        "document_annotation_comments_answer_comment_id_document_annotation_comments_id_fk": {
+          "name": "document_annotation_comments_answer_comment_id_document_annotation_comments_id_fk",
+          "tableFrom": "document_annotation_comments",
+          "tableTo": "document_annotation_comments",
+          "columnsFrom": [
+            "answer_comment_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {},
@@ -33003,7 +33496,7 @@
       "checkConstraints": {
         "document_annotation_comments_exactly_one_owner_chk": {
           "name": "document_annotation_comments_exactly_one_owner_chk",
-          "value": "num_nonnulls(\"document_annotation_comments\".\"issue_id\", \"document_annotation_comments\".\"routine_id\", \"document_annotation_comments\".\"case_id\") = 1"
+          "value": "num_nonnulls(\"document_annotation_comments\".\"issue_id\", \"document_annotation_comments\".\"routine_id\", \"document_annotation_comments\".\"case_id\", \"document_annotation_comments\".\"record_id\") = 1"
         }
       },
       "isRLSEnabled": false
@@ -33039,6 +33532,12 @@
         },
         "case_id": {
           "name": "case_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "record_id": {
+          "name": "record_id",
           "type": "uuid",
           "primaryKey": false,
           "notNull": false
@@ -33376,6 +33875,21 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
+        },
+        "document_annotation_threads_record_idx": {
+          "name": "document_annotation_threads_record_idx",
+          "columns": [
+            {
+              "expression": "record_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -33424,6 +33938,19 @@
           "tableTo": "cases",
           "columnsFrom": [
             "case_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "document_annotation_threads_record_id_records_id_fk": {
+          "name": "document_annotation_threads_record_id_records_id_fk",
+          "tableFrom": "document_annotation_threads",
+          "tableTo": "records",
+          "columnsFrom": [
+            "record_id"
           ],
           "columnsTo": [
             "id"
@@ -33503,7 +34030,7 @@
       "checkConstraints": {
         "document_annotation_threads_exactly_one_owner_chk": {
           "name": "document_annotation_threads_exactly_one_owner_chk",
-          "value": "num_nonnulls(\"document_annotation_threads\".\"issue_id\", \"document_annotation_threads\".\"routine_id\", \"document_annotation_threads\".\"case_id\") = 1"
+          "value": "num_nonnulls(\"document_annotation_threads\".\"issue_id\", \"document_annotation_threads\".\"routine_id\", \"document_annotation_threads\".\"case_id\", \"document_annotation_threads\".\"record_id\") = 1"
         }
       },
       "isRLSEnabled": false
@@ -33730,6 +34257,12 @@
         "created_by_user_id": {
           "name": "created_by_user_id",
           "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "contributor_user_ids": {
+          "name": "contributor_user_ids",
+          "type": "jsonb",
           "primaryKey": false,
           "notNull": false
         },
@@ -82232,6 +82765,28 @@
           ],
           "isUnique": false,
           "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "muse_mailbox_offer_idx": {
+          "name": "muse_mailbox_offer_idx",
+          "columns": [
+            {
+              "expression": "assignment_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"muse_mailbox_items\".\"kind\" = 'assignment'",
+          "concurrently": true,
           "method": "btree",
           "with": {}
         }

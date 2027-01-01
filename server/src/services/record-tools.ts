@@ -267,6 +267,7 @@ async function createRecordDatabase(ctx: RecordToolContext) {
       normalizedGrants = ensureCallerAgentSetupGrant(
         normalizedGrants,
         ctx.agentId ?? detail.createdByAgentId,
+        { upgradeExistingToManage: true },
       );
     }
     const appliedPermissions = await ctx.call<RecordDatabasePermissionsResponse>(
