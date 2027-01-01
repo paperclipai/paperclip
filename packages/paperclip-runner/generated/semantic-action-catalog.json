@@ -1443,7 +1443,7 @@
       "planning",
       "skill_test"
     ],
-    "description": "List redacted actor profiles in the run company.",
+    "description": "List visible redacted actor profiles. Returns an object with an actors array, which can be empty. Code Mode example with args.name: `const { actors } = await paperclip.list_agents({}); return actors.filter(actor => actor.name === args.name);`",
     "effect": "read",
     "inputSchema": {
       "additionalProperties": false,

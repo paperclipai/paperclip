@@ -11,7 +11,7 @@ type SuggestionActor = {
   userId?: string | null;
 };
 
-function wroteSuggestion(thread: DocumentAnnotationThread, actor: SuggestionActor) {
+export function wroteThread(thread: DocumentAnnotationThread, actor: SuggestionActor) {
   return actor.agentId
     ? thread.createdByAgentId === actor.agentId
     : Boolean(actor.userId) && thread.createdByUserId === actor.userId;
@@ -28,7 +28,7 @@ export async function changeSuggestion(
     throw conflict("This suggestion was already decided", { suggestionOutcome: thread.suggestionOutcome });
   }
   const needsAuthor = Boolean(input.suggestion) || input.suggestionOutcome === "withdrawn";
-  if (needsAuthor && !wroteSuggestion(thread, actor)) {
+  if (needsAuthor && !wroteThread(thread, actor)) {
     throw forbidden("Only the author can change or withdraw a suggestion");
   }
   const now = new Date();
@@ -61,10 +61,16 @@ export async function changeSuggestion(
   return updated;
 }
 
+export function describeAcceptedSuggestions(suggestions: readonly AcceptedDocumentSuggestion[] | undefined): string | null {
+  if (!suggestions?.length) return null;
+  return suggestions.length === 1 ? "Accepted a suggestion" : `Accepted ${suggestions.length} suggestions`;
+}
+
 export async function acceptSuggestions(
   tx: any,
   input: {
-    issueId: string;
+    issueId?: string;
+    recordId?: string;
     documentId: string;
     suggestions: readonly AcceptedDocumentSuggestion[];
     actor: SuggestionActor;
@@ -73,12 +79,13 @@ export async function acceptSuggestions(
   const expected = new Map(input.suggestions.map((suggestion) => [suggestion.id, suggestion]));
   if (expected.size === 0) return [];
   const ids = [...expected.keys()];
+  await tx.select({ id: documents.id }).from(documents).where(eq(documents.id, input.documentId)).for("update");
   const current: Array<Pick<DocumentAnnotationThread, "id" | "suggestion">> = await tx
     .select({ id: documentAnnotationThreads.id, suggestion: documentAnnotationThreads.suggestion })
     .from(documentAnnotationThreads)
     .where(and(
       inUuidArray(documentAnnotationThreads.id, ids),
-      eq(documentAnnotationThreads.issueId, input.issueId),
+      input.recordId ? eq(documentAnnotationThreads.recordId, input.recordId) : eq(documentAnnotationThreads.issueId, input.issueId!),
       eq(documentAnnotationThreads.documentId, input.documentId),
       eq(documentAnnotationThreads.kind, "suggestion"),
       eq(documentAnnotationThreads.status, "open"),

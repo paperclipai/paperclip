@@ -330,7 +330,7 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
 
     guide!.open = true;
     mocks.getDotConnection.mockResolvedValue({ enabled: true, resourceUrl, canConfigureConnection: true,
-      binding: { id: "pending-1", status: "connected", connected: true } });
+      binding: { id: "pending-1", generation: 2, status: "connected", connected: true, subscriptionVerified: false, setupVerification: "available" } });
     await client.invalidateQueries({ queryKey: ["dot-binding", "company-1", "agent-1"] });
     await flushReact();
 
@@ -339,6 +339,24 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     expect(finishingGuide?.textContent).toContain("attach the plugin if needed");
     expect(finishingGuide?.textContent).not.toContain("Enter the one-use code");
     expect(document.querySelector('button[aria-label="Copy setup prompt"]')).toBeNull();
+    const finish = finishingGuide?.querySelector<HTMLButtonElement>('button[aria-label="Copy verification prompt"]');
+    expect(finish).toBeTruthy();
+    flushSync(() => finish!.click());
+    await vi.waitFor(() => expect(copyTextToClipboard).toHaveBeenCalledOnce());
+    const prompt = vi.mocked(copyTextToClipboard).mock.calls[0]![0];
+    for (const value of ["companyId=company-1", "agentId=agent-1", "responsibleUser.id=user-1", "bindingId=pending-1", "generation=2",
+      "paperclip_dot_capabilities", "paperclip_dot_inbox", "paperclip.dot.mailbox_updated", "paperclip_dot_confirm_event"]) {
+      expect(prompt).toContain(value);
+    }
+    expect(prompt).not.toMatch(/fake-code|pairing code|paperclip_dot_pair|paperclip_dot_set_avatar|I authorize|https?:/i);
+    expect(prompt).toContain("Skip avatar import");
+    expect(prompt).toContain("last cursor for this exact binding and generation (after=0 if none)");
+    expect(mocks.pairDot).toHaveBeenCalledOnce();
+    mocks.getDotConnection.mockResolvedValue({ enabled: true, resourceUrl, canConfigureConnection: true,
+      binding: { id: "pending-1", generation: 2, status: "connected", connected: true, subscriptionVerified: false, setupVerification: "operator_required" } });
+    await client.invalidateQueries({ queryKey: ["dot-binding", "company-1", "agent-1"] });
+    await vi.waitFor(() => expect(document.body.textContent).toContain("person who paired"));
+    expect(document.querySelector('button[aria-label="Copy verification prompt"]')).toBeNull();
   });
 
   const duetSettings = { enableClaudeDuet: true, enableNativeRunner: true };

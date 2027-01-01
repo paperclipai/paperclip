@@ -1,6 +1,6 @@
 {
-  "id": "93ecfcba-4ef5-4386-b05c-2be027232309",
-  "prevId": "ea0f446c-36fc-44f9-8180-df3eeec14aa7",
+  "id": "238cc0e4-57c5-4d0e-8873-8acf5507db3e",
+  "prevId": "577770c2-cba2-4963-9384-8cd143d21433",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -17134,12 +17134,6 @@
           "primaryKey": false,
           "notNull": true
         },
-        "client_request_id": {
-          "name": "client_request_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -17149,34 +17143,6 @@
         }
       },
       "indexes": {
-        "chat_shares_creator_request_uq": {
-          "name": "chat_shares_creator_request_uq",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "created_by_user_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "client_request_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "where": "\"chat_shares\".\"client_request_id\" is not null",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
         "chat_shares_company_issue_idx": {
           "name": "chat_shares_company_issue_idx",
           "columns": [
@@ -33401,6 +33367,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "record_id": {
+          "name": "record_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
         "document_id": {
           "name": "document_id",
           "type": "uuid",
@@ -33663,6 +33635,21 @@
           "concurrently": false,
           "method": "gin",
           "with": {}
+        },
+        "document_annotation_comments_record_idx": {
+          "name": "document_annotation_comments_record_idx",
+          "columns": [
+            {
+              "expression": "record_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -33724,6 +33711,19 @@
           "tableTo": "cases",
           "columnsFrom": [
             "case_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "document_annotation_comments_record_id_records_id_fk": {
+          "name": "document_annotation_comments_record_id_records_id_fk",
+          "tableFrom": "document_annotation_comments",
+          "tableTo": "records",
+          "columnsFrom": [
+            "record_id"
           ],
           "columnsTo": [
             "id"
@@ -33829,7 +33829,7 @@
       "checkConstraints": {
         "document_annotation_comments_exactly_one_owner_chk": {
           "name": "document_annotation_comments_exactly_one_owner_chk",
-          "value": "num_nonnulls(\"document_annotation_comments\".\"issue_id\", \"document_annotation_comments\".\"routine_id\", \"document_annotation_comments\".\"case_id\") = 1"
+          "value": "num_nonnulls(\"document_annotation_comments\".\"issue_id\", \"document_annotation_comments\".\"routine_id\", \"document_annotation_comments\".\"case_id\", \"document_annotation_comments\".\"record_id\") = 1"
         }
       },
       "isRLSEnabled": false
@@ -33865,6 +33865,12 @@
         },
         "case_id": {
           "name": "case_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "record_id": {
+          "name": "record_id",
           "type": "uuid",
           "primaryKey": false,
           "notNull": false
@@ -34202,6 +34208,21 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
+        },
+        "document_annotation_threads_record_idx": {
+          "name": "document_annotation_threads_record_idx",
+          "columns": [
+            {
+              "expression": "record_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -34250,6 +34271,19 @@
           "tableTo": "cases",
           "columnsFrom": [
             "case_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "document_annotation_threads_record_id_records_id_fk": {
+          "name": "document_annotation_threads_record_id_records_id_fk",
+          "tableFrom": "document_annotation_threads",
+          "tableTo": "records",
+          "columnsFrom": [
+            "record_id"
           ],
           "columnsTo": [
             "id"
@@ -34329,7 +34363,7 @@
       "checkConstraints": {
         "document_annotation_threads_exactly_one_owner_chk": {
           "name": "document_annotation_threads_exactly_one_owner_chk",
-          "value": "num_nonnulls(\"document_annotation_threads\".\"issue_id\", \"document_annotation_threads\".\"routine_id\", \"document_annotation_threads\".\"case_id\") = 1"
+          "value": "num_nonnulls(\"document_annotation_threads\".\"issue_id\", \"document_annotation_threads\".\"routine_id\", \"document_annotation_threads\".\"case_id\", \"document_annotation_threads\".\"record_id\") = 1"
         }
       },
       "isRLSEnabled": false
@@ -34556,6 +34590,12 @@
         "created_by_user_id": {
           "name": "created_by_user_id",
           "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "contributor_user_ids": {
+          "name": "contributor_user_ids",
+          "type": "jsonb",
           "primaryKey": false,
           "notNull": false
         },

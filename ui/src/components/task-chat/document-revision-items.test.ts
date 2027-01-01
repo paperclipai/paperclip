@@ -276,7 +276,7 @@ describe("buildDocumentThreadEntries", () => {
       createdAt: new Date(`2026-12-23T${time}:00.000Z`),
       details: { key: "teams-design-v1", documentId: "doc-1", title: "Spec", revisionId: `rev-${revisionNumber}`, revisionNumber, ...details },
     });
-    const edits = [edit(1, "10:00", "sam"), edit(2, "10:08", "dana"), edit(3, "10:15", "sam")];
+    const edits = [edit(1, "10:00", "sam"), edit(2, "10:08", "sam"), edit(3, "10:15", "sam", { contributorUserIds: ["sam", "dana"] })];
     const names = (userId: string) => ({ sam: "Sam", dana: "Dana" })[userId];
     const saved = makeDoc({
       latestRevisionId: "rev-4", latestRevisionNumber: 4, updatedByAgentId: null, updatedByUserId: "sam", updatedAt: new Date("2026-12-23T10:16:00.000Z"),

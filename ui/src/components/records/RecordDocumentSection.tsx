@@ -1,48 +1,29 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
-import { useInfiniteQuery } from "@tanstack/react-query";
+import { useCallback, useMemo, useRef, useState, type ChangeEvent } from "react";
 import {
   Download,
-  FileDiff,
-  FilePenLine,
   FileText,
   Film,
-  History,
   ImageIcon,
   Music,
   Paperclip,
-  RotateCcw,
   X,
 } from "lucide-react";
 import type {
-  DocumentRevision,
-  RecordDocumentRevisionSummary,
   RecordDocumentSummary,
   RecordHydratedAttachment,
 } from "@paperclipai/shared";
-import { recordsApi } from "@/api/records";
-import { DocumentDiffModal } from "@/components/DocumentDiffModal";
 import { MarkdownBody } from "@/components/MarkdownBody";
-import {
-  LazyDocumentEditor,
-  type DocumentEditorRef,
-} from "@/components/document-editor/LazyDocumentEditor";
+import type { DocumentEditorRef } from "@/components/document-editor/LazyDocumentEditor";
 import type { MentionOption } from "@/components/LazyMarkdownEditor";
 import { Button } from "@/components/ui/button";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
 import {
   stripArtifactThumbnailSize,
   withArtifactThumbnailSize,
 } from "@/components/artifacts/thumbnail-url";
 import { useResolvedTheme } from "@/context/ThemeContext";
-import { useDocumentLinks } from "@/hooks/useDocumentLinks";
-import { queryKeys } from "@/lib/queryKeys";
-import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
-import { cn, relativeTime } from "@/lib/utils";
+import type { RecordDocumentDiffRequest } from "./RecordDocumentHistoryMenu";
 import { RecordMediaPreviewDialog } from "./RecordMediaPreviewDialog";
+import { RecordNotesEditor } from "./RecordNotesEditor";
 import { RecordUnresolvedImagePlaceholder } from "./RecordUnresolvedImagePlaceholder";
 import { formatRecordByteSize } from "./record-utils";
 import {
@@ -53,15 +34,10 @@ import {
   type RecordMarkdownImageCandidate,
 } from "./record-markdown-images";
 
-export interface RecordDocumentDiffRequest {
-  leftRevisionNumber?: number | null;
-  rightRevisionNumber?: number | null;
-  nonce: number;
-}
-
 interface RecordDocumentSectionProps {
-  companyId?: string;
+  companyId: string;
   recordId: string;
+  recordTitle: string;
   body: string | null;
   document: RecordDocumentSummary | null;
   attachments?: readonly RecordHydratedAttachment[];
@@ -72,8 +48,7 @@ interface RecordDocumentSectionProps {
   pending?: boolean;
   readOnly?: boolean;
   externalDiffRequest?: RecordDocumentDiffRequest | null;
-  onSaveBody: (nextBody: string, changeSummary: string | null) => void | Promise<void>;
-  onRestoreRevision?: (revisionId: string) => void | Promise<void>;
+  onRestoreRevision?: (revisionId: string, baseRevisionId: string | null) => void | Promise<void>;
   onUploadInlineAttachment?: (file: File) => Promise<RecordHydratedAttachment>;
   onRemoveInlineAttachment?: (assetId: string) => void | Promise<void>;
 }
@@ -169,298 +144,10 @@ function InlineAttachmentMetaRow({
   );
 }
 
-function resolveRevisionAuthor(
-  revision: RecordDocumentRevisionSummary,
-  userLabels?: ReadonlyMap<string, string>,
-  agentLabels?: ReadonlyMap<string, string>,
-): string {
-  if (revision.createdByAgentId) {
-    return agentLabels?.get(revision.createdByAgentId) ?? "Agent";
-  }
-  if (revision.createdByUserId) {
-    return userLabels?.get(revision.createdByUserId) ?? "User";
-  }
-  return "System";
-}
-
-function toDocumentDiffRevisions(
-  companyId: string,
-  revisions: readonly RecordDocumentRevisionSummary[],
-): DocumentRevision[] {
-  return revisions.map((rev) => ({
-    id: rev.id,
-    companyId,
-    documentId: rev.documentId,
-    issueId: rev.documentId,
-    key: "notes",
-    revisionNumber: rev.revisionNumber,
-    title: rev.title,
-    format: "markdown" as const,
-    body: rev.body ?? "",
-    changeSummary: rev.changeSummary,
-    createdByAgentId: rev.createdByAgentId,
-    createdByUserId: rev.createdByUserId,
-    createdByRunId: rev.createdByRunId,
-    createdAt: new Date(rev.createdAt),
-  }));
-}
-
-function RecordDocumentHistoryMenu({
-  companyId,
-  recordId,
-  latestRevNumber,
-  userLabels,
-  agentLabels,
-  pending,
-  readOnly,
-  externalDiffRequest,
-  onRestoreRevision,
-}: {
-  companyId: string;
-  recordId: string;
-  latestRevNumber: number;
-  userLabels?: ReadonlyMap<string, string>;
-  agentLabels?: ReadonlyMap<string, string>;
-  pending: boolean;
-  readOnly: boolean;
-  externalDiffRequest?: RecordDocumentDiffRequest | null;
-  onRestoreRevision?: (revisionId: string) => void | Promise<void>;
-}) {
-  const [historyOpen, setHistoryOpen] = useState(false);
-  const [diffOpen, setDiffOpen] = useState(false);
-  const [diffSelection, setDiffSelection] = useState<{
-    left?: number | null;
-    right?: number | null;
-  }>({});
-  const [restoringRevisionId, setRestoringRevisionId] = useState<string | null>(null);
-
-  const revisionsQuery = useInfiniteQuery({
-    queryKey: queryKeys.records.documentRevisions(companyId, recordId, false),
-    queryFn: ({ pageParam }) =>
-      recordsApi.listDocumentRevisions(companyId, recordId, {
-        includeBody: false,
-        limit: 30,
-        cursor: typeof pageParam === "string" ? pageParam : undefined,
-      }),
-    initialPageParam: undefined as string | undefined,
-    getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
-    enabled: historyOpen,
-  });
-
-  const revisions = useMemo(
-    () => revisionsQuery.data?.pages.flatMap((page) => page.revisions) ?? [],
-    [revisionsQuery.data],
-  );
-
-  useEffect(() => {
-    if (!externalDiffRequest) return;
-    setDiffSelection({
-      left: externalDiffRequest.leftRevisionNumber ?? null,
-      right: externalDiffRequest.rightRevisionNumber ?? null,
-    });
-    setDiffOpen(true);
-  }, [externalDiffRequest]);
-
-  const handleOpenDiff = (leftRev?: number | null, rightRev?: number | null) => {
-    setHistoryOpen(false);
-    setDiffSelection({ left: leftRev ?? null, right: rightRev ?? null });
-    setDiffOpen(true);
-  };
-
-  const handleRestore = async (revisionId: string) => {
-    if (!onRestoreRevision || restoringRevisionId) return;
-    setRestoringRevisionId(revisionId);
-    try {
-      await onRestoreRevision(revisionId);
-      setHistoryOpen(false);
-    } finally {
-      setRestoringRevisionId(null);
-    }
-  };
-
-  return (
-    <>
-      <DropdownMenu open={historyOpen} onOpenChange={setHistoryOpen}>
-        <DropdownMenuTrigger asChild>
-          <Button
-            type="button"
-            variant="ghost"
-            size="xs"
-            aria-label="Document history"
-            className="font-mono text-xs text-muted-foreground hover:text-foreground"
-          >
-            <History className="size-3.5" />
-            <span>v{latestRevNumber}</span>
-          </Button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="end" className={cn("w-80 p-1.5", ANALYTICS_WORK_CONTENT_CLASS)}>
-          <div className="flex items-center justify-between border-b border-border/60 px-2 py-1.5">
-            <span className="text-xs font-medium text-foreground">
-              Document revisions
-            </span>
-            {latestRevNumber >= 2 ? (
-              <Button
-                type="button"
-                variant="ghost"
-                size="xs"
-                onClick={() => handleOpenDiff(latestRevNumber - 1, latestRevNumber)}
-                className="h-6 px-2 text-xs text-muted-foreground hover:text-foreground"
-              >
-                <FileDiff className="size-3" />
-                Compare
-              </Button>
-            ) : null}
-          </div>
-
-          <div className="max-h-72 overflow-y-auto py-1">
-            {revisions.length > 0 ? (
-              <>
-                <ul className="space-y-0.5">
-                  {revisions.map((rev) => {
-                    const author = resolveRevisionAuthor(rev, userLabels, agentLabels);
-                    const isRestoringThis = restoringRevisionId === rev.id;
-                    return (
-                      <li
-                        key={rev.id}
-                        className="flex items-start justify-between gap-2 rounded-md px-2 py-1.5 text-xs hover:bg-muted/50"
-                      >
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-1.5">
-                            <span className="font-mono font-medium text-foreground">
-                              v{rev.revisionNumber}
-                            </span>
-                            {rev.isLatest ? (
-                              <span className="rounded bg-muted px-1 py-0.5 text-xs font-medium text-muted-foreground">
-                                Latest
-                              </span>
-                            ) : null}
-                            <span className="truncate text-muted-foreground">
-                              {author}
-                            </span>
-                            <span className="shrink-0 text-muted-foreground">
-                              · {relativeTime(rev.createdAt)}
-                            </span>
-                          </div>
-                          {rev.changeSummary ? (
-                            <p className="mt-0.5 truncate text-xs text-muted-foreground">
-                              {rev.changeSummary}
-                            </p>
-                          ) : null}
-                        </div>
-
-                        <div className="flex shrink-0 items-center gap-1">
-                          {rev.revisionNumber > 1 ? (
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="xs"
-                              aria-label={`Diff revision v${rev.revisionNumber}`}
-                              onClick={() =>
-                                handleOpenDiff(rev.revisionNumber - 1, rev.revisionNumber)
-                              }
-                              className="h-6 px-1.5 text-xs text-muted-foreground hover:text-foreground"
-                            >
-                              Diff
-                            </Button>
-                          ) : null}
-                          {!rev.isLatest && !readOnly && onRestoreRevision ? (
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="xs"
-                              disabled={pending || Boolean(restoringRevisionId)}
-                              aria-label={`Restore revision v${rev.revisionNumber}`}
-                              onClick={() => void handleRestore(rev.id)}
-                              className="h-6 px-1.5 text-xs text-muted-foreground hover:text-foreground"
-                            >
-                              <RotateCcw className="size-3" />
-                              {isRestoringThis ? "…" : "Restore"}
-                            </Button>
-                          ) : null}
-                        </div>
-                      </li>
-                    );
-                  })}
-                </ul>
-                {revisionsQuery.hasNextPage ? (
-                  <div className="border-t border-border/60 px-2 pt-1.5">
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="xs"
-                      disabled={revisionsQuery.isFetchingNextPage}
-                      onClick={() => void revisionsQuery.fetchNextPage()}
-                      className="w-full text-xs text-muted-foreground hover:text-foreground"
-                    >
-                      {revisionsQuery.isFetchingNextPage
-                        ? "Loading older revisions…"
-                        : "Load older revisions"}
-                    </Button>
-                  </div>
-                ) : null}
-              </>
-            ) : revisionsQuery.isLoading ? (
-              <div className="px-2 py-4 text-center text-xs text-muted-foreground">
-                Loading revisions…
-              </div>
-            ) : revisionsQuery.error ? (
-              <div className="px-2 py-4 text-center text-xs text-destructive">
-                Could not load revisions.
-              </div>
-            ) : (
-              <div className="px-2 py-4 text-center text-xs text-muted-foreground">
-                No revisions yet.
-              </div>
-            )}
-          </div>
-        </DropdownMenuContent>
-      </DropdownMenu>
-
-      <DocumentDiffModal
-        documentKey="notes"
-        latestRevisionNumber={latestRevNumber}
-        open={diffOpen}
-        onOpenChange={setDiffOpen}
-        initialLeftRevisionNumber={diffSelection.left}
-        initialRightRevisionNumber={diffSelection.right}
-        revisionsQueryKey={[
-          ...queryKeys.records.documentRevisions(companyId, recordId, true),
-          diffSelection.left ?? null,
-          diffSelection.right ?? null,
-        ]}
-        revisionsQueryFn={async () => {
-          const collected: RecordDocumentRevisionSummary[] = [];
-          let cursor: string | undefined;
-          const targetMin =
-            diffSelection.left != null && diffSelection.right != null
-              ? Math.min(diffSelection.left, diffSelection.right)
-              : diffSelection.left ?? diffSelection.right ?? null;
-
-          for (let page = 0; page < 10; page += 1) {
-            const res = await recordsApi.listDocumentRevisions(companyId, recordId, {
-              includeBody: true,
-              limit: 50,
-              cursor,
-            });
-            collected.push(...res.revisions);
-            if (!res.nextCursor) break;
-            const loadedMin = collected.reduce(
-              (min, r) => Math.min(min, r.revisionNumber),
-              Number.POSITIVE_INFINITY,
-            );
-            if (targetMin === null || loadedMin <= targetMin) break;
-            cursor = res.nextCursor;
-          }
-          return toDocumentDiffRevisions(companyId, collected);
-        }}
-      />
-    </>
-  );
-}
-
 export function RecordDocumentSection({
   companyId,
   recordId,
+  recordTitle,
   body,
   document,
   attachments = [],
@@ -471,47 +158,18 @@ export function RecordDocumentSection({
   pending = false,
   readOnly = false,
   externalDiffRequest,
-  onSaveBody,
   onRestoreRevision,
   onUploadInlineAttachment,
   onRemoveInlineAttachment,
 }: RecordDocumentSectionProps) {
   const theme = useResolvedTheme();
   const savedBody = document?.body ?? body ?? "";
-  const { openHref, resolveHref } = useDocumentLinks();
-  const [editing, setEditing] = useState(false);
-  const [draftBody, setDraftBody] = useState(savedBody);
+  const [startedRecordId, setStartedRecordId] = useState<string | null>(null);
   const [uploadingInline, setUploadingInline] = useState(false);
   const [previewAttachment, setPreviewAttachment] =
     useState<RecordHydratedAttachment | null>(null);
   const editorRef = useRef<DocumentEditorRef>(null);
   const attachInputRef = useRef<HTMLInputElement | null>(null);
-
-  const activeRecordIdRef = useRef(recordId);
-
-  const canShowHistory = Boolean(
-    companyId && document && document.latestRevisionNumber >= 1,
-  );
-
-  useEffect(() => {
-    if (activeRecordIdRef.current !== recordId) {
-      activeRecordIdRef.current = recordId;
-      setEditing(false);
-      setDraftBody(savedBody);
-      return;
-    }
-    if (!editing) {
-      setDraftBody(savedBody);
-    }
-  }, [editing, recordId, savedBody]);
-
-  useEffect(() => {
-    if (!editing) return;
-    const frame = requestAnimationFrame(() => {
-      editorRef.current?.focus();
-    });
-    return () => cancelAnimationFrame(frame);
-  }, [editing]);
 
   const markdownImageIndex = useMemo(
     () => buildRecordMarkdownImageIndex(attachments, relatedImageCandidates),
@@ -526,16 +184,15 @@ export function RecordDocumentSection({
     return map;
   }, [attachments, markdownImageIndex]);
 
-  const resolveRecordMarkdownImageSrc = useCallback(
+  const resolveMediaSource = useCallback(
     (src: string): string | null => {
       if (isRelativeMarkdownImagePath(src)) {
         const matched = resolveRelativeRecordImage(src, markdownImageIndex, {
           theme: theme === "dark" ? "dark" : "light",
         });
-        if (!matched) return null;
-        return withArtifactThumbnailSize(matched.contentPath, 512) ?? matched.contentPath;
+        return matched?.contentPath ?? null;
       }
-      return withArtifactThumbnailSize(src, 512) ?? src;
+      return src;
     },
     [markdownImageIndex, theme],
   );
@@ -591,25 +248,6 @@ export function RecordDocumentSection({
     [notesGalleryAttachments, resolvedInlineAssetIds, savedBody],
   );
 
-  const handleCancel = () => {
-    setDraftBody(savedBody);
-    setEditing(false);
-  };
-
-  const handleSave = async () => {
-    try {
-      await onSaveBody(draftBody, null);
-      setEditing(false);
-    } catch {
-      // Keep the active draft open so failed saves or 409 conflicts never discard user edits.
-    }
-  };
-
-  const startEditing = () => {
-    setDraftBody(savedBody);
-    setEditing(true);
-  };
-
   const handleAttachFileSelection = async (event: ChangeEvent<HTMLInputElement>) => {
     const selected = Array.from(event.target.files ?? []);
     event.target.value = "";
@@ -621,11 +259,7 @@ export function RecordDocumentSection({
         if (uploaded.mediaKind === "image") {
           const safeName = uploaded.filename.replace(/[[\]]/g, "") || "Image";
           const snippet = `\n\n![${safeName}](${uploaded.contentPath})\n`;
-          if (editorRef.current) {
-            editorRef.current.insertMarkdown(snippet);
-          } else {
-            setDraftBody((prev) => `${prev}${snippet}`);
-          }
+          editorRef.current?.insertMarkdown(snippet);
         }
       }
     } finally {
@@ -638,6 +272,15 @@ export function RecordDocumentSection({
     setUploadingInline(true);
     try {
       await onUploadInlineAttachment(file);
+    } finally {
+      setUploadingInline(false);
+    }
+  };
+
+  const uploadImage = async (file: File) => {
+    setUploadingInline(true);
+    try {
+      return (await onUploadInlineAttachment!(file)).contentPath;
     } finally {
       setUploadingInline(false);
     }
@@ -666,18 +309,10 @@ export function RecordDocumentSection({
     });
   };
 
-  if (editing) {
+  const isStarted = startedRecordId === recordId;
+  if (document || savedBody.trim() || inlineMediaAttachments.length > 0 || isStarted) {
     return (
-      <section
-        aria-label="Record notes editor"
-        className="space-y-3"
-        onKeyDown={(event) => {
-          if (event.key === "Escape" && !event.defaultPrevented && draftBody === savedBody) {
-            event.preventDefault();
-            handleCancel();
-          }
-        }}
-      >
+      <section aria-label="Record notes" className="space-y-3">
         <input
           ref={attachInputRef}
           type="file"
@@ -685,162 +320,61 @@ export function RecordDocumentSection({
           aria-label="Attach file to notes"
           onChange={(e) => void handleAttachFileSelection(e)}
           className="sr-only"
+          tabIndex={-1}
         />
-
-        <div className="rounded-md px-1.5 py-1">
-          <LazyDocumentEditor
-            ref={editorRef}
-            value={draftBody}
-            onChange={setDraftBody}
-            ariaLabel="Record notes"
-            placeholder="Write notes, type / for commands, or drop files…"
-            companyId={companyId}
-            openHref={openHref}
-            resolveHref={resolveHref}
-            resolveMediaSource={(source) => resolveRecordMarkdownImageSrc(source) ?? source}
-            mentions={mentions}
-            imageUploadHandler={
-              onUploadInlineAttachment
-                ? async (file) => {
-                    setUploadingInline(true);
-                    try {
-                      const uploaded = await onUploadInlineAttachment(file);
-                      return uploaded.contentPath;
-                    } finally {
-                      setUploadingInline(false);
-                    }
-                  }
-                : undefined
-            }
-            onDropFile={onUploadInlineAttachment ? handleDropNonImageFile : undefined}
-            onSubmit={handleSave}
-          />
-        </div>
-
-        {inlineMediaAttachments.length > 0 ? (
-          <div className="flex flex-wrap items-center gap-1.5 px-1.5">
-            {inlineMediaAttachments.map((att) => (
-              <span
-                key={att.assetId}
-                className="inline-flex items-center gap-1.5 rounded-md border border-border bg-muted/35 px-2 py-1 text-xs text-foreground"
+        <RecordNotesEditor
+          key={recordId}
+          companyId={companyId}
+          recordId={recordId}
+          recordTitle={recordTitle}
+          document={document}
+          body={body}
+          readOnly={readOnly}
+          pending={pending}
+          userLabels={userLabels}
+          agentLabels={agentLabels}
+          mentions={mentions}
+          externalDiffRequest={externalDiffRequest}
+          onRestoreRevision={onRestoreRevision}
+          autoFocus={isStarted}
+          editorRef={editorRef}
+          resolveMediaSource={resolveMediaSource}
+          onOpenImage={handleImageClick}
+          onUploadImage={onUploadInlineAttachment ? uploadImage : undefined}
+          onDropFile={onUploadInlineAttachment ? handleDropNonImageFile : undefined}
+          fallback={
+            <div className="px-1.5">
+              <MarkdownBody
+                replayContent="work"
+                className="paperclip-edit-in-place-content text-sm leading-7"
+                linkIssueReferences
+                resolveImageSrc={(src) => {
+                  const source = resolveMediaSource(src);
+                  return source && (withArtifactThumbnailSize(source, 512) ?? source);
+                }}
+                renderUnresolvedImage={renderUnresolvedRecordImage}
+                onImageClick={handleImageClick}
               >
-                <Paperclip className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
-                <span className="max-w-48 truncate">{att.filename}</span>
-                {onRemoveInlineAttachment && att.columnId === null ? (
-                  <button
-                    type="button"
-                    aria-label={`Remove ${att.filename}`}
-                    onClick={() => void onRemoveInlineAttachment(att.assetId)}
-                    className="inline-flex size-4 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
-                  >
-                    <X className="size-3" />
-                  </button>
-                ) : null}
-              </span>
-            ))}
-          </div>
-        ) : null}
-
-        <div className="flex items-center justify-between gap-3 border-t border-border/60 pt-3">
-          <div className="flex items-center gap-1.5">
+                {savedBody}
+              </MarkdownBody>
+            </div>
+          }
+          tools={!readOnly && onUploadInlineAttachment ? (
             <Button
               type="button"
               variant="ghost"
-              size="sm"
-              disabled={pending || uploadingInline}
-              onClick={handleCancel}
+              size="xs"
+              disabled={uploadingInline}
+              aria-label="Attach file"
+              title="Attach file"
+              className="text-muted-foreground hover:text-foreground"
+              onClick={() => attachInputRef.current?.click()}
             >
-              Cancel
+              <Paperclip className="size-3.5" />
+              {uploadingInline ? "Uploading…" : null}
             </Button>
-            {onUploadInlineAttachment ? (
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                disabled={pending || uploadingInline}
-                aria-label="Attach file"
-                onClick={() => attachInputRef.current?.click()}
-              >
-                <Paperclip className="size-3.5" />
-                <span>{uploadingInline ? "Uploading…" : "Attach"}</span>
-              </Button>
-            ) : null}
-          </div>
-
-          <Button
-            type="button"
-            size="sm"
-            disabled={pending || uploadingInline}
-            onClick={handleSave}
-          >
-            {pending ? "Saving…" : "Save"}
-          </Button>
-        </div>
-      </section>
-    );
-  }
-
-  if (savedBody.trim() || inlineMediaAttachments.length > 0 || canShowHistory) {
-    const latestRevNumber = document?.latestRevisionNumber ?? 0;
-    const isEmptyNotes = !savedBody.trim() && inlineMediaAttachments.length === 0;
-    return (
-      <section aria-label="Record notes" className="group/doc space-y-3">
-        {!readOnly || canShowHistory ? (
-          <div className="flex items-center justify-end gap-1">
-            {canShowHistory && companyId ? (
-              <RecordDocumentHistoryMenu
-                companyId={companyId}
-                recordId={recordId}
-                latestRevNumber={latestRevNumber}
-                userLabels={userLabels}
-                agentLabels={agentLabels}
-                pending={pending}
-                readOnly={readOnly}
-                externalDiffRequest={externalDiffRequest}
-                onRestoreRevision={onRestoreRevision}
-              />
-            ) : null}
-
-            {!readOnly && !isEmptyNotes ? (
-              <Button
-                type="button"
-                variant="ghost"
-                size="xs"
-                aria-label="Edit notes"
-                onClick={startEditing}
-                className="text-muted-foreground hover:text-foreground"
-              >
-                <FilePenLine className="size-3.5" />
-                Edit
-              </Button>
-            ) : null}
-          </div>
-        ) : null}
-
-        {isEmptyNotes && !readOnly ? (
-          <button
-            type="button"
-            onClick={startEditing}
-            className="min-h-24 w-full rounded-md px-1.5 py-2 text-left text-sm text-muted-foreground/60 transition-colors hover:bg-muted/25 hover:text-muted-foreground"
-          >
-            Add notes…
-          </button>
-        ) : null}
-
-        {savedBody.trim() ? (
-          <div className="px-1.5">
-            <MarkdownBody
-              replayContent="work"
-              className="paperclip-edit-in-place-content text-sm leading-7"
-              linkIssueReferences
-              resolveImageSrc={resolveRecordMarkdownImageSrc}
-              renderUnresolvedImage={renderUnresolvedRecordImage}
-              onImageClick={handleImageClick}
-            >
-              {savedBody}
-            </MarkdownBody>
-          </div>
-        ) : null}
+          ) : null}
+        />
 
         {inlineMediaAttachments.length > 0 ? (
           <div className="space-y-2.5 px-1.5" aria-label="Attached media and files">
@@ -991,7 +525,7 @@ export function RecordDocumentSection({
     <section aria-label="Record notes">
       <button
         type="button"
-        onClick={startEditing}
+        onClick={() => setStartedRecordId(recordId)}
         className="min-h-24 w-full rounded-md px-1.5 py-2 text-left text-sm text-muted-foreground/60 transition-colors hover:bg-muted/25 hover:text-muted-foreground"
       >
         Add notes…

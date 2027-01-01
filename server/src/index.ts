@@ -184,6 +184,7 @@ import {
 } from "./services/managed-config.js";
 import { getOperatorSettingDefaults } from "./services/setting-defaults.js";
 import { setupEnvironmentCustomImageTerminalWebSocketServer } from "./realtime/environment-custom-image-terminal-ws.js";
+import { setupDocumentLiveWebSocketServer } from "./realtime/document-live-ws.js";
 import { setupLiveEventsWebSocketServer } from "./realtime/live-events-ws.js";
 import { localOperatorCredential } from "./middleware/local-operator-credential.js";
 import { cloudActorHeaderSourceFromHeaders, resolveCloudTenantActor } from "./middleware/auth.js";
@@ -1183,9 +1184,8 @@ async function startServerWithDatabaseTeardown(
   setupEnvironmentCustomImageTerminalWebSocketServer(server, db as any, {
     pluginWorkerManager,
   });
-  const liveEventsWebSocketServer = setupLiveEventsWebSocketServer(server, db as any, {
+  const webSocketAuthentication: Parameters<typeof setupDocumentLiveWebSocketServer>[2] = {
     deploymentMode: config.deploymentMode,
-    subscribeInvalidation: deploymentHints?.subscribeCompany,
     resolveSessionFromHeaders,
     // Cloud-proxied browsers carry trusted x-paperclip-cloud-* headers instead
     // of a local Better Auth session; without this lane every live-events
@@ -1202,6 +1202,11 @@ async function startServerWithDatabaseTeardown(
       if (!actor?.userId || !actor.companyIds) return null;
       return { userId: actor.userId, companyIds: actor.companyIds, ...(actor.supportSession ? { supportSession: true } : {}) };
     },
+  };
+  const documentLiveWebSocketServer = setupDocumentLiveWebSocketServer(server, db as any, webSocketAuthentication);
+  const liveEventsWebSocketServer = setupLiveEventsWebSocketServer(server, db as any, {
+    ...webSocketAuthentication,
+    subscribeInvalidation: deploymentHints?.subscribeCompany,
   });
 
   setStartupRecoveryPhase("recovering");
@@ -2434,6 +2439,7 @@ async function startServerWithDatabaseTeardown(
     setStartupRecoveryPhase("draining");
     for (const client of liveEventsWebSocketServer.clients) client.close(1012, "Server restarting");
     liveEventsWebSocketServer.close();
+    documentLiveWebSocketServer.close();
     // Finish admitted HTTP requests while their services, workers and database
     // are still available. Railway must switch routing before signaling A.
     // An older server still serving (rollback, failed deploy) starts runs again at once:

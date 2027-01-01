@@ -145,4 +145,30 @@ describe("plugin Runner identity mismatch and remote warm session unproven class
     expect(cyclicErr).toBeInstanceOf(NativePredecessorRetirementUnprovenError);
     expect(cyclicErr.message).toContain("cycle-a");
   });
+
+  it("surfaces the redacted underlying resume error chained under native_runner_resume_reconciliation_expired while keeping predecessor retirement fallback", () => {
+    const resumeError = new Error(
+      "Retained task outcome unavailable: Authorization: Bearer sk-secret-resume-token-9999",
+    );
+    const expired = new Error("native_runner_resume_reconciliation_expired", {
+      cause: resumeError,
+    });
+    const err = createRemoteWarmSessionUnprovenError(
+      {
+        identity: { runId: "prior-run-expired" },
+        remote: { providerLeaseId: "sandbox-lease-expired", remoteCwd: "/workspace" },
+      },
+      { recovered: false, reason: expired.message, cause: expired } as never,
+    );
+    expect(err).toBeInstanceOf(NativePredecessorRetirementUnprovenError);
+    expect(err.message).toContain("native_runner_resume_reconciliation_expired");
+    expect(err.message).toContain("Retained task outcome unavailable");
+    expect(err.message).not.toContain("sk-secret-resume-token-9999");
+
+    const code = nativeSessionFailureSourceCode(err);
+    expect(code).toBe(NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE);
+    const disposition = nativeSessionFailureDisposition(1, now, code);
+    expect(disposition.phase).toBe("terminal_failure");
+    expect(disposition.nextAttemptAt).toBeNull();
+  });
 });
