@@ -123,6 +123,13 @@ export interface AttentionFeedQuery {
   limit?: number;
 }
 
+export interface AttentionHeldUpTask {
+  id: string;
+  identifier: string | null;
+  title: string;
+  status: string;
+}
+
 export interface AttentionDetailImage {
   assetId: string;
   alt?: string | null;
@@ -191,8 +198,13 @@ export type AttentionItemDetail =
         id: string | null;
         identifier: string | null;
         title: string | null;
+        status?: string | null;
       } | null;
       blockedTaskCount?: number;
+      unblockAction?: string | null;
+      heldUpTasks?: AttentionHeldUpTask[];
+      heldUpDirectCount?: number;
+      heldUpTotalCount?: number;
       images: AttentionDetailImage[];
     }
   | {

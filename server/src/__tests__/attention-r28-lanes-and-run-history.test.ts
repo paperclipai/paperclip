@@ -344,6 +344,7 @@ describe.skipIf(!support.supported)("R28 attention presentation, recovery lane, 
       id: blockerFirstId,
       identifier: "R28-22",
       title: "First Visible Blocker",
+      status: "in_progress",
     });
   });
 

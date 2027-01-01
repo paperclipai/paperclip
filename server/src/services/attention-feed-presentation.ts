@@ -70,6 +70,7 @@ export type BlockingIssueSummary = {
   id: string | null;
   identifier: string | null;
   title: string | null;
+  status?: string | null;
 };
 
 const LEGACY_PLUGIN_OPERATION_ORIGIN_KINDS = [
@@ -778,6 +779,7 @@ export async function blockingIssueMap(
       id: issues.id,
       identifier: issues.identifier,
       title: issues.title,
+      status: issues.status,
     })
     .from(issueRelations)
     .innerJoin(issues, eq(issueRelations.issueId, issues.id))
@@ -787,10 +789,11 @@ export async function blockingIssueMap(
       eq(issueRelations.type, "blocks"),
       inUuidArray(issueRelations.relatedIssueId, ids),
       isNull(issues.hiddenAt),
+      notInArray(issues.status, ["done", "cancelled"]),
       readCondition,
     ))
     .orderBy(asc(issueRelations.relatedIssueId), asc(issueRelations.createdAt), asc(issueRelations.id));
   return new Map<string, BlockingIssueSummary>(
-    rows.map((row) => [row.blockedIssueId, { id: row.id, identifier: row.identifier, title: row.title }]),
+    rows.map((row) => [row.blockedIssueId, { id: row.id, identifier: row.identifier, title: row.title, status: row.status }]),
   );
 }

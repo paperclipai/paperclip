@@ -4,6 +4,7 @@ import type { Db } from "@paperclipai/db";
 import { activityLog, agents, decisionTrainingExamples } from "@paperclipai/db";
 import type {
   AttentionDetailImage,
+  AttentionHeldUpTask,
   AttentionItem,
   AttentionItemDetail,
   IssueThreadInteraction,
@@ -91,11 +92,19 @@ export type TransferredByEntry = {
   at: number;
 };
 
+export type AttentionHeldUpLoad = {
+  tasks: Map<string, { directCount: number; tasks: AttentionHeldUpTask[] }>;
+  totals: Map<string, number>;
+};
+
+const EMPTY_HELD_UP: AttentionHeldUpLoad = { tasks: new Map(), totals: new Map() };
+
 export type AttentionPresentationBundle = {
   contextByIssueId: Map<string, DeferredIssueContext>;
   pageImageMap: Map<string, AttentionDetailImage[]>;
   pagePlanDocMap: Map<string, PlanDocumentSummary>;
   pageBlockingMap: Map<string, BlockingIssueSummary>;
+  pageHeldUp: AttentionHeldUpLoad;
   agentNameById: Map<string, string>;
   exampleBySource: Map<string, string>;
   hasTrainable: boolean;
@@ -194,6 +203,7 @@ export async function loadAttentionPresentationBundle(params: {
   interactionDetailMetaByDedupKey: ReadonlyMap<string, InteractionDetailMeta>;
   blockedOwnerByDedupKey: ReadonlyMap<string, BlockedOwnerMeta>;
   readMetadataAgentId: (item: AttentionItem) => string | null;
+  loadHeldUp?: (blockedIssueIds: string[]) => Promise<AttentionHeldUpLoad>;
   preloadedContextByIssueId?: Map<string, DeferredIssueContext>;
   extraAgentIds?: readonly string[];
 }): Promise<AttentionPresentationBundle> {
@@ -210,6 +220,7 @@ export async function loadAttentionPresentationBundle(params: {
     interactionDetailMetaByDedupKey,
     blockedOwnerByDedupKey,
     readMetadataAgentId,
+    loadHeldUp,
     preloadedContextByIssueId,
     extraAgentIds,
   } = params;
@@ -315,6 +326,7 @@ export async function loadAttentionPresentationBundle(params: {
     pageImageMap,
     pagePlanDocMap,
     pageBlockingMap,
+    pageHeldUp,
     agentNameById,
     examples,
     pageInteractionById,
@@ -331,6 +343,9 @@ export async function loadAttentionPresentationBundle(params: {
     pageBlockedOwnerIssueIds.length > 0
       ? blockingIssueMap(readDb, companyId, pageBlockedOwnerIssueIds, readCondition)
       : Promise.resolve(new Map<string, BlockingIssueSummary>()),
+    pageBlockedOwnerIssueIds.length > 0 && loadHeldUp
+      ? loadHeldUp(pageBlockedOwnerIssueIds)
+      : Promise.resolve(EMPTY_HELD_UP),
     missingAgentIds.length > 0
       ? readDb
           .select({ id: agents.id, name: agents.name })
@@ -358,6 +373,7 @@ export async function loadAttentionPresentationBundle(params: {
     pageImageMap,
     pagePlanDocMap,
     pageBlockingMap,
+    pageHeldUp,
     agentNameById,
     exampleBySource: new Map(examples.map((row) => [`${row.sourceKind}:${row.sourceId}`, row.id])),
     hasTrainable: trainableApprovals.length > 0 || trainableInteractions.length > 0,
@@ -432,6 +448,9 @@ export function applyAttentionPresentationBundle(params: {
         item.detail = {
           ...item.detail,
           blockingIssue: resolveBlockingIssue(blockedOwner, bundle.pageBlockingMap.get(blockedOwner.id)),
+          heldUpTasks: bundle.pageHeldUp.tasks.get(blockedOwner.id)?.tasks ?? [],
+          heldUpDirectCount: bundle.pageHeldUp.tasks.get(blockedOwner.id)?.directCount ?? 0,
+          heldUpTotalCount: bundle.pageHeldUp.totals.get(blockedOwner.id) ?? 0,
           images: issueImages(bundle.pageImageMap, blockedOwner.id),
         };
       } else {

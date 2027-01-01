@@ -49,12 +49,25 @@ function coordinatorCardAsk(item: AttentionItem, taskTitle: string | null): stri
 
 /** The context under a card's heading: what happened and what you can do about it. */
 export function coordinatorCardDetail(item: AttentionItem, detailLine: string | null): string | null {
+  if (item.sourceKind === "blocker_attention" && item.detail?.kind === "blocker" && item.detail.unblockAction) return null;
   if (item.sourceKind === "blocker_attention" && item.detail?.kind === "blocker" && !item.detail.blockingIssue) {
     const count = item.detail.blockedTaskCount ?? 0;
     const holding = count > 0 ? `It's holding up ${count} ${count === 1 ? "task" : "tasks"}, and no` : "No";
     return `${holding} one is working on it. Unblock it, reassign it, or nudge its owner.`;
   }
   return detailLine ?? item.whyNow;
+}
+const HELD_UP_NAMED_MAX = 3;
+
+export function unblockHeldUp(detail: Pick<Extract<NonNullable<AttentionItem["detail"]>, { kind: "blocker" }>, "heldUpTasks" | "heldUpDirectCount" | "heldUpTotalCount">) {
+  const tasks = detail.heldUpTasks ?? [];
+  const direct = detail.heldUpDirectCount ?? tasks.length;
+  const named = direct <= HELD_UP_NAMED_MAX ? tasks.slice(0, HELD_UP_NAMED_MAX) : tasks.slice(0, HELD_UP_NAMED_MAX - 1);
+  return {
+    named,
+    moreCount: Math.max(0, direct - named.length),
+    behindCount: Math.max(0, (detail.heldUpTotalCount ?? direct) - direct),
+  };
 }
 export const coordinatorAttentionSummaryQueryKey = (companyId: string, userId: string | null) => [...queryKeys.attention(companyId), userId, "coordinator", "summary"] as const;
 export const coordinatorAttentionTasksQueryKey = (companyId: string, userId: string | null) => [...queryKeys.attention(companyId), userId, "coordinator", "tasks"] as const;

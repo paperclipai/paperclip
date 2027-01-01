@@ -101,3 +101,9 @@ export function attentionEvidenceText(evidence: AttentionItem): { title: string;
   const detail = attentionDetailLine(evidence) ?? evidence.whyNow;
   return { title, detail: detail && detail !== subject.title ? detail : null };
 }
+
+export function attentionEvidenceToShow(lead: AttentionItem, evidence: readonly AttentionItem[]): readonly AttentionItem[] {
+  const leadIsHumanUnblock = lead.sourceKind === "blocker_attention" && lead.detail?.kind === "blocker" && Boolean(lead.detail.unblockAction);
+  if (!leadIsHumanUnblock) return evidence;
+  return evidence.filter((entry) => !(entry.sourceKind === "blocker_attention" && entry.subject.id === lead.subject.id));
+}
