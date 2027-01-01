@@ -24,6 +24,7 @@ interface ReviewedToolPolicy {
   sourceTemplateKey: string;
   classifyRisk?: (tool: ToolDescriptor) => ToolRiskLevel | null;
   quarantineNewEntries: boolean;
+  quarantineInitialDiscovery?: boolean;
   matchesConnection?: (connection: ConnectionIdentity) => boolean;
   matchesEndpoint?: (connection: ConnectionIdentity) => boolean;
   previousRiskForRefresh?: PreviousRiskForRefresh;
@@ -71,9 +72,15 @@ function declaredPolicy(sourceTemplateKey: string | null | undefined): ReviewedT
   const app = getConnectableAppDefinition(sourceTemplateKey);
   const review = app?.reviewedTools;
   if (!review) return null;
+  const quarantineNewEntries = review.quarantineNewEntries ?? false;
+  const hasReviewedTools =
+    (review.read?.length ?? 0) > 0 ||
+    (review.write?.length ?? 0) > 0 ||
+    (review.destructive?.length ?? 0) > 0;
   return {
     sourceTemplateKey,
-    quarantineNewEntries: review.quarantineNewEntries ?? false,
+    quarantineNewEntries,
+    quarantineInitialDiscovery: quarantineNewEntries && !hasReviewedTools,
     classifyRisk: tool => reviewedToolRisk(review, tool),
   };
 }
@@ -84,6 +91,7 @@ export function connectorToolPolicy(sourceTemplateKey?: string | null, connectio
   sourceTemplateKey: string | null;
   classifyRisk?: (tool: ToolDescriptor) => ToolRiskLevel | null;
   quarantineNewEntries: boolean;
+  quarantineInitialDiscovery: boolean;
   previousRiskForRefresh?: PreviousRiskForRefresh;
 } {
   const endpointPolicy = connection && reviewedPolicies.find(candidate => candidate.matchesEndpoint?.(connection));
@@ -99,16 +107,20 @@ export function connectorToolPolicy(sourceTemplateKey?: string | null, connectio
       sourceTemplateKey: sourcePolicy.sourceTemplateKey,
       classifyRisk: tool => sourcePolicy.classifyRisk?.(tool) ?? declared.classifyRisk?.(tool) ?? null,
       quarantineNewEntries: servesConnection ? sourcePolicy.quarantineNewEntries : declared.quarantineNewEntries,
+      quarantineInitialDiscovery: servesConnection
+        ? Boolean(sourcePolicy.quarantineInitialDiscovery)
+        : Boolean(declared.quarantineInitialDiscovery),
     };
   }
   const policy = endpointPolicy || sourcePolicy || declared;
+  const matchesConnection = !connection || !policy?.matchesConnection || policy.matchesConnection(connection);
   return {
     sourceTemplateKey: policy?.sourceTemplateKey ?? sourceTemplateKey ?? null,
     classifyRisk: policy?.classifyRisk,
     previousRiskForRefresh: endpointPolicy?.previousRiskForRefresh,
     // Initial setup declares this default before discovery. Subsequent
     // refresh/reconnect preserves it only for the reviewed connection identity.
-    quarantineNewEntries: Boolean(policy?.quarantineNewEntries
-      && (!connection || !policy.matchesConnection || policy.matchesConnection(connection))),
+    quarantineNewEntries: Boolean(policy?.quarantineNewEntries && matchesConnection),
+    quarantineInitialDiscovery: Boolean(policy?.quarantineInitialDiscovery && matchesConnection),
   };
 }

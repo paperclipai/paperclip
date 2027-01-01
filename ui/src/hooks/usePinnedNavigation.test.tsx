@@ -24,11 +24,11 @@ async function flush() {
   for (let i = 0; i < 5; i += 1) await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
 }
 
-function mount(client: QueryClient) {
+function mount(client: QueryClient, options?: { activeAgentIds?: ReadonlySet<string> | null }) {
   const host = document.createElement("div"); document.body.append(host);
   const root = createRoot(host);
   const ref: { current: ReturnType<typeof usePinnedNavigation> | null } = { current: null };
-  function Harness() { ref.current = usePinnedNavigation(COMPANY, USER); return null; }
+  function Harness() { ref.current = usePinnedNavigation(COMPANY, USER, options); return null; }
   return {
     ref,
     render: () => act(async () => root.render(<QueryClientProvider client={client}><Harness /></QueryClientProvider>)),
@@ -315,6 +315,205 @@ describe("usePinnedNavigation", () => {
       expect(view.ref.current!.pins).toBe(first);
     } finally {
       await view.unmount();
+    }
+  });
+
+  it("enforces a 9-agent pin limit while still allowing unpinning and non-agent pins", async () => {
+    const nineAgents = Array.from({ length: 9 }, (_, i) => `agent-chat:${COMPANY}:agent-${i}`);
+    const tenthAgent = `agent-chat:${COMPANY}:agent-9`;
+    let serverPins = nineAgents;
+    api.getPinnedNavigation.mockImplementation(async () => ({
+      pins: serverPins,
+      updatedAt: new Date(1_000),
+    }));
+    api.updatePinnedNavigation.mockImplementation(async (_companyId, body) => {
+      serverPins = body.pins;
+      return {
+        pins: body.pins,
+        updatedAt: new Date(2_000),
+      };
+    });
+    const view = mount(client);
+    try {
+      await view.render();
+      await flush();
+
+      expect(view.ref.current!.canPinAgent).toBe(false);
+
+      // Attempting to pin a 10th agent is blocked.
+      await act(async () => view.ref.current!.toggle(tenthAgent));
+      await flush();
+      expect(api.updatePinnedNavigation).not.toHaveBeenCalled();
+      expect(view.ref.current!.pins).toEqual(nineAgents);
+
+      // Pinning a non-agent destination still works at 9 pinned agents.
+      await act(async () => view.ref.current!.toggle("/skills"));
+      await flush();
+      expect(api.updatePinnedNavigation).toHaveBeenCalledWith(COMPANY, { pins: [...nineAgents, "/skills"] });
+
+      // Unpinning one of the 9 agents works and re-enables pinning agents.
+      await act(async () => view.ref.current!.toggle(nineAgents[0]!));
+      await flush();
+      expect(view.ref.current!.canPinAgent).toBe(true);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("caps legacy localStorage agent pins at 9 during migration while preserving non-agent pins", async () => {
+    const elevenAgents = Array.from({ length: 11 }, (_, i) => `agent-chat:${COMPANY}:agent-${i}`);
+    api.getPinnedNavigation.mockResolvedValue({ pins: null, updatedAt: null });
+    api.updatePinnedNavigation.mockImplementation(async (_companyId, body) => ({
+      pins: body.pins,
+      updatedAt: new Date(2_000),
+    }));
+    localStorage.setItem(
+      legacyPinnedNavigationStorageKey(USER),
+      JSON.stringify(["/apps", ...elevenAgents, "/skills"]),
+    );
+    const view = mount(client);
+    try {
+      await view.render();
+      await flush();
+      expect(api.updatePinnedNavigation).toHaveBeenCalledWith(COMPANY, {
+        pins: ["/apps", ...elevenAgents.slice(0, 9), "/skills"],
+      });
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("refetches authoritative server pins when a pinned agent is absent from activeAgentIds without destructively pruning on the client", async () => {
+    const activeEight = Array.from({ length: 8 }, (_, i) => `agent-chat:${COMPANY}:agent-${i}`);
+    const deletedPin = `agent-chat:${COMPANY}:deleted-agent`;
+    const replacementPin = `agent-chat:${COMPANY}:agent-replacement`;
+    // Seed a cached pin list containing a deleted agent (as if it was deleted after initial load).
+    client.setQueryData(queryKeys.sidebarPreferences.pinnedNavigation(COMPANY, USER), {
+      pins: [...activeEight, deletedPin, "/apps"],
+      updatedAt: new Date(1_000),
+    });
+    // The server authoritatively returns only active agents on refetch.
+    let serverPins = [...activeEight, "/apps"];
+    api.getPinnedNavigation.mockImplementation(async () => ({
+      pins: serverPins,
+      updatedAt: new Date(2_000),
+    }));
+    api.updatePinnedNavigation.mockImplementation(async (_companyId, body) => {
+      serverPins = body.pins;
+      return { pins: body.pins, updatedAt: new Date(3_000) };
+    });
+
+    const activeAgentIds = new Set([
+      ...Array.from({ length: 8 }, (_, i) => `agent-${i}`),
+      "agent-replacement",
+    ]);
+    const view = mount(client, { activeAgentIds });
+    try {
+      await view.render();
+      await flush();
+
+      // The hook reconciled via server refetch instead of mutating from the client roster.
+      expect(api.getPinnedNavigation).toHaveBeenCalledTimes(1);
+      expect(api.updatePinnedNavigation).not.toHaveBeenCalled();
+      expect(view.ref.current!.pinnedAgentCount).toBe(8);
+      expect(view.ref.current!.canPinAgent).toBe(true);
+
+      // Pinning a replacement agent now succeeds cleanly with 9 active agents.
+      await act(async () => view.ref.current!.toggle(replacementPin));
+      await flush();
+      expect(api.updatePinnedNavigation).toHaveBeenLastCalledWith(COMPANY, {
+        pins: [...activeEight, "/apps", replacementPin],
+      });
+      expect(view.ref.current!.pinnedAgentCount).toBe(9);
+      expect(view.ref.current!.canPinAgent).toBe(false);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("never drops a valid agent pin missing from a stale client roster when toggling at the 9-agent limit", async () => {
+    const nineAgents = Array.from({ length: 9 }, (_, i) => `agent-chat:${COMPANY}:agent-${i}`);
+    const tenthAgent = `agent-chat:${COMPANY}:agent-9`;
+    // Server still has all 9 agents (agent-8 was newly created on another device).
+    api.getPinnedNavigation.mockResolvedValue({
+      pins: nineAgents,
+      updatedAt: new Date(1_000),
+    });
+    api.updatePinnedNavigation.mockImplementation(async (_companyId, body) => ({
+      pins: body.pins,
+      updatedAt: new Date(2_000),
+    }));
+
+    // Client roster is stale and does not include agent-8 yet.
+    const staleActiveAgentIds = new Set(Array.from({ length: 8 }, (_, i) => `agent-${i}`));
+    const view = mount(client, { activeAgentIds: staleActiveAgentIds });
+    try {
+      await view.render();
+      await flush();
+
+      expect(view.ref.current!.pinnedAgentCount).toBe(9);
+      expect(view.ref.current!.canPinAgent).toBe(false);
+
+      // Attempting to pin a 10th agent does not overwrite or remove agent-8.
+      await act(async () => view.ref.current!.toggle(tenthAgent));
+      await flush();
+      expect(api.updatePinnedNavigation).not.toHaveBeenCalled();
+      expect(view.ref.current!.pins).toEqual(nineAgents);
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("defers missing-agent reconciliation while a pin save is pending so in-flight changes are not overwritten", async () => {
+    const activePin = `agent-chat:${COMPANY}:agent-0`;
+    const missingPin = `agent-chat:${COMPANY}:deleted-agent`;
+    client.setQueryData(queryKeys.sidebarPreferences.pinnedNavigation(COMPANY, USER), {
+      pins: [activePin],
+      updatedAt: new Date(1_000),
+    });
+    let resolveSave!: (value: { pins: string[]; updatedAt: Date }) => void;
+    api.updatePinnedNavigation.mockImplementation(
+      () => new Promise((resolve) => { resolveSave = resolve; }),
+    );
+    api.getPinnedNavigation.mockResolvedValue({
+      pins: [activePin, "/skills"],
+      updatedAt: new Date(2_000),
+    });
+
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    const ref: { current: ReturnType<typeof usePinnedNavigation> | null } = { current: null };
+    let currentActiveIds = new Set(["agent-0", "deleted-agent"]);
+    function Harness() {
+      ref.current = usePinnedNavigation(COMPANY, USER, { activeAgentIds: currentActiveIds });
+      return null;
+    }
+
+    try {
+      await act(async () => root.render(<QueryClientProvider client={client}><Harness /></QueryClientProvider>));
+      await flush();
+
+      // Start an in-flight save adding /skills while deleted-agent is also in pins.
+      client.setQueryData(queryKeys.sidebarPreferences.pinnedNavigation(COMPANY, USER), {
+        pins: [activePin, missingPin],
+        updatedAt: new Date(1_000),
+      });
+      await act(async () => ref.current!.toggle("/skills"));
+
+      // Roster drops deleted-agent while the save is still pending: no refetch should fire yet.
+      currentActiveIds = new Set(["agent-0"]);
+      await act(async () => root.render(<QueryClientProvider client={client}><Harness /></QueryClientProvider>));
+      await flush();
+      expect(api.getPinnedNavigation).not.toHaveBeenCalled();
+
+      // Once the save settles, onSettled triggers the authoritative server refresh.
+      await act(async () => resolveSave({ pins: [activePin, "/skills"], updatedAt: new Date(2_000) }));
+      await flush();
+      expect(api.getPinnedNavigation).toHaveBeenCalledTimes(1);
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
     }
   });
 });

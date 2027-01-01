@@ -23,6 +23,7 @@ export interface MinichatPageContext extends MinichatPageContextPayload {
 
 export interface MinichatMessage {
   id: string;
+  sessionStart?: boolean;
   author: "user" | "agent";
   agentId?: string;
   body: string;

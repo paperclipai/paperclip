@@ -33,6 +33,7 @@ function findCachedProjectFromList(
     const items = state?.data ?? [];
     for (const item of items) {
       if (!matchesProjectRef(item, lookupCompanyId, routeProjectRef)) continue;
+      if (state?.isInvalidated) return undefined;
       if (item.id === routeProjectRef) {
         return { project: normalizeProject(item), dataUpdatedAt: state?.dataUpdatedAt };
       }

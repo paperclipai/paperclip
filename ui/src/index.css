@@ -559,6 +559,7 @@
   --side-panel-tab-label-fade-width: var(--sz-32px);
   --sidebar-nav-action-fade-width: calc(var(--spacing) * 4);
   --sidebar-pinned-agent-grid-cols: repeat(3, minmax(0, 1fr));
+  --sidebar-pinned-agent-grid-overflow-max-height: 40vh;
   --sidebar-agent-working-glow-rest: drop-shadow(0 0 1.5px color-mix(in srgb, var(--interactive) 72%, transparent)) drop-shadow(0 0 5px color-mix(in srgb, var(--interactive) 38%, transparent));
   --sidebar-agent-working-glow-peak: drop-shadow(0 0 2px color-mix(in srgb, var(--interactive) 92%, transparent)) drop-shadow(0 0 8px color-mix(in srgb, var(--interactive) 58%, transparent));
   --motion-sidebar-agent-working-glow: 2.4s;
