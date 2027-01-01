@@ -185,8 +185,6 @@ interface TaskChatThreadViewProps {
   retryFailedRunId?: string | null;
   /** Content appended inside the transcript scroller after the settled thread. */
   tail?: ReactNode;
-  /** Optional self-hiding slot rendered after `tail` without adding tail wrapper spacing when empty. */
-  afterTail?: ReactNode;
   /** Optional streaming-aware key when `tail` changes without changing `items`. */
   contentKey?: unknown;
   className?: string;
@@ -609,7 +607,6 @@ export function TaskChatThreadView({
   onRetryFailedRun,
   retryFailedRunId = null,
   tail,
-  afterTail,
   contentKey,
   className,
   scroll = true,
@@ -748,7 +745,7 @@ export function TaskChatThreadView({
   useOffscreenRows(bodyRef, history);
   if (laneSlot && laneItems) {
     return <ProjectChatLaneRows slot={laneSlot} items={laneItems} itemTimes={itemTimes} header={header} tail={tail}
-      tailClassName={replayMask ? ANALYTICS_MASK_CLASS : undefined} />;
+      tailClassName={cn("empty:hidden", replayMask && ANALYTICS_MASK_CLASS)} />;
   }
   const body = (
     <div
@@ -768,8 +765,7 @@ export function TaskChatThreadView({
         </div>
       ) : null}
       {history}
-      {tail ? <div data-conversation-typography="" className={cn(tailSpacing, !streamlined && followsFastReply(visibleItems.at(-1)) && "-mt-5", replayMask && ANALYTICS_MASK_CLASS)}>{tail}</div> : null}
-      {afterTail}
+      {tail ? <div data-conversation-typography="" className={cn("empty:hidden", tailSpacing, !streamlined && followsFastReply(visibleItems.at(-1)) && "-mt-5", replayMask && ANALYTICS_MASK_CLASS)}>{tail}</div> : null}
     </div>
   );
 

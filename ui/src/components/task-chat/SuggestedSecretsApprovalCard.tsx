@@ -23,6 +23,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { Link } from "react-router-dom";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { secretsApi } from "@/api/secrets";
 import { describeError } from "@/api/errors";
 import { queryKeys } from "@/lib/queryKeys";
@@ -608,6 +609,7 @@ export function SuggestedSecretsApprovalCard({
       data-testid="suggested-secrets-approval-card"
       className={cn(
         "w-full rounded-lg border border-border bg-card shadow-(--shadow-decision)",
+        ANALYTICS_MASK_CLASS,
         className,
       )}
     >
