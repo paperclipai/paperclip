@@ -38,9 +38,10 @@ const MUSE_OPERATION_HINT = "muse-native-operations";
 const MUSE_FEEDBACK_MESSAGE = "Read and apply each current correction before proposing completion.";
 type Provider=keyof typeof STORES;
 type Database=Db|ExternalAdmissionTransaction;
-export const GROK_CONNECTED_RECEIPT_WAIT_MS = 12_000;
+export const CONNECTED_RECEIPT_WAIT_MS = 12_000;
 export type NativeOperationOptions = {
   deadline?: number;
+  waitForConnectedDotReply?: boolean;
   beforeReserve?: (tx: ExternalAdmissionTransaction) => Promise<void>;
 };
 interface Binding extends Record<string,unknown> {id:string;companyId:string;agentId:string;generation:number;operatorId:string;status:string;revokedAt:Date|null;grantId:string|null;providerKind:"openai_dot"|"grok_bot"|"claude_duet"|null;clientVersion:string|null}
@@ -395,12 +396,15 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
     const runnerConnected = () => ports.get(a.runId)?.isRunnerConnected?.() === true;
     const grokWait = provider === "openai_dot" && b.providerKind === "grok_bot" &&
       (action === "accept" || action === "tool" || (action === "finish" && options?.deadline !== undefined)) && runnerConnected();
+    const dotReplyWait = provider === "openai_dot" && b.providerKind === "openai_dot" &&
+      options?.waitForConnectedDotReply === true && runnerConnected();
+    const connectedReceiptWait = grokWait || dotReplyWait;
     const waitStartedAt = performance.now();
-    const deadline = Math.min(waitStartedAt + (grokWait ? GROK_CONNECTED_RECEIPT_WAIT_MS : crossReplicaMuseWait ? 2_500 : 1_500),
+    const deadline = Math.min(waitStartedAt + (connectedReceiptWait ? CONNECTED_RECEIPT_WAIT_MS : crossReplicaMuseWait ? 2_500 : 1_500),
       options?.deadline ?? Infinity);
     // Subscribe before the first read. Signals only wake readers. Each one
     // still checks the durable outcome and current authority on return.
-    const observer = grokWait || localMuseWait ? receiptSignals.observe(reserved.id) : null;
+    const observer = connectedReceiptWait || localMuseWait ? receiptSignals.observe(reserved.id) : null;
     let replicaDelay = 50;
     try {
       for (;;) {
@@ -421,14 +425,14 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
           return { status: "unknown", assignmentId: id, requestId, canReplay: false };
         }
         const now = performance.now();
-        if (now >= deadline || (grokWait && !runnerConnected())) break;
+        if (now >= deadline || (connectedReceiptWait && !runnerConnected())) break;
         const interval = localMuseWait ? 250 : crossReplicaMuseWait ? replicaDelay
-          : grokWait && now - waitStartedAt >= 400 ? 550 : 50;
+          : connectedReceiptWait && now - waitStartedAt >= 400 ? 550 : 50;
         const delay = Math.min(interval, deadline - now);
         if (observer) await observer.wait(delay);
         else await new Promise(resolve => setTimeout(resolve, delay));
         if (crossReplicaMuseWait) replicaDelay = Math.min(replicaDelay * 2, 250);
-        if (!grokWait && performance.now() >= deadline) break;
+        if (!connectedReceiptWait && performance.now() >= deadline) break;
       }
     } finally {
       observer?.close();
