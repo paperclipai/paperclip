@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { isMuseDetectorHookScript } from "@paperclipai/shared";
-import type { MuseConnection, MuseBinding, MusePairing, MusePairingInput, MuseAttestStopInput, MuseDetectorCleanupAttestationInput } from "@paperclipai/shared";
+import type { MuseConnection, MuseBinding, MusePairing, MusePairingInput, MuseAttestStopInput, MuseDetectorCleanupAttestationInput, MuseReconcileReadsInput } from "@paperclipai/shared";
 import { museInvitationsApi } from "@/api/museInvitations";
 import { useAccountIdentity } from "@/api/companies-query";
 import type { MuseConnectionState } from "@/components/new-agent/ExternalAgentInviteContent";
@@ -96,6 +96,9 @@ export function useMuseConnection(companyId: string | undefined, agentId: string
   }, onSuccess: () => { setPairing(null); void refresh(); } });
   const attest = useMutation({ mutationFn: (input: MuseAttestStopInput) => museInvitationsApi.attestStop(companyId!, agentId!, input),
     onSuccess: () => { void refresh(); }, onError: () => { void state.refetch(); } });
+  const reconcileReads = useMutation({ mutationKey: [...key, "reconcile-reads"],
+    mutationFn: (input: MuseReconcileReadsInput) => museInvitationsApi.reconcileReads(companyId!, agentId!, input),
+    networkMode: "always", onSettled: refresh });
   const attestDetector = useMutation({ mutationFn: async (input: MuseDetectorCleanupAttestationInput) => {
     const requestScope = scope;
     const current = await state.refetch({ throwOnError: true });
@@ -121,7 +124,7 @@ export function useMuseConnection(companyId: string | undefined, agentId: string
     && binding?.status === "pairing" && binding.credentialState === "pending" && !binding.paired
     && pairing.bindingId === binding.id && pairing.generation === binding.generation
     && pairing.revision === binding.revision && Date.parse(pairing.expiresAt) > Date.now() ? pairing : null;
-  return { state, binding, pairing: currentPairing, pair, verify, revoke, attest, attestDetector,
+  return { state, binding, pairing: currentPairing, pair, verify, revoke, attest, attestDetector, reconcileReads,
     repair: () => pair.mutate(binding && binding.status !== "revoked" ? { replaceBindingId: binding.id, expectedRevision: binding.revision } : {}),
     key, identity, refresh };
 }
