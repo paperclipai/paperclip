@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import type { Editor } from "@tiptap/core";
+import { useConnectivityStore } from "@/lib/connectivity";
 import type { DocumentEditorMode } from "../review/types";
 import {
   documentLiveSocket,
@@ -44,8 +45,16 @@ export function useLiveDocument({ session, binding, editor, host, mode }: {
 
 export function useLiveSession(binding: LiveDocumentBinding | undefined): LiveDocumentSession | null {
   const { companyId, documentId, openSocket } = binding ?? {};
-  return useMemo(
-    () => (companyId && documentId ? new LiveDocumentSession(openSocket ?? documentLiveSocket(companyId, documentId)) : null),
-    [companyId, documentId, openSocket],
+  const connectivity = useConnectivityStore();
+  const session = useMemo(
+    () => (companyId && documentId
+      ? new LiveDocumentSession(
+        openSocket ?? documentLiveSocket(companyId, documentId),
+        () => connectivity.getSnapshot().status === "online",
+      )
+      : null),
+    [companyId, connectivity, documentId, openSocket],
   );
+  useEffect(() => session ? connectivity.onRecover(() => session.retry()) : undefined, [connectivity, session]);
+  return session;
 }

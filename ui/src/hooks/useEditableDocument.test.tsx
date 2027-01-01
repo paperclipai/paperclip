@@ -21,8 +21,8 @@ describe("an editable document", () => {
   let root: Root;
   let editor: ReturnType<typeof useEditableDocument<EditableDocument>>;
 
-  function Editor({ store, isReader = false }: { store: DocumentStore<EditableDocument>; isReader?: boolean }) {
-    editor = useEditableDocument({ store, currentDoc: saved, isReadOnly: isReader, readersSuggest: isReader });
+  function Editor({ store, isReader = false, currentDoc = saved }: { store: DocumentStore<EditableDocument>; isReader?: boolean; currentDoc?: EditableDocument }) {
+    editor = useEditableDocument({ store, currentDoc, isReadOnly: isReader, readersSuggest: isReader });
     return null;
   }
   const show = (store: DocumentStore<EditableDocument>) => act(async () => root.render(<Editor store={store} />));
@@ -34,6 +34,7 @@ describe("an editable document", () => {
       includedRevision: { id: "revision-1", number: 1, body: "Old text" },
       getSnapshot: () => ({ status: "live", isSaver: true }),
       settle: async () => undefined,
+      resume: vi.fn(async () => undefined),
       waitForIncluded: async () => undefined,
       changeText: (text: string) => {
         shared.push(text);
@@ -155,6 +156,27 @@ describe("an editable document", () => {
     expect(editor.isWaitingForConnection).toBe(false);
     act(() => owner.onState({ status: "reconnecting", isSaver: false } as Parameters<LiveDocumentOwner["onState"]>[0]));
     expect(editor.isWaitingForConnection).toBe(true);
+  });
+
+  it("keeps to the shared text while it reconnects, also when another revision arrives", async () => {
+    const store = createStore("draft:ann");
+    await show(store);
+    const { session, owner } = goLive();
+    act(() => editor.updateDraftBody("Old text, shared"));
+    Object.assign(session, { isLive: false, getSnapshot: () => ({ status: "reconnecting", isSaver: false }) });
+    act(() => owner.onState({ status: "reconnecting", isSaver: false } as Parameters<LiveDocumentOwner["onState"]>[0]));
+    const next = { ...saved, body: "Old text, shared", latestRevisionId: "revision-2", latestRevisionNumber: 2 };
+    await act(async () => root.render(<Editor store={store} currentDoc={next} />));
+    expect(editor.draftBody).toBe("Old text, shared");
+    expect(owner.getBase()).toMatchObject({ body: "Old text", revisionId: "revision-1" });
+    await act(async () => void expect(await editor.flush()).toBe(false));
+    expect(session.resume).toHaveBeenCalled();
+    expect(store.save).not.toHaveBeenCalled();
+    expect(editor.isWaitingForConnection).toBe(true);
+    Object.assign(session, { isLive: true, getSnapshot: () => ({ status: "live", isSaver: false }), confirmed: () => ({ body: "Old text", stamp: { epoch: "epoch", version: 0 } }) });
+    act(() => owner.onState({ status: "live", isSaver: false } as Parameters<LiveDocumentOwner["onState"]>[0]));
+    await act(async () => void await vi.advanceTimersByTimeAsync(2_000));
+    expect(editor.isWaitingForConnection).toBe(false);
   });
 
   it("saves unsaved text when the page closes, also during another save", async () => {

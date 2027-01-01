@@ -39,6 +39,11 @@ the people who typed in `document_revisions.contributor_user_ids`. The feed,
 the revision list and the record history show the revisions of one editing
 session as one entry.
 
+When the server is away, each window keeps the shared text and its place in it,
+and waits. It saves nothing on its own, because two windows that save the same
+unsaved words would store them twice. A window saves without the live text only
+when the server answers but the live connection fails.
+
 A page that closes sends its unsaved text at once. Browsers limit such a request
 to 64 KB, so a longer text can stay in that browser's stored draft until someone
 opens the document there again.

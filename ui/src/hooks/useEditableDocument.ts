@@ -168,7 +168,7 @@ export function useEditableDocument<T extends EditableDocument>({
 
   useLayoutEffect(() => {
     latestDocRef.current = currentDoc;
-    const included = liveSession()?.includedRevision;
+    const included = liveRef.current?.includedRevision;
     if (included && currentDoc) {
       currentDocRef.current = withRevision(currentDoc, included);
       return;
@@ -506,6 +506,13 @@ export function useEditableDocument<T extends EditableDocument>({
   runSoloSaveRef.current = runSoloSave;
 
   const runSave = useCallback(async ({ overrideBaseRevisionId, ...options }: SaveOptions): Promise<boolean> => {
+    await liveRef.current?.resume();
+    if (liveRef.current?.getSnapshot().status === "reconnecting") {
+      setSaveStatus("error");
+      setSaveError(WAITING_MESSAGE);
+      setFailedSaves((count) => count + 1);
+      return false;
+    }
     const session = liveSession();
     if (!session) return runSoloSave({ overrideBaseRevisionId, ...options });
     if (isReadOnly && !session.hasPendingSteps) return true;
@@ -565,7 +572,7 @@ export function useEditableDocument<T extends EditableDocument>({
     if (!local || !document || local.body === local.baseBody) return;
     const session = liveSession();
     const confirmed = session && !session.hasPendingSteps ? session.confirmed() : null;
-    const typed = session?.typed() ?? null;
+    const typed = liveRef.current?.typed() ?? null;
     const body = typed?.body ?? local.body;
     if (session && confirmed && !session.getSnapshot().isSaver && session.hasOtherWriters) {
       clearStoredTabDraftIfMatches(draftKey, { ownerId: instanceId });
@@ -632,7 +639,7 @@ export function useEditableDocument<T extends EditableDocument>({
   }, [conflictDoc, draft?.body, isDirty, isLocked, isSaving, live.isSaver, saveDraft, saveStatus, savesHere]);
 
   useEffect(() => {
-    const needsSave = unsavedTitle !== null || (isDirty && savesHere);
+    const needsSave = unsavedTitle !== null || (isDirty && savesHere) || (saveError === WAITING_MESSAGE && live.status === "live");
     if (failedSaves === 0 || !needsSave || isLocked || conflictDoc || saveStatus !== "error") return;
     const retry = () => void saveDraft();
     const timer = setTimeout(retry, RETRY_DELAYS_MS[Math.min(failedSaves, RETRY_DELAYS_MS.length) - 1]);
@@ -641,7 +648,7 @@ export function useEditableDocument<T extends EditableDocument>({
       clearTimeout(timer);
       window.removeEventListener("online", retry);
     };
-  }, [conflictDoc, failedSaves, isDirty, isLocked, saveDraft, saveStatus, savesHere, unsavedTitle]);
+  }, [conflictDoc, failedSaves, isDirty, isLocked, live.status, saveDraft, saveError, saveStatus, savesHere, unsavedTitle]);
 
   const updateDraftBody = useCallback((edited: string, previous?: string) => {
     const local = draftRef.current;

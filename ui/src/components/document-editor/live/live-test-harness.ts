@@ -16,6 +16,7 @@ export class TestServer {
   latest: DocumentLiveRevision;
   delay: () => number = () => 0;
   sockets = new Set<TestSocket>();
+  isDown = false;
 
   constructor(body: string) {
     this.latest = this.write(body);
@@ -59,6 +60,11 @@ export class TestServer {
     this.room.noteDocument({ revisionNumber: number, revisionId: id, isLocked: false });
   }
 
+  stop() {
+    this.isDown = true;
+    this.restart();
+  }
+
   restart() {
     const sockets = [...this.sockets];
     this.room.closeAll("restart");
@@ -85,6 +91,10 @@ export class TestSocket {
     server.sockets.add(this);
     this.toClient = this.later(this.toClient, () => {
       if (this.readyState !== WebSocket.CONNECTING) return;
+      if (server.isDown) {
+        this.drop();
+        return;
+      }
       this.readyState = WebSocket.OPEN;
       this.onopen?.();
     });
@@ -184,7 +194,7 @@ export class TestClient {
       if (this.isOffline) return null;
       this.socket = new TestSocket(server, user, options.canWrite);
       return this.socket as unknown as WebSocket;
-    });
+    }, () => !server.isDown);
     this.session.setOwner({
       getBase: () => ({ ...this.base, typed: options.typed }),
       onState: () => undefined,

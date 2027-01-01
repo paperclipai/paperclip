@@ -28,6 +28,7 @@ const PRESENCE_INTERVAL_MS = 80;
 const COMPOSING_LIMIT_MS = 1_500;
 const RECONNECT_GRACE_MS = 15_000;
 const RECONNECT_DELAYS_MS = [250, 1_000, 2_000, 4_000, 8_000, 15_000, 30_000];
+const MAX_LIVE_RECONNECT_DELAY_MS = 4_000;
 const MAX_REFUSALS = 4;
 const READ_ONLY_RETRY_MS = 3_000;
 const SETTLE_TIMEOUT_MS = 4_000;
@@ -97,11 +98,12 @@ function countLeading(ids: readonly string[], id: string): number {
 function docWithTyped(
   start: ProseMirrorNode,
   steps: ReturnType<typeof readSteps>,
-  { epoch, version, clientIds }: { epoch: string; version: number; clientIds: readonly string[] },
+  { epoch, version, lineage, clientIds }: { epoch: string; version: number; lineage: DocumentLiveStamp[]; clientIds: readonly string[] },
   typed: DocumentLiveTypedStamp,
 ): ProseMirrorNode | null {
   const count = typed.version - (version - steps.length);
-  if (typed.epoch !== epoch || count < 0 || count > steps.length) return null;
+  const isKnown = [{ epoch, version }, ...lineage].some((stamp) => stamp.epoch === typed.epoch && typed.version <= stamp.version);
+  if (!isKnown || count < 0 || count > steps.length) return null;
   return applySteps(start, steps.slice(0, count + countLeading(clientIds.slice(count), typed.windowId)));
 }
 
@@ -139,9 +141,13 @@ export class LiveDocumentSession {
   private queueTimer: ReturnType<typeof setTimeout> | null = null;
   private settleWaiters = new Set<() => void>();
   private includeWaiters = new Set<() => void>();
+  private resumeWaiters = new Set<() => void>();
   private lastUse: Promise<unknown> | null = null;
 
-  constructor(private readonly openSocket: LiveSocketFactory) {}
+  constructor(
+    private readonly openSocket: LiveSocketFactory,
+    private readonly isServerReachable: () => boolean = () => true,
+  ) {}
 
   subscribe = (listener: () => void) => {
     this.listeners.add(listener);
@@ -161,7 +167,7 @@ export class LiveDocumentSession {
   }
 
   get includedRevision(): DocumentLiveRevision | null {
-    return this.isLive ? this.included : null;
+    return this.snapshot.status === "off" ? null : this.included;
   }
 
   get hasOtherWriters(): boolean {
@@ -237,7 +243,15 @@ export class LiveDocumentSession {
   }
 
   retry() {
-    if (this.editor && !this.socket) this.reconnectNow();
+    if (!this.editor || this.socket) return;
+    if (this.graceTimer) this.startGrace();
+    this.reconnectNow();
+  }
+
+  async resume(): Promise<void> {
+    if (this.snapshot.status !== "reconnecting") return;
+    this.retry();
+    await this.waitIn(this.resumeWaiters);
   }
 
   confirmed(): { body: string; stamp: DocumentLiveStamp } | null {
@@ -249,7 +263,7 @@ export class LiveDocumentSession {
 
   typed(): { body: string; includesLive: DocumentLiveTypedStamp } | null {
     const { host } = this;
-    if (!host || !this.isLive) return null;
+    if (!host || this.snapshot.status === "off") return null;
     const { state } = host.editor;
     const { stamp } = collabState(state);
     return stamp ? { body: host.textOf(state.doc), includesLive: { ...stamp, windowId: this.peerId } } : null;
@@ -321,6 +335,7 @@ export class LiveDocumentSession {
 
   private update(change: Partial<DocumentLiveSnapshot>) {
     this.snapshot = { ...this.snapshot, ...change };
+    if (this.snapshot.status !== "reconnecting") for (const finish of [...this.resumeWaiters]) finish();
     for (const listener of [...this.listeners]) listener();
     this.owner?.onState(this.snapshot);
   }
@@ -348,13 +363,14 @@ export class LiveDocumentSession {
       this.socket = null;
       this.isJoined = false;
       this.inFlight = 0;
-      if (!wasOpened) this.refusals += 1;
+      if (!wasOpened && this.isServerReachable()) this.refusals += 1;
       this.pauseLive();
       if (code === ACCESS_ENDED || this.refusals >= MAX_REFUSALS) {
         this.detach();
         return;
       }
-      const delay = RECONNECT_DELAYS_MS[Math.min(this.attempts, RECONNECT_DELAYS_MS.length - 1)]!;
+      const longest = this.snapshot.status === "reconnecting" ? MAX_LIVE_RECONNECT_DELAY_MS : Infinity;
+      const delay = Math.min(longest, RECONNECT_DELAYS_MS[Math.min(this.attempts, RECONNECT_DELAYS_MS.length - 1)]!);
       this.attempts += 1;
       this.reconnectTimer = setTimeout(() => this.connect(), delay * (0.75 + Math.random() / 2));
     };
@@ -407,7 +423,16 @@ export class LiveDocumentSession {
       return;
     }
     this.update({ status: "reconnecting", isSaver: false, peers: [] });
+    this.startGrace();
+  }
+
+  private startGrace() {
+    if (this.graceTimer) clearTimeout(this.graceTimer);
     this.graceTimer = setTimeout(() => {
+      if (!this.isServerReachable()) {
+        this.startGrace();
+        return;
+      }
       this.detach();
       this.join();
     }, RECONNECT_GRACE_MS);

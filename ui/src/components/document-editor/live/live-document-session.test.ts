@@ -149,6 +149,56 @@ describe("live documents", () => {
     expect(ann.session.isLive && ben.session.isLive).toBe(true);
   });
 
+  it.each([12_000, 90_000])("keep unsaved words once when the server was away for %i ms", async (outage) => {
+    const server = new TestServer("One\n\nTwo");
+    const [ann, ben] = [open(server, "Ann"), open(server, "Ben")];
+    await run();
+    ann.typeAt(" ann", "One");
+    ben.typeAt(" ben", "Two");
+    await run();
+    server.stop();
+    await run(3_000);
+    ann.typeAt(" away", "ann");
+    ben.typeAt(" too", "ben");
+    await run(outage - 3_000);
+    expect([ann, ben].map(({ session }) => session.getSnapshot().status)).toEqual(["reconnecting", "reconnecting"]);
+    server.isDown = false;
+    ann.session.retry();
+    await run(3_000);
+    expect(server.save(ann)).toBe(true);
+    await run(60_000);
+    expect([ann.text, ben.text]).toEqual(Array(2).fill("One ann away\n\nTwo ben too"));
+  });
+
+  it("stop waiting for the live text when only the live connection fails", async () => {
+    const server = new TestServer("One");
+    const ann = open(server, "Ann");
+    await run();
+    ann.isOffline = true;
+    ann.socket!.drop();
+    await run(20_000);
+    expect(ann.session.getSnapshot().status).toBe("off");
+  });
+
+  it("keep unsaved words once when a window opens again during a long outage", async () => {
+    const server = new TestServer("One\n\nTwo");
+    const [ann, ben] = [open(server, "Ann"), open(server, "Ben")];
+    await run();
+    ann.typeAt(" ann", "One");
+    ben.typeAt(" ben", "Two");
+    await run();
+    server.stop();
+    ben.typeAt(" too", "ben");
+    const closed = ben.closePage();
+    await run(20_000);
+    server.isDown = false;
+    ann.session.retry();
+    await run(3_000);
+    const again = open(server, "Ben", { typed: closed.typed });
+    await run();
+    expect([ann.text, again.text]).toEqual(Array(2).fill("One ann\n\nTwo ben too"));
+  });
+
   it("keep a word once when its confirmation was lost before a restart", async () => {
     const server = new TestServer("One\n\nTwo");
     const [ann, ben] = [open(server, "Ann"), open(server, "Ben")];
