@@ -1878,7 +1878,7 @@ describe("durable Dot Runner integration", () => {
     }
   });
 
-  it.each(["reserved", "admitted", "unknown", "rejected", "before send", "before retry", "revoked grant"] as const)(
+  it.each(["reserved", "admitted", "unknown", "rejected", "late rejection", "before send", "before retry", "revoked grant"] as const)(
     "checks Dot acceptance before creating and delivering a pickup reminder (%s)", async state => {
       let now = Date.now();
       const f = await fixture({ now: () => now });
@@ -1899,9 +1899,12 @@ describe("durable Dot Runner integration", () => {
       if (state === "rejected") {
         await db.update(dotRunnerOperations).set({ status: "rejected" }).where(eq(dotRunnerOperations.assignmentId, assignment.id));
       } else if (!queued) {
-        await acceptance(state);
+        await acceptance(state === "late rejection" ? "reserved" : state);
       }
       now += 45_000;
+      if (state === "unknown") {
+        await db.update(dotRunnerAssignments).set({ acceptBy: new Date(now + 3_000) }).where(eq(dotRunnerAssignments.id, assignment.id));
+      }
       await f.events.tick(null);
       const reminders = (await f.broker.mailbox(f.principal, first.nextCursor)).items;
       if (queued || state === "rejected") {
@@ -1928,13 +1931,56 @@ describe("durable Dot Runner integration", () => {
       }
       await f.tickDotEvents();
       expect(notifications()).toHaveLength(state === "rejected" ? 2 : 1);
-      if (queued) {
-        const [delivery] = await db.select().from(mcpEventDeliveries)
-          .where(eq(mcpEventDeliveries.mailboxItemId, reminders[0]!.id));
-        expect(delivery).toMatchObject({ attempts: state === "before retry" ? 2 : 1, finishedAt: expect.any(Date), outcome: "filtered" });
+      if (state === "rejected") return;
+      const item = queued ? reminders[0]! : first.items.find(item => item.assignmentId === assignment.id)!;
+      const readDelivery = async () => (await db.select().from(mcpEventDeliveries)
+        .where(eq(mcpEventDeliveries.mailboxItemId, item.id)))[0]!;
+      const delivery = await readDelivery();
+      if (state === "revoked grant") {
+        expect(delivery).toMatchObject({ attempts: 1, finishedAt: expect.any(Date), outcome: "filtered" });
+        return;
       }
+      expect(delivery).toMatchObject({ attempts: queued && state !== "before retry" ? 0 : 1, finishedAt: null });
+      expect(delivery.nextAttemptAt.getTime()).toBeGreaterThan(now);
+      if (state === "unknown") expect(delivery.nextAttemptAt.getTime()).toBe(now + 3_000);
+      now = delivery.nextAttemptAt.getTime();
+      if (state === "late rejection" || queued) {
+        await db.update(dotRunnerOperations).set({ status: "rejected" }).where(eq(dotRunnerOperations.assignmentId, assignment.id));
+      } else if (state !== "unknown") {
+        await db.update(dotRunnerAssignments).set({ status: "accepted" }).where(eq(dotRunnerAssignments.id, assignment.id));
+      }
+      await f.events.tick(null);
+      await f.tickDotEvents();
+      expect(notifications()).toHaveLength(state === "late rejection" || queued ? 2 : 1);
+      expect(await readDelivery()).toMatchObject({ finishedAt: expect.any(Date), outcome: "delivered" });
     },
   );
+
+  it("drops a queued pickup reminder if the subscription expires during authorization", async () => {
+    let now = Date.now();
+    const f = await fixture({ now: () => now });
+    const { run } = await offeredWork(f);
+    await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, run.id));
+    await f.tickDotEvents();
+    now += 45_000;
+    await f.events.tick(null);
+    const expiry = now + 1_000;
+    await db.update(mcpEventSubscriptions).set({ expiresAt: new Date(expiry) })
+      .where(eq(mcpEventSubscriptions.bindingId, f.snapshot.bindingId));
+    const authorize = f.oauth.authorizeGrant.bind(f.oauth);
+    const delayed = vi.spyOn(f.oauth, "authorizeGrant").mockImplementationOnce(async (...args) => {
+      const principal = await authorize(...args);
+      now = expiry;
+      return principal;
+    });
+    try {
+      await f.tickDotEvents();
+      expect(now).toBe(expiry);
+      expect(f.received.filter(event => event.data?.kind === "assignment")).toHaveLength(1);
+    } finally {
+      delayed.mockRestore();
+    }
+  });
 
   it("delivers deduplicated follow-up references only for the accepted current assignment", async () => {
     const f = await fixture(), { run, assignment } = await offeredWork(f);

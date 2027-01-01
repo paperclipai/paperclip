@@ -396,9 +396,9 @@ function assertAssignmentReadDeadline(assignment: typeof assignments.$inferSelec
   }
 }
 
-export function noPendingDotAcceptance(db: Pick<Db, "select">, companyId: string) {
+export function noPendingDotAcceptance(db: Pick<Db, "select">, companyId: string, assignmentId: typeof assignments.id) {
   return notExists(db.select({ id: operations.id }).from(operations).where(and(
-    eq(operations.companyId, companyId), eq(operations.assignmentId, assignments.id),
+    eq(operations.companyId, companyId), eq(operations.assignmentId, assignmentId),
     inArray(operations.status, ["reserved", "admitted", "unknown"]), sql`${operations.command}->>'action' = 'accept'`,
   )));
 }
@@ -408,7 +408,7 @@ function pendingDotOfferCondition(db: Pick<Db, "select">, b: typeof bindings.$in
     eq(assignments.companyId, b.companyId), eq(assignments.agentId, b.agentId),
     eq(assignments.bindingId, b.id), eq(assignments.bindingGeneration, b.generation),
     sql`${assignments.status} = 'offered'`, gt(assignments.acceptBy, now), gt(assignments.expiresAt, now),
-    noPendingDotAcceptance(db, b.companyId),
+    noPendingDotAcceptance(db, b.companyId, assignments.id),
   );
 }
 
