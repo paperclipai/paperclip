@@ -13,7 +13,8 @@ const storeMocks = vi.hoisted(() => ({
   versionFiles: vi.fn(),
 }));
 
-vi.mock("./skill-package-store.js", () => ({
+vi.mock("./skill-package-store.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./skill-package-store.js")>()),
   skillPackageStore: () => storeMocks,
 }));
 

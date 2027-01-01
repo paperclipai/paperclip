@@ -192,7 +192,7 @@ const MASKED_SURFACES: Array<{ file: string; content: string }> = [
   { file: "components/TaskDecisionRecord.tsx", content: "{decision.inputValues![input.id]}" },
   { file: "components/IssueThreadInteractionCard.tsx", content: "<SuggestTasksCard" },
   { file: "components/SuggestedTaskDetailDialog.tsx", content: "{subtitleParts.join(\" · \")}" },
-  { file: "components/SuggestedTaskDetailDialog.tsx", content: "Responsible: {assigneeLabel}" },
+  { file: "components/SuggestedTaskDetailDialog.tsx", content: "{assignee.name}" },
   { file: "components/SuggestedTaskDetailDialog.tsx", content: "Billing: {task.billingCode}" },
   { file: "components/IssueThreadInteractionCard.tsx", content: "<ConnectionIntentInteractionBody" },
   { file: "components/IssueThreadInteractionCard.tsx", content: "<CompactDecisionAsk><PromptText>{compactTitle}" },

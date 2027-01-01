@@ -1,5 +1,5 @@
 import { fastResponseHistoryBody } from "@paperclipai/shared";
-import { readTaskQuestionContext } from "../issue-question-context.js";
+import { readTaskQuestionContext, taskHistoryQuestionContext } from "../issue-question-context.js";
 import { isConversation } from "../agent-conversations.js";
 import { authorizationService } from "../authorization.js";
 import { loadAuthorizedTaskProjectContext } from "../project-context.js";
@@ -198,7 +198,7 @@ export class PaperclipRunnerSemanticAuthority {
             };
           }
           case "get_task_history": {
-            const rows = await this.#db
+            const rowsRead = this.#db
               .select({
                 id: issueComments.id,
                 body: issueComments.body,
@@ -218,6 +218,10 @@ export class PaperclipRunnerSemanticAuthority {
               )
               .orderBy(desc(issueComments.createdAt))
               .limit(boundedLimit(input.limit));
+            const [rows, questionContext] = await Promise.all([
+              rowsRead,
+              taskHistoryQuestionContext(this.#db, { ...this.#binding, conversationMode: isConversation(context.issue) }),
+            ]);
             await recordTaskHistoryRead(this.#db, { companyId: this.#binding.companyId, agentId: this.#binding.agentId,
               runId: this.#binding.runId, comments: rows }).catch(error =>
               logger.warn({ err: error, runId: this.#binding.runId }, "could not record the task history a run read"));
@@ -228,7 +232,7 @@ export class PaperclipRunnerSemanticAuthority {
             const arrived = await commentsArrivedDuringRun(this.#db, { companyId: this.#binding.companyId,
               runId: this.#binding.runId, agentId: this.#binding.agentId, comments: rows }).catch(() => [] as string[]);
             return {
-              value: jsonValue({ comments, ...taskHistoryHandlingGuidance(arrived) }),
+              value: jsonValue({ comments, ...questionContext, ...taskHistoryHandlingGuidance(arrived) }),
               references: [{ kind: "task", id: context.issue.id }],
             };
           }

@@ -3,6 +3,9 @@ import { and, desc, eq } from "drizzle-orm";
 import { agentConfigRevisions, type Db, type agents, type agentTaskSessions, type heartbeatRuns, type issues, type projects } from "@paperclipai/db";
 import type { AiConnectionBinding, AiRuntimeConnectionBinding } from "@paperclipai/shared";
 import { getServerAdapter } from "../../adapters/index.js";
+import { paperclipWakeCommentsArePromptOwned } from "@paperclipai/adapter-utils/server-utils";
+import { hasGrokChatOfferMarkdown } from "../../lib/task-markdown-context.js";
+import { parseObject } from "../../adapters/utils.js";
 import type { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
 import { aiConnectionSessionCompatibilityInputs, managedAiSessionIdentityCompatible } from "../ai-connection-session.js";
 import { createNativeSessionHandoffLoader } from "../native-runtime/native-session-handoff.js";
@@ -69,10 +72,31 @@ export interface HeartbeatSessionPreparationInput {
   };
   environment: Pick<WorkspaceInput["environment"], "environmentResolution" | "selectedEnvironmentId" | "selectedEnvironmentForConfig">;
   getLatestAgentConfigRevision: RunState["getLatestAgentConfigRevision"];
+  preloaded?: {
+    latestAgentConfigRevisionPromise?: Promise<Awaited<ReturnType<RunState["getLatestAgentConfigRevision"]>> | null>;
+    managedInstructionsPromise?: Promise<{ entryFile: string; contentHash: string | null } | null>;
+    runContentDeletedPromise?: Promise<boolean>;
+    sessionContainsUndoneTurnPromise?: Promise<boolean>;
+  };
 }
 
 function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
+}
+
+function completePromptWake(context: Record<string, unknown>, wakeCommentId: string | null) {
+  if (!wakeCommentId || context.interactionKind || context.conversationReplayThroughCommentId ||
+    !hasGrokChatOfferMarkdown(context) || !paperclipWakeCommentsArePromptOwned(context)) return;
+  const wake = parseObject(context.paperclipWake);
+  const events = parseObject(parseObject(context.paperclipTurnContext).events);
+  if (wake.fallbackFetchNeeded !== false || wake.truncated !== false || wake.latestCommentId !== wakeCommentId ||
+    !Array.isArray(wake.comments) || wake.comments.length !== 1 ||
+    !Array.isArray(events.comments) || events.comments.length !== 1 || parseObject(events.comments[0]).id !== wakeCommentId) return;
+  const comment = parseObject(wake.comments[0]);
+  if (comment.id === wakeCommentId && comment.authorType === "user" && comment.deletedAt === null &&
+    comment.bodyTruncated === false && typeof comment.body === "string" && comment.body.trim()) {
+    return { id: wakeCommentId, body: comment.body };
+  }
 }
 
 /** Selects a resumable session before workspace preparation; acquires no runtime resources. */
@@ -95,20 +119,30 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     shouldResetTaskSessionForWake(context);
   const runContentDeletedPromise =
     !earlyResetTaskSession && taskSession?.lastRunId
-      ? runContentDeleted(db, agent.companyId, taskSession.lastRunId)
+      ? (input.preloaded?.runContentDeletedPromise ?? runContentDeleted(db, agent.companyId, taskSession.lastRunId))
       : Promise.resolve(false);
   runContentDeletedPromise.catch(() => {});
   const sessionContainsUndoneTurnPromise =
     !earlyResetTaskSession && taskSession && issueRef
-      ? taskSessionContainsUndoneTurn(db, {
+      ? (input.preloaded?.sessionContainsUndoneTurnPromise ?? taskSessionContainsUndoneTurn(db, {
           companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, session: taskSession,
-        })
+        }))
       : Promise.resolve(false);
   sessionContainsUndoneTurnPromise.catch(() => {});
 
+  const baseAdapterConfig = parseObject(agent.adapterConfig);
+  const canReusePreloadedManagedInstructions =
+    input.preloaded?.managedInstructionsPromise !== undefined &&
+    runtimeConfig.instructionsBundleMode === baseAdapterConfig.instructionsBundleMode &&
+    runtimeConfig.instructionsRootPath === baseAdapterConfig.instructionsRootPath &&
+    runtimeConfig.instructionsEntryFile === baseAdapterConfig.instructionsEntryFile &&
+    runtimeConfig.instructionsFilePath === baseAdapterConfig.instructionsFilePath &&
+    runtimeConfig.cwd === baseAdapterConfig.cwd;
   const [latestAgentConfigRevision, managedInstructions] = await Promise.all([
-    getLatestAgentConfigRevision(agent.companyId, agent.id),
-    agentInstructionsService(db).getManagedEntryFingerprint({ ...agent, adapterConfig: runtimeConfig }),
+    input.preloaded?.latestAgentConfigRevisionPromise ?? getLatestAgentConfigRevision(agent.companyId, agent.id),
+    canReusePreloadedManagedInstructions
+      ? input.preloaded!.managedInstructionsPromise!
+      : agentInstructionsService(db).getManagedEntryFingerprint({ ...agent, adapterConfig: runtimeConfig }),
   ]);
   const sessionConfigMetadataInput = {
       agentIdentityKeyId: agentIdentity?.keyId,
@@ -242,7 +276,8 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const taskResumeSessionId = taskSessionCredentialCompatible && taskSessionForRun?.lastRunId &&
     taskSessionForRun.lastRunId !== run.id && isNativeSessionId(taskSessionId) ? taskSessionId : null;
   const getFreshSessionHandoff = issueRef ? createNativeSessionHandoffLoader({
-    db, companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, before: run.createdAt,
+    db, companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, before: { runId: run.id },
+    currentWake: agent.adapterType === "paperclip_runner" ? completePromptWake(context, wakeCommentId) : undefined,
     throughCommentId: readNonEmptyString(context.conversationReplayThroughCommentId) ?? (context.interactionKind ? null : wakeCommentId),
   }) : undefined;
   const previousSessionParams =
@@ -295,6 +330,45 @@ export interface HeartbeatAdapterSessionInput {
     workspaceReuseRequest: WorkspaceInput["reuse"]["workspaceReuseRequest"];
   };
   evaluateSessionCompaction: RunState["evaluateSessionCompaction"];
+}
+
+export function resolveEarlyHeartbeatCompactionSessionId(input: {
+  adapterType: string;
+  taskKey: string | null;
+  resetTaskSession: boolean;
+  runtimeSessionId: string | null;
+  explicitResumeSessionDisplayId: string | null;
+  taskSessionDisplayId: string | null | undefined;
+  sessionCodec: Pick<SessionCodec, "getDisplayId">;
+  previousSessionParams: Record<string, unknown> | null;
+}): string | null {
+  const runtimeFallback =
+    input.taskKey || input.resetTaskSession
+      ? null
+      : isCanonicalSessionIdForAdapter(input.adapterType, input.runtimeSessionId)
+        ? input.runtimeSessionId
+        : null;
+  const displayId = truncateDisplayId(
+    input.explicitResumeSessionDisplayId ??
+      input.taskSessionDisplayId ??
+      (input.sessionCodec.getDisplayId
+        ? input.sessionCodec.getDisplayId(input.previousSessionParams)
+        : null) ??
+      readNonEmptyString(input.previousSessionParams?.sessionId) ??
+      runtimeFallback,
+  );
+  const previousDisplayId = requiresCanonicalSessionIds(input.adapterType)
+    ? truncateDisplayId(
+        readNonEmptyString(input.previousSessionParams?.sessionId) ??
+          (isCanonicalSessionIdForAdapter(input.adapterType, displayId) ? displayId : null) ??
+          runtimeFallback,
+      )
+    : displayId;
+  return (
+    previousDisplayId ??
+    readNonEmptyString(input.previousSessionParams?.sessionId) ??
+    runtimeFallback
+  );
 }
 
 /** Resolves adapter identity after workspace preparation, retaining in-place context and delta updates. */

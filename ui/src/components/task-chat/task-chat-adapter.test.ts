@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { IssueChatComment } from "@/lib/issue-chat-messages";
+import { chatCommentPositions } from "@/lib/chat-session-order";
 import {
   commentsToTaskChatItems,
   formatTaskChatTimestamp,
@@ -8,6 +9,42 @@ import {
 } from "./task-chat-adapter";
 
 describe("commentsToTaskChatItems", () => {
+  it("preserves explicit batch order ahead of a correction that waited for the same pickup", () => {
+    const input = { companyId: "company", issueId: "chat", authorType: "user" as const, authorUserId: "board",
+      authorAgentId: null, metadata: null, presentation: null, updatedAt: new Date(1), body: "Question" };
+    const batch = { ...input, consumedByRunId: "run", conversationAnchorAt: new Date(4) };
+    const positions = chatCommentPositions([
+      { ...batch, id: "a", createdAt: new Date(1), conversationAnchorSequence: 1 },
+      { ...batch, id: "b", createdAt: new Date(2), conversationAnchorSequence: 0 },
+      { ...input, id: "c", createdAt: new Date(3) },
+    ], "conversation");
+    expect(positions.get("c")?.ms).toBe(4);
+    expect(positions.get("b")!.order).toBeLessThan(positions.get("a")!.order);
+    expect(positions.get("a")!.order).toBeLessThan(positions.get("c")!.order);
+  });
+
+  it("orders queued session inputs and receipts across pages with one timestamp read per message", () => {
+    let reads = 0;
+    const comments = Array.from({ length: 600 }, (_, i): IssueChatComment => ({
+      id: String(i).padStart(3, "0"), companyId: "company", issueId: "chat", body: "Question",
+      authorType: "user", authorUserId: "board", authorAgentId: null, metadata: null, presentation: null,
+      get createdAt() {
+        if (++reads > 600) throw new Error("Repeated timestamp conversion");
+        return new Date(i);
+      },
+      updatedAt: new Date(i),
+      ...(i % 300 === 0 ? { conversationSessionGeneration: i / 300 + 1, conversationSessionStartedAt: new Date(i + 200) } : {}),
+      ...(i === 302 ? { origin: "fast_response", fastResponseSourceCommentId: "301", conversationSessionGeneration: 2 } : {}),
+    })).reverse();
+    const positions = chatCommentPositions(comments, "conversation");
+    expect(positions.get("001")?.ms).toBe(200);
+    expect(positions.get("299")?.ms).toBe(299);
+    expect(positions.get("303")?.ms).toBe(500);
+    const order = ["300", "301", "302", "303"].map(id => positions.get(id)!.order);
+    expect(order).toEqual([...new Set(order)].sort((a, b) => a - b));
+    expect(comments[0]?.id).toBe("599");
+  });
+
   it("preserves distinct human IDs, photos and viewer ownership, including after a profile refresh", () => {
     const comments = ["alex", "sam"].map(authorUserId => ({
       id: `comment-${authorUserId}`, authorType: "user", authorUserId,
@@ -529,5 +566,65 @@ describe("groupFastReplies", () => {
     });
     expect(items[2]).not.toHaveProperty("reportedTasks");
     expect(items[3]).not.toHaveProperty("reportedTasks");
+  });
+
+  it("carries referencedAttachments from comments onto TaskChatMessageItem", () => {
+    const referencedAttachments = [
+      {
+        id: "2db7d97b-23ba-4015-a714-ef6881bc9926",
+        contentType: "image/png",
+        byteSize: 2048,
+        originalFilename: "dark-mode.png",
+        contentPath: "/api/attachments/2db7d97b-23ba-4015-a714-ef6881bc9926/content",
+        openPath: "/api/attachments/2db7d97b-23ba-4015-a714-ef6881bc9926/content",
+        downloadPath: "/api/attachments/2db7d97b-23ba-4015-a714-ef6881bc9926/content?download=1",
+      },
+    ];
+    const items = commentsToTaskChatItems([
+      {
+        id: "c-ref",
+        companyId: "co-1",
+        issueId: "chat-1",
+        authorType: "agent",
+        authorAgentId: "agent-1",
+        authorUserId: null,
+        body: "See [dark mode](/api/attachments/2db7d97b-23ba-4015-a714-ef6881bc9926/content)",
+        presentation: null,
+        metadata: null,
+        referencedAttachments,
+        createdAt: new Date("2026-12-29T12:00:00Z"),
+        updatedAt: new Date("2026-12-29T12:00:00Z"),
+      },
+    ]);
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({
+      kind: "message",
+      id: "c-ref",
+      referencedAttachments,
+    });
+  });
+
+  it("marks replyTo.isCurrentUser only when the referenced comment was authored by currentUserId", () => {
+    const items = commentsToTaskChatItems(
+      [
+        { id: "c-self", body: "My original message", authorUserId: "user-me", authorAgentId: null, createdAt: new Date("2026-12-29T10:00:00.000Z") } as IssueChatComment,
+        { id: "c-other", body: "Teammate message", authorUserId: "user-alex", authorAgentId: null, createdAt: new Date("2026-12-29T10:00:01.000Z") } as IssueChatComment,
+        { id: "c-agent-1", body: "Replying to you", authorUserId: null, authorAgentId: "agent-1", replyToCommentId: "c-self", createdAt: new Date("2026-12-29T10:00:02.000Z") } as IssueChatComment,
+        { id: "c-agent-2", body: "Replying to Alex", authorUserId: null, authorAgentId: "agent-1", replyToCommentId: "c-other", createdAt: new Date("2026-12-29T10:00:03.000Z") } as IssueChatComment,
+        { id: "c-self-2", body: "Replying to agent", authorUserId: "user-me", authorAgentId: null, replyToCommentId: "c-agent-1", createdAt: new Date("2026-12-29T10:00:04.000Z") } as IssueChatComment,
+      ],
+      {
+        currentUserId: "user-me",
+        agentMap: new Map([["agent-1", { name: "Mayer" }]]),
+        userLabelMap: new Map([["user-alex", "Alex"]]),
+      },
+    );
+
+    const messages = items.filter((item) => item.kind === "message");
+    expect(messages[2]?.replyTo).toMatchObject({ id: "c-self", authorName: "You", isCurrentUser: true, excerpt: "My original message" });
+    expect(messages[3]?.replyTo).toMatchObject({ id: "c-other", authorName: "Alex", excerpt: "Teammate message" });
+    expect(messages[3]?.replyTo?.isCurrentUser).toBeUndefined();
+    expect(messages[4]?.replyTo).toMatchObject({ id: "c-agent-1", authorName: "Mayer", excerpt: "Replying to you" });
+    expect(messages[4]?.replyTo?.isCurrentUser).toBeUndefined();
   });
 });

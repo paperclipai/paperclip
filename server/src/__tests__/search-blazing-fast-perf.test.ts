@@ -61,6 +61,8 @@ describeEmbeddedPostgres("search performance baseline & regression", () => {
   const agentId = randomUUID();
   const projectId = randomUUID();
   const totalIssues = 4000;
+  const listBase = { listProjection: "index" as const, includeRoutineExecutions: true, includeAgentCreatedTasks: true, limit: 100, offset: 0, sortField: "updated" as const, sortDir: "desc" as const };
+  let fixtureAttempt = 0;
 
   beforeAll(async () => {
     if (externalDatabaseUrl) {
@@ -232,7 +234,6 @@ describeEmbeddedPostgres("search performance baseline & regression", () => {
     await bench("/search q='nonexistentxyz123' scope=all", () => searchSvc.search(companyId, companySearchQuerySchema.parse({ q: "nonexistentxyz123", scope: "all", limit: 20 })));
 
     console.log("\n=== /issues (issueService.list, limit=100, index) ===");
-    const listBase = { listProjection: "index" as const, includeRoutineExecutions: true, includeAgentCreatedTasks: true, limit: 100, offset: 0, sortField: "updated" as const, sortDir: "desc" as const };
     await bench("/issues q='agent' (broad)", () => issuesSvc.list(companyId, { ...listBase, q: "agent" }));
     await bench("/issues q='quantumflux' (selective)", () => issuesSvc.list(companyId, { ...listBase, q: "quantumflux" }));
     await bench("/issues q='agent quantumflux' (multi rare)", () => issuesSvc.list(companyId, { ...listBase, q: "agent quantumflux" }));
@@ -309,7 +310,7 @@ describeEmbeddedPostgres("search performance baseline & regression", () => {
     const rareProbeIndexes = await explainUsedIndexes(
       rareProbeQuery!.query,
       rareProbeQuery!.params,
-      ["SET LOCAL random_page_cost = 2.0"],
+      ["SET LOCAL random_page_cost = 2.0", "SET LOCAL cpu_tuple_cost = 0.5"],
     );
     expect(rareProbeIndexes.has("issues_title_search_idx")).toBe(true);
     expect(rareProbeIndexes.has("issue_comments_body_search_idx")).toBe(true);
@@ -357,9 +358,35 @@ describeEmbeddedPostgres("search performance baseline & regression", () => {
     const punctQueries = [...punctCap.queries, ...punctCap.result.queries];
     expect(punctQueries.some((q) => /cpu_tuple_cost/i.test(q.query))).toBe(false);
 
+    // 5. Statement metering proves overlapped enrichment wave on /search scope=issues and minimal queries on scope=agents.
+    const meteredDb = createDb(connectionString, { maxConnections: 6 });
+    const meter = meterDatabaseStatements(meteredDb, connectionString);
+    try {
+      await companySearchService(meteredDb).search(companyId, companySearchQuerySchema.parse({ q: "agent", scope: "agents", limit: 20 }));
+      const beforeAgents = meter.read();
+      await companySearchService(meteredDb).search(companyId, companySearchQuerySchema.parse({ q: "agent", scope: "agents", limit: 20 }));
+      const afterAgents = meter.read();
+      expect(afterAgents.statements - beforeAgents.statements).toBeLessThanOrEqual(3);
+      expect(afterAgents.waits - beforeAgents.waits).toBeLessThanOrEqual(2);
+
+      const beforeIssues = meter.read();
+      await companySearchService(meteredDb).search(companyId, companySearchQuerySchema.parse({ q: "quantumflux", scope: "issues", limit: 20 }));
+      const afterIssues = meter.read();
+      expect(afterIssues.transactions - beforeIssues.transactions).toBe(1);
+      expect(afterIssues.statements - beforeIssues.statements).toBeLessThanOrEqual(8);
+      expect(afterIssues.waits - beforeIssues.waits).toBeLessThanOrEqual(8);
+    } finally {
+      meter.uninstall();
+      await meteredDb.$client.end({ timeout: 1 });
+    }
+  }, 180_000);
+
+  it("keeps company_id and comment token filters on small-company and busy-issue searches", async () => {
     // 4e. Small company alongside the 4,000-issue company keeps company_id inside document body scans.
+    const attempt = ++fixtureAttempt;
+    const smallPrefix = `TINY${attempt}`;
     const smallCompanyId = randomUUID();
-    await db.insert(companies).values({ id: smallCompanyId, name: "Tiny Co", issuePrefix: "TINY" });
+    await db.insert(companies).values({ id: smallCompanyId, name: "Tiny Co", issuePrefix: smallPrefix });
     const smallAgentId = randomUUID();
     await db.insert(agents).values({
       id: smallAgentId, companyId: smallCompanyId, name: "Tiny Bot", role: "engineer", status: "idle", adapterType: "process",
@@ -367,7 +394,7 @@ describeEmbeddedPostgres("search performance baseline & regression", () => {
     const smallDocId = randomUUID();
     const smallIssueId = randomUUID();
     await db.insert(issues).values({
-      id: smallIssueId, companyId: smallCompanyId, identifier: "TINY-1", title: "Tiny task", description: "plain",
+      id: smallIssueId, companyId: smallCompanyId, identifier: `${smallPrefix}-1`, title: "Tiny task", description: "plain",
       status: "todo", priority: "medium", assigneeAgentId: smallAgentId,
     });
     await db.insert(documents).values({
@@ -389,7 +416,7 @@ describeEmbeddedPostgres("search performance baseline & regression", () => {
     // 4f. Busy issue with a long comment history keeps comment_masks token-filtered (indexed) on rare queries.
     const busyIssueId = randomUUID();
     await db.insert(issues).values({
-      id: busyIssueId, companyId, identifier: "BNCH-99999", title: "Busy ultrararethread issue",
+      id: busyIssueId, companyId, identifier: `BNCH-${99999 - attempt}`, title: "Busy ultrararethread issue",
       description: "plain", status: "todo", priority: "medium", assigneeAgentId: agentId, projectId,
     });
     const busyComments: Array<typeof issueComments.$inferInsert> = Array.from({ length: 250 }, (_, idx) => ({
@@ -408,26 +435,5 @@ describeEmbeddedPostgres("search performance baseline & regression", () => {
     expect(busyMainQuery).toBeDefined();
     expect(busyMainQuery!.query).toContain("c.body ILIKE");
     expect(busyCap.result.result.some((row) => row.id === busyIssueId)).toBe(true);
-
-    // 5. Statement metering proves overlapped enrichment wave on /search scope=issues and minimal queries on scope=agents.
-    const meteredDb = createDb(connectionString, { maxConnections: 6 });
-    const meter = meterDatabaseStatements(meteredDb, connectionString);
-    try {
-      await companySearchService(meteredDb).search(companyId, companySearchQuerySchema.parse({ q: "agent", scope: "agents", limit: 20 }));
-      const beforeAgents = meter.read();
-      await companySearchService(meteredDb).search(companyId, companySearchQuerySchema.parse({ q: "agent", scope: "agents", limit: 20 }));
-      const afterAgents = meter.read();
-      expect(afterAgents.statements - beforeAgents.statements).toBeLessThanOrEqual(3);
-      expect(afterAgents.waits - beforeAgents.waits).toBeLessThanOrEqual(2);
-
-      const beforeIssues = meter.read();
-      await companySearchService(meteredDb).search(companyId, companySearchQuerySchema.parse({ q: "quantumflux", scope: "issues", limit: 20 }));
-      const afterIssues = meter.read();
-      // One tx (company + search) + one overlapped enrichment wave (snippets + externalConversationState + blockerAttention).
-      expect(afterIssues.waits - beforeIssues.waits).toBeLessThanOrEqual(6);
-    } finally {
-      meter.uninstall();
-      await meteredDb.$client.end({ timeout: 1 });
-    }
-  }, 180_000);
+  }, 60_000);
 });

@@ -59,6 +59,7 @@ import { NEEDS_YOU_SECTIONS, NeedsYouAnchor, NeedsYouPanelRow, isPlainPrimaryCli
 import { NeedsYouAudience, NeedsYouReceiptCard, NeedsYouRequester, NeedsYouTaskLink, NeedsYouTypeLabel, needsYouTaskRef } from "./NeedsYouCardParts";
 import { CoordinatorNeedsYouSidePanel, needsYouReviewTab, needsYouReviewTabId, needsYouTabArtifact, type NeedsYouReviewPayload } from "./CoordinatorNeedsYouSidePanel";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { clearInteractionCelebration, markInteractionCelebrated } from "@/lib/interaction-celebration";
 import { cn } from "@/lib/utils";
 
 const inboxFolders: ReadonlyArray<{ value: "needs" | "waiting" | "history"; label: string; description?: string }> = [
@@ -606,6 +607,9 @@ export function CoordinatorNeedsYou({ threeColumn = false }: { threeColumn?: boo
   const onResolving = useCallback((item: AttentionItem, originCompanyId: string | null, optimistic?: { label?: string; outcome?: string }) => {
     if (activeCompanyIdRef.current !== originCompanyId) return;
     const id = `${item.sourceKind}:${item.subject.id}`;
+    if (optimistic?.outcome === "accepted" || optimistic?.outcome === "answered") {
+      markInteractionCelebrated(item.subject.id);
+    }
     settledMotionIdsRef.current.delete(id);
     optimisticResolvedKeysRef.current.add(id);
     hideCard(item, true, true);
@@ -617,6 +621,7 @@ export function CoordinatorNeedsYou({ threeColumn = false }: { threeColumn?: boo
     const id = `${item.sourceKind}:${item.subject.id}`;
     optimisticResolvedKeysRef.current.delete(id);
     settledMotionIdsRef.current.delete(id);
+    clearInteractionCelebration(item.subject.id);
     showCard(item);
     clearSettlingCard(id);
     if (error !== undefined) {
@@ -781,7 +786,7 @@ export function CoordinatorNeedsYou({ threeColumn = false }: { threeColumn?: boo
         <time dateTime={item.activityAt} title={new Date(item.activityAt).toLocaleString()} className={cn("shrink-0 whitespace-nowrap text-xs leading-4.5 text-muted-foreground", isMobile && "ms-auto")}>{timeAgo(item.activityAt)}</time>
         <AttentionCloseMenu className={isMobile ? "size-11 -me-2 text-muted-foreground" : undefined} item={item} currentUserId={userId} userLabelMap={userLabelMap} userProfileMap={userProfileMap}
           busy={closeActions.closingItemId === item.id || closeActions.transferringItemId === item.id}
-          onWithdraw={(entry, reason) => closeActions.close({ item: entry, mode: "withdraw", reason })}
+          onWithdraw={(entry) => closeActions.close({ item: entry, mode: "withdraw" })}
           onArchive={archiveCard}
           onSnooze={(entry, until) => closeActions.close({ item: entry, mode: "snooze", until })}
           onTransfer={(entry, target) => closeActions.transfer({ item: entry, userId: target })}
@@ -812,7 +817,7 @@ export function CoordinatorNeedsYou({ threeColumn = false }: { threeColumn?: boo
       </div>
       <AttentionForOtherGate item={item} currentUserId={userId} userLabelMap={userLabelMap}>
       {item.providerLimit ? <InboxProviderLimit item={item} evidence={attentionObligationEvidence(obligations, item)} />
-        : interaction ? <AttentionInteractionResolver footerSlot={strictMaskTaskLink} artifactRow={artifactRow} presentation="coordinator-decision" audienceStated={attentionAudienceLineNamesResponders(item, userId)} companyId={selectedCompanyId!} issueId={issueId} interactionId={item.subject.id} initialInteraction={item.interaction} shareReviseDraft agentMap={agentMap} currentUserId={userId} onResolving={(optimistic) => onResolving(item, selectedCompanyId, optimistic)} onResolveFailed={(err) => onResolveFailed(item, selectedCompanyId, err)} onResolved={resolved => {
+        : interaction ? <AttentionInteractionResolver footerSlot={strictMaskTaskLink} artifactRow={artifactRow} presentation="coordinator-decision" audienceStated={attentionAudienceLineNamesResponders(item, userId)} companyId={selectedCompanyId!} issueId={issueId} interactionId={item.subject.id} initialInteraction={item.interaction} shareReviseDraft agentMap={agentMap} currentUserId={userId} userLabelMap={userLabelMap} userProfileMap={userProfileMap} onResolving={(optimistic) => onResolving(item, selectedCompanyId, optimistic)} onResolveFailed={(err) => onResolveFailed(item, selectedCompanyId, err)} onResolved={resolved => {
         if (!resolved || resolved.status === "pending") { refetchAll(); return; }
         onResolved(item, selectedCompanyId);
       }} />

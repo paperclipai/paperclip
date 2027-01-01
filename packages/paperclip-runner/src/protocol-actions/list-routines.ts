@@ -16,7 +16,7 @@ export const listRoutinesInputSchema = {
   additionalProperties: false,
 } as const;
 
-export const listRoutinesDescription = "List the company's routines (recurring work an agent runs on a schedule, webhook or request) with their agent, project, responsible person, schedules and last run. Filter by words, status, agent, project, person, a responsibility, or unfiled for routines under no responsibility; every filter applies before the limit.";
+export const listRoutinesDescription = "List the company's routines (recurring work an agent runs on a schedule, webhook or request) with their agent, project, responsible person, schedules, last run and any task still running from an earlier start (activeTask). Filter by words, status, agent, project, person, a responsibility, or unfiled for routines under no responsibility; every filter applies before the limit.";
 
 /** Canonical definition and documentation for `list_routines`. */
 export const listRoutinesAction = {

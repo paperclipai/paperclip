@@ -1,6 +1,6 @@
 import type { DocumentRevision, IssueDocument } from "@paperclipai/shared";
 import { describe, expect, it } from "vitest";
-import { deriveDocumentRevisionState } from "./document-revisions";
+import { deriveDocumentRevisionState, groupDocumentRevisions, joinNames } from "./document-revisions";
 
 function createDocument(overrides: Partial<IssueDocument> = {}): IssueDocument {
   return {
@@ -94,5 +94,30 @@ describe("deriveDocumentRevisionState", () => {
     expect(state.currentRevision.id).toBe("revision-2");
     expect(state.currentRevision.body).toBe("# Current plan");
     expect(state.revisions.map((revision) => revision.id)).toEqual(["revision-2", "revision-1"]);
+  });
+});
+
+describe("groupDocumentRevisions", () => {
+  const at = (minute: number) => new Date(Date.UTC(2026, 3, 10, 15, minute));
+  const edit = (revisionNumber: number, minute: number, overrides: Partial<DocumentRevision> = {}) => createRevision({
+    id: `revision-${revisionNumber}`, revisionNumber, createdByAgentId: null, createdByUserId: "sam", createdAt: at(minute), ...overrides,
+  });
+  const numbers = (revisions: DocumentRevision[], askedAt?: Date[]) =>
+    groupDocumentRevisions(revisions, askedAt).map((group) => group.revisions.map(({ revisionNumber }) => revisionNumber));
+
+  it("joins people's edits until ten minutes pass without one", () => {
+    expect(numbers([edit(4, 30), edit(3, 12), edit(2, 5, { createdByUserId: "dana" }), edit(1, 0)])).toEqual([[4], [3, 2, 1]]);
+  });
+
+  it("keeps agent changes, summarized changes and the text an agent was asked about apart", () => {
+    const agentChange = edit(3, 3, { createdByUserId: null, createdByAgentId: "agent-1" });
+    expect(numbers([edit(4, 4), agentChange, edit(2, 2), edit(1, 1)])).toEqual([[4], [3], [2, 1]]);
+    expect(numbers([edit(3, 3), edit(2, 2, { changeSummary: "Accepted a suggestion" }), edit(1, 1)])).toEqual([[3], [2], [1]]);
+    expect(numbers([edit(3, 5), edit(2, 2), edit(1, 1)], [at(3)])).toEqual([[3], [2, 1]]);
+  });
+
+  it("names two people and counts the rest", () => {
+    expect([joinNames(["Sam"]), joinNames(["Sam", "Dana"]), joinNames(["Sam", "Dana", "Lee", "Kim"])])
+      .toEqual(["Sam", "Sam and Dana", "Sam, Dana and 2 more"]);
   });
 });

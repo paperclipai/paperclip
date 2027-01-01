@@ -238,10 +238,12 @@ describeEmbeddedPostgres("routine templates routes and service", () => {
 
     const listRes = await request(app).get(`/api/companies/${company.id}/routine-templates`);
     expect(listRes.status).toBe(200);
-    expect(listRes.body).toHaveLength(7);
+    expect(listRes.body).toHaveLength(2);
 
     const prTemplate = listRes.body.find((item: { slug: string }) => item.slug === "hourly-pr-followup");
     expect(prTemplate).toBeDefined();
+    expect(prTemplate.category).toBe("coding");
+    expect(prTemplate.featured).toBe(true);
     expect(prTemplate.alreadyInstalled).toBe(false);
     expect(prTemplate.installedRoutines).toEqual([]);
     expect(prTemplate.suggestedAgent).toMatchObject({
@@ -266,39 +268,45 @@ describeEmbeddedPostgres("routine templates routes and service", () => {
       },
     ]);
 
-    // QA template falls back to primary agent when no QA agent exists
-    const qaTemplate = listRes.body.find((item: { slug: string }) => item.slug === "daily-staging-qa-smoke");
-    expect(qaTemplate.suggestedAgent).toMatchObject({
+    const morningTemplate = listRes.body.find((item: { slug: string }) => item.slug === "morning-open-loops");
+    expect(morningTemplate).toBeDefined();
+    expect(morningTemplate.category).toBe("management");
+    expect(morningTemplate.featured).toBe(true);
+    expect(morningTemplate.suggestedAgent).toMatchObject({
       id: generalAgent.id,
-      reason: "Primary agent",
+      reason: "Matches general role",
     });
 
     // Filters
-    const engRes = await request(app).get(`/api/companies/${company.id}/routine-templates?category=engineering`);
-    expect(engRes.status).toBe(200);
-    expect(engRes.body.map((t: { slug: string }) => t.slug)).toEqual([
+    const codingRes = await request(app).get(`/api/companies/${company.id}/routine-templates?category=coding`);
+    expect(codingRes.status).toBe(200);
+    expect(codingRes.body.map((t: { slug: string }) => t.slug)).toEqual([
       "hourly-pr-followup",
-      "daily-staging-qa-smoke",
-      "weekly-docs-drift-audit",
     ]);
 
-    const sentryRes = await request(app).get(`/api/companies/${company.id}/routine-templates?connection=sentry`);
-    expect(sentryRes.status).toBe(200);
-    expect(sentryRes.body.map((t: { slug: string }) => t.slug)).toEqual(["sentry-triage-repair"]);
+    const managementRes = await request(app).get(`/api/companies/${company.id}/routine-templates?category=management`);
+    expect(managementRes.status).toBe(200);
+    expect(managementRes.body.map((t: { slug: string }) => t.slug)).toEqual([
+      "morning-open-loops",
+    ]);
 
-    const queryRes = await request(app).get(`/api/companies/${company.id}/routine-templates?q=discord`);
+    const githubRes = await request(app).get(`/api/companies/${company.id}/routine-templates?connection=github`);
+    expect(githubRes.status).toBe(200);
+    expect(githubRes.body.map((t: { slug: string }) => t.slug)).toEqual(["hourly-pr-followup"]);
+
+    const queryRes = await request(app).get(`/api/companies/${company.id}/routine-templates?q=briefing`);
     expect(queryRes.status).toBe(200);
-    expect(queryRes.body.map((t: { slug: string }) => t.slug)).toEqual(["daily-discord-briefing"]);
+    expect(queryRes.body.map((t: { slug: string }) => t.slug)).toEqual(["morning-open-loops"]);
 
-    // Detail endpoint works with both URL-encoded key and slug and resolves autoFillValue
+    // Detail endpoint works with both URL-encoded key and slug and has no setupFields/placeholders
     const encodedKey = encodeURIComponent("paperclipai/routines/hourly-pr-followup");
     const detailRes = await request(app).get(`/api/companies/${company.id}/routine-templates/${encodedKey}`);
     expect(detailRes.status).toBe(200);
     expect(detailRes.body.key).toBe("paperclipai/routines/hourly-pr-followup");
-    expect(detailRes.body.instructions).toContain("{{github_author}}");
+    expect(detailRes.body.instructions).toContain("connected GitHub account");
+    expect(detailRes.body.instructions).not.toContain("{{");
     expect(detailRes.body.sampleOutput).toBeTruthy();
-    const authorField = detailRes.body.setupFields.find((f: { key: string }) => f.key === "github_author");
-    expect(authorField?.autoFillValue).toBe("octocat");
+    expect(detailRes.body.setupFields).toEqual([]);
 
     const missingRes = await request(app).get(`/api/companies/${company.id}/routine-templates/does-not-exist`);
     expect(missingRes.status).toBe(404);
@@ -308,31 +316,24 @@ describeEmbeddedPostgres("routine templates routes and service", () => {
     const { company, engineerAgent, project } = await seedCompany({ withGitHubConnection: true });
     const app = createApp(boardActor());
 
-    // Template with required setup field without auto-fill fails with 422
-    const missingFieldRes = await request(app)
-      .post(`/api/companies/${company.id}/routine-templates/daily-staging-qa-smoke/install`)
-      .send({});
-    expect(missingFieldRes.status).toBe(422);
-
-    // Providing required setup value succeeds and renders instructions
+    // Bundled templates install cleanly without setupValues
     const installRes = await request(app)
-      .post(`/api/companies/${company.id}/routine-templates/daily-staging-qa-smoke/install`)
+      .post(`/api/companies/${company.id}/routine-templates/morning-open-loops/install`)
       .send({
-        title: "Staging Smoke Check",
+        title: "Morning Briefing Copy",
         assigneeAgentId: engineerAgent!.id,
         projectId: project.id,
         timezone: "America/Los_Angeles",
-        setupValues: { staging_url: "https://staging.paperclip.test" },
       });
     expect(installRes.status).toBe(201);
     expect(installRes.body).toMatchObject({
       routine: {
-        title: "Staging Smoke Check",
+        title: "Morning Briefing Copy",
         status: "active",
         originKind: ROUTINE_ORIGIN_KIND_CATALOG_TEMPLATE,
-        originId: "paperclipai/routines/daily-staging-qa-smoke",
+        originId: "paperclipai/routines/morning-open-loops",
       },
-      cadenceLabel: "Daily at 6:30 AM",
+      cadenceLabel: "Weekdays at 7:30 AM",
       timezone: "America/Los_Angeles",
       startPaused: false,
     });
@@ -343,11 +344,11 @@ describeEmbeddedPostgres("routine templates routes and service", () => {
       .from(routines)
       .where(eq(routines.id, installRes.body.routine.id));
     expect(createdRoutine).toBeDefined();
-    expect(createdRoutine!.description).toContain("https://staging.paperclip.test");
-    expect(createdRoutine!.description).not.toContain("{{staging_url}}");
+    expect(createdRoutine!.description).toContain("open loops");
+    expect(createdRoutine!.description).not.toContain("{{");
     expect(createdRoutine!.originKind).toBe(ROUTINE_ORIGIN_KIND_CATALOG_TEMPLATE);
-    expect(createdRoutine!.originId).toBe("paperclipai/routines/daily-staging-qa-smoke");
-    expect(createdRoutine!.priority).toBe("high");
+    expect(createdRoutine!.originId).toBe("paperclipai/routines/morning-open-loops");
+    expect(createdRoutine!.priority).toBe("medium");
 
     const [createdTrigger] = await db
       .select()
@@ -355,7 +356,7 @@ describeEmbeddedPostgres("routine templates routes and service", () => {
       .where(eq(routineTriggers.id, installRes.body.triggerId));
     expect(createdTrigger).toMatchObject({
       kind: "schedule",
-      cronExpression: "30 6 * * *",
+      cronExpression: "30 7 * * 1-5",
       timezone: "America/Los_Angeles",
       enabled: true,
     });
@@ -380,6 +381,9 @@ describeEmbeddedPostgres("routine templates routes and service", () => {
       });
     expect(pausedRes.status).toBe(201);
     expect(pausedRes.body.routine.status).toBe("paused");
+    const [pausedRoutine] = await db.select().from(routines).where(eq(routines.id, pausedRes.body.routine.id));
+    expect(pausedRoutine!.description).toContain("connected GitHub account");
+    expect(pausedRoutine!.description).not.toContain("{{");
     expect(pausedRes.body.startPaused).toBe(true);
     expect(pausedRes.body.cadenceLabel).toBe("Every 2 hours at :15");
 
@@ -395,11 +399,31 @@ describeEmbeddedPostgres("routine templates routes and service", () => {
 
     // alreadyInstalled detection reflects installed copies
     const detailRes = await request(app)
-      .get(`/api/companies/${company.id}/routine-templates/daily-staging-qa-smoke`);
+      .get(`/api/companies/${company.id}/routine-templates/morning-open-loops`);
     expect(detailRes.status).toBe(200);
     expect(detailRes.body.alreadyInstalled).toBe(true);
     expect(detailRes.body.installedRoutines).toEqual([
-      { id: createdRoutine!.id, title: "Staging Smoke Check", status: "active" },
+      { id: createdRoutine!.id, title: "Morning Briefing Copy", status: "active" },
+    ]);
+
+    await db.insert(routines).values({
+      companyId: company.id,
+      projectId: project.id,
+      title: "Legacy Staging Smoke",
+      description: "Installed before template removal.",
+      assigneeAgentId: engineerAgent!.id,
+      priority: "medium",
+      status: "active",
+      concurrencyPolicy: "coalesce_if_active",
+      catchUpPolicy: "skip_missed",
+      originKind: ROUTINE_ORIGIN_KIND_CATALOG_TEMPLATE,
+      originId: "paperclipai/routines/daily-staging-qa-smoke",
+    });
+    const listWithLegacyInstall = await request(app).get(`/api/companies/${company.id}/routine-templates`);
+    expect(listWithLegacyInstall.status).toBe(200);
+    expect(listWithLegacyInstall.body.map((t: { slug: string }) => t.slug)).toEqual([
+      "morning-open-loops",
+      "hourly-pr-followup",
     ]);
   });
 
@@ -471,9 +495,9 @@ describeEmbeddedPostgres("routine templates routes and service", () => {
       .returning();
 
     const privateProjectInstall = await request(ownerApp)
-      .post(`/api/companies/${company.id}/routine-templates/daily-discord-briefing/install`)
+      .post(`/api/companies/${company.id}/routine-templates/hourly-pr-followup/install`)
       .send({
-        title: "Secret Project Briefing",
+        title: "Secret Project PR Follow-up",
         projectId: privateProject!.id,
       });
     expect(privateProjectInstall.status).toBe(201);
@@ -501,9 +525,9 @@ describeEmbeddedPostgres("routine templates routes and service", () => {
     expect(otherMorning.alreadyInstalled).toBe(false);
     expect(otherMorning.installedRoutines).toEqual([]);
 
-    const otherDiscord = otherList.body.find((item: { slug: string }) => item.slug === "daily-discord-briefing");
-    expect(otherDiscord.alreadyInstalled).toBe(false);
-    expect(otherDiscord.installedRoutines).toEqual([]);
+    const otherPr = otherList.body.find((item: { slug: string }) => item.slug === "hourly-pr-followup");
+    expect(otherPr.alreadyInstalled).toBe(false);
+    expect(otherPr.installedRoutines).toEqual([]);
 
     const otherMorningDetail = await request(otherMemberApp)
       .get(`/api/companies/${company.id}/routine-templates/morning-open-loops`);
@@ -511,11 +535,11 @@ describeEmbeddedPostgres("routine templates routes and service", () => {
     expect(otherMorningDetail.body.alreadyInstalled).toBe(false);
     expect(otherMorningDetail.body.installedRoutines).toEqual([]);
 
-    const otherDiscordDetail = await request(otherMemberApp)
-      .get(`/api/companies/${company.id}/routine-templates/daily-discord-briefing`);
-    expect(otherDiscordDetail.status).toBe(200);
-    expect(otherDiscordDetail.body.alreadyInstalled).toBe(false);
-    expect(otherDiscordDetail.body.installedRoutines).toEqual([]);
+    const otherPrDetail = await request(otherMemberApp)
+      .get(`/api/companies/${company.id}/routine-templates/hourly-pr-followup`);
+    expect(otherPrDetail.status).toBe(200);
+    expect(otherPrDetail.body.alreadyInstalled).toBe(false);
+    expect(otherPrDetail.body.installedRoutines).toEqual([]);
   });
 
   it("hides personal user connection grants from other members and undelegated agents", async () => {
@@ -577,7 +601,7 @@ describeEmbeddedPostgres("routine templates routes and service", () => {
       },
     });
 
-    // OWNER sees their own personal grant for readiness and autofill
+    // OWNER sees their own personal grant for readiness
     const ownerDetail = await request(
       createApp(boardActor({ userId: OWNER, source: "session", isInstanceAdmin: false, companyIds: [company.id] })),
     ).get(`/api/companies/${company.id}/routine-templates/hourly-pr-followup`);
@@ -589,12 +613,7 @@ describeEmbeddedPostgres("routine templates routes and service", () => {
         accountLabel: "owner-private-gh",
       }),
     );
-    expect(ownerDetail.body.setupFields).toContainEqual(
-      expect.objectContaining({
-        key: "github_author",
-        autoFillValue: "owner-private-gh",
-      }),
-    );
+    expect(ownerDetail.body.setupFields).toEqual([]);
 
     // Another company member MUST NOT see OWNER's personal grant or GitHub login
     const otherMemberDetail = await request(

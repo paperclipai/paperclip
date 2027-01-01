@@ -10,8 +10,10 @@ import { createGrokSessionOpenGuard } from "./grok-session-rules.js";
 import { createGrokSubagentProtocolGuard } from "./grok-subagent-protocol.js";
 import { resolveClaudeEffort, createClaudeEffortAdmission } from "./claude-effort.js";
 import { CLAUDE_ASYNC_TASKS_CAPABILITY } from "./claude-background-tasks.js";
+import { ClaudeWorkflowTracker } from "./claude-workflows.js";
 import { ClaudeProviderCycles } from "./claude-provider-turns.js";
 import { createAcpxInlineImageTracker, type AcpxInlineImageTracker } from "./acp-inline-images.js";
+import { createAcpxProviderBackgroundTracker, type AcpxProviderBackgroundTracker } from "./provider-background-work.js";
 import { ANTIGRAVITY_MODEL_UNAVAILABLE, acpxProviderFailure, acpxTypedSessionFailureClientCapabilities, acpxTypedTerminalSessionFailure, type AcpxTerminalSessionFailure } from "./provider-failure.js";
 import type { QualifiedAcpxAgent } from "./qualified-profiles.js";
 import { AcpxTurnSettledError, type AcpxTurnControlMode } from "./turn-controls.js";
@@ -549,6 +551,11 @@ export async function openQualifiedAcpxRuntime(
     active: null, sessionIds: new Set(), steering: null, promptDispatch: null,
   };
   const inlineImages = createAcpxInlineImageTracker(options.cwd);
+  const providerBackgroundWork =
+    options.profile.agent !== "claude" && options.profile.agent !== "grok"
+      ? createAcpxProviderBackgroundTracker(options.profile.agent)
+      : null;
+  const claudeWorkflows = options.profile.agent === "claude" ? new ClaudeWorkflowTracker() : null;
   const providerCycles = options.profile.agent === "claude" ? new ClaudeProviderCycles({
     sessionId: () => extensionBoundary.sessionIds.values().next().value ?? null,
     promptActive: () => extensionBoundary.active !== null && extensionBoundary.active !== providerCycleTurn.active,
@@ -778,9 +785,13 @@ export async function openQualifiedAcpxRuntime(
       if (direction === "inbound" && (extensionBoundary.sessionIds.size === 0
         || extensionBoundary.sessionIds.has(String(objectRecord(objectRecord(message).params).sessionId)))) {
         acceptGoalNotification(message);
+        if (objectRecord(message).method === "session/update") {
+          claudeWorkflows?.observe(objectRecord(objectRecord(message).params).update);
+        }
       }
       permissionReplies.observe(direction, message);
       grokSteering?.observe(direction, message);
+      providerBackgroundWork?.observe(direction, message);
       inlineImages.observe(direction, message);
       const active = extensionBoundary.active;
       // ACPX calls this synchronously before it writes an outbound message to
@@ -810,6 +821,7 @@ export async function openQualifiedAcpxRuntime(
       commandLaunches.count += 1;
       // Each stdio connection starts with fresh Copilot admission state.
       copilotPolicy?.connect();
+      providerBackgroundWork?.connect();
       modelGate.connect();
       bootRpcStartedAt.clear();
       claudePlanModeTracker?.connect();
@@ -1059,9 +1071,10 @@ export async function openQualifiedAcpxRuntime(
       copilotPolicy,
       modelGate,
       promptReceipts,
-      providerCycles ? { cycles: providerCycles, turn: providerCycleTurn } : null,
+      providerCycles && claudeWorkflows ? { cycles: providerCycles, turn: providerCycleTurn, workflows: claudeWorkflows } : null,
       grokSteering,
       inlineImages,
+      providerBackgroundWork,
     );
   } catch (error) {
     const cleanupReason = "ACPX runtime identity validation failed";
@@ -1522,9 +1535,10 @@ function runtimePort(
   copilotPolicy?: CopilotPolicyEnforcement | null,
   modelGate?: AcpxEffectiveModelGate,
   promptReceipts?: ReturnType<typeof createAcpxPromptReceiptCollector>,
-  providerCycles?: { cycles: ClaudeProviderCycles; turn: { active: AcpxRuntimeExtensionTurn | null } } | null,
+  providerCycles?: { cycles: ClaudeProviderCycles; turn: { active: AcpxRuntimeExtensionTurn | null }; workflows: ClaudeWorkflowTracker } | null,
   grokSteering?: GrokLiveSteering | null,
   inlineImages?: AcpxInlineImageTracker | null,
+  providerBackgroundWork?: AcpxProviderBackgroundTracker | null,
 ): AcpxRuntimePort {
   extensionBoundary.sessionIds = new Set([identity.backendSessionId]);
   let cycleStream: AcpxProviderCycleStream | null = null;
@@ -1832,7 +1846,27 @@ function runtimePort(
         : structuredClone(goalState.capability);
     },
     backgroundTaskState() {
-      return providerCycles?.cycles.backgroundTasks() ?? null;
+      if (
+        providerProcessLost ||
+        runtimeClosed ||
+        runtimeCloseAttempt !== undefined ||
+        extensionBoundary.active !== null
+      ) {
+        return null;
+      }
+      if (agent === "claude") {
+        return providerCycles?.cycles.backgroundTasks() ?? null;
+      }
+      if (agent === "grok") {
+        return grokSteering && !grokSteering.hasBackgroundedWork() ? { live: 0 } : null;
+      }
+      if (agent === "copilot" && copilotPolicy?.violation) {
+        return null;
+      }
+      if (providerBackgroundWork && !providerBackgroundWork.isQuiet()) {
+        return null;
+      }
+      return { live: 0 };
     },
     providerCycles() {
       providerCycles?.cycles.subscribe();
@@ -2090,11 +2124,12 @@ function runtimePort(
     },
     close: (input) => {
       providerCycles?.cycles.close();
+      providerCycles?.workflows.dispose();
       return closeRuntime(input);
     },
   };
   if (providerCycles) {
-    const { cycles, turn: cycleTurn } = providerCycles;
+    const { cycles, turn: cycleTurn, workflows } = providerCycles;
     let started: string | null = null;
     let approval: AbortController | null = null;
     const release = (): void => {
@@ -2114,6 +2149,7 @@ function runtimePort(
     children.watchProviderExit(() => {
       if (cycleTurn.active) providerProcessLost = true;
       cycles.lost();
+      workflows.dispose();
     });
     cycleStream = {
       async next() {
@@ -2142,6 +2178,7 @@ function runtimePort(
       drop: () => cycles.drop(),
       cancel: () => cycles.cancel(),
       decisionFor: (toolCallId) => cycles.decisionFor(toolCallId),
+      onWorkflow: (publish) => workflows.subscribe(publish),
     };
   }
   return port;

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { PrpEvent, PrpTerminalState } from "../../vendor/paperclip-runner/index.js";
 import { antigravityModelRefusalMessage } from "@paperclipai/shared";
 import { createNativeProviderFailureObservation, nativeAcceptedResultOutlivesProviderFailure, nativeAttemptProviderFailure, nativeProviderUsageLimitFromEvent, NATIVE_MODEL_NOT_FOUND_DIAGNOSTIC, NATIVE_MODEL_REJECTION_DIAGNOSTIC, NATIVE_MODEL_REJECTION_MESSAGE, NATIVE_PROVIDER_OVERLOADED_MESSAGE, readNativeTurnFailureDiagnostic } from "./native-provider-failure.js";
+import { deriveNativeAcceptedOutcome } from "./native-accepted-outcome.js";
 
 const model = "test-model";
 const response = {
@@ -539,6 +540,299 @@ describe("an accepted finish followed by a provider refusal", () => {
     expect(outlives({ category: "overloaded", retryability: "transient" }, { ...done, reportedWorkDisposition: "needs_review" })).toBe(false);
     expect(outlives({ category: "overloaded", retryability: "transient" }, { ...done, runTerminalState: "cancelled", turnTerminalState: "cancelled" })).toBe(false);
   });
+
+  it("preserves an accepted done finish when an ACPX trailing tool resolution is retired", () => {
+    const observed = createNativeProviderFailureObservation(
+      { kind: "acpx", agent: "antigravity", model: "gemini-3.8-flash-low" },
+      { antigravityRoute: "subscription" },
+    );
+    observed.observe({
+      ...event,
+      payload: {
+        status: "failed",
+        providerTerminalObserved: false,
+        error: {
+          code: "command_execution_failed",
+          classification: "provider_tool_call_retired",
+          message: "ACPX sidecar command tool.resolve was rejected (retryable=false, classification=provider_tool_call_retired)",
+          sidecarRejection: {
+            command: "tool.resolve",
+            code: "ACPX_TOOL_CALL_STALE",
+            classification: "provider_tool_call_retired",
+          },
+          commandRejection: {
+            command: "tool.resolve",
+            classification: "provider_tool_call_retired",
+          },
+        },
+      },
+    });
+
+    const providerFailure = observed.forTerminal("turn", done);
+    expect(providerFailure).toMatchObject({
+      errorCode: "provider_tool_call_retired",
+      diagnostic: {
+        provider: "acpx",
+        category: "provider_tool_call_retired",
+        agent: "antigravity",
+      },
+    });
+    expect(observed.unclassifiedTurnFailure("turn", done)).toBeNull();
+
+    expect(nativeAcceptedResultOutlivesProviderFailure({
+      terminal: done,
+      providerFailure,
+      providerExplanation: null,
+    })).toBe(true);
+
+    const outcome = deriveNativeAcceptedOutcome({
+      terminal: done,
+      providerFailure,
+      providerExplanation: null,
+    });
+    expect(outcome).toMatchObject({
+      schema: "paperclip.native-accepted-outcome.v1",
+      runTerminalState: "succeeded",
+      turnTerminalState: "completed",
+      providerFailure: {
+        provider: "acpx",
+        category: "provider_tool_call_retired",
+      },
+    });
+
+    // Unfinished work or cancelled state does not outlive the retired tool call
+    expect(nativeAcceptedResultOutlivesProviderFailure({
+      terminal: { ...done, reportedWorkDisposition: "needs_review" },
+      providerFailure,
+      providerExplanation: null,
+    })).toBe(false);
+    expect(deriveNativeAcceptedOutcome({
+      terminal: { ...done, reportedWorkDisposition: "needs_review" },
+      providerFailure,
+      providerExplanation: null,
+    })).toBeNull();
+  });
+
+  it("preserves an accepted done finish when an ACPX trailing tool resolution failure arrives via runner transport failure without structured rejection fields", () => {
+    const observed = createNativeProviderFailureObservation(
+      { kind: "acpx", agent: "antigravity", model: "gemini-3.8-flash-low" },
+      { antigravityRoute: "subscription" },
+    );
+    observed.observe({
+      ...event,
+      payload: {
+        status: "failed",
+        providerTerminalObserved: false,
+        code: "acpx_provider_transport_failed",
+        message: "failed to return semantic tool result to ACPX: ACPX sidecar command tool.resolve was rejected (retryable=false, classification=provider_tool_call_retired)",
+        error: {
+          code: "acpx_provider_transport_failed",
+          message: "failed to return semantic tool result to ACPX: ACPX sidecar command tool.resolve was rejected (retryable=false, classification=provider_tool_call_retired)",
+          recoverable: false,
+        },
+      },
+    });
+
+    const providerFailure = observed.forTerminal("turn", done);
+    expect(providerFailure).toMatchObject({
+      errorCode: "provider_tool_call_retired",
+      errorMessage: "ACPX sidecar command tool.resolve was rejected (retryable=false, classification=provider_tool_call_retired)",
+      diagnostic: {
+        provider: "acpx",
+        category: "provider_tool_call_retired",
+        agent: "antigravity",
+        command: "tool.resolve",
+      },
+    });
+    expect(observed.unclassifiedTurnFailure("turn", done)).toBeNull();
+
+    expect(nativeAcceptedResultOutlivesProviderFailure({
+      terminal: done,
+      providerFailure,
+      providerExplanation: null,
+    })).toBe(true);
+
+    const outcome = deriveNativeAcceptedOutcome({
+      terminal: done,
+      providerFailure,
+      providerExplanation: null,
+    });
+    expect(outcome).toMatchObject({
+      schema: "paperclip.native-accepted-outcome.v1",
+      runTerminalState: "succeeded",
+      turnTerminalState: "completed",
+      providerFailure: {
+        provider: "acpx",
+        category: "provider_tool_call_retired",
+      },
+    });
+  });
+
+  it("ignores spoofed retired tool rejections from provider-observed turn terminals", () => {
+    const observed = createNativeProviderFailureObservation(
+      { kind: "acpx", agent: "antigravity", model: "gemini-3.8-flash-low" },
+      { antigravityRoute: "subscription" },
+    );
+    // When providerTerminalObserved !== false, the error originates from provider turn terminal
+    observed.observe({
+      ...event,
+      payload: {
+        status: "failed",
+        providerTerminalObserved: true,
+        error: {
+          code: "command_execution_failed",
+          classification: "provider_tool_call_retired",
+          message: "ACPX sidecar command tool.resolve was rejected (retryable=false, classification=provider_tool_call_retired)",
+          sidecarRejection: {
+            command: "tool.resolve",
+            code: "ACPX_TOOL_CALL_STALE",
+            classification: "provider_tool_call_retired",
+          },
+          commandRejection: {
+            command: "tool.resolve",
+            classification: "provider_tool_call_retired",
+          },
+        },
+      },
+    });
+
+    const providerFailure = observed.forTerminal("turn", done);
+    expect(providerFailure).toBeNull();
+    expect(nativeAcceptedResultOutlivesProviderFailure({
+      terminal: done,
+      providerFailure,
+      providerExplanation: null,
+    })).toBe(false);
+  });
+
+  it("recognizes provider_tool_call_retired directly in nativeAcceptedResultOutlivesProviderFailure", () => {
+    expect(nativeAcceptedResultOutlivesProviderFailure({
+      terminal: done,
+      providerFailure: { errorCode: "provider_tool_call_retired" },
+      providerExplanation: null,
+    })).toBe(true);
+    expect(nativeAcceptedResultOutlivesProviderFailure({
+      terminal: done,
+      providerFailure: {
+        errorCode: "command_execution_failed",
+        diagnostic: { provider: "acpx", category: "provider_tool_call_retired" },
+      },
+      providerExplanation: null,
+    })).toBe(true);
+    expect(nativeAcceptedResultOutlivesProviderFailure({
+      terminal: done,
+      providerFailure: {
+        errorCode: "command_execution_failed",
+        diagnostic: { provider: "other", category: "provider_tool_call_retired" },
+      },
+      providerExplanation: null,
+    })).toBe(false);
+  });
+
+  it("does not classify free-text provider errors mentioning provider_tool_call_retired", () => {
+    const observed = createNativeProviderFailureObservation(
+      { kind: "acpx", agent: "antigravity", model: "gemini-3.8-flash-low" },
+      { antigravityRoute: "subscription" },
+    );
+    observed.observe({
+      ...event,
+      payload: {
+        status: "failed",
+        error: {
+          code: "provider_error",
+          classification: "provider_tool_call_retired",
+          message: "Internal error: classification=provider_tool_call_retired",
+        },
+      },
+    });
+
+    // Without runner-authenticated commandRejection/sidecarRejection for tool.resolve,
+    // this must NOT be classified as provider_tool_call_retired.
+    const providerFailure = observed.forTerminal("turn", done);
+    expect(providerFailure).toBeNull();
+    expect(nativeAcceptedResultOutlivesProviderFailure({
+      terminal: done,
+      providerFailure,
+      providerExplanation: null,
+    })).toBe(false);
+    expect(deriveNativeAcceptedOutcome({
+      terminal: done,
+      providerFailure,
+      providerExplanation: null,
+    })).toBeNull();
+  });
+
+  // The Codex notification facade that carries runnerd ACPX events to the
+  // control plane forwards only `{ status, error }` of a failed turn. The
+  // runner's top-level `providerTerminalObserved: false` does not survive it,
+  // so this is the exact shape the control plane persists.
+  const facadeRetiredToolTurn = (error: Record<string, unknown>, extra: Record<string, unknown> = {}): PrpEvent => ({
+    ...event,
+    payload: { status: "failed", ...extra, error },
+  });
+  const retiredMessage =
+    "ACPX sidecar command tool.resolve was rejected (retryable=false, classification=provider_tool_call_retired)";
+
+  it("preserves an accepted done finish for a runner transport failure that crossed the Codex facade", () => {
+    const observed = createNativeProviderFailureObservation(
+      { kind: "acpx", agent: "antigravity", model: "gemini-4-neon-high" },
+      { antigravityRoute: "subscription" },
+    );
+    observed.observe(facadeRetiredToolTurn({
+      code: "acpx_provider_transport_failed",
+      message: retiredMessage,
+      recoverable: false,
+    }));
+
+    const providerFailure = observed.forTerminal("turn", done);
+    expect(providerFailure).toEqual({
+      errorCode: "provider_tool_call_retired",
+      errorMessage: retiredMessage,
+      diagnostic: {
+        provider: "acpx",
+        category: "provider_tool_call_retired",
+        agent: "antigravity",
+        command: "tool.resolve",
+      },
+    });
+    expect(observed.unclassifiedTurnFailure("turn", done)).toBeNull();
+    expect(deriveNativeAcceptedOutcome({ terminal: done, providerFailure, providerExplanation: null })).toMatchObject({
+      runTerminalState: "succeeded",
+      turnTerminalState: "completed",
+      providerFailure: { provider: "acpx", category: "provider_tool_call_retired" },
+    });
+    // Unfinished work still fails, now under its own code instead of a generic native failure.
+    const needsReview: PrpTerminalState = { ...done, reportedWorkDisposition: "needs_review" };
+    expect(observed.forTerminal("turn", needsReview)?.errorCode).toBe("provider_tool_call_retired");
+    expect(deriveNativeAcceptedOutcome({ terminal: needsReview, providerFailure, providerExplanation: null })).toBeNull();
+  });
+
+  it("does not trust the retired-tool text without the runner transport-failure code", () => {
+    for (const error of [
+      { message: retiredMessage, recoverable: false },
+      { code: "RUNTIME", message: retiredMessage },
+      { code: "provider_error", message: retiredMessage, recoverable: false },
+    ]) {
+      const observed = createNativeProviderFailureObservation({ kind: "acpx", agent: "antigravity", model: "gemini-4-neon-high" });
+      observed.observe(facadeRetiredToolTurn(error));
+      expect(observed.forTerminal("turn", done)).toBeNull();
+    }
+    // A provider-observed terminal keeps rejecting the classification even with the runner code.
+    const observed = createNativeProviderFailureObservation({ kind: "acpx", agent: "antigravity", model: "gemini-4-neon-high" });
+    observed.observe(facadeRetiredToolTurn(
+      { code: "acpx_provider_transport_failed", message: retiredMessage, recoverable: false },
+      { providerTerminalObserved: true },
+    ));
+    expect(observed.forTerminal("turn", done)).toBeNull();
+    // Another runner transport failure is not a retired tool call.
+    const other = createNativeProviderFailureObservation({ kind: "acpx", agent: "antigravity", model: "gemini-4-neon-high" });
+    other.observe(facadeRetiredToolTurn({
+      code: "acpx_provider_transport_failed",
+      message: "ACPX sidecar command prompt.send was rejected (retryable=false, classification=provider_tool_call_retired)",
+      recoverable: false,
+    }));
+    expect(other.forTerminal("turn", done)).toBeNull();
+  });
 });
 
 describe("acpx stalled tool terminal classification", () => {
@@ -594,5 +888,32 @@ describe("acpx stalled tool terminal classification", () => {
       },
     });
     expect(JSON.stringify(fallback)).not.toContain("secret-detail");
+  });
+
+  it("classifies message-only stalled tool errors when error code is generic provider_turn_failed", () => {
+    const observed = createNativeProviderFailureObservation({ kind: "acpx", agent: "grok", model: "grok-4.7" });
+    observed.observe({
+      ...event,
+      payload: {
+        status: "failed",
+        error: {
+          code: "provider_turn_failed",
+          message: "A pending tool call (kind execute) had no update and the turn remained silent for 2000s; Paperclip ended the hung turn.",
+          retryable: false,
+        },
+      },
+    });
+    const result = observed.forTerminal("turn", terminal);
+    expect(result).toEqual({
+      errorCode: "acpx_stalled_tool",
+      errorMessage: "A pending tool call (kind execute) had no update and the turn remained silent for 2000s; Paperclip ended the hung turn.",
+      diagnostic: {
+        provider: "acpx",
+        category: "stalled_tool",
+        agent: "grok",
+        toolKind: "execute",
+        silentSeconds: 2000,
+      },
+    });
   });
 });

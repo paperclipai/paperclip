@@ -17,6 +17,7 @@ import {
   agents,
 } from "@paperclipai/db";
 import {
+  buildAwsAgentCoreOidcCredentialSentinel,
   createAiConnectionSchema,
   updateAiConnectionSettingsSchema,
   aiConnectionLoginIntentSchema,
@@ -93,13 +94,16 @@ export async function assertAiConnectionCreateAccess(
   input: Pick<
     AiConnectionLoginIntent,
     "ownership" | "allAgents" | "agentIds" | "connectionId"
-  >,
+  > & {
+    routing?: { kind?: string; awsAgentcore?: { authMode?: string } };
+  },
 ) {
   assertBoardOrAgent(req);
   assertCompanyAccess(req, companyId);
   const actor = getActorInfo(req);
   const userId = responsibleUserForAiRequest(req);
   if (!userId) throw forbidden("A responsible user is required");
+  let isExistingReconnect = Boolean(input.connectionId);
   if (input.connectionId) {
     const [grant] = await db
       .select({
@@ -119,24 +123,39 @@ export async function assertAiConnectionCreateAccess(
         ),
       )
       .limit(1);
-    if (!grant || (grant.owner ?? grant.creator) !== userId)
+    if (
+      !grant &&
+      input.routing?.kind === "aws-agentcore" &&
+      input.routing.awsAgentcore?.authMode === "iam_role_oidc"
+    ) {
+      const [otherCompanyRow] = await db
+        .select({ id: toolConnections.id })
+        .from(toolConnections)
+        .where(eq(toolConnections.id, input.connectionId))
+        .limit(1);
+      if (otherCompanyRow) {
+        throw forbidden("Only the account owner can reconnect this AI connection");
+      }
+      isExistingReconnect = false;
+    } else if (!grant || (grant.owner ?? grant.creator) !== userId) {
       throw forbidden(
         "Only the account owner can reconnect this AI connection",
       );
+    }
   }
   const membership = (req.actor.type === "agent" ? req.actor.onBehalfOfMemberships : req.actor.memberships)?.find(
     (m) => m.companyId === companyId && m.status === "active",
   );
   const manager = await canManageAiConnections(db, req, companyId);
   if (
-    !input.connectionId &&
+    !isExistingReconnect &&
     !manager &&
     (input.ownership === "shared" || input.allAgents)
   )
     throw forbidden(
       "A connection manager must authorize company-shared access",
     );
-  if (!input.connectionId && !manager && input.agentIds.length) {
+  if (!isExistingReconnect && !manager && input.agentIds.length) {
     for (const id of input.agentIds) {
       if (
         !(
@@ -502,11 +521,20 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
           await validateAiApiKey("boundless", input.apiKey!, undefined, { region: input.routing.region });
         } else if (!input.routing || input.routing.kind === "openrouter") await validateAiApiKey(input.provider, input.apiKey!);
         stage = "save";
+        const credentialToPersist =
+          effectiveInput.routing?.kind === "aws-agentcore" &&
+          effectiveInput.routing.awsAgentcore?.authMode === "iam_role_oidc" &&
+          !effectiveInput.apiKey &&
+          effectiveInput.routing.awsAgentcore.roleArn
+            ? buildAwsAgentCoreOidcCredentialSentinel(
+                effectiveInput.routing.awsAgentcore.roleArn,
+              )
+            : (effectiveInput.apiKey ?? "");
         const result = await service.save(
           companyId,
           userId,
           effectiveInput,
-          effectiveInput.apiKey ?? "",
+          credentialToPersist,
           undefined,
           attemptStartedAt,
           connectionRequestContext(req),

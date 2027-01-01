@@ -141,7 +141,7 @@ type CachedPreservedSkill = {
 };
 
 const MAX_VERIFIED_PRESERVED_SKILLS = 256;
-const VERIFIED_PRESERVED_SKILL_TTL_MS = 5 * 60_000;
+const VERIFIED_PRESERVED_SKILL_TTL_MS = 30 * 60_000;
 const verifiedPreservedSkillsByStorage = new WeakMap<StorageService, Map<string, CachedPreservedSkill>>();
 
 function verifiedPreservedSkillsMap(storage: StorageService): Map<string, CachedPreservedSkill> {
@@ -284,11 +284,33 @@ async function lockPackages(db: Db, companyId: string, assets: PreservedRuntimeS
 }
 
 type Admission = { companyId: string; runId: string; agentId: string; issueId: string; execution: NativeExecutionInput };
-export type StagedRuntimeSkillAssets = { inputDigest: string; receipt: RuntimeSkillPreservation };
+export type StagedRuntimeSkillAssets = {
+  inputDigest: string;
+  receipt: RuntimeSkillPreservation;
+  fromVerifiedCacheOnly?: boolean;
+};
 const admissionSource = (input: Admission) => ({ id: input.runId, companyId: input.companyId, agentId: input.agentId,
   nativeIssueId: input.issueId, runnerProfileJson: { nativeExecutionInput: input.execution } });
 
-export async function stageNativeRuntimeSkillAssets(db: Db, input: Admission & { signal?: AbortSignal }, storage?: StorageService): Promise<StagedRuntimeSkillAssets | null> {
+export async function evictVerifiedPreservedSkillsForReceipt(
+  companyId: string,
+  receipt: RuntimeSkillPreservation,
+  storage?: StorageService,
+): Promise<void> {
+  const shared = storage ?? getStorageService();
+  const map = verifiedPreservedSkillsByStorage.get(shared);
+  if (!map || map.size === 0) return;
+  const destinationNamespace = await resolveEffectiveStorageDestinationNamespace(shared, companyId);
+  for (const asset of receipt.assets) {
+    map.delete(verifiedPreservedSkillKey(companyId, destinationNamespace, asset.bundle));
+  }
+}
+
+export async function stageNativeRuntimeSkillAssets(
+  db: Db,
+  input: Admission & { signal?: AbortSignal; skipPreBindDbCheckOnFullCacheHit?: boolean },
+  storage?: StorageService,
+): Promise<StagedRuntimeSkillAssets | null> {
   if (!("runtimeContext" in input.execution)) return null;
   const source = admissionSource(input), admitted = admittedRuntimeSkills(source);
   if (!admitted.skills.length) return null;
@@ -296,6 +318,22 @@ export async function stageNativeRuntimeSkillAssets(db: Db, input: Admission & {
   if (!isRemoteObjectStorageProvider(shared.provider) && !(isCompanyStorageRouter(shared) && isRemoteObjectStorageProvider(await shared.effectiveProviderIdForCompany(input.companyId)))) return null;
   const destinationNamespace = await resolveEffectiveStorageDestinationNamespace(shared, input.companyId);
   const cachedBySkillIndex = collectVerifiedPreservedSkills(input.companyId, shared, destinationNamespace, admitted);
+  // When every admitted skill is in the verified in-memory cache and the caller
+  // knows this fresh run has no pre-existing receipt (and will immediately
+  // FOR-UPDATE lock and verify all snapshot rows inside runtime_selection's
+  // transaction), skip both pre-transaction DB round-trips completely.
+  if (input.skipPreBindDbCheckOnFullCacheHit === true && cachedBySkillIndex.size === admitted.skills.length) {
+    return {
+      inputDigest: admitted.inputDigest,
+      receipt: {
+        schema: RUNTIME_SKILL_PRESERVATION_SCHEMA,
+        inputDigest: admitted.inputDigest,
+        bindingDigest: admitted.bindingDigest,
+        assets: admitted.skills.map((_, index) => cachedBySkillIndex.get(index)!.candidate),
+      },
+      fromVerifiedCacheOnly: true,
+    };
+  }
   // Overlap the run's existing-receipt check with the batched snapshot
   // durability lookup for verified cached skills so warm staging takes 1 DB
   // round-trip instead of 2 serial queries.

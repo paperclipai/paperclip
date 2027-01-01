@@ -10,6 +10,7 @@ import {
   type ClaimedAgentRow,
   type ClaimedRunRow,
 } from "./claimed-run-prefetch.js";
+import { resolveEarlySshAuthWithWave1 } from "./warm-attempt-preload-builders.js";
 
 function makeRun(overrides: Partial<ClaimedRunRow> = {}): ClaimedRunRow {
   return {
@@ -419,5 +420,55 @@ describe("claimed-run-prefetch", () => {
 
     expect(storedWorkspaceCalls).toBe(2);
     expect(second[1]).toEqual({ id: "ew-1", projectId: "project-1" });
+  });
+
+  it("returns null from resolveEarlySshAuthWithWave1 when executionMode is forced to kubernetes even with a Wave 1 SSH candidate", async () => {
+    const getById = vi.fn(async () => ({
+      id: "ssh-env-1",
+      driver: "ssh",
+      config: { useHostAuth: true },
+    }));
+    const getSettings = vi.fn(async () => ({
+      defaultEnvironmentId: null,
+      general: { executionMode: "kubernetes" as const },
+    }));
+
+    const k8sResult = await resolveEarlySshAuthWithWave1({
+      agentDefaultEnvironmentId: "ssh-env-1",
+      lowTrustIssueEnvironmentId: null,
+      wave1: {
+        hintedCandidateEnvironmentId: "ssh-env-1",
+        candidateEnvironment: { driver: "ssh", config: { useHostAuth: true } },
+      },
+      wave2: {
+        resolvedInstanceSettings: {
+          defaultEnvironmentId: null,
+          general: { executionMode: "kubernetes" },
+        },
+      },
+      environmentsSvc: { getById } as never,
+      instanceSettings: { get: getSettings } as never,
+    });
+    expect(k8sResult).toBeNull();
+    expect(getById).not.toHaveBeenCalled();
+
+    const localResult = await resolveEarlySshAuthWithWave1({
+      agentDefaultEnvironmentId: "ssh-env-1",
+      lowTrustIssueEnvironmentId: null,
+      wave1: {
+        hintedCandidateEnvironmentId: "ssh-env-1",
+        candidateEnvironment: { driver: "ssh", config: { useHostAuth: true } },
+      },
+      wave2: {
+        resolvedInstanceSettings: {
+          defaultEnvironmentId: null,
+          general: { executionMode: "any" },
+        },
+      },
+      environmentsSvc: { getById } as never,
+      instanceSettings: { get: getSettings } as never,
+    });
+    expect(localResult).toBe("host");
+    expect(getById).not.toHaveBeenCalled();
   });
 });

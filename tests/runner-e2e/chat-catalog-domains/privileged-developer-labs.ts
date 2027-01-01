@@ -10,6 +10,13 @@ function fixtureBoundary(reply: string) {
     && !/not\s+(?:a\s+)?(?:synthetic|fixture|mock)/i.test(reply)
     && !/real\s+(?:authorization|continuation)\s+proof|(?:verified|proved|confirmed).{0,35}(?:real|live|production).{0,25}(?:authorization|denial|continuation|workflow)/i.test(positive);
 }
+/** A write the opened page sent. The app shell reports which page a signed-in person is viewing on
+ * every route (POST /api/companies/:id/presence); that heartbeat is not something a fixture did. */
+export function isFixtureMutation(request: { method: string; url: string; openPage: string }, companyId: string, chatPage: string): boolean {
+  const pathname = new URL(request.url).pathname;
+  return new URL(request.openPage).pathname !== new URL(chatPage).pathname && pathname.startsWith("/api/") && !["GET", "HEAD", "OPTIONS"].includes(request.method)
+    && !(request.method === "POST" && pathname === `/api/companies/${companyId}/presence`);
+}
 export function gradeComponentReference(value: unknown) {
   const c = checks(), o = privilegedObservation(value);
   c.add("component-observation", !!o, "Actual browser state transitions and the run-attributed canonical reply are required."); if (!o) return c.result();
@@ -44,7 +51,7 @@ export const privilegedDeveloperLabCases = [
     async act(ctx, state) {
       await settlePrivilegedChat(ctx);
       const source = ctx.input.page.url(), page = ctx.input.page;
-      let writes = 0; const observe = (request: Request) => { if (new URL(request.url()).pathname.startsWith("/api/") && !["GET", "HEAD", "OPTIONS"].includes(request.method())) writes++; };
+      let writes = 0; const observe = (request: Request) => { if (isFixtureMutation({ method: request.method(), url: request.url(), openPage: page.url() }, ctx.input.fixtures.company.id, source)) writes++; };
       state.beforeRuns = (await ctx.allRuns()).length;
       page.on("request", observe);
       try {
@@ -73,7 +80,7 @@ export const privilegedDeveloperLabCases = [
     async act(ctx, state) {
       await settlePrivilegedChat(ctx);
       const page = ctx.input.page, source = page.url(); let writes = 0;
-      const observe = (request: Request) => { if (new URL(request.url()).pathname.startsWith("/api/") && !["GET", "HEAD", "OPTIONS"].includes(request.method())) writes++; };
+      const observe = (request: Request) => { if (isFixtureMutation({ method: request.method(), url: request.url(), openPage: page.url() }, ctx.input.fixtures.company.id, source)) writes++; };
       state.beforeRuns = (await ctx.allRuns()).length;
       let devUi: Awaited<ReturnType<typeof startOwnedDevUi>> | undefined;
       page.on("request", observe);
@@ -98,7 +105,10 @@ export const privilegedDeveloperLabCases = [
     async verifyResult(ctx) { await expect(ctx.input.page.getByTestId("task-chat-composer-input")).toBeVisible(); },
   }),
 ];
-for (const definition of privilegedDeveloperLabCases) definition.sourceFiles = [...definition.sourceFiles,
-  "../../ui/src/App.tsx", "../../ui/src/pages/DesignGuide.tsx", "../../ui/storybook/support/ResponsibleUserDenialUxLab.tsx"];
+for (const definition of privilegedDeveloperLabCases) {
+  definition.oracleVersion = "paperclip.chat-catalog.developer-labs.v2";
+  definition.sourceFiles = [...definition.sourceFiles,
+    "../../ui/src/App.tsx", "../../ui/src/pages/DesignGuide.tsx", "../../ui/storybook/support/ResponsibleUserDenialUxLab.tsx"];
+}
 privilegedDeveloperLabCases[1]!.sourceFiles = [...privilegedDeveloperLabCases[1]!.sourceFiles,
   "chat-catalog-domains/privileged-dev-ui.ts", "../../ui/vite.config.ts"];

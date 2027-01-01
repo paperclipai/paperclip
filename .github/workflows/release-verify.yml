@@ -48,6 +48,8 @@ on:
 env:
   PAPERCLIP_VITEST_RETRY: ${{ inputs.vitest_retry }}
   PAPERCLIP_CI_FULL: "1"
+  GIT_HTTP_LOW_SPEED_LIMIT: "1024"
+  GIT_HTTP_LOW_SPEED_TIME: "25"
 
 # Caller-provided refs may name unmerged PR code. AWS is eligible only when
 # the caller runs on canonical master and verifies that event's exact SHA.

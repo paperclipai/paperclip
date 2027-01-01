@@ -409,7 +409,7 @@ Optional query parameters:
 | Parameter | Description |
 |-----------|-------------|
 | `q` | Case-insensitive substring search across name, tagline, slug, key, category, role, tags, and connections |
-| `category` | Filter by category (`chief-of-staff`, `engineering`, `quality-ops`, `support`, `community`) |
+| `category` | Filter by category (`management`, `coding`, `chief-of-staff`, `engineering`, `quality-ops`, `support`, `community`) |
 | `connection` | Filter by required or optional connection key (e.g. `github`, `sentry`, `discord`, `plain`) |
 | `role` | Filter by `recommendedRole` |
 
@@ -420,6 +420,8 @@ GET /api/companies/{companyId}/routine-templates/{ref}
 ```
 
 Resolves a bundled routine template by slug (e.g. `hourly-pr-followup`) or URL-encoded canonical key (e.g. `paperclipai%2Froutines%2Fhourly-pr-followup`). Returns full template details including unrendered `instructions`, `rawMarkdown`, `sampleOutput`, `defaultPolicies`, `setupFields` enriched with connection-derived `autoFillValue`, connection readiness, suggested agent, and caller-visible `installedRoutines`. Returns `404 Not Found` for unknown template references.
+
+For `hourly-pr-followup`, supply `github_author` if the connection has no GitHub login. Set `repositories` to a comma-separated list of `owner/repo` names or use the default (`Selected project`) with a linked project. The default `auto_merge` mode automatically merges or queues eligible PRs with verified source work after required checks and reviews pass. Select `ask_first` to require confirmation.
 
 ### Install Routine Template
 

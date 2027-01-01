@@ -79,6 +79,7 @@ describe("Paperclip Runner permission defaults", () => {
     expect(isPaperclipRunnerProvider("codex")).toBe(true);
     expect(isPaperclipRunnerProvider("opencode")).toBe(true);
     expect(isPaperclipRunnerProvider("claude_managed")).toBe(true);
+    expect(isPaperclipRunnerProvider("claude_duet")).toBe(true);
     expect(isPaperclipRunnerProvider("aws_agentcore")).toBe(true);
     expect(isPaperclipRunnerProvider("acpx")).toBe(true);
     expect(isPaperclipRunnerProvider("toString")).toBe(false);
@@ -86,6 +87,7 @@ describe("Paperclip Runner permission defaults", () => {
   });
 
   it("keeps managed provider permissions under the qualified profile", () => {
+    expect(resolvePaperclipRunnerPermissionMode("claude_duet", "approve-all")).toBe("provider-managed");
     expect(resolvePaperclipRunnerPermissionMode("cursor_cloud", "never")).toBe("provider-managed");
     expect(resolvePaperclipRunnerPermissionMode("claude_managed", "never"))
       .toBe("provider-managed");

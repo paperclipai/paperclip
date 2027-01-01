@@ -157,15 +157,6 @@ export type FastResponseExternalAuthorization = (
   request: Request,
 ) => Promise<FastResponsePromptInput>;
 
-const providesOwnChatReplies = sql<boolean>`coalesce(
-  ${agents.adapterType} = 'paperclip_runner' and ${agents.adapterConfig}->>'provider' in ('openai_dot', 'grok_bot', 'muse'),
-  false
-)`;
-
-function isPersonalAgentChat(source: Pick<FastResponseSource, "endpointId" | "sessionGeneration">) {
-  return source.endpointId == null && source.sessionGeneration != null;
-}
-
 function runClaimsComment(
   run: {
     id: string;
@@ -434,13 +425,6 @@ export async function enqueueFastResponse(
         return;
       if (await isQueuedBehindActiveIssueRun(dbTx, source))
         return;
-      if (source.agentId && isPersonalAgentChat(source)) {
-        const [agent] = await dbTx.select({ ownReplies: providesOwnChatReplies }).from(agents).where(and(
-          eq(agents.id, source.agentId),
-          eq(agents.companyId, source.companyId),
-        ));
-        if (agent?.ownReplies) return;
-      }
       await notifyDeliveryWork(dbTx, DELIVERY_QUEUES.fastResponse);
       if (source.endpointId && source.deliveryId) {
         await notifyChatResponseAvailability(dbTx, {
@@ -491,7 +475,7 @@ export async function fastResponseSourceCurrent(
     .where(eq(companies.id, request.companyId));
   const [agent] = request.agentId
     ? await tx
-        .select({ status: agents.status, ownReplies: providesOwnChatReplies })
+        .select({ status: agents.status })
         .from(agents)
         .where(
           and(
@@ -503,8 +487,7 @@ export async function fastResponseSourceCurrent(
   if (
     company?.status !== "active" ||
     (request.agentId &&
-      (!agent || ["paused", "terminated"].includes(agent.status))) ||
-    (agent?.ownReplies && isPersonalAgentChat(request))
+      (!agent || ["paused", "terminated"].includes(agent.status)))
   )
     return false;
   const [issue] = await tx

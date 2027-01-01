@@ -79,6 +79,39 @@ test("a sample in the reserved idle period cannot count even with two hours of l
   assert.equal(report.qualificationPassed, false);
   assert.ok(report.reasons.includes("sample_slot_time_mismatch"));
 });
+test("only continuous idle time inside hours six through nine counts", () => {
+  const e = evidence();
+  const [window] = e.idleWindows;
+  window.from = iso(start + 6 * HOUR - 60_000);
+  window.to = iso(start + 8 * HOUR - 1);
+  let report = qualificationReport(e, expiry + 2000);
+  assert.equal(report.qualificationPassed, false);
+  assert.ok(report.reasons.includes("sustained_idle_not_verified"));
+
+  e.idleWindows.push({ ...window, from: iso(start + 8 * HOUR), to: iso(start + 9 * HOUR) });
+  assert.equal(qualificationReport(e, expiry + 2000).sustainedIdleVerified, false);
+
+  e.idleWindows = [{ ...window, to: iso(start + 8 * HOUR) }];
+  report = qualificationReport(e, expiry + 2000);
+  assert.equal(report.sustainedIdleVerified, true);
+  assert.equal(report.qualificationPassed, true);
+});
+test("qualification requires an unattended success in hour nine", () => {
+  const e = evidence();
+  const slotNine = e.samples.find(sample => sample.slot === 9);
+  e.samples = e.samples.filter(sample => sample !== slotNine);
+  e.assignments = e.assignments.filter(assignment => assignment.id !== slotNine.assignmentId);
+  let report = qualificationReport(e, expiry + 2000);
+  assert.equal(report.successfulNativeTasks, 20);
+  assert.equal(report.qualificationPassed, false);
+  assert.ok(report.reasons.includes("post_idle_sample_not_verified"));
+
+  const assisted = evidence();
+  assisted.samples.find(sample => sample.slot === 9).unattended = false;
+  report = qualificationReport(assisted, expiry + 2000);
+  assert.equal(report.qualificationPassed, false);
+  assert.ok(report.reasons.includes("post_idle_sample_not_verified"));
+});
 test("synthetic evidence and old sixty-second cadence cannot qualify", () => {
   for (const change of [e => e.provenance.mode = "synthetic", e => e.qualification.requestedPollIntervalMs = 60000,
     e => { e.cadence.observedIntervals = 1440; e.cadence.withinSevenSeconds = 0; }]) {

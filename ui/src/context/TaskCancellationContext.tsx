@@ -8,6 +8,7 @@ import { StatusIcon } from "@/components/StatusIcon";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
 import { cn } from "@/lib/utils";
+import { subscribeToQueryState } from "@/lib/query-cache-events";
 
 export type SubtaskCancellationChoice = "task_only" | "subtasks" | "dismiss";
 type Subtask = Pick<Issue, "id" | "title" | "status" | "displayStatus" | "externalConversationState" | "blockerAttention">;
@@ -34,7 +35,7 @@ export function TaskCancellationProvider({ children }: { children: ReactNode }) 
   }, [client]);
   useEffect(() => {
     bindAccount(client);
-    const unsubscribe = client.getQueryCache().subscribe(() => {
+    const unsubscribe = subscribeToQueryState(client, () => {
       if (accountRef.current && !accountRef.current.isCurrentScope()) finish("dismiss");
     });
     return () => { unsubscribe(); resolveRef.current?.("dismiss"); };

@@ -105,10 +105,6 @@ function userSecretDefinitionActivityActor(req: Parameters<typeof assertBoard>[0
   return { actorType: "system" as const, actorId: req.actor.source ?? "board" };
 }
 
-function isBreakGlassRequested(req: Parameters<typeof assertBoard>[0], companyId: string) {
-  return req.query.breakGlass === "true" && hasSecretDefinitionAdminAccess(req, companyId);
-}
-
 export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
   const router = Router();
   const svc = secretService(db);
@@ -148,22 +144,6 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
       if (actorTeamIds.includes(existing.ownerTeamId)) {
         return existing;
       }
-    }
-    if (isBreakGlassRequested(req, existing.companyId)) {
-      await logActivity(db, {
-        companyId: existing.companyId,
-        actorType: "user",
-        actorId: req.actor.userId ?? "board",
-        action: "secret.break_glass_access",
-        entityType: "secret",
-        entityId: existing.id,
-        details: {
-          ownerTeamId: existing.ownerTeamId ?? null,
-          operation,
-          acknowledgement: "breakGlass=true",
-        },
-      });
-      return existing;
     }
     res.status(404).json({ error: "Secret not found" });
     return null;
@@ -294,7 +274,12 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
     assertBoard(req);
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    const status = typeof req.query.status === "string" ? req.query.status : null;
+    const rawStatus = typeof req.query.status === "string" ? req.query.status : null;
+    const status = rawStatus === "all" ? null : rawStatus;
+    const rawOriginIssueId = typeof req.query.originIssueId === "string" ? req.query.originIssueId.trim() : null;
+    if (rawOriginIssueId && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(rawOriginIssueId)) {
+      throw unprocessable("originIssueId must be a valid UUID");
+    }
     const page = proposalListPage(req.query);
     if (req.query.order !== undefined && req.query.order !== "created" && req.query.order !== "resolved") {
       throw unprocessable("order must be created or resolved");
@@ -303,6 +288,7 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
       limit: page.limit + 1,
       offset: page.offset,
       order: req.query.order === "resolved" ? "resolved" : "created",
+      originIssueId: rawOriginIssueId,
     });
     const hasMore = rows.length > page.limit;
     setProposalPaginationHeaders(res, page, hasMore);
@@ -659,33 +645,9 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     const actorTeamIds = await resolveActorTeamIds(companyId, "user", req.actor.userId);
-    const breakGlass = isBreakGlassRequested(req, companyId);
-    const secrets = actorTeamIds.length > 0 || breakGlass
-      ? await svc.list(companyId, {
-          actorTeamIds,
-          includeAllTeamSecrets: breakGlass,
-        })
+    const secrets = actorTeamIds.length > 0
+      ? await svc.list(companyId, { actorTeamIds })
       : await svc.list(companyId);
-    if (breakGlass) {
-      const actorTeamSet = new Set(actorTeamIds);
-      const breakGlassSecrets = secrets.filter(
-        (secret) => secret.scope === "team" && (!secret.ownerTeamId || !actorTeamSet.has(secret.ownerTeamId)),
-      );
-      if (breakGlassSecrets.length > 0) {
-        await logActivity(db, {
-          companyId,
-          actorType: "user",
-          actorId: req.actor.userId ?? "board",
-          action: "secret.break_glass_read",
-          entityType: "company",
-          entityId: companyId,
-          details: {
-            secretIds: breakGlassSecrets.map((secret) => secret.id),
-            acknowledgement: "breakGlass=true",
-          },
-        });
-      }
-    }
     res.json(secrets);
   });
 
@@ -985,7 +947,6 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
   }, validate(createSecretSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
     const requestedScope = req.body.scope ?? (req.body.ownerTeamId ? "team" : "company");
-    let usedBreakGlass = false;
     if (requestedScope === "team" || req.body.ownerTeamId) {
       if (requestedScope !== "team") {
         throw unprocessable("ownerTeamId can only be set for team-scoped secrets");
@@ -1004,11 +965,7 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
       }
       const actorTeamIds = await resolveActorTeamIds(companyId, "user", req.actor.userId);
       if (!actorTeamIds.includes(ownerTeamId)) {
-        if (isBreakGlassRequested(req, companyId)) {
-          usedBreakGlass = true;
-        } else {
-          throw forbidden("You must be a member of this team to create a team secret");
-        }
+        throw forbidden("You must be a member of this team to create a team secret");
       }
     } else if (requestedScope !== "company") {
       throw unprocessable("Secrets created via this endpoint must have scope 'company' or 'team'");
@@ -1032,22 +989,6 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
       },
       { userId: req.actor.userId ?? "board", agentId: null },
     );
-
-    if (usedBreakGlass) {
-      await logActivity(db, {
-        companyId,
-        actorType: "user",
-        actorId: req.actor.userId ?? "board",
-        action: "secret.break_glass_access",
-        entityType: "secret",
-        entityId: created.id,
-        details: {
-          ownerTeamId: created.ownerTeamId ?? null,
-          operation: "create",
-          acknowledgement: "breakGlass=true",
-        },
-      });
-    }
 
     await logActivity(db, {
       companyId,
@@ -1187,7 +1128,7 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
       && req.body.ownerTeamId !== null
     ) {
       const actorTeamIds = await resolveActorTeamIds(existing.companyId, "user", req.actor.userId);
-      if (!actorTeamIds.includes(req.body.ownerTeamId) && !isBreakGlassRequested(req, existing.companyId)) {
+      if (!actorTeamIds.includes(req.body.ownerTeamId)) {
         throw forbidden("You must be a member of the target team to reassign a team secret");
       }
     }

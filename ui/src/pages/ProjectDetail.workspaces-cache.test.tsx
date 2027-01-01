@@ -30,8 +30,8 @@ const api = vi.hoisted(() => ({
 }));
 
 const route = vi.hoisted(() => ({
-  params: { companyPrefix: "ACME", projectId: "platform-core" } as Record<string, string | undefined>,
-  pathname: "/ACME/projects/platform-core/issues",
+  params: { companyPrefix: "ACME", projectId: "platform-core", filter: "all" } as Record<string, string | undefined>,
+  pathname: "/ACME/projects/platform-core/issues/all",
   search: "",
   navigate: vi.fn(),
 }));
@@ -230,8 +230,8 @@ describe("ProjectDetail Tasks <-> Workspaces bounded issue cache reuse", () => {
     ({ createIssue } = await vi.importActual<typeof import("../../storybook/fixtures/paperclipData")>(
       "../../storybook/fixtures/paperclipData",
     ));
-    route.params = { companyPrefix: "ACME", projectId: "platform-core" };
-    route.pathname = "/ACME/projects/platform-core/issues";
+    route.params = { companyPrefix: "ACME", projectId: "platform-core", filter: "all" };
+    route.pathname = "/ACME/projects/platform-core/issues/all";
     route.search = "";
     showAgentCreatedTasksState.value = false;
 
@@ -304,6 +304,7 @@ describe("ProjectDetail Tasks <-> Workspaces bounded issue cache reuse", () => {
     expect(api.listIssues).not.toHaveBeenCalled();
 
     // 2. Switch to Workspaces tab -> reuses warm workspace issues cache with 0 extra issue fetches.
+    route.params = { companyPrefix: "ACME", projectId: "platform-core" };
     route.pathname = "/ACME/projects/platform-core/workspaces";
     await act(async () => {
       root.render(
@@ -320,7 +321,8 @@ describe("ProjectDetail Tasks <-> Workspaces bounded issue cache reuse", () => {
     expect(api.listIssues).not.toHaveBeenCalled();
 
     // 3. Switch back to Tasks tab -> still fresh, 0 extra issue fetches.
-    route.pathname = "/ACME/projects/platform-core/issues";
+    route.params = { companyPrefix: "ACME", projectId: "platform-core", filter: "all" };
+    route.pathname = "/ACME/projects/platform-core/issues/all";
     await act(async () => {
       root.render(
         <QueryClientProvider client={client}>
@@ -382,6 +384,7 @@ describe("ProjectDetail Tasks <-> Workspaces bounded issue cache reuse", () => {
     expect(api.listIssues).not.toHaveBeenCalled();
 
     // 2. Switch to Workspaces tab -> reuses seeded cache (zero extra issue fetches).
+    route.params = { companyPrefix: "ACME", projectId: "platform-core" };
     route.pathname = "/ACME/projects/platform-core/workspaces";
     await act(async () => {
       root.render(
@@ -398,7 +401,8 @@ describe("ProjectDetail Tasks <-> Workspaces bounded issue cache reuse", () => {
     expect(api.listIssues).not.toHaveBeenCalled();
 
     // 3. Bounce Tasks -> Workspaces within staleTime -> 0 additional fetches.
-    route.pathname = "/ACME/projects/platform-core/issues";
+    route.params = { companyPrefix: "ACME", projectId: "platform-core", filter: "all" };
+    route.pathname = "/ACME/projects/platform-core/issues/all";
     await act(async () => {
       root.render(
         <QueryClientProvider client={client}>
@@ -406,6 +410,7 @@ describe("ProjectDetail Tasks <-> Workspaces bounded issue cache reuse", () => {
         </QueryClientProvider>,
       );
     });
+    route.params = { companyPrefix: "ACME", projectId: "platform-core" };
     route.pathname = "/ACME/projects/platform-core/workspaces";
     await act(async () => {
       root.render(

@@ -50,6 +50,7 @@ export const TELEGRAM_COMMANDS = [
   { command: "connect", description: "Link your Telegram account to Paperclip" },
   { command: "task", description: "Start or continue a Paperclip task" },
   { command: "status", description: "Show the active Paperclip task" },
+  { command: "stop", description: "Stop the active agent run" },
   { command: "new", description: "Start a new task after the current one" },
   { command: "close", description: "Close the active chat conversation" },
 ] as const;

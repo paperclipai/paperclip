@@ -85,6 +85,13 @@ Paperclip supports several ways to run an agent's heartbeat:
 3. **Fire and forget a request** — Paperclip sends a webhook/API call to an externally running agent. The heartbeat is "notify this agent to wake up." OpenClaw-style hooks work this way.
 4. **External adapter plugins** — Paperclip loads adapter packages through the plugin/adapter flow so self-hosted installs can add runtimes without hardcoding them in core.
 
+People can also invite an existing personal agent into a company. From the
+agent's own conversation, supported lookups create no task or run. A direct
+task change records the requested effect and can wake its assignee. Delegating
+work to the agent uses normal admission, execution and reporting. See the
+[personal agent playbook](PERSONAL-AGENT-PLAYBOOK.md) for the capabilities of
+Dot, Grok Bot and Muse.
+
 Agent runs can use project and execution workspaces, managed runtime services such as preview/dev servers, adapter-specific session state, and HTTP/webhook-style execution. We provide sensible defaults, but the adapter is still the boundary: if a runtime can be invoked, observed, and authorized, Paperclip can coordinate it.
 
 When an assignee changes environments within a Runner plugin, an ordinary follow-up
@@ -209,9 +216,11 @@ no results yet, both keys leave the draft unchanged. Hover over a task chip
 to see its title, status and assignee.
 
 Task reply and new-task composers submit with Enter by default; Shift+Enter
-adds a new line. Settings → Experimental → **Command/Ctrl+Enter to Submit**
-restores the previous behavior, where Enter adds a new line and Command/Ctrl+Enter
-submits.
+adds a new line. Each person can turn on **Use ⌘+Return to send** (Ctrl+Enter on
+Windows and Linux) in Settings → Profile. Enter then adds a new line in every
+multiline input that sends on Enter. On mobile, Return always adds a new line and
+the send button sends. The instance setting `enableLegacyComposerSubmit` is only
+the default for people who have not chosen.
 
 New-task submission closes the composer immediately and saves in the background.
 The person can start another task while earlier requests are pending. A failed
@@ -497,6 +506,13 @@ still apply.
 
 Coordinator is the standard workspace for everyone. Settings → Experimental offers a personal **Classic workspace** opt-in, off by default. Historical Coordinator experiment settings do not enable Classic. Agent Chat is available to everyone on new and existing instances. The retired `enableAgentChat` key remains accepted for compatibility; stored and managed off values are ignored. Each person has one persistent task-backed conversation per agent and company, with ordinary company task visibility. The shared task composer, transcript, tools, files, and document panel remain the interaction surface. Agents clarify goals and hand substantial execution to linked, assigned tasks; a reply ends a turn without completing the conversation. `/new` starts fresh provider context in the same conversation while preserving visible history and artifacts. Healthy idle conversations wait for a message and do not count as unfinished execution work. See `doc/plans/2026-09-10-agent-chat.md` for the implementation contract.
 
+When an attempt ends, Paperclip can briefly keep the task in Working while it
+checks for automatic recovery. The interruption response can include
+`recheckAfterMs`, the remaining time before chat should refresh that state.
+The refresh checks for a successor or a final outcome without starting another
+run. Chat keeps a saved failure or timeout visible during that wait. The check
+alone does not add a new turn or a Stop button. Cancelled turns show Stopped.
+
 Document links labeled to open in the sidebar keep the conversation on screen
 and show the requested document revision. **Open source task** in the sidebar
 takes the reader to the owning task's detail page with its task breadcrumb.
@@ -638,12 +654,15 @@ decision request can bring a task back.
 
 ### Combined Inbox + Task List
 
-In the Classic workspace, an opt-in setting (`enableCombinedInboxTasks`, off by default)
-folds Inbox into Tasks. The Inbox nav row goes away and its unread badge moves
-to Tasks. A Views menu on the task list covers the inbox views (Mine, Unread,
-Blocked, Recent, Everything) and the task-status views (All, Active, Backlog,
-Done). Bare `/issues` opens the last-used view, defaulting to Mine; links that
-carry a task filter open All. Old `/inbox` links redirect to the matching view.
+In the Classic workspace, Combined Inbox + Task List is enabled by default
+(`enableCombinedInboxTasks`, on by default), folding Inbox into Tasks. The Inbox
+nav row goes away and its unread badge moves to Tasks. A Views menu on the task
+list covers the inbox views (Mine, Unread, Blocked, Recent, Everything) and the
+task-status views (All, Active, Backlog, Done). Bare `/issues` opens the
+last-used view, defaulting to Mine; links that carry a task filter open All. Old
+`/inbox` links redirect to the matching view. Instances that want the legacy
+separate Inbox nav item and pages can re-enable **Separate Inbox + Task List**
+under **Settings → Experimental → Legacy** (`enableCombinedInboxTasks: false`).
 
 ### CSV file previews
 

@@ -23,6 +23,7 @@ import { errorHandler } from "../middleware/index.js";
 import { routineTemplateOfferRoutes } from "../routes/routine-template-offers.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { issueThreadInteractionService, STRANDED_ACCEPT_CLAIM_MS } from "../services/issue-thread-interactions.js";
+import { insertCompanyRoutineTemplate } from "../services/routine-template-custom.js";
 import { scrubInteractionPayload } from "../services/tool-access/connections/interaction-content-deletion.js";
 import {
   getEmbeddedPostgresTestSupport,
@@ -169,7 +170,6 @@ describeEmbeddedPostgres("routine template offers lifecycle", () => {
       .send({
         templateRef: "hourly-pr-followup",
         reason: "You have open PRs waiting on CI; this template keeps them green automatically.",
-        setupValues: { github_author: "octocat" },
         idempotencyKey: "offer-pr-followup-1",
       });
     expect(firstRes.status).toBe(201);
@@ -189,16 +189,13 @@ describeEmbeddedPostgres("routine template offers lifecycle", () => {
         assigneeAgentName: "Dev Agent",
         projectId: project.id,
         projectName: "Paperclip",
-        setupValues: {
-          github_author: "octocat",
-          merge_mode: "auto_merge",
-        },
+        setupFields: [],
+        setupValues: {},
         customized: false,
       },
     });
-    expect(firstRes.body.payload.instructions).toContain("octocat");
-    expect(firstRes.body.payload.instructions).not.toContain("{{github_author}}");
-    expect(firstRes.body.payload.instructionTemplate).toContain("{{github_author}}");
+    expect(firstRes.body.payload.instructions).not.toContain("{{");
+    expect(firstRes.body.payload.instructionTemplate).toBe(firstRes.body.payload.instructions);
 
     // When customizedInstructions is supplied, instructionTemplate is null
     const customOfferRes = await request(agentApp)
@@ -264,10 +261,39 @@ describeEmbeddedPostgres("routine template offers lifecycle", () => {
     const agentApp = createApp(agentActor(company.id, agent.id));
     const boardApp = createApp(boardActor());
 
+    const companyStagingTemplate = await insertCompanyRoutineTemplate(
+      db,
+      company.id,
+      {
+        name: "Company staging smoke",
+        slug: "company-staging-smoke",
+        tagline: "Smoke-test staging every morning.",
+        category: "quality-ops",
+        icon: "repeat",
+        tags: ["qa"],
+        recommendedRole: "qa",
+        defaultSchedule: { frequency: "weekdays", hour: 8, minute: 0 },
+        instructions: "Open {{staging_url}} and run the smoke checklist.",
+        requiredConnections: [],
+        optionalConnections: [],
+        recommendedSkills: [],
+        setupFields: [
+          {
+            key: "staging_url",
+            label: "Staging URL",
+            type: "text",
+            required: true,
+          },
+        ],
+      },
+      "Weekdays at 8:00 AM",
+      { userId: OWNER },
+    );
+
     const offerRes = await request(agentApp)
       .post(`/api/issues/${issue.id}/routine-template-offers`)
       .send({
-        templateRef: "daily-staging-qa-smoke",
+        templateRef: companyStagingTemplate.slug,
         reason: "Catch staging regressions before your team wakes up.",
       });
     expect(offerRes.status).toBe(201);
@@ -307,7 +333,7 @@ describeEmbeddedPostgres("routine template offers lifecycle", () => {
         title: "Morning Staging Smoke",
         status: "paused",
         originKind: ROUTINE_ORIGIN_KIND_CATALOG_TEMPLATE,
-        originId: "paperclipai/routines/daily-staging-qa-smoke",
+        originId: companyStagingTemplate.key,
       },
       cadenceLabel: "Weekdays at 7:00 AM",
       timezone: "America/New_York",
@@ -472,8 +498,8 @@ describeEmbeddedPostgres("routine template offers lifecycle", () => {
     const strandedOffer = await request(agentApp)
       .post(`/api/issues/${issue.id}/routine-template-offers`)
       .send({
-        templateRef: "daily-discord-briefing",
-        reason: "Daily Discord summary.",
+        templateRef: "morning-open-loops",
+        reason: "Morning open-loops summary.",
       });
     expect(strandedOffer.status).toBe(201);
     const strandedId = strandedOffer.body.id as string;
@@ -484,8 +510,8 @@ describeEmbeddedPostgres("routine template offers lifecycle", () => {
       .values({
         companyId: company.id,
         projectId: project.id,
-        title: "Daily Discord briefing",
-        description: "Summarize Discord.",
+        title: "Morning open-loops briefing",
+        description: "Summarize open loops.",
         assigneeAgentId: agent.id,
         priority: "medium",
         status: "active",
@@ -493,7 +519,7 @@ describeEmbeddedPostgres("routine template offers lifecycle", () => {
         catchUpPolicy: "skip_missed",
         responsibleUserId: OWNER,
         originKind: ROUTINE_ORIGIN_KIND_CATALOG_TEMPLATE,
-        originId: "paperclipai/routines/daily-discord-briefing",
+        originId: "paperclipai/routines/morning-open-loops",
         createdByUserId: OWNER,
         updatedByUserId: OWNER,
       })
@@ -736,11 +762,46 @@ describeEmbeddedPostgres("routine template offers lifecycle", () => {
     const agentApp = createApp(agentActor(company.id, agent.id));
     const boardApp = createApp(boardActor());
 
+    const companyPrTemplate = await insertCompanyRoutineTemplate(
+      db,
+      company.id,
+      {
+        name: "Company PR follow-up",
+        slug: "company-pr-followup",
+        tagline: "Track open PRs by author.",
+        category: "engineering",
+        icon: "git-pull-request",
+        tags: ["github"],
+        recommendedRole: "engineer",
+        defaultSchedule: { frequency: "hourly", minute: 0 },
+        instructions: "Check open PRs by {{github_author}} ({{merge_mode}}).",
+        requiredConnections: [],
+        optionalConnections: [],
+        recommendedSkills: [],
+        setupFields: [
+          { key: "github_author", label: "GitHub author", type: "text", required: true },
+          {
+            key: "merge_mode",
+            label: "Merge mode",
+            type: "select",
+            required: true,
+            default: "auto_merge",
+            options: [
+              { value: "auto_merge", label: "Auto-merge" },
+              { value: "ask_first", label: "Ask first" },
+            ],
+          },
+        ],
+      },
+      "Every hour",
+      { userId: OWNER },
+    );
+
     // Standard (non-customized) offer pre-filled with github_author
     const standardOfferRes = await request(agentApp)
       .post(`/api/issues/${issue.id}/routine-template-offers`)
       .send({
-        templateRef: "hourly-pr-followup",
+        templateRef: companyPrTemplate.slug,
         reason: "Stay on top of PRs.",
         setupValues: {
           github_author: "dotta",
@@ -768,11 +829,45 @@ describeEmbeddedPostgres("routine template offers lifecycle", () => {
 
     // Customized offer pre-filled with github_author + merge_mode (on a separate issue so pending-template dedupe doesn't reuse the standard offer)
     const customSeed = await seedIssue();
+    const customCompanyPrTemplate = await insertCompanyRoutineTemplate(
+      db,
+      customSeed.company.id,
+      {
+        name: "Company PR follow-up",
+        slug: "company-pr-followup",
+        tagline: "Track open PRs by author.",
+        category: "engineering",
+        icon: "git-pull-request",
+        tags: ["github"],
+        recommendedRole: "engineer",
+        defaultSchedule: { frequency: "hourly", minute: 0 },
+        instructions: "Check open PRs by {{github_author}} ({{merge_mode}}).",
+        requiredConnections: [],
+        optionalConnections: [],
+        recommendedSkills: [],
+        setupFields: [
+          { key: "github_author", label: "GitHub author", type: "text", required: true },
+          {
+            key: "merge_mode",
+            label: "Merge mode",
+            type: "select",
+            required: true,
+            default: "auto_merge",
+            options: [
+              { value: "auto_merge", label: "Auto-merge" },
+              { value: "ask_first", label: "Ask first" },
+            ],
+          },
+        ],
+      },
+      "Every hour",
+      { userId: OWNER },
+    );
     const customAgentApp = createApp(agentActor(customSeed.company.id, customSeed.agent.id));
     const customOfferRes = await request(customAgentApp)
       .post(`/api/issues/${customSeed.issue.id}/routine-template-offers`)
       .send({
-        templateRef: "hourly-pr-followup",
+        templateRef: customCompanyPrTemplate.slug,
         reason: "Custom PR follow-up.",
         customizedInstructions: "Watch PRs by {{github_author}} ({{merge_mode}}).",
         setupValues: {
@@ -796,5 +891,76 @@ describeEmbeddedPostgres("routine template offers lifecycle", () => {
     expect(clearedCustomAccept.body.details?.missingFields).toEqual(
       expect.arrayContaining(["github_author", "merge_mode"]),
     );
+  });
+
+  it("preserves saved instructions and setup choices when accepting an older bundled-template offer created before setupFields were removed", async () => {
+    const { company, agent, project, issue } = await seedIssue();
+    const boardApp = createApp(boardActor());
+
+    // Simulate a pending normal (non-customized) offer saved before hourly-pr-followup removed setupFields
+    const { interaction } = await issueThreadInteractionService(db).createRoutineTemplateOfferInteraction(
+      issue,
+      {
+        payload: {
+          version: 1,
+          templateKey: "paperclipai/routines/hourly-pr-followup",
+          templateSlug: "hourly-pr-followup",
+          templateName: "Hourly PR follow-up",
+          templateTagline: "Watch open PRs.",
+          category: "engineering",
+          icon: "git-pull-request",
+          reason: "Follow your PRs with approval before merging.",
+          recommendedTitle: "Hourly PR follow-up",
+          instructions: "Check open PRs by octocat with merge policy ask_first.",
+          instructionTemplate: "Check open PRs by {{github_author}} with merge policy {{merge_mode}}.",
+          sampleOutput: null,
+          schedule: { frequency: "hourly", minute: 0 },
+          cadenceLabel: "Every hour",
+          timezone: "UTC",
+          assigneeAgentId: agent.id,
+          assigneeAgentName: agent.name,
+          projectId: project.id,
+          projectName: project.name,
+          requiredConnections: ["github"],
+          optionalConnections: [],
+          recommendedSkills: [],
+          setupFields: [
+            { key: "github_author", label: "GitHub author", type: "text", required: true },
+            {
+              key: "merge_mode",
+              label: "Merge mode",
+              type: "select",
+              default: "auto_merge",
+              options: [
+                { value: "auto_merge", label: "Auto-merge" },
+                { value: "ask_first", label: "Ask first" },
+              ],
+            },
+          ],
+          setupValues: {
+            github_author: "octocat",
+            merge_mode: "ask_first",
+          },
+          customized: false,
+        },
+        title: 'Install "Hourly PR follow-up"?',
+        summary: "Every hour",
+        createdByAgentId: agent.id,
+        createdByUserId: null,
+        sourceRunId: null,
+        idempotencyKey: "legacy-offer-preserve-choices",
+      },
+    );
+
+    const acceptRes = await request(boardApp)
+      .post(`/api/issues/${issue.id}/routine-template-offers/${interaction.id}/accept`)
+      .send({});
+    expect(acceptRes.status).toBe(200);
+
+    const [installedRoutine] = await db
+      .select()
+      .from(routines)
+      .where(eq(routines.id, acceptRes.body.routine.id));
+    expect(installedRoutine?.description).toBe("Check open PRs by octocat with merge policy ask_first.");
   });
 });

@@ -582,7 +582,7 @@ export function RequirementDetail() {
               href: `/responsibilities/${encodeURIComponent(requirement.ownerResponsibilityId)}`,
             },
           ]
-        : [{ label: "Records", href: "/records" }]),
+        : [{ label: "Databases", href: "/databases" }]),
       { label: requirement?.title ?? "Requirement" },
     ]);
   }, [setBreadcrumbs, requirement]);
@@ -618,7 +618,7 @@ export function RequirementDetail() {
         <div className="mx-auto flex max-w-xl flex-col items-start gap-3 py-10">
           <h1 className="text-xl font-semibold text-foreground">Requirement not found</h1>
           <Button asChild variant="outline">
-            <Link to="/records">Back to records</Link>
+            <Link to="/databases">Back to databases</Link>
           </Button>
         </div>
       }
@@ -753,7 +753,7 @@ export function RequirementDetail() {
                   <span className="shrink-0 text-muted-foreground">On database</span>
                   {req.ownerDatabasePath ? (
                     <Link
-                      to={`/records/${req.ownerDatabasePath}`}
+                      to={`/databases/${req.ownerDatabasePath}`}
                       className="inline-flex min-w-0 items-center gap-1.5 font-medium text-foreground underline-offset-4 hover:underline"
                     >
                       <Database className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />

@@ -66,6 +66,23 @@ it("confirms readiness near the deadline after one unsettled observation", async
   expect(await result).toBe("ready");
 });
 
+it.each([[true, "ready", 2], [false, "native_runner_warm_attachment_not_quiescent", 2]] as const)(
+  "confirms a slow ready probe once after the deadline: %s", async (stillReady, outcome, calls) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const snapshot = vi.fn(async (_deadline: number) => {
+      const first = snapshot.mock.calls.length === 1;
+      await new Promise(resolve => setTimeout(resolve, first ? 5_000 : 1_000));
+      return { warmAttachReady: first || stillReady, warmAttachBlockers: [] };
+    });
+    const result = waitForWarmAttachmentReadiness({ graceMs: 5_000, confirmationGraceMs: 2_000,
+      waitForConnection: async () => {}, snapshot }).then(() => "ready", error => String(error));
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(await result).toContain(outcome);
+    expect(snapshot).toHaveBeenCalledTimes(calls);
+    expect(snapshot.mock.calls[1]?.[0]).toBeGreaterThan(5_000);
+  });
+
 it("wakes waitForRunnerCommand before the 10ms timer expires on state change or transport failure and cleans up timed-out waiters", async () => {
   vi.useFakeTimers();
   vi.setSystemTime(0);

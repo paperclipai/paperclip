@@ -1,4 +1,4 @@
-import { useImperativeHandle, useRef, useState, type FocusEvent, type KeyboardEvent, type Ref } from "react";
+import { useImperativeHandle, useLayoutEffect, useRef, useState, type FocusEvent, type KeyboardEvent, type Ref } from "react";
 import { Command } from "cmdk";
 import { shouldBlurPageSearchOnEnter } from "@/lib/keyboardShortcuts";
 import { uiRefresh } from "@/lib/ui-refresh";
@@ -9,7 +9,7 @@ import { Input } from "./ui/input";
 
 /** Shared collection search field: one surface, focus ring and clear affordance.
  *  Pass `expandable` to render a ghost-until-hover search icon that animates open on click. */
-export function ToolbarSearch({ query, onQueryChange, onSubmit, label, placeholder, clearLabel = "Clear search", inputRef, inputType = "text", maxLength, pageSearchTarget, blurOnEnter, command, expandable = false, size = "default", className }: {
+export function ToolbarSearch({ query, onQueryChange, onSubmit, label, placeholder, clearLabel = "Clear search", inputRef, inputType = "text", maxLength, pageSearchTarget, blurOnEnter, command, expandable = false, onExpandedChange, size = "default", className }: {
   query: string;
   onQueryChange: (value: string) => void;
   onSubmit?: () => void;
@@ -23,6 +23,8 @@ export function ToolbarSearch({ query, onQueryChange, onSubmit, label, placehold
   blurOnEnter?: boolean;
   command?: boolean;
   expandable?: boolean;
+  /** Lets a toolbar make room while an expandable field is open. */
+  onExpandedChange?: (expanded: boolean) => void;
   size?: "default" | "compact";
   className?: string;
 }) {
@@ -30,6 +32,7 @@ export function ToolbarSearch({ query, onQueryChange, onSubmit, label, placehold
   const triggerRef = useRef<HTMLButtonElement>(null);
   const [expanded, setExpanded] = useState(false);
   const isExpanded = !expandable || expanded || query.length > 0;
+  useLayoutEffect(() => { onExpandedChange?.(isExpanded); }, [isExpanded, onExpandedChange]);
   const shouldBlurOnEnter = blurOnEnter ?? Boolean(pageSearchTarget && !command);
   useImperativeHandle(uiRefresh || expandable ? inputRef : undefined, () => field.current!, []);
 

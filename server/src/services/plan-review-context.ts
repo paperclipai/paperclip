@@ -8,6 +8,8 @@ import {
   issueThreadInteractions,
 } from "@paperclipai/db";
 import type {
+  DocumentAnnotationThreadKind,
+  DocumentSuggestionPatch,
   DocumentReviewContext,
   DocumentReviewContextDocument,
   PlanReviewContext,
@@ -45,6 +47,19 @@ function nonEmptyString(value: unknown) {
 function truncateText(value: string, maxChars: number) {
   if (value.length <= maxChars) return { text: value, truncated: false };
   return { text: value.slice(0, maxChars), truncated: true };
+}
+
+function suggestionContext(thread: {
+  kind: DocumentAnnotationThreadKind;
+  suggestion: DocumentSuggestionPatch | null;
+}) {
+  if (thread.kind !== "suggestion" || !thread.suggestion) return {};
+  const replacement = truncateText(thread.suggestion.replacement, PLAN_REVIEW_CONTEXT_LIMITS.maxAnchorTextChars);
+  return {
+    kind: thread.kind,
+    suggestedReplacement: replacement.text,
+    suggestedReplacementTruncated: replacement.truncated,
+  };
 }
 
 function authorFrom(row: {
@@ -191,6 +206,8 @@ export async function buildPlanReviewContext(input: BuildPlanReviewContextInput)
       revisionNumber: documentAnnotationThreads.currentRevisionNumber,
       anchorState: documentAnnotationThreads.anchorState,
       anchorConfidence: documentAnnotationThreads.anchorConfidence,
+      kind: documentAnnotationThreads.kind,
+      suggestion: documentAnnotationThreads.suggestion,
       selectedText: documentAnnotationThreads.selectedText,
       prefixText: documentAnnotationThreads.prefixText,
       suffixText: documentAnnotationThreads.suffixText,
@@ -300,6 +317,7 @@ export async function buildPlanReviewContext(input: BuildPlanReviewContextInput)
       revisionNumber: thread.revisionNumber,
       anchorState: thread.anchorState,
       anchorConfidence: thread.anchorConfidence,
+      ...suggestionContext(thread),
       selectedText: selectedText.text,
       selectedTextTruncated: selectedText.truncated,
       prefixText: prefixText.text,
@@ -403,6 +421,8 @@ export async function buildDocumentReviewContext(
         revisionNumber: documentAnnotationThreads.currentRevisionNumber,
         anchorState: documentAnnotationThreads.anchorState,
         anchorConfidence: documentAnnotationThreads.anchorConfidence,
+        kind: documentAnnotationThreads.kind,
+        suggestion: documentAnnotationThreads.suggestion,
         selectedText: documentAnnotationThreads.selectedText,
         prefixText: documentAnnotationThreads.prefixText,
         suffixText: documentAnnotationThreads.suffixText,
@@ -511,6 +531,7 @@ export async function buildDocumentReviewContext(
         revisionNumber: thread.revisionNumber,
         anchorState: thread.anchorState,
         anchorConfidence: thread.anchorConfidence,
+        ...suggestionContext(thread),
         selectedText: selectedText.text,
         selectedTextTruncated: selectedText.truncated,
         prefixText: prefixText.text,

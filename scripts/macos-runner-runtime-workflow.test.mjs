@@ -46,7 +46,10 @@ test("the macOS producer resolves cache hits on Linux without booting macos-15 a
   assert.ok(steps.some(step => step.run?.includes("build:binary")));
   assert.ok(steps.some(step => step.run?.includes("qualify-opencode-runtime.test.mjs") && step.env?.PAPERCLIP_OPENCODE_QUALIFY === "1"));
   assert.ok(steps.some(step => step.run?.includes("macos-runner-runtime.mjs package") && step.run.includes('"$GITHUB_SHA"')));
-  assert.ok(steps.some(step => step.run?.includes("macos-runner-runtime.mjs install") && step.run.includes("await verifyRemoteProviderPack")));
+  const pluginBuild = steps.findIndex(step => step.run === "node scripts/ensure-plugin-build-deps.mjs");
+  const verify = steps.findIndex(step => step.run?.includes("macos-runner-runtime.mjs install") && step.run.includes("await verifyRemoteProviderPack"));
+  assert.ok(install < pluginBuild && pluginBuild < verify);
+  assert.equal(steps[pluginBuild].if, undefined);
   assert.equal(JSON.parse(read("packages/paperclip-runner/package.json")).dependencies["opencode-ai"], "1.18.34");
 });
 

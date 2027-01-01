@@ -24,7 +24,9 @@ export function attachmentOpenPath(attachment: AttachmentPathLike) {
 }
 
 export function attachmentDownloadPath(attachment: AttachmentPathLike) {
-  return attachment.downloadPath ?? `${attachment.contentPath}?download=1`;
+  if (attachment.downloadPath) return attachment.downloadPath;
+  if (/^(?:blob|data):/i.test(attachment.contentPath)) return attachment.contentPath;
+  return `${attachment.contentPath}?download=1`;
 }
 
 export function isImageAttachment(attachment: Pick<IssueAttachment, "contentType"> & Partial<Pick<IssueAttachment, "originalFilename">>) {

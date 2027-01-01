@@ -39,7 +39,6 @@ import {
   type MDXEditorMethods,
   headingsPlugin,
   imagePlugin,
-  linkDialogPlugin,
   linkPlugin,
   listsPlugin,
   markdownShortcutPlugin,
@@ -62,6 +61,7 @@ import { applyMentionChipDecoration, clearMentionChipDecoration, parseMentionChi
 import { MentionAwareLinkNode, mentionAwareLinkNodeReplacement } from "../lib/mention-aware-link-node";
 import { mentionDeletionPlugin } from "../lib/mention-deletion";
 import { listEditingPlugin } from "../lib/list-editing";
+import { isComposerSubmitEvent, type ComposerSubmitKey } from "../lib/composer-submit";
 import { applyTextareaListKeyDown } from "../lib/textarea-list-editing";
 import { looksLikeMarkdownPaste } from "../lib/markdownPaste";
 import { normalizeMarkdown } from "../lib/normalize-markdown";
@@ -74,6 +74,7 @@ import { unescapeIntrawordUnderscores } from "../lib/underscore-markdown";
 import { unescapeEqualsSigns } from "../lib/equals-markdown";
 import { preserveTrailingMarkdownSpaces, restoreTrailingMarkdownSpaces } from "../lib/trailing-markdown-spaces";
 import { getProjectIcon } from "../lib/project-icons";
+import { applyTextareaPasteLink } from "../lib/paste-link";
 import { pasteNormalizationPlugin } from "../lib/paste-normalization";
 import { cn } from "../lib/utils";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
@@ -130,7 +131,8 @@ export interface MarkdownEditorProps {
   /** Called on the configured submit shortcut. */
   onSubmit?: () => void;
   /** Task composers use Enter; document editors retain Cmd/Ctrl+Enter by default. */
-  submitKey?: "enter" | "mod-enter";
+  /** Inputs that send on Enter pass `useComposerSubmitKey()`, never a literal "enter". */
+  submitKey?: ComposerSubmitKey;
   /** Render the rich editor without allowing edits. */
   readOnly?: boolean;
 }
@@ -803,13 +805,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
   const submitKeyRef = useRef(submitKey);
   submitKeyRef.current = submitKey;
   function isSubmitShortcut(event: KeyboardEvent<HTMLElement>): boolean {
-    return !readOnly
-      && event.key === "Enter"
-      && !event.nativeEvent.isComposing
-      && event.keyCode !== 229
-      && !event.shiftKey
-      && !event.altKey
-      && (submitKey === "enter" || event.metaKey || event.ctrlKey);
+    return !readOnly && isComposerSubmitEvent(event, submitKey);
   }
   const { slashCommands: sharedSlashCommands } = useEditorAutocomplete();
   const slashCommands = useMemo(
@@ -1068,7 +1064,6 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       quotePlugin(),
       tablePlugin(),
       linkPlugin({ validateUrl: isSafeMarkdownLinkUrl }),
-      linkDialogPlugin(),
       mentionDeletionPlugin(),
       listEditingPlugin({ submitKeyRef }),
       pasteNormalizationPlugin(),
@@ -1546,6 +1541,29 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
             autoSizeFallbackTextarea(event.target);
           }}
           onBlur={() => onBlur?.()}
+          onPaste={(event) => {
+            if (readOnly) return;
+            const pastedText = event.clipboardData?.getData("text/plain");
+            if (!pastedText) return;
+            const textarea = event.currentTarget;
+            const next = applyTextareaPasteLink(
+              {
+                value,
+                selectionStart: textarea.selectionStart ?? value.length,
+                selectionEnd: textarea.selectionEnd ?? value.length,
+              },
+              pastedText,
+            );
+            if (!next) return;
+            event.preventDefault();
+            onChange(next.value);
+            requestAnimationFrame(() => {
+              if (fallbackTextareaRef.current) {
+                fallbackTextareaRef.current.setSelectionRange(next.selectionStart, next.selectionEnd);
+                autoSizeFallbackTextarea(fallbackTextareaRef.current);
+              }
+            });
+          }}
           onKeyDown={(event) => {
             if (onSubmit && isSubmitShortcut(event)) {
               event.preventDefault();
@@ -1657,6 +1675,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
             setMentionState(null);
             return;
           }
+          // composer-submit-ok: accepts the highlighted mention.
           if (mentionState.trigger === "mention" && !e.shiftKey && (e.key === "Enter" || e.key === "Tab")) {
             // Lexical can update the caret before input/selectionchange fires.
             // Never apply a result (including an arrow selection) for an old query.

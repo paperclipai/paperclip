@@ -134,6 +134,7 @@ export function buildBoundedRecentCutoffCtes(
     enforceUpperBound?: boolean;
     scanCap?: number;
     enablePartialWatermark?: boolean;
+    parameterizeScanLimit?: boolean;
   },
 ): SQL {
   const adaptiveThresholdSql = positiveIntSqlLiteral(PARTICIPATION_ADAPTIVE_PROBE_THRESHOLD);
@@ -142,7 +143,9 @@ export function buildBoundedRecentCutoffCtes(
   const rowCapProbeLimitSql = positiveIntSqlLiteral(PARTICIPATION_BOUNDED_CUTOFF_ROW_CAP + 1);
   const scanCap = options?.scanCap ?? PARTICIPATION_BOUNDED_CUTOFF_ROW_CAP;
   const scanCapSql = positiveIntSqlLiteral(scanCap);
-  const scanCapProbeLimitSql = positiveIntSqlLiteral(scanCap + 1);
+  const scanCapProbeLimitSql = options?.parameterizeScanLimit
+    ? sql`${scanCap + 1}`
+    : positiveIntSqlLiteral(scanCap + 1);
   const enablePartialWatermark = options?.enablePartialWatermark === true;
   const indexedLogFilter = indexedIssueActivityLogFilter(companyId);
   const upperBoundClause = options?.enforceUpperBound === false
@@ -174,6 +177,7 @@ export function buildBoundedRecentCutoffCtes(
       ),
       recent_company_comments_scan AS MATERIALIZED (
         SELECT
+          ${issueComments.id} AS id,
           ${issueComments.issueId} AS issue_id,
           ${issueComments.createdAt} AS created_at
         FROM ${issueComments}

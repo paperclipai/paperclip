@@ -188,10 +188,7 @@ export async function redactUnauthorizedRecordActivityRows<
   const canReadByFolderPrefix = new Map<string, boolean>();
   if (folderPrefixes.size > 0) {
     const isPrivilegedFolderReader =
-      recordActor.actorType === "user" &&
-      (Boolean(recordActor.isLocalImplicit) ||
-        Boolean(recordActor.isInstanceAdmin) ||
-        recordActor.membershipRole === "owner");
+      recordActor.actorType === "user" && Boolean(recordActor.isLocalImplicit);
 
     if (isPrivilegedFolderReader) {
       for (const prefix of folderPrefixes) {

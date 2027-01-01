@@ -61,7 +61,8 @@ const CREATES_A_CREDENTIAL: Record<string, Record<string, number>> = {
   "insert(mcpOauthGrants)": { "services/public-mcp/oauth.ts": 2 },
   "insert(toolMcpGatewayTokens)": { "services/tool-gateway.ts": 1 },
   "insert(chatIdentityLinks)": {
-    "services/chat-channels/identity-links.ts": 1, "services/chat-channels/microsoft-teams/commands.ts": 1,
+    "services/chat-channels/discord/identity-links.ts": 1, "services/chat-channels/identity-links.ts": 1,
+    "services/chat-channels/microsoft-teams/commands.ts": 1,
     "services/chat-channels/slack/commands.ts": 1, "services/chat-channels/slack/setup-services.ts": 1,
     "services/chat-channels/telegram/commands.ts": 1, "services/chat-github-management.ts": 1,
   },
@@ -78,10 +79,10 @@ const CREATES_A_CREDENTIAL: Record<string, Record<string, number>> = {
   ".createNamedGatewayToken(": { "routes/tool-gateway.ts": 1, "services/heartbeat/run-preparation.ts": 2 },
   ".createPendingRevealGatewayToken(": { "routes/tool-gateway.ts": 1 },
   ".revealNamedGatewayToken(": { "routes/tool-gateway.ts": 1 },
-  ".createPairing(": { "routes/dot-runner.ts": 1, "routes/grok-bot.ts": 1, "routes/muse.ts": 1 },
+  ".createPairing(": { "routes/dot-runner.ts": 1, "routes/grok-bot.ts": 1, "routes/claude-duet.ts": 1, "routes/muse.ts": 1 },
   "createWebhookSecret(": { "services/routines.ts": 3 },
   // Creates an outside agent that then connects with its own sign-in.
-  "invitations.create(": { "routes/dot-runner.ts": 1, "routes/grok-bot.ts": 1, "routes/muse.ts": 1 },
+  "invitations.create(": { "routes/dot-runner.ts": 1, "routes/grok-bot.ts": 1, "routes/claude-duet.ts": 1, "routes/muse.ts": 1 },
   // Provider keys of a chat connection. Both functions refuse support sessions themselves.
   "persistCredentials(": {
     "services/chat-channels/credentials.ts": 1, "services/chat-channels/configuration.ts": 2, "services/chat-channels/github/app-setup.ts": 3,
@@ -319,6 +320,8 @@ describePostgres("lasting credentials and a Paperclip support session", () => {
       [`/companies/${companyId}/dot-invitations`, {}],
       [`/companies/${companyId}/grok-invitations`, {}],
       [`/companies/${companyId}/agents/${agentId}/grok-binding`, {}],
+      [`/companies/${companyId}/duet-invitations`, {}],
+      [`/companies/${companyId}/agents/${agentId}/duet-binding`, {}],
       [`/companies/${companyId}/muse-invitations`, {}],
       [`/companies/${companyId}/agents/${agentId}/muse-binding`, {}],
       [`/companies/${companyId}/agent-setup-progress`, { purpose: "aws_connection", subjectId: randomUUID() }],

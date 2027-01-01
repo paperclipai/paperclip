@@ -51,6 +51,7 @@ export type IssueSummaryRow = {
   assigneeAgentId: string | null;
   assigneeUserId: string | null;
   conversationAgentId?: string | null;
+  conversationProjectId?: string | null;
   executionWorkspaceId?: string | null;
   createdAt: Date;
   updatedAt: Date;
@@ -103,7 +104,7 @@ export async function loadIdleExternalChatIssueIds(db: Db, companyId: string): P
         eq(chatConversations.companyId, companyId),
         sql`${chatConversations.state} = 'waiting'`,
         isNotNull(chatConversations.issueId),
-        sql`${chatEndpoints.provider} in ('slack', 'speko', 'microsoft-teams')`,
+        sql`${chatEndpoints.provider} in ('slack', 'speko', 'microsoft-teams', 'discord')`,
         sql`${chatEndpoints.status} in ('active', 'verifying')`,
       )),
   );
@@ -613,6 +614,7 @@ export async function issueSummaryMap(
         assigneeAgentId: issues.assigneeAgentId,
         assigneeUserId: issues.assigneeUserId,
         conversationAgentId: issues.conversationAgentId,
+        conversationProjectId: issues.conversationProjectId,
         executionWorkspaceId: issues.executionWorkspaceId,
         createdAt: issues.createdAt,
         updatedAt: issues.updatedAt,
@@ -638,6 +640,7 @@ export async function issueSummaryMap(
       assigneeAgentId: issues.assigneeAgentId,
       assigneeUserId: issues.assigneeUserId,
       conversationAgentId: issues.conversationAgentId,
+      conversationProjectId: issues.conversationProjectId,
       executionWorkspaceId: issues.executionWorkspaceId,
       createdAt: issues.createdAt,
       updatedAt: issues.updatedAt,
@@ -666,6 +669,7 @@ export async function issueSummaryMap(
     assigneeAgentId: row.assigneeAgentId,
     assigneeUserId: row.assigneeUserId,
     conversationAgentId: row.conversationAgentId,
+    conversationProjectId: row.conversationProjectId,
     executionWorkspaceId: row.executionWorkspaceId,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,

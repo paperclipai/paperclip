@@ -65,7 +65,6 @@ export type UpdateTeamMemberInput = z.infer<typeof updateTeamMemberSchema>;
 export const listTeamsQuerySchema = z
   .object({
     includeArchived: queryBooleanSchema.optional(),
-    breakGlass: queryBooleanSchema.optional(),
     subjectType: teamMemberSubjectTypeSchema.optional(),
     subjectId: z.string().trim().min(1).max(255).optional(),
   })
@@ -76,8 +75,3 @@ export const listTeamsQuerySchema = z
     },
   );
 export type ListTeamsQuery = z.infer<typeof listTeamsQuerySchema>;
-
-export const breakGlassQuerySchema = z.object({
-  breakGlass: queryBooleanSchema.optional(),
-});
-export type BreakGlassQuery = z.infer<typeof breakGlassQuerySchema>;

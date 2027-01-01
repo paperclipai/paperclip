@@ -83,10 +83,12 @@ export function createChatConfirmationActions(db: Db, options: ChatConfirmationO
     if (
       (event.provider !== "telegram" &&
         event.provider !== "slack" &&
+        event.provider !== "discord" &&
         event.provider !== "microsoft-teams") ||
       !(
         nativeChatConfirmation(interaction) ||
         (event.provider === "slack" ||
+          event.provider === "discord" ||
           event.provider === "telegram" ||
           event.provider === "microsoft-teams") &&
           (nativeChatCheckbox(interaction) ||
@@ -399,6 +401,7 @@ export function createChatConfirmationActions(db: Db, options: ChatConfirmationO
       !endpoint ||
       (endpoint.provider !== "telegram" &&
         endpoint.provider !== "slack" &&
+        endpoint.provider !== "discord" &&
         endpoint.provider !== "microsoft-teams") ||
       publication.conversationId !== conversation.id ||
       publication.payload.interactionId !== token.interactionId
@@ -427,6 +430,7 @@ export function createChatConfirmationActions(db: Db, options: ChatConfirmationO
       !(
         nativeChatConfirmation(interaction) ||
         (endpoint.provider === "slack" ||
+          endpoint.provider === "discord" ||
           endpoint.provider === "telegram" ||
           endpoint.provider === "microsoft-teams") &&
           (nativeChatCheckbox(interaction) ||
@@ -587,7 +591,11 @@ export function createChatConfirmationActions(db: Db, options: ChatConfirmationO
             eq(chatActions.companyId, issue.companyId),
             eq(chatActions.endpointId, action.endpointId),
             eq(chatActions.conversationId, conversation.id),
-            inArray(chatActions.kind, ["confirmation_response", "telegram_card_control"]),
+            inArray(chatActions.kind, [
+              "confirmation_response",
+              "discord_card_control",
+              "telegram_card_control",
+            ]),
             inArray(chatActions.status, ["issued", "processing"]),
             ne(chatActions.id, action.id),
             eq(

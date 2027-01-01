@@ -236,6 +236,7 @@ export type IssueListFilters = {
   includeParticipatedTasks?: boolean;
   includeRoutineExecutions?: boolean;
   includeBlockedBy?: boolean;
+  includeTaskGroup?: boolean;
   includeBlockedInboxAttention?: boolean;
   includeLiveDescendantSummary?: boolean;
   hasPlanDocument?: boolean;
@@ -289,6 +290,7 @@ function issueListSearchParams(filters?: IssueListFilters) {
   if (filters?.includeRoutineExecutions)
     params.set("includeRoutineExecutions", "true");
   if (filters?.includeBlockedBy) params.set("includeBlockedBy", "true");
+  if (filters?.includeTaskGroup) params.set("includeTaskGroup", "true");
   if (filters?.includeBlockedInboxAttention)
     params.set("includeBlockedInboxAttention", "true");
   if (filters?.includeLiveDescendantSummary)
@@ -594,6 +596,7 @@ export const issuesApi = {
   listComments: (
     id: string,
     filters?: {
+      view?: "session_starts";
       after?: string;
       order?: "asc" | "desc";
       limit?: number;
@@ -601,6 +604,7 @@ export const issuesApi = {
     options?: RequestOptions,
   ) => {
     const params = new URLSearchParams();
+    if (filters?.view) params.set("view", filters.view);
     if (filters?.after) params.set("after", filters.after);
     if (filters?.order) params.set("order", filters.order);
     if (filters?.limit) params.set("limit", String(filters.limit));

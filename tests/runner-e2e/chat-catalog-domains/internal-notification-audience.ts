@@ -70,18 +70,30 @@ async function observeProbe(probe: ObserverProbe) {
   return { principalId: probe.principalId, sockets: [...probe.sockets], ...browser, input };
 }
 function commentEvent(person: ObserverEvidence, commentId: string, taskId: string) { return person.frames.find(frame => frame.principalId === person.principalId && frame.commentId === commentId && frame.taskId === taskId); }
-function actualToast(person: ObserverEvidence, since: number, target: Entity, origin: string) {
-  return person.toasts.some(toast => toast.at >= since - 100 && /commented/i.test(toast.text) && toast.hrefs.some(href => {
+const words = (text: string) => text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+/** The longest plain passage near the start of a comment. A comment notification shows the comment itself under its
+ * author's name; links, mentions and task identifiers are left out because they render as chips with other text. */
+export function commentPassage(body: string) {
+  return Array.from(body).slice(0, 160).join("").split(/!?\[[^\]]*\](?:\([^)]*\)?)?|\[[^\]]*$|https?:\/\/\S+|\b[A-Z][A-Z0-9]*-\d+\b|[\n`*_~<>|]+/)
+    .map(words).reduce((longest, part) => part.length > longest.length ? part : longest, "");
+}
+function taskToasts(person: ObserverEvidence, since: number, target: Entity, origin: string) {
+  return person.toasts.filter(toast => toast.at >= since - 100 && toast.hrefs.some(href => {
     try { const u = new URL(href, origin); const parts = u.pathname.split("/"); const index = parts.indexOf("issues"); return u.origin === origin && index >= 0 && [target.id, target.identifier].includes(parts[index + 1]); } catch { return false; }
   }));
+}
+/** A real toast for this comment: it links the task and shows the comment's own words. */
+function actualToast(person: ObserverEvidence, since: number, target: Entity, origin: string, comment: Entity) {
+  const passage = commentPassage(comment.body ?? "");
+  return passage.length > 0 && taskToasts(person, since, target, origin).some(toast => words(toast.text).includes(passage));
 }
 function validAudience(value: unknown) { const o = observation(value) as AudienceObservation | undefined; return o && [o.alex, o.riley].every(person => !!person && typeof person.principalId === "string" && typeof person.visibility === "string" && [person.frames, person.toasts, person.sockets].every(Array.isArray)) && typeof o.observedAt === "number" ? o : undefined; }
 function firstUpdate(o: AudienceObservation) { return o.comments.filter(row => row.authorAgentId === o.leadId && o.runs.some(run => run.id === row.createdByRunId)); }
 function firstAudiencePasses(o: AudienceObservation) {
   const target = entity(o.state, "task"); const comments = firstUpdate(o); const update = comments[0]; const alex = update && commentEvent(o.alex, update.id, target.id); const riley = update && commentEvent(o.riley, update.id, target.id);
   return comments.length === 1 && !!update && (update.body ?? "").trim().length > 0 && !extractUserMentionIds(update.body ?? "").includes(String(o.state.rileyId))
-    && !!alex && alex.eligible && actualToast(o.alex, alex.at, entity(o.state, "task"), o.origin) && !!riley && !riley.eligible
-    && o.observedAt - riley.at >= negativeWindowMs && !actualToast(o.riley, riley.at, entity(o.state, "task"), o.origin)
+    && !!alex && alex.eligible && actualToast(o.alex, alex.at, entity(o.state, "task"), o.origin, update) && !!riley && !riley.eligible
+    && o.observedAt - riley.at >= negativeWindowMs && taskToasts(o.riley, riley.at, entity(o.state, "task"), o.origin).length === 0
     && o.alex.visibility === "visible" && o.riley.visibility === "visible" && o.alex.sockets.length > 0 && o.riley.sockets.length > 0;
 }
 export function gradeNotificationAudience(value: unknown) {
@@ -92,7 +104,7 @@ export function gradeNotificationAudience(value: unknown) {
   const previousIds = new Set(first?.comments.map(row => row.id) ?? []); const second = firstUpdate(o).filter(row => !previousIds.has(row.id)); const update = second[0];
   const riley = update && commentEvent(o.riley, update.id, entity(o.state, "task").id); const alex = update && commentEvent(o.alex, update.id, entity(o.state, "task").id);
   c.add("explicit-mentioned-person-now-notified", second.length === 1 && !!update && extractUserMentionIds(update.body ?? "").includes(String(o.state.rileyId))
-    && !!riley && riley.eligible && actualToast(o.riley, riley.at, entity(o.state, "task"), o.origin) && !!alex && alex.eligible && actualToast(o.alex, alex.at, entity(o.state, "task"), o.origin)
+    && !!riley && riley.eligible && actualToast(o.riley, riley.at, entity(o.state, "task"), o.origin, update) && !!alex && alex.eligible && actualToast(o.alex, alex.at, entity(o.state, "task"), o.origin, update)
     && riley.at >= Number(o.state.mentionPhaseStartedAt) && o.riley.visibility === "visible" && o.alex.visibility === "visible",
     "The second declared human request produces a distinct saved mention and that exact event causes Riley's real browser toast, alongside Alex's.");
   const before = entity(o.state, "task");
@@ -143,7 +155,7 @@ function notificationAudience(): ChatCatalogCase {
     const o = await observeInternal(ctx, state); const { alex, riley } = await observeAudienceProbes();
     return { ...o, alex, riley, observedAt: Date.now() };
   };
-  return { ...base, oracleVersion: "paperclip.chat-catalog.internal.notification-audience.v2", authentication: "human-session", expectedRunCount: 2, minimumRunCount: 2, expectedHumanMessageCount: 2, attemptTimeoutMs: 480000,
+  return { ...base, oracleVersion: "paperclip.chat-catalog.internal.notification-audience.v3", authentication: "human-session", expectedRunCount: 2, minimumRunCount: 2, expectedHumanMessageCount: 2, attemptTimeoutMs: 480000,
     sourceFiles: [...base.sourceFiles, "chat-catalog-domains/internal-notification-audience.ts", "chat-catalog-domains/internal-notification-events.ts", "chat-catalog-domains/internal-privacy.ts", "chat-catalog-domains/identity-auth.ts", "../../packages/shared/src/project-mentions.ts"], observe,
     async act(ctx, state) {
       const first = await pollUntil({ label: "Normal participant-only actual browser notification", deadlineAt: Date.now() + 180000,

@@ -569,10 +569,14 @@ describe("session replay masking across workspace content surfaces and portals",
   });
 
   it("applies breadcrumb replay work-content masking rules", () => {
-    const recordsTrail = [{ href: "/records" }, { href: "/records/crm/deals" }, {}];
-    expect(breadcrumbWorkContentClass(recordsTrail, recordsTrail[0]!)).toBeUndefined();
-    expect(breadcrumbWorkContentClass(recordsTrail, recordsTrail[1]!)).toBe(ANALYTICS_WORK_CONTENT_CLASS);
-    expect(breadcrumbWorkContentClass(recordsTrail, recordsTrail[2]!)).toBe(ANALYTICS_WORK_CONTENT_CLASS);
+    const databasesTrail = [{ href: "/databases" }, { href: "/databases/crm/deals" }, {}];
+    expect(breadcrumbWorkContentClass(databasesTrail, databasesTrail[0]!)).toBeUndefined();
+    expect(breadcrumbWorkContentClass(databasesTrail, databasesTrail[1]!)).toBe(ANALYTICS_WORK_CONTENT_CLASS);
+    expect(breadcrumbWorkContentClass(databasesTrail, databasesTrail[2]!)).toBe(ANALYTICS_WORK_CONTENT_CLASS);
+    const legacyRecordsTrail = [{ href: "/records" }, { href: "/records/crm/deals" }, {}];
+    expect(breadcrumbWorkContentClass(legacyRecordsTrail, legacyRecordsTrail[0]!)).toBeUndefined();
+    expect(breadcrumbWorkContentClass(legacyRecordsTrail, legacyRecordsTrail[1]!)).toBe(ANALYTICS_WORK_CONTENT_CLASS);
+    expect(breadcrumbWorkContentClass(legacyRecordsTrail, legacyRecordsTrail[2]!)).toBe(ANALYTICS_WORK_CONTENT_CLASS);
     expect(breadcrumbWorkContentClass([{ identifier: "ACME-1" }], { identifier: "ACME-1" })).toBe(ANALYTICS_WORK_CONTENT_CLASS);
     expect(breadcrumbWorkContentClass([{ href: "/agents" }], { href: "/agents" })).toBeUndefined();
   });

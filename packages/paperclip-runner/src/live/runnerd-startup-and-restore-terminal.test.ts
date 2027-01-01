@@ -22,13 +22,15 @@ import {
 afterEach(() => vi.useRealTimers());
 
 describe("runner startup, close settlement, and restore terminal preservation", () => {
-  it("gives warm ACPX Claude/Antigravity/Pi and OpenCode admissions a 60s budget while preserving 30s for Codex", () => {
+  it("gives ACPX Claude/Antigravity/Pi, OpenCode, and Codex admissions a 60s budget while preserving 30s for other providers", () => {
     for (const agent of ["claude", "antigravity", "pi"] as const) {
       expect(coldAdmissionTimeoutMs("acpx", agent, false)).toBe(60_000);
     }
     expect(coldAdmissionTimeoutMs("opencode", undefined, false)).toBe(60_000);
-    expect(coldAdmissionTimeoutMs("codex", undefined, false)).toBe(30_000);
-    expect(coldAdmissionTimeoutMs("codex", undefined, true)).toBe(30_000);
+    expect(coldAdmissionTimeoutMs("codex", undefined, false)).toBe(60_000);
+    expect(coldAdmissionTimeoutMs("codex", undefined, true)).toBe(60_000);
+    expect(coldAdmissionTimeoutMs("cursor_cloud", undefined, false)).toBe(30_000);
+    expect(coldAdmissionTimeoutMs("cursor_cloud", undefined, true)).toBe(30_000);
   });
 
   it("retries transient isAlive rejections during adopted runner authentication within the deadline", async () => {

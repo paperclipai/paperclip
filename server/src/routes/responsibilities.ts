@@ -37,7 +37,6 @@ import {
   attachDatabaseToResponsibility,
   detachDatabaseFromResponsibility,
 } from "../services/coordination/responsibility-access.js";
-import { authorizeAndAuditTeamBreakGlass, isBreakGlassRequested } from "../services/team-break-glass.js";
 import { resolveRecordServiceActor } from "../services/index.js";
 import { queueIssueAssignmentWakeup, type IssueAssignmentWakeupDeps } from "../services/issue-assignment-wakeup.js";
 import { skillAccessService } from "../services/skill-access.js";
@@ -164,18 +163,7 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
     await assertCompanyRead(req, row.companyId);
     if (!(reporting && agentMayReportFor(req, row.ownerUserId) && row.status === "active")) {
       const isTeamOrRestricted = Boolean(row.ownerTeamId) || row.accessMode === "restricted";
-      if (
-        (req.method === "GET" || req.method === "HEAD") &&
-        isBreakGlassRequested(req.query as Record<string, unknown>)
-      ) {
-        await authorizeAndAuditTeamBreakGlass(db, {
-          companyId: row.companyId,
-          teamId: row.ownerTeamId ?? null,
-          actor: req.actor,
-          resourceType: "responsibility",
-          resourceId: row.id,
-        });
-      } else if (isTeamOrRestricted) {
+      if (isTeamOrRestricted) {
         const coordActor = await resolveRecordServiceActor(db, req, row.companyId);
         await assertResponsibilityCoordinationAccessInTx({
           tx: db,

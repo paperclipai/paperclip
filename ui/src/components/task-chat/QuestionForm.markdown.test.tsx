@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act } from "react";
 import { createRoot } from "react-dom/client";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useLocation } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ThemeProvider } from "@/context/ThemeContext";
@@ -42,6 +42,10 @@ vi.mock("@/context/CompanyContext", () => ({
   useOptionalCompany: () => mockCompanyContext,
   useCompany: () => mockCompanyContext,
 }));
+
+function CurrentPath() {
+  return <output data-current-path>{useLocation().pathname}</output>;
+}
 
 describe("QuestionForm rich Markdown, Record links, and interactive option targets", () => {
   afterEach(() => {
@@ -148,6 +152,45 @@ describe("QuestionForm rich Markdown, Record links, and interactive option targe
     } finally {
       await act(async () => root.unmount());
       host.remove();
+    }
+  });
+
+  it("makes a page path written as plain text in the card openable", async () => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <ThemeProvider>
+              <MemoryRouter initialEntries={["/PAP/issues/PAP-1"]}>
+                <QuestionForm
+                  id="secret-setup"
+                  questionSet={{
+                    schema: "paperclip.question_set.v1",
+                    title: "Save your key",
+                    description: "Company secrets page: /PAP/company/settings/secrets (My secrets).",
+                    questions: [{ id: "saved", prompt: "Saved it?", answerMode: "single_select", required: true,
+                      options: [{ id: "yes", label: "Saved" }, { id: "no", label: "Not yet" }] }],
+                  }}
+                  onSubmit={vi.fn()}
+                />
+                <CurrentPath />
+              </MemoryRouter>
+            </ThemeProvider>
+          </QueryClientProvider>,
+        );
+      });
+      const link = host.querySelector('a[href="/PAP/company/settings/secrets"]');
+      expect(link?.textContent).toBe("/PAP/company/settings/secrets");
+      const click = new MouseEvent("click", { bubbles: true, cancelable: true });
+      await act(async () => { link?.dispatchEvent(click); });
+      expect(click.defaultPrevented).toBe(true);
+      expect(host.querySelector("[data-current-path]")?.textContent).toBe("/PAP/company/settings/secrets");
+    } finally {
+      await act(async () => root.unmount());
     }
   });
 });

@@ -5,6 +5,7 @@ import {
   matchWorkspaceRuntimeServiceToCommand,
 } from "@paperclipai/shared";
 import { and, desc, eq, inArray } from "drizzle-orm";
+import { inUuidArray, isCanonicalUuid } from "../database-id-filter.js";
 
 type WorkspaceRuntimeServiceRow = typeof workspaceRuntimeServices.$inferSelect;
 type RuntimeServiceReadDb = Pick<Db, "select">;
@@ -92,7 +93,9 @@ export async function listCurrentRuntimeServicesForProjectWorkspaces(
     .where(
       and(
         eq(workspaceRuntimeServices.companyId, companyId),
-        inArray(workspaceRuntimeServices.projectWorkspaceId, projectWorkspaceIds),
+        projectWorkspaceIds.every(isCanonicalUuid)
+          ? inUuidArray(workspaceRuntimeServices.projectWorkspaceId, projectWorkspaceIds)
+          : inArray(workspaceRuntimeServices.projectWorkspaceId, projectWorkspaceIds),
         eq(workspaceRuntimeServices.scopeType, "project_workspace"),
       ),
     )
@@ -127,7 +130,9 @@ export async function listCurrentRuntimeServicesForExecutionWorkspaces(
     .where(
       and(
         eq(workspaceRuntimeServices.companyId, companyId),
-        inArray(workspaceRuntimeServices.executionWorkspaceId, executionWorkspaceIds),
+        executionWorkspaceIds.every(isCanonicalUuid)
+          ? inUuidArray(workspaceRuntimeServices.executionWorkspaceId, executionWorkspaceIds)
+          : inArray(workspaceRuntimeServices.executionWorkspaceId, executionWorkspaceIds),
       ),
     )
     .orderBy(desc(workspaceRuntimeServices.updatedAt), desc(workspaceRuntimeServices.createdAt));

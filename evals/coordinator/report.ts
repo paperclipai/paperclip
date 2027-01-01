@@ -22,7 +22,7 @@ export function summaryRows(file: ResultFile): [string, string][] {
     ["Checks passed", ratio(checks.filter(check => check.passed).length, checks.length)],
     ["Task outcomes nobody reported in time", ratio(sum(file, metrics => metrics.silentOutcomes), sum(file, metrics => metrics.outcomes))],
     ["Messages without a visible sign in time", String(sum(file, metrics => metrics.unansweredMessages))],
-    ["First visible sign, median", seconds(median(file.results.map(result => result.metrics.firstSignMedianMs)))],
+    ["First sign from the agent, median", seconds(median(file.results.map(result => result.metrics.firstSignMedianMs)))],
     ["Longest time the chat was busy, median", seconds(median(file.results.map(result => result.metrics.longestChatTurnMs)))],
     ["Report after a task finished, median", seconds(median(file.results.map(result => result.metrics.reportLagMedianMs)))],
     ["Needless approval cards", String(sum(file, metrics => metrics.needlessCards))],

@@ -114,10 +114,17 @@ export type IssueQuicklookIssue = Pick<Issue, "id" | "title" | "updatedAt"> & {
 };
 
 const SUMMARY_SOURCE_LIMIT = 2_048;
+const RECORD_ID = "[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}";
+const RECORD_ID_IN_PARENTHESES = new RegExp(`\\s*\\((?:[\\w-]+:?\\s+){0,3}${RECORD_ID}\\)`, "gi");
+const BARE_RECORD_ID = new RegExp(`(?:\\s*[:#])?\\s*(?<![\\w/=-])${RECORD_ID}(?![\\w/-])`, "gi");
+
+function withoutRecordIds(text: string) {
+  return text.replace(RECORD_ID_IN_PARENTHESES, "").replace(BARE_RECORD_ID, "").trim();
+}
 
 function summarizeIssueDescription(description: string | null | undefined) {
   if (!description) return null;
-  const plain = markdownToPlainText(description.slice(0, SUMMARY_SOURCE_LIMIT));
+  const plain = withoutRecordIds(markdownToPlainText(description.slice(0, SUMMARY_SOURCE_LIMIT)));
 
   if (!plain) return null;
   const sourceCut = description.length > SUMMARY_SOURCE_LIMIT;
@@ -264,8 +271,16 @@ export function IssueQuicklookCard({
 
 export { ISSUE_HISTORY_HOVER_PREFETCH_DELAY_MS };
 
-function linksToPartOfTask(to: RouterDom.To) {
-  return typeof to === "string" ? to.includes("#") : Boolean(to.hash);
+function extractLinkHash(to: RouterDom.To): string | null {
+  if (typeof to === "string") {
+    const hashIndex = to.indexOf("#");
+    if (hashIndex < 0) return null;
+    const hash = to.slice(hashIndex).trim();
+    return hash.length > 1 ? hash : null;
+  }
+  const raw = typeof to.hash === "string" ? to.hash.trim() : "";
+  if (!raw || raw === "#") return null;
+  return raw.startsWith("#") ? raw : `#${raw}`;
 }
 
 export const IssueLinkQuicklook = React.forwardRef<
@@ -415,11 +430,13 @@ export const IssueLinkQuicklook = React.forwardRef<
   const peek = useTaskPanelPeek();
   const peekRef = data?.identifier ?? issuePrefetch?.identifier ?? issuePathId;
   const peekTitle = data?.title ?? issuePrefetch?.title ?? null;
+  const peekHash = extractLinkHash(to);
+  const peekTarget = { taskRef: peekRef, title: peekTitle, ...(peekHash ? { hash: peekHash } : {}) };
   const peekable = Boolean(peek)
     && !peek!.currentTaskRefs.includes(issuePathId)
     && !peek!.currentTaskRefs.includes(peekRef)
     && !(data && peek!.currentTaskRefs.includes(data.id));
-  const autoOpensInSidePanel = peekable && Boolean(peek?.opensOnClick) && !linksToPartOfTask(to) && props.target !== "_blank";
+  const autoOpensInSidePanel = peekable && Boolean(peek?.opensOnClick) && props.target !== "_blank";
   const prefetchHandlers = useIssueNavigationPrefetch(issuePathId, issuePrefetch);
   const link = (
     <RouterDom.Link
@@ -464,8 +481,7 @@ export const IssueLinkQuicklook = React.forwardRef<
         if (
           peekable
           && props.target !== "_blank"
-          && (event.altKey || !linksToPartOfTask(to))
-          && takeTaskPanelPeekClick(event, peek, { taskRef: peekRef, title: peekTitle })
+          && takeTaskPanelPeekClick(event, peek, peekTarget)
         ) {
           return;
         }
@@ -518,7 +534,7 @@ export const IssueLinkQuicklook = React.forwardRef<
             compact
             titleOpensInSidePanel={peekable && Boolean(peek?.opensOnClick)}
             onTitleClick={peek && peekable ? (event) => {
-              if (takeTaskPanelPeekClick(event, peek, { taskRef: peekRef, title: peekTitle })) {
+              if (takeTaskPanelPeekClick(event, peek, peekTarget)) {
                 close();
               }
             } : undefined}
@@ -526,7 +542,7 @@ export const IssueLinkQuicklook = React.forwardRef<
               shown: peek.isOpen(peekRef),
               onSelect: () => {
                 close();
-                peek.open({ taskRef: peekRef, title: peekTitle });
+                peek.open(peekTarget);
               },
             } : undefined}
           />

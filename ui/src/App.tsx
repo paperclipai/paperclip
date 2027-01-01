@@ -1,8 +1,9 @@
 import { TranscriptEntryFocusProvider } from "@/components/task-chat/TranscriptEntryFocus";
 import { AnnouncementVisitProvider } from "./context/AnnouncementVisitContext";
 import { useCoordinatorWorkspaceEnabled } from "./hooks/useCoordinatorWorkspaceEnabled";
-import { lazy, Suspense, useContext, useEffect } from "react";
+import { lazy, Suspense, useContext, useEffect, type ReactNode } from "react";
 import { Navigate, Outlet, Route, Routes, useActiveCompanyPrefix, useLocation, useParams } from "@/lib/router";
+import { extractCompanyPrefixFromPath, toCompanyRelativePath } from "./lib/company-routes";
 import { Button } from "@/components/ui/button";
 import { useTranslation } from "@/i18n";
 import { Layout } from "./components/Layout";
@@ -143,8 +144,7 @@ const JoinRequestQueue = lazy(() => import("./pages/JoinRequestQueue").then((mod
 
 const CompanyExport = lazy(() => import("./pages/CompanyExport").then((module) => ({ default: module.CompanyExport })));
 
-function boardRoutes(combinedInboxTasksEnabled: boolean) {
-  const mergedTasks = combinedInboxTasksEnabled;
+function boardRoutes() {
   return (
     <>
       <Route index element={<CompanyHomeRedirect />} />
@@ -309,24 +309,12 @@ function boardRoutes(combinedInboxTasksEnabled: boolean) {
       <Route path="issues" element={<Issues />} />
       <Route path="tasks" element={<Navigate to="/issues" replace />} />
       <Route path="search" element={<Search />} />
-      {mergedTasks ? (
-        <>
-          {/* Combined Inbox + Task List: the status presets are real views, not aliases of /issues. */}
-          <Route path="issues/all" element={<TaskViewRedirect view="all" />} />
-          <Route path="issues/active" element={<TaskViewRedirect view="active" />} />
-          <Route path="issues/backlog" element={<TaskViewRedirect view="backlog" />} />
-          <Route path="issues/done" element={<TaskViewRedirect view="done" />} />
-          <Route path="issues/recent" element={<TaskViewRedirect view="recent" />} />
-        </>
-      ) : (
-        <>
-          <Route path="issues/all" element={<Navigate to="/issues" replace />} />
-          <Route path="issues/active" element={<Navigate to="/issues" replace />} />
-          <Route path="issues/backlog" element={<Navigate to="/issues" replace />} />
-          <Route path="issues/done" element={<Navigate to="/issues" replace />} />
-          <Route path="issues/recent" element={<Navigate to="/issues" replace />} />
-        </>
-      )}
+      {/* Combined Inbox + Task List: the status presets are real views, not aliases of /issues. */}
+      <Route path="issues/all" element={<CombinedTasksRoute view="all" legacyElement={<Navigate to="/issues" replace />} />} />
+      <Route path="issues/active" element={<CombinedTasksRoute view="active" legacyElement={<Navigate to="/issues" replace />} />} />
+      <Route path="issues/backlog" element={<CombinedTasksRoute view="backlog" legacyElement={<Navigate to="/issues" replace />} />} />
+      <Route path="issues/done" element={<CombinedTasksRoute view="done" legacyElement={<Navigate to="/issues" replace />} />} />
+      <Route path="issues/recent" element={<CombinedTasksRoute view="recent" legacyElement={<Navigate to="/issues" replace />} />} />
       <Route path="chats" element={<AgentChats />} />
       <Route path="chats/:agentRef" element={<AgentChat />} />
       <Route path="issues/:issueId" element={<IssueDetail />} />
@@ -335,9 +323,14 @@ function boardRoutes(combinedInboxTasksEnabled: boolean) {
       ) : null}
       <Route path="routines" element={<Routines />} />
       <Route path="routines/directory" element={<RoutinesDirectory />} />
-      <Route path="records" element={<RecordDatabases />} />
-      <Route path="records/item/:recordId" element={<RecordDetail />} />
-      <Route path="records/*" element={<RecordPathRoute />} />
+      <Route path="databases" element={<RecordDatabases />} />
+      <Route path="databases/item/:recordId" element={<RecordDetail />} />
+      <Route path="databases/*" element={<RecordPathRoute />} />
+      {/* Temporary redirect from /records to /databases so existing bookmarks and
+          links keep working. We can remove this redirect in the future if we ever
+          want /records back or no longer need the redirect. */}
+      <Route path="records" element={<LegacyRecordsRedirect />} />
+      <Route path="records/*" element={<LegacyRecordsRedirect />} />
       <Route path="requirements/:requirementId" element={<RequirementDetail />} />
       {/* One routine page in both shells; older section addresses redirect inside it. */}
       <Route path="routines/:routineId" element={<RoutineDetail />} />
@@ -381,27 +374,13 @@ function boardRoutes(combinedInboxTasksEnabled: boolean) {
           resolves — it redirects into the matching view — and with the flag off
           (or in the legacy shell) the standalone pages stay. /inbox/requests
           stays its own page either way; Settings → Members links straight to it. */}
-      {mergedTasks ? (
-        <>
-          <Route path="inbox" element={<InboxRootRedirect />} />
-          <Route path="inbox/mine" element={<TaskViewRedirect view="mine" />} />
-          <Route path="inbox/recent" element={<TaskViewRedirect view="recent" />} />
-          <Route path="inbox/unread" element={<TaskViewRedirect view="unread" />} />
-          <Route path="inbox/blocked" element={<TaskViewRedirect view="blocked" />} />
-          <Route path="inbox/all" element={<TaskViewRedirect view="everything" />} />
-          <Route path="inbox/new" element={<TaskViewRedirect view="mine" />} />
-        </>
-      ) : (
-        <>
-          <Route path="inbox" element={<InboxRootRedirect />} />
-          <Route path="inbox/mine" element={<Inbox />} />
-          <Route path="inbox/recent" element={<Inbox />} />
-          <Route path="inbox/unread" element={<Inbox />} />
-          <Route path="inbox/blocked" element={<Inbox />} />
-          <Route path="inbox/all" element={<Inbox />} />
-          <Route path="inbox/new" element={<Navigate to="/inbox/mine" replace />} />
-        </>
-      )}
+      <Route path="inbox" element={<InboxRootRedirect />} />
+      <Route path="inbox/mine" element={<CombinedTasksRoute view="mine" legacyElement={<Inbox />} />} />
+      <Route path="inbox/recent" element={<CombinedTasksRoute view="recent" legacyElement={<Inbox />} />} />
+      <Route path="inbox/unread" element={<CombinedTasksRoute view="unread" legacyElement={<Inbox />} />} />
+      <Route path="inbox/blocked" element={<CombinedTasksRoute view="blocked" legacyElement={<Inbox />} />} />
+      <Route path="inbox/all" element={<CombinedTasksRoute view="everything" legacyElement={<Inbox />} />} />
+      <Route path="inbox/new" element={<CombinedTasksRoute view="mine" legacyElement={<Navigate to="/inbox/mine" replace />} />} />
       <Route path="inbox/requests" element={<JoinRequestQueue />} />
       <Route path="u/:userSlug" element={<UserProfile />} />
       <Route path="design-guide" element={<DesignGuide />} />
@@ -412,8 +391,21 @@ function boardRoutes(combinedInboxTasksEnabled: boolean) {
   );
 }
 
+function CombinedTasksRoute({
+  view,
+  legacyElement,
+}: {
+  view: TaskViewKey;
+  legacyElement: ReactNode;
+}) {
+  const { enabled: combinedInboxTasksEnabled, loaded: combinedInboxTasksLoaded } = useCombinedInboxTasksEnabled();
+  if (!combinedInboxTasksLoaded) return <PaperclipLoading />;
+  return combinedInboxTasksEnabled ? <TaskViewRedirect view={view} /> : <>{legacyElement}</>;
+}
+
 function InboxRootRedirect() {
-  const { enabled: combinedInboxTasksEnabled } = useCombinedInboxTasksEnabled();
+  const { enabled: combinedInboxTasksEnabled, loaded: combinedInboxTasksLoaded } = useCombinedInboxTasksEnabled();
+  if (!combinedInboxTasksLoaded) return <PaperclipLoading />;
   return combinedInboxTasksEnabled
     ? <TaskViewRedirect view={taskViewForInboxTab(loadLastInboxTab())} />
     : <Navigate to={`/inbox/${loadLastInboxTab()}`} replace />;
@@ -669,6 +661,29 @@ function AuditCompatibilityRedirect({
   return <Navigate to={`${to}${search ? `?${search}` : ""}${location.hash}`} replace />;
 }
 
+/**
+ * Temporary redirect from legacy `/records` (and `/records/*`) routes to
+ * `/databases` (and `/databases/*`), preserving subpaths, query strings, and
+ * hashes. Safe to remove in the future if we ever want `/records` back or no
+ * longer need the redirect.
+ */
+export function resolveLegacyRecordsRedirectPath(location: {
+  pathname: string;
+  search?: string;
+  hash?: string;
+}): string {
+  const companyPrefix = extractCompanyPrefixFromPath(location.pathname);
+  const relativePathname = toCompanyRelativePath(location.pathname);
+  const nextPathname = relativePathname.replace(/^\/records(?=\/|$)/i, "/databases");
+  const prefixedPathname = companyPrefix ? `/${companyPrefix}${nextPathname}` : nextPathname;
+  return `${prefixedPathname}${location.search ?? ""}${location.hash ?? ""}`;
+}
+
+export function LegacyRecordsRedirect() {
+  const location = useLocation();
+  return <Navigate to={resolveLegacyRecordsRedirectPath(location)} replace />;
+}
+
 function UnprefixedBoardRedirect() {
   const location = useLocation();
   const { companies, selectedCompany, loading } = useCompany();
@@ -860,6 +875,10 @@ export function App() {
           <Route path="routines" element={<UnprefixedBoardRedirect />} />
           <Route path="routines/directory" element={<UnprefixedBoardRedirect />} />
           <Route path="routines/:routineId" element={<UnprefixedBoardRedirect />} />
+          <Route path="databases" element={<UnprefixedBoardRedirect />} />
+          <Route path="databases/*" element={<UnprefixedBoardRedirect />} />
+          {/* Temporary redirect for unprefixed /records URLs; can be removed in the
+              future if we ever want /records back or no longer need the redirect. */}
           <Route path="records" element={<UnprefixedBoardRedirect />} />
           <Route path="records/*" element={<UnprefixedBoardRedirect />} />
           <Route path="requirements/:requirementId" element={<UnprefixedBoardRedirect />} />
@@ -917,7 +936,7 @@ export function App() {
           <Route path="execution-workspaces/:workspaceId/issues" element={<UnprefixedExecutionWorkspaceRedirect />} />
           <Route path="execution-workspaces/:workspaceId/routines" element={<UnprefixedExecutionWorkspaceRedirect />} />
           <Route path=":companyPrefix" element={<Layout />}>
-            {boardRoutes(combinedInboxTasksEnabled)}
+            {boardRoutes()}
           </Route>
           <Route path="*" element={<NotFoundPage scope="global" />} />
           </Route>

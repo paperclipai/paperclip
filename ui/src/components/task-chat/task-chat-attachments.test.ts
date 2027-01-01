@@ -18,6 +18,7 @@ describe("fileKindForName", () => {
     expect(fileKindForName("data.csv").label).toBe("CSV");
     expect(fileKindForName("bundle.zip").label).toBe("ZIP");
     expect(fileKindForName("script.ts").label).toBe("Code");
+    expect(fileKindForName("captions.vtt").label).toBe("VTT");
   });
 
   it("falls back to File for unknown or missing extensions", () => {
@@ -146,6 +147,20 @@ describe("extractAttachmentRefs", () => {
     const { refs } = extractAttachmentRefs(body);
     expect(refs).toEqual([
       { name: "weird [name].txt", url: "/api/assets/a1/content?download=1" },
+    ]);
+  });
+
+  it("strips inline markdown formatting like backticks from extracted link labels while keeping underscores in filenames", () => {
+    const body = [
+      "[`/issues` (`CoordinatorTasks`) — Light mode](/api/attachments/a1/content)",
+      "[**Summary** (`my_report_v2.pdf`)](/api/attachments/a2/content)",
+      "[my_file_name.png](/api/attachments/a3/content)",
+    ].join("\n");
+    const { refs } = extractAttachmentRefs(body);
+    expect(refs).toEqual([
+      { name: "/issues (CoordinatorTasks) — Light mode", url: "/api/attachments/a1/content" },
+      { name: "Summary (my_report_v2.pdf)", url: "/api/attachments/a2/content" },
+      { name: "my_file_name.png", url: "/api/attachments/a3/content" },
     ]);
   });
 });

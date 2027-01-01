@@ -4,6 +4,7 @@
 
 - [Separate the bot, connection, controller, and workspace](#separate-the-bot-connection-controller-and-workspace)
 - [Identity and authority](#identity-and-authority)
+- [Coordinate direct operations with managed admission](#coordinate-direct-operations-with-managed-admission)
 - [Durable state and operation contract](#durable-state-and-operation-contract)
 - [Follow-up delivery must be coordinated with ordinary wake scheduling](#follow-up-delivery-must-be-coordinated-with-ordinary-wake-scheduling)
 - [Recovery needs identity evidence, not merely a reachable process](#recovery-needs-identity-evidence-not-merely-a-reachable-process)
@@ -14,18 +15,22 @@
 ## Separate the bot, connection, controller, and workspace
 
 ```text
-External provider
-  Bot: reasoning, native browser/computer/apps, private memory
-           | authenticated tools / signed wake events
-Paperclip control plane
-  MCP + OAuth + pairing + durable mailbox + operation broker
-           | authenticated Runner protocol
-Managed execution environment (Cloud)
-  Rust Runner: assignment lifecycle, catalog validation, durable receipts
-           | semantic tool requests / correlated results
-Paperclip authority services
-  Task/company permissions, mutations, app gateway, result finalization
+External provider (bot, native tools, private memory)
+                    |
+        Authenticated agent connection
+              /                 \
+    Direct task tools      Mailbox and managed work broker
+            |                          |
+            |                 Admitted Rust Runner
+            |                 (lifecycle and tool catalog)
+            |                          |
+    Paperclip authority services and operation receipts
 ```
+
+Keep provider payloads, tool transport, wake verification and retry policy in
+the provider's integration. Share normalized company authority, admission,
+receipts and finalization. MCP calls, webhook routines and native receivers can
+use their own transport with the same Paperclip task controls.
 
 Application tools execute through the existing authorized services. If filesystem
 or shell tools are enabled, their execution target must be the assigned confined
@@ -40,10 +45,11 @@ Do not invent model/session/usage fields to satisfy a local-provider schema.
 
 Use a dedicated agent-purpose grant/resource where the provider is acting as an
 employee. Personal assistant grants must not silently supply board/operator
-permissions to a run. Bind authorization to company, agent, active grant, binding
-generation, assignment, and run/turn. A supplied companyId or agentId is not proof
-of authority. Recheck live permissions at execution and before returning protected
-data, not only at initial pairing.
+permissions to a run. Derive company and agent from the active grant and binding
+generation. The agent's permissions and the authorizing person's current access
+limit the effect. Managed work also needs the current assignment and run. Recheck
+live authority before executing an effect and returning protected data. Apply
+ordinary task, review, approval and budget controls in their owning services.
 
 Pairing uses an operator-issued, expiring, one-use capability for a specific
 agent. Redemption checks current membership/role, feature prerequisites, agent
@@ -57,7 +63,9 @@ Persistent connection identity and per-turn mutation authority are different:
 | Request | Expected behavior |
 | --- | --- |
 | Pair, inspect own capability/inbox status | Connection-scoped operation; no managed assignment needed. |
-| Start work while idle | Durable, agent-attributed intake; ordinary admission before task mutation tools. |
+| Answer a separate question | Connection-scoped read of permitted data with no work or lease created. |
+| Create, comment on or edit a task as requested | A scoped direct write where supported, with ordinary task validation, activity and scheduling. |
+| Start delegated work | Run the existing assignment or create a durable intake for new work through ordinary admission. |
 | Read/accept offered assignment | Current binding and offer, explicit acceptance, no arbitrary run selection. |
 | Invoke a task/app tool | Same admitted assignment and live permission checks; normal receipts/audit. |
 | Update own optional avatar | Narrow self-only operation; do not grant generic agent-config authority. |
@@ -68,6 +76,27 @@ Idle intake must retain plugin/environment context from the configured applicati
 services. In Dot, constructing a separate heartbeat service without the sandbox
 plugin registry made idle requests fail even though operator-assigned work ran.
 Test both entry points against the same managed environment.
+
+## Coordinate direct operations with managed admission
+
+Use the same admission guard for direct writes and managed assignment claims.
+Reserve a new request before dispatch and recheck the binding, approval and
+execution state at the effect boundary. Give abandoned reservations a bounded
+lifetime. A transaction applying the effect keeps its ownership until settlement.
+When the write settles, signal any work now eligible for the normal queue. A
+successful write may itself cause scheduling, such as assigning a ready task.
+
+A separate read during an ordinary active turn needs current provider support.
+For Grok, the same binding must own the live managed assignment and its catalog
+must authorize that read. Apply direct-read permissions and recovery/review
+restrictions. Keep the read independent of the assignment's run identity.
+
+Retry with the same request ID and arguments. Authorize receipt retrieval against
+the current binding and task access even if the original change already caused a
+new assignment. A valid receipt lookup can return the first result while new
+writes are fenced. If the effect remains unknown, reconcile against the receipt
+and task state before another action. A genuinely new, authorized correction
+gets its own request ID after the previous outcome is known.
 
 ## Durable state and operation contract
 
@@ -134,6 +163,12 @@ that exact comment ID through `get_task_history`. Then the existing run consumed
 it. If the assignment ended before the read, normal admission kept the unread
 comment for another turn. An inbox reference or webhook acknowledgment did not
 prove the comment was read.
+
+For eligible Grok chat replies the broker can instead deliver the complete
+corrections inline. Validate the feedback receipt against the latest message
+IDs and text at report reservation. Keep a delivery record for each message
+even when several share a queue entry. If the tool requests history, make a
+single targeted read. Keep incomplete or changed feedback pending.
 
 Test both sides of this race, including controller recovery. Keep explicit new
 session requests, interaction replies, and self-authored comments under their
@@ -205,6 +240,13 @@ When the release includes workspace tools:
   and contents as untrusted data. Test the generic API escape path too.
 
 ## Paperclip implementation anchors
+
+Grok's direct tool owner is `server/src/modules/external-agents/grok-direct.ts`.
+Its `admission.ts` neighbor coordinates with managed work. The MCP mutation
+receipt and effect fence live in `server/src/services/public-mcp/`. Muse's native
+receiver and authority use `server/src/services/muse-receiver.ts` and the
+`server/src/modules/external-agents/muse.ts` broker. Locate the current contracts
+and supported operations before expanding a provider's tool catalog.
 
 Paths below existed in the qualified October 9 candidate. Locate their current
 equivalents before editing; do not paste line numbers from historical notes.
