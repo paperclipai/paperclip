@@ -18,6 +18,7 @@ describe("fileKindForName", () => {
     expect(fileKindForName("data.csv").label).toBe("CSV");
     expect(fileKindForName("bundle.zip").label).toBe("ZIP");
     expect(fileKindForName("script.ts").label).toBe("Code");
+    expect(fileKindForName("captions.vtt").label).toBe("VTT");
   });
 
   it("falls back to File for unknown or missing extensions", () => {

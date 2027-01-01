@@ -23,6 +23,7 @@ export interface MinichatPageContext extends MinichatPageContextPayload {
 
 export interface MinichatMessage {
   id: string;
+  sessionStart?: boolean;
   author: "user" | "agent";
   agentId?: string;
   body: string;
@@ -71,6 +72,7 @@ export function toMinichatPageContextPayload(
     entityTitle: clampSingleLine(context.entityTitle, 160) || "Current page",
     ...(entityId ? { entityId } : {}),
     pageUrl: safeUrl,
+    ...(context.documentCommentId ? { documentCommentId: context.documentCommentId } : {}),
     params,
   };
 }

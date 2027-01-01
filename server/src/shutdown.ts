@@ -166,10 +166,12 @@ export async function closeHttpListenerForShutdown(input: {
   timeoutMs?: number;
   drainRequests?: (signal: AbortSignal) => Promise<void>;
   closeRunAdmission?: () => void;
+  beforeListenerClose?: () => Promise<void>;
   log: ShutdownLogger;
 }): Promise<"closed" | "timed_out" | "not_listening"> {
   input.closeRunAdmission?.();
   if (!input.server.listening) return "not_listening";
+  await input.beforeListenerClose?.();
   const timeoutMs = input.timeoutMs ?? 5_000;
   let timer: NodeJS.Timeout | null = null;
   const controller = new AbortController();

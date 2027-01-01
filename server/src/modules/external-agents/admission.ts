@@ -10,6 +10,20 @@ export async function withExternalAdmissionGuard<T>(tx: ExternalAdmissionTransac
   await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`paperclip:external-admission:${companyId}:${agentId}`},0))`);
   return action();
 }
+
+export async function fenceCancelledDuetRun(tx: ExternalAdmissionTransaction, run: Pick<typeof heartbeatRuns.$inferSelect,
+  "id" | "companyId" | "agentId" | "runtimeMode" | "driverKind" | "status">) {
+  if (run.runtimeMode !== "native" || run.driverKind !== "claude_duet_mcp" || run.status !== "cancelled") return;
+  const { companyId, agentId, id: runId } = run;
+  await withExternalAdmissionGuard(tx, companyId, agentId, async () => {
+    const [active] = await tx.select({ bindingId: dotRunnerAssignments.bindingId }).from(dotRunnerAssignments).where(and(
+      eq(dotRunnerAssignments.companyId, companyId), eq(dotRunnerAssignments.agentId, agentId),
+      eq(dotRunnerAssignments.runId, runId), inArray(dotRunnerAssignments.status, ["offered", "accepted"]),
+    )).limit(1);
+    if (active) await fenceTerminalDotAssignments(tx, { companyId, agentId, runId, bindingId: active.bindingId, provider: "claude_duet" });
+  });
+}
+
 export async function withExternalExecutionAdmission<T>(tx:ExternalAdmissionTransaction,companyId:string,agentId:string,runId:string,action:()=>Promise<T>) {
   const [run]=await tx.select({issueId:heartbeatRuns.nativeIssueId}).from(heartbeatRuns).where(and(eq(heartbeatRuns.id,runId),eq(heartbeatRuns.companyId,companyId),eq(heartbeatRuns.agentId,agentId)));
   if(!run?.issueId)throw forbidden("Native run task unavailable.");

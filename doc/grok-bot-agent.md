@@ -16,8 +16,17 @@ connections (MCP) are already available.
 
 Verify the routine and an authenticated reply before assigning work. To
 disable access across the instance, stop open work first, then turn off
-**Grok Bot**. This blocks new dispatch and calls from connected Bots.
-To end a single pairing, use the agent's Runtime controls instead.
+**Grok Bot**. This blocks new dispatch, calls from connected Bots, and
+exchange or renewal of paired Grok credentials. Grok Bot and Dot share
+the hosted `/mcp/runner` endpoint. Turning off either provider leaves the
+other provider's connections usable. You can still revoke a disabled
+provider's connection. To end a single pairing, use the agent's Runtime
+controls instead.
+
+[Claude Duet](public-mcp.md#connect-an-existing-claude-duet) uses the
+same endpoint. Claude's OAuth metadata client keeps its own callback
+and receives tokens directly from Paperclip. Duet can renew and revoke
+those tokens even when both Grok Bot and Dot are off.
 
 Use **Agents → New agent → Invite external agent → Grok Bot** to set up the Bot.
 The first-company dashboard model wizard does not offer external agents. Name the agent
@@ -78,15 +87,35 @@ For a routine text reply in the pairing operator's personal chat, Paperclip can
 verify the sender and the destination. The Bot puts the answer in the completion
 summary. Posting a separate comment can duplicate the reply. Other senders,
 attachments and externally directed actions retain their normal permission checks.
-In personal chat, **Check Grok Bot connection** opens Runtime when a turn stays
-queued without a specific reason. A queue behind other work shows a place in line.
-In task or personal chat, **Waiting for Grok Bot** without a place in line means
-Paperclip offered the assignment and Grok has yet to accept it. A prolonged
-pickup wait adds **View Grok Bot connection**, which also opens Runtime.
+
+After `/new` starts a fresh session, you can correct a question in that session
+while Grok is working on it. If the daily run limit holds the correction,
+Paperclip keeps the question with it and waits to publish the corrected answer
+until the hold clears. You don’t need to repeat the question.
+
+In task and personal chats, **Check Grok Bot setup** opens Runtime as soon
+as Paperclip reports that setup is pending or needs attention. If a turn
+stays queued for 30 seconds without a specific reason, use **Check Grok Bot
+connection**. A queue behind other work shows a place in line. If Paperclip
+is still preparing the run or confirming execution after 30 seconds,
+**View run details** opens that attempt.
+
+**Waiting for Grok Bot** without a place in line means Paperclip offered
+the assignment and Grok has yet to accept it. The timer shows the age of
+the offer. After 30 seconds on the current turn, **View Grok Bot connection**
+opens Runtime. An offer that arrives late does not restart the wait for help.
+Runtime shows the last connection check, mailbox update or revocation notice
+separately from the current assignment. Acknowledging a mailbox update confirms
+that the bot checked in. It can still be waiting to accept the assignment.
+Check the chat for the saved answer.
+
 Refreshing the chat restores the wait from the saved offer. Acceptance clears
-the pickup status. If the run is still **Working** a minute after it started,
-Paperclip shows the connection link. Personal chats and turns with a queued
-message also remind you that you don’t need to resend it. Both survive a reload. The chat footer suggests checking
+the pickup status. If the turn is still **Working** after 30 seconds,
+Paperclip shows the connection link. A correction that starts a new turn
+or a new attempt starts its own clock. Personal chats and turns with a queued
+message also remind you that you don’t need to resend it. Both survive a reload.
+The reminder and the link disappear when you stop that run or see its
+answer in a task or personal chat. The chat footer suggests checking
 the Grok Bot desktop app for approvals. Paperclip cannot tell whether
 Grok is waiting for approval. In Grok Bot, review the requested action and
 destination before approving or declining. If you decline a simple reply,
@@ -226,6 +255,13 @@ call returns pending, check the original request ID with
 `paperclip_grok_operation_status` before starting work. Never send a second
 accept request with a new ID.
 
+If `paperclip_grok_ack_wake` explicitly reports a reconnect and asks for a
+retry, wait five seconds and repeat that call with exactly the same arguments.
+Retry at most twice for that wake. Paperclip checks the current authority
+again even if it already saved the acknowledgment. While waiting, keep the
+inbox closed and start no work. Stop on `offerAvailable: false`, loss of
+authority, or exhaustion of the retries. Never trigger another wake.
+
 During a server restart, an assignment read or operation status check can
 return `pending` with `phase: "reconnecting"`. Wait for `retryAfterMs` and
 repeat that same read with the original IDs. Paperclip keeps the assignment
@@ -237,8 +273,15 @@ A compact direct chat offer includes the conversation context, agent
 instructions, a reply report, and the context and history schemas. When the
 offer advertises `paperclip_grok_accept_and_reply`, Grok can accept and
 answer a self-contained text request from the pairing operator in one
-`paperclip_grok_tool` call. Acceptance, report and finish each keep a
-distinct stable request ID. The wake acknowledgment alone never accepts work.
+`paperclip_grok_tool` call. The call checks for corrections before reporting.
+Follow its feedback instructions instead of making a separate inbox check.
+Acceptance, report and finish each keep a distinct stable request ID.
+The wake acknowledgment alone never accepts work.
+
+For a complete direct wake, the fresh conversation history can show an
+earlier saved answer once. If the same run produced identical full text
+in a final reply or summary, the saved message carries those sources and
+their status under `also`. Distinct messages and corrections stay separate.
 
 For this shortcut, Paperclip replaces its standard task setup and separate
 finish instructions with the combined reply steps. It keeps the agent's own
@@ -253,13 +296,27 @@ fill in `arguments.summary` with the exact answer. Sending `satisfiedContract`
 claims the objective and every criterion for that revision are satisfied,
 with no remaining work, evidence or verification. Use this only when true.
 The supplied request ID is for finish. Paperclip derives stable acceptance
-and report IDs and checks the claim against the current offer. Clients can
-still send the full report and three IDs. After a lost response, check the
-finish ID first. If no finish exists, repeat the identical call. A repeat of the
-short form without a feedback receipt or cursor can also recover the recorded
-finish after settlement when all three operations match. After a
-definitive report rejection, use the separately accepted report flow with
-a new report ID. Never switch IDs for an uncertain outcome.
+and report IDs and checks the claim against the current offer. For new
+short replies, changing only the letter case of either UUID keeps the
+same operations. Always copy the original IDs on retry. Older releases
+used the UUID spelling to derive the operation IDs, so recovering an
+older reply can require the original spelling. Clients can still send
+the full report and three IDs.
+
+If the combined call returns `pending`, use `paperclip_grok_operation_status`
+with the assignment ID and the `requestId` from that receipt. Acceptance
+and report can each be pending before a finish exists. After acceptance
+succeeds or Paperclip accepts the report, repeat the identical combined
+call to continue. Stop when the finish succeeds. If an operation returns
+`unknown`, stop and reconcile that operation using its returned `requestId`.
+Do not replay an unknown operation.
+
+After a lost response, check the finish ID first. If no finish exists,
+repeat the identical call. A repeat of the short form without a feedback
+receipt or cursor can also recover the recorded finish after settlement
+when all three operations match. After a definitive report rejection,
+use the separately accepted report flow with a new report ID. Never
+switch IDs for an uncertain outcome.
 
 Use `declineCall` only if the user explicitly declines the proposed reply
 in Grok after acceptance. Copy it unchanged into `paperclip_grok_tool`.
@@ -367,6 +424,13 @@ to response headers. The later `paperclip_grok_ack_wake` call records Bot
 contact. For combined replies, the time until Runner acceptance also includes
 Grok preparing the answer. The `mcp.agent.call` span separates offer loading,
 acceptance and short or full reply handling without recording message text.
+Match the inline wake and reply by `paperclip.task.run.run_id`. Use
+[`paperclip.mcp.request_to_call_ms`](observability.md#agent-mcp-tool-calls)
+to separate Paperclip's request handling from the gap between the two calls.
+The remaining gap includes transport time and work in the Bot.
+For a failed authenticated wake acknowledgment, `paperclip.mcp.outcome`
+distinguishes `reconnecting`, `rejected` and `failed`. The classification
+excludes request arguments and exception text.
 
 During managed work, use the task UUID from authorized results to read
 another task's posted comments. When the assignment offers `search_api` and
@@ -407,6 +471,11 @@ Inspect a rejected delivery before using **Retry rejected delivery**. An uncerta
 outcome needs inspection and explicit recovery; it is never sent again automatically.
 Saved work remains on the task if execution fails. Reverify after clearing an
 inspected recovery hold before admitting another assignment.
+
+If an accepted assignment expires, the task and Inbox can warn that Grok Bot
+may still be working. Before choosing **Retry**, check the Grok Bot desktop
+app for unfinished work and review any recovery hold in the agent’s **Runtime**
+tab. Retry does not clear a hold or verify the routine.
 
 New assignments remain in the durable queue while the Grok connection is
 unverified, revoked, or held for recovery. Readiness is checked before claiming

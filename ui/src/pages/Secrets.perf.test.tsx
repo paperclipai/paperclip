@@ -45,6 +45,9 @@ vi.mock("../context/ToastContext", () => ({
   useToastActions: () => ({
     pushToast: mocks.pushToast,
   }),
+  useOptionalToastActions: () => ({
+    pushToast: mocks.pushToast,
+  }),
   useToast: () => ({
     pushToast: mocks.pushToast,
   }),

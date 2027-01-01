@@ -1,10 +1,11 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
 import type { CommentReaction } from "@paperclipai/shared";
+import { externalAgentProvider } from "@/lib/external-agent-provider";
 import type { TaskChatItem, TaskChatMessageItem } from "./task-chat-model";
 
 export const SEEN_DELAY_MS = 2_000;
 
-const QUIET_KINDS = new Set<TaskChatItem["kind"]>(["thinking", "tool", "status", "marker", "usage", "activity_phase", "protocol", "subagent_group", "timer"]);
+const QUIET_KINDS = new Set<TaskChatItem["kind"]>(["thinking", "tool", "status", "marker", "usage", "activity_phase", "protocol", "subagent_group", "workflow", "timer"]);
 
 function hasAgentReaction(reactions: readonly CommentReaction[] | undefined) {
   return reactions?.some((reaction) => reaction.actors.some((actor) => actor.type === "agent")) ?? false;
@@ -62,7 +63,7 @@ export function SeenMessageProvider({ items, live, startedTasks, waiting, sentAt
 }
 
 export function showsOwnChatProgress(agent: { adapterType: string; adapterConfig?: Record<string, unknown> | null } | undefined) {
-  return agent?.adapterType === "paperclip_runner" && ["openai_dot", "grok_bot", "claude_duet", "muse"].includes(String(agent.adapterConfig?.provider));
+  return externalAgentProvider(agent) !== null;
 }
 
 export function useIsSeenMessage(messageId: string) {

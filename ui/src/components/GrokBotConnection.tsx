@@ -1,7 +1,7 @@
 import { describeError } from "@/api/errors";
 import { useEffect, useId, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { DotPairing } from "@paperclipai/shared";
+import type { DotPairing, GrokRoutineState } from "@paperclipai/shared";
 import { grokBotApi } from "@/api/grokBot";
 import { useAccountIdentity } from "@/api/companies-query";
 import { buildGrokAccessPrompt, buildGrokRoutinePrompt, GROK_BOT_REFRESH_TOOLS_PROMPT } from "@/lib/grok-bot-setup-prompt";
@@ -11,6 +11,17 @@ import { Button, buttonVariants } from "./ui/button";
 import { Input } from "./ui/input";
 import { queryKeys } from "@/lib/queryKeys";
 import { useGrokRoutineVerification } from "@/hooks/useGrokRoutineVerification";
+
+function describeRoutineExchange(exchange: NonNullable<GrokRoutineState["lastExchange"]>) {
+  const notice = {
+    verify: "connection check",
+    mailbox_updated: "mailbox update",
+    authority_revoked: "revocation notice",
+  }[exchange.kind];
+  if (exchange.acknowledgedAt) return `Grok Bot acknowledged the ${notice}.`;
+  if (exchange.status === "accepted") return `The routine received the ${notice}. Grok Bot hasn’t acknowledged it.`;
+  return `Delivery of the ${notice} is unconfirmed.`;
+}
 
 /** Configuration writes update the authoritative binding, never an unsaved agent form. */
 export function GrokBotConnection(props: { companyId?: string; agentId?: string }) {
@@ -72,7 +83,7 @@ function GrokRuntimeSettings({ companyId, agentId, account }: {
     {binding?.connected ? <>
       <p>Agent access connected. {verify.awaitingVerification ? "Waiting for an authenticated reply to the new check." : routine?.verified && !recovering ? "Routine round trip verified." : "Assignments require a verified routine round trip."}</p>
       <dl className="space-y-2 text-muted-foreground"><div><dt>Bot</dt><dd>{routine?.botName ?? "Not configured"}</dd></div><div><dt>Last verified exchange</dt><dd>{routine?.verifiedAt ? new Date(routine.verifiedAt).toLocaleString() : "Not yet verified"}</dd></div><div><dt>Last authenticated contact</dt><dd>{routine?.lastContactAt ? new Date(routine.lastContactAt).toLocaleString() : "Not yet observed"}</dd></div></dl>
-      {!verify.awaitingVerification && exchange && <p>Last routine exchange. Delivery accepted: {["accepted", "acknowledged"].includes(exchange.status) ? "Yes" : "Unconfirmed"}. Reply received: {exchange.acknowledgedAt ? "Yes" : "No"}.</p>}
+      {!verify.awaitingVerification && exchange && <p>{describeRoutineExchange(exchange)}</p>}
       {!verify.awaitingVerification && exchange?.status === "rejected" && <div className="space-y-2"><p>The routine rejected this delivery. Check the routine in Grok before retrying.</p><Button variant="outline" disabled={busy || recovering} onClick={() => retryDelivery.mutate(exchange.id)}>Retry rejected delivery</Button></div>}
       {!routine?.configured || replace ? <div className="space-y-3">
         <label className="block space-y-2"><span>Bot name in Grok</span><Input value={botName} onChange={e => setBotName(e.target.value)} maxLength={100} /></label>
@@ -103,7 +114,7 @@ function GrokRuntimeSettings({ companyId, agentId, account }: {
         </div>
       </>}
     </>}
-    {binding?.assignment && <div className="space-y-2"><p>{accessEnded ? "A Paperclip work session is still open." : binding.assignment.status === "offered" ? "Awaiting acknowledgement" : "Working in a Paperclip work session"}</p><Button variant="outline" disabled={busy} onClick={() => stop.mutate(binding.assignment!.runId)}>Stop Paperclip work</Button><p className="text-xs text-muted-foreground">Revokes this session’s Paperclip authority and stops future dispatch. Remote execution may continue. Open Grok Bot to inspect it.</p></div>}
+    {binding?.assignment && <div className="space-y-2"><p>{accessEnded ? "A Paperclip work session is still open." : binding.assignment.status === "offered" ? "Waiting for Grok Bot to accept this assignment." : "Grok Bot accepted this assignment."}</p><Button variant="outline" disabled={busy} onClick={() => stop.mutate(binding.assignment!.runId)}>Stop Paperclip work</Button><p className="text-xs text-muted-foreground">Revokes this session’s Paperclip authority and stops future dispatch. Remote execution may continue. Open Grok Bot to inspect it.</p></div>}
     {recovering && <div className="space-y-3 rounded-md border border-border p-3">
       <p className="font-medium">Recovery needed</p><p className="text-muted-foreground">Paperclip cannot determine whether Grok is still working. Open Grok Bot, inspect this Bot and stop the old work before clearing the hold. The session must be stopped in Paperclip too.</p>
       <label className="flex items-start gap-2"><input type="checkbox" checked={inspected} onChange={e => setInspected(e.target.checked)} /><span>I inspected Grok and resolved the old work.</span></label>

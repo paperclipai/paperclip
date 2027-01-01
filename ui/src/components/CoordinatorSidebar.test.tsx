@@ -440,14 +440,14 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
   it("shows Databases under More by default and allows pinning", () => {
     renderSidebar("/PAP/issues");
 
-    expect(container.querySelector('a[href="/PAP/records"]')).toBeNull();
+    expect(container.querySelector('a[href="/PAP/databases"]')).toBeNull();
 
     const moreButton = container.querySelector<HTMLButtonElement>('button[aria-label="More workspace pages"]')!;
     act(() => {
       moreButton.click();
     });
 
-    const moreDatabasesLink = document.body.querySelector<HTMLAnchorElement>('a[href="/PAP/records"]');
+    const moreDatabasesLink = document.body.querySelector<HTMLAnchorElement>('a[href="/PAP/databases"]');
     expect(moreDatabasesLink?.textContent).toContain("Databases");
 
     const pinDatabases = document.body.querySelector<HTMLButtonElement>('button[aria-label="Pin Databases"]')!;
@@ -455,11 +455,19 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
       pinDatabases.click();
     });
 
-    expect(container.querySelector('a[href="/PAP/records"]')).toBeTruthy();
+    expect(container.querySelector('a[href="/PAP/databases"]')).toBeTruthy();
     expect(container.querySelector('button[aria-label="Unpin Databases"]')).toBeTruthy();
     const moreContent = document.body.querySelector<HTMLElement>('[aria-label="More workspace pages"][tabindex="-1"]');
-    expect(moreContent?.querySelector('a[href="/PAP/records"]')).toBeNull();
+    expect(moreContent?.querySelector('a[href="/PAP/databases"]')).toBeNull();
     expect(document.activeElement).toBe(moreContent?.querySelector('a[href="/PAP/agents/all"]'));
+  });
+
+  it("preserves legacy /records pins as /databases", () => {
+    seedPins(["/records"]);
+    renderSidebar("/PAP/issues");
+
+    expect(container.querySelector('a[href="/PAP/databases"]')).toBeTruthy();
+    expect(container.querySelector('button[aria-label="Unpin Databases"]')).toBeTruthy();
   });
 
   it("omits pinned destinations from More, collapses empty separator groups, and restores items when unpinned", () => {
@@ -485,7 +493,7 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
     expect(moreContent().querySelector('a[href="/PAP/search"]')).toBeTruthy();
     expect(moreContent().querySelector('a[href="/PAP/dashboard"]')).toBeTruthy();
     expect(moreContent().querySelector('a[href="/PAP/projects"]')).toBeTruthy();
-    expect(moreContent().querySelector('a[href="/PAP/records"]')).toBeTruthy();
+    expect(moreContent().querySelector('a[href="/PAP/databases"]')).toBeTruthy();
     expect(moreContent().querySelector('a[href="/PAP/activity"]')).toBeTruthy();
     expect(moreContent().querySelector('a[href="/PAP/settings"]')).toBeTruthy();
 
@@ -508,7 +516,7 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
         "/projects",
         "/routines",
         "/artifacts",
-        "/records",
+        "/databases",
         "/agents/all",
         "/skills",
         "/apps",
@@ -799,7 +807,7 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
 
   it("renders the pinned agent grid and paginated picker within a deterministic linear work budget for a large roster", () => {
     const totalAgents = 250;
-    const pinnedCount = 11;
+    const pinnedCount = 8;
     const largeRoster: Agent[] = Array.from({ length: totalAgents }, (_, index) => ({
       ...mockAgents[0]!,
       id: `agent-large-${String(index).padStart(3, "0")}`,

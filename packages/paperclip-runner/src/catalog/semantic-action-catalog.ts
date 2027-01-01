@@ -1,3 +1,4 @@
+import { listAgentsAction } from "../protocol-actions/list-agents.js";
 import { getTaskHistoryAction } from "../protocol-actions/get-task-history.js";
 import { createTaskKvLabelsSchema } from "../protocol-actions/create-task.js";
 import { taskDocumentKeySchema } from "../protocol-actions/task-document-key-schema.js";
@@ -403,7 +404,7 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
   descriptor({
     operationId: "list_agents",
     title: "List company agents",
-    description: "List redacted actor profiles in the run company.",
+    description: listAgentsAction.live.descriptor.description,
     placement: "optional",
     requiredClaims: ["discovery:agents:read"],
   }),

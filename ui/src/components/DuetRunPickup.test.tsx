@@ -37,6 +37,17 @@ describe("Duet pickup", () => {
     vi.unstubAllGlobals();
   });
 
+  it("puts the selected pickup first on a tie without moving it ahead of ranked or running work", () => {
+    const older = { ...run, id: "previous" };
+    const queue = { agentId: run.agentId, agentName: "Leo", position: 1, queuedCount: 1, runningCount: 1, maxConcurrentRuns: 1 };
+    const ranked = { ...run, id: "ranked", execution: { ...run.execution, agentQueue: queue } };
+    const offered = { ...run, id: "offered", status: "running", execution: { ...run.execution, phase: "waiting_for_provider" as const } };
+    act(() => root.render(<DuetRunPickup activeRun={run} liveRuns={[older, run, ranked, offered]} />));
+    expect([...container.querySelectorAll('a[href*="/runs/"]')].map(link => link.getAttribute("href"))).toEqual([
+      "/agents/leo/runs/offered", "/agents/leo/runs/ranked", "/agents/leo/runs/queued-one", "/agents/leo/runs/previous",
+    ]);
+  });
+
   it("keeps the exact prompt selectable after clipboard failure and allows a retry", async () => {
     writeText.mockRejectedValueOnce(new Error("Denied"));
     await act(async () => button("Copy pickup prompt").click());
@@ -69,6 +80,46 @@ describe("Duet pickup", () => {
     await act(async () => button("Close agent setup").click());
     expect(document.querySelector('[role="dialog"]')).toBeNull();
     expect(link.textContent).toContain("claude.ai/duet");
+  });
+
+  it("closes the open preview at the offer deadline without waiting for a refresh", async () => {
+    vi.useFakeTimers();
+    try {
+      const cutoff = Date.now() + 1_000;
+      const offer = { ...run, status: "running", execution: { ...run.execution, phase: "waiting_for_provider" as const,
+        manualPickupExpiresAt: new Date(cutoff).toISOString(), nextAction: "Ask Claude Duet to accept this offer." } };
+      act(() => root.render(<DuetRunPickup activeRun={offer} />));
+      await act(async () => { await vi.advanceTimersByTimeAsync(999); });
+      await act(async () => button("Copy pickup prompt").click());
+      expect(writeText).toHaveBeenCalledTimes(1);
+      const preview = () => document.querySelector('[aria-label="Setup prompt"]');
+      expect(preview()?.textContent).toBe(duetPickupPrompt(run.agentId, run.id));
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      expect(button("Copy pickup prompt")).toBeUndefined();
+      expect(preview()).toBeNull();
+      expect(container.textContent).not.toContain(offer.execution.nextAction);
+      expect(container.textContent).toContain("Refresh Paperclip");
+      act(() => root.render(<DuetRunPickup activeRun={run} />));
+      expect(button("Copy pickup prompt")).toBeDefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("checks the offer deadline before copying when the timer is delayed", async () => {
+    vi.useFakeTimers();
+    try {
+      const cutoff = Date.now() + 1_000;
+      const offer = { ...run, status: "running", execution: { ...run.execution, phase: "waiting_for_provider" as const,
+        manualPickupExpiresAt: new Date(cutoff).toISOString() } };
+      act(() => root.render(<DuetRunPickup activeRun={offer} />));
+      vi.setSystemTime(cutoff);
+      await act(async () => button("Copy pickup prompt").click());
+      expect(writeText).not.toHaveBeenCalled();
+      expect(button("Copy pickup prompt")).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("dismisses a stale preview when work changes and ignores a late clipboard result", async () => {

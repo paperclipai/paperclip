@@ -961,11 +961,6 @@ describe("public GitHub attachment download", () => {
       code: "github_attachment_invalid_response",
     },
     { body: "", type: "text/plain", code: "github_attachment_empty" },
-    {
-      body: "binary",
-      type: "application/octet-stream",
-      code: "github_attachment_unsupported_type",
-    },
   ])(
     "rejects empty/error/wrong-MIME responses $code",
     async ({ body, type, code }) => {
@@ -977,6 +972,29 @@ describe("public GitHub attachment download", () => {
       ).rejects.toMatchObject({ code });
     },
   );
+  it("accepts arbitrary and generic binary attachment MIME types by default", async () => {
+    request.mockResolvedValue(
+      new Response("WEBVTT\n", { headers: { "content-type": "text/vtt" } }),
+    );
+    await expect(
+      prepareGitHubPublicAttachment(fileAttachment()),
+    ).resolves.toMatchObject({
+      mimeType: "text/vtt",
+      name: "proof.txt",
+      size: 7,
+    });
+
+    request.mockResolvedValue(
+      new Response("binary", { headers: { "content-type": "application/octet-stream" } }),
+    );
+    await expect(
+      prepareGitHubPublicAttachment(fileAttachment()),
+    ).resolves.toMatchObject({
+      mimeType: "application/octet-stream",
+      name: "proof.txt",
+      size: 6,
+    });
+  });
   it("rejects oversized Content-Length before reading the response", async () => {
     request.mockResolvedValue(
       new Response("small", {

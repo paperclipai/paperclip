@@ -13,8 +13,10 @@ import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
+  agentWakeupRequests,
   agents,
   companies,
+  companyMemberships,
   companySecretBindings,
   companySecretProposals,
   companySecretProviderConfigs,
@@ -25,12 +27,15 @@ import {
   issueComments,
   issueThreadInteractions,
   issues,
+  principalPermissionGrants,
   userSecretDeclarations,
   userSecretDefinitions,
 } from "@paperclipai/db";
 import { conflict } from "../errors.js";
 import { errorHandler } from "../middleware/error-handler.js";
+import { issueRoutes } from "../routes/issues.js";
 import { secretRoutes } from "../routes/secrets.js";
+import type { StorageService } from "../storage/types.js";
 import { awsSecretsManagerProvider } from "../secrets/aws-secrets-manager-provider.js";
 import type { IssueAssignmentWakeupDeps } from "../services/issue-assignment-wakeup.js";
 import { issueService } from "../services/issues.js";
@@ -76,7 +81,10 @@ describeEmbeddedPostgres("secret proposal routes", () => {
     await db.delete(companySecretProviderConfigs);
     await db.delete(issues);
     await db.delete(heartbeatRuns);
+    await db.delete(agentWakeupRequests);
     await db.delete(agents);
+    await db.delete(principalPermissionGrants);
+    await db.delete(companyMemberships);
     await db.delete(companies);
   });
 
@@ -535,7 +543,7 @@ describeEmbeddedPostgres("secret proposal routes", () => {
       const interactions = issueThreadInteractionService(db);
       if (mode === "rejected") {
         await interactions.rejectInteraction({ id: fixture.issueId, companyId: fixture.companyId, status: "in_progress" },
-          remaining.interactionId!, { reason: "No longer required" }, { userId: "board-user" });
+          remaining.interactionId!, { reason: "No longer required" }, { userId: "board-user", source: "local_implicit" });
       } else {
         await db.update(issueThreadInteractions).set({ status: "accepted", result: { version: 1, outcome: "accepted" },
           resolvedByUserId: "board-user", resolvedAt: new Date() }).where(eq(issueThreadInteractions.id, remaining.interactionId!));
@@ -706,7 +714,12 @@ describeEmbeddedPostgres("secret proposal routes", () => {
         justification: "Inject for the task",
       });
     expect(bindingResponse.status).toBe(201);
-    const [confirmation] = await db.select().from(issueThreadInteractions);
+    const interactions = await db.select().from(issueThreadInteractions);
+    const confirmation = interactions.find(
+      (row) => (row.payload as { secretProposal?: { proposalId?: string } }).secretProposal?.proposalId === bindingResponse.body.id,
+    );
+    expect(confirmation).toBeDefined();
+    if (!confirmation) throw new Error("Expected binding confirmation interaction");
     expect(confirmation).toMatchObject({
       issueId: fixture.issueId,
       kind: "request_confirmation",
@@ -782,16 +795,24 @@ describeEmbeddedPostgres("secret proposal routes", () => {
       "agent.updated",
       "secret.binding.created",
     ]));
-    expect(await db.select().from(issueThreadInteractions)).toEqual([
+    expect(await db.select().from(issueThreadInteractions)).toEqual(expect.arrayContaining([
       expect.objectContaining({
-        id: confirmation.id,
+        id: confirmation!.id,
         status: "accepted",
         result: expect.objectContaining({
           outcome: "accepted",
           secretProposal: expect.objectContaining({ status: "executed" }),
         }),
       }),
-    ]);
+      expect.objectContaining({
+        id: secretResponse.body.interactionId,
+        status: "accepted",
+        result: expect.objectContaining({
+          outcome: "accepted",
+          secretProposal: expect.objectContaining({ status: "executed" }),
+        }),
+      }),
+    ]));
     expect(await db.select().from(issueComments)).toEqual([
       expect.objectContaining({
         issueId: fixture.issueId,
@@ -827,7 +848,8 @@ describeEmbeddedPostgres("secret proposal routes", () => {
     ]));
     expect(await db.select().from(companySecretBindings)).toHaveLength(0);
     expect((await db.select().from(agents))[0].adapterConfig).toEqual({ env: { RETRY_TOKEN: "existing-value" } });
-    expect((await db.select().from(issueThreadInteractions))[0].status).toBe("pending");
+    expect((await db.select().from(issueThreadInteractions)
+      .where(eq(issueThreadInteractions.id, binding.body.interactionId)))[0]?.status).toBe("pending");
 
     await db.update(agents).set({ adapterConfig: {} }).where(eq(agents.id, fixture.agentId));
     expect((await approve()).status).toBe(200);
@@ -1491,7 +1513,7 @@ describeEmbeddedPostgres("secret proposal routes", () => {
       { id: fixture.issueId, companyId: fixture.companyId, status: "in_progress" },
       card!.id,
       { reason: "Use the canonical binding name" },
-      { userId: "board-user" },
+      { userId: "board-user", source: "local_implicit" },
     );
 
     expect(await db.select().from(companySecretProposals)
@@ -1551,6 +1573,66 @@ describeEmbeddedPostgres("secret proposal routes", () => {
       })]);
   });
 
+  it("cascade-rejects dependent binding proposals and interactions when secret interaction execution fails", async () => {
+    const fixture = await seedRun();
+    const secretProposal = await request(createAgentApp(fixture))
+      .post("/api/agents/me/secret-proposals")
+      .send({
+        kind: "secret",
+        name: "dev/card-failed-secret/key",
+        key: "CARD_FAILED_SECRET_KEY",
+        value: "secret-value-for-cascade-test",
+        justification: "Exercise cascade rejection on secret execution failure",
+      });
+    expect(secretProposal.status).toBe(201);
+    const bindingProposal = await request(createAgentApp(fixture))
+      .post("/api/agents/me/secret-proposals")
+      .send({
+        kind: "binding",
+        secretProposalId: secretProposal.body.id,
+        configPath: "access.CARD_FAILED_SECRET_KEY",
+        justification: "Bind the proposed secret",
+      });
+    expect(bindingProposal.status).toBe(201);
+    expect(bindingProposal.body.interactionId).toBeTruthy();
+
+    await db.update(issueThreadInteractions)
+      .set({
+        status: "accepted",
+        result: { version: 1, outcome: "accepted" },
+        resolvedByUserId: "board-user",
+        resolvedAt: new Date(),
+      })
+      .where(eq(issueThreadInteractions.id, secretProposal.body.interactionId));
+
+    const card = await issueThreadInteractionService(db).recordSecretProposalExecutionResult(
+      { id: fixture.issueId, companyId: fixture.companyId },
+      secretProposal.body.interactionId,
+      secretProposal.body.id,
+      { status: "failed", errorCode: "secret_name_conflict" },
+    );
+
+    expect(card).toMatchObject({
+      status: "accepted",
+      result: {
+        outcome: "accepted",
+        secretProposal: { status: "failed", errorCode: "secret_name_conflict" },
+      },
+    });
+    expect(await db.select().from(companySecretProposals)
+      .where(eq(companySecretProposals.id, bindingProposal.body.id)))
+      .toEqual([expect.objectContaining({
+        status: "rejected",
+        resolvedByUserId: "board-user",
+        resolutionReason: `Dependent secret proposal ${secretProposal.body.id} was rejected`,
+      })]);
+    expect(await db.select().from(issueThreadInteractions)
+      .where(eq(issueThreadInteractions.id, bindingProposal.body.interactionId)))
+      .toEqual([expect.objectContaining({
+        status: "rejected",
+      })]);
+  });
+
   it("waits on the issue before locking a linked proposal during card rejection", async () => {
     const fixture = await seedRun();
     const liveSecret = await secretService(db).create(fixture.companyId, {
@@ -1575,7 +1657,7 @@ describeEmbeddedPostgres("secret proposal routes", () => {
       { id: fixture.issueId, companyId: fixture.companyId, status: "in_progress" },
       proposed.body.interactionId,
       { reason: "Reject after the lock-order check" },
-      { userId: "board-user" },
+      { userId: "board-user", source: "local_implicit" },
     );
 
     try {
@@ -1665,7 +1747,7 @@ describeEmbeddedPostgres("secret proposal routes", () => {
         { id: fixture.issueId, companyId: fixture.companyId, status: "in_progress" },
         proposed.body.interactionId,
         { reason: "Reject the racing request" },
-        { userId: "board-user" },
+        { userId: "board-user", source: "local_implicit" },
       ),
     ]);
     expect(approval.status).toBe("fulfilled");
@@ -1921,9 +2003,10 @@ describeEmbeddedPostgres("secret proposal routes", () => {
         resolutionReason: `Dependent secret proposal ${secretProposal.body.id} was rejected`,
       }),
     ]));
-    expect(await db.select().from(issueThreadInteractions)).toEqual([
+    expect(await db.select().from(issueThreadInteractions)).toEqual(expect.arrayContaining([
       expect.objectContaining({ status: "rejected" }),
-    ]);
+      expect.objectContaining({ id: secretProposal.body.interactionId, status: "rejected" }),
+    ]));
   });
 
   it("cascade-rejects pending binding proposals when their secret proposal is withdrawn", async () => {
@@ -2064,5 +2147,801 @@ describeEmbeddedPostgres("secret proposal routes", () => {
     ]));
     expect(await db.select({ reportsTo: agents.reportsTo }).from(agents).where(eq(agents.id, targetAgentId)))
       .toEqual([{ reportsTo: null }]);
+  });
+
+  it("creates an inline interaction for secret proposals and filters board proposals by originIssueId", async () => {
+    const fixture = await seedRun();
+    const [otherIssue] = await db.insert(issues).values({
+      companyId: fixture.companyId,
+      title: "Other task",
+      identifier: "PAP-99999",
+    }).returning();
+
+    const secretResponse = await request(createAgentApp(fixture))
+      .post("/api/agents/me/secret-proposals")
+      .send({
+        kind: "secret",
+        name: "XAI_API_KEY",
+        description: "xAI key for research",
+        value: "xai-super-secret-value",
+        justification: "Needed for Grok search in this chat",
+      });
+    expect(secretResponse.status).toBe(201);
+    expect(secretResponse.body.interactionId).toEqual(expect.any(String));
+
+    const [interaction] = await db.select().from(issueThreadInteractions)
+      .where(eq(issueThreadInteractions.id, secretResponse.body.interactionId));
+    expect(interaction).toMatchObject({
+      issueId: fixture.issueId,
+      kind: "request_confirmation",
+      status: "pending",
+      title: "Approve suggested secret",
+      payload: expect.objectContaining({
+        secretProposal: expect.objectContaining({
+          proposalId: secretResponse.body.id,
+          proposalKind: "secret",
+          sourceSecretLabel: "XAI_API_KEY",
+          proposedKey: "xai_api_key",
+          proposedDescription: "xAI key for research",
+          justification: "Needed for Grok search in this chat",
+        }),
+      }),
+    });
+    expect(JSON.stringify(interaction.payload)).not.toContain("xai-super-secret-value");
+    expect(JSON.stringify(interaction.payload)).not.toContain("fingerprint");
+
+    const matchingList = await request(createBoardApp(fixture))
+      .get(`/api/companies/${fixture.companyId}/secret-proposals?status=pending&originIssueId=${fixture.issueId}`);
+    expect(matchingList.status).toBe(200);
+    expect(matchingList.body).toHaveLength(1);
+    expect(matchingList.body[0]).toMatchObject({
+      id: secretResponse.body.id,
+      kind: "secret",
+      proposedName: "XAI_API_KEY",
+      viewerCanApprove: true,
+    });
+
+    const otherList = await request(createBoardApp(fixture))
+      .get(`/api/companies/${fixture.companyId}/secret-proposals?status=pending&originIssueId=${otherIssue.id}`);
+    expect(otherList.status).toBe(200);
+    expect(otherList.body).toEqual([]);
+
+    const badFilter = await request(createBoardApp(fixture))
+      .get(`/api/companies/${fixture.companyId}/secret-proposals?originIssueId=not-a-uuid`);
+    expect(badFilter.status).toBe(422);
+
+    const overlongDescription = await request(createAgentApp(fixture))
+      .post("/api/agents/me/secret-proposals")
+      .send({
+        kind: "secret",
+        name: "OVERLONG_SECRET",
+        description: "x".repeat(2001),
+        value: "secret-val",
+        justification: "Testing metadata length limits",
+      });
+    expect(overlongDescription.status).toBe(422);
+  });
+
+  it("enforces secret-proposal authorization on interaction accept, reject, withdraw, and skip routes", async () => {
+    const fixture = await seedRun("SEC-AUTH");
+    const otherAgentId = randomUUID();
+    const otherRunId = randomUUID();
+    await db.insert(agents).values({
+      id: otherAgentId,
+      companyId: fixture.companyId,
+      name: "Other Assignee",
+      role: "engineer",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      permissions: {},
+      status: "idle",
+    });
+    await db.insert(heartbeatRuns).values({
+      id: otherRunId,
+      companyId: fixture.companyId,
+      agentId: otherAgentId,
+      invocationSource: "assignment",
+      status: "running",
+      contextSnapshot: { issueId: fixture.issueId },
+    });
+
+    const createIssueInteractionApp = (actor: Express.Request["actor"]) => {
+      const app = express();
+      app.use(express.json());
+      app.use((req, _res, next) => {
+        req.actor = actor;
+        next();
+      });
+      app.use("/api", issueRoutes(db, {} as StorageService));
+      app.use(errorHandler);
+      return app;
+    };
+
+    const proposeSecret = async (name: string) => {
+      const res = await request(createAgentApp(fixture))
+        .post("/api/agents/me/secret-proposals")
+        .send({
+          kind: "secret",
+          name,
+          value: "top-secret-interaction-auth-value",
+          justification: "Test route-level authorization on linked interaction",
+        });
+      expect(res.status).toBe(201);
+      expect(res.body.interactionId).toBeTruthy();
+      return res.body as { id: string; interactionId: string };
+    };
+
+    const nonAdminBoardActor: Express.Request["actor"] = {
+      type: "board",
+      userId: "non-admin-user",
+      companyIds: [fixture.companyId],
+      source: "session",
+      memberships: [{ companyId: fixture.companyId, status: "active", membershipRole: "member" }],
+    };
+    const adminBoardActor: Express.Request["actor"] = {
+      type: "board",
+      userId: "admin-user",
+      companyIds: [fixture.companyId],
+      source: "local_implicit",
+    };
+
+    // Reassign issue to otherAgentId with active executionRunId/checkoutRunId so otherAgentId is the active assignee (but NOT the proposer)
+    await db.update(issues)
+      .set({ assigneeAgentId: otherAgentId, executionRunId: otherRunId, checkoutRunId: otherRunId })
+      .where(eq(issues.id, fixture.issueId));
+
+    const first = await proposeSecret("INTERACTION_AUTH_SECRET_1");
+    const nonAdminApp = createIssueInteractionApp(nonAdminBoardActor);
+    const adminApp = createIssueInteractionApp(adminBoardActor);
+
+    // Non-admin board member must be denied on accept, reject, withdraw, and skip
+    expect(
+      (await request(nonAdminApp).post(`/api/issues/${fixture.issueId}/interactions/${first.interactionId}/accept`).send({})).status,
+    ).toBe(403);
+    expect(
+      (await request(nonAdminApp).post(`/api/issues/${fixture.issueId}/interactions/${first.interactionId}/reject`).send({ reason: "no" })).status,
+    ).toBe(403);
+    expect(
+      (await request(nonAdminApp).post(`/api/issues/${fixture.issueId}/interactions/${first.interactionId}/withdraw`).send({ reason: "no" })).status,
+    ).toBe(403);
+    expect(
+      (await request(nonAdminApp).post(`/api/issues/${fixture.issueId}/interactions/${first.interactionId}/skip`).send({ reason: "no" })).status,
+    ).toBe(403);
+
+    // Non-proposer assignee agent must be denied on withdraw
+    const nonProposerAgentApp = createIssueInteractionApp({
+      type: "agent",
+      agentId: otherAgentId,
+      companyId: fixture.companyId,
+      runId: otherRunId,
+      source: "agent_jwt",
+      keyScope: { kind: "standard" },
+    });
+    expect(
+      (await request(nonProposerAgentApp).post(`/api/issues/${fixture.issueId}/interactions/${first.interactionId}/withdraw`).send({ reason: "steal" })).status,
+    ).toBe(403);
+
+    // Proposal and interaction must remain pending after all unauthorized attempts
+    const [stillPending] = await db.select().from(companySecretProposals).where(eq(companySecretProposals.id, first.id));
+    expect(stillPending?.status).toBe("pending");
+    const [stillPendingInteraction] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, first.interactionId));
+    expect(stillPendingInteraction?.status).toBe("pending");
+
+    // Admin can accept the secret-kind interaction
+    const acceptRes = await request(adminApp)
+      .post(`/api/issues/${fixture.issueId}/interactions/${first.interactionId}/accept`)
+      .send({});
+    expect(acceptRes.status).toBe(200);
+    expect(acceptRes.body.status).toBe("accepted");
+    const [approvedProposal] = await db.select().from(companySecretProposals).where(eq(companySecretProposals.id, first.id));
+    expect(approvedProposal?.status).toBe("approved");
+
+    // Admin can reject a secret-kind interaction
+    const second = await proposeSecret("INTERACTION_AUTH_SECRET_2");
+    const rejectRes = await request(adminApp)
+      .post(`/api/issues/${fixture.issueId}/interactions/${second.interactionId}/reject`)
+      .send({ reason: "Not needed" });
+    expect(rejectRes.status).toBe(200);
+    expect(rejectRes.body.status).toBe("rejected");
+    const [rejectedProposal] = await db.select().from(companySecretProposals).where(eq(companySecretProposals.id, second.id));
+    expect(rejectedProposal?.status).toBe("rejected");
+
+    // Admin can skip a secret-kind interaction
+    const third = await proposeSecret("INTERACTION_AUTH_SECRET_3");
+    const skipRes = await request(adminApp)
+      .post(`/api/issues/${fixture.issueId}/interactions/${third.interactionId}/skip`)
+      .send({ reason: "Skipped by admin" });
+    expect(skipRes.status).toBe(200);
+    expect(skipRes.body.status).toBe("cancelled");
+    const [skippedProposal] = await db.select().from(companySecretProposals).where(eq(companySecretProposals.id, third.id));
+    expect(skippedProposal?.status).toBe("withdrawn");
+
+    // Proposing agent can withdraw its own secret-kind interaction
+    await db.update(issues)
+      .set({ assigneeAgentId: fixture.agentId, executionRunId: fixture.heartbeatRunId, checkoutRunId: fixture.heartbeatRunId })
+      .where(eq(issues.id, fixture.issueId));
+    const fourth = await proposeSecret("INTERACTION_AUTH_SECRET_4");
+    const proposerAgentApp = createIssueInteractionApp({
+      type: "agent",
+      agentId: fixture.agentId,
+      companyId: fixture.companyId,
+      runId: fixture.heartbeatRunId,
+      source: "agent_jwt",
+      keyScope: { kind: "standard" },
+    });
+    const withdrawRes = await request(proposerAgentApp)
+      .post(`/api/issues/${fixture.issueId}/interactions/${fourth.interactionId}/withdraw`)
+      .send({ reason: "Proposer withdrew" });
+    expect(withdrawRes.status).toBe(200);
+    expect(withdrawRes.body.status).toBe("cancelled");
+    const [withdrawnProposal] = await db.select().from(companySecretProposals).where(eq(companySecretProposals.id, fourth.id));
+    expect(withdrawnProposal?.status).toBe("withdrawn");
+  });
+
+  it("enforces secret-proposal authorization at the interaction service layer for userId-only callers on secret and binding proposals", async () => {
+    const fixture = await seedRun("SVC-AUTH");
+    const interactionSvc = issueThreadInteractionService(db);
+    const nonAdminUserId = `non-admin-svc-${randomUUID()}`;
+    const adminUserId = `admin-svc-${randomUUID()}`;
+    await db.insert(companyMemberships).values([
+      {
+        companyId: fixture.companyId,
+        principalType: "user",
+        principalId: nonAdminUserId,
+        status: "active",
+        membershipRole: "member",
+      },
+      {
+        companyId: fixture.companyId,
+        principalType: "user",
+        principalId: adminUserId,
+        status: "active",
+        membershipRole: "admin",
+      },
+    ]);
+    await db.insert(principalPermissionGrants).values({
+      companyId: fixture.companyId,
+      principalType: "user",
+      principalId: adminUserId,
+      permissionKey: "agents:configure",
+    });
+
+    const issueRef = {
+      id: fixture.issueId,
+      companyId: fixture.companyId,
+      projectId: null,
+      goalId: null,
+      status: "in_progress",
+    };
+
+    // 1. Secret-kind proposal: non-admin userId-only caller (e.g. plugin-host-services / attention close) is denied
+    const secretPropRes = await request(createAgentApp(fixture))
+      .post("/api/agents/me/secret-proposals")
+      .send({
+        kind: "secret",
+        name: "SERVICE_LAYER_SECRET_AUTH",
+        value: "secret-val-123",
+        justification: "Verify service-layer secret-proposal authorization",
+      });
+    expect(secretPropRes.status).toBe(201);
+    const secretProp = secretPropRes.body as { id: string; interactionId: string };
+
+    await expect(
+      interactionSvc.acceptInteraction(issueRef, secretProp.interactionId, {}, { userId: nonAdminUserId }),
+    ).rejects.toMatchObject({ status: 403 });
+    await expect(
+      interactionSvc.rejectInteraction(issueRef, secretProp.interactionId, { reason: "no" }, { userId: nonAdminUserId }),
+    ).rejects.toMatchObject({ status: 403 });
+    await expect(
+      interactionSvc.withdrawInteraction(issueRef, secretProp.interactionId, { reason: "no" }, { userId: nonAdminUserId }),
+    ).rejects.toMatchObject({ status: 403 });
+    await expect(
+      interactionSvc.skipInteraction(issueRef, secretProp.interactionId, { reason: "no" }, { userId: nonAdminUserId }),
+    ).rejects.toMatchObject({ status: 403 });
+
+    const [secretStillPending] = await db
+      .select()
+      .from(companySecretProposals)
+      .where(eq(companySecretProposals.id, secretProp.id));
+    expect(secretStillPending?.status).toBe("pending");
+
+    // Admin userId-only caller succeeds on reject
+    const rejectedSecret = await interactionSvc.rejectInteraction(
+      issueRef,
+      secretProp.interactionId,
+      { reason: "Admin rejected via service" },
+      { userId: adminUserId },
+    );
+    expect(rejectedSecret.status).toBe("rejected");
+    const [secretAfterAdminReject] = await db
+      .select()
+      .from(companySecretProposals)
+      .where(eq(companySecretProposals.id, secretProp.id));
+    expect(secretAfterAdminReject?.status).toBe("rejected");
+
+    // 2. Binding-kind proposal: non-admin member without agent_config:update grant is denied across all 4 methods
+    const bindingParentRes = await request(createAgentApp(fixture))
+      .post("/api/agents/me/secret-proposals")
+      .send({
+        kind: "secret",
+        name: "SERVICE_LAYER_BINDING_PARENT",
+        value: "secret-val-456",
+        justification: "Parent secret for binding authorization test",
+      });
+    expect(bindingParentRes.status).toBe(201);
+    const bindingPropRes = await request(createAgentApp(fixture))
+      .post("/api/agents/me/secret-proposals")
+      .send({
+        kind: "binding",
+        secretProposalId: bindingParentRes.body.id,
+        configPath: "env.SERVICE_LAYER_BINDING_AUTH",
+        justification: "Verify service-layer binding-proposal authorization",
+      });
+    expect(bindingPropRes.status).toBe(201);
+    const bindingProp = bindingPropRes.body as { id: string; interactionId: string };
+
+    await expect(
+      interactionSvc.acceptInteraction(issueRef, bindingProp.interactionId, {}, { userId: nonAdminUserId }),
+    ).rejects.toMatchObject({ status: 403 });
+    await expect(
+      interactionSvc.rejectInteraction(issueRef, bindingProp.interactionId, { reason: "no" }, { userId: nonAdminUserId }),
+    ).rejects.toMatchObject({ status: 403 });
+    await expect(
+      interactionSvc.withdrawInteraction(issueRef, bindingProp.interactionId, { reason: "no" }, { userId: nonAdminUserId }),
+    ).rejects.toMatchObject({ status: 403 });
+    await expect(
+      interactionSvc.skipInteraction(issueRef, bindingProp.interactionId, { reason: "no" }, { userId: nonAdminUserId }),
+    ).rejects.toMatchObject({ status: 403 });
+
+    // Admin userId-only caller succeeds on withdraw
+    const withdrawnBinding = await interactionSvc.withdrawInteraction(
+      issueRef,
+      bindingProp.interactionId,
+      { reason: "Admin withdrew via service" },
+      { userId: adminUserId },
+    );
+    expect(withdrawnBinding.status).toBe("cancelled");
+    const [bindingAfterAdminWithdraw] = await db
+      .select()
+      .from(companySecretProposals)
+      .where(eq(companySecretProposals.id, bindingProp.id));
+    expect(bindingAfterAdminWithdraw?.status).toBe("withdrawn");
+
+    // 3. Terminal issue close/cancel and comment undo must not expire a pending
+    // secret-kind proposal or cascade-reject dependent bindings for non-admin actors.
+    const terminalSecretRes = await request(createAgentApp(fixture))
+      .post("/api/agents/me/secret-proposals")
+      .send({
+        kind: "secret",
+        name: "TERMINAL_EXPIRE_AUTH_SECRET",
+        value: "secret-val-789",
+        justification: "Verify terminal/undo expiration requires secret admin",
+      });
+    expect(terminalSecretRes.status).toBe(201);
+    const terminalSecret = terminalSecretRes.body as { id: string; interactionId: string };
+
+    const dependentBindingRes = await request(createAgentApp(fixture))
+      .post("/api/agents/me/secret-proposals")
+      .send({
+        kind: "binding",
+        secretProposalId: terminalSecret.id,
+        configPath: "env.TERMINAL_EXPIRE_AUTH_BINDING",
+        justification: "Dependent binding must not cascade-reject on non-admin close/undo",
+      });
+    expect(dependentBindingRes.status).toBe(201);
+    const dependentBinding = dependentBindingRes.body as { id: string; interactionId: string };
+
+    const nonAdminClosed = await interactionSvc.expirePendingInteractionsForTerminalIssue(
+      { id: fixture.issueId, companyId: fixture.companyId, status: "cancelled" },
+      { userId: nonAdminUserId },
+    );
+    expect(nonAdminClosed).toEqual([]);
+
+    const nonAdminUndone = await interactionSvc.expirePendingInteractionsForUndoneMessage(
+      { id: fixture.issueId, companyId: fixture.companyId },
+      [terminalSecret.interactionId, dependentBinding.interactionId],
+      { userId: nonAdminUserId },
+    );
+    expect(nonAdminUndone).toEqual([]);
+
+    const [secretStillPendingAfterNonAdmin] = await db
+      .select()
+      .from(companySecretProposals)
+      .where(eq(companySecretProposals.id, terminalSecret.id));
+    const [bindingStillPendingAfterNonAdmin] = await db
+      .select()
+      .from(companySecretProposals)
+      .where(eq(companySecretProposals.id, dependentBinding.id));
+    expect(secretStillPendingAfterNonAdmin?.status).toBe("pending");
+    expect(bindingStillPendingAfterNonAdmin?.status).toBe("pending");
+
+    // Admin actor closing/cancelling the issue expires the secret proposal and cascade-rejects its dependent binding.
+    const adminClosed = await interactionSvc.expirePendingInteractionsForTerminalIssue(
+      { id: fixture.issueId, companyId: fixture.companyId, status: "cancelled" },
+      { userId: adminUserId },
+    );
+    expect(adminClosed.map((row) => row.id)).toContain(terminalSecret.interactionId);
+
+    const [secretAfterAdminClose] = await db
+      .select()
+      .from(companySecretProposals)
+      .where(eq(companySecretProposals.id, terminalSecret.id));
+    const [bindingAfterAdminClose] = await db
+      .select()
+      .from(companySecretProposals)
+      .where(eq(companySecretProposals.id, dependentBinding.id));
+    expect(secretAfterAdminClose?.status).toBe("expired");
+    expect(bindingAfterAdminClose?.status).toBe("rejected");
+  });
+
+  it("enforces self-only validation and derives default env var name on secret proposals", async () => {
+    const fixture = await seedRun("SEC-SELF-VAL");
+    const reportAgentId = randomUUID();
+    await db.insert(agents).values({
+      id: reportAgentId,
+      companyId: fixture.companyId,
+      name: "Downward Report",
+      role: "engineer",
+      reportsTo: fixture.agentId,
+      adapterType: "codex_local",
+      adapterConfig: {},
+      permissions: {},
+      status: "idle",
+    });
+
+    // Reject specifying another agent via targetAgentId (even a downward report)
+    const otherTargetRes = await request(createAgentApp(fixture))
+      .post("/api/agents/me/secret-proposals")
+      .send({
+        kind: "secret",
+        name: "integrations/vendor/api-token",
+        value: "secret-other-target",
+        justification: "Attempt to grant to another agent",
+        grantSelfAccess: true,
+        envVarName: "VENDOR_API_TOKEN",
+        targetAgentId: reportAgentId,
+      });
+    expect(otherTargetRes.status).toBe(403);
+
+    // Reject specifying multiple agents via targetAgentIds / agentIds / grantAgentIds
+    for (const extraField of [
+      { targetAgentIds: [fixture.agentId, reportAgentId] },
+      { agentIds: [reportAgentId] },
+      { grantAgentIds: [reportAgentId] },
+    ]) {
+      const multiTargetRes = await request(createAgentApp(fixture))
+        .post("/api/agents/me/secret-proposals")
+        .send({
+          kind: "secret",
+          name: "integrations/vendor/api-token",
+          value: "secret-multi-target",
+          justification: "Attempt to grant to multiple agents",
+          grantSelfAccess: true,
+          ...extraField,
+        });
+      expect(multiTargetRes.status).toBe(403);
+    }
+
+    // Reject invalid envVarName and conflicting grantSelfAccess: false
+    const badEnvRes = await request(createAgentApp(fixture))
+      .post("/api/agents/me/secret-proposals")
+      .send({
+        kind: "secret",
+        name: "integrations/vendor/api-token",
+        value: "secret-bad-env",
+        justification: "Bad env var name",
+        envVarName: "123_INVALID",
+      });
+    expect(badEnvRes.status).toBe(422);
+
+    const conflictFlagRes = await request(createAgentApp(fixture))
+      .post("/api/agents/me/secret-proposals")
+      .send({
+        kind: "secret",
+        name: "integrations/vendor/api-token",
+        value: "secret-conflict-flag",
+        justification: "Conflicting flags",
+        grantSelfAccess: false,
+        envVarName: "VENDOR_API_TOKEN",
+      });
+    expect(conflictFlagRes.status).toBe(422);
+
+    // Default env var name derivation from secret leaf name when grantSelfAccess: true
+    const defaultEnvRes = await request(createAgentApp(fixture))
+      .post("/api/agents/me/secret-proposals")
+      .send({
+        kind: "secret",
+        name: "integrations/vendor/api-token",
+        value: "secret-default-env",
+        justification: "Need default env var name",
+        grantSelfAccess: true,
+      });
+    expect(defaultEnvRes.status).toBe(201);
+    expect(defaultEnvRes.body.selfEnvVarName).toBe("API_TOKEN");
+
+    // Explicit targetAgentId matching self is allowed
+    const explicitSelfRes = await request(createAgentApp(fixture))
+      .post("/api/agents/me/secret-proposals")
+      .send({
+        kind: "secret",
+        name: "integrations/vendor/custom-key",
+        value: "secret-explicit-self",
+        justification: "Need custom env var name",
+        envVarName: "CUSTOM_VENDOR_KEY",
+        targetAgentId: fixture.agentId,
+      });
+    expect(explicitSelfRes.status).toBe(201);
+    expect(explicitSelfRes.body.selfEnvVarName).toBe("CUSTOM_VENDOR_KEY");
+  });
+
+  it("creates the secret and binds the proposing agent env var in one single approval", async () => {
+    const fixture = await seedRun("SEC-SELF-EXEC");
+    const createRes = await request(createAgentApp(fixture))
+      .post("/api/agents/me/secret-proposals")
+      .send({
+        kind: "secret",
+        name: "integrations/xai/api-key",
+        description: "xAI API key for research",
+        value: "xai-live-secret-value-123",
+        justification: "Needed to run Grok research queries",
+        grantSelfAccess: true,
+        envVarName: "XAI_API_KEY",
+      });
+    expect(createRes.status).toBe(201);
+    const createdProposal = createRes.body as {
+      id: string;
+      interactionId: string;
+      selfEnvVarName: string;
+    };
+    expect(createdProposal.selfEnvVarName).toBe("XAI_API_KEY");
+
+    // Verify linked interaction payload surfaces selfEnvVarName and combined copy
+    const [interaction] = await db
+      .select()
+      .from(issueThreadInteractions)
+      .where(eq(issueThreadInteractions.id, createdProposal.interactionId));
+    expect(interaction).toBeTruthy();
+    const interactionPayload = interaction!.payload as unknown as Record<string, unknown>;
+    expect(interactionPayload.acceptLabel).toBe("Approve & grant");
+    expect((interactionPayload.secretProposal as Record<string, unknown>).selfEnvVarName).toBe("XAI_API_KEY");
+
+    // Approve via the single proposal approve endpoint
+    const approveRes = await request(createBoardApp(fixture))
+      .post(`/api/companies/${fixture.companyId}/secret-proposals/${createdProposal.id}/approve`)
+      .send({});
+    expect(approveRes.status).toBe(200);
+    expect(approveRes.body.status).toBe("approved");
+    expect(approveRes.body.createdSecretId).toBeTruthy();
+    expect(approveRes.body.appliedBindingConfigPath).toBe("env.XAI_API_KEY");
+    expect(approveRes.body.selfEnvVarName).toBe("XAI_API_KEY");
+
+    const createdSecretId = approveRes.body.createdSecretId as string;
+
+    // Secret exists in company_secrets
+    const [savedSecret] = await db
+      .select()
+      .from(companySecrets)
+      .where(eq(companySecrets.id, createdSecretId));
+    expect(savedSecret?.name).toBe("integrations/xai/api-key");
+
+    // Proposing agent's adapterConfig.env.XAI_API_KEY is bound to the new secret
+    const [updatedAgent] = await db
+      .select()
+      .from(agents)
+      .where(eq(agents.id, fixture.agentId));
+    const adapterEnv = ((updatedAgent?.adapterConfig as Record<string, unknown>)?.env ?? {}) as Record<
+      string,
+      unknown
+    >;
+    expect(adapterEnv.XAI_API_KEY).toMatchObject({
+      type: "secret_ref",
+      secretId: createdSecretId,
+      version: "latest",
+    });
+
+    // company_secret_bindings row is synced for the proposing agent
+    const bindings = await db
+      .select()
+      .from(companySecretBindings)
+      .where(
+        and(
+          eq(companySecretBindings.companyId, fixture.companyId),
+          eq(companySecretBindings.targetType, "agent"),
+          eq(companySecretBindings.targetId, fixture.agentId),
+          eq(companySecretBindings.secretId, createdSecretId),
+        ),
+      );
+    expect(bindings).toHaveLength(1);
+    expect(bindings[0]?.configPath).toBe("env.XAI_API_KEY");
+
+    // Ciphertext scrubbed & interaction marked executed
+    const [dbProposal] = await db
+      .select()
+      .from(companySecretProposals)
+      .where(eq(companySecretProposals.id, createdProposal.id));
+    expect(dbProposal?.valueCiphertext).toBeNull();
+    expect(dbProposal?.appliedBindingConfigPath).toBe("env.XAI_API_KEY");
+
+    const [updatedInteraction] = await db
+      .select()
+      .from(issueThreadInteractions)
+      .where(eq(issueThreadInteractions.id, createdProposal.interactionId));
+    expect(updatedInteraction?.status).toBe("accepted");
+    expect(
+      (updatedInteraction?.result as unknown as Record<string, Record<string, unknown>>)?.secretProposal?.status,
+    ).toBe("executed");
+  });
+
+  it("rolls back secret creation when self-access env var conflicts with an existing binding", async () => {
+    const fixture = await seedRun("SEC-SELF-CONFLICT");
+    await db
+      .update(agents)
+      .set({
+        adapterConfig: {
+          env: {
+            EXISTING_KEY: { type: "plain", value: "already-configured" },
+          },
+        },
+      })
+      .where(eq(agents.id, fixture.agentId));
+
+    const createRes = await request(createAgentApp(fixture))
+      .post("/api/agents/me/secret-proposals")
+      .send({
+        kind: "secret",
+        name: "integrations/conflict/existing-key",
+        value: "new-secret-value-456",
+        justification: "Try to overwrite existing env var",
+        grantSelfAccess: true,
+        envVarName: "EXISTING_KEY",
+      });
+    expect(createRes.status).toBe(201);
+    const proposalId = createRes.body.id as string;
+
+    const approveRes = await request(createBoardApp(fixture))
+      .post(`/api/companies/${fixture.companyId}/secret-proposals/${proposalId}/approve`)
+      .send({});
+    expect(approveRes.status).toBe(409);
+
+    // Neither the secret nor the proposal approval should have persisted
+    const secretsAfter = await db
+      .select()
+      .from(companySecrets)
+      .where(eq(companySecrets.companyId, fixture.companyId));
+    expect(secretsAfter).toHaveLength(0);
+
+    const [proposalAfter] = await db
+      .select()
+      .from(companySecretProposals)
+      .where(eq(companySecretProposals.id, proposalId));
+    expect(proposalAfter?.status).toBe("pending");
+  });
+
+  it("requires direct approval before approving a dependent binding when the prerequisite secret requests self-access", async () => {
+    const fixture = await seedRun("SEC-SELF-CASCADE");
+    const reportAgentId = randomUUID();
+    await db.insert(agents).values({
+      id: reportAgentId,
+      companyId: fixture.companyId,
+      name: "Cascade Report",
+      role: "engineer",
+      reportsTo: fixture.agentId,
+      adapterType: "codex_local",
+      adapterConfig: {},
+      permissions: {},
+      status: "idle",
+    });
+
+    const secretRes = await request(createAgentApp(fixture))
+      .post("/api/agents/me/secret-proposals")
+      .send({
+        kind: "secret",
+        name: "integrations/cascade/api-key",
+        value: "cascade-secret-val-789",
+        justification: "Need secret for self and report",
+        grantSelfAccess: true,
+        envVarName: "CASCADE_SELF_KEY",
+      });
+    expect(secretRes.status).toBe(201);
+    const secretProposalId = secretRes.body.id as string;
+
+    const bindingRes = await request(createAgentApp(fixture))
+      .post("/api/agents/me/secret-proposals")
+      .send({
+        kind: "binding",
+        secretProposalId,
+        targetAgentId: reportAgentId,
+        configPath: "env.CASCADE_REPORT_KEY",
+        justification: "Report also needs the secret",
+      });
+    expect(bindingRes.status).toBe(201);
+    const bindingProposalId = bindingRes.body.id as string;
+
+    // Cascade approval must refuse to silently grant undisclosed self-access
+    const cascadeRes = await request(createBoardApp(fixture))
+      .post(`/api/companies/${fixture.companyId}/secret-proposals/${bindingProposalId}/approve`)
+      .send({ cascade: true });
+    expect(cascadeRes.status).toBe(409);
+    expect(cascadeRes.body.error).toContain("self-access");
+
+    const secretsAfterCascadeAttempt = await db
+      .select()
+      .from(companySecrets)
+      .where(eq(companySecrets.companyId, fixture.companyId));
+    expect(secretsAfterCascadeAttempt).toHaveLength(0);
+
+    // Approving the prerequisite secret proposal directly grants self-access explicitly
+    const directSecretApproveRes = await request(createBoardApp(fixture))
+      .post(`/api/companies/${fixture.companyId}/secret-proposals/${secretProposalId}/approve`)
+      .send({});
+    expect(directSecretApproveRes.status).toBe(200);
+    expect(directSecretApproveRes.body.appliedBindingConfigPath).toBe("env.CASCADE_SELF_KEY");
+
+    // Now approving the dependent binding succeeds and binds the report
+    const bindingApproveRes = await request(createBoardApp(fixture))
+      .post(`/api/companies/${fixture.companyId}/secret-proposals/${bindingProposalId}/approve`)
+      .send({});
+    expect(bindingApproveRes.status).toBe(200);
+    expect(bindingApproveRes.body.status).toBe("approved");
+
+    const [approvedSecretProposal] = await db
+      .select()
+      .from(companySecretProposals)
+      .where(eq(companySecretProposals.id, secretProposalId));
+    expect(approvedSecretProposal?.status).toBe("approved");
+    expect(approvedSecretProposal?.createdSecretId).toBeTruthy();
+    expect(approvedSecretProposal?.appliedBindingConfigPath).toBe("env.CASCADE_SELF_KEY");
+
+    const [proposerAfter] = await db
+      .select()
+      .from(agents)
+      .where(eq(agents.id, fixture.agentId));
+    const proposerEnv = ((proposerAfter?.adapterConfig as Record<string, unknown>)?.env ?? {}) as Record<string, unknown>;
+    expect(proposerEnv.CASCADE_SELF_KEY).toMatchObject({
+      type: "secret_ref",
+      secretId: approvedSecretProposal!.createdSecretId,
+      version: "latest",
+    });
+
+    const [reportAfter] = await db
+      .select()
+      .from(agents)
+      .where(eq(agents.id, reportAgentId));
+    const reportEnv = ((reportAfter?.adapterConfig as Record<string, unknown>)?.env ?? {}) as Record<string, unknown>;
+    expect(reportEnv.CASCADE_REPORT_KEY).toMatchObject({
+      type: "secret_ref",
+      secretId: approvedSecretProposal!.createdSecretId,
+      version: "latest",
+    });
+  });
+
+  it("does not include a new config path in rejection comments for self-access secret proposals", async () => {
+    const fixture = await seedRun("SEC-SELF-REJECT");
+    const secretRes = await request(createAgentApp(fixture))
+      .post("/api/agents/me/secret-proposals")
+      .send({
+        kind: "secret",
+        name: "integrations/reject/api-key",
+        value: "reject-secret-val-123",
+        justification: "Need secret",
+        grantSelfAccess: true,
+        envVarName: "REJECTED_SELF_KEY",
+      });
+    expect(secretRes.status).toBe(201);
+    const proposalId = secretRes.body.id as string;
+
+    const rejectRes = await request(createBoardApp(fixture))
+      .post(`/api/companies/${fixture.companyId}/secret-proposals/${proposalId}/reject`)
+      .send({ reason: "Not needed" });
+    expect(rejectRes.status).toBe(200);
+
+    const comments = await db
+      .select()
+      .from(issueComments)
+      .where(eq(issueComments.issueId, fixture.issueId));
+    const resolutionComment = comments.find((c) => c.body.includes("Secret proposal resolution"));
+    expect(resolutionComment?.body).toContain("Status: **rejected**");
+    expect(resolutionComment?.body).not.toContain("New config path");
+    expect(resolutionComment?.body).not.toContain("REJECTED_SELF_KEY");
   });
 });

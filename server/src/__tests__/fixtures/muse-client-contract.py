@@ -1,6 +1,6 @@
 """Exercise the shipped client with synthetic responses; never contacts a provider."""
 import copy
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
 from email.message import Message
 import hashlib
 import importlib.util
@@ -1280,6 +1280,33 @@ class WorkerRoundTrips(unittest.TestCase):
     report = {"schema": "paperclip.run_result.v1", "summary": "Exact reply ✅", "reportedWorkDisposition": "done"}
     empty = {"bindingId": BINDING, "generation": 1, "items": [], "nextCursor": 12}
 
+    def test_receipt_handoff_preserves_the_journal_and_never_resends(self):
+        key = "accept:handoff"
+        command = {"command": "accept", "assignmentId": ASSIGNMENT}
+        with patch.object(client_module, "http", side_effect=TimeoutError()):
+            with self.assertRaises(TimeoutError):
+                self.client.command(key, command)
+        path = self.client.journal_path(key)
+        saved = path.read_bytes()
+        request_id = json.loads(saved)["command"]["requestId"]
+        self.reopen()
+        url = ORIGIN + "/api/muse/v1/queries"
+        headers = Message()
+        headers["Content-Type"] = "application/json"
+        interruption = urllib.error.HTTPError(url, 409, "Conflict", headers, io.BytesIO(b'{"code":"muse_controller_reconnecting"}'))
+        with patch.object(client_module.HTTP, "open", side_effect=interruption) as transport:
+            with self.assertRaisesRegex(RuntimeError, "Paperclip HTTP 409"):
+                self.client.run_step(key, command)
+            transport.assert_called_once()
+            lookup = json.loads(transport.call_args.args[0].data)
+            self.assertEqual(lookup, {"version": 1, "query": "operation.receipt", "assignmentId": ASSIGNMENT, "requestId": request_id})
+        self.assertEqual(path.read_bytes(), saved)
+        self.reopen()
+        with patch.object(client_module, "http", return_value={"status": "accepted"}) as transport:
+            self.assertEqual(self.client.run_step(key, command), {"status": "accepted"})
+            transport.assert_called_once()
+            self.assertEqual(transport.call_args.args[1], lookup)
+
     def test_missing_admission_receipt_replays_exact_original_command_once(self):
         command = {"command": "accept", "assignmentId": ASSIGNMENT}
         with patch.object(client_module, "http", side_effect=RuntimeError("Synthetic command never reached admission")):
@@ -1841,13 +1868,77 @@ class TaskAccessClient(unittest.TestCase):
         self.assertTrue(sent[1]["continuationPersisted"])
         self.assertNotEqual(sent[1]["requestId"], sent[0]["requestId"])
 
-    def cli(self, args, body, transport):
+    def cli(self, args, body, transport, *, binding=None):
         stdout = io.StringIO()
-        with (patch.object(sys, "argv", ["client.py", "--binding", BINDING, *args]),
+        with (patch.object(sys, "argv", ["client.py", "--binding", binding or BINDING, *args]),
               patch.object(sys, "stdin", io.StringIO(json.dumps(body))),
               patch.object(client_module, "http", side_effect=transport), redirect_stdout(stdout)):
             client_module.main()
         return json.loads(stdout.getvalue())
+
+    def assert_pickup_recovery(self, pages):
+        with patch.object(client_module, "http", return_value=pages["identity"]) as transport:
+            status = self.client.status()
+        transport.assert_called_once_with(ORIGIN + "/api/muse/v1/queries", {
+            "version": 1, "query": "identify", "clientVersion": client_module.VERSION,
+        }, CREDENTIAL_NAME)
+        self.assertEqual(status["bindingId"], pages["first"]["bindingId"])
+        self.client.close()
+        path = self.client.directory / "mailbox.json"
+        assignment = pages["first"]["offer"]["assignmentId"]
+        revision = pages["first"]["offer"]["revision"]
+        mailbox = {"query": "mailbox", "after": 0, "includeOffer": True}
+
+        def read(value, response):
+            def transport(url, body, credential):
+                self.assertEqual(url, ORIGIN + "/api/muse/v1/queries")
+                self.assertEqual(credential, CREDENTIAL_NAME)
+                self.assertEqual(body, {"version": 1, **value})
+                if isinstance(response, Exception):
+                    raise response
+                return response
+            args = ["pickup", "--brief"] if value == mailbox else ["query"]
+            observed = Mock(side_effect=transport)
+            result = self.cli(args, value, observed)
+            observed.assert_called_once()
+            return result
+
+        with self.assertRaisesRegex(RuntimeError, "lost response"):
+            read(mailbox, RuntimeError("lost response"))
+        self.assertFalse(path.exists())
+        duplicate = read(mailbox, pages["duplicate"])
+        self.assertNotIn("offer", duplicate)
+        self.assertNotIn("directReply", duplicate)
+        self.assertIn("recoverRevision", duplicate["instructions"])
+        request = {"query": "assignment.read", "assignmentId": duplicate["assignmentId"],
+                   "recoverRevision": duplicate["revision"]}
+        self.assertEqual((request["assignmentId"], request["recoverRevision"]), (assignment, revision))
+        for name in ("duplicate", "mixed", "empty"):
+            read(mailbox, pages["first"])
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            with closing(client_module.Client(BINDING)) as client:
+                self.assertEqual(client.saved_offer(assignment), pages["first"]["offer"])
+            self.assertEqual(read(mailbox, pages[name]), pages[name])
+            before = path.read_bytes()
+            self.assertEqual(json.loads(before)["ackedThrough"], 0)
+            self.assertEqual(json.loads(before)["batch"], pages[name])
+            result = read(request, pages["recovered"])
+            self.assertEqual(result["original"]["assignmentId"], assignment)
+            self.assertEqual(result["original"]["revision"], revision)
+            self.assertNotIn("offer", result)
+            self.assertNotIn("directReply", result)
+            self.assertEqual(path.read_bytes(), before)
+            with closing(client_module.Client(BINDING)) as client:
+                with self.assertRaisesRegex(RuntimeError, "No matching offer"):
+                    client.saved_offer(assignment)
+        controls = ("held", "stopped") if client_module.VERSION == "11" else ("stopped",)
+        for name in controls:
+            page = read(mailbox, pages[name])
+            self.assertNotIn("recoverRevision", page.get("instructions", ""))
+            self.assertNotIn("offer", page)
+            self.assertNotIn("directReply", page)
+        self.assertFalse(self.client.journal_path("accept:" + assignment).exists())
+        self.assertEqual(json.loads(path.read_bytes())["ackedThrough"], 0)
 
     def test_installed_cli_queries_live_data_without_admission(self):
         self.client.close()
@@ -2196,6 +2287,58 @@ class TaskAccessClient(unittest.TestCase):
         self.assertEqual(outside.read_bytes(), original_wrapper)
         self.assertEqual(journal.read_bytes(), original)
 
+    def test_fresh_candidate_uses_release_pins_and_an_isolated_journal(self):
+        previous, command, journal = self.configure_real_v10()
+        old_hook = client_module.HOOK_ROOT / ("paperclip-muse-" + BINDING + ".sh")
+        preserved = {p: p.read_bytes() for p in (journal, previous / "mailbox.json", old_hook, self.client.skill_path())}
+        binding = "50000000-0000-4000-8000-000000000001"
+        directory = client_module.ROOT / binding
+        wrapper = client_module.HOOK_ROOT / ("paperclip-muse-" + binding + ".sh")
+        script = Path(__file__).resolve().parents[4] / "scripts/muse-fresh-install.mjs"
+        args = ["node", str(script), ORIGIN, binding, "3", SCOPE["companyId"], SCOPE["agentId"]]
+        setup = ["configure", "--origin", ORIGIN, "--company-id", SCOPE["companyId"], "--company-name", SCOPE["companyName"],
+                 "--agent-id", SCOPE["agentId"], "--agent-name", SCOPE["agentName"]]
+        offline = Mock()
+        self.assertEqual(self.cli(setup, {}, offline, binding=binding)["version"], "11")
+        offline.assert_not_called()
+        self.assertFalse(wrapper.exists())
+        current = {**identity(), "generation": 3, "bindingId": binding, "idleOperations": ["task.update"]}
+        transport = Mock(return_value=current)
+        status = self.cli(["status"], {}, transport, binding=binding)
+        transport.assert_called_once_with(ORIGIN + "/api/muse/v1/queries", {"version": 1, "query": "identify", "clientVersion": "11"},
+                                          "custom.paperclip-muse-" + binding)
+        self.assertEqual((status["statePath"], status["localClientVersion"], status["localPendingCommands"]), (str(directory), "11", 0))
+        self.assertIn("task.update", status["idleOperations"])
+        self.assertEqual(json.loads((directory / "receiver.json").read_text())["bindingId"], binding)
+        self.assertIn('"generation": 3', Path(status["skillPath"]).read_text())
+        self.assertEqual(stat.S_IMODE(wrapper.stat().st_mode), 0o700)
+        self.assertEqual(wrapper.read_text(), f'#!/usr/bin/env bash\nexec bash "$HOME/.config/paperclip-muse/v11/detector.sh" "{binding}"\n')
+        sent = Mock(return_value={"status": "created", "issueId": ASSIGNMENT})
+        self.cli(["command", "--key", "create:original"], command, sent, binding=binding)
+        sent.assert_called_once()
+        fresh = json.loads((directory / "journal" / journal.name).read_text())
+        self.assertNotEqual(fresh["command"]["requestId"], json.loads(journal.read_text())["command"]["requestId"])
+        self.assertEqual({p: p.read_bytes() for p in preserved}, preserved)
+        self.assertFalse((previous.parent / binding).exists())
+
+        plan = subprocess.check_output(args, text=True, timeout=5)
+        self.assertIn(ORIGIN + "/api/muse/v1/assets/11/", plan)
+        self.assertIn(hashlib.sha256(wrapper.read_bytes()).hexdigest(), plan)
+        manifest = {"version": 1, "assetVersion": 11, "clientVersion": "11", "assets": {}}
+        for asset in client_module.REQUIRED_ASSETS:
+            digest = hashlib.sha256((client_module.ROOT / asset).read_bytes()).hexdigest()
+            self.assertIn(digest, plan)
+            manifest["assets"][asset] = {"sha256": digest}
+        raw = json.dumps(manifest, separators=(",", ":")).encode()
+        self.assertIn(hashlib.sha256(raw).hexdigest(), plan)
+        self.assertNotIn("pairing_ticket", plan)
+        self.assertNotIn("hooks.update", plan)
+        self.assertNotIn(hashlib.sha256(wrapper.read_bytes().rstrip(b"\n") + b" v10\n").hexdigest(), plan)
+        for index, invalid in ((2, ORIGIN + "/?code=private"), (3, binding + "-2"), (4, "0"), (5, "x\ny"), (6, "")):
+            rejected = subprocess.run([*args[:index], invalid, *args[index + 1:]], capture_output=True, timeout=5)
+            self.assertEqual((rejected.returncode, rejected.stdout), (2, b""))
+            self.assertNotIn(b"private", rejected.stderr)
+
     def test_fresh_configuration_waits_for_authorized_version_before_publishing(self):
         self.client.close()
         shutil.rmtree(self.client.directory)
@@ -2220,6 +2363,37 @@ class TaskAccessClient(unittest.TestCase):
             self.assertFalse((self.client.directory / "receiver.json").exists())
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--detector-status"]:
+        proof = json.load(sys.stdin)
+        BINDING, SCOPE = proof["statuses"][0]["bindingId"], proof["scope"]
+        CREDENTIAL_NAME = "custom.paperclip-muse-" + BINDING
+        fixture = ClientContract()
+
+        def check_status():
+            fixture.client.close()
+            for status in proof["statuses"]:
+                stdout = io.StringIO()
+                with (patch.object(sys, "argv", ["client.py", "--binding", BINDING, "status"]),
+                      patch.object(client_module, "http", return_value=copy.deepcopy(status)) as transport,
+                      redirect_stdout(stdout)):
+                    client_module.main()
+                transport.assert_called_once_with(ORIGIN + "/api/muse/v1/queries",
+                    {"version": 1, "query": "identify", "clientVersion": client_module.VERSION}, CREDENTIAL_NAME)
+                result = json.loads(stdout.getvalue())
+                fixture.assertEqual(result["localClientVersion"], client_module.VERSION)
+                fixture.assertEqual({key: result[key] for key in status}, status)
+                fixture.assertEqual(result.get("instructions"), status.get("instructions"))
+
+        case = unittest.FunctionTestCase(check_status, setUp=fixture.setUp, tearDown=fixture.tearDown)
+        sys.exit(0 if unittest.TextTestRunner().run(case).wasSuccessful() else 1)
+    if sys.argv[1:] == ["--pickup-recovery"]:
+        sequence = json.load(sys.stdin)
+        BINDING, SCOPE = sequence["first"]["bindingId"], sequence["scope"]
+        CREDENTIAL_NAME = "custom.paperclip-muse-" + BINDING
+        fixture = TaskAccessClient()
+        case = unittest.FunctionTestCase(lambda: fixture.assert_pickup_recovery(sequence),
+                                         setUp=fixture.setUp, tearDown=fixture.tearDown)
+        sys.exit(0 if unittest.TextTestRunner().run(case).wasSuccessful() else 1)
     if sys.argv[1:] == ["--legacy-late-correction"]:
         proof = json.load(sys.stdin)
         fixture = WorkerRoundTrips()

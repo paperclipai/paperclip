@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 
+import { ExternalTurnTiming } from "./external-turn-timing.js";
 import type { AdapterRuntimeEvent } from "../../adapters/index.js";
 import { getActiveStepContext } from "@paperclipai/adapter-utils/acpx-engine/startup-timing";
 import type { StartupTraceContextHandle } from "../../instrumentation.js";
@@ -70,6 +71,65 @@ function createRecordingTraceContext(): {
 }
 
 describe("native runner performance trace", () => {
+  it("counts overlapping first-turn inputs once and preserves each promise and result", async () => {
+    const timing = new ExternalTurnTiming();
+    const clock = vi.spyOn(performance, "now").mockReturnValue(150);
+    try {
+      let resolve!: (value: string) => void;
+      const attachment = new Promise<string>(done => { resolve = done; });
+      const read = timing.observeInput(() => attachment);
+      expect(read()).toBe(attachment);
+      clock.mockReturnValue(160);
+      await expect(timing.observeInput(async () => "queued")()).resolves.toBe("queued");
+      clock.mockReturnValue(180);
+      resolve("file");
+      await expect(attachment).resolves.toBe("file");
+      timing.admissionStartedAt = 100;
+      timing.admittedAt = 108;
+      timing.checkpoint.startedAt = 129;
+      timing.checkpointSavedAt = 140;
+      expect(timing.attributes(43)).toEqual({
+        sessionAdmissionMs: 8, initialSnapshotMs: 21, initialCheckpointMs: 11,
+        checkpointToInputsMs: 10, firstTurnInputsMs: 30, dispatchAppendMs: 43,
+      });
+    } finally { clock.mockRestore(); }
+  });
+
+  it("exports only numeric external startup durations on the existing submit span and event", async () => {
+    const { traceContext, spans } = createRecordingTraceContext();
+    const events: AdapterRuntimeEvent[] = [];
+    const trace = createNativeRunTrace({ runId: "submit", startedAtMs: 1000, traceContext,
+      onEvent: async event => { events.push(event); } });
+    await trace.record({
+      name: "runner.turn.submit", startedAtMs: 1100, endedAtMs: 1200,
+      attributes: {
+        sessionAdmissionMs: 21, initialCheckpointMs: 0, sessionAppendMs: 75,
+        initialSnapshotMs: "private/path", firstTurnInputsMs: -1,
+        checkpointToInputsMs: true, dispatchAppendMs: NaN, rawCommand: "private/path",
+      },
+    }, { deferRunLog: true });
+    await trace.record({ name: "runner.session.bootstrap", startedAtMs: 1000, endedAtMs: 1100,
+      attributes: { sessionAdmissionMs: 1 } });
+    await trace.finish("ok");
+    expect(spans.find(span => span.name === "runner.session.bootstrap")?.attributes)
+      .not.toHaveProperty(["paperclip.native.span.sessionAdmissionMs"]);
+    expect(events.find(event => event.payload?.span === "runner.session.bootstrap")?.payload)
+      .not.toHaveProperty("sessionAdmissionMs");
+    const submitted = spans.filter(span => span.name === "runner.turn.submit");
+    const rows = events.filter(event => event.payload?.span === "runner.turn.submit");
+    expect(submitted).toHaveLength(1);
+    expect(rows).toHaveLength(1);
+    const fields = { sessionAdmissionMs: 21, initialCheckpointMs: 0, sessionAppendMs: 75 };
+    expect(submitted[0]?.attributes).toMatchObject(Object.fromEntries(
+      Object.entries(fields).map(([key, value]) => [`paperclip.native.span.${key}`, value]),
+    ));
+    expect(rows[0]?.payload).toMatchObject({ durationMs: 100, ...fields });
+    for (const key of ["initialSnapshotMs", "firstTurnInputsMs", "checkpointToInputsMs", "dispatchAppendMs", "rawCommand"]) {
+      expect(submitted[0]?.attributes).not.toHaveProperty([`paperclip.native.span.${key}`]);
+      expect(rows[0]?.payload).not.toHaveProperty(key);
+    }
+  });
+
   it("records the named check of a failed measurement on its run event", async () => {
     const {traceContext}=createRecordingTraceContext();
     const events: Array<Record<string, unknown>> = [];

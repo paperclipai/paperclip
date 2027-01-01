@@ -6,17 +6,22 @@ import { accountSessionQueryOptions } from "@/api/companies-query";
 import { describeError } from "@/api/errors";
 import { issuesApi } from "@/api/issues";
 import { useCompany } from "@/context/CompanyContext";
+import { useWindowSessionBoundary } from "@/hooks/useIssueHistoryWindow";
 import {
   resolveMinichatDefaultAgentId,
   useOptionalMinichat,
 } from "@/context/MinichatContext";
+import { externalAgentProvider } from "@/lib/external-agent-provider";
 import { companyAgentsQuery } from "@/lib/company-agents-query";
+import { agentChatsListQuery } from "@/lib/agent-chats-query";
+import { chatCommentPositions, isConversationSessionStartComment } from "@/lib/chat-session-order";
 import { queryKeys } from "@/lib/queryKeys";
 import {
   recordAgentChatVisit,
   useRecentAgentChats,
 } from "@/lib/recent-agent-chats";
 import { agentRouteRef } from "@/lib/utils";
+import { MinichatExternalRunStatus } from "./MinichatExternalRunStatus";
 import { MinichatWindow } from "./MinichatWindow";
 import {
   toMinichatPageContextPayload,
@@ -39,12 +44,24 @@ function commentToMinichatMessage(comment: IssueComment): MinichatMessage | null
   if (comment.authorType === "system") return null;
   return {
     id: comment.id,
+    sessionStart: isConversationSessionStartComment(comment),
     author: isUser ? "user" : "agent",
     agentId: comment.authorAgentId ?? undefined,
     body: comment.body,
     timestamp: formatShortTime(comment.createdAt),
     pageContext: comment.metadata?.pageContext ?? null,
   };
+}
+
+export function minichatMessages(comments: IssueComment[]): MinichatMessage[] {
+  const visible = comments.filter(comment => !comment.deletedAt);
+  const positions = chatCommentPositions(visible, "minichat");
+  visible.sort((a, b) => {
+    const left = positions.get(a.id)!;
+    const right = positions.get(b.id)!;
+    return left.ms - right.ms || left.order - right.order || a.id.localeCompare(b.id);
+  });
+  return visible.flatMap(comment => commentToMinichatMessage(comment) ?? []);
 }
 
 function createClientRequestId(): string {
@@ -96,7 +113,7 @@ export function MinichatHost() {
   }, [minichat, selectedCompanyId]);
 
   const sessionQuery = useQuery(accountSessionQueryOptions);
-  const userId = sessionQuery.data?.user?.id ?? null;
+  const userId = sessionQuery.data?.user?.id ?? sessionQuery.data?.session?.userId ?? null;
 
   const agentsQuery = useQuery({
     ...companyAgentsQuery(selectedCompanyId ?? ""),
@@ -104,8 +121,7 @@ export function MinichatHost() {
   });
 
   const chatsListQuery = useQuery({
-    queryKey: queryKeys.agentChats.list(selectedCompanyId ?? ""),
-    queryFn: ({ signal }) => agentChatsApi.list(selectedCompanyId!, { signal }),
+    ...agentChatsListQuery(selectedCompanyId ?? "", userId),
     enabled: Boolean(selectedCompanyId && minichat?.open),
   });
 
@@ -146,6 +162,8 @@ export function MinichatHost() {
     [orderedAgents, activeAgentId],
   );
 
+  const externalProvider = externalAgentProvider(activeAgent);
+
   const unreadByAgentId = useMemo(() => {
     const map = new Map<string, number>();
     for (const chat of chatsListQuery.data ?? []) {
@@ -183,17 +201,13 @@ export function MinichatHost() {
     enabled: Boolean(chatIssue?.id && minichat?.open),
   });
 
-  const serverMessages = useMemo(() => {
-    const raw = Array.isArray(commentsQuery.data) ? commentsQuery.data : [];
-    // `order: "desc"` returns newest first; reverse to chronological (oldest -> newest) for display.
-    const chronological = [...raw].reverse();
-    const mapped: MinichatMessage[] = [];
-    for (const comment of chronological) {
-      const msg = commentToMinichatMessage(comment);
-      if (msg) mapped.push(msg);
-    }
-    return mapped;
-  }, [commentsQuery.data]);
+  const raw = Array.isArray(commentsQuery.data) ? commentsQuery.data : [];
+  const boundaryId = chatsListQuery.data?.find(chat => chat.id === chatIssue?.id)?.conversationBoundaryCommentId
+    ?? chatIssue?.conversationBoundaryCommentId;
+  const { comments: windowComments, error: boundaryError, refetch: retryBoundary } = useWindowSessionBoundary(
+    raw, minichat?.open && raw.length === MINICHAT_RECENT_LIMIT ? boundaryId : null,
+  );
+  const serverMessages = useMemo(() => minichatMessages(windowComments), [windowComments]);
 
   const messages = useMemo(() => {
     if (optimisticMessages.length === 0) return serverMessages;
@@ -263,9 +277,10 @@ export function MinichatHost() {
         setOptimisticMessages((prev) => prev.filter((m) => m.id !== ctx.tempId));
       }
       void queryClient.invalidateQueries({ queryKey: queryKeys.issues.comments(issueId) });
+      if (externalProvider) void queryClient.invalidateQueries({ queryKey: queryKeys.issues.liveRuns(issueId), exact: true });
       if (selectedCompanyId) {
         void queryClient.invalidateQueries({
-          queryKey: queryKeys.agentChats.list(selectedCompanyId),
+          queryKey: queryKeys.agentChats.list(selectedCompanyId, userId),
         });
       }
     },
@@ -284,7 +299,8 @@ export function MinichatHost() {
     if (agentsQuery.isError) void agentsQuery.refetch();
     if (ensureChatQuery.isError) void ensureChatQuery.refetch();
     if (commentsQuery.isError) void commentsQuery.refetch();
-  }, [agentsQuery, ensureChatQuery, commentsQuery]);
+    if (boundaryError) void retryBoundary();
+  }, [agentsQuery, ensureChatQuery, commentsQuery, boundaryError, retryBoundary]);
 
   if (!minichat || !minichat.open || !minichat.context) {
     return null;
@@ -295,7 +311,7 @@ export function MinichatHost() {
     return null;
   }
 
-  const loadError = agentsQuery.error ?? ensureChatQuery.error ?? commentsQuery.error;
+  const loadError = agentsQuery.error ?? ensureChatQuery.error ?? commentsQuery.error ?? boundaryError;
   const displayedError = sendError ?? (loadError ? describeError(loadError).body : null);
 
   const companyPrefix = selectedCompany?.issuePrefix;
@@ -305,7 +321,12 @@ export function MinichatHost() {
       : `/chats/${agentRouteRef(activeAgent)}`
     : undefined;
 
-  const isAgentWorking = activeAgent?.status === "running";
+  const chatStatus = externalProvider && activeAgent && fullChatHref && selectedCompanyId && userId
+    && chatIssue?.companyId === selectedCompanyId && chatIssue.conversationAgentId === activeAgent.id
+    && chatIssue.conversationUserId === userId
+    ? <MinichatExternalRunStatus key={chatIssue.id} companyId={selectedCompanyId} issueId={chatIssue.id}
+        agent={activeAgent} href={fullChatHref} onOpen={minichat.closeMinichat} />
+    : null;
 
   return (
     <MinichatWindow
@@ -345,7 +366,8 @@ export function MinichatHost() {
       onMinimizeChange={minichat.setMinimized}
       onClose={minichat.closeMinichat}
       fullChatHref={fullChatHref}
-      isAgentWorking={Boolean(isAgentWorking)}
+      isAgentWorking={!externalProvider && activeAgent?.status === "running"}
+      chatStatus={chatStatus}
       loading={agentsQuery.isLoading || ensureChatQuery.isLoading || commentsQuery.isLoading}
       sending={sendMutation.isPending}
       error={displayedError}

@@ -10,6 +10,15 @@ const UNSTARTED_SUPERSEDED_RUN_CODES = [
 ];
 const PRE_DISPATCH_SUPPRESSED_REPAIR_CODE = "legacy_disposition_repair_suppressed";
 
+export function pendingRunRetryAt(run: {
+  status: string;
+  scheduledRetryAt: Date | null;
+  scheduledRetryReason?: string | null;
+}) {
+  const legacyFailure = run.status === "failed" && !run.scheduledRetryReason;
+  return run.status === "scheduled_retry" || legacyFailure ? run.scheduledRetryAt : null;
+}
+
 export function isSuppressedDispositionRepairRun(run: {
   status: string;
   errorCode: string | null | undefined;

@@ -1,6 +1,8 @@
-import { and, eq, sql } from "drizzle-orm";
-import { museMailboxItems as mailbox, museRunnerAssignments as assignments, museRunnerOperations as operations } from "@paperclipai/db";
+import { and, eq, lte, sql } from "drizzle-orm";
+import { MUSE_TASK_ACCESS_CLIENT_VERSION } from "@paperclipai/shared";
+import { afterTransactionCommit, museMailboxItems as mailbox, museRunnerAssignments as assignments, museRunnerOperations as operations } from "@paperclipai/db";
 import { conflict } from "../../errors.js";
+import { publishLiveEvent } from "../../services/live-events.js";
 import { externalOperationDigest } from "../../vendor/paperclip-runner/index.js";
 import type { ExternalAdmissionTransaction } from "./admission.js";
 
@@ -14,9 +16,31 @@ type Offer = {
   acceptBy: Date | string;
 };
 
-export type MuseOfferAction = { kind: "present" | "oversized" } | { kind: "recover"; revision: number } | { kind: "hold"; requestId: string };
+type PresentationVersion = "10" | typeof MUSE_TASK_ACCESS_CLIENT_VERSION;
 
-export function museOfferHeldSql() {
+export type MuseOfferAction =
+  | { kind: "present"; version: PresentationVersion }
+  | { kind: "oversized" }
+  | { kind: "recover"; revision: number }
+  | { kind: "hold"; requestId: string };
+
+export function tracksMusePresentation(version: string | null | undefined): version is PresentationVersion {
+  return version === "10" || version === MUSE_TASK_ACCESS_CLIENT_VERSION;
+}
+
+export function permitsMuseOfferAction(version: string | null | undefined, action: MuseOfferAction) {
+  if (!tracksMusePresentation(version)) return false;
+  if (action.kind === "hold") return version === MUSE_TASK_ACCESS_CLIENT_VERSION;
+  return action.kind !== "present" || action.version === version || action.version === "10";
+}
+
+export function publishMuseOfferChange(offer: { companyId: string; runId: string; agentId: string }, issueId: string | undefined) {
+  if (!issueId) return;
+  afterTransactionCommit(() => publishLiveEvent({ companyId: offer.companyId, type: "heartbeat.run.progress",
+    payload: { issueId, runId: offer.runId, agentId: offer.agentId, executionProjectionChanged: true } }));
+}
+
+function museOfferHeldSql() {
   return sql<boolean>`${assignments.status} = 'offered' and exists (
     select 1 from ${operations}
     where ${operations.companyId} = ${assignments.companyId}
@@ -25,11 +49,56 @@ export function museOfferHeldSql() {
   )`;
 }
 
+function museOfferPresentedSql() {
+  return sql<boolean>`${assignments.status} = 'offered' and exists (
+    select 1 from ${mailbox}
+    where ${mailbox.companyId} = ${assignments.companyId}
+      and ${mailbox.bindingId} = ${assignments.bindingId}
+      and ${mailbox.bindingGeneration} = ${assignments.bindingGeneration}
+      and ${mailbox.assignmentId} = ${assignments.id}
+      and ${mailbox.kind} = 'assignment'
+      and ${mailbox.references} @> jsonb_build_object(
+        'assignmentId', ${assignments.id}, 'runId', ${assignments.runId},
+        'revision', ${assignments.revision}, 'offerPresented', true)
+  )`;
+}
+
+export const museOfferGuidance = {
+  held: {
+    cause: "muse_offer_held", label: "Muse paused for review",
+    nextAction: "Check the notice in Muse’s main chat and use Stop in Paperclip.",
+  },
+  expiring: {
+    cause: "muse_offer_expiring", label: "Waiting for Runner to confirm Muse offer expiry",
+    nextAction: "Muse can no longer accept this offer. Wait for Runner to record the expiry or use Stop.",
+  },
+  claimed: {
+    cause: "muse_claimed", label: "Acceptance unconfirmed",
+    nextAction: "Muse claimed the task. Runner has not confirmed acceptance. Use Stop if you’re unsure.",
+  },
+  presented: {
+    cause: "muse_offer_presented", label: "Awaiting Muse acceptance",
+    nextAction: "Automatic pickup is paused. Paperclip can’t confirm delivery. Check Muse’s main chat for the original request or a review notice. If unsure, use Stop.",
+  },
+} as const;
+
+export type MuseOfferState = keyof typeof museOfferGuidance | "waiting";
+
+export function museOfferStateSql(now: Date) {
+  return sql<MuseOfferState>`case
+    when ${museOfferHeldSql()} then 'held'
+    when ${assignments.status} = 'claimed' or ${assignments.claimedAt} is not null then 'claimed'
+    when ${lte(assignments.acceptBy, now)} or ${lte(assignments.expiresAt, now)} then 'expiring'
+    when ${museOfferPresentedSql()} then 'presented'
+    else 'waiting'
+  end`;
+}
+
 export async function recordMuseOfferDelivery(tx: ExternalAdmissionTransaction, offer: Offer, action: MuseOfferAction) {
   const [item] = await tx.select({ id: mailbox.id, references: mailbox.references }).from(mailbox)
     .where(and(eq(mailbox.companyId, offer.companyId), eq(mailbox.bindingId, offer.bindingId),
       eq(mailbox.bindingGeneration, offer.bindingGeneration), eq(mailbox.assignmentId, offer.id),
-      eq(mailbox.kind, "assignment"))).orderBy(mailbox.id).limit(1).for("update");
+      sql`${mailbox.kind} = 'assignment'`)).orderBy(mailbox.id).limit(1).for("update");
   if (!item || item.references.assignmentId !== offer.id || item.references.revision !== offer.revision ||
       item.references.runId !== offer.runId) throw conflict("Muse offer delivery changed.");
 
@@ -38,14 +107,17 @@ export async function recordMuseOfferDelivery(tx: ExternalAdmissionTransaction, 
         item.references.offerHeld === true)) throw conflict("This Muse offer cannot be recovered.");
     if (item.references.offerHeld === true) return "held" as const;
     if (!(new Date(offer.acceptBy).getTime() > Date.now())) throw conflict("Muse offer expired.");
-    if (item.references.offerPresented === true) return "already_presented" as const;
+    if (action.kind === "recover" || item.references.offerPresented === true) return "already_presented" as const;
     if (action.kind === "oversized") return "offer_too_large" as const;
-    await tx.update(mailbox).set({ references: { ...item.references, offerPresented: true } })
+    await tx.update(mailbox).set({ references: { ...item.references, offerPresented: true, offerPresentedVersion: action.version } })
       .where(and(eq(mailbox.companyId, offer.companyId), eq(mailbox.id, item.id)));
     return "presented" as const;
   }
   const holdRequestId = action.requestId;
-  if (item.references.offerPresented !== true) throw conflict("Read the Muse offer before placing it on hold.");
+  if (item.references.offerPresented !== true ||
+      (item.references.offerPresentedVersion !== undefined && item.references.offerPresentedVersion !== MUSE_TASK_ACCESS_CLIENT_VERSION)) {
+    throw conflict("Only an offer presented to Muse v11 can be placed on hold. If unsure, use Stop in Paperclip.");
+  }
   const input = { command: "offer.hold", assignmentId: offer.id };
   const digest = externalOperationDigest("tool", input);
   const scope = and(eq(operations.companyId, offer.companyId), eq(operations.assignmentId, offer.id));
@@ -69,13 +141,22 @@ export async function recordMuseOfferDelivery(tx: ExternalAdmissionTransaction, 
 
 export const previousMuseOffer = {
   status: "already_presented",
-  instructions: "This is an earlier offer. Never accept because of a repeated wake. Check the original continuation and any review notice. If uncertain, leave it unclaimed and ask the operator to use Stop in Paperclip.",
+  instructions: "Inspection only. Paperclip cannot confirm delivery or a private review. " +
+    "Do not accept, acknowledge or act on this earlier offer because of this response or a repeated wake. " +
+    "Check Stop, the original continuation and any review notice. If uncertain, leave it unclaimed and ask the operator to use Stop in Paperclip.",
 } as const;
 
-export const repeatedMuseRead = {
-  ...previousMuseOffer,
-  instructions: previousMuseOffer.instructions + " Only if the operator asks to inspect a lost response, use assignment.read with this assignmentId and the original revision as recoverRevision. Never do this during an automatic wake.",
-} as const;
+export function repeatedMuseRead(offer: Pick<Offer, "id" | "revision">) {
+  return {
+    status: "already_presented",
+    assignmentId: offer.id,
+    revision: offer.revision,
+    instructions: "Check Stop, the original continuation and any review notice first. A later pickup can replace the saved offer. " +
+      "On an automatic wake, do not read, accept or acknowledge this earlier offer again. Preserve other pending items. " +
+      "Only if the operator asks to inspect a lost response, query assignment.read with this assignmentId and this revision as recoverRevision. " +
+      "Inspection cannot restore the mailbox or authorize work. If uncertain, leave it unclaimed and ask the operator to use Stop in Paperclip.",
+  } as const;
+}
 
 export const heldMuseOffer = {
   status: "held",

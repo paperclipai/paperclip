@@ -5,6 +5,7 @@ import {
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent,
+  type ReactNode,
 } from "react";
 import { AnimatePresence, MotionConfig, motion } from "motion/react";
 import type { Agent } from "@paperclipai/shared";
@@ -21,6 +22,7 @@ import {
 } from "lucide-react";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { MarkdownBody } from "@/components/MarkdownBody";
+import { TaskChatMarker } from "@/components/task-chat/TaskChatMarker";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -91,6 +93,7 @@ export interface MinichatWindowProps {
   fullChatHref?: string;
   /** Optional working/thinking state for the active agent. */
   isAgentWorking?: boolean;
+  chatStatus?: ReactNode;
   /** Loading state while ensuring/fetching the standing chat thread. */
   loading?: boolean;
   /** Sending state while posting a message. */
@@ -136,6 +139,7 @@ export function MinichatWindow({
   onClose,
   fullChatHref,
   isAgentWorking = false,
+  chatStatus,
   loading = false,
   sending = false,
   error = null,
@@ -692,6 +696,9 @@ export function MinichatWindow({
               ) : (
                 <AnimatePresence initial={false}>
                   {messages.map((msg, idx) => {
+                    if (msg.sessionStart) {
+                      return <TaskChatMarker key={msg.id} item={{ id: msg.id, kind: "marker", variant: "session_start", label: "New session" }} />;
+                    }
                     const isUser = msg.author === "user";
                     return (
                       <motion.div
@@ -820,6 +827,8 @@ export function MinichatWindow({
                 </div>
               )}
             </div>
+
+            {chatStatus}
 
             {/* Composer Dock */}
             <div className="min-w-0 border-t border-border/70 bg-background px-3 pt-2.5 pb-3">

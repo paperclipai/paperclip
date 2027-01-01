@@ -312,6 +312,11 @@ export const queryKeys = {
     history: (companyId: string, recordId: string, filters?: object) =>
       ["records", companyId, "history", recordId, filters ?? {}] as const,
     forIssue: (issueId: string) => ["records", "for-issue", issueId] as const,
+    documentAnnotations: (
+      recordId: string,
+      key: "notes",
+      status: "open" | "resolved" | "all" = "all",
+    ) => ["records", "document-annotations", recordId, key, status] as const,
   },
   mcpApps: {
     views: (issueId: string) => ["mcp-app-views", issueId] as const,
@@ -653,6 +658,8 @@ export const queryKeys = {
       q?: string,
       groupBy?: string,
       groupIssueId?: string,
+      projectId?: string,
+      agentId?: string,
     ) =>
       [
         "artifacts",
@@ -661,6 +668,8 @@ export const queryKeys = {
         q ?? "",
         groupBy ?? "none",
         groupIssueId ?? "",
+        projectId ?? "",
+        agentId ?? "",
       ] as const,
     byAgent: (companyId: string, agentId: string) =>
       ["artifacts", companyId, "by-agent", agentId] as const,
@@ -750,6 +759,8 @@ export const queryKeys = {
       ["my-user-secrets", companyId] as const,
     proposals: (companyId: string, status: string = "pending") =>
       ["secret-proposals", companyId, status] as const,
+    proposalsForIssue: (companyId: string, issueId: string) =>
+      ["secret-proposals", companyId, "issue", issueId] as const,
   },
   companySearch: {
     search: (

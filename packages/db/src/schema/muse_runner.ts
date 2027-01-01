@@ -47,7 +47,7 @@ export const museRunnerOperations = pgTable("muse_runner_operations", {
   id: uuid("id").primaryKey().defaultRandom(), companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
   assignmentId: uuid("assignment_id").notNull().references(() => museRunnerAssignments.id, { onDelete: "cascade" }), requestId: uuid("request_id").notNull(),
   continuationReceiptId: uuid("continuation_receipt_id"), digest: text("digest").notNull(), command: jsonb("command").$type<Record<string, unknown>>().notNull(),
-  status: text("status").$type<"reserved" | "dispatched" | "pending" | "settled" | "rejected" | "unknown">().notNull().default("reserved"),
+  status: text("status").$type<"reserved" | "dispatched" | "pending" | "settled" | "rejected" | "unknown" | "retired_read">().notNull().default("reserved"),
   outcome: jsonb("outcome").$type<Record<string, unknown>>(), sourceEventId: text("source_event_id"),
   createdAt: time("created_at").notNull().defaultNow(), updatedAt: time("updated_at").notNull().defaultNow(),
 }, t => [uniqueIndex("muse_operations_request_uq").on(t.assignmentId, t.requestId)]);
@@ -59,7 +59,11 @@ export const museMailboxItems = pgTable("muse_mailbox_items", {
   kind: text("kind").$type<"assignment" | "operation_result" | "authority_revoked" | "readiness_challenge" | "follow_up" | "input_available">().notNull(),
   signalAttempt: integer("signal_attempt").notNull().default(0), signalNotifiedAt: time("signal_notified_at"),
   sourceEventId: text("source_event_id").notNull(), references: jsonb("references").$type<Record<string, unknown>>().notNull(), createdAt: time("created_at").notNull().defaultNow(),
-}, t => [uniqueIndex("muse_mailbox_event_uq").on(t.bindingId, t.bindingGeneration, t.sourceEventId), index("muse_mailbox_cursor_idx").on(t.bindingId, t.bindingGeneration, t.id)]);
+}, t => [
+  uniqueIndex("muse_mailbox_event_uq").on(t.bindingId, t.bindingGeneration, t.sourceEventId),
+  index("muse_mailbox_cursor_idx").on(t.bindingId, t.bindingGeneration, t.id),
+  index("muse_mailbox_offer_idx").on(t.assignmentId, t.id).where(sql`${t.kind} = 'assignment'`).concurrently(),
+]);
 
 /** Native input is not consumed by transport delivery; only an exact same-turn consume receipt can do that. */
 export const museInputDeliveries = pgTable("muse_input_deliveries", {

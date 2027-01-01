@@ -1,19 +1,26 @@
 import { queryOptions } from "@tanstack/react-query";
 import { dotInvitationsApi } from "@/api/dotInvitations";
 
+export function dotConnectionKey(companyId: string | undefined, agentId: string | undefined, userId: string | null) {
+  return ["dot-binding", companyId, agentId, ...(userId ? [userId] : [])] as const;
+}
+
 export function dotConnectionQuery(
   companyId: string | undefined,
   agentId: string | undefined,
   surface: "runtime" | "invitation",
+  userId: string | null,
 ) {
   return queryOptions({
-    queryKey: ["dot-binding", companyId, agentId] as const,
+    queryKey: dotConnectionKey(companyId, agentId, userId),
     enabled: !!companyId && !!agentId,
     ...(surface === "invitation" ? { staleTime: 0 } : {}),
     refetchOnWindowFocus: "always",
     queryFn: async ({ signal }) => {
       const startedAt = performance.now();
-      const connection = await dotInvitationsApi.connection(companyId!, agentId!, signal);
+      const connection = surface === "invitation"
+        ? await dotInvitationsApi.connection(companyId!, agentId!, signal, true)
+        : await dotInvitationsApi.connection(companyId!, agentId!, signal);
       const lifetime = connection.binding?.subscriptionExpiresInMs;
       return { ...connection, recheckAt: lifetime == null ? null : startedAt + lifetime };
     },

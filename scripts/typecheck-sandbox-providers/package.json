@@ -8,7 +8,7 @@
   },
   "pnpm": {
     "overrides": {
-      "@paperclipai/plugin-createos>tar": "8.1.10"
+      "@paperclipai/plugin-createos>tar": "8.2.3"
     }
   }
 }

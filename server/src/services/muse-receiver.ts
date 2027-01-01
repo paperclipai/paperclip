@@ -143,10 +143,13 @@ function createReceiver(db:Db) {
         .where(inArray(holds.id, museStopControlBoundaryIds(tx, current)));
       const scope = and(eq(mailbox.companyId, current.companyId), eq(mailbox.bindingId, current.id),
         eq(mailbox.bindingGeneration, current.generation));
-      const liveOffer = sql`${assignments.bindingId} = ${current.id} and ${assignments.bindingGeneration} = ${current.generation}
+      const unclaimedOffer = sql`${assignments.bindingId} = ${current.id} and ${assignments.bindingGeneration} = ${current.generation}
         and ${assignments.companyId} = ${current.companyId} and ${assignments.agentId} = ${current.agentId}
-        and ${assignments.status} = 'offered' and ${assignments.claimedAt} is null
-        and ${assignments.acceptBy} > ${at}::timestamptz and ${assignments.expiresAt} > ${at}::timestamptz`;
+        and ${assignments.status} = 'offered' and ${assignments.claimedAt} is null`;
+      const claimWindowOpen = sql`${assignments.acceptBy} > ${at}::timestamptz and ${assignments.expiresAt} > ${at}::timestamptz`;
+      const liveOffer = sql`${unclaimedOffer} and ${claimWindowOpen}`;
+      const expiredCorrection = sql`${mailbox.kind} = 'follow_up' and ${assignments.id} is not null
+        and ${unclaimedOffer} and ${assignments.nativeAcceptedAt} is null and not (${claimWindowOpen})`;
       const awaitingDecision = tx.select({ id: assignments.id }).from(assignments)
         .innerJoin(mailbox, and(eq(mailbox.assignmentId, assignments.id), scope, eq(mailbox.kind, "assignment"),
           sql`${mailbox.references}->>'offerPresented' = 'true'`))
@@ -161,6 +164,7 @@ function createReceiver(db:Db) {
           stopOnly
             ? and(eq(mailbox.kind, "authority_revoked"), inArray(sql`${mailbox.references}->'boundary'`, boundaries))
             : and(sql`(${mailbox.kind} in ('authority_revoked', 'readiness_challenge') or not exists (${awaitingDecision}))`,
+              sql`not (${expiredCorrection})`,
               sql`((${mailbox.kind} = 'assignment' and ${liveOffer})
               or (${mailbox.kind} = 'readiness_challenge' and ${challengeLive}
                 and encode(sha256(convert_to(${mailbox.references}->>'nonce','UTF8')),'hex') = ${current.challengeHash})

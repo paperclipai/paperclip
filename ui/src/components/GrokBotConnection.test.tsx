@@ -59,7 +59,7 @@ it("requires explicit cleanup of an ended Grok binding before reconnecting and h
       await act(async () => {});
       expect(container.textContent).toContain("Agent access ended.");
     });
-    expect(container.textContent).not.toContain("Reply received: Yes");
+    expect(container.textContent).not.toContain("Grok Bot acknowledged the connection check.");
     expect(button("Verify connection")).toBeUndefined();
     expect(button("Reconnect agent access")).toBeUndefined();
     expect(button("Disconnect agent access")).toBeDefined();
@@ -157,6 +157,27 @@ describe("Grok invitation pairing", () => {
     vi.useRealTimers();
     vi.restoreAllMocks();
     vi.clearAllMocks();
+  });
+
+  it.each([
+    ["mailbox_updated", "accepted", "offered", "The routine received the mailbox update. Grok Bot hasn’t acknowledged it.", "Waiting for Grok Bot to accept this assignment."],
+    ["mailbox_updated", "acknowledged", "offered", "Grok Bot acknowledged the mailbox update.", "Waiting for Grok Bot to accept this assignment."],
+    ["mailbox_updated", "acknowledged", "accepted", "Grok Bot acknowledged the mailbox update.", "Grok Bot accepted this assignment."],
+    ["verify", "acknowledged", null, "Grok Bot acknowledged the connection check.", null],
+    ["authority_revoked", "acknowledged", null, "Grok Bot acknowledged the revocation notice.", null],
+  ] as const)("keeps %s delivery (%s) distinct from assignment status (%s)", async (kind, status, work, notice, task) => {
+    const routine = endedConnection.binding!.routine!;
+    connection = { ...endedConnection, binding: { ...endedConnection.binding!, connected: true, wakeVerified: true,
+      routine: { ...routine, verified: true, lastExchange: { ...routine.lastExchange!, kind, status,
+        acknowledgedAt: status === "acknowledged" ? touchedAt : null } },
+      assignment: work && { id: "assignment", runId: "run", status: work, lastActivityAt: touchedAt, attentionRequired: false },
+    } };
+    const { container } = await mountTab("runtime");
+    await settle(() => expect(container.textContent).toContain("Agent access connected."));
+    expect(container.textContent).toContain(notice);
+    expect(container.textContent).not.toMatch(/Reply received|Awaiting acknowledgement/);
+    if (task) expect(container.textContent).toContain(task);
+    else expect(container.textContent).not.toContain("Stop Paperclip work");
   });
 
   const startPairing = async (surface: "setup" | "runtime") => {
@@ -378,6 +399,10 @@ it("completes saved setup when a later assignment supersedes the verification ex
     await vi.waitFor(async () => {
       await act(async () => {});
       expect(done()?.disabled).toBe(false);
+      const checks = document.querySelector('[aria-label="Grok connection checks"]');
+      expect(checks?.textContent).toContain("Connection check delivered");
+      expect(checks?.textContent).toContain("Check acknowledged");
+      expect(checks?.textContent).not.toContain("Assignment delivered");
     });
     await act(async () => { done()!.click(); });
     expect(close).toHaveBeenCalledOnce();

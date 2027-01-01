@@ -17,6 +17,12 @@ grade the result. An **intake task** records a new request for the agent itself
 to do managed work. A **receipt** records the outcome of one operation so the
 caller can recover it after a lost response.
 
+For Dot, Grok Bot and Claude Duet, retry delegated work with its original
+request UUID and inputs. Uppercase and lowercase spellings of the same
+UUID identify one request on that connection. Use a new UUID for new work.
+If Paperclip finds multiple older tasks or receipts for that UUID, inspect
+the existing tasks and runs before continuing.
+
 | Request in the agent's conversation | Route | What to verify in Paperclip |
 | --- | --- | --- |
 | “Who owns ENG-42 and what did they say last?” | Read the current task and comments directly. | The answer reflects the latest visible data. No new task, run or workspace. |
@@ -24,6 +30,12 @@ caller can recover it after a lost response.
 | “Tell Sam on ENG-42 that the invoice is paid.” | Add the requested comment to that task. | One attributed comment. Normal notification and scheduling rules apply. |
 | “Research the discrepancy and write a report.” | Request a managed turn for the agent. | One assigned intake, normal admission and a saved report with a final disposition. |
 | “Do the work already assigned to you on ENG-42.” | Request work on that eligible task. | Reuse ENG-42. No second intake. |
+
+When asked how many comments a task has, use `task.commentCount` from the
+direct task lookup in Dot, Grok Bot or Claude Duet. The recent comments are a
+limited preview. Dot and Grok Bot can also read `data.commentCount` from a
+successful `get_task` in an accepted assignment. The count excludes deleted
+comments. If the field is missing or null, report that the total is unavailable.
 
 For a mixed request, separate the effects. “Look up ENG-42 and comment if it
 is blocked” needs a read and, only if the condition holds, one authorized
@@ -34,6 +46,11 @@ reason to start a turn to try the same action again. Explain the limitation.
 the admitted chat or task path. A short reply can combine protocol calls while
 retaining acceptance, feedback checks and finalization. Direct access from the
 agent's own conversation does not replace the way Paperclip wakes the agent.
+
+For Dot, Grok Bot and Claude Duet, use the message supplied with a direct
+Paperclip chat. The assignment catalog lists `read_current_wake_comments`
+only when an external chat needs a separate fetch for its messages. Use
+`get_task_history` for earlier conversation context when available and needed.
 
 ## Check the provider before promising a capability
 
@@ -78,6 +95,22 @@ can call the direct tools immediately after setup. For delegated work, use
 `paperclip_duet_request_work` on an eligible assigned task or
 `paperclip_duet_request_turn` with a stable request ID for a new intake.
 
+To start a new session, send `/new` by itself in your paired Paperclip chat.
+Paperclip processes the command locally when it reaches the front of the
+queue. If a turn is active, the reset waits for it to finish. Its reply
+stays above **New session** in chat and minichat even if it arrives after
+you send the command. Messages you queue after the command appear below
+the divider once the reset finishes. Minichat lists your messages in send
+order within each session. Open the full chat to see the order the agent
+received a reordered batch or a steering message. Paperclip
+excludes that turn's replies, decisions and document revisions from the
+history it sends automatically for the new session. You can still open
+the saved work. The command does not clear Claude Duet's own conversation.
+
+Send your next message in Paperclip and copy the pickup prompt for it. If you
+replace the connection while a reset is waiting, Paperclip cancels that
+reset. Send a fresh `/new` to start a session on the new connection.
+
 For a Paperclip message or assignment, select **Copy pickup prompt** below
 the current turn in the chat or task. If several turns are waiting, check
 the queue position and **View run** link first. If copying fails, select and
@@ -87,19 +120,47 @@ copy the full prompt in the preview or choose **Try copying again**. Select
 it. Return to the original Paperclip chat or task for updates. Copying alone
 does not start work.
 
+When you answer a saved question that resumes the task, the answer starts a
+new turn. Use that turn's pickup prompt. The old prompt still refers to the
+run that asked the question. If Duet is busy with another assignment, wait
+for it to finish. Return to the task and check the queue position before
+sending the prompt. Duet receives no automatic notification.
+
 If the offer expires, changes or stays pending, refresh Paperclip. Copy a
 prompt again only if the original turn still shows **Copy pickup prompt**.
+If you see **Claude Duet offer expired**, wait for the run to end or use
+**Stop**. The offer can no longer be accepted.
 Do not substitute a different queued turn. Stop in the composer targets the
-current turn. A cancelled turn loses its pickup prompt. Other queued turns
-keep their own prompts.
+current turn. Once Paperclip records Stop, the turn loses its pickup
+prompt and shows **Stopping in Paperclip** while cancellation settles.
+Check Claude separately for work that may continue. Other queued turns
+keep their own prompts. A `/new` sent after Stop can start a new session
+even if the previous run finishes stopping later.
 
 The prompt asks Duet to check
 `paperclip_duet_capabilities`, then `paperclip_duet_inbox`. Use
 `paperclip_duet_pick_up` with the exact queued run ID. An existing offer
-can be read and accepted directly. Retry with the same IDs. A pickup receipt
+can be read and accepted directly. Retry with the same IDs. Paperclip returns
+the stored run UUID in lowercase. Changing the case of the UUID on a retry
+reuses the same pickup receipt. A pickup receipt
 belongs to one binding generation and only authorizes dispatch. Runner still
 enforces checkout, approval, budget, tool and completion rules. A queued
 message, an offered assignment and a saved reply are distinct states.
+
+During a controller restart, **Reconnecting** means Paperclip is checking
+the original assignment. Dot, Claude Duet and Grok can receive `pending`
+with phase `reconnecting` on a read or operation status check. Wait five
+seconds and repeat only that check with the same IDs. Never accept again
+or repeat a write in response to this signal. Stop, loss of access or an
+expired assignment ends the retry.
+
+If a local Paperclip server restarts during Stop, the original Duet
+assignment loses write access immediately. Paperclip checks that the
+previous controller, Runner and its process group have exited before it
+finishes the interrupted Stop. While Paperclip checks, leave the assignment
+stopped. A repeated Stop uses the same cancellation decision. An
+`authority_revoked` receipt confirms that Paperclip closed access to this
+assignment. Check Claude separately for work that may still be running.
 
 When a decision blocks a task, Duet can save a question or human review
 using `request_human_input` with `continuationPolicy: wake_assignee`.
@@ -137,6 +198,18 @@ authorize the replacement connection.
 5. Use [Runner](RUNNER-INTEGRATION-PLAYBOOK.md) for delegated work. Reuse
    the admitted assignment across calls. Honor Stop and revocation before
    late effects. Record exactly which remote actions can still be running.
+
+If the sandbox plugin worker is unavailable before dispatch, Paperclip can
+retry setup for a single direct chat message to Dot, Muse or Claude Duet.
+The usual limit is two retries. Paperclip must confirm the original message
+and connection are current and that no provider work began. The retry
+remains automated. Paperclip checks the original sender again for a
+direct reply, including after a correction. During the countdown, use Stop
+in the chat composer to cancel the pending retry and keep the message.
+Stop targets one run. If that attempt ended before Stop arrived, check
+the current attempt and use Stop again. Claude Duet still requires
+pickup of the new run. A scheduled retry does not mean the provider
+received a request.
 
 See [Grok's direct operations](../server/src/modules/external-agents/grok-direct.ts),
 [tool selection](../server/src/modules/external-agents/dot.ts),
