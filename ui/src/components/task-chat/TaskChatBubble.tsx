@@ -656,12 +656,6 @@ function TaskChatBubbleContent({
         </div>
       ) : null}
       {afterBody ? null : startedTasks}
-      <MessageReactions
-        messageId={item.id}
-        reactions={item.reactions}
-        overlapBubble={overlapsOwnBubble}
-        className={isOwnMessage ? "justify-end" : undefined}
-      />
       {afterBody && <div className="self-stretch">{afterBody}</div>}
       {afterBody ? startedTasks : null}
       {coordinator && recordedTimestamp && attachedTurn ? <span className="px-1 text-(length:--text-micro) text-muted-foreground"><CoordinatorRelativeTime value={recordedTimestamp!} /></span> : null}
@@ -683,57 +677,84 @@ function TaskChatBubbleContent({
           {attachedTurn}
         </div>
       ) : isOwnMessage ? (
-        <div
-          data-testid="task-chat-bubble-footer"
-          className={cn(
-            "flex min-h-7 items-center justify-end gap-1",
-            MESSAGE_FOOTER_HOVER_CLASS,
-          )}
-        >
-          {item.pageContext ? (
-            <SentFromContextBadge context={item.pageContext} />
-          ) : null}
-          {timestamp || footerNotes.length > 0 ? (
-            <span className="px-1 text-(length:--text-micro) text-muted-foreground">
-              {footerLine}
-            </span>
-          ) : null}
-          <div className="flex items-center gap-0.5">
-            <UndoMessageButton messageId={item.id} />
-            <TaskChatBubbleActions copyText={item.text} message={item} />
+        <div className="flex min-h-7 w-full items-center justify-end gap-1.5">
+          <div
+            data-testid="task-chat-bubble-footer"
+            className={cn(
+              "flex min-h-7 items-center justify-end gap-1",
+              MESSAGE_FOOTER_HOVER_CLASS,
+            )}
+          >
+            {item.pageContext ? (
+              <SentFromContextBadge context={item.pageContext} />
+            ) : null}
+            {timestamp || footerNotes.length > 0 ? (
+              <span className="px-1 text-(length:--text-micro) text-muted-foreground">
+                {footerLine}
+              </span>
+            ) : null}
+            <div className="flex items-center gap-0.5">
+              <UndoMessageButton messageId={item.id} />
+              <TaskChatBubbleActions copyText={item.text} message={item} />
+            </div>
           </div>
+          <MessageReactions
+            messageId={item.id}
+            reactions={item.reactions}
+            overlapBubble={overlapsOwnBubble}
+            className="shrink-0 justify-end"
+          />
         </div>
       ) : actions ? (
-        <div
-          data-testid="task-chat-bubble-footer"
-          className={cn(
-            "flex min-h-7 w-full items-center justify-end gap-1.5 px-1",
-            MESSAGE_FOOTER_HOVER_CLASS,
-          )}
-        >
-          {timestamp ? (
-            <span className="text-(length:--text-micro) text-muted-foreground">
-              {timestamp}
-            </span>
-          ) : null}
-          {actions}
+        <div className="flex min-h-7 w-full items-center gap-2 px-1">
+          <MessageReactions
+            messageId={item.id}
+            reactions={item.reactions}
+            className="min-w-0 px-0"
+          />
+          <div
+            data-testid="task-chat-bubble-footer"
+            className={cn(
+              "ml-auto flex min-h-7 shrink-0 items-center justify-end gap-1.5",
+              MESSAGE_FOOTER_HOVER_CLASS,
+            )}
+          >
+            {timestamp ? (
+              <span className="text-(length:--text-micro) text-muted-foreground">
+                {timestamp}
+              </span>
+            ) : null}
+            {actions}
+          </div>
         </div>
       ) : timestamp || footerNotes.length > 0 ? (
-        <div
-          data-testid="task-chat-bubble-footer"
-          className={cn(
-            "flex min-h-7 w-full items-center justify-end px-1",
-            MESSAGE_FOOTER_HOVER_CLASS,
-          )}
-        >
-          <span
-            tabIndex={0}
-            className="rounded-sm text-(length:--text-micro) text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        <div className="flex min-h-7 w-full items-center gap-2 px-1">
+          <MessageReactions
+            messageId={item.id}
+            reactions={item.reactions}
+            className="min-w-0 px-0"
+          />
+          <div
+            data-testid="task-chat-bubble-footer"
+            className={cn(
+              "ml-auto flex min-h-7 shrink-0 items-center justify-end",
+              MESSAGE_FOOTER_HOVER_CLASS,
+            )}
           >
-            {footerLine}
-          </span>
+            <span
+              tabIndex={0}
+              className="rounded-sm text-(length:--text-micro) text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              {footerLine}
+            </span>
+          </div>
         </div>
-      ) : null}
+      ) : (
+        <MessageReactions
+          messageId={item.id}
+          reactions={item.reactions}
+        />
+      )}
       {artifactsV1 && imageRefs.length + attachmentRefs.length > 0 ? (
         // Artifacts V1 (doc/plans/2026-10-22-artifacts-mvp-v1.md): the files a message produced hang under its
         // footer, 12px below, as rows inline at equal widths, wrapping past three. Pictures and video open the

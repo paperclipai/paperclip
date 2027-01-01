@@ -33,6 +33,8 @@ interface TaskChatTurnProps {
    * stable right edge, outside the expandable fold.
    */
   leading?: ReactNode;
+  /** Emoji reactions rendered inline on the summary row so they never shift the turn vertically. */
+  reactions?: ReactNode;
   attachments?: IssueAttachment[];
 }
 
@@ -86,6 +88,7 @@ export function TaskChatTurn({
   reportedTasks,
   replyTo,
   leading,
+  reactions,
   attachments,
 }: TaskChatTurnProps) {
   const streamlined = useStreamlinedTaskChatPresentation();
@@ -237,16 +240,20 @@ export function TaskChatTurn({
       data-testid="task-chat-turn"
       data-settled={item.settled ? "true" : "false"}
     >
-      {leading ? (
+      {leading || reactions ? (
         streamlined ? (
-          <div className="flex w-full items-center justify-between gap-2">
-            <div className="min-w-0">{header}</div>
-            <div className="shrink-0">{leading}</div>
+          <div className="flex min-h-7 w-full items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-2">
+              {header ? <div className="min-w-0">{header}</div> : null}
+              {reactions}
+            </div>
+            {leading ? <div className="shrink-0">{leading}</div> : null}
           </div>
         ) : (
-          <div className="flex items-center gap-1">
+          <div className="flex min-h-7 items-center gap-1.5">
             {leading}
             {header}
+            {reactions}
           </div>
         )
       ) : (
