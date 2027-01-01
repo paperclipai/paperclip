@@ -2,14 +2,20 @@ import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
 import { beforeAll, expect, it } from "vitest";
 import {
+  agentRuntimeState,
   agentWakeupRequests,
+  agents,
   chatConversations,
   chatDeliveries,
   chatEndpoints,
   chatExternalPrincipals,
   chatMessageLinks,
+  companyMemberships,
   createDb,
+  decisionTargetIssues,
+  decisions,
   executionWorkspaces,
+  heartbeatRunEvents,
   heartbeatRuns,
   issueComments,
   issueRecoveryActions,
@@ -19,7 +25,17 @@ import {
   statusDecisions,
   toolApplications,
   toolConnections,
+  type Db,
 } from "@paperclipai/db";
+import { attentionService } from "../services/attention.js";
+import { loadDecisionLane } from "../services/attention-decision-lane.js";
+import { listAttentionExhaustedRuns } from "../services/attention-exhausted-runs.js";
+import { createAttentionReadTiming } from "../services/attention-read-timing.js";
+import { issueReadSqlCondition, type AuthorizationActor } from "../services/authorization.js";
+import {
+  invalidateDecisionPresenceCache,
+  isCompanyOpenDecisionsKnownEmpty,
+} from "../services/decision-presence-cache.js";
 import {
   loadConsolidatedReviewAttentionFacts,
   loadSharedAttentionLivenessFacts,
@@ -966,4 +982,529 @@ describeAttentionEmbeddedPostgres("attention summary lanes: review_liveness TOAS
     },
     30_000,
   );
+
+  it("caches empty open-decision presence when actor readCondition is present without caching false empties for unreadable private target issues", async () => {
+    invalidateDecisionPresenceCache(db);
+    const { companyId, workerId } = await seedCompany("DEC");
+    const viewerUserId = `viewer-${randomUUID()}`;
+    const ownerUserId = `owner-${randomUUID()}`;
+    await db.insert(companyMemberships).values([
+      {
+        companyId,
+        principalType: "user",
+        principalId: viewerUserId,
+        status: "active",
+        membershipRole: "member",
+      },
+      {
+        companyId,
+        principalType: "user",
+        principalId: ownerUserId,
+        status: "active",
+        membershipRole: "owner",
+      },
+    ]);
+
+    const settledOriginIssueId = await insertIssue({
+      companyId,
+      identifier: "DEC-1",
+      title: "Settled decision origin",
+      status: "in_progress",
+    });
+    const settledRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: settledRunId,
+      companyId,
+      agentId: workerId,
+      invocationSource: "assignment",
+      status: "succeeded",
+    });
+    await db.insert(decisions).values({
+      id: randomUUID(),
+      companyId,
+      originAgentId: workerId,
+      originIssueId: settledOriginIssueId,
+      originRunId: settledRunId,
+      title: "Already decided",
+      body: "Historical decision",
+      options: [{ id: "ok", label: "OK", effects: [] }],
+      status: "decided",
+      expiresAt: new Date(Date.now() + 3_600_000),
+      signedSpec: "sig-decided",
+      targetSnapshots: {},
+      continuationPolicy: "none",
+      metadata: {},
+    });
+
+    const viewerActor: AuthorizationActor = {
+      type: "board",
+      userId: viewerUserId,
+      source: "cloud_tenant",
+      companyIds: [companyId],
+      isInstanceAdmin: false,
+    };
+    const ownerActor: AuthorizationActor = {
+      type: "board",
+      userId: ownerUserId,
+      source: "cloud_tenant",
+      companyIds: [companyId],
+      isInstanceAdmin: false,
+    };
+    const viewerReadCondition = await issueReadSqlCondition(db, viewerActor);
+    const ownerReadCondition = await issueReadSqlCondition(db, ownerActor);
+    invalidateDecisionPresenceCache(db);
+
+    const { result: firstEmpty, queries: firstQueries } = await captureClientQueries(db, () =>
+      loadDecisionLane({
+        readDb: db,
+        cacheDb: db,
+        companyId,
+        readCondition: viewerReadCondition,
+        summaryOnly: true,
+        dismissals: new Map(),
+        includeAllSources: true,
+        openDecisionLimit: 50,
+        timing: createAttentionReadTiming(),
+      }),
+    );
+    expect(firstEmpty.openDecisions).toEqual([]);
+    expect(firstQueries).toHaveLength(1);
+    expect(isCompanyOpenDecisionsKnownEmpty(db, companyId)).toBe(true);
+
+    const { result: cachedEmpty, queries: cachedQueries } = await captureClientQueries(db, () =>
+      loadDecisionLane({
+        readDb: db,
+        cacheDb: db,
+        companyId,
+        readCondition: viewerReadCondition,
+        summaryOnly: false,
+        dismissals: new Map(),
+        includeAllSources: true,
+        openDecisionLimit: 50,
+        timing: createAttentionReadTiming(),
+      }),
+    );
+    expect(cachedEmpty.openDecisions).toEqual([]);
+    expect(cachedQueries).toHaveLength(0);
+
+    // Insert an open decision linked to a private target issue unreadable to viewerActor.
+    const privateIssueId = randomUUID();
+    await insertIssue({
+      companyId,
+      id: privateIssueId,
+      identifier: "DEC-PRIV-1",
+      title: "Private target issue",
+      status: "in_progress",
+      visibility: "private",
+      privacyRootIssueId: privateIssueId,
+      responsibleUserId: ownerUserId,
+    });
+    const privateDecisionId = randomUUID();
+    await db.insert(decisions).values({
+      id: privateDecisionId,
+      companyId,
+      originAgentId: workerId,
+      originIssueId: settledOriginIssueId,
+      originRunId: settledRunId,
+      title: "Private decision",
+      body: "Targets private conversation",
+      options: [{ id: "approve", label: "Approve", effects: [] }],
+      status: "open",
+      expiresAt: new Date(Date.now() + 3_600_000),
+      signedSpec: "sig-private",
+      targetSnapshots: {},
+      continuationPolicy: "none",
+      metadata: {},
+    });
+    await db.insert(decisionTargetIssues).values({
+      decisionId: privateDecisionId,
+      issueId: privateIssueId,
+      companyId,
+    });
+
+    const restrictedRead = await loadDecisionLane({
+      readDb: db,
+      cacheDb: db,
+      companyId,
+      readCondition: viewerReadCondition,
+      summaryOnly: false,
+      dismissals: new Map(),
+      includeAllSources: true,
+      openDecisionLimit: 50,
+      timing: createAttentionReadTiming(),
+    });
+    expect(restrictedRead.openDecisions).toEqual([]);
+    // Must NOT mark the company globally empty when open decisions exist in the company.
+    expect(isCompanyOpenDecisionsKnownEmpty(db, companyId)).toBe(false);
+
+    const ownerRead = await loadDecisionLane({
+      readDb: db,
+      cacheDb: db,
+      companyId,
+      readCondition: ownerReadCondition,
+      summaryOnly: false,
+      dismissals: new Map(),
+      includeAllSources: true,
+      openDecisionLimit: 50,
+      timing: createAttentionReadTiming(),
+    });
+    expect(ownerRead.openDecisions.map((d) => d.id)).toEqual([privateDecisionId]);
+  });
+
+  it("reads zero context_snapshot TOAST blocks in non-compact listAttentionExhaustedRuns for bound non-limit failures while preserving usage-limit account parity", async () => {
+    const { companyId, workerId } = await seedCompany("EXR");
+    const openIssueId = await insertIssue({
+      companyId,
+      identifier: "EXR-1",
+      title: "Open task with exhausted runs",
+      status: "in_progress",
+    });
+    const at = new Date("2026-07-15T12:00:00.000Z");
+    const toastBlob64k = makeIncompressibleHex(16_000);
+    const runIds = Array.from({ length: 12 }, () => randomUUID());
+
+    await db.insert(heartbeatRuns).values(
+      runIds.map((id, idx) => ({
+        id,
+        companyId,
+        agentId: workerId,
+        scopeKind: "issue" as const,
+        issueId: idx % 2 === 0 ? openIssueId : null,
+        nativeIssueId: idx % 2 === 1 ? openIssueId : null,
+        status: "failed",
+        error: `Failure ${idx}`,
+        errorCode: "adapter_failed",
+        resultJson: { stopReason: "error" },
+        contextSnapshot: {
+          issueId: openIssueId,
+          aiConnection: { subscriptionId: "ignored-non-limit-sub" },
+          blob: toastBlob64k,
+        },
+        createdAt: new Date(at.getTime() + idx * 1_000),
+        updatedAt: new Date(at.getTime() + idx * 1_000),
+        finishedAt: new Date(at.getTime() + idx * 1_000),
+      })),
+    );
+    await db.insert(heartbeatRunEvents).values(
+      runIds.map((runId) => ({
+        companyId,
+        agentId: workerId,
+        runId,
+        seq: 1,
+        eventType: "lifecycle",
+        message: "Bounded retry exhausted after 4 scheduled attempts",
+      })),
+    );
+
+    const singleConnDb = createDb(h.connectionString, { maxConnections: 1 });
+    try {
+      await singleConnDb.$client.unsafe("ANALYZE heartbeat_runs, heartbeat_run_events, issues, agents");
+      const readRunsToastBlocks = async () => {
+        await singleConnDb.$client.unsafe("SELECT pg_stat_force_next_flush()");
+        await singleConnDb.$client.unsafe("SELECT pg_stat_clear_snapshot()");
+        const rows = (await singleConnDb.$client.unsafe(
+          `SELECT coalesce(sum(toast_blks_read + toast_blks_hit), 0)::int AS blocks
+           FROM pg_statio_user_tables WHERE relname = 'heartbeat_runs'`,
+        )) as Array<{ blocks: number }>;
+        return rows[0]?.blocks ?? 0;
+      };
+
+      const toastBefore = await readRunsToastBlocks();
+      const { result: compactRows } = await captureClientQueries(singleConnDb, () =>
+        listAttentionExhaustedRuns(singleConnDb as unknown as Db, companyId, {
+          excludeClosedIssues: true,
+          compact: true,
+        }),
+      );
+      const { result: nonCompactRows, queries } = await captureClientQueries(singleConnDb, () =>
+        listAttentionExhaustedRuns(singleConnDb as unknown as Db, companyId, {
+          excludeClosedIssues: true,
+          compact: false,
+        }),
+      );
+      const toastDelta = (await readRunsToastBlocks()) - toastBefore;
+
+      expect(queries[0]?.query).not.toContain("raw_context_snapshot");
+      expect(compactRows).toHaveLength(12);
+      expect(nonCompactRows).toHaveLength(12);
+      expect(nonCompactRows.every((r) => r.boundTaskId === openIssueId && r.account === null && !r.providerLimited)).toBe(
+        true,
+      );
+      expect(toastDelta).toBe(0);
+
+      for (const forceGeneric of [false, true]) {
+        const { buffers } = await measurePlanBuffers(
+          singleConnDb,
+          queries[0]!.query,
+          queries[0]!.params,
+          forceGeneric,
+        );
+        expect(buffers).toBeLessThan(200);
+      }
+
+      // Usage-limit failure still extracts account from context_snapshot.
+      const limitRunId = randomUUID();
+      await singleConnDb.insert(heartbeatRuns).values({
+        id: limitRunId,
+        companyId,
+        agentId: workerId,
+        scopeKind: "issue",
+        issueId: openIssueId,
+        status: "failed",
+        error: "Quota reached",
+        errorCode: "native_provider_usage_limit",
+        resultJson: { providerFailure: { category: "quota_exhausted", retryAt: "2099-03-01T00:00:00.000Z" } },
+        contextSnapshot: { aiConnection: { connectionId: "conn-limit-1" }, blob: toastBlob64k },
+        createdAt: new Date(at.getTime() + 99_000),
+        updatedAt: new Date(at.getTime() + 99_000),
+        finishedAt: new Date(at.getTime() + 99_000),
+      });
+      await singleConnDb.insert(heartbeatRunEvents).values({
+        companyId,
+        agentId: workerId,
+        runId: limitRunId,
+        seq: 1,
+        eventType: "lifecycle",
+        message: "Bounded retry exhausted after 4 scheduled attempts",
+      });
+
+      const withLimit = await listAttentionExhaustedRuns(singleConnDb as unknown as Db, companyId, {
+        excludeClosedIssues: true,
+        compact: false,
+      });
+      const limitRow = withLimit.find((r) => r.id === limitRunId);
+      expect(limitRow).toMatchObject({
+        providerLimited: true,
+        providerRetryAt: "2099-03-01T00:00:00.000Z",
+        account: "conn-limit-1",
+      });
+    } finally {
+      await singleConnDb.$client.end({ timeout: 1 });
+    }
+  });
+
+  it("queries agents once per authenticated attention feed read and collapses multi-hop blockedWorkCountMap traversal into one recursive SQL statement", async () => {
+    const { companyId, workerId, errorAgentId } = await seedCompany("AGB");
+    const viewerUserId = `viewer-${randomUUID()}`;
+    const otherOwnerId = `other-${randomUUID()}`;
+    await db.insert(companyMemberships).values([
+      {
+        companyId,
+        principalType: "user",
+        principalId: viewerUserId,
+        status: "active",
+        membershipRole: "member",
+      },
+      {
+        companyId,
+        principalType: "user",
+        principalId: otherOwnerId,
+        status: "active",
+        membershipRole: "owner",
+      },
+    ]);
+
+    const erroredAgentId = randomUUID();
+    const privateAgentId = randomUUID();
+    await db.insert(agents).values([
+      {
+        id: erroredAgentId,
+        companyId,
+        name: "Errored Public Bot",
+        role: "engineer",
+        status: "error",
+        errorReason: "adapter_crash",
+      },
+      {
+        id: privateAgentId,
+        companyId,
+        name: "Secret Private Bot",
+        role: "engineer",
+        status: "error",
+        errorReason: "private_crash",
+        visibility: "private",
+        privacyOwnerUserId: otherOwnerId,
+        createdByUserId: otherOwnerId,
+      },
+    ]);
+    await db.insert(agentRuntimeState).values({
+      agentId: erroredAgentId,
+      companyId,
+      adapterType: "process",
+      sessionId: "sess-1",
+      stateJson: {},
+      lastError: "Process exited with code 137",
+    });
+
+    const failedIssueId = await insertIssue({
+      companyId,
+      identifier: "AGB-FAIL-1",
+      title: "Failed run task",
+      status: "in_progress",
+      assigneeUserId: viewerUserId,
+    });
+    const publicFailedRunId = randomUUID();
+    const privateFailedRunId = randomUUID();
+    await db.insert(heartbeatRuns).values([
+      {
+        id: publicFailedRunId,
+        companyId,
+        agentId: workerId,
+        scopeKind: "issue",
+        issueId: failedIssueId,
+        status: "failed",
+        error: "Public worker failed",
+        errorCode: "adapter_failed",
+      },
+      {
+        id: privateFailedRunId,
+        companyId,
+        agentId: privateAgentId,
+        scopeKind: "issue",
+        issueId: failedIssueId,
+        status: "failed",
+        error: "Private worker failed",
+        errorCode: "adapter_failed",
+      },
+    ]);
+    await db.insert(heartbeatRunEvents).values([
+      {
+        companyId,
+        agentId: workerId,
+        runId: publicFailedRunId,
+        seq: 1,
+        eventType: "lifecycle",
+        message: "Bounded retry exhausted after 4 scheduled attempts",
+      },
+      {
+        companyId,
+        agentId: privateAgentId,
+        runId: privateFailedRunId,
+        seq: 1,
+        eventType: "lifecycle",
+        message: "Bounded retry exhausted after 4 scheduled attempts",
+      },
+    ]);
+
+    // Seed a 5-hop blocked dependency + child graph with a diamond, a cycle, and closed/hidden exclusions.
+    // Root R1 blocks D1 -> blocks D2 -> blocks D3 -> has child C4 -> has child C5 (5 open tasks),
+    // plus cycle D2 <-> D3, plus done task DONE1 and hidden task HID1.
+    // Root R2 blocks D2 directly (reaches D2, D3, C4, C5 = 4 open tasks).
+    const r1 = await insertIssue({
+      companyId,
+      identifier: "AGB-R1",
+      title: "Terminal Blocker Root 1",
+      status: "blocked",
+      assigneeUserId: viewerUserId,
+    });
+    const r2 = await insertIssue({
+      companyId,
+      identifier: "AGB-R2",
+      title: "Terminal Blocker Root 2",
+      status: "blocked",
+      assigneeUserId: viewerUserId,
+    });
+    const d1 = await insertIssue({ companyId, identifier: "AGB-D1", title: "Dep 1", status: "blocked" });
+    const d2 = await insertIssue({ companyId, identifier: "AGB-D2", title: "Dep 2", status: "blocked" });
+    const d3 = await insertIssue({ companyId, identifier: "AGB-D3", title: "Dep 3", status: "todo" });
+    const c4 = await insertIssue({
+      companyId,
+      parentId: d3,
+      identifier: "AGB-C4",
+      title: "Child 4",
+      status: "in_progress",
+    });
+    const c5 = await insertIssue({
+      companyId,
+      parentId: c4,
+      identifier: "AGB-C5",
+      title: "Child 5",
+      status: "todo",
+    });
+    const doneDep = await insertIssue({ companyId, identifier: "AGB-DONE", title: "Done dep", status: "done" });
+    const hiddenDep = randomUUID();
+    await db.insert(issues).values({
+      id: hiddenDep,
+      companyId,
+      identifier: "AGB-HID",
+      title: "Hidden dep",
+      status: "todo",
+      hiddenAt: new Date(),
+    });
+    await db.insert(issueRelations).values([
+      { companyId, issueId: r1, relatedIssueId: d1, type: "blocks" },
+      { companyId, issueId: d1, relatedIssueId: d2, type: "blocks" },
+      { companyId, issueId: d2, relatedIssueId: d3, type: "blocks" },
+      { companyId, issueId: d3, relatedIssueId: d2, type: "blocks" },
+      { companyId, issueId: r2, relatedIssueId: d2, type: "blocks" },
+      { companyId, issueId: r1, relatedIssueId: doneDep, type: "blocks" },
+      { companyId, issueId: d1, relatedIssueId: hiddenDep, type: "blocks" },
+    ]);
+
+    const viewerActor: AuthorizationActor = {
+      type: "board",
+      userId: viewerUserId,
+      source: "cloud_tenant",
+      companyIds: [companyId],
+      isInstanceAdmin: false,
+    };
+
+    const singleConnDb = createDb(h.connectionString, { maxConnections: 1 });
+    try {
+      const svc = attentionService(singleConnDb as unknown as Db);
+      const { result: feed, queries } = await captureClientQueries(singleConnDb, () =>
+        svc.list(companyId, {
+          userId: viewerUserId,
+          actor: viewerActor,
+          view: "all",
+        }),
+      );
+
+      // Verify errored public agents are surfaced while private agent is filtered out,
+      // and runtime lastError is joined for errored agents (suppressing duplicate provider-limit errors).
+      const errorCards = feed.items.filter((item) => item.sourceKind === "agent_error_alert");
+      expect(errorCards.map((item) => item.subject.id).sort()).toEqual([erroredAgentId, errorAgentId].sort());
+      const erroredCard = errorCards.find((item) => item.subject.id === erroredAgentId);
+      expect(erroredCard?.detail).toMatchObject({
+        kind: "agent_error",
+        failureReasonExcerpt: "adapter_crash",
+      });
+
+      // Verify failed runs filtered out privateAgentId.
+      const failedCards = feed.items.filter((item) => item.sourceKind === "failed_run");
+      expect(failedCards.map((item) => item.subject.id)).toEqual([publicFailedRunId]);
+
+      // Verify exact per-root blocked task counts across multi-hop DAG + children + cycle.
+      const r1Card = feed.items.find((item) => item.sourceKind === "blocker_attention" && item.subject.id === r1);
+      const r2Card = feed.items.find((item) => item.sourceKind === "blocker_attention" && item.subject.id === r2);
+      expect(r1Card?.detail).toMatchObject({ kind: "blocker", blockedTaskCount: 5 });
+      expect(r1Card?.whyNow).toContain("Blocks 5 tasks");
+      expect(r2Card?.detail).toMatchObject({ kind: "blocker", blockedTaskCount: 4 });
+      expect(r2Card?.whyNow).toContain("Blocks 4 tasks");
+
+      // `agents` table must be queried only ONCE across all lanes + presentation + private-agent redaction
+      // (excluding joined subqueries like listAttentionExhaustedRuns / scheduledProviderWaits).
+      const standaloneAgentsQueries = queries.filter(
+        (q) => /\bfrom "agents"(?:\s|$)/i.test(q.query) && !/\bheartbeat_runs\b/i.test(q.query),
+      );
+      expect(standaloneAgentsQueries).toHaveLength(1);
+
+      // Blocked-work count traversal must execute in 1 recursive SQL statement instead of 2 * depth BFS round-trips,
+      // and avoid full-table Seq Scans under both auto and force_generic_plan.
+      const blockedWalkQueries = queries.filter((q) => q.query.includes('"blocked_work_edges"'));
+      expect(blockedWalkQueries).toHaveLength(1);
+      await singleConnDb.$client.unsafe("ANALYZE issues, issue_relations");
+      for (const forceGeneric of [false, true]) {
+        const { buffers } = await measurePlanBuffers(
+          singleConnDb,
+          blockedWalkQueries[0]!.query,
+          blockedWalkQueries[0]!.params,
+          forceGeneric,
+        );
+        expect(buffers).toBeLessThan(200);
+      }
+    } finally {
+      await singleConnDb.$client.end({ timeout: 1 });
+    }
+  });
 });

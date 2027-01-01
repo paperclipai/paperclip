@@ -132,6 +132,11 @@ export function listAttentionExhaustedRuns(
         'taskId', ${heartbeatRuns.contextSnapshot} -> 'taskId'
       )`;
 
+  const innerUsageLimit = usageLimitFailureSql({
+    errorCode: heartbeatRuns.errorCode,
+    providerFailureCategory: sql`"_pf"."provider_failure" ->> 'category'`,
+  });
+
   const runRowsSubquery = sql`(
     select
       ${heartbeatRuns.id} as "id",
@@ -143,8 +148,15 @@ export function listAttentionExhaustedRuns(
       ${heartbeatRuns.errorCode} as "error_code",
       ${heartbeatRuns.issueId} as "issue_id",
       ${heartbeatRuns.nativeIssueId} as "native_issue_id",
-      ${heartbeatRuns.contextSnapshot} as "raw_context_snapshot",
-      ${heartbeatRuns.resultJson} -> 'providerFailure' as "provider_failure",
+      "_pf"."provider_failure" as "provider_failure",
+      case
+        when ${innerUsageLimit}
+          then coalesce(
+            nullif(${heartbeatRuns.contextSnapshot}#>>'{aiConnection,subscriptionId}', ''),
+            nullif(${heartbeatRuns.contextSnapshot}#>>'{aiConnection,connectionId}', '')
+          )
+        else null
+      end as "account",
       case
         when ${heartbeatRuns.errorCode} = 'native_provider_usage_limit'
           and coalesce(${heartbeatRuns.issueId}, ${heartbeatRuns.nativeIssueId}) is not null
@@ -171,6 +183,10 @@ export function listAttentionExhaustedRuns(
       limit 1
       offset 0
     ) as "heartbeat_runs" on true
+    cross join lateral (
+      select ${heartbeatRuns.resultJson} -> 'providerFailure' as "provider_failure"
+      offset 0
+    ) as "_pf"
     inner join ${agents}
       on ${agents.id} = ${heartbeatRuns.agentId}
       and ${agents.companyId} = ${companyId}
@@ -186,7 +202,7 @@ export function listAttentionExhaustedRuns(
   const runRowTaskId = runTaskIdSql({
     issueId: sql`"run_rows"."issue_id"`,
     nativeIssueId: sql`"run_rows"."native_issue_id"`,
-    contextSnapshot: sql`"run_rows"."raw_context_snapshot"`,
+    contextSnapshot: sql`"run_rows"."context_snapshot"`,
   });
 
   const runRowProviderResumed = providerWorkResumedSql({
@@ -211,14 +227,7 @@ export function listAttentionExhaustedRuns(
           then "run_rows"."provider_failure" ->> 'retryAt'
         else null
       end`,
-      account: sql<string | null>`case
-        when ${runRowUsageLimit}
-          then coalesce(
-            nullif("run_rows"."raw_context_snapshot"#>>'{aiConnection,subscriptionId}', ''),
-            nullif("run_rows"."raw_context_snapshot"#>>'{aiConnection,connectionId}', '')
-          )
-        else null
-      end`,
+      account: sql<string | null>`"run_rows"."account"`,
       settledProviderHold: sql<boolean>`"run_rows"."settled_provider_hold"`,
       boundTaskId: sql<string | null>`"run_rows"."bound_task_id"`,
       contextSnapshot: sql<Record<string, unknown>>`"run_rows"."context_snapshot"`,
