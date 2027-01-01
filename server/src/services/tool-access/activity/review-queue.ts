@@ -1,5 +1,5 @@
 import { writeToolReviewChange } from "../../tool-review-work-notifications.js";
-import { and, desc, eq, inArray, type SQL } from "drizzle-orm";
+import { and, desc, eq, inArray, ne, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -20,10 +20,43 @@ import {
   type ToolActionRequestStatus,
 } from "@paperclipai/shared";
 import { inTextArray, inUuidArray } from "../../../database-id-filter.js";
+import { filterReadableAgentsForPrivacy } from "../../agent-privacy.js";
 import { issueReadSqlCondition, type AuthorizationActor } from "../../authorization.js";
 import { readSignedToolArgumentsPayload, TOOL_ACTION_REQUEST_SIGNING_GRACE_MS } from "../../tool-content-guards.js";
 import { toToolActionRequest, userFallbackName } from "./projection.js";
 import { googleWorkspaceCatalogToolTitle } from "../../google-workspace-rest-dispatch.js";
+
+function resolveDisplayAgentId(
+  request: typeof toolActionRequests.$inferSelect,
+  invocation: typeof toolInvocations.$inferSelect | undefined,
+): string | null {
+  if (request.requestedByAgentId) return request.requestedByAgentId;
+  if (!request.requestedByUserId && invocation?.actorType === "agent") {
+    return invocation.agentId ?? null;
+  }
+  return null;
+}
+
+function resolveResponsibleUserId(
+  request: typeof toolActionRequests.$inferSelect,
+  run: { responsibleUserId: string | null } | undefined,
+  issue:
+    | {
+        responsibleUserId: string | null;
+        conversationUserId: string | null;
+        createdByUserId: string | null;
+      }
+    | undefined,
+): string | null {
+  return (
+    run?.responsibleUserId ??
+    issue?.responsibleUserId ??
+    issue?.conversationUserId ??
+    request.requestedByUserId ??
+    issue?.createdByUserId ??
+    null
+  );
+}
 /** Pending requests stay hidden until signing completes; invalid signatures are cancelled. */
 export function createToolActionReviewQueue(db: Db) {
   return {
@@ -160,10 +193,9 @@ export function createToolActionReviewQueue(db: Db) {
       const agentIds = [
         ...new Set(
           visibleRequests
-            .flatMap((request) => [
-              request.requestedByAgentId,
-              invocationById.get(request.invocationId)?.agentId,
-            ])
+            .map((request) =>
+              resolveDisplayAgentId(request, invocationById.get(request.invocationId)),
+            )
             .filter(Boolean),
         ),
       ] as string[];
@@ -190,7 +222,7 @@ export function createToolActionReviewQueue(db: Db) {
           ? (options?.issueReadCondition ??
               (options?.actor
                 ? await issueReadSqlCondition(db, options.actor)
-                : undefined))
+                : ne(issues.visibility, "private")))
           : undefined;
 
       const [connections, catalogEntries, agentRows, issueRows, runRows] =
@@ -216,9 +248,13 @@ export function createToolActionReviewQueue(db: Db) {
             ? db
                 .select({
                   id: agents.id,
+                  companyId: agents.companyId,
                   name: agents.name,
                   status: agents.status,
                   appearance: agents.appearance,
+                  visibility: agents.visibility,
+                  privacyOwnerUserId: agents.privacyOwnerUserId,
+                  ownerTeamId: agents.ownerTeamId,
                 })
                 .from(agents)
                 .where(
@@ -238,7 +274,6 @@ export function createToolActionReviewQueue(db: Db) {
                   responsibleUserId: issues.responsibleUserId,
                   conversationUserId: issues.conversationUserId,
                   createdByUserId: issues.createdByUserId,
-                  conversationAgentId: issues.conversationAgentId,
                 })
                 .from(issues)
                 .where(
@@ -265,15 +300,37 @@ export function createToolActionReviewQueue(db: Db) {
             : Promise.resolve([]),
         ]);
 
+      const readableAgentRows = options?.actor
+        ? await filterReadableAgentsForPrivacy(db, companyId, options.actor, agentRows)
+        : agentRows.filter((row) => row.visibility !== "private");
+
       const connectionById = new Map(
         connections.map((connection) => [connection.id, connection]),
       );
       const catalogById = new Map(
         catalogEntries.map((entry) => [entry.id, entry]),
       );
-      const agentById = new Map(agentRows.map((agent) => [agent.id, agent]));
+      const agentById = new Map(readableAgentRows.map((agent) => [agent.id, agent]));
       const issueById = new Map(issueRows.map((issue) => [issue.id, issue]));
       const runById = new Map(runRows.map((run) => [run.id, run]));
+
+      const requestContexts = visibleRequests.map((request) => {
+        const invocation = invocationById.get(request.invocationId);
+        const displayAgentId = resolveDisplayAgentId(request, invocation);
+        const issueId = request.issueId ?? invocation?.issueId ?? null;
+        const issue = issueId ? issueById.get(issueId) : undefined;
+        const run = invocation?.runId
+          ? runById.get(invocation.runId)
+          : undefined;
+        const responsibleUserId = resolveResponsibleUserId(request, run, issue);
+        return {
+          request,
+          invocation,
+          displayAgentId,
+          issue,
+          responsibleUserId,
+        };
+      });
 
       const applicationIds = [
         ...new Set(
@@ -284,23 +341,8 @@ export function createToolActionReviewQueue(db: Db) {
       ] as string[];
       const responsibleUserIds = [
         ...new Set(
-          visibleRequests
-            .map((request) => {
-              const invocation = invocationById.get(request.invocationId);
-              const run = invocation?.runId
-                ? runById.get(invocation.runId)
-                : undefined;
-              const issueId = request.issueId ?? invocation?.issueId ?? null;
-              const issue = issueId ? issueById.get(issueId) : undefined;
-              return (
-                run?.responsibleUserId ??
-                issue?.responsibleUserId ??
-                issue?.conversationUserId ??
-                request.requestedByUserId ??
-                issue?.createdByUserId ??
-                null
-              );
-            })
+          requestContexts
+            .map((context) => context.responsibleUserId)
             .filter(Boolean),
         ),
       ] as string[];
@@ -330,8 +372,7 @@ export function createToolActionReviewQueue(db: Db) {
       );
       const userById = new Map(userRows.map((user) => [user.id, user]));
 
-      return visibleRequests.map((request) => {
-        const invocation = invocationById.get(request.invocationId);
+      return requestContexts.map(({ request, invocation, displayAgentId, issue, responsibleUserId }) => {
         const connection = invocation?.connectionId
           ? connectionById.get(invocation.connectionId)
           : undefined;
@@ -341,20 +382,7 @@ export function createToolActionReviewQueue(db: Db) {
         const catalogEntry = invocation?.catalogEntryId
           ? catalogById.get(invocation.catalogEntryId)
           : undefined;
-        const agentId = request.requestedByAgentId ?? invocation?.agentId ?? null;
-        const agent = agentId ? agentById.get(agentId) : undefined;
-        const issueId = request.issueId ?? invocation?.issueId ?? null;
-        const issue = issueId ? issueById.get(issueId) : undefined;
-        const run = invocation?.runId
-          ? runById.get(invocation.runId)
-          : undefined;
-        const responsibleUserId =
-          run?.responsibleUserId ??
-          issue?.responsibleUserId ??
-          issue?.conversationUserId ??
-          request.requestedByUserId ??
-          issue?.createdByUserId ??
-          null;
+        const agent = displayAgentId ? agentById.get(displayAgentId) : undefined;
         const user = responsibleUserId
           ? userById.get(responsibleUserId)
           : undefined;
@@ -371,7 +399,7 @@ export function createToolActionReviewQueue(db: Db) {
           connectionName: connection?.name ?? null,
           applicationName: application?.name ?? null,
           riskLevel: catalogEntry?.riskLevel ?? null,
-          requestedByAgentId: agentId,
+          requestedByAgentId: request.requestedByAgentId ?? null,
           requestedByAgent: agent
             ? {
                 id: agent.id,
@@ -400,7 +428,6 @@ export function createToolActionReviewQueue(db: Db) {
                 identifier: issue.identifier ?? null,
                 title: issue.title,
                 status: issue.status ?? null,
-                conversationAgentId: issue.conversationAgentId ?? null,
               }
             : null,
           runId: invocation?.runId ?? null,

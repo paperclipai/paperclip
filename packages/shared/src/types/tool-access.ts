@@ -1269,7 +1269,6 @@ export interface ToolActionRequestTaskSummary {
   identifier: string | null;
   title: string;
   status: string | null;
-  conversationAgentId?: string | null;
 }
 
 /**
