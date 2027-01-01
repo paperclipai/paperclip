@@ -359,7 +359,7 @@ type RenewalInput = {
 export interface NativeExecutionLeaseRenewal {
   stop(): Promise<void>;
   remainingMs(): number;
-  onRenewed?(listener: () => void): () => void;
+  onRenewed(listener: () => void): () => void;
 }
 
 type RenewalState = {

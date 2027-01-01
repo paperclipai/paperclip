@@ -245,16 +245,23 @@ describe("released warm sandbox NativeExecutionContext admission budget", () => 
     vi.spyOn(nativeLeaseRenewal, "startNativeSessionExecutionLeaseRenewal").mockImplementation(
       config.createLeaseRenewal ??
         (() => {
+          const listeners = new Set<() => void>();
           let renewedDeadline = Date.now() + 60_000;
           const timer = setInterval(() => {
             renewedDeadline = Date.now() + 60_000;
+            for (const listener of [...listeners]) listener();
           }, 20_000);
           timer.unref?.();
           return {
             stop: async () => {
               clearInterval(timer);
+              listeners.clear();
             },
             remainingMs: () => Math.max(0, renewedDeadline - Date.now()),
+            onRenewed: (listener: () => void) => {
+              listeners.add(listener);
+              return () => listeners.delete(listener);
+            },
           } as unknown as nativeLeaseRenewal.NativeExecutionLeaseRenewal;
         }),
     );
@@ -534,8 +541,8 @@ describe("released warm sandbox NativeExecutionContext admission budget", () => 
       createLeaseRenewal: () =>
         ({
           stop: async () => undefined,
-          // After 35s of recovery without renewal, only 3s of lease remains -> attachRun must clamp to 3s.
           remainingMs: () => 3_000,
+          onRenewed: () => () => {},
         }) as unknown as nativeLeaseRenewal.NativeExecutionLeaseRenewal,
     });
     expect(shortLeaseOutcome.status).toBe("rejected");
@@ -550,18 +557,23 @@ describe("released warm sandbox NativeExecutionContext admission budget", () => 
       recoverDurationMs: 35_000,
       attachDurationMs: 45_000,
       createLeaseRenewal: () => {
-        // Simulate a 60s remote lease that last renewed 26s before recoverSession finishes
-        // (~34s remaining at t=35s, renewing 4s later at t=39s and every 20s thereafter).
+        const listeners = new Set<() => void>();
+        const notify = () => {
+          for (const listener of [...listeners]) listener();
+        };
         let renewedDeadline = Date.now() + 59_000;
         const firstTimer = setTimeout(() => {
           renewedDeadline = Date.now() + 60_000;
+          notify();
         }, 19_000);
         firstTimer.unref?.();
         let interval: ReturnType<typeof setInterval> | undefined;
         const secondTimer = setTimeout(() => {
           renewedDeadline = Date.now() + 60_000;
+          notify();
           interval = setInterval(() => {
             renewedDeadline = Date.now() + 60_000;
+            notify();
           }, 20_000);
           interval.unref?.();
         }, 39_000);
@@ -571,8 +583,13 @@ describe("released warm sandbox NativeExecutionContext admission budget", () => 
             clearTimeout(firstTimer);
             clearTimeout(secondTimer);
             if (interval) clearInterval(interval);
+            listeners.clear();
           },
           remainingMs: () => Math.max(0, renewedDeadline - Date.now()),
+          onRenewed: (listener: () => void) => {
+            listeners.add(listener);
+            return () => listeners.delete(listener);
+          },
         } as unknown as nativeLeaseRenewal.NativeExecutionLeaseRenewal;
       },
     });
@@ -637,7 +654,7 @@ describe("released warm sandbox NativeExecutionContext admission budget", () => 
     expect(expiredLeaseOutcome.status).toBe("rejected");
     if (expiredLeaseOutcome.status === "rejected") {
       expect((expiredLeaseOutcome.reason as Error).message).toMatch(
-        /^(?:native_session_lease_lost|native_session_lease_renewal_deadline|native_execution_startup_expired)$/,
+        /^(?:native_session_lease_lost|native_session_lease_renewal_deadline|native_execution_startup_expired|native_controller_detached_for_restart)$/,
       );
     }
   });

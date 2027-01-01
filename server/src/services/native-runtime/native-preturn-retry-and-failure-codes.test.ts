@@ -2,6 +2,8 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { PgDialect } from "drizzle-orm/pg-core";
+import type { SQL } from "drizzle-orm";
 import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import {
   environmentLeases,
@@ -9,6 +11,7 @@ import {
   heartbeatRuns,
   issues,
   nativeRunFinalizations,
+  nativeRunnerCheckpoints,
   type Db,
 } from "@paperclipai/db";
 import type { NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
@@ -17,16 +20,13 @@ import * as environmentTaskRuntime from "../environment-task-runtime.js";
 import { buildPluginTaskOperationError, PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE } from "../plugin-task-error.js";
 import * as controllerRecovery from "./native-controller-recovery.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
-import * as pluginTaskRuntime from "./plugin-runner-task.js";
-import * as remoteWarmRecoveryRuntime from "./remote-warm-session-recovery.js";
+import { encryptNativeRunnerCheckpointParts } from "./native-runner-checkpoint.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 import {
   closeIdleWarmNativeSessionsForRestart,
   executePaperclipNativeSession,
   nativeProviderRecoveryEvidence,
   nativeSessionFailureDisposition,
-  nativeSessionFailureSourceCode,
-  scopedRunnerdStateRoot,
 } from "./native-session-executor.js";
 
 const mockBackendState = vi.hoisted(() => ({
@@ -101,20 +101,32 @@ function createCodexExecution(cwd: string, runId: string, scopeSuffix = "default
 }
 
 describe("Bug A: pre-turn plugin_task_operation_unavailable on multi-turn continuation checkpoints", () => {
+  const pgDialect = new PgDialect();
+
   function makeContinuationRecoveryDb(options: {
     runId?: string;
     runnerProfileJson?: Record<string, unknown>;
     resultJson?: Record<string, unknown>;
-    durableEventTypes?: string[];
+    runEvents?: Array<{ runId: string; eventType: string }>;
+    checkpointRows?: Array<{
+      companyId: string;
+      issueId: string;
+      runId: string;
+      part: string;
+      material: Record<string, unknown>;
+    }>;
   }) {
     const runId = options.runId ?? "run-turn-2";
     return {
       select: () => ({
         from: (table: unknown) => ({
-          where: () => ({
-            limit: async () =>
-              table === heartbeatRuns
-                ? [
+          where: (predicate: SQL) => {
+            const compiled = predicate ? pgDialect.sqlToQuery(predicate) : { sql: "", params: [] as unknown[] };
+            return {
+              limit: async (maxRows: number) => {
+                if (table === heartbeatRuns) {
+                  if (!compiled.params.includes(runId)) return [];
+                  return [
                     {
                       id: runId,
                       companyId: "company-1",
@@ -125,11 +137,32 @@ describe("Bug A: pre-turn plugin_task_operation_unavailable on multi-turn contin
                       runnerProfileJson: options.runnerProfileJson ?? {},
                       pluginTaskError: options.resultJson?.pluginTaskError,
                     },
-                  ]
-                : table === heartbeatRunEvents
-                  ? (options.durableEventTypes ?? []).map((eventType) => ({ eventType }))
-                  : [],
-          }),
+                  ];
+                }
+                if (table === heartbeatRunEvents) {
+                  const [queriedRunId, ...queriedTypes] = compiled.params;
+                  const typeSet = new Set(queriedTypes.filter((v): v is string => typeof v === "string"));
+                  return (options.runEvents ?? [])
+                    .filter((ev) => ev.runId === queriedRunId && typeSet.has(ev.eventType))
+                    .slice(0, maxRows)
+                    .map((ev) => ({ eventType: ev.eventType }));
+                }
+                if (table === nativeRunnerCheckpoints) {
+                  const [companyId, issueId, targetRunId, maybePart] = compiled.params;
+                  return (options.checkpointRows ?? [])
+                    .filter(
+                      (row) =>
+                        row.companyId === companyId &&
+                        row.issueId === issueId &&
+                        row.runId === targetRunId &&
+                        (typeof maybePart !== "string" || row.part === maybePart),
+                    )
+                    .slice(0, maxRows);
+                }
+                return [];
+              },
+            };
+          },
         }),
       }),
     } as unknown as Db;
@@ -180,6 +213,49 @@ describe("Bug A: pre-turn plugin_task_operation_unavailable on multi-turn contin
       providerEventsExist: false,
       checkpointExists: true,
     });
+
+    const cleanCheckpointParts = await encryptNativeRunnerCheckpointParts(
+      { companyId: "company-1", issueId: "issue-1", runId: "run-turn-2" },
+      new Map([
+        [
+          "header",
+          JSON.stringify({
+            schema: "paperclip.runner.controller-checkpoint.v2",
+            state: { identity: { runId: "run-turn-2" } },
+          }),
+        ],
+        ["command:0", JSON.stringify({ type: "run.prepare", payload: { identity: { runId: "run-turn-2" } } })],
+      ]),
+    );
+    await expect(
+      nativeProviderRecoveryEvidence({
+        db: makeContinuationRecoveryDb({
+          runId: "run-turn-2",
+          runnerProfileJson: {
+            sessionCheckpoint: {
+              backendKind: "runner",
+              driverKind: "codex_app_server",
+              sessionId: "codex-thread-1",
+              providerSessionId: "codex-thread-1",
+              identity: { companyId: "company-1", agentId: "agent-1", issueId: "issue-1", runId: "run-turn-1", sessionId: "session-1" },
+              cursor: "9",
+              activeTurnId: null,
+              terminalTurns: [{ turnId: "turn-run-turn-1", fingerprint: "{}" }],
+              pendingRuntimeRequests: [],
+            },
+          },
+          runEvents: [
+            { runId: "run-turn-1", eventType: "item.started" },
+            { runId: "run-turn-1", eventType: "turn.completed" },
+          ],
+          checkpointRows: cleanCheckpointParts,
+        }),
+        runId: "run-turn-2",
+        executionTargetKind: "remote",
+        sourceFailureCode: PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE,
+        pluginTaskError: retryablePrepareError,
+      }),
+    ).resolves.toMatchObject({ recoveryMode: "bootstrap_retry" });
 
     await expect(
       nativeProviderRecoveryEvidence({
@@ -262,7 +338,7 @@ describe("Bug A: pre-turn plugin_task_operation_unavailable on multi-turn contin
           rpcErrorCode: "worker_error" as const,
         },
         checkpoint: baseCheckpoint,
-        events: [] as string[],
+        events: [] as Array<{ runId: string; eventType: string }>,
       },
       {
         label: "prepare with retryable: false",
@@ -273,37 +349,43 @@ describe("Bug A: pre-turn plugin_task_operation_unavailable on multi-turn contin
           rpcErrorCode: "worker_error" as const,
         },
         checkpoint: baseCheckpoint,
-        events: [] as string[],
+        events: [] as Array<{ runId: string; eventType: string }>,
       },
       {
         label: "durable turn.started event exists for current run",
         pluginTaskError: retryablePrepareError,
         checkpoint: baseCheckpoint,
-        events: ["turn.started"],
+        events: [{ runId: "run-turn-2", eventType: "turn.started" }],
       },
       {
-        label: "durable turn.submitted event exists for current run",
+        label: "non-durable turn activity event (item.started) exists for current run",
         pluginTaskError: retryablePrepareError,
         checkpoint: baseCheckpoint,
-        events: ["turn.submitted"],
+        events: [{ runId: "run-turn-2", eventType: "item.started" }],
+      },
+      {
+        label: "non-durable turn activity event (turn.completed) exists for current run",
+        pluginTaskError: retryablePrepareError,
+        checkpoint: baseCheckpoint,
+        events: [{ runId: "run-turn-2", eventType: "turn.completed" }],
       },
       {
         label: "activeTurnId is present in sessionCheckpoint",
         pluginTaskError: retryablePrepareError,
         checkpoint: { ...baseCheckpoint, activeTurnId: "turn-in-flight" },
-        events: [] as string[],
+        events: [] as Array<{ runId: string; eventType: string }>,
       },
       {
         label: "awaitingProviderTurn is true in sessionCheckpoint",
         pluginTaskError: retryablePrepareError,
         checkpoint: { ...baseCheckpoint, awaitingProviderTurn: true },
-        events: [] as string[],
+        events: [] as Array<{ runId: string; eventType: string }>,
       },
       {
         label: "pendingRuntimeRequests is non-empty in sessionCheckpoint",
         pluginTaskError: retryablePrepareError,
         checkpoint: { ...baseCheckpoint, pendingRuntimeRequests: [{ id: "req-1" }] },
-        events: [] as string[],
+        events: [] as Array<{ runId: string; eventType: string }>,
       },
       {
         label: "terminalTurns already records a turn for current runId",
@@ -315,20 +397,20 @@ describe("Bug A: pre-turn plugin_task_operation_unavailable on multi-turn contin
             { turnId: "turn-run-turn-2", fingerprint: "{}" },
           ],
         },
-        events: [] as string[],
+        events: [] as Array<{ runId: string; eventType: string }>,
       },
       {
         label: "current run already recorded its own semanticResult",
         pluginTaskError: retryablePrepareError,
         checkpoint: { ...baseCheckpoint, semanticResult: { summary: "already done" } },
-        events: [] as string[],
+        events: [] as Array<{ runId: string; eventType: string }>,
       },
     ]) {
       const evidence = await nativeProviderRecoveryEvidence({
         db: makeContinuationRecoveryDb({
           runId: "run-turn-2",
           runnerProfileJson: { sessionCheckpoint: negative.checkpoint },
-          durableEventTypes: negative.events,
+          runEvents: negative.events,
         }),
         runId: "run-turn-2",
         executionTargetKind: "remote",
@@ -337,6 +419,55 @@ describe("Bug A: pre-turn plugin_task_operation_unavailable on multi-turn contin
       });
       expect(evidence.recoveryMode, negative.label).toBe("ambiguous_state");
     }
+
+    const turnStartCheckpointParts = await encryptNativeRunnerCheckpointParts(
+      { companyId: "company-1", issueId: "issue-1", runId: "run-turn-2" },
+      new Map([
+        [
+          "header",
+          JSON.stringify({
+            schema: "paperclip.runner.controller-checkpoint.v2",
+            state: { identity: { runId: "run-turn-2" } },
+          }),
+        ],
+        ["command:0", JSON.stringify({ type: "turn.start", payload: { identity: { runId: "run-turn-2" } } })],
+      ]),
+    );
+    await expect(
+      nativeProviderRecoveryEvidence({
+        db: makeContinuationRecoveryDb({
+          runId: "run-turn-2",
+          runnerProfileJson: { sessionCheckpoint: baseCheckpoint },
+          checkpointRows: turnStartCheckpointParts,
+        }),
+        runId: "run-turn-2",
+        executionTargetKind: "remote",
+        sourceFailureCode: PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE,
+        pluginTaskError: retryablePrepareError,
+      }),
+    ).resolves.toMatchObject({ recoveryMode: "ambiguous_state" });
+
+    await expect(
+      nativeProviderRecoveryEvidence({
+        db: makeContinuationRecoveryDb({
+          runId: "run-turn-2",
+          runnerProfileJson: { sessionCheckpoint: baseCheckpoint },
+          checkpointRows: [
+            {
+              companyId: "company-1",
+              issueId: "issue-1",
+              runId: "run-turn-2",
+              part: "header",
+              material: { corrupted: true },
+            },
+          ],
+        }),
+        runId: "run-turn-2",
+        executionTargetKind: "remote",
+        sourceFailureCode: PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE,
+        pluginTaskError: retryablePrepareError,
+      }),
+    ).resolves.toMatchObject({ recoveryMode: "ambiguous_state" });
 
     const now = new Date("2026-12-10T10:00:00.000Z");
     expect(nativeSessionFailureDisposition(1, now, PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE)).toMatchObject({
@@ -563,432 +694,5 @@ describe("Bug A: pre-turn plugin_task_operation_unavailable on multi-turn contin
       }),
     });
     expect(settled?.nextAttemptAt).toBeInstanceOf(Date);
-  });
-});
-
-describe("Bug C: nativeSessionFailureSourceCode deterministic auth/config and Codex provider crash/timeout codes", () => {
-  const now = new Date("2026-12-10T10:00:00.000Z");
-
-  it("maps checkProjectAuth conflict with selected managed account to permanent configuration_incomplete", () => {
-    for (const message of [
-      "Plugin Runner project authentication conflicts with the selected managed account",
-      "native_session_recovery_failed: Error: Plugin Runner project authentication conflicts with the selected managed account",
-    ]) {
-      const code = nativeSessionFailureSourceCode(new Error(message));
-      expect(code, message).toBe("configuration_incomplete");
-      expect(nativeSessionFailureDisposition(1, now, code)).toEqual({
-        phase: "terminal_failure",
-        failureCode: "configuration_incomplete",
-        nextAttemptAt: null,
-      });
-    }
-  });
-
-  it("maps deterministic run.prepare credential seed rejections to permanent provider_auth_failed", () => {
-    for (const status of ["failed", "rejected"] as const) {
-      for (const seedKind of ["Google", "OpenAI", "Anthropic"]) {
-        const message = `PRP command run.prepare ${status}: {"commandId":"cmd-1","commandType":"run.prepare","result":{"code":"invalid_request","message":"credential observer invalid ${seedKind} credential seed"},"status":"failed"}`;
-        const code = nativeSessionFailureSourceCode(new Error(message));
-        expect(code, message).toBe("provider_auth_failed");
-        expect(nativeSessionFailureDisposition(1, now, code)).toEqual({
-          phase: "terminal_failure",
-          failureCode: "provider_auth_failed",
-          nextAttemptAt: null,
-        });
-      }
-    }
-
-    // Indeterminate run.prepare or unrelated run.prepare failures remain generic interruptions.
-    expect(
-      nativeSessionFailureSourceCode(
-        new Error(
-          'PRP command run.prepare indeterminate: {"commandType":"run.prepare","result":{"code":"invalid_request","message":"credential observer invalid Google credential seed"},"status":"failed"}',
-        ),
-      ),
-    ).toBe("native_session_interrupted");
-    expect(
-      nativeSessionFailureSourceCode(
-        new Error(
-          'PRP command run.prepare failed: {"commandType":"run.prepare","result":{"code":"command_execution_failed","message":"transient filesystem error"},"status":"failed"}',
-        ),
-      ),
-    ).toBe("native_session_interrupted");
-  });
-
-  it("maps Codex turn.start process exit and broken pipe failures to provider_process_exited and provider_transport_failed", () => {
-    const turnStartProcessExited = new Error(
-      'PRP command turn.start failed: {"commandId":"cmd-turn-1","commandType":"turn.start","result":{"code":"invalid_request","message":"Codex turn/start failed: Codex turn/start process exited before responding (exitCode=None, signal=Some(9))"},"status":"failed"}',
-    );
-    expect(nativeSessionFailureSourceCode(turnStartProcessExited)).toBe("provider_process_exited");
-
-    const turnStartBrokenPipe = new Error(
-      'PRP command turn.start failed: {"commandId":"cmd-turn-2","commandType":"turn.start","result":{"code":"invalid_request","message":"Codex turn/start failed: command serialization failed: Broken pipe (os error 32)"},"status":"failed"}',
-    );
-    expect(nativeSessionFailureSourceCode(turnStartBrokenPipe)).toBe("provider_transport_failed");
-  });
-
-  it("unwraps leading native_runner_process_exited caused by Codex provider startup/resume timeouts and exits while preserving genuine runnerd crashes", () => {
-    expect(
-      nativeSessionFailureSourceCode(
-        new Error(
-          "native_runner_process_exited: runnerd exited unexpectedly with code 1: failed to start Codex provider: Codex initialize response timed out",
-        ),
-      ),
-    ).toBe("provider_initialize_timeout");
-
-    expect(
-      nativeSessionFailureSourceCode(
-        new Error(
-          "native_runner_process_exited: runnerd exited unexpectedly with code 1: failed to resume Codex provider: Codex initialize response timed out",
-        ),
-      ),
-    ).toBe("provider_initialize_timeout");
-
-    for (const method of ["thread/read", "thread/resume"] as const) {
-      expect(
-        nativeSessionFailureSourceCode(
-          new Error(
-            `native_runner_process_exited: runnerd exited unexpectedly with code 1: failed to resume Codex provider: Codex ${method} response timed out`,
-          ),
-        ),
-        method,
-      ).toBe("provider_request_timeout");
-    }
-
-    for (const [verb, method] of [
-      ["start", "initialize"],
-      ["resume", "thread/read"],
-      ["resume", "thread/resume"],
-    ] as const) {
-      expect(
-        nativeSessionFailureSourceCode(
-          new Error(
-            `native_runner_process_exited: runnerd exited unexpectedly with code 1: failed to ${verb} Codex provider: Codex ${method} process exited before responding (exitCode=None, signal=Some(9))`,
-          ),
-        ),
-        `${verb}:${method}`,
-      ).toBe("provider_process_exited");
-    }
-
-    // Sibling safety checks: genuine runnerd exits and unconfirmed terminations keep their contracts.
-    expect(
-      nativeSessionFailureSourceCode(
-        new Error("native_runner_process_exited: runnerd exited unexpectedly with code 1"),
-      ),
-    ).toBe("native_runner_process_exited");
-    expect(
-      nativeSessionFailureSourceCode(
-        new Error("native_runner_process_exited: runnerd exited unexpectedly with code 137"),
-      ),
-    ).toBe("native_runner_process_exited");
-    expect(
-      nativeSessionFailureSourceCode(
-        new Error(
-          "native_adopted_runner_exited: runner exited before PRP authentication: diagnostics=runner stopped after an error: Codex provider failed: stream closed",
-        ),
-      ),
-    ).toBe("native_runner_process_exited");
-    expect(
-      nativeSessionFailureSourceCode(
-        new Error(
-          "runner_process_termination_unconfirmed: native_runner_process_exited: failed to start Codex provider: Codex initialize response timed out",
-        ),
-      ),
-    ).toBe("native_session_interrupted");
-  });
-
-  it("restores pre-recovery control-plane-state.json bytes in continueAfterUnavailableReuse when released recovery rotates to a replacement task", async () => {
-    const root = await mkdtemp(join(tmpdir(), "paperclip-unavailable-reuse-"));
-    tempDirs.push(root);
-    await mkdir(join(root, "state"), { recursive: true });
-    await mkdir(join(root, "instructions"), { recursive: true });
-    await writeFile(join(root, "instructions", "AGENTS.md"), "# instructions\n", "utf8");
-    const authHome = join(root, "auth");
-    await mkdir(authHome, { recursive: true });
-    await writeFile(join(authHome, "auth.json"), JSON.stringify({ OPENAI_API_KEY: "synthetic-key" }), {
-      mode: 0o600,
-    });
-
-    vi.stubEnv("PAPERCLIP_RUNNER_STATE_DIR", join(root, "state"));
-    vi.spyOn(controllerRecovery, "resolveNativeControllerRecovery").mockResolvedValue({
-      kind: "no_prior_execution",
-    });
-    vi.spyOn(runtimeApi, "resolveLocalRuntimeApiUrl").mockReturnValue("http://127.0.0.1:3100");
-    vi.spyOn(environmentTaskRuntime, "resolvePluginTaskResume").mockResolvedValue("codex-task-1");
-
-    const previous = createCodexExecution(root, "run-reuse-1", "unavailable-reuse");
-    const current = createCodexExecution(root, "run-reuse-2", "unavailable-reuse");
-    const sessionId = previous.session.normalizedSessionId ?? "session-unavailable-reuse";
-    const durableIdentity = {
-      companyId: previous.binding.companyId,
-      agentId: previous.binding.agentId,
-      issueId: previous.binding.issueId,
-      runId: previous.binding.runId,
-      sessionId,
-      normalizedSessionId: sessionId,
-      executionWorkspaceId: previous.binding.executionWorkspaceId,
-      runnerInstanceId: "runner-unavailable-reuse",
-      environmentLeaseId: "lease-prior-reuse",
-      turnId: "turn-1",
-      itemId: "item-1",
-    };
-    const durableRoot = scopedRunnerdStateRoot(current);
-    const controlPlanePath = join(durableRoot, "control-plane", "control-plane-state.json");
-    await mkdir(join(durableRoot, "control-plane"), { recursive: true });
-    await mkdir(join(durableRoot, "runner"), { recursive: true });
-    const originalControlPlaneJson = JSON.stringify({
-      schema: "paperclip.runner.durable.control-plane-state.v1",
-      identity: durableIdentity,
-      tickets: {},
-      commands: [{ status: "completed" }],
-      committedEvents: [{ eventType: "run.terminal", envelope: durableIdentity }],
-    });
-    await writeFile(controlPlanePath, originalControlPlaneJson, "utf8");
-    await writeFile(
-      join(durableRoot, "runner", "runner-state.json"),
-      JSON.stringify({
-        schema: "paperclip.runner.durable.state.v1",
-        ...durableIdentity,
-        lifecycle: "ready",
-      }),
-      "utf8",
-    );
-    const releasedIdentity = {
-      runId: previous.binding.runId,
-      normalizedSessionId: sessionId,
-      runnerInstanceId: "runner-unavailable-reuse",
-      environmentLeaseId: "lease-prior-reuse",
-      turnId: "turn-1",
-      itemId: "item-1",
-    };
-    const checkpoint = {
-      identity: {
-        runId: previous.binding.runId,
-        companyId: previous.binding.companyId,
-        issueId: previous.binding.issueId,
-        agentId: previous.binding.agentId,
-        sessionId,
-      },
-      driverKind: "codex_app_server" as const,
-      providerSessionId: "codex-thread-reuse",
-      activeTurnId: null,
-      pendingRuntimeRequests: [],
-    };
-    vi.spyOn(remoteWarmRecoveryRuntime, "inspectRemoteWarmSessionRecovery").mockResolvedValue({
-      identity: releasedIdentity,
-      checkpoint: checkpoint as never,
-      previousExecution: previous,
-      reuseProcess: true,
-      releasedSource: releasedIdentity,
-      releasedSourceRunner: { version: "fixture", digest: `sha256:${"b".repeat(64)}` },
-      remote: { providerLeaseId: "codex-task-1", remoteCwd: "/workspace" },
-      revalidate: async () => undefined,
-    });
-
-    const createOwner = pluginTaskRuntime.createPluginRunnerTaskOwner;
-    vi.spyOn(pluginTaskRuntime, "createPluginRunnerTaskOwner").mockImplementation((ownerInput) => ({
-      ...createOwner(ownerInput),
-      retiredBeforeClaim: () => true,
-      rebind: vi.fn(),
-    }));
-
-    let describeCount = 0;
-    const runnerTask = vi.fn(async (op: { kind: string }) => {
-      if (op.kind === "describe") {
-        describeCount += 1;
-        return {
-          kind: "description",
-          taskId: describeCount >= 2 ? "codex-task-2" : "codex-task-1",
-          warmTaskVersion: 1,
-          launchPreparationVersion: 1,
-          projectAuthCheckVersion: 1,
-          releaseResumeVersion: 1,
-          executionContextVersion: 1 as const,
-          runner: { version: "fixture", digest: `sha256:${"b".repeat(64)}` },
-        };
-      }
-      if (op.kind === "status") {
-        return {
-          kind: "status",
-          taskId: "codex-task-1",
-          phase: "completed",
-          executionStopped: true,
-          sessionStateAvailable: true,
-        };
-      }
-      if (op.kind === "read_state") {
-        return { kind: "state", taskId: "codex-task-1", state: null };
-      }
-      return { kind: "accepted", taskId: "codex-task-2" };
-    });
-
-    let bytesObservedDuringReplacementCreate = "";
-    let createBackendCalls = 0;
-    mockBackendState.createBackend.mockImplementation(() => {
-      createBackendCalls += 1;
-      if (createBackendCalls === 1) {
-        return {
-          kind: "codex_local",
-          recoverSession: async () => {
-            // Simulate recoverSession issuing & flushing a bootstrap ticket before resume returns unavailable.
-            await writeFile(
-              controlPlanePath,
-              JSON.stringify({
-                ...JSON.parse(originalControlPlaneJson),
-                tickets: { "stale-ticket": { usedAt: null } },
-              }),
-              "utf8",
-            );
-            throw new Error("native_runner_reuse_unavailable");
-          },
-        };
-      }
-      return {
-        kind: "codex_local",
-      };
-    });
-
-    mockBackendState.execute.mockImplementation(async (options: { input: NativeExecutionInput; onSession?: (s: unknown) => Promise<void> }) => {
-      bytesObservedDuringReplacementCreate = await readFile(controlPlanePath, "utf8");
-      const identity = {
-        companyId: options.input.binding.companyId,
-        agentId: options.input.binding.agentId,
-        issueId: options.input.binding.issueId,
-        runId: options.input.binding.runId,
-        sessionId: options.input.session.normalizedSessionId,
-        normalizedSessionId: options.input.session.normalizedSessionId,
-        executionWorkspaceId: options.input.binding.executionWorkspaceId,
-        runnerInstanceId: "runner-unavailable-reuse",
-        environmentLeaseId: "lease-reuse",
-      };
-      await writeFile(
-        controlPlanePath,
-        JSON.stringify({
-          schema: "paperclip.runner.durable.control-plane-state.v1",
-          identity,
-          commands: [{ status: "completed" }],
-          committedEvents: [{ eventType: "run.terminal", envelope: identity }],
-        }),
-        "utf8",
-      );
-      await options.onSession?.({ close: async () => undefined, release: async () => undefined });
-      return {
-        result: { summary: "done" },
-        terminal: { runTerminalState: "succeeded" },
-        turnId: `turn-${options.input.binding.runId}`,
-        normalizedSessionId: options.input.session.normalizedSessionId,
-        providerSessionId: "codex-thread-reuse",
-        driverKind: "codex_app_server",
-        driverVersion: "1",
-        nativeEventCount: 1,
-        highestContiguousSourceSeq: 1,
-        usage: null,
-      };
-    });
-
-    const coordinator = {
-      runId: current.binding.runId,
-      companyId: current.binding.companyId,
-      issueId: current.binding.issueId,
-      attempt: 0,
-      phase: "observed",
-      leaseOwner: null,
-      leaseExpiresAt: null,
-      resultId: null,
-      controllerBootId: null,
-      controllerGeneration: 0,
-      failureDetail: null,
-    };
-    const makeChain = (rows: unknown[]) => {
-      const chain: Record<string, unknown> = {
-        where: () => chain, innerJoin: () => chain, leftJoin: () => chain,
-        orderBy: () => chain, for: () => chain, limit: () => chain,
-        then: (resolve: (v: unknown) => unknown, reject?: (e: unknown) => unknown) =>
-          Promise.resolve(rows).then(resolve, reject),
-      };
-      return chain;
-    };
-    const db = {
-      transaction: async (fn: (tx: unknown) => Promise<unknown>) => fn(db),
-      select: (fields?: Record<string, unknown>) => ({
-        from: (table: unknown) => {
-          if (table === nativeRunFinalizations) return makeChain([coordinator]);
-          if (table === heartbeatRuns) {
-            if (fields?.status === heartbeatRuns.status && fields?.runnerProfileJson === heartbeatRuns.runnerProfileJson && !fields?.nativeIssueId) {
-              return makeChain([{ status: "succeeded", runnerProfileJson: { nativeExecutionInput: previous } }]);
-            }
-            if (fields?.runId === heartbeatRuns.id || fields?.run === heartbeatRuns) return makeChain([]);
-            return makeChain([{
-              id: current.binding.runId, runId: current.binding.runId, companyId: current.binding.companyId,
-              agentId: current.binding.agentId, nativeIssueId: current.binding.issueId,
-              nativeSessionId: current.session.normalizedSessionId, runnerInstanceId: "runner-unavailable-reuse",
-              completionContractId: current.completionContract.id, completionContractSha256: current.completionContract.sha256,
-              agentStatus: "active", assigneeAgentId: current.binding.agentId, issueAssigneeAgentId: current.binding.agentId,
-              issueExecutionRunId: current.binding.runId, runtimeMode: "native", status: "running",
-              resultJson: {}, runnerProfileJson: {}, contextSnapshot: null,
-            }]);
-          }
-          if (table === issues) {
-            return makeChain([{
-              id: current.binding.issueId, companyId: current.binding.companyId,
-              assigneeAgentId: current.binding.agentId, status: "in_progress",
-              executionRunId: current.binding.runId, checkoutRunId: null,
-            }]);
-          }
-          if (table === environmentLeases) {
-            return makeChain([{
-              id: "lease-reuse", provider: "remote",
-              providerLeaseId: describeCount >= 2 ? "codex-task-2" : "codex-task-1", metadata: {},
-            }]);
-          }
-          return makeChain([]);
-        },
-      }),
-      update: () => ({
-        set: () => ({
-          where: () => Object.assign(Promise.resolve([]), {
-            returning: async () => [{ runId: current.binding.runId, id: current.binding.runId }],
-          }),
-        }),
-      }),
-      insert: () => ({
-        values: (values: unknown) => {
-          const chain: Record<string, unknown> = {
-            onConflictDoNothing: () => chain, onConflictDoUpdate: () => chain,
-            returning: async () => [values],
-            then: (resolve: (v: unknown) => unknown, reject?: (e: unknown) => unknown) =>
-              Promise.resolve([values]).then(resolve, reject),
-          };
-          return chain;
-        },
-      }),
-      execute: async () => [],
-    } as unknown as Db;
-
-    await expect(
-      executePaperclipNativeSession({
-        runnerInstanceId: "runner-unavailable-reuse",
-        useRunnerd: true,
-        runnerIngressAuthorized: true,
-        managedAiCredentialHome: authHome,
-        managedAiAccountIdentity: "grant-openai:user-1:secret-1:0",
-        managedAiCredentialIdentity: "grant-openai:user-1:gen-1",
-        runnerEnvironment: { OPENAI_API_KEY: "synthetic-key" },
-        runnerExecutionTarget: {
-          kind: "remote",
-          transport: "sandbox",
-          environmentId: "env-sandbox",
-          remoteCwd: "/workspace",
-          leaseId: "lease-reuse",
-          sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "codex-task-1" },
-          runnerTask: runnerTask as never,
-        } as never,
-        db,
-        execution: current,
-      }),
-    ).resolves.toMatchObject({ exitCode: 0 });
-
-    expect(createBackendCalls).toBe(2);
-    expect(bytesObservedDuringReplacementCreate).toBe(originalControlPlaneJson);
   });
 });

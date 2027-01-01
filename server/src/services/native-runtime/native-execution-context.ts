@@ -4,7 +4,7 @@ import type { NativeExecutionInput } from "../../vendor/paperclip-runner/index.j
 
 export interface NativeExecutionContextLeaseBinding {
   remainingMs(): number;
-  onRenewed?(listener: () => void): () => void;
+  onRenewed(listener: () => void): () => void;
 }
 
 export class NativeExecutionContext {
@@ -12,19 +12,18 @@ export class NativeExecutionContext {
   readonly signal: AbortSignal;
   readonly execution: NativeExecutionInput;
   #stageDeadlineAtMs: number;
-  #deadlineAtMs: number;
+  #deadlineAtMs = 0;
   #abort = new AbortController();
   #timer?: ReturnType<typeof setTimeout>;
   #leaseRenewal?: NativeExecutionContextLeaseBinding;
   #unsubscribeLeaseRenewal?: () => void;
-  #sampledLeaseAtMs = 0;
-  #sampledLeaseRemainingMs = 0;
   #calls = new Set<object>();
   #waiters = new Set<() => void>();
   #finishWaiters = new Set<() => void>();
-  #transport?: Promise<PluginEnvironmentTaskExecutionContext["transport"]>;
-  #target?: string;
+  #deadlineWaiters = new Set<() => void>();
   #finished = false;
+  #target?: string;
+  #transport?: Promise<PluginEnvironmentTaskExecutionContext["transport"]>;
   #nativeLease?: { bootId: string; leaseOwner: string; generation: number };
   pluginSupported = false;
 
@@ -42,18 +41,14 @@ export class NativeExecutionContext {
     const stageMs = Math.max(0, Math.floor(timeoutMs));
     this.#stageDeadlineAtMs = now + stageMs;
     if (options?.leaseRenewal) {
-      const leaseMs = Math.max(0, Math.floor(options.leaseRenewal.remainingMs()));
-      this.#deadlineAtMs = Math.min(this.#stageDeadlineAtMs, now + leaseMs);
-      this.#sampledLeaseAtMs = now;
-      this.#sampledLeaseRemainingMs = leaseMs;
       this.#attachLeaseRenewal(options.leaseRenewal);
+      this.#applyLeaseWindow(now, options.leaseRenewal.remainingMs(), true);
     } else if (options?.initialLeaseWindowMs !== undefined) {
-      const leaseMs = Math.max(0, Math.floor(options.initialLeaseWindowMs));
-      this.#deadlineAtMs = Math.min(this.#stageDeadlineAtMs, now + leaseMs);
+      this.#applyLeaseWindow(now, options.initialLeaseWindowMs, true);
     } else {
       this.#deadlineAtMs = this.#stageDeadlineAtMs;
+      this.#scheduleTimer(now);
     }
-    this.#scheduleTimer(now);
   }
 
   get stageDeadlineAtMs(): number { return this.#stageDeadlineAtMs; }
@@ -62,61 +57,28 @@ export class NativeExecutionContext {
   bindLeaseRenewal(leaseRenewal: NativeExecutionContextLeaseBinding): void {
     if (this.#finished || this.signal.aborted) return;
     this.#attachLeaseRenewal(leaseRenewal);
-    const now = Date.now();
-    const leaseMs = Math.max(0, Math.floor(leaseRenewal.remainingMs()));
-    this.#sampledLeaseAtMs = now;
-    this.#sampledLeaseRemainingMs = leaseMs;
-    const nextDeadline = Math.min(this.#stageDeadlineAtMs, now + leaseMs);
-    if (nextDeadline > this.#deadlineAtMs) {
-      this.#deadlineAtMs = nextDeadline;
-      this.#scheduleTimer(now);
-    } else if (typeof leaseRenewal.onRenewed !== "function" && this.#deadlineAtMs < this.#stageDeadlineAtMs) {
-      this.#scheduleTimer(now);
-    }
+    this.#applyLeaseWindow(Date.now(), leaseRenewal.remainingMs(), true);
   }
 
   #attachLeaseRenewal(leaseRenewal: NativeExecutionContextLeaseBinding): void {
     this.#unsubscribeLeaseRenewal?.();
-    this.#unsubscribeLeaseRenewal = undefined;
     this.#leaseRenewal = leaseRenewal;
-    if (typeof leaseRenewal.onRenewed === "function") {
-      this.#unsubscribeLeaseRenewal = leaseRenewal.onRenewed(() => {
-        this.#onLeaseRenewed();
-      });
-    }
+    this.#unsubscribeLeaseRenewal = leaseRenewal.onRenewed(() => {
+      if (this.#finished || this.signal.aborted || !this.#leaseRenewal) return;
+      this.#applyLeaseWindow(Date.now(), this.#leaseRenewal.remainingMs(), false);
+    });
   }
 
-  #onLeaseRenewed(): void {
-    if (this.#finished || this.signal.aborted || !this.#leaseRenewal) return;
-    const now = Date.now();
-    const leaseMs = Math.max(0, Math.floor(this.#leaseRenewal.remainingMs()));
+  #applyLeaseWindow(now: number, rawLeaseMs: number, allowShrink: boolean): void {
+    const leaseMs = Math.max(0, Math.floor(rawLeaseMs));
     const nextDeadline = Math.min(this.#stageDeadlineAtMs, now + leaseMs);
-    if (nextDeadline <= this.#deadlineAtMs) return;
+    if (!allowShrink && nextDeadline <= this.#deadlineAtMs) return;
+    const advanced = nextDeadline > this.#deadlineAtMs;
     this.#deadlineAtMs = nextDeadline;
-    this.#sampledLeaseAtMs = now;
-    this.#sampledLeaseRemainingMs = leaseMs;
-    this.#scheduleTimer(now);
-  }
-
-  #tryAdvanceFromLease(now: number): void {
-    if (
-      this.#finished ||
-      this.signal.aborted ||
-      !this.#leaseRenewal ||
-      typeof this.#leaseRenewal.onRenewed === "function" ||
-      this.#deadlineAtMs >= this.#stageDeadlineAtMs
-    ) {
-      return;
+    if (advanced) {
+      for (const notify of this.#deadlineWaiters) notify();
     }
-    const leaseMs = Math.max(0, Math.floor(this.#leaseRenewal.remainingMs()));
-    const renewed =
-      now > this.#sampledLeaseAtMs &&
-      leaseMs !== this.#sampledLeaseRemainingMs &&
-      now + leaseMs > this.#deadlineAtMs;
-    if (!renewed) return;
-    this.#deadlineAtMs = Math.min(this.#stageDeadlineAtMs, now + leaseMs);
-    this.#sampledLeaseAtMs = now;
-    this.#sampledLeaseRemainingMs = leaseMs;
+    this.#scheduleTimer(now);
   }
 
   #scheduleTimer(now = Date.now()): void {
@@ -127,23 +89,15 @@ export class NativeExecutionContext {
       this.abort(new Error("native_execution_startup_expired"));
       return;
     }
-    const needsFallbackPoll = Boolean(
-      this.#leaseRenewal &&
-        typeof this.#leaseRenewal.onRenewed !== "function" &&
-        this.#deadlineAtMs < this.#stageDeadlineAtMs &&
-        remaining > 1,
-    );
-    const delayMs = needsFallbackPoll ? Math.max(1, Math.floor(remaining / 2)) : remaining;
     this.#timer = setTimeout(() => {
       if (this.#finished || this.signal.aborted) return;
       const tickNow = Date.now();
-      this.#tryAdvanceFromLease(tickNow);
       if (tickNow >= this.#deadlineAtMs) {
         this.abort(new Error("native_execution_startup_expired"));
         return;
       }
       this.#scheduleTimer(tickNow);
-    }, delayMs);
+    }, remaining);
     this.#timer.unref?.();
   }
 
@@ -154,17 +108,19 @@ export class NativeExecutionContext {
     const now = Date.now();
     const nextTimeoutMs = Math.max(0, Math.floor(timeoutMs));
     this.#stageDeadlineAtMs = now + nextTimeoutMs;
-    if (this.#leaseRenewal) {
-      const leaseMs = Math.max(0, Math.floor(this.#leaseRenewal.remainingMs()));
-      this.#sampledLeaseAtMs = now;
-      this.#sampledLeaseRemainingMs = leaseMs;
-      this.#deadlineAtMs = Math.min(this.#stageDeadlineAtMs, now + leaseMs);
-    } else {
-      this.#deadlineAtMs = this.#stageDeadlineAtMs;
-    }
-    if (nextTimeoutMs === 0 || this.#deadlineAtMs <= now) {
+    if (nextTimeoutMs === 0) {
+      this.#deadlineAtMs = now;
       this.abort(new Error("native_execution_startup_expired"));
       return;
+    }
+    if (this.#leaseRenewal) {
+      this.#applyLeaseWindow(now, this.#leaseRenewal.remainingMs(), true);
+      return;
+    }
+    const advanced = this.#stageDeadlineAtMs > this.#deadlineAtMs;
+    this.#deadlineAtMs = this.#stageDeadlineAtMs;
+    if (advanced) {
+      for (const notify of this.#deadlineWaiters) notify();
     }
     this.#scheduleTimer(now);
   }
@@ -185,12 +141,8 @@ export class NativeExecutionContext {
 
   assertOpen(): void {
     if (this.#finished) throw new Error("native_execution_startup_completed");
-    const now = Date.now();
-    if (now >= this.#deadlineAtMs) {
-      this.#tryAdvanceFromLease(now);
-      if (now >= this.#deadlineAtMs) {
-        this.abort(new Error("native_execution_startup_expired"));
-      }
+    if (Date.now() >= this.#deadlineAtMs) {
+      this.abort(new Error("native_execution_startup_expired"));
     }
     this.signal.throwIfAborted();
   }
@@ -262,20 +214,37 @@ export class NativeExecutionContext {
 
   async drain(): Promise<boolean> {
     if (!this.pending) return true;
-    let timer: ReturnType<typeof setTimeout> | undefined, complete!: () => void;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let complete!: () => void;
+    let reschedule!: () => void;
     try {
       await Promise.race([
         new Promise<void>(resolve => { complete = resolve; this.#waiters.add(complete); }),
-        new Promise<void>(resolve => { timer = setTimeout(resolve, Math.max(0, this.deadlineAtMs - Date.now())); }),
+        new Promise<void>(resolve => {
+          const arm = () => {
+            clearTimeout(timer);
+            const remaining = this.deadlineAtMs - Date.now();
+            if (remaining <= 0) { resolve(); return; }
+            timer = setTimeout(arm, remaining);
+          };
+          reschedule = arm;
+          this.#deadlineWaiters.add(reschedule);
+          arm();
+        }),
       ]);
       return !this.pending;
-    } finally { clearTimeout(timer); this.#waiters.delete(complete); }
+    } finally {
+      clearTimeout(timer);
+      this.#waiters.delete(complete);
+      this.#deadlineWaiters.delete(reschedule);
+    }
   }
 
   abort(reason: Error): void {
     clearTimeout(this.#timer);
     this.#unsubscribeLeaseRenewal?.();
     this.#unsubscribeLeaseRenewal = undefined;
+    this.#deadlineWaiters.clear();
     this.#abort.abort(reason);
   }
 
@@ -283,6 +252,7 @@ export class NativeExecutionContext {
     clearTimeout(this.#timer);
     this.#unsubscribeLeaseRenewal?.();
     this.#unsubscribeLeaseRenewal = undefined;
+    this.#deadlineWaiters.clear();
     this.#finished = true;
     this.#transport = undefined;
     for (const finish of this.#finishWaiters) finish();

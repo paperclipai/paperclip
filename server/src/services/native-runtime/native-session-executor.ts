@@ -20,7 +20,18 @@ import { recordAgentProviderRateLimits } from "../agent-provider-rate-limits.js"
 import { nativePostResultFailureCategory, type NativePostResultFailureCategory } from "./native-post-result-failure.js";
 import { logger } from "../../middleware/logger.js";
 import { canRestoreMigratedNativeSession } from "./native-workspace-migration.js";
-import { NATIVE_PROVIDER_DURABLE_EVENT_TYPES, nativeHarnessBackupManifestSha256, retiredSourceAuthorizesNativeBackupRestore } from "./native-retired-backup-source.js";
+import {
+  NATIVE_PROVIDER_DURABLE_EVENT_TYPES,
+  NATIVE_PROVIDER_TURN_ACTIVITY_EVENT_TYPES,
+  nativeHarnessBackupManifestSha256,
+  retiredSourceAuthorizesNativeBackupRestore,
+} from "./native-retired-backup-source.js";
+import {
+  checkpointHasNoCurrentRunTurn,
+  classifyCodexRunnerExitFailure,
+  classifyDeterministicPrpPrepareOrTurnStartFailure,
+  controllerCheckpointHasNoCurrentRunTurn,
+} from "./native-preturn-recovery-proof.js";
 import { NATIVE_CLEANUP_SETTLING_MESSAGE, NATIVE_COMPLETED_TURN_CLEANUP_MESSAGE, NATIVE_SESSION_CLEANUP_QUARANTINED,
   nativeCheckpointRecordsCompletedTurn } from "./completed-turn-cleanup.js";
 import { prepareCursorCloudRuntime } from "./cursor-cloud-runtime.js";
@@ -13466,17 +13477,8 @@ function classifyNativeSessionFailure(
       message,
     )
   ) {
-    if (/^native_runner_process_exited: [\s\S]*?\bfailed to (?:start|resume) codex provider:\s*/i.test(message)) {
-      if (/\bCodex initialize response timed out\b/i.test(message)) {
-        return "provider_initialize_timeout";
-      }
-      if (/\bCodex thread\/(?:read|resume) response timed out\b/i.test(message)) {
-        return "provider_request_timeout";
-      }
-      if (/\bCodex (?:initialize|thread\/(?:read|resume)) process exited before responding\b/i.test(message)) {
-        return "provider_process_exited";
-      }
-    }
+    const codexExitFailure = classifyCodexRunnerExitFailure(message);
+    if (codexExitFailure) return codexExitFailure;
     return "native_runner_process_exited";
   }
   if (/runner_remote_provider_launch_unprepared/i.test(message)) {
@@ -13555,20 +13557,8 @@ function classifyNativeSessionFailure(
   // session incompatibility stops this run so the next run starts fresh.
   const runAttachRefusal = deterministicRunAttachFailure(message);
   if (runAttachRefusal) return runAttachRefusal;
-  if (
-    /\bPRP command run\.prepare (?:failed|rejected): /.test(message) &&
-    /\bcredential observer invalid [^\r\n"]*?credential seed\b/i.test(message)
-  ) {
-    return "provider_auth_failed";
-  }
-  if (/\bPRP command turn\.start (?:failed|rejected): /.test(message)) {
-    if (/\bCodex turn\/start failed:\s*Codex turn\/start process exited before responding\b/i.test(message)) {
-      return "provider_process_exited";
-    }
-    if (/\bCodex turn\/start failed:\s*command serialization failed:\s*Broken pipe\b/i.test(message)) {
-      return "provider_transport_failed";
-    }
-  }
+  const prpPrepareOrTurnFailure = classifyDeterministicPrpPrepareOrTurnStartFailure(message);
+  if (prpPrepareOrTurnFailure) return prpPrepareOrTurnFailure;
   // The runner reported a definite session.open outcome. That command runs
   // before any prompt, so provider work cannot have started. An indeterminate
   // outcome stays generic.
@@ -13673,93 +13663,6 @@ const PRE_SESSION_PLUGIN_TASK_OPERATIONS: ReadonlySet<PluginTaskOperationErrorMe
   "prepare",
   "check_project_auth",
 ]);
-
-const CURRENT_RUN_TURN_ACTIVITY_EVENT_TYPES: ReadonlySet<string> = new Set([
-  "turn.submitted",
-  "turn.accepted",
-  "turn.completed",
-  "turn.failed",
-  "turn.cancelled",
-  "turn.interrupted",
-  "item.started",
-  "item.delta",
-  "item.completed",
-  "tool.execution.started",
-  "run.result.proposed",
-  "run.result.accepted",
-]);
-
-function checkpointHasNoCurrentRunTurn(
-  checkpointRecord: Record<string, unknown>,
-  runId: string,
-): boolean {
-  if (
-    checkpointRecord.activeTurnId != null ||
-    checkpointRecord.awaitingProviderTurn === true ||
-    checkpointRecord.activeSemanticTurnId != null ||
-    checkpointRecord.governedWait != null ||
-    (Array.isArray(checkpointRecord.pendingRuntimeRequests) &&
-      checkpointRecord.pendingRuntimeRequests.length > 0) ||
-    checkpointRecord.dispositionRecoveryRunId === runId
-  ) {
-    return false;
-  }
-  const ownTurnId = `turn-${runId}`;
-  if (
-    Array.isArray(checkpointRecord.terminalTurns) &&
-    checkpointRecord.terminalTurns.some((entry) => {
-      const turnId = record(entry).turnId;
-      return typeof turnId === "string" && (turnId === ownTurnId || turnId.endsWith(`:${runId}`));
-    })
-  ) {
-    return false;
-  }
-  const checkpointRunId = record(checkpointRecord.identity).runId;
-  if (
-    checkpointRunId === runId &&
-    (checkpointRecord.semanticResult != null ||
-      checkpointRecord.terminal != null ||
-      checkpointRecord.dispositionOnlyRecoveryConsumed === true ||
-      checkpointRecord.dispositionOnlyRecoveryTurnId != null)
-  ) {
-    return false;
-  }
-  return true;
-}
-
-async function controllerCheckpointHasNoCurrentRunTurn(
-  db: Db,
-  binding: { companyId: string; issueId: string; runId: string },
-): Promise<boolean> {
-  const header = await loadNativeRunnerCheckpointHeader(db, binding).catch(() => null);
-  if (!header) return true;
-  const checkpoint = await loadNativeRunnerCheckpoint(db, binding).catch(() => null);
-  if (!checkpoint) return false;
-  try {
-    const headerRecord = record(JSON.parse(checkpoint.records.get("header") ?? "{}"));
-    const stateIdentityRunId = record(record(headerRecord.state).identity).runId;
-    for (const [part, rawJson] of checkpoint.records) {
-      if (part.startsWith("command:")) {
-        const command = record(JSON.parse(rawJson));
-        if (
-          command.type === "turn.start" &&
-          (stateIdentityRunId === binding.runId ||
-            record(record(command.payload).identity).runId === binding.runId)
-        ) {
-          return false;
-        }
-      } else if (part.startsWith("event:")) {
-        const event = record(JSON.parse(rawJson));
-        if (event.runId === binding.runId || record(event.envelope).runId === binding.runId) {
-          return false;
-        }
-      }
-    }
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 export async function nativeProviderRecoveryEvidence(input: {
   db: Db;
@@ -13933,23 +13836,22 @@ export async function nativeProviderRecoveryEvidence(input: {
       .where(
         and(
           eq(heartbeatRunEvents.runId, input.runId),
-          inArray(heartbeatRunEvents.eventType, [...CURRENT_RUN_TURN_ACTIVITY_EVENT_TYPES]),
+          inArray(heartbeatRunEvents.eventType, [...NATIVE_PROVIDER_TURN_ACTIVITY_EVENT_TYPES]),
         ),
       )
       .limit(1);
     const hasCurrentRunTurnEvents = turnActivityEvents.some((event) =>
-      CURRENT_RUN_TURN_ACTIVITY_EVENT_TYPES.has(event.eventType),
+      NATIVE_PROVIDER_TURN_ACTIVITY_EVENT_TYPES.has(event.eventType),
     );
     const controllerHasNoCurrentRunTurn =
       input.executionTargetKind !== "remote" ||
-      !run?.nativeIssueId ||
-      controllerCheckpointAbsent ||
-      controllerCheckpointNeverAuthenticated ||
-      (await controllerCheckpointHasNoCurrentRunTurn(input.db, {
-        companyId: run.companyId,
-        issueId: run.nativeIssueId,
-        runId: input.runId,
-      }));
+      (Boolean(run?.nativeIssueId) &&
+        (controllerCheckpointNeverAuthenticated ||
+          (await controllerCheckpointHasNoCurrentRunTurn(input.db, {
+            companyId: run!.companyId,
+            issueId: run!.nativeIssueId!,
+            runId: input.runId,
+          }))));
     if (!hasCurrentRunTurnEvents && controllerHasNoCurrentRunTurn) {
       return {
         recoveryMode: "bootstrap_retry",
