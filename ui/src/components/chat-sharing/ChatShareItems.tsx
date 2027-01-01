@@ -6,6 +6,7 @@ import { MarkdownBody } from "@/components/MarkdownBody";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import type { CompanyUserProfile } from "@/lib/company-members";
 import { cn } from "@/lib/utils";
+import { resolveSharedMessageImageSrc } from "./share-image-src";
 
 export type ChatShareAgentRef = { id: string; name: string };
 
@@ -41,7 +42,9 @@ function SharedComment({
           <span className="shrink-0 text-xs text-muted-foreground">{new Date(snapshot.createdAt).toLocaleString()}</span>
         ) : null}
       </div>
-      <MarkdownBody className={cn("text-sm", ANALYTICS_WORK_CONTENT_CLASS)}>{snapshot.body ?? ""}</MarkdownBody>
+      <MarkdownBody className={cn("text-sm", ANALYTICS_WORK_CONTENT_CLASS)} resolveImageSrc={resolveSharedMessageImageSrc}>
+        {snapshot.body ?? ""}
+      </MarkdownBody>
       {snapshot.attachments.length > 0 ? (
         <ul className="mt-2 space-y-1" aria-label="Attachments">
           {snapshot.attachments.map((attachment, index) => (

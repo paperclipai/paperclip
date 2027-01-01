@@ -34,7 +34,9 @@ vi.mock("@/lib/router", () => ({
   Link: ({ children, to }: { children: ReactNode; to: string }) => <a href={to}>{children}</a>,
 }));
 vi.mock("@/components/MarkdownBody", () => ({
-  MarkdownBody: ({ children }: { children: string }) => <div data-markdown>{children}</div>,
+  MarkdownBody: ({ children, resolveImageSrc }: { children: string; resolveImageSrc?: (src: string) => string | null }) => (
+    <div data-markdown data-image-src={resolveImageSrc?.("/api/attachments/a1/content") ?? "unsized"}>{children}</div>
+  ),
 }));
 vi.mock("@/components/AgentIdentity", () => ({
   AgentIdentity: ({ agent }: { agent: { name: string } }) => <span data-agent>{agent.name}</span>,
@@ -103,6 +105,14 @@ describe("ChatShareDetail", () => {
       root.render(<QueryClientProvider client={client}><ChatShareDetail /></QueryClientProvider>);
     });
   }
+
+  it("asks for the images in a shared message at the size of the page, not the full file", async () => {
+    await render();
+    await vi.waitFor(() => expect(container.querySelector("[data-markdown]")).not.toBeNull());
+
+    const sources = [...container.querySelectorAll("[data-markdown]")].map((body) => body.getAttribute("data-image-src"));
+    expect(sources).toEqual(["/api/attachments/a1/content?size=1024", "/api/attachments/a1/content?size=1024"]);
+  });
 
   it("shows the share and marks it read once, refreshing the Inbox rows and the sidebar badge", async () => {
     client.setQueryData(queryKeys.chatShares.received("company-1"), [share()]);
