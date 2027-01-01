@@ -1622,6 +1622,11 @@ describe("openapi routes", () => {
     const base = "/api/companies/{companyId}/agents/{agentId}/dot-binding";
     expect(spec.paths[base].post.requestBody.content["application/json"].schema.properties.replaceBindingId).toMatchObject({ type: "string", format: "uuid" });
     expect(spec.paths[base + "/event-test"].post.requestBody.content["application/json"].schema.properties.bindingId).toMatchObject({ type: "string", format: "uuid" });
+    const disconnect = spec.paths[base].delete;
+    expect(disconnect.parameters).toContainEqual(expect.objectContaining({
+      name: "expectedBindingId", in: "query", required: false, schema: expect.objectContaining({ type: "string", format: "uuid" }),
+    }));
+    expect(disconnect.responses["409"]).toBeDefined();
   });
 
   it("documents project environment compatibility and creation selection", () => {

@@ -47,7 +47,7 @@ def exercise():
     if stage == "configure":
         (worker.ROOT / "instructions.md").write_bytes((source / "instructions.md").read_bytes())
         client.configure("https://paperclip.invalid", case["scope"])
-        client.remember_identity(client.query({"query": "identify"}))
+        client.status()
         return {"cursor": incorporate()}
     if stage == "pickup":
         page = client.pickup(brief=True)

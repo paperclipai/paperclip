@@ -1,3 +1,5 @@
+import { isProcessGroupAlive } from "../local-service-supervisor.js";
+import { runnerDialsServerListener } from "./native-runner-execution-driver.js";
 import { localProcessFamily, runningLocalProcessFamily } from "./native-workspace-owner-stop-proof.js";
 import { setHostProcessRestriction } from "@paperclipai/adapter-utils/host-process-policy";
 import type { NativeSession } from "../../vendor/paperclip-runner/index.js";
@@ -539,6 +541,7 @@ import {
   captureClaimTimeRemoteBootstrapProof,
   restoreRemoteSuspendedRunnerCheckpoint,
   retireAndRelaunchSettledWarmPluginTask,
+  migrateRunnerdStateRootForExecution,
 } from "./native-session-executor.js";
 import { sameRunResumeClaimEntry } from "./scheduled-resume-continuation.js";
 import { onNativeRunnerEvidence } from "./native-runner-evidence-signal.js";
@@ -7181,6 +7184,16 @@ describe("remote runner transport authorization", () => {
         runnerPublicUrl: "wss://core.example",
       }),
     ).toBe("dial_wss");
+  });
+
+  it("knows which runners connect to this server's listener", () => {
+    const localTarget = { kind: "local" } as never;
+    const plainSandbox = { ...ingressTarget, effectiveCapabilities: undefined } as never;
+    expect(runnerDialsServerListener({ target: localTarget })).toBe(true);
+    expect(runnerDialsServerListener({ target: plainSandbox, runnerPublicUrl: "wss://core.example" })).toBe(true);
+    expect(runnerDialsServerListener({ target: sshTarget as never, runnerPublicUrl: "wss://core.example" })).toBe(true);
+    expect(runnerDialsServerListener({ target: sshTarget as never })).toBe(false);
+    expect(runnerDialsServerListener({ target: ingressTarget as never })).toBe(false);
   });
 });
 
@@ -24360,6 +24373,73 @@ describe("runnerd provider runtime wiring", () => {
     await expect(options.prepareExternalRunnerState()).resolves.toBeUndefined();
     expect(execute.mock.calls.some(([request]) => request.args.includes("paperclip-runner-launch")
       || request.args.includes("paperclip-runner-claim-unstarted-session"))).toBe(false);
+  });
+
+  it.each(["codex", "claude"] as const)("reattaches a local %s follow-up with the turn and item it had before the restart", async provider => {
+    const base = scopedNativeExecution(`local-follow-up-${provider}`);
+    const current = { ...base,
+      provider: provider === "codex" ? base.provider : { kind: "acpx", agent: provider, model: null },
+      session: { ...base.session, driverKind: provider === "codex" ? "codex_app_server" : "acpx_runtime" },
+    } as NativeExecutionInputV1;
+    const identity = { runId: current.binding.runId, normalizedSessionId: current.session.normalizedSessionId!,
+      runnerInstanceId: `local-${provider}`, environmentLeaseId: "local-lease",
+      turnId: `turn_attachment_${randomUUID()}`, itemId: `item_attachment_${randomUUID()}` };
+    const root = await initializeScopedRunnerRoot(current, identity.runnerInstanceId);
+    await mkdir(join(root, "control-plane"), { recursive: true });
+    await mkdir(join(root, "runner"), { recursive: true });
+    await writeFile(join(root, "control-plane", "control-plane-state.json"), JSON.stringify(durableControlPlaneState(identity)));
+    await writeFile(join(root, "runner", "runner-state.json"), JSON.stringify(durableRunnerState(identity, "ready")));
+    state.createBackend.mockClear(); state.createTransport.mockClear();
+    await createRunnerdBackend({ db: leaseDb(current), execution: current, runnerInstanceId: identity.runnerInstanceId,
+      restartRecovery: { kind: "reattach_existing_runner", runId: current.binding.runId, leaseOwner: "controller",
+        controllerGeneration: 2, providerAttempt: 1, restartKind: "graceful", recoveryRequestId: null,
+        process: { pid: process.pid, processGroupId: null, startedAt: new Date((await observedProcessStartedAt(process.pid))!).toISOString() } } });
+    state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
+    expect(state.createTransport.mock.calls.at(-1)![0]).toMatchObject({ prpIdentity: identity, adoptExistingRunner: { pid: process.pid } });
+  });
+
+  it.each([
+    ["stops", "the recorded runner", 0, ""],
+    ["stops", "a recorded runner whose child ignores SIGTERM", 0, `const child = require("node:child_process").spawn(process.execPath,
+      ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000); console.log('ready')"], { stdio: ["ignore", "pipe", "ignore"] });
+      child.stdout.once("data", () => console.log("child ready"));`],
+    ["stops", "a recorded runner that starts a child while it exits", 0, `process.on("SIGTERM", () => {
+      const child = require("node:child_process").spawn(process.execPath, ["-e",
+        "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000); console.log('ready')"], { stdio: ["ignore", "pipe", "ignore"] });
+      child.stdout.once("data", () => process.exit(0)); }); console.log("child ready");`],
+    ["stops", "a recorded runner that ignores SIGTERM", 0, "process.on('SIGTERM', () => {});"],
+    ["leaves alone", "a later process with the runner's PID", -3_600_000, ""],
+  ] as const)("%s %s when the server stopped before the runner had moved to the run", async (outcome, _process, startOffsetMs, onTerm) => {
+    const current = scopedNativeExecution(`halfway-attachment-${startOffsetMs}-${onTerm.length}`);
+    const identity = { runId: "previous-run", normalizedSessionId: current.session.normalizedSessionId!,
+      runnerInstanceId: "halfway-runner", environmentLeaseId: "halfway-lease", turnId: "previous-turn", itemId: "previous-item" };
+    const root = await initializeScopedRunnerRoot(current, identity.runnerInstanceId);
+    await mkdir(join(root, "control-plane"), { recursive: true });
+    await writeFile(join(root, "control-plane", "control-plane-state.json"), JSON.stringify({ ...durableControlPlaneState(identity),
+      schema: "paperclip.runner.durable.control-plane-state.warm-transition.v1", warmTransition: { receipt: {} } }));
+    const runner = spawn(process.execPath, ["-e", `${onTerm} setInterval(() => {}, 1000); console.log("ready")`],
+      { detached: true, stdio: ["ignore", "pipe", "ignore"] });
+    const exited = new Promise<void>(resolve => runner.once("exit", () => resolve()));
+    try {
+      await new Promise<void>(resolve => runner.stdout!.on("data", chunk => {
+        if (!onTerm.includes("child") || String(chunk).includes("child ready")) resolve();
+      }));
+      const startedAt = new Date((await observedProcessStartedAt(runner.pid!))! + startOffsetMs).toISOString();
+      await expect(migrateRunnerdStateRootForExecution({ db: leaseDb(current), execution: current, allowVerifiedBackup: true,
+        allowLocalRecovery: true, restartRecovery: { kind: "reattach_existing_runner", runId: current.binding.runId,
+          leaseOwner: "controller", controllerGeneration: 2, providerAttempt: 1, restartKind: "hard", recoveryRequestId: null,
+          process: { pid: runner.pid!, processGroupId: runner.pid!, startedAt } },
+        onLog: async () => { throw new Error("run log unavailable"); },
+      })).rejects.toThrow("native_runner_warm_transition_recovery_unproven");
+      if (outcome === "stops") {
+        await exited;
+        await vi.waitFor(() => expect(isProcessGroupAlive(runner.pid!)).toBe(false));
+      }
+      else expect(runner.exitCode ?? runner.signalCode).toBeNull();
+    } finally {
+      try { process.kill(-runner.pid!, "SIGKILL"); } catch { runner.kill("SIGKILL"); }
+      await exited;
+    }
   });
 
   it.each([

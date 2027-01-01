@@ -362,6 +362,16 @@ describe("closeHttpListenerForShutdown", () => {
     expect(stopped).toHaveBeenCalledOnce();
   });
 
+  it("finishes work that needs new connections after run admission and before the listener closes", async () => {
+    const order: string[] = [];
+    const server = fakeServer({ listening: true, closeDelayMs: 0 });
+    server.close.mockImplementation((callback?: (err?: Error) => void) => { order.push("listener"); setTimeout(() => callback?.(), 0); });
+    await closeHttpListenerForShutdown({ server, signal: "SIGTERM", timeoutMs: 1_000, log: stubLogger(),
+      closeRunAdmission: () => order.push("run_admission"),
+      beforeListenerClose: async () => { await new Promise(resolve => setTimeout(resolve, 5)); order.push("connections"); } });
+    expect(order).toEqual(["run_admission", "connections", "listener"]);
+  });
+
   it("closes the remaining connections when the drain outlives the grace period", async () => {
     vi.useFakeTimers();
     try {
