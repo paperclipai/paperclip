@@ -201,6 +201,27 @@ describe("live documents", () => {
     expect(ann.base.revisionId).toBe(server.latest.id);
   });
 
+  it("credit text typed before a restart or while an agent saves", async () => {
+    const server = new TestServer("One\n\nTwo");
+    const [ann, ben] = [open(server, "Ann"), open(server, "Ben")];
+    await run();
+    ben.typeAt(" b", "Two");
+    await run();
+    server.restart();
+    await run(5_000);
+    const contributors = () => server.room.contributorsOf(ann.session.confirmed()!.stamp);
+    expect(contributors()).toEqual(["Ben"]);
+    server.save(ann);
+    server.saveOutside("One from the agent\n\nTwo b");
+    await run(0);
+    expect(contributors()).toEqual([]);
+    ann.typeAt(" a", "One");
+    server.saveOutside("One from the agent\n\nTwo b again");
+    await run();
+    expect(ann.text).toContain(" a");
+    expect(contributors()).toEqual(["Ann"]);
+  });
+
   it("let one person save for everyone and credit all writers", async () => {
     const server = new TestServer("One\n\nTwo");
     const [ann, ben] = [open(server, "Ann"), open(server, "Ben")];

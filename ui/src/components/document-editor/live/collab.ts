@@ -9,6 +9,7 @@ export interface PendingStep {
   step: Step;
   inverted: Step;
   continuesOwnText?: boolean;
+  isMerge?: boolean;
 }
 
 export interface CollabState {
@@ -111,7 +112,7 @@ function rebase(
   for (const step of over) transaction.step(step);
   const rebased: PendingStep[] = [];
   let mapFrom = pending.length;
-  for (const { step, continuesOwnText } of pending) {
+  for (const { step, continuesOwnText, isMerge } of pending) {
     const mapping = transaction.mapping.slice(mapFrom);
     mapFrom -= 1;
     const direct = continuesOwnText ? afterOwnText(step, mapping) : step.map(mapping);
@@ -119,7 +120,7 @@ function rebase(
       .find((candidate) => candidate && !transaction.maybeStep(candidate).failed);
     if (!mapped) continue;
     (transaction.mapping as unknown as { setMirror: (from: number, to: number) => void }).setMirror(mapFrom, transaction.steps.length - 1);
-    rebased.push({ step: mapped, inverted: mapped.invert(transaction.docs.at(-1)!), continuesOwnText });
+    rebased.push({ step: mapped, inverted: mapped.invert(transaction.docs.at(-1)!), continuesOwnText, isMerge });
   }
   return rebased;
 }

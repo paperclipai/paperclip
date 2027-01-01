@@ -15,8 +15,6 @@ import { recordDocumentReviewService } from "../services/records/record-document
 import { assertCompanyAccess, getActorInfo } from "./authz.js";
 import type { registerRecordHistoryRoutes } from "./records-history.js";
 
-const BASE = "/companies/:companyId/records/:recordId/document/annotations";
-
 export function registerRecordDocumentReviewRoutes({ router, db, logMutation }: {
   router: Router;
   db: Db;
@@ -41,7 +39,7 @@ export function registerRecordDocumentReviewRoutes({ router, db, logMutation }: 
     ...(suggestionOutcome ? { suggestionOutcome } : {}),
   });
 
-  router.get(BASE, async (req, res) => {
+  router.get("/companies/:companyId/records/:recordId/document/annotations", async (req, res) => {
     const { companyId, recordId, actor, viewer } = await readTarget(req);
     const { status } = req.query;
     res.json(await review.listThreads(companyId, recordId, actor, {
@@ -51,14 +49,14 @@ export function registerRecordDocumentReviewRoutes({ router, db, logMutation }: 
     }));
   });
 
-  router.get(`${BASE}/:threadId`, async (req, res) => {
+  router.get("/companies/:companyId/records/:recordId/document/annotations/:threadId", async (req, res) => {
     const { companyId, recordId, threadId, actor, viewer } = await readTarget(req);
     const thread = await review.getThread(companyId, recordId, threadId, actor, viewer);
     if (!thread) throw notFound("Annotation thread not found");
     res.json(thread);
   });
 
-  router.post(BASE, validate(createDocumentAnnotationThreadSchema), async (req, res) => {
+  router.post("/companies/:companyId/records/:recordId/document/annotations", validate(createDocumentAnnotationThreadSchema), async (req, res) => {
     const { companyId, recordId, actor } = await readTarget(req);
     const thread = await review.createThread(companyId, recordId, req.body, actor);
     const [comment] = thread.comments;
@@ -73,7 +71,7 @@ export function registerRecordDocumentReviewRoutes({ router, db, logMutation }: 
     res.status(201).json(thread);
   });
 
-  router.post(`${BASE}/:threadId/comments`, validate(createDocumentAnnotationCommentSchema), async (req, res) => {
+  router.post("/companies/:companyId/records/:recordId/document/annotations/:threadId/comments", validate(createDocumentAnnotationCommentSchema), async (req, res) => {
     const { companyId, recordId, threadId, actor } = await readTarget(req);
     const { thread, comment } = await review.addComment(companyId, recordId, threadId, req.body, actor);
     await logMutation(req, companyId, "record.document_annotation_comment_added", "record", recordId, {
@@ -85,7 +83,7 @@ export function registerRecordDocumentReviewRoutes({ router, db, logMutation }: 
     res.status(201).json(comment);
   });
 
-  router.patch(`${BASE}/:threadId`, validate(updateDocumentAnnotationThreadSchema), async (req, res) => {
+  router.patch("/companies/:companyId/records/:recordId/document/annotations/:threadId", validate(updateDocumentAnnotationThreadSchema), async (req, res) => {
     const { companyId, recordId, threadId, actor } = await readTarget(req);
     const thread = await review.updateThread(companyId, recordId, threadId, req.body, actor);
     const change = req.body.suggestion
@@ -117,6 +115,6 @@ export function registerRecordDocumentReviewRoutes({ router, db, logMutation }: 
     }
     res.json(comment);
   };
-  router.put(`${BASE}/:threadId/comments/:commentId/reactions/:reaction`, setReaction(true));
-  router.delete(`${BASE}/:threadId/comments/:commentId/reactions/:reaction`, setReaction(false));
+  router.put("/companies/:companyId/records/:recordId/document/annotations/:threadId/comments/:commentId/reactions/:reaction", setReaction(true));
+  router.delete("/companies/:companyId/records/:recordId/document/annotations/:threadId/comments/:commentId/reactions/:reaction", setReaction(false));
 }

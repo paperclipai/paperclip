@@ -56,9 +56,11 @@ export class DocumentLiveRoom {
   private schema: string | null = null;
   private included: DocumentLiveRevision | null = null;
   private includedVersion = 0;
+  private savedVersion = 0;
   private knownRevisionNumber = 0;
   private changedAt = 0;
   private contributions = new Map<string, { first: number; last: number }>();
+  private unsavedBefore = new Map<string, { first: number; last: number }>();
   private readonly members = new Map<string, DocumentLiveMember>();
   private seederId: string | null = null;
   private seedTimer: ReturnType<typeof setTimeout> | null = null;
@@ -98,6 +100,7 @@ export class DocumentLiveRoom {
     member.isWaiting = isBound(peer.mode);
     const peers = [...this.members.values()].map((other) => other.peer);
     this.members.set(peer.id, member);
+    this.creditUnsaved(member);
     this.send(member, { type: "welcome", self: peer, peers, canWrite: member.canWrite });
     this.broadcast({ type: "peer", peer }, peer.id);
     if (!isBound(peer.mode)) return;
@@ -126,7 +129,7 @@ export class DocumentLiveRoom {
 
   seed(
     member: DocumentLiveMember,
-    { at, lineage, doc, steps, clientIds }: Omit<SeedMessage, "type" | "revisionId">,
+    { at, lineage, doc, steps, clientIds, savedVersion }: Omit<SeedMessage, "type" | "revisionId">,
     revision: DocumentLiveRevision,
   ): void {
     if (this.seederId !== member.peer.id || this.isSeeded) return;
@@ -139,10 +142,18 @@ export class DocumentLiveRoom {
     this.doc = doc;
     this.docVersion = this.version - steps.length;
     this.logStart = this.docVersion;
-    steps.forEach((step, index) => this.addToLog(step, clientIds[index]!));
+    steps.forEach((step, index) => {
+      const version = this.docVersion + index + 1;
+      this.addToLog(step, clientIds[index]!);
+      if (savedVersion === null || version <= savedVersion) return;
+      const known = this.unsavedBefore.get(clientIds[index]!);
+      this.unsavedBefore.set(clientIds[index]!, { first: known?.first ?? version, last: version });
+    });
+    for (const other of this.members.values()) this.creditUnsaved(other);
     this.schema = member.schema;
     this.included = revision;
     this.includedVersion = this.version;
+    this.savedVersion = savedVersion ?? this.version;
     this.knownRevisionNumber = Math.max(this.knownRevisionNumber, revision.number);
     this.changedAt = this.now();
     this.saverId = member.peer.id;
@@ -169,8 +180,7 @@ export class DocumentLiveRoom {
     const first = this.version + 1;
     this.version += message.steps.length;
     if (!message.isMerge) {
-      const contribution = this.contributions.get(userId);
-      this.contributions.set(userId, { first: contribution?.first ?? first, last: this.version });
+      this.credit(userId, first, this.version);
     }
     member.selection = { version: this.version, selection: message.selection };
     this.send(member, { type: "ack", version: this.version });
@@ -186,6 +196,17 @@ export class DocumentLiveRoom {
     if (this.saverId !== id && isSaverIdle && !isMerging) this.assignSaver(id);
     this.limitLog();
     this.turns.finish(id);
+  }
+
+  private credit(userId: string, first: number, last: number): void {
+    const known = this.contributions.get(userId);
+    this.contributions.set(userId, { first: Math.min(known?.first ?? first, first), last: Math.max(known?.last ?? last, last) });
+  }
+
+  private creditUnsaved({ peer }: DocumentLiveMember): void {
+    const unsaved = this.unsavedBefore.get(peer.id);
+    this.unsavedBefore.delete(peer.id);
+    if (unsaved) this.credit(peer.userId, unsaved.first, unsaved.last);
   }
 
   private addToLog(step: DocumentLiveStep, clientId: string): void {
@@ -217,11 +238,14 @@ export class DocumentLiveRoom {
     this.included = revision;
     this.includedVersion = Math.max(this.includedVersion, version);
     this.knownRevisionNumber = Math.max(this.knownRevisionNumber, revision.number);
-    for (const [userId, contribution] of member ? [] : this.contributions) {
-      if (contribution.last <= version) this.contributions.delete(userId);
-      else contribution.first = Math.max(contribution.first, version + 1);
+    if (!member) this.savedVersion = Math.max(this.savedVersion, version);
+    for (const contributions of member ? [] : [this.contributions, this.unsavedBefore]) {
+      for (const [id, contribution] of contributions) {
+        if (contribution.last <= version) contributions.delete(id);
+        else contribution.first = Math.max(contribution.first, version + 1);
+      }
     }
-    this.broadcast({ type: "included", version, revision }, undefined, true);
+    this.broadcast({ type: "included", savedVersion: this.savedVersion, revision }, undefined, true);
   }
 
   takeSnapshot(member: DocumentLiveMember, version: number, doc: Record<string, unknown>): void {
@@ -289,6 +313,7 @@ export class DocumentLiveRoom {
       doc: canResume ? null : this.doc,
       steps: missed.map(({ step }) => step),
       clientIds: missed.map(({ clientId }) => clientId),
+      savedVersion: this.savedVersion,
       included: this.included!,
       saverId: this.saverId,
     });
@@ -380,7 +405,9 @@ export class DocumentLiveRoom {
     this.schema = null;
     this.included = null;
     this.includedVersion = 0;
+    this.savedVersion = 0;
     this.contributions.clear();
+    this.unsavedBefore.clear();
     this.saverId = null;
     this.snapshotAskedAt = null;
   }

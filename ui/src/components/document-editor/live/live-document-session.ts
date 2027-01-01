@@ -106,6 +106,7 @@ export class LiveDocumentSession {
   private changedRevisionNumber = 0;
   private pendingInclude: PendingInclude | null = null;
   private isJoinMerge = false;
+  private savedVersion: number | null = null;
   private confirmedSteps: (PendingStep & { version: number; clientId: string })[] = [];
   private lineage: DocumentLiveStamp[] = [];
   private queue: DocumentLiveServerMessage[] = [];
@@ -256,7 +257,12 @@ export class LiveDocumentSession {
   private includeAs(revision: DocumentLiveRevision, text: string) {
     const { host } = this;
     if (!host) return;
-    if (text !== host.getText()) host.replaceText(text);
+    if (text !== host.getText()) {
+      const typed = collabState(host.editor.state).pending.length;
+      host.replaceText(text);
+      const { stamp, pending } = collabState(host.editor.state);
+      setCollab(host.editor, { stamp, pending: pending.map((entry, index) => (index < typed ? entry : { ...entry, isMerge: true })) });
+    }
     this.pendingInclude = { revision, isSent: false };
     if (this.hasPendingSteps) this.scheduleSend();
     else this.sendInclude();
@@ -380,6 +386,7 @@ export class LiveDocumentSession {
     this.included = null;
     this.changedRevisionNumber = 0;
     this.isJoinMerge = false;
+    this.savedVersion = null;
     this.confirmedSteps = [];
     this.lineage = [];
     if (this.editor && !this.editor.isDestroyed && collabState(this.editor.state).stamp) {
@@ -483,6 +490,7 @@ export class LiveDocumentSession {
         return;
       case "included":
         this.receiveIncluded(message.revision);
+        this.savedVersion = message.savedVersion;
         return;
       case "changed":
         this.changedRevisionNumber = Math.max(this.changedRevisionNumber, message.revisionNumber);
@@ -514,7 +522,7 @@ export class LiveDocumentSession {
     const recent = isResumed ? this.confirmedSteps.slice(-DOCUMENT_LIVE_MAX_SEED_STEPS) : [];
     const doc = isResumed ? this.undoSteps(recent) : state.doc;
     if (!isResumed) setCollab(host.editor, { stamp: { epoch: PROVISIONAL_EPOCH, version: 0 }, pending: [] });
-    this.send({ type: "seed", at: isResumed ? stamp : null, lineage: isResumed ? this.lineage : [], doc: doc.toJSON(), steps: recent.map(({ step }) => step.toJSON() as DocumentLiveStep), clientIds: recent.map(({ clientId }) => clientId), revisionId: this.included?.id ?? base.revisionId });
+    this.send({ type: "seed", at: isResumed ? stamp : null, lineage: isResumed ? this.lineage : [], doc: doc.toJSON(), steps: recent.map(({ step }) => step.toJSON() as DocumentLiveStep), clientIds: recent.map(({ clientId }) => clientId), savedVersion: isResumed ? this.savedVersion : null, revisionId: this.included?.id ?? base.revisionId });
   }
 
   private receiveState(message: Extract<DocumentLiveServerMessage, { type: "state" }>) {
@@ -554,6 +562,7 @@ export class LiveDocumentSession {
     } else if (stamp) {
       this.applyConfirmed(steps, message.clientIds, { epoch: message.epoch, version: message.version });
     }
+    this.savedVersion = message.savedVersion;
     this.lineage = message.lineage.slice(0, DOCUMENT_LIVE_MAX_LINEAGE - 1);
     if (this.graceTimer) clearTimeout(this.graceTimer);
     this.graceTimer = null;
@@ -717,7 +726,7 @@ export class LiveDocumentSession {
     if (this.pendingInclude && isWhole) this.pendingInclude.isSent = true;
     const selection = isWhole ? this.ownSelection() : null;
     this.lastSelection = JSON.stringify(selection);
-    this.send({ type: "steps", version: stamp.version, steps: batch.map(({ step }) => step.toJSON() as DocumentLiveStep), selection, isMerge: this.pendingInclude !== null });
+    this.send({ type: "steps", version: stamp.version, steps: batch.map(({ step }) => step.toJSON() as DocumentLiveStep), selection, isMerge: batch.every(({ isMerge }) => isMerge === true) });
   }
 
   private ownSelection(): DocumentLiveSelection | null {

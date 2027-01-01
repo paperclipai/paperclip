@@ -32,6 +32,7 @@ export const documentLiveClientMessageSchema = z.discriminatedUnion("type", [
     doc: jsonObjectSchema,
     steps: z.array(jsonObjectSchema).max(DOCUMENT_LIVE_MAX_SEED_STEPS),
     clientIds: z.array(z.string().guid()).max(DOCUMENT_LIVE_MAX_SEED_STEPS),
+    savedVersion: versionSchema.nullable(),
     revisionId: z.string().guid(),
   }).strict(),
   z.object({
@@ -83,6 +84,7 @@ export type DocumentLiveServerMessage =
     doc: Record<string, unknown> | null;
     steps: DocumentLiveStep[];
     clientIds: string[];
+    savedVersion: number;
     included: DocumentLiveRevision;
     saverId: string | null;
   }
@@ -93,7 +95,7 @@ export type DocumentLiveServerMessage =
   | { type: "peer"; peer: DocumentLivePeer }
   | { type: "left"; id: string }
   | { type: "saver"; id: string | null }
-  | { type: "included"; version: number; revision: DocumentLiveRevision }
+  | { type: "included"; savedVersion: number; revision: DocumentLiveRevision }
   | { type: "changed"; revisionNumber: number }
   | { type: "snapshot" }
   | { type: "reset" };
