@@ -1234,8 +1234,44 @@ export function pluginLoader(
   const registry = pluginRegistryService(db);
   const activationRetryScheduler = createWorkScheduler();
   const activeActivationRecoveries = new Set<Promise<unknown>>();
+  const activeActivations = new Set<Promise<unknown>>();
   const onDemandActivations = new Map<string, { at: number; inFlight: boolean }>();
+  const activationConcurrency =
+    typeof options.loadAllConcurrency === "number"
+    && Number.isFinite(options.loadAllConcurrency)
+    && options.loadAllConcurrency >= 1
+      ? Math.floor(options.loadAllConcurrency)
+      : DEFAULT_LOAD_ALL_CONCURRENCY;
+  let activeActivationSlots = 0;
+  const activationSlotWaiters: Array<() => void> = [];
   let shuttingDown = false;
+
+  function drainActivationSlotWaiters() {
+    while (activationSlotWaiters.length > 0) {
+      activationSlotWaiters.shift()!();
+    }
+  }
+
+  async function acquireActivationSlot(): Promise<boolean> {
+    while (!shuttingDown && activeActivationSlots >= activationConcurrency) {
+      await new Promise<void>((resolve) => {
+        activationSlotWaiters.push(resolve);
+      });
+    }
+    if (shuttingDown) return false;
+    activeActivationSlots += 1;
+    return true;
+  }
+
+  function releaseActivationSlot() {
+    activeActivationSlots -= 1;
+    if (shuttingDown) {
+      drainActivationSlotWaiters();
+      return;
+    }
+    const next = activationSlotWaiters.shift();
+    if (next) next();
+  }
 
   function trackActivationRecovery(work: () => Promise<unknown>, label: string, pluginId: string) {
     const running = work().catch((err: unknown) => {
@@ -1248,6 +1284,7 @@ export function pluginLoader(
   async function stopActivationTimeoutRecovery() {
     shuttingDown = true;
     activationRetryScheduler.stop();
+    drainActivationSlotWaiters();
     while (activeActivationRecoveries.size > 0) await Promise.allSettled([...activeActivationRecoveries]);
   }
 
@@ -2055,8 +2092,10 @@ export function pluginLoader(
      * loadAll — Loads and activates all plugins that are currently in 'ready' status.
      *
      * This method is typically called during server startup. It fetches all ready
-     * plugins from the registry and attempts to activate them in parallel using
-     * Promise.allSettled. Failures in individual plugins do not prevent others from loading.
+     * plugins from the registry and activates them through the loader's bounded
+     * activation concurrency pool (default {@link DEFAULT_LOAD_ALL_CONCURRENCY}).
+     * Failures in individual plugins do not prevent others from loading, and
+     * result ordering matches the input plugin list.
      *
      * @returns A promise that resolves with summary statistics of the load operation.
      */
@@ -2119,38 +2158,24 @@ export function pluginLoader(
         "plugin-loader: found ready plugins to load",
       );
 
-      // Load plugins with bounded concurrency to avoid a boot-time fork/tsx
-      // thundering herd while preserving allSettled isolation and result order.
-      const configuredConcurrency = options.loadAllConcurrency;
-      const concurrency =
-        typeof configuredConcurrency === "number"
-        && Number.isFinite(configuredConcurrency)
-        && configuredConcurrency >= 1
-          ? Math.floor(configuredConcurrency)
-          : DEFAULT_LOAD_ALL_CONCURRENCY;
-      const loadResults: PluginLoadResult[] = new Array(pluginsToLoad.length);
-      let nextIndex = 0;
-      const workerCount = Math.min(concurrency, pluginsToLoad.length);
-      await Promise.all(
-        Array.from({ length: workerCount }, async () => {
-          while (true) {
-            const index = nextIndex;
-            nextIndex += 1;
-            if (index >= pluginsToLoad.length) return;
-            const plugin = pluginsToLoad[index]!;
-            try {
-              loadResults[index] = await activatePlugin(plugin);
-            } catch (reason) {
-              loadResults[index] = {
-                plugin,
-                success: false,
-                error: String(reason),
-                registered: { worker: false, eventSubscriptions: 0, jobs: 0, webhooks: 0, tools: 0 },
-              };
-            }
-          }
-        }),
+      // Load plugins through activatePlugin's loader-wide concurrency gate so
+      // boot activations, timeout retries, and on-demand recoveries share one
+      // bound while preserving allSettled isolation and result order.
+      const settledResults = await Promise.allSettled(
+        pluginsToLoad.map((plugin) => activatePlugin(plugin)),
       );
+      const loadResults: PluginLoadResult[] = settledResults.map((settled, index) => {
+        if (settled.status === "fulfilled") {
+          return settled.value;
+        }
+        const plugin = pluginsToLoad[index]!;
+        return {
+          plugin,
+          success: false,
+          error: String(settled.reason),
+          registered: { worker: false, eventSubscriptions: 0, jobs: 0, webhooks: 0, tools: 0 },
+        };
+      });
 
       const succeeded = loadResults.filter((r) => r.success).length;
       const failed = loadResults.filter((r) => !r.success).length;
@@ -2164,7 +2189,7 @@ export function pluginLoader(
         "plugin-loader: loadAll complete",
       );
 
-      if (succeeded > 0) {
+      if (succeeded > 0 && !shuttingDown) {
         await notifyPluginAvailability(db).catch((err) => {
           log.warn(
             { err: err instanceof Error ? err.message : String(err) },
@@ -2289,8 +2314,11 @@ export function pluginLoader(
     stopActivationTimeoutRecovery,
 
     async shutdownAll(): Promise<void> {
-      await stopActivationTimeoutRecovery();
+      shuttingDown = true;
+      activationRetryScheduler.stop();
+      drainActivationSlotWaiters();
       if (!runtimeServices) {
+        await stopActivationTimeoutRecovery();
         throw new Error(
           "Cannot shutdownAll: no PluginRuntimeServices provided.",
         );
@@ -2300,7 +2328,13 @@ export function pluginLoader(
 
       const { workerManager, jobScheduler } = runtimeServices;
 
+      // Stop scheduler and workers first so in-flight boot activations abort
+      // promptly rather than waiting for initialize timeouts, then wait for
+      // all tracked activations and recoveries to settle before returning.
       await finishServiceShutdown(() => jobScheduler.stop(), () => workerManager.stopAll());
+      while (activeActivations.size > 0 || activeActivationRecoveries.size > 0) {
+        await Promise.allSettled([...activeActivations, ...activeActivationRecoveries]);
+      }
 
       log.info("plugin-loader: all plugins shut down");
     },
@@ -2374,6 +2408,16 @@ export function pluginLoader(
     plugin: PluginRecord,
     options: PluginActivateOptions = { markErrorOnFailure: true },
   ): Promise<PluginLoadResult> {
+    const execution = activatePluginWithSlot(plugin, options);
+    activeActivations.add(execution);
+    void execution.finally(() => activeActivations.delete(execution));
+    return execution;
+  }
+
+  async function activatePluginWithSlot(
+    plugin: PluginRecord,
+    options: PluginActivateOptions = { markErrorOnFailure: true },
+  ): Promise<PluginLoadResult> {
     const pluginId = plugin.id;
     const pluginKey = plugin.pluginKey;
     let activePlugin = plugin;
@@ -2397,6 +2441,25 @@ export function pluginLoader(
       };
     }
 
+    if (shuttingDown) {
+      return {
+        plugin,
+        success: false,
+        error: "Plugin loader is shutting down",
+        registered,
+      };
+    }
+
+    const acquiredSlot = await acquireActivationSlot();
+    if (!acquiredSlot) {
+      return {
+        plugin,
+        success: false,
+        error: "Plugin loader is shutting down",
+        registered,
+      };
+    }
+
     const {
       workerManager,
       eventBus,
@@ -2409,8 +2472,38 @@ export function pluginLoader(
     } = runtimeServices;
 
     try {
+      // Recheck current registry status once a concurrency slot is acquired so
+      // plugins disabled or uninstalled while queued never spawn a worker.
+      const currentRecord = (await registry.getById(pluginId)) as PluginRecord | null | undefined;
+      if (currentRecord !== undefined) {
+        if (!currentRecord || currentRecord.status !== "ready") {
+          const statusLabel = currentRecord?.status ?? "deleted";
+          log.info(
+            { pluginId, pluginKey, status: statusLabel },
+            "plugin-loader: skipping activation because plugin is no longer ready",
+          );
+          return {
+            plugin: currentRecord ?? activePlugin,
+            success: false,
+            error: `Plugin status changed to '${statusLabel}' before activation`,
+            registered,
+          };
+        }
+        activePlugin = currentRecord;
+        manifest = activePlugin.manifestJson;
+      }
+
+      if (shuttingDown) {
+        return {
+          plugin: activePlugin,
+          success: false,
+          error: "Plugin loader is shutting down",
+          registered,
+        };
+      }
+
       log.info(
-        { pluginId, pluginKey, version: plugin.version },
+        { pluginId, pluginKey, version: activePlugin.version },
         "plugin-loader: activating plugin",
       );
 
@@ -2517,8 +2610,44 @@ export function pluginLoader(
         workerOptions.execArgv = ["--import", DEV_TSX_LOADER_PATH];
       }
 
+      if (shuttingDown) {
+        return {
+          plugin: activePlugin,
+          success: false,
+          error: "Plugin loader is shutting down",
+          registered,
+        };
+      }
+
       await workerManager.startWorker(pluginId, workerOptions);
       registered.worker = true;
+
+      // Recheck shutdown and registry status right after worker start so a
+      // plugin disabled/uninstalled or interrupted by shutdown during cold
+      // start is torn down before registering jobs, events, or tools.
+      const postStartRecord = shuttingDown
+        ? null
+        : ((await registry.getById(pluginId)) as PluginRecord | null | undefined);
+      if (
+        shuttingDown
+        || (postStartRecord !== undefined && (!postStartRecord || postStartRecord.status !== "ready"))
+      ) {
+        const statusLabel = shuttingDown ? "shutting_down" : (postStartRecord?.status ?? "deleted");
+        log.info(
+          { pluginId, pluginKey, status: statusLabel },
+          "plugin-loader: tearing down worker because loader is shutting down or plugin status changed during activation",
+        );
+        await teardownPluginRuntime(pluginId, pluginKey);
+        registered.worker = false;
+        return {
+          plugin: postStartRecord ?? activePlugin,
+          success: false,
+          error: shuttingDown
+            ? "Plugin loader is shutting down"
+            : `Plugin status changed to '${statusLabel}' during activation`,
+          registered,
+        };
+      }
 
       log.info(
         { pluginId, pluginKey },
@@ -2670,6 +2799,23 @@ export function pluginLoader(
     } catch (err) {
       const errorMessage = err instanceof Error ? err.message : String(err);
 
+      if (shuttingDown) {
+        log.info(
+          { pluginId, pluginKey, err: errorMessage },
+          "plugin-loader: plugin activation aborted during shutdown",
+        );
+        if (registered.worker) {
+          await teardownPluginRuntime(pluginId, pluginKey).catch(() => {});
+          registered.worker = false;
+        }
+        return {
+          plugin: activePlugin,
+          success: false,
+          error: errorMessage,
+          registered,
+        };
+      }
+
       log.error(
         { pluginId, pluginKey, err: errorMessage },
         "plugin-loader: failed to activate plugin",
@@ -2741,6 +2887,8 @@ export function pluginLoader(
         error: errorMessage,
         registered,
       };
+    } finally {
+      releaseActivationSlot();
     }
   }
 }

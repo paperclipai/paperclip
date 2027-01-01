@@ -133,10 +133,10 @@ export const DEFAULT_INITIALIZE_TIMEOUT_MS = 45_000;
 const CONFIG_REPLAY_TIMEOUT_MS = 15_000;
 
 export function resolveInitializeTimeoutMs(requestedMs?: number): number {
-  if (typeof requestedMs !== "number" || !Number.isFinite(requestedMs) || requestedMs <= 0) {
-    return DEFAULT_INITIALIZE_TIMEOUT_MS;
-  }
-  return Math.max(1, Math.min(Math.floor(requestedMs), MAX_RPC_TIMEOUT_MS));
+  return Math.min(
+    resolveRpcCallTimeoutMs(requestedMs, DEFAULT_INITIALIZE_TIMEOUT_MS),
+    MAX_RPC_TIMEOUT_MS,
+  );
 }
 
 /** Timeout for the shutdown RPC call before escalating to SIGTERM. */
