@@ -1,10 +1,4 @@
 import { armCrashPointForTest } from "@paperclipai/shared/crash-points";
-import {
-  CONTROL_PLANE_CONFORMANCE_OPEN,
-  CONTROL_PLANE_CONFORMANCE_RESULT,
-  CONTROL_PLANE_CONFORMANCE_TERMINAL,
-} from "@paperclipai/paperclip-runner/testing";
-import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 import { NATIVE_FINALIZATION_AUTOMATIC_BACKOFF_MS } from "./native-run-finalizer.js";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../delivery-work-notifications.js";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
@@ -1801,54 +1795,50 @@ describe("native workspace finalization recovery", () => {
 
   it("backs off automatically on transient plugin workspace finalization failures and commits once the provider recovers", async () => {
     const workspaceId = randomUUID();
-    const issueId = randomUUID();
-    const contractId = randomUUID();
-    const runId = randomUUID();
-    const contractSha256 = `transient-backoff-contract-${contractId}`;
     await db.insert(executionWorkspaces).values({
       id: workspaceId, companyId, projectId, name: "Plugin transient backoff", providerType: "plugin",
       providerRef: "provider:plugin-transient-backoff", mode: "isolated_workspace",
       strategyType: "git_worktree", branchName: "task-branch",
     });
-    await db.insert(issues).values({
-      id: issueId, companyId, title: "Plugin transient backoff recovery", status: "in_progress",
-      workMode: "standard", assigneeAgentId: agentId,
-    });
-    await db.insert(completionContracts).values({
-      id: contractId, companyId, issueId, revision: 1,
-      schemaVersion: "paperclip.completion-contract.v1", policyVersion: "phase6-v1", risk: "standard",
-      completionAuthority: "server_arbiter", incompleteCriteriaPolicy: "preserve_non_terminal",
-      contractJson: {
-        revision: "phase6-v1",
-        objective: "Commit accepted result after transient plugin workspace finalization backoff",
-        criteria: [{ id: "objective", requirement: "Result commits cleanly" }],
-      },
-      canonicalSha256: contractSha256, createdByActorType: "system", createdByActorId: "test",
-    });
-    await db.insert(heartbeatRuns).values({
-      id: runId, companyId, agentId, status: "running", runtimeMode: "native",
-      runtimeModeReason: "persisted_before_kill_switch", nativeIssueId: issueId, nativeSessionId: runId,
-      runnerInstanceId: contractId, completionContractId: contractId, completionContractSha256: contractSha256,
-      contextSnapshot: { issueId },
-      runnerProfileJson: { nativeExecutionInput: { binding: { executionWorkspaceId: workspaceId } } },
-    });
-    const port = new PaperclipControlPlanePort(db, {
-      companyId, issueId, runId, agentId, sessionId: runId,
-      completionContractId: contractId, completionContractSha256: contractSha256,
-      sourceInstanceId: contractId, controlPlaneSourceInstanceId: `transient-backoff-control-${contractId}`,
-    });
-    await port.openRun({
-      ...CONTROL_PLANE_CONFORMANCE_OPEN,
-      identity: { companyId, issueId, runId, agentId, sessionId: runId },
-      sourceInstanceId: contractId,
-    });
-    await port.completeRun({
-      result: CONTROL_PLANE_CONFORMANCE_RESULT,
-      terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL,
-      callerResultId: `transient-backoff-result-${runId}`,
+    const { issueId, runId } = await seedRun({
+      title: "Plugin transient backoff recovery",
+      executionWorkspaceId: workspaceId,
     });
     const [initialCoord] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
     const resultId = initialCoord!.resultId;
+    await db.update(heartbeatRuns).set({
+      resultJson: { prpRunTerminalState: "succeeded" },
+    }).where(eq(heartbeatRuns.id, runId));
+    await db.update(nativeRunResults).set({
+      resultJson: {
+        result: {
+          schema: "paperclip.run_result.v1",
+          reportedWorkDisposition: "yielded",
+          summary: "Work completed and ready to commit after workspace finalization.",
+          completionClaim: {
+            contractRevision: "test",
+            objectiveSatisfied: false,
+            criteria: [],
+            remainingWork: [{ description: "Wait for follow-up.", blocksCompletion: true }],
+          },
+          continuation: {
+            kind: "response_wake",
+            summary: "Wait for follow-up.",
+            idempotencyKey: `transient-backoff-wait-${runId}`,
+          },
+          evidence: [],
+          verification: [],
+          attentionRequests: [],
+          artifacts: [],
+        },
+        terminal: {
+          schema: "paperclip.prp.terminal.v1",
+          turnTerminalState: "completed",
+          runTerminalState: "succeeded",
+          reportedWorkDisposition: "yielded",
+        },
+      },
+    }).where(eq(nativeRunResults.runId, runId));
 
     const planSpy = vi.spyOn(pluginWorkspaces, "resolvePluginWorkspaceFinalization").mockResolvedValue({ kind: "inspect" });
     const finalizeSpy = vi.spyOn(pluginWorkspaces, "finalizePluginWorkspace").mockRejectedValue(
