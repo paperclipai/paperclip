@@ -145,6 +145,10 @@ const DOT_INLINE_FINISH_INSTRUCTIONS =
 const DOT_LEGACY_FINISH_INSTRUCTIONS =
   "For other work or clients without report support, call paperclip_finish or paperclip_block through paperclip_dot_tool, then pass the exact accepted report as result to paperclip_dot_finish.";
 const DOT_COMPLETION_POINTER = "Follow this assignment's completionInstructions.";
+const DOT_COMBINED_REPLY_OUTCOME =
+  "If paperclip_dot_accept_and_reply returns phase=finish and status=completed, this turn is complete. Do not report or finish again. " +
+  "For pending, check paperclip_dot_operation_status with the returned requestId. For feedback_required, use paperclip_dot_finish with corrections and the same IDs. " +
+  "Use the steps below for separate acceptance. ";
 const DOT_CHAT_LOOKUP_TOOLS = new Set(["search_tasks", "get_task", "list_task_documents", "read_task_document"]);
 const DOT_CHAT_OFFER_TOOLS = new Set([
   "get_task_context", "get_task_history", "get_identity", "read_tool_result", "read_agent_instructions",
@@ -557,7 +561,7 @@ function createBroker(db: Db) {
       })
       : undefined;
     if (options.compactReply && !compact) throw fail("This shortcut is only available for a current compact direct operator chat.");
-    const completion = completionInstructions(toolPrefix, inlineDotReply);
+    const completion = (dotPreview ? DOT_COMBINED_REPLY_OUTCOME : "") + completionInstructions(toolPrefix, inlineDotReply);
     const requestContext = {
       requestOrigin: fromBotConversation ? (duet ? "duet_conversation" : grok ? "grok_conversation" : "dot_conversation") : "paperclip",
       assignmentInstructions: (fromBotConversation
@@ -1271,6 +1275,11 @@ function createBroker(db: Db) {
       const { assignmentId, report } = input;
       const requestId = input.requestId.toLowerCase(), reportRequestId = input.reportRequestId.toLowerCase();
       const acceptRequestId = dotReplyAcceptanceId(input);
+      const pending = {
+        finishRequestId: requestId,
+        message: "Check paperclip_dot_operation_status with this assignmentId and the returned requestId. " +
+          "When that step succeeds, repeat paperclip_dot_accept_and_reply with the original arguments. Keep finishRequestId as the reply call's requestId.",
+      };
       if (new Set([requestId, reportRequestId, acceptRequestId]).size !== 3) throw fail("Use distinct operation IDs.");
       const { assignment, binding } = await authorizeAssignment(principal, assignmentId, true);
       if (binding.providerKind !== "openai_dot" || !matchesDirectChatReplyContract(report, assignment.projection.completionContract)) {
@@ -1294,9 +1303,12 @@ function createBroker(db: Db) {
             }
           },
         });
-        if (acceptance.status !== "accepted") return { ...acceptance, phase: "accept", requestId: acceptRequestId };
+        if (acceptance.status !== "accepted") {
+          return { ...acceptance, phase: "accept", requestId: acceptRequestId, ...(acceptance.status === "pending" ? pending : {}) };
+        }
       }
       const outcome = await this.dotFinishInline(principal, assignmentId, requestId, reportRequestId, report, [], acceptRequestId);
+      if (outcome.status === "pending" && outcome.phase === "report") return { ...outcome, ...pending };
       if (outcome.status === "feedback_required") {
         return { ...outcome, message: `Already accepted. ${outcome.message} Use paperclip_dot_finish with the same IDs, corrected report and feedbackReceipts. Do not accept again.` };
       }

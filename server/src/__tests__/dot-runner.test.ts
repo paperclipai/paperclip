@@ -3704,7 +3704,7 @@ describe("durable Dot Runner integration", () => {
     } finally { await close(); }
   }, 70_000);
 
-  it.each(["lost response", "pending acceptance", "correction", "late correction", "Stop"] as const)(
+  it.each(["first reply", "lost response", "pending acceptance", "correction", "late correction", "Stop"] as const)(
     "accepts and replies to a compact Dot chat through MCP and Runner (%s)", async scenario => {
       const requestId = randomUUID(), reportRequestId = randomUUID();
       let acceptId = "";
@@ -3732,14 +3732,14 @@ describe("durable Dot Runner integration", () => {
       }, { timeout: 8_000 });
       try {
         expect(work.toolUsageInstructions).toContain(name);
-        const mismatch = input("Eleven.");
-        mismatch.report.arguments.completionClaim.contractRevision = "wrong";
-        await denied(mismatch);
-        await denied({ ...args, reportRequestId: requestId });
-        await denied(input("x".repeat(8193)));
-        await denied({ ...args, report: { ...args.report, arguments: { ...args.report.arguments, evidence: ["file"] } } });
-        expect(await receipts()).toEqual([]);
         if (scenario === "Stop") {
+          const mismatch = input("Eleven.");
+          mismatch.report.arguments.completionClaim.contractRevision = "wrong";
+          await denied(mismatch);
+          await denied({ ...args, reportRequestId: requestId });
+          await denied(input("x".repeat(8193)));
+          await denied({ ...args, report: { ...args.report, arguments: { ...args.report.arguments, evidence: ["file"] } } });
+          expect(await receipts()).toEqual([]);
           await heartbeat.cancelRun(assignment.runId, "Stop before Dot acceptance", { suppressImmediateRecovery: true });
           await denied(args);
           expect(await receipts()).toEqual([]);
@@ -3754,11 +3754,12 @@ describe("durable Dot Runner integration", () => {
           await deliver();
         } else if (scenario === "lost response") {
           await expect(call.send(name, args).set("x-test-drop-response", "1")).rejects.toThrow();
-        } else {
+        } else if (scenario !== "first reply") {
           const accepting = scenario === "pending acceptance";
           const [pending] = await Promise.all([call(name, args), held.waitForForward()]);
           expect(pending).toMatchObject({ status: "pending", phase: accepting ? "accept" : "report",
-            requestId: accepting ? acceptId : reportRequestId });
+            requestId: accepting ? acceptId : reportRequestId, finishRequestId: requestId,
+            message: expect.stringContaining("paperclip_dot_accept_and_reply with the original arguments") });
           expect(await call(name, args)).toMatchObject({ status: "pending", requestId: pending.requestId });
           await denied(input("Different answer."));
           await denied({ ...args, requestId: randomUUID() });
@@ -3794,8 +3795,16 @@ describe("durable Dot Runner integration", () => {
           response = await call(name, args);
         }
         expect(response).toMatchObject({ phase: "finish", status: expect.stringMatching(/^(pending|completed)$/) });
-        await receipt(requestId, "completed");
+        if (response.status === "pending") await receipt(requestId, "completed");
         await heartbeat.waitForRunExecutionDrain(assignment.runId, { timeoutMs: 8_000 });
+        if (scenario === "first reply") {
+          const saved = await receipts();
+          expect(saved).toHaveLength(3);
+          expect(saved).toEqual(expect.arrayContaining([acceptId, reportRequestId, requestId]
+            .map(id => ({ requestId: id, status: "completed" }))));
+          expect(await replies()).toEqual([{ body: "Eleven.", runId: assignment.runId }]);
+          return;
+        }
         if (scenario !== "correction") {
           expect(await call(name, args)).toMatchObject({ phase: "finish", status: "completed" });
           await denied({ ...args, requestId: randomUUID() });
@@ -3913,6 +3922,11 @@ describe("durable Dot Runner integration", () => {
               expect(field).toBeLessThan(current);
             }
             const completion = wire.indexOf('"completionInstructions":');
+            const done = wire.indexOf("paperclip_dot_accept_and_reply returns phase=finish and status=completed");
+            expect(done).toBeGreaterThan(completion);
+            const noDuplicate = wire.indexOf("Do not report or finish again.", done);
+            expect(noDuplicate).toBeGreaterThan(done);
+            expect(noDuplicate).toBeLessThan(wire.indexOf("use one paperclip_dot_finish call", done));
             const catalog = wire.indexOf('"tools":');
             const context = wire.indexOf(JSON.stringify(work.text));
             expect(current).toBeGreaterThan(0);
@@ -4047,8 +4061,10 @@ describe("durable Dot Runner integration", () => {
           const read = full.body.result;
           expect(JSON.parse(read.content[0].text)).toEqual(read.structuredContent);
           expect(read.structuredContent.result).toMatchObject({
-            status: "accepted", instructions: work.instructions, completionInstructions: work.completionInstructions,
+            status: "accepted", instructions: work.instructions,
           });
+          expect(work.completionInstructions).toContain(read.structuredContent.result.completionInstructions);
+          expect(read.structuredContent.result.completionInstructions).not.toContain("paperclip_dot_accept_and_reply");
           expect(read.structuredContent.result.tools).toEqual(catalog);
           expect(read.structuredContent.result).not.toHaveProperty("deferredToolIds");
           expect(read.structuredContent.result).not.toHaveProperty("currentMessage");
