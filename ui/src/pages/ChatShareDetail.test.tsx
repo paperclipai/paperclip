@@ -149,6 +149,24 @@ describe("ChatShareDetail", () => {
     expect(api.markRead).not.toHaveBeenCalled();
   });
 
+  it("keeps a share unread when it is marked unread elsewhere while this page is open", async () => {
+    api.getShare.mockResolvedValue(share({ readAt: "2026-12-01T13:00:00.000Z" }));
+    await render();
+    await vi.waitFor(() => expect(container.textContent).toContain("Quarterly budget"));
+
+    api.getShare.mockResolvedValue(share({ readAt: null }));
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: queryKeys.chatShares.detail("company-1", "share-1") });
+    });
+    expect(api.getShare).toHaveBeenCalledTimes(2);
+    expect(client.getQueryData<ReceivedChatShare>(queryKeys.chatShares.detail("company-1", "share-1"))?.readAt).toBeNull();
+    // A mutation calls its function a tick after it starts.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(api.markRead).not.toHaveBeenCalled();
+  });
+
   it("shows a failed read on the page with a retry", async () => {
     api.markRead.mockRejectedValueOnce(new Error("boom")).mockResolvedValue({ readAt: "2026-12-02T00:00:00.000Z" });
     await render();
