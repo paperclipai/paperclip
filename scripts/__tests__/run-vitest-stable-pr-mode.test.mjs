@@ -35,6 +35,7 @@ function workflowEnv(envOverrides = {}) {
     "PAPERCLIP_VITEST_MAX_WORKERS",
     "PAPERCLIP_VITEST_CPU_COUNT",
     "PAPERCLIP_TEST_POSTGRES_ADMIN_URL",
+    ...Object.keys(env).filter((key) => key.startsWith("PAPERCLIP_") && key.endsWith("_TEST_DATABASE_URL")),
     "PAPERCLIP_CI_TEST_SELECTION",
     "PAPERCLIP_CI_SELECTION_HASH",
   ]) {
@@ -55,14 +56,14 @@ function dryRunJson(args, envOverrides = {}) {
   return JSON.parse(result.stdout);
 }
 
-test("general-workspaces-b and general-workspaces-a batch all projects into one vitest invocation", { skip: process.platform === "win32" }, () => {
+function withRecordedVitestCalls(check) {
   const directory = mkdtempSync(path.join(os.tmpdir(), "batch-workspaces-"));
   const receipt = path.join(directory, "calls.ndjson");
   const fakePnpm = path.join(directory, "pnpm");
   writeFileSync(fakePnpm, `#!/usr/bin/env node\nrequire('node:fs').appendFileSync(${JSON.stringify(receipt)}, JSON.stringify(process.argv.slice(2)) + '\\n');\n`);
   chmodSync(fakePnpm, 0o755);
   try {
-    const run = (args) => {
+    const run = (args, overrides = {}) => {
       rmSync(receipt, { force: true });
       const result = spawnSync(process.execPath, [script, ...args], {
         cwd: repoRoot,
@@ -71,12 +72,21 @@ test("general-workspaces-b and general-workspaces-a batch all projects into one 
           PATH: `${directory}${path.delimiter}${process.env.PATH}`,
           PAPERCLIP_CI_PROFILE: "false",
           PAPERCLIP_TEST_POSTGRES_SHARED: "0",
+          ...overrides,
         }),
       });
       assert.equal(result.status, 0, result.stdout + result.stderr);
       return readFileSync(receipt, "utf8").trim().split("\n").map((line) => JSON.parse(line));
     };
 
+    check(run);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+test("general-workspaces-b and general-workspaces-a batch all projects into one vitest invocation", { skip: process.platform === "win32" }, () => {
+  withRecordedVitestCalls((run) => {
     const workspacesBProjects = dryRunJson(["--mode", "general", "--group", "general-workspaces-b"]).workspaceProjects;
     const bCalls = run(["--mode", "general", "--group", "general-workspaces-b"]);
     assert.equal(bCalls.length, 1, "general-workspaces-b must invoke vitest once for all projects");
@@ -90,9 +100,36 @@ test("general-workspaces-b and general-workspaces-a batch all projects into one 
     assert.deepEqual(aProjectsArg, workspacesAProjects);
     assert.ok(aCalls[0].includes("--shard=2/2"));
     assert.ok(aCalls[0].some((arg) => /^--maxWorkers=\d+$/.test(arg)), `expected top-level --maxWorkers in ${aCalls[0].join(" ")}`);
-  } finally {
-    rmSync(directory, { recursive: true, force: true });
-  }
+  });
+});
+
+test("the warm preparation benchmark runs alone without serializing its shard", { skip: process.platform === "win32" }, () => {
+  const benchmark = "server/src/__tests__/warm-prepare-before-environment-fastpath.test.ts";
+  const args = ["--mode", "general", "--group", "general-server-without-chat", "--shard-count", "2", "--shard-index"];
+  const shard = ["0", "1"].map((index) => [...args, index]).find((command) =>
+    dryRunJson(command).selectedGeneralServerSuites.includes(benchmark));
+  assert.ok(shard);
+  const expected = dryRunJson(shard).selectedGeneralServerSuites;
+  const files = (call) => call.filter((arg) => arg.startsWith("server/"));
+  withRecordedVitestCalls((run) => {
+    const calls = run(shard, { PAPERCLIP_VITEST_CPU_COUNT: "4" });
+    assert.equal(calls.length, 2);
+    const [isolated, siblings] = calls;
+    assert.deepEqual(files(isolated), [benchmark]);
+    assert.ok(isolated.includes("--no-file-parallelism"));
+    assert.deepEqual(files(siblings), expected.filter((file) => file !== benchmark));
+    assert.ok(siblings.includes("--fileParallelism"));
+
+    for (const overrides of [
+      { PAPERCLIP_VITEST_MAX_WORKERS: "1" },
+      { PAPERCLIP_TEST_DATABASE_URL: "postgresql://shared/test" },
+    ]) {
+      const single = run(shard, overrides);
+      assert.equal(single.length, 1);
+      assert.deepEqual(files(single[0]), expected);
+      assert.ok(single[0].includes("--no-file-parallelism"));
+    }
+  });
 });
 
 test("nightly-only suites manifest excludes listed suites only in PR mode and respects PAPERCLIP_CI_FULL=1", { skip: process.platform === "win32" }, () => {

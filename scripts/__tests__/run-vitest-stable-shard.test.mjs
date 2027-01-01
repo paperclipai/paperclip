@@ -40,6 +40,7 @@ function workflowEnv(envOverrides = {}) {
     "PAPERCLIP_VITEST_MAX_WORKERS",
     "PAPERCLIP_VITEST_CPU_COUNT",
     "PAPERCLIP_TEST_POSTGRES_ADMIN_URL",
+    ...Object.keys(env).filter((key) => key.startsWith("PAPERCLIP_") && key.endsWith("_TEST_DATABASE_URL")),
   ]) {
     if (!(key in envOverrides)) {
       delete env[key];
@@ -858,9 +859,8 @@ for (const [label, modeArgs, lane] of [
         PATH: `${directory}${path.delimiter}${process.env.PATH}`,
         PAPERCLIP_CI_PROFILE: "false",
         PAPERCLIP_TEST_POSTGRES_SHARED: "0",
+        ...databaseEnv,
       });
-      for (const key of Object.keys(env)) if (key.endsWith("_TEST_DATABASE_URL")) delete env[key];
-      Object.assign(env, databaseEnv);
       const result = spawnSync(process.execPath, [script, ...modeArgs], {
         cwd: repoRoot, encoding: "utf8", env,
       });
