@@ -179,6 +179,39 @@ describe("an editable document", () => {
     expect(editor.isWaitingForConnection).toBe(false);
   });
 
+  it("has nothing to wait for while it reconnects without unsaved text", async () => {
+    const store = createStore("draft:ann");
+    await show(store);
+    const { session, owner } = goLive();
+    Object.assign(session, { isLive: false, getSnapshot: () => ({ status: "reconnecting", isSaver: false }) });
+    act(() => owner.onState({ status: "reconnecting", isSaver: false } as Parameters<LiveDocumentOwner["onState"]>[0]));
+    await act(async () => void expect(await editor.changeMode("viewing")).toBe(true));
+    expect(session.resume).not.toHaveBeenCalled();
+    expect(editor.isWaitingForConnection).toBe(false);
+  });
+
+  it("shows a reader no waiting save after a reconnect", async () => {
+    const store = createStore("draft:ann");
+    await show(store);
+    const { session, owner } = goLive();
+    await act(async () => root.render(<Editor store={store} isReader />));
+    act(() => editor.updateDraftBody("Old text, shared"));
+    const status = (next: "live" | "reconnecting") => {
+      Object.assign(session, { isLive: next === "live", getSnapshot: () => ({ status: next, isSaver: false }) });
+      act(() => owner.onState({ status: next, isSaver: false } as Parameters<LiveDocumentOwner["onState"]>[0]));
+    };
+    status("reconnecting");
+    await act(async () => void expect(await editor.flush()).toBe(true));
+    expect(editor.saveError).toBeNull();
+    Object.assign(session, { hasPendingSteps: true });
+    await act(async () => void expect(await editor.flush()).toBe(false));
+    expect(editor.isWaitingForConnection).toBe(true);
+    Object.assign(session, { hasPendingSteps: false });
+    status("live");
+    await act(async () => void await vi.advanceTimersByTimeAsync(2_000));
+    expect(editor.isWaitingForConnection).toBe(false);
+  });
+
   it("saves unsaved text when the page closes, also during another save", async () => {
     const store = createStore("draft:ann");
     await show(store);

@@ -506,8 +506,12 @@ export function useEditableDocument<T extends EditableDocument>({
   runSoloSaveRef.current = runSoloSave;
 
   const runSave = useCallback(async ({ overrideBaseRevisionId, ...options }: SaveOptions): Promise<boolean> => {
+    const isReconnecting = () => liveRef.current?.getSnapshot().status === "reconnecting";
+    const hasNothingToSave = (isReadOnly ? !liveRef.current?.hasPendingSteps : draftRef.current?.body === draftRef.current?.baseBody)
+      && options.title === undefined && !options.acceptedSuggestions && !overrideBaseRevisionId;
+    if (isReconnecting() && hasNothingToSave) return true;
     await liveRef.current?.resume();
-    if (liveRef.current?.getSnapshot().status === "reconnecting") {
+    if (isReconnecting()) {
       setSaveStatus("error");
       setSaveError(WAITING_MESSAGE);
       setFailedSaves((count) => count + 1);
@@ -515,7 +519,12 @@ export function useEditableDocument<T extends EditableDocument>({
     }
     const session = liveSession();
     if (!session) return runSoloSave({ overrideBaseRevisionId, ...options });
-    if (isReadOnly && !session.hasPendingSteps) return true;
+    if (isReadOnly && !session.hasPendingSteps) {
+      setSaveError(null);
+      setFailedSaves(0);
+      setSaveStatus("idle");
+      return true;
+    }
     const conflicting = conflictDocRef.current;
     if (conflicting?.latestRevisionId && overrideBaseRevisionId) {
       const base = draftRef.current?.baseRevisionId ?? null;

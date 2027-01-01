@@ -199,6 +199,33 @@ describe("live documents", () => {
     expect([ann.text, again.text]).toEqual(Array(2).fill("One ann\n\nTwo ben too"));
   });
 
+  it.each([1, 2, 3])("keep newer text when an older draft opens after a new start from a saved revision (%i letters saved)", async (saved) => {
+    const server = new TestServer("One\n\nTwo");
+    const ann = open(server, "Ann");
+    await run();
+    for (const letter of "abc".slice(0, saved)) {
+      ann.typeAt(letter, "O");
+      await run();
+    }
+    server.save(ann);
+    ann.typeAt(" draft", "ne");
+    const closed = ann.closePage();
+    await run();
+    server.closeEmptyRoom();
+    const cat = open(server, "Cat");
+    await run();
+    const letters = "123".slice(0, saved);
+    for (const letter of letters) {
+      cat.typeAt(letter, "Two");
+      await run();
+    }
+    const again = open(server, "Ann", { typed: closed.typed });
+    await run();
+    expect(again.text).toContain("ne draft");
+    for (const letter of letters) expect(again.text).toContain(letter);
+    expect(cat.text).toBe(again.text);
+  });
+
   it("keep a word once when its confirmation was lost before a restart", async () => {
     const server = new TestServer("One\n\nTwo");
     const [ann, ben] = [open(server, "Ann"), open(server, "Ben")];

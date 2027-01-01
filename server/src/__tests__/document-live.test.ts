@@ -279,6 +279,21 @@ describe("a live document room", () => {
     expect(ann.of("state")[0]).toMatchObject({ version: 7, doc: { type: "doc" } });
   });
 
+  it("counts on from the saved text and sends it whole to windows of the earlier session", () => {
+    const epoch = randomUUID();
+    const room = new DocumentLiveRoom(() => now, () => ({ epoch, version: 4 }));
+    const ann = member("Ann");
+    room.join(ann);
+    room.seed(ann, { at: null, lineage: [], doc: { type: "doc" }, steps: [], clientIds: [], merges: [], savedVersion: null }, revision(2));
+    expect(ann.of("state")[0]).toMatchObject({ version: 4, doc: null, lineage: [{ epoch, version: 4 }] });
+    type(room, ann, 4);
+    for (const version of [2, 4, 5]) {
+      const ben = member(`Ben ${version}`, { at: { epoch, version } });
+      room.join(ben);
+      expect(ben.of("state")[0]).toMatchObject({ version: 5, doc: { type: "doc" }, steps: [step] });
+    }
+  });
+
   it("gives windows that were behind at a restart the steps that they missed", () => {
     const epoch = randomUUID();
     const room = new DocumentLiveRoom(() => now);

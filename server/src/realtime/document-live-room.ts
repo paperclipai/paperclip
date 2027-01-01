@@ -53,6 +53,7 @@ const isBound = (mode: DocumentLiveMode) => mode !== "suggesting";
 export class DocumentLiveRoom {
   private epoch: string | null = null;
   private lineage: DocumentLiveStamp[] = [];
+  private continuedFrom: DocumentLiveStamp | null = null;
   private version = 0;
   private doc: Record<string, unknown> | null = null;
   private docVersion = 0;
@@ -148,7 +149,8 @@ export class DocumentLiveRoom {
     const saved = at ? null : this.findSavedStamp(revision.id);
     this.epoch = crypto.randomUUID();
     this.lineage = (at ? [at, ...lineage] : saved ? [saved] : []).slice(0, DOCUMENT_LIVE_MAX_LINEAGE);
-    this.version = at?.version ?? 0;
+    this.continuedFrom = at;
+    this.version = (at ?? saved)?.version ?? 0;
     this.doc = doc;
     this.docVersion = this.version - steps.length;
     this.logStart = this.docVersion;
@@ -338,7 +340,7 @@ export class DocumentLiveRoom {
     if (member.schema !== this.schema) return;
     const { at } = member;
     const isKnown = at !== null
-      && [{ epoch: this.epoch, version: this.version }, ...this.lineage].some(({ epoch, version }) => at.epoch === epoch && at.version <= version);
+      && [{ epoch: this.epoch, version: this.version }, this.continuedFrom].some((stamp) => at.epoch === stamp?.epoch && at.version <= stamp.version);
     const canResume = isKnown && at.version >= this.logStart;
     const from = canResume ? at!.version : this.docVersion;
     const missed = this.log.slice(from - this.logStart);
@@ -438,6 +440,7 @@ export class DocumentLiveRoom {
     this.stopSeeding();
     this.epoch = null;
     this.lineage = [];
+    this.continuedFrom = null;
     this.version = 0;
     this.doc = null;
     this.docVersion = 0;

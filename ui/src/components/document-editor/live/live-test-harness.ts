@@ -65,12 +65,16 @@ export class TestServer {
     this.restart();
   }
 
+  closeEmptyRoom() {
+    this.room = this.openRoom();
+    this.room.noteDocument({ revisionNumber: this.latest.number, isLocked: false });
+  }
+
   restart() {
     const sockets = [...this.sockets];
     this.room.closeAll("restart");
     this.stamps.clear();
-    this.room = this.openRoom();
-    this.room.noteDocument({ revisionNumber: this.latest.number, isLocked: false });
+    this.closeEmptyRoom();
     for (const socket of sockets) socket.drop();
   }
 }
