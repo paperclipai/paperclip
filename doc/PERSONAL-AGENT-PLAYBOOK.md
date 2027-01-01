@@ -194,8 +194,9 @@ authorize the replacement connection.
 If the sandbox plugin worker is unavailable before dispatch, Paperclip can
 retry setup for a single direct chat message to Dot, Muse or Claude Duet.
 The usual limit is two retries. Paperclip must confirm the original message
-and connection are current and that no provider work began. Stop targets
-one run. If that attempt ended before Stop arrived, refresh the chat and
+and connection are current and that no provider work began. The retry
+remains automated. Paperclip checks the original sender again for a
+direct reply, including after a correction. Stop targets one run. If that attempt ended before Stop arrived, refresh the chat and
 stop the current run when it queues or starts. Claude Duet still requires
 pickup of the new run. A scheduled retry does not mean the provider
 received a request.

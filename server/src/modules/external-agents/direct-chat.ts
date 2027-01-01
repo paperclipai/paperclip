@@ -32,7 +32,7 @@ async function operatorChatComments(db: Db, ...[binding, issue, run]: OperatorCh
   if (!ids.length && latest) ids.push(latest);
   if (!ids.length || !ids.every(id => z.uuid().safeParse(id).success)) return;
   if (run.invocationSource !== "on_demand") {
-    if (run.invocationSource !== "automation" || !run.id || ids.length !== 1
+    if (run.invocationSource !== "automation" || !context.retryOfRunId || !run.id || ids.length !== 1
       || !await externalChatRetryIsCurrent(db, { id: run.id, companyId: binding.companyId, agentId: binding.agentId },
         { binding, issueId: issue.id, commentId: ids[0] })) return;
   }

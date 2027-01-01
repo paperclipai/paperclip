@@ -93,7 +93,8 @@ describe("personal Muse control plane",()=>{
     return {...f,binding,ticket,oauth,client,verifier,input,authorizationUrl,tokenInput,tokens,subject};
   }
   registerMusePickupCases(async () => ({ db, ...await oauthFixture(true) }), oauthOrigin);
-  it.each(["recover", "exhaust", "stop preparing", "stale Stop", "stop scheduled", "discard", "grant revoked", "repaired before claim"] as const)("bounded Muse chat retry after a sandbox worker refusal (%s)", async action => {
+  it.each(["recover", "exhaust", "stop preparing", "user Stop preparing", "stale Stop", "stop scheduled", "discard",
+    "grant revoked", "expired credential", "repaired before claim"] as const)("bounded Muse chat retry after a sandbox worker refusal (%s)", async action => {
     const { company, agent, operatorId, binding } = await oauthFixture(true);
     const companyId = company.id, agentId = agent.id;
     const settings = instanceSettingsService(db);
@@ -104,8 +105,10 @@ describe("personal Muse control plane",()=>{
     });
     const selection = vi.fn(async (runId: string) => { await stop(runId); });
     const heartbeat = heartbeatService(db, { environmentRuntime: control.runtime, runtimeEnv: {}, beforeNativeRuntimeSelection: selection });
-    if (action !== "stop preparing") control.unblock();
+    if (action !== "stop preparing" && action !== "user Stop preparing") control.unblock();
+    const previousPublicUrl = process.env.PAPERCLIP_PUBLIC_URL;
     try {
+      vi.stubEnv("PAPERCLIP_PUBLIC_URL", oauthOrigin);
       await settings.updateExperimental({ enableAgentChat: true });
       await ensureHumanRoleDefaultGrants(db, { companyId, principalId: operatorId, membershipRole: "owner", grantedByUserId: operatorId });
       await db.update(companies).set({ defaultResponsibleUserId: operatorId }).where(eq(companies.id, companyId));
@@ -120,7 +123,19 @@ describe("personal Muse control plane",()=>{
       const wake = heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
         idempotencyKey: `conversation-comment:${comment.id}`, requestedByActorType: "user", requestedByActorId: operatorId,
         payload: { issueId, commentId: comment.id }, contextSnapshot: { issueId, source: "issue.comment", wakeCommentId: comment.id } });
-      if (action === "stop preparing") {
+      const runs = () => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId)).orderBy(heartbeatRuns.createdAt);
+      if (action === "user Stop preparing") {
+        await control.preparing.promise;
+        const [preparing] = await runs();
+        expect(preparing).toMatchObject({ status: "running", executionStage: "preparing", runtimeModeResolvedAt: null });
+        await expect(stop(preparing.id)).resolves.toMatchObject({ id: preparing.id, status: "cancelled", resultJson: {
+          executionCancellation: { state: "requested" }, startupCancellation: { beforeNativeSelection: true },
+        } });
+        control.unblock();
+        await expect(vi.mocked(control.runtime.acquireRunLease).mock.results[0].value).rejects.toMatchObject({
+          code: "plugin_worker_unavailable", pluginId: control.pluginId,
+        });
+      } else if (action === "stop preparing") {
         await control.preparing.promise;
         await db.update(heartbeatRuns).set({
           resultJson: { executionCancellation: { state: "requested", requestedAt: new Date().toISOString() }, cancelledByActorType: "user" },
@@ -129,11 +144,23 @@ describe("personal Muse control plane",()=>{
       }
       const source = await wake;
       await heartbeat.drainActiveRunExecutions();
-      const runs = () => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId)).orderBy(heartbeatRuns.createdAt);
       const [failed, retry] = await runs();
-      if (action === "stop preparing") {
+      if (action === "stop preparing" || action === "user Stop preparing") {
         expect(retry).toBeUndefined();
-        expect(failed.resultJson?.executionCancellation).toBeDefined();
+        expect(selection).not.toHaveBeenCalled();
+        expect(control.call).not.toHaveBeenCalled();
+        expect(await db.select().from(assignments).where(eq(assignments.bindingId, binding.id))).toHaveLength(0);
+        expect(failed).toMatchObject({ id: source?.id, runtimeMode: "legacy", nativeSessionId: null, runnerInstanceId: null,
+          resultJson: { cancelledByActorType: "user", executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
+        if (action === "user Stop preparing") {
+          expect(failed).toMatchObject({ status: "cancelled", errorCode: "cancelled", resultJson: {
+            cancelledByUserId: operatorId, cancellation: { source: "operator", initiator: { type: "user", id: operatorId } },
+            executionCancellation: { state: "acknowledged", proof: "preparation_settled" },
+          } });
+        } else {
+          expect(failed).toMatchObject({ status: "failed", errorCode: "plugin_worker_unavailable",
+            resultJson: { executionCancellation: { state: "requested" } } });
+        }
         return;
       }
       expect(failed).toMatchObject({ id: source?.id, status: "failed", errorCode: "plugin_worker_unavailable", executionStage: "preparing",
@@ -160,6 +187,11 @@ describe("personal Muse control plane",()=>{
         } else if (action === "stop scheduled") await stop(retry.id);
         else if (action === "grant revoked") {
           await db.update(mcpOauthGrants).set({ revokedAt: new Date() }).where(eq(mcpOauthGrants.id, binding.grantId!));
+        } else if (action === "expired credential") {
+          const expired = await db.update(mcpOauthTokens).set({ expiresAt: new Date(Date.now() - 1) })
+            .where(and(eq(mcpOauthTokens.grantId, binding.grantId!), eq(mcpOauthTokens.kind, "refresh")))
+            .returning({ id: mcpOauthTokens.id });
+          expect(expired).toHaveLength(1);
         } else if (action === "repaired before claim") {
           expect((await promote()).runIds).toEqual([retry.id]);
           await db.update(bindings).set({ generation: binding.generation + 1 }).where(eq(bindings.id, binding.id));
@@ -169,7 +201,7 @@ describe("personal Muse control plane",()=>{
         await heartbeat.drainActiveRunExecutions();
         expect(await runs()).toMatchObject([{ status: "failed" }, { status: "cancelled", startedAt: null }]);
         expect((await promote()).runIds).not.toContain(retry.id);
-        if (action === "grant revoked" || action === "repaired before claim") {
+        if (action === "grant revoked" || action === "expired credential" || action === "repaired before claim") {
           expect((await runs())[1].errorCode).toBe("agent_interaction_delivery_denied");
           expect(await db.select().from(assignments).where(eq(assignments.bindingId, binding.id))).toHaveLength(0);
         }
@@ -189,6 +221,7 @@ describe("personal Muse control plane",()=>{
       expect(control.call).not.toHaveBeenCalled();
       expect(await db.select().from(assignments).where(eq(assignments.bindingId, binding.id))).toHaveLength(0);
     } finally {
+      vi.stubEnv("PAPERCLIP_PUBLIC_URL", previousPublicUrl);
       control.unblock();
       await heartbeat.drainActiveRunExecutions();
       await control.dispose();

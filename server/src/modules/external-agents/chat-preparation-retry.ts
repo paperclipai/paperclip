@@ -1,11 +1,12 @@
 import { isDeepStrictEqual } from "node:util";
-import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import {
-  agents, agentWakeupRequests, dotAgentBindings, dotRunnerAssignments, environmentLeases, externalAgentHolds,
+  agents, agentWakeupRequests, companyMemberships, dotAgentBindings, dotRunnerAssignments, environmentLeases, externalAgentHolds,
   heartbeatRunEvents, heartbeatRuns, issueComments, issues, mcpOauthGrants, museAgentBindings, museRunnerAssignments,
   nativeRunFinalizations, nativeRunResults, type Db,
 } from "@paperclipai/db";
 import { parseObject } from "../../adapters/utils.js";
+import { HttpError } from "../../errors.js";
 import { isCanonicalUuid } from "../../database-id-filter.js";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload } from "../../lib/queued-comment-context.js";
 import { claimedAdapterType } from "../../services/conversation-continuation.js";
@@ -14,11 +15,14 @@ import { providerTurnWorkEventCondition } from "../../services/execution-blocker
 import { failedPreparationOwnsBoundedRetry } from "../../services/failed-preparation-retry.js";
 import { legacySourceProcessSettled } from "../../services/heartbeat/legacy-process-settlement.js";
 import { legacyControllerBootId } from "../../services/legacy-controller-lease.js";
+import { assertMuseCurrentAuthority, inspectMuseConnectionCredential, museIdentity } from "../../services/muse-identity.js";
 import { PLUGIN_WORKER_UNAVAILABLE_CODE } from "../../services/plugin-worker-unavailable-error.js";
 import { executionStartedEventPredicate } from "../../services/pre-dispatch-execution-evidence.js";
 import { connectionContinuationPendingResponse } from "../../services/satisfied-connection-intents.js";
 import { externalOverlapSubqueriesSql, extractSingleSqlRow, withExternalAdmissionGuard, type ExternalAdmissionTransaction, type resolveExternalOverlapCheck } from "./admission.js";
 import { assignmentStopFieldsSql, assignmentStopRequested } from "./dot-assignment-fencing.js";
+import { dotDirectReadySql } from "./dot-direct-readiness.js";
+import { duetDirectReadySql } from "./duet.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 type Agent = typeof agents.$inferSelect;
@@ -96,7 +100,10 @@ async function chatAuthority(db: Db, input: {
   const { companyId, agentId, issueId, operatorId, runId, provider, bindingId } = input;
   const key = bindingKey(provider);
   const binding = provider === "muse" ? museAgentBindings : dotAgentBindings;
-  const [chat] = await db.select({ issue: issues, generation: binding.generation, grantId: mcpOauthGrants.id, grantRevision: mcpOauthGrants.revocationRevision }).from(issues)
+  const [chat] = await db.select({ issue: issues, generation: binding.generation, grantId: mcpOauthGrants.id,
+    grantRevision: mcpOauthGrants.revocationRevision }).from(issues)
+    .innerJoin(companyMemberships, and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalType, "user"),
+      eq(companyMemberships.principalId, operatorId), eq(companyMemberships.status, "active"), ne(companyMemberships.membershipRole, "viewer")))
     .innerJoin(agents, and(eq(agents.companyId, companyId), eq(agents.id, agentId),
       eq(agents.adapterType, "paperclip_runner"), sql`${agents.adapterConfig}->>'provider' = ${provider}`,
       sql`${agents.adapterConfig}->>${key}::text = ${bindingId}`))
@@ -108,9 +115,25 @@ async function chatAuthority(db: Db, input: {
       isNull(mcpOauthGrants.revokedAt), sql`${mcpOauthGrants.scopes} @> '["paperclip:agent"]'::jsonb`,
       provider === "openai_dot" ? undefined : sql`${mcpOauthGrants.scopes} @> '["offline_access"]'::jsonb`))
     .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId), eq(issues.executionRunId, runId),
+      provider === "openai_dot" ? dotDirectReadySql(binding.id, binding.grantId) : undefined,
+      provider === "claude_duet" ? duetDirectReadySql(binding.id, binding.grantId) : undefined,
       or(isNull(issues.checkoutRunId), eq(issues.checkoutRunId, runId)), eq(issues.status, "in_progress"),
       eq(issues.assigneeAgentId, agentId), eq(issues.conversationAgentId, agentId),
       eq(issues.conversationUserId, operatorId), eq(issues.conversationState, "active"), eq(issues.responsibleUserId, operatorId)));
+  if (chat && provider === "muse") {
+    const [connection] = await db.select().from(museAgentBindings).where(and(eq(museAgentBindings.id, bindingId),
+      eq(museAgentBindings.companyId, companyId), eq(museAgentBindings.agentId, agentId), eq(museAgentBindings.operatorId, operatorId),
+      eq(museAgentBindings.generation, chat.generation), eq(museAgentBindings.grantId, chat.grantId)));
+    if (!connection?.verifiedReplyAt || !await museIdentity(db).enabled(db)) return;
+    try {
+      const current = await assertMuseCurrentAuthority(db, connection);
+      if (!current.noLifecycleHolds || current.lifecycleState !== "ready"
+        || (await inspectMuseConnectionCredential(db, connection)).state !== "active") return;
+    } catch (error) {
+      if (error instanceof HttpError && error.status === 403) return;
+      throw error;
+    }
+  }
   return chat;
 }
 
@@ -208,7 +231,8 @@ export async function externalChatRetryIsCurrent(db: Db, run: RetryIdentity, act
     .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.id, run.id),
       eq(heartbeatRuns.invocationSource, "automation"), eq(heartbeatRuns.triggerDetail, "system"),
       eq(heartbeatRuns.scheduledRetryReason, "transient_failure"),
-      active ? and(eq(heartbeatRuns.status, "running"), eq(heartbeatRuns.runtimeMode, "native"))
+      active?.commentId ? eq(agentWakeupRequests.id, heartbeatRuns.wakeupRequestId) : undefined,
+      active ? and(eq(heartbeatRuns.status, "running"), eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.nativeIssueId, active.issueId))
         : inArray(heartbeatRuns.status, ["scheduled_retry", "queued"]))).limit(2);
   if (rows.length !== 1) return false;
   const { issueId, operatorId, parentId, context, attempt, stop, wake, wakeId } = rows[0];
@@ -218,7 +242,7 @@ export async function externalChatRetryIsCurrent(db: Db, run: RetryIdentity, act
     || (provider !== "muse" && provider !== "openai_dot" && provider !== "claude_duet")
     || typeof bindingId !== "string" || !isCanonicalUuid(bindingId) || typeof originalId !== "string" || !isCanonicalUuid(originalId)
     || typeof commentId !== "string" || !isCanonicalUuid(commentId) || attempt !== (parentId === originalId ? 1 : 2)
-    || context?.issueId !== issueId || context.conversationMode !== true || context.conversationSessionGeneration !== proof.session
+    || context?.issueId !== issueId || context.retryOfRunId !== parentId || context.conversationMode !== true || context.conversationSessionGeneration !== proof.session
     || !isDeepStrictEqual(queuedCommentIdsFromRunContext(context), [commentId])
     || wake.id !== wakeId || wake.status !== (active ? "claimed" : "queued") || wake.requestedByActorType !== "system" || wake.source !== "automation" || wake.coalescedCount !== 0
     || wake.reason !== "transient_failure_retry" || wake.payload?.retryOfRunId !== parentId || wake.payload?.issueId !== issueId

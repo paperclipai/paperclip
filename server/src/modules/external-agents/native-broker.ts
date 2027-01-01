@@ -173,7 +173,8 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
 
       const [snapshot] = await database.select({
         stopFields: assignmentStopFieldsSql,
-        isRetry: sql<boolean>`${heartbeatRuns.runnerProfileJson} ? 'externalChatRetry'`,
+        isRetry: dispatch ? sql<boolean>`case when ${heartbeatRuns.retryOfRunId} is not null
+          then ${heartbeatRuns.runnerProfileJson} ? 'externalChatRetry' else false end` : sql<boolean>`false`,
         run: { id: heartbeatRuns.id, nativeSessionId: heartbeatRuns.nativeSessionId,
           nativePhase: heartbeatRuns.nativePhase, contextSnapshot: heartbeatRuns.contextSnapshot },
         issue: { id: issues.id, assigneeAgentId: issues.assigneeAgentId,
