@@ -3847,7 +3847,12 @@ export function issueThreadInteractionService(
     issue: { id: string; companyId: string },
     rows: IssueThreadInteractionRow[],
     actor: InteractionActor,
-    close: { outcome: "issue_closed" | "withdrawn"; reason: string | null; secretProposalReason: string },
+    close: {
+      outcome: "issue_closed" | "withdrawn";
+      reason: string | null;
+      secretProposalReason: string;
+      expectedIssueStatus?: string;
+    },
   ): Promise<IssueThreadInteraction[]> {
     if (rows.length === 0) return [];
 
@@ -3864,7 +3869,7 @@ export function issueThreadInteractionService(
       // lifecycle reflection.
       const updated = await db
         .transaction(async (tx) => {
-          await notifyChatConfirmationResolution(tx, row);
+          if (!(await notifyChatConfirmationResolution(tx, row, close.expectedIssueStatus))) return null;
           if (["ask_user_questions", "request_confirmation"].includes(row.kind)) await notifyChatRunMilestones(tx, row);
           else await notifyIssueReviewState(tx, row);
           if (row.kind === "connection_intent") {
@@ -8129,6 +8134,7 @@ export function issueThreadInteractionService(
     expirePendingInteractionsForTerminalIssue: async (
       issue: { id: string; companyId: string; status: string },
       actor: InteractionActor = {},
+      options: { recheckStatus?: boolean } = {},
     ) => {
       if (!isTerminalIssueStatus(issue.status)) return [];
       const rows = await db
@@ -8157,6 +8163,7 @@ export function issueThreadInteractionService(
         );
       return expirePendingInteractionRows(issue, rows, actor, {
         outcome: "issue_closed",
+        expectedIssueStatus: options.recheckStatus ? issue.status : undefined,
         reason: null,
         secretProposalReason: "Issue closed before the secret proposal was resolved",
       });

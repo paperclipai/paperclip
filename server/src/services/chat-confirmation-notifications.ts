@@ -11,10 +11,15 @@ export async function notifyChatConfirmationWork(tx: object, scope: ChatConfirma
 
 /** Interaction resolution can release a callback parked while its human input
  * was pending. Register on the owning transaction before its resolution write. */
-export async function notifyChatConfirmationResolution(tx: object, interaction: ChatConfirmationScope & { kind: string }) {
+export async function notifyChatConfirmationResolution(
+  tx: object,
+  interaction: ChatConfirmationScope & { kind: string },
+  expectedIssueStatus?: string,
+) {
+  if (!(await releaseDecisionHeldExecution(tx, interaction, expectedIssueStatus))) return false;
   if (interaction.kind === "request_confirmation") await notifyMergeConfirmationWork(tx, interaction);
   if (["request_confirmation", "request_checkbox_confirmation", "suggest_tasks", "connection_intent"].includes(interaction.kind)) {
     await notifyChatConfirmationWork(tx, interaction);
   }
-  await releaseDecisionHeldExecution(tx, interaction);
+  return true;
 }
