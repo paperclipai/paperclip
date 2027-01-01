@@ -239,6 +239,12 @@ describeEmbeddedPostgres("inbox dismissals", () => {
     await request(app)
       .delete(`/api/companies/${companyId}/inbox-dismissals/${encodeURIComponent("share:share-1")}`)
       .expect(204);
+    // The company can read these entries, and a share belongs to its sender and recipients only, so they never name the share.
+    const shareEntries = (await db.select().from(activityLog).where(eq(activityLog.companyId, companyId)))
+      .filter((row) => JSON.stringify(row.details ?? {}).includes('"share'));
+    expect(shareEntries.map((row) => row.action)).toEqual(["inbox.dismissed", "inbox.restored"]);
+    expect(shareEntries.map((row) => (row.details as { itemKey?: string }).itemKey)).toEqual(["share", "share"]);
+    expect(JSON.stringify(shareEntries)).not.toContain("share-1");
     await request(app)
       .post(`/api/companies/${companyId}/inbox-dismissals`)
       .send({ itemKey: "issue:issue-1" })
