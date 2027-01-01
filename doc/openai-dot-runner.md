@@ -260,8 +260,10 @@ finish `requestId`. Paperclip binds acceptance to that exact proposal.
 Runner records acceptance, the report and finish separately. When the Runner
 is connected to the server handling the request, Paperclip shares one
 12-second receipt wait budget across all three phases.
-After a lost response, repeat the same call with identical arguments. For a
-pending phase, check the returned request ID with
+After a lost response, repeat the same call with identical arguments.
+If the original finishes during the retry, Paperclip checks the pairing
+and returns the saved result only for the same request IDs and report.
+For a pending phase, check the returned request ID with
 `paperclip_dot_operation_status`. After acceptance or report success,
 repeat the identical call. A successful finish ends the turn. If the
 response says `feedback_required`, the assignment is already accepted.
@@ -273,8 +275,10 @@ Dot can call `paperclip_dot_finish` once after explicit acceptance if the
 tool schema supports `report`. Pass the
 `paperclip_finish` name and arguments as `report`, a stable `reportRequestId`,
 and a distinct stable finish `requestId`. Paperclip validates the report and
-passes its canonical result to Runner to finish the turn. Use this path for
-simple replies that require no evidence, files, verification, or continuation.
+passes its canonical result to Runner to finish the turn. If a retry overlaps
+completion, the same pairing, request IDs and report recover the saved result.
+Use this path for simple replies that require no evidence, files, verification,
+or continuation.
 
 If the report is pending, read its receipt using `reportRequestId`, then retry
 the same finish call with the same IDs and arguments. If the finish is pending,
