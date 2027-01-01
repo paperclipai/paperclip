@@ -275,8 +275,10 @@ Dot can call `paperclip_dot_finish` once after explicit acceptance if the
 tool schema supports `report`. Pass the
 `paperclip_finish` name and arguments as `report`, a stable `reportRequestId`,
 and a distinct stable finish `requestId`. Paperclip validates the report and
-passes its canonical result to Runner to finish the turn. Use this path for
-simple replies that require no evidence, files, verification, or continuation.
+passes its canonical result to Runner to finish the turn. If a retry overlaps
+completion, the same pairing, request IDs and report recover the saved result.
+Use this path for simple replies that require no evidence, files, verification,
+or continuation.
 
 If the report is pending, read its receipt using `reportRequestId`, then retry
 the same finish call with the same IDs and arguments. If the finish is pending,

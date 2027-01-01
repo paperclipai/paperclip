@@ -3900,19 +3900,24 @@ describe("durable Dot Runner integration", () => {
     } finally { await close(); }
   }, 70_000);
 
-  it.each(["first reply", "slow connected acceptance", "slow connected report", "lost response", "settling replay", "pending acceptance", "correction", "late correction", "Stop"] as const)(
+  it.each(["first reply", "slow connected acceptance", "slow connected report", "lost response", "settling replay",
+    "settling finish replay", "pending acceptance", "correction", "late correction", "Stop"] as const)(
     "accepts and replies to a compact Dot chat through MCP and Runner (%s)", async scenario => {
       const requestId = randomUUID(), reportRequestId = randomUUID();
-      let acceptId = "";
+      const explicitId = randomUUID();
+      const separate = scenario === "settling finish replay";
+      const settling = scenario === "settling replay" || separate;
+      let acceptId: string = explicitId;
       const slowConnected = scenario === "slow connected acceptance" || scenario === "slow connected report";
       const pendingFallback = scenario === "pending acceptance" || scenario === "late correction";
-      const held = holdDotRunnerOperation(() =>
-        scenario === "settling replay" ? requestId :
-          scenario === "pending acceptance" || scenario === "slow connected acceptance" ? acceptId : reportRequestId);
+      const held = holdDotRunnerOperation(() => {
+        if (settling) return requestId;
+        return scenario === "pending acceptance" || scenario === "slow connected acceptance" ? acceptId : reportRequestId;
+      });
       const { f, heartbeat, assignment, assignmentId, issueId, work, call, status, close } =
-        await startExternalChatAssignment("openai_dot", "Reply with ten plus one.", "paperclip", undefined, true, false, 25_000,
-          slowConnected || pendingFallback || scenario === "settling replay" ? held.install : undefined);
-      const name = "paperclip_dot_accept_and_reply";
+        await startExternalChatAssignment("openai_dot", "Reply with ten plus one.", "paperclip", explicitId, true, separate, 25_000,
+          slowConnected || pendingFallback || settling ? held.install : undefined);
+      const name = separate ? "paperclip_dot_finish" : "paperclip_dot_accept_and_reply";
       const input = (summary: string) => ({
         assignmentId, requestId, reportRequestId,
         report: { name: "paperclip_finish", arguments: { summary, reportedWorkDisposition: "completed",
@@ -3925,14 +3930,14 @@ describe("durable Dot Runner integration", () => {
       const replies = () => f.db.select({ body: issueComments.body, runId: issueComments.createdByRunId })
         .from(issueComments).where(and(eq(issueComments.issueId, issueId), eq(issueComments.authorAgentId, f.agent.id)));
       const args = input("Eleven.");
-      acceptId = dotReplyAcceptanceId(dotShortReply.schema.parse(args));
+      if (!separate) acceptId = dotReplyAcceptanceId(dotShortReply.schema.parse(args));
       const denied = async (payload: Record<string, unknown>) => expect((await call.send(name, payload)).body.result).toMatchObject({ isError: true });
       const receipt = (id: string, outcome: string) => vi.waitFor(async () => {
         expect(await status(id)).toMatchObject({ status: outcome });
       }, { timeout: 8_000 });
       try {
-        expect(work.toolUsageInstructions).toContain(name);
-        if (scenario === "settling replay") {
+        expect(work.toolUsageInstructions).toContain("paperclip_dot_accept_and_reply");
+        if (settling) {
           const original = call(name, args);
           await held.waitForForward();
           const operation = f.broker.dotFeedbackAwareOperation.bind(f.broker);
