@@ -2917,6 +2917,42 @@ describe("TaskChatThread runtime transcript selection", () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it.each([
+    { conversationMode: false, adapterType: "paperclip_runner" },
+    { conversationMode: true, adapterType: "paperclip_runner" },
+    { conversationMode: true, adapterType: "" },
+  ])("guides inspection of a presented Muse offer until Stop (chat: $conversationMode, adapter: $adapterType)", async ({ conversationMode, adapterType }) => {
+    const run = { ...nativeRunningRun(), adapterType };
+    const muse = museRunnerAgent(run.agentId);
+    const onCancelRun = vi.fn(async () => {});
+    const onAdd = vi.fn(async () => {});
+    const show = (stopping: boolean) => renderThread({
+      comments: [], onAdd, onCancelRun, conversationMode, issueStatus: "in_progress",
+      agentMap: new Map([[muse.id, muse]]), activeRun: { ...run, execution: {
+        phase: stopping ? "finishing" : "waiting_for_provider", canStop: !stopping,
+        cause: stopping ? "muse_stopping" : "muse_offer_presented",
+        label: stopping ? "Stopping in Paperclip" : "Awaiting Muse acceptance",
+        lastConfirmedActivityAt: new Date(Date.now() - 341_000).toISOString(), retryAt: null, attempt: 1, maxAttempts: 3,
+        recoveryOwner: null, nextAction: null, permittedActions: [], predecessorRunId: null, successorRunId: null,
+      } },
+    });
+    show(false);
+    expect(container.textContent).toContain("Awaiting Muse acceptance");
+    expect(container.textContent).toContain("Paperclip can’t confirm delivery");
+    expect(container.textContent).toContain("inspect the original offer");
+    expect(container.textContent).not.toMatch(/pickup --brief|paused for review|detector check/);
+    expect(container.querySelector('a[href="https://muse.ai"]')?.textContent).toBe("Muse’s main chat");
+    const stop = () => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]');
+    await act(async () => { stop()!.click(); });
+    show(true);
+    expect(container.textContent).toContain("Stopping in Paperclip");
+    expect(container.textContent).not.toMatch(/Working|inspect the original|pickup --brief/);
+    expect(container.querySelector('a[href="https://muse.ai"]')).toBeNull();
+    expect(stop()).toBeNull();
+    expect(onCancelRun).toHaveBeenCalledOnce();
+    expect(onAdd).not.toHaveBeenCalled();
+  });
+
   it("offers Muse connection links for queued personal chats and delayed pickup", async () => {
     const run = nativeRunningRun();
     const muse = museRunnerAgent(run.agentId);

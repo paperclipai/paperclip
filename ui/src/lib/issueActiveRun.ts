@@ -7,12 +7,17 @@ export function issueRunQueueOrder(run: Pick<ActiveRunForIssue, "status" | "exec
   return run.execution?.agentQueue?.position ?? Number.MAX_SAFE_INTEGER;
 }
 
+function stoppingExternalRun(run: ActiveRunForIssue) {
+  const cause = run.execution?.cause;
+  return cause === "duet_stopping" || cause === "muse_stopping";
+}
+
 export function excludeSettledIssueRuns(
   activeRun: ActiveRunForIssue | null,
   liveRuns: LiveRunForIssue[] | undefined,
   history: readonly { runId: string; status: string }[],
 ) {
-  const runs = activeRun?.execution?.cause === "duet_stopping"
+  const runs = activeRun && stoppingExternalRun(activeRun)
     ? (liveRuns ?? []).map(run => run.id === activeRun.id ? { ...run, execution: activeRun.execution } : run)
     : liveRuns ?? [];
   if (!activeRun && !runs.length) return { activeRun, liveRuns: runs };
@@ -42,7 +47,7 @@ export function resolveIssueActiveRun(
   // Prefer the task's current execution identity when its cached run is stale.
   const runId = issue?.executionRunId ?? activeRun?.id;
   if (!runId) return null;
-  if (activeRun?.id === runId && activeRun.execution?.cause === "duet_stopping") return activeRun;
+  if (activeRun?.id === runId && stoppingExternalRun(activeRun)) return activeRun;
   return liveRuns?.find((run) => run.id === runId)
     ?? (activeRun?.id === runId ? activeRun : null);
 }

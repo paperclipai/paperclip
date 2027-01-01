@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Issue } from "@paperclipai/shared";
 import type { ActiveRunForIssue, LiveRunForIssue } from "../api/heartbeats";
-import { resolveIssueActiveRun, shouldTrackIssueActiveRun } from "./issueActiveRun";
+import { excludeSettledIssueRuns, resolveIssueActiveRun, shouldTrackIssueActiveRun } from "./issueActiveRun";
 
 describe("issueActiveRun", () => {
   const makeIssue = (
@@ -31,6 +31,15 @@ describe("issueActiveRun", () => {
     expect(resolveIssueActiveRun(issue, initialRun, [otherRun])).toBe(initialRun);
     expect(resolveIssueActiveRun(issue, null, [refreshedRun])).toBe(refreshedRun);
     expect(resolveIssueActiveRun(makeIssue({ status: "done" }), initialRun, [refreshedRun])).toBeNull();
+  });
+
+  it("keeps a pending Muse Stop over a stale offer for the same run until settlement", () => {
+    const issue = makeIssue({ status: "in_progress", executionRunId: "run-1" });
+    const stopping = { id: "run-1", status: "running", execution: { cause: "muse_stopping", phase: "finishing" } } as ActiveRunForIssue;
+    const stale = { ...stopping, execution: { cause: "muse_offer_presented", phase: "waiting_for_provider" } } as LiveRunForIssue;
+    expect(resolveIssueActiveRun(issue, stopping, [stale])).toBe(stopping);
+    expect(excludeSettledIssueRuns(stopping, [stale], []).liveRuns[0]?.execution).toBe(stopping.execution);
+    expect(excludeSettledIssueRuns(stopping, [stale], [{ runId: stopping.id, status: "cancelled" }]).liveRuns).toEqual([]);
   });
 
   it("selects the task's replacement run instead of the cached predecessor", () => {

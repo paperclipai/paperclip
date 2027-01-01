@@ -42,6 +42,20 @@ export function museOfferHeldSql() {
   )`;
 }
 
+export function museOfferPresentedSql() {
+  return sql<boolean>`${assignments.status} = 'offered' and exists (
+    select 1 from ${mailbox}
+    where ${mailbox.companyId} = ${assignments.companyId}
+      and ${mailbox.bindingId} = ${assignments.bindingId}
+      and ${mailbox.bindingGeneration} = ${assignments.bindingGeneration}
+      and ${mailbox.assignmentId} = ${assignments.id}
+      and ${mailbox.kind} = 'assignment'
+      and ${mailbox.references} @> jsonb_build_object(
+        'assignmentId', ${assignments.id}, 'runId', ${assignments.runId},
+        'revision', ${assignments.revision}, 'offerPresented', true)
+  )`;
+}
+
 export async function recordMuseOfferDelivery(tx: ExternalAdmissionTransaction, offer: Offer, action: MuseOfferAction) {
   const [item] = await tx.select({ id: mailbox.id, references: mailbox.references }).from(mailbox)
     .where(and(eq(mailbox.companyId, offer.companyId), eq(mailbox.bindingId, offer.bindingId),
