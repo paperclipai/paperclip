@@ -333,9 +333,6 @@ export async function executeWarmAttemptWave2<
   const earlyProviderApiPlacement = resolveProviderApiPlacement({ run, agent });
   const earlyExternalProvider =
     heartbeatExternalProvider({ run, agent }) ?? earlyProviderApiPlacement?.provider;
-  const earlyIsDotRun =
-    agent.adapterType === "paperclip_runner" &&
-    ["dot", "muse", "grok_bot"].includes(String(parseObject(agent.adapterConfig).provider ?? ""));
   const earlyWorkspaceId = w1Issue?.executionWorkspaceId ?? null;
   const earlyProjectId = w1Issue
     ? w1Issue.projectId
@@ -421,7 +418,7 @@ export async function executeWarmAttemptWave2<
   let readDecisions: WarmAttemptWave2Result<THolderResult>["readDecisions"];
   let executionWorkspaceHolder: WarmAttemptWave2Result<THolderResult>["executionWorkspaceHolder"];
 
-  if (w1IssueId && w1Issue && !earlyIsDotRun && !earlyProviderApiPlacement) {
+  if (w1IssueId && w1Issue && !earlyExternalProvider) {
     const earlyOnBehalfOfUserId =
       earlyResponsibleUserId === "local-board" ? null : earlyResponsibleUserId;
     const verifiedRespMembership =
@@ -590,8 +587,7 @@ export async function executeWarmAttemptWave2<
 
   const prewarmedLockPromise =
     wave1.sidecar.hasCleanActiveIssueWorkspace &&
-    !earlyIsDotRun &&
-    !earlyProviderApiPlacement &&
+    !earlyExternalProvider &&
     Boolean(w1IssueId)
       ? acquirePrewarmedIndependentWorkspaceSourceLock(db, {
           companyId: agent.companyId,
