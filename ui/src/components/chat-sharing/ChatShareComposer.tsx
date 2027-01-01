@@ -205,7 +205,7 @@ export function ChatShareComposer({
       while (owed.length) {
         // A save that got no answer keeps its request id. If it reached the
         // server, the retry gets that share back and makes no second one.
-        const request = (done.shareRequest ??= { id: crypto.randomUUID(), sent: false, excerpts: new Map() });
+        const request = (done.shareRequest ??= { id: createUuid(), sent: false, excerpts: new Map() });
         const repeated = request.sent;
         request.sent = true;
         request.excerpts.set(itemsKey, quoted);
