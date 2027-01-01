@@ -1168,15 +1168,30 @@ describeEmbeddedPostgres("same-run retry of continuation whose inherited runner 
     expect(quarantines.some((name) => name.startsWith("quarantine"))).toBe(false);
   });
 
-  it("claims the untouched resumed sandbox after openReplacementSession archives continuity state without restoring the retired backup", async () => {
+  it.each([
+    { label: "non-reattach replacement", reattach: false },
+    { label: "reattach_remote_runner replacement", reattach: true },
+  ])("claims the untouched resumed sandbox after openReplacementSession archives continuity state without restoring the retired backup ($label)", async ({ reattach }) => {
     const f = await setupContinuationRetry({
       target: "remote_sandbox",
       shape: "overlap_empty",
       withDiskEpoch: false,
-      withDbOwnCheckpoint: false,
+      withDbOwnCheckpoint: reattach,
       withInstructionsBundle: true,
     });
-    f.priorCheckpoint.restoreSessionDirectory(f.root);
+    if (!reattach) {
+      f.priorCheckpoint.restoreSessionDirectory(f.root);
+    } else {
+      const cpPath = join(f.root, "control-plane", "control-plane-state.json");
+      const cpState = JSON.parse(await readFile(cpPath, "utf8")) as Record<string, unknown>;
+      cpState.runAttachTemplate = {
+        provider: {
+          instructions: "Agent instructions",
+          runtimeContext: f.currentExec.runtimeContext,
+        },
+      };
+      await writeFile(cpPath, JSON.stringify(cpState, null, 2), { mode: 0o600 });
+    }
     await db.insert(environmentLeases).values({
       companyId: f.companyId,
       issueId: f.issueId,
@@ -1211,12 +1226,13 @@ describeEmbeddedPostgres("same-run retry of continuation whose inherited runner 
 
     const priorRunnerState = {
       schema: "paperclip.runner.durable.state.v1",
-      ...f.identityFor(f.priorRunId),
+      ...f.identityFor(reattach ? f.currentRunId : f.priorRunId),
       lifecycle: "suspended",
       outbox: [],
     };
     let remoteSessionArchived = false;
     let claimedFreshRemoteSession = false;
+    let remoteProcessStopped = false;
     const remoteRunner = {
       execute: vi.fn(async (req: { command: string; args: string[] }) => {
         const script = [req.command, ...(req.args ?? [])].join(" ");
@@ -1250,6 +1266,21 @@ describeEmbeddedPostgres("same-run retry of continuation whose inherited runner 
         if (script.includes("paperclip-runner-claim-unstarted-session")) {
           claimedFreshRemoteSession = true;
           return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+        }
+        if (script.includes("paperclip-runner-recovery-identity")) {
+          return {
+            exitCode: 0,
+            timedOut: false,
+            stdout: ["nonce1", "4242", "2027-01-01T00:00:00Z", f.runnerInstanceId, "linux:11111111-2222-3333-4444-555555555555:4242"].join("\n"),
+            stderr: "",
+          };
+        }
+        if (script.includes("paperclip-runner-recovery-check")) {
+          if (script.includes("kill -")) {
+            remoteProcessStopped = true;
+            return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+          }
+          return { exitCode: remoteProcessStopped ? 45 : 0, timedOut: false, stdout: "", stderr: "" };
         }
         if (script.includes("runner-state.json")) {
           if (!remoteSessionArchived) {
@@ -1293,12 +1324,30 @@ describeEmbeddedPostgres("same-run retry of continuation whose inherited runner 
       const backend = await createRunnerdBackend({
         db,
         execution: f.currentExec,
-        runnerInstanceId: randomUUID(),
+        runnerInstanceId: reattach ? f.runnerInstanceId : randomUUID(),
         runnerRemoteBinaryPath: process.execPath,
         runnerRemoteCodexPath: process.execPath,
         runnerIngressAuthorized: true,
         runnerPublicUrl: "wss://controller.example",
         runnerExecutionTarget: target as never,
+        ...(reattach
+          ? {
+              restartRecovery: {
+                kind: "reattach_remote_runner" as const,
+                runId: f.currentRunId,
+                leaseOwner: "controller-restart-test",
+                controllerGeneration: 2,
+                providerAttempt: 1,
+                restartKind: "hard" as const,
+                recoveryRequestId: null,
+                remote: {
+                  kind: "sandbox" as const,
+                  providerLeaseId: `sandbox-${f.leaseId}`,
+                  remoteCwd: "/workspace",
+                },
+              },
+            }
+          : {}),
       });
 
       harnessDownloadSpy.mockClear();
@@ -1335,7 +1384,8 @@ describeEmbeddedPostgres("same-run retry of continuation whose inherited runner 
       ).catch((caught: unknown) => caught);
 
       expect(remoteSessionArchived).toBe(true);
-      expect(String(err)).not.toContain("runner_harness_state_mismatch: resumed_unavailable");
+      expect(String(err)).not.toContain("runner_harness_state_mismatch:");
+      expect(String(err)).toContain("runner_remote_process_launch_failed");
       expect(harnessDownloadSpy).not.toHaveBeenCalled();
       expect(claimedFreshRemoteSession).toBe(true);
       expect(existsSync(join(f.root, "failover-backups"))).toBe(false);

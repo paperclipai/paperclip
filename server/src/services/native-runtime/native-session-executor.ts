@@ -24119,6 +24119,7 @@ async function createRunnerdBackendWithinSessionClaim(
   input: Parameters<typeof createRunnerdBackend>[0],
   sessionScopeId: string,
   retainedTransition?: VerifiedWarmTransitionBinding,
+  options?: { continuityStateArchived?: boolean },
 ): Promise<ManagedRunnerdBackend> {
   const timeController = input.timeController ?? createRunPreparationTiming(input.execution.binding.runId, "native.controller");
   let recoveryPending = retainedTransition !== undefined;
@@ -25582,7 +25583,7 @@ async function createRunnerdBackendWithinSessionClaim(
       : sourceRuntimeContext;
   let remotePrepared = false;
   let remoteHarnessStatePrepared = false;
-  let continuityStateArchivedInBackend = false;
+  let continuityStateArchivedInBackend = options?.continuityStateArchived === true;
   // Set when this invocation's authority rotation moved the live Runner state
   // into its epoch archive. Later host preparation validates that snapshot
   // instead of requiring, or re-staging, the retired live state.
@@ -28046,7 +28047,7 @@ async function createRunnerdBackendWithinSessionClaim(
           prepareRunnerEnvironment: undefined,
           remoteWarmRecovery: undefined,
           restartRecovery: { ...claim, kind: "bootstrap_incomplete" },
-        }, sessionScopeId);
+        }, sessionScopeId, undefined, { continuityStateArchived: true });
         replacementBackend = fresh;
         return fresh.openSession(sessionInput);
       }
