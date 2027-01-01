@@ -11,6 +11,7 @@ import {
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { claimNativeRestartRecoveries } from "./native-restart-recovery.js";
+import { claimNativeSessionResumptions } from "./native-finalization-reconciler.js";
 import { DurablePrpControlPlane } from "../../vendor/paperclip-runner/index.js";
 import { nativeRunnerCheckpointWriter } from "./native-runner-checkpoint.js";
 
@@ -237,6 +238,39 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     const seeded = await seedTimerRun({ phase: "retryable_failure", timerStatus: "fired" });
     const [claim] = await claimNativeRestartRecoveries({ db, restartKind: "hard", runIds: [seeded.runId] });
     expect(claim).toMatchObject({ kind: "reattach_remote_runner", runId: seeded.runId });
+  });
+
+  it("claims direct same-run session resumption for an authorized issue_timer_due wake on a done task", async () => {
+    const seeded = await seedTimerRun({ phase: "retryable_failure", timerStatus: "fired" });
+    await db.update(heartbeatRuns).set({ processPid: null, processGroupId: null }).where(eq(heartbeatRuns.id, seeded.runId));
+    const claims = await claimNativeSessionResumptions({
+      db,
+      runnerInstanceId: randomUUID(),
+      runIds: [seeded.runId],
+    });
+    expect(claims).toHaveLength(1);
+    expect(claims[0]).toMatchObject({ runId: seeded.runId, attempt: 1 });
+  });
+
+  it("fails ambiguous same-run resumption on an authorized done timer run without changing the task to blocked", async () => {
+    const seeded = await seedTimerRun({ phase: "retryable_failure", timerStatus: "fired" });
+    await db.update(heartbeatRuns).set({
+      processPid: null,
+      processGroupId: null,
+      runnerProfileJson: {
+        nativeExecutionInput: { binding: { companyId, issueId: seeded.issueId, runId: seeded.runId, agentId } },
+      },
+    }).where(eq(heartbeatRuns.id, seeded.runId));
+    const claims = await claimNativeSessionResumptions({
+      db,
+      runnerInstanceId: randomUUID(),
+      runIds: [seeded.runId],
+    });
+    expect(claims).toEqual([]);
+    expect((await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, seeded.runId)))[0])
+      .toMatchObject({ phase: "terminal_failure", failureDetail: expect.objectContaining({ recoveryMode: "ambiguous_state" }) });
+    expect((await db.select().from(issues).where(eq(issues.id, seeded.issueId)))[0])
+      .toMatchObject({ status: "done" });
   });
 
   it("defers a retryable_failure timer run when the agent is paused instead of exhausting admission", async () => {
