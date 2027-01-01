@@ -117,6 +117,7 @@ import { planTriggerUpdate } from "./routine-trigger-update-plan.js";
 import { sqlPositiveIntLiteral } from "../database-id-filter.js";
 import { actorHasTeamMembershipSql, getActorTeamIds, safeUuidTextSql } from "./authorization-read-scope.js";
 import { createFireDispatchQueue, fireDispatchInlineFromEnv, fireDispatchQueueDepthFromEnv, fireDispatchRetryDelaysMs, isDeterministicDispatchFailure } from "./fire-dispatch-queue.js";
+import { collectFireWebhookMetadata } from "./webhook-delivery-metadata.js";
 
 const fireDispatchSleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -786,6 +787,10 @@ export type PublicWebhookFireInput = {
   idempotencyKey?: string | null;
   rawBody?: Buffer | null;
   payload?: Record<string, unknown> | null;
+  // Request provenance for delivery details (F3): source IP and user agent of
+  // the fire caller. Never includes headers or key material.
+  sourceIp?: string | null;
+  userAgent?: string | null;
 };
 
 type ClassifiedWebhookFire =
@@ -2760,7 +2765,21 @@ export function routineService(
           companyId: routine.companyId, actorType: "system", actorId: "routine-webhook",
           action: trigger.setupPending ? `routine.webhook_test_${status}` : `routine.webhook_${status}`,
           entityType: "routine", entityId: routine.id,
-          details: { triggerId: trigger.id, test: trigger.setupPending, result: status === "received" ? "passed" : "rejected" },
+          // Delivery metadata (fixed whitelist, Security condition C4):
+          // provenance + whitelisted payload scalars only; no headers or
+          // authentication material ever enter details.
+          details: {
+            triggerId: trigger.id,
+            test: trigger.setupPending,
+            result: status === "received" ? "passed" : "rejected",
+            signingMode: trigger.signingMode,
+            deliveryKeyPresent: Boolean(hmacReplayKey ?? appDelivery?.idempotencyKey ?? input.idempotencyKey),
+            source: {
+              ip: input.sourceIp ?? null,
+              userAgent: input.userAgent ? String(input.userAgent).slice(0, 128) : null,
+            },
+            payload: collectFireWebhookMetadata(input.payload),
+          },
         });
       };
       let hmacReplayKey: string | null = null;

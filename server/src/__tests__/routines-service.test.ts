@@ -630,6 +630,43 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
 
     expect(await db.select().from(routineRuns).where(eq(routineRuns.routineId, f.routine.id))).toEqual([]);
   });
+  it("records delivery metadata (signing mode, source, whitelisted payload) on received and rejected entries", async () => {
+    const f = await seedFixture();
+    const configured = await f.svc.createTrigger(f.routine.id, { kind: "webhook", enabled: true, signingMode: "bearer", replayWindowSec: 300 }, { requester: null });
+
+    await f.svc.classifyTriggerFire(configured.trigger.publicId!, {
+      authorizationHeader: `Bearer ${configured.secretMaterial!.webhookSecret}`,
+      payload: { event: "push", sender: { login: "octocat" }, secret: "nope", nested: { deep: true } },
+      sourceIp: "203.0.113.7", userAgent: "relay/1.2 (test)",
+    });
+
+    const [received] = await db.select().from(activityLog)
+      .where(and(eq(activityLog.companyId, f.companyId), eq(activityLog.action, "routine.webhook_received")));
+    expect(received!.details).toMatchObject({
+      triggerId: configured.trigger.id,
+      signingMode: "bearer",
+      deliveryKeyPresent: false,
+      source: { ip: "203.0.113.7", userAgent: "relay/1.2 (test)" },
+      payload: { ghEvent: "push", sender: "octocat" },
+    });
+    const detailsJson = JSON.stringify(received!.details);
+    expect(detailsJson).not.toMatch(new RegExp(configured.secretMaterial!.webhookSecret.slice(0, 12)));
+    expect(detailsJson).not.toContain("nope");
+    expect(detailsJson).not.toContain("deep");
+
+    await f.svc.classifyTriggerFire(configured.trigger.publicId!, {
+      authorizationHeader: "Bearer wrong-secret",
+      payload: { event: "push" },
+      sourceIp: "203.0.113.9", userAgent: "relay/1.2 (bad)",
+    }).then((r) => { if (!("error" in r)) throw new Error("expected rejection"); });
+    const [rejected] = await db.select().from(activityLog)
+      .where(and(eq(activityLog.companyId, f.companyId), eq(activityLog.action, "routine.webhook_rejected")));
+    expect(rejected!.details).toMatchObject({
+      triggerId: configured.trigger.id,
+      signingMode: "bearer",
+      source: { ip: "203.0.113.9", userAgent: "relay/1.2 (bad)" },
+    });
+  });
 
   it("retries a transiently failing accepted dispatch until the run is created", async () => {
     vi.stubEnv("PAPERCLIP_FIRE_DISPATCH_RETRY_DELAYS_MS", "40,40,40,40,40");

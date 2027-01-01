@@ -1511,6 +1511,8 @@ export function routineRoutes(
       idempotencyKey: req.header("idempotency-key") ?? req.header("x-github-delivery"),
       rawBody: (req as { rawBody?: Buffer }).rawBody ?? null,
       payload: typeof req.body === "object" && req.body !== null ? req.body as Record<string, unknown> : null,
+      sourceIp: req.ip ?? null,
+      userAgent: req.header("user-agent") ?? null,
     });
     if ("error" in classified) throw classified.error;
     if ("ignored" in classified) {
