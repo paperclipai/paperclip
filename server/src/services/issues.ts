@@ -16352,6 +16352,7 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
     listComments: async (
       issueId: string,
       opts?: {
+        sessionStartsOnly?: boolean;
         afterCommentId?: string | null;
         order?: "asc" | "desc";
         limit?: number | null;
@@ -16361,15 +16362,20 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
     ) => {
       const order = opts?.order === "asc" ? "asc" : "desc";
       const afterCommentId = opts?.afterCommentId?.trim() || null;
-      const limit =
+      const requestedLimit =
         opts?.limit && opts.limit > 0
           ? Math.min(Math.floor(opts.limit), MAX_ISSUE_COMMENT_PAGE_LIMIT)
           : null;
+      const limit = opts?.sessionStartsOnly ? Math.max(1, Math.min(requestedLimit ?? 50, 50)) : requestedLimit;
 
       if (afterCommentId && !isUuidLike(afterCommentId)) return [];
 
       const conditions = [eq(issueComments.issueId, issueId)];
       if (opts?.companyId) conditions.push(eq(issueComments.companyId, opts.companyId));
+      if (opts?.sessionStartsOnly) {
+        if (!afterCommentId || !opts.companyId || order !== "desc") return [];
+        conditions.push(gt(issueComments.conversationSessionGeneration, 0), eq(issueComments.origin, "comment"), isNull(issueComments.deletedAt));
+      }
       if (opts?.humanOnly) conditions.push(or(
         eq(issueComments.authorType, "user"),
         and(isNull(issueComments.authorType), isNotNull(issueComments.authorUserId)),
@@ -16397,6 +16403,7 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
               and(
                 eq(issueComments.id, afterCommentId),
                 eq(issueComments.issueId, issueId),
+                opts?.sessionStartsOnly ? gt(issueComments.conversationSessionGeneration, 1) : undefined,
                 ...(opts?.companyId ? [eq(issueComments.companyId, opts.companyId)] : []),
               ),
             ),

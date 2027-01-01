@@ -28,7 +28,8 @@ import { createOwnershipReportState, runOwnershipReconciliationPass } from "../r
 import { OWNABLE_KINDS } from "../recovery/ownership-registry.js";
 import { logger } from "../../middleware/logger.js";
 import { insertMigratedNativeRunnerCheckpoint, listExpiredNativeRunnerAuthorities } from "../native-runtime/native-runner-checkpoint.js";
-import { DurablePrpControlPlane, type DurablePrpCheckpoint } from "../../vendor/paperclip-runner/index.js";
+import { trackNativeRunAttachments } from "../native-runtime/native-run-attachments.js";
+import { DurablePrpControlPlane, type DurablePrpCheckpoint, type NativeSession } from "../../vendor/paperclip-runner/index.js";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../delivery-work-notifications.js";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
 import { hasRemoteTerminationReceipt, remoteTerminationReceipt } from "../remote-execution-termination.js";
@@ -1819,6 +1820,26 @@ describePostgres("heartbeat recovery module ownership", () => {
       expect(await finalization(run.id)).toMatchObject({ recoveryState: "awaiting_runner_reattach" });
     } finally {
       finishDetach?.();
+      await removeNativeRun(run.id);
+    }
+  });
+
+  it("lets a warm session finish its move to the run before it detaches the run", async () => {
+    const run = await seedOwnedNativeRun(), recovery = createHeartbeatRecovery(db, callbacks(db));
+    let finishAttachment!: () => void;
+    const session = { attachRun: () => new Promise<void>(resolve => { finishAttachment = resolve; }) } as unknown as NativeSession;
+    trackNativeRunAttachments(session, { needsServerListener: true, refused: () => new Error("closed") });
+    const attachment = session.attachRun!({ identity: { runId: run.id } } as never);
+    try {
+      const handOff = recovery.handOffNativeRunsForShutdown("SIGTERM");
+      await drainHasStarted();
+      expect(native.detach).not.toHaveBeenCalled();
+      finishAttachment();
+      expect(await handOff).toEqual([run.id]);
+      expect(native.detach).toHaveBeenCalledTimes(1);
+    } finally {
+      finishAttachment();
+      await attachment;
       await removeNativeRun(run.id);
     }
   });

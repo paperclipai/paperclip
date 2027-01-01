@@ -1,3 +1,4 @@
+import type { readIdleGrokBindings } from "../external-bot-authority.js";
 import type { McpClientMirrorReceipt } from "./client-mirror-contract.js";
 import type { McpDiscovery } from "./discovery.js";
 import { createHash } from "node:crypto";
@@ -29,6 +30,7 @@ export interface IdleMcpWakeProof {
   generation: string;
   grantIds: string[];
   dotBindingIds: string[];
+  grokBindings?: { grantId: string; bindingId: string }[];
 }
 export interface IdleMcpCredentialRow {
   grantId: string;
@@ -79,6 +81,7 @@ export interface IdleMcpWakeProofInput {
   dotResource: string;
   personalEnabled: boolean;
   dotEnabled: boolean;
+  grokBindings?: Awaited<ReturnType<typeof readIdleGrokBindings>>;
   now: number;
 }
 
@@ -243,6 +246,7 @@ export async function readIdleMcpWakeProof(tx: Pick<Db, "select">, input: IdleMc
     grantId: mcpOauthGrants.id, companyId: mcpOauthGrants.companyId, clientId: mcpOauthGrants.clientId,
     resource: mcpOauthGrants.resource, purpose: mcpOauthGrants.purpose, scopes: mcpOauthGrants.scopes,
     tokenHash: mcpOauthTokens.tokenHash, tokenKind: mcpOauthTokens.kind,
+    tokenRevision: mcpOauthTokens.revocationRevision,
     tokenExpiresAt: mcpOauthTokens.expiresAt, tokenUsedAt: mcpOauthTokens.usedAt,
     dotBindingId: dotAgentBindings.id, dotProvider: dotAgentBindings.providerKind,
     dotStatus: dotAgentBindings.status, dotGeneration: dotAgentBindings.generation,
@@ -282,6 +286,14 @@ export async function readIdleMcpWakeProof(tx: Pick<Db, "select">, input: IdleMc
     .where(isNull(mcpOauthGrants.revokedAt)).orderBy(asc(mcpOauthGrants.id)).limit(1001);
   if (authorities.length > 1000) throw new Error("Too many active MCP grant authorities");
   const grantIds: string[] = [], dotBindingIds: string[] = [], revocationAuthorities: McpRevocationIndexReceipt[] = [];
+  const grokBindings: NonNullable<IdleMcpWakeProof["grokBindings"]> = [];
+  const grokTokens = new Map<string, typeof rows>();
+  for (const row of rows) {
+    if (!input.grokBindings?.has(row.grantId)) continue;
+    const tokens = grokTokens.get(row.grantId) ?? [];
+    tokens.push(row);
+    grokTokens.set(row.grantId, tokens);
+  }
   const keyIdsByCompany = new Map<string, Set<string>>();
   for (const row of authorities) {
     input.budget?.check();
@@ -293,10 +305,22 @@ export async function readIdleMcpWakeProof(tx: Pick<Db, "select">, input: IdleMc
       && row.membershipRole !== "viewer" && row.dotProvider === "openai_dot" && ["connected", "ready"].includes(row.dotStatus ?? "")
       && row.dotBindingId !== null && row.dotGeneration !== null && Number.isSafeInteger(row.dotGeneration) && row.dotGeneration > 0
       && row.dotPairingHash === null && row.dotChallengeHash === null && row.agentStatus !== null && !["terminated", "pending_approval"].includes(row.agentStatus);
-    if ((!personal && !dot) || !grant.revocationIndexReceipt) continue;
+    const binding = input.grokBindings?.get(grant.id);
+    const credentials = grokTokens.get(grant.id) ?? [];
+    const grok = binding && input.dotEnabled && row.dotProvider === "grok_bot" && row.dotBindingId === binding.bindingId
+      && grant.purpose === "agent" && grant.resource === input.dotResource && grant.scopes.length === 2
+      && grant.scopes.includes("paperclip:agent") && grant.scopes.includes("offline_access")
+      && credentials.filter(token => token.tokenKind === "refresh").length === 1
+      && credentials.every(token => token.tokenRevision >= 0 && (token.tokenKind === "access"
+        ? token.tokenExpiresAt !== null && token.tokenRevision <= grant.revocationRevision
+        : token.tokenKind === "refresh" && token.tokenExpiresAt === null && token.tokenRevision === grant.revocationRevision));
+    if ((!personal && !dot && !grok) || !grant.revocationIndexReceipt) continue;
     const receipt = parseMcpRevocationIndexReceipt(grant.revocationIndexReceipt);
     if (receipt.revision !== grant.revocationRevision || receipt.authorityId !== mcpRevocationAuthorityId(grant.id, receipt.keyId)) continue;
-    grantIds.push(grant.id); if (dot) dotBindingIds.push(row.dotBindingId!); revocationAuthorities.push(receipt);
+    if (grok && binding) grokBindings.push({ grantId: grant.id, bindingId: binding.bindingId });
+    else grantIds.push(grant.id);
+    if (dot) dotBindingIds.push(row.dotBindingId!);
+    revocationAuthorities.push(receipt);
     let companyKeyIds = keyIdsByCompany.get(grant.companyId);
     if (!companyKeyIds) {
       companyKeyIds = new Set<string>();
@@ -400,7 +424,7 @@ export async function readIdleMcpWakeProof(tx: Pick<Db, "select">, input: IdleMc
       }
     }
   }
-  const allowed = new Set(grantIds);
+  const allowed = new Set([...grantIds, ...grokBindings.map(binding => binding.grantId)]);
   const tokensForAdmission = rows.filter(row => allowed.has(row.grantId));
   const rebuilt = createMcpWakeAdmission({ stackId: input.stackId, ownerId: input.ownerId, capabilityGeneration: input.capabilityGeneration,
     challenge: input.challenge, revocationAuthorities, discovery: input.discovery, clientMirror: input.clientMirror,...(!input.personalEnabled&&!input.dotEnabled?{absent:true as const}:{}),
@@ -409,7 +433,10 @@ export async function readIdleMcpWakeProof(tx: Pick<Db, "select">, input: IdleMc
       tokenKind: row.tokenKind as "access" | "refresh", tokenHash: row.tokenHash, expiresAt: row.tokenExpiresAt?.toISOString() ?? null, clientId: row.clientId,
     })) });
   input.budget?.check();
+  const grokState = grokBindings.map(({ grantId }) => input.grokBindings!.get(grantId));
   return { admission: rebuilt, grantIds: grantIds.sort(), dotBindingIds: dotBindingIds.sort(),
-    generation: createHash("sha256").update(JSON.stringify([projected.generation, authorities.map(({ grant, ...authority }) => [grant.id,grant.revocationRevision,grant.revocationIndexReceipt,authority]),revocationAuthorities])).digest("hex") };
+    ...(grokBindings.length ? { grokBindings } : {}),
+    generation: createHash("sha256").update(JSON.stringify([projected.generation, authorities.map(({ grant, ...authority }) => [grant.id,grant.revocationRevision,grant.revocationIndexReceipt,authority]),revocationAuthorities,
+      ...(grokState.length ? [rebuilt.generation, grokState] : [])])).digest("hex") };
 
 }

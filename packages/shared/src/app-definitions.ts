@@ -281,6 +281,7 @@ export const CONNECTABLE_APP_SLUGS = new Set([
   "hightouch",
   "activecampaign",
   "supermetrics",
+  "higgsfield",
 ]);
 
 export const CONNECTABLE_APP_DEFINITIONS = APP_DEFINITIONS.filter((app) =>
@@ -587,9 +588,10 @@ export function recommendedDefaultsForApp(app: AppDefinition, methodKey?: string
   // workspace role (including publishing, credit-spending, billing allocation,
   // and delete actions), Okara's mcp:write scope allows mutations across all
   // accessible projects, Kitful's write_article spends account credits while
-  // publish_article puts a post live, and Lovable's MCP server can spend build
+  // publish_article puts a post live, Lovable's MCP server can spend build
   // credits, publish live apps, and execute arbitrary SQL against Lovable Cloud
-  // databases, and Greptile's dashboard API keys carry the organization ADMIN
+  // databases, Higgsfield's MCP server deducts paid plan credits on every
+  // generation, and Greptile's dashboard API keys carry the organization ADMIN
   // role and its writes post PR reviews, change org-wide review settings, and
   // invite members. Start write and destructive actions on Ask first on new
   // connections while keeping read actions immediately usable.
@@ -598,6 +600,7 @@ export function recommendedDefaultsForApp(app: AppDefinition, methodKey?: string
     app.slug === "okara" ||
     app.slug === "kitful" ||
     app.slug === "lovable" ||
+    app.slug === "higgsfield" ||
     app.slug === "greptile"
   ) {
     return {

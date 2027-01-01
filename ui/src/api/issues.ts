@@ -596,6 +596,7 @@ export const issuesApi = {
   listComments: (
     id: string,
     filters?: {
+      view?: "session_starts";
       after?: string;
       order?: "asc" | "desc";
       limit?: number;
@@ -603,6 +604,7 @@ export const issuesApi = {
     options?: RequestOptions,
   ) => {
     const params = new URLSearchParams();
+    if (filters?.view) params.set("view", filters.view);
     if (filters?.after) params.set("after", filters.after);
     if (filters?.order) params.set("order", filters.order);
     if (filters?.limit) params.set("limit", String(filters.limit));
