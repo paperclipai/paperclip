@@ -2816,4 +2816,111 @@ describeEmbeddedPostgres("secret proposal routes", () => {
       .where(eq(companySecretProposals.id, proposalId));
     expect(proposalAfter?.status).toBe("pending");
   });
+
+  it("applies self-access binding when a secret proposal is cascade-approved via a dependent binding", async () => {
+    const fixture = await seedRun("SEC-SELF-CASCADE");
+    const reportAgentId = randomUUID();
+    await db.insert(agents).values({
+      id: reportAgentId,
+      companyId: fixture.companyId,
+      name: "Cascade Report",
+      role: "engineer",
+      reportsTo: fixture.agentId,
+      adapterType: "codex_local",
+      adapterConfig: {},
+      permissions: {},
+      status: "idle",
+    });
+
+    const secretRes = await request(createAgentApp(fixture))
+      .post("/api/agents/me/secret-proposals")
+      .send({
+        kind: "secret",
+        name: "integrations/cascade/api-key",
+        value: "cascade-secret-val-789",
+        justification: "Need secret for self and report",
+        grantSelfAccess: true,
+        envVarName: "CASCADE_SELF_KEY",
+      });
+    expect(secretRes.status).toBe(201);
+    const secretProposalId = secretRes.body.id as string;
+
+    const bindingRes = await request(createAgentApp(fixture))
+      .post("/api/agents/me/secret-proposals")
+      .send({
+        kind: "binding",
+        secretProposalId,
+        targetAgentId: reportAgentId,
+        configPath: "env.CASCADE_REPORT_KEY",
+        justification: "Report also needs the secret",
+      });
+    expect(bindingRes.status).toBe(201);
+    const bindingProposalId = bindingRes.body.id as string;
+
+    const approveRes = await request(createBoardApp(fixture.companyId))
+      .post(`/api/companies/${fixture.companyId}/secret-proposals/${bindingProposalId}/approve`)
+      .send({ cascade: true });
+    expect(approveRes.status).toBe(200);
+    expect(approveRes.body.status).toBe("approved");
+
+    const [approvedSecretProposal] = await db
+      .select()
+      .from(companySecretProposals)
+      .where(eq(companySecretProposals.id, secretProposalId));
+    expect(approvedSecretProposal?.status).toBe("approved");
+    expect(approvedSecretProposal?.createdSecretId).toBeTruthy();
+    expect(approvedSecretProposal?.appliedBindingConfigPath).toBe("env.CASCADE_SELF_KEY");
+
+    const [proposerAfter] = await db
+      .select()
+      .from(agents)
+      .where(eq(agents.id, fixture.agentId));
+    const proposerEnv = ((proposerAfter?.adapterConfig as Record<string, unknown>)?.env ?? {}) as Record<string, unknown>;
+    expect(proposerEnv.CASCADE_SELF_KEY).toMatchObject({
+      type: "secret_ref",
+      secretId: approvedSecretProposal!.createdSecretId,
+      version: "latest",
+    });
+
+    const [reportAfter] = await db
+      .select()
+      .from(agents)
+      .where(eq(agents.id, reportAgentId));
+    const reportEnv = ((reportAfter?.adapterConfig as Record<string, unknown>)?.env ?? {}) as Record<string, unknown>;
+    expect(reportEnv.CASCADE_REPORT_KEY).toMatchObject({
+      type: "secret_ref",
+      secretId: approvedSecretProposal!.createdSecretId,
+      version: "latest",
+    });
+  });
+
+  it("does not include a new config path in rejection comments for self-access secret proposals", async () => {
+    const fixture = await seedRun("SEC-SELF-REJECT");
+    const secretRes = await request(createAgentApp(fixture))
+      .post("/api/agents/me/secret-proposals")
+      .send({
+        kind: "secret",
+        name: "integrations/reject/api-key",
+        value: "reject-secret-val-123",
+        justification: "Need secret",
+        grantSelfAccess: true,
+        envVarName: "REJECTED_SELF_KEY",
+      });
+    expect(secretRes.status).toBe(201);
+    const proposalId = secretRes.body.id as string;
+
+    const rejectRes = await request(createBoardApp(fixture.companyId))
+      .post(`/api/companies/${fixture.companyId}/secret-proposals/${proposalId}/reject`)
+      .send({ reason: "Not needed" });
+    expect(rejectRes.status).toBe(200);
+
+    const comments = await db
+      .select()
+      .from(issueComments)
+      .where(eq(issueComments.issueId, fixture.issueId));
+    const resolutionComment = comments.find((c) => c.body.includes("Secret proposal resolution"));
+    expect(resolutionComment?.body).toContain("Status: **rejected**");
+    expect(resolutionComment?.body).not.toContain("New config path");
+    expect(resolutionComment?.body).not.toContain("REJECTED_SELF_KEY");
+  });
 });

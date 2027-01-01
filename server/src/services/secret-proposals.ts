@@ -1,5 +1,8 @@
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
-import { updateAgentConfigurationInTransaction } from "./agent-configuration-transaction.js";
+import {
+  applyAgentSecretBinding,
+  assertAgentSecretBindingAvailable,
+} from "./secret-proposal-bindings.js";
 import {
   cascadeRejectDependentProposals,
   createBindingInteraction,
@@ -18,12 +21,10 @@ import {
   heartbeatRuns,
   issues,
   userSecretDeclarations,
-  userSecretDefinitions,
 } from "@paperclipai/db";
 import type { SecretProvider } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import { getSecretProvider } from "../secrets/provider-registry.js";
-import { agentService } from "./agents.js";
 import { logActivity } from "./activity-log.js";
 import { normalizeSecretKey, secretService } from "./secrets.js";
 
@@ -700,76 +701,6 @@ export function createSecretProposalsService(db: Db) {
     return updated;
   }
 
-  function isBlankConfigValue(value: unknown) {
-    if (value === undefined || value === "") return true;
-    const record = asRecord(value);
-    return record.type === "plain" && record.value === "";
-  }
-
-  async function applyAgentSecretBinding(
-    txDb: Db,
-    input: {
-      companyId: string;
-      proposalId: string;
-      targetAgentId: string;
-      configPath: string;
-      secret: typeof companySecrets.$inferSelect;
-      resolvedByUserId: string;
-    },
-  ) {
-    const agentSvc = agentService(txDb);
-    const target = await agentSvc.getById(input.targetAgentId);
-    if (!target || target.companyId !== input.companyId) throw notFound("Target agent not found");
-    const adapterConfig = { ...asRecord(target.adapterConfig) };
-    const [namespace, key] = input.configPath.split(".", 2);
-    const userSecretDefinition = input.secret.scope === "user" && input.secret.userSecretDefinitionId
-      ? await txDb.select({ key: userSecretDefinitions.key }).from(userSecretDefinitions).where(and(
-          eq(userSecretDefinitions.id, input.secret.userSecretDefinitionId),
-          eq(userSecretDefinitions.companyId, input.companyId),
-          eq(userSecretDefinitions.status, "active"),
-        )).then((rows) => rows[0] ?? null)
-      : null;
-    if (input.secret.scope === "user" && !userSecretDefinition) {
-      throw conflict("Binding proposal user secret definition is not active");
-    }
-    const binding = userSecretDefinition
-      ? {
-          type: "user_secret_ref",
-          key: userSecretDefinition.key,
-          version: "latest",
-          required: true,
-          allowMissingOverride: false,
-        }
-      : { type: "secret_ref", secretId: input.secret.id, version: "latest" };
-    if (namespace === "env") {
-      const env = { ...asRecord(adapterConfig.env) };
-      const existing = env[key];
-      if (!isBlankConfigValue(existing) && JSON.stringify(existing) !== JSON.stringify(binding)) {
-        throw conflict(`Agent config path already exists: ${input.configPath}`);
-      }
-      adapterConfig.env = { ...env, [key]: binding };
-    } else {
-      const existing = adapterConfig[input.configPath];
-      if (!isBlankConfigValue(existing) && JSON.stringify(existing) !== JSON.stringify(binding)) {
-        throw conflict(`Agent config path already exists: ${input.configPath}`);
-      }
-      adapterConfig[input.configPath] = binding;
-    }
-    const updated = await updateAgentConfigurationInTransaction(txDb, target.id, { adapterConfig }, {
-      recordRevision: { createdByUserId: input.resolvedByUserId, source: "patch" },
-    });
-    if (!updated) throw notFound("Target agent not found");
-    await logActivity(txDb, {
-      companyId: input.companyId,
-      actorType: "user",
-      actorId: input.resolvedByUserId,
-      action: "agent.updated",
-      entityType: "agent",
-      entityId: target.id,
-      details: { adapterConfig: true, proposalId: input.proposalId, configPath: input.configPath },
-    });
-  }
-
   async function applyBindingApproval(
     txDb: Db,
     proposal: Proposal,
@@ -785,6 +716,46 @@ export function createSecretProposalsService(db: Db) {
       secret,
       resolvedByUserId,
     });
+  }
+
+  async function approveSecretProposalInTransaction(
+    txDb: Db,
+    secretProposal: Proposal,
+    input: {
+      resolvedByUserId: string;
+      overrides?: { name?: string; description?: string | null; providerConfigId?: string | null };
+    },
+  ) {
+    let selfConfigPath: string | null = null;
+    if (secretProposal.selfEnvVarName) {
+      if (!ENV_VAR_NAME_RE.test(secretProposal.selfEnvVarName)) {
+        throw unprocessable("Invalid self-access environment variable name");
+      }
+      selfConfigPath = `env.${secretProposal.selfEnvVarName}`;
+      // Pre-check before writing to any external secret provider vault.
+      await assertAgentSecretBindingAvailable(txDb, {
+        companyId: secretProposal.companyId,
+        targetAgentId: secretProposal.proposedByAgentId,
+        configPath: selfConfigPath,
+      });
+    }
+    const created = await applySecretApproval(txDb, secretProposal, input);
+    if (selfConfigPath) {
+      await applyAgentSecretBinding(txDb, {
+        companyId: secretProposal.companyId,
+        proposalId: secretProposal.id,
+        targetAgentId: secretProposal.proposedByAgentId,
+        configPath: selfConfigPath,
+        secret: created,
+        resolvedByUserId: input.resolvedByUserId,
+      });
+    }
+    const approvedProposal = await markApproved(txDb, secretProposal, {
+      resolvedByUserId: input.resolvedByUserId,
+      createdSecretId: created.id,
+      appliedBindingConfigPath: selfConfigPath,
+    });
+    return { created, proposal: approvedProposal };
   }
 
   async function approve(companyId: string, proposalId: string, input: {
@@ -804,28 +775,8 @@ export function createSecretProposalsService(db: Db) {
       const txDb = tx as unknown as Db;
       const proposal = await loadForApproval(txDb);
       if (proposal.kind === "secret") {
-        const created = await applySecretApproval(txDb, proposal, input);
-        let appliedBindingConfigPath: string | null = null;
-        if (proposal.selfEnvVarName) {
-          if (!ENV_VAR_NAME_RE.test(proposal.selfEnvVarName)) {
-            throw unprocessable("Invalid self-access environment variable name");
-          }
-          const selfConfigPath = `env.${proposal.selfEnvVarName}`;
-          await applyAgentSecretBinding(txDb, {
-            companyId: proposal.companyId,
-            proposalId: proposal.id,
-            targetAgentId: proposal.proposedByAgentId,
-            configPath: selfConfigPath,
-            secret: created,
-            resolvedByUserId: input.resolvedByUserId,
-          });
-          appliedBindingConfigPath = selfConfigPath;
-        }
-        return { kind: "secret" as const, proposal: await markApproved(txDb, proposal, {
-          resolvedByUserId: input.resolvedByUserId,
-          createdSecretId: created.id,
-          appliedBindingConfigPath,
-        }) };
+        const result = await approveSecretProposalInTransaction(txDb, proposal, input);
+        return { kind: "secret" as const, proposal: result.proposal };
       }
 
       let secretId = proposal.secretId;
@@ -842,12 +793,9 @@ export function createSecretProposalsService(db: Db) {
             throw conflict(`Binding proposal requires pending secret proposal ${dependency.id}; retry with cascade=true`);
           }
           assertNotExpired(dependency);
-          const created = await applySecretApproval(txDb, dependency, input);
-          await markApproved(txDb, dependency, {
-            resolvedByUserId: input.resolvedByUserId,
-            createdSecretId: created.id,
-          });
-          secretId = created.id;
+          await input.assertCanResolve?.(dependency, txDb);
+          const result = await approveSecretProposalInTransaction(txDb, dependency, input);
+          secretId = result.created.id;
         }
       }
       if (!secretId) throw conflict("Binding proposal has no approved secret");

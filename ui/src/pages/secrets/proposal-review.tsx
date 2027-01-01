@@ -225,6 +225,16 @@ export function bindingEnvKey(proposal: SecretProposalView): string {
   return aliasFromConfigPath(proposal.configPath);
 }
 
+/** Normalized env var name requested for self-access on a `secret` proposal, e.g. `XAI_API_KEY`. */
+export function selfAccessEnvVar(proposal: SecretProposalView): string | null {
+  if (proposal.kind !== "secret") return null;
+  if (proposal.selfEnvVarName) return proposal.selfEnvVarName;
+  if (proposal.appliedBindingConfigPath?.startsWith("env.")) {
+    return proposal.appliedBindingConfigPath.slice(4) || null;
+  }
+  return null;
+}
+
 /** Human label for the secret a binding proposal references (live or cascade). */
 export function bindingSecretLabel(proposal: SecretProposalView): {
   name: string;
@@ -304,17 +314,18 @@ export function useProposalDecision(
     mutationFn: ({ proposal, input }: { proposal: SecretProposalView; input: ApproveSecretProposalInput }) =>
       secretsApi.approveProposal(companyId!, proposal.id, input),
     onSuccess: (result) => {
+      const grantedEnvVar = selfAccessEnvVar(result);
       pushToast({
         title:
           result.kind === "secret"
-            ? result.selfEnvVarName || result.appliedBindingConfigPath
+            ? grantedEnvVar
               ? "Secret approved & access granted"
               : "Secret approved"
             : "Access approved",
         body:
           result.kind === "secret"
-            ? result.selfEnvVarName || result.appliedBindingConfigPath
-              ? `${result.proposedName ?? "Secret created"} · ${result.proposedBy.name} (${result.selfEnvVarName ?? result.appliedBindingConfigPath})`
+            ? grantedEnvVar
+              ? `${result.proposedName ?? "Secret created"} · ${result.proposedBy.name} (${grantedEnvVar})`
               : (result.proposedName ?? "Secret created")
             : `${result.target?.name ?? "Agent"} · ${bindingEnvKey(result) || "access"}`,
         tone: "success",

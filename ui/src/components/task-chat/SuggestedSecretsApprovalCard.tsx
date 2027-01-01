@@ -29,6 +29,7 @@ import {
   UserRefChip,
   bindingEnvKey,
   bindingSecretLabel,
+  selfAccessEnvVar,
 } from "@/pages/secrets/proposal-review";
 import { SecretPathName } from "@/pages/secrets/SecretPathName";
 
@@ -164,12 +165,7 @@ function SuggestedSecretItem({
   const isBusy = isApproving || isRejecting;
   const isSecret = proposal.kind === "secret";
   const selfEnvVarName = isSecret ? (proposal.selfEnvVarName ?? null) : null;
-  const grantedSelfEnvVar = isSecret
-    ? (selfEnvVarName ??
-      (proposal.appliedBindingConfigPath?.startsWith("env.")
-        ? proposal.appliedBindingConfigPath.slice(4)
-        : null))
-    : null;
+  const grantedSelfEnvVar = selfAccessEnvVar(proposal);
   const needsCascade = !isSecret && Boolean(proposal.secretProposalId);
   const envAlias = !isSecret ? bindingEnvKey(proposal) : null;
   const bindingTargetSecret = !isSecret ? bindingSecretLabel(proposal) : null;
@@ -681,17 +677,18 @@ export function TaskSuggestedSecretsCard({
     },
     onSuccess: (resolved) => {
       setSessionResolved((prev) => ({ ...prev, [resolved.id]: resolved }));
+      const grantedEnvVar = selfAccessEnvVar(resolved);
       toastActions?.pushToast({
         title:
           resolved.kind === "secret"
-            ? resolved.selfEnvVarName || resolved.appliedBindingConfigPath
+            ? grantedEnvVar
               ? "Secret approved & access granted"
               : "Secret approved"
             : "Access approved",
         body:
           resolved.kind === "secret"
-            ? resolved.selfEnvVarName || resolved.appliedBindingConfigPath
-              ? `${resolved.proposedName ?? "Secret saved"} · ${resolved.proposedBy.name} (${resolved.selfEnvVarName ?? resolved.appliedBindingConfigPath})`
+            ? grantedEnvVar
+              ? `${resolved.proposedName ?? "Secret saved"} · ${resolved.proposedBy.name} (${grantedEnvVar})`
               : (resolved.proposedName ?? "Secret saved")
             : `${resolved.target?.name ?? "Agent"} · ${bindingEnvKey(resolved) || "access"}`,
         tone: "success",
