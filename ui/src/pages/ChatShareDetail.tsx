@@ -90,8 +90,8 @@ export function ChatShareDetail() {
   // was closed still has its old read time saved here.
   const shareIsCurrent = sharingEnabled
     && !shareQuery.isFetching
-    && !shareQuery.isError
-    && (shareQuery.isFetchedAfterMount || !shareQuery.isStale);
+    && (shareQuery.isFetchedAfterMount || !shareQuery.isStale)
+    && !shareQuery.isError;
   const openedShareRef = useRef<string | null>(null);
   useEffect(() => {
     if (!share || !selectedCompanyId || !shareIsCurrent) return;
