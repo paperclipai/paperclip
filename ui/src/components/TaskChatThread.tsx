@@ -3200,6 +3200,8 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     && (provider === "grok_bot" || provider === "muse" || provider === "openai_dot")
     ? provider : null;
   const waitingForProvider = tailStatus === "running" && liveRun?.execution?.phase === "waiting_for_provider";
+  const stoppingRunId = props.stoppingRunId ?? (stopPending ? liveRun?.id : null);
+  const stoppingTail = !!liveRun && liveRun.id === stoppingRunId;
   const musePickupClosed = waitingForProvider
     && (liveRun?.execution?.cause === "muse_offer_expiring" || liveRun?.execution?.cause === "muse_claimed");
   const delayedExternalPickup = waitingForProvider && !!externalProvider && !musePickupClosed;
@@ -3236,7 +3238,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
         )}
         {queuedMuseConnection && liveRun?.execution?.cause === "muse_receiver_wait" && liveRun.execution.museDetectorOverdue
           && liveRun.execution.phase === "queued" && liveRun.status === "queued" && !liveRun.startedAt
-          && !conversationMode && issueStatus === "todo" && !stopPending && props.stoppingRunId !== liveRun.id
+          && !conversationMode && issueStatus === "todo" && !stoppingTail
           && connectionStatus === "online" && companyId && issueId && currentUserId
           && (!liveRun.issueId || liveRun.issueId === issueId) && liveRun.agentId === tailAgent.id
           && issueAssigneeAgentId === tailAgent.id && tailAgent.companyId === companyId && (
@@ -3245,7 +3247,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
             agentStatus={tailAgent.status} agentUpdatedAtMs={toMs(tailAgent.updatedAt)}
             issueUpdatedAtMs={toMs(props.issueUpdatedAt)} />
         )}
-        {externalProvider === "muse" && delayedExternalPickup && !stopPending && props.stoppingRunId !== liveRun?.id && (
+        {externalProvider === "muse" && delayedExternalPickup && !stoppingTail && (
           <span className="text-xs text-muted-foreground">
             {museOfferHeld ? "Check the notice in " : museOfferPresented
               ? "Automatic pickup is paused. Paperclip can’t confirm delivery. Check "
@@ -3687,8 +3689,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     waitSummary: heldRunnerWaitSummary,
   });
   const tailHasFinal = Boolean(tailFinalResponse);
-  const stoppingTail = props.stoppingRunId ? props.stoppingRunId === liveRun?.id : stopPending;
-  const dismissChatWait = conversationMode && (externalProvider === "openai_dot" || externalProvider === "grok_bot")
+  const dismissChatWait = (externalProvider === "openai_dot" || externalProvider === "grok_bot")
     && (tailHasFinal || stoppingTail);
   const waitAction = dismissChatWait ? null : workingDot ? <DotChatApprovalHint /> : externalWaitAction;
   const tailOpeningHeaderValue = useMemo(() => {
@@ -4663,7 +4664,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
                                   </TaskChatShimmerScope>
                                 </div>
                               ) : null}
-                              {liveRun && <DuetRunPickup activeRun={liveRun} liveRuns={liveRuns} agentMap={agentMap} stoppingRunId={props.stoppingRunId} />}
+                              {liveRun && <DuetRunPickup activeRun={liveRun} liveRuns={liveRuns} agentMap={agentMap} stoppingRunId={stoppingRunId} />}
                               {tailStartedTasks.length || tailMessagedTasks.length
                                 ? <StartedTaskRows tasks={tailStartedTasks} messaged={tailMessagedTasks} /> : null}
                               {tailTaskCreationItems.map(item => item.kind === "interaction" ? (
