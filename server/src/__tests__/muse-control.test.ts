@@ -5140,6 +5140,9 @@ describe("personal Muse control plane",()=>{
     const owner = and(eq(companyMemberships.companyId, f.company.id), eq(companyMemberships.principalId, f.operatorId));
     await db.update(companyMemberships).set({ membershipRole: "viewer" }).where(owner);
     await f.post("cloud_tenant").send(input).expect(403);
+    await db.update(companyMemberships).set({ membershipRole: "admin" }).where(owner);
+    expect((await f.inspect("cloud_tenant")).readReview).toBeUndefined();
+    await f.post("cloud_tenant").send(input).expect(403);
     await db.update(companyMemberships).set({ membershipRole: "owner" }).where(owner);
     for (const change of [{ workerReportedAt: null }, { operatorAttestedAt: null }, { workerUnknown: true }]) {
       await db.update(externalAgentHolds).set(change).where(eq(externalAgentHolds.id, hold.id));
@@ -5207,6 +5210,37 @@ describe("personal Muse control plane",()=>{
       eq(activityLog.action, "muse.operation_reconciled")));
     expect(audit.map(row => row.details?.operationId).sort()).toEqual([op.id, id].sort());
     await expect(f.admit()).resolves.toBeUndefined();
+  }, 10_000);
+
+  it.each([32, 33])("checks the whole interrupted read set at the limit with %i requests", async count => {
+    const f = await stoppedWithPendingTool("read_document");
+    const op = await f.operation();
+    const read = () => {
+      const requestId = randomUUID();
+      return { ...op, id: randomUUID(), requestId, command: { ...op.command, requestId },
+        createdAt: new Date(op.createdAt.getTime() - 1) };
+    };
+    await db.insert(operations).values(Array.from({ length: 31 }, read));
+    const { binding, readReview } = await f.inspect();
+    expect(readReview).toMatchObject({ documentReads: 32, wakeCommentReads: 0 });
+    const input = { boundary: f.boundary, expectedRevision: binding.stop.bindingRevision, reviewId: readReview.reviewId, confirm: true };
+    const rows = () => db.select().from(operations).where(eq(operations.assignmentId, f.assignmentId)).orderBy(operations.id);
+    if (count === 33) {
+      await db.insert(operations).values(read());
+      const before = await rows(), hold = await f.hold();
+      expect((await f.inspect()).readReview).toBeUndefined();
+      await f.post().send(input).expect(409);
+      expect(await rows()).toEqual(before);
+      expect(await f.hold()).toEqual(hold);
+      expect((await f.inspect()).binding.revision).toEqual(binding.revision);
+    } else {
+      await f.post().send(input).expect(204);
+      expect((await rows()).filter(row => row.status === "retired_read" && row.outcome === null)).toHaveLength(count);
+      await expect(f.admit()).resolves.toBeUndefined();
+    }
+    const log = await db.select({ id: activityLog.id }).from(activityLog).where(and(eq(activityLog.companyId, f.company.id),
+      eq(activityLog.action, "muse.operation_reconciled")));
+    expect(log).toHaveLength(count === 32 ? 32 : 0);
   }, 10_000);
 
   it("binds interrupted read confirmation to the displayed connection and preserves a revoked predecessor", async () => {

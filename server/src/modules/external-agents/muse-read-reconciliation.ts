@@ -5,7 +5,7 @@ import {
 import type { MuseBinding, MuseReconcileReadsInput } from "@paperclipai/shared";
 import { and, asc, desc, eq, exists, inArray, isNotNull, isNull, ne, notExists, notInArray, or, sql } from "drizzle-orm";
 import { z } from "zod";
-import { conflict } from "../../errors.js";
+import { conflict, forbidden } from "../../errors.js";
 import { logActivitiesBatch, publishActivity, type ActivityPublication } from "../../services/activity-log.js";
 import { authorizationService } from "../../services/authorization.js";
 import { externalOperationDigest } from "../../vendor/paperclip-runner/index.js";
@@ -36,12 +36,15 @@ async function review(
     eq(companyMemberships.principalId, operatorId), eq(companyMemberships.status, "active"),
   ));
   const [member] = await (lock ? membership.for("share") : membership);
-  if (member?.role !== "owner") return;
   const actor = { type: "board", source, userId: operatorId, ignoreInstanceAdmin: true } as const;
   const resource = { type: "agent", companyId, agentId } as const;
   const auth = authorizationService(db);
-  if (!(await auth.decide({ actor, resource, action: "agent_config:update", scope: { requiresChangeGrant: true } })).allowed ||
-      !(await auth.decide({ actor, resource, action: "agent:wake" })).allowed) return;
+  if (member?.role !== "owner" ||
+      !(await auth.decide({ actor, resource, action: "agent_config:update", scope: { requiresChangeGrant: true } })).allowed ||
+      !(await auth.decide({ actor, resource, action: "agent:wake" })).allowed) {
+    if (lock) throw forbidden("Only a company owner who can configure and wake this agent can close the read review.");
+    return;
+  }
 
   const bindingQuery = db.select().from(bindings).where(and(eq(bindings.companyId, companyId), eq(bindings.agentId, agentId),
     eq(bindings.id, boundary.bindingId), eq(bindings.generation, boundary.generation), eq(bindings.revision, expectedRevision)));

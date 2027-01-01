@@ -488,7 +488,7 @@ Check `binding.stop.boundary`, the original run and the counts in `readReview.do
 | `reviewId` | The opaque `readReview.reviewId` from the same response |
 | `confirm` | `true` |
 
-HTTP 204 means Paperclip logged the decision and closed this hold. Eligible queued work can start. Results remain unknown unless Runner supplies them. Paperclip never resends the reads. On HTTP 409 or an interrupted response, repeat the GET and inspect the current state. Do not retry the POST automatically.
+HTTP 204 means Paperclip logged the decision and closed this hold. Eligible queued work can start. Results remain unknown unless Runner supplies them. Paperclip never resends the reads. HTTP 403 means the session or permissions do not allow the action. On HTTP 409 or an interrupted response, repeat the GET and inspect the current state. Do not retry the POST automatically.
 
 ## List Runs
 
