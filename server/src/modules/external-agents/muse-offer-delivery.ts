@@ -46,7 +46,7 @@ export async function recordMuseOfferDelivery(tx: ExternalAdmissionTransaction, 
   const [item] = await tx.select({ id: mailbox.id, references: mailbox.references }).from(mailbox)
     .where(and(eq(mailbox.companyId, offer.companyId), eq(mailbox.bindingId, offer.bindingId),
       eq(mailbox.bindingGeneration, offer.bindingGeneration), eq(mailbox.assignmentId, offer.id),
-      eq(mailbox.kind, "assignment"))).orderBy(mailbox.id).limit(1).for("update");
+      sql`${mailbox.kind} = 'assignment'`)).orderBy(mailbox.id).limit(1).for("update");
   if (!item || item.references.assignmentId !== offer.id || item.references.revision !== offer.revision ||
       item.references.runId !== offer.runId) throw conflict("Muse offer delivery changed.");
 

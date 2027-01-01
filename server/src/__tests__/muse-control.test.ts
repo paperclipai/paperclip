@@ -21,6 +21,7 @@ import { MUSE_PUBLIC_ROUTES, MUSE_CLIENT_VERSION, MUSE_TASK_ACCESS_CLIENT_VERSIO
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { registerMusePickupCases } from "./helpers/muse-foreground-cases.js";
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
+import { captureTransactionQueries, explainGenericPlan } from "./helpers/query-plan.js";
 import { canStartNewExternalBotWork } from "../services/heartbeat/external-bot-admission.js";
 import { museOAuth } from "../services/muse-oauth.js";
 import { createPublicMcpOAuth, hashMcpSecret } from "../services/public-mcp/oauth.js";
@@ -3903,6 +3904,37 @@ describe("personal Muse control plane",()=>{
         .update(`${f.binding.id}:${f.binding.generation}:${sourceEventId}:1`).digest("hex") } }),
     };
   }
+
+  it("locates the Muse offer by assignment across retained mailbox history", async () => {
+    const connection = await oauthFixture(true);
+    const prior = await active(connection);
+    await prior.detach();
+    await db.update(assignments).set({ status: "settled" }).where(eq(assignments.id, prior.assignment.id));
+    await db.execute(sql`insert into muse_mailbox_items
+      (company_id, binding_id, binding_generation, assignment_id, kind, source_event_id, "references")
+      select ${prior.company.id}, ${prior.binding.id}, ${prior.binding.generation}, ${prior.assignment.id},
+        'operation_result', 'retained-' || i, '{}'::jsonb from generate_series(1, 4096) i`);
+    const f = await active(connection);
+    const offer = offerControls(f);
+    try {
+      await offer.identify("10");
+      await db.execute(sql`analyze muse_mailbox_items`);
+      const { result, queries } = await captureTransactionQueries(db, wrappedDb => {
+        const reader: typeof db = Object.create(wrappedDb);
+        const broker = museRunnerBroker(reader, { publicOrigin: oauthOrigin });
+        return offerControls({ ...f, broker }).read();
+      });
+      expect(result).toMatchObject({ assignmentId: f.assignment.id, status: "offered" });
+      const lookup = queries.find(({ query }) => /from "muse_mailbox_items".*for update/is.test(query));
+      expect(lookup).toBeDefined();
+      const plan = await explainGenericPlan(db, lookup!);
+      expect(plan).toContainEqual(expect.objectContaining({ index: "muse_mailbox_offer_idx" }));
+      expect(await offer.read()).toMatchObject({ status: "already_presented", revision: f.assignment.revision });
+      expect(f.sent).toHaveLength(0);
+    } finally {
+      await f.detach();
+    }
+  });
 
   it.each(["10", "11"] as const)("closes the foreground assignment read with the unclaimed v%s offer", async version => {
     const f = await active(await oauthFixture(true));
