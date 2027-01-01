@@ -187,8 +187,9 @@ projection as `paperclip_dot_read`. After processing the mailbox fences, check
 that its ID and revision match `pendingOffer` and its status is `offered`.
 If a live `pendingOffer` has no `assignment`, call `paperclip_dot_read` with the
 offer's `assignmentId` to check the current revision and status.
-If still offered, explicitly call `paperclip_dot_accept` before
-`acceptByUnixMs`. Reuse the same request ID for retries. Check a pending
+If still offered, explicitly accept before `acceptByUnixMs`. Use
+`paperclip_dot_accept` unless the short reply option below applies.
+Reuse the same request ID for retries. Check a pending
 acceptance with `paperclip_dot_operation_status` before executing tools.
 Neither a delivered webhook nor an inbox read starts work.
 
@@ -231,6 +232,24 @@ is required. Events also notify work queued behind another active assignment.
 
 Follow `completionInstructions` for the current assignment from
 `pendingOffer.assignment` or the standalone `paperclip_dot_read` response.
+If both the compact operator offer and the client list
+`paperclip_dot_accept_and_reply`, Dot can use it to accept a fresh offer
+and send a self-contained text answer of up to 8 KiB. Use separate
+acceptance for a lookup, approval, file, evidence, follow-up work or
+any other action. Existing permission and approval requirements apply.
+
+Pass the assignment ID, the completed `paperclip_finish` report for
+the exact completion contract, a stable `reportRequestId` and a distinct
+finish `requestId`. Paperclip binds acceptance to that exact proposal.
+Runner records acceptance, the report and finish separately. After a
+lost response, repeat the same call with identical arguments. For a
+pending phase, check the returned request ID with
+`paperclip_dot_operation_status`. After acceptance or report success,
+repeat the identical call. A successful finish ends the turn. If the
+response says `feedback_required`, the assignment is already accepted.
+Use `paperclip_dot_finish` with the original IDs, revised report and
+feedback receipts as described below.
+
 For an eligible short text reply in the pairing operator's Paperclip chat,
 Dot can call `paperclip_dot_finish` once after explicit acceptance if the
 tool schema supports `report`. Pass the
@@ -524,7 +543,7 @@ If a correction is saved before its chat wake is queued, the report or finish ca
 Alongside the direct tools above, the top-level MCP catalog contains these transport, lifecycle, and profile tools:
 `paperclip_dot_capabilities`, `paperclip_dot_request_turn`, `paperclip_dot_tasks`,
 `paperclip_dot_request_work`, `paperclip_dot_pair`, `paperclip_dot_inbox`,
-`paperclip_dot_read`, `paperclip_dot_accept`, `paperclip_dot_tool`,
+`paperclip_dot_read`, `paperclip_dot_accept`, `paperclip_dot_accept_and_reply`, `paperclip_dot_tool`,
 `paperclip_dot_progress`, `paperclip_dot_finish`, `paperclip_dot_operation_status`,
 `paperclip_dot_confirm_event`, `paperclip_dot_renew`, `paperclip_dot_control_ack`,
 `paperclip_dot_set_avatar`, `paperclip_dot_read_feedback`.

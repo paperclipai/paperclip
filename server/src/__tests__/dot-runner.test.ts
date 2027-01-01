@@ -51,6 +51,7 @@ import { currentProcessSpaceHash } from "../services/controller-process-identity
 import { currentNativeControllerIdentity } from "../services/native-runtime/native-restart-recovery.js";
 import { setNativeExecutionActive } from "../services/native-runtime/native-active-runs.js";
 import { consumeDotHistoryReceipt, publishActiveDotComment } from "../services/dot-assignment-follow-up.js";
+import { dotReplyAcceptanceId, dotShortReply } from "../modules/external-agents/dot-short-reply.js";
 import { createPostgresWakeQueueAdapter } from "../modules/wake-queue/adapters/postgres.js";
 import { createReleaseIssueExecution } from "../modules/wake-queue/application/use-cases.js";
 import { classifyAdapterFailureForRecovery, classifyContinuationFailure } from "../services/recovery/service.js";
@@ -3703,6 +3704,117 @@ describe("durable Dot Runner integration", () => {
     } finally { await close(); }
   }, 70_000);
 
+  it.each(["lost response", "pending acceptance", "correction", "late correction", "Stop"] as const)(
+    "accepts and replies to a compact Dot chat through MCP and Runner (%s)", async scenario => {
+      const requestId = randomUUID(), reportRequestId = randomUUID();
+      let acceptId = "";
+      const held = holdDotRunnerOperation(() => scenario === "pending acceptance" ? acceptId : reportRequestId);
+      const { f, heartbeat, assignment, assignmentId, issueId, work, call, status, close } =
+        await startExternalChatAssignment("openai_dot", "Reply with ten plus one.", "paperclip", undefined, true, false, 25_000,
+          scenario === "pending acceptance" || scenario === "late correction" ? held.install : undefined);
+      const name = "paperclip_dot_accept_and_reply";
+      const input = (summary: string) => ({
+        assignmentId, requestId, reportRequestId,
+        report: { name: "paperclip_finish", arguments: { summary, reportedWorkDisposition: "completed",
+          completionClaim: { contractRevision: work.completionContract.revision, objectiveSatisfied: true,
+            criteria: work.completionContract.criterionIds.map((criterionId: string) => ({ criterionId, status: "passed", evidenceRefs: [] })),
+            remainingWork: [] }, evidence: [], verification: [] } },
+      });
+      const receipts = () => f.db.select({ requestId: dotRunnerOperations.requestId, status: dotRunnerOperations.status })
+        .from(dotRunnerOperations).where(eq(dotRunnerOperations.assignmentId, assignmentId));
+      const replies = () => f.db.select({ body: issueComments.body, runId: issueComments.createdByRunId })
+        .from(issueComments).where(and(eq(issueComments.issueId, issueId), eq(issueComments.authorAgentId, f.agent.id)));
+      const args = input("Eleven.");
+      acceptId = dotReplyAcceptanceId(dotShortReply.schema.parse(args));
+      const denied = async (payload: Record<string, unknown>) => expect((await call.send(name, payload)).body.result).toMatchObject({ isError: true });
+      const receipt = (id: string, outcome: string) => vi.waitFor(async () => {
+        expect(await status(id)).toMatchObject({ status: outcome });
+      }, { timeout: 8_000 });
+      try {
+        expect(work.toolUsageInstructions).toContain(name);
+        const mismatch = input("Eleven.");
+        mismatch.report.arguments.completionClaim.contractRevision = "wrong";
+        await denied(mismatch);
+        await denied({ ...args, reportRequestId: requestId });
+        await denied(input("x".repeat(8193)));
+        await denied({ ...args, report: { ...args.report, arguments: { ...args.report.arguments, evidence: ["file"] } } });
+        expect(await receipts()).toEqual([]);
+        if (scenario === "Stop") {
+          await heartbeat.cancelRun(assignment.runId, "Stop before Dot acceptance", { suppressImmediateRecovery: true });
+          await denied(args);
+          expect(await receipts()).toEqual([]);
+          expect(await replies()).toEqual([]);
+          return;
+        }
+        const service = issueService(f.db);
+        const correct = () => service.addComment(issueId, "Use ten plus two.", { userId: f.userId }, { clientRequestId: randomUUID() });
+        const deliver = async () => deliverConversationComments(f.db, (await service.getById(issueId))!, heartbeat.wakeup);
+        if (scenario === "correction") {
+          await correct();
+          await deliver();
+        } else if (scenario === "lost response") {
+          await expect(call.send(name, args).set("x-test-drop-response", "1")).rejects.toThrow();
+        } else {
+          const accepting = scenario === "pending acceptance";
+          const [pending] = await Promise.all([call(name, args), held.waitForForward()]);
+          expect(pending).toMatchObject({ status: "pending", phase: accepting ? "accept" : "report",
+            requestId: accepting ? acceptId : reportRequestId });
+          expect(await call(name, args)).toMatchObject({ status: "pending", requestId: pending.requestId });
+          await denied(input("Different answer."));
+          await denied({ ...args, requestId: randomUUID() });
+          expect(await receipts()).toHaveLength(accepting ? 1 : 2);
+          expect(await replies()).toEqual([]);
+          held.release();
+          await receipt(pending.requestId, accepting ? "accepted" : "completed");
+          if (!accepting) await correct();
+        }
+        let response = await call(name, args);
+        if (response.phase === "accept" && response.status === "pending") {
+          await receipt(response.requestId, "accepted");
+          response = await call(name, args);
+        }
+        if (scenario === "correction") {
+          expect(response).toMatchObject({ phase: "report", status: "feedback_required",
+            comments: [{ body: "Use ten plus two.", receipt: expect.any(String) }] });
+          expect(await receipts()).toHaveLength(1);
+          await denied(input("Twelve."));
+          const revised = { ...input("Twelve."), feedbackReceipts: [response.comments[0].receipt] };
+          response = await call("paperclip_dot_finish", revised);
+          if (response.phase === "report" && response.status === "pending") {
+            await receipt(reportRequestId, "completed");
+            response = await call("paperclip_dot_finish", revised);
+          }
+        } else if (response.phase === "report" && response.status === "pending") {
+          await receipt(reportRequestId, "completed");
+          response = await call(name, args);
+        }
+        if (scenario === "late correction") {
+          expect(response).toMatchObject({ phase: "finish", status: "follow_up_pending" });
+          await deliver();
+          response = await call(name, args);
+        }
+        expect(response).toMatchObject({ phase: "finish", status: expect.stringMatching(/^(pending|completed)$/) });
+        await receipt(requestId, "completed");
+        await heartbeat.waitForRunExecutionDrain(assignment.runId, { timeoutMs: 8_000 });
+        if (scenario !== "correction") {
+          expect(await call(name, args)).toMatchObject({ phase: "finish", status: "completed" });
+          await denied({ ...args, requestId: randomUUID() });
+          await denied({ ...args, reportRequestId: randomUUID() });
+        } else await denied(args);
+        await denied(input("Changed reply."));
+        expect((await receipts()).map(row => row.requestId).sort()).toEqual([acceptId, reportRequestId, requestId].sort());
+        expect(await replies()).toEqual(scenario === "late correction" ? [] : [
+          { body: scenario === "correction" ? "Twelve." : "Eleven.", runId: assignment.runId },
+        ]);
+        if (scenario === "late correction") {
+          await vi.waitFor(async () => expect(await f.db.select({ id: dotRunnerAssignments.id }).from(dotRunnerAssignments)
+            .where(and(eq(dotRunnerAssignments.bindingId, assignment.bindingId), eq(dotRunnerAssignments.status, "offered"))))
+            .toHaveLength(1), { timeout: 12_000 });
+        }
+      } finally { held.release(); await close(); }
+    }, 70_000,
+  );
+
   it.each(["one call", "inbox offer", "pending with correction", "late correction", "lost response", "Stop", "managed task"] as const)(
     "handles an inline Dot reply through MCP and Runner (%s)",
     async scenario => {
@@ -3827,6 +3939,7 @@ describe("durable Dot Runner integration", () => {
             .where(eq(dotRunnerAssignments.id, assignmentId));
           try {
             const redacted = await call("paperclip_dot_read", { assignmentId });
+            expect((await call.send("paperclip_dot_accept_and_reply", input("Eleven."))).body.result).toMatchObject({ isError: true });
             expect(redacted).not.toHaveProperty("currentMessage");
             expect(redacted).not.toHaveProperty("deferredToolIds");
             expect(redacted.text).not.toContain(currentQuestion);
@@ -3863,10 +3976,17 @@ describe("durable Dot Runner integration", () => {
           expect((await call.send("paperclip_dot_finish", input("Eleven."))).body.result).toMatchObject({ isError: true });
           expect(await outcomes()).toEqual([]);
         }
+        if (scenario === "managed task") {
+          expect(work.toolUsageInstructions ?? "").not.toContain("paperclip_dot_accept_and_reply");
+          expect((await call.send("paperclip_dot_accept_and_reply", input("Eleven."))).body.result).toMatchObject({ isError: true });
+        }
         const acceptRequestId = randomUUID();
         const accepted = await call("paperclip_dot_accept", { assignmentId, requestId: acceptRequestId });
         if (accepted.status !== "accepted") await receipt(acceptRequestId, { status: "accepted" });
-        if (scenario === "inbox offer") expect(await call("paperclip_dot_inbox", { after: 0, includeAssignment: true })).not.toHaveProperty("pendingOffer");
+        if (scenario === "inbox offer") {
+          expect(await call("paperclip_dot_inbox", { after: 0, includeAssignment: true })).not.toHaveProperty("pendingOffer");
+          expect((await call.send("paperclip_dot_accept_and_reply", input("Eleven."))).body.result).toMatchObject({ isError: true });
+        }
         const projected = assignment.projection.tools as Array<{ operationId: string }>;
         expect(projected).toContainEqual(expect.objectContaining({ operationId: "read_current_wake_comments" }));
         const catalog = projected.filter(tool => tool.operationId !== "read_current_wake_comments");
