@@ -318,6 +318,34 @@ it("keeps invite routes company-scoped and denies viewers and agent actors", asy
   expect(await db.select().from(agents).where(and(eq(agents.companyId, f.companyId), eq(agents.lifecycleState, "preparing")))).toHaveLength(1);
 });
 
+it("keeps a replacement Dot binding when a stale Runtime page disconnects", async () => {
+  const { companyId, userId } = await fixture();
+  const app = express();
+  app.use(express.json());
+  app.use((req, _res, next) => {
+    req.actor = { type: "board", source: "session", userId, companyIds: [companyId],
+      memberships: [{ companyId, membershipRole: "owner", status: "active" }] };
+    next();
+  });
+  app.use(dotRunnerRoutes(db));
+  app.use((error: Error, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    res.status(error instanceof HttpError ? error.status : 500).json({ error: error.message });
+  });
+  const api = request(app);
+  const invited = await api.post(`/companies/${companyId}/dot-invitations`).send({}).expect(200);
+  const path = `/companies/${companyId}/agents/${invited.body.agent.id}/dot-binding`;
+  const original = await api.post(path).send({}).expect(201);
+  const replacement = await api.post(path).send({ replaceBindingId: original.body.bindingId }).expect(201);
+  await api.delete(path).query({ expectedBindingId: original.body.bindingId }).expect(409);
+  expect((await api.get(path).expect(200)).body.binding).toMatchObject({ id: replacement.body.bindingId, status: "pairing" });
+  await api.delete(path).query({ expectedBindingId: replacement.body.bindingId }).expect(204);
+  expect((await api.get(path).expect(200)).body.binding).toBeNull();
+
+  await api.post(path).send({}).expect(201);
+  await api.delete(path).expect(204);
+  expect((await api.get(path).expect(200)).body.binding).toBeNull();
+});
+
 it("exposes the live Dot chat pickup offer only to its authenticated pairing operator", async () => {
   const { companyId, userId } = await fixture();
   const { userId: otherUserId } = await fixture();

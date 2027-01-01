@@ -664,6 +664,7 @@ export async function readIdleSleepSafety(
         if (!ownerId || ownerId !== before.ownerId) return undefined;
         incomingProof = await readIdleIncomingWakeProof(tx, {
           capabilities: options.incomingWake,
+          domainDeadlines: deadlines,
           ownerId,
           receiverOwner: db,
           inspectionNow: now(),

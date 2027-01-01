@@ -3,6 +3,7 @@ import {
   agents,
   companySecretBindings,
   companySecrets,
+  heartbeatRuns,
   issueAccessGrants,
   issues,
   projectAccessMembers,
@@ -15,12 +16,14 @@ import {
   LOW_TRUST_REVIEW_PRESET,
   type LowTrustBoundary,
   type TrustPreset,
+  isUuidLike,
   lowTrustBoundarySchema,
   lowTrustReviewPresetPolicySchema,
   trustAuthorizationPolicySchema,
   trustPresetSchema,
 } from "@paperclipai/shared";
 import { getActorTeamIds, readOncePerRequest } from "./authorization-read-scope.js";
+import { loadRunBoundIssue } from "./issue-creation-source.js";
 
 type DbOrTx = Pick<Db, "select">;
 
@@ -541,4 +544,146 @@ export function isIssueWithinLowTrustBoundary(
   if (issue.id && boundary.issueIds?.includes(issue.id)) return true;
   if (issue.projectId && boundary.projectIds?.includes(issue.projectId)) return true;
   return false;
+}
+
+export const LOW_TRUST_ROUTINE_TRIGGER_FORBIDDEN_MESSAGE =
+  "Low-trust agents can only trigger routines assigned to themselves within their allowed project access";
+
+/**
+ * Whether a routine falls within an agent's resolved low-trust boundary:
+ * standard trust always passes; low-trust review requires the routine to be
+ * assigned to the actor and scoped to a non-null project in `trust.boundary.projectIds`.
+ */
+export function isRoutineWithinLowTrustBoundary(
+  trust: TrustPresetResolution,
+  actorAgentId: string | null | undefined,
+  routine: { assigneeAgentId: string | null; projectId: string | null },
+): boolean {
+  if (trust.kind === "standard") return true;
+  if (trust.kind !== "low_trust_review" || !actorAgentId) return false;
+  if (routine.assigneeAgentId !== actorAgentId) return false;
+  if (!routine.projectId) return false;
+  return Boolean(trust.boundary.projectIds?.includes(routine.projectId));
+}
+
+/**
+ * Whether a routine may be triggered by an agent under the resolved trust preset.
+ * Standard-trust agents are governed by normal routine and assignment permissions.
+ * Low-trust agents may trigger a routine if and only if they are already assigned
+ * to that routine, keep themselves as the effective assignee, have boundary
+ * access to both the routine's project and any overridden target project, and do
+ * not supply workspace overrides.
+ * Routines with `projectId == null` and denied trust resolutions fail closed.
+ */
+export function isRoutineTriggerableForTrust(
+  trust: TrustPresetResolution,
+  actorAgentId: string | null | undefined,
+  routine: { assigneeAgentId: string | null; projectId: string | null },
+  overrides?: {
+    assigneeAgentId?: string | null;
+    projectId?: string | null;
+    executionWorkspaceId?: string | null;
+    projectWorkspaceId?: string | null;
+    executionWorkspacePreference?: string | null;
+    executionWorkspaceSettings?: unknown;
+  },
+): boolean {
+  if (trust.kind === "standard") return true;
+  if (!isRoutineWithinLowTrustBoundary(trust, actorAgentId, routine)) return false;
+  if (trust.kind !== "low_trust_review" || !actorAgentId) return false;
+  const effectiveAssigneeAgentId = overrides?.assigneeAgentId ?? routine.assigneeAgentId;
+  if (effectiveAssigneeAgentId !== actorAgentId) return false;
+  const effectiveProjectId = overrides?.projectId ?? routine.projectId;
+  if (!effectiveProjectId || !trust.boundary.projectIds?.includes(effectiveProjectId)) return false;
+  if (
+    overrides?.executionWorkspaceId != null ||
+    overrides?.projectWorkspaceId != null ||
+    overrides?.executionWorkspacePreference != null ||
+    overrides?.executionWorkspaceSettings != null
+  ) {
+    return false;
+  }
+  return true;
+}
+
+const STANDARD_AGENT_TRUST_RESOLUTION: TrustPresetResolution = {
+  kind: "standard",
+  preset: DEFAULT_TRUST_PRESET,
+  boundary: null,
+  sourcePresets: {},
+};
+
+/**
+ * Resolves the effective trust preset for an agent (and optional active run)
+ * within `companyId`, including any team-derived low-trust boundary.
+ */
+export async function resolveAgentTrustForCompany(
+  db: Db,
+  input: {
+    companyId: string;
+    agentId: string | null | undefined;
+    runId?: string | null;
+  },
+): Promise<TrustPresetResolution> {
+  if (!input.agentId || !isUuidLike(input.agentId)) {
+    return STANDARD_AGENT_TRUST_RESOLUTION;
+  }
+  const hasValidRunId = Boolean(input.runId && isUuidLike(input.runId));
+  const [[agent], [run]] = await Promise.all([
+    db
+      .select({
+        companyId: agents.companyId,
+        permissions: agents.permissions,
+      })
+      .from(agents)
+      .where(eq(agents.id, input.agentId))
+      .limit(1),
+    hasValidRunId
+      ? db
+          .select({
+            companyId: heartbeatRuns.companyId,
+            agentId: heartbeatRuns.agentId,
+            issueId: heartbeatRuns.issueId,
+            nativeIssueId: heartbeatRuns.nativeIssueId,
+            contextSnapshot: heartbeatRuns.contextSnapshot,
+          })
+          .from(heartbeatRuns)
+          .where(and(
+            eq(heartbeatRuns.id, input.runId!),
+            eq(heartbeatRuns.companyId, input.companyId),
+            eq(heartbeatRuns.agentId, input.agentId),
+          ))
+          .limit(1)
+      : Promise.resolve([]),
+  ]);
+  const [issue, teamBoundary] = await Promise.all([
+    run ? loadRunBoundIssue(db, run) : Promise.resolve(null),
+    agent && isAgentLowTrustPreset(input.companyId, agent.permissions)
+      ? loadTeamDerivedLowTrustBoundary(db, {
+          companyId: input.companyId,
+          agentId: input.agentId,
+        })
+      : Promise.resolve(null),
+  ]);
+  const project = issue?.projectId
+    ? (
+        await db
+          .select({
+            companyId: projects.companyId,
+            executionWorkspacePolicy: projects.executionWorkspacePolicy,
+          })
+          .from(projects)
+          .where(and(eq(projects.id, issue.projectId), eq(projects.companyId, input.companyId)))
+          .limit(1)
+      )[0] ?? null
+    : null;
+  const runPolicy = run ? asRecord(run.contextSnapshot)?.executionPolicy : undefined;
+  return resolveCoreTrustPreset({
+    companyId: input.companyId,
+    agent: agent ?? null,
+    project,
+    issue: issue ? { companyId: issue.companyId, executionPolicy: issue.executionPolicy } : null,
+    run: run ? { companyId: run.companyId, executionPolicy: runPolicy } : null,
+    teamBoundary,
+  });
 }

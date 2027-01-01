@@ -1,8 +1,11 @@
+import { createHash } from "node:crypto";
+import { verifiedIdleGrokRoutine } from "./grok-bot/eligibility.js";
 import { and, eq, isNull, ne, or, sql } from "drizzle-orm";
 import {
   agents, authUsers, companies, companyMemberships, dotAgentBindings, heartbeatRuns, instanceUserRoles, mcpOauthGrants,
-  mcpOauthTokens, principalPermissionGrants, type Db,
+  grokBotRoutines, mcpOauthTokens, principalPermissionGrants, type Db,
 } from "@paperclipai/db";
+import type { InstanceExperimentalSettings } from "@paperclipai/shared";
 import { canConfigureAgentConnection } from "../modules/agent-lifecycle/index.js";
 import { inUuidArray } from "../database-id-filter.js";
 import { conflict, forbidden } from "../errors.js";
@@ -59,6 +62,10 @@ export async function externalBotEnabled(db: Db, provider: ExternalBotProvider, 
   const experimental = queryOwner
     ? await settings.getExperimentalReadOnly(queryOwner)
     : await settings.getExperimental();
+  return externalBotEnabledIn(experimental, provider);
+}
+
+export function externalBotEnabledIn(experimental: InstanceExperimentalSettings, provider: ExternalBotProvider) {
   if (provider === "claude_duet") return experimental.enableClaudeDuet === true;
   return provider === "openai_dot" ? experimental.enableOpenAiDot : provider === "grok_bot" && experimental.enableGrokBot;
 }
@@ -138,6 +145,46 @@ export async function availableDuetOperators(db: Db, companyId?: string, agentId
     }
   }
   return available;
+}
+
+export async function readIdleGrokBindings(db: Pick<Db, "select">, checkBudget: () => void) {
+  const rows = await db.select({
+    bindingId: dotAgentBindings.id, generation: dotAgentBindings.generation, readyAt: dotAgentBindings.readyAt,
+    grantId: mcpOauthGrants.id, agentId: agents.id, routineId: grokBotRoutines.id,
+    externalBindingId: sql<string | null>`${agents.adapterConfig}->>'externalBindingId'`,
+    revision: grokBotRoutines.revision, verifiedAt: grokBotRoutines.verifiedAt, lastContactAt: grokBotRoutines.lastContactAt,
+    secretId: grokBotRoutines.secretId, secretVersion: grokBotRoutines.secretVersion,
+    ...operatorColumns,
+  }).from(dotAgentBindings)
+    .innerJoin(companies, and(eq(companies.id, dotAgentBindings.companyId), eq(companies.status, "active")))
+    .innerJoin(agents, and(eq(agents.id, dotAgentBindings.agentId), eq(agents.companyId, companies.id),
+      eq(agents.status, "idle"), eq(agents.lifecycleState, "ready"), eq(agents.adapterType, "paperclip_runner"),
+      sql`${agents.adapterConfig}->>'provider' = 'grok_bot'`))
+    .innerJoin(mcpOauthGrants, and(eq(mcpOauthGrants.id, dotAgentBindings.grantId), eq(mcpOauthGrants.companyId, companies.id),
+      eq(mcpOauthGrants.agentId, agents.id), eq(mcpOauthGrants.userId, dotAgentBindings.operatorId), isNull(mcpOauthGrants.revokedAt)))
+    .innerJoin(authUsers, eq(authUsers.id, mcpOauthGrants.userId))
+    .innerJoin(companyMemberships, and(eq(companyMemberships.companyId, companies.id), eq(companyMemberships.principalType, "user"),
+      eq(companyMemberships.principalId, authUsers.id), eq(companyMemberships.status, "active")))
+    .leftJoin(instanceUserRoles, operatorAdminJoin)
+    .leftJoin(principalPermissionGrants, operatorGrantJoin)
+    .innerJoin(grokBotRoutines, and(eq(grokBotRoutines.bindingId, dotAgentBindings.id),
+      eq(grokBotRoutines.companyId, companies.id), eq(grokBotRoutines.agentId, agents.id),
+      eq(grokBotRoutines.bindingGeneration, dotAgentBindings.generation), eq(grokBotRoutines.verifiedGrantId, mcpOauthGrants.id),
+      isNull(grokBotRoutines.recoveryRequiredAt), isNull(grokBotRoutines.recoveryReason), verifiedIdleGrokRoutine()))
+    .where(and(eq(dotAgentBindings.providerKind, "grok_bot"), eq(dotAgentBindings.status, "ready"),
+      isNull(dotAgentBindings.revokedAt), isNull(dotAgentBindings.pairingCodeHash), isNull(dotAgentBindings.challengeHash)))
+    .orderBy(dotAgentBindings.id).limit(1001);
+  if (rows.length > 1000) throw new Error("Too many Grok bindings for wake inspection");
+  const ready = new Map<string, { grantId: string; bindingId: string; generation: string }>();
+  for (const row of rows) {
+    checkBudget();
+    if (row.externalBindingId === row.bindingId && row.membership.membershipRole !== "viewer" && row.generation > 0 && row.revision > 0
+      && row.verifiedAt && row.readyAt && row.lastContactAt && (await operatorPermissionDecision(db as Db, row)).allowed) {
+      ready.set(row.grantId, { grantId: row.grantId, bindingId: row.bindingId,
+        generation: createHash("sha256").update(JSON.stringify(row)).digest("hex") });
+    }
+  }
+  return ready;
 }
 
 /** Persistent agent authority, distinct from task/run authority enforced by the broker. */
