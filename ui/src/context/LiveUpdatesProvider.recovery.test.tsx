@@ -470,6 +470,38 @@ describe("LiveUpdatesProvider connection recovery", () => {
     expect(container.textContent).not.toContain("new-run");
   });
 
+  it.each(["first socket open", "disconnected reconciliation"])("refreshes an idle external chat on %s without its own polling", async (recovery) => {
+    vi.stubGlobal("WebSocket", Socket);
+    const issueId = "external-chat";
+    const queryKey = queryKeys.issues.liveRuns(issueId);
+    const runRead = vi.fn<() => Promise<unknown>>().mockResolvedValue([]);
+    function ExternalChat() {
+      useTaskRunLiveUpdates({
+        companyId: "company-1", issueId, issueQueryRef: issueId, assigneeAgentId: "agent-1", reconcileOnFirstConnect: true,
+      });
+      const { data } = useQuery({ queryKey, queryFn: runRead });
+      return <span>{JSON.stringify(data)}</span>;
+    }
+    await act(async () => root.render(
+      <QueryClientProvider client={client}><LiveUpdatesProvider><ExternalChat /></LiveUpdatesProvider></QueryClientProvider>,
+    ));
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    const socket = Socket.instances[0]!;
+    expect(client.getQueryData(queryKey)).toEqual([]);
+    expect(runRead).toHaveBeenCalledTimes(1);
+    runRead.mockResolvedValue([{ id: "new-run", status: "running" }]);
+
+    if (recovery === "first socket open") {
+      await act(async () => socket.onopen?.());
+    } else {
+      await act(async () => socket.onclose?.());
+      await act(async () => vi.advanceTimersByTimeAsync(15_000));
+    }
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    expect(runRead).toHaveBeenCalledTimes(2);
+    expect(container.textContent).toContain("new-run");
+  });
+
   it.each(["initial", "background", "connection setup"])("refetches after an older empty %s read settles when run events arrive during it", async (phase) => {
     vi.stubGlobal("WebSocket", Socket);
     vi.spyOn(document, "hasFocus").mockReturnValue(false);

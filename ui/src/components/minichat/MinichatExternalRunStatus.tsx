@@ -1,5 +1,4 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link } from "react-router-dom";
 import { aiConnectionRouterBindingSchema, type Agent } from "@paperclipai/shared";
 import type { LiveRunForIssue } from "@/api/heartbeats";
 import { DotChatApprovalHint } from "@/components/DotRunPickup";
@@ -8,6 +7,7 @@ import { useTaskRunLiveUpdates } from "@/context/LiveUpdatesProvider";
 import { externalAgentProvider } from "@/lib/external-agent-provider";
 import { issueLiveRunsQueryOptions } from "@/lib/issue-live-runs-query";
 import { liveRunRefetchInterval } from "@/lib/live-runs-cache";
+import { Link } from "@/lib/router";
 
 export function MinichatExternalRunStatus({ companyId, issueId, agent, href, onOpen }: {
   companyId: string;
@@ -16,7 +16,9 @@ export function MinichatExternalRunStatus({ companyId, issueId, agent, href, onO
   href: string;
   onOpen: () => void;
 }) {
-  const connected = useTaskRunLiveUpdates({ companyId, issueId, issueQueryRef: issueId, assigneeAgentId: agent.id });
+  const connected = useTaskRunLiveUpdates({
+    companyId, issueId, issueQueryRef: issueId, assigneeAgentId: agent.id, reconcileOnFirstConnect: true,
+  });
   const queryClient = useQueryClient();
   const isCurrentRun = (run: LiveRunForIssue) => run.agentId === agent.id && run.adapterType === agent.adapterType
     && (!run.issueId || run.issueId === issueId)
@@ -35,8 +37,7 @@ export function MinichatExternalRunStatus({ companyId, issueId, agent, href, onO
   const run = currentRuns.find((candidate) => candidate.status === "running") ?? currentRuns[0];
   const directDot = externalAgentProvider(agent) === "openai_dot"
     && !aiConnectionRouterBindingSchema.safeParse(agent.runtimeConfig?.aiConnection).success;
-  const waitingForDot = directDot && run?.execution?.phase === "waiting_for_provider"
-    && run.execution.label === "Waiting for Dot";
+  const waitingForDot = directDot && run?.execution?.phase === "waiting_for_provider";
   const workingDot = directDot && run?.execution?.phase === "working";
   const pickupAt = run?.execution?.lastConfirmedActivityAt;
   const delayedPickup = useWaitingToStart(waitingForDot, pickupAt ? Date.parse(pickupAt) : null);

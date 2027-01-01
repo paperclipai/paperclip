@@ -191,6 +191,7 @@ export function useTaskRunLiveUpdates(scope: {
   issueId: string | null | undefined;
   issueQueryRef: string;
   assigneeAgentId: string | null | undefined;
+  reconcileOnFirstConnect?: boolean;
 }): boolean {
   const connected = useHasCompanyLiveConnection(scope.companyId);
   const queryClient = useQueryClient();
@@ -264,7 +265,7 @@ export function useTaskRunLiveUpdates(scope: {
         if (hasCompanyLiveRunMismatch(state.dataUpdatedAt)) return false;
         return Date.now() - state.dataUpdatedAt < ISSUE_CHAT_BOOTSTRAP_FRESH_MS;
       };
-      if (reconnectedAfterDisconnect) {
+      if (reconnectedAfterDisconnect || (transitionedToConnected && scope.reconcileOnFirstConnect)) {
         refreshRuns();
       } else if (transitionedToConnected) {
         for (const queryKey of [queryKeys.issues.liveRuns(scope.issueQueryRef), queryKeys.issues.activeRun(scope.issueQueryRef)]) {
@@ -293,7 +294,7 @@ export function useTaskRunLiveUpdates(scope: {
       }
     }
     return () => { owner.active = false; };
-  }, [connected, queryClient, refreshRuns, scope.companyId, scope.issueId, scope.issueQueryRef, scope.assigneeAgentId]);
+  }, [connected, queryClient, refreshRuns, scope.companyId, scope.issueId, scope.issueQueryRef, scope.assigneeAgentId, scope.reconcileOnFirstConnect]);
   useCompanyLiveEvent((event) => {
     if (event.companyId !== scope.companyId || !scope.issueId ||
       (event.type !== "heartbeat.run.queued" && event.type !== "heartbeat.run.status")) return;
