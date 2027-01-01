@@ -39,6 +39,8 @@ import { readIdleMcpEventSchedule, waitingForDotPickup } from "../services/publi
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { createDotRunnerMcpTools, dotRunnerBroker } from "../services/dot-runner-broker.js";
 import { grokIntakeOfferSignals } from "../modules/external-agents/grok-intake-offer-wait.js";
+import { findIntakeTask } from "../modules/external-agents/dot-work-receipts.js";
+import { captureClientQueries, explainGenericPlan } from "./helpers/query-plan.js";
 import { lockDuetReset, queuedDuetResets } from "../modules/external-agents/duet-reset.js";
 import { pickUpDuetRun } from "../modules/external-agents/duet-pickup.js";
 import { resolveLocalRuntimeApiUrl } from "../runtime-api.js";
@@ -1677,6 +1679,16 @@ describe("durable Dot Runner integration", () => {
     const [task] = await db.insert(issues).values({ companyId: f.company.id, title: prompt,
       originKind: "manual", originId: `dot-intake:${suffix}`, originFingerprint: createHash("sha256").update(prompt).digest("hex"),
       status: "cancelled", assigneeAgentId: f.agent.id }).returning();
+    const binding = { companyId: f.company.id, agentId: f.agent.id, id: f.snapshot.bindingId, generation: f.snapshot.bindingGeneration };
+    await db.execute(sql`insert into issues (company_id, title, status, origin_kind, origin_id)
+      select ${f.company.id}, 'Prior intake', 'cancelled', 'manual',
+        ${`dot-intake:${binding.id}:${binding.generation}:ab`} || substr(gen_random_uuid()::text, 3) from generate_series(1, 4096)`);
+    await db.execute(sql`analyze issues`);
+    const { result, queries } = await captureClientQueries(db, () => findIntakeTask(db, binding, requestId.toUpperCase()));
+    expect(result?.id).toBe(task!.id);
+    const plan = await explainGenericPlan(db, queries.find(({ query }) => query.includes('from "issues"'))!);
+    expect(plan).toContainEqual(expect.objectContaining({ index: "issues_external_intake_key_idx" }));
+    expect(plan.every(node => node.removed < 10)).toBe(true);
     await db.insert(agentWakeupRequests).values({ companyId: f.company.id, agentId: f.agent.id, source: "assignment",
       status: "cancelled", payload: { issueId: task!.id.toUpperCase(), dotRequestId: requestId },
       idempotencyKey: `dot-work:${suffix}`,
