@@ -1,7 +1,13 @@
 import { expect, it, vi } from "vitest";
+import sdk from "../package.json" with { type: "json" };
 
 vi.mock("@paperclipai/shared/app-definitions.generated", () => {
-  throw new Error("Worker startup loaded the app catalog");
+  throw new Error("SDK import loaded the app catalog");
+});
+
+it.each(Object.entries(sdk.publishConfig.exports))("loads SDK export %s without the app catalog", async (_name, entry) => {
+  const source = entry.import.replace("./dist/", "../src/");
+  await expect(import(source)).resolves.toBeDefined();
 });
 
 it("loads the worker SDK and initializes a plugin without the app catalog", async () => {
