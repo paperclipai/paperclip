@@ -335,9 +335,17 @@ export interface PluginLoaderOptions {
 
   /** Shortest interval between on-demand re-activations of a plugin errored by activation timeouts. */
   activationTimeoutOnDemandIntervalMs?: number;
+
+  /**
+   * Maximum number of plugins activated concurrently during `loadAll()`.
+   * Bounding boot fork concurrency avoids CPU contention across many Node/tsx
+   * worker cold starts. Defaults to {@link DEFAULT_LOAD_ALL_CONCURRENCY}.
+   */
+  loadAllConcurrency?: number;
 }
 
 export const PLUGIN_ACTIVATION_TIMEOUT_ERROR_PREFIX = "Activation timed out";
+export const DEFAULT_LOAD_ALL_CONCURRENCY = 4;
 const DEFAULT_ACTIVATION_TIMEOUT_RETRY_DELAYS_MS = [5_000, 15_000, 45_000, 120_000] as const;
 const DEFAULT_ACTIVATION_TIMEOUT_ON_DEMAND_INTERVAL_MS = 60_000;
 
@@ -2111,20 +2119,38 @@ export function pluginLoader(
         "plugin-loader: found ready plugins to load",
       );
 
-      // Load plugins in parallel
-      const results = await Promise.allSettled(
-        pluginsToLoad.map((plugin) => activatePlugin(plugin))
+      // Load plugins with bounded concurrency to avoid a boot-time fork/tsx
+      // thundering herd while preserving allSettled isolation and result order.
+      const configuredConcurrency = options.loadAllConcurrency;
+      const concurrency =
+        typeof configuredConcurrency === "number"
+        && Number.isFinite(configuredConcurrency)
+        && configuredConcurrency >= 1
+          ? Math.floor(configuredConcurrency)
+          : DEFAULT_LOAD_ALL_CONCURRENCY;
+      const loadResults: PluginLoadResult[] = new Array(pluginsToLoad.length);
+      let nextIndex = 0;
+      const workerCount = Math.min(concurrency, pluginsToLoad.length);
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (true) {
+            const index = nextIndex;
+            nextIndex += 1;
+            if (index >= pluginsToLoad.length) return;
+            const plugin = pluginsToLoad[index]!;
+            try {
+              loadResults[index] = await activatePlugin(plugin);
+            } catch (reason) {
+              loadResults[index] = {
+                plugin,
+                success: false,
+                error: String(reason),
+                registered: { worker: false, eventSubscriptions: 0, jobs: 0, webhooks: 0, tools: 0 },
+              };
+            }
+          }
+        }),
       );
-
-      const loadResults = results.map((r, i) => {
-        if (r.status === "fulfilled") return r.value;
-        return {
-          plugin: pluginsToLoad[i]!,
-          success: false,
-          error: String(r.reason),
-          registered: { worker: false, eventSubscriptions: 0, jobs: 0, webhooks: 0, tools: 0 },
-        };
-      });
 
       const succeeded = loadResults.filter((r) => r.success).length;
       const failed = loadResults.filter((r) => !r.success).length;

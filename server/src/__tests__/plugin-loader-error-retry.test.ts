@@ -236,4 +236,113 @@ describe("pluginLoader.loadAll error retry", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it("bounds loadAll worker activation concurrency and preserves result order across failures", async () => {
+    const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), "plugin-loadall-concurrency-")));
+    try {
+      const plugins = Array.from({ length: 8 }, (_, index) => {
+        const packageRoot = path.join(root, `plugin-${index}`);
+        mkdirSync(path.join(packageRoot, "dist"), { recursive: true });
+        const pluginKey = `example.plugin-${index}`;
+        const manifest = {
+          id: pluginKey,
+          apiVersion: 1,
+          version: "1.0.0",
+          displayName: `Plugin ${index}`,
+          description: "Fixture",
+          author: "Test",
+          categories: ["automation"],
+          capabilities: ["issues.read"],
+          entrypoints: { worker: "dist/worker.js" },
+        };
+        writeFileSync(
+          path.join(packageRoot, "package.json"),
+          JSON.stringify({
+            name: `@example/plugin-${index}`,
+            version: "1.0.0",
+            type: "module",
+            paperclipPlugin: { manifest: "dist/manifest.js", worker: "dist/worker.js" },
+          }),
+        );
+        writeFileSync(
+          path.join(packageRoot, "dist/manifest.js"),
+          `export default ${JSON.stringify(manifest)};\n`,
+        );
+        writeFileSync(path.join(packageRoot, "dist/worker.js"), "export default {};\n");
+        return createPluginRecord({
+          id: `plugin-${index}`,
+          pluginKey,
+          packageName: `@example/plugin-${index}`,
+          packagePath: packageRoot,
+          status: "ready",
+          lastError: null,
+          installOrder: index,
+          manifestJson: manifest,
+        });
+      });
+
+      mockRegistry.listByStatus.mockImplementation(async (status: string) =>
+        status === "ready" ? plugins : [],
+      );
+      mockRegistry.listConfigs = vi.fn(async () => []);
+
+      let activeStarts = 0;
+      let peakActiveStarts = 0;
+      const runtime = createRuntimeServices();
+      runtime.workerManager = {
+        startWorker: vi.fn(async (pluginId: string) => {
+          activeStarts += 1;
+          peakActiveStarts = Math.max(peakActiveStarts, activeStarts);
+          await new Promise((resolve) => setTimeout(resolve, 15));
+          activeStarts -= 1;
+          if (pluginId === "plugin-2") {
+            throw new Error("simulated boot crash");
+          }
+          return {} as never;
+        }),
+        stopWorker: vi.fn(async () => undefined),
+        isRunning: vi.fn(() => false),
+      } as unknown as PluginRuntimeServices["workerManager"];
+      runtime.jobStore = {
+        syncJobDeclarations: vi.fn(async () => undefined),
+      } as unknown as PluginRuntimeServices["jobStore"];
+      runtime.jobScheduler = {
+        registerPlugin: vi.fn(async () => undefined),
+        unregisterPlugin: vi.fn(async () => undefined),
+      } as unknown as PluginRuntimeServices["jobScheduler"];
+      runtime.eventBus = {
+        forPlugin: vi.fn(() => ({})),
+        subscriptionCount: vi.fn(() => 0),
+        clearPlugin: vi.fn(),
+      } as unknown as PluginRuntimeServices["eventBus"];
+      runtime.toolDispatcher = {
+        registerPluginTools: vi.fn(),
+        unregisterPlugin: vi.fn(),
+      } as unknown as PluginRuntimeServices["toolDispatcher"];
+
+      const loader = pluginLoader(
+        {} as Db,
+        {
+          localPluginDir: root,
+          enableLocalFilesystem: false,
+          enableNpmDiscovery: false,
+        },
+        runtime,
+      );
+
+      const result = await loader.loadAll();
+
+      expect(peakActiveStarts).toBeGreaterThan(1);
+      expect(peakActiveStarts).toBeLessThanOrEqual(4);
+      expect(result.total).toBe(8);
+      expect(result.succeeded).toBe(7);
+      expect(result.failed).toBe(1);
+      expect(result.results.map((entry) => entry.plugin.id)).toEqual(
+        plugins.map((plugin) => plugin.id),
+      );
+      expect(result.results[2]?.success).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
