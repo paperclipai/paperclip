@@ -11,17 +11,8 @@ export type BlockedWorkCountOptions = {
   walkRowCapOverride?: number;
 };
 
-const FALLBACK_CHUNK_SIZE = 1_000;
 const MIN_RECURSIVE_WALK_CAP = 8_192;
 const MAX_RECURSIVE_WALK_CAP = 32_768;
-
-function chunkValues<T>(values: readonly T[], size: number): T[][] {
-  const chunks: T[][] = [];
-  for (let i = 0; i < values.length; i += size) {
-    chunks.push(values.slice(i, i + size));
-  }
-  return chunks;
-}
 
 function advanceBlockedWorkFrontier(
   seenByRoot: Map<string, Set<string>>,
@@ -65,45 +56,42 @@ async function blockedWorkCountMapMultiRoundFallback(
   rootIds: readonly string[],
 ): Promise<Map<string, number>> {
   const loadEdges = async (fromIssueIds: string[], includeChildren: boolean) => {
-    const rows: BlockedWorkEdge[] = [];
-    for (const chunk of chunkValues(fromIssueIds, FALLBACK_CHUNK_SIZE)) {
-      const dependentRowsPromise: Promise<BlockedWorkEdge[]> = db
-        .select({
-          fromIssueId: issueRelations.issueId,
-          issueId: issues.id,
-        })
-        .from(issueRelations)
-        .innerJoin(issues, eq(issueRelations.relatedIssueId, issues.id))
-        .where(
-          and(
-            eq(issueRelations.companyId, companyId),
-            eq(issueRelations.type, "blocks"),
-            sql`${issueRelations.issueId} = any(${sql.param(chunk)}::uuid[])`,
-            eq(issues.companyId, companyId),
-            isNull(issues.hiddenAt),
-            notInArray(issues.status, ["done", "cancelled"]),
-          ),
-        );
-      const childRowsPromise: Promise<BlockedWorkEdge[]> = includeChildren
-        ? db
-            .select({
-              fromIssueId: issues.parentId,
-              issueId: issues.id,
-            })
-            .from(issues)
-            .where(
-              and(
-                eq(issues.companyId, companyId),
-                sql`${issues.parentId} = any(${sql.param(chunk)}::uuid[])`,
-                isNull(issues.hiddenAt),
-                notInArray(issues.status, ["done", "cancelled"]),
-              ),
-            )
-        : Promise.resolve([]);
-      const [dependentRows, childRows] = await Promise.all([dependentRowsPromise, childRowsPromise]);
-      rows.push(...dependentRows, ...childRows);
-    }
-    return rows;
+    if (fromIssueIds.length === 0) return [];
+    const dependentRowsPromise: Promise<BlockedWorkEdge[]> = db
+      .select({
+        fromIssueId: issueRelations.issueId,
+        issueId: issues.id,
+      })
+      .from(issueRelations)
+      .innerJoin(issues, eq(issueRelations.relatedIssueId, issues.id))
+      .where(
+        and(
+          eq(issueRelations.companyId, companyId),
+          eq(issueRelations.type, "blocks"),
+          sql`${issueRelations.issueId} = any(${sql.param(fromIssueIds)}::uuid[])`,
+          eq(issues.companyId, companyId),
+          isNull(issues.hiddenAt),
+          notInArray(issues.status, ["done", "cancelled"]),
+        ),
+      );
+    const childRowsPromise: Promise<BlockedWorkEdge[]> = includeChildren
+      ? db
+          .select({
+            fromIssueId: issues.parentId,
+            issueId: issues.id,
+          })
+          .from(issues)
+          .where(
+            and(
+              eq(issues.companyId, companyId),
+              sql`${issues.parentId} = any(${sql.param(fromIssueIds)}::uuid[])`,
+              isNull(issues.hiddenAt),
+              notInArray(issues.status, ["done", "cancelled"]),
+            ),
+          )
+      : Promise.resolve([]);
+    const [dependentRows, childRows] = await Promise.all([dependentRowsPromise, childRowsPromise]);
+    return [...dependentRows, ...childRows];
   };
   return runBlockedWorkBfs(rootIds, loadEdges);
 }

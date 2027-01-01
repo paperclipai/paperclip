@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, sql, type SQL } from "drizzle-orm";
+import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
 import { decisionBundles, decisions, decisionTargetIssues, issues, type Db } from "@paperclipai/db";
 import type { AttentionReadTiming } from "./attention-read-timing.js";
 import { extractDismissedUuidIds } from "./attention-summary-enrichment.js";
@@ -104,14 +104,8 @@ export async function loadDecisionLane(options: DecisionLaneOptions) {
         sql`"_presence"."company_has_open"`,
       );
 
-    if (presenceRows.length === 0) {
-      if (!targetPrivacyCondition) {
-        markCompanyOpenDecisionsEmpty(cacheDb, companyId, cacheToken);
-      }
-      return { openDecisions: [], bundleRows: [] as Array<{ id: string; title: string }> };
-    }
-    if (presenceRows.length === 1 && presenceRows[0]!.id == null) {
-      if (presenceRows[0]!.companyHasOpen === false) {
+    if (presenceRows.length === 0 || (presenceRows.length === 1 && presenceRows[0]!.id == null)) {
+      if (presenceRows[0]?.companyHasOpen === false) {
         markCompanyOpenDecisionsEmpty(cacheDb, companyId, cacheToken);
       }
       return { openDecisions: [], bundleRows: [] as Array<{ id: string; title: string }> };
