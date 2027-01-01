@@ -420,7 +420,7 @@ export const EnvironmentVariablesEditor = forwardRef<EnvironmentVariablesEditorH
     const next = rows.map((row) => ({ ...row }));
     const trailing = next[next.length - 1];
     let target: EnvRow;
-    if (trailing && !trailing.name && !trailing.textValue && !trailing.secretId && !trailing.userSecretKey) {
+    if (trailing && !trailing.name.trim() && !trailing.textValue && !trailing.secretId && !trailing.userSecretKey) {
       target = trailing;
     } else {
       target = emptyRow();
@@ -429,7 +429,7 @@ export const EnvironmentVariablesEditor = forwardRef<EnvironmentVariablesEditorH
     target.source = "secret";
     target.secretId = secret.id;
     target.version = "latest";
-    if (!target.name) target.name = envKeyFromSecretName(secret.name);
+    if (!target.name.trim()) target.name = envKeyFromSecretName(secret.name);
     updateDraft(next);
   }
 

@@ -26,12 +26,19 @@ import { isSensitiveEnv, looksLikeCredentialToken } from "./sensitive";
 import {
   computeRowHealth,
   computeUserSecretRowHealth,
+  envKeyFromSecretName,
   planSourceSwitch,
   secretNameFromKey,
   type EnvRow,
   type NameIssue,
   type RowSource,
 } from "./model";
+
+function autoFillNamePatch(currentName: string, secretName: string | undefined): Partial<EnvRow> {
+  if (currentName.trim() || !secretName) return {};
+  const suggested = envKeyFromSecretName(secretName);
+  return suggested ? { name: suggested } : {};
+}
 
 const nameInputClass =
   `w-full rounded-md border ${uiStyle("border-border px-2.5 py-1.5 bg-transparent outline-none text-sm font-mono placeholder:text-muted-foreground/40 focus-visible:ring-2 focus-visible:ring-ring/40", "field-outline px-2.5 py-1.5 bg-transparent text-sm font-mono")}`;
@@ -178,6 +185,7 @@ export function EnvironmentVariableRow({
       required: true,
       version: "latest",
       textValue: "",
+      ...autoFillNamePatch(row.name, created.name),
     });
     onToast(`Secret ${created.name} created`);
     setSecretPopover(null);
@@ -191,6 +199,7 @@ export function EnvironmentVariableRow({
       required: true,
       version: "latest",
       textValue: "",
+      ...autoFillNamePatch(row.name, existing.name),
     });
     onToast(`Bound existing secret ${existing.name}`);
     setSecretPopover(null);
@@ -206,6 +215,7 @@ export function EnvironmentVariableRow({
       required: true,
       version: "latest",
       textValue: "",
+      ...autoFillNamePatch(row.name, rotated.name),
     });
     onToast(`Saved new version of ${rotated.name} (v${rotated.latestVersion})`);
     setSecretPopover(null);
@@ -384,7 +394,16 @@ export function EnvironmentVariableRow({
                     secrets={secrets}
                     recentlyUsedSecrets={recentlyUsedSecrets}
                     disabled={disabled}
-                    onSelect={(id) => onPatch({ secretId: id, version: "latest" })}
+                    onSelect={(id) => {
+                      const selected =
+                        secrets.find((secret) => secret.id === id) ??
+                        recentlyUsedSecrets?.find((secret) => secret.id === id);
+                      onPatch({
+                        secretId: id,
+                        version: "latest",
+                        ...autoFillNamePatch(row.name, selected?.name),
+                      });
+                    }}
                     onCreateNew={(query) =>
                       setSecretPopover({ mode: "create", name: secretNameFromKey(query) || query.trim(), value: "" })
                     }
