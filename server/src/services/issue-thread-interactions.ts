@@ -168,7 +168,7 @@ import {
 } from "@paperclipai/shared";
 import { z } from "zod";
 import { logger } from "../middleware/logger.js";
-import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
+import { conflict, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { withTelemetryCompany } from "../telemetry-company-scope.js";
 import {
@@ -1751,7 +1751,7 @@ async function resolveLinkedSecretProposal(
   >,
   outcome: {
     status: "rejected" | "withdrawn" | "expired";
-    authorizationMode?: "resolve" | "withdraw" | "system_expire";
+    authorizationMode?: "resolve" | "withdraw";
     actor: InteractionActor;
     reason?: string | null;
     now: Date;
@@ -1765,20 +1765,14 @@ async function resolveLinkedSecretProposal(
   }
   const authMode =
     outcome.authorizationMode ??
-    (outcome.status === "expired"
-      ? "system_expire"
-      : outcome.status === "withdrawn"
-        ? "withdraw"
-        : "resolve");
-  if (authMode !== "system_expire") {
-    await assertLinkedSecretProposalActorAllowed(
-      db,
-      interaction.companyId,
-      existingProposal,
-      outcome.actor,
-      authMode,
-    );
-  }
+    (outcome.status === "withdrawn" ? "withdraw" : "resolve");
+  await assertLinkedSecretProposalActorAllowed(
+    db,
+    interaction.companyId,
+    existingProposal,
+    outcome.actor,
+    authMode,
+  );
   await notifyDeliveryWork(db, DELIVERY_QUEUES.secretProposalExpiry, interaction.companyId);
   const [proposal] = await db
     .update(companySecretProposals)
@@ -3917,6 +3911,13 @@ export function issueThreadInteractionService(
         .catch((err: unknown) => {
           if (err instanceof InteractionResolvedConcurrentlyError)
             return null;
+          if (
+            linkedSecretProposalId(row) &&
+            err instanceof HttpError &&
+            (err.status === 403 || err.status === 409)
+          ) {
+            return null;
+          }
           throw err;
         });
       if (updated) expired.push(hydrateInteraction(updated));

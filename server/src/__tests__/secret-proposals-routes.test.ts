@@ -1657,7 +1657,7 @@ describeEmbeddedPostgres("secret proposal routes", () => {
       { id: fixture.issueId, companyId: fixture.companyId, status: "in_progress" },
       proposed.body.interactionId,
       { reason: "Reject after the lock-order check" },
-      { userId: "board-user" },
+      { userId: "board-user", source: "local_implicit" },
     );
 
     try {
@@ -2406,7 +2406,13 @@ describeEmbeddedPostgres("secret proposal routes", () => {
       permissionKey: "agents:configure",
     });
 
-    const issueRef = { id: fixture.issueId, companyId: fixture.companyId, status: "in_progress" };
+    const issueRef = {
+      id: fixture.issueId,
+      companyId: fixture.companyId,
+      projectId: null,
+      goalId: null,
+      status: "in_progress",
+    };
 
     // 1. Secret-kind proposal: non-admin userId-only caller (e.g. plugin-host-services / attention close) is denied
     const secretPropRes = await request(createAgentApp(fixture))
@@ -2500,5 +2506,71 @@ describeEmbeddedPostgres("secret proposal routes", () => {
       .from(companySecretProposals)
       .where(eq(companySecretProposals.id, bindingProp.id));
     expect(bindingAfterAdminWithdraw?.status).toBe("withdrawn");
+
+    // 3. Terminal issue close/cancel and comment undo must not expire a pending
+    // secret-kind proposal or cascade-reject dependent bindings for non-admin actors.
+    const terminalSecretRes = await request(createAgentApp(fixture))
+      .post("/api/agents/me/secret-proposals")
+      .send({
+        kind: "secret",
+        name: "TERMINAL_EXPIRE_AUTH_SECRET",
+        value: "secret-val-789",
+        justification: "Verify terminal/undo expiration requires secret admin",
+      });
+    expect(terminalSecretRes.status).toBe(201);
+    const terminalSecret = terminalSecretRes.body as { id: string; interactionId: string };
+
+    const dependentBindingRes = await request(createAgentApp(fixture))
+      .post("/api/agents/me/secret-proposals")
+      .send({
+        kind: "binding",
+        secretProposalId: terminalSecret.id,
+        configPath: "env.TERMINAL_EXPIRE_AUTH_BINDING",
+        justification: "Dependent binding must not cascade-reject on non-admin close/undo",
+      });
+    expect(dependentBindingRes.status).toBe(201);
+    const dependentBinding = dependentBindingRes.body as { id: string; interactionId: string };
+
+    const nonAdminClosed = await interactionSvc.expirePendingInteractionsForTerminalIssue(
+      { id: fixture.issueId, companyId: fixture.companyId, status: "cancelled" },
+      { userId: nonAdminUserId },
+    );
+    expect(nonAdminClosed).toEqual([]);
+
+    const nonAdminUndone = await interactionSvc.expirePendingInteractionsForUndoneMessage(
+      { id: fixture.issueId, companyId: fixture.companyId },
+      [terminalSecret.interactionId, dependentBinding.interactionId],
+      { userId: nonAdminUserId },
+    );
+    expect(nonAdminUndone).toEqual([]);
+
+    const [secretStillPendingAfterNonAdmin] = await db
+      .select()
+      .from(companySecretProposals)
+      .where(eq(companySecretProposals.id, terminalSecret.id));
+    const [bindingStillPendingAfterNonAdmin] = await db
+      .select()
+      .from(companySecretProposals)
+      .where(eq(companySecretProposals.id, dependentBinding.id));
+    expect(secretStillPendingAfterNonAdmin?.status).toBe("pending");
+    expect(bindingStillPendingAfterNonAdmin?.status).toBe("pending");
+
+    // Admin actor closing/cancelling the issue expires the secret proposal and cascade-rejects its dependent binding.
+    const adminClosed = await interactionSvc.expirePendingInteractionsForTerminalIssue(
+      { id: fixture.issueId, companyId: fixture.companyId, status: "cancelled" },
+      { userId: adminUserId },
+    );
+    expect(adminClosed.map((row) => row.id)).toContain(terminalSecret.interactionId);
+
+    const [secretAfterAdminClose] = await db
+      .select()
+      .from(companySecretProposals)
+      .where(eq(companySecretProposals.id, terminalSecret.id));
+    const [bindingAfterAdminClose] = await db
+      .select()
+      .from(companySecretProposals)
+      .where(eq(companySecretProposals.id, dependentBinding.id));
+    expect(secretAfterAdminClose?.status).toBe("expired");
+    expect(bindingAfterAdminClose?.status).toBe("rejected");
   });
 });

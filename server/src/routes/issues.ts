@@ -19795,6 +19795,7 @@ export function issueRoutes(
           ).expirePendingInteractionsForTerminalIssue(issue, {
             agentId: actor.agentId,
             userId: actor.actorType === "user" ? actor.actorId : null,
+            authorizationActor: req.actor,
           });
           await logExpiredRequestConfirmations({
             issue,
@@ -22418,7 +22419,10 @@ export function issueRoutes(
       },
       withdrawInteractions: async (tx, interactionIds) => {
         const expired = await issueThreadInteractionService(tx as unknown as Db)
-          .expirePendingInteractionsForUndoneMessage(issue, interactionIds, { userId: actor.actorId });
+          .expirePendingInteractionsForUndoneMessage(issue, interactionIds, {
+            userId: actor.actorId,
+            authorizationActor: req.actor,
+          });
         return expired.map((interaction) => interaction.id);
       },
       recordUndo: async (tx, result) => {
@@ -24991,6 +24995,7 @@ export function issueRoutes(
           ).expirePendingInteractionsForTerminalIssue(currentIssue, {
             agentId: actor.agentId,
             userId: actor.actorType === "user" ? actor.actorId : null,
+            authorizationActor: req.actor,
           });
           await logExpiredRequestConfirmations({
             issue: currentIssue,
