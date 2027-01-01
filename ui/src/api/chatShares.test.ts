@@ -28,4 +28,11 @@ describe("chatSharesApi readers", () => {
       { signal },
     );
   });
+
+  it("passes the caller's abort signal with the request for a page of sent shares", async () => {
+    const { signal } = new AbortController();
+    await chatSharesApi.listSentPage("company-1", null, { signal });
+
+    expect(mockApi.get).toHaveBeenCalledWith("/companies/company-1/chat-shares/sent", { signal });
+  });
 });

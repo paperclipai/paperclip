@@ -21,8 +21,11 @@ export const chatSharesApi = {
       options,
     ),
   /** One page of the shares the caller sent, newest first. */
-  listSentPage: (companyId: string, before?: string | null) =>
-    api.get<SentChatSharesPage>(`/companies/${companyId}/chat-shares/sent${before ? `?before=${encodeURIComponent(before)}` : ""}`),
+  listSentPage: (companyId: string, before?: string | null, options?: RequestOptions) =>
+    api.get<SentChatSharesPage>(
+      `/companies/${companyId}/chat-shares/sent${before ? `?before=${encodeURIComponent(before)}` : ""}`,
+      options,
+    ),
   markUnread: (companyId: string, shareId: string) =>
     api.delete<{ readAt: null }>(`/companies/${companyId}/chat-shares/${shareId}/read`),
   get: (companyId: string, shareId: string, options?: RequestOptions) =>
