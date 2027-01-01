@@ -5149,7 +5149,9 @@ describe("personal Muse control plane",()=>{
     }
     await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, f.runId));
     await stale();
-    await db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, f.runId));
+    await db.update(heartbeatRuns).set({ status: "cancelled", nativeSessionId: randomUUID() }).where(eq(heartbeatRuns.id, f.runId));
+    await stale();
+    await db.update(heartbeatRuns).set({ nativeSessionId: f.assignment.normalizedSessionId }).where(eq(heartbeatRuns.id, f.runId));
     await db.update(assignments).set({ status: "accepted" }).where(eq(assignments.id, f.assignmentId));
     await stale();
     await db.update(assignments).set({ status: "fenced" }).where(eq(assignments.id, f.assignmentId));

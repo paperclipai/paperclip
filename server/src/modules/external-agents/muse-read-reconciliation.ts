@@ -51,14 +51,14 @@ async function review(
     .where(and(eq(bindings.companyId, companyId), eq(bindings.agentId, agentId))).orderBy(desc(bindings.generation)).limit(1);
   const [latest] = await (lock ? latestQuery.for("update") : latestQuery);
   const holdQuery = db.select({ id: holds.id, reported: holds.workerReportedAt, attested: holds.operatorAttestedAt,
-    session: assignments.normalizedSessionId, finished: runs.finishedAt }).from(holds)
+    session: assignments.normalizedSessionId, runSession: runs.nativeSessionId, finished: runs.finishedAt }).from(holds)
     .innerJoin(assignments, and(eq(assignments.id, holds.assignmentId), eq(assignments.companyId, companyId),
       eq(assignments.agentId, agentId), eq(assignments.bindingId, binding.id), eq(assignments.bindingGeneration, binding.generation),
       eq(assignments.runId, boundary.runId), eq(assignments.revision, boundary.assignmentRevision),
       eq(assignments.turnId, boundary.turnId), eq(assignments.status, "fenced"),
       isNotNull(assignments.claimedAt), isNotNull(assignments.nativeAcceptedAt)))
     .innerJoin(runs, and(eq(runs.id, boundary.runId), eq(runs.companyId, companyId), eq(runs.agentId, agentId),
-      eq(runs.runtimeMode, "native"), eq(runs.driverKind, "muse_external"), sql`${runs.nativeSessionId}::text = ${assignments.normalizedSessionId}`,
+      eq(runs.runtimeMode, "native"), eq(runs.driverKind, "muse_external"),
       inArray(runs.status, ["failed", "cancelled", "timed_out"]), isNotNull(runs.finishedAt)))
     .where(and(eq(holds.companyId, companyId), eq(holds.agentId, agentId), eq(holds.provider, "muse"),
       eq(holds.bindingId, binding.id), eq(holds.bindingGeneration, binding.generation), eq(holds.assignmentId, boundary.assignmentId),
@@ -74,7 +74,7 @@ async function review(
         sql`${mailbox.references}->'boundary' = ${holds.stopBoundary}`,
       )))));
   const [hold] = await (lock ? holdQuery.for("update", { of: holds }) : holdQuery);
-  if (!hold || !latest) return;
+  if (!hold || hold.runSession !== hold.session || !latest) return;
 
   const scope = and(eq(operations.assignmentId, boundary.assignmentId), eq(operations.companyId, companyId));
   const [last] = await db.select({ id: operations.requestId }).from(operations).where(scope)

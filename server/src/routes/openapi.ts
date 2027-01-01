@@ -19,7 +19,7 @@ import {
   writableKvLabelsRecordSchema,
 } from "@paperclipai/shared";
 import { catalogTeamInstallSchema, catalogTeamPreviewSchema, updateWorkspacePreferenceSchema, issueDocumentBatchQuerySchema } from "@paperclipai/shared";
-import { MUSE_ASSET_VERSION, MUSE_TASK_ACCESS_ASSET_VERSION, musePairingInputSchema, museStopBoundarySchema, museDetectorCleanupAttestationSchema, musePickupTargetSchema, musePickupSchema, createGrokInvitationSchema, configureGrokRoutineSchema, verifyGrokRoutineSchema, recoverGrokRoutineSchema, pairGrokBindingSchema, stopGrokWorkSchema, retryGrokDeliverySchema, updateFastResponseSchema } from "@paperclipai/shared";
+import { MUSE_ASSET_VERSION, MUSE_TASK_ACCESS_ASSET_VERSION, musePairingInputSchema, museStopBoundarySchema, museDetectorCleanupAttestationSchema, musePickupTargetSchema, musePickupSchema, museReconcileReadsSchema, createGrokInvitationSchema, configureGrokRoutineSchema, verifyGrokRoutineSchema, recoverGrokRoutineSchema, pairGrokBindingSchema, stopGrokWorkSchema, retryGrokDeliverySchema, updateFastResponseSchema } from "@paperclipai/shared";
 import { createDuetInvitationSchema, pairDuetBindingSchema, revokeDuetBindingSchema } from "@paperclipai/shared";
 import { slackTestMessageSchema, slackTestMessageResultSchema, slackManagerAuthorizationSchema, slackSetupOptionsSchema, slackManagedProvisionSchema, slackManagedResultSchema, slackRegistrationSchema, slackSetupActionSchema, slackInstallAuthorizationSchema, slackRegistrationStateSchema, slackAppConfigurationSchema, slackAvatarStateSchema, slackAccountStateSchema } from "@paperclipai/shared";
 import { experimentalApiMetadata } from "./experimental-api-metadata.js";
@@ -1854,7 +1854,7 @@ function resolveOperationAuthLevel(
   if (path === "/api/companies/{companyId}/duet-invitations"
       || path === "/api/companies/{companyId}/agents/{agentId}/duet-binding") return "board";
   if (path === "/api/companies/{companyId}/muse-invitations"
-      || /^\/api\/companies\/\{companyId\}\/agents\/\{agentId\}\/muse-binding(?:\/(?:verify|revoke|pickup|attest-stop|attest-detector-cleanup|qualification))?$/.test(path)) return "board";
+      || /^\/api\/companies\/\{companyId\}\/agents\/\{agentId\}\/muse-binding(?:\/(?:verify|revoke|pickup|attest-stop|attest-detector-cleanup|reconcile-reads|qualification))?$/.test(path)) return "board";
   if (path === "/api/companies/{companyId}/grok-invitations"
       || /^\/api\/companies\/\{companyId\}\/agents\/\{agentId\}\/grok-binding(?:\/(?:routine|verify|retry|stop|recover))?$/.test(path)) return "board";
   if (PUBLIC_OPERATIONS.has(key)) return "public";
@@ -1971,7 +1971,7 @@ function applyDocumentFixups(document: any): any {
                 ? { actor: "board_or_agent" }
                 : { actor: "public" };
 
-      if (isVoiceSessionOperation(path) || path === `${museBindingPath}/pickup`) {
+      if (isVoiceSessionOperation(path) || path === `${museBindingPath}/pickup` || path === `${museBindingPath}/reconcile-reads`) {
         operation.security = [{[BOARD_SESSION_AUTH_SCHEME]: []}];
         operation["x-paperclip-authorization"] = {actor: "board", sessionBound: true};
       }
@@ -15360,6 +15360,12 @@ registerCurrentRoute({
   summary: "Record operator confirmation that the exact remote Muse work boundary stopped",
   body: z.object({ boundary: museStopBoundarySchema, expectedRevision: z.number().int().positive(), workerStopped: z.literal(true) }).strict(),
   responses: { 200: r.ok(), ...museManagementErrors },
+});
+registerCurrentRoute({
+  method: "post", path: `${museBindingPath}/reconcile-reads`, tags: ["agents"],
+  summary: "Close a company owner's review of pending native reads after a Muse Stop attestation",
+  body: museReconcileReadsSchema,
+  responses: { 204: { description: "Review closed. Eligible queued work can start. Read results remain unknown." }, ...museManagementErrors },
 });
 registerCurrentRoute({
   method: "post", path: `${museBindingPath}/qualification`, tags: ["agents"],
