@@ -57,10 +57,20 @@ console.log("Fixture completed\\nsession_id: ${SESSION_ID}");
     expect(result.resultJson?.cost_usd).toBeCloseTo(0.0123, 6);
   });
 
+  it("still reads a reported dollar cost after other text", async () => {
+    const result = await execute(context("Done.\nTotal cost: $0.42"));
+    expect(result.costUsd).toBe(0.42);
+  });
+
   it("leaves the cost out when the output does not carry a number", async () => {
     const result = await execute(context("the round it spent."));
     expect(result.costUsd).toBeUndefined();
     expect(result.resultJson?.cost_usd ?? null).toBeNull();
+  });
+
+  it("leaves costUsd unset when prose ends in 'nothing spent.' (#16930)", async () => {
+    const result = await execute(context("No code, nothing spent."));
+    expect(result.costUsd).toBeUndefined();
   });
 
   it("still reports the session, so the next heartbeat can resume it", async () => {
