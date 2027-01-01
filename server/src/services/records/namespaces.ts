@@ -212,7 +212,7 @@ async function aggregateLowTrustWriteLockWarning(
     for (const perm of perms) {
       if (
         perm.principalType === "agent" &&
-        (perm.canCreate || perm.canUpdate || perm.canDelete)
+        (perm.canCreate || perm.canUpdate || perm.canDelete || perm.canManageSchema)
       ) {
         writers.push(perm.principalId);
         allWriterAgentIds.add(perm.principalId);

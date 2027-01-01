@@ -148,6 +148,7 @@ import {
   sameIds,
   startIssueChatBootstrap,
 } from "../lib/issue-chat-bootstrap";
+import { issueLiveRunsQueryOptions } from "../lib/issue-live-runs-query";
 import { hasFreshIssueChatFirstFrame, ISSUE_CHAT_BOOTSTRAP_FRESH_MS } from "../lib/issueChatBootstrapCache";
 import { isRestoredSavedRead, recordTaskOpen } from "../lib/persisted-query-cache";
 import {
@@ -1548,21 +1549,11 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     isError: liveRunsError,
     refetch: refetchLiveRuns,
   } = useQuery({
-    queryKey: queryKeys.issues.liveRuns(issueQueryRef),
-    queryFn: ({ signal }) =>
-      readFromIssueChatBootstrap(
-        queryClient,
-        queryKeys.issues.liveRuns(issueQueryRef),
-        issueQueryRef,
-        (item) => item.liveRuns,
-        (readOptions) => heartbeatsApi.liveRunsForIssue(issueQueryRef, readOptions),
-        { signal },
-      ),
+    ...issueLiveRunsQueryOptions(queryClient, issueQueryRef),
     enabled: !!issueId,
-    staleTime: ISSUE_CHAT_BOOTSTRAP_FRESH_MS,
     refetchInterval: (query) => liveRunRefetchInterval(hasLiveConnection, query.state, 1000),
     placeholderData:
-      keepPreviousDataForSameQueryTail<LiveRunForIssue[]>(issueQueryRef),
+      keepPreviousDataForSameQueryTail<LiveRunForIssue[], ReturnType<typeof queryKeys.issues.liveRuns>>(issueQueryRef),
   });
   const liveRunCount = liveRuns?.length ?? 0;
   const activeRunQueryEnabled =
@@ -3618,25 +3609,13 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
     recordIssueDetailReadiness({ issue: !!loadedIssue, comments: !commentsLoading, interactions: !interactionsLoading, attachments: !attachmentsLoading, "work-products": !workProductsLoading });
   }, [isEmbeddedPanel, issueId, loadedIssue, commentsLoading, interactionsLoading, attachmentsLoading, workProductsLoading]);
 
-  const { data: liveRunSummary = EMPTY_LIVE_RUN_SUMMARY } = useQuery<LiveRunForIssue[], Error, LiveRunSummary>(
+  const { data: liveRunSummary = EMPTY_LIVE_RUN_SUMMARY } = useQuery(
     {
-      queryKey: queryKeys.issues.liveRuns(issueId!),
-      // Shares the chat's read: whichever observer mounts first must not send
-      // its own request while the page's bootstrap is loading.
-      queryFn: ({ signal }) =>
-        readFromIssueChatBootstrap(
-          queryClient,
-          queryKeys.issues.liveRuns(issueId!),
-          issueId!,
-          (item) => item.liveRuns,
-          (readOptions) => heartbeatsApi.liveRunsForIssue(issueId!, readOptions),
-          { signal },
-        ),
+      ...issueLiveRunsQueryOptions(queryClient, issueId!),
       enabled: !!issueId,
-      staleTime: ISSUE_CHAT_BOOTSTRAP_FRESH_MS,
       refetchInterval: (query) => liveRunRefetchInterval(hasLiveConnection, query.state, 3000),
       select: summarizeLiveRuns,
-      placeholderData: keepPreviousDataForSameQueryTail<LiveRunForIssue[]>(
+      placeholderData: keepPreviousDataForSameQueryTail<LiveRunForIssue[], ReturnType<typeof queryKeys.issues.liveRuns>>(
         issueId ?? "pending",
       ),
     },

@@ -328,6 +328,18 @@ it("keeps Retry for a Retry declined for its requester's access, since a new cli
     .toMatchObject({ state: "failed", canRetry: true, retryWait: { reason: "retry_authority_denied" } });
 });
 
+it("preserves the Duet expiry warning when a Retry waits for new authority", () => {
+  const failed = { ...run, errorCode: "native_provider_terminal_failed", resultJson: null, expiredAcceptedAssignment: "claude_duet" as const };
+  const state = { run: failed, agent, paused: false, approval: false };
+  for (const [executionWaitReason, canRetry] of [["retry_authority_denied", true], ["previous_execution_unverified", false]] as const) {
+    const retryWait = { id: "retry", requestedAt: new Date(), sourceRunId: failed.id, executionWaitReason };
+    expect(projectTaskInterruption(issue, { ...state, retryWait })).toMatchObject({
+      state: "failed", canRetry, expiredAcceptedAssignment: "claude_duet", retryWait: { reason: executionWaitReason },
+    });
+  }
+  expect(projectTaskInterruption({ ...issue, status: "done" }, state)).not.toHaveProperty("expiredAcceptedAssignment");
+});
+
 it("preserves the actual workspace preparation error without changing retry authority", () => {
   const failedRun = { ...run, errorCode: "workspace_validation_failed",
     error: "The selected project has no repository source for a remote workspace.", resultJson: null };

@@ -341,6 +341,7 @@ export function attentionRoutes(
               interactionId: sourceId,
               body: { reason: reason ?? undefined },
               actor: getActorInfo(req),
+              authorizationActor: req.actor,
               allowClosedIssueForHuman: true,
               handledFor,
             });

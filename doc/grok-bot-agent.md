@@ -106,7 +106,9 @@ Check the chat for the saved answer.
 Refreshing the chat restores the wait from the saved offer. Acceptance clears
 the pickup status. If the run is still **Working** a minute after it started,
 Paperclip shows the connection link. Personal chats and turns with a queued
-message also remind you that you don’t need to resend it. Both survive a reload. The chat footer suggests checking
+message also remind you that you don’t need to resend it. Both survive a reload.
+The reminder and the link disappear when you stop that run or see its
+answer in a task or personal chat. The chat footer suggests checking
 the Grok Bot desktop app for approvals. Paperclip cannot tell whether
 Grok is waiting for approval. In Grok Bot, review the requested action and
 destination before approving or declining. If you decline a simple reply,
