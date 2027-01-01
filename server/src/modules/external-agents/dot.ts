@@ -1295,7 +1295,8 @@ function createBroker(db: Db) {
     ): Promise<Record<string, unknown>> {
       try {
         if (ids.kind === "combined") return await this.dotAcceptAndReply(principal, assignmentId, ids, report);
-        return await this.dotFinishInline(principal, assignmentId, ids, report, feedbackReceipts);
+        return await this.dotFinishInline(principal, assignmentId, ids, report, feedbackReceipts,
+          performance.now() + CONNECTED_RECEIPT_WAIT_MS);
       } catch (error) {
         if (!(error instanceof HttpError && error.status === 409 ||
           error instanceof McpOAuthError && error.status === 409 && error.code === "access_denied")) throw error;
@@ -1357,7 +1358,7 @@ function createBroker(db: Db) {
       ids: DotReplyIds,
       report: z.infer<typeof directChatReplyReportSchema>,
       feedbackReceipts: string[],
-      replyDeadline?: number,
+      replyDeadline: number,
     ): Promise<Record<string, unknown>> {
       const { finishRequestId: requestId, reportRequestId } = ids;
       const { binding, assignment } = await authorizeAssignment(principal, assignmentId, true);
