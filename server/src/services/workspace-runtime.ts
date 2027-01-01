@@ -4244,7 +4244,7 @@ async function restoreGitWorktree(
       ? await refreshRemoteTrackingBaseRef(repoRoot, reuseBaseRef, input.resolveGitAuth)
       : [];
     const currentBaseRefSha = reuseBaseRef ? await resolveBaseRefSha(repoRoot, reuseBaseRef) : null;
-    if (reuseBaseRef && realized.branchName) {
+    if (realized.branchCreatedByRuntime && reuseBaseRef && realized.branchName) {
       await ensureGitBranchUpstream(repoRoot, realized.branchName, reuseBaseRef, input.recorder);
     }
     // An unstarted-worktree refresh can fast-forward the checked-out branch.
@@ -4357,7 +4357,7 @@ async function restoreGitWorktree(
     created = true;
   }
 
-  if (restoreBaseRef) {
+  if (realized.branchCreatedByRuntime && restoreBaseRef) {
     await ensureGitBranchUpstream(repoRoot, branchName, restoreBaseRef, input.recorder);
   }
   const baseDrift = await inspectExecutionWorkspaceBaseDrift({

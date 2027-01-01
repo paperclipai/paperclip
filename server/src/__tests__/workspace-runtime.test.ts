@@ -973,6 +973,32 @@ describeEmbeddedPostgres("repository-scoped task worktree preparation", () => {
     await expect(readGit(repoRoot, ["config", "--get", `branch.${workspace.branchName}.merge`])).rejects.toThrow();
   });
 
+  it.each(["present", "missing"] as const)("leaves an untracked pinned branch untracked when its worktree is %s on reopen", async worktree => {
+    const { repoRoot } = await fixture();
+    const input = request(repoRoot, "TASK-1");
+    const branch = "release/frozen";
+    await runGit(repoRoot, ["branch", "--no-track", branch, "origin/master"]);
+    const workspace = await realizeExecutionWorkspace({
+      ...input,
+      config: { workspaceStrategy: { type: "git_worktree", baseRef: "origin/master", existingBranch: branch } },
+    });
+    if (worktree === "missing") await runGit(repoRoot, ["worktree", "remove", workspace.cwd]);
+
+    const reopened = await ensurePersistedExecutionWorkspaceAvailable({
+      base: input.base, issue: input.issue, agent: input.agent,
+      workspace: {
+        ...persistedWorkspace(workspace),
+        metadata: { ...RUNTIME_OWNED_GIT_BRANCH_METADATA, createdByRuntime: false, baseRefSha: workspace.baseRefSha },
+      },
+      recorder: await operationRecorder(),
+    });
+
+    expect(reopened).toMatchObject({ cwd: workspace.cwd, branchName: branch, branchCreatedByRuntime: false });
+    expect(await readGit(workspace.cwd, ["branch", "--show-current"])).toBe(branch);
+    await expect(readGit(repoRoot, ["config", "--get", `branch.${branch}.remote`])).rejects.toThrow();
+    await expect(readGit(repoRoot, ["config", "--get", `branch.${branch}.merge`])).rejects.toThrow();
+  });
+
   it("waits out another process's brief config lock during upstream setup instead of failing the task start", async () => {
     const { repoRoot } = await fixture();
     const input = request(repoRoot, "TASK-1");
@@ -988,6 +1014,7 @@ describeEmbeddedPostgres("repository-scoped task worktree preparation", () => {
           ...operation,
           run: async reportProgress => {
             await fs.writeFile(configLock, "test-owned config lock\n", { flag: "wx" });
+            // test-budget:allow-sleep: Hold a real Git config lock longer than Git's own one-second wait.
             const release = setTimeout(() => { void fs.rm(configLock, { force: true }); }, longerThanGitWaitsMs);
             try { return await operation.run(reportProgress); }
             finally {
