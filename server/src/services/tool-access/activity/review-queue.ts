@@ -1,11 +1,62 @@
 import { writeToolReviewChange } from "../../tool-review-work-notifications.js";
-import { and, desc, eq, inArray } from "drizzle-orm";
+import { and, desc, eq, inArray, ne, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { toolApplications, toolActionRequests, toolCatalogEntries, toolConnections, toolInvocations } from "@paperclipai/db";
-import type { ToolActionRequestListItem, ToolActionRequestStatus } from "@paperclipai/shared";
+import {
+  agents,
+  authUsers,
+  heartbeatRuns,
+  issues,
+  toolApplications,
+  toolActionRequests,
+  toolCatalogEntries,
+  toolConnections,
+  toolInvocations,
+} from "@paperclipai/db";
+import {
+  agentAvatarUrl,
+  deriveAgentUrlKey,
+  resolveAgentAppearance,
+  type ToolActionRequestListItem,
+  type ToolActionRequestStatus,
+} from "@paperclipai/shared";
+import { inTextArray, inUuidArray } from "../../../database-id-filter.js";
+import { filterReadableAgentsForPrivacy } from "../../agent-privacy.js";
+import { issueReadSqlCondition, type AuthorizationActor } from "../../authorization.js";
 import { readSignedToolArgumentsPayload, TOOL_ACTION_REQUEST_SIGNING_GRACE_MS } from "../../tool-content-guards.js";
-import { toToolActionRequest } from "./projection.js";
+import { toToolActionRequest, userFallbackName } from "./projection.js";
 import { googleWorkspaceCatalogToolTitle } from "../../google-workspace-rest-dispatch.js";
+
+function resolveDisplayAgentId(
+  request: typeof toolActionRequests.$inferSelect,
+  invocation: typeof toolInvocations.$inferSelect | undefined,
+): string | null {
+  if (request.requestedByAgentId) return request.requestedByAgentId;
+  if (!request.requestedByUserId && invocation?.actorType === "agent") {
+    return invocation.agentId ?? null;
+  }
+  return null;
+}
+
+function resolveResponsibleUserId(
+  request: typeof toolActionRequests.$inferSelect,
+  run: { responsibleUserId: string | null } | undefined,
+  issue:
+    | {
+        responsibleUserId: string | null;
+        conversationUserId: string | null;
+        createdByUserId: string | null;
+      }
+    | undefined,
+): string | null {
+  return (
+    run?.responsibleUserId ??
+    issue?.responsibleUserId ??
+    issue?.conversationUserId ??
+    request.requestedByUserId ??
+    issue?.createdByUserId ??
+    null
+  );
+}
 /** Pending requests stay hidden until signing completes; invalid signatures are cancelled. */
 export function createToolActionReviewQueue(db: Db) {
   return {
@@ -13,9 +64,13 @@ export function createToolActionReviewQueue(db: Db) {
      * List "Ask first" action requests for the review queue, enriched with the
      * connection/app context the prosumer card renders. Defaults to pending.
      */
-listActionRequests: async (
+    listActionRequests: async (
       companyId: string,
       status: ToolActionRequestStatus = "pending",
+      options?: {
+        actor?: AuthorizationActor;
+        issueReadCondition?: SQL<boolean>;
+      },
     ): Promise<ToolActionRequestListItem[]> => {
       const requests = await db
         .select()
@@ -128,15 +183,154 @@ listActionRequests: async (
             .filter(Boolean),
         ),
       ] as string[];
-      const connections = connectionIds.length
-        ? await db
-            .select()
-            .from(toolConnections)
-            .where(inArray(toolConnections.id, connectionIds))
-        : [];
+      const catalogEntryIds = [
+        ...new Set(
+          visibleInvocations
+            .map((invocation) => invocation.catalogEntryId)
+            .filter(Boolean),
+        ),
+      ] as string[];
+      const agentIds = [
+        ...new Set(
+          visibleRequests
+            .map((request) =>
+              resolveDisplayAgentId(request, invocationById.get(request.invocationId)),
+            )
+            .filter(Boolean),
+        ),
+      ] as string[];
+      const issueIds = [
+        ...new Set(
+          visibleRequests
+            .flatMap((request) => [
+              request.issueId,
+              invocationById.get(request.invocationId)?.issueId,
+            ])
+            .filter(Boolean),
+        ),
+      ] as string[];
+      const runIds = [
+        ...new Set(
+          visibleInvocations
+            .map((invocation) => invocation.runId)
+            .filter(Boolean),
+        ),
+      ] as string[];
+
+      const issueReadCondition =
+        issueIds.length > 0
+          ? (options?.issueReadCondition ??
+              (options?.actor
+                ? await issueReadSqlCondition(db, options.actor)
+                : ne(issues.visibility, "private")))
+          : undefined;
+
+      const [connections, catalogEntries, agentRows, issueRows, runRows] =
+        await Promise.all([
+          connectionIds.length
+            ? db
+                .select()
+                .from(toolConnections)
+                .where(
+                  and(
+                    eq(toolConnections.companyId, companyId),
+                    inUuidArray(toolConnections.id, connectionIds),
+                  ),
+                )
+            : Promise.resolve([]),
+          catalogEntryIds.length
+            ? db
+                .select()
+                .from(toolCatalogEntries)
+                .where(inUuidArray(toolCatalogEntries.id, catalogEntryIds))
+            : Promise.resolve([]),
+          agentIds.length
+            ? db
+                .select({
+                  id: agents.id,
+                  companyId: agents.companyId,
+                  name: agents.name,
+                  status: agents.status,
+                  appearance: agents.appearance,
+                  visibility: agents.visibility,
+                  privacyOwnerUserId: agents.privacyOwnerUserId,
+                  ownerTeamId: agents.ownerTeamId,
+                })
+                .from(agents)
+                .where(
+                  and(
+                    eq(agents.companyId, companyId),
+                    inUuidArray(agents.id, agentIds),
+                  ),
+                )
+            : Promise.resolve([]),
+          issueIds.length
+            ? db
+                .select({
+                  id: issues.id,
+                  identifier: issues.identifier,
+                  title: issues.title,
+                  status: issues.status,
+                  responsibleUserId: issues.responsibleUserId,
+                  conversationUserId: issues.conversationUserId,
+                  createdByUserId: issues.createdByUserId,
+                })
+                .from(issues)
+                .where(
+                  and(
+                    eq(issues.companyId, companyId),
+                    inUuidArray(issues.id, issueIds),
+                    issueReadCondition,
+                  ),
+                )
+            : Promise.resolve([]),
+          runIds.length
+            ? db
+                .select({
+                  id: heartbeatRuns.id,
+                  responsibleUserId: heartbeatRuns.responsibleUserId,
+                })
+                .from(heartbeatRuns)
+                .where(
+                  and(
+                    eq(heartbeatRuns.companyId, companyId),
+                    inUuidArray(heartbeatRuns.id, runIds),
+                  ),
+                )
+            : Promise.resolve([]),
+        ]);
+
+      const readableAgentRows = options?.actor
+        ? await filterReadableAgentsForPrivacy(db, companyId, options.actor, agentRows)
+        : agentRows.filter((row) => row.visibility !== "private");
+
       const connectionById = new Map(
         connections.map((connection) => [connection.id, connection]),
       );
+      const catalogById = new Map(
+        catalogEntries.map((entry) => [entry.id, entry]),
+      );
+      const agentById = new Map(readableAgentRows.map((agent) => [agent.id, agent]));
+      const issueById = new Map(issueRows.map((issue) => [issue.id, issue]));
+      const runById = new Map(runRows.map((run) => [run.id, run]));
+
+      const requestContexts = visibleRequests.map((request) => {
+        const invocation = invocationById.get(request.invocationId);
+        const displayAgentId = resolveDisplayAgentId(request, invocation);
+        const issueId = request.issueId ?? invocation?.issueId ?? null;
+        const issue = issueId ? issueById.get(issueId) : undefined;
+        const run = invocation?.runId
+          ? runById.get(invocation.runId)
+          : undefined;
+        const responsibleUserId = resolveResponsibleUserId(request, run, issue);
+        return {
+          request,
+          invocation,
+          displayAgentId,
+          issue,
+          responsibleUserId,
+        };
+      });
 
       const applicationIds = [
         ...new Set(
@@ -145,35 +339,40 @@ listActionRequests: async (
             .filter(Boolean),
         ),
       ] as string[];
-      const applications = applicationIds.length
-        ? await db
-            .select()
-            .from(toolApplications)
-            .where(inArray(toolApplications.id, applicationIds))
-        : [];
-      const applicationById = new Map(
-        applications.map((application) => [application.id, application]),
-      );
-
-      const catalogEntryIds = [
+      const responsibleUserIds = [
         ...new Set(
-          visibleInvocations
-            .map((invocation) => invocation.catalogEntryId)
+          requestContexts
+            .map((context) => context.responsibleUserId)
             .filter(Boolean),
         ),
       ] as string[];
-      const catalogEntries = catalogEntryIds.length
-        ? await db
-            .select()
-            .from(toolCatalogEntries)
-            .where(inArray(toolCatalogEntries.id, catalogEntryIds))
-        : [];
-      const catalogById = new Map(
-        catalogEntries.map((entry) => [entry.id, entry]),
-      );
 
-      return visibleRequests.map((request) => {
-        const invocation = invocationById.get(request.invocationId);
+      const [applications, userRows] = await Promise.all([
+        applicationIds.length
+          ? db
+              .select()
+              .from(toolApplications)
+              .where(inUuidArray(toolApplications.id, applicationIds))
+          : Promise.resolve([]),
+        responsibleUserIds.length
+          ? db
+              .select({
+                id: authUsers.id,
+                name: authUsers.name,
+                email: authUsers.email,
+                image: authUsers.image,
+              })
+              .from(authUsers)
+              .where(inTextArray(authUsers.id, responsibleUserIds))
+          : Promise.resolve([]),
+      ]);
+
+      const applicationById = new Map(
+        applications.map((application) => [application.id, application]),
+      );
+      const userById = new Map(userRows.map((user) => [user.id, user]));
+
+      return requestContexts.map(({ request, invocation, displayAgentId, issue, responsibleUserId }) => {
         const connection = invocation?.connectionId
           ? connectionById.get(invocation.connectionId)
           : undefined;
@@ -183,15 +382,55 @@ listActionRequests: async (
         const catalogEntry = invocation?.catalogEntryId
           ? catalogById.get(invocation.catalogEntryId)
           : undefined;
+        const agent = displayAgentId ? agentById.get(displayAgentId) : undefined;
+        const user = responsibleUserId
+          ? userById.get(responsibleUserId)
+          : undefined;
+
         return {
           request: toToolActionRequest(request),
           toolName: invocation?.toolName ?? catalogEntry?.toolName ?? "",
-          toolTitle: googleWorkspaceCatalogToolTitle(connection?.config?.sourceTemplateKey, catalogEntry?.toolName ?? invocation?.toolName ?? "", catalogEntry?.title),
+          toolTitle: googleWorkspaceCatalogToolTitle(
+            connection?.config?.sourceTemplateKey,
+            catalogEntry?.toolName ?? invocation?.toolName ?? "",
+            catalogEntry?.title,
+          ),
           connectionId: connection?.id ?? invocation?.connectionId ?? null,
           connectionName: connection?.name ?? null,
           applicationName: application?.name ?? null,
           riskLevel: catalogEntry?.riskLevel ?? null,
           requestedByAgentId: request.requestedByAgentId ?? null,
+          requestedByAgent: agent
+            ? {
+                id: agent.id,
+                name: agent.name,
+                urlKey: deriveAgentUrlKey(agent.name, agent.id),
+                status: agent.status,
+                appearance: agent.appearance ?? null,
+                avatarUrl: agentAvatarUrl(
+                  resolveAgentAppearance(agent.appearance, agent.id),
+                ),
+              }
+            : null,
+          responsibleUser: responsibleUserId
+            ? {
+                id: responsibleUserId,
+                name:
+                  user?.name?.trim() ||
+                  user?.email?.trim() ||
+                  userFallbackName(responsibleUserId),
+                avatarUrl: user?.image ?? null,
+              }
+            : null,
+          task: issue
+            ? {
+                id: issue.id,
+                identifier: issue.identifier ?? null,
+                title: issue.title,
+                status: issue.status ?? null,
+              }
+            : null,
+          runId: invocation?.runId ?? null,
         };
       });
     }

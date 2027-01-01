@@ -357,6 +357,16 @@ Refusals:
 GET /api/issues/{issueId}/comments
 ```
 
+The `session_starts` view loads earlier session dividers without fetching the messages between them. It requires the same issue read permissions.
+
+```
+GET /api/issues/{issueId}/comments?view=session_starts&after={commentId}&order=desc&limit=50
+```
+
+Pass the ID of a saved session boundary on this issue as `after`. The view returns non-deleted session marker comments strictly older than the cursor, newest first by `createdAt` and then ID. The default and maximum page size is 50 markers, regardless of the number of intervening messages. Use the last returned ID as `after` to read the next page.
+
+Descending order is the default. The view returns `[]` for `order=asc`, a missing or invalid cursor, a cursor from another issue, a cursor without a session generation greater than one, or no earlier markers. When available, `conversationSessionStartedAt` records when the reset completed. Use it to place the divider after replies from the previous session. Pagination still uses the comment's original `createdAt`.
+
 Comments returned by comment-read endpoints (`GET /api/issues/{issueId}/comments`, `GET /api/issues/{issueId}/recent-comments`, `GET /api/issues/{ref}/chat-bootstrap`, `GET /api/companies/{companyId}/agent-chats/bootstrap`, and `GET /api/companies/by-prefix/{prefix}/agent-chats/{agentRef}/bootstrap`) may include an optional `referencedAttachments` array when the comment body links to `/api/attachments/{attachmentId}/content` URLs (including attachments owned by other readable tasks in the same company):
 
 ```json

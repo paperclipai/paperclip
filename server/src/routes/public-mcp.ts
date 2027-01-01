@@ -10,7 +10,7 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprot
 import { z } from "zod";
 import { type PublicMcpEvents } from "../services/public-mcp/events.js";
 import type { PublicMcpToolExtension } from "../services/public-mcp/dot-runner.js";
-import { withAgentMcpSpan } from "../services/public-mcp/agent-mcp-timing.js";
+import { withAgentMcpRequest, withAgentMcpSpan } from "../services/public-mcp/agent-mcp-timing.js";
 import { McpEventError } from "../services/public-mcp/event-webhooks.js";
 import { DOT_RUNNER_MCP_PATH, DOT_RUNNER_MCP_SCOPES, mcpConsentSchema, mcpInvitation, mcpSetupUrl } from "@paperclipai/shared";
 import { renderMcpSetup, mcpSetupMarkdown } from "../services/public-mcp/setup.js";
@@ -81,6 +81,7 @@ export function publicMcpIngressRoutes(oauth: PublicMcpOAuth, execute: ReturnTyp
     res.setHeader("Referrer-Policy", "no-referrer");
     next();
   });
+  if (agentConnection) router.post(endpoint, (_req, _res, next) => withAgentMcpRequest(next));
   router.use(["/.well-known/oauth-protected-resource", metadataPath, endpoint, oauthPath + "/register", oauthPath + "/authorize", oauthPath + "/token"], async (_req, _res, next) => {
     await oauth.assertEnabled();
     next();

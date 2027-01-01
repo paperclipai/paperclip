@@ -1222,6 +1222,7 @@ export interface IssueComment {
    */
   referencedAttachments?: IssueCommentReferencedAttachment[];
   conversationSessionGeneration?: number | null;
+  conversationSessionStartedAt?: Date | null;
   id: string;
   companyId: string;
   issueId: string;
@@ -1732,10 +1733,16 @@ export interface RequestConfirmationToolActionPayload {
 export interface RequestConfirmationSecretProposalPayload {
   version: 1;
   proposalId: string;
+  /** "secret" for a newly suggested company secret, "binding" (default for legacy rows) for binding an existing secret. */
+  proposalKind?: "secret" | "binding";
   sourceSecretLabel: string;
-  configPath: string;
-  targetAgentId: string;
-  targetAgentName: string;
+  proposedKey?: string | null;
+  proposedDescription?: string | null;
+  configPath?: string | null;
+  targetAgentId?: string | null;
+  targetAgentName?: string | null;
+  proposedByAgentId?: string | null;
+  proposedByAgentName?: string | null;
   justification: string;
   expiresAt: string;
 }
@@ -2178,6 +2185,7 @@ export interface UndoIssueMessageResult {
 /** Bounded cold-open window; the complete chronological feed stays paginated. */
 export interface IssueRecentComments {
   latestCommentId: string | null;
+  conversationBoundaryCommentId?: string | null;
   oldestCommentId?: string | null;
   comments: IssueComment[];
   hasMore: boolean;

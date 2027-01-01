@@ -29,8 +29,14 @@ import {
 import { badRequest, conflict, forbidden, notFound, unprocessable } from "../../errors.js";
 import { isUniqueViolation } from "../../db-errors.js";
 import { isLowTrustRecordActor } from "./trust-policy.js";
+import {
+  assertDatabaseOwnerTeamGrantInTx,
+  assertLowTrustCanCreateAccessMode,
+  assertLowTrustCanUpdateAccessMode,
+  resolveDatabaseCreateAccessModeInTx,
+  resolveDatabaseUpdateNamespacePolicyInTx,
+} from "./low-trust-db-policy.js";
 import { resolveActorResponsibleUserIds } from "../authorization-read-scope.js";
-import { teamService } from "../teams.js";
 import {
   assertCanCreateRecordDatabase,
   assertDatabasePermission,
@@ -318,6 +324,9 @@ export async function createDatabase(
       );
     }
 
+    const lowTrustCreator = isLowTrustRecordActor(actor);
+    assertLowTrustCanCreateAccessMode(actor, input.accessMode);
+
     let resolvedAccessMode = input.accessMode;
     const ownerTeamId = input.ownerTeamId ?? null;
     let ownerTeamDefaultVisibility: string | null = null;
@@ -336,14 +345,7 @@ export async function createDatabase(
       if (!ownerTeam) {
         throw unprocessable("Owner team must be an active team in this company");
       }
-      if (actor) {
-        await teamService(tx as unknown as Db).assertTeamGrantAllowed({
-          companyId,
-          teamId: ownerTeamId,
-          actor: toAuthorizationActorForRecords(actor, companyId),
-          target: { resourceType: "record_database", via: "owner_team" },
-        });
-      }
+      await assertDatabaseOwnerTeamGrantInTx(tx, { companyId, actor, ownerTeamId, action: "create" });
       ownerTeamDefaultVisibility = ownerTeam.defaultResourceVisibility;
     }
 
@@ -351,16 +353,12 @@ export async function createDatabase(
     // so creating a team-owned database inside a private namespace without an explicit
     // accessMode override inherits the namespace's privacy policy and grants.
     const inheritedNamespacePolicy =
-      resolvedAccessMode === undefined
+      resolvedAccessMode === undefined || lowTrustCreator
         ? await findNearestNamespacePolicyInTx(tx, companyId, input.path)
         : null;
-    if (resolvedAccessMode === undefined && inheritedNamespacePolicy) {
-      resolvedAccessMode = inheritedNamespacePolicy.namespace.accessMode;
-    }
-    if (resolvedAccessMode === undefined && ownerTeamDefaultVisibility !== null) {
-      resolvedAccessMode =
-        ownerTeamDefaultVisibility === "team_private" ? "restricted" : "company_open";
-    }
+    resolvedAccessMode = await resolveDatabaseCreateAccessModeInTx(tx, {
+      companyId, actor, requestedAccessMode: resolvedAccessMode, ownerTeamId, ownerTeamDefaultVisibility, inheritedNamespacePolicy,
+    });
 
     const now = new Date();
     let createdDb: RecordDatabaseRow;
@@ -565,6 +563,7 @@ export async function updateDatabase(
       throw notFound(`Record database "${dbRef}" not found`);
     }
     await assertDatabasePermission(tx, existing, actor, "manage_schema");
+    assertLowTrustCanUpdateAccessMode(actor, existing, input.accessMode);
 
     const nextPath = input.path ?? existing.path;
     const willBeActive =
@@ -639,11 +638,8 @@ export async function updateDatabase(
         throw unprocessable("Owner team must be an active team in this company");
       }
       if (actor && input.ownerTeamId !== (existing.ownerTeamId ?? null)) {
-        await teamService(tx as unknown as Db).assertTeamGrantAllowed({
-          companyId,
-          teamId: input.ownerTeamId,
-          actor: toAuthorizationActorForRecords(actor, companyId),
-          target: { resourceType: "record_database", resourceId: existing.id, via: "owner_team" },
+        await assertDatabaseOwnerTeamGrantInTx(tx, {
+          companyId, actor, ownerTeamId: input.ownerTeamId, action: "manage_schema", database: existing,
         });
       }
     }
@@ -652,16 +648,16 @@ export async function updateDatabase(
     // open database into a private namespace) without an explicit accessMode override,
     // tighten it to match the target namespace policy.
     const isRestoring = existing.archivedAt !== null && input.archived === false;
-    const targetNamespacePolicy =
-      (nextPath !== existing.path || isRestoring) &&
-      input.accessMode === undefined &&
-      existing.accessMode === "company_open"
-        ? await findNearestNamespacePolicyInTx(tx, companyId, nextPath)
-        : null;
-    const tightenToNamespacePolicy =
-      targetNamespacePolicy?.namespace.accessMode === "restricted"
-        ? targetNamespacePolicy
-        : null;
+    const tightenToNamespacePolicy = await resolveDatabaseUpdateNamespacePolicyInTx(tx, {
+      companyId,
+      actor,
+      existing,
+      inputAccessMode: input.accessMode,
+      inputOwnerTeamId: input.ownerTeamId,
+      nextPath,
+      isRestoring,
+      findNearestNamespacePolicy: () => findNearestNamespacePolicyInTx(tx, companyId, nextPath),
+    });
     const effectiveNextAccessMode =
       input.accessMode ?? (tightenToNamespacePolicy ? "restricted" : undefined);
 

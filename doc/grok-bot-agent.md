@@ -106,7 +106,9 @@ Check the chat for the saved answer.
 Refreshing the chat restores the wait from the saved offer. Acceptance clears
 the pickup status. If the run is still **Working** a minute after it started,
 Paperclip shows the connection link. Personal chats and turns with a queued
-message also remind you that you don’t need to resend it. Both survive a reload. The chat footer suggests checking
+message also remind you that you don’t need to resend it. Both survive a reload.
+The reminder and the link disappear when you stop that run or see its
+answer in a task or personal chat. The chat footer suggests checking
 the Grok Bot desktop app for approvals. Paperclip cannot tell whether
 Grok is waiting for approval. In Grok Bot, review the requested action and
 destination before approving or declining. If you decline a simple reply,
@@ -411,6 +413,10 @@ to response headers. The later `paperclip_grok_ack_wake` call records Bot
 contact. For combined replies, the time until Runner acceptance also includes
 Grok preparing the answer. The `mcp.agent.call` span separates offer loading,
 acceptance and short or full reply handling without recording message text.
+Match the inline wake and reply by `paperclip.task.run.run_id`. Use
+[`paperclip.mcp.request_to_call_ms`](observability.md#agent-mcp-tool-calls)
+to separate Paperclip's request handling from the gap between the two calls.
+The remaining gap includes transport time and work in the Bot.
 For a failed authenticated wake acknowledgment, `paperclip.mcp.outcome`
 distinguishes `reconnecting`, `rejected` and `failed`. The classification
 excludes request arguments and exception text.
@@ -454,6 +460,11 @@ Inspect a rejected delivery before using **Retry rejected delivery**. An uncerta
 outcome needs inspection and explicit recovery; it is never sent again automatically.
 Saved work remains on the task if execution fails. Reverify after clearing an
 inspected recovery hold before admitting another assignment.
+
+If an accepted assignment expires, the task and Inbox can warn that Grok Bot
+may still be working. Before choosing **Retry**, check the Grok Bot desktop
+app for unfinished work and review any recovery hold in the agent’s **Runtime**
+tab. Retry does not clear a hold or verify the routine.
 
 New assignments remain in the durable queue while the Grok connection is
 unverified, revoked, or held for recovery. Readiness is checked before claiming

@@ -21,6 +21,7 @@ import { MUSE_PUBLIC_ROUTES, MUSE_CLIENT_VERSION, MUSE_TASK_ACCESS_CLIENT_VERSIO
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { registerMusePickupCases } from "./helpers/muse-foreground-cases.js";
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
+import { captureTransactionQueries, explainGenericPlan } from "./helpers/query-plan.js";
 import { canStartNewExternalBotWork } from "../services/heartbeat/external-bot-admission.js";
 import { museOAuth } from "../services/muse-oauth.js";
 import { createPublicMcpOAuth, hashMcpSecret } from "../services/public-mcp/oauth.js";
@@ -197,7 +198,7 @@ describe("personal Muse control plane",()=>{
       await f.detach();
     }
   }, 10_000);
-  it("refreshes Muse chat after committed offer and acceptance only once each", async () => {
+  it("refreshes Muse chat once per offer, full response, claim and native acceptance", async () => {
     const connection = await fixture();
     const updates: Array<Record<string, unknown>> = [];
     const unsubscribe = subscribeCompanyLiveEvents(connection.company.id, event => {
@@ -205,17 +206,39 @@ describe("personal Muse control plane",()=>{
         updates.push(event.payload);
     });
     const f = await active(connection);
+    let release!: () => void;
+    const allowSettle = new Promise<void>(done => { release = done; });
+    const settle = f.port.settle.bind(f.port);
+    f.port.settle = async event => { await allowSettle; await settle(event); };
     try {
       const signal = { issueId: f.issue.id, runId: f.runId, agentId: f.agent.id, executionProjectionChanged: true };
       expect(updates).toEqual([signal]);
+      await db.update(nativeRunFinalizations).set({ phase: "observed" }).where(eq(nativeRunFinalizations.runId, f.runId));
+      const offer = offerControls(f);
+      await offer.identify("10");
+      await offer.pickup();
+      expect(updates).toEqual([signal, signal]);
       const requestId = randomUUID();
       const accept = { version: 1, command: "accept", assignmentId: f.assignment.id, requestId } as const;
+      const operation = f.broker.act(f.subject, accept);
+      await expect.poll(() => f.sent.length).toBe(1);
+      await expect(offer.recover()).rejects.toThrow();
+      const pending = await executionProjectionForRun(db, f.company.id, f.runId);
+      const beforeSettlement = [...updates];
+      release();
+      expect(await operation).toMatchObject({ status: "accepted" });
+      expect(pending).toMatchObject({ phase: "waiting_for_provider", label: "Acceptance unconfirmed",
+        cause: "muse_claimed", nextAction: expect.stringContaining("Muse claimed the task"), canStop: true });
+      expect(beforeSettlement).toEqual([signal, signal, signal]);
       expect(await f.broker.act(f.subject, accept)).toMatchObject({ status: "accepted" });
       await f.port.settle({ sourceEventId: "settle_" + requestId, payload: {
         binding: f.ref, requestId, outcome: { status: "accepted" },
       } });
-      expect(updates).toEqual([signal, signal]);
+      expect(updates).toEqual([signal, signal, signal, signal]);
+      expect(f.sent).toHaveLength(1);
+      expect(await executionProjectionForRun(db, f.company.id, f.runId)).toMatchObject({ phase: "working", cause: null });
     } finally {
+      release();
       unsubscribe();
       await f.detach();
     }
@@ -3904,6 +3927,37 @@ describe("personal Muse control plane",()=>{
     };
   }
 
+  it("locates the Muse offer by assignment across retained mailbox history", async () => {
+    const connection = await oauthFixture(true);
+    const prior = await active(connection);
+    await prior.detach();
+    await db.update(assignments).set({ status: "settled" }).where(eq(assignments.id, prior.assignment.id));
+    await db.execute(sql`insert into muse_mailbox_items
+      (company_id, binding_id, binding_generation, assignment_id, kind, source_event_id, "references")
+      select ${prior.company.id}, ${prior.binding.id}, ${prior.binding.generation}, ${prior.assignment.id},
+        'operation_result', 'retained-' || i, '{}'::jsonb from generate_series(1, 4096) i`);
+    const f = await active(connection);
+    const offer = offerControls(f);
+    try {
+      await offer.identify("10");
+      await db.execute(sql`analyze muse_mailbox_items`);
+      const { result, queries } = await captureTransactionQueries(db, wrappedDb => {
+        const reader: typeof db = Object.create(wrappedDb);
+        const broker = museRunnerBroker(reader, { publicOrigin: oauthOrigin });
+        return offerControls({ ...f, broker }).read();
+      });
+      expect(result).toMatchObject({ assignmentId: f.assignment.id, status: "offered" });
+      const lookup = queries.find(({ query }) => /from "muse_mailbox_items".*for update/is.test(query));
+      expect(lookup).toBeDefined();
+      const plan = await explainGenericPlan(db, lookup!);
+      expect(plan).toContainEqual(expect.objectContaining({ index: "muse_mailbox_offer_idx" }));
+      expect(await offer.read()).toMatchObject({ status: "already_presented", revision: f.assignment.revision });
+      expect(f.sent).toHaveLength(0);
+    } finally {
+      await f.detach();
+    }
+  });
+
   it.each(["10", "11"] as const)("closes the foreground assignment read with the unclaimed v%s offer", async version => {
     const f = await active(await oauthFixture(true));
     const offer = offerControls(f);
@@ -4217,6 +4271,50 @@ describe("personal Muse control plane",()=>{
     } finally { await f.detach(); }
   });
 
+  it("preserves the only full v10 response when a board listener fails", async () => {
+    const f = await active(await oauthFixture(true));
+    const offer = offerControls(f);
+    const listener = vi.fn(() => { throw new Error("Board unavailable"); });
+    const unsubscribe = subscribeCompanyLiveEvents(f.company.id, event => {
+      if (event.type === "heartbeat.run.progress" && event.payload.executionProjectionChanged) listener();
+    });
+    try {
+      await offer.identify("10");
+      expect(await offer.pickup()).toHaveProperty("offer");
+      expect(await offer.read()).toMatchObject({ status: "already_presented" });
+      expect(listener).toHaveBeenCalledOnce();
+    } finally { unsubscribe(); await f.detach(); }
+  });
+
+  it("keeps the board on the unaccepted v10 offer after a lost pickup response", async () => {
+    const f = await active(await oauthFixture(true));
+    const offer = offerControls(f);
+    const updates: unknown[] = [];
+    const unsubscribe = subscribeCompanyLiveEvents(f.company.id, event => {
+      if (event.type === "heartbeat.run.progress" && event.payload.executionProjectionChanged) updates.push(event.payload);
+    });
+    const project = () => executionProjectionForRun(db, f.company.id, f.runId);
+    try {
+      await db.update(nativeRunFinalizations).set({ phase: "observed" }).where(eq(nativeRunFinalizations.runId, f.runId));
+      await offer.identify("10");
+      expect(await project()).toMatchObject({ label: "Waiting for Muse", canStop: true });
+      await offer.pickup();
+      expect(await offer.pickup()).toMatchObject({ status: "already_presented", revision: f.assignment.revision });
+      const waiting = { phase: "waiting_for_provider", cause: "muse_offer_presented", label: "Awaiting Muse acceptance", canStop: true };
+      expect(await project()).toMatchObject(waiting);
+      await db.update(bindings).set({ receiverContactAt: new Date(Date.now() - 341_000) }).where(eq(bindings.id, f.binding.id));
+      expect(await offer.recover()).toHaveProperty("original");
+      expect(await project()).toMatchObject(waiting);
+      await db.update(assignments).set({ revision: f.assignment.revision + 1 }).where(eq(assignments.id, f.assignment.id));
+      expect(await project()).toMatchObject({ cause: "muse_receiver_wait" });
+      expect(updates).toEqual([{ issueId: f.issue.id, runId: f.runId, agentId: f.agent.id, executionProjectionChanged: true }]);
+      expect(f.sent).toHaveLength(0);
+      await db.update(assignments).set({ revision: f.assignment.revision, acceptBy: new Date(Date.now() - 1000) })
+        .where(eq(assignments.id, f.assignment.id));
+      expect(await project()).toMatchObject({ cause: "muse_offer_expiring" });
+    } finally { unsubscribe(); await f.detach(); }
+  });
+
   it.each(["10", "11"] as const)("fences v%s offer inspection and acceptance as soon as Stop is requested", async version => {
     const f = await active();
     const offer = offerControls(f);
@@ -4227,6 +4325,9 @@ describe("personal Muse control plane",()=>{
         await db.update(heartbeatRuns).set({ resultJson }).where(eq(heartbeatRuns.id, f.runId));
         await expect(offer.recover()).rejects.toMatchObject({ status: 403 });
         await expect(offer.accept()).rejects.toMatchObject({ status: 403 });
+        expect(await executionProjectionForRun(db, f.company.id, f.runId)).toMatchObject({
+          phase: "finishing", cause: "muse_stopping", label: "Stopping in Paperclip", canStop: false,
+        });
       }
       expect(f.sent).toHaveLength(0);
       const [assignment] = await db.select().from(assignments).where(eq(assignments.id, f.assignment.id));
@@ -4243,14 +4344,18 @@ describe("personal Muse control plane",()=>{
       const requestId = randomUUID();
       expect(await offer.accept(requestId)).toMatchObject({ status: "accepted" });
       expect(await offer.read()).toMatchObject({ status: "accepted", assignmentId: f.assignment.id });
+      await db.update(nativeRunFinalizations).set({ phase: "observed" }).where(eq(nativeRunFinalizations.runId, f.runId));
+      expect(await executionProjectionForRun(db, f.company.id, f.runId)).toMatchObject({ phase: "working", cause: null });
       const [pending] = await db.update(heartbeatRuns).set({
         resultJson: { executionCancellation: { state: "requested", requestedAt: new Date().toISOString() } },
       }).where(eq(heartbeatRuns.id, f.runId)).returning({ status: heartbeatRuns.status, phase: heartbeatRuns.nativePhase });
       expect(pending.status).toBe("running");
       expect(["turn_stopping", "turn_stopped"]).not.toContain(pending.phase);
       await expect(offer.read()).rejects.toMatchObject({ status: 403 });
+      expect(await executionProjectionForRun(db, f.company.id, f.runId)).toMatchObject({ cause: "muse_stopping", canStop: false });
       const stopId = randomUUID();
       await f.port.dispatch({ sourceEventId: stopId, payload: { kind: "authority_revoked", binding: f.ref } });
+      expect(await executionProjectionForRun(db, f.company.id, f.runId)).toMatchObject({ cause: "muse_stopping", canStop: false });
       expect(await museReceiver(db).signal(f.binding.id, oauthResource)).toEqual(offer.expectedSignal(stopId));
       expect((await offer.pickup()).items).toContainEqual(expect.objectContaining({ kind: "authority_revoked" }));
       const before = (await f.broker.bindingForAgent(f.company.id, f.agent.id))!;
@@ -4329,7 +4434,7 @@ describe("personal Muse control plane",()=>{
       const requestId = randomUUID();
       const held = { status: "held", requestId, assignmentId: f.assignment.id };
       await db.update(nativeRunFinalizations).set({ phase: "observed" }).where(eq(nativeRunFinalizations.runId, f.runId));
-      expect(await executionProjectionForRun(db, f.company.id, f.runId)).toMatchObject({ label: "Waiting for Muse" });
+      expect(await executionProjectionForRun(db, f.company.id, f.runId)).toMatchObject({ cause: "muse_offer_presented" });
       expect(await offer.hold(requestId)).toEqual(held);
       expect(await executionProjectionForRun(db, f.company.id, f.runId)).toMatchObject({
         label: "Muse paused for review", cause: "muse_offer_held", canStop: true,
@@ -4345,7 +4450,8 @@ describe("personal Muse control plane",()=>{
       await db.update(assignments).set({ acceptBy: new Date(Date.now() - 1_000) }).where(eq(assignments.id, f.assignment.id));
       expect(await offer.hold(requestId)).toEqual(held);
       await expect(offer.hold()).rejects.toThrow();
-      expect(updates).toEqual([{ issueId: f.issue.id, runId: f.runId, agentId: f.agent.id, executionProjectionChanged: true }]);
+      const progress = { issueId: f.issue.id, runId: f.runId, agentId: f.agent.id, executionProjectionChanged: true };
+      expect(updates).toEqual([progress, progress]);
       expect(f.sent).toHaveLength(0);
       expect(send).not.toHaveBeenCalled();
     } finally { unsubscribe(); await detach(); }

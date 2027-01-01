@@ -152,10 +152,18 @@ for this workload; everything else from
 
 Filter `mcp.agent.call` spans by `paperclip.mcp.tool`. The
 `paperclip.mcp.agent_hash` field correlates authenticated calls under both
-normal ingress sampling and standalone sampling. For Dot assignment calls
-that pass authorization, `paperclip.task.run.run_id` uses the same truncated
-SHA-256 as the Runner trace. Calls denied before assignment authorization can
-still have an agent hash. They carry no run hash.
+normal ingress sampling and standalone sampling. When a Grok or Dot tool
+authorizes an assignment, `paperclip.task.run.run_id` can link it to Runner
+with the same truncated SHA-256. For example, a Grok wake that loads an
+inline offer and its combined reply share the run hash. A verification wake
+or a call denied before assignment authorization carries no run hash.
+
+For a recognized Grok or Dot tool, `paperclip.mcp.request_to_call_ms`
+measures time from the agent MCP POST route to the start of the tool span.
+It includes the enablement check, authentication, protocol handling and tool
+lookup. It excludes earlier middleware, gateway and network time, and the
+tool itself. Subtract this duration from the tool start time to estimate
+when the request entered the route, even if the HTTP parent was unsampled.
 
 The `paperclip.mcp.outcome` value for Dot is `completed`, `pending`,
 `rejected`, `unknown`, or `failed`. The last three also set span
