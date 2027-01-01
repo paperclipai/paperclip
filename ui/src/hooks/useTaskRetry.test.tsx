@@ -3,7 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Issue } from "@paperclipai/shared";
+import type { Issue, TaskInterruptionPresentation } from "@paperclipai/shared";
 import { useTaskRetry } from "./useTaskRetry";
 import { ExecutionBlockerNotice } from "../components/ExecutionBlockerNotice";
 import { ApiError } from "../api/client";
@@ -26,6 +26,31 @@ describe("optimistic task Retry", () => {
   });
   afterEach(async () => { await act(async () => root.unmount()); client.clear(); container.remove(); vi.useRealTimers(); });
   async function render(task = issue) { await act(async () => root.render(<QueryClientProvider client={client}><View task={task} /></QueryClientProvider>)); }
+  it("lets the operator check expired accepted Duet work before a manual Retry", async () => {
+    const retry = vi.fn();
+    const presentation: TaskInterruptionPresentation = { intentId: null, responsibility: "system", state: "failed", canRetry: true,
+      nextRetryAt: null, userAction: null, sourceRunIds: ["run"], observedRunId: "run", expiredAcceptedAssignment: "claude_duet" };
+    const show = (allowed: boolean, value = presentation) => act(async () => root.render(<ExecutionBlockerNotice
+      presentation={value} canRetry={allowed} onRetry={retry} />));
+    await show(false);
+    expect(container.textContent).toContain("Claude Duet may still be working");
+    expect(container.querySelector("button")).toBeNull();
+    await show(true);
+    expect(container.querySelector("a")?.href).toBe("https://claude.ai/duet");
+    expect(container.textContent).toContain("before retrying");
+    const retryWait = { reason: "retry_authority_denied", message: "Retry could not start with the requesting user's access." };
+    await show(true, { ...presentation, retryWait });
+    expect(container.textContent).toContain(retryWait.message);
+    expect(container.textContent).toContain("Claude Duet may still be working");
+    expect(container.querySelector("a")?.href).toBe("https://claude.ai/duet");
+    expect(retry).not.toHaveBeenCalled();
+    await act(async () => container.querySelector("button")!.click());
+    expect(retry).toHaveBeenCalledOnce();
+    await show(true, { ...presentation, canRetry: false,
+      retryWait: { reason: "previous_execution_unverified", message: "Paperclip could not confirm the previous stop." } });
+    expect(container.textContent).toContain("Claude Duet may still be working");
+    expect(container.querySelector("button")).toBeNull();
+  });
   it("shows the saved-work continuation path after normal Retry is definitively denied", async () => {
     const message = "This attempt already recorded a result. Send a new message on the task to continue from the saved work.";
     vi.mocked(issuesApi.retryTask).mockRejectedValue(new ApiError(message, 409,

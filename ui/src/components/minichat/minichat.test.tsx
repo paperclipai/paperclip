@@ -4,8 +4,9 @@ import { act, useMemo } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import type { Agent, Issue } from "@paperclipai/shared";
 import { QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useLocation } from "react-router-dom";
 import { agentChatsApi } from "@/api/agentChats";
+import { heartbeatsApi, type LiveRunForIssue } from "@/api/heartbeats";
 import { issuesApi } from "@/api/issues";
 import { ApiError } from "@/api/client";
 import * as companyContext from "@/context/CompanyContext";
@@ -247,6 +248,181 @@ describe("MinichatProvider and SentFromContextBadge", () => {
       });
     }
     expect(sortCalls).toBe(1);
+  });
+
+  it.each([
+    ["openai_dot", "running", "Waiting for Dot pickup", false],
+    ["openai_dot", "running", "Waiting for Dot", true],
+    ["grok_bot", "running", "Waiting for Grok Bot", false],
+    ["muse", "running", "Waiting for Muse", false],
+    ["claude_duet", "queued", "Waiting for Claude Duet", false],
+    ["codex", "running", null, false],
+  ])("uses the expected minichat status and handoff for %s (%s, %s)", async (provider, status, label, routed) => {
+    const connectivity = createConnectivityStore({ browserOnline: true });
+    const client = createAppQueryClient({ connectivity });
+    const chat = { id: "chat", companyId: "company", conversationAgentId: "agent", conversationUserId: "reader" } as Issue;
+    client.setQueryData(queryKeys.auth.session, { user: { id: "reader" } });
+    client.setQueryData(queryKeys.agents.list("company"), [{
+      id: "agent", name: "Test agent", urlKey: "test-agent", status: "running",
+      adapterType: "paperclip_runner", adapterConfig: { provider },
+      runtimeConfig: routed ? { aiConnection: { mode: "router", connectionId: "00000000-0000-4000-8000-000000000001" } } : {},
+    }]);
+    vi.spyOn(companyContext, "useCompany").mockReturnValue({
+      selectedCompanyId: "company", selectedCompany: { issuePrefix: "PAP" },
+    } as ReturnType<typeof companyContext.useCompany>);
+    vi.spyOn(agentChatsApi, "ensure").mockResolvedValue(chat);
+    vi.spyOn(agentChatsApi, "list").mockResolvedValue([chat]);
+    vi.spyOn(issuesApi, "listComments").mockResolvedValue([]);
+    const startedAt = new Date(Date.now() - 61_000).toISOString();
+    const run = {
+      id: "run", agentId: "agent", issueId: "chat", status, adapterType: "paperclip_runner",
+      createdAt: startedAt, startedAt, execution: { phase: "waiting_for_provider", label, lastConfirmedActivityAt: startedAt },
+    } as LiveRunForIssue;
+    const readRuns = vi.spyOn(heartbeatsApi, "liveRunsForIssue").mockResolvedValue([run]);
+    let state: ReturnType<typeof useMinichat>;
+    let pathname = "";
+    function Host() {
+      state = useMinichat();
+      pathname = useLocation().pathname;
+      return <MinichatHost />;
+    }
+    root = createRoot(container);
+    try {
+      await act(async () => root!.render(<QueryClientProvider client={client}><ThemeProvider>
+        <MemoryRouter initialEntries={["/OTHER/routines"]}><MinichatProvider><Host /></MinichatProvider></MemoryRouter>
+      </ThemeProvider></QueryClientProvider>));
+      await act(async () => state.openMinichat(SAMPLE_RECORD_CONTEXT, "company"));
+      if (label === null) {
+        await vi.waitFor(() => expect(container.textContent).toContain("Working…"));
+        expect(readRuns).not.toHaveBeenCalled();
+        return;
+      }
+      const statusRow = () => Array.from(container.querySelectorAll('[role="status"]')).find(node => node.textContent === label);
+      await vi.waitFor(() => expect(statusRow()).toBeDefined());
+      const handoff = Array.from(container.querySelectorAll<HTMLAnchorElement>("a"))
+        .find(link => link.textContent === "Open full chat");
+      expect(handoff?.getAttribute("href")).toBe("/PAP/chats/test-agent");
+      expect(container.textContent).not.toContain("Working…");
+      expect(container.textContent?.includes("for any approval request")).toBe(provider === "openai_dot" && !routed);
+      expect(readRuns).toHaveBeenCalledTimes(1);
+      expect(readRuns.mock.calls[0]?.[0]).toBe("chat");
+      if (routed) {
+        readRuns.mockResolvedValue([{ ...run, execution: { ...run.execution!, phase: "working", label: "Working" } }]);
+        await act(async () => { await client.invalidateQueries({ queryKey: queryKeys.issues.liveRuns(chat.id) }); });
+        await vi.waitFor(() => expect(container.querySelector('[role="status"]')?.textContent).toBe("Working"));
+        expect(container.textContent).not.toContain("for any approval request");
+      }
+      await act(async () => handoff!.click());
+      expect(pathname).toBe("/PAP/chats/test-agent");
+      expect(container.querySelector('[data-testid="minichat-thread"]')).toBeNull();
+    } finally {
+      await act(async () => root?.unmount());
+      root = null;
+      client.clear();
+      connectivity.dispose();
+    }
+  });
+
+  it("keeps Dot status through progress and clears delayed guidance when the run finishes", async () => {
+    const connectivity = createConnectivityStore({ browserOnline: true });
+    const client = createAppQueryClient({ connectivity });
+    const chat = { id: "chat", companyId: "company", conversationAgentId: "agent", conversationUserId: "reader" } as Issue;
+    client.setQueryData(queryKeys.auth.session, { user: { id: "reader" } });
+    client.setQueryData(queryKeys.agents.list("company"), [{
+      id: "agent", name: "Dot", urlKey: "dot", status: "running",
+      adapterType: "paperclip_runner", adapterConfig: { provider: "openai_dot" },
+    }]);
+    vi.spyOn(companyContext, "useCompany").mockReturnValue({
+      selectedCompanyId: "company", selectedCompany: { issuePrefix: "PAP" },
+    } as ReturnType<typeof companyContext.useCompany>);
+    vi.spyOn(agentChatsApi, "ensure").mockResolvedValue(chat);
+    vi.spyOn(agentChatsApi, "list").mockResolvedValue([chat]);
+    const readComments = vi.spyOn(issuesApi, "listComments").mockResolvedValue([]);
+    const startedAt = new Date(Date.now() - 61_000).toISOString();
+    const waiting = {
+      id: "first", agentId: "agent", issueId: "chat", status: "running", adapterType: "paperclip_runner",
+      createdAt: startedAt, startedAt,
+      execution: { phase: "waiting_for_provider", label: "Waiting for Dot", lastConfirmedActivityAt: startedAt },
+    } as LiveRunForIssue;
+    const successor = { ...waiting, id: "next", execution: { ...waiting.execution!, phase: "working" as const, label: "Working" } };
+    const readRuns = vi.spyOn(heartbeatsApi, "liveRunsForIssue").mockResolvedValue([waiting]);
+    const reply = (runId: string) => ({
+      id: "reply-" + runId, companyId: "company", issueId: "chat", authorType: "agent" as const,
+      authorAgentId: "agent", authorUserId: null, metadata: null, presentation: null,
+      createdAt: new Date(), updatedAt: new Date(), body: "Reply for " + runId, createdByRunId: runId,
+    });
+    let state: ReturnType<typeof useMinichat>;
+    function Host() {
+      state = useMinichat();
+      return <MinichatHost />;
+    }
+    root = createRoot(container);
+    try {
+      await act(async () => root!.render(<QueryClientProvider client={client}><ThemeProvider>
+        <MemoryRouter initialEntries={["/PAP/routines"]}><MinichatProvider><Host /></MinichatProvider></MemoryRouter>
+      </ThemeProvider></QueryClientProvider>));
+      const open = () => act(async () => state.openMinichat(SAMPLE_RECORD_CONTEXT, "company"));
+      const refresh = () => act(async () => {
+        await Promise.all([
+          client.invalidateQueries({ queryKey: queryKeys.issues.liveRuns(chat.id) }),
+          client.invalidateQueries({ queryKey: queryKeys.issues.comments(chat.id) }),
+        ]);
+      });
+      const status = () => container.querySelector('[role="status"]')?.textContent;
+      await open();
+      await vi.waitFor(() => expect(status()).toBe("Waiting for Dot"));
+      const handoff = Array.from(container.querySelectorAll<HTMLAnchorElement>("a"))
+        .find(link => link.textContent === "Open full chat");
+      await act(async () => handoff!.click());
+      expect(container.querySelector('[data-testid="minichat-thread"]')).toBeNull();
+
+      readRuns.mockResolvedValue([successor]);
+      readComments.mockResolvedValue([reply("first")]);
+      await open();
+      await vi.waitFor(() => expect(status()).toBe("Working"));
+      await vi.waitFor(() => expect(container.textContent).toContain("Reply for first"));
+      expect(container.textContent).toContain("for any approval request");
+      expect(container.textContent).not.toContain("Waiting for Dot");
+
+      readComments.mockResolvedValue([{ ...reply("next"), id: "progress", body: "Still checking" }, reply("first")]);
+      await refresh();
+      await vi.waitFor(() => expect(container.textContent).toContain("Still checking"));
+      expect(status()).toBe("Working");
+      expect(container.textContent).toContain("for any approval request");
+
+      readRuns.mockResolvedValue([{ ...successor, execution: { ...successor.execution, phase: "finishing", label: "Finishing" } }]);
+      readComments.mockResolvedValue([reply("next"), reply("first")]);
+      await refresh();
+      await vi.waitFor(() => expect(container.textContent).toContain("Reply for next"));
+      expect(status()).toBe("Finishing");
+      expect(container.textContent).not.toContain("for any approval request");
+
+      vi.useFakeTimers();
+      readRuns.mockResolvedValue([]);
+      await refresh();
+      await vi.waitFor(() => expect(status()).toBeUndefined());
+      readRuns.mockClear();
+      await act(async () => vi.advanceTimersByTimeAsync(6100));
+      expect(readRuns).not.toHaveBeenCalled();
+      expect(container.textContent).not.toContain("for any approval request");
+      expect(container.textContent).not.toContain("Working…");
+
+      readRuns.mockRejectedValue(new ApiError("Forbidden", 403, null));
+      await refresh();
+      await vi.waitFor(() => expect(status()).toBe("Chat status unavailable"));
+      readRuns.mockClear();
+      await act(async () => vi.advanceTimersByTimeAsync(6100));
+      expect(readRuns).not.toHaveBeenCalled();
+      expect(container.textContent).toContain("Open full chat");
+      expect(container.textContent).not.toContain("Waiting for Dot");
+      expect(container.textContent).not.toContain("Working…");
+    } finally {
+      vi.useRealTimers();
+      await act(async () => root?.unmount());
+      root = null;
+      client.clear();
+      connectivity.dispose();
+    }
   });
 
   it.each([false, true])("refreshes the open minichat session divider after 41 later messages (retry: %s)", async retry => {

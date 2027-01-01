@@ -191,6 +191,7 @@ export function useTaskRunLiveUpdates(scope: {
   issueId: string | null | undefined;
   issueQueryRef: string;
   assigneeAgentId: string | null | undefined;
+  reconcileOnFirstConnect?: boolean;
 }): boolean {
   const connected = useHasCompanyLiveConnection(scope.companyId);
   const queryClient = useQueryClient();
@@ -264,7 +265,7 @@ export function useTaskRunLiveUpdates(scope: {
         if (hasCompanyLiveRunMismatch(state.dataUpdatedAt)) return false;
         return Date.now() - state.dataUpdatedAt < ISSUE_CHAT_BOOTSTRAP_FRESH_MS;
       };
-      if (reconnectedAfterDisconnect) {
+      if (reconnectedAfterDisconnect || (transitionedToConnected && scope.reconcileOnFirstConnect)) {
         refreshRuns();
       } else if (transitionedToConnected) {
         for (const queryKey of [queryKeys.issues.liveRuns(scope.issueQueryRef), queryKeys.issues.activeRun(scope.issueQueryRef)]) {
@@ -293,7 +294,7 @@ export function useTaskRunLiveUpdates(scope: {
       }
     }
     return () => { owner.active = false; };
-  }, [connected, queryClient, refreshRuns, scope.companyId, scope.issueId, scope.issueQueryRef, scope.assigneeAgentId]);
+  }, [connected, queryClient, refreshRuns, scope.companyId, scope.issueId, scope.issueQueryRef, scope.assigneeAgentId, scope.reconcileOnFirstConnect]);
   useCompanyLiveEvent((event) => {
     if (event.companyId !== scope.companyId || !scope.issueId ||
       (event.type !== "heartbeat.run.queued" && event.type !== "heartbeat.run.status")) return;
@@ -2835,6 +2836,18 @@ function invalidateActivityQueries(
 
   if (action?.startsWith("ai_connection.") || action?.startsWith("connection_grant.")) {
     queryClient.invalidateQueries({ queryKey: queryKeys.aiConnections.all(companyId) });
+  }
+
+  if (
+    entityType === "company_secret_proposal" ||
+    action?.startsWith("secret.proposal.") ||
+    (action?.startsWith("issue.thread_interaction_") &&
+      readString(details?.serverOwnedPayload) === "secretProposal")
+  ) {
+    queryClient.invalidateQueries({ queryKey: ["secret-proposals", companyId] });
+    if (action === "secret.proposal.approved") {
+      queryClient.invalidateQueries({ queryKey: queryKeys.secrets.list(companyId) });
+    }
   }
 
   if (action?.startsWith("primary_agent.") || action?.startsWith("agent.") || action?.startsWith("resource_membership.")) {

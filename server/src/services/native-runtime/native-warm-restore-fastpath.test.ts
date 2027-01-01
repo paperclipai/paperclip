@@ -354,4 +354,63 @@ describe("resolveResumedIncompleteHarnessRecovery", () => {
     expect(decision).toBe("fail_closed");
     expect(claim).not.toHaveBeenCalled();
   });
+
+  it("skips backup restore and claims the untouched session when this backend already archived continuity state", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "pc-in-backend-break-"));
+    tempDirs.push(root);
+    const restore = vi.fn(async () => {
+      const current = path.join(root, "failover-backups", "current");
+      await mkdir(current, { recursive: true });
+      await writeFile(path.join(current, "manifest.json"), JSON.stringify({
+        schema: "paperclip.native-harness-backup.v1", normalizedSessionId: "session-1", runnerInstanceId: "runner-same",
+      }));
+    });
+    const retiredSource = vi.fn(async () => false);
+    const claim = vi.fn(async () => true);
+
+    const decision = await resolveResumedIncompleteHarnessRecovery({
+      root,
+      backupAvailable: false,
+      incompleteReason: "unavailable",
+      reusableLeaseConfigured: true,
+      restartableBootstrap: false,
+      restoreDurableBackup: restore,
+      takeProvenBootstrapRestart: vi.fn(async () => false),
+      retiredSourceBackupAuthorized: retiredSource,
+      claimUntouchedRemoteSession: claim,
+      continuityArchivedInBackend: true,
+    });
+
+    expect(restore).not.toHaveBeenCalled();
+    expect(retiredSource).not.toHaveBeenCalled();
+    expect(claim).toHaveBeenCalledTimes(1);
+    expect(decision).toBe("untouched_session");
+  });
+
+  it.each([
+    { label: "remote state is not unavailable", incompleteReason: "provider_unopened", claimResult: true, expectedClaimCalls: 0 },
+    { label: "claiming the untouched remote session fails", incompleteReason: "unavailable", claimResult: false, expectedClaimCalls: 1 },
+  ] as const)("fails closed after in-backend continuity archive when $label", async ({ incompleteReason, claimResult, expectedClaimCalls }) => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "pc-in-backend-break-fail-"));
+    tempDirs.push(root);
+    const restore = vi.fn(async () => undefined);
+    const claim = vi.fn(async () => claimResult);
+
+    const decision = await resolveResumedIncompleteHarnessRecovery({
+      root,
+      backupAvailable: false,
+      incompleteReason,
+      reusableLeaseConfigured: true,
+      restartableBootstrap: false,
+      restoreDurableBackup: restore,
+      takeProvenBootstrapRestart: vi.fn(async () => false),
+      retiredSourceBackupAuthorized: vi.fn(async () => false),
+      claimUntouchedRemoteSession: claim,
+      continuityArchivedInBackend: true,
+    });
+
+    expect(restore).not.toHaveBeenCalled();
+    expect(claim).toHaveBeenCalledTimes(expectedClaimCalls);
+    expect(decision).toBe("fail_closed");
+  });
 });
