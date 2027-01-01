@@ -5647,5 +5647,97 @@ describeEmbeddedPostgres("Record file, image, and video attachments & private as
         { createdByAgentId: standardAgent!.id },
       ),
     ).rejects.toThrow(/Only human board users/);
+
+    // 3l. Team-owned DB creation cannot bypass a restricted namespace that grants the agent no access
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/folders/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        prefix: "private-no-lt-ns",
+        accessMode: "restricted",
+        permissions: [
+          {
+            principalType: "user",
+            principalId: ownerUserId,
+            canRead: true,
+            canCreate: true,
+            canUpdate: true,
+            canDelete: true,
+            canManageSchema: true,
+          },
+        ],
+      })
+      .expect(200);
+    await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("authorization", `Bearer ${lowTrustToken}`)
+      .send({
+        path: "private-no-lt-ns/team-bypass-attempt",
+        name: "Team Bypass Attempt",
+        ownerTeamId: ltOnlyTeam!.id,
+      })
+      .expect(403);
+
+    // 3m. Batch list effectivePermissions, folder write-lock warnings, and single-DB enforcement
+    // all treat schema-only or write-only standard-trust grants as exposure
+    const schemaExposedDb = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ path: "lt-exposure-ns/schema-exposed", name: "Schema Exposed DB", accessMode: "restricted" })
+      .expect(201);
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/${schemaExposedDb.body.id}/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        accessMode: "restricted",
+        permissions: [
+          {
+            principalType: "agent",
+            principalId: lowTrustAgent!.id,
+            canRead: true,
+            canCreate: true,
+            canUpdate: true,
+            canDelete: true,
+            canManageSchema: true,
+          },
+          {
+            principalType: "agent",
+            principalId: standardAgent!.id,
+            canRead: false,
+            canCreate: false,
+            canUpdate: false,
+            canDelete: false,
+            canManageSchema: true,
+          },
+        ],
+      })
+      .expect(200);
+
+    // Single-DB enforcement blocks writes/schema edits
+    await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${schemaExposedDb.body.id}/columns`)
+      .set("authorization", `Bearer ${lowTrustToken}`)
+      .send({ key: "blocked_by_std_schema", name: "Blocked", kind: "text" })
+      .expect(403);
+
+    // Batch list effectivePermissions agrees (writes & manage_schema reported as false)
+    const listRes = await request(app)
+      .get(`/api/companies/${companyId}/record-databases`)
+      .set("authorization", `Bearer ${lowTrustToken}`)
+      .expect(200);
+    const listedSchemaExposed = (listRes.body.databases as Array<{
+      id: string;
+      effectivePermissions?: Record<string, boolean>;
+    }>).find((d) => d.id === schemaExposedDb.body.id);
+    expect(listedSchemaExposed?.effectivePermissions?.create).toBe(false);
+    expect(listedSchemaExposed?.effectivePermissions?.manage_schema).toBe(false);
+
+    // Folder write-lock warning agrees (blockedByStandardTrustReaders: true)
+    const exposureWarnRes = await request(app)
+      .get(`/api/companies/${companyId}/record-databases/folders/permissions`)
+      .query({ prefix: "lt-exposure-ns" })
+      .set("x-test-user-id", ownerUserId)
+      .expect(200);
+    expect(exposureWarnRes.body.lowTrustWriteLockWarning.blockedByStandardTrustReaders).toBe(true);
   });
 });

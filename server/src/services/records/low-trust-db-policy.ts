@@ -6,6 +6,7 @@ import { teamService } from "../teams.js";
 import {
   areAgentsPositivelyLowTrust,
   HUMAN_ONLY_RECORD_ROLES,
+  recordPermissionRowGrantsStandardTrustExposure,
   teamContainsStandardTrustAgents,
 } from "../low-trust-privacy.js";
 import {
@@ -29,25 +30,6 @@ export interface NamespacePolicyForLowTrustCheck {
   permissions: readonly EvaluableRecordDatabasePermission[];
 }
 
-function rowGrantsAnyCapability(row: EvaluableRecordDatabasePermission): boolean {
-  return (
-    row.canRead ||
-    row.canCreate ||
-    row.canUpdate ||
-    row.canDelete ||
-    row.canManageSchema
-  );
-}
-
-/**
- * Returns true if any standard-trust agent, mixed-trust team, or non-human role
- * holds ANY capability (read, create, update, delete, or manage_schema) on the
- * database or its owning team, or if `accessMode !== "restricted"`.
- *
- * This is stricter than read-only checks because `manage_schema` is read-equivalent
- * (a standard-trust principal with `manage_schema` can open the database or grant
- * itself read) and write/upsert endpoints return record payloads.
- */
 export async function hasStandardTrustAgentExposureOnDatabase(
   tx: DbOrTx,
   companyId: string,
@@ -56,7 +38,7 @@ export async function hasStandardTrustAgentExposureOnDatabase(
 ): Promise<boolean> {
   if (database.accessMode !== "restricted") return true;
 
-  const activeRows = permissionRows.filter(rowGrantsAnyCapability);
+  const activeRows = permissionRows.filter(recordPermissionRowGrantsStandardTrustExposure);
   for (const row of activeRows) {
     if (
       row.principalType === "role" &&
@@ -232,7 +214,7 @@ export async function assertLowTrustNamespacePlacementAllowedInTx(
   const nsHasStandardExposure = await hasStandardTrustAgentExposureOnDatabase(
     tx,
     input.companyId,
-    { accessMode: "restricted", ownerTeamId: input.ownerTeamId },
+    { accessMode: "restricted", ownerTeamId: null },
     namespacePolicy.permissions,
   );
   if (nsHasStandardExposure) {
@@ -248,12 +230,15 @@ export async function assertLowTrustNamespacePlacementAllowedInTx(
     );
   }
 
+  // Evaluate namespace access strictly from the namespace's own grants — never
+  // pass the new/target database's `ownerTeamId`, or a team-owned DB could
+  // bypass a restricted namespace that grants the actor no access.
   const nsPerms = evaluateLowTrustRecordDatabasePermissions(
     input.actor,
     namespacePolicy.permissions,
     {
       accessMode: "restricted",
-      ownerTeamId: input.ownerTeamId,
+      ownerTeamId: null,
       hasStandardTrustReaders: false,
     },
   );

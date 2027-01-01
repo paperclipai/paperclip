@@ -49,6 +49,7 @@ import {
   areAgentsPositivelyLowTrust,
   hasStandardTrustAgentReaderOnDatabase,
   HUMAN_ONLY_RECORD_ROLES,
+  recordPermissionRowGrantsStandardTrustExposure,
 } from "../low-trust-privacy.js";
 import {
   buildAgentRecordServiceActor,
@@ -1088,8 +1089,8 @@ export async function computeHasStandardTrustReadersByDatabaseId(
       continue;
     }
     const permRows = permsByDbId.get(dbRow.id) ?? [];
-    const readableRows = permRows.filter((row) => row.canRead);
-    const hasNonHumanRoleReader = readableRows.some(
+    const exposedRows = permRows.filter(recordPermissionRowGrantsStandardTrustExposure);
+    const hasNonHumanRoleReader = exposedRows.some(
       (row) =>
         row.principalType === "role" &&
         !HUMAN_ONLY_RECORD_ROLES.has(row.principalId.toLowerCase()),
@@ -1098,19 +1099,22 @@ export async function computeHasStandardTrustReadersByDatabaseId(
       result.set(dbRow.id, true);
       continue;
     }
-    const directAgentIds = readableRows
+    const directAgentIds = exposedRows
       .filter((row) => row.principalType === "agent")
       .map((row) => row.principalId);
     const directlyDeniedAgentIds = new Set(
       permRows
-        .filter((row) => row.principalType === "agent" && !row.canRead)
+        .filter(
+          (row) =>
+            row.principalType === "agent" && !recordPermissionRowGrantsStandardTrustExposure(row),
+        )
         .map((row) => row.principalId),
     );
     const readerTeamIds = [
       ...new Set(
         [
           ...(dbRow.ownerTeamId ? [dbRow.ownerTeamId] : []),
-          ...readableRows
+          ...exposedRows
             .filter((row) => row.principalType === "team")
             .map((row) => row.principalId),
         ].filter((id) => isUuid(id)),
