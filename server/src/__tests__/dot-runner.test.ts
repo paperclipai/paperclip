@@ -3005,6 +3005,65 @@ describe("durable Dot Runner integration", () => {
     }
   }, 30_000);
 
+  it.each(["concurrent retry", "detach during lookup", "detach during admission"] as const)(
+    "sends only on the current controller after a %s", async mode => {
+      const { f, run, assignment, issueId } = await grokAdmissionFixture();
+      const measured = drizzle(db.$client, { schema: db._.fullSchema }) as typeof db;
+      const broker = dotRunnerBroker(measured);
+      const port = broker.port({
+        binding: { companyId: f.company.id, agentId: f.agent.id, runId: run.id, issueId },
+        provider: { kind: "grok_bot", binding: f.snapshot },
+      });
+      const requestId = randomUUID();
+      const accept = () => broker.operation(f.principal, assignment.id, requestId, "accept", {}, undefined, { deadline: 0 });
+      const concurrent = mode === "concurrent retry";
+      if (!concurrent) await expect(accept()).resolves.toMatchObject({ status: "pending" });
+      const resume = Promise.withResolvers<void>();
+      const delivered = Promise.withResolvers<void>();
+      const pause = vi.fn(() => resume.promise);
+      const send = vi.fn(() => delivered.promise);
+      const stale = vi.fn(async () => {});
+      if (mode === "detach during lookup") {
+        const execute = measured.execute.bind(measured);
+        let recovering = false;
+        vi.spyOn(measured, "execute").mockImplementation((async (query: Parameters<typeof execute>[0]) => {
+          const rows = await execute(query);
+          if (rows[0]?.requestId === requestId) recovering = true;
+          if (recovering && rows[0]?.id === assignment.id && !pause.mock.calls.length) await pause();
+          return rows;
+        }) as typeof measured.execute);
+      }
+      const transaction = measured.transaction.bind(measured);
+      const admission = vi.spyOn(measured, "transaction").mockImplementation(async (work, config) => {
+        const result = await transaction(work, config);
+        if (result === true && mode !== "detach during lookup" && !pause.mock.calls.length) await pause();
+        return result;
+      });
+      let detach = await port.attach(concurrent ? send : stale, undefined, true);
+      try {
+        if (concurrent) await expect(accept()).resolves.toMatchObject({ status: "pending" });
+        await vi.waitFor(() => expect(pause).toHaveBeenCalledOnce());
+        if (concurrent) {
+          await expect(accept()).resolves.toMatchObject({ status: "pending" });
+        } else {
+          await detach();
+          detach = await port.attach(send, undefined, true);
+        }
+        await vi.waitFor(() => expect(send).toHaveBeenCalledOnce());
+        const before = admission.mock.calls.length;
+        resume.resolve();
+        await new Promise<void>(resolve => setImmediate(resolve));
+        expect(admission).toHaveBeenCalledTimes(before);
+        expect(stale).not.toHaveBeenCalled();
+        expect(send).toHaveBeenCalledOnce();
+      } finally {
+        resume.resolve();
+        delivered.resolve();
+        await detach();
+      }
+    }, 30_000,
+  );
+
   async function admitWhileLocked(
     { f, assignment, issueId }: Awaited<ReturnType<typeof grokAdmissionFixture>>,
     change: (tx: Parameters<Parameters<typeof db.transaction>[0]>[0]) => Promise<void>,
