@@ -8,7 +8,8 @@ import { agentsApi } from "@/api/agents";
 import { useMuseConnection, useMuseConnectionState } from "@/hooks/useMuseConnection";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link } from "@/lib/router";
-import { formatDateTime } from "@/lib/utils";
+import { agentChatUrl, formatDateTime } from "@/lib/utils";
+import { MuseRepairDialog } from "./MuseRepairDialog";
 import { AgentSetupPrompt } from "./AgentSetupPrompt";
 import { MuseConnectionChecks, MuseSetupScope } from "./new-agent/ExternalAgentInviteContent";
 import { Input } from "./ui/input";
@@ -204,15 +205,16 @@ export function MuseConnectionDetails({ connection, agentId, pairing, busy, erro
       <AgentSetupPrompt key={pairing.bindingId + pairing.revision} prompt={pairing.setupInstruction} label="Copy setup prompt" title="Connect your Muse" agent={{ name: "Muse", icon: <Bot className="size-5" /> }} description="Paste into your current Muse conversation. Choose Connect Paperclip if Muse asks." />
       <p className="text-xs text-muted-foreground">One-use setup expires {formatDateTime(pairing.expiresAt)}.</p>
     </div>}
+    {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
     <div className="flex flex-wrap items-center gap-2">
       {live && <Button type="button" variant="outline" disabled={!configure || b.credentialState !== "active" || !b.paired || !b.receiverDetected || busy || testing} onClick={onTest}>{testing ? "Testing background reply…" : "Test background reply"}</Button>}
       <Button type="button" variant="outline" disabled={!configure || busy} onClick={onRepair}>{b?.credentialState === "expired" ? "Reconnect Muse" : live ? "Repair connection" : "Connect Muse"}</Button>
       {connection.agentStatus !== "paused" && connection.agentStatus !== "terminated" && <Button type="button" variant="outline" disabled={busy} onClick={onPause}>Pause agent</Button>}
       {live && <Button type="button" variant="outline" disabled={busy} onClick={onDisconnect}>Disconnect</Button>}
       <Button type="button" variant="ghost" disabled={busy} onClick={onRefresh}>Refresh</Button>
+      {agentId && live && b.paired && <Button type="button" asChild variant="ghost"><Link to={agentChatUrl({ id: agentId })}>Open chat</Link></Button>}
       <Button type="button" asChild variant="ghost"><a href="https://muse.ai" target="_blank" rel="noopener noreferrer">Open Muse</a></Button>
     </div>
-    {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
   </div>;
 }
 
@@ -227,10 +229,12 @@ export function MuseRunnerConnection({ companyId, agentId }: { companyId?: strin
   const error = muse.state.error ?? muse.reconcileReads.error ?? muse.pair.error ?? muse.verify.error ?? muse.revoke.error ?? muse.attest.error ?? muse.attestDetector.error ?? pause.error;
   if (muse.identity.failed) return <div className="space-y-3"><p role="alert" className="text-sm text-destructive">Unable to confirm your account. Refresh to inspect this Muse connection.</p><Button type="button" variant="outline" onClick={() => { void cache.invalidateQueries({ queryKey: queryKeys.auth.session }); }}>Refresh</Button></div>;
   if (!muse.state.data) return <div className="space-y-3"><p role="status" className="text-sm text-muted-foreground">{muse.state.error ? "Unable to load the Muse connection." : "Loading Muse connection…"}</p>{error && <p role="alert" className="text-sm text-destructive">{describeError(error).body}</p>}<Button type="button" variant="outline" onClick={() => { void muse.state.refetch(); }}>Refresh</Button></div>;
-  return <MuseConnectionDetails key={JSON.stringify(muse.key)} agentId={agentId} connection={muse.state.data} pairing={muse.pairing} offline={muse.state.isError}
+  return <><MuseConnectionDetails key={JSON.stringify(muse.key)} agentId={agentId} connection={muse.state.data} pairing={muse.pairing} offline={muse.state.isError}
     busy={muse.pair.isPending || muse.verify.isPending || muse.revoke.isPending || muse.attest.isPending || muse.attestDetector.isPending || muse.reconcileReads.isPending || pause.isPending}
     error={error ? `${error === muse.reconcileReads.error ? "Couldn’t close the Muse read review. " : ""}${describeError(error).body}` : undefined} onTest={() => { if (muse.binding) muse.verify.mutate(muse.binding); }} onRepair={muse.repair}
     onPause={() => pause.mutate()} onDisconnect={() => { if (muse.binding) muse.revoke.mutate(muse.binding); }}
     onRefresh={() => { void muse.state.refetch(); }} onAttest={input => muse.attest.mutate(input)} onAttestDetectorCleanup={input => muse.attestDetector.mutate(input)}
-    onReconcileReads={muse.identity.current ? input => muse.reconcileReads.mutate(input) : undefined} />;
+    onReconcileReads={muse.identity.current ? input => muse.reconcileReads.mutate(input) : undefined} />
+    {muse.repairReview && <MuseRepairDialog {...muse.repairReview} />}
+  </>;
 }

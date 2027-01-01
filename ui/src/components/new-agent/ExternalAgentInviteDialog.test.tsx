@@ -19,6 +19,7 @@ import { DuetRunnerConnection } from "../DuetConnectionPanel";
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
 const mocks = vi.hoisted(() => ({
+  current: true,
   getExperimental: vi.fn(),
   createDotInvite: vi.fn(),
   getDotConnection: vi.fn(),
@@ -69,7 +70,7 @@ vi.mock("@/lib/clipboard", () => ({ copyTextToClipboard: vi.fn(async () => {}) }
 
 vi.mock("@/api/companies-query", async (importOriginal) => ({
   ...await importOriginal<typeof import("@/api/companies-query")>(),
-  useAccountIdentity: () => ({ userId: "user-1", current: true, settled: true, failed: false }),
+  useAccountIdentity: () => ({ userId: "user-1", current: mocks.current, settled: true, failed: false }),
 }));
 
 vi.mock("@/lib/router", () => ({
@@ -92,6 +93,7 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.current = true;
     sessionStorage.clear();
     host = document.createElement("div");
     document.body.appendChild(host);
@@ -812,8 +814,32 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     }
     mocks.pairMuse.mockRejectedValueOnce(new Error("No automatic retry"));
     act(() => reconnect!.click());
+    expect(mocks.pairMuse).not.toHaveBeenCalled();
+    const replace = await vi.waitFor(() => {
+      const button = Array.from(document.querySelectorAll("button")).find(button => button.textContent === "Replace connection");
+      expect(button).toBeDefined();
+      return button!;
+    });
+    act(() => replace.click());
     await vi.waitFor(() => expect(mocks.pairMuse).toHaveBeenCalledExactlyOnceWith("company-1", "maia",
       { replaceBindingId: binding.id, expectedRevision: 2 }));
+  });
+
+  it("starts first-time setup once after the Muse operator account is current", async () => {
+    mocks.current = false;
+    const agent = { id: "maia", name: "Maia", status: "idle" };
+    mocks.resumeMuse.mockResolvedValue({ agent, binding: null });
+    mocks.getMuseConnection.mockResolvedValue({ enabled: true, publicOrigin: "https://paperclip.example",
+      canConfigureConnection: true, agentLifecycleState: "preparing", agentStatus: "idle", binding: null });
+    mocks.pairMuse.mockRejectedValueOnce(new Error("No automatic retry"));
+    const client = await renderDialog({ experimental: { enableMuse: true }, initialPreset: "muse" });
+    await vi.waitFor(() => expect(mocks.getMuseConnection).toHaveBeenCalled());
+    await flushReact();
+    expect(mocks.pairMuse).not.toHaveBeenCalled();
+    expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+    mocks.current = true;
+    await client.invalidateQueries({ queryKey: ["muse-binding"] });
+    await vi.waitFor(() => expect(mocks.pairMuse).toHaveBeenCalledExactlyOnceWith("company-1", "maia", {}));
   });
 
   it("waits for an explicit choice on a configured fresh Muse agent and keeps v10 as the default", async () => {
