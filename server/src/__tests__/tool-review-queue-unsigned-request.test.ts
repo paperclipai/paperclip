@@ -13,6 +13,7 @@ import {
   agents,
   authUsers,
   companies,
+  companyMemberships,
   createDb,
   heartbeatRuns,
   issues,
@@ -354,5 +355,183 @@ describeEmbeddedPostgres("tool review queue vs unsigned ask-first request", () =
       status: "todo",
     });
     expect(item2?.runId).toBeNull();
+  });
+
+  it("hides private task details from company members who cannot read the task on GET /tools/action-requests", async () => {
+    vi.stubEnv("PAPERCLIP_TOOL_ACTION_SIGNING_SECRET", signingSecret);
+    const [company] = await db.insert(companies).values({
+      name: `Private Task Review ${randomUUID()}`,
+      issuePrefix: `PR${randomUUID().slice(0, 5).toUpperCase()}`,
+    }).returning();
+    const [agent] = await db.insert(agents).values({
+      companyId: company.id,
+      name: "Scoped Agent",
+      role: "engineer",
+      status: "active",
+    }).returning();
+    const now = new Date();
+    const ownerUserId = `user-owner-${randomUUID()}`;
+    const otherUserId = `user-other-${randomUUID()}`;
+    await db.insert(authUsers).values([
+      {
+        id: ownerUserId,
+        name: "Owner User",
+        email: `owner-${randomUUID().slice(0, 6)}@example.com`,
+        emailVerified: true,
+        image: null,
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: otherUserId,
+        name: "Other Member",
+        email: `other-${randomUUID().slice(0, 6)}@example.com`,
+        emailVerified: true,
+        image: null,
+        createdAt: now,
+        updatedAt: now,
+      },
+    ]);
+    await db.insert(companyMemberships).values([
+      {
+        companyId: company.id,
+        principalType: "user",
+        principalId: ownerUserId,
+        status: "active",
+        membershipRole: "member",
+      },
+      {
+        companyId: company.id,
+        principalType: "user",
+        principalId: otherUserId,
+        status: "active",
+        membershipRole: "member",
+      },
+    ]);
+    const secretTitle = "Confidential board compensation review";
+    const secretIdentifier = `${company.issuePrefix}-99`;
+    const [privateTask] = await db.insert(issues).values({
+      companyId: company.id,
+      title: secretTitle,
+      identifier: secretIdentifier,
+      status: "in_progress",
+      visibility: "private",
+      createdByUserId: ownerUserId,
+      responsibleUserId: ownerUserId,
+    }).returning();
+    const [application] = await db.insert(toolApplications).values({
+      companyId: company.id,
+      name: "GitHub bot",
+      type: "mcp_http",
+      status: "active",
+    }).returning();
+    const [connection] = await db.insert(toolConnections).values({
+      companyId: company.id,
+      applicationId: application.id,
+      name: "GitHub bot",
+      uid: `github/${randomUUID()}`,
+      transport: "mcp_remote",
+      status: "active",
+      enabled: true,
+      config: { url: "https://fixture.example/mcp" },
+    }).returning();
+    const [catalogEntry] = await db.insert(toolCatalogEntries).values({
+      companyId: company.id,
+      applicationId: application.id,
+      connectionId: connection.id,
+      name: "github:start_pr_assessment",
+      toolName: "github:start_pr_assessment",
+      title: "Start a pull request assessment",
+      riskLevel: "write",
+      isWrite: true,
+      status: "active",
+      versionHash: "v1",
+      schemaHash: "s1",
+    }).returning();
+
+    const canonicalArguments = canonicalToolArguments({ pr: 99 });
+    const [invocation] = await db.insert(toolInvocations).values({
+      companyId: company.id,
+      actorType: "agent",
+      actorId: agent.id,
+      agentId: agent.id,
+      issueId: privateTask.id,
+      applicationId: application.id,
+      connectionId: connection.id,
+      catalogEntryId: catalogEntry.id,
+      toolName: "github:start_pr_assessment",
+      argumentsHash: "hash-private",
+      argumentsSummary: { summary: canonicalArguments, sha256: "hash-private", sizeBytes: canonicalArguments.length },
+      policyDecision: "require_approval",
+      approvalState: "pending",
+      status: "awaiting_approval",
+    }).returning();
+    const [actionReq] = await db.insert(toolActionRequests).values({
+      companyId: company.id,
+      invocationId: invocation.id,
+      issueId: privateTask.id,
+      requestedByAgentId: agent.id,
+      status: "pending",
+      canonicalArgumentsHash: "hash-private",
+      canonicalArgumentsSummary: { summary: canonicalArguments, sha256: "hash-private", sizeBytes: canonicalArguments.length },
+      signedArguments: signToolArguments({
+        invocationId: invocation.id,
+        toolName: invocation.toolName,
+        canonicalArguments,
+        executionOnApprove: true,
+        signingSecret,
+      }),
+    }).returning();
+
+    const [{ default: express }, { default: request }, { toolAccessRoutes }, { errorHandler }] = await Promise.all([
+      import("express"),
+      import("supertest"),
+      import("../routes/tool-access.js"),
+      import("../middleware/error-handler.js"),
+    ]);
+
+    const buildApp = (userId: string) => {
+      const app = express();
+      app.use(express.json());
+      app.use((req, _res, next) => {
+        req.actor = {
+          type: "board",
+          userId,
+          source: "session",
+          isInstanceAdmin: false,
+          companyIds: [company.id],
+        };
+        next();
+      });
+      app.use("/api", toolAccessRoutes(db));
+      app.use(errorHandler);
+      return app;
+    };
+
+    const ownerRes = await request(buildApp(ownerUserId)).get(
+      `/api/companies/${company.id}/tools/action-requests?status=pending`,
+    );
+    expect(ownerRes.status).toBe(200);
+    const ownerItem = ownerRes.body.actionRequests.find(
+      (entry: { request: { id: string } }) => entry.request.id === actionReq.id,
+    );
+    expect(ownerItem?.task).toMatchObject({
+      id: privateTask.id,
+      identifier: secretIdentifier,
+      title: secretTitle,
+      status: "in_progress",
+    });
+
+    const otherRes = await request(buildApp(otherUserId)).get(
+      `/api/companies/${company.id}/tools/action-requests?status=pending`,
+    );
+    expect(otherRes.status).toBe(200);
+    const otherItem = otherRes.body.actionRequests.find(
+      (entry: { request: { id: string } }) => entry.request.id === actionReq.id,
+    );
+    expect(otherItem).toBeDefined();
+    expect(otherItem.task).toBeNull();
+    expect(JSON.stringify(otherRes.body)).not.toContain(secretTitle);
+    expect(JSON.stringify(otherRes.body)).not.toContain(secretIdentifier);
   });
 });

@@ -1,5 +1,5 @@
 import { writeToolReviewChange } from "../../tool-review-work-notifications.js";
-import { and, desc, eq, inArray } from "drizzle-orm";
+import { and, desc, eq, inArray, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -20,6 +20,7 @@ import {
   type ToolActionRequestStatus,
 } from "@paperclipai/shared";
 import { inTextArray, inUuidArray } from "../../../database-id-filter.js";
+import { issueReadSqlCondition, type AuthorizationActor } from "../../authorization.js";
 import { readSignedToolArgumentsPayload, TOOL_ACTION_REQUEST_SIGNING_GRACE_MS } from "../../tool-content-guards.js";
 import { toToolActionRequest, userFallbackName } from "./projection.js";
 import { googleWorkspaceCatalogToolTitle } from "../../google-workspace-rest-dispatch.js";
@@ -30,9 +31,13 @@ export function createToolActionReviewQueue(db: Db) {
      * List "Ask first" action requests for the review queue, enriched with the
      * connection/app context the prosumer card renders. Defaults to pending.
      */
-listActionRequests: async (
+    listActionRequests: async (
       companyId: string,
       status: ToolActionRequestStatus = "pending",
+      options?: {
+        actor?: AuthorizationActor;
+        issueReadCondition?: SQL<boolean>;
+      },
     ): Promise<ToolActionRequestListItem[]> => {
       const requests = await db
         .select()
@@ -180,6 +185,14 @@ listActionRequests: async (
         ),
       ] as string[];
 
+      const issueReadCondition =
+        issueIds.length > 0
+          ? (options?.issueReadCondition ??
+              (options?.actor
+                ? await issueReadSqlCondition(db, options.actor)
+                : undefined))
+          : undefined;
+
       const [connections, catalogEntries, agentRows, issueRows, runRows] =
         await Promise.all([
           connectionIds.length
@@ -232,6 +245,7 @@ listActionRequests: async (
                   and(
                     eq(issues.companyId, companyId),
                     inUuidArray(issues.id, issueIds),
+                    issueReadCondition,
                   ),
                 )
             : Promise.resolve([]),
