@@ -287,7 +287,7 @@ export async function loadInitialRunAttempt<
         readByEarlierRes,
       ] = await params.timeInitialWave(() =>
         retryIdempotentDatabaseWave([
-          () => params.getSchedulingSuppression(),
+          () => params.getSchedulingSuppression(prefetched.run.agentId),
           () => params.getRun(params.runId),
           () => warmLoaders.loadIssueContext(),
           () =>

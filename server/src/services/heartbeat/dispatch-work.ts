@@ -31,17 +31,24 @@ export function registerRunDispatchWork(coordinator: Coordinator, owner: Schedul
 
 export function registerScheduledRetryDispatchWork(coordinator: Coordinator, owner: ScheduledRetryOwner, canRun: () => boolean) {
   let suppressed = false;
-  return registerDeadlineWork(coordinator, DELIVERY_QUEUES.scheduledRetryDispatch, {
+  let unsubscribeRefresh: (() => void) | undefined;
+  const retries = registerDeadlineWork(coordinator, DELIVERY_QUEUES.scheduledRetryDispatch, {
     retryMs: 30_000,
     continuationMs: 1_000,
     notificationCoalesceMs: 1_000,
     canRun,
+    onStop: () => { unsubscribeRefresh?.(); unsubscribeRefresh = undefined; },
     run: async signal => {
       suppressed = await owner.schedulingSuppressed();
       if (!signal.aborted && !suppressed && canRun()) await owner.promoteDueScheduledRetries();
     },
     next: () => suppressed ? Promise.resolve(null) : owner.nextScheduledRetryAt(),
   });
+  // A drain change can change which agents may run, so look for due retries again.
+  const refresh = () => { if (canRun()) retries.wake(); };
+  const unsubscribe = [subscribeTaskDrainChanges(refresh), subscribeTaskDrainExpiry(refresh)];
+  unsubscribeRefresh = () => { for (const stop of unsubscribe) stop(); };
+  return retries;
 }
 
 export function registerQueuedRunDispatchWork(coordinator: Coordinator, owner: QueuedRunOwner, canRun: () => boolean) {
@@ -106,9 +113,8 @@ export function registerQueuedRunDispatchWork(coordinator: Coordinator, owner: Q
     if (!canRun()) return;
     // A drain change can change which agents may run. A pass during a drain
     // that exempts agents leaves held agents' runs queued and still counts as
-    // reconciled, so scan every company again for retries and queued runs.
+    // reconciled, so scan every company again.
     scopes.add("*");
-    retries.wake();
     queue.wake();
   };
   const unsubscribe = [subscribeTaskDrainChanges(refresh), subscribeTaskDrainExpiry(refresh)];

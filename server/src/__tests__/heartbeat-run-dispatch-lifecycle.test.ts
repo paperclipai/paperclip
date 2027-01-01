@@ -47,12 +47,14 @@ function fixture(input: { due?: number; suppressed?: boolean; draining?: boolean
 describe("run dispatch obligations", () => {
   it("scans every company again when a drain changes which agents it exempts", async () => {
     const f = fixture(); await f.worker.ready; await f.settle();
-    f.dispatch.mockClear();
+    f.dispatch.mockClear(); f.promote.mockClear();
     startTaskDrain({ exemptAgentIds: ["0f8b6c1e-3a52-4d7e-9b1a-2c4d6e8f0a1b"] }); await f.settle();
     expect(f.dispatch).toHaveBeenCalledWith(undefined);
-    f.dispatch.mockClear();
+    expect(f.promote).toHaveBeenCalled();
+    f.dispatch.mockClear(); f.promote.mockClear();
     stopTaskDrain(); await f.settle();
     expect(f.dispatch).toHaveBeenCalledWith(undefined);
+    expect(f.promote).toHaveBeenCalled();
   });
   it.each([false, true])("settles empty/feature-suppressed state and stops all owner work (suppressed=%s)", async suppressed => {
     const f = fixture({ suppressed }); await f.worker.ready;

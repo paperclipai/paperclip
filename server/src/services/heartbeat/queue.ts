@@ -7898,7 +7898,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       experimentalSettings,
     ] = await Promise.all([
       getAgent(input.agentId),
-      getSchedulingSuppression(),
+      getSchedulingSuppression(false, input.agentId),
       db
         .select({ status: companies.status })
         .from(companies)
