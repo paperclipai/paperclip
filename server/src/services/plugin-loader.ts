@@ -1238,8 +1238,16 @@ export function pluginLoader(
   const activeActivations = new Set<Promise<unknown>>();
   const inFlightActivationsByPlugin = new Map<
     string,
-    { promise: Promise<PluginLoadResult>; markErrorOnFailure: boolean }
+    { promise: Promise<PluginLoadResult>; markErrorOnFailure: boolean; epoch: number }
   >();
+  const pluginActivationEpochs = new Map<string, number>();
+  const getPluginActivationEpoch = (pluginId: string): number =>
+    pluginActivationEpochs.get(pluginId) ?? 0;
+  const bumpPluginActivationEpoch = (pluginId: string): number => {
+    const next = getPluginActivationEpoch(pluginId) + 1;
+    pluginActivationEpochs.set(pluginId, next);
+    return next;
+  };
   const onDemandActivations = new Map<string, { at: number; inFlight: boolean }>();
   const activationConcurrency =
     typeof options.loadAllConcurrency === "number"
@@ -2288,6 +2296,11 @@ export function pluginLoader(
         "plugin-loader: unloading single plugin",
       );
 
+      // Invalidate any in-flight activation for this plugin so a concurrent
+      // restart (unloadSingle -> loadSingle) cannot join a superseded startup
+      // and return success with no running worker.
+      bumpPluginActivationEpoch(pluginId);
+
       await teardownPluginRuntime(pluginId, pluginKey);
 
       log.info(
@@ -2419,44 +2432,51 @@ export function pluginLoader(
     options: PluginActivateOptions = { markErrorOnFailure: true },
   ): Promise<PluginLoadResult> {
     while (true) {
+      const activationEpoch = getPluginActivationEpoch(plugin.id);
       const existing = inFlightActivationsByPlugin.get(plugin.id);
-      if (!existing) break;
+      if (!existing) {
+        const execution = activatePluginWithSlot(plugin, options, activationEpoch);
+        const entry = {
+          promise: execution,
+          markErrorOnFailure: Boolean(options.markErrorOnFailure),
+          epoch: activationEpoch,
+        };
+        inFlightActivationsByPlugin.set(plugin.id, entry);
+        activeActivations.add(execution);
+        void execution.finally(() => {
+          if (inFlightActivationsByPlugin.get(plugin.id) === entry) {
+            inFlightActivationsByPlugin.delete(plugin.id);
+          }
+          activeActivations.delete(execution);
+        });
+        return execution;
+      }
+
       const existingResult = await existing.promise;
       if (
-        existingResult.success
-        || shuttingDown
-        || !options.markErrorOnFailure
-        || existing.markErrorOnFailure
+        shuttingDown
+        || (existing.epoch === activationEpoch
+          && getPluginActivationEpoch(plugin.id) === activationEpoch
+          && (existingResult.success
+            || !options.markErrorOnFailure
+            || existing.markErrorOnFailure))
       ) {
         return existingResult;
       }
-      // A concurrent non-marking activation (e.g. lazy probe) failed while a
-      // marking activation (e.g. boot/timeout retry) was waiting on it. Loop
-      // and run this activation so retry scheduling / error marking is not lost.
+      // Either unloadSingle() superseded the earlier activation (e.g. during
+      // restartWorker()) or a non-marking lazy probe failed while a marking
+      // activation waited. Loop and start a fresh activation at the current epoch.
     }
-
-    const execution = activatePluginWithSlot(plugin, options);
-    const entry = {
-      promise: execution,
-      markErrorOnFailure: Boolean(options.markErrorOnFailure),
-    };
-    inFlightActivationsByPlugin.set(plugin.id, entry);
-    activeActivations.add(execution);
-    void execution.finally(() => {
-      if (inFlightActivationsByPlugin.get(plugin.id) === entry) {
-        inFlightActivationsByPlugin.delete(plugin.id);
-      }
-      activeActivations.delete(execution);
-    });
-    return execution;
   }
 
   async function activatePluginWithSlot(
     plugin: PluginRecord,
     options: PluginActivateOptions = { markErrorOnFailure: true },
+    activationEpoch = getPluginActivationEpoch(plugin.id),
   ): Promise<PluginLoadResult> {
     const pluginId = plugin.id;
     const pluginKey = plugin.pluginKey;
+    const isSuperseded = () => getPluginActivationEpoch(pluginId) !== activationEpoch;
     let activePlugin = plugin;
     let manifest = activePlugin.manifestJson;
 
@@ -2512,15 +2532,21 @@ export function pluginLoader(
       const abortIfUnavailable = async (
         phase: "before" | "during",
       ): Promise<PluginLoadResult | null> => {
-        const currentRecord = shuttingDown
+        const superseded = isSuperseded();
+        const currentRecord = shuttingDown || superseded
           ? null
           : ((await registry.getById(pluginId)) as PluginRecord | null);
-        if (!shuttingDown && currentRecord && currentRecord.status === "ready") {
+        if (!shuttingDown && !superseded && !isSuperseded() && currentRecord && currentRecord.status === "ready") {
           activePlugin = currentRecord;
           manifest = activePlugin.manifestJson;
           return null;
         }
-        const statusLabel = shuttingDown ? "shutting_down" : (currentRecord?.status ?? "deleted");
+        const nowSuperseded = superseded || isSuperseded();
+        const statusLabel = shuttingDown
+          ? "shutting_down"
+          : nowSuperseded
+            ? "restarted"
+            : (currentRecord?.status ?? "deleted");
         log.info(
           { pluginId, pluginKey, status: statusLabel, phase },
           registered.worker
@@ -2539,7 +2565,9 @@ export function pluginLoader(
           success: false,
           error: shuttingDown
             ? "Plugin loader is shutting down"
-            : `Plugin status changed to '${statusLabel}' ${phase} activation`,
+            : nowSuperseded
+              ? "Plugin was unloaded or restarted during activation"
+              : `Plugin status changed to '${statusLabel}' ${phase} activation`,
           registered,
         };
       };
@@ -2677,11 +2705,13 @@ export function pluginLoader(
         workerOptions.execArgv = ["--import", DEV_TSX_LOADER_PATH];
       }
 
-      if (shuttingDown) {
+      if (shuttingDown || isSuperseded()) {
         return {
           plugin: activePlugin,
           success: false,
-          error: "Plugin loader is shutting down",
+          error: shuttingDown
+            ? "Plugin loader is shutting down"
+            : "Plugin was unloaded or restarted during activation",
           registered,
         };
       }
@@ -2720,7 +2750,7 @@ export function pluginLoader(
       // worker's proactive company scopes before startup); no second listConfigs
       // round-trip is needed here.
       for (const row of configRows) {
-        if (shuttingDown) break;
+        if (shuttingDown || isSuperseded()) break;
         try {
           await workerManager.call(pluginId, "configChanged", {
             config: (row.configJson ?? {}) as Record<string, unknown>,
@@ -2751,7 +2781,7 @@ export function pluginLoader(
         }
       }
 
-      if (shuttingDown || configRows.length > 0) {
+      if (shuttingDown || isSuperseded() || configRows.length > 0) {
         const postConfigAbort = await abortIfUnavailable("during");
         if (postConfigAbort) return postConfigAbort;
       }
@@ -2761,7 +2791,7 @@ export function pluginLoader(
       // ------------------------------------------------------------------
       const jobDeclarations = manifest.jobs ?? [];
       await jobStore.syncJobDeclarations(pluginId, jobDeclarations);
-      if (shuttingDown) {
+      if (shuttingDown || isSuperseded()) {
         const postSyncAbort = await abortIfUnavailable("during");
         if (postSyncAbort) return postSyncAbort;
       }
@@ -2864,10 +2894,12 @@ export function pluginLoader(
     } catch (err) {
       const errorMessage = err instanceof Error ? err.message : String(err);
 
-      if (shuttingDown) {
+      if (shuttingDown || isSuperseded()) {
         log.info(
           { pluginId, pluginKey, err: errorMessage },
-          "plugin-loader: plugin activation aborted during shutdown",
+          shuttingDown
+            ? "plugin-loader: plugin activation aborted during shutdown"
+            : "plugin-loader: plugin activation aborted after unload/restart",
         );
         if (registered.worker) {
           await teardownPluginRuntime(pluginId, pluginKey).catch(() => {});
