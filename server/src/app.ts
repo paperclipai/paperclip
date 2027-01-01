@@ -224,6 +224,7 @@ import { primaryAgentRoutes } from "./routes/primary-agent.js";
 import { resourceMembershipRoutes } from "./routes/resource-memberships.js";
 import { inboxDismissalRoutes } from "./routes/inbox-dismissals.js";
 import { chatShareRoutes } from "./routes/chat-shares.js";
+import { directChatRoutes } from "./routes/direct-chats.js";
 import { instanceSettingsRoutes } from "./routes/instance-settings.js";
 import { ephemeralEnrollmentRoutes } from "./routes/ephemeral-enrollment.js";
 import { instanceSettingsService } from "./services/instance-settings.js";
@@ -1083,6 +1084,7 @@ export async function createApp(
   apiDispatch.use(workspacePreferenceRoutes(db));
   apiDispatch.use(inboxDismissalRoutes(db));
   apiDispatch.use(chatShareRoutes(db));
+  apiDispatch.use(directChatRoutes(db));
   apiDispatch.use(instanceSettingsRoutes(db, workerManager, opts.prepareIdleDatabaseBackup, opts.idleDeadlineOwners,
     input => resourceLifecycleDelivery.prepareForIdleSleep(input)));
   apiDispatch.use(ephemeralEnrollmentRoutes(db));

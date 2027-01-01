@@ -184,7 +184,7 @@ describe("Inbox received chat shares", () => {
     expect(row.textContent).toContain("PAP-42");
     expect(row.textContent).toContain("Quarterly budget");
     expect(row.textContent).toContain("Worth a look before Friday");
-    expect(row.querySelector("a")?.getAttribute("href")).toBe("/shares/share-1");
+    expect(row.querySelector("a")?.getAttribute("href")).toBe("/chats/people/user-2?share=share-1");
 
     const dot = row.querySelector<HTMLButtonElement>('button[aria-label="Mark as read"]');
     expect(dot).not.toBeNull();
@@ -195,6 +195,14 @@ describe("Inbox received chat shares", () => {
       container.querySelector('[data-chat-share-row="share-1"] button[aria-label="Mark as read"]'),
     ).toBeNull());
     expect(container.querySelector('[data-chat-share-row="share-1"]')).not.toBeNull();
+  });
+
+  it("opens a share the viewer sent to themself on the share page, where no conversation exists", async () => {
+    api.experimentalSettings.mockResolvedValue({ enableChatSharing: true });
+    api.receivedShares.mockResolvedValue({ shares: [receivedShare({ createdByUserId: "user-1" })], nextBefore: null });
+    await renderInbox();
+    await vi.waitFor(() => expect(container.querySelector('[data-chat-share-row="share-1"]')).not.toBeNull());
+    expect(container.querySelector('[data-chat-share-row="share-1"] a')?.getAttribute("href")).toBe("/shares/share-1");
   });
 
   it("keeps only unread shares on the Unread tab", async () => {

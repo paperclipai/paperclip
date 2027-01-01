@@ -12,5 +12,5 @@ import { withArtifactThumbnailSize } from "@/components/artifacts/thumbnail-url"
 /** The preview in the share form: a narrow, short, scrolling panel. */
 export const resolveExcerptImageSrc = (src: string): string => withArtifactThumbnailSize(src, 512) ?? src;
 
-/** The shared messages page, which is as wide as a chat message. */
+/** Shared messages on their page and in a conversation between people: as wide as a chat message. */
 export const resolveSharedMessageImageSrc = (src: string): string => withArtifactThumbnailSize(src, 1024) ?? src;

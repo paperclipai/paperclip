@@ -1,11 +1,31 @@
 import { uiStyle } from "@/lib/ui-refresh";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
+import { cn } from "@/lib/utils";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { Agent } from "@paperclipai/shared";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { Button } from "@/components/ui/button";
+import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
+import { personInitials } from "@/components/chat-sharing/DirectChatPeopleNav";
+import { directChatPath } from "@/lib/direct-chat-path";
+import { Link } from "@/lib/router";
 import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Command, CommandInput, CommandList, CommandEmpty, CommandGroup, CommandItem } from "@/components/ui/command";
+
+export interface AgentChatPickerPerson {
+  id: string;
+  name: string;
+  image: string | null;
+  preview: string;
+  /** True when `preview` is text of a message, which is work content. */
+  hasMessages?: boolean;
+  unread: number;
+}
+
+/** People entries mounted in the picker at first, and added by each "Show more". */
+const PICKER_PEOPLE_LIMIT = 4;
+const PICKER_PEOPLE_BATCH = 8;
 
 export interface AgentChatPickerProps {
   agents: Agent[];
@@ -18,6 +38,16 @@ export interface AgentChatPickerProps {
   existingChatAgentIds?: readonly string[];
   unreadMessageCounts?: ReadonlyMap<string, number>;
   renderAgentIcon?: (agent: Agent) => ReactNode;
+  /**
+   * People the viewer can also talk to, listed above the agents as picker
+   * entries, so the arrow keys and Enter reach them as they reach agents.
+   */
+  people?: readonly AgentChatPickerPerson[];
+  onSelectPerson?: (personId: string) => void;
+  /** Set while the viewer has conversations older than the ones listed; `load` reads the next page of them. */
+  peopleOlder?: { load: () => void; loading: boolean } | null;
+  /** A failed read of the people, shown above the list with a retry. */
+  peopleFailure?: { message: string; onRetry: () => void } | null;
   trigger?: ReactNode;
 }
 
@@ -37,7 +67,7 @@ export function AgentChatPicker({ open, onOpenChange, trigger, ...props }: Agent
   );
 }
 
-function AgentChatPickerResults({ agents, onSelect, onComplete, loading, error, onRetry, existingChatAgentIds, unreadMessageCounts, renderAgentIcon }: Omit<AgentChatPickerProps, "open" | "onOpenChange"> & { onComplete: () => void }) {
+function AgentChatPickerResults({ agents, onSelect, onComplete, loading, error, onRetry, existingChatAgentIds, unreadMessageCounts, renderAgentIcon, people, onSelectPerson, peopleFailure, peopleOlder }: Omit<AgentChatPickerProps, "open" | "onOpenChange"> & { onComplete: () => void }) {
   const existingIds = useMemo(() => new Set(existingChatAgentIds), [existingChatAgentIds]);
   const orderedAgents = useMemo(() => {
     if (!unreadMessageCounts || unreadMessageCounts.size === 0) return agents;
@@ -73,6 +103,72 @@ function AgentChatPickerResults({ agents, onSelect, onComplete, loading, error, 
       setOpeningId(null);
     }
   }
+  // The entries a search matches, a few at a time: the list of people can be
+  // the whole company. "Show more" reveals the next batch, so every match stays reachable.
+  const [peopleShown, setPeopleShown] = useState(PICKER_PEOPLE_LIMIT);
+  const matchedPeople = useMemo(() => {
+    const needle = search.trim().toLocaleLowerCase();
+    return (people ?? []).filter((person) => !needle || person.name.toLocaleLowerCase().includes(needle));
+  }, [people, search]);
+  const visiblePeople = matchedPeople.slice(0, peopleShown);
+  const hiddenPeople = matchedPeople.length - visiblePeople.length;
+  const peopleGroup = visiblePeople.length > 0 || peopleOlder ? (
+            <CommandGroup heading="People">
+              {visiblePeople.map((person) => (
+                <CommandItem
+                  key={person.id}
+                  value={`person:${person.id}`}
+                  keywords={[person.name]}
+                  onSelect={() => { onSelectPerson?.(person.id); onComplete(); }}
+                  disabled={openingId !== null}
+                  className="p-0"
+                >
+                  {/* The row is a link, so the conversation opens in a new tab and its
+                      address can be copied. A plain click and Enter select the row. */}
+                  <Link
+                    to={directChatPath(person.id)}
+                    tabIndex={-1}
+                    onClick={(event) => {
+                      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) event.stopPropagation();
+                      else event.preventDefault();
+                    }}
+                    className="flex min-w-0 flex-1 items-center gap-3 px-3 py-3 text-inherit no-underline"
+                  >
+                    <Avatar className="size-8">
+                      {person.image ? <AvatarImage src={person.image} alt="" /> : null}
+                      <AvatarFallback>{personInitials(person.name)}</AvatarFallback>
+                    </Avatar>
+                    <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                      <span className="truncate font-medium">{person.name}</span>
+                      <span className={cn("truncate text-xs text-muted-foreground", person.hasMessages ? ANALYTICS_WORK_CONTENT_CLASS : null)}>{person.preview}</span>
+                    </span>
+                    {person.unread > 0 && <Badge variant="ghost" aria-label={`${person.unread} unread ${person.unread === 1 ? "message" : "messages"} from ${person.name}`} className="count-unread shrink-0">{person.unread}</Badge>}
+                  </Link>
+                </CommandItem>
+              ))}
+              {hiddenPeople > 0 ? (
+                <CommandItem
+                  value="people:more"
+                  keywords={matchedPeople.slice(peopleShown).map((person) => person.name)}
+                  onSelect={() => setPeopleShown((count) => count + PICKER_PEOPLE_BATCH)}
+                  className="px-3 py-2 text-xs text-muted-foreground"
+                >
+                  Show {Math.min(hiddenPeople, PICKER_PEOPLE_BATCH)} more {hiddenPeople === 1 ? "person" : "people"}
+                </CommandItem>
+              ) : peopleOlder ? (
+                // Mounted during a search too: the person searched for may be in an older conversation.
+                <CommandItem
+                  value="people:older"
+                  forceMount
+                  disabled={peopleOlder.loading}
+                  onSelect={() => { setPeopleShown((count) => count + PICKER_PEOPLE_BATCH); peopleOlder.load(); }}
+                  className="px-3 py-2 text-xs text-muted-foreground"
+                >
+                  {peopleOlder.loading ? "Loading older conversations…" : "Show older conversations"}
+                </CommandItem>
+              ) : null}
+            </CommandGroup>
+  ) : null;
   return (
     <Command>
       <CommandInput
@@ -83,6 +179,12 @@ function AgentChatPickerResults({ agents, onSelect, onComplete, loading, error, 
       />
       {selectionError && <p role="alert" className="px-4 py-3 text-sm text-destructive">{selectionError}</p>}
       {openingId && <p role="status" className="sr-only">Opening conversation…</p>}
+      {peopleFailure ? (
+        <div role="alert" className="flex items-center gap-2 px-4 py-2 text-sm">
+          <p className="min-w-0 flex-1">Couldn’t load people. {peopleFailure.message}</p>
+          <Button variant="outline" size="sm" onClick={peopleFailure.onRetry}>Retry</Button>
+        </div>
+      ) : null}
       {error ? (
         <div role="alert" className="flex flex-col items-start gap-2 p-4 text-sm">
           <p>Couldn’t load agents. Try again.</p>
@@ -90,6 +192,10 @@ function AgentChatPickerResults({ agents, onSelect, onComplete, loading, error, 
         </div>
       ) : loading ? (
         <p role="status" className="p-4 text-sm text-muted-foreground">Loading agents…</p>
+      ) : null}
+      {error || loading ? (
+        // People load on their own: they stay reachable while agents load or fail.
+        peopleGroup ? <CommandList>{peopleGroup}</CommandList> : null
       ) : (
         <CommandList>
           <CommandEmpty>
@@ -101,6 +207,7 @@ function AgentChatPickerResults({ agents, onSelect, onComplete, loading, error, 
               </> : <span className="text-xs text-muted-foreground">Create an agent from the Agents page to start chatting.</span>}
             </div>
           </CommandEmpty>
+          {peopleGroup}
           <CommandGroup>
             {orderedAgents.map((agent) => {
               const unreadCount = unreadMessageCounts?.get(agent.id) ?? 0;

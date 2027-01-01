@@ -5,7 +5,7 @@ import { ChevronsUpDown, CircleCheck, MoreVertical, PanelLeftOpen, Plus, Search,
 import { SortablePinnedList, SortablePinnedRow } from "./PinnedNavigationList";
 import { Badge } from "./ui/badge";
 import type { Agent } from "@paperclipai/shared";
-import { AgentChatPicker } from "@/components/AgentChatPicker";
+import { AgentChatPicker, type AgentChatPickerProps } from "@/components/AgentChatPicker";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { AgentCharacter } from "@/components/AgentCharacter";
 import { Button } from "@/components/ui/button";
@@ -51,13 +51,22 @@ export interface AgentConversationSidebarProps {
   pinnedAgentIds?: readonly string[];
   pinError?: string | null;
   onReorderPins?: (ids: string[]) => void;
+  /** Rows for people, drawn above the agents; given the current search text. */
+  renderPeople?: (search: string) => ReactNode;
+  /** The same people for the chat picker, where they are keyboard entries. */
+  pickerPeople?: AgentChatPickerProps["people"];
+  pickerPeopleFailure?: AgentChatPickerProps["peopleFailure"];
+  pickerPeopleOlder?: AgentChatPickerProps["peopleOlder"];
+  onSelectPerson?: (personId: string) => void;
+  /** The person whose conversation is open, named on the switcher in place of an agent. */
+  activePersonName?: string | null;
 }
 
 const NO_PINNED_AGENTS: readonly string[] = [];
 const contactRowClassName = "agent-pin-row agent-contact-pin-row group/agent-pin relative rounded-md";
 
 /** Searchable navigation for one conversation per agent. */
-export function AgentConversationSidebar({ agents, compact = false, mobileSwitcher = false, topNavSwitcher = false, topNavActions = false, existingChatAgentIds, availableAgents = agents, activeId, activeAgent: providedActiveAgent, previews = {}, unreadAgentIds = [], unreadMessageCounts, loading = false, error, onRetry, initialSearch = "", onSelect, onBrowse, onAddChat, historyLoading, historyError, onRetryHistory, onCreateAgent, onConfigureAgent, onViewAgentTasks, renderAgentAction, pinnedAgentIds = NO_PINNED_AGENTS, pinError, onReorderPins }: AgentConversationSidebarProps) {
+export function AgentConversationSidebar({ agents, renderPeople, pickerPeople, pickerPeopleFailure, pickerPeopleOlder, onSelectPerson, activePersonName, compact = false, mobileSwitcher = false, topNavSwitcher = false, topNavActions = false, existingChatAgentIds, availableAgents = agents, activeId, activeAgent: providedActiveAgent, previews = {}, unreadAgentIds = [], unreadMessageCounts, loading = false, error, onRetry, initialSearch = "", onSelect, onBrowse, onAddChat, historyLoading, historyError, onRetryHistory, onCreateAgent, onConfigureAgent, onViewAgentTasks, renderAgentAction, pinnedAgentIds = NO_PINNED_AGENTS, pinError, onReorderPins }: AgentConversationSidebarProps) {
   const navigate = useNavigate();
   const [pickerOpen, setPickerOpen] = useState(false);
   const [openMenuAgentId, setOpenMenuAgentId] = useState<string | null>(null);
@@ -106,7 +115,7 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
       variant="ghost"
       size="sm"
       data-desktop-contextual-nav="agent-chat"
-      aria-label={activeAgent ? `Switch agent. Currently ${activeAgent.name}` : "Choose an agent"}
+      aria-label={activeAgent ? `Switch agent. Currently ${activeAgent.name}` : activePersonName ? `Switch chat. Currently ${activePersonName}` : "Choose an agent"}
       className="-ml-1.5 sm:-ml-2 h-11 max-w-full justify-between gap-2 rounded-nav pl-1.5 pr-2 text-left text-foreground hover:bg-accent/60"
     >
       <span className="flex min-w-0 items-center gap-2">
@@ -128,7 +137,7 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
           </span>
         )}
         <span className="truncate text-base font-semibold tracking-title text-foreground">
-          {activeAgent ? activeAgent.name : "Choose an agent"}
+          {activeAgent ? activeAgent.name : (activePersonName ?? "Choose an agent")}
         </span>
       </span>
       <span className="flex shrink-0 items-center gap-1.5 text-muted-foreground">
@@ -158,7 +167,7 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
         ) : (
           <Users className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
         )}
-        <span className="truncate">{activeAgent ? activeAgent.name : "Choose an agent"}</span>
+        <span className="truncate">{activeAgent ? activeAgent.name : (activePersonName ?? "Choose an agent")}</span>
       </span>
       <span className="flex shrink-0 items-center gap-1.5 text-muted-foreground">
         <ChevronsUpDown className="size-3.5 shrink-0" aria-hidden="true" />
@@ -187,6 +196,10 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
   const picker = <AgentChatPicker agents={pickerAgents} open={pickerOpen} onOpenChange={setPickerOpen}
     trigger={pickerTrigger}
     unreadMessageCounts={unreadMessageCounts}
+    people={pickerPeople}
+    peopleFailure={pickerPeopleFailure}
+    peopleOlder={pickerPeopleOlder}
+    onSelectPerson={onSelectPerson}
     existingChatAgentIds={existingChatAgentIds ?? activeAgents.map(agent => agent.id)} loading={loading} error={error} onRetry={onRetry}
     renderAgentIcon={agent => <AgentAvatar agent={agent} size={32} />}
     onSelect={async (agent, signal) => {
@@ -319,6 +332,7 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
         <Button variant="outline" size="sm" onClick={onRetryHistory}>Retry chat history</Button>
       </div>}
       {pinError && <p role="alert" className="px-2 text-xs text-destructive">{pinError}</p>}
+      {renderPeople?.(search)}
       {error ? <div role="alert" className="flex flex-col items-start gap-2 px-2 py-6"><p className="text-sm">Couldn’t load your chats.</p><Button variant="outline" size="sm" onClick={onRetry}>Try again</Button></div> : loading ? <div aria-hidden="true" className="flex flex-col gap-1">
         {[0, 1, 2, 3].map(index => <div key={index} className="flex items-center gap-3 rounded-md px-2 py-3 motion-safe:animate-pulse">
           <div className="size-8 shrink-0 rounded-lg bg-muted" />

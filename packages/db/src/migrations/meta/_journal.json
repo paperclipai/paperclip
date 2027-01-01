@@ -4285,6 +4285,13 @@
       "when": 1798834897220,
       "tag": "0613_big_silver_samurai",
       "breakpoints": true
+    },
+    {
+      "idx": 614,
+      "version": "7",
+      "when": 1798834919413,
+      "tag": "0614_legal_puppet_master",
+      "breakpoints": true
     }
   ]
 }

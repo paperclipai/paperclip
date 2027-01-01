@@ -455,9 +455,10 @@ export function setupLiveEventsWebSocketServer(
         } };
       }
       let privateChatEvent: LiveEvent | null = null;
-      if (event.type === "activity.logged" && String(event.payload.action ?? "").startsWith("chat_share.")) {
-        // A share is between its sender and the people it names: only their
-        // connections receive it, with no details, so their Inbox refetches.
+      if (event.type === "activity.logged" && /^(chat_share|direct_chat)\./.test(String(event.payload.action ?? ""))) {
+        // A share, like a conversation between two people, is between its
+        // sender and the people it names: only their connections receive it,
+        // with no details, so their Inbox and conversation refetch.
         const details = event.payload.details && typeof event.payload.details === "object" && !Array.isArray(event.payload.details)
           ? event.payload.details as Record<string, unknown> : {};
         const viewerId = context!.actor.type === "board" ? context!.actor.userId : null;

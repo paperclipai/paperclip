@@ -320,6 +320,11 @@ describe("authenticated activity notifications", () => {
       removed = true;
       clearMembershipReadCacheForDb(db);
       share("share-2");
+      // A conversation event follows the same rule.
+      publishLiveEvent({ companyId: "company", type: "activity.logged", payload: {
+        action: "direct_chat.read", entityType: "direct_chat", entityId: "alice",
+        actorType: "user", actorId: "alice", details: { recipientUserIds: ["alice", "bob"] },
+      } });
       await new Promise((resolve) => setTimeout(resolve, 300));
       expect(received.map((message) => message.payload.entityId)).toEqual(["share-1"]);
     } finally {

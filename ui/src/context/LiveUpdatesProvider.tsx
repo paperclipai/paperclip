@@ -3245,6 +3245,19 @@ function invalidateActivityQueries(
     queryClient.invalidateQueries({ queryKey: queryKeys.chatShares.received(companyId) });
     queryClient.invalidateQueries({ queryKey: queryKeys.chatShares.sent(companyId) });
     if (entityId) queryClient.invalidateQueries({ queryKey: queryKeys.chatShares.detail(companyId, entityId) });
+    // A share also lands in the conversation between its sender and recipient.
+    queryClient.invalidateQueries({ queryKey: queryKeys.directChats.all(companyId) });
+    return;
+  }
+
+  if (entityType === "direct_chat") {
+    // Sent only to the two people of the conversation. Reading a conversation
+    // reads its shares, so the reader's Inbox and the sender's read states follow.
+    queryClient.invalidateQueries({ queryKey: queryKeys.directChats.all(companyId) });
+    queryClient.invalidateQueries({ queryKey: queryKeys.chatShares.received(companyId) });
+    queryClient.invalidateQueries({ queryKey: queryKeys.chatShares.sent(companyId) });
+    // The event names the conversation, not its shares, so every open share page refreshes.
+    queryClient.invalidateQueries({ queryKey: queryKeys.chatShares.details(companyId) });
     return;
   }
 

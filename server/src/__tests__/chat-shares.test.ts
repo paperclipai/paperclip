@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import express from "express";
-import { eq, sql } from "drizzle-orm";
+import { eq, inArray, sql } from "drizzle-orm";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
@@ -13,6 +13,8 @@ import {
   companies,
   companyMemberships,
   createDb,
+  directChatMessages,
+  directChats,
   heartbeatRuns,
   instanceSettings,
   issueComments,
@@ -23,7 +25,10 @@ import {
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { chatShareRoutes } from "../routes/chat-shares.js";
+import { directChatRoutes } from "../routes/direct-chats.js";
 import { chatShareService } from "../services/chat-shares.js";
+import { postShareToDirectChats } from "../services/direct-chat-writes.js";
+import { directChatService } from "../services/direct-chats.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { activityService } from "../services/activity.js";
 import { agentActionAuditService } from "../services/agent-action-audit.js";
@@ -57,6 +62,7 @@ function appFor(db: Db, actor: AuthorizationActor) {
   });
   app.use(authorizationReadScope);
   app.use("/api", chatShareRoutes(db));
+  app.use("/api", directChatRoutes(db));
   app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
     res.status(err.status ?? 500).json({ error: err.message ?? "Internal server error", ...(err.details ? { details: err.details } : {}) });
   });
@@ -75,6 +81,7 @@ describeEmbeddedPostgres("chat shares", { concurrent: false }, () => {
   afterEach(async () => {
     await db.delete(activityLog);
     await db.delete(chatShares);
+    await db.delete(directChats);
     await db.delete(issueComments);
     await db.delete(heartbeatRuns);
     await db.delete(issues);
@@ -125,6 +132,7 @@ describeEmbeddedPostgres("chat shares", { concurrent: false }, () => {
       companyId: company!.id,
       sender,
       recipient,
+      human,
       task,
       as: (userId: string) => request(appFor(db, boardActor(company!.id, userId))),
     };
@@ -443,8 +451,206 @@ describeEmbeddedPostgres("chat shares", { concurrent: false }, () => {
     }
   });
 
+  it("puts a share into the conversation between its sender and recipient, and reading the conversation reads the share", async () => {
+    const ctx = await seed();
+    const { issue, comment } = await ctx.task("open");
+    const chats = `/api/companies/${ctx.companyId}/direct-chats`;
+    const created = await ctx
+      .as(ctx.sender)
+      .post(`/api/companies/${ctx.companyId}/chat-shares`)
+      .send({ issueId: issue.id, items: [{ type: "comment", id: comment.id }], recipients: [{ type: "user", id: ctx.recipient }], note: "FYI" });
+    expect(created.status).toBe(201);
+
+    const listed = await ctx.as(ctx.recipient).get(chats);
+    expect(listed.status).toBe(200);
+    expect(listed.body).toEqual([
+      expect.objectContaining({ userId: ctx.sender, unreadCount: 1, lastMessage: expect.objectContaining({ authorUserId: ctx.sender, shareId: created.body.id, body: null }) }),
+    ]);
+    expect((await ctx.as(ctx.sender).get(chats)).body).toEqual([expect.objectContaining({ userId: ctx.recipient, unreadCount: 0 })]);
+
+    const thread = await ctx.as(ctx.recipient).get(`${chats}/${ctx.sender}`);
+    expect(thread.body.messages).toHaveLength(1);
+    expect(thread.body.messages[0]).toMatchObject({ authorUserId: ctx.sender, shareId: created.body.id, share: { id: created.body.id, note: "FYI" } });
+    expect(thread.body.messages[0].share.items[0].snapshot.body).toBe("Approved up to **$2,000**.");
+
+    const read = await ctx.as(ctx.recipient).post(`${chats}/${ctx.sender}/read`);
+    expect(read.body).toEqual({ changed: true });
+    expect((await ctx.as(ctx.recipient).get(`/api/companies/${ctx.companyId}/chat-shares/received`)).body.shares[0].readAt).not.toBeNull();
+    expect((await ctx.as(ctx.recipient).get(chats)).body[0].unreadCount).toBe(0);
+    expect((await ctx.as(ctx.recipient).post(`${chats}/${ctx.sender}/read`)).body).toEqual({ changed: false });
+    const reads = await db.select().from(activityLog).where(eq(activityLog.action, "direct_chat.read"));
+    expect(reads.map((row) => row.details)).toEqual([{ recipientUserIds: [ctx.recipient, ctx.sender] }]);
+
+    // Losing the task hides the shared content, not the fact that something was shared.
+    await db.update(issues).set({ visibility: "private" }).where(eq(issues.id, issue.id));
+    const hidden = await ctx.as(ctx.recipient).get(`${chats}/${ctx.sender}`);
+    expect(hidden.body.messages[0]).toMatchObject({ shareId: created.body.id, share: null });
+  });
+
+  it("keeps a conversation to its two people and sends a repeated request once", async () => {
+    const ctx = await seed();
+    const third = await ctx.human();
+    const chats = `/api/companies/${ctx.companyId}/direct-chats`;
+
+    expect((await ctx.as(ctx.sender).get(`${chats}/${ctx.recipient}`)).body).toEqual({ chatId: null, userId: ctx.recipient, messages: [], nextBefore: null });
+    const first = await ctx.as(ctx.sender).post(`${chats}/${ctx.recipient}/messages`).send({ body: " Lunch? ", clientRequestId: "r1" });
+    expect(first.status).toBe(201);
+    expect(first.body).toMatchObject({ authorUserId: ctx.sender, body: "Lunch?", share: null });
+    const repeat = await ctx.as(ctx.sender).post(`${chats}/${ctx.recipient}/messages`).send({ body: "Lunch?", clientRequestId: "r1" });
+    expect(repeat.status).toBe(200);
+    expect(repeat.body.id).toBe(first.body.id);
+    await ctx.as(ctx.recipient).post(`${chats}/${ctx.sender}/messages`).send({ body: "Yes" });
+    // A retry of the first send, after the reply arrived, does not read that reply.
+    expect((await ctx.as(ctx.sender).post(`${chats}/${ctx.recipient}/messages`).send({ body: "Lunch?", clientRequestId: "r1" })).body.id).toBe(first.body.id);
+
+    const thread = await ctx.as(ctx.sender).get(`${chats}/${ctx.recipient}`);
+    expect(thread.body.messages.map((message: { body: string }) => message.body)).toEqual(["Lunch?", "Yes"]);
+    expect((await ctx.as(ctx.sender).get(chats)).body[0]).toMatchObject({ userId: ctx.recipient, unreadCount: 1 });
+    expect(await db.select().from(directChats)).toHaveLength(1);
+
+    // Reading up to a message on screen leaves a later one unread.
+    expect((await ctx.as(ctx.sender).post(`${chats}/${ctx.recipient}/read`).send({ through: first.body.createdAt })).status).toBe(200);
+    expect((await ctx.as(ctx.sender).get(chats)).body[0]).toMatchObject({ unreadCount: 1 });
+    expect((await ctx.as(ctx.sender).post(`${chats}/${ctx.recipient}/read`).send({ through: "yesterday" })).status).toBeGreaterThanOrEqual(400);
+
+    // One message at a time reaches the oldest and repeats none.
+    const paged: string[] = [];
+    let before: string | null = null;
+    let pages = 0;
+    do {
+      const page = await ctx.as(ctx.sender).get(`${chats}/${ctx.recipient}`).query({ limit: 1, ...(before ? { before } : {}) });
+      paged.push(...page.body.messages.map((message: { body: string }) => message.body));
+      before = page.body.nextBefore;
+      pages += 1;
+    } while (before && pages < 10);
+    expect(paged).toEqual(["Yes", "Lunch?"]);
+
+    // A share sent from a task does not read what waits in the conversation.
+    const { issue, comment } = await ctx.task("open");
+    await ctx
+      .as(ctx.sender)
+      .post(`/api/companies/${ctx.companyId}/chat-shares`)
+      .send({ issueId: issue.id, items: [{ type: "comment", id: comment.id }], recipients: [{ type: "user", id: ctx.recipient }] });
+    expect((await ctx.as(ctx.sender).get(chats)).body[0]).toMatchObject({ userId: ctx.recipient, unreadCount: 1 });
+
+    expect((await ctx.as(third).get(chats)).body).toEqual([]);
+    expect((await ctx.as(third).get(`${chats}/${ctx.sender}`)).body.messages).toEqual([]);
+    expect((await ctx.as(ctx.sender).post(`${chats}/${ctx.sender}/messages`).send({ body: "me" })).status).toBe(404);
+    expect((await ctx.as(ctx.sender).post(`${chats}/user-nobody/messages`).send({ body: "hi" })).status).toBe(404);
+    expect((await ctx.as(ctx.sender).post(`${chats}/${ctx.recipient}/messages`).send({ body: "  " })).status).toBeGreaterThanOrEqual(400);
+
+    const agentApp = appFor(db, { type: "agent", agentId: randomUUID(), companyId: ctx.companyId, source: "agent_key" });
+    expect((await request(agentApp).get(chats)).status).toBe(403);
+
+    // The company's activity feed returns these entries to the two people only.
+    const feed = (viewer: string | null, entityType?: string) =>
+      activityService(db).list({ companyId: ctx.companyId, entityType, dashboardUserId: viewer })
+        .then((rows) => rows.filter((row) => row.entityType === "direct_chat").length);
+    expect(await feed(ctx.sender, "direct_chat")).toBeGreaterThan(0);
+    expect(await feed(ctx.recipient)).toBeGreaterThan(0);
+    expect(await feed(third, "direct_chat")).toBe(0);
+    expect(await feed(third)).toBe(0);
+    expect(await feed(null, "direct_chat")).toBe(0);
+
+    const logged = await db.select().from(activityLog).where(eq(activityLog.action, "direct_chat.message_created"));
+    expect(logged).toHaveLength(2);
+    expect(JSON.stringify(logged.map((row) => row.details))).not.toContain("Lunch");
+  });
+
+  it("saves a message and its activity entry together, so a retry after a failed entry still records and announces it", async () => {
+    const ctx = await seed();
+    const svc = directChatService(db);
+    const input = { body: "Lunch?", clientRequestId: "r-activity" };
+    await expect(
+      svc.send(ctx.companyId, ctx.sender, ctx.recipient, input, async () => { throw new Error("activity down"); }),
+    ).rejects.toThrow("activity down");
+    expect(await db.select().from(directChatMessages)).toHaveLength(0);
+
+    const retried = await ctx.as(ctx.sender).post(`/api/companies/${ctx.companyId}/direct-chats/${ctx.recipient}/messages`).send(input);
+    expect(retried.status).toBe(201);
+    const logged = await db.select().from(activityLog).where(eq(activityLog.action, "direct_chat.message_created"));
+    expect(logged).toHaveLength(1);
+    expect(logged[0]!.details).toMatchObject({ messageId: retried.body.id, recipientUserIds: [ctx.recipient] });
+  });
+
+  it("saves a read and its activity entry together, so a retry after a failed entry still records it", async () => {
+    const ctx = await seed();
+    const chats = `/api/companies/${ctx.companyId}/direct-chats`;
+    await ctx.as(ctx.sender).post(`${chats}/${ctx.recipient}/messages`).send({ body: "Lunch?" });
+    const svc = directChatService(db);
+    await expect(
+      svc.markRead(ctx.companyId, ctx.recipient, ctx.sender, {}, async () => { throw new Error("activity down"); }),
+    ).rejects.toThrow("activity down");
+
+    const retried = await ctx.as(ctx.recipient).post(`${chats}/${ctx.sender}/read`).send({});
+    expect(retried.body).toEqual({ changed: true });
+    const logged = await db.select().from(activityLog).where(eq(activityLog.action, "direct_chat.read"));
+    expect(logged).toHaveLength(1);
+    expect((await ctx.as(ctx.recipient).post(`${chats}/${ctx.sender}/read`).send({})).body).toEqual({ changed: false });
+  });
+
+  it("does not move a conversation's times back when a send lands after a newer write", async () => {
+    const ctx = await seed();
+    const chats = `/api/companies/${ctx.companyId}/direct-chats`;
+    await ctx.as(ctx.sender).post(`${chats}/${ctx.recipient}/messages`).send({ body: "First" });
+    // A newer write already stored later times than this request's own clock.
+    const later = new Date(Date.now() + 60_000);
+    await db.update(directChats).set({ lastMessageAt: later, userLowLastReadAt: later, userHighLastReadAt: later });
+    await ctx.as(ctx.sender).post(`${chats}/${ctx.recipient}/messages`).send({ body: "Second" });
+    const [chat] = await db.select().from(directChats);
+    expect(chat!.lastMessageAt.getTime()).toBe(later.getTime());
+    expect(chat!.userLowLastReadAt!.getTime()).toBe(later.getTime());
+    expect(chat!.userHighLastReadAt!.getTime()).toBe(later.getTime());
+  });
+
+  it("stamps a message after the conversation lock, not at the start of its transaction", async () => {
+    const ctx = await seed();
+    const { issue, comment } = await ctx.task("open");
+    const share = await ctx
+      .as(ctx.sender)
+      .post(`/api/companies/${ctx.companyId}/chat-shares`)
+      .send({ issueId: issue.id, items: [{ type: "comment", id: comment.id }], recipients: [{ type: "user", id: ctx.recipient }] });
+    // A share whose transaction started well before it reached the conversation:
+    // a read stored in between must not be later than the share's message.
+    const startedAt = await db.transaction(async (tx) => {
+      const started = (await tx.execute(sql`select now() as at, pg_sleep(0.08)`)) as unknown as Array<{ at: string | Date }>;
+      await postShareToDirectChats(tx, { companyId: ctx.companyId, senderUserId: ctx.sender, recipientUserIds: [ctx.recipient], shareId: share.body.id });
+      return new Date(started[0]!.at).getTime();
+    });
+    const messages = await db.select().from(directChatMessages).orderBy(directChatMessages.createdAt);
+    const [chat] = await db.select().from(directChats);
+    expect(messages).toHaveLength(2);
+    expect(messages[1]!.createdAt.getTime() - startedAt).toBeGreaterThanOrEqual(60);
+    expect(chat!.lastMessageAt.getTime() - startedAt).toBeGreaterThanOrEqual(60);
+  });
+
+  it("pages through the caller's conversations, so an older one stays reachable", async () => {
+    const ctx = await seed();
+    const chats = `/api/companies/${ctx.companyId}/direct-chats`;
+    const others = [ctx.recipient, await ctx.human(), await ctx.human(), await ctx.human(), await ctx.human()];
+    for (const other of others) await ctx.as(ctx.sender).post(`${chats}/${other}/messages`).send({ body: "Hello" });
+    // Two conversations last active in the same millisecond straddle a page boundary.
+    const at = new Date("2026-12-01T10:00:00.000Z");
+    await db.update(directChats).set({ lastMessageAt: at }).where(inArray(directChats.userHighId, [others[1]!, others[2]!]));
+    await db.update(directChats).set({ lastMessageAt: at }).where(inArray(directChats.userLowId, [others[1]!, others[2]!]));
+
+    const seen: string[] = [];
+    let before: string | null = null;
+    let pages = 0;
+    do {
+      const page = await ctx.as(ctx.sender).get(chats).query({ limit: 2, ...(before ? { before } : {}) });
+      expect(page.status).toBe(200);
+      seen.push(...page.body.map((chat: { userId: string }) => chat.userId));
+      before = page.body.length >= 2 ? page.body[1].lastMessageAt : null;
+      pages += 1;
+    } while (before && pages < 10);
+    expect([...seen].sort()).toEqual([...others].sort());
+    expect((await ctx.as(ctx.sender).get(chats).query({ before: "yesterday" })).status).toBeGreaterThanOrEqual(400);
+  });
+
   it("answers 404 while the experimental setting is off", async () => {
     const ctx = await seed({ enabled: false });
+    expect((await ctx.as(ctx.sender).get(`/api/companies/${ctx.companyId}/direct-chats`)).status).toBe(404);
     const res = await ctx.as(ctx.sender).get(`/api/companies/${ctx.companyId}/chat-shares/received`);
     expect(res.status).toBe(404);
   });
