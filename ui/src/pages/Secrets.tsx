@@ -153,7 +153,6 @@ import {
   getSecretPathRowName,
   normalizeSecretPath,
   secretLeafName,
-  splitSecretPath,
   validateSecretFolderSegment,
   type SecretPathFolder,
 } from "./secrets/secret-path";
