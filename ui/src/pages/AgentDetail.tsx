@@ -2025,6 +2025,8 @@ export function ConfigurationTab({
 
   const canCreateAgents = Boolean(agent.permissions?.canCreateAgents);
   const canCreateSkills = agent.permissions?.canCreateSkills !== false;
+  const canManageRecordDatabases = Boolean(agent.permissions?.canManageRecordDatabases);
+  const isLowTrust = getTrustPreset(agent.permissions) === "low_trust_review";
   const canAssignTasks = Boolean(agent.access?.canAssignTasks);
   const taskAssignSource = agent.access?.taskAssignSource ?? "none";
   const taskAssignLocked = agent.role === "ceo" || canCreateAgents;
@@ -2088,7 +2090,7 @@ export function ConfigurationTab({
           companyId={companyId}
           agentId={agent.id}
           agentName={agent.name}
-          isLowTrust={getTrustPreset(agent.permissions) === "low_trust_review"}
+          isLowTrust={isLowTrust}
         />
       ) : null}
 
@@ -2108,6 +2110,7 @@ export function ConfigurationTab({
                 updatePermissions.mutate({
                   canCreateAgents: !canCreateAgents,
                   canCreateSkills,
+                  canManageRecordDatabases,
                   canAssignTasks: !canCreateAgents ? true : canAssignTasks,
                 })
               }
@@ -2128,12 +2131,36 @@ export function ConfigurationTab({
                 updatePermissions.mutate({
                   canCreateAgents,
                   canCreateSkills: !canCreateSkills,
+                  canManageRecordDatabases,
                   canAssignTasks,
                 })
               }
               disabled={updatePermissions.isPending}
             />
           </div>
+          {isLowTrust ? (
+            <div className="flex min-h-11 items-center justify-between gap-4 px-(--agent-detail-module-inset) py-2 text-sm">
+              <div className="space-y-1">
+                <div>Can edit database schemas &amp; create databases</div>
+                <p className="text-xs text-muted-foreground">
+                  Off by default for low-trust agents. Lets this agent create private record databases and edit schemas on private databases it can manage, without opening them to standard-trust agents.
+                </p>
+              </div>
+              <ToggleSwitch
+                aria-label="Can edit database schemas & create databases"
+                checked={canManageRecordDatabases}
+                onCheckedChange={() =>
+                  updatePermissions.mutate({
+                    canCreateAgents,
+                    canCreateSkills,
+                    canManageRecordDatabases: !canManageRecordDatabases,
+                    canAssignTasks,
+                  })
+                }
+                disabled={updatePermissions.isPending}
+              />
+            </div>
+          ) : null}
           <div className="flex min-h-11 items-center justify-between gap-4 px-(--agent-detail-module-inset) py-2 text-sm">
             <div className="space-y-1">
               <div>Can assign tasks</div>
@@ -2148,6 +2175,7 @@ export function ConfigurationTab({
                 updatePermissions.mutate({
                   canCreateAgents,
                   canCreateSkills,
+                  canManageRecordDatabases,
                   canAssignTasks: !canAssignTasks,
                 })
               }
