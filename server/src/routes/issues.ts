@@ -21846,6 +21846,31 @@ export function issueRoutes(
       )
         return;
       await assertPendingReviewInteractionVerdictAllowed(req, issue, current);
+      if (
+        current.kind === "request_confirmation" &&
+        current.payload.secretProposal?.proposalId
+      ) {
+        const linkedProposal = await secretProposals.getById(
+          issue.companyId,
+          current.payload.secretProposal.proposalId,
+        );
+        if (linkedProposal) {
+          if (req.actor.type === "agent") {
+            if (linkedProposal.proposedByAgentId !== req.actor.agentId) {
+              throw forbidden(
+                "Only the proposing agent or an authorized resolver may withdraw a secret proposal interaction",
+              );
+            }
+          } else {
+            await assertCanResolveProposal({
+              db,
+              actor: req.actor,
+              companyId: issue.companyId,
+              proposal: linkedProposal,
+            });
+          }
+        }
+      }
 
       const interaction = await withdrawIssueThreadInteractionAndNotify({
         db,
@@ -21907,6 +21932,26 @@ export function issueRoutes(
       }
       assertBoard(req);
 
+      const interactionSvc = issueThreadInteractionService(db);
+      const current = await interactionSvc.getForIssue(issue, interactionId);
+      if (
+        current.kind === "request_confirmation" &&
+        current.payload.secretProposal?.proposalId
+      ) {
+        const linkedProposal = await secretProposals.getById(
+          issue.companyId,
+          current.payload.secretProposal.proposalId,
+        );
+        if (linkedProposal) {
+          await assertCanResolveProposal({
+            db,
+            actor: req.actor,
+            companyId: issue.companyId,
+            proposal: linkedProposal,
+          });
+        }
+      }
+
       const actor = getActorInfo(req);
       // Who the card was for, read before the skip (PAP-749 plan §6).
       const handledFor = await attentionHandledFor(
@@ -21915,13 +21960,16 @@ export function issueRoutes(
         { sourceKind: "issue_thread_interaction", sourceId: interactionId },
         actor.actorType === "user" ? actor.actorId : null,
       );
-      const interaction = await issueThreadInteractionService(
-        db,
-      ).skipInteraction(issue, interactionId, req.body, {
-        agentId: actor.agentId,
-        runId: actor.runId,
-        userId: actor.actorType === "user" ? actor.actorId : null,
-      });
+      const interaction = await interactionSvc.skipInteraction(
+        issue,
+        interactionId,
+        req.body,
+        {
+          agentId: actor.agentId,
+          runId: actor.runId,
+          userId: actor.actorType === "user" ? actor.actorId : null,
+        },
+      );
 
       await logActivity(db, {
         companyId: issue.companyId,

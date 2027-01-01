@@ -13,6 +13,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
+  agentWakeupRequests,
   agents,
   companies,
   companySecretBindings,
@@ -30,7 +31,9 @@ import {
 } from "@paperclipai/db";
 import { conflict } from "../errors.js";
 import { errorHandler } from "../middleware/error-handler.js";
+import { issueRoutes } from "../routes/issues.js";
 import { secretRoutes } from "../routes/secrets.js";
+import type { StorageService } from "../storage/types.js";
 import { awsSecretsManagerProvider } from "../secrets/aws-secrets-manager-provider.js";
 import type { IssueAssignmentWakeupDeps } from "../services/issue-assignment-wakeup.js";
 import { issueService } from "../services/issues.js";
@@ -76,6 +79,7 @@ describeEmbeddedPostgres("secret proposal routes", () => {
     await db.delete(companySecretProviderConfigs);
     await db.delete(issues);
     await db.delete(heartbeatRuns);
+    await db.delete(agentWakeupRequests);
     await db.delete(agents);
     await db.delete(companies);
   });
@@ -2212,5 +2216,161 @@ describeEmbeddedPostgres("secret proposal routes", () => {
         justification: "Testing metadata length limits",
       });
     expect(overlongDescription.status).toBe(422);
+  });
+
+  it("enforces secret-proposal authorization on interaction accept, reject, withdraw, and skip routes", async () => {
+    const fixture = await seedRun("SEC-AUTH");
+    const otherAgentId = randomUUID();
+    const otherRunId = randomUUID();
+    await db.insert(agents).values({
+      id: otherAgentId,
+      companyId: fixture.companyId,
+      name: "Other Assignee",
+      role: "engineer",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      permissions: {},
+      status: "idle",
+    });
+    await db.insert(heartbeatRuns).values({
+      id: otherRunId,
+      companyId: fixture.companyId,
+      agentId: otherAgentId,
+      invocationSource: "assignment",
+      status: "running",
+      contextSnapshot: { issueId: fixture.issueId },
+    });
+
+    const createIssueInteractionApp = (actor: Express.Request["actor"]) => {
+      const app = express();
+      app.use(express.json());
+      app.use((req, _res, next) => {
+        req.actor = actor;
+        next();
+      });
+      app.use("/api", issueRoutes(db, {} as StorageService));
+      app.use(errorHandler);
+      return app;
+    };
+
+    const proposeSecret = async (name: string) => {
+      const res = await request(createAgentApp(fixture))
+        .post("/api/agents/me/secret-proposals")
+        .send({
+          kind: "secret",
+          name,
+          value: "top-secret-interaction-auth-value",
+          justification: "Test route-level authorization on linked interaction",
+        });
+      expect(res.status).toBe(201);
+      expect(res.body.interactionId).toBeTruthy();
+      return res.body as { id: string; interactionId: string };
+    };
+
+    const nonAdminBoardActor: Express.Request["actor"] = {
+      type: "board",
+      userId: "non-admin-user",
+      companyIds: [fixture.companyId],
+      source: "session",
+      memberships: [{ companyId: fixture.companyId, status: "active", membershipRole: "member" }],
+    };
+    const adminBoardActor: Express.Request["actor"] = {
+      type: "board",
+      userId: "admin-user",
+      companyIds: [fixture.companyId],
+      source: "local_implicit",
+    };
+
+    // Reassign issue to otherAgentId with active executionRunId/checkoutRunId so otherAgentId is the active assignee (but NOT the proposer)
+    await db.update(issues)
+      .set({ assigneeAgentId: otherAgentId, executionRunId: otherRunId, checkoutRunId: otherRunId })
+      .where(eq(issues.id, fixture.issueId));
+
+    const first = await proposeSecret("INTERACTION_AUTH_SECRET_1");
+    const nonAdminApp = createIssueInteractionApp(nonAdminBoardActor);
+    const adminApp = createIssueInteractionApp(adminBoardActor);
+
+    // Non-admin board member must be denied on accept, reject, withdraw, and skip
+    expect(
+      (await request(nonAdminApp).post(`/api/issues/${fixture.issueId}/interactions/${first.interactionId}/accept`).send({})).status,
+    ).toBe(403);
+    expect(
+      (await request(nonAdminApp).post(`/api/issues/${fixture.issueId}/interactions/${first.interactionId}/reject`).send({ reason: "no" })).status,
+    ).toBe(403);
+    expect(
+      (await request(nonAdminApp).post(`/api/issues/${fixture.issueId}/interactions/${first.interactionId}/withdraw`).send({ reason: "no" })).status,
+    ).toBe(403);
+    expect(
+      (await request(nonAdminApp).post(`/api/issues/${fixture.issueId}/interactions/${first.interactionId}/skip`).send({ reason: "no" })).status,
+    ).toBe(403);
+
+    // Non-proposer assignee agent must be denied on withdraw
+    const nonProposerAgentApp = createIssueInteractionApp({
+      type: "agent",
+      agentId: otherAgentId,
+      companyId: fixture.companyId,
+      runId: otherRunId,
+      source: "agent_jwt",
+      keyScope: { kind: "standard" },
+    });
+    expect(
+      (await request(nonProposerAgentApp).post(`/api/issues/${fixture.issueId}/interactions/${first.interactionId}/withdraw`).send({ reason: "steal" })).status,
+    ).toBe(403);
+
+    // Proposal and interaction must remain pending after all unauthorized attempts
+    const [stillPending] = await db.select().from(companySecretProposals).where(eq(companySecretProposals.id, first.id));
+    expect(stillPending?.status).toBe("pending");
+    const [stillPendingInteraction] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, first.interactionId));
+    expect(stillPendingInteraction?.status).toBe("pending");
+
+    // Admin can accept the secret-kind interaction
+    const acceptRes = await request(adminApp)
+      .post(`/api/issues/${fixture.issueId}/interactions/${first.interactionId}/accept`)
+      .send({});
+    expect(acceptRes.status).toBe(200);
+    expect(acceptRes.body.status).toBe("accepted");
+    const [approvedProposal] = await db.select().from(companySecretProposals).where(eq(companySecretProposals.id, first.id));
+    expect(approvedProposal?.status).toBe("approved");
+
+    // Admin can reject a secret-kind interaction
+    const second = await proposeSecret("INTERACTION_AUTH_SECRET_2");
+    const rejectRes = await request(adminApp)
+      .post(`/api/issues/${fixture.issueId}/interactions/${second.interactionId}/reject`)
+      .send({ reason: "Not needed" });
+    expect(rejectRes.status).toBe(200);
+    expect(rejectRes.body.status).toBe("rejected");
+    const [rejectedProposal] = await db.select().from(companySecretProposals).where(eq(companySecretProposals.id, second.id));
+    expect(rejectedProposal?.status).toBe("rejected");
+
+    // Admin can skip a secret-kind interaction
+    const third = await proposeSecret("INTERACTION_AUTH_SECRET_3");
+    const skipRes = await request(adminApp)
+      .post(`/api/issues/${fixture.issueId}/interactions/${third.interactionId}/skip`)
+      .send({ reason: "Skipped by admin" });
+    expect(skipRes.status).toBe(200);
+    expect(skipRes.body.status).toBe("cancelled");
+    const [skippedProposal] = await db.select().from(companySecretProposals).where(eq(companySecretProposals.id, third.id));
+    expect(skippedProposal?.status).toBe("withdrawn");
+
+    // Proposing agent can withdraw its own secret-kind interaction
+    await db.update(issues)
+      .set({ assigneeAgentId: fixture.agentId, executionRunId: fixture.heartbeatRunId, checkoutRunId: fixture.heartbeatRunId })
+      .where(eq(issues.id, fixture.issueId));
+    const fourth = await proposeSecret("INTERACTION_AUTH_SECRET_4");
+    const proposerAgentApp = createIssueInteractionApp({
+      type: "agent",
+      agentId: fixture.agentId,
+      companyId: fixture.companyId,
+      runId: fixture.heartbeatRunId,
+      source: "agent_jwt",
+      keyScope: { kind: "standard" },
+    });
+    const withdrawRes = await request(proposerAgentApp)
+      .post(`/api/issues/${fixture.issueId}/interactions/${fourth.interactionId}/withdraw`)
+      .send({ reason: "Proposer withdrew" });
+    expect(withdrawRes.status).toBe(200);
+    expect(withdrawRes.body.status).toBe("cancelled");
+    const [withdrawnProposal] = await db.select().from(companySecretProposals).where(eq(companySecretProposals.id, fourth.id));
+    expect(withdrawnProposal?.status).toBe("withdrawn");
   });
 });
