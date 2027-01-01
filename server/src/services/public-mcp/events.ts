@@ -5,7 +5,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { and, asc, count, getTableColumns, inArray, eq, gt, gte, isNotNull, isNull, lt, lte, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { companies, activityLog, issueComments, heartbeatRuns, dotMailboxItems, dotAgentBindings, dotRunnerAssignments, mcpEventAdmissions as admissions, mcpEventDeliveries as deliveries, mcpEventSubscriptions as subscriptions, mcpOauthGrants, type Db } from "@paperclipai/db";
-import { dotRunnerBroker } from "../dot-runner-broker.js";
+import { dotRunnerBroker, noPendingDotAcceptance } from "../../modules/external-agents/index.js";
 import { beforePendingChatResetCondition } from "../current-chat-message.js";
 import { ISSUE_STATUSES } from "@paperclipai/shared";
 import { createLocalEncryptedCipher, localEncryptedProvider } from "../../secrets/local-encrypted-provider.js";
@@ -255,7 +255,7 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
       }, cursor: null };
   }
 
-  async function readOpenDotOffer(query: Pick<Db, "select">, s: Subscription, itemId: number, at: number) {
+  async function readOpenDotOffer(query: Pick<Db, "select">, s: Subscription, itemId: number, at: number, purpose: "schedule" | "remind") {
     if (!s.bindingId) return undefined;
     const [offer] = await query.select({ assignmentId: dotRunnerAssignments.id, bindingId: dotMailboxItems.bindingId,
       bindingGeneration: dotMailboxItems.bindingGeneration, references: dotMailboxItems.references })
@@ -267,7 +267,8 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
       .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, dotRunnerAssignments.runId), eq(heartbeatRuns.companyId, s.companyId), eq(heartbeatRuns.status, "running")))
       .where(and(eq(dotMailboxItems.id, itemId), eq(dotMailboxItems.companyId, s.companyId), eq(dotMailboxItems.bindingId, s.bindingId),
         eq(dotMailboxItems.kind, "assignment"), eq(dotRunnerAssignments.status, "offered"),
-        gt(dotRunnerAssignments.acceptBy, new Date(at)), gt(dotRunnerAssignments.expiresAt, new Date(at))));
+        gt(dotRunnerAssignments.acceptBy, new Date(at)), gt(dotRunnerAssignments.expiresAt, new Date(at)),
+        purpose === "remind" ? noPendingDotAcceptance(query, s.companyId) : undefined));
     return offer;
   }
 
@@ -277,7 +278,7 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
       // cursor also wakes a client that read the first item but never accepted it.
       const [binding] = await tx.select({ id: dotAgentBindings.id }).from(dotAgentBindings)
         .where(and(eq(dotAgentBindings.id, bindingId), eq(dotAgentBindings.companyId, s.companyId))).for("update");
-      const offer = binding && await readOpenDotOffer(tx, s, itemId, now());
+      const offer = binding && await readOpenDotOffer(tx, s, itemId, now(), "remind");
       if (offer) {
         const sourceEventId = dotPickupSourcePrefix + offer.assignmentId;
         const [existing] = await tx.select({ id: dotMailboxItems.id }).from(dotMailboxItems).where(and(eq(dotMailboxItems.companyId, s.companyId),
@@ -430,8 +431,7 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
     if (s.name === names[3] && !options.enableDotPrototype) { await finish("dot_prototype_disabled"); return true; }
     const dotAssignmentItemId = s.bindingId ? assignmentItemId : null;
     const isPickupReminder = String(claim.event.eventId).startsWith(dotPickupEventPrefix);
-    if (dotAssignmentItemId !== null && isPickupReminder && !await readOpenDotOffer(db, s, dotAssignmentItemId, now())) { await finish("filtered"); return true; }
-    let destination: Destination;
+    let destination: Destination | undefined;
     let callbackTrace: DotCallbackTrace | undefined;
     try {
       const principal = await oauth.authorizeGrant(s.grantId);
@@ -455,6 +455,13 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
         await db.update(deliveries).set({ attempts: claim.attempts - 1, nextAttemptAt: new Date(now()), outcome: "paused" }).where(eq(deliveries.id, claim.id));
         return false;
       }
+      destination = undefined;
+    }
+    if (dotAssignmentItemId !== null && isPickupReminder && !await readOpenDotOffer(db, s, dotAssignmentItemId, now(), "remind")) {
+      await finish("filtered");
+      return true;
+    }
+    if (!destination) {
       // Fail closed for this delivery, but transient authority failures must be
       // recoverable. Retry without emitting application data, within the same bound.
       if (claim.attempts >= 6) await finish("authority_unavailable");
@@ -477,7 +484,7 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
       const pickupAt = now() + dotPickupGraceMs;
       // HTTP success acknowledges the notification, not execution. A single
       // reminder of the existing offer leaves acceptance fenced and idempotent.
-      if (dotAssignmentItemId !== null && !isPickupReminder && s.expiresAt.getTime() > pickupAt && await readOpenDotOffer(db, s, dotAssignmentItemId, pickupAt)) {
+      if (dotAssignmentItemId !== null && !isPickupReminder && s.expiresAt.getTime() > pickupAt && await readOpenDotOffer(db, s, dotAssignmentItemId, pickupAt, "schedule")) {
         await db.update(deliveries).set({ nextAttemptAt: new Date(pickupAt), outcome: waitingForDotPickup }).where(eq(deliveries.id, claim.id));
       } else await finish("delivered");
     }
