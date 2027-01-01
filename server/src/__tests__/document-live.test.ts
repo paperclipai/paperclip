@@ -334,6 +334,17 @@ describe("a live document room", () => {
     });
   });
 
+  it("tells a window that comes back which of its steps the room received", () => {
+    const room = new DocumentLiveRoom(() => now);
+    const [ann, ben] = [member("Ann"), member("Ben")];
+    for (const who of [ann, ben]) room.join(who);
+    room.seed(ann, { at: null, lineage: [], doc: { type: "doc" }, steps: [], clientIds: [], merges: [], savedVersion: null }, revision(1));
+    room.receiveSteps(ann, { type: "steps", version: 0, steps: [{}, {}], selection: null, isMerge: false });
+    const [annAgain, benAgain] = [ann, ben].map(({ peer, at }) => member(peer.id, { at }));
+    for (const who of [annAgain!, benAgain!]) room.join(who);
+    expect([annAgain!, benAgain!].map((who) => who.of("state")[0])).toMatchObject([{ receivedVersion: 2 }, { receivedVersion: 0 }]);
+  });
+
   it("gives windows that were behind at a restart the steps that they missed", () => {
     const epoch = randomUUID();
     const room = new DocumentLiveRoom(() => now);

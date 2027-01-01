@@ -60,6 +60,7 @@ export class DocumentLiveRoom {
   private docVersion = 0;
   private log: LoggedStep[] = [];
   private logStart = 0;
+  private readonly lastStepOf = new Map<string, number>();
   private logBytes = 0;
   private schema: string | null = null;
   private included: DocumentLiveRevision | null = null;
@@ -161,6 +162,7 @@ export class DocumentLiveRoom {
     steps.forEach((step, index) => {
       const version = this.docVersion + index + 1;
       this.addToLog(step, clientIds[index]!, merges[index]!);
+      this.lastStepOf.set(clientIds[index]!, version);
       if (savedVersion === null || version <= savedVersion || merges[index]) return;
       const known = this.unsavedBefore.get(clientIds[index]!);
       this.unsavedBefore.set(clientIds[index]!, { first: known?.first ?? version, last: version });
@@ -200,6 +202,7 @@ export class DocumentLiveRoom {
     }
     const first = this.version + 1;
     this.version += message.steps.length;
+    this.lastStepOf.set(id, this.version);
     if (!message.isMerge) {
       this.credit(userId, first, this.version);
     }
@@ -381,6 +384,7 @@ export class DocumentLiveRoom {
       clientIds: missed.map(({ clientId }) => clientId),
       merges: missed.map(({ isMerge }) => isMerge),
       savedVersion: this.savedVersion,
+      receivedVersion: this.lastStepOf.get(member.peer.id) ?? 0,
       included: this.included!,
       saverId: this.saverId,
     });
@@ -471,6 +475,7 @@ export class DocumentLiveRoom {
     this.log = [];
     this.logStart = 0;
     this.logBytes = 0;
+    this.lastStepOf.clear();
     this.schema = null;
     this.included = null;
     this.typed = null;

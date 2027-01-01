@@ -298,7 +298,7 @@ export class LiveDocumentSession {
     const text = host.getText();
     const shared = this.docWithTypedText(revision);
     const merged = shared
-      ? this.mergeWithShared(shared, this.sentDoc(), { doc: host.editor.state.doc, text }, { doc: this.parse(revision.body), text: revision.body })
+      ? this.mergeWithShared(shared, confirmedTransform(host.editor.state).doc, { doc: host.editor.state.doc, text }, { doc: this.parse(revision.body), text: revision.body })
       : mergeRemoteMarkdown(included.body, text, revision.body);
     if (merged === null) return false;
     this.includeAs(revision, merged);
@@ -309,16 +309,12 @@ export class LiveDocumentSession {
     return new DocumentSource(this.host!.editor.schema, markdown).doc;
   }
 
-  private sentDoc(): ProseMirrorNode {
-    return confirmedTransform(this.host!.editor.state, this.unconfirmedCount).doc;
-  }
-
-  private mergeWithShared(shared: ProseMirrorNode, sent: ProseMirrorNode, mine: DocumentText, theirs: DocumentText): string {
+  private mergeWithShared(shared: ProseMirrorNode, received: ProseMirrorNode, mine: DocumentText, theirs: DocumentText): string {
     const { textOf } = this.host!;
-    const sentText = textOf(sent);
-    const known = mergeRemoteMarkdown(textOf(shared), sentText, theirs.text, keepLonger) ?? textOf(mergeDocuments(shared, sent, theirs.doc));
+    const receivedText = textOf(received);
+    const known = mergeRemoteMarkdown(textOf(shared), receivedText, theirs.text, keepLonger) ?? textOf(mergeDocuments(shared, received, theirs.doc));
     const knownDoc = () => (known === theirs.text ? theirs.doc : this.parse(known));
-    return mergeRemoteMarkdown(sentText, mine.text, known, null) ?? textOf(mergeDocuments(sent, mine.doc, knownDoc()));
+    return mergeRemoteMarkdown(receivedText, mine.text, known, null) ?? textOf(mergeDocuments(received, mine.doc, knownDoc()));
   }
 
   private docWithTypedText(revision: DocumentLiveRevision): ProseMirrorNode | null {
@@ -639,6 +635,7 @@ export class LiveDocumentSession {
     compactPending(editor, this.unconfirmedCount);
     const { stamp, pending } = collabState(editor.state);
     const steps = readSteps(editor.schema, message.steps);
+    const receivedCount = stamp && message.receivedVersion > stamp.version ? this.unconfirmedCount : 0;
     this.attempts = 0;
     if (message.doc) {
       const doc = applySteps(editor.schema.nodeFromJSON(message.doc), steps);
@@ -650,7 +647,7 @@ export class LiveDocumentSession {
       const shared = typedOn ?? this.sharedDoc(message);
       const base = shared ? host.textOf(shared) : owner.getBase()?.body ?? mine;
       const merged = shared
-        ? this.mergeWithShared(shared, typedOn ? shared : this.sentDoc(), { doc: myDoc, text: mine }, { doc, text: theirs })
+        ? this.mergeWithShared(shared, typedOn ? shared : confirmedTransform(editor.state, receivedCount).doc, { doc: myDoc, text: mine }, { doc, text: theirs })
         : mergeRemoteMarkdown(base, mine, theirs);
       if (merged === null) {
         this.closeSocket();

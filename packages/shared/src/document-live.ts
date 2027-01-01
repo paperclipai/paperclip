@@ -99,6 +99,7 @@ export type DocumentLiveServerMessage =
     clientIds: string[];
     merges: boolean[];
     savedVersion: number;
+    receivedVersion: number;
     included: DocumentLiveRevision;
     saverId: string | null;
   }

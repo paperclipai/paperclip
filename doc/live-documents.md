@@ -82,8 +82,10 @@ from there. If a window cannot continue from the steps, it merges its text.
 A window that closes or reloads before the others are back saves text that
 belongs to the room before the restart. That save names the old room and its
 version. The new room keeps this, so the other windows know which letters they
-already have. A merge keeps all words. If a window reloads while letters are on
-the way, a word can in rare cases show twice.
+already have. The server also tells a window that comes back which of its steps
+it received. So a merge knows which letters are copies, and it keeps all words.
+If a window reloads while letters are on the way, a word can in rare cases show
+twice.
 
 Each typed letter is one step. Before a window sends more than 100 waiting
 steps, it joins letters that follow each other into one step. Otherwise a long

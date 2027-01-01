@@ -323,6 +323,27 @@ describe("live documents", () => {
     }
   });
 
+  it.each([true, false])("keep a word sent just before a connection loss once when the room no longer has its steps (received: %s)", async (isReceived) => {
+    const server = new TestServer("I like ");
+    const ann = open(server, "Ann");
+    const ben = open(server, "Ben");
+    await run();
+    server.delay = () => 20;
+    ann.editor.view.dispatch(ann.editor.state.tr.insertText(" cat", ann.editor.state.doc.content.size - 1));
+    await run(isReceived ? 30 : 5);
+    ann.isOffline = true;
+    ann.socket!.drop();
+    await run(40);
+    ben.editor.view.dispatch(ben.editor.state.tr.insertText(isReceived ? "fish" : " catfish", ben.editor.state.doc.content.size - 1));
+    await run(200);
+    const { room } = server;
+    Object.assign(room, { doc: ben.editor.state.doc.toJSON(), docVersion: room["version"], log: [], logStart: room["version"] });
+    ann.isOffline = false;
+    await run(40_000);
+    expect(ann.text).toBe(ben.text);
+    expect([...ann.text.matchAll(/cat/g)]).toHaveLength(isReceived ? 1 : 2);
+  });
+
   it("keep two words typed at the same place when one starts with the other", () => {
     const { schema } = open(new TestServer("I like "), "Ann").editor;
     const doc = (text: string) => schema.node("doc", null, [schema.node("paragraph", null, [schema.text(text)])]);
