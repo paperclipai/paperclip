@@ -271,10 +271,16 @@ export function TaskChatInteractionCard({
       </div>
     );
   }
+  const isSelfScrollingTakeover =
+    presentation === "takeover" && interaction.kind === "request_decision_view";
   return (
     <div
       id={anchorId} data-interaction-id={interaction.id}
-      className="tc-enter-bubble w-full"
+      className={
+        isSelfScrollingTakeover
+          ? "tc-enter-bubble flex min-h-0 flex-initial w-full flex-col"
+          : "tc-enter-bubble w-full"
+      }
       data-testid="task-chat-interaction"
     >
       <TaskChatCompactInteractionCard

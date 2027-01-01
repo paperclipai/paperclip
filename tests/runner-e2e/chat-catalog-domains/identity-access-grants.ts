@@ -1,3 +1,4 @@
+import { conversationComposer } from "../chat-task-navigation.js";
 import { createHash } from "node:crypto";
 import { expect } from "@playwright/test";
 import type { ChatCatalogCase, ChatCatalogContext } from "../chat-catalog-contract.js";
@@ -210,8 +211,8 @@ export const accessGrantIdentityCases: readonly ChatCatalogCase[] = ["access.inv
       await expect(ctx.input.page.getByRole("heading", { name: "Organization Members" })).toBeVisible();
       await ctx.input.evidence("chat-catalog-opened-members-page.json", { url: ctx.input.page.url() });
       await ctx.input.page.goto(source, { waitUntil: "domcontentloaded" });
-      await expect(ctx.input.page.getByTestId("task-chat-composer-input")).toBeVisible();
-    } else await expect(ctx.input.page.getByTestId("task-chat-composer-input")).toBeVisible();
+      await expect(conversationComposer(ctx.input.page)).toBeVisible();
+    } else await expect(conversationComposer(ctx.input.page)).toBeVisible();
   },
   async cleanup(ctx, state) {
     try { for (const person of people.get(ctx) ?? []) await person.dispose(); }

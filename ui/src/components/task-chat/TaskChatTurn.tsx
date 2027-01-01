@@ -1,3 +1,4 @@
+import type { IssueAttachment } from "@paperclipai/shared";
 import { TaskChatRunnerTimeline } from "./TaskChatRunnerTimeline";
 import { groupImageResources } from "./image-resources";
 import { useState, type ReactNode } from "react";
@@ -6,15 +7,19 @@ import { TaskChatRunHealthBanner } from "./TaskChatRunHealthBanner";
 import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
 import { Check, ChevronRight, X } from "lucide-react";
 import type {
+  TaskChatLinkedTask,
+  TaskChatReplyTarget,
   TaskChatTurnItem,
   TaskChatTurnChildItem,
 } from "./task-chat-model";
 import { TaskChatStatusPill } from "./TaskChatStatusPill";
-import { TaskChatRunnerHeader, TaskChatRunnerReply } from "./TaskChatRunnerTurn";
+import { runnerTerminalLabel, TaskChatRunnerHeader, TaskChatRunnerReply } from "./TaskChatRunnerTurn";
 
 interface TaskChatTurnProps {
   item: TaskChatTurnItem;
   hideHeader?: boolean;
+  reportedTasks?: readonly TaskChatLinkedTask[];
+  replyTo?: TaskChatReplyTarget;
   renderChild: (child: TaskChatTurnChildItem) => ReactNode;
   /**
    * When the settled turn is attached to its reply bubble (round 9), the
@@ -28,6 +33,9 @@ interface TaskChatTurnProps {
    * stable right edge, outside the expandable fold.
    */
   leading?: ReactNode;
+  /** Emoji reactions rendered inline on the summary row so they never shift the turn vertically. */
+  reactions?: ReactNode;
+  attachments?: IssueAttachment[];
 }
 
 /** Metric segments after the label: "38s · 3 tools · +34 −3 · 12.3k tokens". */
@@ -77,11 +85,16 @@ export function TaskChatTurn({
   renderChild,
   timestampPrefix,
   hideHeader,
+  reportedTasks,
+  replyTo,
   leading,
+  reactions,
+  attachments,
 }: TaskChatTurnProps) {
   const streamlined = useStreamlinedTaskChatPresentation();
   const parentRow = !item.settled && item.liveStatus != null;
   if (item.standaloneHeader) {
+    const status = item.runStatus ?? (item.summary.failed ? "cancelled" : "succeeded");
     const continuation = Boolean(item.finalResponse?.fastReplyText);
     const completed = Boolean(item.finalResponse || item.hasSavedReply) && !item.summary.failed;
     const timeline = <TaskChatRunnerTimeline key={item.id} turnId={item.id} rows={item.items} completed={completed} keepText={item.continuedAfterSteering}
@@ -99,21 +112,20 @@ export function TaskChatTurn({
             agentName={item.agentName}
             agentIcon={item.agentIcon}
             agent={item.agent}
-            status={item.summary.failed ? "failed" : "succeeded"}
+            reportedTasks={reportedTasks ?? item.finalResponse?.reportedTasks}
+            replyTo={replyTo ?? item.finalResponse?.replyTo}
+            status={status}
             startedAtMs={null}
             statusContent={!item.historical && !item.runActive && <span className="min-w-0 truncate text-sm text-muted-foreground">
               {item.continuedAfterSteering && (completed ? "Continued after steering" : "Continued after steering · ")}
-              {completed ? null : item.summary.durationLabel
-                ? `${item.summary.failed ? "Stopped" : "Worked"} for ${item.summary.durationLabel}`
-                : item.summary.failed
-                  ? "Stopped"
-                  : "Worked"}
+              {!completed && runnerTerminalLabel(status)}
+              {!completed && item.summary.durationLabel && ` ${item.summary.failed ? "after" : "for"} ${item.summary.durationLabel}`}
             </span>}
           />
         </div> : null}
         <TaskChatRunHealthBanner failures={item.mcpStartupFailures ?? []} />
         {!continuation && timeline}
-        {item.finalResponse && <TaskChatRunnerReply item={item.finalResponse} afterBody={continuation ? timeline : undefined} />}
+        {item.finalResponse && <TaskChatRunnerReply item={item.finalResponse} attachments={attachments} afterBody={continuation ? timeline : undefined} />}
       </div>
     );
   }
@@ -162,11 +174,10 @@ export function TaskChatTurn({
       onClick={() => setOpen((o) => !o)}
       aria-expanded={open}
       className={cn(
-        "group flex w-full items-center gap-2 px-1 text-muted-foreground transition-colors hover:text-foreground",
+        "group flex min-w-0 items-center gap-2 px-1 text-muted-foreground transition-colors hover:text-foreground",
         item.standaloneHeader
-          ? "border-b border-border/70 py-2 text-sm"
+          ? "w-full border-b border-border/70 py-2 text-sm"
           : "py-0.5 text-xs",
-        streamlined && "min-w-0",
       )}
       data-testid="task-chat-turn-summary"
     >
@@ -228,16 +239,20 @@ export function TaskChatTurn({
       data-testid="task-chat-turn"
       data-settled={item.settled ? "true" : "false"}
     >
-      {leading ? (
+      {showSettledHeader || leading || reactions ? (
         streamlined ? (
-          <div className="flex w-full items-center justify-between gap-2">
-            <div className="min-w-0">{header}</div>
-            <div className="shrink-0">{leading}</div>
+          <div className="flex min-h-7 w-full items-center justify-between gap-2">
+            <div className="flex min-w-0 flex-1 items-center gap-2">
+              {header ? <div className="min-w-0">{header}</div> : null}
+              {reactions}
+            </div>
+            {leading ? <div className="shrink-0">{leading}</div> : null}
           </div>
         ) : (
-          <div className="flex items-center gap-1">
-            {leading}
-            {header}
+          <div className="flex min-h-7 w-full items-center gap-1.5">
+            {leading ? <div className="shrink-0">{leading}</div> : null}
+            {header ? <div className="min-w-0">{header}</div> : null}
+            {reactions}
           </div>
         )
       ) : (

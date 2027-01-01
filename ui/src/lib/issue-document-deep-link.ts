@@ -34,7 +34,14 @@ export function resolveIssueDocumentDeepLink(hash: string): IssueDocumentDeepLin
 export function sameIssueDocumentHash(href: string, currentUrl: URL, issueReferences: string[]): string | null {
   let target: URL;
   try { target = new URL(href, currentUrl); } catch { return null; }
-  if (target.origin !== currentUrl.origin || target.search !== currentUrl.search || !resolveIssueDocumentDeepLink(target.hash)) return null;
+  const searchMatches = target.search === currentUrl.search || (
+    !target.search && (() => {
+      const remaining = new URLSearchParams(currentUrl.search);
+      remaining.delete("tab");
+      return remaining.toString() === "";
+    })()
+  );
+  if (target.origin !== currentUrl.origin || !searchMatches || !resolveIssueDocumentDeepLink(target.hash)) return null;
   if (target.pathname === currentUrl.pathname) return target.hash;
   const current = currentUrl.pathname.match(ISSUE_DETAIL_PATH);
   const next = target.pathname.match(ISSUE_DETAIL_PATH);

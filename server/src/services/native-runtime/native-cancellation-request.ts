@@ -3,6 +3,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { activityLog, budgetReservations, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { badRequest, conflict } from "../../errors.js";
 import { nativeManualAdmissionHoldMatches } from "./native-runner-ownership.js";
+import { readRunCancellation, requestedRunCancellation } from "../run-cancellation.js";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const record = (value: unknown): Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -17,7 +18,7 @@ type StopRun = Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "age
 type StopRecoveryOwner = Pick<typeof nativeRunFinalizations.$inferSelect,
   "runId" | "companyId" | "issueId" | "phase" | "resultId" | "leaseOwner" | "leaseExpiresAt" | "controllerGeneration" | "attempt" | "recoveryState" | "recoveryHistory">;
 
-export function hasPendingNativeRunStop(run: StopRun): boolean {
+function hasUndispatchedRunStop(run: StopRun, state: "pending" | "acknowledged"): boolean {
   const intent = record(record(run.resultJson).nativeCancellation);
   return run.runtimeMode === "native" && !!run.nativeIssueId
     && intent.schema === "paperclip.native-cancellation.v1" && intent.scope === "run" && intent.reasonCode === "cancellation_run_only"
@@ -25,8 +26,12 @@ export function hasPendingNativeRunStop(run: StopRun): boolean {
     && typeof intent.intentId === "string" && intent.intentId.startsWith("native-cancellation:")
     && UUID.test(intent.intentId.slice("native-cancellation:".length))
     && typeof intent.intentAuditId === "string" && UUID.test(intent.intentAuditId)
-    && intent.dispatchState === "pending" && intent.dispatched === false
+    && intent.dispatchState === state && intent.dispatched === false
     && Array.isArray(intent.effects) && intent.effects.length === 1 && intent.effects[0] === "release_run_resources";
+}
+
+export function hasPendingNativeRunStop(run: StopRun): boolean {
+  return hasUndispatchedRunStop(run, "pending");
 }
 
 export function isClaimedNativeStopRecovery(run: StopRun, owner: StopRecoveryOwner | undefined, leaseOwner: string | undefined, now = Date.now()): boolean {
@@ -40,7 +45,10 @@ export function isClaimedNativeStopRecovery(run: StopRun, owner: StopRecoveryOwn
 }
 
 export async function readPendingNativeRunStop(db: Db, run: StopRun): Promise<boolean> {
-  if (!hasPendingNativeRunStop(run)) return false;
+  return hasPendingNativeRunStop(run) && hasRunStopAudit(db, run);
+}
+
+async function hasRunStopAudit(db: Db, run: StopRun): Promise<boolean> {
   const intent = record(record(run.resultJson).nativeCancellation);
   const [audit] = await db.select({ id: activityLog.id }).from(activityLog).where(and(
     eq(activityLog.id, intent.intentAuditId as string), eq(activityLog.companyId, run.companyId),
@@ -48,6 +56,40 @@ export async function readPendingNativeRunStop(db: Db, run: StopRun): Promise<bo
     eq(activityLog.action, "native.cancellation_intent_recorded"),
   )).limit(1);
   return !!audit;
+}
+
+export function interruptedDuetStop(run: StopRun & Pick<typeof heartbeatRuns.$inferSelect, "driverKind">) {
+  const result = run.resultJson;
+  if (run.driverKind !== "claude_duet_mcp" || run.runtimeMode !== "native" || run.status !== "running" || !run.nativeIssueId ||
+    result?.cancelledByActorType !== "user" || typeof result.cancelledByUserId !== "string" || !result.cancelledByUserId) return null;
+  const startup = record(result.startupCancellation);
+  const requestId = startup.cancellationRequestId;
+  if (requestId !== undefined) {
+    const actor = record(startup.requestedBy);
+    if (typeof requestId !== "string" || !UUID.test(requestId) || actor.type !== "board" || actor.userId !== result.cancelledByUserId
+      || (result.nativeCancellation != null && record(result.nativeCancellation).intentId !== cancellationIntentId(requestId))) return null;
+  }
+  const stop = readRunCancellation(result);
+  if (stop?.expected && stop.source === "operator" && stop.initiator.type === "user" && stop.initiator.id === result.cancelledByUserId
+    && Number.isFinite(Date.parse(stop.recordedAt))) return stop;
+  const request = record(result.executionCancellation);
+  if (result.cancellation != null || (requestId === undefined && (result.startupCancellation != null || result.nativeCancellation != null)) ||
+    request.state !== "requested" || typeof request.requestedAt !== "string" || !Number.isFinite(Date.parse(request.requestedAt))) return null;
+  return { ...requestedRunCancellation({ cancelledByActorType: "user", cancelledByUserId: result.cancelledByUserId }, "Cancelled by a user"),
+    recordedAt: request.requestedAt };
+}
+
+export async function readUndispatchedStopAcknowledgement(db: Db, run: StopRun): Promise<boolean> {
+  if (!hasUndispatchedRunStop(run, "acknowledged")) return false;
+  const intent = record(run.resultJson?.nativeCancellation);
+  if (typeof intent.acknowledgementAuditId !== "string" || !UUID.test(intent.acknowledgementAuditId)) return false;
+  const [ack] = await db.select({ details: activityLog.details }).from(activityLog).where(and(
+    eq(activityLog.id, intent.acknowledgementAuditId), eq(activityLog.companyId, run.companyId),
+    eq(activityLog.runId, run.id), eq(activityLog.entityId, run.id), eq(activityLog.entityType, "heartbeat_run"),
+    eq(activityLog.action, "native.cancellation_dispatch_acknowledged"),
+  )).limit(1);
+  return ack?.details?.intentId === intent.intentId && ack?.details?.intentAuditId === intent.intentAuditId
+    && ack?.details?.dispatched === false && hasRunStopAudit(db, run);
 }
 
 export async function readClaimedNativeStopRecovery(db: Db, run: StopRun, leaseOwner?: string): Promise<boolean> {

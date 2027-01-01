@@ -386,7 +386,7 @@ export function FastResponseSettingsSection({
         </Button>
       </div>
     );
-  if (query.data?.managedByCloud || !query.data?.canManage || !query.data.settings)
+  if (!query.data?.canManage || !query.data.settings)
     return null;
   return (
     <>

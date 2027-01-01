@@ -41,6 +41,8 @@ export interface IssueChatComment extends IssueComment {
   followUpRequested?: boolean;
   /** Causal conversation slot: the run that actually consumed this input. */
   consumedByRunId?: string | null;
+  /** The server stopped trying to give this saved answer to the agent. */
+  deliveryFailed?: boolean;
   /** Same-turn PRP steering acknowledgement for this human input. */
   steeredIntoRunId?: string | null;
   steeringAcknowledged?: boolean;
@@ -62,6 +64,8 @@ export interface IssueChatLinkedRun {
   startedAt: Date | string | null;
   finishedAt?: Date | string | null;
   hasStoredOutput?: boolean;
+  hasLog?: boolean;
+  logRef?: string | null;
   logBytes?: number | null;
   errorCode?: string | null;
   error?: string | null;

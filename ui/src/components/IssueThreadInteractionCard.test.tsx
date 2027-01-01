@@ -191,14 +191,14 @@ describe("IssueThreadInteractionCard", () => {
     const accept = vi.fn();
     try {
       const host = renderCard({ interaction, onAcceptInteraction: accept });
-      await vi.waitFor(async () => {
+      const button = await vi.waitFor(async () => {
         await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
-        expect(host.querySelector('option[value="grant"]')).not.toBeNull();
+        expect(host.textContent).toContain("test-octo · GitHub");
+        const btn = [...host.querySelectorAll("button")].find(button => button.textContent === "Authorize and continue")!;
+        expect(btn.disabled).toBe(false);
+        return btn;
       });
-      const select = host.querySelector<HTMLSelectElement>('select[aria-label="GitHub account for project"]')!;
-      expect(select).not.toBeNull();
-      await act(async () => { select.value = "grant"; select.dispatchEvent(new Event("change", { bubbles: true })); });
-      const button = [...host.querySelectorAll("button")].find(button => button.textContent === "Authorize and continue")!;
+      expect(host.querySelector('select[aria-label="GitHub account for project"]')).toBeNull();
       await act(async () => button.click());
       expect(accept).toHaveBeenCalledWith(interaction, undefined, ["grant"]);
     } finally { options.mockRestore(); }
@@ -2002,6 +2002,39 @@ describe("IssueThreadInteractionCard secret-proposal card", () => {
     expect(expired.textContent).toContain("Expired");
     expect(expired.textContent).toContain("A fresh proposal is required");
     expect(expired.textContent).not.toContain("Approve & bind");
+  });
+
+  it("renders secret-kind proposals with company secret metadata and approve copy", () => {
+    const secretInteraction = {
+      ...pendingSecretProposalInteraction,
+      id: "interaction-secret-kind-pending",
+      title: "Approve suggested secret",
+      payload: {
+        ...pendingSecretProposalInteraction.payload,
+        acceptLabel: "Approve secret",
+        secretProposal: {
+          version: 1 as const,
+          proposalId: "aaaaaaaa-1111-4111-8111-111111111111",
+          proposalKind: "secret" as const,
+          sourceSecretLabel: "XAI_API_KEY",
+          proposedKey: "XAI_API_KEY",
+          proposedDescription: "xAI API key for Grok search",
+          proposedByAgentName: "Antigravity",
+          justification: "Needed for live Grok research in this conversation.",
+          expiresAt: pendingSecretProposalInteraction.payload.secretProposal!.expiresAt,
+        },
+      },
+    };
+    const host = renderCard({
+      interaction: secretInteraction,
+      onAcceptInteraction: vi.fn(),
+      onRejectInteraction: vi.fn(),
+    });
+    expect(host.textContent).toContain("Save a suggested company secret");
+    expect(host.textContent).toContain("XAI_API_KEY");
+    expect(host.textContent).toContain("Company-wide (value hidden)");
+    expect(host.textContent).toContain("Antigravity");
+    expect(host.textContent).toContain("Approve secret");
   });
 });
 

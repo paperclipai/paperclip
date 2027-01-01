@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef } from "react";
 import {
   ONBOARDING_TELEMETRY_EVENTS,
   aiProviderForAdapterType,
-  onboardingTelemetryEventToPostHogProperties,
+  onboardingTelemetryEventToAnalyticsProperties,
   type AgentChatSurface,
   type OnboardingAnalyticsOutcome,
   type OnboardingAnalyticsStep,
@@ -54,7 +54,7 @@ const WIZARD_STEP_ORDER: Record<number, number> = {
 export type OnboardingTelemetrySender = (payload: OnboardingTelemetryEventInput) => void;
 
 function fallbackToBrowserAnalytics(payload: OnboardingTelemetryEventInput): void {
-  const props = onboardingTelemetryEventToPostHogProperties(payload);
+  const props = onboardingTelemetryEventToAnalyticsProperties(payload);
   const stringProps: Record<string, string> = {};
   for (const [key, value] of Object.entries(props)) {
     stringProps[key] = String(value);
@@ -65,7 +65,7 @@ function fallbackToBrowserAnalytics(payload: OnboardingTelemetryEventInput): voi
 function defaultSendOnboardingTelemetry(payload: OnboardingTelemetryEventInput): void {
   if (typeof window !== "undefined" && typeof CustomEvent === "function") {
     try {
-      const properties = onboardingTelemetryEventToPostHogProperties(payload);
+      const properties = onboardingTelemetryEventToAnalyticsProperties(payload);
       const event = new CustomEvent("paperclip:onboarding-telemetry", {
         detail: {
           event: payload.event,

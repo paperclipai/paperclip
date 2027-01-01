@@ -1,0 +1,71 @@
+{
+  "schemaVersion": 1,
+  "slug": "higgsfield",
+  "name": "Higgsfield",
+  "description": "Generate and edit AI images, cinematic videos, ads, voiceovers, and Soul characters through Higgsfield's official hosted MCP server.",
+  "categories": [
+    "content",
+    "ai"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/higgsfield.png"
+  },
+  "urlPatterns": [
+    "https://mcp.higgsfield.ai/*",
+    "https://higgsfield.ai/*"
+  ],
+  "docsUrl": "https://docs.higgsfield.ai/",
+  "redirectConstraints": "https-or-loopback-http",
+  "agentInstructions": {
+    "id": "higgsfield-default-v1",
+    "version": 1,
+    "text": "When using Higgsfield, confirm the target model, aspect ratio, duration, and prompt details before running image, video, or audio generations because every MCP generation consumes Higgsfield plan credits. Include resulting asset IDs and links saved to the user's Higgsfield Assets library in your response."
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-31",
+    "sourceUrl": "https://mcp.higgsfield.ai/.well-known/oauth-protected-resource/mcp",
+    "read": [],
+    "write": [],
+    "destructive": [],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "methods": [
+    {
+      "key": "mcp-oauth",
+      "label": "Sign in with Higgsfield",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "grantKinds": [
+        "user"
+      ],
+      "whenToUse": "Use browser sign-in for Higgsfield's official hosted MCP server.",
+      "defaults": {
+        "serverUrl": "https://mcp.higgsfield.ai/mcp",
+        "discoveryUrl": "https://mcp.higgsfield.ai/.well-known/oauth-protected-resource/mcp",
+        "scopesHint": [
+          "openid",
+          "email",
+          "offline_access"
+        ]
+      },
+      "guidanceMd": "Sign in with your Higgsfield account and approve access. Paperclip registers its own OAuth client automatically, so no API key is required. Newly discovered tools are quarantined for review in Permissions before first use, write and destructive actions default to Ask first, and generated outputs save to your Higgsfield Assets library.",
+      "warnings": [
+        "An active paid Higgsfield web plan is required for the hosted MCP server. Every MCP generation deducts plan credits, including on plans with unlimited web generations."
+      ],
+      "consoleLinks": {
+        "docs": "https://docs.higgsfield.ai/"
+      },
+      "riskTier": "S4",
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Read and write",
+        "description": "Generate and edit images, videos, audio, ads, and characters using your Higgsfield account and plan credits."
+      }
+    }
+  ]
+}

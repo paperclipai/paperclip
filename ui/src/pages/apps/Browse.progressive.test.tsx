@@ -24,8 +24,11 @@ vi.mock("@/context/CompanyContext", () => ({
   }),
 }));
 
-vi.mock("@/hooks/useCloudInstance", () => ({
-  useCloudInstance: () => ({ managed: true }),
+vi.mock("@/hooks/useDeploymentHealth", () => ({
+  useDeploymentHealth: () => ({
+    status: "ok",
+    connectorPolicy: { yieldCustomerOAuthToAggregators: true },
+  }),
 }));
 
 vi.mock("@/hooks/useChatConnectorsEnabled", async (importOriginal) => {

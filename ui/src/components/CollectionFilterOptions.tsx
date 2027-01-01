@@ -12,6 +12,7 @@ import { TruncatedText } from "./TruncatedText";
 export function ToolbarFilterPopover({
   activeCount,
   onClear,
+  onOpenChange,
   label = "Filter",
   contentLabel = "Filters",
   align = "end",
@@ -21,6 +22,7 @@ export function ToolbarFilterPopover({
 }: {
   activeCount: number;
   onClear?: () => void;
+  onOpenChange?: (open: boolean) => void;
   label?: string;
   contentLabel?: string;
   align?: "start" | "center" | "end";
@@ -31,7 +33,7 @@ export function ToolbarFilterPopover({
   const active = activeCount > 0;
   return (
     <FlyoutAppearanceProvider appearance="refreshed">
-      <Popover>
+      <Popover onOpenChange={onOpenChange}>
         <PopoverTrigger asChild>
           <Button
             type="button"

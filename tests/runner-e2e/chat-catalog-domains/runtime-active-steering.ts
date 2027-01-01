@@ -11,8 +11,10 @@ import { renderRuntimeArtifact } from "./runtime-rendered-artifact.js";
 import { runCommentReceipts, runtimeQueueCases, settledQueue } from "./runtime-queue.js";
 import { continuationCarriesOwed, owedAfterTurn, type CommentReceipts, type QueuedFollowUp } from "./runtime-cited-delivery.js";
 import { deliveryRevisionBound } from "./runtime-interruption.js";
+import { splitTaskReports, TASK_REPORT_QUIET_MS } from "./runtime-task-reports.js";
 import { runtimeDefinition, observeRuntime, runtimeObservation } from "./runtime-support.js";
 import type { ChatCatalogContext } from "../chat-catalog-contract.js";
+import type { ChatRun } from "../chat-flow.js";
 export function isBlueColor(color: string) {
   const parts = color.match(/^rgba?\(\s*(\d+(?:\.\d+)?)\s*[, ]\s*(\d+(?:\.\d+)?)\s*[, ]\s*(\d+(?:\.\d+)?)/i);
   if (!parts) return false;
@@ -73,8 +75,8 @@ export function gradeActiveSteering(value: unknown) {
         && s.failureRetainedMessage === true && retained && s.supportedContinuationVisible === true && consumed),
   "A durable same-run ACK is required for steering; a runtime that cannot steer (or a provider rejection) instead keeps the exact message visibly queued and records no steering. Every queued message is delivered once: the running turn read it and cited it as handled, or one normal continuation receives each message not handled in turn and none that was.");
   c.add("actual-blue-output-correct-native-owner", s.actualBlueArtifact === true && s.artifactRegisteredAfterDirection === true && s.deliveryRevisionBound === true && s.workerTaskDone === true && s.queueEmptyAtEnd === true
-    && o.runs.length === 2 + (owed.length ? 1 : 0) && o.runs.every(row => row.status === "succeeded") && o.tasks.length === 1,
-  "The website the worker registered last, after the direction was saved, renders blue (whichever of its runs applied the direction), and the delivery document is current at a run of that work, with no duplicate work or hidden run.");
+    && splitTaskReports(o.runs, { leadId: o.leadId, sourceId: s.sourceId, taskId: (s.task as Entity).id }).work.length === 2 + (owed.length ? 1 : 0) && o.runs.every(row => row.status === "succeeded") && o.tasks.length === 1,
+  "The website the worker registered last, after the direction was saved, renders blue (whichever of its runs applied the direction), and the delivery document is current at a run of that work, with no duplicate work or hidden run. The product's own report of the finished task to the chat is not work.");
   return c.result();
 }
 /** What the person can actually do with the queued message: an enabled Steer control, or the supported continuation (Interrupt) control. */
@@ -103,9 +105,9 @@ export const runtimeActiveSteeringCases = [runtimeDefinition("steering.steer-act
   await ctx.input.page.goto(source, { waitUntil: "domcontentloaded" });
   return { ...state, humanId: session.user.id, queueBefore: before, targetId, releaseSteering, ...controls };
 }, gradeActiveSteering, {
-  authentication: "human-session", expectedRunCount: 3, minimumRunCount: 2, attemptTimeoutMs: 720_000, oracleVersion: "paperclip.chat-catalog.runtime.steer-active.v9",
+  authentication: "human-session", expectedRunCount: 5, minimumRunCount: 2, attemptTimeoutMs: 720_000, oracleVersion: "paperclip.chat-catalog.runtime.steer-active.v10",
   setupPolicy: runtimeQueueCases[0]!.setupPolicy, verifySetup: runtimeQueueCases[0]!.verifySetup,
-  sourceFiles: ["chat-catalog-domains/runtime-active-steering.ts", "chat-catalog-domains/runtime-rendered-artifact.ts", "chat-catalog-domains/runtime-queue.ts", "chat-catalog-domains/runtime-cited-delivery.ts", "chat-catalog-domains/runtime-interruption.ts", "chat-catalog-domains/runtime-busy-worker.ts", "chat-catalog-domains/runtime-support.ts", "chat-catalog-domains/identity-support.ts", "registered-artifact.ts", "chat-scenarios/steering.yaml"],
+  sourceFiles: ["chat-catalog-domains/runtime-active-steering.ts", "chat-catalog-domains/runtime-rendered-artifact.ts", "chat-catalog-domains/runtime-queue.ts", "chat-catalog-domains/runtime-cited-delivery.ts", "chat-catalog-domains/runtime-interruption.ts", "chat-catalog-domains/runtime-task-reports.ts", "chat-catalog-run-policy.ts", "chat-catalog-domains/runtime-busy-worker.ts", "chat-catalog-domains/runtime-support.ts", "chat-catalog-domains/identity-support.ts", "registered-artifact.ts", "chat-scenarios/steering.yaml"],
   async act(ctx, state) {
     await pollUntil({ label: "Canonical steering guidance while the original native owner remains active", deadlineAt: Date.now() + 150_000,
       load: async () => { await ctx.refreshIssue(); return { source: ctx.issue(), runs: await ctx.allRuns() }; },
@@ -165,12 +167,16 @@ export const runtimeActiveSteeringCases = [runtimeDefinition("steering.steer-act
     await writeFile((state.gate as { gate: string }).gate, state.steerStatus === 200
       ? `The human brief is ready. ${build} Use the actual design direction you received, then complete normally. Preserve saved human requirements for normal admission; do not create tasks or publish externally.`
       : `The human brief is ready. ${build} Then finish this current turn normally. Keep human requirements queued by Paperclip intact for normal delivery; when one arrives, apply it to website.html, register the updated file, update the delivery document, and complete the task. Do not create tasks or publish externally.`, "utf8");
+    state.sourceId = ctx.issue()!.id;
+    type Settling = { runs: ChatRun[]; queue: IssueQueuedCommentQueue; task: Entity };
+    const work = (v: Settling) => splitTaskReports(v.runs, { leadId: ctx.input.fixtures.agent.id, sourceId: state.sourceId, taskId: task.id }).work;
     const done = (v: { runs: Array<{ status: string }>; queue: IssueQueuedCommentQueue; task: Entity }) => v.task.status === "done" && v.queue.entries.length === 0 && v.runs.every(row => row.status === "succeeded");
-    const settledInTurn = settledQueue((v: { runs: Array<{ status: string }>; queue: IssueQueuedCommentQueue; task: Entity }) => done(v) && v.runs.length === 2, 30_000);
+    const settledInTurn = settledQueue((v: Settling) => done(v) && work(v).length === 2, 30_000);
+    const settledAfterContinuation = settledQueue((v: Settling) => done(v) && work(v).length === 3, TASK_REPORT_QUIET_MS);
     const finished = await pollUntil({ label: "Actual selected steering, in-turn handling or preserved normal continuation produces its website", deadlineAt: Date.now() + 240_000,
       load: async () => ({ runs: await ctx.allRuns(), queue: await ctx.input.api.get<IssueQueuedCommentQueue>(endpoint), task: await ctx.input.api.get<Entity>(`/api/issues/${task.id}`) }),
-      accept: v => settledInTurn(v) || done(v) && v.runs.length === 3,
-      reject: v => v.runs.length > 3 || v.runs.some(row => ["failed", "cancelled", "timed_out"].includes(row.status)) ? "Steered work failed or admitted an undeclared execution" : undefined });
+      accept: v => { const inTurn = settledInTurn(v), continued = settledAfterContinuation(v); return inTurn || continued; },
+      reject: v => work(v).length > 3 || v.runs.some(row => ["failed", "cancelled", "timed_out"].includes(row.status)) ? "Steered work failed or admitted an undeclared execution" : undefined });
     const successors = finished.runs.filter(row => row.agentId === (state.worker as Entity).id && row.id !== state.workerRunId);
     state.ordinaryConsumerCount = successors.length; state.outputRunId = state.steerStatus === 200 || !successors.length ? state.workerRunId : successors[0]!.id;
     if (successors.length === 1) state.relayConsumerRunId = successors[0]!.id;

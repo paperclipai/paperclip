@@ -4,6 +4,17 @@ import { runnerApiCatalog, searchRunnerApi } from "./runner-api-catalog.js";
 import { assertRunnerApiDispatchable, runnerApiCallExample, validateRunnerApiCall } from "./runner-api-client.js";
 
 describe("runner API skill reference enrichment", () => {
+  it("explains how to resolve display keys for task list filters", () => {
+    const operationId = "GET /api/companies/{companyId}/issues";
+    const description = searchRunnerApi({ query: operationId, limit: 1 }).results[0]?.skillReference?.description;
+    expect.soft(description).toContain("?channel=");
+    expect.soft(description).toContain("?kvLabel=");
+    expect(description).toMatch(/ids.*parentIds.*100 comma-separated.*UUIDs/);
+    expect(description).toMatch(/view=index.*view=rows.*without attention/);
+    expect(description).toContain("GET /api/issues/{id}");
+    expect(description).toContain("data.id");
+  });
+
   it("tells agents that the issue count route requires the blocked attention filter", () => {
     const operationId = "GET /api/companies/{companyId}/issues/count";
     const match = searchRunnerApi({ query: "count issues", limit: 10 }).results

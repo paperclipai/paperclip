@@ -37,7 +37,14 @@ import {
   MicrosoftFoundryFields,
   type MicrosoftFoundryFormState,
 } from "./MicrosoftFoundryFields";
+import {
+  AwsAgentCoreFields,
+  buildAwsAgentCoreConfig,
+  initialAwsAgentCoreFormState,
+  type AwsAgentCoreFormState,
+} from "./AwsAgentCoreFields";
 import { isHiddenFromProviderPicker } from "./managed-harness";
+import { useAwsAgentcoreEnabled } from "@/hooks/useAwsAgentcoreEnabled";
 import { useAzureFoundryEnabled } from "@/hooks/useAzureFoundryEnabled";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
@@ -185,6 +192,12 @@ const providers = [
     advanced: true,
   },
   {
+    id: "aws-agentcore",
+    name: "AWS Bedrock & AgentCore",
+    description: "Workload Identity OIDC, Bedrock inference, AgentCore runtimes, and BYO EKS",
+    advanced: true,
+  },
+  {
     id: "gateway",
     name: "Custom gateway",
     description: "Emissary or another compatible endpoint",
@@ -248,7 +261,8 @@ export function AiProviderSetup({
         reconnect.routing?.kind === "bedrock" ||
         reconnect.routing?.kind === "youcom-inference" ||
         reconnect.routing?.kind === "boundless" ||
-        reconnect.routing?.kind === "microsoft-foundry"
+        reconnect.routing?.kind === "microsoft-foundry" ||
+        reconnect.routing?.kind === "aws-agentcore"
         ? reconnect.routing.kind
         : reconnect.routing?.kind === "plugin"
           ? undefined
@@ -279,9 +293,13 @@ export function AiProviderSetup({
   const [foundryState, setFoundryState] = useState<MicrosoftFoundryFormState>(() =>
     initialMicrosoftFoundryFormState(reconnect?.routing?.foundry),
   );
+  const [awsState, setAwsState] = useState<AwsAgentCoreFormState>(() =>
+    initialAwsAgentCoreFormState(reconnect?.routing?.awsAgentcore, reconnect?.id),
+  );
   const [apiKey, setApiKey] = useState("");
   const client = useQueryClient();
   const azureFoundry = useAzureFoundryEnabled();
+  const awsAgentcore = useAwsAgentcoreEnabled();
   const accounts = useQuery(aiConnectionsQueryOptions(companyId, { agentId }));
   const accountsView = useQueryView(accounts);
   const canManageConnections = accounts.data?.canManageConnections ?? false;
@@ -299,11 +317,14 @@ export function AiProviderSetup({
   const label = providerLabel ?? selectedPlugin?.name ?? providers.find((p) => p.id === provider)?.name ?? (provider === "github" ? "GitHub Copilot" : "provider");
   const youCom = provider === "youcom-inference";
   const isMicrosoftFoundry = provider === "microsoft-foundry";
+  const isAwsAgentcore = provider === "aws-agentcore";
+  const isAwsOidc = isAwsAgentcore && awsState.authMode === "iam_role_oidc";
   const advanced = reconnect
     ? Boolean(reconnect.routing)
     : isPluginProvider ||
       youCom ||
       isMicrosoftFoundry ||
+      isAwsAgentcore ||
       ["openrouter", "boundless", "bedrock", "gateway", "local"].includes(
         provider ?? "",
       );
@@ -315,7 +336,7 @@ export function AiProviderSetup({
         : "openai"
       : provider === "bedrock"
         ? "anthropic"
-        : youCom || provider === "boundless" || isMicrosoftFoundry
+        : youCom || provider === "boundless" || isMicrosoftFoundry || isAwsAgentcore
           ? "openai"
           : provider === "gateway" || provider === "local"
             ? protocol === "messages"
@@ -359,7 +380,9 @@ export function AiProviderSetup({
       const parsedModels =
         isMicrosoftFoundry && explicitModels.length === 0 && foundryState.defaultModel.trim()
           ? [{ id: foundryState.defaultModel.trim() }]
-          : explicitModels;
+          : isAwsAgentcore && explicitModels.length === 0 && awsState.defaultModel.trim()
+            ? [{ id: awsState.defaultModel.trim() }]
+            : explicitModels;
       const routing = isPluginProvider
         ? aiProviderRoutingSchema.parse({
             kind: "plugin",
@@ -380,7 +403,15 @@ export function AiProviderSetup({
               foundry: buildMicrosoftFoundryConfig(foundryState),
               models: parsedModels,
             })
-          : reconnect?.routing ??
+          : isAwsAgentcore
+            ? aiProviderRoutingSchema.parse({
+                kind: "aws-agentcore",
+                protocol: "responses",
+                auth: "bearer",
+                awsAgentcore: buildAwsAgentCoreConfig(awsState),
+                models: parsedModels,
+              })
+            : reconnect?.routing ??
             aiProviderRoutingSchema.parse({
               kind: provider,
               protocol: provider === "bedrock" ? "bedrock" : youCom || provider === "boundless" ? "chat" : protocol,
@@ -403,9 +434,9 @@ export function AiProviderSetup({
           ownership,
           allAgents,
           agentIds: [...agentIds],
-          connectionId: reconnect?.id,
+          connectionId: reconnect?.id ?? (isAwsOidc ? awsState.connectionId : undefined),
           routing,
-          ...(!isPluginProvider && auth !== "none" ? { apiKey } : {}),
+          ...(!isPluginProvider && !isAwsOidc && auth !== "none" ? { apiKey } : {}),
         }),
       );
     },
@@ -427,6 +458,7 @@ export function AiProviderSetup({
       if (id === "boundless") setRegion("us");
       else if (id === "bedrock") setRegion("us-east-1");
       else if (id === "microsoft-foundry") setFoundryState(initialMicrosoftFoundryFormState());
+      else if (id === "aws-agentcore") setAwsState(initialAwsAgentCoreFormState());
     }
     setStep("connect");
     setApiKey("");
@@ -458,7 +490,12 @@ export function AiProviderSetup({
     const options = [
       ...pluginOptions,
       ...providers
-        .filter(p => (allowYouCom || p.id !== "youcom-inference") && (azureFoundry.enabled || p.id !== "microsoft-foundry"))
+        .filter(
+          (p) =>
+            (allowYouCom || p.id !== "youcom-inference") &&
+            (azureFoundry.enabled || p.id !== "microsoft-foundry") &&
+            (awsAgentcore.enabled || p.id !== "aws-agentcore"),
+        )
         .filter(p => advancedFilter === undefined || ("advanced" in p) === advancedFilter)
         .map(p => ({
           ...p,
@@ -499,9 +536,9 @@ export function AiProviderSetup({
       companyId={companyId}
       extra={advanced && !isPluginProvider && !youCom ? modelSettings : undefined}
       agents={agents.data ?? []}
-      sentence={connectionDefaultSummarySentence({ grantKind: ownership === "shared" ? "organization" : "user", authKind: isPluginProvider || auth === "none" ? "none" : "api_key", installChoice: allAgents ? "all" : "specific", installCount: agentIds.size })}
+      sentence={connectionDefaultSummarySentence({ grantKind: ownership === "shared" ? "organization" : "user", authKind: isPluginProvider || isAwsOidc || auth === "none" ? "none" : "api_key", installChoice: allAgents ? "all" : "specific", installCount: agentIds.size })}
       capabilities={{ canCreateOrganizationGrant: canManageConnections, canSetCompanyInstall: canManageConnections }}
-      authKind={isPluginProvider || auth === "none" ? "none" : "api_key"}
+      authKind={isPluginProvider || isAwsOidc || auth === "none" ? "none" : "api_key"}
       grantKind={ownership === "shared" ? "organization" : "user"}
       grantKinds={["user", "organization"]}
       setGrantKind={kind => setOwnership(kind === "organization" ? "shared" : "personal")}
@@ -545,12 +582,17 @@ export function AiProviderSetup({
             </Button>
           )}
         </>
-      ) : isMicrosoftFoundry && !reconnect && !azureFoundry.enabled ? (
+      ) : (isMicrosoftFoundry && !reconnect && !azureFoundry.enabled) ||
+        (isAwsAgentcore && !reconnect && !awsAgentcore.enabled) ? (
         <div className="space-y-3">
           <p role="status" className="text-sm text-muted-foreground">
-            {!azureFoundry.loaded
-              ? "Loading connection settings…"
-              : "Microsoft Foundry is not available on this instance."}
+            {isAwsAgentcore
+              ? !awsAgentcore.loaded
+                ? "Loading connection settings…"
+                : "AWS Bedrock & AgentCore is not available on this instance."
+              : !azureFoundry.loaded
+                ? "Loading connection settings…"
+                : "Microsoft Foundry is not available on this instance."}
           </p>
           {!hideCancel && (
             <Button type="button" variant="ghost" onClick={onCancel}>
@@ -738,7 +780,23 @@ export function AiProviderSetup({
               }}
             />
           )}
-          {!isPluginProvider && !isMicrosoftFoundry && provider !== "openrouter" && provider !== "boundless" && !youCom && (
+          {isAwsAgentcore && (
+            <AwsAgentCoreFields
+              companyId={companyId}
+              state={awsState}
+              credential={apiKey}
+              reconnect={Boolean(reconnect)}
+              disabled={save.isPending}
+              onChange={setAwsState}
+              onCredentialChange={setApiKey}
+              onPreflightModels={(discovered) => {
+                if (discovered.length > 0) {
+                  setModels(discovered.map((m) => m.id).join(", "));
+                }
+              }}
+            />
+          )}
+          {!isPluginProvider && !isMicrosoftFoundry && !isAwsAgentcore && provider !== "openrouter" && provider !== "boundless" && !youCom && (
             <label className="block space-y-2 text-xs text-muted-foreground">
               Authentication
               <Select
@@ -770,7 +828,7 @@ export function AiProviderSetup({
             </label>
           )}
           {
-            !isPluginProvider && !isMicrosoftFoundry && auth !== "none" && (
+            !isPluginProvider && !isMicrosoftFoundry && !isAwsAgentcore && auth !== "none" && (
               <label className="block space-y-2 text-xs text-muted-foreground">
                 API key
                 <Input
@@ -814,7 +872,12 @@ export function AiProviderSetup({
                       (foundryState.authMode === "entra_service_principal" &&
                         (!foundryState.tenantId.trim() ||
                           !foundryState.clientId.trim()))
-                    : auth !== "none" && !apiKey.trim())
+                    : isAwsAgentcore
+                      ? !awsState.region.trim() ||
+                        (awsState.authMode === "iam_role_oidc"
+                          ? !awsState.roleArn.trim()
+                          : !awsState.accessKeyId.trim() || !apiKey.trim())
+                      : auth !== "none" && !apiKey.trim())
               }
             >
               {save.isPending

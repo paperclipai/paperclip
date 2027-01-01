@@ -9,7 +9,6 @@ import type {
 } from "@paperclipai/shared";
 import { coordinationApi } from "@/api/coordination";
 import { describeError } from "@/api/errors";
-import { instanceSettingsApi } from "@/api/instanceSettings";
 import { PageSkeleton } from "@/components/PageSkeleton";
 import { QueryErrorState, QueryView, useQueryView } from "@/components/QueryView";
 import { IssueStatusBadge } from "@/components/StatusBadge";
@@ -248,30 +247,24 @@ export function RecordRequirementsSection({
   const [reviewNoteForId, setReviewNoteForId] = useState<string | null>(null);
   const [reviewNoteText, setReviewNoteText] = useState("");
 
-  const experimentalQuery = useQuery({
-    queryKey: queryKeys.instance.experimentalSettings,
-    queryFn: () => instanceSettingsApi.getExperimental(),
-  });
-  const recordsEnabled = experimentalQuery.data?.enableRecords === true;
-
   const requirementsQuery = useQuery({
     queryKey: queryKeys.coordination.recordRequirements(companyId, recordId),
     queryFn: () => coordinationApi.listRecordRequirements(companyId, recordId),
-    enabled: Boolean(recordsEnabled && companyId && recordId),
+    enabled: Boolean(companyId && recordId),
   });
   const requirementsView = useQueryView(requirementsQuery);
 
   const versionToken = `${recordId}:${recordGeneration ?? ""}:${documentRevision ?? ""}`;
   const prevVersionRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!recordsEnabled || !companyId || !recordId) return;
+    if (!companyId || !recordId) return;
     if (prevVersionRef.current !== null && prevVersionRef.current !== versionToken) {
       void queryClient.invalidateQueries({
         queryKey: queryKeys.coordination.recordRequirements(companyId, recordId),
       });
     }
     prevVersionRef.current = versionToken;
-  }, [recordsEnabled, companyId, recordId, versionToken, queryClient]);
+  }, [companyId, recordId, versionToken, queryClient]);
 
   const refreshAll = () => {
     void queryClient.invalidateQueries({
@@ -323,7 +316,6 @@ export function RecordRequirementsSection({
   });
 
   const items = requirementsQuery.data?.requirements ?? [];
-  if (!recordsEnabled) return null;
   if (requirementsView.kind === "error" && items.length === 0) {
     return (
       <section
@@ -590,7 +582,7 @@ export function RequirementDetail() {
               href: `/responsibilities/${encodeURIComponent(requirement.ownerResponsibilityId)}`,
             },
           ]
-        : [{ label: "Records", href: "/records" }]),
+        : [{ label: "Databases", href: "/databases" }]),
       { label: requirement?.title ?? "Requirement" },
     ]);
   }, [setBreadcrumbs, requirement]);
@@ -626,7 +618,7 @@ export function RequirementDetail() {
         <div className="mx-auto flex max-w-xl flex-col items-start gap-3 py-10">
           <h1 className="text-xl font-semibold text-foreground">Requirement not found</h1>
           <Button asChild variant="outline">
-            <Link to="/records">Back to records</Link>
+            <Link to="/databases">Back to databases</Link>
           </Button>
         </div>
       }
@@ -761,7 +753,7 @@ export function RequirementDetail() {
                   <span className="shrink-0 text-muted-foreground">On database</span>
                   {req.ownerDatabasePath ? (
                     <Link
-                      to={`/records/${req.ownerDatabasePath}`}
+                      to={`/databases/${req.ownerDatabasePath}`}
                       className="inline-flex min-w-0 items-center gap-1.5 font-medium text-foreground underline-offset-4 hover:underline"
                     >
                       <Database className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />

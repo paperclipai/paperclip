@@ -15,12 +15,12 @@ import { TaskChatComposer } from "./TaskChatComposer";
 const cloudInstanceMock = vi.hoisted(() => ({ value: false }));
 const cloudHarnessAllowedMock = vi.hoisted(() => ({ value: true }));
 
-vi.mock("@/hooks/useCloudInstance", () => ({
-  useCloudInstance: () => cloudInstanceMock.value,
+vi.mock("@/hooks/useDeploymentHealth", () => ({
+  useDeploymentHealth: () => (cloudInstanceMock.value ? { status: "ok", features: { managedRuntime: true } } : null),
 }));
 
-vi.mock("@/hooks/useCloudHarnessPolicy", () => ({
-  useCloudHarnessPolicy: () => ({
+vi.mock("@/hooks/useHarnessPolicy", () => ({
+  useHarnessPolicy: () => ({
     isCloudHarnessAllowed: () => cloudHarnessAllowedMock.value,
   }),
 }));
@@ -270,9 +270,16 @@ describe("TaskChatComposer compact single-line empty mode", () => {
       modelAvatarTrigger.click();
     });
 
-    expect(document.body.querySelector('[data-testid="composer-run-settings-view"]')).not.toBeNull();
+    expect(document.body.querySelector('[role="listbox"][aria-label="Models"]')).not.toBeNull();
+    expect(document.body.querySelector('[data-testid="composer-run-settings-view"]')).toBeNull();
     expect(document.body.querySelector('[role="listbox"][aria-label="Assignees"]')).toBeNull();
     expect(container.querySelector('[data-composer-compact="true"]')).not.toBeNull();
+
+    const backButton = document.body.querySelector<HTMLButtonElement>('[aria-label="Back to selection"]')!;
+    act(() => {
+      backButton.click();
+    });
+    expect(document.body.querySelector('[data-testid="composer-run-settings-view"]')).not.toBeNull();
 
     const closePicker = document.body.querySelector<HTMLButtonElement>('[aria-label="Close picker"]')!;
     act(() => {

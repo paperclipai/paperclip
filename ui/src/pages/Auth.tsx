@@ -7,7 +7,7 @@ import { healthApi } from "../api/health";
 import { describeError } from "../api/errors";
 import { CloudSignIn } from "@/components/CloudSignIn";
 import { clearCloudSignInAttempt } from "@/lib/cloud-sign-in";
-import { tenantSignInReturnPath } from "@/lib/cloudLinks";
+import { tenantSignInReturnPath } from "@/lib/sign-in-redirect";
 import { queryKeys } from "../lib/queryKeys";
 import { getRememberedInvitePath } from "../lib/invite-memory";
 import { Button } from "@/components/ui/button";
@@ -115,8 +115,8 @@ export function AuthPage() {
     );
   }
 
-  if (healthQuery.data?.cloud) {
-    return <CloudSignIn cloud={healthQuery.data.cloud} returnTo={nextPath} />;
+  if (healthQuery.data?.auth?.externalSignInUrl !== undefined) {
+    return <CloudSignIn auth={healthQuery.data.auth} returnTo={nextPath} />;
   }
 
   return (

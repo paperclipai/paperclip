@@ -26,6 +26,7 @@ import {
 } from "@paperclipai/db";
 import {
   AI_CONNECTION_CAPABILITIES,
+  buildAwsAgentCoreOidcCredentialSentinel,
   decisionProviderForConnection,
   aiConnectionCatalogSlug,
   getAppStoreDefinition,
@@ -54,7 +55,12 @@ import { probeAiConnectionUsage } from "./ai-connection-usage.js";
 import { probeAiAccountIdentity } from "./ai-account-identity.js";
 import { emitModelConnectedAfterCommit } from "./product-telemetry.js";
 import { defaultEntraTokenCache } from "./microsoft-foundry/entra-token-cache.js";
+import { defaultAwsStsCredentialCache } from "./aws-agentcore/sts-credential-cache.js";
 import { instanceSettingsService } from "./instance-settings.js";
+import {
+  workloadIdentityIssuer,
+  workloadIdentityIssuerOrigin,
+} from "./workload-identity.js";
 import { getActorTeamIds } from "./authorization-read-scope.js";
 
 /** Same human audience displayed by the existing Connections identity controls. */
@@ -655,7 +661,7 @@ export function aiConnectionService(db: Db) {
         eq(connectionGrants.id, input.grantId), eq(toolConnections.connectionPurpose, "ai"))).limit(1);
     if (!row || (row.grant.kind !== "organization" && row.grant.kind !== "team")) throw unprocessable("Shared AI connection unavailable", { code: "connection_unavailable" });
     const metadata = aiConnectionMetadataSchema.safeParse(row.connection.config.ai);
-    const provider = metadata.success && metadata.data.method === "api_key" && metadata.data.routing?.kind !== "plugin" && metadata.data.routing?.kind !== "microsoft-foundry"
+    const provider = metadata.success && metadata.data.method === "api_key" && metadata.data.routing?.kind !== "plugin" && metadata.data.routing?.kind !== "microsoft-foundry" && metadata.data.routing?.kind !== "aws-agentcore"
       ? metadata.data.provider
       : null;
     if (!provider) throw unprocessable("Connection does not support fast responses", { code: "incompatible_connection" });
@@ -861,7 +867,36 @@ export function aiConnectionService(db: Db) {
     verifiedAccountLabel?: string,
   ) {
     await managementContext?.reauthorize();
-    const routing = "routing" in input ? input.routing : undefined;
+    let routing = "routing" in input ? input.routing : undefined;
+    if (
+      routing?.kind === "aws-agentcore" &&
+      routing.awsAgentcore?.authMode === "iam_role_oidc" &&
+      !routing.awsAgentcore.workloadIdentityIssuer
+    ) {
+      const origin = workloadIdentityIssuerOrigin();
+      if (origin.available) {
+        routing = {
+          ...routing,
+          awsAgentcore: {
+            ...routing.awsAgentcore,
+            workloadIdentityIssuer: workloadIdentityIssuer(
+              origin.origin,
+              companyId,
+            ),
+          },
+        };
+      }
+    }
+    if (
+      routing?.kind === "aws-agentcore" &&
+      routing.awsAgentcore?.authMode === "iam_role_oidc" &&
+      !verifiedCredential.trim() &&
+      routing.awsAgentcore.roleArn
+    ) {
+      verifiedCredential = buildAwsAgentCoreOidcCredentialSentinel(
+        routing.awsAgentcore.roleArn,
+      );
+    }
     if (!(await membership(companyId, userId)))
       throw forbidden("An active company member must own this connection");
     const reconnect = input.connectionId
@@ -887,7 +922,10 @@ export function aiConnectionService(db: Db) {
       routing,
       usePaidCredits: effectiveUsePaidCredits,
     });
-    if (input.connectionId && !reconnect)
+    const allowsPreallocatedOidcConnectionId =
+      routing?.kind === "aws-agentcore" &&
+      routing.awsAgentcore?.authMode === "iam_role_oidc";
+    if (input.connectionId && !reconnect && !allowsPreallocatedOidcConnectionId)
       throw notFound("AI connection not found");
     if (
       reconnect &&
@@ -914,10 +952,40 @@ export function aiConnectionService(db: Db) {
         );
       }
     }
+    if (
+      routing?.kind === "aws-agentcore" ||
+      existingRouting?.kind === "aws-agentcore"
+    ) {
+      const experimental = await instanceSettingsService(db).getExperimental();
+      if (experimental.enableAwsAgentcore !== true) {
+        throw unprocessable(
+          "AWS Bedrock & AgentCore is experimental and disabled on this instance.",
+          { code: "aws_agentcore_disabled" },
+        );
+      }
+    }
+    let preallocatedNewConnectionId: string | undefined;
+    if (
+      !reconnect &&
+      input.connectionId &&
+      routing?.kind === "aws-agentcore" &&
+      routing.awsAgentcore?.authMode === "iam_role_oidc"
+    ) {
+      const [existingAnyCompany] = await db
+        .select({ id: toolConnections.id })
+        .from(toolConnections)
+        .where(eq(toolConnections.id, input.connectionId))
+        .limit(1);
+      if (existingAnyCompany) {
+        throw conflict("A connection with this ID already exists.");
+      }
+      preallocatedNewConnectionId = input.connectionId;
+    }
     const refreshCatalog =
       routing?.kind === "plugin" ||
       routing?.kind === "youcom-inference" ||
-      routing?.kind === "microsoft-foundry";
+      routing?.kind === "microsoft-foundry" ||
+      routing?.kind === "aws-agentcore";
     const routingMatchesReconnect =
       existingRouting?.kind === "plugin" && routing?.kind === "plugin"
         ? existingRouting.pluginKey === routing.pluginKey && existingRouting.protocol === routing.protocol
@@ -927,7 +995,10 @@ export function aiConnectionService(db: Db) {
           : existingRouting?.kind === "microsoft-foundry" && routing?.kind === "microsoft-foundry"
             ? existingRouting.foundry?.projectEndpoint === routing.foundry?.projectEndpoint &&
               existingRouting.foundry?.authMode === routing.foundry?.authMode
-            : isDeepStrictEqual(existingRouting, routing);
+            : existingRouting?.kind === "aws-agentcore" && routing?.kind === "aws-agentcore"
+              ? existingRouting.awsAgentcore?.region === routing.awsAgentcore?.region &&
+                existingRouting.awsAgentcore?.authMode === routing.awsAgentcore?.authMode
+              : isDeepStrictEqual(existingRouting, routing);
     if (reconnect && !routingMatchesReconnect)
       throw unprocessable("Reconnect must retain this connection’s routing. Create another connection to change its destination.");
     if (
@@ -939,7 +1010,7 @@ export function aiConnectionService(db: Db) {
       throw unprocessable(
         "Reconnect cannot change the sign-in method or ownership",
       );
-    const id = reconnect?.connection.id ?? randomUUID();
+    const id = reconnect?.connection.id ?? preallocatedNewConnectionId ?? randomUUID();
     const grantId = reconnect?.grant.id ?? randomUUID();
     const persist = () => withAccountHomeSecretMutationLock(undefined, companyId, () => db.transaction(async (tx) => {
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.connection, companyId);
@@ -1288,6 +1359,9 @@ export function aiConnectionService(db: Db) {
       }
       if (routing?.kind === "microsoft-foundry") {
         defaultEntraTokenCache.invalidate(companyId, id);
+      }
+      if (routing?.kind === "aws-agentcore") {
+        defaultAwsStsCredentialCache.invalidate(companyId, id);
       }
       return { connectionId: id, grantId };
     }));

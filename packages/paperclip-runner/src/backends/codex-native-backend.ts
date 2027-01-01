@@ -71,6 +71,7 @@ function transportDriverIdentity(input: NativeExecutionInput): {
     | "opencode_server"
     | "claude_managed_agents_api"
     | "aws_agentcore_harness_api"
+    | "aws_agentcore_runtime_api"
     | "azure_foundry_agent_api"
     | "acpx_runtime";
   displayName: string;
@@ -101,6 +102,13 @@ function transportDriverIdentity(input: NativeExecutionInput): {
         version: input.provider.managedProfile.betaVersion,
       };
     case "aws_agentcore":
+      if ("awsAgentCoreRuntimeProfile" in input.provider) {
+        return {
+          kind: "aws_agentcore_runtime_api",
+          displayName: "AWS AgentCore Runtime",
+          version: input.provider.awsAgentCoreRuntimeProfile.qualifier ?? "v1",
+        };
+      }
       return {
         kind: "aws_agentcore_harness_api",
         toolCatalog: agentCoreToolCatalog,

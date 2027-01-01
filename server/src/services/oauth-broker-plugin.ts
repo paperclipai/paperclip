@@ -85,14 +85,11 @@ export interface ResolveOAuthBrokerOptions {
    * When set, pins resolution to the exact broker that created the saved OAuth
    * state or grant (`"legacy"` or `"plugin:<pluginKey>"`). Fails closed with
    * `CONNECTOR_UNAVAILABLE` instead of silently switching brokers if the pinned
-   * worker is stopped or unavailable.
+   * worker is stopped or unavailable (or if the row belongs to the retired
+   * `"legacy"` broker).
    */
   pinnedBrokerId?: string | null;
   pluginWorkerManager?: PluginWorkerManager;
-  /** Optional explicit fallback connector seam (used in unit tests). */
-  legacyConnector?: PaperclipCloudConnector | null;
-  /** Optional lazy fallback connector seam (used in unit tests). */
-  getLegacyConnector?: () => PaperclipCloudConnector | null;
   env?: ManagedConfigEnv;
   now?: () => number;
 }
@@ -691,27 +688,11 @@ function createPluginOAuthBrokerAdapter(input: {
   };
 }
 
-function explicitFallbackConnector(options: ResolveOAuthBrokerOptions): PaperclipCloudConnector | null {
-  if (options.legacyConnector !== undefined) return options.legacyConnector;
-  if (options.getLegacyConnector) return options.getLegacyConnector();
-  return null;
-}
-
-function createLazyFallbackConnectorGetter(options: ResolveOAuthBrokerOptions): () => PaperclipCloudConnector | null {
-  let resolved = false;
-  let cached: PaperclipCloudConnector | null = null;
-  return () => {
-    if (resolved) return cached;
-    cached = explicitFallbackConnector(options);
-    resolved = true;
-    return cached;
-  };
-}
-
 /**
  * Resolves the active OAuth broker connector for a company:
  * - When `pinnedBrokerId` is set, resolves ONLY that originating broker and
- *   throws `CONNECTOR_UNAVAILABLE` if it is stopped/disabled/missing.
+ *   throws `CONNECTOR_UNAVAILABLE` if it is stopped/disabled/missing or refers
+ *   to the retired `"legacy"` broker.
  * - Otherwise selects an authorized `oauth.broker.provide` plugin (or returns
  *   `null` when no authorized plugin is installed/configured).
  */
@@ -721,7 +702,6 @@ export async function resolveOAuthBrokerConnector(
 ): Promise<PaperclipCloudConnector | null> {
   const env = options.env ?? process.env;
   const workerManager = options.pluginWorkerManager ?? getRegisteredPluginWorkerManager(db);
-  const getLegacyConnector = createLazyFallbackConnectorGetter(options);
 
   if (options.pinnedBrokerId) {
     const pinned = parsePinnedOAuthBrokerId(options.pinnedBrokerId);
@@ -729,11 +709,7 @@ export async function resolveOAuthBrokerConnector(
       throw new PaperclipCloudConnectorError("OAuth broker binding is invalid", "CONNECTOR_BINDING_MISMATCH");
     }
     if (pinned.kind === "legacy") {
-      const legacy = getLegacyConnector();
-      if (!legacy) {
-        throw new PaperclipCloudConnectorError("Pinned legacy OAuth broker is unavailable", "CONNECTOR_UNAVAILABLE");
-      }
-      return legacy;
+      throw new PaperclipCloudConnectorError("Pinned legacy OAuth broker is unavailable", "CONNECTOR_UNAVAILABLE");
     }
     const authorized = await resolvePinnedPluginBroker(
       db,
@@ -767,7 +743,7 @@ export async function resolveOAuthBrokerConnector(
       });
     }
   }
-  return getLegacyConnector();
+  return null;
 }
 
 export interface ResolvedOAuthBrokerAvailability {
@@ -781,7 +757,7 @@ export interface ResolvedOAuthBrokerAvailability {
  */
 export async function resolveOAuthBrokerAvailability(
   db: Db,
-  options: Omit<ResolveOAuthBrokerOptions, "legacyConnector" | "getLegacyConnector"> & {
+  options: ResolveOAuthBrokerOptions & {
     explicitConnector?: PaperclipCloudConnector | null;
   } = {},
 ): Promise<ResolvedOAuthBrokerAvailability> {
@@ -815,7 +791,7 @@ export async function resolveOAuthBrokerAvailability(
  */
 export async function resolveOAuthBrokerCapabilities(
   db: Db,
-  options: Omit<ResolveOAuthBrokerOptions, "legacyConnector" | "getLegacyConnector"> & {
+  options: ResolveOAuthBrokerOptions & {
     explicitConnector?: PaperclipCloudConnector | null;
   } = {},
 ): Promise<PaperclipCloudConnectorProfileId[]> {
@@ -828,7 +804,7 @@ export async function resolveOAuthBrokerCapabilities(
  */
 export async function resolveOAuthBrokerMcpRelayConfig(
   db: Db,
-  options: Omit<ResolveOAuthBrokerOptions, "legacyConnector" | "getLegacyConnector"> & {
+  options: ResolveOAuthBrokerOptions & {
     explicitConnector?: PaperclipCloudConnector | null;
   } = {},
 ): Promise<PaperclipCloudMcpOAuthRelayConfig | null> {

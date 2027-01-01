@@ -15,6 +15,11 @@ or separate private repository is a prerequisite. Links point to code and docs
 in this checkout or public provider documentation. The matching skill is
 [create-runner-adapter](../.agents/skills/create-runner-adapter/SKILL.md).
 
+For an existing personal agent such as Dot, Grok Bot or Muse, start with the
+[personal agent playbook](PERSONAL-AGENT-PLAYBOOK.md). Apply this Runner
+procedure to delegated work. Test direct questions and ordinary task changes
+separately, including their interaction with managed admission.
+
 Legacy direct-adapter authoring, agent conversion, and migration are outside
 this playbook. Existing legacy behavior remains a regression boundary.
 

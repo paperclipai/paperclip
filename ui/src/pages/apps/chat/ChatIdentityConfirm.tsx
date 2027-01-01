@@ -131,6 +131,17 @@ export function ChatIdentityConfirm() {
             </a>
           </Button>
         )}
+        {identity.provider === "discord" && (
+          <Button asChild>
+            <a
+              href="https://discord.com/channels/@me"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              Return to Discord
+            </a>
+          </Button>
+        )}
       </main>
     );
   }

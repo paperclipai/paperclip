@@ -6,7 +6,6 @@ import type {
   UpdateResponsibility,
 } from "@paperclipai/shared";
 import { describeError } from "@/api/errors";
-import { instanceSettingsApi } from "@/api/instanceSettings";
 import { responsibilitiesApi } from "@/api/responsibilities";
 import { ResponsibilityCoordinationView } from "@/components/coordination/ResponsibilityCoordinationView";
 import { PageSkeleton } from "@/components/PageSkeleton";
@@ -246,7 +245,7 @@ function ResponsibilityView({ responsibility, companyId }: { responsibility: Res
   );
 }
 
-function LegacyResponsibilityDetail({
+export function LegacyResponsibilityDetail({
   responsibilityId,
   selectedCompanyId,
 }: {
@@ -319,37 +318,21 @@ function LegacyResponsibilityDetail({
   );
 }
 
-/** One responsibility: renders the workflow coordination view when experimental Records are enabled, otherwise the classic view. */
+/** One responsibility: renders the workflow coordination view. */
 export function ResponsibilityDetail() {
   const { responsibilityId } = useParams<{ responsibilityId: string }>();
   const { selectedCompanyId, loading: companiesLoading } = useCompany();
-  const experimentalQuery = useQuery({
-    queryKey: queryKeys.instance.experimentalSettings,
-    queryFn: () => instanceSettingsApi.getExperimental(),
-  });
-  const experimentalView = useQueryView(experimentalQuery);
-  const experimentalSettled = isQueryViewSettled(experimentalView.kind);
-  const delegatesToChild = Boolean(selectedCompanyId && responsibilityId && experimentalSettled);
+  const delegatesToChild = Boolean(selectedCompanyId && responsibilityId);
   usePageContentReady((!selectedCompanyId && !companiesLoading) || !responsibilityId, null, {
     enabled: !delegatesToChild,
   });
 
   if (!selectedCompanyId || !responsibilityId) return null;
-  if (!experimentalSettled) return <PageSkeleton variant="detail" />;
-
-  if (experimentalQuery.data?.enableRecords === true) {
-    return (
-      <ResponsibilityCoordinationView
-        responsibilityId={responsibilityId}
-        companyId={selectedCompanyId}
-      />
-    );
-  }
 
   return (
-    <LegacyResponsibilityDetail
+    <ResponsibilityCoordinationView
       responsibilityId={responsibilityId}
-      selectedCompanyId={selectedCompanyId}
+      companyId={selectedCompanyId}
     />
   );
 }

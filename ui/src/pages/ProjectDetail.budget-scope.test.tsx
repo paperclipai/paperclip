@@ -98,6 +98,10 @@ vi.mock("@/components/ProjectProperties", () => ({
 vi.mock("@/components/ProjectWorkspacesContent", () => ({
   ProjectWorkspacesContent: () => <div data-project-workspaces />,
 }));
+vi.mock("@/components/CanonicalTasksView", () => ({
+  CanonicalTasksView: () => <div data-issues-list />,
+  prefetchCanonicalProjectTasks: vi.fn(),
+}));
 vi.mock("@/components/TaskCollection", () => ({
   TaskCollection: () => <div data-issues-list />,
 }));

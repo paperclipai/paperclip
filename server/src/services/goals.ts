@@ -1,4 +1,4 @@
-import { and, asc, eq, isNull } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { goals } from "@paperclipai/db";
 import { updateGoalSchema, type UpdateGoal } from "@paperclipai/shared";
@@ -18,40 +18,15 @@ async function assertParentCompany(
 }
 
 export async function getDefaultCompanyGoal(db: GoalReader, companyId: string) {
-  const activeRootGoal = await db
-    .select()
-    .from(goals)
-    .where(
-      and(
-        eq(goals.companyId, companyId),
-        eq(goals.level, "company"),
-        eq(goals.status, "active"),
-        isNull(goals.parentId),
-      ),
-    )
-    .orderBy(asc(goals.createdAt))
-    .then((rows) => rows[0] ?? null);
-  if (activeRootGoal) return activeRootGoal;
-
-  const anyRootGoal = await db
-    .select()
-    .from(goals)
-    .where(
-      and(
-        eq(goals.companyId, companyId),
-        eq(goals.level, "company"),
-        isNull(goals.parentId),
-      ),
-    )
-    .orderBy(asc(goals.createdAt))
-    .then((rows) => rows[0] ?? null);
-  if (anyRootGoal) return anyRootGoal;
-
   return db
     .select()
     .from(goals)
     .where(and(eq(goals.companyId, companyId), eq(goals.level, "company")))
-    .orderBy(asc(goals.createdAt))
+    .orderBy(
+      sql`case when ${goals.status} = 'active' and ${goals.parentId} is null then 0 when ${goals.parentId} is null then 1 else 2 end`,
+      asc(goals.createdAt),
+    )
+    .limit(1)
     .then((rows) => rows[0] ?? null);
 }
 

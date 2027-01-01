@@ -7,6 +7,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { agentHarnessType } from "@paperclipai/shared";
 import { and, eq, sql } from "drizzle-orm";
 import {
   activityLog,
@@ -22,6 +23,7 @@ import {
   companyMemberships,
   companySkillVersions,
   companySkills,
+  costEvents,
   createDb,
   issueThreadInteractions,
   issues,
@@ -38,6 +40,7 @@ import { agentInstructionRevisionService } from "../services/agent-instruction-r
 import { agentInstructionsService } from "../services/agent-instructions.ts";
 import { agentService } from "../services/agents.ts";
 import { approvalService } from "../services/approvals.ts";
+import { budgetService } from "../services/budgets.ts";
 import {
   builtInAgentService as createBuiltInAgentService,
   deriveBuiltInAgentStatus,
@@ -361,6 +364,25 @@ describeEmbeddedPostgres("built-in agents", () => {
     expect(automatic.state.agent?.createdByUserId).toBeNull();
   });
 
+  it("holds a built-in agent that an agent provisions while unpriced usage is blocked", async () => {
+    const companyId = await seedCompany({ requireApproval: false });
+    const [creator] = await db.insert(agents).values({ companyId, name: "Creator", role: "engineer", status: "active", adapterType: "codex_local" }).returning();
+    await db.insert(budgetPolicies).values({ companyId, scopeType: "company", scopeId: companyId, windowKind: "calendar_month_utc", amount: 5000 });
+    await db.insert(costEvents).values({ companyId, agentId: creator!.id, provider: "google", biller: "google", billingType: "metered_api",
+      model: "gemini-unpriced", inputTokens: 100, outputTokens: 20, costCents: 0, costStatus: "unpriced", occurredAt: new Date() });
+    const builtIns = builtInAgentService(db);
+    const byAgent = await builtIns.provision(companyId, "briefs", {}, { requestedByAgentId: creator!.id });
+    const byPerson = await builtIns.provision(companyId, "reflection-coach", {}, { requestedByUserId: "board-user" });
+    const agentId = byAgent.state.agentId!;
+    const [held] = await db.select().from(agents).where(eq(agents.id, agentId));
+    const [free] = await db.select().from(agents).where(eq(agents.id, byPerson.state.agentId!));
+    const block = await budgetService(db).getInvocationBlock(companyId, agentId);
+    await db.delete(costEvents);
+    expect(held!.lifecycleHolds).toContain("budget_unpriced");
+    expect(free!.lifecycleHolds).not.toContain("budget_unpriced");
+    expect(block).toMatchObject({ cause: "budget_exhausted", scopeType: "company" });
+  });
+
   it("routes policy-gated built-in provisioning through a pending hire approval", async () => {
     const companyId = await seedCompany();
     const builtIns = builtInAgentService(db);
@@ -670,6 +692,32 @@ describeEmbeddedPostgres("built-in agents", () => {
         adapterConfig: { provider: "codex", model: "gpt-5.4" },
       },
     });
+  });
+
+  // OpenCode has no default model, so a built-in that copies the company's harness has none until a person picks one.
+  it("creates a built-in that still needs setup when the company only uses OpenCode", async () => {
+    const companyId = await seedCompany({ requireApproval: false });
+    await db.insert(agents).values({
+      companyId, name: "CEO", role: "ceo", status: "idle",
+      adapterType: "paperclip_runner", adapterConfig: { provider: "opencode", model: "openrouter/deepseek/deepseek-v4.1-flash" },
+      runtimeConfig: {}, permissions: {},
+    });
+    const builtIns = builtInAgentService(db);
+
+    const created = await builtIns.ensure(companyId, "reflection-coach");
+    expect(created.agent?.metadata).toMatchObject({ paperclipBuiltInSetupRequired: true });
+    expect(agentHarnessType(created.agent!.adapterType, created.agent!.adapterConfig)).toBe("opencode_local");
+    expect(created.agent?.adapterConfig.model || null).toBeNull();
+    expect(["needs_setup", "paused"]).toContain(created.status);
+
+    const again = await builtIns.ensure(companyId, "reflection-coach");
+    expect(again.agentId).toBe(created.agentId);
+
+    // An ordinary hire is meant to run, so it still cannot leave the model out.
+    await expect(createAgentLifecycle(db).requestHire(companyId, {
+      name: "Morgan", role: "general", status: "idle", adapterType: "opencode_local", adapterConfig: {},
+      runtimeConfig: {}, permissions: {}, metadata: { paperclipBuiltInSetupRequired: true },
+    })).rejects.toMatchObject({ status: 422 });
   });
 
   it("reconciles an enabled Reflection Coach bundle with skill sync and a disabled routine", async () => {

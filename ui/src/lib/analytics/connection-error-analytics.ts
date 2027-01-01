@@ -1,6 +1,6 @@
 import {
   CONNECTION_ERROR_EVENT,
-  connectionErrorTelemetryToPostHogProperties,
+  connectionErrorTelemetryToAnalyticsProperties,
   normalizeConnectionErrorSlug,
   sanitizeTelemetryConnectorKey,
   type ConnectionErrorAuthMethod,
@@ -21,7 +21,7 @@ export type ConnectionErrorTelemetrySender = (
 function defaultSendConnectionErrorTelemetry(
   payload: ConnectionErrorTelemetryEventInput,
 ): void {
-  const props = connectionErrorTelemetryToPostHogProperties(payload);
+  const props = connectionErrorTelemetryToAnalyticsProperties(payload);
   const stringProps: Record<string, string> = {};
   for (const [key, value] of Object.entries(props)) {
     stringProps[key] = String(value);

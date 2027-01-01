@@ -282,6 +282,39 @@ describe("PaperclipRunnerToolAuthority", () => {
       .rejects.toThrow("This connector is no longer assigned or authorized");
   });
 
+  it("keeps Claude Duet limited to first-party task operations on dispatch and recovery", async () => {
+    const authority = new PaperclipRunnerToolAuthority(db, {
+      companyId, agentId, issueId, runId, duetRuntime: true, dotRuntime: true, firstPartyOnly: true,
+      workspaceRoot: "/private", workspaceBridge: true, taskAttachmentRead: true, apiToolsEnabled: true, codeModeEnabled: true,
+    });
+    const names = authority.definitions().map(tool => tool.name);
+    expect(names).toEqual(expect.arrayContaining(["get_task_history", "write_document", "request_human_input"]));
+    const request = authority.definitions().find(tool => tool.name === "request_human_input")!;
+    expect(request.inputSchema).toMatchObject({ properties: {
+      interactionKind: { enum: ["questions", "confirmation", "checkbox", "item_verdicts"] },
+      continuationPolicy: { enum: ["wake_assignee"] },
+    } });
+    for (const tool of ["workspace_read", "request_user_input", "consume_input", "call_api", "read_task_attachment", "attach_record_file", "run_paperclip_script"]) {
+      expect(names).not.toContain(tool);
+      const call = { tool, callId: randomUUID(), arguments: {} };
+      await expect(authority.execute(call)).rejects.toThrow(/Claude Duet/);
+      await expect(authority.recover(call)).rejects.toThrow(/Claude Duet/);
+    }
+    for (const args of [
+      { interactionKind: "suggest_tasks" }, { interactionKind: "decision_view", payload: { html: "<p>Choose</p>" } },
+      { interactionKind: "project_git_authorization", payload: { projectId: randomUUID() } }, { interactionKind: "confirmation" },
+      { interactionKind: "confirmation", resolverPolicy: "human_only", payload: { projectGitAuthorization: {} } },
+      { interactionKind: "questions", continuationPolicy: "none", payload: { questions: [] } },
+    ]) {
+      const call = { tool: "request_human_input", callId: randomUUID(),
+        arguments: { continuationPolicy: "wake_assignee", ...args } };
+      await expect(authority.execute(call)).rejects.toThrow(/Claude Duet/);
+      await expect(authority.recover(call)).rejects.toThrow(/Claude Duet/);
+    }
+    await expect(authority.execute({ tool: "get_task_history", callId: randomUUID(), arguments: {} }))
+      .rejects.toThrow("Claude Duet authorizer is unavailable");
+  });
+
   it("blocks attach_record_file for firstPartyOnly Grok sessions while keeping metadata record tools available", async () => {
     const authority = new PaperclipRunnerToolAuthority(db, {
       companyId,
@@ -347,7 +380,7 @@ describe("PaperclipRunnerToolAuthority", () => {
     expect(off.definitions().map(tool => tool.name)).not.toEqual(expect.arrayContaining([tools[0]]));
     // A hidden tool called by name says the feature is off, so the agent does not report an empty list.
     await expect(off.execute({ tool: "list_responsibilities", callId: randomUUID(), arguments: {} }))
-      .rejects.toThrow("Areas and responsibilities are turned off");
+      .rejects.toThrow(/Areas and responsibilities are turned off(?!.*<prefix>).*\/company\/settings\/instance\/experimental/);
 
     const on = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId, responsibilitiesEnabled: true });
     expect(on.definitions()).toHaveLength(off.definitions().length + tools.length);
@@ -408,7 +441,7 @@ describe("PaperclipRunnerToolAuthority", () => {
       issueId,
       runId,
     });
-    expect(authority.definitions()).toHaveLength(70);
+    expect(authority.definitions()).toHaveLength(73);
     expect(authority.definitions().map(tool => tool.name)).not.toContain("run_paperclip_script");
     await expect(
       authority.execute({
@@ -429,7 +462,7 @@ describe("PaperclipRunnerToolAuthority", () => {
       runId,
       codeModeEnabled: true,
     });
-    expect(codeModeOn.definitions()).toHaveLength(71);
+    expect(codeModeOn.definitions()).toHaveLength(74);
     expect(codeModeOn.definitions().map(tool => tool.name)).toContain("run_paperclip_script");
     expect(authority.definitions().map(tool => tool.name)).toEqual(expect.arrayContaining([
       "get_workspace", "list_workspaces", "select_workspace", "prepare_repository",
@@ -449,6 +482,7 @@ describe("PaperclipRunnerToolAuthority", () => {
     expect(questions.description).toContain("resolve-from-comment");
     expect(questions.description).toContain("Existing resolver permissions still apply");
     expect(questions.description).toContain("Do not fabricate answer links");
+    expect(questions.description).toContain("put a Markdown link to that page in prompt or, for questions, in payload.questionSet.description");
     expect(JSON.stringify(questions.inputSchema)).toContain("at least two meaningful options");
     expect(questions.inputSchema).toMatchObject({ properties: { payload: { properties: { questionSet: {
       properties: { questions: { items: { properties: { answerMode: { enum: ["single_select", "multi_select", "text"] } } } } },
@@ -797,6 +831,25 @@ describe("PaperclipRunnerToolAuthority", () => {
     } finally {
       await db.delete(issues).where(inArray(issues.id, [...ids, foreignId]));
       await db.delete(companies).where(eq(companies.id, foreignCompanyId));
+    }
+  });
+
+  it("finds a finished task by words of its title in any order", async () => {
+    const [museum, garden] = [randomUUID(), randomUUID()];
+    await db.insert(issues).values([
+      { id: museum, companyId, title: "Write the visitor information for the pottery museum", status: "done" },
+      { id: garden, companyId, title: "Write the visitor information for the garden", description: "Besucher im Café", status: "todo" },
+    ]);
+    const authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId });
+    const search = async (query: string) => (await authority.execute({ tool: "search_tasks", callId: randomUUID(), arguments: { query } }) as
+      { tasks: { id: string }[] }).tasks.map(task => task.id).toSorted();
+    try {
+      expect(await search("museum visitor information")).toEqual([museum]);
+      expect(await search("  Information  VISITOR ")).toEqual([museum, garden].toSorted());
+      expect(await search("museum garden")).toEqual([]);
+      expect(await search("CAFÉ visitor")).toEqual([garden]);
+    } finally {
+      await db.delete(issues).where(inArray(issues.id, [museum, garden]));
     }
   });
 
@@ -1265,7 +1318,7 @@ describe("PaperclipRunnerToolAuthority", () => {
     }
   });
 
-  it("dispatches hire_agent with fixed caller context and replays its API receipt", async () => {
+  it.each(["idle", "pending_approval"])("dispatches hire_agent with fixed caller context and replays its %s receipt", async status => {
     const previousEnabled = process.env.PAPERCLIP_RUNNER_API_TOOLS_ENABLED;
     const previousCompanies = process.env.PAPERCLIP_RUNNER_API_TOOLS_COMPANY_IDS;
     const previousSecret = process.env.PAPERCLIP_AGENT_JWT_SECRET;
@@ -1273,7 +1326,7 @@ describe("PaperclipRunnerToolAuthority", () => {
     process.env.PAPERCLIP_RUNNER_API_TOOLS_ENABLED = "true";
     process.env.PAPERCLIP_RUNNER_API_TOOLS_COMPANY_IDS = companyId;
     const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
-      new Response(JSON.stringify({ id: randomUUID(), status: "active" }), {
+      new Response(JSON.stringify({ agent: { id: randomUUID(), status }, approval: status === "idle" ? null : { id: randomUUID() } }), {
         status: 201,
         headers: { "content-type": "application/json" },
       }),
@@ -1288,7 +1341,7 @@ describe("PaperclipRunnerToolAuthority", () => {
       });
       const call = {
         tool: "hire_agent",
-        callId: "hire-agent-receipt",
+        callId: `hire-agent-receipt-${status}`,
         arguments: {
           name: "QA teammate",
           role: "qa",
@@ -1299,6 +1352,11 @@ describe("PaperclipRunnerToolAuthority", () => {
       } as const;
       const first = await authority.execute(call);
       expect(first).toMatchObject({ ok: true, status: 201, apiOperationId: "POST /api/companies/{companyId}/agent-hires" });
+      if (status === "idle") {
+        expect(first).toMatchObject({ hireGuidance: expect.stringContaining("does not need activation") });
+      } else {
+        expect(first).not.toHaveProperty("hireGuidance");
+      }
       expect(fetchMock).toHaveBeenCalledTimes(1);
       const [url, request] = fetchMock.mock.calls[0] as [string, RequestInit];
       expect(String(url)).toBe(`http://runner-test.invalid/api/companies/${companyId}/agent-hires`);
@@ -1565,6 +1623,39 @@ describe("PaperclipRunnerToolAuthority", () => {
         (entry) => entry.action === "issue.thread_interaction_created",
       ),
     ).toHaveLength(1);
+  });
+
+  it("keeps the description of a question card wherever the agent sends it", async () => {
+    const binding = { companyId: randomUUID(), agentId: randomUUID(), issueId: randomUUID(), runId: randomUUID() };
+    await db.insert(companies).values({ id: binding.companyId, name: "Card text", issuePrefix: "QCD" });
+    await db.insert(agents).values({ id: binding.agentId, companyId: binding.companyId, name: "Lead", role: "ceo", adapterType: "paperclip_runner", status: "active" });
+    await db.insert(issues).values({ id: binding.issueId, companyId: binding.companyId, title: "Hire Morgan", status: "in_progress", assigneeAgentId: binding.agentId });
+    await db.insert(heartbeatRuns).values({ id: binding.runId, companyId: binding.companyId, agentId: binding.agentId, status: "running",
+      runtimeMode: "native", nativeIssueId: binding.issueId, invocationSource: "assignment", contextSnapshot: { issueId: binding.issueId } });
+    await db.update(issues).set({ executionRunId: binding.runId }).where(eq(issues.id, binding.issueId));
+    const authority = new PaperclipRunnerToolAuthority(db, binding);
+    const prompt = "I can't hire Morgan because hiring is turned off for me.";
+    const description = "Use the [hire form](/COM/agents/new).";
+    const options = [{ id: "enable", label: "Turn on hiring" }, { id: "self", label: "I'll hire Morgan" }];
+    const flat = { questions: [{ id: "proceed", prompt: "How should we proceed?", required: true, selectionMode: "single", options }] };
+    const questionSet = { schema: "paperclip.question_set.v1", questions: [
+      { id: "proceed", prompt: "How should we proceed?", required: true, answerMode: "single_select", options },
+    ] };
+    const ask = async (key: string, payload: Record<string, unknown>) => (await authority.execute({
+      tool: "request_human_input", callId: randomUUID(), arguments: { idempotencyKey: key, interactionKind: "questions",
+        title: "Hire Morgan", prompt, continuationPolicy: "wake_assignee", payload },
+    }) as { interaction: { id: string; summary: string; payload: { questionSet?: { description?: string } } } }).interaction;
+
+    const card = await ask("flat", { ...flat, description });
+    expect(card.summary).toBe(`${prompt}\n\n${description}`);
+    expect((await ask("flat", { ...flat, description })).id).toBe(card.id);
+    expect((await ask("flat-repeat", { ...flat, description: prompt })).summary).toBe(prompt);
+    const inSet = await ask("set", { questionSet, description });
+    expect(inSet).toMatchObject({ summary: prompt, payload: { questionSet: { description } } });
+    expect((await ask("set-both", { questionSet: { ...questionSet, description: "Hiring needs a person." }, description })).payload.questionSet?.description)
+      .toBe(`Hiring needs a person.\n\n${description}`);
+    expect((await ask("set-same", { questionSet: { ...questionSet, description }, description })).payload.questionSet?.description).toBe(description);
+    await expect(ask("too-long", { ...flat, description: "d".repeat(1000) })).rejects.toThrow(/questionSet\.description/);
   });
 
   it("does not project a foreign-company task through approval context", async () => {
@@ -3983,6 +4074,34 @@ describe("PaperclipRunnerToolAuthority", () => {
       expect(await db.select().from(issues).where(eq(issues.parentId, scriptIssueId))).toHaveLength(1);
       await db.update(issues).set({ workMode: "standard" }).where(eq(issues.id, scriptIssueId));
 
+      const recoveredTimeout = await authority.recover({
+        tool: "run_paperclip_script",
+        callId: "script-ro-timeout-recover",
+        arguments: { readOnly: true, timeoutMs: 250, code: "while (true) {}" },
+      });
+      expect(recoveredTimeout).toMatchObject({
+        isError: true,
+        result: {
+          success: false,
+          contentItems: [{ type: "inputText", text: expect.stringMatching(/^paperclip_runner_script_timeout:/) }],
+        },
+      });
+      let bridgeChecks = 0;
+      const revokedAfterTimeoutAuthority = new PaperclipRunnerToolAuthority(db, {
+        ...baseBinding,
+        assertBridgeAuthority: async () => {
+          bridgeChecks += 1;
+          if (bridgeChecks >= 2) throw new Error("bridge_authority_revoked");
+        },
+      });
+      await expect(
+        revokedAfterTimeoutAuthority.recover({
+          tool: "run_paperclip_script",
+          callId: "script-ro-timeout-revoked-recover",
+          arguments: { readOnly: true, timeoutMs: 250, code: "while (true) {}" },
+        }),
+      ).rejects.toThrow("bridge_authority_revoked");
+
       // authority.close() immediately kills an active while (true) {} child without waiting for timeout.
       const closeAuthority = new PaperclipRunnerToolAuthority(db, baseBinding);
       const closeStart = Date.now();
@@ -3995,6 +4114,16 @@ describe("PaperclipRunnerToolAuthority", () => {
         }),
       ).rejects.toThrow("paperclip_runner_script_run_stopped");
       expect(Date.now() - closeStart).toBeLessThan(2_500);
+
+      const closeRecoverAuthority = new PaperclipRunnerToolAuthority(db, baseBinding);
+      setTimeout(() => closeRecoverAuthority.close(), 120);
+      await expect(
+        closeRecoverAuthority.recover({
+          tool: "run_paperclip_script",
+          callId: "script-close-recover-abort",
+          arguments: { readOnly: true, code: "while (true) {}", timeoutMs: 30_000 },
+        }),
+      ).rejects.toThrow("paperclip_runner_script_run_stopped");
 
       // Stop signal halts script before inner dispatch (both upfront and mid-script).
       const [beforeStopRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scriptRunId));

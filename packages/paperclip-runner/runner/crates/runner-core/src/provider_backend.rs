@@ -3679,7 +3679,17 @@ impl CodexCommandExecutor {
 
     /// Returns the calls a closed turn left pending that this attachment
     /// settled as expired.
+    #[cfg(test)]
     fn attach_run(&mut self, payload: &Value) -> Result<Vec<ToolResult>, DurableRunnerError> {
+        self.attach_run_with_persist(payload, false)
+            .map(|(expired, _)| expired)
+    }
+
+    fn attach_run_with_persist(
+        &mut self,
+        payload: &Value,
+        defer_persist_when_retained: bool,
+    ) -> Result<(Vec<ToolResult>, bool), DurableRunnerError> {
         self.retain_completed_accounting_tail()?;
         let mut next_state = self
             .state
@@ -3928,10 +3938,13 @@ impl CodexCommandExecutor {
             // with the rotated tool/completion authority.
             "prepared".to_owned()
         };
-        self.persist_state(&next_state)?;
+        let deferred_persist = defer_persist_when_retained && retained_provider;
+        if !deferred_persist {
+            self.persist_state(&next_state)?;
+        }
         self.state = Some(next_state);
         self.awaiting_new_run_attach = false;
-        Ok(expired_tool_calls)
+        Ok((expired_tool_calls, deferred_persist))
     }
 
     fn open_session(&mut self) -> Result<CommandExecution, DurableRunnerError> {
@@ -6432,14 +6445,25 @@ impl CommandExecutor for CodexCommandExecutor {
             match command.command_type.as_str() {
                 "run.prepare" => self.prepare(&command.payload),
                 "run.attach" => {
-                    let expired =
+                    let rollback_state = self.state.clone();
+                    let rollback_awaiting = self.awaiting_new_run_attach;
+                    let (expired, deferred_persist) =
                         if self.state.is_none() && command.payload.get("provider").is_some() {
                             self.prepare(&command.payload)?;
-                            Vec::new()
+                            (Vec::new(), false)
                         } else {
-                            self.attach_run(&command.payload)?
+                            self.attach_run_with_persist(&command.payload, true)?
                         };
-                    let mut execution = self.open_session()?;
+                    let mut execution = match self.open_session() {
+                        Ok(execution) => execution,
+                        Err(error) => {
+                            if deferred_persist {
+                                self.state = rollback_state;
+                                self.awaiting_new_run_attach = rollback_awaiting;
+                            }
+                            return Err(error);
+                        }
+                    };
                     if !expired.is_empty() {
                         execution.events.push((
                             "harness.diagnostic".to_owned(),

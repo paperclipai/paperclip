@@ -273,6 +273,21 @@ describeEmbeddedPostgres("live runs read in a bounded number of statements", () 
     expect(rec.statements.length).toBeLessThanOrEqual(14);
   });
 
+  it("names the answered question as the input of an answer run", async () => {
+    const { id } = await insertRun({ companyId: f.companyId, agentId: f.readerAgentId, issueId: f.publicIds[0]! });
+    try {
+      await ctx.db.update(heartbeatRuns).set({
+        contextSnapshot: { issueId: f.publicIds[0]!, wakeReason: "issue_commented", interactionId: "question", wakeCommentId: "request" },
+      }).where(eq(heartbeatRuns.id, id));
+      const res = await request(app(f.actors["board owner"])).get(`/api/companies/${f.companyId}/live-runs?limit=100`);
+      expect(res.status).toBe(200);
+      expect((res.body as Array<{ id: string }>).find((run) => run.id === id))
+        .toMatchObject({ contextWakeCommentId: "request", triggeringChatInputId: "question" });
+    } finally {
+      await ctx.db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, id));
+    }
+  });
+
   it("batches predecessor cleanup checks identically to single-run checks and emits Server-Timing on issue live runs", async () => {
     const taskId = f.publicIds[0]!;
     const predActiveLeaseId = randomUUID();
@@ -422,7 +437,7 @@ describeEmbeddedPostgres("live runs read in a bounded number of statements", () 
     expect(queuedRow?.execution?.cause).toBe("previous_run_settling");
   });
 
-  it("skips privacy SQL subqueries and projects reads for instance-admin/local-board decideReadsForActors while preserving dashboard conversation privacy", async () => {
+  it("skips privacy SQL subqueries and projects reads for local-board decideReadsForActors while preserving privacy for instance admins and other board actors", async () => {
     const dashboardIssueId = randomUUID();
     await ctx.db.insert(issues).values({
       id: dashboardIssueId,
@@ -441,7 +456,7 @@ describeEmbeddedPostgres("live runs read in a bounded number of statements", () 
       { type: "project" as const, companyId: f.companyId, projectId: f.privateProjectId },
     ];
 
-    for (const actorName of ["instance admin", "local implicit board"] as const) {
+    for (const actorName of ["local implicit board"] as const) {
       const actor = f.actors[actorName];
       const { db, statements } = recording();
       const [batched] = await authorizationService(db).decideReadsForActors([actor], resources);
@@ -462,8 +477,8 @@ describeEmbeddedPostgres("live runs read in a bounded number of statements", () 
       expect(statements.some((s) => /privacy_ancestors/i.test(s))).toBe(false);
     }
 
-    // Non-admin actors (including cloud_tenant) keep exact parity across private issues and projects.
-    for (const actorName of ["board owner", "cloud tenant owner", "board admin"] as const) {
+    // Instance admins and non-admin board actors keep exact parity across private issues and projects.
+    for (const actorName of ["instance admin", "board owner", "cloud tenant owner", "board admin"] as const) {
       const actor = f.actors[actorName];
       const [batched] = await authorizationService(ctx.db).decideReadsForActors([actor], resources);
       const singles = await Promise.all(resources.map((resource) =>

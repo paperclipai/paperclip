@@ -384,9 +384,27 @@ export function companySearchService(db: Db) {
         filterOptionCounts: CompanySearchFilterOptionCounts;
         totals: { current: number; unfiltered: number; omit: Partial<Record<CompanySearchIssueFilterKey, number>> };
       };
-      type IssueSearchData = { rows: IssueSearchRow[]; aggregates: IssueAggregates };
+      type IssueSearchData = {
+        rows: IssueSearchRow[];
+        aggregates: IssueAggregates;
+        externalStateById: Map<string, "active" | "waiting" | null>;
+        blockerAttention: Awaited<ReturnType<typeof listIssueStatusBlockerAttention>>;
+      };
 
       async function fetchIssueSearchData(): Promise<IssueSearchData> {
+        if (!scopeIncludesIssues(scope)) {
+          options?.onNextMembershipChange?.(null);
+          return {
+            rows: [],
+            aggregates: {
+              typeCounts: { issue: 0, comment: 0, document: 0 },
+              filterOptionCounts: emptyFilterOptionCounts(),
+              totals: { current: 0, unfiltered: 0, omit: {} },
+            },
+            externalStateById: new Map(),
+            blockerAttention: new Map(),
+          };
+        }
         const filtersActive = activeIssueFilters(query);
         const scopeCond = flagScopeCondition("m", scope);
         const optionCond = scopeIncludesIssues(scope) ? scopeCond : flagScopeCondition("m", "all");
@@ -599,11 +617,24 @@ export function companySearchService(db: Db) {
           GROUP BY 2
         `);
 
-        const resultRows = await runWithTaskSearchContextProbe(db, companyId, taskSearch, scope !== "issues", (execDb, contextProbe) =>
-          execDb.execute(sql`
-            ${taskSearchCtes(companyId, taskSearch, scope !== "issues", and(...issueFilters), options?.issueReadCondition, { includeDisplayStatus: true, includeFieldMatchFlags: false, contextProbe })}
-            ${sql.join(branches, sql` UNION ALL `)}
-          `) as unknown as Promise<Array<SearchAggregateRow & Omit<IssueSearchRow, "commentSnippet" | "commentId" | "documentSnippet" | "documentTitle" | "documentKey">>>,
+        const resultRows = await runWithTaskSearchContextProbe(
+          db,
+          companyId,
+          taskSearch,
+          scope !== "issues",
+          (execDb, contextProbe, extra) =>
+            execDb.execute(sql`
+              ${taskSearchCtes(companyId, taskSearch, scope !== "issues", and(...issueFilters), options?.issueReadCondition, {
+                includeDisplayStatus: true,
+                includeFieldMatchFlags: false,
+                contextProbe,
+                literalCandidateIds: extra?.literalCandidateIds,
+                useFuzzyTrgmPrefilter: extra?.useFuzzyTrgmPrefilter,
+                preserveFuzzyContextFlags: true,
+              })}
+              ${sql.join(branches, sql` UNION ALL `)}
+            `) as unknown as Promise<Array<SearchAggregateRow & Omit<IssueSearchRow, "commentSnippet" | "commentId" | "documentSnippet" | "documentTitle" | "documentKey">>>,
+          { enableRareTokenProbe: true },
         );
 
         const aggregates: IssueAggregates = {
@@ -665,9 +696,34 @@ export function companySearchService(db: Db) {
           }
         }
         options?.onNextMembershipChange?.(nextMembershipChange);
+        const issueRowIds = issueRowsRaw.map((row) => row.id);
+        const [enrichedRows, externalStates, blockerAttention] = await Promise.all([
+          enrichIssueSnippets(db, companyId, issueRowsRaw, taskSearch),
+          issueRowIds.length > 0
+            ? db
+                .select({ id: issues.id, state: externalConversationStateSql() })
+                .from(issues)
+                .where(and(eq(issues.companyId, companyId), inArray(issues.id, issueRowIds)))
+            : Promise.resolve([]),
+          issueRowIds.length > 0
+            ? listIssueStatusBlockerAttention(
+                db,
+                companyId,
+                issueRowsRaw.map((row) => ({
+                  id: row.id,
+                  status: row.status,
+                  displayStatus: row.displayStatus,
+                  assigneeAgentId: row.assigneeAgentId,
+                  assigneeUserId: row.assigneeUserId,
+                })),
+              )
+            : Promise.resolve(new Map() as Awaited<ReturnType<typeof listIssueStatusBlockerAttention>>),
+        ]);
         return {
-          rows: await enrichIssueSnippets(db, companyId, issueRowsRaw, taskSearch),
+          rows: enrichedRows,
           aggregates,
+          externalStateById: new Map(externalStates.map((row) => [row.id, row.state])),
+          blockerAttention,
         };
       }
 
@@ -959,21 +1015,11 @@ export function companySearchService(db: Db) {
         : null;
 
       const paged = results.slice(offset, offset + limit).map(stripInternalSortFields);
-      const issueIds = paged.flatMap((result) => result.issue ? [result.issue.id] : []);
-      if (issueIds.length > 0) {
-        const pagedIssues = paged.flatMap((result) => result.issue ? [result.issue] : []);
-        const [states, blockerAttention] = await Promise.all([
-          db.select({ id: issues.id, state: externalConversationStateSql() }).from(issues)
-            .where(and(eq(issues.companyId, companyId), inArray(issues.id, issueIds))),
-          listIssueStatusBlockerAttention(db, companyId, pagedIssues),
-        ]);
-        const byId = new Map(states.map((row) => [row.id, row.state]));
-        for (const result of paged) {
-          if (!result.issue) continue;
-          result.issue.externalConversationState = byId.get(result.issue.id) ?? null;
-          const attention = blockerAttention.get(result.issue.id);
-          if (attention) result.issue.blockerAttention = attention;
-        }
+      for (const result of paged) {
+        if (!result.issue) continue;
+        result.issue.externalConversationState = issueSearchData.externalStateById.get(result.issue.id) ?? null;
+        const attention = issueSearchData.blockerAttention.get(result.issue.id);
+        if (attention) result.issue.blockerAttention = attention;
       }
       return {
         query: query.q,

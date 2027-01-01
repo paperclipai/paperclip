@@ -4,8 +4,8 @@ import {
   useMemo,
   useRef,
   useState,
-  type KeyboardEvent,
   type PointerEvent as ReactPointerEvent,
+  type ReactNode,
 } from "react";
 import { AnimatePresence, MotionConfig, motion } from "motion/react";
 import type { Agent } from "@paperclipai/shared";
@@ -22,6 +22,7 @@ import {
 } from "lucide-react";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { MarkdownBody } from "@/components/MarkdownBody";
+import { TaskChatMarker } from "@/components/task-chat/TaskChatMarker";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -34,6 +35,7 @@ import {
 } from "@/components/ui/command";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import { useComposerSubmit } from "@/hooks/useComposerSubmitKey";
 import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
 import { SentFromContextBadge } from "./SentFromContextBadge";
@@ -91,6 +93,7 @@ export interface MinichatWindowProps {
   fullChatHref?: string;
   /** Optional working/thinking state for the active agent. */
   isAgentWorking?: boolean;
+  chatStatus?: ReactNode;
   /** Loading state while ensuring/fetching the standing chat thread. */
   loading?: boolean;
   /** Sending state while posting a message. */
@@ -136,6 +139,7 @@ export function MinichatWindow({
   onClose,
   fullChatHref,
   isAgentWorking = false,
+  chatStatus,
   loading = false,
   sending = false,
   error = null,
@@ -300,13 +304,7 @@ export function MinichatWindow({
     setDraft("");
   };
 
-  const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
-    if (event.key === "Enter" && !event.shiftKey) {
-      event.preventDefault();
-      handleSend();
-    }
-  };
+  const submit = useComposerSubmit(handleSend);
 
   const springTransition = useMemo(
     () =>
@@ -698,6 +696,9 @@ export function MinichatWindow({
               ) : (
                 <AnimatePresence initial={false}>
                   {messages.map((msg, idx) => {
+                    if (msg.sessionStart) {
+                      return <TaskChatMarker key={msg.id} item={{ id: msg.id, kind: "marker", variant: "session_start", label: "New session" }} />;
+                    }
                     const isUser = msg.author === "user";
                     return (
                       <motion.div
@@ -827,6 +828,8 @@ export function MinichatWindow({
               )}
             </div>
 
+            {chatStatus}
+
             {/* Composer Dock */}
             <div className="min-w-0 border-t border-border/70 bg-background px-3 pt-2.5 pb-3">
               {suggestedPrompt && !draft && (
@@ -847,7 +850,7 @@ export function MinichatWindow({
                   rows={1}
                   value={draft}
                   onChange={(e) => setDraft(e.target.value)}
-                  onKeyDown={handleKeyDown}
+                  onKeyDown={submit.onKeyDown}
                   placeholder={`Message ${activeAgent.name}…`}
                   aria-label={`Message ${activeAgent.name}`}
                   className="max-h-24 min-h-6 min-w-0 flex-1 resize-none bg-transparent text-sm leading-6 text-foreground placeholder:text-muted-foreground focus:outline-none"
@@ -858,6 +861,7 @@ export function MinichatWindow({
                   disabled={!draft.trim() || sending}
                   onClick={handleSend}
                   aria-label="Send message"
+                  title={`Send (${submit.shortcutLabel})`}
                   className="size-7 shrink-0 rounded-full bg-primary text-primary-foreground hover:bg-(--primary-hover) disabled:opacity-40"
                 >
                   <ArrowUp className="size-3.5" aria-hidden="true" />

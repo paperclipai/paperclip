@@ -433,6 +433,7 @@ export function createChatConversationDeliveryQueue(db: Db, options: Conversatio
         }>;
         attachmentLimitOmissions?: unknown;
         photonReply?: { guid?: unknown; part?: unknown };
+        teamsBotMentionNames?: unknown;
       };
       conversation?: { providerUrl?: unknown };
     };
@@ -533,7 +534,16 @@ export function createChatConversationDeliveryQueue(db: Db, options: Conversatio
                 (normalized.message as { telegramUnwrappedTaskCommand?: unknown } | undefined)
                   ?.telegramUnwrappedTaskCommand === true
               ? { telegramUnwrappedTaskCommand: true }
-              : {},
+              : endpointRuntime.provider === "microsoft-teams" &&
+                  Array.isArray(normalized.message?.teamsBotMentionNames)
+                ? {
+                    paperclipBotMentionNames:
+                      normalized.message.teamsBotMentionNames.filter(
+                        (item): item is string =>
+                          typeof item === "string" && item.trim().length > 0,
+                      ),
+                  }
+                : {},
       author: {
         userId: externalId,
         userName:

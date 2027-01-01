@@ -17,8 +17,32 @@ describe("routine form saving", () => {
 
   it("only sends the fields the form edits", () => {
     const payload = routineFieldsPayload({ ...EMPTY_ROUTINE_FORM_DRAFT, title: "  Digest  ", env: {} });
-    expect(payload).toEqual({ title: "Digest", description: null, projectId: null, assigneeAgentId: null, variables: [], env: null });
+    expect(payload).toEqual({
+      title: "Digest",
+      description: null,
+      projectId: null,
+      assigneeAgentId: null,
+      assigneeAdapterOverrides: null,
+      variables: [],
+      env: null,
+    });
     expect(routineFieldsChanged({ ...EMPTY_ROUTINE_FORM_DRAFT, title: "A" }, { ...EMPTY_ROUTINE_FORM_DRAFT, title: "A", schedule: null })).toBe(false);
+  });
+
+  it("preserves assigneeAdapterOverrides when an agent is chosen and clears them when unassigned", () => {
+    const overrides = { adapterConfig: { model: "gpt-5.4", modelReasoningEffort: "high" } };
+    expect(routineFieldsPayload({
+      ...EMPTY_ROUTINE_FORM_DRAFT,
+      title: "Digest",
+      assigneeAgentId: "agent-1",
+      assigneeAdapterOverrides: overrides,
+    }).assigneeAdapterOverrides).toEqual(overrides);
+    expect(routineFieldsPayload({
+      ...EMPTY_ROUTINE_FORM_DRAFT,
+      title: "Digest",
+      assigneeAgentId: "",
+      assigneeAdapterOverrides: overrides,
+    }).assigneeAdapterOverrides).toBeNull();
   });
 
   it("creates, changes and removes the schedule the form opened with", async () => {

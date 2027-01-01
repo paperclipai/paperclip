@@ -211,8 +211,16 @@ export function shouldRedirectCompanylessRouteToOnboarding(params: {
 export function isOnboardingWizardActive(params: {
   onboardingOpen: boolean;
   routeDismissed: boolean;
+  /**
+   * Whether the onboarding wizard can actually open for the current route
+   * (`resolveRouteOnboardingOptions(...) !== null`). Defaults to `true` when
+   * omitted. When `false` (for example on `/onboarding` with 0 companies and
+   * `companyCreation.mode !== "local"`), the wizard renders nothing so the
+   * route launcher stays visible instead of showing a blank page.
+   */
+  routeWizardWillOpen?: boolean;
 }): boolean {
-  return params.onboardingOpen || !params.routeDismissed;
+  return params.onboardingOpen || (!params.routeDismissed && params.routeWizardWillOpen !== false);
 }
 
 /**

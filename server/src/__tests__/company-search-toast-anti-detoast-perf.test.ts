@@ -298,16 +298,19 @@ describeEmbeddedPostgres("companySearchService TOAST anti-detoast performance an
     expect(aclResult.results.some((item) => item.id === restrictedIssueId)).toBe(false);
 
     const zeroArtifactCapture = await captureClientQueries(db, () =>
-      companySearchService(db).search(
-        companyId,
-        companySearchQuerySchema.parse({ q: "agent", scope: "artifacts", status: ["cancelled"], limit: 20 }),
+      captureTransactionQueries(db, (txDb) =>
+        companySearchService(txDb).search(
+          companyId,
+          companySearchQuerySchema.parse({ q: "agent", scope: "artifacts", status: ["cancelled"], limit: 20 }),
+        ),
       ),
     );
-    expect(zeroArtifactCapture.result.countsByType.artifact).toBe(0);
-    expect(zeroArtifactCapture.result.zeroResults?.unfilteredTotal).toBe(600);
-    const zeroProbeQueries = zeroArtifactCapture.queries.filter((q) => q.query.includes("body_match_floor"));
+    const zeroArtifactQueries = [...zeroArtifactCapture.queries, ...zeroArtifactCapture.result.queries];
+    expect(zeroArtifactCapture.result.result.countsByType.artifact).toBe(0);
+    expect(zeroArtifactCapture.result.result.zeroResults?.unfilteredTotal).toBe(600);
+    const zeroProbeQueries = zeroArtifactQueries.filter((q) => q.query.includes("body_match_floor"));
     expect(zeroProbeQueries).toHaveLength(1);
-    const countDocQuery = zeroArtifactCapture.queries.find(
+    const countDocQuery = zeroArtifactQueries.find(
       (q) => /select\s+count\(\*\)::int/i.test(q.query) && /\bfrom\s+"issue_documents"/i.test(q.query),
     );
     expect(countDocQuery).toBeDefined();

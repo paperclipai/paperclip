@@ -19,12 +19,6 @@ test("referenced record tables on record pages scroll full-bleed without page ov
     }),
   );
   const base = `/api/companies/${company.id}`;
-  const experimental = await json(await request.get("/api/instance/settings/experimental"));
-  await page.route("**/api/instance/settings/experimental", (route) =>
-    route.fulfill({
-      json: { ...experimental, enableRecords: true },
-    }),
-  );
   await json(
     await request.post(`${base}/agents`, {
       data: {
@@ -147,7 +141,7 @@ test("referenced record tables on record pages scroll full-bleed without page ov
     }),
   );
 
-  await page.goto(`/${company.issuePrefix}/records/item/${campaignRecord.id}`);
+  await page.goto(`/${company.issuePrefix}/databases/item/${campaignRecord.id}`);
 
   const relatedSection = page.locator('section[aria-label="Related records"]');
   await expect(relatedSection.getByText("Launch Day Announcement Post")).toBeVisible();

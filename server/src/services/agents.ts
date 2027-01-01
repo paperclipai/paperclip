@@ -18,7 +18,10 @@ import { conflict, notFound, unprocessable } from "../errors.js";
 import { inUuidArray } from "../database-id-filter.js";
 
 import { preserveAgentInteractionPermissions } from "../lib/agent-interaction-permissions.js";
-import { normalizeAgentPermissions } from "../lib/agent-permissions.js";
+import {
+  assertHumanOnlyRecordDatabasePermissionGrant,
+  normalizeAgentPermissions,
+} from "../lib/agent-permissions.js";
 import { logActivitiesBatch } from "./activity-log.js";
 import {
   areAgentsPositivelyLowTrust,
@@ -46,6 +49,9 @@ export interface OrgAgentNode extends Record<string, unknown> {
   name: string;
   role: string;
   status: string;
+  visibility?: string;
+  privacyOwnerUserId?: string | null;
+  ownerTeamId?: string | null;
   reports: OrgAgentNode[];
 }
 
@@ -121,6 +127,8 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
             : sql<Record<string, unknown>>`case when ${agents.status} = 'terminated' then '{}'::jsonb else ${agents.runtimeConfig} end`,
           defaultEnvironmentId: agents.defaultEnvironmentId,
           ownerTeamId: agents.ownerTeamId,
+          visibility: agents.visibility,
+          privacyOwnerUserId: agents.privacyOwnerUserId,
           budgetMonthlyCents: agents.budgetMonthlyCents,
           spendMonthUtc: agents.spendMonthUtc,
           spentMonthlyCents: sql<number>`coalesce(${monthlySpend.monthlySpentCents}, 0)::double precision`,
@@ -177,6 +185,12 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
         const [current] = await tx.select().from(agents).where(eq(agents.id, id)).for("update");
         if (!current) return null;
         if (current.status === "pending_approval") throw conflict("Pending approval agent permissions cannot be changed before approval");
+        assertHumanOnlyRecordDatabasePermissionGrant({
+          actorType: options?.actorAgentId ? "agent" : "board",
+          requestedPermissions: permissions,
+          savedPermissions: current.permissions,
+          role: current.role,
+        });
         const protectedPermissions = preserveAgentInteractionPermissions(current.permissions, permissions);
         const nextPermissions = normalizeAgentPermissions(
           { ...current.permissions, ...protectedPermissions },
@@ -198,6 +212,9 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
         const willBeLowTrust =
           trustResolution.kind === "low_trust_review" ||
           trustResolution.sourcePresets.agent === LOW_TRUST_REVIEW_PRESET;
+        if (!wasLowTrust && willBeLowTrust) {
+          nextPermissions.canManageRecordDatabases = false;
+        }
 
         let activeTeamIds: string[] = [];
         if (willBeLowTrust || wasLowTrust) {
@@ -515,6 +532,9 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
           name: member.name,
           role: member.role,
           status: member.status,
+          visibility: member.visibility,
+          privacyOwnerUserId: member.privacyOwnerUserId,
+          ownerTeamId: member.ownerTeamId,
           reports: build(member.id),
         }));
       };
@@ -574,6 +594,9 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
             name: agents.name,
             status: agents.status,
             reportsTo: agents.reportsTo,
+            visibility: agents.visibility,
+            privacyOwnerUserId: agents.privacyOwnerUserId,
+            ownerTeamId: agents.ownerTeamId,
           })
           .from(agents)
           .where(and(eq(agents.id, raw), eq(agents.companyId, companyId)))
@@ -601,7 +624,19 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
         return { agent: null, ambiguous: false } as const;
       }
 
-      const rows = await listCompanyAgentEligibilityRows(companyId);
+      const rows = await db
+        .select({
+          id: agents.id,
+          companyId: agents.companyId,
+          name: agents.name,
+          status: agents.status,
+          reportsTo: agents.reportsTo,
+          visibility: agents.visibility,
+          privacyOwnerUserId: agents.privacyOwnerUserId,
+          ownerTeamId: agents.ownerTeamId,
+        })
+        .from(agents)
+        .where(eq(agents.companyId, companyId));
       const matches = rows.filter(
         (row) => row.status !== "terminated" && (normalizeAgentUrlKey(row.name) ?? row.id) === urlKey,
       );

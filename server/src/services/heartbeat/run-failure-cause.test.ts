@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { normalizeRunFailureCause } from "@paperclipai/shared";
-import { failureCauseFromAdapterResult, failureCauseFromError, isNativePreDispatchTransientFailure, isVerifiedPreDispatchTaskWaitRun } from "./run-failure-cause.js";
+import { failureCauseFromAdapterResult, failureCauseFromError, isNativePreDispatchTransientFailure, isVerifiedPreDispatchTaskWaitRun, TRANSIENT_PRE_DISPATCH_FAILURE_CAUSES } from "./run-failure-cause.js";
 
 describe("run failure cause", () => {
   it("reads the first safe code from the error and at most three nested causes", () => {
@@ -26,6 +26,12 @@ describe("run failure cause", () => {
     }
   });
 
+  it("extracts SQLSTATE from Database query failed (<cause>) error message when code property is missing", () => {
+    expect(failureCauseFromError(new Error("Database query failed (40P01)"))).toBe("40P01");
+    expect(failureCauseFromError(new Error("Database query failed (40001)"))).toBe("40001");
+    expect(failureCauseFromError(new Error("Database query failed (55P03)"))).toBe("55P03");
+  });
+
   it("names adapter results by family, signal, cancellation, exit code, or reported error", () => {
     const base = { errorFamily: null, signal: null, exitCode: 0, errorMessage: null };
     expect(failureCauseFromAdapterResult({ ...base, errorFamily: "transient_upstream", exitCode: 1 })).toBe("transient_upstream");
@@ -42,6 +48,9 @@ describe("run failure cause", () => {
       resultJson: { failureCause: "40001", nativePreDispatchFailure: record } };
     expect(isNativePreDispatchTransientFailure(run)).toBe(true);
     expect(isNativePreDispatchTransientFailure({ ...run, errorCode: "setup_failed", resultJson: { failureCause: "57P01", nativePreDispatchFailure: record } })).toBe(true);
+    for (const cause of ["08P01", "EPIPE", "ECONNRESET", "ETIMEDOUT", "ECONNREFUSED", "ENETUNREACH", "EHOSTUNREACH", "EAI_AGAIN"]) {
+      expect(isNativePreDispatchTransientFailure({ ...run, errorCode: "setup_failed", resultJson: { failureCause: cause, nativePreDispatchFailure: record } })).toBe(true);
+    }
     // A row saved by an older server has no record and keeps the native hold.
     expect(isNativePreDispatchTransientFailure({ ...run, resultJson: { failureCause: "40001" } })).toBe(false);
     expect(isNativePreDispatchTransientFailure({ ...run, resultJson: { failureCause: "40001",

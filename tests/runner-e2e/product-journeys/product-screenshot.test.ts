@@ -117,3 +117,16 @@ describe("product screenshot boundary", () => {
     expect(f.waitFor).not.toHaveBeenCalled(); expect(f.screenshot).not.toHaveBeenCalled();
   });
 });
+
+it("avoids a second browser-wide font wait and restores Playwright settings on failure", async () => {
+  const previous = process.env.PW_TEST_SCREENSHOT_NO_FONTS_READY;
+  const f = fixture();
+  const waits: (string | undefined)[] = [];
+  f.screenshot.mockImplementation(async () => {
+    waits.push(process.env.PW_TEST_SCREENSHOT_NO_FONTS_READY);
+    throw new errors.TimeoutError("browser details");
+  });
+  await expect(captureProductScreenshot(f.page, origin, "shot.png")).rejects.toThrow("product_screenshot_timeout");
+  expect(waits).toEqual([previous, "1"]);
+  expect(process.env.PW_TEST_SCREENSHOT_NO_FONTS_READY).toBe(previous);
+});

@@ -17,7 +17,7 @@ export const RUN_STARTUP_STEP_EVENT_TYPE = "run.startup.step";
  * (plugin-backed) and unbounded, so `normalizeProviderFamily` maps it to the
  * generic value `plugin`. Keep this list closed and small.
  */
-const BUILT_IN_PROVIDER_FAMILIES: ReadonlySet<string> = new Set([
+export const BUILT_IN_PROVIDER_FAMILY_LIST = [
   "daytona",
   "kubernetes",
   "e2b",
@@ -25,7 +25,13 @@ const BUILT_IN_PROVIDER_FAMILIES: ReadonlySet<string> = new Set([
   "exe-dev",
   "modal",
   "novita",
-]);
+] as const;
+
+export type BuiltInProviderFamily = (typeof BUILT_IN_PROVIDER_FAMILY_LIST)[number];
+
+export const BUILT_IN_PROVIDER_FAMILIES: ReadonlySet<string> = new Set(
+  BUILT_IN_PROVIDER_FAMILY_LIST,
+);
 
 /** The generic family for any provider key outside the built-in list. */
 const PLUGIN_PROVIDER_FAMILY = "plugin";

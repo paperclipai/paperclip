@@ -293,10 +293,7 @@ export function normalizeTelegramMediaAttachments(
       (integer(media.width, 1) && integer(media.height, 1)));
   if (!["voice", "audio", "video", "animation", "live_photo"].includes(kind))
     return attachments;
-  if (!valid)
-    return kind === "live_photo" && attachments.length === 0
-      ? [{ type: "file" }]
-      : attachments;
+  if (!valid) return [{ type: "file" }];
   const chat = raw.chat;
   const author = raw.from;
   const remember = (

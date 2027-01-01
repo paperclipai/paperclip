@@ -94,7 +94,7 @@ describe("RecordDatabases page content readiness", () => {
     act(() => {
       root.render(
         <QueryClientProvider client={queryClient}>
-          <MemoryRouter initialEntries={["/records"]}>
+          <MemoryRouter initialEntries={["/databases"]}>
             <RecordDatabases />
           </MemoryRouter>
         </QueryClientProvider>,

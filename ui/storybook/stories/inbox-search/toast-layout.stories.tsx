@@ -77,3 +77,88 @@ export const LongActionLabel: Story = {
   args: { actionLabel: logUrl },
   play: LongTextAndUrl.play,
 };
+
+function StackedToastLayout({ actionLabel }: { actionLabel: string }) {
+  const { pushToast } = useToastActions();
+  return (
+    <>
+      <Button
+        onClick={() => {
+          pushToast({
+            id: "stacked-status",
+            dedupe: false,
+            tone: "info",
+            title: "Task moved to In Review",
+            body: "PAP-42 · Align toast layout",
+            action: { label: actionLabel, href: "/PAP/issues/example" },
+            ttlMs: 15000,
+          });
+          pushToast({
+            id: "stacked-agent",
+            dedupe: false,
+            tone: "info",
+            title: "Coder commented",
+            body: "Updated the toast viewport alignment.",
+            actor: { type: "agent", id: "agent-1", name: "Coder" },
+            action: { label: actionLabel, href: "/PAP/issues/example" },
+            ttlMs: 15000,
+          });
+          pushToast({
+            id: "stacked-user",
+            dedupe: false,
+            tone: "success",
+            title: "Alex Example replied",
+            body: "Looks good to me.",
+            actor: { type: "user", id: "user-1", name: "Alex Example" },
+            action: { label: actionLabel, href: "/PAP/issues/example" },
+            ttlMs: 15000,
+          });
+        }}
+      >
+        Show stacked toasts
+      </Button>
+      <ToastViewport />
+    </>
+  );
+}
+
+export const StackedAvatarAndStatus: Story = {
+  render: (args) => <StackedToastLayout actionLabel={args.actionLabel} />,
+  play: async ({ canvasElement, args }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(await canvas.findByRole("button", { name: "Show stacked toasts" }));
+    const toasts = await canvas.findAllByRole("listitem");
+    await expect(toasts).toHaveLength(3);
+
+    const statusToast = toasts.find((item) => item.textContent?.includes("Task moved to In Review"));
+    const agentToast = toasts.find((item) => item.textContent?.includes("Coder commented"));
+    const userToast = toasts.find((item) => item.textContent?.includes("Alex Example replied"));
+    await expect(statusToast).toBeDefined();
+    await expect(agentToast).toBeDefined();
+    await expect(userToast).toBeDefined();
+
+    await waitFor(() => {
+      for (const item of [statusToast!, agentToast!, userToast!]) {
+        expect(within(item).getByRole("link", { name: args.actionLabel })).toBeVisible();
+      }
+    });
+
+    const getLefts = (item: HTMLElement, titleText: string, bodyText: string) => {
+      const content = within(item);
+      return {
+        title: content.getByText(titleText).getBoundingClientRect().left,
+        body: content.getByText(bodyText).getBoundingClientRect().left,
+        action: content.getByRole("link", { name: args.actionLabel }).getBoundingClientRect().left,
+      };
+    };
+
+    const statusLefts = getLefts(statusToast!, "Task moved to In Review", "PAP-42 · Align toast layout");
+    const agentLefts = getLefts(agentToast!, "Coder commented", "Updated the toast viewport alignment.");
+    const userLefts = getLefts(userToast!, "Alex Example replied", "Looks good to me.");
+
+    for (const key of ["title", "body", "action"] as const) {
+      await expect(Math.abs(statusLefts[key] - agentLefts[key])).toBeLessThanOrEqual(0.5);
+      await expect(Math.abs(userLefts[key] - agentLefts[key])).toBeLessThanOrEqual(0.5);
+    }
+  },
+};

@@ -7,6 +7,7 @@ import {
   focusPageSearchShortcutTarget,
   hasBlockingShortcutDialog,
   isKeyboardShortcutTextInputTarget,
+  isShortcutBlockedByDialog,
   resolveAttentionQueueKeyAction,
   resolveCoordinatorDecisionKeyAction,
   resolveIssueDetailGoKeyAction,
@@ -157,6 +158,18 @@ describe("keyboardShortcuts helpers", () => {
 
     expect(hasBlockingShortcutDialog(root)).toBe(true);
     expect(hasBlockingShortcutDialog(document.createElement("div"))).toBe(false);
+  });
+
+  it("does not search the page for a dialog while someone types", () => {
+    const search = vi.spyOn(document, "querySelector");
+    try {
+      expect(isShortcutBlockedByDialog(document.createElement("textarea"))).toBe(false);
+      expect(search).not.toHaveBeenCalled();
+      isShortcutBlockedByDialog(document.createElement("div"));
+      expect(search).toHaveBeenCalled();
+    } finally {
+      search.mockRestore();
+    }
   });
 
   it("ignores non-dialog elements that happen to be aria-modal", () => {

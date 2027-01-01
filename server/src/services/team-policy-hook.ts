@@ -5,6 +5,7 @@ import { forbidden } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import type { AuthorizationActor } from "./authorization.js";
 import { resolveActorResponsibleUserIds } from "./authorization-read-scope.js";
+import { areAgentsPositivelyLowTrust } from "./low-trust-privacy.js";
 import { getRegisteredPluginWorkerManager } from "./plugin-worker-registry.js";
 
 export type TeamPolicyAction =
@@ -233,6 +234,82 @@ export async function assertBatchedTeamGrantsAuthorized(params: {
 
   if (await params.isCompanyAdmin(params.actor, params.companyId)) {
     return;
+  }
+
+  // Standard-trust agents managing a restricted Record Database or private agent
+  // may grant access to a team when every responsible user is a company owner/admin
+  // or a member of that team, without requiring the agent itself to be a team lead.
+  const targetResourceType =
+    params.target && typeof params.target.resourceType === "string"
+      ? params.target.resourceType
+      : null;
+  if (
+    params.actor.type === "agent" &&
+    params.actor.agentId &&
+    (targetResourceType === "record_database" || targetResourceType === "agent")
+  ) {
+    const responsibleUserIds = resolveActorResponsibleUserIds(params.actor);
+    if (responsibleUserIds.length > 0) {
+      const lowTrustMap = await areAgentsPositivelyLowTrust(
+        params.db,
+        params.companyId,
+        [params.actor.agentId],
+      );
+      if (lowTrustMap.get(params.actor.agentId) !== true) {
+        const [adminUserRows, responsibleTeamRows] = await Promise.all([
+          params.db
+            .select({
+              principalId: companyMemberships.principalId,
+              membershipRole: companyMemberships.membershipRole,
+            })
+            .from(companyMemberships)
+            .where(
+              and(
+                eq(companyMemberships.companyId, params.companyId),
+                eq(companyMemberships.principalType, "user"),
+                inArray(companyMemberships.principalId, responsibleUserIds),
+                eq(companyMemberships.status, "active"),
+              ),
+            ),
+          params.db
+            .select({
+              subjectId: teamMembers.subjectId,
+              teamId: teamMembers.teamId,
+            })
+            .from(teamMembers)
+            .where(
+              and(
+                eq(teamMembers.companyId, params.companyId),
+                inArray(teamMembers.teamId, uniqueTeamIds),
+                eq(teamMembers.subjectType, "user"),
+                inArray(teamMembers.subjectId, responsibleUserIds),
+              ),
+            ),
+        ]);
+        const adminUsers = new Set(
+          adminUserRows
+            .filter((row) => row.membershipRole === "owner" || row.membershipRole === "admin")
+            .map((row) => row.principalId),
+        );
+        const teamsByUser = new Map<string, Set<string>>();
+        for (const row of responsibleTeamRows) {
+          let set = teamsByUser.get(row.subjectId);
+          if (!set) {
+            set = new Set();
+            teamsByUser.set(row.subjectId, set);
+          }
+          set.add(row.teamId);
+        }
+        const allResponsibleUsersHaveTeamAccess = responsibleUserIds.every((userId) => {
+          if (adminUsers.has(userId)) return true;
+          const userTeams = teamsByUser.get(userId);
+          return uniqueTeamIds.every((teamId) => userTeams?.has(teamId));
+        });
+        if (allResponsibleUsersHaveTeamAccess) {
+          return;
+        }
+      }
+    }
   }
 
   const principal =

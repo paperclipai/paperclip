@@ -22,6 +22,7 @@ import { constants as osConstants } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import { parseOpenCodeReasoningMode, type OpenCodeReasoningMode } from "./reasoning-mode.js";
+import type { OpenCodeResponsePolicy } from "./response-watch.js";
 import { type UpstreamServed } from "./upstream-served.js";
 import { isOpenCodeContextOverflowError, openCodeProviderFailure } from "./provider-failure.js";
 import {
@@ -128,6 +129,7 @@ import {
   mergeOpenCodeWorkspaceChange,
   openCodeWorkspaceFilesFromPart,
 } from "./workspace-changes.js";
+import { OpenCodeSteeredAnswers } from "./steered-answers.js";
 import { OpenCodeSteeredMessages } from "./steered-messages.js";
 import { isToolCallDeliberation, controlTokenStart, toolCallMarkupNames, toolCallMarkupStart, visibleBeforeModelScaffolding } from "./tool-call-markup.js";
 import {
@@ -267,6 +269,7 @@ export interface OpenCodeServerDriverOptions {
   memoryKillProbe?: OpenCodeMemoryKillProbePaths | false;
   onDiagnostic?: (message: string) => void;
   livenessPolicy?: Partial<OpenCodeTurnLivenessPolicy>;
+  responsePolicy?: Partial<OpenCodeResponsePolicy>;
   fetch?: typeof globalThis.fetch;
   now?: () => Date;
 }
@@ -648,6 +651,7 @@ class OpenCodeHarnessSession implements HarnessSession {
   readonly #messageTurnIds = new Map<string, string>();
   readonly #messageRoles = new Map<string, string>();
   readonly #steeredMessages = new OpenCodeSteeredMessages();
+  readonly #steeredAnswers = new OpenCodeSteeredAnswers();
   #steeredTurnTimer: ReturnType<typeof setTimeout> | undefined;
   #steeredResponseRequested = false;
   readonly #pendingMessageParts = new Map<
@@ -990,6 +994,7 @@ class OpenCodeHarnessSession implements HarnessSession {
     this.#interruptedTurnId = null;
     this.#pendingCompactionId = null;
     this.#steeredMessages.reset();
+    this.#steeredAnswers.reset();
     this.#steeredResponseRequested = false;
     this.#clearSteeredTurnTimer();
     this.#runningNativeToolParts.clear();
@@ -1250,23 +1255,27 @@ class OpenCodeHarnessSession implements HarnessSession {
       ? { code: "opencode_empty_response_correction", message: "Requesting one final response after an empty OpenCode completion." }
       : { code: "opencode_empty_response_text_correction", message: "Requesting a plain-text final answer after the correction also came back empty." }, { turnId });
     this.#armEmptyResponseAckTimer(turnId, "OpenCode did not start its requested final response.");
+    // Updates can arrive late or repeat. Only the model can check whether
+    // subsequent results cover the action, so retain this fact for the turn.
+    const warning = this.#lastToolCallMarkupSourceSeq > this.#turnStartSourceSeq
+      ? "An earlier response wrote a tool call as plain text, so the tool did not run from that text. Before answering, check actual tool results. If a required action is still missing, use the tool-calling interface for it and wait for its result. Never write calls as text or claim an unconfirmed action succeeded."
+      : "";
     const opening = this.#discardedToolDebate
       ? "Keep tool-call deliberation private. State the confirmed result or explain the blocker in plain language."
       : this.#turnHitOutputLimit(turnId)
-      ? "Your previous response reached the output limit and was discarded as incomplete."
-      : this.#lastToolCallMarkupSourceSeq > this.#turnStartSourceSeq
-        ? "Your previous response wrote a tool call as plain text, so the tool did not run. Call tools only through the tool-calling interface, never as text."
+        ? "Your previous response reached the output limit and was discarded as incomplete."
         : this.#lastControlTokenReplySourceSeq > this.#turnStartSourceSeq
           ? "Your previous response contained raw model control tokens instead of an answer, so it was discarded."
           : "Your response ended without a user-visible final answer or an accepted completion report.";
     // Never ask for a completion call that this session does not offer.
     const [call, blockedCall] = this.#completionTools;
     const submit = `submit ${call}${blockedCall ? ` (or ${blockedCall} when blocked)` : ""} with the current completion contract`;
-    const prompt = !call
-      ? `${opening} Answer this same request again in plain text only. Do not repeat completed actions.`
+    const instruction = !call
+      ? "Give the user a final answer in plain text after any required work."
       : attempt === 1
-      ? `${opening} Continue this same request from the work already done. Give the user a concise final answer and ${submit}. Do not repeat completed actions.`
-      : `Your last response was empty again. Start this response with a short plain-text final answer for the user that says what you did and what, if anything, is left. After that text, ${submit}. Do not repeat completed actions.`;
+        ? `Continue this same request from the work already done. Give the user a concise final answer and ${submit}.`
+        : `When ready to report the result, follow these instructions. Start this response with a short plain-text final answer for the user that says what you did and what, if anything, is left. After that text, ${submit}.`;
+    const prompt = [opening, warning, instruction, "Do not repeat completed actions."].filter(Boolean).join(" ");
     void this.#submitPrompt(prompt, "disabled")
       .catch(() => this.#failEmptyResponse(turnId, "OpenCode could not request a final response after an empty completion."));
   }
@@ -1840,7 +1849,7 @@ class OpenCodeHarnessSession implements HarnessSession {
         return {
           accepted: true,
           feedback,
-          nextAction: "This turn’s first accepted report is final. Follow the feedback and send your final response without further tool calls.",
+          nextAction: "This turn’s first accepted report is final. Follow the feedback. If it tells you to withdraw an outdated request, do that first. Then send your final response without further tool calls.",
         };
       } catch (error) {
         // A rejected semantic call still completes its tool activity item.
@@ -2594,7 +2603,9 @@ class OpenCodeHarnessSession implements HarnessSession {
       // branch again, so its recorded owner never changes.
       if (messageId && role && turnId) this.#messageTurnIds.set(messageId, turnId);
       if (role === "assistant" && !isCompactionSummary && messageId && turnId && !this.#priorTurnMessageIds.has(messageId)) {
-        for (const inputId of this.#steeredMessages.observeResponse(text(info.parentID, text(info.parentId))))
+        const readInputs = this.#steeredMessages.observeResponse(text(info.parentID, text(info.parentId)));
+        this.#steeredAnswers.observeResponse(messageId, readInputs.some((inputId) => inputId !== null), text(info.finish));
+        for (const inputId of readInputs)
           this.#emit("item.started", { kind: "userMessage" }, { turnId, itemId: inputId ?? `${turnId}:input` });
         if (!this.#steeredMessages.unread) this.#clearSteeredTurnTimer();
       }
@@ -3113,6 +3124,7 @@ class OpenCodeHarnessSession implements HarnessSession {
       )
     ) {
       this.#lastNonTerminalToolSourceSeq = this.#sourceSequence;
+      this.#steeredAnswers.observeWork(text(part.messageID, text(part.messageId)));
       // A late part from an earlier turn keeps that turn's id, so it never
       // counts as this turn's work.
       if (turnId === this.#activeTurnId) this.#toolWorkTurnId = turnId;
@@ -3349,7 +3361,8 @@ class OpenCodeHarnessSession implements HarnessSession {
     // and let the accepted semantic summary resolve the durable reply.
     const afterLastWorkTool = (part: { observedSourceSeq: number }) =>
       part.observedSourceSeq > this.#responseBoundary();
-    const eligibleText = this.#completedTextParts.filter(part => afterLastWorkTool(part) && !this.#isOutputLimited(part) && !this.#isReasoningEcho(part));
+    const usableText = this.#completedTextParts.filter(part => !this.#isOutputLimited(part) && !this.#isReasoningEcho(part));
+    const eligibleText = this.#steeredAnswers.newest(usableText.filter(afterLastWorkTool));
     // OpenCode exposes no prose channel, so final selection must use provider
     // structure rather than text length or content. When OpenCode reports the
     // terminal tool part, prefer prose completed afterward in that exact
@@ -3427,9 +3440,11 @@ class OpenCodeHarnessSession implements HarnessSession {
     const pointsBack = selectedText.length <= 120 && !/\]\(|https?:\/\//.test(selectedText)
       && /\b(above|earlier|previous|preceding)\b/i.test(selectedText);
     const preface = !repeatsPreface && (pointsBack || selectedText.length * 2 < prefaceText.length) ? candidatePreface : [];
-    const text = preface.length
+    const text = this.#steeredAnswers.withEarlier(usableText, selected, preface.length
       ? [...preface, selected].map((part) => part.text.trim()).filter(Boolean).join("\n\n")
-      : selected.text;
+      : selected.text,
+    this.#resultTurnId === turnId && this.#result && !isToolCallDeliberation(this.#result.summary)
+      ? { messageId: this.#semanticResultProviderMessageId, text: this.#result.summary } : null);
     this.#emit(
       "item.completed",
       {
@@ -3437,7 +3452,7 @@ class OpenCodeHarnessSession implements HarnessSession {
         channel: "final",
         providerPhase: "final_answer",
         text,
-        item: preface.length ? bounded({ ...selected.item, text }) : selected.item,
+        item: text !== selected.text ? bounded({ ...selected.item, text }) : selected.item,
       },
       { turnId, itemId: selected.partId },
     );
@@ -3627,6 +3642,10 @@ async function startRuntime(input: {
                 providerEnvironment,
                 input.onUpstreamServed,
                 custody?.values ?? [],
+                {
+                  policy: input.options.responsePolicy,
+                  onDiagnostic: (diagnostic) => input.options.onDiagnostic?.(JSON.stringify(diagnostic)),
+                },
               )
               : null;
             cleanup.providerProxy = proxy;

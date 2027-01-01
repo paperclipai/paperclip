@@ -143,19 +143,15 @@ it.each([true, false])(
         [...document.querySelectorAll("button")].find((btn) => btn.textContent === "Create project")!;
 
       if (requiresGitAuthorization) {
-        expect(submitBtn().disabled).toBe(true);
         expect(document.body.textContent).toContain("until you revoke access");
         await vi.waitFor(async () => {
           await act(async () => {
             await new Promise((resolve) => setTimeout(resolve, 0));
           });
-          expect(document.querySelector('option[value="grant"]')).not.toBeNull();
+          expect(document.body.textContent).toContain("octo · GitHub");
+          expect(submitBtn().disabled).toBe(false);
         });
-        const select = document.querySelector<HTMLSelectElement>('select[aria-label="GitHub account for project"]')!;
-        await act(async () => {
-          select.value = "grant";
-          select.dispatchEvent(new Event("change", { bubbles: true }));
-        });
+        expect(document.querySelector('select[aria-label="GitHub account for project"]')).toBeNull();
       } else {
         expect(projectsApi.gitAuthorizationOptions).not.toHaveBeenCalled();
         expect(document.querySelector('select[aria-label="GitHub account for project"]')).toBeNull();
@@ -225,11 +221,29 @@ it("submits description, uploaded file, and configured repo options in project c
       desc.dispatchEvent(new Event("input", { bubbles: true }));
     });
 
-    // Add both suggested repos
-    for (const fullName of ["org/app", "org/sdk"]) {
-      const btn = [...document.querySelectorAll("button")].find((b) => b.textContent?.includes(fullName))!;
-      await act(async () => btn.click());
-    }
+    const firstSuggestedBtn = [...document.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("org/app"),
+    )!;
+    await act(async () => firstSuggestedBtn.click());
+    expect(document.body.textContent).not.toContain("Suggested");
+
+    const addContextBtn = document.querySelector<HTMLButtonElement>('button[aria-label="Add context"]')!;
+    await act(async () => {
+      addContextBtn.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+      addContextBtn.click();
+    });
+    const addRepoItem = [...document.querySelectorAll('[role="menuitem"]')].find((el) =>
+      el.textContent?.includes("Add repository"),
+    ) as HTMLElement;
+    await act(async () => {
+      addRepoItem.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    const sdkOption = [...document.querySelectorAll('[role="option"]')].find((el) =>
+      el.textContent?.includes("org/sdk"),
+    ) as HTMLElement;
+    await act(async () => sdkOption.click());
+    expect(document.querySelector('input[aria-label="Search all repositories"]')).toBeNull();
 
     // Upload a file via the hidden file input
     const fileInput = document.querySelector<HTMLInputElement>('input[aria-label="Upload files"]')!;
@@ -735,15 +749,15 @@ it("bounds render and search work linearly for company-sized repository and proj
 
   const MAX_MATCH_WORK = repoCount * 4;
   let matchWorkCount = 0;
-  const originalFuzzy = searchableSelect.fuzzyTextMatchesQuery;
+  const originalScoreRepo = searchableSelect.scorePreparedProjectRepository;
   const matchSpy = vi
-    .spyOn(searchableSelect, "fuzzyTextMatchesQuery")
-    .mockImplementation((text, query) => {
+    .spyOn(searchableSelect, "scorePreparedProjectRepository")
+    .mockImplementation((prepared, query) => {
       matchWorkCount += 1;
       if (matchWorkCount > MAX_MATCH_WORK) {
-        throw new Error(`Runaway fuzzy match work: ${matchWorkCount} > ${MAX_MATCH_WORK}`);
+        throw new Error(`Runaway repository match work: ${matchWorkCount} > ${MAX_MATCH_WORK}`);
       }
-      return originalFuzzy(text, query);
+      return originalScoreRepo(prepared, query);
     });
 
   const harness = renderForm();
@@ -1016,6 +1030,334 @@ it("bounds concurrent single-file draft uploads and retries transient 429 rate-l
     expect(maxInFlight).toBeLessThanOrEqual(4);
     expect(rateLimitedOnce).toBe(true);
     expect(projectsApi.uploadDraftContextFile).toHaveBeenCalledTimes(21);
+  } finally {
+    await harness.unmount();
+  }
+});
+
+it("closes the repository search popover on selection and hides Suggested repos once a repo is added", async () => {
+  vi.mocked(projectsApi.environmentOptions).mockResolvedValue({
+    groups: [
+      {
+        storageProviderPluginId: "storage",
+        requiresGitAuthorization: true,
+        environments: [{ id: "env-1", name: "Paperclip Compute" }],
+      },
+    ],
+    defaultEnvironmentId: "env-1",
+    error: null,
+  } as never);
+  vi.mocked(projectsApi.repositoryOptions).mockResolvedValue({
+    repositories: [
+      {
+        id: "1",
+        fullName: "paperclipai/paperclip-content",
+        url: "https://github.com/paperclipai/paperclip-content",
+        private: true,
+        connections: ["Dotta's Github"],
+      },
+      {
+        id: "2",
+        fullName: "paperclipai/paperclip-docs",
+        url: "https://github.com/paperclipai/paperclip-docs",
+        private: false,
+        connections: ["Dotta's Github"],
+      },
+    ],
+    connectionCount: 1,
+    failedConnectionCount: 0,
+  });
+  vi.mocked(projectsApi.gitAuthorizationOptions).mockResolvedValue([
+    {
+      grantId: "grant-1",
+      login: "cryppadotta",
+      connectionName: "Dotta's Github",
+      repositoryIds: ["1"],
+    },
+  ]);
+
+  const harness = renderForm();
+  try {
+    await harness.mount();
+
+    expect(document.body.textContent).toContain("Suggested");
+    expect(document.body.textContent).toContain("paperclipai/paperclip-docs");
+
+    const addContextBtn = document.querySelector<HTMLButtonElement>('button[aria-label="Add context"]')!;
+    await act(async () => {
+      addContextBtn.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+      addContextBtn.click();
+    });
+    const addRepoItem = [...document.querySelectorAll('[role="menuitem"]')].find((el) =>
+      el.textContent?.includes("Add repository"),
+    ) as HTMLElement;
+    await act(async () => {
+      addRepoItem.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    const listbox = document.querySelector('[role="listbox"]');
+    expect(listbox?.getAttribute("aria-multiselectable")).toBe("true");
+    expect([...document.querySelectorAll("button")].some((b) => b.textContent?.startsWith("Done"))).toBe(false);
+
+    const contentOption = [...document.querySelectorAll('[role="option"]')].find((el) =>
+      el.textContent?.includes("paperclipai/paperclip-content"),
+    ) as HTMLElement;
+    await act(async () => {
+      contentOption.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(document.querySelector('input[aria-label="Search all repositories"]')).toBeNull();
+    expect(document.body.textContent).toContain("paperclipai/paperclip-content");
+    expect(document.body.textContent).not.toContain("Suggested");
+    expect(document.body.textContent).not.toContain("paperclipai/paperclip-docs");
+
+    const removeBtn = document.querySelector<HTMLButtonElement>(
+      'button[aria-label="Remove paperclipai/paperclip-content"]',
+    )!;
+    await act(async () => removeBtn.click());
+    expect(document.body.textContent).toContain("Suggested");
+    expect(document.body.textContent).toContain("paperclipai/paperclip-docs");
+  } finally {
+    await harness.unmount();
+  }
+});
+
+it("refreshes repositories through to GitHub when clicking the refresh button in the repo picker", async () => {
+  vi.mocked(projectsApi.environmentOptions).mockResolvedValue({
+    groups: [
+      {
+        storageProviderPluginId: "storage",
+        requiresGitAuthorization: false,
+        environments: [{ id: "env-1", name: "Paperclip Compute" }],
+      },
+    ],
+    defaultEnvironmentId: "env-1",
+    error: null,
+  } as never);
+  vi.mocked(projectsApi.repositoryOptions)
+    .mockResolvedValueOnce({
+      repositories: [
+        {
+          id: "1",
+          fullName: "cryppadotta/existing",
+          url: "https://github.com/cryppadotta/existing",
+          private: true,
+          connections: ["Cryppadotta GitHub"],
+        },
+      ],
+      connectionCount: 1,
+      failedConnectionCount: 0,
+    })
+    .mockResolvedValueOnce({
+      repositories: [
+        {
+          id: "1",
+          fullName: "cryppadotta/existing",
+          url: "https://github.com/cryppadotta/existing",
+          private: true,
+          connections: ["Cryppadotta GitHub"],
+        },
+        {
+          id: "2",
+          fullName: "cryppadotta/paperclip-ceo",
+          url: "https://github.com/cryppadotta/paperclip-ceo",
+          private: true,
+          connections: ["Cryppadotta GitHub"],
+        },
+      ],
+      connectionCount: 1,
+      failedConnectionCount: 0,
+    });
+
+  const harness = renderForm();
+  try {
+    await harness.mount();
+
+    const addContextBtn = document.querySelector<HTMLButtonElement>('button[aria-label="Add context"]')!;
+    await act(async () => {
+      addContextBtn.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+      addContextBtn.click();
+    });
+    const addRepoItem = [...document.querySelectorAll('[role="menuitem"]')].find((el) =>
+      el.textContent?.includes("Add repository"),
+    ) as HTMLElement;
+    await act(async () => {
+      addRepoItem.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    const searchInput = document.querySelector<HTMLInputElement>('input[aria-label="Search all repositories"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(searchInput, "paperclip-ceo");
+      searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(document.body.textContent).toContain("No repositories match");
+
+    const refreshBtn = document.querySelector<HTMLButtonElement>('button[aria-label="Refresh repositories"]')!;
+    await act(async () => {
+      refreshBtn.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(projectsApi.repositoryOptions).toHaveBeenLastCalledWith("company", { refresh: true });
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("cryppadotta/paperclip-ceo");
+    });
+  } finally {
+    await harness.unmount();
+  }
+});
+
+it("filters and ranks repository search results accurately for partial and owner/repo queries", async () => {
+  vi.mocked(projectsApi.environmentOptions).mockResolvedValue({
+    groups: [
+      {
+        storageProviderPluginId: "storage",
+        requiresGitAuthorization: false,
+        environments: [{ id: "env-1", name: "Paperclip Compute" }],
+      },
+    ],
+    defaultEnvironmentId: "env-1",
+    error: null,
+  } as never);
+  vi.mocked(projectsApi.repositoryOptions).mockResolvedValue({
+    repositories: [
+      {
+        id: "1",
+        fullName: "acme/my-paperclip-app",
+        url: "https://github.com/acme/my-paperclip-app",
+        private: false,
+        connections: ["Acme GitHub"],
+      },
+      {
+        id: "2",
+        fullName: "cryppadotta/paperclip-ceo",
+        url: "https://github.com/cryppadotta/paperclip-ceo",
+        private: true,
+        connections: ["Cryppadotta GitHub"],
+      },
+      {
+        id: "3",
+        fullName: "other/unrelated",
+        url: "https://github.com/other/unrelated",
+        private: false,
+        connections: ["Paperclip GitHub"],
+      },
+      {
+        id: "4",
+        fullName: "paperclipai/.github",
+        url: "https://github.com/paperclipai/.github",
+        private: false,
+        connections: ["Paperclip GitHub"],
+      },
+      {
+        id: "5",
+        fullName: "paperclipai/agent-plugins",
+        url: "https://github.com/paperclipai/agent-plugins",
+        private: false,
+        connections: ["Paperclip GitHub"],
+      },
+      {
+        id: "6",
+        fullName: "paperclipai/agentcompanies.io",
+        url: "https://github.com/paperclipai/agentcompanies.io",
+        private: false,
+        connections: ["Paperclip GitHub"],
+      },
+      {
+        id: "7",
+        fullName: "paperclipai/aixiv",
+        url: "https://github.com/paperclipai/aixiv",
+        private: false,
+        connections: ["Paperclip GitHub"],
+      },
+      {
+        id: "8",
+        fullName: "paperclipai/my-paperclip",
+        url: "https://github.com/paperclipai/my-paperclip",
+        private: false,
+        connections: ["Paperclip GitHub"],
+      },
+      {
+        id: "9",
+        fullName: "paperclipai/paperclip",
+        url: "https://github.com/paperclipai/paperclip",
+        private: false,
+        connections: ["Paperclip GitHub"],
+      },
+      {
+        id: "10",
+        fullName: "paperclipai/paperclip-content",
+        url: "https://github.com/paperclipai/paperclip-content",
+        private: false,
+        connections: ["Paperclip GitHub"],
+      },
+      {
+        id: "11",
+        fullName: "paperclipai/paperclip-docs",
+        url: "https://github.com/paperclipai/paperclip-docs",
+        private: false,
+        connections: ["Paperclip GitHub"],
+      },
+    ],
+    connectionCount: 2,
+    failedConnectionCount: 0,
+  });
+
+  const harness = renderForm();
+  try {
+    await harness.mount();
+
+    const addContextBtn = document.querySelector<HTMLButtonElement>('button[aria-label="Add context"]')!;
+    await act(async () => {
+      addContextBtn.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+      addContextBtn.click();
+    });
+    const addRepoItem = [...document.querySelectorAll('[role="menuitem"]')].find((el) =>
+      el.textContent?.includes("Add repository"),
+    ) as HTMLElement;
+    await act(async () => {
+      addRepoItem.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    const searchInput = document.querySelector<HTMLInputElement>('input[aria-label="Search all repositories"]')!;
+    const readOptionNames = () =>
+      [...document.querySelectorAll<HTMLElement>('[role="option"]')].map(
+        (el) => el.querySelector(".font-medium")?.textContent ?? "",
+      );
+
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(searchInput, "paperclip");
+      searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const partialNames = readOptionNames();
+    expect(partialNames[0]).toBe("paperclipai/paperclip");
+    expect(partialNames.slice(1, 4)).toEqual([
+      "cryppadotta/paperclip-ceo",
+      "paperclipai/paperclip-docs",
+      "paperclipai/paperclip-content",
+    ]);
+    expect(partialNames.indexOf("acme/my-paperclip-app")).toBeGreaterThan(3);
+    expect(partialNames.indexOf("acme/my-paperclip-app")).toBeLessThan(partialNames.indexOf("paperclipai/.github"));
+    expect(partialNames.indexOf("paperclipai/my-paperclip")).toBeLessThan(partialNames.indexOf("paperclipai/.github"));
+    expect(partialNames.indexOf("paperclipai/.github")).toBeLessThan(partialNames.indexOf("other/unrelated"));
+
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+        searchInput,
+        "paperclipai/paperclip",
+      );
+      searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(readOptionNames()).toEqual([
+      "paperclipai/paperclip",
+      "paperclipai/paperclip-docs",
+      "paperclipai/paperclip-content",
+      "paperclipai/my-paperclip",
+    ]);
   } finally {
     await harness.unmount();
   }

@@ -1,3 +1,4 @@
+import { answerInput } from "../chat-task-navigation.js";
 import { savedDesignInstruction, withRenderedCommentReference, validRenderedCommentReference } from "./internal-comment-reference.js";
 import { chosenTaskOption, linkedQuestionTakeover, observeLinkedTaskQuestion, questionCardNamesCandidates, type ClarificationObservation } from "../chat-linked-question.js";
 import { expect } from "@playwright/test";
@@ -145,13 +146,13 @@ function ambiguousTask(): ChatCatalogCase {
       }
       const textInput = answerRoot.getByTestId("question-text-answer-composer").last();
       if (await textInput.isVisible()) {
-        await textInput.locator('[contenteditable="true"],textarea').first().fill(answer);
+        await answerInput(textInput).fill(answer);
         await answerRoot.getByRole("button", { name: /Submit answers|Submit|Continue/, exact: true }).last().click();
       } else {
         const otherChoice = answerRoot.getByRole("radio", { name: "Other", exact: true }).last();
         if (await otherChoice.isVisible()) {
           await otherChoice.click();
-          await answerRoot.getByTestId("question-other-answer-composer").last().locator('[contenteditable="true"],textarea').first().fill(answer);
+          await answerInput(answerRoot.getByTestId("question-other-answer-composer").last()).fill(answer);
           await answerRoot.getByRole("button", { name: /Submit answers|Submit|Continue/, exact: true }).last().click();
         } else {
           if (card) throw new Error("The linked question has no supported explicit clarification input");

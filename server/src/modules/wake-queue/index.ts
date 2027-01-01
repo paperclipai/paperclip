@@ -19,7 +19,7 @@ import { createFreshIssueRunAdmission } from "./application/fresh-issue-run.js";
 import { createWakeRecoveryAdmission } from "./application/recovery-admission.js";
 import type { ActivityPublication } from "../../services/activity-log.js";
 import { admitIssueWake, createIssueWakePreflight, type IssueWakeAdmissionEffects, type IssueWakeAdmissionOutcome } from "./application/issue-wake-admission.js";
-import { createAdmitWakeBehindIssueExecution, createReleaseIssueExecution } from "./application/use-cases.js";
+import { createAdmitWakeBehindIssueExecution, createReleaseIssueExecution, createResumeStrandedDeferredWakes } from "./application/use-cases.js";
 import {
   createDiscardQueuedComment,
   createEditQueuedComment,
@@ -109,6 +109,7 @@ export function createWakeQueue(db: Db, deps: WakeQueueDeps) {
       return outcome;
     },
     releaseIssueExecution: createReleaseIssueExecution({ issueLock, recovery: deps.recovery }),
+    resumeStrandedDeferredWakes: createResumeStrandedDeferredWakes({ issueLock }),
     admitIssueWake(
       { companyId, issueId, durableChatRequest }: IssueAdmissionTarget,
       // Specialized heartbeat gates and continuation writes still use this locked transaction.

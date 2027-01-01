@@ -113,6 +113,7 @@ describe("compactAdjacentErrors", () => {
     { id: "session", kind: "marker", variant: "session_start", label: "Session reset" },
     { ...failed, id: "cancelled", tone: "neutral", label: "Stopped" },
     { ...failed, id: "credential", credentialAccess: { agentName: "Coder", deniedUser: "you", settingsHref: "/agents/coder" } },
+    { ...failed, id: "pickup-expiry", retryable: false, expiredPickup: { providerName: "Dot", runtimeHref: "/agents/dot/runtime" } },
     { id: "tool", kind: "tool", name: "Read file", status: "completed" },
   ];
   it.each(boundaries.map((boundary) => [boundary.id, boundary] as const))(

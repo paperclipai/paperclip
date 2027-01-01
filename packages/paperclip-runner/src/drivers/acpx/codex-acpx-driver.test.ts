@@ -310,7 +310,8 @@ describe("Codex ACPX harness driver", () => {
     const read = { type: "status", tag: "session_info_update", text: "", userInputRead: true };
     const say = (text: string) => ({ type: "text_delta", stream: "output", text });
     const fixture = driverFixture({ agent: "antigravity", model: "explicit-test-model" }, { runtimeEvents: [
-      read, say("Waiting."), read, say("Got it."), read, say("Understood."), read,
+      read, { type: "tool_call", tag: "tool_call", toolCallId: "build", title: "npm run build", kind: "execute", status: "in_progress", text: "npm run build" },
+      say("Waiting."), read, say("Got it."), read, say("Understood."), read,
     ] as never });
     const session = await fixture.driver.openSession({ runId: "run-answers", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
     await session.startTurn({ message: { role: "user", text: "Work" } });
@@ -322,6 +323,30 @@ describe("Codex ACPX harness driver", () => {
     ]);
     expect(new Set(completed.map(event => event.itemId)).size).toBe(3);
     await session.close({ reason: "answers verified" });
+  });
+
+  it("keeps the complete answer to each message of a turn in the final text", async () => {
+    const read = { type: "status", tag: "session_info_update", text: "", userInputRead: true };
+    const say = (text: string) => ({ type: "text_delta", stream: "output", text });
+    const tool = (toolCallId: string, title: string, status: string) => ({ type: "tool_call", tag: "tool_call", toolCallId, title, kind: "other", status, text: title });
+    const taglines = "1. Walks made easy\n2. Happy tails\n3. Paws on time\n4. Every dog, every day\n5. Out and about with friends who love to walk and play";
+    const final = async (runtimeEvents: unknown[]) => {
+      const fixture = driverFixture({ agent: "grok", model: "explicit-test-model" }, { runtimeEvents: runtimeEvents as never });
+      const session = await fixture.driver.openSession({ runId: "run-complete", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
+      await session.startTurn({ message: { role: "user", text: "Work" } });
+      fixture.finishTurn({ status: "completed" });
+      const events = await collectUntil(session.events(), "turn.completed");
+      await session.close({ reason: "answers verified" });
+      return events.filter(event => event.eventType === "item.completed" && event.payload.channel === "final").map(event => event.payload.text);
+    };
+    expect(await final([read, tool("seen", "react_to_message", "completed"), say("36."), read, say("Canberra.")])).toEqual(["36.\n\nCanberra."]);
+    expect(await final([read, say("36."), tool("seen", "react_to_message", "completed"), read, say("Canberra.")])).toEqual(["36.\n\nCanberra."]);
+    expect(await final([read, say("36."), tool("seen", "use_tool", "in_progress"), tool("seen", "paperclip__react_to_message", "completed"), read, say("Canberra.")])).toEqual(["36.\n\nCanberra."]);
+    expect(await final([read, say("Looking."), tool("list", "list_documents", "completed"), read, say("Canberra.")])).toEqual(["Canberra."]);
+    expect(await final([read, tool("list", "list_documents", "completed"), say(taglines), read, say("The email is ready.")])).toEqual([`${taglines}\n\nThe email is ready.`]);
+    expect(await final([read, say("That is 36."), read, say("That is 36. The capital is Canberra.")])).toEqual(["That is 36. The capital is Canberra."]);
+    expect(await final([read, tool("list", "list_documents", "completed"), say("It costs 1250 euros."), read, say("It costs 2500 euros.")])).toEqual(["It costs 1250 euros.\n\nIt costs 2500 euros."]);
+    expect(await final([read, say("Let me look."), tool("list", "list_documents", "completed"), read, say("Found it.")])).toEqual(["Found it."]);
   });
 
   it("rejects unnegotiated controls and retains ambiguous delivery attempts", async () => {

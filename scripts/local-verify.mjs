@@ -17,8 +17,7 @@ function describe(plan, cached) {
   console.log("[verify] Local Vitest coverage does not replace required CI, typecheck/build, browser, release, or platform-specific checks.");
 }
 
-// A change to packages/shared/src, the plugin SDK source, or an SDK build input must
-// refresh the committed SDK public input pins, or every SDK-dependent Runner suite
+// A change to an SDK build input must refresh the committed SDK public input pins, or every SDK-dependent Runner suite
 // fails in CI. The check reads only the working tree, so report it before selection.
 const sdkPublicInputs = "tests/runner-e2e/source-sdk-public-inputs.mjs";
 async function staleSdkPublicInputPins(root, changed) {

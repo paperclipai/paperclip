@@ -4,7 +4,7 @@ import { chatCredentialRotationId, connectionIntentService, savedChatSetupPath }
 import { companies } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
 import { requiredConnectionUserAction, filterConnectionManagementRows, connectionManagementGuard, connectionRequestContext, connectionRequestUserId } from "./connection-management-authz.js";
-import { slackTestMessageSchema, slackRegistrationSchema, slackSetupActionSchema, slackManagedProvisionSchema } from "@paperclipai/shared";
+import { slackTestMessageSchema, slackRegistrationSchema, slackSetupActionSchema, slackManagedProvisionSchema, telegramTestMessageSchema } from "@paperclipai/shared";
 import { isCrossSiteOAuthCallbackNavigation, oauthCallbackInterstitialHtml } from "../lib/oauth-browser-return.js";
 import { classifyServerConnectionError, emitConnectionError } from "../services/connector-telemetry.js";
 import {
@@ -36,7 +36,7 @@ import {
   type ChatProvider,
   type ConnectionRequiredUserAction,
 } from "@paperclipai/shared";
-import { validate } from "../middleware/validate.js";
+import { noFieldsBodySchema, validate } from "../middleware/validate.js";
 import {
   chatChannelService,
   type ChatChannelService,
@@ -163,7 +163,11 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
 
   function assertIdentityProviderEnabled(
     provider: string,
-    experimental: { enableChatConnectors: boolean; enableMicrosoftTeamsBot?: boolean },
+    experimental: {
+      enableChatConnectors: boolean;
+      enableMicrosoftTeamsBot?: boolean;
+      enableTelegramBot?: boolean;
+    },
   ) {
     if (!isChatProviderEnabled(provider, experimental)) {
       throw forbidden("This connector is not enabled on this instance");
@@ -172,12 +176,20 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
 
   function assertChatProviderEnabledForCreate(
     provider: string,
-    experimental: { enableChatConnectors: boolean; enableMicrosoftTeamsBot?: boolean },
+    experimental: {
+      enableChatConnectors: boolean;
+      enableMicrosoftTeamsBot?: boolean;
+      enableTelegramBot?: boolean;
+    },
   ) {
     if (isChatProviderEnabled(provider, experimental)) return;
-    const settingLabel = chatProviderExperimentalFeatureKey(provider) === "enableMicrosoftTeamsBot"
-      ? "Microsoft Teams Bot"
-      : "Chat connectors";
+    const featureKey = chatProviderExperimentalFeatureKey(provider);
+    const settingLabel =
+      featureKey === "enableMicrosoftTeamsBot"
+        ? "Microsoft Teams Bot"
+        : featureKey === "enableTelegramBot"
+          ? "Telegram Bot"
+          : "Chat connectors";
     throw forbidden(`${settingLabel} is turned off on this instance, so this chat endpoint cannot be created. An instance admin turns it on in Experimental settings at /<prefix>/company/settings/instance/experimental. Agents cannot change instance settings.`);
   }
 
@@ -337,6 +349,23 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     if (!(await assertEndpointManagementAccess(req, res))) return;
     res.set("Cache-Control", "no-store");
     res.json(await service.sendSlackTestMessage(endpointId(req), slackActor(req), req.body));
+  });
+  router.post("/chat-endpoints/:endpointId/telegram/test-message", managementGuard("connections:test", "POST /chat-endpoints/:endpointId/telegram/test-message"), validate(telegramTestMessageSchema), async (req, res) => {
+    assertSupportSessionMayMintCredentials(req.actor);
+    if (!(await assertEndpointManagementAccess(req, res))) return;
+    res.set("Cache-Control", "no-store");
+    const actorUserId = req.actor.type === "board" ? req.actor.userId : null;
+    if (!actorUserId) {
+      throw forbidden("A signed-in Paperclip user is required");
+    }
+    res.json(await service.sendTelegramTestMessage(endpointId(req), { userId: actorUserId }, req.body));
+  });
+  router.post("/chat-endpoints/:endpointId/telegram/sync-avatar", managementGuard("connections:configure", "POST /chat-endpoints/:endpointId/telegram/sync-avatar"), async (req, res) => {
+    assertSupportSessionMayMintCredentials(req.actor);
+    if (!(await assertEndpointManagementAccess(req, res))) return;
+    res.set("Cache-Control", "no-store");
+    const actorUserId = req.actor.type === "board" ? req.actor.userId : null;
+    res.json(await service.syncTelegramAvatar(endpointId(req), actorUserId ?? undefined));
   });
   router.post("/chat-endpoints/:endpointId/slack/registration", managementGuard("connections:configure", "POST /chat-endpoints/:endpointId/slack/registration"), validate(slackRegistrationSchema), async (req, res) => {
     assertSupportSessionMayMintCredentials(req.actor);
@@ -565,7 +594,7 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
       );
   });
 
-  router.post("/chat-endpoints/:endpointId/provider-work/:actionId/retry", managementGuard("connections:configure", "POST /chat-endpoints/:endpointId/provider-work/:actionId/retry"), validate(z.object({}).strict()), async (req, res) => {
+  router.post("/chat-endpoints/:endpointId/provider-work/:actionId/retry", managementGuard("connections:configure", "POST /chat-endpoints/:endpointId/provider-work/:actionId/retry"), validate(noFieldsBodySchema), async (req, res) => {
     if (!(await assertEndpointManagementAccess(req, res))) return;
     res.json(await service.retrySlackFormReceipt(endpointId(req), String(req.params.actionId), connectionRequestContext(req)));
   });
@@ -596,6 +625,69 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
       );
       res.set("X-Content-Type-Options", "nosniff");
       res.status(200).send(pkg.zip);
+    },
+  );
+
+  router.post(
+    "/chat-endpoints/:endpointId/discord/channels/refresh",
+    managementGuard(
+      "connections:configure",
+      "POST /chat-endpoints/:endpointId/discord/channels/refresh",
+    ),
+    validate(noFieldsBodySchema),
+    async (req, res) => {
+      if (!(await assertEndpointManagementAccess(req, res))) return;
+      res.set("Cache-Control", "no-store");
+      res.json(
+        await service.refreshDiscordChannels(
+          endpointId(req),
+          actorUserId(req),
+          connectionRequestContext(req),
+        ),
+      );
+    },
+  );
+
+  router.post(
+    "/chat-endpoints/:endpointId/discord/avatar",
+    managementGuard(
+      "connections:configure",
+      "POST /chat-endpoints/:endpointId/discord/avatar",
+    ),
+    validate(noFieldsBodySchema),
+    async (req, res) => {
+      if (!(await assertEndpointManagementAccess(req, res))) return;
+      res.set("Cache-Control", "no-store");
+      res.json(
+        await service.syncDiscordBotAvatar(
+          endpointId(req),
+          actorUserId(req),
+          connectionRequestContext(req),
+        ),
+      );
+    },
+  );
+
+  router.get(
+    "/chat-endpoints/:endpointId/discord/avatar.png",
+    managementGuard(
+      "connections:read",
+      "GET /chat-endpoints/:endpointId/discord/avatar.png",
+    ),
+    async (req, res) => {
+      if (!(await assertEndpointManagementAccess(req, res))) return;
+      const rendered = await service.renderDiscordAvatarForEndpoint(
+        endpointId(req),
+        connectionRequestContext(req),
+      );
+      res.set("Cache-Control", "no-store");
+      res.set("Content-Type", "image/png");
+      res.set(
+        "Content-Disposition",
+        `attachment; filename="${rendered.filename.replace(/"/g, "")}"`,
+      );
+      res.set("X-Content-Type-Options", "nosniff");
+      res.status(200).send(rendered.png);
     },
   );
 

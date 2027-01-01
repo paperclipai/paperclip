@@ -350,18 +350,12 @@ describe("oauth-broker-plugin hardening", () => {
       throw new Error(`unexpected RPC ${method}`);
     });
 
-    const getLegacyConnector = vi.fn(() => {
-      throw new PaperclipCloudConnectorError("Legacy connector misconfigured", "CONNECTOR_CONFIG_INCOMPLETE");
-    });
-
-    // Unpinned plugin selection succeeds without evaluating legacy connector settings.
+    // Unpinned plugin selection succeeds for an authorized company.
     const connector = await resolveOAuthBrokerConnector(db, {
       companyId: COMPANY_A,
       pluginWorkerManager: manager,
-      getLegacyConnector,
     });
     expect(connector?.brokerId).toBe(pluginOAuthBrokerId(PLUGIN_KEY));
-    expect(getLegacyConnector).not.toHaveBeenCalled();
 
     const started = await connector!.startAuthorization({
       subject: "user-1",
@@ -379,35 +373,30 @@ describe("oauth-broker-plugin hardening", () => {
       refreshToken: "refresh-token-1",
     });
     expect(refreshed.accessToken).toBe("plugin-refreshed-token");
-    expect(getLegacyConnector).not.toHaveBeenCalled();
 
-    // Pinned plugin selection also never touches broken legacy settings.
+    // Pinned plugin selection resolves the authorized plugin directly.
     const pinnedPlugin = await resolveOAuthBrokerConnector(db, {
       companyId: COMPANY_A,
       pinnedBrokerId: pluginOAuthBrokerId(PLUGIN_KEY),
       pluginWorkerManager: manager,
-      getLegacyConnector,
     });
     expect(pinnedPlugin?.brokerId).toBe(pluginOAuthBrokerId(PLUGIN_KEY));
-    expect(getLegacyConnector).not.toHaveBeenCalled();
 
-    // Fallback (company without plugin) and pinned legacy still surface the incomplete legacy config error.
+    // Unconfigured company returns null, and historical pinned legacy fails closed.
     await expect(
       resolveOAuthBrokerConnector(db, {
         companyId: COMPANY_B,
         pluginWorkerManager: manager,
-        getLegacyConnector,
       }),
-    ).rejects.toMatchObject({ code: "CONNECTOR_CONFIG_INCOMPLETE" });
+    ).resolves.toBeNull();
 
     await expect(
       resolveOAuthBrokerConnector(db, {
         companyId: COMPANY_A,
         pinnedBrokerId: LEGACY_OAUTH_BROKER_ID,
         pluginWorkerManager: manager,
-        getLegacyConnector,
       }),
-    ).rejects.toMatchObject({ code: "CONNECTOR_CONFIG_INCOMPLETE" });
+    ).rejects.toMatchObject({ code: "CONNECTOR_UNAVAILABLE" });
   });
 
   it("rejects wrong instanceId or environment against advertised instanceIdentity on claim, refresh, and MCP relay callbacks", async () => {
@@ -949,7 +938,6 @@ describe("oauth-broker-plugin hardening", () => {
     const pluginAdapter = await resolveOAuthBrokerConnector(db, {
       companyId: COMPANY_A,
       pluginWorkerManager: manager,
-      legacyConnector,
       env: {},
     });
     expect(pluginAdapter?.brokerId).toBe(pluginOAuthBrokerId(PLUGIN_KEY));

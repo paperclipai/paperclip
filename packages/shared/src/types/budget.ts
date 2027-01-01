@@ -118,3 +118,9 @@ export interface BudgetIncidentResolutionInput {
   amount?: number;
   decisionNote?: string | null;
 }
+
+export interface AgentUnpricedUsage {
+  cause: "unpriced_usage" | "new_agent" | null;
+  models: string[];
+  policies: Array<Pick<BudgetPolicySummary, "scopeType" | "scopeId" | "scopeName" | "metric" | "windowKind">>;
+}

@@ -1800,10 +1800,34 @@ export async function autoUnassignLowTrustAssignees(
 }
 
 /**
- * Returns true if a record database is readable by any standard-trust agent:
+ * Returns true if a record database permission row grants ANY capability
+ * (read, create, update, delete, or manage_schema).
+ *
+ * All five capabilities create standard-trust exposure on a low-trust database:
+ * `canRead` reads directly, `canManageSchema` can open the database or grant read,
+ * and write/upsert endpoints return record payloads.
+ */
+export function recordPermissionRowGrantsStandardTrustExposure(row: {
+  canRead: boolean;
+  canCreate?: boolean;
+  canUpdate?: boolean;
+  canDelete?: boolean;
+  canManageSchema?: boolean;
+}): boolean {
+  return (
+    row.canRead ||
+    Boolean(row.canCreate) ||
+    Boolean(row.canUpdate) ||
+    Boolean(row.canDelete) ||
+    Boolean(row.canManageSchema)
+  );
+}
+
+/**
+ * Returns true if a record database is accessible by any standard-trust agent:
  * - `database.accessMode !== "restricted"`, OR
- * - any permission row with `canRead` has `principalType === "agent"` and `!isAgentPositivelyLowTrust`, OR
- * - any permission row with `canRead` has `principalType === "role"` and
+ * - any permission row granting any capability has `principalType === "agent"` and `!isAgentPositivelyLowTrust`, OR
+ * - any permission row granting any capability has `principalType === "role"` and
  *   `!HUMAN_ONLY_RECORD_ROLES.has(row.principalId.toLowerCase())`.
  */
 export async function hasStandardTrustAgentReaderOnDatabase(
@@ -1814,12 +1838,16 @@ export async function hasStandardTrustAgentReaderOnDatabase(
     principalType: string;
     principalId: string;
     canRead: boolean;
+    canCreate?: boolean;
+    canUpdate?: boolean;
+    canDelete?: boolean;
+    canManageSchema?: boolean;
   }>,
 ): Promise<boolean> {
   if (database.accessMode !== "restricted") return true;
 
-  const readableRows = permissionRows.filter((row) => row.canRead);
-  for (const row of readableRows) {
+  const exposedRows = permissionRows.filter(recordPermissionRowGrantsStandardTrustExposure);
+  for (const row of exposedRows) {
     if (
       row.principalType === "role" &&
       !HUMAN_ONLY_RECORD_ROLES.has(row.principalId.toLowerCase())
@@ -1830,11 +1858,14 @@ export async function hasStandardTrustAgentReaderOnDatabase(
 
   const directlyDeniedAgentIds = new Set<string>(
     permissionRows
-      .filter((row) => row.principalType === "agent" && !row.canRead)
+      .filter(
+        (row) =>
+          row.principalType === "agent" && !recordPermissionRowGrantsStandardTrustExposure(row),
+      )
       .map((row) => row.principalId),
   );
   const readerAgentIds = new Set<string>(
-    readableRows
+    exposedRows
       .filter((row) => row.principalType === "agent")
       .map((row) => row.principalId),
   );
@@ -1842,7 +1873,7 @@ export async function hasStandardTrustAgentReaderOnDatabase(
     ...new Set(
       [
         ...(database.ownerTeamId ? [database.ownerTeamId] : []),
-        ...readableRows
+        ...exposedRows
           .filter((row) => row.principalType === "team")
           .map((row) => row.principalId),
       ].filter(isCanonicalUuid),

@@ -91,11 +91,20 @@ export interface UpdateAgentOptions {
   allowBuiltInAgentMetadata?: boolean;
   allowPendingApprovalConfigUpdate?: boolean;
   claudeLogin?: ClaudeLoginContext;
+  beforeUpdate?: (
+    tx: Db,
+    lockedExisting: AgentConfigurationRecord,
+    patch: AgentConfigurationPatch,
+  ) => Promise<void>;
+  afterUpdate?: (
+    tx: Db,
+    updated: Pick<AgentConfigurationRecord, "id" | "companyId" | "visibility" | "privacyOwnerUserId">,
+  ) => Promise<void>;
 }
 
 export type CreateAgentData = Omit<typeof agents.$inferInsert, "companyId" | "lifecycleState" | "lifecycleRequiredPluginIds" | "lifecycleHolds" | "lifecycleVersion" | "lifecycleError" | "lifecycleOperation"> & { runner?: AgentRunnerChoice };
 export type AgentConfigurationRecord = typeof agents.$inferSelect;
-export const AGENT_CONFIGURATION_FIELDS = [...CONFIG_REVISION_FIELDS, "permissions"] as const;
+export const AGENT_CONFIGURATION_FIELDS = [...CONFIG_REVISION_FIELDS, "permissions", "visibility", "privacyOwnerUserId"] as const;
 export type AgentConfigurationPatch = Partial<Pick<typeof agents.$inferInsert, typeof AGENT_CONFIGURATION_FIELDS[number]>>;
 export type AgentHireRecord = Pick<typeof agents.$inferSelect, "id" | "companyId" | "adapterType" | "adapterConfig" | "permissions" | "metadata" | "status">;
 
@@ -112,6 +121,7 @@ export interface CreateAgentOptions {
   aiConnectionInstall?: { connectionId: string; memberConnectionIds?: string[]; createdByUserId: string | null };
   allowBuiltInAgentMetadata?: boolean;
   claudeLogin?: ClaudeLoginContext;
+  afterCreate?: (tx: Db, created: AgentHireRecord) => Promise<void>;
 }
 
 type AgentEligibilityRow = Pick<typeof agents.$inferSelect, "id" | "companyId" | "name" | "status" | "reportsTo">;
@@ -414,6 +424,9 @@ export function agentRecordQueries(db: Db) {
         role: agents.role,
         status: agents.status,
         reportsTo: agents.reportsTo,
+        visibility: agents.visibility,
+        privacyOwnerUserId: agents.privacyOwnerUserId,
+        ownerTeamId: agents.ownerTeamId,
       })
       .from(agents)
       .where(and(eq(agents.companyId, companyId), ne(agents.status, "terminated")));
@@ -529,36 +542,91 @@ export function agentRecordQueries(db: Db) {
       .then((rows) => (rows[0] as T | undefined) ?? null);
   }
 
-  function getScopeById(id: string): Promise<{ id: string; companyId: string } | null> {
-    return selectAgentProjectionById<{ id: string; companyId: string }>(
-      { id: agents.id, companyId: agents.companyId },
+  function getScopeById(
+    id: string,
+  ): Promise<{
+    id: string;
+    companyId: string;
+    visibility: string;
+    privacyOwnerUserId: string | null;
+    ownerTeamId: string | null;
+  } | null> {
+    return selectAgentProjectionById<{
+      id: string;
+      companyId: string;
+      visibility: string;
+      privacyOwnerUserId: string | null;
+      ownerTeamId: string | null;
+    }>(
+      {
+        id: agents.id,
+        companyId: agents.companyId,
+        visibility: agents.visibility,
+        privacyOwnerUserId: agents.privacyOwnerUserId,
+        ownerTeamId: agents.ownerTeamId,
+      },
       id,
     );
   }
 
   function getRuntimeScopeById(
     id: string,
-  ): Promise<{ id: string; companyId: string; adapterType: string } | null> {
-    return selectAgentProjectionById<{ id: string; companyId: string; adapterType: string }>(
-      { id: agents.id, companyId: agents.companyId, adapterType: agents.adapterType },
+  ): Promise<{
+    id: string;
+    companyId: string;
+    adapterType: string;
+    visibility: string;
+    privacyOwnerUserId: string | null;
+    ownerTeamId: string | null;
+  } | null> {
+    return selectAgentProjectionById<{
+      id: string;
+      companyId: string;
+      adapterType: string;
+      visibility: string;
+      privacyOwnerUserId: string | null;
+      ownerTeamId: string | null;
+    }>(
+      {
+        id: agents.id,
+        companyId: agents.companyId,
+        adapterType: agents.adapterType,
+        visibility: agents.visibility,
+        privacyOwnerUserId: agents.privacyOwnerUserId,
+        ownerTeamId: agents.ownerTeamId,
+      },
       id,
     );
   }
 
   function getSkillConfigById(
     id: string,
-  ): Promise<{ id: string; companyId: string; adapterType: string; adapterConfig: Record<string, unknown> } | null> {
+  ): Promise<{
+    id: string;
+    companyId: string;
+    adapterType: string;
+    adapterConfig: Record<string, unknown>;
+    visibility: string;
+    privacyOwnerUserId: string | null;
+    ownerTeamId: string | null;
+  } | null> {
     return selectAgentProjectionById<{
       id: string;
       companyId: string;
       adapterType: string;
       adapterConfig: Record<string, unknown>;
+      visibility: string;
+      privacyOwnerUserId: string | null;
+      ownerTeamId: string | null;
     }>(
       {
         id: agents.id,
         companyId: agents.companyId,
         adapterType: agents.adapterType,
         adapterConfig: agents.adapterConfig,
+        visibility: agents.visibility,
+        privacyOwnerUserId: agents.privacyOwnerUserId,
+        ownerTeamId: agents.ownerTeamId,
       },
       id,
     );

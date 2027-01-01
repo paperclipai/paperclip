@@ -2,8 +2,10 @@ import { randomUUID } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { eq } from "drizzle-orm";
-import { agents, authUsers, companyMemberships, environmentLeases, environments, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { agents, authUsers, companyMemberships, environmentLeases, environments, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, plugins } from "@paperclipai/db";
+import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import { beforeAll, expect, it, vi } from "vitest";
+import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { DurablePrpControlPlane } from "../vendor/paperclip-runner/index.js";
 import * as storageBackend from "../storage/index.js";
 import { getStorageService } from "../storage/index.js";
@@ -14,8 +16,13 @@ import { instanceSettingsService } from "../services/instance-settings.js";
 import { buildNativeExecutionInput } from "../services/native-runtime/native-execution-input.js";
 import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
 import { registerNativeRunnerCheckpoint } from "../services/native-runtime/native-runner-checkpoint.js";
-import { NATIVE_REVIEWED_CHAT_BINDING_WAIT } from "../services/native-runtime/native-controller-recovery.js";
+import { NATIVE_PLUGIN_TASK_CLEANUP_WAIT, NATIVE_REVIEWED_CHAT_BINDING_WAIT } from "../services/native-runtime/native-controller-recovery.js";
 import { deferResumedRunForReviewedChatBinding, REVIEWED_CHAT_RESUME_MAX_DEFERRALS, REVIEWED_CHAT_RESUME_RETRY_MS } from "../services/heartbeat/reviewed-chat-binding-wait.js";
+import {
+  deferResumedRunForPluginTaskCleanup,
+  PLUGIN_TASK_CLEANUP_RESUME_MAX_DEFERRALS,
+  PLUGIN_TASK_CLEANUP_RESUME_RETRY_MS,
+} from "../services/heartbeat/plugin-task-cleanup-wait.js";
 import { claimNativeSessionResumptions } from "../services/native-runtime/native-finalization-reconciler.js";
 import { decideScheduledResumeContinuation } from "../services/native-runtime/scheduled-resume-continuation.js";
 import { currentControllerProcessStamp } from "../services/controller-process-identity.js";
@@ -260,4 +267,278 @@ describeEmbeddedPostgres("heartbeat native reviewed chat resume wait", () => {
     expect(second).toBeDefined();
     expect(continuation(await read())).toEqual({ allowed: true });
   }, 60_000);
+
+  it("defers a resumed native run on retryable plugin task cleanup pending within the bound and refuses non-retryable or exhausted refusals", async () => {
+    const f = await fixture.seedRun("PLUGIN-TASK-CLEANUP-RESUME");
+    const db = f.db;
+    const execution = buildNativeExecutionInput({ companyId, agentId, runId: f.runId,
+      issue: { id: f.issueId, identifier: "NRR-PLUGIN-CLEANUP-RESUME", title: "Resume after cleanup", description: null, workMode: "standard" },
+      taskPrompt: "Resume after transient plugin stop error.", provider: "codex",
+      workspace: { id: randomUUID(), cwd: path.join(runtimeRoot, f.runId), repoUrl: null, repoRef: null, branchName: null },
+      normalizedSessionId: f.native.normalizedSessionId, runtimeContext: nativeRuntimeContextFixture(),
+      completionContract: { id: randomUUID(), sha256: `sha256:${"c".repeat(64)}`, schemaVersion: "paperclip.run-result.v1",
+        contract: { revision: "1", objective: "Resume after cleanup", criteria: [{ id: "objective", requirement: "Finish" }] } } });
+    const identity = { companyId, issueId: f.issueId, runId: f.runId, agentId, sessionId: f.native.normalizedSessionId };
+    await db.update(heartbeatRuns).set({ runnerProfileJson: { ...f.preparedProfile, nativeExecutionInput: execution,
+      sessionCheckpoint: { identity, providerSessionId: "carried-provider-session" } } }).where(eq(heartbeatRuns.id, f.runId));
+    await db.update(nativeRunFinalizations).set({ phase: "retryable_failure", attempt: 1, leaseOwner: null,
+      leaseExpiresAt: null, nextAttemptAt: null, failureCode: "plugin_task_operation_unavailable",
+      failureDetail: { recoveryMode: "bootstrap_retry", recoverable: true, providerSessionEstablished: false,
+        checkpointExists: true, originalFailureCode: "plugin_task_operation_unavailable" } })
+      .where(eq(nativeRunFinalizations.runId, f.runId));
+
+    const retryableErr = Object.assign(
+      new Error("native_plugin_recovery_termination_unconfirmed"),
+      { code: "native_plugin_recovery_termination_unconfirmed", retryableCleanupPending: true },
+    );
+    const nonRetryableErr = Object.assign(
+      new Error("native_plugin_recovery_termination_unconfirmed"),
+      { code: "native_plugin_recovery_termination_unconfirmed", retryableCleanupPending: false },
+    );
+
+    const schedule = vi.fn();
+    const record = vi.fn(async () => undefined);
+    expect(await deferResumedRunForPluginTaskCleanup(db, {
+      run: { id: f.runId, companyId }, error: retryableErr, schedule, record,
+    })).toBe("not_applicable");
+
+    let claimNow = new Date();
+    for (let cycle = 1; cycle <= PLUGIN_TASK_CLEANUP_RESUME_MAX_DEFERRALS; cycle++) {
+      const [claim] = await claimNativeSessionResumptions({ db, runnerInstanceId: "fixture-runner", runIds: [f.runId], now: claimNow });
+      expect(claim).toBeDefined();
+      expect(await deferResumedRunForPluginTaskCleanup(db, {
+        run: { id: f.runId, companyId }, error: nonRetryableErr, leaseOwner: claim!.leaseOwner, schedule, record,
+      })).toBe("not_applicable");
+
+      const started = Date.now();
+      expect(await deferResumedRunForPluginTaskCleanup(db, {
+        run: { id: f.runId, companyId }, error: retryableErr, leaseOwner: claim!.leaseOwner, schedule, record,
+      })).toBe("deferred");
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+      const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, f.runId));
+      expect(run).toMatchObject({ status: "running", errorCode: null, error: null,
+        contextSnapshot: expect.objectContaining({ pluginTaskCleanupDeferrals: cycle }) });
+      expect(coordinator).toMatchObject({ phase: "retryable_failure", leaseOwner: null, resultId: null,
+        failureCode: NATIVE_PLUGIN_TASK_CLEANUP_WAIT,
+        failureDetail: expect.objectContaining({ recoveryMode: "bootstrap_retry", providerSessionEstablished: false }) });
+      expect(coordinator!.nextAttemptAt!.getTime() - started).toBeGreaterThanOrEqual(PLUGIN_TASK_CLEANUP_RESUME_RETRY_MS - 100);
+      claimNow = coordinator!.nextAttemptAt!;
+    }
+
+    const [exhaustedClaim] = await claimNativeSessionResumptions({ db, runnerInstanceId: "fixture-runner", runIds: [f.runId], now: claimNow });
+    expect(exhaustedClaim).toBeDefined();
+    expect(await deferResumedRunForPluginTaskCleanup(db, {
+      run: { id: f.runId, companyId }, error: retryableErr, leaseOwner: exhaustedClaim!.leaseOwner, schedule, record,
+    })).toBe("refused");
+    expect(schedule).toHaveBeenCalledTimes(PLUGIN_TASK_CLEANUP_RESUME_MAX_DEFERRALS);
+  }, 60_000);
+
+  it("defers a resumed plugin-task run through heartbeatService on retryable cleanup refusal, preserves the running task, and resumes once cleanup succeeds", async () => {
+    const f = await fixture.seedRun("HEARTBEAT-PLUGIN-CLEANUP-RESUME");
+    const db = f.db;
+    const settings = instanceSettingsService(db);
+    const previousExperimental = await settings.getExperimental();
+    const previousAgent = (await db.select({ defaultEnvironmentId: agents.defaultEnvironmentId }).from(agents).where(eq(agents.id, agentId)))[0];
+    const pluginId = randomUUID();
+    const environmentId = randomUUID();
+    const workspaceId = randomUUID();
+    const oldLeaseId = randomUUID();
+    const workspaceCwd = path.join(runtimeRoot, workspaceId);
+    let failRelease = true;
+    let acquireLeaseCalls = 0;
+    const workers = {
+      isRunning: () => true,
+      getWorker: () => ({ supportedMethods: ["environmentTask", "environmentReleaseLease", "environmentAcquireLease"] }),
+      call: async (_id: string, method: string, params: any) => {
+        if (method === "environmentTask") {
+          if (params.operation.kind === "status") {
+            return { kind: "status", taskId: params.taskId, phase: "cancelled", executionStopped: true, sessionStateAvailable: true };
+          }
+          if (params.operation.kind === "stop" || params.operation.kind === "complete") {
+            return { kind: "accepted", taskId: params.taskId };
+          }
+          throw new Error("resumed-past-cleanup-refusal");
+        }
+        if (method === "environmentReleaseLease") {
+          if (failRelease) {
+            throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "HTTP 503 service unavailable" });
+          }
+          return { providerLeaseId: params.providerLeaseId, state: "stopped" };
+        }
+        if (method === "environmentAcquireLease") {
+          acquireLeaseCalls++;
+          return { providerLeaseId: "new-task-after-cleanup", metadata: {} };
+        }
+        throw new Error(`Unexpected method ${method}`);
+      },
+    } as unknown as PluginWorkerManager;
+    const runtime = environmentRuntimeService(db, { pluginWorkerManager: workers });
+    const heartbeat = heartbeatService(db, {
+      environmentRuntime: runtime,
+      pluginWorkerManager: workers,
+      nativeSessionBackendFactory: () => { throw new Error("No local provider backend may be created"); },
+    });
+    try {
+      await settings.updateExperimental({ enableNativeRunner: true });
+      await mkdir(workspaceCwd, { recursive: true });
+      await db.insert(plugins).values({
+        id: pluginId,
+        pluginKey: pluginId,
+        packageName: `fixture-${pluginId.slice(0, 8)}`,
+        version: "1.0.0",
+        status: "ready",
+        manifestJson: {
+          capabilities: ["environment.drivers.register"],
+          environmentDrivers: [{ driverKey: "tasks", supportsTasks: true }],
+        } as never,
+      });
+      await db.insert(environments).values({
+        id: environmentId,
+        name: `Plugin task cleanup ${environmentId}`,
+        driver: "plugin",
+        status: "active",
+        config: { pluginKey: pluginId, driverKey: "tasks", driverConfig: {} },
+      });
+      await db.update(agents).set({ defaultEnvironmentId: environmentId }).where(eq(agents.id, agentId));
+      await db.insert(executionWorkspaces).values({
+        id: workspaceId,
+        companyId,
+        sourceIssueId: f.issueId,
+        mode: "isolated_workspace",
+        strategyType: "project_primary",
+        providerType: "adapter_managed",
+        name: "Plugin task cleanup workspace",
+        cwd: `/workspaces/${workspaceId}`,
+        metadata: {
+          runnerTaskWorkspaceOwner: {
+            agentId,
+            environmentId,
+            pluginKey: pluginId,
+            driverKey: "tasks",
+          },
+        },
+      });
+      await db.update(issues).set({ executionWorkspaceId: workspaceId }).where(eq(issues.id, f.issueId));
+      await db.insert(environmentLeases).values({
+        id: oldLeaseId,
+        companyId,
+        issueId: f.issueId,
+        heartbeatRunId: f.runId,
+        executionWorkspaceId: workspaceId,
+        environmentId,
+        provider: `plugin:${pluginId}:tasks`,
+        providerLeaseId: "old-task-before-cleanup",
+        status: "active",
+        leasePolicy: "ephemeral",
+        metadata: {
+          driver: "plugin",
+          pluginId,
+          pluginKey: pluginId,
+          driverKey: "tasks",
+          agentId,
+          runnerTaskLease: true,
+          runnerTaskDispatched: true,
+        },
+      });
+      const execution = buildNativeExecutionInput({
+        companyId,
+        agentId,
+        runId: f.runId,
+        issue: { id: f.issueId, identifier: "NRR-HEARTBEAT-PLUGIN-CLEANUP", title: "Resume after cleanup", description: null, workMode: "standard" },
+        taskPrompt: "Resume after transient plugin release error.",
+        provider: "codex",
+        workspace: { id: workspaceId, cwd: workspaceCwd, repoUrl: null, repoRef: null, branchName: null },
+        normalizedSessionId: f.native.normalizedSessionId,
+        runtimeContext: nativeRuntimeContextFixture(),
+        completionContract: {
+          id: randomUUID(),
+          sha256: `sha256:${"d".repeat(64)}`,
+          schemaVersion: "paperclip.run-result.v1",
+          contract: { revision: "1", objective: "Resume after cleanup", criteria: [{ id: "objective", requirement: "Finish" }] },
+        },
+      });
+      const identity = { companyId, issueId: f.issueId, runId: f.runId, agentId, sessionId: f.native.normalizedSessionId };
+      await db.update(heartbeatRuns).set({
+        runnerProfileJson: { ...f.preparedProfile, nativeExecutionInput: execution, sessionCheckpoint: { identity, providerSessionId: "carried-provider-session" } },
+        contextSnapshot: { issueId: f.issueId, executionWorkspaceId: workspaceId },
+      }).where(eq(heartbeatRuns.id, f.runId));
+      await db.update(nativeRunFinalizations).set({
+        phase: "retryable_failure",
+        recoveryState: "bootstrap_incomplete",
+        attempt: 1,
+        leaseOwner: null,
+        leaseExpiresAt: null,
+        nextAttemptAt: new Date(Date.now() - 1_000),
+        failureCode: "plugin_task_operation_unavailable",
+        failureDetail: {
+          recoveryMode: "bootstrap_retry",
+          recoverable: true,
+          providerSessionEstablished: false,
+          checkpointExists: true,
+          originalFailureCode: "plugin_task_operation_unavailable",
+        },
+      }).where(eq(nativeRunFinalizations.runId, f.runId));
+
+      const started = Date.now();
+      const firstPass = await heartbeat.recoverNativeRunsAfterRestart(new Date(), [f.runId], {
+        skipDelegatedWork: true,
+        trigger: "same_run_retry",
+      });
+      expect(firstPass.claims).toEqual([expect.objectContaining({ kind: "resume_dead_runner", runId: f.runId })]);
+      await heartbeat.drainActiveRunExecutions();
+
+      const [deferredRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+      const [deferredCoordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, f.runId));
+      const [deferredTask] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+      const [pendingLease] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, oldLeaseId));
+      expect(deferredRun).toMatchObject({
+        status: "running",
+        errorCode: null,
+        error: null,
+        contextSnapshot: expect.objectContaining({ pluginTaskCleanupDeferrals: 1 }),
+      });
+      expect(deferredCoordinator).toMatchObject({
+        phase: "retryable_failure",
+        leaseOwner: null,
+        resultId: null,
+        failureCode: NATIVE_PLUGIN_TASK_CLEANUP_WAIT,
+        failureDetail: expect.objectContaining({ recoveryMode: "bootstrap_retry", providerSessionEstablished: false }),
+      });
+      expect(deferredCoordinator!.nextAttemptAt!.getTime() - started).toBeGreaterThanOrEqual(PLUGIN_TASK_CLEANUP_RESUME_RETRY_MS - 100);
+      expect(deferredTask).toMatchObject({ status: "in_progress", executionRunId: f.runId });
+      expect(pendingLease).toMatchObject({ status: "pending_cleanup", cleanupStatus: "failed" });
+      expect(acquireLeaseCalls).toBe(0);
+      expect(await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, f.runId)))
+        .toEqual(expect.arrayContaining([expect.objectContaining({
+          eventType: "lifecycle",
+          payload: expect.objectContaining({ retryReasonCode: NATIVE_PLUGIN_TASK_CLEANUP_WAIT }),
+        })]));
+
+      // Not due yet: recovery leaves the waiting run alone.
+      expect((await heartbeat.recoverNativeRunsAfterRestart(new Date(), [f.runId], {
+        skipDelegatedWork: true,
+        trigger: "same_run_retry",
+      })).claims).toEqual([]);
+
+      // Cleanup succeeds on the next due attempt: the old lease settles and the run acquires a replacement task.
+      failRelease = false;
+      await db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) })
+        .where(eq(nativeRunFinalizations.runId, f.runId));
+      const secondPass = await heartbeat.recoverNativeRunsAfterRestart(new Date(), [f.runId], {
+        skipDelegatedWork: true,
+        trigger: "same_run_retry",
+      });
+      expect(secondPass.claims).toEqual([expect.objectContaining({ kind: "resume_dead_runner", runId: f.runId })]);
+      await heartbeat.drainActiveRunExecutions();
+
+      const [settledLease] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, oldLeaseId));
+      expect(settledLease).toMatchObject({ status: "released", cleanupStatus: "success" });
+      expect(acquireLeaseCalls).toBe(1);
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.nativeIssueId, f.issueId))).toHaveLength(1);
+    } finally {
+      await heartbeat.drainActiveRunExecutions();
+      await db.update(agents).set({ defaultEnvironmentId: previousAgent?.defaultEnvironmentId ?? null }).where(eq(agents.id, agentId));
+      await settings.updateExperimental(previousExperimental);
+    }
+  }, 90_000);
 });

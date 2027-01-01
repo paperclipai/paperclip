@@ -45,6 +45,17 @@ export class NativeExecutionContext {
   get active(): boolean { return !this.#finished; }
   get pending(): boolean { return this.#calls.size > 0; }
 
+  onFinish(listener: () => void): () => void {
+    if (this.#finished) {
+      listener();
+      return () => {};
+    }
+    this.#finishWaiters.add(listener);
+    return () => {
+      this.#finishWaiters.delete(listener);
+    };
+  }
+
   assertOpen(): void {
     if (this.#finished) throw new Error("native_execution_startup_completed");
     if (Date.now() >= this.deadlineAtMs) this.abort(new Error("native_execution_startup_expired"));

@@ -315,4 +315,107 @@ describe("agent setup progress", () => {
       .send({ clientId: "123.apps.googleusercontent.com" })
       .expect(422);
   });
+
+  it("encrypts and hands back Discord bot credentials only to the setup creator", async () => {
+    const org = await company();
+    const outsider = await company();
+    const server = app([org.id]);
+    const created = await request(server)
+      .post(`/api/companies/${org.id}/agent-setup-progress`)
+      .send({ purpose: "discord_bot_connection", subjectId: "endpoint-discord-1" })
+      .expect(201);
+    const handoff = created.body as AgentSetupProgressHandoff;
+    expect(handoff.urls.discordBot).toContain(`/api/agent-setup-progress/${handoff.progress.id}/discord-bot`);
+    expect(handoff.progress.hasDiscordBot).toBe(false);
+
+    const validBotToken = [
+      "syntheticBotTokenPartOne12",
+      "part2x",
+      "syntheticBotTokenSignature12345",
+    ].join(".");
+
+    // Submitting credentials without the token is rejected.
+    await request(server)
+      .post(`/api/agent-setup-progress/${handoff.progress.id}/discord-bot`)
+      .send({
+        applicationId: "123456789012345678",
+        guildId: "987654321098765432",
+        botToken: validBotToken,
+      })
+      .expect(401);
+
+    // Submitting with the agent bearer token encrypts and stores the credentials.
+    const submitted = await request(server)
+      .post(`/api/agent-setup-progress/${handoff.progress.id}/discord-bot`)
+      .set("Authorization", `Bearer ${handoff.token}`)
+      .send({
+        applicationId: "123456789012345678",
+        guildId: "987654321098765432",
+        botToken: validBotToken,
+      })
+      .expect(200);
+    expect(submitted.body.hasDiscordBot).toBe(true);
+    expect(JSON.stringify(submitted.body)).not.toContain(validBotToken);
+
+    // Raw DB row does not store plaintext bot token.
+    const [rawRow] = await db.select().from(agentSetupProgress).where(eq(agentSetupProgress.id, handoff.progress.id));
+    expect(JSON.stringify(rawRow?.encryptedOauthClient)).not.toContain(validBotToken);
+
+    // Creator retrieves decrypted credentials with no-store headers.
+    const fetched = await request(server)
+      .get(`/api/agent-setup-progress/${handoff.progress.id}/discord-bot`)
+      .expect(200);
+    expect(fetched.headers["cache-control"]).toBe("no-store");
+    expect(fetched.headers.pragma).toBe("no-cache");
+    expect(fetched.body).toEqual({
+      applicationId: "123456789012345678",
+      guildId: "987654321098765432",
+      botToken: validBotToken,
+    });
+
+    // Outsider company and another member in the same company cannot read the credentials.
+    await request(app([outsider.id]))
+      .get(`/api/agent-setup-progress/${handoff.progress.id}/discord-bot`)
+      .expect(404);
+    const otherUserId = `other-${randomUUID()}`;
+    await db.insert(companyMemberships).values({
+      companyId: org.id, principalType: "user", principalId: otherUserId, status: "active", membershipRole: "member",
+    });
+    await request(app([org.id], otherUserId))
+      .get(`/api/agent-setup-progress/${handoff.progress.id}/discord-bot`)
+      .expect(404);
+    await request(app([outsider.id]))
+      .delete(`/api/agent-setup-progress/${handoff.progress.id}/discord-bot`)
+      .expect(404);
+    await request(app([org.id], otherUserId))
+      .delete(`/api/agent-setup-progress/${handoff.progress.id}/discord-bot`)
+      .expect(404);
+
+    // Consuming clears the temporary encrypted payload and flips hasDiscordBot back to false.
+    await request(server)
+      .delete(`/api/agent-setup-progress/${handoff.progress.id}/discord-bot`)
+      .expect(200);
+    const afterConsume = await request(server)
+      .get(`/api/agent-setup-progress/${handoff.progress.id}`)
+      .expect(200);
+    expect(afterConsume.body.hasDiscordBot).toBe(false);
+    await request(server)
+      .get(`/api/agent-setup-progress/${handoff.progress.id}/discord-bot`)
+      .expect(404);
+
+    // Non-Discord purposes reject Discord bot credential submission.
+    const aws = (await request(server)
+      .post(`/api/companies/${org.id}/agent-setup-progress`)
+      .send({ purpose: "aws_connection", subjectId: org.connectionId })
+      .expect(201)).body as AgentSetupProgressHandoff;
+    await request(server)
+      .post(`/api/agent-setup-progress/${aws.progress.id}/discord-bot`)
+      .set("Authorization", `Bearer ${aws.token}`)
+      .send({
+        applicationId: "123456789012345678",
+        guildId: "987654321098765432",
+        botToken: validBotToken,
+      })
+      .expect(422);
+  });
 });

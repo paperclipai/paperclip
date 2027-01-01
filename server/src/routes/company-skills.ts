@@ -91,6 +91,7 @@ import {
   type SkillPolicyPrincipal,
 } from "../services/company-skill-policy.js";
 import { authorizationDeniedDetails, type AuthorizationActor } from "../services/authorization.js";
+import { requireDeletionApproval } from "../services/agent-deletion-approval.js";
 import {
   normalizeSkillPolicySourceLocator,
   type SkillPolicyAction,
@@ -1965,6 +1966,10 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
     const companyId = req.params.companyId as string;
     const skillId = req.params.skillId as string;
     await assertCanMutateCompanySkills(req, companyId, "skills.remove", () => skillPolicyResource({ companyId, skillId }));
+    await requireDeletionApproval(db, req.actor, async () => {
+      const skill = await svc.getById(companyId, skillId);
+      return skill && { companyId, kind: "skill", id: skill.id, name: skill.name, details: "The skill, its files and its versions are deleted. You cannot undo a delete." };
+    });
     let committed: ActivityPublication | null = null;
     const result = await svc.deleteSkill(companyId, skillId, async (tx, deleted) => {
       for (const skill of deleted) committed = (await persistActivity(tx as unknown as Db, {

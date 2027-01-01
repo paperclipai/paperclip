@@ -1,4 +1,5 @@
-import { ArrowUpRight, ListTree } from "lucide-react";
+import { ArrowUpRight, ChevronRight, ListTree } from "lucide-react";
+import { useTaskPanelPeek } from "@/context/TaskPanelPeekContext";
 import { Link } from "@/lib/router";
 import { IssueStatusBadge } from "@/components/StatusBadge";
 import type { TaskChatTaskCreatedItem } from "./task-chat-model";
@@ -6,6 +7,13 @@ import { taskStatusIconProps } from "@/lib/task-status-presentation";
 
 export function TaskChatTaskCreatedCard({ item }: { item: TaskChatTaskCreatedItem }) {
   const { task } = item;
+  const peek = useTaskPanelPeek();
+  const opensInSidePanel = Boolean(
+    peek?.opensOnClick
+    && !peek.currentTaskRefs.includes(task.id)
+    && (!task.identifier || !peek.currentTaskRefs.includes(task.identifier)),
+  );
+  const OpenIcon = opensInSidePanel ? ChevronRight : ArrowUpRight;
   return (
     <Link
       to={`/issues/${task.identifier ?? task.id}`}
@@ -22,7 +30,7 @@ export function TaskChatTaskCreatedCard({ item }: { item: TaskChatTaskCreatedIte
           <IssueStatusBadge {...taskStatusIconProps(task)} />
         </span>
       </span>
-      <ArrowUpRight className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+      <OpenIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
     </Link>
   );
 }

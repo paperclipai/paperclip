@@ -1252,6 +1252,7 @@ export const providerDescriptorSchema = {
         "acpx",
         "openai_dot",
         "grok_bot",
+        "claude_duet",
         "muse",
         "cursor_cloud"
       ]
@@ -1262,10 +1263,12 @@ export const providerDescriptorSchema = {
         "opencode_server",
         "claude_managed_agents_api",
         "aws_agentcore_harness_api",
+        "aws_agentcore_runtime_api",
         "azure_foundry_agent_api",
         "acpx_runtime",
         "openai_dot_mcp",
         "grok_bot_mcp",
+        "claude_duet_mcp",
         "muse_external",
         "cursor_cloud_api"
       ]
@@ -1292,9 +1295,11 @@ export const providerDescriptorSchema = {
       "enum": [
         "anthropic_managed_agents",
         "aws_bedrock_agentcore_harness",
+        "aws_bedrock_agentcore_runtime",
         "azure_foundry_agent",
         "openai_dot",
         "grok_bot",
+        "claude_duet",
         "muse"
       ]
     },
@@ -1516,6 +1521,19 @@ export const providerDescriptorSchema = {
         {
           "properties": {
             "provider": {
+              "const": "aws_agentcore"
+            },
+            "driver": {
+              "const": "aws_agentcore_runtime_api"
+            },
+            "executionKind": {
+              "const": "remote_service"
+            }
+          }
+        },
+        {
+          "properties": {
+            "provider": {
               "const": "azure_foundry"
             },
             "driver": {
@@ -1559,6 +1577,19 @@ export const providerDescriptorSchema = {
             },
             "driver": {
               "const": "grok_bot_mcp"
+            },
+            "executionKind": {
+              "const": "remote_service"
+            }
+          }
+        },
+        {
+          "properties": {
+            "provider": {
+              "const": "claude_duet"
+            },
+            "driver": {
+              "const": "claude_duet_mcp"
             },
             "executionKind": {
               "const": "remote_service"
@@ -1653,10 +1684,14 @@ export const providerDescriptorSchema = {
         "properties": {
           "provider": {
             "const": "aws_agentcore"
+          },
+          "driver": {
+            "const": "aws_agentcore_harness_api"
           }
         },
         "required": [
-          "provider"
+          "provider",
+          "driver"
         ]
       },
       "then": {
@@ -1671,6 +1706,32 @@ export const providerDescriptorSchema = {
           "endpointQualifier",
           "memoryId",
           "eventExpiryDays"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "provider": {
+            "const": "aws_agentcore"
+          },
+          "driver": {
+            "const": "aws_agentcore_runtime_api"
+          }
+        },
+        "required": [
+          "provider",
+          "driver"
+        ]
+      },
+      "then": {
+        "properties": {
+          "service": {
+            "const": "aws_bedrock_agentcore_runtime"
+          }
+        },
+        "required": [
+          "service"
         ]
       }
     },
@@ -1770,6 +1831,38 @@ export const providerDescriptorSchema = {
         "properties": {
           "service": {
             "const": "grok_bot"
+          },
+          "model": {
+            "const": null
+          },
+          "providerSessionId": {
+            "const": null
+          },
+          "agentProcessId": {
+            "const": null
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "provider": {
+            "const": "claude_duet"
+          }
+        },
+        "required": [
+          "provider"
+        ]
+      },
+      "then": {
+        "required": [
+          "service",
+          "providerSessionId"
+        ],
+        "properties": {
+          "service": {
+            "const": "claude_duet"
           },
           "model": {
             "const": null
@@ -2337,6 +2430,162 @@ export const providerEventSchema = {
       },
       "additionalProperties": false
     },
+    "workflowAgent": {
+      "description": "One agent of a background workflow. `phase` is the index of a phase in the delegation's `workflow.phases`. `totalTokens` is absent when unknown: the Runner's redaction keeps a count under that name only while it is a number.",
+      "type": "object",
+      "required": [
+        "phase",
+        "startedAtMs",
+        "durationMs",
+        "toolCalls"
+      ],
+      "properties": {
+        "phase": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "startedAtMs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "durationMs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "totalTokens": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "toolCalls": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "additionalProperties": false
+    },
+    "workflow": {
+      "description": "Present when the delegation is a background workflow (Claude Code's Workflow tool). `children` then holds its agents, at most 64; the counts cover every agent, so a reader can tell when rows were left out.",
+      "type": "object",
+      "required": [
+        "name",
+        "description",
+        "startedAtMs",
+        "phases",
+        "agents",
+        "totalTokens",
+        "toolCalls"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400
+        },
+        "description": {
+          "$ref": "#/$defs/nullableShortText"
+        },
+        "startedAtMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "phases": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "object",
+            "required": [
+              "index",
+              "title",
+              "total",
+              "done"
+            ],
+            "properties": {
+              "index": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "title": {
+                "type": "string",
+                "maxLength": 400
+              },
+              "total": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "done": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "agents": {
+          "type": "object",
+          "required": [
+            "total",
+            "running",
+            "completed",
+            "failed"
+          ],
+          "properties": {
+            "total": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "running": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "completed": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "failed": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            }
+          },
+          "additionalProperties": false
+        },
+        "totalTokens": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "toolCalls": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "additionalProperties": false
+    },
     "delegation": {
       "type": "object",
       "required": [
@@ -2424,10 +2673,16 @@ export const providerEventSchema = {
               },
               "result": {
                 "$ref": "#/$defs/nullableShortText"
+              },
+              "workflowAgent": {
+                "$ref": "#/$defs/workflowAgent"
               }
             },
             "additionalProperties": false
           }
+        },
+        "workflow": {
+          "$ref": "#/$defs/workflow"
         }
       },
       "additionalProperties": false

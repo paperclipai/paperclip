@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { environments, executionWorkspaces, issueComments, issues, projectWorkspaces } from "@paperclipai/db";
 import { captureDirectorySnapshot, directorySnapshotSha256, disposeDirectorySnapshot, serializeDirectorySnapshot } from "@paperclipai/adapter-utils/workspace-restore-merge";
-import { eq, sql } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { afterEach, describe, expect, it } from "vitest";
 import { environmentRunOrchestrator } from "../services/environment-run-orchestrator.js";
 import type { EnvironmentRuntimeService } from "../services/environment-runtime.js";
@@ -19,6 +19,7 @@ import { issueService } from "../services/issues.js";
 import { prepareHeartbeatWorkspace } from "../services/heartbeat/workspace-preparation.js";
 import { nativeWorkspaceSyncInternals } from "../services/native-runtime/native-workspace-sync.js";
 import { setManagedSandboxFloorSettings } from "../services/managed-sandbox-host-floor.js";
+import { resetTables } from "./helpers/reset-tables.js";
 
 describe.skipIf(!support.supported && !externalDatabaseUrl)("saved folders on a hosted instance", () => {
   useWorkspacePreparationHarness();
@@ -301,7 +302,7 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("saved folders on a 
     ])("takes the same path with the setting on, with %s", async (_name, isolated, change) => {
       const results = [];
       for (hosted of [false, true]) {
-        await db.execute(sql`truncate table companies restart identity cascade`);
+        await resetTables(db, "companies");
         const base = await setup(isolated);
         await change(base);
         const normal = (value: unknown) => JSON.stringify(value).replaceAll(base.issue.companyId, "company").replaceAll(base.issue.id, "task")
