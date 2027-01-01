@@ -27,7 +27,7 @@ import {
   normalizeCatalogAppSlug,
 } from "@paperclipai/shared";
 import { aiBindingForAuthRecovery, isAiAuthenticationRepairable } from "./ai-auth-failure.js";
-import { findLatestHeartbeatRunIdByContextOrNative } from "./heartbeat-run-issue-lookup.js";
+import { findLatestHeartbeatRunIdByContextOrNative, findLatestHeartbeatRunIdsByContextOrNative } from "./heartbeat-run-issue-lookup.js";
 import {
   detectUnconfiguredGitHubAuthFailureInEvents,
   isGitHubWorkspaceCloneAuthFailure,
@@ -91,7 +91,7 @@ import { captureRunIdentity } from "./run-identity.js";
 import { resolveManagedGitHubIdentitySelection } from "./git-credentials.js";
 import { restConnectorFor } from "./connectors/rest-registry.js";
 import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
-import { inUuidArray } from "../database-id-filter.js";
+import { inTextArray, inUuidArray, isCanonicalUuid } from "../database-id-filter.js";
 
 function isLowTrustContext(input: {
   companyId: string;
@@ -368,11 +368,10 @@ function createConnectionIntentService(db: Db) {
     }
   }
 
-  async function loadRunContext(
-    claims: ConnectionRunClaims,
-    mode: "active" | "failed_auth" | "queued_setup" | "completed_git_auth" = "active",
-  ) {
-    let run = await db
+  // The reads behind a run context. A pass over many runs supplies rows it
+  // loaded together, so every run goes through the same checks.
+  const runContextReads = {
+    run: (runId: string) => db
       .select({
         id: heartbeatRuns.id,
         companyId: heartbeatRuns.companyId,
@@ -388,8 +387,42 @@ function createConnectionIntentService(db: Db) {
         nativeIssueId: heartbeatRuns.nativeIssueId,
       })
       .from(heartbeatRuns)
-      .where(eq(heartbeatRuns.id, claims.run_id))
-      .then((rows) => rows[0] ?? null);
+      .where(eq(heartbeatRuns.id, runId))
+      .then((rows) => rows[0] ?? null),
+    issue: (companyId: string, issueId: string) => db.select({
+      id: issues.id,
+      companyId: issues.companyId,
+      projectId: issues.projectId,
+      status: issues.status,
+      assigneeAgentId: issues.assigneeAgentId,
+      executionPolicy: issues.executionPolicy,
+    }).from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, companyId))).then((rows) => rows[0] ?? null),
+    agent: (companyId: string, agentId: string) => db
+      .select({ id: agents.id, companyId: agents.companyId, name: agents.name, permissions: agents.permissions })
+      .from(agents)
+      .where(and(eq(agents.id, agentId), eq(agents.companyId, companyId)))
+      .then((rows) => rows[0] ?? null),
+    membership: (companyId: string, userId: string) => db.select({
+      status: companyMemberships.status,
+      membershipRole: companyMemberships.membershipRole,
+    }).from(companyMemberships).where(and(
+      eq(companyMemberships.companyId, companyId),
+      eq(companyMemberships.principalType, "user"),
+      eq(companyMemberships.principalId, userId),
+    )).then((rows) => rows[0] ?? null),
+    project: (companyId: string, projectId: string) => db
+      .select({ id: projects.id, companyId: projects.companyId, executionWorkspacePolicy: projects.executionWorkspacePolicy })
+      .from(projects)
+      .where(and(eq(projects.id, projectId), eq(projects.companyId, companyId)))
+      .then((rows) => rows[0] ?? null),
+  };
+
+  async function loadRunContext(
+    claims: ConnectionRunClaims,
+    mode: "active" | "failed_auth" | "queued_setup" | "completed_git_auth" = "active",
+    reads: typeof runContextReads = runContextReads,
+  ) {
+    let run = await reads.run(claims.run_id);
     if (
       !run
       || run.companyId !== claims.company_id
@@ -411,26 +444,9 @@ function createConnectionIntentService(db: Db) {
     const issueId = text(snapshot?.issueId) ?? text(snapshot?.taskId) ?? run.nativeIssueId;
     if (!issueId) throw unprocessable("Connection requests require a task-bound heartbeat run");
     const [issue, agent, responsibleMembership] = await Promise.all([
-      db.select({
-        id: issues.id,
-        companyId: issues.companyId,
-        projectId: issues.projectId,
-        status: issues.status,
-        assigneeAgentId: issues.assigneeAgentId,
-        executionPolicy: issues.executionPolicy,
-      }).from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId))).then((rows) => rows[0] ?? null),
-      db.select({ id: agents.id, companyId: agents.companyId, name: agents.name, permissions: agents.permissions })
-        .from(agents)
-        .where(and(eq(agents.id, run.agentId), eq(agents.companyId, run.companyId)))
-        .then((rows) => rows[0] ?? null),
-      db.select({
-        status: companyMemberships.status,
-        membershipRole: companyMemberships.membershipRole,
-      }).from(companyMemberships).where(and(
-        eq(companyMemberships.companyId, run.companyId),
-        eq(companyMemberships.principalType, "user"),
-        eq(companyMemberships.principalId, run.responsibleUserId!),
-      )).then((rows) => rows[0] ?? null),
+      reads.issue(run.companyId, issueId),
+      reads.agent(run.companyId, run.agentId),
+      reads.membership(run.companyId, run.responsibleUserId!),
     ]);
     if (!issue || !agent) throw notFound("Runtime task or agent was not found");
     if (
@@ -445,13 +461,7 @@ function createConnectionIntentService(db: Db) {
     if (issue.status === "done" || issue.status === "cancelled") {
       throw conflict("Connection requests cannot be created on a closed task");
     }
-    const project = issue.projectId
-      ? await db
-          .select({ id: projects.id, companyId: projects.companyId, executionWorkspacePolicy: projects.executionWorkspacePolicy })
-          .from(projects)
-          .where(and(eq(projects.id, issue.projectId), eq(projects.companyId, run.companyId)))
-          .then((rows) => rows[0] ?? null)
-      : null;
+    const project = issue.projectId ? await reads.project(run.companyId, issue.projectId) : null;
     const lowTrust = isLowTrustContext({
       companyId: run.companyId,
       agent,
@@ -493,7 +503,12 @@ function createConnectionIntentService(db: Db) {
 
   async function managedAgent(companyId: string, agentId: string, serviceSlug: string, options: { fallback?: AiConnectionBinding; sourceRunId?: string | null; agentSetup?: true; agentSetupOperationId?: string;
     /** This agent's row as one discovery already read it. */
-    agentRow?: () => Promise<typeof agents.$inferSelect | undefined> } = {}, client = db) {
+    agentRow?: () => Promise<typeof agents.$inferSelect | undefined>;
+    /** A routed repair's source run and task pin, when one pass over many runs loaded them. */
+    routedRows?: {
+      source: typeof heartbeatRuns.$inferSelect;
+      pin: (poolId: string, taskKey: string) => typeof aiConnectionTaskPins.$inferSelect | undefined;
+    } } = {}, client = db) {
     const [agent] = options.agentRow ? [await options.agentRow()] : await client.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
     if (!agent) return null;
     if (options.agentSetup) {
@@ -513,11 +528,13 @@ function createConnectionIntentService(db: Db) {
       // Repair the durable task allocation, without adopting a personal default
       // or replacing the agent's pool. A changed pool invalidates the old card.
       if (!options.sourceRunId) return null;
-      const [source] = await client.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.id, options.sourceRunId)));
+      const [source] = options.routedRows ? [options.routedRows.source]
+        : await client.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.id, options.sourceRunId)));
       const taskKey = text(source?.contextSnapshot?.aiRouterTaskKey);
       const evidence = record(source?.contextSnapshot?.aiRouterSelection);
       if (!source || !isAiAuthenticationRepairable(source) || source.status !== "failed" || evidence?.poolId !== router.connectionId || !taskKey) return null;
-      const [pin] = await client.select().from(aiConnectionTaskPins).where(and(eq(aiConnectionTaskPins.companyId, companyId), eq(aiConnectionTaskPins.poolId, router.connectionId), eq(aiConnectionTaskPins.agentId, agentId), eq(aiConnectionTaskPins.taskKey, taskKey)));
+      const [pin] = options.routedRows ? [options.routedRows.pin(router.connectionId, taskKey)]
+        : await client.select().from(aiConnectionTaskPins).where(and(eq(aiConnectionTaskPins.companyId, companyId), eq(aiConnectionTaskPins.poolId, router.connectionId), eq(aiConnectionTaskPins.agentId, agentId), eq(aiConnectionTaskPins.taskKey, taskKey)));
       const binding = pin?.selection.binding;
       if (!pin || !binding || !aiBindingMatchesService(binding.provider, serviceSlug) || JSON.stringify(evidence.binding) !== JSON.stringify(binding)) return null;
       return { agent, binding, adapterConfig: { ...agent.adapterConfig, ...pin.selection.runtimeConfig }, requiresAdoption: false };
@@ -2243,19 +2260,90 @@ function createConnectionIntentService(db: Db) {
     }
   }
 
-  async function requestForFailedAuthRun(runId: string, earlierFailures?: string[], latchThreshold?: number) {
-    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+  type FailedAuthRunReads = typeof runContextReads & {
+    fullRun: (runId: string) => Promise<typeof heartbeatRuns.$inferSelect | undefined>;
+    latestRunId: (companyId: string, issueId: string) => Promise<string | null>;
+    fullAgent: (companyId: string, agentId: string) => Promise<typeof agents.$inferSelect | undefined>;
+    routedRows?: (run: typeof heartbeatRuns.$inferSelect) => NonNullable<NonNullable<Parameters<typeof managedAgent>[3]>["routedRows"]>;
+    markAuthenticationFailed: ReturnType<typeof aiConnectionService>["markAuthenticationFailed"];
+  };
+
+  const failedAuthRunReads: FailedAuthRunReads = {
+    ...runContextReads,
+    fullRun: async runId => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0],
+    latestRunId: (companyId, issueId) => findLatestHeartbeatRunIdByContextOrNative(db, companyId, issueId),
+    fullAgent: async (companyId, agentId) =>
+      (await db.select().from(agents).where(and(eq(agents.id, agentId), eq(agents.companyId, companyId))))[0],
+    markAuthenticationFailed: input => aiConnectionService(db).markAuthenticationFailed(input),
+  };
+
+  // The failures a latch left without a card. One set of reads serves all of
+  // them; only the card writes stay one task at a time. They come from one
+  // account's failure scan, so they share a company.
+  async function loadEarlierFailureReads(runIds: string[]): Promise<FailedAuthRunReads> {
+    const runs = await db.select().from(heartbeatRuns).where(inUuidArray(heartbeatRuns.id, runIds));
+    const companyId = runs[0]?.companyId;
+    if (!companyId) return { ...failedAuthRunReads, fullRun: async () => undefined };
+    const uuids = (values: unknown[]) => [...new Set(values.filter((value): value is string => typeof value === "string" && isCanonicalUuid(value)))];
+    const issueIds = uuids(runs.map(run => text(run.contextSnapshot?.issueId) ?? text(run.contextSnapshot?.taskId) ?? run.nativeIssueId));
+    const agentIds = uuids(runs.map(run => run.agentId));
+    const userIds = [...new Set(runs.flatMap(run => run.responsibleUserId ? [run.responsibleUserId] : []))];
+    const taskKeys = [...new Set(runs.flatMap(run => text(run.contextSnapshot?.aiRouterTaskKey) ?? []))];
+    const grantIds = uuids(runs.map(run => record(run.contextSnapshot?.aiConnection)?.grantId));
+    const [issueRows, agentRows, memberships, latestRunIds, pins, grants] = await Promise.all([
+      db.select({ id: issues.id, companyId: issues.companyId, projectId: issues.projectId, status: issues.status,
+        assigneeAgentId: issues.assigneeAgentId, executionPolicy: issues.executionPolicy })
+        .from(issues).where(and(eq(issues.companyId, companyId), inUuidArray(issues.id, issueIds))),
+      db.select().from(agents).where(and(eq(agents.companyId, companyId), inUuidArray(agents.id, agentIds))),
+      db.select().from(companyMemberships).where(and(eq(companyMemberships.companyId, companyId),
+        eq(companyMemberships.principalType, "user"), inTextArray(companyMemberships.principalId, userIds))),
+      findLatestHeartbeatRunIdsByContextOrNative(db, companyId, issueIds),
+      taskKeys.length ? db.select().from(aiConnectionTaskPins).where(and(eq(aiConnectionTaskPins.companyId, companyId),
+        inUuidArray(aiConnectionTaskPins.agentId, agentIds), inTextArray(aiConnectionTaskPins.taskKey, taskKeys))) : [],
+      db.select({ id: connectionGrants.id, status: connectionGrants.status }).from(connectionGrants)
+        .where(and(eq(connectionGrants.companyId, companyId), inUuidArray(connectionGrants.id, grantIds))),
+    ]);
+    const projectIds = uuids(issueRows.map(issue => issue.projectId));
+    const projectRows = projectIds.length
+      ? await db.select({ id: projects.id, companyId: projects.companyId, executionWorkspacePolicy: projects.executionWorkspacePolicy })
+        .from(projects).where(and(eq(projects.companyId, companyId), inUuidArray(projects.id, projectIds)))
+      : [];
+    const byId = <T extends { id: string }>(rows: T[]) => new Map(rows.map(row => [row.id, row]));
+    const runsById = byId(runs), issuesById = byId(issueRows), agentsById = byId(agentRows), projectsById = byId(projectRows), grantsById = byId(grants);
+    return {
+      run: async runId => runsById.get(runId) ?? null,
+      fullRun: async runId => runsById.get(runId),
+      issue: async (_companyId, issueId) => issuesById.get(issueId) ?? null,
+      agent: async (_companyId, agentId) => agentsById.get(agentId) ?? null,
+      fullAgent: async (_companyId, agentId) => agentsById.get(agentId),
+      membership: async (_companyId, userId) => memberships.find(row => row.principalId === userId) ?? null,
+      project: async (_companyId, projectId) => projectsById.get(projectId) ?? null,
+      latestRunId: async (_companyId, issueId) => latestRunIds.get(issueId) ?? null,
+      routedRows: source => ({
+        source,
+        pin: (poolId, taskKey) => pins.find(pin => pin.poolId === poolId && pin.agentId === source.agentId && pin.taskKey === taskKey),
+      }),
+      // The latch already recorded these failures. A grant that is active
+      // again was repaired since, so the failure no longer needs a card.
+      markAuthenticationFailed: async ({ attribution }) =>
+        grantsById.get(attribution.grantId)?.status === "active" ? "stale_generation" : "already_unhealthy",
+    };
+  }
+
+  async function requestForFailedAuthRun(runId: string, reads: FailedAuthRunReads, earlierFailures?: string[], latchThreshold?: number) {
+    const run = await reads.fullRun(runId);
     if (!run || run.status !== "failed" || !isAiAuthenticationRepairable(run) || !run.responsibleUserId) return null;
-    const context = await loadRunContext({ sub: run.agentId, company_id: run.companyId, run_id: run.id, responsible_user_id: run.responsibleUserId }, "failed_auth");
-    const latestRunId = await findLatestHeartbeatRunIdByContextOrNative(db, run.companyId, context.issue.id);
+    const context = await loadRunContext({ sub: run.agentId, company_id: run.companyId, run_id: run.id, responsible_user_id: run.responsibleUserId }, "failed_auth", reads);
+    const latestRunId = await reads.latestRunId(run.companyId, context.issue.id);
     if (latestRunId !== run.id) return null;
-    const [agent] = await db.select().from(agents).where(and(eq(agents.id, run.agentId), eq(agents.companyId, run.companyId)));
+    const agent = await reads.fullAgent(run.companyId, run.agentId);
     if (!agent) return null;
     const saved = aiConnectionBindingSchema.safeParse(agent.runtimeConfig.aiConnection).data;
     const router = aiConnectionRouterBindingSchema.safeParse(agent.runtimeConfig.aiConnection).data;
     if (!saved && !router && isAgentUsingCloudTrialInference(agent.runtimeConfig)) return null;
     const selected = router ? record(run.contextSnapshot?.aiRouterSelection) : null;
-    const managed = router && selected ? await managedAgent(run.companyId, run.agentId, String(record(selected.binding)?.provider), { sourceRunId: run.id }) : null;
+    const managed = router && selected ? await managedAgent(run.companyId, run.agentId, String(record(selected.binding)?.provider), { sourceRunId: run.id,
+      agentRow: async () => agent, routedRows: reads.routedRows?.(run) }) : null;
     const binding = router ? managed?.binding : saved ?? aiBindingForAuthRecovery(agent.adapterType, agent.adapterConfig, run);
     if (!binding) return null;
     const attribution = record(run.contextSnapshot?.aiConnection);
@@ -2265,7 +2353,7 @@ function createConnectionIntentService(db: Db) {
     if (attribution && attribution.provider !== binding.provider) return null;
     if ((saved || managed) && attribution && typeof attribution.identity === "string" && typeof attribution.connectionId === "string" && typeof attribution.grantId === "string") {
       let latchedRunIds: string[] = [];
-      const outcome = await aiConnectionService(db).markAuthenticationFailed({ companyId: run.companyId, runId: run.id, agentId: run.agentId,
+      const outcome = await reads.markAuthenticationFailed({ companyId: run.companyId, runId: run.id, agentId: run.agentId,
         runStartedAt: run.startedAt ?? run.createdAt,
         attribution: attribution as unknown as AiConnectionAttribution & { identity: string }, latchThreshold,
         onLatched: earlierFailures ? ids => { latchedRunIds = ids; } : undefined });
@@ -2294,12 +2382,15 @@ function createConnectionIntentService(db: Db) {
     requestForRunAuthFailure: async (runId: string, options?: { latchThreshold?: number }) => {
       const earlierFailures: string[] = [];
       try {
-        return await requestForFailedAuthRun(runId, earlierFailures, options?.latchThreshold);
+        return await requestForFailedAuthRun(runId, failedAuthRunReads, earlierFailures, options?.latchThreshold);
       } finally {
-        for (const earlierRunId of earlierFailures) {
-          await requestForFailedAuthRun(earlierRunId).catch(error => {
-            logger.warn({ err: error, runId: earlierRunId }, "Could not request AI repair for an earlier failed run");
-          });
+        if (earlierFailures.length) {
+          const warn = (error: unknown, runIds: string[]) =>
+            logger.warn({ err: error, runIds }, "Could not request AI repair for an earlier failed run");
+          const reads = await loadEarlierFailureReads(earlierFailures).catch(error => { warn(error, earlierFailures); return null; });
+          for (const earlierRunId of reads ? earlierFailures : []) {
+            await requestForFailedAuthRun(earlierRunId, reads!).catch(error => warn(error, [earlierRunId]));
+          }
         }
       }
     },

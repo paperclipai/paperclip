@@ -1,6 +1,7 @@
 import { setHostProcessRestriction } from "@paperclipai/adapter-utils/host-process-policy";
 import { completeSetupTokenAiConnection } from "../services/setup-token-ai-connection.js";
 import { connectionIntentService } from "../services/connection-intents.js";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { connectionIntentDeliveryService } from "../services/connection-intent-delivery.js";
 import { connectionContinuationPendingResponse, satisfiedConnectionIntentService } from "../services/satisfied-connection-intents.js";
 import { responseDrivenIssueWait } from "../services/idle-work-proof.js";
@@ -2130,6 +2131,33 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       expect(await t.latches()).toBe(1);
       const [earlierCard] = await t.cards(first.issueId);
       expect(earlierCard).toMatchObject({ status: "pending", sourceRunId: first.runId });
+    });
+
+    it("reads the earlier failed runs together, however many there are", async () => {
+      const latchAfter = async (label: string, superseded: number) => {
+        const t = await setup(label, superseded + 2);
+        const failures = [];
+        for (const id of t.agentIds) failures.push(await t.run(id, "failed", "claude_auth_required", await t.attributionFor(id)));
+        const [latching, live, ...older] = failures;
+        for (const [index, failure] of older.entries()) {
+          await db.insert(heartbeatRuns).values({ companyId, agentId: t.agentIds[index + 2]!, status: "cancelled",
+            createdAt: new Date(Date.now() + 1000), contextSnapshot: { issueId: failure.issueId } });
+        }
+        const meteredDb = createDb(database.connectionString);
+        const meter = meterDatabaseStatements(meteredDb, database.connectionString);
+        try {
+          const before = meter.read().statements;
+          expect(await connectionIntentService(meteredDb).requestForRunAuthFailure(latching!.runId))
+            .toMatchObject({ state: "needs_user_action" });
+          const statements = meter.read().statements - before;
+          expect(await t.cards(live!.issueId)).toMatchObject([{ status: "pending", sourceRunId: live!.runId }]);
+          for (const failure of older) expect(await t.cards(failure.issueId)).toEqual([]);
+          return statements;
+        } finally {
+          meter.uninstall();
+        }
+      };
+      expect(await latchAfter("metered-many", 5)).toBe(await latchAfter("metered-one", 1));
     });
 
     it("resets the count after a successful run", async () => {
