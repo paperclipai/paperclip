@@ -7,6 +7,7 @@ import { MemoryRouter } from "react-router-dom";
 import type { DocumentRevision, ExactDocumentRevision, IssueDocument } from "@paperclipai/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "@/api/client";
+import type { IssueDocumentEditorProps } from "@/components/IssueDocumentEditor";
 import { TaskDocumentPanel } from "./TaskDocumentPanel";
 
 const mockIssuesApi = vi.hoisted(() => ({
@@ -21,8 +22,9 @@ vi.mock("@/api/issues", () => ({
   issuesApi: mockIssuesApi,
 }));
 
+vi.mock("@/hooks/useDraftOwner", () => ({ useDraftOwner: () => "user-1" }));
+
 vi.mock("@/components/IssueDocumentAnnotations", () => ({
-  DocumentAnnotationsCountChip: () => <span data-testid="annotations-chip" />,
   IssueDocumentAnnotations: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
 }));
 
@@ -30,33 +32,28 @@ vi.mock("@/components/DocumentMarkdownBody", () => ({
   DocumentMarkdownBody: ({ children }: { children: string }) => <div data-testid="doc-body">{children}</div>,
 }));
 
-vi.mock("@/components/LazyMarkdownEditor", () => ({
-  loadMarkdownEditor: vi.fn(() => Promise.resolve(() => null)),
-  LazyMarkdownEditor: ({
-    value,
-    onChange,
-    ariaLabel,
-    bordered,
-    className,
-    contentClassName,
-  }: {
-    value: string;
-    onChange: (value: string) => void;
-    ariaLabel?: string;
-    bordered?: boolean;
-    className?: string;
-    contentClassName?: string;
-  }) => (
-    <textarea
-      data-testid="doc-editor"
-      data-bordered={String(Boolean(bordered))}
-      data-class-name={className ?? ""}
-      data-content-class-name={contentClassName ?? ""}
-      aria-label={ariaLabel}
-      value={value}
-      onChange={(event) => onChange(event.target.value)}
-    />
+vi.mock("@/components/IssueDocumentEditor", () => ({
+  IssueDocumentEditor: ({ value, onChange, mode, readOnly, chrome, acceptSuggestions }: IssueDocumentEditorProps) => (
+    <div>
+      <span data-testid="doc-mode" data-mode={mode}>{chrome?.editDisabledReason}</span>
+      {chrome?.status}
+      {(["editing", "suggesting", "viewing"] as const).map((option) => (
+        <button key={option} type="button" data-testid={`to-${option}`} onClick={() => chrome?.onModeChange(option)} />
+      ))}
+      {chrome?.tabs?.map((tab) => (
+        <button key={tab.key} type="button" data-testid={`tab-${tab.key}`} onClick={() => chrome.onSelectTab?.(tab.key)}>{tab.title}</button>
+      ))}
+      {chrome?.onCreateTab ? <button type="button" data-testid="new-tab" onClick={() => void chrome.onCreateTab?.("Launch Notes!")} /> : null}
+      <button type="button" data-testid="accept" onClick={() => void acceptSuggestions?.([{ id: "thread-1", original: "old", replacement: "new", start: 0 }], "Accepted text")} />
+      <button type="button" data-testid="late-edit" onClick={() => onChange("Typed on the old text", "Text before the update")} />
+      <textarea data-testid="doc-editor" readOnly={readOnly} value={value} onChange={(event) => onChange(event.target.value)} />
+    </div>
   ),
+}));
+
+vi.mock("@/context/ToastContext", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/context/ToastContext")>(),
+  useToastActions: () => ({ pushToast: vi.fn() }),
 }));
 
 vi.mock("@/components/DocumentDiffModal", () => ({
@@ -126,6 +123,7 @@ async function flushTicks() {
 }
 
 describe("TaskDocumentPanel", () => {
+  let queryClient: QueryClient;
   let container: HTMLDivElement;
   let root: Root;
 
@@ -176,7 +174,7 @@ describe("TaskDocumentPanel", () => {
   });
 
   function renderPanel(props: Partial<React.ComponentProps<typeof TaskDocumentPanel>> = {}) {
-    const queryClient = new QueryClient({
+    queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
     act(() => {
@@ -202,7 +200,7 @@ describe("TaskDocumentPanel", () => {
     const trigger = container.querySelector('[data-testid="document-revision-trigger"]') as HTMLButtonElement;
     expect(trigger).toBeTruthy();
     expect(trigger.textContent).toContain("Revision 2");
-    expect(container.querySelector('[data-testid="doc-body"]')?.textContent).toBe("Overwritten v2 content");
+    expect(editorValue()).toBe("Overwritten v2 content");
 
     // Open the dropdown menu
     await act(async () => {
@@ -241,7 +239,7 @@ describe("TaskDocumentPanel", () => {
     await flushTicks();
 
     expect(container.querySelector('[data-testid="document-historical-preview-banner"]')).toBeNull();
-    expect(container.querySelector('[data-testid="doc-body"]')?.textContent).toBe("Overwritten v2 content");
+    expect(editorValue()).toBe("Overwritten v2 content");
   });
 
   it("opens directly to an earlier revision when given revisionNumber (legacy chat thread card)", async () => {
@@ -265,6 +263,25 @@ describe("TaskDocumentPanel", () => {
     await flushTicks();
 
     expect(mockIssuesApi.restoreDocumentRevision).toHaveBeenCalledWith("issue-1", "teams-design-v1", "rev-1");
+  });
+
+  it("stays on the live document when a link names the latest revision and a newer one is saved", async () => {
+    renderPanel({ revisionId: currentDoc.latestRevisionId! });
+    await flushTicks();
+    await type("Newer text");
+    await save();
+    expect(serverDoc.latestRevisionId).not.toBe(currentDoc.latestRevisionId);
+    expect(container.querySelector('[data-testid="document-historical-preview-banner"]')).toBeNull();
+    expect(editorValue()).toBe("Newer text");
+  });
+
+  it("shows the linked revision when the cached document is older than the saved one", async () => {
+    mockIssuesApi.getDocumentRevision.mockResolvedValue(rev2);
+    serverDoc = { ...currentDoc, body: "Remote v3 content", latestRevisionId: "rev-remote-3", latestRevisionNumber: 3 };
+    renderPanel({ revisionId: currentDoc.latestRevisionId!, initialDocument: currentDoc });
+    await flushTicks();
+    expect(container.querySelector('[data-testid="document-historical-preview-banner"]')).not.toBeNull();
+    expect(container.textContent).not.toContain("Remote v3 content");
   });
 
   it("stays fail-closed when a pinned revisionId returns 404", async () => {
@@ -302,524 +319,283 @@ describe("TaskDocumentPanel", () => {
     expect(document.body.textContent).toContain("Revision 1");
   });
 
-  async function openModeMenu() {
-    const modeTrigger = container.querySelector('[data-testid="document-mode-trigger"]') as HTMLButtonElement;
-    expect(modeTrigger).toBeTruthy();
-    await act(async () => {
-      modeTrigger.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
-      modeTrigger.click();
-    });
-    await flushTicks();
-    return modeTrigger;
+  const editorElement = () => container.querySelector('[data-testid="doc-editor"]') as HTMLTextAreaElement;
+  function editorValue() {
+    return editorElement()?.value;
   }
+  const currentMode = () => container.querySelector('[data-testid="doc-mode"]')?.getAttribute("data-mode");
+  const storedDraft = () => {
+    const stored = window.localStorage.getItem("paperclip:doc-tab-draft:v2:user-1:issue-1:teams-design-v1");
+    return stored ? JSON.parse(stored) as { body: string } : null;
+  };
 
-  it("defaults to Viewing mode and lets users switch to Editing, save a new revision, and return to Viewing", async () => {
-    renderPanel();
-    await flushTicks();
-
-    const modeTrigger = container.querySelector('[data-testid="document-mode-trigger"]') as HTMLButtonElement;
-    expect(modeTrigger).toBeTruthy();
-    expect(modeTrigger.getAttribute("data-mode")).toBe("viewing");
-    expect(modeTrigger.textContent).toContain("Viewing");
-    expect(container.querySelector('[data-testid="doc-body"]')?.textContent).toBe("Overwritten v2 content");
-    expect(container.querySelector('[data-testid="doc-editor"]')).toBeNull();
-
-    // Open mode dropdown and switch to Editing
-    await openModeMenu();
-    const editingOption = document.body.querySelector('[data-testid="document-mode-option-editing"]') as HTMLElement;
-    const viewingOption = document.body.querySelector('[data-testid="document-mode-option-viewing"]') as HTMLElement;
-    expect(editingOption?.textContent).toContain("Change the text directly");
-    expect(viewingOption?.textContent).toContain("Read without editing");
-    expect(viewingOption?.getAttribute("data-state")).toBe("checked");
-
-    await act(async () => {
-      editingOption.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-    });
-    await flushTicks();
-
-    expect(modeTrigger.getAttribute("data-mode")).toBe("editing");
-    expect(modeTrigger.textContent).toContain("Editing");
-    const editor = container.querySelector('[data-testid="doc-editor"]') as HTMLTextAreaElement;
-    expect(editor).toBeTruthy();
-    expect(editor.value).toBe("Overwritten v2 content");
-    expect(editor.getAttribute("data-bordered")).toBe("false");
-    expect(editor.getAttribute("data-class-name")).toContain("paperclip-document-editor");
-    expect(editor.getAttribute("data-content-class-name")).toContain("paperclip-document-editor-content");
-
-    // Edit the document body
+  async function type(text: string) {
     await act(async () => {
       const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
-      setter?.call(editor, "Edited v3 content");
-      editor.dispatchEvent(new Event("input", { bubbles: true }));
+      setter?.call(editorElement(), text);
+      editorElement().dispatchEvent(new Event("input", { bubbles: true }));
     });
-    await flushTicks();
-
-    // Save button appears in the header bar
-    const saveBtn = container.querySelector('[data-testid="document-save-button"]') as HTMLButtonElement;
-    expect(saveBtn).toBeTruthy();
+  }
+  async function click(testId: string) {
     await act(async () => {
-      saveBtn.click();
+      (container.querySelector(`[data-testid="${testId}"]`) as HTMLButtonElement).click();
     });
     await flushTicks();
-
-    expect(mockIssuesApi.upsertDocument).toHaveBeenCalledWith("issue-1", "teams-design-v1", {
-      title: rev2.title,
-      format: "markdown",
-      body: "Edited v3 content",
-      baseRevisionId: "rev-2",
+  }
+  async function save() {
+    await act(async () => {
+      editorElement().dispatchEvent(new KeyboardEvent("keydown", { key: "s", metaKey: true, bubbles: true, cancelable: true }));
     });
+    await flushTicks();
+  }
+  async function remount() {
+    await act(async () => root.unmount());
+    await flushTicks();
+    root = createRoot(container);
+    renderPanel();
+    await flushTicks();
+  }
+  const savedCall = (body: string, baseRevisionId: string) => ["issue-1", "teams-design-v1", {
+    title: rev2.title,
+    format: "markdown",
+    body,
+    baseRevisionId,
+  }];
+  const remoteDoc: IssueDocument = {
+    ...currentDoc,
+    body: "Remote v3 content",
+    latestRevisionId: "rev-remote-3",
+    latestRevisionNumber: 3,
+  };
+
+  it("opens ready to edit and saves a new revision", async () => {
+    renderPanel();
+    await flushTicks();
+    expect(currentMode()).toBe("editing");
+
+    await type("Edited v3 content");
+    expect(container.querySelector('[data-testid="document-save-status"]')?.textContent).toBe("Saving…");
+    await save();
+
+    expect(mockIssuesApi.upsertDocument).toHaveBeenCalledWith(...savedCall("Edited v3 content", "rev-2"));
     expect(container.querySelector('[data-testid="document-save-status"]')?.textContent).toBe("Saved");
     expect(container.querySelector('[data-testid="document-revision-trigger"]')?.textContent).toContain("Revision 3");
-
-    // Switch back to Viewing
-    await openModeMenu();
-    const viewingOptionAfter = document.body.querySelector('[data-testid="document-mode-option-viewing"]') as HTMLElement;
-    await act(async () => {
-      viewingOptionAfter.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-    });
-    await flushTicks();
-
-    expect(modeTrigger.getAttribute("data-mode")).toBe("viewing");
-    expect(container.querySelector('[data-testid="doc-body"]')?.textContent).toBe("Edited v3 content");
   });
 
-  it("flushes unsaved edits when switching from Editing back to Viewing", async () => {
+  it("saves edits before it changes to Suggesting or Viewing", async () => {
     renderPanel();
     await flushTicks();
-
-    await openModeMenu();
-    const editingOption = document.body.querySelector('[data-testid="document-mode-option-editing"]') as HTMLElement;
-    await act(async () => {
-      editingOption.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-    });
-    await flushTicks();
-
-    const editor = container.querySelector('[data-testid="doc-editor"]') as HTMLTextAreaElement;
-    await act(async () => {
-      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
-      setter?.call(editor, "Unsaved flush content");
-      editor.dispatchEvent(new Event("input", { bubbles: true }));
-    });
-    await flushTicks();
-
-    await openModeMenu();
-    const viewingOption = document.body.querySelector('[data-testid="document-mode-option-viewing"]') as HTMLElement;
-    await act(async () => {
-      viewingOption.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-    });
-    await flushTicks();
-
-    expect(mockIssuesApi.upsertDocument).toHaveBeenCalledWith("issue-1", "teams-design-v1", {
-      title: rev2.title,
-      format: "markdown",
-      body: "Unsaved flush content",
-      baseRevisionId: "rev-2",
-    });
-    expect(container.querySelector('[data-testid="doc-body"]')?.textContent).toBe("Unsaved flush content");
+    await type("Edited before suggesting");
+    await click("to-suggesting");
+    expect(mockIssuesApi.upsertDocument).toHaveBeenCalledWith(...savedCall("Edited before suggesting", "rev-2"));
+    expect(currentMode()).toBe("suggesting");
+    await click("to-viewing");
+    expect(mockIssuesApi.upsertDocument).toHaveBeenCalledTimes(1);
+    expect(currentMode()).toBe("viewing");
+    expect(editorValue()).toBe("Edited before suggesting");
   });
 
-  it("handles 409 optimistic revision conflicts with Reload latest and Overwrite options", async () => {
-    const remoteDoc: IssueDocument = {
-      ...currentDoc,
-      body: "Remote v3 content",
-      latestRevisionId: "rev-remote-3",
-      latestRevisionNumber: 3,
-    };
-    mockIssuesApi.upsertDocument
-      .mockRejectedValueOnce(new ApiError("Document changed", 409, null))
-      .mockResolvedValueOnce({
-        ...remoteDoc,
-        body: "Local conflicted content",
-        latestRevisionId: "rev-4",
-        latestRevisionNumber: 4,
-      });
-    mockIssuesApi.getDocument
-      .mockResolvedValueOnce(currentDoc)
-      .mockResolvedValueOnce(remoteDoc);
+  it("starts in the mode that the host asks for", async () => {
+    renderPanel({ defaultMode: "suggesting" });
+    await flushTicks();
+    expect(currentMode()).toBe("suggesting");
+  });
 
+  it("merges edits to different lines and saves again without asking", async () => {
+    serverDoc = { ...currentDoc, body: "First line\n\nSecond line\n\nThird line" };
     renderPanel();
     await flushTicks();
+    await type("First line, mine\n\nSecond line\n\nThird line");
+    serverDoc = { ...serverDoc, body: "First line\n\nSecond line\n\nThird line, theirs", latestRevisionId: "rev-remote-3", latestRevisionNumber: 3 };
+    mockIssuesApi.upsertDocument.mockRejectedValueOnce(new ApiError("Document changed", 409, null));
+    await save();
 
-    await openModeMenu();
-    const editingOption = document.body.querySelector('[data-testid="document-mode-option-editing"]') as HTMLElement;
-    await act(async () => {
-      editingOption.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-    });
-    await flushTicks();
-
-    const editor = container.querySelector('[data-testid="doc-editor"]') as HTMLTextAreaElement;
-    await act(async () => {
-      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
-      setter?.call(editor, "Local conflicted content");
-      editor.dispatchEvent(new Event("input", { bubbles: true }));
-    });
-    await flushTicks();
-
-    const saveBtn = container.querySelector('[data-testid="document-save-button"]') as HTMLButtonElement;
-    await act(async () => {
-      saveBtn.click();
-    });
-    await flushTicks();
-
-    const conflictBanner = container.querySelector('[data-testid="document-edit-conflict-banner"]');
-    expect(conflictBanner).toBeTruthy();
-    expect(conflictBanner?.textContent).toContain("Document changed elsewhere");
-
-    // Click Overwrite to save against remoteDoc.latestRevisionId
-    const overwriteBtn = Array.from(conflictBanner!.querySelectorAll("button")).find((btn) =>
-      btn.textContent?.includes("Overwrite"),
-    );
-    expect(overwriteBtn).toBeTruthy();
-    await act(async () => {
-      overwriteBtn!.click();
-    });
-    await flushTicks();
-
-    expect(mockIssuesApi.upsertDocument).toHaveBeenLastCalledWith("issue-1", "teams-design-v1", {
-      title: rev2.title,
-      format: "markdown",
-      body: "Local conflicted content",
-      baseRevisionId: "rev-remote-3",
-    });
+    const merged = "First line, mine\n\nSecond line\n\nThird line, theirs";
+    expect(mockIssuesApi.upsertDocument).toHaveBeenLastCalledWith(...savedCall(merged, "rev-remote-3"));
+    expect(editorValue()).toBe(merged);
     expect(container.querySelector('[data-testid="document-edit-conflict-banner"]')).toBeNull();
   });
 
-  it("disables Editing in the mode dropdown when viewing a historical revision or locked document", async () => {
-    renderPanel({ revisionNumber: 1 });
+  it("offers Reload latest and Overwrite when both changed the same text, and keeps the mode until then", async () => {
+    mockIssuesApi.upsertDocument.mockRejectedValueOnce(new ApiError("Document changed", 409, null));
+    renderPanel();
     await flushTicks();
+    await type("Local conflicted content");
+    serverDoc = remoteDoc;
+    await save();
 
-    await openModeMenu();
-    const editingOption = document.body.querySelector('[data-testid="document-mode-option-editing"]') as HTMLElement;
-    expect(editingOption?.getAttribute("aria-disabled")).toBe("true");
-    expect(editingOption?.textContent).toContain("Return to latest revision to edit");
+    const banner = container.querySelector('[data-testid="document-edit-conflict-banner"]');
+    expect(banner?.textContent).toContain("Document changed elsewhere");
+    await click("to-viewing");
+    expect(currentMode()).toBe("editing");
+    expect(editorValue()).toBe("Local conflicted content");
+
+    const overwrite = Array.from(banner!.querySelectorAll("button")).find((button) => button.textContent?.includes("Overwrite"));
+    await act(async () => overwrite!.click());
+    await flushTicks();
+    expect(mockIssuesApi.upsertDocument).toHaveBeenLastCalledWith(...savedCall("Local conflicted content", "rev-remote-3"));
+    expect(container.querySelector('[data-testid="document-edit-conflict-banner"]')).toBeNull();
   });
 
-  it("preserves scroll position of the side-panel viewport when toggling between Viewing and Editing", async () => {
-    const queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    });
-    act(() => {
-      root.render(
-        <QueryClientProvider client={queryClient}>
-          <MemoryRouter>
-            <div data-side-panel-content-viewport="true" style={{ overflowY: "auto", height: 200 }}>
-              <TaskDocumentPanel companyId="company-1" issueId="issue-1" documentKey="teams-design-v1" />
-            </div>
-          </MemoryRouter>
-        </QueryClientProvider>,
-      );
-    });
+  it("asks before an edit that was typed on older text replaces a remote change", async () => {
+    renderPanel();
     await flushTicks();
-
-    const viewport = container.querySelector('[data-side-panel-content-viewport="true"]') as HTMLDivElement;
-    viewport.scrollTop = 140;
-
-    await openModeMenu();
-    const editingOption = document.body.querySelector('[data-testid="document-mode-option-editing"]') as HTMLElement;
-    await act(async () => {
-      editingOption.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-    });
+    serverDoc = remoteDoc;
+    await act(async () => queryClient.invalidateQueries());
     await flushTicks();
-
-    expect(viewport.scrollTop).toBe(140);
+    expect(editorValue()).toBe("Remote v3 content");
+    await click("late-edit");
+    mockIssuesApi.upsertDocument.mockRejectedValueOnce(new ApiError("Document changed", 409, null));
+    await save();
+    expect(mockIssuesApi.upsertDocument).toHaveBeenLastCalledWith(...savedCall("Typed on the old text", "rev-2"));
+    expect(editorValue()).toBe("Typed on the old text");
+    const banner = container.querySelector('[data-testid="document-edit-conflict-banner"]');
+    const overwrite = Array.from(banner!.querySelectorAll("button")).find((button) => button.textContent?.includes("Overwrite"));
+    await act(async () => overwrite!.click());
+    await flushTicks();
+    expect(mockIssuesApi.upsertDocument).toHaveBeenLastCalledWith(...savedCall("Typed on the old text", "rev-remote-3"));
   });
 
-  it("persists dirty edits on unmount and restores them if the background save failed", async () => {
+  it("accepts suggestions with the save that applies them", async () => {
+    renderPanel();
+    await flushTicks();
+    await click("accept");
+    expect(mockIssuesApi.upsertDocument).toHaveBeenCalledWith("issue-1", "teams-design-v1", {
+      title: rev2.title,
+      format: "markdown",
+      body: "Accepted text",
+      baseRevisionId: "rev-2",
+      acceptedSuggestions: [{ id: "thread-1", original: "old", replacement: "new", start: 0 }],
+    });
+    expect(editorValue()).toBe("Accepted text");
+  });
+
+  it("keeps an accepted change when someone types on the same line during the save", async () => {
+    let finish = (_saved: IssueDocument) => {};
+    mockIssuesApi.upsertDocument.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    renderPanel();
+    await flushTicks();
+    await click("accept");
+    await type("Typed during the save");
+    serverDoc = { ...remoteDoc, body: "Accepted text" };
+    await act(async () => finish(serverDoc));
+    await flushTicks();
+    const hasBanner = () => container.querySelector('[data-testid="document-edit-conflict-banner"]') !== null;
+    expect(hasBanner()).toBe(true);
+
+    mockIssuesApi.upsertDocument.mockRejectedValueOnce(new ApiError("Document changed", 409, null));
+    await save();
+    expect(mockIssuesApi.upsertDocument).toHaveBeenLastCalledWith(...savedCall("Typed during the save", "rev-2"));
+    expect(hasBanner()).toBe(true);
+    expect(editorValue()).toBe("Typed during the save");
+  });
+
+  it("never applies accepted suggestions over a newer revision", async () => {
+    mockIssuesApi.upsertDocument.mockRejectedValueOnce(new ApiError("Document changed", 409, null));
+    renderPanel();
+    await flushTicks();
+    serverDoc = remoteDoc;
+    await click("accept");
+    expect(mockIssuesApi.upsertDocument).toHaveBeenCalledTimes(1);
+    expect(editorValue()).toBe("Remote v3 content");
+  });
+
+  it("opens the task's other documents as tabs and creates a new one", async () => {
+    mockIssuesApi.getDocument.mockImplementation(async (_issueId, key) => {
+      if (key === "launch-notes") throw new ApiError("Not found", 404, null);
+      return serverDoc;
+    });
+    const onOpenDocument = vi.fn();
+    renderPanel({
+      documents: [currentDoc, { key: "notes", title: "Notes" }, { key: "continuation-summary", title: null }],
+      onOpenDocument,
+    });
+    await flushTicks();
+    expect(container.querySelector('[data-testid="tab-continuation-summary"]')).toBeNull();
+    await click("tab-notes");
+    expect(onOpenDocument).toHaveBeenCalledWith({ key: "notes", title: "Notes" });
+    await click("new-tab");
+    expect(mockIssuesApi.upsertDocument).toHaveBeenCalledWith("issue-1", "launch-notes", {
+      title: "Launch Notes!",
+      format: "markdown",
+      body: "",
+      baseRevisionId: null,
+    });
+    expect(onOpenDocument).toHaveBeenCalledTimes(2);
+  });
+
+  it("shows a locked document without letting anyone type", async () => {
+    serverDoc = { ...currentDoc, lockedAt: new Date("2026-12-23T17:10:00.000Z") };
+    renderPanel();
+    await flushTicks();
+    expect(currentMode()).toBe("viewing");
+    expect(editorElement().readOnly).toBe(true);
+    expect(container.querySelector('[data-testid="doc-mode"]')?.textContent).toBe("Document is locked");
+  });
+
+  it("shows the lock error without offering Overwrite when a save meets a locked document", async () => {
+    mockIssuesApi.upsertDocument.mockRejectedValueOnce(new ApiError("Document is locked", 409, null));
+    renderPanel();
+    await flushTicks();
+    await type("Draft while locked");
+    serverDoc = { ...currentDoc, lockedAt: new Date("2026-12-23T17:10:00.000Z") };
+    await save();
+
+    expect(container.querySelector('[data-testid="document-edit-conflict-banner"]')).toBeNull();
+    expect(container.querySelector('[data-testid="document-edit-error-banner"]')?.textContent).toContain("Document is locked");
+    expect(editorValue()).toBe("Draft while locked");
+
+    serverDoc = { ...serverDoc, lockedAt: null };
+    await act(async () => queryClient.invalidateQueries());
+    await flushTicks();
+    expect(container.querySelector('[data-testid="document-edit-error-banner"]')).toBeNull();
+    await expect.poll(() => serverDoc.body, { timeout: 4_000 }).toBe("Draft while locked");
+  });
+
+  it("saves again by itself when the connection comes back", async () => {
     mockIssuesApi.upsertDocument.mockRejectedValueOnce(new Error("Offline"));
     renderPanel();
     await flushTicks();
-
-    await openModeMenu();
-    const editingOption = document.body.querySelector('[data-testid="document-mode-option-editing"]') as HTMLElement;
-    await act(async () => {
-      editingOption.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-    });
+    await type("Typed offline");
+    await save();
+    expect(container.querySelector('[data-testid="document-edit-error-banner"]')).not.toBeNull();
+    await act(async () => window.dispatchEvent(new Event("online")));
     await flushTicks();
-
-    const editor = container.querySelector('[data-testid="doc-editor"]') as HTMLTextAreaElement;
-    await act(async () => {
-      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
-      setter?.call(editor, "Draft before tab switch");
-      editor.dispatchEvent(new Event("input", { bubbles: true }));
-    });
-    await flushTicks();
-
-    // Unmount immediately (simulating switching away from the document tab before 1.2s debounce)
-    await act(async () => {
-      root.unmount();
-    });
-    await flushTicks();
-
-    expect(mockIssuesApi.upsertDocument).toHaveBeenCalledWith("issue-1", "teams-design-v1", {
-      title: rev2.title,
-      format: "markdown",
-      body: "Draft before tab switch",
-      baseRevisionId: "rev-2",
-    });
-
-    // Remount and enter Editing: draft is recovered from localStorage
-    root = createRoot(container);
-    renderPanel();
-    await flushTicks();
-
-    await openModeMenu();
-    const editingAgain = document.body.querySelector('[data-testid="document-mode-option-editing"]') as HTMLElement;
-    await act(async () => {
-      editingAgain.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-    });
-    await flushTicks();
-
-    const recoveredEditor = container.querySelector('[data-testid="doc-editor"]') as HTMLTextAreaElement;
-    expect(recoveredEditor.value).toBe("Draft before tab switch");
+    expect(mockIssuesApi.upsertDocument).toHaveBeenCalledTimes(2);
+    expect(serverDoc.body).toBe("Typed offline");
+    expect(container.querySelector('[data-testid="document-edit-error-banner"]')).toBeNull();
   });
 
-  it("keeps the user in Editing mode when switching to Viewing with an unresolved conflict", async () => {
-    const remoteDoc: IssueDocument = {
-      ...currentDoc,
-      body: "Remote v3 content",
-      latestRevisionId: "rev-remote-3",
-      latestRevisionNumber: 3,
-    };
-    mockIssuesApi.upsertDocument.mockRejectedValueOnce(new ApiError("Document changed", 409, null));
-    mockIssuesApi.getDocument.mockResolvedValueOnce(currentDoc).mockResolvedValueOnce(remoteDoc);
-
+  it("keeps edits when the tab closes and brings them back if the save failed", async () => {
+    mockIssuesApi.upsertDocument.mockRejectedValueOnce(new Error("Offline"));
     renderPanel();
     await flushTicks();
-
-    await openModeMenu();
-    await act(async () => {
-      (document.body.querySelector('[data-testid="document-mode-option-editing"]') as HTMLElement).dispatchEvent(
-        new MouseEvent("click", { bubbles: true }),
-      );
-    });
-    await flushTicks();
-
-    const editor = container.querySelector('[data-testid="doc-editor"]') as HTMLTextAreaElement;
-    await act(async () => {
-      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
-      setter?.call(editor, "Conflicted draft");
-      editor.dispatchEvent(new Event("input", { bubbles: true }));
-    });
-    await flushTicks();
-
-    await act(async () => {
-      (container.querySelector('[data-testid="document-save-button"]') as HTMLButtonElement).click();
-    });
-    await flushTicks();
-
-    expect(container.querySelector('[data-testid="document-edit-conflict-banner"]')).toBeTruthy();
-
-    // Attempting to switch to Viewing must not discard the conflicted draft
-    await openModeMenu();
-    await act(async () => {
-      (document.body.querySelector('[data-testid="document-mode-option-viewing"]') as HTMLElement).dispatchEvent(
-        new MouseEvent("click", { bubbles: true }),
-      );
-    });
-    await flushTicks();
-
-    expect(container.querySelector('[data-testid="document-mode-trigger"]')?.getAttribute("data-mode")).toBe("editing");
-    expect((container.querySelector('[data-testid="doc-editor"]') as HTMLTextAreaElement)?.value).toBe("Conflicted draft");
-    expect(container.querySelector('[data-testid="document-edit-conflict-banner"]')).toBeTruthy();
+    await type("Draft before tab switch");
+    await remount();
+    expect(mockIssuesApi.upsertDocument).toHaveBeenCalledWith(...savedCall("Draft before tab switch", "rev-2"));
+    expect(editorValue()).toBe("Draft before tab switch");
   });
 
-  it("shows lock error without offering Overwrite when a 409 save encounters a locked document", async () => {
-    const lockedDoc: IssueDocument = {
-      ...currentDoc,
-      lockedAt: new Date("2026-12-23T17:10:00.000Z"),
-    };
-    mockIssuesApi.upsertDocument.mockRejectedValueOnce(new ApiError("Document is locked", 409, null));
-    mockIssuesApi.getDocument.mockResolvedValueOnce(currentDoc).mockResolvedValueOnce(lockedDoc);
+  it.each([null, "Stale extra from unmounted tab"])(
+    "does not let an old save from a closed tab replace a newer backup (later text: %s)",
+    async (laterText) => {
+      let resolveFirstSave!: (doc: IssueDocument) => void;
+      mockIssuesApi.upsertDocument.mockImplementationOnce(() => new Promise<IssueDocument>((resolve) => {
+        resolveFirstSave = resolve;
+      }));
+      renderPanel();
+      await flushTicks();
+      await type("First draft");
+      await save();
+      if (laterText) await type(laterText);
+      await remount();
+      expect(editorValue()).toBe(laterText ?? "First draft");
+      await type("Newest draft in active tab");
 
-    renderPanel();
-    await flushTicks();
-
-    await openModeMenu();
-    await act(async () => {
-      (document.body.querySelector('[data-testid="document-mode-option-editing"]') as HTMLElement).dispatchEvent(
-        new MouseEvent("click", { bubbles: true }),
-      );
-    });
-    await flushTicks();
-
-    const editor = container.querySelector('[data-testid="doc-editor"]') as HTMLTextAreaElement;
-    await act(async () => {
-      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
-      setter?.call(editor, "Draft while locked");
-      editor.dispatchEvent(new Event("input", { bubbles: true }));
-    });
-    await flushTicks();
-
-    await act(async () => {
-      (container.querySelector('[data-testid="document-save-button"]') as HTMLButtonElement).click();
-    });
-    await flushTicks();
-
-    expect(container.querySelector('[data-testid="document-edit-conflict-banner"]')).toBeNull();
-    expect(container.querySelector('[data-testid="document-edit-error-banner"]')?.textContent).toContain(
-      "Document is locked",
-    );
-    expect((container.querySelector('[data-testid="doc-editor"]') as HTMLTextAreaElement)?.value).toBe(
-      "Draft while locked",
-    );
-  });
-
-  it("does not let an old in-flight save from an unmounted tab erase or overwrite a newer backup draft", async () => {
-    let resolveFirstSave!: (doc: IssueDocument) => void;
-    const firstSavePromise = new Promise<IssueDocument>((resolve) => {
-      resolveFirstSave = resolve;
-    });
-    mockIssuesApi.upsertDocument.mockImplementationOnce(() => firstSavePromise);
-
-    renderPanel();
-    await flushTicks();
-
-    // Instance 1: enter Editing, type "First draft", and start saving.
-    await openModeMenu();
-    await act(async () => {
-      (document.body.querySelector('[data-testid="document-mode-option-editing"]') as HTMLElement).dispatchEvent(
-        new MouseEvent("click", { bubbles: true }),
-      );
-    });
-    await flushTicks();
-
-    const editor1 = container.querySelector('[data-testid="doc-editor"]') as HTMLTextAreaElement;
-    await act(async () => {
-      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
-      setter?.call(editor1, "First draft");
-      editor1.dispatchEvent(new Event("input", { bubbles: true }));
-    });
-    await flushTicks();
-
-    await act(async () => {
-      (container.querySelector('[data-testid="document-save-button"]') as HTMLButtonElement).click();
-    });
-
-    // Switch tabs (unmount instance 1) while the first save is still in flight.
-    await act(async () => {
-      root.unmount();
-    });
-    await flushTicks();
-
-    // Return to the document tab (mount instance 2), enter Editing, and type newer text.
-    root = createRoot(container);
-    renderPanel();
-    await flushTicks();
-
-    await openModeMenu();
-    await act(async () => {
-      (document.body.querySelector('[data-testid="document-mode-option-editing"]') as HTMLElement).dispatchEvent(
-        new MouseEvent("click", { bubbles: true }),
-      );
-    });
-    await flushTicks();
-
-    const editor2 = container.querySelector('[data-testid="doc-editor"]') as HTMLTextAreaElement;
-    expect(editor2.value).toBe("First draft");
-
-    await act(async () => {
-      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
-      setter?.call(editor2, "Second newer draft");
-      editor2.dispatchEvent(new Event("input", { bubbles: true }));
-    });
-    await flushTicks();
-
-    // Now the old save from instance 1 finishes.
-    const savedV3: IssueDocument = {
-      ...currentDoc,
-      body: "First draft",
-      latestRevisionId: "rev-3",
-      latestRevisionNumber: 3,
-    };
-    serverDoc = savedV3;
-    await act(async () => {
-      resolveFirstSave(savedV3);
-    });
-    await flushTicks();
-
-    // The newer backup in localStorage must remain intact.
-    const rawStored = window.localStorage.getItem("paperclip:doc-tab-draft:issue-1:teams-design-v1");
-    expect(rawStored).toBeTruthy();
-    expect(JSON.parse(rawStored!).body).toBe("Second newer draft");
-  });
-
-  it("does not let an old in-flight save with stale local edits overwrite a newer tab's backup draft", async () => {
-    let resolveFirstSave!: (doc: IssueDocument) => void;
-    const firstSavePromise = new Promise<IssueDocument>((resolve) => {
-      resolveFirstSave = resolve;
-    });
-    mockIssuesApi.upsertDocument.mockImplementationOnce(() => firstSavePromise);
-
-    renderPanel();
-    await flushTicks();
-
-    // Instance 1: enter Editing, type "First draft", start saving, then type stale extra text before unmounting.
-    await openModeMenu();
-    await act(async () => {
-      (document.body.querySelector('[data-testid="document-mode-option-editing"]') as HTMLElement).dispatchEvent(
-        new MouseEvent("click", { bubbles: true }),
-      );
-    });
-    await flushTicks();
-
-    const editor1 = container.querySelector('[data-testid="doc-editor"]') as HTMLTextAreaElement;
-    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
-    await act(async () => {
-      setter?.call(editor1, "First draft");
-      editor1.dispatchEvent(new Event("input", { bubbles: true }));
-    });
-    await flushTicks();
-
-    await act(async () => {
-      (container.querySelector('[data-testid="document-save-button"]') as HTMLButtonElement).click();
-    });
-
-    await act(async () => {
-      setter?.call(editor1, "Stale extra from unmounted tab");
-      editor1.dispatchEvent(new Event("input", { bubbles: true }));
-    });
-    await flushTicks();
-
-    await act(async () => {
-      root.unmount();
-    });
-    await flushTicks();
-
-    // Instance 2: remount, enter Editing, and type newer text.
-    root = createRoot(container);
-    renderPanel();
-    await flushTicks();
-
-    await openModeMenu();
-    await act(async () => {
-      (document.body.querySelector('[data-testid="document-mode-option-editing"]') as HTMLElement).dispatchEvent(
-        new MouseEvent("click", { bubbles: true }),
-      );
-    });
-    await flushTicks();
-
-    const editor2 = container.querySelector('[data-testid="doc-editor"]') as HTMLTextAreaElement;
-    await act(async () => {
-      setter?.call(editor2, "Newest draft in active tab");
-      editor2.dispatchEvent(new Event("input", { bubbles: true }));
-    });
-    await flushTicks();
-
-    // Instance 1's old save finishes; it must not overwrite localStorage with "Stale extra from unmounted tab".
-    const savedV3: IssueDocument = {
-      ...currentDoc,
-      body: "First draft",
-      latestRevisionId: "rev-3",
-      latestRevisionNumber: 3,
-    };
-    serverDoc = savedV3;
-    await act(async () => {
-      resolveFirstSave(savedV3);
-    });
-    await flushTicks();
-
-    const rawStored = window.localStorage.getItem("paperclip:doc-tab-draft:issue-1:teams-design-v1");
-    expect(rawStored).toBeTruthy();
-    expect(JSON.parse(rawStored!).body).toBe("Newest draft in active tab");
-  });
+      serverDoc = { ...currentDoc, body: "First draft", latestRevisionId: "rev-3", latestRevisionNumber: 3 };
+      await act(async () => resolveFirstSave(serverDoc));
+      await flushTicks();
+      expect(storedDraft()?.body).toBe("Newest draft in active tab");
+    },
+  );
 });

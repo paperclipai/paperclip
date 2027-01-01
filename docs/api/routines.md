@@ -409,7 +409,7 @@ Optional query parameters:
 | Parameter | Description |
 |-----------|-------------|
 | `q` | Case-insensitive substring search across name, tagline, slug, key, category, role, tags, and connections |
-| `category` | Filter by category (`chief-of-staff`, `engineering`, `quality-ops`, `support`, `community`) |
+| `category` | Filter by category (`management`, `coding`, `chief-of-staff`, `engineering`, `quality-ops`, `support`, `community`) |
 | `connection` | Filter by required or optional connection key (e.g. `github`, `sentry`, `discord`, `plain`) |
 | `role` | Filter by `recommendedRole` |
 

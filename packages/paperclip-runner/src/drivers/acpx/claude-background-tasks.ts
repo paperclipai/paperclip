@@ -12,7 +12,10 @@ const SCHEDULING_TOOLS = new Set(["CronCreate", "ScheduleWakeup"]);
 const LIVE_STATES = new Set(["running", "paused"]);
 const TERMINAL_STATES = new Set(["completed", "failed", "stopped"]);
 
-type Task = { shell: boolean; live: boolean };
+/** Claude starts its own turn when one of these ends, so the Runner can wait for it. */
+const AWAITED_TASK_TYPES = new Set(["shell", "workflow"]);
+
+type Task = { awaited: boolean; live: boolean };
 type RequestId = string | number;
 
 const record = (value: unknown): Record<string, unknown> =>
@@ -47,7 +50,7 @@ export class ClaudeBackgroundTaskTracker {
     let live = 0;
     for (const task of this.#tasks.values()) {
       if (!task.live) continue;
-      if (!task.shell) return null;
+      if (!task.awaited) return null;
       live += 1;
     }
     if (live > 0) return { live };
@@ -107,7 +110,7 @@ export class ClaudeBackgroundTaskTracker {
     if (backgroundTaskId !== undefined) {
       this.#observedTask = true;
       const taskId = this.#taskId(backgroundTaskId);
-      if (taskId !== null && !this.#tasks.has(taskId)) this.#track(taskId, { shell: true, live: true });
+      if (taskId !== null && !this.#tasks.has(taskId)) this.#track(taskId, { awaited: true, live: true });
     }
     if (kind === "tool_call" && typeof claudeCode.toolName === "string" && SCHEDULING_TOOLS.has(claudeCode.toolName)) {
       this.#unknown = true;
@@ -123,16 +126,16 @@ export class ClaudeBackgroundTaskTracker {
     if (taskId === null) return;
     const task = this.#tasks.get(taskId);
     if (kind === "async_task_spawned") {
-      const shell = update.taskType === "shell";
-      if (task) task.shell = task.shell && shell;
-      else this.#track(taskId, { shell, live: true });
+      const awaited = typeof update.taskType === "string" && AWAITED_TASK_TYPES.has(update.taskType);
+      if (task) task.awaited = task.awaited && awaited;
+      else this.#track(taskId, { awaited, live: true });
       return;
     }
     if (kind === "async_task_state_update") {
       const state = update.state;
       if (typeof state === "string" && TERMINAL_STATES.has(state)) {
         if (task) task.live = false;
-        else this.#track(taskId, { shell: false, live: false });
+        else this.#track(taskId, { awaited: false, live: false });
       } else if (!(typeof state === "string" && LIVE_STATES.has(state) && task)) {
         this.#unknown = true;
       }

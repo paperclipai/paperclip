@@ -1,11 +1,12 @@
 import { createHash } from "node:crypto";
+import { performance } from "node:perf_hooks";
 import { setImmediate } from "node:timers/promises";
 import { context, ROOT_CONTEXT, trace, TraceFlags } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
 import { AlwaysOffSampler, InMemorySpanExporter, ParentBasedSampler, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { McpCapabilityError } from "./contracts.js";
-import { recordAuthorizedAgentMcpRun, timeGrokPhase, withAgentMcpSpan } from "./agent-mcp-timing.js";
+import { recordAuthorizedAgentMcpRun, recordDotInboxOptIn, timeGrokPhase, withAgentMcpRequest, withAgentMcpSpan } from "./agent-mcp-timing.js";
 
 function requestParent(traceFlags: TraceFlags) {
   return { traceId: "1".repeat(32), spanId: "2".repeat(16), traceFlags, isRemote: true };
@@ -46,16 +47,21 @@ it.each([TraceFlags.NONE, TraceFlags.SAMPLED])("exports one Grok tool span with 
     await setImmediate();
     return result;
   });
-  await context.with(trace.setSpanContext(ROOT_CONTEXT, parent), async () => {
+  let preparationMs = 0;
+  await context.with(trace.setSpanContext(ROOT_CONTEXT, parent), () => withAgentMcpRequest(async () => {
+    const start = performance.now();
+    await setImmediate();
+    preparationMs = performance.now() - start;
     expect(await withAgentMcpSpan("call", work, "private-agent", "paperclip_grok_finish")).toBe(result);
     expect(trace.getActiveSpan()?.spanContext()).toEqual(parent);
-  });
+  }));
 
   expect(work).toHaveBeenCalledOnce();
   const spans = exporter.getFinishedSpans();
   const toolSpans = spans.filter(span => span.name === "mcp.agent.call");
   expect(toolSpans).toHaveLength(1);
   const [toolSpan] = toolSpans;
+  expect(toolSpan.attributes["paperclip.mcp.request_to_call_ms"]).toBeGreaterThanOrEqual(preparationMs);
   expect(toolSpan.duration[0] * 1e9 + toolSpan.duration[1]).toBeGreaterThan(0);
   expect(toolSpan.attributes).toMatchObject({
     "paperclip.mcp.connection_ms": expect.any(Number),
@@ -246,11 +252,45 @@ it("uses the ordinary trace once when no ingress identity was propagated", async
 const hash = (value: string) => createHash("sha256").update(value).digest("hex").slice(0, 12);
 const agentHash = hash("private-agent");
 
+it.each([TraceFlags.NONE, TraceFlags.SAMPLED])("records only successful Dot inbox opt-in and offer shape with ingress flags %i", async flags => {
+  const exporter = setupTracing();
+  const reference = { assignmentId: "private-id" };
+  const inline = { ...reference, assignment: { text: "private message" } };
+  const cases = [
+    { optIn: false, result: { pendingOffer: reference }, outcome: "completed", shape: "reference" },
+    { optIn: true, result: { pendingOffer: reference }, outcome: "completed", shape: "reference" },
+    { optIn: true, result: { items: [], pendingOffer: inline }, outcome: "completed", shape: "inline" },
+    { optIn: true, result: { items: [reference] }, outcome: "completed", shape: "none" },
+    { optIn: true, result: { status: "pending", pendingOffer: inline }, outcome: "pending" },
+    { optIn: true, result: { isError: true, pendingOffer: inline }, outcome: "failed" },
+  ] as const;
+  await context.with(trace.setSpanContext(ROOT_CONTEXT, requestParent(flags)), async () => {
+    for (const { optIn, result } of cases) {
+      const value = { outcome: "completed", result };
+      expect(await withAgentMcpSpan("call", async () => {
+        recordDotInboxOptIn(optIn);
+        return value;
+      }, "private-agent", "paperclip_dot_inbox")).toBe(value);
+    }
+  });
+  const spans = exporter.getFinishedSpans();
+  expect(spans.map(span => span.attributes)).toEqual(cases.map(test => ({
+    "paperclip.mcp.tool": "paperclip_dot_inbox",
+    "paperclip.mcp.agent_hash": agentHash,
+    "paperclip.mcp.outcome": test.outcome,
+    ...("shape" in test ? { "paperclip.mcp.include_assignment": test.optIn, "paperclip.mcp.inbox_offer": test.shape } : {}),
+  })));
+  expect(spans.every(span => !span.events.length)).toBe(true);
+});
+
 it.each([TraceFlags.NONE, TraceFlags.SAMPLED])("correlates authorized assignments and classifies returned outcomes with ingress flags %i", async flags => {
   const exporter = setupTracing();
   const runId = "private-authorized-run";
   const cases = [
-    { tool: "read", result: { status: "offered", text: "private input" }, outcome: "completed", error: false },
+    { tool: "read", result: { status: "offered", text: "private input" }, outcome: "completed", error: false, readStatus: "offered" },
+    { tool: "read", result: { status: "accepted", tools: ["private"] }, outcome: "completed", error: false, readStatus: "accepted" },
+    { tool: "read", result: { status: "pending", phase: "reconnecting" }, outcome: "pending", error: false },
+    { tool: "read", result: { status: "private status" }, outcome: "completed", error: false },
     { tool: "accept", result: { status: "accepted" }, outcome: "completed", error: false },
     { tool: "accept", result: { status: "rejected", code: "private rejection" }, outcome: "rejected", error: true },
     { tool: "accept", result: { status: "pending" }, outcome: "pending", error: false },
@@ -278,10 +318,43 @@ it.each([TraceFlags.NONE, TraceFlags.SAMPLED])("correlates authorized assignment
       "paperclip.mcp.agent_hash": agentHash,
       "paperclip.task.run.run_id": hash(runId),
       "paperclip.mcp.outcome": test.outcome,
+      ...("readStatus" in test ? { "paperclip.mcp.read_status": test.readStatus } : {}),
     });
     expect(span.status.code).toBe(test.error ? 2 : 0);
     expect(span.events).toEqual([]);
   });
+});
+
+it.each([TraceFlags.NONE, TraceFlags.SAMPLED])("isolates authorized Grok replies from concurrent tools with ingress flags %i", async flags => {
+  const exporter = setupTracing();
+  const invoke = (tool: string, runId?: string) => context.with(
+    trace.setSpanContext(ROOT_CONTEXT, requestParent(flags)),
+    () => withAgentMcpSpan("call", async () => {
+      await setImmediate();
+      if (runId) recordAuthorizedAgentMcpRun(runId);
+      return { outcome: "completed", result: { runId: "private-response" } };
+    }, "private-agent", tool),
+  );
+  await Promise.all([
+    invoke("paperclip_grok_tool", "private-reply"),
+    invoke("paperclip_grok_ack_wake"),
+    invoke("paperclip_grok_capabilities", "private-unrelated"),
+    invoke("paperclip_grok_progress", "private-reply"),
+    invoke("paperclip_dot_progress", "private-dot"),
+    invoke("paperclip_dot_read", "private-dot"),
+  ]);
+  const spans = exporter.getFinishedSpans();
+  expect(spans).toHaveLength(6);
+  const runs = Object.fromEntries(spans.map(span => [span.attributes["paperclip.mcp.tool"], span.attributes["paperclip.task.run.run_id"]]));
+  expect(runs).toStrictEqual({
+    paperclip_grok_tool: hash("private-reply"),
+    paperclip_grok_ack_wake: undefined,
+    paperclip_grok_capabilities: undefined,
+    paperclip_grok_progress: hash("private-reply"),
+    paperclip_dot_progress: hash("private-dot"),
+    paperclip_dot_read: hash("private-dot"),
+  });
+  expect(JSON.stringify(spans.map(span => span.attributes))).not.toContain("private");
 });
 
 it("keeps concurrent Dot run attribution isolated from denied calls and capability checks", async () => {

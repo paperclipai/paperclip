@@ -74,6 +74,7 @@ export interface ExecutionProjection {
   /** The operator must ask the provider to collect this specific queued run or open offer. */
   manualPickup?: "claude_duet";
   manualPickupExpiresAt?: string;
+  museDetectorOverdue?: true;
   /** A terminal assignment expired before this provider accepted it. No action is authorized by this fact. */
   pickupExpiredFor?: "openai_dot" | "grok_bot" | "claude_duet" | "muse";
   /** Set when phase is "queued" because the agent's concurrency limit is full (cause "agent_at_capacity"). */
@@ -148,6 +149,7 @@ export interface ExecutionReconciliation {
 /** A task-level view of one interruption. Diagnostics keep the underlying runs
  * and recovery records; ordinary product surfaces render this projection. */
 export interface TaskInterruptionPresentation {
+  expiredAcceptedAssignment?: "openai_dot" | "grok_bot" | "claude_duet";
   providerFailure?: import("../provider-failure.generated.js").ProviderFailure;
   workspaceFailure?: { message: string };
   runtimeSecretFailure?: { body: string; nextAction: string };

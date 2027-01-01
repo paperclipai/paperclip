@@ -1,5 +1,5 @@
 import type { Db } from "@paperclipai/db";
-import type { AttentionSummary } from "@paperclipai/shared";
+import type { AttentionSummary, AttentionTaskIndex } from "@paperclipai/shared";
 import { issuePrivacyMode, type AuthorizationActor } from "./authorization.js";
 import { isIdleTaskDrainActive, trackIdleWork } from "./task-admission.js";
 
@@ -45,6 +45,7 @@ const KNOWN_SUMMARY_ACTOR_KEYS: ReadonlySet<string> = new Set(Object.keys(SUMMAR
 
 export type CachedSummaryEntry = {
   value: AttentionSummary;
+  taskIds: string[] | null;
   cachedAt: number;
   freshUntilMs: number;
   staleUntilMs: number;
@@ -54,11 +55,17 @@ export type CachedSummaryEntry = {
   refreshBackoffUntilMs: number;
 };
 
+type LoadedAttentionSummaryPayload = {
+  summary: AttentionSummary;
+  taskIds: string[] | null;
+};
+
 export type InFlightSummaryEntry = {
   globalGeneration: number;
   companyGeneration: number;
   startedAtMs: number;
-  promise: Promise<AttentionSummary>;
+  includesTaskIds: boolean;
+  promise: Promise<LoadedAttentionSummaryPayload>;
 };
 
 export type CompanySummaryCacheBucket = {
@@ -353,33 +360,78 @@ function pruneCompanySummaryBucket(
   }
 }
 
-export async function readAttentionSummaryWithSwr(params: {
+function splitTaskIndexPayload(loaded: AttentionTaskIndex): LoadedAttentionSummaryPayload {
+  if (!Array.isArray(loaded.taskIds)) {
+    throw new TypeError("Expected AttentionTaskIndex.taskIds array");
+  }
+  const { taskIds, ...summaryOnly } = loaded;
+  return {
+    summary: structuredClone(summaryOnly as AttentionSummary),
+    taskIds: [...taskIds],
+  };
+}
+
+function splitSummaryOnlyPayload(loaded: AttentionSummary): LoadedAttentionSummaryPayload {
+  return {
+    summary: structuredClone(loaded),
+    taskIds: null,
+  };
+}
+
+function projectCachedPayload(
+  summary: AttentionSummary,
+  taskIds: string[] | null,
+  copyTaskIds: boolean,
+): LoadedAttentionSummaryPayload {
+  return {
+    summary: structuredClone(summary),
+    taskIds: copyTaskIds && taskIds !== null ? [...taskIds] : null,
+  };
+}
+
+function executeAttentionSwrRead(params: {
   db: object;
   companyId: string;
   options: { userId?: string | null; actor?: AuthorizationActor; excludeSources?: readonly string[] };
+  requireTaskIds: boolean;
+  loaderIncludesTaskIds: boolean;
+  copyTaskIds: boolean;
   now?: () => number;
   onStoreCreate?: (db: object, store: AttentionSummaryCacheStore) => void;
   onForegroundLoad?: (clearCauses: string[]) => void;
-  loadColdSummary: (callOptions: { background: boolean }) => Promise<AttentionSummary>;
-}): Promise<AttentionSummary> {
-  const { db, companyId, options, now, onStoreCreate, onForegroundLoad, loadColdSummary } = params;
+  loadColdPayload: (callOptions: { background: boolean }) => Promise<LoadedAttentionSummaryPayload>;
+}): Promise<LoadedAttentionSummaryPayload> {
+  const {
+    db,
+    companyId,
+    options,
+    requireTaskIds,
+    loaderIncludesTaskIds,
+    copyTaskIds,
+    now,
+    onStoreCreate,
+    onForegroundLoad,
+    loadColdPayload,
+  } = params;
   const ttlMs = attentionSummaryCacheTtlMs();
   const actorCacheKey = ttlMs > 0 && !isDatabaseTransactionHandle(db)
     ? buildAttentionSummaryCacheKey(companyId, options)
     : null;
   if (!actorCacheKey) {
-    return loadColdSummary({ background: false });
+    return loadColdPayload({ background: false }).then((payload) =>
+      projectCachedPayload(payload.summary, payload.taskIds, copyTaskIds),
+    );
   }
   const store = getAttentionSummaryCacheStore(db, onStoreCreate);
   const bucket = getOrCreateCompanySummaryBucket(store, companyId);
   const nowMs = now?.() ?? Date.now();
   const swrWindowMs = attentionSummarySwrWindowMs();
 
-  const startRefresh = (background: boolean): Promise<AttentionSummary> => {
+  const startRefresh = (background: boolean): Promise<LoadedAttentionSummaryPayload> => {
     const startGlobalGeneration = store.globalGeneration;
     const startCompanyGeneration = bucket.generation;
-    const promise = loadColdSummary({ background }).then(
-      (value) => {
+    const promise = loadColdPayload({ background }).then(
+      (normalized) => {
         const isCurrentOwner = bucket.inFlight.get(actorCacheKey)?.promise === promise;
         if (isCurrentOwner) {
           bucket.inFlight.delete(actorCacheKey);
@@ -394,11 +446,14 @@ export async function readAttentionSummaryWithSwr(params: {
           const baseTimeMs = background ? writeNowMs : nowMs;
           const freshUntilMs = baseTimeMs + ttlMs;
           const staleUntilMs = freshUntilMs + swrWindowMs;
-          const nextSnoozeAtMs = value.nextSnoozeAt ? Date.parse(value.nextSnoozeAt) : NaN;
+          const nextSnoozeAtMs = normalized.summary.nextSnoozeAt
+            ? Date.parse(normalized.summary.nextSnoozeAt)
+            : NaN;
           if (staleUntilMs > writeNowMs) {
             pruneCompanySummaryBucket(store, bucket, writeNowMs);
             bucket.entries.set(actorCacheKey, {
-              value: structuredClone(value),
+              value: structuredClone(normalized.summary),
+              taskIds: normalized.taskIds ? [...normalized.taskIds] : null,
               cachedAt: baseTimeMs,
               freshUntilMs,
               staleUntilMs,
@@ -409,7 +464,7 @@ export async function readAttentionSummaryWithSwr(params: {
             });
           }
         }
-        return value;
+        return normalized;
       },
       (error) => {
         const isCurrentOwner = bucket.inFlight.get(actorCacheKey)?.promise === promise;
@@ -437,6 +492,7 @@ export async function readAttentionSummaryWithSwr(params: {
       globalGeneration: startGlobalGeneration,
       companyGeneration: startCompanyGeneration,
       startedAtMs: nowMs,
+      includesTaskIds: loaderIncludesTaskIds,
       promise,
     });
     if (background) {
@@ -455,24 +511,27 @@ export async function readAttentionSummaryWithSwr(params: {
     if (!snoozeValid) {
       expiredSnoozeAtMs = cached.nextSnoozeAtMs;
     }
+    const hasRequiredTaskIds = !requireTaskIds || cached.taskIds !== null;
     if (generationMatches && snoozeValid && nowMs >= cached.cachedAt) {
-      if (nowMs < cached.freshUntilMs) {
-        return structuredClone(cached.value);
+      if (hasRequiredTaskIds && nowMs < cached.freshUntilMs) {
+        return Promise.resolve(projectCachedPayload(cached.value, cached.taskIds, copyTaskIds));
       }
-      if (nowMs < cached.staleUntilMs) {
+      if (hasRequiredTaskIds && nowMs < cached.staleUntilMs) {
         const pending = bucket.inFlight.get(actorCacheKey);
-        const hasSameGenInFlight = Boolean(
+        const hasCompatibleSameGenInFlight = Boolean(
           pending &&
           pending.globalGeneration === store.globalGeneration &&
-          pending.companyGeneration === bucket.generation,
+          pending.companyGeneration === bucket.generation &&
+          (!requireTaskIds || pending.includesTaskIds),
         );
-        if (!hasSameGenInFlight && !isIdleTaskDrainActive() && nowMs >= cached.refreshBackoffUntilMs) {
+        if (!hasCompatibleSameGenInFlight && !isIdleTaskDrainActive() && nowMs >= cached.refreshBackoffUntilMs) {
           startRefresh(true);
         }
-        return structuredClone(cached.value);
+        return Promise.resolve(projectCachedPayload(cached.value, cached.taskIds, copyTaskIds));
       }
+    } else {
+      bucket.entries.delete(actorCacheKey);
     }
-    bucket.entries.delete(actorCacheKey);
   }
 
   onForegroundLoad?.(recentAttentionSummaryClearCauses(db, companyId));
@@ -481,10 +540,93 @@ export async function readAttentionSummaryWithSwr(params: {
     pending &&
     pending.globalGeneration === store.globalGeneration &&
     pending.companyGeneration === bucket.generation &&
+    (!requireTaskIds || pending.includesTaskIds) &&
     (expiredSnoozeAtMs === null || pending.startedAtMs >= expiredSnoozeAtMs)
   ) {
-    return pending.promise.then((value) => structuredClone(value));
+    return pending.promise.then((payload) =>
+      projectCachedPayload(payload.summary, payload.taskIds, copyTaskIds),
+    );
   }
 
-  return startRefresh(false).then((value) => structuredClone(value));
+  return startRefresh(false).then((payload) =>
+    projectCachedPayload(payload.summary, payload.taskIds, copyTaskIds),
+  );
+}
+
+export async function readAttentionSummaryWithSwr(params: {
+  db: object;
+  companyId: string;
+  options: { userId?: string | null; actor?: AuthorizationActor; excludeSources?: readonly string[] };
+  now?: () => number;
+  onStoreCreate?: (db: object, store: AttentionSummaryCacheStore) => void;
+  onForegroundLoad?: (clearCauses: string[]) => void;
+  loadColdSummary: (callOptions: { background: boolean }) => Promise<AttentionSummary>;
+}): Promise<AttentionSummary> {
+  const payload = await executeAttentionSwrRead({
+    db: params.db,
+    companyId: params.companyId,
+    options: params.options,
+    requireTaskIds: false,
+    loaderIncludesTaskIds: false,
+    copyTaskIds: false,
+    now: params.now,
+    onStoreCreate: params.onStoreCreate,
+    onForegroundLoad: params.onForegroundLoad,
+    loadColdPayload: (callOptions) => params.loadColdSummary(callOptions).then(splitSummaryOnlyPayload),
+  });
+  return payload.summary;
+}
+
+export async function readSharedAttentionSummaryWithSwr(params: {
+  db: object;
+  companyId: string;
+  options: { userId?: string | null; actor?: AuthorizationActor; excludeSources?: readonly string[] };
+  now?: () => number;
+  onStoreCreate?: (db: object, store: AttentionSummaryCacheStore) => void;
+  onForegroundLoad?: (clearCauses: string[]) => void;
+  loadColdTaskIndex: (callOptions: { background: boolean }) => Promise<AttentionTaskIndex>;
+}): Promise<AttentionSummary> {
+  const payload = await executeAttentionSwrRead({
+    db: params.db,
+    companyId: params.companyId,
+    options: params.options,
+    requireTaskIds: false,
+    loaderIncludesTaskIds: true,
+    copyTaskIds: false,
+    now: params.now,
+    onStoreCreate: params.onStoreCreate,
+    onForegroundLoad: params.onForegroundLoad,
+    loadColdPayload: (callOptions) => params.loadColdTaskIndex(callOptions).then(splitTaskIndexPayload),
+  });
+  return payload.summary;
+}
+
+export async function readAttentionTaskIndexWithSwr(params: {
+  db: object;
+  companyId: string;
+  options: { userId?: string | null; actor?: AuthorizationActor; excludeSources?: readonly string[] };
+  now?: () => number;
+  onStoreCreate?: (db: object, store: AttentionSummaryCacheStore) => void;
+  onForegroundLoad?: (clearCauses: string[]) => void;
+  loadColdTaskIndex: (callOptions: { background: boolean }) => Promise<AttentionTaskIndex>;
+}): Promise<AttentionTaskIndex> {
+  const payload = await executeAttentionSwrRead({
+    db: params.db,
+    companyId: params.companyId,
+    options: params.options,
+    requireTaskIds: true,
+    loaderIncludesTaskIds: true,
+    copyTaskIds: true,
+    now: params.now,
+    onStoreCreate: params.onStoreCreate,
+    onForegroundLoad: params.onForegroundLoad,
+    loadColdPayload: (callOptions) => params.loadColdTaskIndex(callOptions).then(splitTaskIndexPayload),
+  });
+  if (payload.taskIds === null) {
+    throw new TypeError("Expected non-null taskIds from taskIndex SWR read");
+  }
+  return {
+    ...payload.summary,
+    taskIds: payload.taskIds,
+  };
 }

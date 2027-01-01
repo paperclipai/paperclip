@@ -1,11 +1,50 @@
-import { useCallback, useEffect } from "react";
+import { useCallback, useEffect, useMemo } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Issue, IssueComment } from "@paperclipai/shared";
-import { getIssueRecentCommentsQueryOptions, mergeWindowComments } from "@/lib/issue-comment-window-query";
+import { isConversationSessionStartComment } from "@/lib/chat-session-order";
+import { getIssueRecentCommentsQueryOptions, mergeWindowComments, sessionBoundaryQuery } from "@/lib/issue-comment-window-query";
 import { ISSUE_CHAT_BOOTSTRAP_FRESH_MS } from "@/lib/issueChatBootstrapCache";
 import { queryKeys } from "@/lib/queryKeys";
 
 export { mergeWindowComments } from "@/lib/issue-comment-window-query";
+
+export function useWindowSessionBoundary(comments: IssueComment[], boundaryId?: string | null) {
+  const { reply, loaded, needsLookup } = useMemo(() => {
+    if (!boundaryId) return {};
+    const ids = new Set<string>();
+    let loaded: IssueComment | undefined;
+    for (const row of comments) {
+      ids.add(row.id);
+      if (row.deletedAt || !isConversationSessionStartComment(row)) continue;
+      if (!loaded || row.conversationSessionGeneration! < loaded.conversationSessionGeneration!) loaded = row;
+    }
+    if (!ids.has(boundaryId)) loaded = undefined;
+    if (loaded?.conversationSessionGeneration === 1) return {};
+    const end = loaded ? new Date(loaded.conversationSessionStartedAt ?? loaded.createdAt).getTime() : Infinity;
+    let reply: IssueComment | undefined;
+    let needsLookup = false;
+    for (const row of comments) {
+      if (row.deletedAt || row.authorType !== "agent") continue;
+      const time = new Date(row.createdAt).getTime();
+      if (time > end) continue;
+      if (!row.replyToCommentId || !ids.has(row.replyToCommentId)) needsLookup = true;
+      if (!reply || time < new Date(reply.createdAt).getTime()) reply = row;
+    }
+    return { reply, loaded, needsLookup };
+  }, [comments, boundaryId]);
+  const { data: starts, error, refetch } = useQuery({
+    ...sessionBoundaryQuery(reply, boundaryId, loaded),
+    enabled: !!needsLookup,
+  });
+  const windowComments = useMemo(() => {
+    if (!reply || !starts?.length) return comments;
+    const first = comments.reduce((time, row) => !row.deletedAt && row.authorType === "agent"
+      ? Math.min(time, new Date(row.createdAt).getTime()) : time, Infinity);
+    const visible = starts.filter(row => new Date(row.conversationSessionStartedAt!).getTime() >= first);
+    return visible.length ? mergeWindowComments(visible, comments) : comments;
+  }, [comments, starts, reply]);
+  return { comments: windowComments, error, refetch };
+}
 
 /** Freeze the cold-open window, then retain every message observed while open. */
 export function useIssueHistoryWindow(

@@ -29,9 +29,11 @@ import { useCompany } from "@/context/CompanyContext";
 import { useDialog } from "@/context/DialogContext";
 import { ConnectionSetupFlow } from "@/features/connections/ConnectionSetupFlow";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
+import { seedCreatedProjectCache } from "@/lib/project-detail-query";
 import { queryKeys } from "@/lib/queryKeys";
 import { trackRecentProject } from "@/lib/recent-projects";
-import { cn } from "@/lib/utils";
+import { useNavigate } from "@/lib/router";
+import { cn, projectUrl } from "@/lib/utils";
 import {
   ArtifactMediaIcon,
   ChatItemIcon,
@@ -120,8 +122,22 @@ async function uploadDraftWithRetry(companyId: string, file: File, relativePath:
 export function NewProjectDialog() {
   const { newProjectOpen, closeNewProject } = useDialog();
   const { selectedCompanyId } = useCompany();
+  const navigate = useNavigate();
+  const activeCompanyIdRef = useRef(selectedCompanyId);
+  activeCompanyIdRef.current = selectedCompanyId;
   return selectedCompanyId && newProjectOpen
-    ? <NewProjectForm key={selectedCompanyId} companyId={selectedCompanyId} onClose={closeNewProject} />
+    ? (
+        <NewProjectForm
+          key={selectedCompanyId}
+          companyId={selectedCompanyId}
+          onClose={closeNewProject}
+          onCreated={(project) => {
+            if (activeCompanyIdRef.current === selectedCompanyId) {
+              navigate(projectUrl(project));
+            }
+          }}
+        />
+      )
     : null;
 }
 
@@ -723,6 +739,7 @@ export function NewProjectForm({
     },
     onSuccess: async (project) => {
       trackRecentProject(project.id, companyId);
+      seedCreatedProjectCache(client, companyId, project);
       void client.invalidateQueries({ queryKey: queryKeys.projects.all(companyId) });
       if (selectedChats.length > 0) {
         void client.invalidateQueries({ queryKey: queryKeys.issues.list(companyId) });

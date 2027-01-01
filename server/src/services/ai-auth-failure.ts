@@ -60,12 +60,30 @@ export function isAiAuthenticationRepairable(run: AuthenticationFailure, provide
   return Boolean(failedProvider) || isAiAuthenticationFailure(run.errorCode) || isAiConnectionConfigurationFailure(run);
 }
 
+const AI_AUTH_REQUIRED_PROVIDER_SQL_REGEX = "^(acpx|claude|codex|grok|opencode|gemini|kimi|pi|cursor|copilot)_auth_required$";
+const AI_AUTH_REQUIRED_PROVIDER_RE = new RegExp(AI_AUTH_REQUIRED_PROVIDER_SQL_REGEX, "i");
+export const AI_AUTH_FAILURE_CODES = [
+  "adapter_auth_missing",
+  "provider_invalid_credentials",
+  "authentication_required",
+  "auth_required",
+  "refresh_token_reused",
+  "refresh_token_expired",
+  "refresh_token_invalidated",
+] as const;
+
 /** Provider authentication signals only. Tool authorization and quotas need different repairs. */
 export function isAiAuthenticationFailure(code: string | null | undefined): boolean {
   return Boolean(code && (
-    /^(acpx|claude|codex|grok|opencode|gemini|kimi|pi|cursor|copilot)_auth_required$/i.test(code)
-    || ["adapter_auth_missing", "provider_invalid_credentials", "authentication_required", "auth_required", "refresh_token_reused", "refresh_token_expired", "refresh_token_invalidated"].includes(code)
+    AI_AUTH_REQUIRED_PROVIDER_RE.test(code)
+    || (AI_AUTH_FAILURE_CODES as readonly string[]).includes(code)
   ));
+}
+
+/** SQL twin for `isAiAuthenticationFailure(code)` so batched SQL gates cannot drift from the JS classifier. */
+export function isAiAuthenticationFailureSql(errorCodeExpr: SQL): SQL {
+  const codes = sql.join(AI_AUTH_FAILURE_CODES.map((code) => sql`${code}`), sql`, `);
+  return sql`(${errorCodeExpr} in (${codes}) or ${errorCodeExpr} ~* ${AI_AUTH_REQUIRED_PROVIDER_SQL_REGEX})`;
 }
 
 /** Only a persisted blocked classification confirms that an inline repair owns recovery. */

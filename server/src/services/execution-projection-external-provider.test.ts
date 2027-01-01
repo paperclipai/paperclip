@@ -7,6 +7,7 @@ import {
 } from "@paperclipai/db";
 import { EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { executionProjectionsForRuns } from "./execution-projection.js";
+import { taskInterruptionPresentation } from "./task-interruption-presentation.js";
 import { activityService } from "./activity.js";
 import { meterDatabaseStatements } from "../__tests__/helpers/database-statement-meter.js";
 import { instanceSettingsService } from "./instance-settings.js";
@@ -292,7 +293,7 @@ const now = new Date("2026-10-13T18:36:00Z");
       const before = meter.read();
       const projections = await executionProjectionsForRuns(reader, muse.companyId, [muse.runId, claimed.runId, dot.runId, grok.runId], offeredAt);
       expect(projections.get(muse.runId)).toMatchObject({ phase: "waiting_for_provider", label: "Waiting for Muse", lastConfirmedActivityAt: offeredAt.toISOString() });
-      expect(projections.get(claimed.runId)).toMatchObject({ phase: "waiting_for_provider", label: "Waiting for Muse", lastConfirmedActivityAt: offeredAt.toISOString() });
+      expect(projections.get(claimed.runId)).toMatchObject({ phase: "waiting_for_provider", cause: "muse_claimed", lastConfirmedActivityAt: offeredAt.toISOString() });
       expect(projections.get(dot.runId)).toMatchObject({
         phase: "waiting_for_provider", label: "Waiting for Dot", canStop: true,
         lastConfirmedActivityAt: offeredAt.toISOString(),
@@ -320,7 +321,10 @@ const now = new Date("2026-10-13T18:36:00Z");
       lastConfirmedActivityAt: now.toISOString(), canStop: true };
     expect(await read(now)).toMatchObject(waiting);
     const next = new Date(now.getTime() + 15_000);
-    expect(await read(next)).toMatchObject({ ...waiting, cause: "muse_receiver_wait", label: "No recent Muse detector check" });
+    expect(await read(next)).toMatchObject({
+      ...waiting, cause: "muse_receiver_wait", label: "No recent Muse detector check",
+      nextAction: expect.stringContaining("detector in Muse"),
+    });
     await persist(next);
     expect(await read(new Date(next.getTime() + 15_000))).toMatchObject(waiting);
     const accepted = new Date(now.getTime() + 45_000);
@@ -363,6 +367,8 @@ const now = new Date("2026-10-13T18:36:00Z");
     const recovering = await fixture("muse", { companyId });
     const offers = [held, claimed, accepted, recovering];
     const deadline = new Date(now.getTime() + 1_000);
+    await db.update(museAgentBindings).set({ receiverContactAt: new Date(now.getTime() - 341_000) })
+      .where(eq(museAgentBindings.companyId, companyId));
     await db.update(museRunnerAssignments).set({ acceptBy: deadline }).where(eq(museRunnerAssignments.companyId, companyId));
     await db.insert(museRunnerOperations).values([
       { companyId, assignmentId: held.assignmentId, requestId: randomUUID(), digest: "hold", command: { action: "offer.hold" }, status: "settled" },
@@ -372,9 +378,13 @@ const now = new Date("2026-10-13T18:36:00Z");
     const project = () => executionProjectionsForRuns(db, companyId, offers.map(f => f.runId), deadline);
     const views = await project();
     expect(views.get(held.runId)).toMatchObject({ cause: "muse_offer_held", canStop: true });
-    expect(views.get(claimed.runId)).toMatchObject({ phase: "waiting_for_provider", label: "Waiting for Muse", cause: null });
+    expect(views.get(claimed.runId)).toMatchObject({ phase: "waiting_for_provider", cause: "muse_claimed", canStop: true });
     expect(views.get(accepted.runId)?.phase).toBe("working");
     expect(views.get(recovering.runId)?.phase).toBe("reconnecting");
+    const cancellation = requestedRunCancellation({ cancelledByUserId: randomUUID() }, "Stop");
+    await db.update(heartbeatRuns).set({ resultJson: { cancellation: { ...cancellation, recordedAt: deadline.toISOString() } } })
+      .where(eq(heartbeatRuns.id, claimed.runId));
+    expect((await project()).get(claimed.runId)).toMatchObject({ phase: "finishing", cause: "muse_stopping", canStop: false });
     await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: deadline }).where(eq(heartbeatRuns.id, held.runId));
     expect((await project()).get(held.runId)).toMatchObject({ label: "Cancelled", canStop: false });
   });
@@ -427,7 +437,7 @@ const now = new Date("2026-10-13T18:36:00Z");
       const projections = await executionProjectionsForRuns(reader, companyId, [staleRun, foreignRun, ...unchanged], now);
       expect(museReceiverReads()).toHaveLength(1);
       expect(projections.get(staleRun)).toMatchObject({
-        phase: "queued", cause: "muse_receiver_wait", label: "No recent Muse detector check", canStop: true,
+        phase: "queued", cause: "muse_receiver_wait", label: "No recent Muse detector check", canStop: true, museDetectorOverdue: true,
       });
       expect(projections.has(foreignRun)).toBe(false);
       for (const id of unchanged) expect(projections.get(id)).toMatchObject({ phase: "queued", cause: null, canStop: true });
@@ -435,6 +445,20 @@ const now = new Date("2026-10-13T18:36:00Z");
       await db.update(heartbeatRuns).set({ errorCode: "test_existing_wait" }).where(eq(heartbeatRuns.id, staleRun));
       expect((await executionProjectionsForRuns(reader, companyId, [staleRun], now)).get(staleRun))
         .toMatchObject({ phase: "queued", cause: "test_existing_wait", canStop: true });
+
+      const [waiting] = await db.update(heartbeatRuns).set({ errorCode: null }).where(eq(heartbeatRuns.id, staleRun))
+        .returning({ agentId: heartbeatRuns.agentId });
+      await db.insert(heartbeatRuns).values({ companyId, agentId: waiting.agentId, status: "running", startedAt: now });
+      const projectBusy = async () => (await executionProjectionsForRuns(reader, companyId, [staleRun], now)).get(staleRun);
+      const blocked = await projectBusy();
+      expect(blocked).toMatchObject({ phase: "queued", cause: "muse_receiver_wait", canStop: true });
+      expect(blocked?.agentQueue).toBeUndefined();
+      expect(blocked?.nextAction).toContain("detector");
+
+      await db.update(museAgentBindings).set({ receiverContactAt: now }).where(eq(museAgentBindings.id, stale));
+      expect(await projectBusy()).toMatchObject({
+        phase: "queued", cause: "agent_at_capacity", agentQueue: { runningCount: 1, position: 1 }, canStop: true,
+      });
     } finally {
       meter.uninstall();
       await reader.$client.end({ timeout: 1 });
@@ -462,6 +486,39 @@ const now = new Date("2026-10-13T18:36:00Z");
       expect((await f.project()).get(f.runId)?.pickupExpiredFor).toBeUndefined();
     },
   );
+
+  it.each(["openai_dot", "grok_bot", "claude_duet"] as const)("warns about ongoing %s work only after an accepted assignment expires", async provider => {
+    const { runId, issueId, assignmentId } = await fixture(provider);
+    const [issue] = await db.update(issues).set({ status: "blocked", executionRunId: null })
+      .where(eq(issues.id, issueId)).returning();
+    const finishedAt = new Date(Date.now() - 300_000);
+    await db.update(heartbeatRuns).set({ issueId, status: "failed", finishedAt,
+      errorCode: "native_provider_terminal_failed", error: "private provider detail" }).where(eq(heartbeatRuns.id, runId));
+    const failureDetail = { originalFailureCode: "dot_assignment_expired", replacementDenied: "provider_effect_inventory_unavailable" };
+    await db.update(nativeRunFinalizations).set({ phase: "terminal_failure", failureCode: "native_provider_terminal_failed",
+      failureDetail, updatedAt: finishedAt }).where(eq(nativeRunFinalizations.runId, runId));
+    const read = () => taskInterruptionPresentation(db, issue!);
+    await db.update(dotRunnerAssignments).set({ status: "fenced" }).where(eq(dotRunnerAssignments.id, assignmentId));
+    expect((await read())?.expiredAcceptedAssignment).toBeUndefined();
+    const [assignment] = await db.update(dotRunnerAssignments).set({ acceptedAt: now })
+      .where(eq(dotRunnerAssignments.id, assignmentId)).returning();
+    const [receipt] = await db.insert(dotMailboxItems).values({ companyId: issue!.companyId, assignmentId,
+      bindingId: assignment!.bindingId, bindingGeneration: assignment!.bindingGeneration, kind: "authority_revoked",
+      sourceEventId: randomUUID(), references: { externalStopConfirmed: false } }).returning();
+    const failed = await read();
+    expect(failed).toMatchObject({ state: "failed", observedRunId: runId, canRetry: true, expiredAcceptedAssignment: provider });
+    expect(JSON.stringify(failed)).not.toContain("private provider detail");
+    await db.update(dotMailboxItems).set({ references: { externalStopConfirmed: true } }).where(eq(dotMailboxItems.id, receipt!.id));
+    expect((await read())?.expiredAcceptedAssignment).toBeUndefined();
+    await db.delete(dotMailboxItems).where(eq(dotMailboxItems.id, receipt!.id));
+    expect((await read())?.expiredAcceptedAssignment).toBe(provider);
+    await db.update(nativeRunFinalizations).set({ failureDetail: { ...failureDetail, successorRunId: randomUUID() } })
+      .where(eq(nativeRunFinalizations.runId, runId));
+    expect((await read())?.expiredAcceptedAssignment).toBeUndefined();
+    await db.update(nativeRunFinalizations).set({ failureDetail }).where(eq(nativeRunFinalizations.runId, runId));
+    await db.insert(dotRunnerAssignments).values({ ...assignment!, id: randomUUID(), turnId: randomUUID(), acceptedAt: null });
+    expect((await read())?.expiredAcceptedAssignment).toBeUndefined();
+  });
 
   it("keeps the pickup explanation after recovery stops, in recent and targeted chat history", async () => {
     const { runId, companyId, issueId, assignmentId } = await fixture("openai_dot");

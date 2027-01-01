@@ -350,9 +350,15 @@ export interface PaperclipRecordsHandle {
       filename?: string;
       contentType?: string;
       column?: string;
+      metadata?: import("../types/records.js").RecordAttachmentMetadata;
       expectedGeneration?: number;
     },
   ): Promise<import("../types/records.js").UploadRecordAttachmentResponse>;
+  updateAttachmentMetadata(
+    recordId: string,
+    attachmentId: string,
+    input: import("../types/records.js").UpdateRecordAttachmentMetadataDto,
+  ): Promise<import("../types/records.js").UpdateRecordAttachmentMetadataResponse>;
   removeAttachment(
     recordId: string,
     assetId: string,

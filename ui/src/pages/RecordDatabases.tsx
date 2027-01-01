@@ -706,13 +706,15 @@ export function RecordDetail() {
         onRemovePropertyAttachment={(_rec, colKey, assetId) =>
           mutations.removePropertyAttachment(colKey, assetId)
         }
+        onUpdatePropertyAttachmentMetadata={(_rec, colKey, attachmentId, metadata, expectedGeneration) =>
+          mutations.updatePropertyAttachmentMetadata(colKey, attachmentId, metadata, expectedGeneration)
+        }
         onUploadInlineAttachment={mutations.uploadInlineAttachment}
         onRemoveInlineAttachment={mutations.removeInlineAttachment}
         onLinkRelation={mutations.linkRelation}
         onUnlinkRelation={mutations.unlinkRelation}
         onLinkTask={mutations.linkTask}
         onUnlinkTask={mutations.unlinkTask}
-        onSaveDocumentBody={mutations.saveDocumentBody}
         onRestoreDocumentRevision={mutations.restoreDocumentRevision}
         onToggleArchive={mutations.toggleArchive}
       />

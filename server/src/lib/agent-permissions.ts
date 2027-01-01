@@ -1,4 +1,5 @@
 import { DEFAULT_TRUST_PRESET, type PermissionKey } from "@paperclipai/shared";
+import { forbidden } from "../errors.js";
 
 /** Direct grants for newly activated standard agents. Existing agents are not backfilled. */
 export const NEW_STANDARD_AGENT_DEFAULT_GRANT_KEYS = [
@@ -31,6 +32,7 @@ export function newStandardAgentGrantScope(
 export type NormalizedAgentPermissions = Record<string, unknown> & {
   canCreateAgents: boolean;
   canCreateSkills: boolean;
+  canManageRecordDatabases: boolean;
 };
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -81,6 +83,7 @@ export function defaultAgentPermissions(
     // authority, so reads report what enforcement allows.
     canCreateAgents: (options?.context === "create" || options?.role === "ceo") && options?.lowTrust !== true,
     canCreateSkills: true,
+    canManageRecordDatabases: false,
   };
 }
 
@@ -99,6 +102,23 @@ export function ceoHiringDenial(permissions: unknown): CeoHiringDenial | null {
   return denial && (denial.actorType === "user" || denial.actorType === "agent") && typeof denial.at === "string"
     ? { actorType: denial.actorType, actorId: typeof denial.actorId === "string" ? denial.actorId : null, at: denial.at }
     : null;
+}
+
+export function hasExplicitTaskAssignDenial(permissions: unknown): boolean {
+  return asRecord(permissions)?.canAssignTasks === false;
+}
+
+export function filterNewStandardAgentDefaultGrantKeys(permissions: unknown): PermissionKey[] {
+  const skipSkillsCreate = asRecord(permissions)?.canCreateSkills === false;
+  const skipTaskAssign = hasExplicitTaskAssignDenial(permissions);
+  if (!skipSkillsCreate && !skipTaskAssign) {
+    return [...NEW_STANDARD_AGENT_DEFAULT_GRANT_KEYS];
+  }
+  return NEW_STANDARD_AGENT_DEFAULT_GRANT_KEYS.filter((key) => {
+    if (skipSkillsCreate && key === "skills:create") return false;
+    if (skipTaskAssign && (key === "tasks:assign" || key === "tasks:assign_scope")) return false;
+    return true;
+  });
 }
 
 export function normalizeAgentPermissions(
@@ -129,5 +149,48 @@ export function normalizeAgentPermissions(
       typeof record.canCreateSkills === "boolean"
         ? record.canCreateSkills
         : defaults.canCreateSkills,
+    canManageRecordDatabases:
+      typeof record.canManageRecordDatabases === "boolean"
+        ? record.canManageRecordDatabases
+        : defaults.canManageRecordDatabases,
   };
+}
+
+/**
+ * Enforces the human-only invariant for `canManageRecordDatabases` across all
+ * agent creation, hiring, import, and permission-update entry points.
+ *
+ * - On new-agent writes (`savedPermissions === undefined`), agent actors may
+ *   never grant `canManageRecordDatabases: true`.
+ * - On existing-agent updates, agent actors may never change
+ *   `canManageRecordDatabases` from its saved normalized value.
+ */
+export function assertHumanOnlyRecordDatabasePermissionGrant(input: {
+  actorType: "agent" | "board" | "user" | "system" | "plugin" | "none";
+  requestedPermissions: unknown;
+  savedPermissions?: unknown;
+  role?: string | null;
+}): void {
+  if (input.actorType !== "agent") return;
+  const requested = asRecord(input.requestedPermissions);
+  if (!requested) return;
+  if (input.savedPermissions === undefined) {
+    if (requested.canManageRecordDatabases === true) {
+      throw forbidden(
+        "Only human board users can grant record database schema and creation permissions",
+      );
+    }
+    return;
+  }
+  const saved = normalizeAgentPermissions(input.savedPermissions, {
+    role: input.role,
+  }).canManageRecordDatabases;
+  if (
+    typeof requested.canManageRecordDatabases === "boolean" &&
+    requested.canManageRecordDatabases !== saved
+  ) {
+    throw forbidden(
+      "Only human board users can change record database schema and creation permissions",
+    );
+  }
 }

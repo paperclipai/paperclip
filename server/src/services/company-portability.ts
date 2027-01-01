@@ -128,7 +128,11 @@ import {
   validatePaperclipRunnerMuseConfig,
 } from "./native-runtime/provider-profile.js";
 import { managedAgentProfileService } from "./managed-agent-profiles.js";
-import { CEO_HIRING_DENIAL_KEY, ceoHiringDenial } from "../lib/agent-permissions.js";
+import {
+  CEO_HIRING_DENIAL_KEY,
+  assertHumanOnlyRecordDatabasePermissionGrant,
+  ceoHiringDenial,
+} from "../lib/agent-permissions.js";
 import { remoteAgentProfileService } from "./remote-agent-profiles.js";
 
 const EXPORT_READ_CONCURRENCY = 8;
@@ -608,8 +612,10 @@ function normalizePortableProjectEnv(value: unknown): AgentEnvConfig | null {
   return parsed.success ? parsed.data : null;
 }
 
+const PROJECT_ICON_NAME_SET = new Set<string>(PROJECT_ICON_NAMES);
+
 function normalizeProjectIconName(value: string | null | undefined): string | null {
-  return value && PROJECT_ICON_NAMES.includes(value as typeof PROJECT_ICON_NAMES[number]) ? value : null;
+  return value && PROJECT_ICON_NAME_SET.has(value) ? value : null;
 }
 
 function omittedSecretWarning(warningPrefix: string, key: string) {
@@ -5860,6 +5866,14 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             : {};
 
           if (planAgent.action === "update" && planAgent.existingAgentId) {
+            if (actorAgentId) {
+              assertHumanOnlyRecordDatabasePermissionGrant({
+                actorType: "agent",
+                requestedPermissions: manifestAgent.permissions,
+                savedPermissions: existingImportAgent?.permissions,
+                role: existingImportAgent?.role ?? manifestAgent.role,
+              });
+            }
             if (pauseAutomations) await agentsLifecycle().pauseAgent(planAgent.existingAgentId, "import");
             let updated = await updateImportedAgent(planAgent.existingAgentId, {
               ...patch,

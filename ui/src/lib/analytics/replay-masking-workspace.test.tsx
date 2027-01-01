@@ -310,7 +310,6 @@ describe("session replay masking across workspace content surfaces and portals",
                 onLinkRelation={() => {}}
                 onLinkTask={() => {}}
                 onUnlinkTask={() => {}}
-                onSaveDocumentBody={() => {}}
                 onToggleArchive={() => {}}
               />
             </MemoryRouter>

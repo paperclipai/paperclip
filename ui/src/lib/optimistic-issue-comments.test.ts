@@ -164,6 +164,19 @@ describe("optimistic issue comments", () => {
     expect(merged[0]).toMatchObject({ clientId: optimistic.clientId });
   });
 
+  it("keeps a second pending /new distinct from an identical saved command until its own acknowledgement", () => {
+    const request = { companyId: "company-1", issueId: "issue-1", body: "/new", authorUserId: "board-1", clientRequestId: "second" };
+    const pending = createOptimisticIssueComment(request);
+    const createdAt = new Date(pending.createdAt.getTime() - 300);
+    const first = { ...request, id: "comment-1", authorType: "user" as const, authorAgentId: null,
+      clientRequestId: "first", presentation: null, metadata: null, createdAt, updatedAt: createdAt };
+    const second = { ...first, id: "comment-2", clientRequestId: "second", createdAt: pending.createdAt };
+
+    const waiting = mergeIssueComments([first], [pending]);
+    expect(waiting).toEqual([first, pending]);
+    expect(mergeIssueComments([first, second], [pending])).toEqual([first, { ...second, clientId: pending.clientId }]);
+  });
+
   it("reconciles repeated identical comments one-for-one", () => {
     const first = createOptimisticIssueComment({
       companyId: "company-1",

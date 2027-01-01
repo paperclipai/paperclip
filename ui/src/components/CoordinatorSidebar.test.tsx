@@ -807,7 +807,7 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
 
   it("renders the pinned agent grid and paginated picker within a deterministic linear work budget for a large roster", () => {
     const totalAgents = 250;
-    const pinnedCount = 11;
+    const pinnedCount = 8;
     const largeRoster: Agent[] = Array.from({ length: totalAgents }, (_, index) => ({
       ...mockAgents[0]!,
       id: `agent-large-${String(index).padStart(3, "0")}`,

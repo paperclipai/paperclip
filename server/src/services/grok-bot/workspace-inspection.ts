@@ -1,5 +1,6 @@
 import { notifyAttentionRetentionWork } from "../retention-work-notifications.js";
-import { and, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
+import { grokWorkspaceInspectionSource } from "./eligibility.js";
+import { and, eq, inArray, or, sql } from "drizzle-orm";
 import { dotRunnerAssignments, environmentLeases, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { authorizeExternalBotOperator } from "../external-bot-authority.js";
 import { logActivity } from "../activity-log.js";
@@ -14,9 +15,7 @@ import { hasRequiredWorkspaceRecovery, nativeRunHasNoWorkspaceAccess } from "../
 export async function grokWorkspaceInspectionCandidates(db: Db, companyId: string, agentId: string) {
   const runs = await db.select().from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
-    eq(heartbeatRuns.driverKind, "grok_bot_mcp"), isNotNull(heartbeatRuns.finishedAt),
-    inArray(heartbeatRuns.status, ["cancelled", "failed", "timed_out", "interrupted"]),
-    sql`${heartbeatRuns.resultJson}->'workspaceRestoreRecovery'->>'schema' = 'paperclip.workspace-restore-recovery.v1'`,
+    grokWorkspaceInspectionSource(),
   ));
   return runs.filter(run => nativeRunHasNoWorkspaceAccess(run) && hasRequiredWorkspaceRecovery(run.resultJson));
 }

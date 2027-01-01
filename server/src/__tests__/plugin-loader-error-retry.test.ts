@@ -25,6 +25,7 @@ const mockRegistry = vi.hoisted(() => ({
   listByStatus: vi.fn(),
   update: vi.fn(),
   updateStatus: vi.fn(),
+  updateStatusIf: vi.fn(),
   upsertConfig: vi.fn(),
   getConfig: vi.fn(),
   delete: vi.fn(),
@@ -90,6 +91,34 @@ function createLoader(runtimeServices: PluginRuntimeServices) {
 describe("pluginLoader.loadAll error retry", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+  });
+
+  it("reports a timeout cooldown without starting another activation or masking permanent errors", async () => {
+    const loader = createLoader(createRuntimeServices());
+    const timeout = createPluginRecord({ lastError: "Activation timed out after 4 retries: Worker initialize failed" });
+    const update = Promise.withResolvers<null>();
+    mockRegistry.updateStatusIf.mockReturnValue(update.promise);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(100_000);
+    try {
+      expect(loader.requestActivationTimeoutRecovery(timeout)).toBe("in_flight");
+      expect(loader.requestActivationTimeoutRecovery(timeout)).toBe("in_flight");
+      update.resolve(null);
+      await update.promise;
+      clock.mockReturnValue(159_999);
+      expect(loader.requestActivationTimeoutRecovery(timeout)).toBe("cooldown");
+      expect(loader.requestActivationTimeoutRecovery(createPluginRecord())).toBe("unavailable");
+      expect(loader.requestActivationTimeoutRecovery({ ...timeout, status: "disabled" })).toBe("unavailable");
+      expect(mockRegistry.updateStatusIf).toHaveBeenCalledTimes(1);
+      clock.mockReturnValue(160_000);
+      expect(loader.requestActivationTimeoutRecovery(timeout)).toBe("in_flight");
+      expect(mockRegistry.updateStatusIf).toHaveBeenCalledTimes(2);
+      await loader.stopActivationTimeoutRecovery();
+      expect(loader.requestActivationTimeoutRecovery(timeout)).toBe("unavailable");
+    } finally {
+      update.resolve(null);
+      clock.mockRestore();
+      await loader.stopActivationTimeoutRecovery();
+    }
   });
 
   it("flips an errored plugin to ready and retries its activation at boot", async () => {

@@ -559,18 +559,40 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
         authorType: i % 2 === 0 ? "user" : "agent",
         authorUserId: i % 2 === 0 ? f.userId : null,
         authorAgentId: i % 2 === 0 ? null : agent!.id,
-        body: `conv-${i}`,
+        body: i === 0 ? "/new" : `conv-${i}`,
+        conversationSessionGeneration: i === 0 ? 1 : null,
         createdAt: new Date(Date.parse("2026-11-09T10:00:00.000Z") + i * 60_000),
       });
     }
 
+    await ctx.db.update(issues).set({ conversationBoundaryCommentId: convCommentIds[0], conversationSessionGeneration: 1 })
+      .where(eq(issues.id, conversationId));
     const convRes = await request(server).get(`/api/issues/${conversationId}/recent-comments`).expect(200);
+    expect(convRes.body.conversationBoundaryCommentId).toBe(convCommentIds[0]);
+    const single = await request(server).get(`/api/issues/${conversationId}/chat-bootstrap`).expect(200);
+    const batch = await request(server).get(url(f.companyId)).query({ ids: [ordinaryId, conversationId].join(",") }).expect(200);
+    expect(single.body.recentComments).toEqual(convRes.body);
+    expect(batch.body.items[1].recentComments).toEqual(convRes.body);
     expect(convRes.body.hasMore).toBe(true);
     expect(convRes.body.comments).toHaveLength(20);
     expect(convRes.body.latestCommentId).toBe(convCommentIds[21]);
     expect(convRes.body.oldestCommentId).toBe(convCommentIds[2]);
     expect(convRes.body.comments[0].body).toBe("conv-21");
     expect(convRes.body.comments[19].body).toBe("conv-2");
+
+    const second = randomUUID();
+    await ctx.db.insert(issueComments).values(Array.from({ length: 60 }, (_, i) => ({
+      id: i === 59 ? second : randomUUID(), companyId: f.companyId, issueId: conversationId,
+      authorType: "user" as const, authorUserId: f.userId, body: i === 59 ? "/new" : "Queued",
+      conversationSessionGeneration: i === 59 ? 2 : null,
+      createdAt: new Date(Date.parse("2026-11-09T11:00:00.000Z") + i * 1000),
+    })));
+    const prior = await request(server).get(`/api/issues/${conversationId}/comments`)
+      .query({ view: "session_starts", order: "desc", after: second, limit: 1 }).expect(200);
+    expect(prior.body.map((row: { id: string }) => row.id)).toEqual([convCommentIds[0]]);
+    const other = await request(server).get(`/api/issues/${ordinaryId}/comments`)
+      .query({ view: "session_starts", after: second }).expect(200);
+    expect(other.body).toEqual([]);
   });
 
   it("includes project.created and company.skill_created sourceIssueId rows in bounded activity UNION ALL", async () => {
@@ -682,6 +704,21 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
     const activeB = await request(server).get(`/api/issues/${issueB}/active-run`).expect(200);
     const bootstrapB = await request(server).get(`/api/issues/${issueB}/chat-bootstrap`).expect(200);
     expect(bootstrapB.body.activeRun).toEqual(activeB.body);
+  });
+
+  it("returns the non-deleted comment count only on requested core and full reads", async () => {
+    const f = await seedCompanyWithBoardAccess(ctx.db, "CommentCount");
+    const task = await seedTask(f.companyId, { userId: f.userId });
+    const server = app(f.actor);
+    const path = `/api/issues/${task.identifier}`;
+    const read = async (query: Record<string, string>) => (await request(server).get(path).query(query).expect(200)).body;
+    const views: Record<string, string>[] = [{}, { view: "core" }];
+    for (const query of views) {
+      expect(await read(query)).not.toHaveProperty("commentCount");
+      expect((await read({ ...query, includeCommentCount: "true" })).commentCount).toBe(task.commentIds.length);
+    }
+    await ctx.db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.issueId, task.issueId));
+    expect((await read({ includeCommentCount: "true" })).commentCount).toBe(0);
   });
 
   it("names the answered question as the input of a live answer run on every live-run read", async () => {

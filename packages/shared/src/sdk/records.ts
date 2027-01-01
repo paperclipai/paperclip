@@ -19,6 +19,7 @@ import type {
   PutRecordDocumentBodyResponse,
   QueryCompanyRecordsDto,
   QueryCompanyRecordsResponse,
+  RecordAttachmentMetadata,
   RecordColumn,
   RecordColumnConfig,
   RecordColumnConfigInput,
@@ -32,6 +33,8 @@ import type {
   RenameRecordDatabaseFolderDto,
   RenameRecordDatabaseFolderResponse,
   UpdateCompanyRecordDto,
+  UpdateRecordAttachmentMetadataDto,
+  UpdateRecordAttachmentMetadataResponse,
   UpdateRecordColumnDto,
   UpdateRecordDatabaseDto,
   UpdateRecordViewDto,
@@ -390,6 +393,7 @@ export function createRecordsClient(deps: RecordsClientDeps): PaperclipRecordsHa
         filename?: string;
         contentType?: string;
         column?: string;
+        metadata?: RecordAttachmentMetadata;
         expectedGeneration?: number;
       },
     ) {
@@ -415,6 +419,9 @@ export function createRecordsClient(deps: RecordsClientDeps): PaperclipRecordsHa
       if (opts?.column && opts.column.trim().length > 0) {
         form.append("column", opts.column.trim());
       }
+      if (opts?.metadata !== undefined) {
+        form.append("metadata", JSON.stringify(opts.metadata));
+      }
       if (opts?.expectedGeneration !== undefined) {
         form.append("expectedGeneration", String(opts.expectedGeneration));
       }
@@ -423,6 +430,21 @@ export function createRecordsClient(deps: RecordsClientDeps): PaperclipRecordsHa
         {
           method: "POST",
           body: form,
+        },
+      );
+    },
+
+    async updateAttachmentMetadata(
+      recordId: string,
+      attachmentId: string,
+      input: UpdateRecordAttachmentMetadataDto,
+    ) {
+      const companyId = await resolveCompanyId();
+      return requestJson<UpdateRecordAttachmentMetadataResponse>(
+        `/api/companies/${encodeRef(companyId)}/records/${encodeRef(recordId)}/attachments/${encodeRef(attachmentId)}`,
+        {
+          method: "PATCH",
+          body: JSON.stringify(input),
         },
       );
     },

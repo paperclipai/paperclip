@@ -55,6 +55,8 @@ describe("routine template shared contracts", () => {
   it("exports expected catalog constants", () => {
     expect(ROUTINE_ORIGIN_KIND_CATALOG_TEMPLATE).toBe("catalog_template");
     expect(ROUTINE_TEMPLATE_CATEGORIES).toEqual([
+      "management",
+      "coding",
       "chief-of-staff",
       "engineering",
       "quality-ops",

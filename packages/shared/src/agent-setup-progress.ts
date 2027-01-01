@@ -17,6 +17,7 @@ export type AgentSetupProgressItemStatus = (typeof AGENT_SETUP_PROGRESS_ITEM_STA
 export const AGENT_SETUP_PROGRESS_PURPOSES = [
   "aws_connection",
   "google_oauth_connection",
+  "oauth_connection",
   "github_app_connection",
   "discord_bot_connection",
 ] as const;
@@ -70,7 +71,7 @@ export interface AgentSetupProgressHandoff {
     item: string;
     /** POST: say the whole setup is done or failed. */
     finish: string;
-    /** POST: submit OAuth client credentials (clientId + optional clientSecret) for google_oauth_connection. */
+    /** POST: submit OAuth client credentials (clientId + optional clientSecret) for OAuth connection setups. */
     oauthClient?: string;
     /** POST: submit GitHub App credentials (appId + optional installationId + privateKey) for github_app_connection. */
     githubApp?: string;

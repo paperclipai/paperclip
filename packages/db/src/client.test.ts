@@ -259,9 +259,17 @@ describeEmbeddedPostgres("applyPendingMigrations", () => {
     await expect(inspectMigrations(connectionString)).resolves.toMatchObject({ status: "upToDate" });
   }, 20_000);
 
-  it("builds issues_company_project_visible_updated_idx concurrently outside a transaction and is idempotent", async () => {
-    const indexName = "issues_company_project_visible_updated_idx";
-    const migrationFile = "0603_gray_strong_guy.sql";
+  it.each([
+    {
+      indexName: "issues_company_project_visible_updated_idx", migrationFile: "0603_gray_strong_guy.sql",
+      predicates: ["hidden_at IS NULL", "conversation_agent_id IS NULL", "project_id IS NOT NULL"],
+      columns: ["company_id", "project_id", "updated_at DESC", "id DESC"],
+    },
+    {
+      indexName: "muse_mailbox_offer_idx", migrationFile: "0608_fantastic_darkhawk.sql",
+      predicates: ["kind = 'assignment'"], columns: ["(assignment_id, id)"],
+    },
+  ])("builds $indexName concurrently outside a transaction and is idempotent", async ({ indexName, migrationFile, predicates, columns }) => {
     const connectionString = await createTempDatabase();
     const sql = postgres(connectionString, { max: 1, onnotice: () => {} });
     try {
@@ -277,15 +285,11 @@ describeEmbeddedPostgres("applyPendingMigrations", () => {
         WHERE indexrelid = ${indexName}::regclass
       `;
       expect(index).toMatchObject({ indisvalid: true, indisready: true });
-      expect(index!.predicate).toContain("hidden_at IS NULL");
-      expect(index!.predicate).toContain("conversation_agent_id IS NULL");
-      expect(index!.predicate).toContain("project_id IS NOT NULL");
-      expect(index!.definition).toContain("company_id");
-      expect(index!.definition).toContain("project_id");
-      expect(index!.definition).toContain("updated_at DESC");
-      expect(index!.definition).toContain("id DESC");
+      for (const predicate of predicates) expect(index!.predicate).toContain(predicate);
+      for (const column of columns) expect(index!.definition).toContain(column);
 
-      // Re-running migrations is a no-op and keeps a single history entry.
+      await sql`DELETE FROM drizzle.__drizzle_migrations WHERE hash = ${hash}`;
+      await applyPendingMigrations(connectionString);
       await applyPendingMigrations(connectionString);
       const [history] = await sql`
         SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations WHERE hash = ${hash}
